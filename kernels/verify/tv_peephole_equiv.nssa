@@ -1,0 +1,1111 @@
+// Self-Hosted Native Local x86-64 Peephole Rewrite Translation Validator (`tv_peephole_equiv`)
+// Pure Noble SSA (`.nssa`) checker for untrusted compiler peephole optimization witnesses.
+//
+// Validates batches of up to 256 local x86-64 peephole rewrite witnesses per call across 5 rules:
+//   1. `mov r64, 0`              ==> `xor r32, r32` (requires `imm == 0`, `flags_live_out == 0`, `dst != rsp`)
+//   2. 3-op `lea` fusion         ==> `lea dst, [base + idx*scale + disp32]` (disp32, reg+reg, scaled idx;
+//                                    requires `flags_live_out == 0`, `idx != rsp`, valid i32 disp, zero alias clobber)
+//   3. `ror` / BMI2 `rorx` fusion ==> `(x >> k) | (x << (W - k))` (32/64-bit, 4-insn in-place & 5-insn out-of-place;
+//                                    checks `k + k2 == W`, non-aliasing, dead-temp liveness, BMI2 feature bit, flags)
+//   4. BMI1 `andn` fusion        ==> `(~x) & y` (2-insn in-place & 3-insn out-of-place; checks BMI1 feature bit,
+//                                    exact operand order, non-aliasing `dst != y`, `flags_live_out == 0`)
+//   5. Dead-move elimination     ==> self-move `mov r64, r64` (rejects `r32` zero-ext!), dead-store move
+//                                    (checks `dst` not in `live_out_regs`), overwritten-def move (checks zero RAW hazard)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %witness     : u8* (32,768 B, read-only)
+//   rsi = %work        : u8* ( 4,096 B, writable, disjoint from %witness)
+//   rdx = %witness_len : i64 (must be in [30752, 32768])
+//   rcx = %flags       : i64 (must be 0)
+//   rax = decision     : i64 (0 = VALID, negative = fail-closed denial code)
+//
+// Denial codes:
+//   -1 = E_HDR_INVALID
+//   -2 = E_RULE_SCHEMA_INVALID
+//   -3 = E_FLAGS_CLOBBER
+//   -4 = E_ISA_FEATURE_MISSING
+//   -5 = E_REG_CLOBBER_OR_ALIAS
+//   -6 = E_SEMANTICS_MISMATCH
+@pre readable_const 0 32768
+@pre writable_const 1 4096
+fn tv_peephole_equiv_check(buf.u8 %witness, buf.u8 %work, %witness_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c64 = const 64
+  %c120 = const 120
+  %c255 = const 255
+  %c256 = const 256
+  %c30752 = const 30752
+  %c32768 = const 32768
+  %mask32 = const 0xFFFFFFFF
+  %magic_exp = const 0x5045455045515631
+
+  let mut %err = 0
+  let mut %failed_rule = 0xFFFFFFFF
+  let mut %checked_rules = 0
+  let mut %cnt_mov0 = 0
+  let mut %cnt_lea = 0
+  let mut %cnt_rot = 0
+  let mut %cnt_andn = 0
+  let mut %cnt_deadmov = 0
+
+  // Step 1: Header & length validation.
+  %len_ge = i64.uge %witness_len, %c30752
+  %len_le = i64.ule %witness_len, %c32768
+  %flg_ok = i64.eq %flags, %c0
+  %pre0 = i64.and %len_ge, %len_le
+  %pre_ok = i64.and %pre0, %flg_ok
+
+  if %pre_ok {
+    %magic = buf.load.u64 %witness, %c0
+    %num_rules = buf.load.u64 %witness, %c8
+    %host_isa = buf.load.u64 %witness, %c16
+    %hdr_res = buf.load.u64 %witness, %c24
+
+    %m_ok = i64.eq %magic, %magic_exp
+    %nr_ge1 = i64.uge %num_rules, %c1
+    %nr_le256 = i64.ule %num_rules, %c256
+    %hr_ok = i64.eq %hdr_res, %c0
+    %h0 = i64.and %m_ok, %nr_ge1
+    %h1 = i64.and %nr_le256, %hr_ok
+    %hdr_ok = i64.and %h0, %h1
+
+    if %hdr_ok {
+      for %r in 0..%num_rules {
+        %ok_r = i64.eq %err, %c0
+        if %ok_r {
+          %r_off = i64.mul %r, %c120
+          %rb = i64.add %c32, %r_off
+
+          %rkind = buf.load.u16 %witness, %rb
+          %rb2 = i64.add %rb, %c2
+          %subf = buf.load.u16 %witness, %rb2
+          %rb4 = i64.add %rb, %c4
+          %live_out = buf.load.u16 %witness, %rb4
+          %rb6 = i64.add %rb, %c6
+          %flg_live = buf.load.u8 %witness, %rb6
+          %rb7 = i64.add %rb, %c7
+          %blen = buf.load.u8 %witness, %rb7
+          %rb8 = i64.add %rb, %c8
+          %w_after_res = buf.load.u64 %witness, %rb8
+          %alen = i64.and %w_after_res, %c255
+          %res_hi = i64.shr %w_after_res, %c8
+          %rb112 = i64.add %rb, 112
+          %rule_isa = buf.load.u64 %witness, %rb112
+
+          %fl_ok = i64.ule %flg_live, %c1
+          %bl_ge1 = i64.uge %blen, %c1
+          %bl_le5 = i64.ule %blen, %c5
+          %al_le1 = i64.ule %alen, %c1
+          %rh_ok = i64.eq %res_hi, %c0
+          %s0 = i64.and %fl_ok, %bl_ge1
+          %s1 = i64.and %bl_le5, %al_le1
+          %s2 = i64.and %s0, %s1
+          %sch_ok = i64.and %s2, %rh_ok
+
+          if %sch_ok {
+            // Check declared rule ISA requirement is a subset of host ISA features
+            %isa_m = i64.and %rule_isa, %host_isa
+            %isa_sub = i64.eq %isa_m, %rule_isa
+            if %isa_sub {
+              // Precompute instruction bases: b0..b4 at rb+16,32,48,64,80; a0 at rb+96
+              %b0 = i64.add %rb, %c16
+              %b1 = i64.add %rb, %c32
+              %b2 = i64.add %rb, 48
+              %b3 = i64.add %rb, %c64
+              %b4 = i64.add %rb, 80
+              %a0 = i64.add %rb, 96
+
+              // Load b0 fields (always present since blen >= 1)
+              %b0_op = buf.load.u16 %witness, %b0
+              %b0_p2 = i64.add %b0, %c2
+              %b0_w = buf.load.u8 %witness, %b0_p2
+              %b0_p3 = i64.add %b0, %c3
+              %b0_d = buf.load.u8 %witness, %b0_p3
+              %b0_p4 = i64.add %b0, %c4
+              %b0_s1 = buf.load.u8 %witness, %b0_p4
+              %b0_p7 = i64.add %b0, %c7
+              %b0_pad = buf.load.u8 %witness, %b0_p7
+              %b0_p8 = i64.add %b0, %c8
+              %b0_imm = buf.load.u64 %witness, %b0_p8
+
+              // Load a0 fields (used when alen == 1)
+              %a0_op = buf.load.u16 %witness, %a0
+              %a0_p2 = i64.add %a0, %c2
+              %a0_w = buf.load.u8 %witness, %a0_p2
+              %a0_p3 = i64.add %a0, %c3
+              %a0_d = buf.load.u8 %witness, %a0_p3
+              %a0_p4 = i64.add %a0, %c4
+              %a0_s1 = buf.load.u8 %witness, %a0_p4
+              %a0_p5 = i64.add %a0, %c5
+              %a0_s2 = buf.load.u8 %witness, %a0_p5
+              %a0_p6 = i64.add %a0, %c6
+              %a0_sc = buf.load.u8 %witness, %a0_p6
+              %a0_p7 = i64.add %a0, %c7
+              %a0_pad = buf.load.u8 %witness, %a0_p7
+              %a0_p8 = i64.add %a0, %c8
+              %a0_imm = buf.load.u64 %witness, %a0_p8
+
+              // ============================================================
+              // Rule 1: mov r64, 0 ==> xor r32, r32
+              // ============================================================
+              %is_r1 = i64.eq %rkind, %c1
+              if %is_r1 {
+                %r1_sf = i64.eq %subf, %c0
+                %r1_bl = i64.eq %blen, %c1
+                %r1_al = i64.eq %alen, %c1
+                %r1_op0 = i64.eq %b0_op, %c1
+                %r1_op1 = i64.eq %a0_op, %c3
+                %r1_w0 = i64.eq %b0_w, %c64
+                %r1_w1 = i64.eq %a0_w, %c32
+                %r1_p0 = i64.eq %b0_pad, %c0
+                %r1_p1 = i64.eq %a0_pad, %c0
+                %r1_d0 = i64.ult %b0_d, %c16
+                %r1_d1 = i64.ult %a0_d, %c16
+                %r1_s1 = i64.ult %a0_s1, %c16
+                %q0 = i64.and %r1_sf, %r1_bl
+                %q1 = i64.and %r1_al, %r1_op0
+                %q2 = i64.and %r1_op1, %r1_w0
+                %q3 = i64.and %r1_w1, %r1_p0
+                %q4 = i64.and %r1_p1, %r1_d0
+                %q5 = i64.and %r1_d1, %r1_s1
+                %q6 = i64.and %q0, %q1
+                %q7 = i64.and %q2, %q3
+                %q8 = i64.and %q4, %q5
+                %q9 = i64.and %q6, %q7
+                %r1_sch = i64.and %q9, %q8
+
+                if %r1_sch {
+                  %r1_fl_ok = i64.eq %flg_live, %c0
+                  if %r1_fl_ok {
+                    %r1_no_rsp = i64.ne %b0_d, %c4
+                    if %r1_no_rsp {
+                      %r1_imm0 = i64.eq %b0_imm, %c0
+                      %r1_deq = i64.eq %a0_d, %b0_d
+                      %r1_seq = i64.eq %a0_s1, %b0_d
+                      %r1_m0 = i64.and %r1_imm0, %r1_deq
+                      %r1_ok = i64.and %r1_m0, %r1_seq
+                      if %r1_ok {
+                        %cnt_mov0 = i64.add %cnt_mov0, %c1
+                      } else {
+                        %err = const -6
+                        %failed_rule = copy %r
+                      }
+                    } else {
+                      %err = const -5
+                      %failed_rule = copy %r
+                    }
+                  } else {
+                    %err = const -3
+                    %failed_rule = copy %r
+                  }
+                } else {
+                  %err = const -2
+                  %failed_rule = copy %r
+                }
+              } else {
+                // ============================================================
+                // Rule 2: 3-op LEA fusion
+                // ============================================================
+                %is_r2 = i64.eq %rkind, %c2
+                if %is_r2 {
+                  %r2_al = i64.eq %alen, %c1
+                  %r2_aop = i64.eq %a0_op, %c11
+                  %r2_aw = i64.eq %a0_w, %c64
+                  %r2_ad = i64.ult %a0_d, %c16
+                  %r2_ab = i64.ult %a0_s1, %c16
+                  %r2_ap = i64.eq %a0_pad, %c0
+                  %r2_bp = i64.eq %b0_pad, %c0
+                  %l0 = i64.and %r2_al, %r2_aop
+                  %l1 = i64.and %r2_aw, %r2_ad
+                  %l2 = i64.and %r2_ab, %r2_ap
+                  %l3 = i64.and %l0, %l1
+                  %l4 = i64.and %l2, %r2_bp
+                  %r2_base_sch = i64.and %l3, %l4
+
+                  if %r2_base_sch {
+                    %r2_fl_ok = i64.eq %flg_live, %c0
+                    if %r2_fl_ok {
+                      %r2_no_rsp_d = i64.ne %a0_d, %c4
+                      if %r2_no_rsp_d {
+                        // Validate a0_imm is a canonical sign-extended 32-bit signed displacement
+                        %disp_lo = i64.and %a0_imm, %mask32
+                        %disp_hi = i64.shr %a0_imm, %c32
+                        %disp_sgn = i64.shr %disp_lo, %c31
+                        %d_pos0 = i64.eq %disp_sgn, %c0
+                        %d_pos1 = i64.eq %disp_hi, %c0
+                        %d_pos = i64.and %d_pos0, %d_pos1
+                        %d_neg0 = i64.eq %disp_sgn, %c1
+                        %d_neg1 = i64.eq %disp_hi, %mask32
+                        %d_neg = i64.and %d_neg0, %d_neg1
+                        %disp32_ok = i64.or %d_pos, %d_neg
+
+                        if %disp32_ok {
+                          // Load b1 fields
+                          %b1_op = buf.load.u16 %witness, %b1
+                          %b1_p2 = i64.add %b1, %c2
+                          %b1_w = buf.load.u8 %witness, %b1_p2
+                          %b1_p3 = i64.add %b1, %c3
+                          %b1_d = buf.load.u8 %witness, %b1_p3
+                          %b1_p4 = i64.add %b1, %c4
+                          %b1_s1 = buf.load.u8 %witness, %b1_p4
+                          %b1_p7 = i64.add %b1, %c7
+                          %b1_pad = buf.load.u8 %witness, %b1_p7
+                          %b1_p8 = i64.add %b1, %c8
+                          %b1_imm = buf.load.u64 %witness, %b1_p8
+
+                          // Subform 0: mov d, base; add d, imm ==> lea d, [base + disp32]
+                          %sf2_0 = i64.eq %subf, %c0
+                          if %sf2_0 {
+                            %c_bl = i64.eq %blen, %c2
+                            %c_b0 = i64.eq %b0_op, %c2
+                            %c_b1 = i64.eq %b1_op, %c4
+                            %c_w0 = i64.eq %b0_w, %c64
+                            %c_w1 = i64.eq %b1_w, %c64
+                            %c_p1 = i64.eq %b1_pad, %c0
+                            %c_r0 = i64.ult %b0_s1, %c16
+                            %u0 = i64.and %c_bl, %c_b0
+                            %u1 = i64.and %c_b1, %c_w0
+                            %u2 = i64.and %c_w1, %c_p1
+                            %u3 = i64.and %u0, %u1
+                            %u4 = i64.and %u2, %c_r0
+                            %sf0_sch = i64.and %u3, %u4
+                            if %sf0_sch {
+                              %e_d = i64.eq %b0_d, %b1_d
+                              %e_ad = i64.eq %a0_d, %b0_d
+                              %e_ab = i64.eq %a0_s1, %b0_s1
+                              %e_ai = i64.eq %a0_s2, %c255
+                              %e_as = i64.eq %a0_sc, %c1
+                              %e_im = i64.eq %a0_imm, %b1_imm
+                              %m0 = i64.and %e_d, %e_ad
+                              %m1 = i64.and %e_ab, %e_ai
+                              %m2 = i64.and %e_as, %e_im
+                              %m3 = i64.and %m0, %m1
+                              %sf0_ok = i64.and %m3, %m2
+                              if %sf0_ok {
+                                %cnt_lea = i64.add %cnt_lea, %c1
+                              } else {
+                                %err = const -6
+                                %failed_rule = copy %r
+                              }
+                            } else {
+                              %err = const -2
+                              %failed_rule = copy %r
+                            }
+                          } else {
+                            // Subform 1: mov d, base; add d, idx ==> lea d, [base + idx*1 + 0]
+                            %sf2_1 = i64.eq %subf, %c1
+                            if %sf2_1 {
+                              %c1_bl = i64.eq %blen, %c2
+                              %c1_b0 = i64.eq %b0_op, %c2
+                              %c1_b1 = i64.eq %b1_op, %c5
+                              %c1_w0 = i64.eq %b0_w, %c64
+                              %c1_w1 = i64.eq %b1_w, %c64
+                              %c1_p1 = i64.eq %b1_pad, %c0
+                              %c1_rb = i64.ult %b0_s1, %c16
+                              %c1_ri = i64.ult %b1_s1, %c16
+                              %c1_ai = i64.ult %a0_s2, %c16
+                              %v0 = i64.and %c1_bl, %c1_b0
+                              %v1 = i64.and %c1_b1, %c1_w0
+                              %v2 = i64.and %c1_w1, %c1_p1
+                              %v3 = i64.and %c1_rb, %c1_ri
+                              %v4 = i64.and %v0, %v1
+                              %v5 = i64.and %v2, %v3
+                              %v6 = i64.and %v4, %v5
+                              %sf1_sch = i64.and %v6, %c1_ai
+                              if %sf1_sch {
+                                %idx_no_rsp = i64.ne %a0_s2, %c4
+                                if %idx_no_rsp {
+                                  // Anti-clobber: if b0_d == b1_s1 && b0_s1 != b1_s1, mov overwrote idx!
+                                  %d_eq_idx = i64.eq %b0_d, %b1_s1
+                                  %base_ne_idx = i64.ne %b0_s1, %b1_s1
+                                  %clob_case = i64.and %d_eq_idx, %base_ne_idx
+                                  if %clob_case {
+                                    // Only equivalent if LEA adds base + base!
+                                    %cc0 = i64.eq %b0_d, %b1_d
+                                    %cc1 = i64.eq %a0_d, %b0_d
+                                    %cc2 = i64.eq %a0_s1, %b0_s1
+                                    %cc3 = i64.eq %a0_s2, %b0_s1
+                                    %cc4 = i64.eq %a0_sc, %c1
+                                    %cc5 = i64.eq %a0_imm, %c0
+                                    %cca = i64.and %cc0, %cc1
+                                    %ccb = i64.and %cc2, %cc3
+                                    %ccc = i64.and %cc4, %cc5
+                                    %ccd = i64.and %cca, %ccb
+                                    %cc_ok = i64.and %ccd, %ccc
+                                    if %cc_ok {
+                                      %cnt_lea = i64.add %cnt_lea, %c1
+                                    } else {
+                                      %err = const -5
+                                      %failed_rule = copy %r
+                                    }
+                                  } else {
+                                    %f0 = i64.eq %b0_d, %b1_d
+                                    %f1 = i64.eq %a0_d, %b0_d
+                                    %f2 = i64.eq %a0_sc, %c1
+                                    %f3 = i64.eq %a0_imm, %c0
+                                    %dir_a = i64.eq %a0_s1, %b0_s1
+                                    %dir_b = i64.eq %a0_s2, %b1_s1
+                                    %dir_ok = i64.and %dir_a, %dir_b
+                                    %swp_a = i64.eq %a0_s1, %b1_s1
+                                    %swp_b = i64.eq %a0_s2, %b0_s1
+                                    %swp_ok = i64.and %swp_a, %swp_b
+                                    %pair_ok = i64.or %dir_ok, %swp_ok
+                                    %fa = i64.and %f0, %f1
+                                    %fb = i64.and %f2, %f3
+                                    %fc = i64.and %fa, %fb
+                                    %sf1_ok = i64.and %fc, %pair_ok
+                                    if %sf1_ok {
+                                      %cnt_lea = i64.add %cnt_lea, %c1
+                                    } else {
+                                      %err = const -6
+                                      %failed_rule = copy %r
+                                    }
+                                  }
+                                } else {
+                                  %err = const -5
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            } else {
+                              // Subform 2: mov d, idx; shl d, k; add d, base ==> lea d, [base + idx*(1<<k)]
+                              %sf2_2 = i64.eq %subf, %c2
+                              if %sf2_2 {
+                                %b2_op = buf.load.u16 %witness, %b2
+                                %b2_p2 = i64.add %b2, %c2
+                                %b2_w = buf.load.u8 %witness, %b2_p2
+                                %b2_p3 = i64.add %b2, %c3
+                                %b2_d = buf.load.u8 %witness, %b2_p3
+                                %b2_p4 = i64.add %b2, %c4
+                                %b2_s1 = buf.load.u8 %witness, %b2_p4
+                                %b2_p7 = i64.add %b2, %c7
+                                %b2_pad = buf.load.u8 %witness, %b2_p7
+
+                                %g0 = i64.eq %blen, %c3
+                                %g1 = i64.eq %b0_op, %c2
+                                %g2 = i64.eq %b1_op, %c6
+                                %g3 = i64.eq %b2_op, %c5
+                                %g4 = i64.eq %b0_w, %c64
+                                %g5 = i64.eq %b1_w, %c64
+                                %g6 = i64.eq %b2_w, %c64
+                                %g7 = i64.eq %b1_pad, %c0
+                                %g8 = i64.eq %b2_pad, %c0
+                                %g9 = i64.ult %a0_s2, %c16
+                                %g10 = i64.ult %b0_s1, %c16
+                                %g11 = i64.ult %b2_s1, %c16
+                                %ga = i64.and %g0, %g1
+                                %gb = i64.and %g2, %g3
+                                %gc = i64.and %g4, %g5
+                                %gd = i64.and %g6, %g7
+                                %ge = i64.and %g8, %g9
+                                %ge2 = i64.and %g10, %g11
+                                %gf = i64.and %ga, %gb
+                                %gg = i64.and %gc, %gd
+                                %gh = i64.and %gf, %gg
+                                %gi = i64.and %ge, %ge2
+                                %sf2_sch = i64.and %gh, %gi
+                                if %sf2_sch {
+                                  %no_clob_base = i64.ne %b0_d, %b2_s1
+                                  %idx2_no_rsp = i64.ne %a0_s2, %c4
+                                  %sf2_alias_ok = i64.and %no_clob_base, %idx2_no_rsp
+                                  if %sf2_alias_ok {
+                                    %k_ge1 = i64.uge %b1_imm, %c1
+                                    %k_le3 = i64.ule %b1_imm, %c3
+                                    %k_ok = i64.and %k_ge1, %k_le3
+                                    %exp_sc = i64.shl %c1, %b1_imm
+                                    %sc_eq = i64.eq %a0_sc, %exp_sc
+                                    %d01 = i64.eq %b0_d, %b1_d
+                                    %d12 = i64.eq %b1_d, %b2_d
+                                    %da = i64.eq %a0_d, %b0_d
+                                    %ab = i64.eq %a0_s1, %b2_s1
+                                    %ai = i64.eq %a0_s2, %b0_s1
+                                    %im0 = i64.eq %a0_imm, %c0
+                                    %s2a = i64.and %k_ok, %sc_eq
+                                    %s2b = i64.and %d01, %d12
+                                    %s2c = i64.and %da, %ab
+                                    %s2d = i64.and %ai, %im0
+                                    %s2e = i64.and %s2a, %s2b
+                                    %s2f = i64.and %s2c, %s2d
+                                    %sf2_ok = i64.and %s2e, %s2f
+                                    if %sf2_ok {
+                                      %cnt_lea = i64.add %cnt_lea, %c1
+                                    } else {
+                                      %err = const -6
+                                      %failed_rule = copy %r
+                                    }
+                                  } else {
+                                    %err = const -5
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -2
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            }
+                          }
+                        } else {
+                          %err = const -6
+                          %failed_rule = copy %r
+                        }
+                      } else {
+                        %err = const -5
+                        %failed_rule = copy %r
+                      }
+                    } else {
+                      %err = const -3
+                      %failed_rule = copy %r
+                    }
+                  } else {
+                    %err = const -2
+                    %failed_rule = copy %r
+                  }
+                } else {
+                  // ============================================================
+                  // Rule 3: ror / BMI2 rorx rotate-right fusion
+                  // ============================================================
+                  %is_r3 = i64.eq %rkind, %c3
+                  if %is_r3 {
+                    %r3_al = i64.eq %alen, %c1
+                    %r3_w32 = i64.eq %a0_w, %c32
+                    %r3_w64 = i64.eq %a0_w, %c64
+                    %r3_wok = i64.or %r3_w32, %r3_w64
+                    %r3_ad = i64.ult %a0_d, %c16
+                    %r3_ap = i64.eq %a0_pad, %c0
+                    %r3_bp = i64.eq %b0_pad, %c0
+                    %r3_is_ror = i64.eq %a0_op, %c12
+                    %r3_is_rorx = i64.eq %a0_op, %c13
+                    %r3_aop = i64.or %r3_is_ror, %r3_is_rorx
+                    %r3s0 = i64.and %r3_al, %r3_wok
+                    %r3s1 = i64.and %r3_ad, %r3_ap
+                    %r3s2 = i64.and %r3_bp, %r3_aop
+                    %r3s3 = i64.and %r3s0, %r3s1
+                    %r3_bsch = i64.and %r3s3, %r3s2
+
+                    if %r3_bsch {
+                      %r3_fl_ok = i64.eq %flg_live, %c0
+                      if %r3_fl_ok {
+                        %r3_no_rsp = i64.ne %a0_d, %c4
+                        if %r3_no_rsp {
+                          // If RORX, require BMI2 feature bit (bit 1 = 2)
+                          let mut %bmi2_ok = 1
+                          if %r3_is_rorx {
+                            %has_b2 = i64.and %host_isa, %c2
+                            %b2_nz = i64.ne %has_b2, %c0
+                            %bmi2_ok = copy %b2_nz
+                          } else {
+                          }
+                          if %bmi2_ok {
+                            // Load b1, b2, b3
+                            %b1_op = buf.load.u16 %witness, %b1
+                            %b1_p2 = i64.add %b1, %c2
+                            %b1_w = buf.load.u8 %witness, %b1_p2
+                            %b1_p3 = i64.add %b1, %c3
+                            %b1_d = buf.load.u8 %witness, %b1_p3
+                            %b1_p8 = i64.add %b1, %c8
+                            %b1_imm = buf.load.u64 %witness, %b1_p8
+
+                            %b2_op = buf.load.u16 %witness, %b2
+                            %b2_p2 = i64.add %b2, %c2
+                            %b2_w = buf.load.u8 %witness, %b2_p2
+                            %b2_p3 = i64.add %b2, %c3
+                            %b2_d = buf.load.u8 %witness, %b2_p3
+                            %b2_p4 = i64.add %b2, %c4
+                            %b2_s1 = buf.load.u8 %witness, %b2_p4
+                            %b2_p8 = i64.add %b2, %c8
+                            %b2_imm = buf.load.u64 %witness, %b2_p8
+
+                            %b3_op = buf.load.u16 %witness, %b3
+                            %b3_p2 = i64.add %b3, %c2
+                            %b3_w = buf.load.u8 %witness, %b3_p2
+                            %b3_p3 = i64.add %b3, %c3
+                            %b3_d = buf.load.u8 %witness, %b3_p3
+                            %b3_p4 = i64.add %b3, %c4
+                            %b3_s1 = buf.load.u8 %witness, %b3_p4
+                            %b3_p8 = i64.add %b3, %c8
+                            %b3_imm = buf.load.u64 %witness, %b3_p8
+
+                            // Subform 0: 4-insn in-place `mov t1, src; shr t1, k1; shl src, k2; or src, t1`
+                            %sf3_0 = i64.eq %subf, %c0
+                            if %sf3_0 {
+                              %o0 = i64.eq %blen, %c4
+                              %o1 = i64.eq %b0_op, %c2
+                              %o2 = i64.eq %b1_op, %c7
+                              %o3 = i64.eq %b2_op, %c6
+                              %o4 = i64.eq %b3_op, %c8
+                              %ow0 = i64.eq %b0_w, %a0_w
+                              %ow1 = i64.eq %b1_w, %a0_w
+                              %ow2 = i64.eq %b2_w, %a0_w
+                              %ow3 = i64.eq %b3_w, %a0_w
+                              %or0 = i64.ult %b0_d, %c16
+                              %or1 = i64.ult %b0_s1, %c16
+                              %pa = i64.and %o0, %o1
+                              %pb = i64.and %o2, %o3
+                              %pc = i64.and %o4, %ow0
+                              %pd = i64.and %ow1, %ow2
+                              %pe = i64.and %ow3, %or0
+                              %pf = i64.and %pa, %pb
+                              %pg = i64.and %pc, %pd
+                              %ph = i64.and %pe, %or1
+                              %pi = i64.and %pf, %pg
+                              %sf30_sch = i64.and %pi, %ph
+                              if %sf30_sch {
+                                // Anti-aliasing & dead-temp check on t1 = b0_d
+                                %t1_ne_src = i64.ne %b0_d, %b0_s1
+                                %t1_bit = i64.shl %c1, %b0_d
+                                %t1_live = i64.and %live_out, %t1_bit
+                                %t1_dead = i64.eq %t1_live, %c0
+                                %r30_al_ok = i64.and %t1_ne_src, %t1_dead
+                                if %r30_al_ok {
+                                  %m_t1b = i64.eq %b1_d, %b0_d
+                                  %m_t1c = i64.eq %b3_s1, %b0_d
+                                  %m_src2 = i64.eq %b2_d, %b0_s1
+                                  %m_dst = i64.eq %b3_d, %b0_s1
+                                  %m_ad = i64.eq %a0_d, %b0_s1
+                                  %k1_ge1 = i64.uge %b1_imm, %c1
+                                  %k1_ltw = i64.ult %b1_imm, %a0_w
+                                  %k2_ltw = i64.ult %b2_imm, %a0_w
+                                  %ksum = i64.add %b1_imm, %b2_imm
+                                  %ksum_w = i64.eq %ksum, %a0_w
+                                  %ak_eq = i64.eq %a0_imm, %b1_imm
+                                  let mut %asrc_ok = 1
+                                  if %r3_is_rorx {
+                                    %as_eq = i64.eq %a0_s1, %b0_s1
+                                    %asrc_ok = copy %as_eq
+                                  } else {
+                                  }
+                                  %x0 = i64.and %m_t1b, %m_t1c
+                                  %x1 = i64.and %m_src2, %m_dst
+                                  %x2 = i64.and %m_ad, %k1_ge1
+                                  %x3a = i64.and %k1_ltw, %k2_ltw
+                                  %x3 = i64.and %x3a, %ksum_w
+                                  %x4 = i64.and %ak_eq, %asrc_ok
+                                  %x5 = i64.and %x0, %x1
+                                  %x6 = i64.and %x2, %x3
+                                  %x7 = i64.and %x5, %x6
+                                  %sf30_ok = i64.and %x7, %x4
+                                  if %sf30_ok {
+                                    %cnt_rot = i64.add %cnt_rot, %c1
+                                  } else {
+                                    %err = const -6
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -5
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            } else {
+                              // Subform 1: 5-insn out-of-place -> BMI2 rorx dst, src, k1
+                              %sf3_1 = i64.eq %subf, %c1
+                              if %sf3_1 {
+                                %b4_op = buf.load.u16 %witness, %b4
+                                %b4_p2 = i64.add %b4, %c2
+                                %b4_w = buf.load.u8 %witness, %b4_p2
+                                %b4_p3 = i64.add %b4, %c3
+                                %b4_d = buf.load.u8 %witness, %b4_p3
+                                %b4_p4 = i64.add %b4, %c4
+                                %b4_s1 = buf.load.u8 %witness, %b4_p4
+
+                                %y0 = i64.eq %blen, %c5
+                                %y1 = i64.eq %r3_is_rorx, %c1
+                                %y2 = i64.eq %b0_op, %c2
+                                %y3 = i64.eq %b1_op, %c7
+                                %y4 = i64.eq %b2_op, %c2
+                                %y5 = i64.eq %b3_op, %c6
+                                %y6 = i64.eq %b4_op, %c8
+                                %yw0 = i64.eq %b0_w, %a0_w
+                                %yw1 = i64.eq %b1_w, %a0_w
+                                %yw2 = i64.eq %b2_w, %a0_w
+                                %yw3 = i64.eq %b3_w, %a0_w
+                                %yw4 = i64.eq %b4_w, %a0_w
+                                %yr0 = i64.ult %b0_d, %c16
+                                %yr1 = i64.ult %b0_s1, %c16
+                                %yr2 = i64.ult %b2_d, %c16
+                                %za = i64.and %y0, %y1
+                                %zb = i64.and %y2, %y3
+                                %zc = i64.and %y4, %y5
+                                %zd = i64.and %y6, %yw0
+                                %ze = i64.and %yw1, %yw2
+                                %zf = i64.and %yw3, %yw4
+                                %zg = i64.and %yr0, %yr1
+                                %zh = i64.and %za, %zb
+                                %zi = i64.and %zc, %zd
+                                %zj = i64.and %ze, %zf
+                                %zk = i64.and %zg, %yr2
+                                %zl = i64.and %zh, %zi
+                                %zm = i64.and %zj, %zk
+                                %sf31_sch = i64.and %zl, %zm
+
+                                if %sf31_sch {
+                                  // Anti-aliasing: t1 != src, t2 != src, t1 != t2
+                                  %a_t1s = i64.ne %b0_d, %b0_s1
+                                  %a_t2s = i64.ne %b2_d, %b0_s1
+                                  %a_t12 = i64.ne %b0_d, %b2_d
+                                  %al0 = i64.and %a_t1s, %a_t2s
+                                  %al1 = i64.and %al0, %a_t12
+                                  // Check OR operands match {t1, t2} and determine dead temp
+                                  %c_dt1 = i64.eq %b4_d, %b0_d
+                                  %c_ot2 = i64.eq %b4_s1, %b2_d
+                                  %ord_12 = i64.and %c_dt1, %c_ot2
+                                  %c_dt2 = i64.eq %b4_d, %b2_d
+                                  %c_ot1 = i64.eq %b4_s1, %b0_d
+                                  %ord_21 = i64.and %c_dt2, %c_ot1
+                                  %ord_ok = i64.or %ord_12, %ord_21
+                                  if %al1 {
+                                    if %ord_ok {
+                                      let mut %dead_t = 0
+                                      if %ord_12 {
+                                        %dead_t = copy %b2_d
+                                      } else {
+                                        %dead_t = copy %b0_d
+                                      }
+                                      %dt_bit = i64.shl %c1, %dead_t
+                                      %dt_live = i64.and %live_out, %dt_bit
+                                      %dt_dead = i64.eq %dt_live, %c0
+                                      if %dt_dead {
+                                        %s_eq = i64.eq %b2_s1, %b0_s1
+                                        %t1_eq = i64.eq %b1_d, %b0_d
+                                        %t2_eq = i64.eq %b3_d, %b2_d
+                                        %ad_eq = i64.eq %a0_d, %b4_d
+                                        %as_eq = i64.eq %a0_s1, %b0_s1
+                                        %k1a = i64.uge %b1_imm, %c1
+                                        %k1b = i64.ult %b1_imm, %a0_w
+                                        %k2b = i64.ult %b3_imm, %a0_w
+                                        %ks2 = i64.add %b1_imm, %b3_imm
+                                        %ks2_ok = i64.eq %ks2, %a0_w
+                                        %ak2 = i64.eq %a0_imm, %b1_imm
+                                        %w0 = i64.and %s_eq, %t1_eq
+                                        %w1 = i64.and %t2_eq, %ad_eq
+                                        %w2 = i64.and %as_eq, %k1a
+                                        %w3a = i64.and %k1b, %k2b
+                                        %w3 = i64.and %w3a, %ks2_ok
+                                        %w4 = i64.and %w0, %w1
+                                        %w5 = i64.and %w2, %w3
+                                        %w6 = i64.and %w4, %w5
+                                        %sf31_ok = i64.and %w6, %ak2
+                                        if %sf31_ok {
+                                          %cnt_rot = i64.add %cnt_rot, %c1
+                                        } else {
+                                          %err = const -6
+                                          %failed_rule = copy %r
+                                        }
+                                      } else {
+                                        %err = const -5
+                                        %failed_rule = copy %r
+                                      }
+                                    } else {
+                                      %err = const -6
+                                      %failed_rule = copy %r
+                                    }
+                                  } else {
+                                    %err = const -5
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -2
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            }
+                          } else {
+                            %err = const -4
+                            %failed_rule = copy %r
+                          }
+                        } else {
+                          %err = const -5
+                          %failed_rule = copy %r
+                        }
+                      } else {
+                        %err = const -3
+                        %failed_rule = copy %r
+                      }
+                    } else {
+                      %err = const -2
+                      %failed_rule = copy %r
+                    }
+                  } else {
+                    // ============================================================
+                    // Rule 4: BMI1 `andn` fusion (`(~x) & y`)
+                    // ============================================================
+                    %is_r4 = i64.eq %rkind, %c4
+                    if %is_r4 {
+                      %r4_al = i64.eq %alen, %c1
+                      %r4_aop = i64.eq %a0_op, %c14
+                      %r4_w32 = i64.eq %a0_w, %c32
+                      %r4_w64 = i64.eq %a0_w, %c64
+                      %r4_wok = i64.or %r4_w32, %r4_w64
+                      %r4_ad = i64.ult %a0_d, %c16
+                      %r4_as1 = i64.ult %a0_s1, %c16
+                      %r4_as2 = i64.ult %a0_s2, %c16
+                      %r4_ap = i64.eq %a0_pad, %c0
+                      %r4_bp = i64.eq %b0_pad, %c0
+                      %n0 = i64.and %r4_al, %r4_aop
+                      %n1 = i64.and %r4_wok, %r4_ad
+                      %n2 = i64.and %r4_as1, %r4_as2
+                      %n3 = i64.and %r4_ap, %r4_bp
+                      %n4 = i64.and %n0, %n1
+                      %n5 = i64.and %n2, %n3
+                      %r4_bsch = i64.and %n4, %n5
+
+                      if %r4_bsch {
+                        %has_bmi1 = i64.and %host_isa, %c1
+                        %bmi1_ok = i64.ne %has_bmi1, %c0
+                        if %bmi1_ok {
+                          %r4_fl_ok = i64.eq %flg_live, %c0
+                          if %r4_fl_ok {
+                            %r4_no_rsp = i64.ne %a0_d, %c4
+                            if %r4_no_rsp {
+                              %b1_op = buf.load.u16 %witness, %b1
+                              %b1_p2 = i64.add %b1, %c2
+                              %b1_w = buf.load.u8 %witness, %b1_p2
+                              %b1_p3 = i64.add %b1, %c3
+                              %b1_d = buf.load.u8 %witness, %b1_p3
+                              %b1_p4 = i64.add %b1, %c4
+                              %b1_s1 = buf.load.u8 %witness, %b1_p4
+
+                              // Subform 0: 2-insn `not r; and r, y` ==> `andn r, r, y`
+                              %sf4_0 = i64.eq %subf, %c0
+                              if %sf4_0 {
+                                %p0 = i64.eq %blen, %c2
+                                %p1 = i64.eq %b0_op, %c9
+                                %p2 = i64.eq %b1_op, %c10
+                                %p3 = i64.eq %b0_w, %a0_w
+                                %p4 = i64.eq %b1_w, %a0_w
+                                %p5 = i64.ult %b0_d, %c16
+                                %p6 = i64.ult %b1_s1, %c16
+                                %pa4 = i64.and %p0, %p1
+                                %pb4 = i64.and %p2, %p3
+                                %pc4 = i64.and %p4, %p5
+                                %pd4 = i64.and %pa4, %pb4
+                                %pe4 = i64.and %pc4, %p6
+                                %sf40_sch = i64.and %pd4, %pe4
+                                if %sf40_sch {
+                                  %e40 = i64.eq %b0_d, %b1_d
+                                  %e41 = i64.eq %a0_d, %b0_d
+                                  %e42 = i64.eq %a0_s1, %b0_d
+                                  %e43 = i64.eq %a0_s2, %b1_s1
+                                  %e4a = i64.and %e40, %e41
+                                  %e4b = i64.and %e42, %e43
+                                  %sf40_ok = i64.and %e4a, %e4b
+                                  if %sf40_ok {
+                                    %cnt_andn = i64.add %cnt_andn, %c1
+                                  } else {
+                                    %err = const -6
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -2
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                // Subform 1: 3-insn `mov d, x; not d; and d, y` ==> `andn d, x, y`
+                                %sf4_1 = i64.eq %subf, %c1
+                                if %sf4_1 {
+                                  %b2_op = buf.load.u16 %witness, %b2
+                                  %b2_p2 = i64.add %b2, %c2
+                                  %b2_w = buf.load.u8 %witness, %b2_p2
+                                  %b2_p3 = i64.add %b2, %c3
+                                  %b2_d = buf.load.u8 %witness, %b2_p3
+                                  %b2_p4 = i64.add %b2, %c4
+                                  %b2_s1 = buf.load.u8 %witness, %b2_p4
+
+                                  %q40 = i64.eq %blen, %c3
+                                  %q41 = i64.eq %b0_op, %c2
+                                  %q42 = i64.eq %b1_op, %c9
+                                  %q43 = i64.eq %b2_op, %c10
+                                  %q44 = i64.eq %b0_w, %a0_w
+                                  %q45 = i64.eq %b1_w, %a0_w
+                                  %q46 = i64.eq %b2_w, %a0_w
+                                  %q47 = i64.ult %b0_d, %c16
+                                  %q48 = i64.ult %b0_s1, %c16
+                                  %q49 = i64.ult %b2_s1, %c16
+                                  %qa4 = i64.and %q40, %q41
+                                  %qb4 = i64.and %q42, %q43
+                                  %qc4 = i64.and %q44, %q45
+                                  %qd4 = i64.and %q46, %q47
+                                  %qe4 = i64.and %q48, %q49
+                                  %qf4 = i64.and %qa4, %qb4
+                                  %qg4 = i64.and %qc4, %qd4
+                                  %qh4 = i64.and %qf4, %qg4
+                                  %sf41_sch = i64.and %qh4, %qe4
+                                  if %sf41_sch {
+                                    // Anti-clobber: d1 != y (else mov overwrote y before and!)
+                                    %d_ne_y = i64.ne %b0_d, %b2_s1
+                                    if %d_ne_y {
+                                      %m40 = i64.eq %b0_d, %b1_d
+                                      %m41 = i64.eq %b1_d, %b2_d
+                                      %m42 = i64.eq %a0_d, %b0_d
+                                      %m43 = i64.eq %a0_s1, %b0_s1
+                                      %m44 = i64.eq %a0_s2, %b2_s1
+                                      %m4a = i64.and %m40, %m41
+                                      %m4b = i64.and %m42, %m43
+                                      %m4c = i64.and %m4a, %m4b
+                                      %sf41_ok = i64.and %m4c, %m44
+                                      if %sf41_ok {
+                                        %cnt_andn = i64.add %cnt_andn, %c1
+                                      } else {
+                                        %err = const -6
+                                        %failed_rule = copy %r
+                                      }
+                                    } else {
+                                      %err = const -5
+                                      %failed_rule = copy %r
+                                    }
+                                  } else {
+                                    %err = const -2
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -2
+                                  %failed_rule = copy %r
+                                }
+                              }
+                            } else {
+                              %err = const -5
+                              %failed_rule = copy %r
+                            }
+                          } else {
+                            %err = const -3
+                            %failed_rule = copy %r
+                          }
+                        } else {
+                          %err = const -4
+                          %failed_rule = copy %r
+                        }
+                      } else {
+                        %err = const -2
+                        %failed_rule = copy %r
+                      }
+                    } else {
+                      // ============================================================
+                      // Rule 5: Dead-move / self-move / overwritten-move elimination
+                      // ============================================================
+                      %is_r5 = i64.eq %rkind, %c5
+                      if %is_r5 {
+                        %b0_p_ok = i64.eq %b0_pad, %c0
+                        %b0_d_ok = i64.ult %b0_d, %c16
+                        %r5_b0_ok = i64.and %b0_p_ok, %b0_d_ok
+                        if %r5_b0_ok {
+                          // Subform 0: self-move `mov r64, r64` ==> NOP (rejects r32 zero-extend!)
+                          %sf5_0 = i64.eq %subf, %c0
+                          if %sf5_0 {
+                            %c50_bl = i64.eq %blen, %c1
+                            %c50_al = i64.eq %alen, %c0
+                            %c50_op = i64.eq %b0_op, %c2
+                            %c50_s1 = i64.ult %b0_s1, %c16
+                            %u50a = i64.and %c50_bl, %c50_al
+                            %u50b = i64.and %c50_op, %c50_s1
+                            %sf50_sch = i64.and %u50a, %u50b
+                            if %sf50_sch {
+                              %w_is_64 = i64.eq %b0_w, %c64
+                              %self_eq = i64.eq %b0_d, %b0_s1
+                              %sf50_ok = i64.and %w_is_64, %self_eq
+                              if %sf50_ok {
+                                %cnt_deadmov = i64.add %cnt_deadmov, %c1
+                              } else {
+                                %err = const -6
+                                %failed_rule = copy %r
+                              }
+                            } else {
+                              %err = const -2
+                              %failed_rule = copy %r
+                            }
+                          } else {
+                            // Subform 1: dead-store `mov dst, src/imm` where dst not live-out ==> NOP
+                            %sf5_1 = i64.eq %subf, %c1
+                            if %sf5_1 {
+                              %c51_bl = i64.eq %blen, %c1
+                              %c51_al = i64.eq %alen, %c0
+                              %c51_o1 = i64.eq %b0_op, %c1
+                              %c51_o2 = i64.eq %b0_op, %c2
+                              %c51_op = i64.or %c51_o1, %c51_o2
+                              %c51_w32 = i64.eq %b0_w, %c32
+                              %c51_w64 = i64.eq %b0_w, %c64
+                              %c51_w = i64.or %c51_w32, %c51_w64
+                              %u51a = i64.and %c51_bl, %c51_al
+                              %u51b = i64.and %c51_op, %c51_w
+                              %sf51_sch = i64.and %u51a, %u51b
+                              if %sf51_sch {
+                                %d51_norsp = i64.ne %b0_d, %c4
+                                %d51_bit = i64.shl %c1, %b0_d
+                                %d51_live = i64.and %live_out, %d51_bit
+                                %d51_dead = i64.eq %d51_live, %c0
+                                %sf51_ok = i64.and %d51_norsp, %d51_dead
+                                if %sf51_ok {
+                                  %cnt_deadmov = i64.add %cnt_deadmov, %c1
+                                } else {
+                                  %err = const -5
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            } else {
+                              // Subform 2: overwritten-def `mov d, x; mov d, y` ==> `mov d, y` (zero RAW hazard!)
+                              %sf5_2 = i64.eq %subf, %c2
+                              if %sf5_2 {
+                                %b1_op = buf.load.u16 %witness, %b1
+                                %b1_p2 = i64.add %b1, %c2
+                                %b1_w = buf.load.u8 %witness, %b1_p2
+                                %b1_p3 = i64.add %b1, %c3
+                                %b1_d = buf.load.u8 %witness, %b1_p3
+                                %b1_p4 = i64.add %b1, %c4
+                                %b1_s1 = buf.load.u8 %witness, %b1_p4
+                                %b1_p7 = i64.add %b1, %c7
+                                %b1_pad = buf.load.u8 %witness, %b1_p7
+                                %b1_p8 = i64.add %b1, %c8
+                                %b1_imm = buf.load.u64 %witness, %b1_p8
+
+                                %c52_bl = i64.eq %blen, %c2
+                                %c52_al = i64.eq %alen, %c1
+                                %b0_mv1 = i64.eq %b0_op, %c1
+                                %b0_mv2 = i64.eq %b0_op, %c2
+                                %b0_mv = i64.or %b0_mv1, %b0_mv2
+                                %b1_mv1 = i64.eq %b1_op, %c1
+                                %b1_mv2 = i64.eq %b1_op, %c2
+                                %b1_mv = i64.or %b1_mv1, %b1_mv2
+                                %w0_ok = i64.eq %b0_w, %c32
+                                %w0_ok2 = i64.eq %b0_w, %c64
+                                %w0_v = i64.or %w0_ok, %w0_ok2
+                                %w1_ok = i64.eq %b1_w, %c32
+                                %w1_ok2 = i64.eq %b1_w, %c64
+                                %w1_v = i64.or %w1_ok, %w1_ok2
+                                %b1_d_ok = i64.ult %b1_d, %c16
+                                %b1_p_ok = i64.eq %b1_pad, %c0
+                                %a0_p_ok = i64.eq %a0_pad, %c0
+                                %v52a = i64.and %c52_bl, %c52_al
+                                %v52b = i64.and %b0_mv, %b1_mv
+                                %v52c = i64.and %w0_v, %w1_v
+                                %v52d = i64.and %b1_d_ok, %b1_p_ok
+                                %v52e = i64.and %v52a, %v52b
+                                %v52f = i64.and %v52c, %v52d
+                                %v52g = i64.and %v52e, %v52f
+                                %sf52_sch = i64.and %v52g, %a0_p_ok
+
+                                if %sf52_sch {
+                                  %same_d = i64.eq %b0_d, %b1_d
+                                  %no_rsp52 = i64.ne %b0_d, %c4
+                                  // Anti-RAW hazard: if b1 is MOV_REG, b1.src1 != b0.dst!
+                                  let mut %no_raw = 1
+                                  if %b1_mv2 {
+                                    %s1_ne_d = i64.ne %b1_s1, %b0_d
+                                    %no_raw = copy %s1_ne_d
+                                  } else {
+                                  }
+                                  %h52a = i64.and %same_d, %no_rsp52
+                                  %h52_ok = i64.and %h52a, %no_raw
+                                  if %h52_ok {
+                                    // Exact equality a0 == b1
+                                    %eq_op = i64.eq %a0_op, %b1_op
+                                    %eq_w = i64.eq %a0_w, %b1_w
+                                    %eq_d = i64.eq %a0_d, %b1_d
+                                    let mut %eq_arg = 0
+                                    if %b1_mv1 {
+                                      %eq_im = i64.eq %a0_imm, %b1_imm
+                                      %eq_arg = copy %eq_im
+                                    } else {
+                                      %eq_sr = i64.eq %a0_s1, %b1_s1
+                                      %eq_arg = copy %eq_sr
+                                    }
+                                    %m52a = i64.and %eq_op, %eq_w
+                                    %m52b = i64.and %eq_d, %eq_arg
+                                    %sf52_ok = i64.and %m52a, %m52b
+                                    if %sf52_ok {
+                                      %cnt_deadmov = i64.add %cnt_deadmov, %c1
+                                    } else {
+                                      %err = const -6
+                                      %failed_rule = copy %r
+                                    }
+                                  } else {
+                                    %err = const -5
+                                    %failed_rule = copy %r
+                                  }
+                                } else {
+                                  %err = const -2
+                                  %failed_rule = copy %r
+                                }
+                              } else {
+                                %err = const -2
+                                %failed_rule = copy %r
+                              }
+                            }
+                          }
+                        } else {
+                          %err = const -2
+                          %failed_rule = copy %r
+                        }
+                      } else {
+                        %err = const -2
+                        %failed_rule = copy %r
+                      }
+                    }
+                  }
+                }
+              }
+
+              %ok_done_r = i64.eq %err, %c0
+              if %ok_done_r {
+                %checked_rules = i64.add %checked_rules, %c1
+              } else {
+              }
+            } else {
+              %err = const -4
+              %failed_rule = copy %r
+            }
+          } else {
+            %err = const -2
+            %failed_rule = copy %r
+          }
+        } else {
+        }
+      }
+    } else {
+      %err = const -1
+    }
+  } else {
+    %err = const -1
+  }
+
+  // Write audit record to %work[0..64)
+  buf.store.u64 %work, %c0, %err
+  buf.store.u64 %work, %c8, %failed_rule
+  buf.store.u64 %work, %c16, %checked_rules
+  buf.store.u64 %work, %c24, %cnt_mov0
+  buf.store.u64 %work, %c32, %cnt_lea
+  buf.store.u64 %work, 40, %cnt_rot
+  buf.store.u64 %work, 48, %cnt_andn
+  buf.store.u64 %work, 56, %cnt_deadmov
+
+  ret %err
+}

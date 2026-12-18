@@ -1,0 +1,473 @@
+// Self-Hosted Native `.nsto` DAG Stack-Bound, Acyclicity, ISA/ABI & Constant-Time Composition Checker
+// Pure Noble SSA (`.nssa`) mirror of `crates/noble-store-core/src/nsto_dag_linker.rs`.
+//
+// Validates multi-module `.nsto` dependency DAG witnesses natively at GB/s speed:
+//   1. Global DAG acyclicity via strict topological depth (`depth[caller] > depth[callee]`
+//      for every edge, `depth[u] < num_modules`) — impossible to forge for any directed cycle!
+//   2. Exact transitive root-to-leaf inclusive peak stack composition in bottom-up depth order:
+//      `inclusive_stack[u] = local_peak_stack[u] + max_{v in callees(u)} inclusive_stack[v]`
+//      with unsigned `u64` overflow checks, `<= abi_max_stack_bytes` enforcement, and exact
+//      witness parity (`claimed_inclusive_stack[u] == inclusive_stack[u]`).
+//   3. Exact transitive inclusive instruction bound composition with `u64` overflow protection
+//      and `<= policy_max_insn_bound` enforcement.
+//   4. Non-widening constant-time leakage lattice propagation (`0=NonCT < 1=CT_CtrlAddr < 2=CT_Fence`):
+//      rejects any direct OR transitive CT downgrade (`callee.ct < caller.ct` or `eff_ct[callee] < caller.ct`).
+//   5. Exact ISA profile equality, host ISA feature subset (`req ⊆ host`), caller-to-callee
+//      ISA feature subset (`callee.req ⊆ caller.allowed_callee`), and 128-bit Layer-3 `abi_id` match.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %witness     : u8* (20,480 B, read-only)
+//   rsi = %work        : u8* ( 4,096 B, writable, disjoint from %witness)
+//   rdx = %witness_len : i64 (must be in [17472, 20480])
+//   rcx = %flags       : i64 (must be 0)
+//   rax = decision     : i64 (0 = VALID, negative = fail-closed denial code)
+//
+// Denial codes:
+//   -1  = E_NSTO_EMPTY_DAG / E_HDR_INVALID
+//   -2  = E_NSTO_TOO_MANY_MODULES / E_TOO_MANY_EDGES
+//   -3  = E_NSTO_MISSING_DEPENDENCY / E_EDGE_PARTITION_INVALID
+//   -4  = E_NSTO_ISA_MISMATCH
+//   -5  = E_NSTO_ABI_ID_MISMATCH
+//   -6  = E_NSTO_CYCLE_DETECTED
+//   -7  = E_NSTO_ARITH_OVERFLOW
+//   -8  = E_NSTO_CT_POLICY_MISSING
+//   -9  = E_NSTO_STACK_OR_INSN_EXCEEDS_LIMIT
+//   -10 = E_NSTO_WITNESS_STACK_MISMATCH
+//   -11 = E_NSTO_CT_POLICY_DOWNGRADE
+@pre readable_const 0 20480
+@pre writable_const 1 4096
+fn tv_nsto_dag_link_check(buf.u8 %witness, buf.u8 %work, %witness_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c60 = const 60
+  %c64 = const 64
+  %c72 = const 72
+  %c76 = const 76
+  %c80 = const 80
+  %c512 = const 512
+  %c1024 = const 1024
+  %c2048 = const 2048
+  %c5184 = const 5184
+  %c17472 = const 17472
+  %c20480 = const 20480
+  %magic_exp = const 0x4E53544F44414731
+
+  let mut %err = 0
+  let mut %dag_peak_stack = 0
+  let mut %dag_peak_insn = 0
+  let mut %strictest_ct = 0
+  let mut %weakest_ct = 2
+  let mut %checked_mods = 0
+  let mut %checked_edges = 0
+  let mut %failing_idx = 0xFFFFFFFF
+
+  // Step 1: Validate buffer length, flags, and header fields.
+  %len_ge = i64.uge %witness_len, %c17472
+  %len_le = i64.ule %witness_len, %c20480
+  %flg_ok = i64.eq %flags, %c0
+  %pre0 = i64.and %len_ge, %len_le
+  %pre_ok = i64.and %pre0, %flg_ok
+
+  if %pre_ok {
+    %magic = buf.load.u64 %witness, %c0
+    %num_mods = buf.load.u64 %witness, %c8
+    %num_edges = buf.load.u64 %witness, %c16
+    %abi_max_stack = buf.load.u64 %witness, %c24
+    %pol_max_insn = buf.load.u64 %witness, %c32
+    %exp_isa = buf.load.u64 %witness, %c40
+    %host_feat = buf.load.u64 %witness, %c48
+    %hdr_res = buf.load.u64 %witness, %c56
+
+    %mag_ok = i64.eq %magic, %magic_exp
+    %res_ok = i64.eq %hdr_res, %c0
+    %isa_ge1 = i64.uge %exp_isa, %c1
+    %isa_le5 = i64.ule %exp_isa, %c5
+    %isa_hdr_ok = i64.and %isa_ge1, %isa_le5
+    %hdr_base0 = i64.and %mag_ok, %res_ok
+    %hdr_base = i64.and %hdr_base0, %isa_hdr_ok
+
+    if %hdr_base {
+      %is_empty = i64.eq %num_mods, %c0
+      if %is_empty {
+        %err = const -1
+      } else {
+        %too_many_m = i64.ugt %num_mods, %c64
+        %too_many_e = i64.ugt %num_edges, %c512
+        %too_many = i64.or %too_many_m, %too_many_e
+        if %too_many {
+          %err = const -2
+        } else {
+          // Pass 1: Validate all module descriptors and exact contiguous edge partition.
+          let mut %edge_cursor = 0
+          for %u in 0..%num_mods {
+            %ok_p1 = i64.eq %err, %c0
+            if %ok_p1 {
+              %u_off = i64.mul %u, %c80
+              %mb = i64.add %c64, %u_off
+              %m_isa = buf.load.u32 %witness, %mb
+              %mb4 = i64.add %mb, %c4
+              %m_ct = buf.load.u32 %witness, %mb4
+              %mb8 = i64.add %mb, %c8
+              %m_freq = buf.load.u64 %witness, %mb8
+              %mb24 = i64.add %mb, %c24
+              %m_abi_lo = buf.load.u64 %witness, %mb24
+              %mb32 = i64.add %mb, %c32
+              %m_abi_hi = buf.load.u64 %witness, %mb32
+              %mb56 = i64.add %mb, %c56
+              %m_depth = buf.load.u32 %witness, %mb56
+              %mb60 = i64.add %mb, %c60
+              %m_cl_ct = buf.load.u32 %witness, %mb60
+              %mb72 = i64.add %mb, %c72
+              %m_est = buf.load.u32 %witness, %mb72
+              %mb76 = i64.add %mb, %c76
+              %m_eln = buf.load.u32 %witness, %mb76
+
+              // Check ISA equality and host feature subset: (m_freq & host_feat) == m_freq
+              %isa_eq = i64.eq %m_isa, %exp_isa
+              %freq_masked = i64.and %m_freq, %host_feat
+              %feat_sub = i64.eq %freq_masked, %m_freq
+              %isa_ok = i64.and %isa_eq, %feat_sub
+              if %isa_ok {
+                // Check non-zero 128-bit ABI ID
+                %abi_or = i64.or %m_abi_lo, %m_abi_hi
+                %abi_nz = i64.ne %abi_or, %c0
+                if %abi_nz {
+                  // Check explicit CT policy in {0, 1, 2}
+                  %ct_ok = i64.ule %m_ct, %c2
+                  %clct_ok = i64.ule %m_cl_ct, %c2
+                  %ct_both = i64.and %ct_ok, %clct_ok
+                  if %ct_both {
+                    // Check topological depth < num_mods
+                    %dep_ok = i64.ult %m_depth, %num_mods
+                    if %dep_ok {
+                      // Check exact contiguous edge partition
+                      %est_eq = i64.eq %m_est, %edge_cursor
+                      %eend = i64.add %m_est, %m_eln
+                      %eovf = i64.uge %eend, %m_est
+                      %ebnd = i64.ule %eend, %num_edges
+                      %ep0 = i64.and %est_eq, %eovf
+                      %ep_ok = i64.and %ep0, %ebnd
+                      if %ep_ok {
+                        %edge_cursor = copy %eend
+                      } else {
+                        %err = const -3
+                        %failing_idx = copy %u
+                      }
+                    } else {
+                      %err = const -6
+                      %failing_idx = copy %u
+                    }
+                  } else {
+                    %err = const -8
+                    %failing_idx = copy %u
+                  }
+                } else {
+                  %err = const -5
+                  %failing_idx = copy %u
+                }
+              } else {
+                %err = const -4
+                %failing_idx = copy %u
+              }
+            } else {
+            }
+          }
+
+          %ok_ep = i64.eq %err, %c0
+          if %ok_ep {
+            %all_edges_covered = i64.eq %edge_cursor, %num_edges
+            if %all_edges_covered {
+            } else {
+              %err = const -3
+            }
+          } else {
+          }
+
+          // Pass 2: Validate every edge (bounds, caller match, acyclicity depth[u] > depth[v],
+          // 128-bit ABI ID match, and caller-to-callee ISA feature subset).
+          %ok_p2_start = i64.eq %err, %c0
+          if %ok_p2_start {
+            for %u2 in 0..%num_mods {
+              %ok_u2 = i64.eq %err, %c0
+              if %ok_u2 {
+                %u2_off = i64.mul %u2, %c80
+                %mb2 = i64.add %c64, %u2_off
+                %mb2_16 = i64.add %mb2, %c16
+                %u_allow_feat = buf.load.u64 %witness, %mb2_16
+                %mb2_56 = i64.add %mb2, %c56
+                %u_depth = buf.load.u32 %witness, %mb2_56
+                %mb2_72 = i64.add %mb2, %c72
+                %u_est = buf.load.u32 %witness, %mb2_72
+                %mb2_76 = i64.add %mb2, %c76
+                %u_eln = buf.load.u32 %witness, %mb2_76
+
+                for %ek in 0..%u_eln {
+                  %ok_ek = i64.eq %err, %c0
+                  if %ok_ek {
+                    %eidx = i64.add %u_est, %ek
+                    %eoff = i64.mul %eidx, %c24
+                    %eb = i64.add %c5184, %eoff
+                    %v = buf.load.u32 %witness, %eb
+                    %eb4 = i64.add %eb, %c4
+                    %e_caller = buf.load.u32 %witness, %eb4
+                    %eb8 = i64.add %eb, %c8
+                    %e_abi_lo = buf.load.u64 %witness, %eb8
+                    %eb16 = i64.add %eb, %c16
+                    %e_abi_hi = buf.load.u64 %witness, %eb16
+
+                    %c_eq = i64.eq %e_caller, %u2
+                    %v_in = i64.ult %v, %num_mods
+                    %ev_ok = i64.and %c_eq, %v_in
+                    if %ev_ok {
+                      // Self-loop & topological depth strict decrease check (proves acyclicity!)
+                      %not_self = i64.ne %v, %u2
+                      %v_off = i64.mul %v, %c80
+                      %vb = i64.add %c64, %v_off
+                      %vb56 = i64.add %vb, %c56
+                      %v_depth = buf.load.u32 %witness, %vb56
+                      %depth_strict = i64.ugt %u_depth, %v_depth
+                      %acyc_ok = i64.and %not_self, %depth_strict
+                      if %acyc_ok {
+                        // 128-bit ABI ID equality check
+                        %vb24 = i64.add %vb, %c24
+                        %v_abi_lo = buf.load.u64 %witness, %vb24
+                        %vb32 = i64.add %vb, %c32
+                        %v_abi_hi = buf.load.u64 %witness, %vb32
+                        %alo_eq = i64.eq %e_abi_lo, %v_abi_lo
+                        %ahi_eq = i64.eq %e_abi_hi, %v_abi_hi
+                        %abi_eq = i64.and %alo_eq, %ahi_eq
+                        if %abi_eq {
+                          // Caller-to-callee ISA feature subset check
+                          %vb8 = i64.add %vb, %c8
+                          %v_freq = buf.load.u64 %witness, %vb8
+                          %vf_masked = i64.and %v_freq, %u_allow_feat
+                          %vf_sub = i64.eq %vf_masked, %v_freq
+                          if %vf_sub {
+                            %checked_edges = i64.add %checked_edges, %c1
+                          } else {
+                            %err = const -4
+                            %failing_idx = copy %eidx
+                          }
+                        } else {
+                          %err = const -5
+                          %failing_idx = copy %eidx
+                        }
+                      } else {
+                        %err = const -6
+                        %failing_idx = copy %eidx
+                      }
+                    } else {
+                      %err = const -3
+                      %failing_idx = copy %eidx
+                    }
+                  } else {
+                  }
+                }
+              } else {
+              }
+            }
+          } else {
+          }
+
+          // Pass 3: Bottom-up depth sweep `d = 0..num_mods` computing exact transitive
+          // inclusive stack, inclusive insn bound, and non-widening CT leaf propagation.
+          %ok_p3_start = i64.eq %err, %c0
+          if %ok_p3_start {
+            let mut %max_c_stack = 0
+            let mut %sum_c_insn = 0
+            let mut %sub_min_ct = 0
+
+            for %d in 0..%num_mods {
+              %ok_d = i64.eq %err, %c0
+              if %ok_d {
+                for %u3 in 0..%num_mods {
+                  %ok_u3 = i64.eq %err, %c0
+                  if %ok_u3 {
+                    %u3_off = i64.mul %u3, %c80
+                    %mb3 = i64.add %c64, %u3_off
+                    %mb3_56 = i64.add %mb3, %c56
+                    %u3_dep = buf.load.u32 %witness, %mb3_56
+                    %at_d = i64.eq %u3_dep, %d
+                    if %at_d {
+                      %mb3_4 = i64.add %mb3, %c4
+                      %u3_ct = buf.load.u32 %witness, %mb3_4
+                      %mb3_40 = i64.add %mb3, %c40
+                      %u3_lstack = buf.load.u64 %witness, %mb3_40
+                      %mb3_48 = i64.add %mb3, %c48
+                      %u3_linsn = buf.load.u64 %witness, %mb3_48
+                      %mb3_60 = i64.add %mb3, %c60
+                      %u3_cl_ct = buf.load.u32 %witness, %mb3_60
+                      %mb3_64 = i64.add %mb3, %c64
+                      %u3_cl_stk = buf.load.u64 %witness, %mb3_64
+                      %mb3_72 = i64.add %mb3, %c72
+                      %u3_est = buf.load.u32 %witness, %mb3_72
+                      %mb3_76 = i64.add %mb3, %c76
+                      %u3_eln = buf.load.u32 %witness, %mb3_76
+
+                      %max_c_stack = copy %c0
+                      %sum_c_insn = copy %c0
+                      %sub_min_ct = copy %u3_ct
+
+                      for %ek3 in 0..%u3_eln {
+                        %ok_e3 = i64.eq %err, %c0
+                        if %ok_e3 {
+                          %eidx3 = i64.add %u3_est, %ek3
+                          %eoff3 = i64.mul %eidx3, %c24
+                          %eb3 = i64.add %c5184, %eoff3
+                          %v3 = buf.load.u32 %witness, %eb3
+
+                          // Read callee's already-verified bottom-up state from %work
+                          %v3_w = i64.shl %v3, %c3
+                          %v3_istk = buf.load.u64 %work, %v3_w
+                          %v3_iw = i64.add %c512, %v3_w
+                          %v3_iinsn = buf.load.u64 %work, %v3_iw
+                          %v3_cw = i64.add %c1024, %v3_w
+                          %v3_ect = buf.load.u64 %work, %v3_cw
+
+                          // Read callee's declared ct_policy from %witness
+                          %v3_mo = i64.mul %v3, %c80
+                          %v3_mb = i64.add %c64, %v3_mo
+                          %v3_mb4 = i64.add %v3_mb, %c4
+                          %v3_dct = buf.load.u32 %witness, %v3_mb4
+
+                          // Non-widening CT check (both direct AND transitive!)
+                          %dir_ct_ok = i64.uge %v3_dct, %u3_ct
+                          %trn_ct_ok = i64.uge %v3_ect, %u3_ct
+                          %ct_edge_ok = i64.and %dir_ct_ok, %trn_ct_ok
+                          if %ct_edge_ok {
+                            %ect_lt = i64.ult %v3_ect, %sub_min_ct
+                            if %ect_lt {
+                              %sub_min_ct = copy %v3_ect
+                            } else {
+                            }
+
+                            // Max callee inclusive stack
+                            %stk_gt = i64.ugt %v3_istk, %max_c_stack
+                            if %stk_gt {
+                              %max_c_stack = copy %v3_istk
+                            } else {
+                            }
+
+                            // Checked sum of callee inclusive instruction bounds
+                            %next_sum_i = i64.add %sum_c_insn, %v3_iinsn
+                            %sum_i_ok = i64.uge %next_sum_i, %sum_c_insn
+                            if %sum_i_ok {
+                              %sum_c_insn = copy %next_sum_i
+                            } else {
+                              %err = const -7
+                              %failing_idx = copy %u3
+                            }
+                          } else {
+                            %err = const -11
+                            %failing_idx = copy %u3
+                          }
+                        } else {
+                        }
+                      }
+
+                      // Compose local + transitive stack & insn bounds for module u3
+                      %ok_comp = i64.eq %err, %c0
+                      if %ok_comp {
+                        %comp_stk = i64.add %u3_lstack, %max_c_stack
+                        %stk_no_ovf = i64.uge %comp_stk, %u3_lstack
+                        %comp_insn = i64.add %u3_linsn, %sum_c_insn
+                        %insn_no_ovf = i64.uge %comp_insn, %u3_linsn
+                        %no_ovf = i64.and %stk_no_ovf, %insn_no_ovf
+                        if %no_ovf {
+                          %stk_le_abi = i64.ule %comp_stk, %abi_max_stack
+                          %insn_le_pol = i64.ule %comp_insn, %pol_max_insn
+                          %lim_ok = i64.and %stk_le_abi, %insn_le_pol
+                          if %lim_ok {
+                            %stk_wit_eq = i64.eq %u3_cl_stk, %comp_stk
+                            if %stk_wit_eq {
+                              %ct_wit_eq = i64.eq %u3_cl_ct, %sub_min_ct
+                              if %ct_wit_eq {
+                                // Store verified inclusive values into %work
+                                %u3_w = i64.shl %u3, %c3
+                                buf.store.u64 %work, %u3_w, %comp_stk
+                                %u3_iw = i64.add %c512, %u3_w
+                                buf.store.u64 %work, %u3_iw, %comp_insn
+                                %u3_cw = i64.add %c1024, %u3_w
+                                buf.store.u64 %work, %u3_cw, %sub_min_ct
+
+                                %gt_ps = i64.ugt %comp_stk, %dag_peak_stack
+                                if %gt_ps {
+                                  %dag_peak_stack = copy %comp_stk
+                                } else {
+                                }
+                                %gt_pi = i64.ugt %comp_insn, %dag_peak_insn
+                                if %gt_pi {
+                                  %dag_peak_insn = copy %comp_insn
+                                } else {
+                                }
+                                %gt_sc = i64.ugt %sub_min_ct, %strictest_ct
+                                if %gt_sc {
+                                  %strictest_ct = copy %sub_min_ct
+                                } else {
+                                }
+                                %lt_wc = i64.ult %sub_min_ct, %weakest_ct
+                                if %lt_wc {
+                                  %weakest_ct = copy %sub_min_ct
+                                } else {
+                                }
+                                %checked_mods = i64.add %checked_mods, %c1
+                              } else {
+                                %err = const -11
+                                %failing_idx = copy %u3
+                              }
+                            } else {
+                              %err = const -10
+                              %failing_idx = copy %u3
+                            }
+                          } else {
+                            %err = const -9
+                            %failing_idx = copy %u3
+                          }
+                        } else {
+                          %err = const -7
+                          %failing_idx = copy %u3
+                        }
+                      } else {
+                      }
+                    } else {
+                    }
+                  } else {
+                  }
+                }
+              } else {
+              }
+            }
+          } else {
+          }
+        }
+      }
+    } else {
+      %err = const -1
+    }
+  } else {
+    %err = const -1
+  }
+
+  // Write audit record to %work[2048..2112)
+  buf.store.u64 %work, %c2048, %err
+  buf.store.u64 %work, 2056, %dag_peak_stack
+  buf.store.u64 %work, 2064, %dag_peak_insn
+  buf.store.u64 %work, 2072, %strictest_ct
+  buf.store.u64 %work, 2080, %weakest_ct
+  buf.store.u64 %work, 2088, %checked_mods
+  buf.store.u64 %work, 2096, %checked_edges
+  buf.store.u64 %work, 2104, %failing_idx
+
+  ret %err
+}

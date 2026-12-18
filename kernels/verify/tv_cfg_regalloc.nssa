@@ -1,0 +1,1248 @@
+// Self-Hosted Native CFG Register-Allocation Translation Validator (`tv_cfg_regalloc`)
+// Pure Noble SSA (`.nssa`) mirror of `verification/gpu-lower/proofs/NobleCfgRegAllocValid.lean`.
+//
+// Validates compiler-emitted CFG reshaping (block splitting, preheaders, edge splitting,
+// loop unrolling) + register allocation (spills, reloads, moves, parallel copies) witnesses
+// natively at GB/s speed without trusting `noble-lower`.
+//
+// Guarantees enforced fail-closed:
+//   1. Arbitrary initial stack memory (`stackMem0`): ZERO stack slots initialized at entry;
+//      any read of an uninitialized register or stack slot fails closed (`-4`).
+//   2. Concrete peak stack frame bound: every `spill`/`reload` checks `(slot + 1) * 8 <= peak_stack_bytes`
+//      and `slot < 32` (`-5`), recording instruction-derived `observed_peak_stack_bytes`.
+//   3. Lockstep source/target simulation over `fromSrc` blocks and pure data movement over
+//      `inserted` blocks with strictly decreasing `rank` (forbidding inserted-block cycles).
+//   4. Parallel-copy non-interference (`parCopy2` rejects `dst1 == dst2` with `-7`, and
+//      simultaneously reads both sources before writing both destinations).
+//   5. System V AMD64 callee-saved preservation (`rbx`, `r12`, `r13`, `r14`, `r15`) and return
+//      value equivalence in `rax` at every `ret` (`-8`).
+//   6. Per-block entry equation hygiene: rejects out-of-range locations, duplicate location
+//      bindings, invalid value tags, invalid `savedCs` register IDs, and broken edge entailment.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %witness     : u8* (32,768 B, read-only)
+//   rsi = %work        : u8* ( 4,096 B, writable, disjoint from %witness)
+//   rdx = %witness_len : i64 (must be in [28992, 32768])
+//   rcx = %flags       : i64 (must be 0; reserved bits fail closed)
+//   rax = decision     : i64 (0 = VALID, negative = fail-closed denial code)
+//
+// Denial codes:
+//   -1 = E_HDR_INVALID
+//   -2 = E_ENTRY_EQ_INVALID
+//   -3 = E_ENTRY_CONTRACT_FAIL
+//   -4 = E_UNINIT_READ
+//   -5 = E_STACK_BOUND_EXCEEDED
+//   -6 = E_OP_MISMATCH
+//   -7 = E_PARCOPY_INTERFERENCE
+//   -8 = E_CALLEE_SAVED_CLOBBER
+//   -9 = E_EDGE_ENTAIL_OR_RANK_FAIL
+@pre readable_const 0 32768
+@pre writable_const 1 4096
+fn tv_cfg_regalloc_check(buf.u8 %witness, buf.u8 %work, %witness_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c46 = const 46
+  %c64 = const 64
+  %c256 = const 256
+  %c512 = const 512
+  %c736 = const 736
+  %c1088 = const 1088
+  %c1104 = const 1104
+  %c2112 = const 2112
+  %c2368 = const 2368
+  %c8512 = const 8512
+  %c20800 = const 20800
+  %c28992 = const 28992
+  %c32768 = const 32768
+  %mask16 = const 0xFFFF
+  %magic_exp = const 0x4346475241563031
+  %none_u32 = const 0xFFFFFFFF
+
+  let mut %err = 0
+  let mut %failed_blk = 0xFFFFFFFF
+  let mut %checked_blks = 0
+  let mut %checked_ops = 0
+  let mut %obs_peak_stack = 0
+  let mut %checked_edges = 0
+
+  // Step 1: Validate buffer length, flags, magic, and header bounds.
+  %len_ge = i64.uge %witness_len, %c28992
+  %len_le = i64.ule %witness_len, %c32768
+  %flags_ok = i64.eq %flags, %c0
+  %pre_ok0 = i64.and %len_ge, %len_le
+  %pre_ok = i64.and %pre_ok0, %flags_ok
+
+  if %pre_ok {
+    %magic = buf.load.u64 %witness, %c0
+    %arity = buf.load.u64 %witness, %c8
+    %src_entry = buf.load.u64 %witness, %c16
+    %tgt_entry = buf.load.u64 %witness, %c24
+    %num_src_blks = buf.load.u64 %witness, %c32
+    %num_tgt_blks = buf.load.u64 %witness, 40
+    %peak_stack = buf.load.u64 %witness, 48
+    %counts_pk = buf.load.u64 %witness, 56
+
+    %num_src_ops = i64.and %counts_pk, %mask16
+    %tmp_sh16 = i64.shr %counts_pk, %c16
+    %num_tgt_ops = i64.and %tmp_sh16, %mask16
+    %tmp_sh32 = i64.shr %counts_pk, %c32
+    %num_entry_eqs = i64.and %tmp_sh32, %mask16
+    %counts_hi16 = i64.shr %counts_pk, 48
+
+    %m_ok = i64.eq %magic, %magic_exp
+    %ar_ok = i64.ule %arity, %c6
+    %ns_ge1 = i64.uge %num_src_blks, %c1
+    %ns_le32 = i64.ule %num_src_blks, %c32
+    %nt_ge1 = i64.uge %num_tgt_blks, %c1
+    %nt_le32 = i64.ule %num_tgt_blks, %c32
+    %se_ok = i64.ult %src_entry, %num_src_blks
+    %te_ok = i64.ult %tgt_entry, %num_tgt_blks
+    %ps_ok = i64.ule %peak_stack, %c256
+    %so_ok = i64.ule %num_src_ops, %c256
+    %to_ok = i64.ule %num_tgt_ops, %c512
+    %eq_ok = i64.ule %num_entry_eqs, %c512
+    %hi_ok = i64.eq %counts_hi16, %c0
+
+    %h0 = i64.and %m_ok, %ar_ok
+    %h1 = i64.and %ns_ge1, %ns_le32
+    %h2 = i64.and %nt_ge1, %nt_le32
+    %h3 = i64.and %se_ok, %te_ok
+    %h4 = i64.and %ps_ok, %so_ok
+    %h5 = i64.and %to_ok, %eq_ok
+    %h6 = i64.and %h0, %h1
+    %h7 = i64.and %h2, %h3
+    %h8 = i64.and %h4, %h5
+    %h9 = i64.and %h6, %h7
+    %h10 = i64.and %h8, %hi_ok
+    %hdr_ok = i64.and %h9, %h10
+
+    if %hdr_ok {
+      // Step 2: Validate all source block descriptors.
+      for %si in 0..%num_src_blks {
+        %ok_s = i64.eq %err, %c0
+        if %ok_s {
+          %s_off = i64.shl %si, %c5
+          %sb = i64.add %c64, %s_off
+          %s_ost = buf.load.u32 %witness, %sb
+          %sb4 = i64.add %sb, %c4
+          %s_oln = buf.load.u32 %witness, %sb4
+          %sb8 = i64.add %sb, %c8
+          %s_tk = buf.load.u16 %witness, %sb8
+          %sb10 = i64.add %sb, %c10
+          %s_cmp = buf.load.u16 %witness, %sb10
+          %sb20 = i64.add %sb, 20
+          %s_then = buf.load.u32 %witness, %sb20
+          %sb24 = i64.add %sb, %c24
+          %s_else = buf.load.u32 %witness, %sb24
+          %sb28 = i64.add %sb, 28
+          %s_res = buf.load.u32 %witness, %sb28
+
+          %s_end = i64.add %s_ost, %s_oln
+          %s_ovf = i64.uge %s_end, %s_ost
+          %s_bnd = i64.ule %s_end, %num_src_ops
+          %s_tk_ok = i64.ule %s_tk, %c2
+          %s_res_ok = i64.eq %s_res, %c0
+          %s_g0 = i64.and %s_ovf, %s_bnd
+          %s_g1 = i64.and %s_tk_ok, %s_res_ok
+          %s_g = i64.and %s_g0, %s_g1
+          if %s_g {
+            %s_is_jmp = i64.eq %s_tk, %c0
+            if %s_is_jmp {
+              %s_j_ok = i64.ult %s_then, %num_src_blks
+              if %s_j_ok {
+              } else {
+                %err = const -1
+              }
+            } else {
+              %s_is_br = i64.eq %s_tk, %c1
+              if %s_is_br {
+                %sc_ok = i64.ule %s_cmp, %c3
+                %st_ok = i64.ult %s_then, %num_src_blks
+                %se2_ok = i64.ult %s_else, %num_src_blks
+                %sbr0 = i64.and %sc_ok, %st_ok
+                %sbr_ok = i64.and %sbr0, %se2_ok
+                if %sbr_ok {
+                } else {
+                  %err = const -1
+                }
+              } else {
+              }
+            }
+          } else {
+            %err = const -1
+          }
+        } else {
+        }
+      }
+
+      // Step 3: Validate all target block descriptors and entry equation spans (no duplicate locs).
+      for %ti in 0..%num_tgt_blks {
+        %ok_t = i64.eq %err, %c0
+        if %ok_t {
+          %t_off = i64.shl %ti, %c5
+          %tb = i64.add %c1088, %t_off
+          %t_ost = buf.load.u32 %witness, %tb
+          %tb4 = i64.add %tb, %c4
+          %t_oln = buf.load.u32 %witness, %tb4
+          %tb8 = i64.add %tb, %c8
+          %t_tk = buf.load.u16 %witness, %tb8
+          %tb24 = i64.add %tb, %c24
+          %t_okind = buf.load.u16 %witness, %tb24
+          %tb26 = i64.add %tb, 26
+          %t_osrc = buf.load.u16 %witness, %tb26
+
+          %t_end = i64.add %t_ost, %t_oln
+          %t_ovf = i64.uge %t_end, %t_ost
+          %t_bnd = i64.ule %t_end, %num_tgt_ops
+          %t_tk_ok = i64.ule %t_tk, %c2
+          %t_ok_ok = i64.ule %t_okind, %c1
+          %t_os_ok = i64.ult %t_osrc, %num_src_blks
+
+          %sp_off = i64.shl %ti, %c3
+          %sp_b = i64.add %c2112, %sp_off
+          %eq_st = buf.load.u32 %witness, %sp_b
+          %sp_b4 = i64.add %sp_b, %c4
+          %eq_ln = buf.load.u32 %witness, %sp_b4
+          %eq_end = i64.add %eq_st, %eq_ln
+          %eq_ovf = i64.uge %eq_end, %eq_st
+          %eq_bnd = i64.ule %eq_end, %num_entry_eqs
+
+          %tg0 = i64.and %t_ovf, %t_bnd
+          %tg1 = i64.and %t_tk_ok, %t_ok_ok
+          %tg2 = i64.and %t_os_ok, %eq_ovf
+          %tg3 = i64.and %tg0, %tg1
+          %tg4 = i64.and %tg2, %eq_bnd
+          %tg_ok = i64.and %tg3, %tg4
+
+          if %tg_ok {
+            // Clear seen_loc[0..46]
+            for %cl in 0..%c46 {
+              %cl_off = i64.shl %cl, %c3
+              %cl_addr = i64.add %c736, %cl_off
+              buf.store.u64 %work, %cl_addr, %c0
+            }
+            for %ek in 0..%eq_ln {
+              %ok_e = i64.eq %err, %c0
+              if %ok_e {
+                %eidx = i64.add %eq_st, %ek
+                %eoff = i64.shl %eidx, %c4
+                %eb = i64.add %c20800, %eoff
+                %eloc = buf.load.u32 %witness, %eb
+                %eb4 = i64.add %eb, %c4
+                %etag = buf.load.u32 %witness, %eb4
+                %eb8 = i64.add %eb, %c8
+                %eval = buf.load.u64 %witness, %eb8
+
+                %loc_ok = i64.ult %eloc, %c46
+                %tag_ge1 = i64.uge %etag, %c1
+                %tag_le3 = i64.ule %etag, %c3
+                %tag_ok = i64.and %tag_ge1, %tag_le3
+                %et_ok = i64.and %loc_ok, %tag_ok
+
+                if %et_ok {
+                  %sl_off = i64.shl %eloc, %c3
+                  %sl_addr = i64.add %c736, %sl_off
+                  %was_seen = buf.load.u64 %work, %sl_addr
+                  %not_dup = i64.eq %was_seen, %c0
+                  if %not_dup {
+                    buf.store.u64 %work, %sl_addr, %c1
+                    // If tag == 2 (savedCs), val must be a valid callee-saved register {3,10,11,12,13}.
+                    %is_cs = i64.eq %etag, %c2
+                    if %is_cs {
+                      %cs3 = i64.eq %eval, %c3
+                      %cs10 = i64.eq %eval, %c10
+                      %cs11 = i64.eq %eval, %c11
+                      %cs12 = i64.eq %eval, %c12
+                      %cs13 = i64.eq %eval, %c13
+                      %cs_a = i64.or %cs3, %cs10
+                      %cs_b = i64.or %cs11, %cs12
+                      %cs_c = i64.or %cs_a, %cs_b
+                      %cs_ok = i64.or %cs_c, %cs13
+                      if %cs_ok {
+                      } else {
+                        %err = const -2
+                        %failed_blk = copy %ti
+                      }
+                    } else {
+                    }
+                  } else {
+                    %err = const -2
+                    %failed_blk = copy %ti
+                  }
+                } else {
+                  %err = const -2
+                  %failed_blk = copy %ti
+                }
+              } else {
+              }
+            }
+          } else {
+            %err = const -2
+            %failed_blk = copy %ti
+          }
+        } else {
+        }
+      }
+
+      // Step 4: Validate entry contract (`validateEntry` with ZERO initialized stack slots).
+      %ok_ent = i64.eq %err, %c0
+      if %ok_ent {
+        // Clear abs_env[0..46]
+        for %i_clr in 0..%c46 {
+          %aoff = i64.shl %i_clr, %c4
+          buf.store.u64 %work, %aoff, %c0
+          %aoff8 = i64.add %aoff, %c8
+          buf.store.u64 %work, %aoff8, %c0
+        }
+        // Populate SysV ABI argument registers (0->rdi(5), 1->rsi(4), 2->rdx(2), 3->rcx(1), 4->r8(6), 5->r9(7))
+        %ar_gt0 = i64.ult %c0, %arity
+        if %ar_gt0 {
+          buf.store.u64 %work, 80, %c1
+          buf.store.u64 %work, 88, %c0
+        } else {
+        }
+        %ar_gt1 = i64.ult %c1, %arity
+        if %ar_gt1 {
+          buf.store.u64 %work, 64, %c1
+          buf.store.u64 %work, 72, %c1
+        } else {
+        }
+        %ar_gt2 = i64.ult %c2, %arity
+        if %ar_gt2 {
+          buf.store.u64 %work, 32, %c1
+          buf.store.u64 %work, 40, %c2
+        } else {
+        }
+        %ar_gt3 = i64.ult %c3, %arity
+        if %ar_gt3 {
+          buf.store.u64 %work, 16, %c1
+          buf.store.u64 %work, 24, %c3
+        } else {
+        }
+        %ar_gt4 = i64.ult %c4, %arity
+        if %ar_gt4 {
+          buf.store.u64 %work, 96, %c1
+          buf.store.u64 %work, 104, %c4
+        } else {
+        }
+        %ar_gt5 = i64.ult %c5, %arity
+        if %ar_gt5 {
+          buf.store.u64 %work, 112, %c1
+          buf.store.u64 %work, 120, %c5
+        } else {
+        }
+        // Populate callee-saved registers {3, 10, 11, 12, 13}
+        buf.store.u64 %work, 48, %c2
+        buf.store.u64 %work, 56, %c3
+        buf.store.u64 %work, 160, %c2
+        buf.store.u64 %work, 168, %c10
+        buf.store.u64 %work, 176, %c2
+        buf.store.u64 %work, 184, %c11
+        buf.store.u64 %work, 192, %c2
+        buf.store.u64 %work, 200, %c12
+        buf.store.u64 %work, 208, %c2
+        buf.store.u64 %work, 216, %c13
+
+        // Check tgt_entry origin anchors to src_entry
+        %te_off = i64.shl %tgt_entry, %c5
+        %te_b = i64.add %c1088, %te_off
+        %te_osrc_addr = i64.add %te_b, 26
+        %te_osrc = buf.load.u16 %witness, %te_osrc_addr
+        %ent_orig_ok = i64.eq %te_osrc, %src_entry
+        if %ent_orig_ok {
+          // Check entails(initEntryAbsEnv, entry_eqs[tgt_entry])
+          %tesp_off = i64.shl %tgt_entry, %c3
+          %tesp_b = i64.add %c2112, %tesp_off
+          %te_eq_st = buf.load.u32 %witness, %tesp_b
+          %tesp_b4 = i64.add %tesp_b, %c4
+          %te_eq_ln = buf.load.u32 %witness, %tesp_b4
+          for %ek0 in 0..%te_eq_ln {
+            %ok_e0 = i64.eq %err, %c0
+            if %ok_e0 {
+              %ei0 = i64.add %te_eq_st, %ek0
+              %eo0 = i64.shl %ei0, %c4
+              %eb0 = i64.add %c20800, %eo0
+              %rloc = buf.load.u32 %witness, %eb0
+              %eb0_4 = i64.add %eb0, %c4
+              %rtag = buf.load.u32 %witness, %eb0_4
+              %eb0_8 = i64.add %eb0, %c8
+              %rval = buf.load.u64 %witness, %eb0_8
+
+              %ao0 = i64.shl %rloc, %c4
+              %atag = buf.load.u64 %work, %ao0
+              %ao0_8 = i64.add %ao0, %c8
+              %aval = buf.load.u64 %work, %ao0_8
+              %tm = i64.eq %atag, %rtag
+              %vm = i64.eq %aval, %rval
+              %em = i64.and %tm, %vm
+              if %em {
+              } else {
+                %err = const -3
+                %failed_blk = copy %tgt_entry
+              }
+            } else {
+            }
+          }
+        } else {
+          %err = const -3
+          %failed_blk = copy %tgt_entry
+        }
+      } else {
+      }
+
+      // Step 5: Validate every target basic block `0..num_tgt_blocks`.
+      let mut %s_cur = 0
+      let mut %tmp_tag1 = 0
+      let mut %tmp_val1 = 0
+      let mut %tmp_tag2 = 0
+      let mut %tmp_val2 = 0
+      let mut %ent_tgt = 0
+      let mut %ent_exp_src = 0
+      let mut %ent_mode = 0
+      let mut %ent_cur_rank = 0
+
+      for %t in 0..%num_tgt_blks {
+        %ok_blk = i64.eq %err, %c0
+        if %ok_blk {
+          // Clear abs_env[0..46]
+          for %ic in 0..%c46 {
+            %ico = i64.shl %ic, %c4
+            buf.store.u64 %work, %ico, %c0
+            %ico8 = i64.add %ico, %c8
+            buf.store.u64 %work, %ico8, %c0
+          }
+          // Load block entry equations into abs_env
+          %bsp_off = i64.shl %t, %c3
+          %bsp_b = i64.add %c2112, %bsp_off
+          %beq_st = buf.load.u32 %witness, %bsp_b
+          %bsp_b4 = i64.add %bsp_b, %c4
+          %beq_ln = buf.load.u32 %witness, %bsp_b4
+          for %bk in 0..%beq_ln {
+            %bi = i64.add %beq_st, %bk
+            %bo = i64.shl %bi, %c4
+            %bb = i64.add %c20800, %bo
+            %bloc = buf.load.u32 %witness, %bb
+            %bb4 = i64.add %bb, %c4
+            %btag = buf.load.u32 %witness, %bb4
+            %bb8 = i64.add %bb, %c8
+            %bval = buf.load.u64 %witness, %bb8
+            %bao = i64.shl %bloc, %c4
+            buf.store.u64 %work, %bao, %btag
+            %bao8 = i64.add %bao, %c8
+            buf.store.u64 %work, %bao8, %bval
+          }
+
+          // Load target block header
+          %tb_off = i64.shl %t, %c5
+          %tbase = i64.add %c1088, %tb_off
+          %t_ost = buf.load.u32 %witness, %tbase
+          %tb_p4 = i64.add %tbase, %c4
+          %t_oln = buf.load.u32 %witness, %tb_p4
+          %tb_p8 = i64.add %tbase, %c8
+          %t_tk = buf.load.u16 %witness, %tb_p8
+          %tb_p10 = i64.add %tbase, %c10
+          %t_cmp = buf.load.u16 %witness, %tb_p10
+          %tb_p12 = i64.add %tbase, %c12
+          %t_lhs = buf.load.u16 %witness, %tb_p12
+          %tb_p14 = i64.add %tbase, %c14
+          %t_rhs = buf.load.u16 %witness, %tb_p14
+          %tb_p16 = i64.add %tbase, %c16
+          %t_then = buf.load.u32 %witness, %tb_p16
+          %tb_p20 = i64.add %tbase, 20
+          %t_else = buf.load.u32 %witness, %tb_p20
+          %tb_p24 = i64.add %tbase, %c24
+          %t_okind = buf.load.u16 %witness, %tb_p24
+          %tb_p26 = i64.add %tbase, 26
+          %t_osrc = buf.load.u16 %witness, %tb_p26
+          %tb_p28 = i64.add %tbase, 28
+          %t_orank = buf.load.u32 %witness, %tb_p28
+
+          // Load corresponding source block metadata (used when origin_kind == 0)
+          %sb_off = i64.shl %t_osrc, %c5
+          %sbase = i64.add %c64, %sb_off
+          %s_ost = buf.load.u32 %witness, %sbase
+          %sb_p4 = i64.add %sbase, %c4
+          %s_oln = buf.load.u32 %witness, %sb_p4
+          %sb_p8 = i64.add %sbase, %c8
+          %s_tk = buf.load.u16 %witness, %sb_p8
+          %sb_p10 = i64.add %sbase, %c10
+          %s_cmp = buf.load.u16 %witness, %sb_p10
+          %sb_p12 = i64.add %sbase, %c12
+          %s_lhs = buf.load.u32 %witness, %sb_p12
+          %sb_p16 = i64.add %sbase, %c16
+          %s_rhs = buf.load.u32 %witness, %sb_p16
+          %sb_p20 = i64.add %sbase, 20
+          %s_then = buf.load.u32 %witness, %sb_p20
+          %sb_p24 = i64.add %sbase, %c24
+          %s_else = buf.load.u32 %witness, %sb_p24
+
+          %s_cur = copy %c0
+          %is_ins = i64.eq %t_okind, %c1
+
+          // Execute all target ops in block `t`.
+          for %oi in 0..%t_oln {
+            %ok_op = i64.eq %err, %c0
+            if %ok_op {
+              %oidx = i64.add %t_ost, %oi
+              %ooff = i64.mul %oidx, %c24
+              %ob = i64.add %c8512, %ooff
+              %opk = buf.load.u16 %witness, %ob
+              %ob2 = i64.add %ob, %c2
+              %opb = buf.load.u16 %witness, %ob2
+              %ob4 = i64.add %ob, %c4
+              %odst = buf.load.u16 %witness, %ob4
+              %ob6 = i64.add %ob, %c6
+              %osrc1 = buf.load.u16 %witness, %ob6
+              %ob8 = i64.add %ob, %c8
+              %osrc2 = buf.load.u16 %witness, %ob8
+              %ob10 = i64.add %ob, %c10
+              %oparsrc2 = buf.load.u16 %witness, %ob10
+              %ob12 = i64.add %ob, %c12
+              %ores = buf.load.u32 %witness, %ob12
+              %ob16 = i64.add %ob, %c16
+              %oimm = buf.load.u64 %witness, %ob16
+
+              %ores_ok = i64.eq %ores, %c0
+              if %ores_ok {
+                %checked_ops = i64.add %checked_ops, %c1
+
+                // opk == 0: movReg(dst, src1)
+                %k0 = i64.eq %opk, %c0
+                if %k0 {
+                  %d_ok = i64.ult %odst, %c14
+                  %s_ok = i64.ult %osrc1, %c14
+                  %r_ok = i64.and %d_ok, %s_ok
+                  if %r_ok {
+                    %sao = i64.shl %osrc1, %c4
+                    %tmp_tag1 = buf.load.u64 %work, %sao
+                    %sao8 = i64.add %sao, %c8
+                    %tmp_val1 = buf.load.u64 %work, %sao8
+
+                    // Try lockstep match with srcOp `copy(sdst, ssrc)` if fromSrc && s_cur < s_oln
+                    let mut %matched_copy = 0
+                    %can_s = i64.eq %is_ins, %c0
+                    %has_s = i64.ult %s_cur, %s_oln
+                    %try_s = i64.and %can_s, %has_s
+                    if %try_s {
+                      %si_idx = i64.add %s_ost, %s_cur
+                      %si_off = i64.mul %si_idx, %c24
+                      %sb_op = i64.add %c2368, %si_off
+                      %sopk = buf.load.u16 %witness, %sb_op
+                      %is_scopy = i64.eq %sopk, %c1
+                      if %is_scopy {
+                        %sb_op4 = i64.add %sb_op, %c4
+                        %sdst_v = buf.load.u32 %witness, %sb_op4
+                        %sb_op8 = i64.add %sb_op, %c8
+                        %ssrc_v = buf.load.u32 %witness, %sb_op8
+                        %t_is_sv = i64.eq %tmp_tag1, %c1
+                        %v_is_ss = i64.eq %tmp_val1, %ssrc_v
+                        %cp_hit = i64.and %t_is_sv, %v_is_ss
+                        if %cp_hit {
+                          // killSrcVar(sdst_v)
+                          for %kl in 0..%c46 {
+                            %klo = i64.shl %kl, %c4
+                            %klt = buf.load.u64 %work, %klo
+                            %klo8 = i64.add %klo, %c8
+                            %klv = buf.load.u64 %work, %klo8
+                            %kt1 = i64.eq %klt, %c1
+                            %kv1 = i64.eq %klv, %sdst_v
+                            %km = i64.and %kt1, %kv1
+                            if %km {
+                              buf.store.u64 %work, %klo, %c0
+                              buf.store.u64 %work, %klo8, %c0
+                            } else {
+                            }
+                          }
+                          %dao = i64.shl %odst, %c4
+                          buf.store.u64 %work, %dao, %c1
+                          %dao8 = i64.add %dao, %c8
+                          buf.store.u64 %work, %dao8, %sdst_v
+                          %s_cur = i64.add %s_cur, %c1
+                          %matched_copy = copy %c1
+                        } else {
+                        }
+                      } else {
+                      }
+                    } else {
+                    }
+
+                    %not_mc = i64.eq %matched_copy, %c0
+                    if %not_mc {
+                      %src_init = i64.ne %tmp_tag1, %c0
+                      if %src_init {
+                        %dao2 = i64.shl %odst, %c4
+                        buf.store.u64 %work, %dao2, %tmp_tag1
+                        %dao2_8 = i64.add %dao2, %c8
+                        buf.store.u64 %work, %dao2_8, %tmp_val1
+                      } else {
+                        %err = const -4
+                        %failed_blk = copy %t
+                      }
+                    } else {
+                    }
+                  } else {
+                    %err = const -6
+                    %failed_blk = copy %t
+                  }
+                } else {
+                  // opk == 1: movImm(dst, imm)
+                  %k1 = i64.eq %opk, %c1
+                  if %k1 {
+                    %d1_ok = i64.ult %odst, %c14
+                    if %d1_ok {
+                      let mut %matched_const = 0
+                      %can_s1 = i64.eq %is_ins, %c0
+                      %has_s1 = i64.ult %s_cur, %s_oln
+                      %try_s1 = i64.and %can_s1, %has_s1
+                      if %try_s1 {
+                        %si1 = i64.add %s_ost, %s_cur
+                        %so1 = i64.mul %si1, %c24
+                        %sb1 = i64.add %c2368, %so1
+                        %sopk1 = buf.load.u16 %witness, %sb1
+                        %is_sc = i64.eq %sopk1, %c0
+                        if %is_sc {
+                          %sb1_4 = i64.add %sb1, %c4
+                          %sdst1 = buf.load.u32 %witness, %sb1_4
+                          %sb1_16 = i64.add %sb1, %c16
+                          %simm1 = buf.load.u64 %witness, %sb1_16
+                          %imm_eq = i64.eq %oimm, %simm1
+                          if %imm_eq {
+                            for %kl1 in 0..%c46 {
+                              %klo1 = i64.shl %kl1, %c4
+                              %klt1 = buf.load.u64 %work, %klo1
+                              %klo1_8 = i64.add %klo1, %c8
+                              %klv1 = buf.load.u64 %work, %klo1_8
+                              %kt_a = i64.eq %klt1, %c1
+                              %kv_a = i64.eq %klv1, %sdst1
+                              %km1 = i64.and %kt_a, %kv_a
+                              if %km1 {
+                                buf.store.u64 %work, %klo1, %c0
+                                buf.store.u64 %work, %klo1_8, %c0
+                              } else {
+                              }
+                            }
+                            %da1 = i64.shl %odst, %c4
+                            buf.store.u64 %work, %da1, %c1
+                            %da1_8 = i64.add %da1, %c8
+                            buf.store.u64 %work, %da1_8, %sdst1
+                            %s_cur = i64.add %s_cur, %c1
+                            %matched_const = copy %c1
+                          } else {
+                          }
+                        } else {
+                        }
+                      } else {
+                      }
+                      %not_mconst = i64.eq %matched_const, %c0
+                      if %not_mconst {
+                        %da1b = i64.shl %odst, %c4
+                        buf.store.u64 %work, %da1b, %c3
+                        %da1b_8 = i64.add %da1b, %c8
+                        buf.store.u64 %work, %da1b_8, %oimm
+                      } else {
+                      }
+                    } else {
+                      %err = const -6
+                      %failed_blk = copy %t
+                    }
+                  } else {
+                    // opk == 2: spill(slot = odst, src = osrc1)
+                    %k2 = i64.eq %opk, %c2
+                    if %k2 {
+                      %sl_lt32 = i64.ult %odst, %c32
+                      %sl_p1 = i64.add %odst, %c1
+                      %sl_end = i64.shl %sl_p1, %c3
+                      %sl_in = i64.ule %sl_end, %peak_stack
+                      %sp_ok = i64.and %sl_lt32, %sl_in
+                      if %sp_ok {
+                        %sr2_ok = i64.ult %osrc1, %c14
+                        if %sr2_ok {
+                          %sa2 = i64.shl %osrc1, %c4
+                          %tmp_tag1 = buf.load.u64 %work, %sa2
+                          %sa2_8 = i64.add %sa2, %c8
+                          %tmp_val1 = buf.load.u64 %work, %sa2_8
+                          %s2_init = i64.ne %tmp_tag1, %c0
+                          if %s2_init {
+                            %sl_loc = i64.add %c14, %odst
+                            %sla = i64.shl %sl_loc, %c4
+                            buf.store.u64 %work, %sla, %tmp_tag1
+                            %sla8 = i64.add %sla, %c8
+                            buf.store.u64 %work, %sla8, %tmp_val1
+                            %gt_obs = i64.ugt %sl_end, %obs_peak_stack
+                            if %gt_obs {
+                              %obs_peak_stack = copy %sl_end
+                            } else {
+                            }
+                          } else {
+                            %err = const -4
+                            %failed_blk = copy %t
+                          }
+                        } else {
+                          %err = const -6
+                          %failed_blk = copy %t
+                        }
+                      } else {
+                        %err = const -5
+                        %failed_blk = copy %t
+                      }
+                    } else {
+                      // opk == 3: reload(dst = odst, slot = osrc1)
+                      %k3 = i64.eq %opk, %c3
+                      if %k3 {
+                        %rl_lt32 = i64.ult %osrc1, %c32
+                        %rl_p1 = i64.add %osrc1, %c1
+                        %rl_end = i64.shl %rl_p1, %c3
+                        %rl_in = i64.ule %rl_end, %peak_stack
+                        %rl_ok = i64.and %rl_lt32, %rl_in
+                        if %rl_ok {
+                          %dr3_ok = i64.ult %odst, %c14
+                          if %dr3_ok {
+                            %rl_loc = i64.add %c14, %osrc1
+                            %rla = i64.shl %rl_loc, %c4
+                            %tmp_tag1 = buf.load.u64 %work, %rla
+                            %rla8 = i64.add %rla, %c8
+                            %tmp_val1 = buf.load.u64 %work, %rla8
+                            %rl_init = i64.ne %tmp_tag1, %c0
+                            if %rl_init {
+                              %da3 = i64.shl %odst, %c4
+                              buf.store.u64 %work, %da3, %tmp_tag1
+                              %da3_8 = i64.add %da3, %c8
+                              buf.store.u64 %work, %da3_8, %tmp_val1
+                              %gt_obs2 = i64.ugt %rl_end, %obs_peak_stack
+                              if %gt_obs2 {
+                                %obs_peak_stack = copy %rl_end
+                              } else {
+                              }
+                            } else {
+                              %err = const -4
+                              %failed_blk = copy %t
+                            }
+                          } else {
+                            %err = const -6
+                            %failed_blk = copy %t
+                          }
+                        } else {
+                          %err = const -5
+                          %failed_blk = copy %t
+                        }
+                      } else {
+                        // opk == 4: binOp(opb, dst=odst, lhs=osrc1, rhs=osrc2) — FORBIDDEN in inserted blocks!
+                        %k4 = i64.eq %opk, %c4
+                        if %k4 {
+                          %not_ins4 = i64.eq %is_ins, %c0
+                          %has_s4 = i64.ult %s_cur, %s_oln
+                          %opb_ok = i64.ule %opb, %c7
+                          %d4_ok = i64.ult %odst, %c14
+                          %l4_ok = i64.ult %osrc1, %c14
+                          %r4_ok = i64.ult %osrc2, %c14
+                          %b4_0 = i64.and %not_ins4, %has_s4
+                          %b4_1 = i64.and %opb_ok, %d4_ok
+                          %b4_2 = i64.and %l4_ok, %r4_ok
+                          %b4_3 = i64.and %b4_0, %b4_1
+                          %b4_ok = i64.and %b4_3, %b4_2
+                          if %b4_ok {
+                            %si4 = i64.add %s_ost, %s_cur
+                            %so4 = i64.mul %si4, %c24
+                            %sb4 = i64.add %c2368, %so4
+                            %sopk4 = buf.load.u16 %witness, %sb4
+                            %sb4_2 = i64.add %sb4, %c2
+                            %sopb4 = buf.load.u16 %witness, %sb4_2
+                            %sb4_4 = i64.add %sb4, %c4
+                            %sdst4 = buf.load.u32 %witness, %sb4_4
+                            %sb4_8 = i64.add %sb4, %c8
+                            %slhs4 = buf.load.u32 %witness, %sb4_8
+                            %sb4_12 = i64.add %sb4, %c12
+                            %srhs4 = buf.load.u32 %witness, %sb4_12
+
+                            %la4 = i64.shl %osrc1, %c4
+                            %tmp_tag1 = buf.load.u64 %work, %la4
+                            %la4_8 = i64.add %la4, %c8
+                            %tmp_val1 = buf.load.u64 %work, %la4_8
+
+                            %ra4 = i64.shl %osrc2, %c4
+                            %tmp_tag2 = buf.load.u64 %work, %ra4
+                            %ra4_8 = i64.add %ra4, %c8
+                            %tmp_val2 = buf.load.u64 %work, %ra4_8
+
+                            %l_uninit = i64.eq %tmp_tag1, %c0
+                            %r_uninit = i64.eq %tmp_tag2, %c0
+                            %any_uninit = i64.or %l_uninit, %r_uninit
+                            if %any_uninit {
+                              %err = const -4
+                              %failed_blk = copy %t
+                            } else {
+                              %sk4_ok = i64.eq %sopk4, %c2
+                              %sb4_ok = i64.eq %sopb4, %opb
+                              %lt_ok = i64.eq %tmp_tag1, %c1
+                              %lv_ok = i64.eq %tmp_val1, %slhs4
+                              %rt_ok = i64.eq %tmp_tag2, %c1
+                              %rv_ok = i64.eq %tmp_val2, %srhs4
+                              %m4_0 = i64.and %sk4_ok, %sb4_ok
+                              %m4_1 = i64.and %lt_ok, %lv_ok
+                              %m4_2 = i64.and %rt_ok, %rv_ok
+                              %m4_3 = i64.and %m4_0, %m4_1
+                              %m4_ok = i64.and %m4_3, %m4_2
+                              if %m4_ok {
+                                for %kl4 in 0..%c46 {
+                                  %klo4 = i64.shl %kl4, %c4
+                                  %klt4 = buf.load.u64 %work, %klo4
+                                  %klo4_8 = i64.add %klo4, %c8
+                                  %klv4 = buf.load.u64 %work, %klo4_8
+                                  %kt4 = i64.eq %klt4, %c1
+                                  %kv4 = i64.eq %klv4, %sdst4
+                                  %km4 = i64.and %kt4, %kv4
+                                  if %km4 {
+                                    buf.store.u64 %work, %klo4, %c0
+                                    buf.store.u64 %work, %klo4_8, %c0
+                                  } else {
+                                  }
+                                }
+                                %da4 = i64.shl %odst, %c4
+                                buf.store.u64 %work, %da4, %c1
+                                %da4_8 = i64.add %da4, %c8
+                                buf.store.u64 %work, %da4_8, %sdst4
+                                %s_cur = i64.add %s_cur, %c1
+                              } else {
+                                %err = const -6
+                                %failed_blk = copy %t
+                              }
+                            }
+                          } else {
+                            %err = const -6
+                            %failed_blk = copy %t
+                          }
+                        } else {
+                          // opk == 5: parCopy2(dst1=odst, src1=osrc1, dst2=osrc2, src2=oparsrc2)
+                          %k5 = i64.eq %opk, %c5
+                          if %k5 {
+                            %p_d1 = i64.ult %odst, %c14
+                            %p_s1 = i64.ult %osrc1, %c14
+                            %p_d2 = i64.ult %osrc2, %c14
+                            %p_s2 = i64.ult %oparsrc2, %c14
+                            %pr0 = i64.and %p_d1, %p_s1
+                            %pr1 = i64.and %p_d2, %p_s2
+                            %pr_ok = i64.and %pr0, %pr1
+                            if %pr_ok {
+                              %non_interf = i64.ne %odst, %osrc2
+                              if %non_interf {
+                                // Simultaneous read of both sources BEFORE writing either dst!
+                                %ps1a = i64.shl %osrc1, %c4
+                                %tmp_tag1 = buf.load.u64 %work, %ps1a
+                                %ps1a8 = i64.add %ps1a, %c8
+                                %tmp_val1 = buf.load.u64 %work, %ps1a8
+
+                                %ps2a = i64.shl %oparsrc2, %c4
+                                %tmp_tag2 = buf.load.u64 %work, %ps2a
+                                %ps2a8 = i64.add %ps2a, %c8
+                                %tmp_val2 = buf.load.u64 %work, %ps2a8
+
+                                %p1_ok = i64.ne %tmp_tag1, %c0
+                                %p2_ok = i64.ne %tmp_tag2, %c0
+                                %pboth_ok = i64.and %p1_ok, %p2_ok
+                                if %pboth_ok {
+                                  %pd1a = i64.shl %odst, %c4
+                                  buf.store.u64 %work, %pd1a, %tmp_tag1
+                                  %pd1a8 = i64.add %pd1a, %c8
+                                  buf.store.u64 %work, %pd1a8, %tmp_val1
+
+                                  %pd2a = i64.shl %osrc2, %c4
+                                  buf.store.u64 %work, %pd2a, %tmp_tag2
+                                  %pd2a8 = i64.add %pd2a, %c8
+                                  buf.store.u64 %work, %pd2a8, %tmp_val2
+                                } else {
+                                  %err = const -4
+                                  %failed_blk = copy %t
+                                }
+                              } else {
+                                %err = const -7
+                                %failed_blk = copy %t
+                              }
+                            } else {
+                              %err = const -6
+                              %failed_blk = copy %t
+                            }
+                          } else {
+                            %err = const -6
+                            %failed_blk = copy %t
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                %err = const -6
+                %failed_blk = copy %t
+              }
+            } else {
+            }
+          }
+
+          // Step 5b: Validate block terminator & outgoing edge entailment.
+          %ok_term = i64.eq %err, %c0
+          if %ok_term {
+            if %is_ins {
+              // Inserted block MUST terminate with `jmp(t_then)` and checkEdgeFromInserted.
+              %t_is_jmp = i64.eq %t_tk, %c0
+              %nt_in = i64.ult %t_then, %num_tgt_blks
+              %ij_ok = i64.and %t_is_jmp, %nt_in
+              if %ij_ok {
+                %nt_off = i64.shl %t_then, %c5
+                %nt_b = i64.add %c1088, %nt_off
+                %nt_ok_a = i64.add %nt_b, %c24
+                %nt_okind = buf.load.u16 %witness, %nt_ok_a
+                %nt_os_a = i64.add %nt_b, 26
+                %nt_osrc = buf.load.u16 %witness, %nt_os_a
+                %nt_rk_a = i64.add %nt_b, 28
+                %nt_orank = buf.load.u32 %witness, %nt_rk_a
+
+                %anc_eq = i64.eq %nt_osrc, %t_osrc
+                %nt_is_ins = i64.eq %nt_okind, %c1
+                let mut %rk_ok = 1
+                if %nt_is_ins {
+                  %rk_lt = i64.ult %nt_orank, %t_orank
+                  %rk_ok = copy %rk_lt
+                } else {
+                }
+                %ie_ok = i64.and %anc_eq, %rk_ok
+                if %ie_ok {
+                  %nsp_off = i64.shl %t_then, %c3
+                  %nsp_b = i64.add %c2112, %nsp_off
+                  %neq_st = buf.load.u32 %witness, %nsp_b
+                  %nsp_b4 = i64.add %nsp_b, %c4
+                  %neq_ln = buf.load.u32 %witness, %nsp_b4
+                  for %ek_i in 0..%neq_ln {
+                    %ok_ei = i64.eq %err, %c0
+                    if %ok_ei {
+                      %eii = i64.add %neq_st, %ek_i
+                      %eio = i64.shl %eii, %c4
+                      %eib = i64.add %c20800, %eio
+                      %iloc = buf.load.u32 %witness, %eib
+                      %eib4 = i64.add %eib, %c4
+                      %itag = buf.load.u32 %witness, %eib4
+                      %eib8 = i64.add %eib, %c8
+                      %ival = buf.load.u64 %witness, %eib8
+                      %iao = i64.shl %iloc, %c4
+                      %iat = buf.load.u64 %work, %iao
+                      %iao8 = i64.add %iao, %c8
+                      %iav = buf.load.u64 %work, %iao8
+                      %itm = i64.eq %iat, %itag
+                      %ivm = i64.eq %iav, %ival
+                      %iem = i64.and %itm, %ivm
+                      if %iem {
+                      } else {
+                        %err = const -9
+                        %failed_blk = copy %t
+                      }
+                    } else {
+                    }
+                  }
+                  %checked_edges = i64.add %checked_edges, %c1
+                } else {
+                  %err = const -9
+                  %failed_blk = copy %t
+                }
+              } else {
+                %err = const -9
+                %failed_blk = copy %t
+              }
+            } else {
+              // fromSrc block: all source ops must have been consumed!
+              %all_src_done = i64.eq %s_cur, %s_oln
+              if %all_src_done {
+                %tk_eq = i64.eq %s_tk, %t_tk
+                if %tk_eq {
+                  // Case 0: jmp
+                  %is_j = i64.eq %t_tk, %c0
+                  if %is_j {
+                    %jt_in = i64.ult %t_then, %num_tgt_blks
+                    if %jt_in {
+                      %j_off = i64.shl %t_then, %c5
+                      %j_b = i64.add %c1088, %j_off
+                      %j_os_a = i64.add %j_b, 26
+                      %j_osrc = buf.load.u16 %witness, %j_os_a
+                      %j_anc_ok = i64.eq %j_osrc, %s_then
+                      if %j_anc_ok {
+                        %jsp_off = i64.shl %t_then, %c3
+                        %jsp_b = i64.add %c2112, %jsp_off
+                        %jeq_st = buf.load.u32 %witness, %jsp_b
+                        %jsp_b4 = i64.add %jsp_b, %c4
+                        %jeq_ln = buf.load.u32 %witness, %jsp_b4
+                        for %ek_j in 0..%jeq_ln {
+                          %ok_ej = i64.eq %err, %c0
+                          if %ok_ej {
+                            %eji = i64.add %jeq_st, %ek_j
+                            %ejo = i64.shl %eji, %c4
+                            %ejb = i64.add %c20800, %ejo
+                            %jloc = buf.load.u32 %witness, %ejb
+                            %ejb4 = i64.add %ejb, %c4
+                            %jtag = buf.load.u32 %witness, %ejb4
+                            %ejb8 = i64.add %ejb, %c8
+                            %jval = buf.load.u64 %witness, %ejb8
+                            %jao = i64.shl %jloc, %c4
+                            %jat = buf.load.u64 %work, %jao
+                            %jao8 = i64.add %jao, %c8
+                            %jav = buf.load.u64 %work, %jao8
+                            %jtm = i64.eq %jat, %jtag
+                            %jvm = i64.eq %jav, %jval
+                            %jem = i64.and %jtm, %jvm
+                            if %jem {
+                            } else {
+                              %err = const -9
+                              %failed_blk = copy %t
+                            }
+                          } else {
+                          }
+                        }
+                        %checked_edges = i64.add %checked_edges, %c1
+                      } else {
+                        %err = const -9
+                        %failed_blk = copy %t
+                      }
+                    } else {
+                      %err = const -9
+                      %failed_blk = copy %t
+                    }
+                  } else {
+                    // Case 1: branch
+                    %is_br = i64.eq %t_tk, %c1
+                    if %is_br {
+                      %cmp_eq = i64.eq %s_cmp, %t_cmp
+                      %bl_ok = i64.ult %t_lhs, %c14
+                      %br_ok = i64.ult %t_rhs, %c14
+                      %bt_in = i64.ult %t_then, %num_tgt_blks
+                      %be_in = i64.ult %t_else, %num_tgt_blks
+                      %br0 = i64.and %cmp_eq, %bl_ok
+                      %br1 = i64.and %br_ok, %bt_in
+                      %br2 = i64.and %br0, %br1
+                      %br_pre = i64.and %br2, %be_in
+                      if %br_pre {
+                        %bla = i64.shl %t_lhs, %c4
+                        %tmp_tag1 = buf.load.u64 %work, %bla
+                        %bla8 = i64.add %bla, %c8
+                        %tmp_val1 = buf.load.u64 %work, %bla8
+
+                        %bra = i64.shl %t_rhs, %c4
+                        %tmp_tag2 = buf.load.u64 %work, %bra
+                        %bra8 = i64.add %bra, %c8
+                        %tmp_val2 = buf.load.u64 %work, %bra8
+
+                        %bu1 = i64.eq %tmp_tag1, %c0
+                        %bu2 = i64.eq %tmp_tag2, %c0
+                        %bu_any = i64.or %bu1, %bu2
+                        if %bu_any {
+                          %err = const -4
+                          %failed_blk = copy %t
+                        } else {
+                          %blt = i64.eq %tmp_tag1, %c1
+                          %blv = i64.eq %tmp_val1, %s_lhs
+                          %brt = i64.eq %tmp_tag2, %c1
+                          %brv = i64.eq %tmp_val2, %s_rhs
+                          %bo0 = i64.and %blt, %blv
+                          %bo1 = i64.and %brt, %brv
+                          %bops_ok = i64.and %bo0, %bo1
+                          if %bops_ok {
+                            // Check then edge
+                            %th_off = i64.shl %t_then, %c5
+                            %th_b = i64.add %c1088, %th_off
+                            %th_osa = i64.add %th_b, 26
+                            %th_osrc = buf.load.u16 %witness, %th_osa
+                            %th_anc = i64.eq %th_osrc, %s_then
+                            // Check else edge origin
+                            %el_off = i64.shl %t_else, %c5
+                            %el_b = i64.add %c1088, %el_off
+                            %el_osa = i64.add %el_b, 26
+                            %el_osrc = buf.load.u16 %witness, %el_osa
+                            %el_anc = i64.eq %el_osrc, %s_else
+                            %both_anc = i64.and %th_anc, %el_anc
+                            if %both_anc {
+                              // Entails then edge
+                              %thsp_off = i64.shl %t_then, %c3
+                              %thsp_b = i64.add %c2112, %thsp_off
+                              %theq_st = buf.load.u32 %witness, %thsp_b
+                              %thsp_b4 = i64.add %thsp_b, %c4
+                              %theq_ln = buf.load.u32 %witness, %thsp_b4
+                              for %ek_th in 0..%theq_ln {
+                                %ok_eth = i64.eq %err, %c0
+                                if %ok_eth {
+                                  %ethi = i64.add %theq_st, %ek_th
+                                  %etho = i64.shl %ethi, %c4
+                                  %ethb = i64.add %c20800, %etho
+                                  %thloc = buf.load.u32 %witness, %ethb
+                                  %ethb4 = i64.add %ethb, %c4
+                                  %thtag = buf.load.u32 %witness, %ethb4
+                                  %ethb8 = i64.add %ethb, %c8
+                                  %thval = buf.load.u64 %witness, %ethb8
+                                  %thao = i64.shl %thloc, %c4
+                                  %that = buf.load.u64 %work, %thao
+                                  %thao8 = i64.add %thao, %c8
+                                  %thav = buf.load.u64 %work, %thao8
+                                  %thtm = i64.eq %that, %thtag
+                                  %thvm = i64.eq %thav, %thval
+                                  %them = i64.and %thtm, %thvm
+                                  if %them {
+                                  } else {
+                                    %err = const -9
+                                    %failed_blk = copy %t
+                                  }
+                                } else {
+                                }
+                              }
+                              // Entails else edge
+                              %elsp_off = i64.shl %t_else, %c3
+                              %elsp_b = i64.add %c2112, %elsp_off
+                              %eleq_st = buf.load.u32 %witness, %elsp_b
+                              %elsp_b4 = i64.add %elsp_b, %c4
+                              %eleq_ln = buf.load.u32 %witness, %elsp_b4
+                              for %ek_el in 0..%eleq_ln {
+                                %ok_eel = i64.eq %err, %c0
+                                if %ok_eel {
+                                  %eeli = i64.add %eleq_st, %ek_el
+                                  %eelo = i64.shl %eeli, %c4
+                                  %eelb = i64.add %c20800, %eelo
+                                  %elloc = buf.load.u32 %witness, %eelb
+                                  %eelb4 = i64.add %eelb, %c4
+                                  %eltag = buf.load.u32 %witness, %eelb4
+                                  %eelb8 = i64.add %eelb, %c8
+                                  %elval = buf.load.u64 %witness, %eelb8
+                                  %elao = i64.shl %elloc, %c4
+                                  %elat = buf.load.u64 %work, %elao
+                                  %elao8 = i64.add %elao, %c8
+                                  %elav = buf.load.u64 %work, %elao8
+                                  %eltm = i64.eq %elat, %eltag
+                                  %elvm = i64.eq %elav, %elval
+                                  %elem = i64.and %eltm, %elvm
+                                  if %elem {
+                                  } else {
+                                    %err = const -9
+                                    %failed_blk = copy %t
+                                  }
+                                } else {
+                                }
+                              }
+                              %checked_edges = i64.add %checked_edges, %c2
+                            } else {
+                              %err = const -9
+                              %failed_blk = copy %t
+                            }
+                          } else {
+                            %err = const -9
+                            %failed_blk = copy %t
+                          }
+                        }
+                      } else {
+                        %err = const -9
+                        %failed_blk = copy %t
+                      }
+                    } else {
+                      // Case 2: ret — check rax == srcVar(s_lhs) AND all 5 callee-saved regs preserved!
+                      %rax_t = buf.load.u64 %work, %c0
+                      %rax_v = buf.load.u64 %work, %c8
+                      %rax_uninit = i64.eq %rax_t, %c0
+                      if %rax_uninit {
+                        %err = const -4
+                        %failed_blk = copy %t
+                      } else {
+                        %rt_ok = i64.eq %rax_t, %c1
+                        %rv_ok = i64.eq %rax_v, %s_lhs
+                        %ret_ok = i64.and %rt_ok, %rv_ok
+
+                        %rbx_t = buf.load.u64 %work, 48
+                        %rbx_v = buf.load.u64 %work, 56
+                        %r12_t = buf.load.u64 %work, 160
+                        %r12_v = buf.load.u64 %work, 168
+                        %r13_t = buf.load.u64 %work, 176
+                        %r13_v = buf.load.u64 %work, 184
+                        %r14_t = buf.load.u64 %work, 192
+                        %r14_v = buf.load.u64 %work, 200
+                        %r15_t = buf.load.u64 %work, 208
+                        %r15_v = buf.load.u64 %work, 216
+
+                        %p3a = i64.eq %rbx_t, %c2
+                        %p3b = i64.eq %rbx_v, %c3
+                        %p3 = i64.and %p3a, %p3b
+
+                        %p10a = i64.eq %r12_t, %c2
+                        %p10b = i64.eq %r12_v, %c10
+                        %p10 = i64.and %p10a, %p10b
+
+                        %p11a = i64.eq %r13_t, %c2
+                        %p11b = i64.eq %r13_v, %c11
+                        %p11 = i64.and %p11a, %p11b
+
+                        %p12a = i64.eq %r14_t, %c2
+                        %p12b = i64.eq %r14_v, %c12
+                        %p12 = i64.and %p12a, %p12b
+
+                        %p13a = i64.eq %r15_t, %c2
+                        %p13b = i64.eq %r15_v, %c13
+                        %p13 = i64.and %p13a, %p13b
+
+                        %cs0 = i64.and %p3, %p10
+                        %cs1 = i64.and %p11, %p12
+                        %cs2 = i64.and %cs0, %cs1
+                        %cs3 = i64.and %cs2, %p13
+                        %all_ret = i64.and %ret_ok, %cs3
+                        if %all_ret {
+                          %checked_edges = i64.add %checked_edges, %c1
+                        } else {
+                          %err = const -8
+                          %failed_blk = copy %t
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  %err = const -9
+                  %failed_blk = copy %t
+                }
+              } else {
+                %err = const -6
+                %failed_blk = copy %t
+              }
+            }
+          } else {
+          }
+
+          %still_ok_b = i64.eq %err, %c0
+          if %still_ok_b {
+            %checked_blks = i64.add %checked_blks, %c1
+          } else {
+          }
+        } else {
+        }
+      }
+    } else {
+      %err = const -1
+    }
+  } else {
+    %err = const -1
+  }
+
+  // Write audit outputs to %work[1104..1168)
+  buf.store.u64 %work, %c1104, %err
+  buf.store.u64 %work, 1112, %failed_blk
+  buf.store.u64 %work, 1120, %checked_blks
+  buf.store.u64 %work, 1128, %checked_ops
+  buf.store.u64 %work, 1136, %obs_peak_stack
+  buf.store.u64 %work, 1144, %checked_edges
+  buf.store.u64 %work, 1152, %c0
+  buf.store.u64 %work, 1160, %c0
+
+  ret %err
+}
