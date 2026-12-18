@@ -28,13 +28,16 @@ use noble_iroh_store::foundry_daemon::{
     run_live_autonomous_foundry_cycle, ALL_CANONICAL_STANDARD_IDS, MAX_FOUNDRY_ROUNDS,
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
-use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
+use noble_iroh_store::gossip_mesh::{
+    GossipMeshConfig, GossipMeshNode, PeerExchangePolicy, SubscribedSpecBinding,
+};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
 use noble_iroh_store::spec_resolver::{
     CandidateSource, SpecCandidateDecision, SpecCandidateSource, SpecIdentity,
     SpecResolutionRequest, SpecResolver,
 };
+use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
 use noble_iroh_store::mantle_compat::{
     compare_candidate_against_persisted_incumbent, MantleCrunchBridgeExport, MantlePayloadKind,
     MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES, MAX_BRIDGE_EXPORT_BYTES,
@@ -72,7 +75,8 @@ fn print_usage() {
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
            bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
            foundry-run          Run live zero-trust autonomous foundry closed loop (--standard <id|all>, --rounds <N>, --repo-root <dir>, --out <json>)\n\
-           resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\n\
+           resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
+           export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -674,6 +678,13 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         subscribed_abis.push(AbiId::parse_hex(&hex).map_err(|e| e.to_string())?);
     }
 
+    let spec_binding_strs = all_flags(args, "--subscribe-spec")?;
+    let mut subscribed_spec_bindings = Vec::with_capacity(spec_binding_strs.len());
+    for triple in spec_binding_strs {
+        subscribed_spec_bindings
+            .push(SubscribedSpecBinding::parse_colon_triple(&triple).map_err(|e| e.to_string())?);
+    }
+
     let publish_bundle_paths = all_flags(args, "--publish-bundle")?;
     let author_str = opt_flag(args, "--author").unwrap_or_else(|| "local-daemon".to_string());
     let author = AuthorId::parse(&author_str).map_err(|e| e.to_string())?;
@@ -701,13 +712,14 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     };
 
     let verifier = build_daemon_verifier(args, data_dir.join(".staging"))?;
-    let (node, recovery) = GossipMeshNode::open_and_bind(
+    let (node, recovery) = GossipMeshNode::open_and_bind_with_spec_bindings(
         GossipMeshConfig {
             data_dir: data_dir.clone(),
             subscribed_abis,
             seed_peers: seed_peers.clone(),
             peer_exchange,
         },
+        subscribed_spec_bindings,
         verifier,
     )
     .await
@@ -1563,6 +1575,35 @@ fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_export_store_bridge(args: &[String]) -> Result<(), String> {
+    let data_dir = PathBuf::from(req_flag(args, "--data-dir")?);
+    let out_dir = PathBuf::from(req_flag(args, "--out-dir")?);
+    let json_only = args.iter().any(|a| a == "--json");
+
+    let report: StoreBridgeExportReport =
+        export_store_bridge(&data_dir, &out_dir).map_err(|e| e.to_string())?;
+    if json_only {
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize store bridge report: {e}"))?;
+        println!("{rendered}");
+    } else {
+        let summary = serde_json::json!({
+            "status": "store_bridge_exported",
+            "schema": report.schema,
+            "data_dir": report.data_dir,
+            "out_dir": report.out_dir,
+            "index_path": report.index_path,
+            "objects_dir": report.objects_dir,
+            "count": report.count,
+            "manifest_blake3": report.manifest_blake3
+        });
+        let rendered = serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("serialize store bridge summary: {e}"))?;
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod bao_cli_tests {
     use super::*;
@@ -1679,6 +1720,7 @@ async fn main() {
         "bao-verify" => cmd_bao_verify(rest),
         "foundry-run" => cmd_foundry_run(rest),
         "resolve-spec" => cmd_resolve_spec(rest).await,
+        "export-store-bridge" => cmd_export_store_bridge(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

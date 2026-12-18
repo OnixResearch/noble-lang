@@ -23,9 +23,10 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::{
-    reject_duplicate_json_keys, AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId,
-    Blake3Hex32, BlobStorePort, BundleHash, CoreError, DocIndexEntry, DocIndexPort, ImplBundle,
-    SlotTablePort, SwapOutcome, VerifiedImplSlot, WorldStoreSyncEngine, MAX_BUNDLE_BYTES,
+    reject_duplicate_json_keys, AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort,
+    AuthorId, Blake3Hex32, BlobStorePort, BundleHash, ContractId, CoreError, DocIndexEntry,
+    DocIndexPort, ImplBundle, SlotTablePort, SpecId, SwapOutcome, VerifiedImplSlot,
+    WorldStoreSyncEngine, MAX_BUNDLE_BYTES,
 };
 use crate::disk_store::{
     gc_unreferenced_blobs, load_or_create_node_secret_key, DataDirLayout, DiskBlobStore,
@@ -71,6 +72,232 @@ pub const DEFAULT_PEER_QUOTA_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_PEER_QUOTA_WINDOW_SECS: u64 = 60;
 /// Default production maximum tracked peers in `PeerQuotaTracker`.
 pub const DEFAULT_PEER_QUOTA_MAX_TRACKED_PEERS: usize = MAX_TRACKED_PEER_RECORDS;
+/// Hard cap on pinned `(spec_id, contract_id, abi_id)` bindings per node.
+pub const MAX_SUBSCRIBED_SPEC_BINDINGS: usize = 4096;
+/// Fail-closed error code when an admitted/incoming bundle mismatches a pinned `(spec_id, contract_id, abi_id)` slot binding.
+pub const E_GOSSIP_SPEC_BINDING_MISMATCH: &str = "E_GOSSIP_SPEC_BINDING_MISMATCH";
+/// Fail-closed error code when two conflicting `(spec_id, contract_id)` bindings target the same `abi_id`.
+pub const E_GOSSIP_SPEC_BINDING_CONFLICT: &str = "E_GOSSIP_SPEC_BINDING_CONFLICT";
+
+/// Closed fail-closed mismatch reason when verifying a bundle or receipt against a pinned [`SubscribedSpecBinding`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecBindingMismatch {
+    AbiIdMismatch {
+        expected: AbiId,
+        actual: AbiId,
+    },
+    SpecIdMismatch {
+        abi_id: AbiId,
+        expected: SpecId,
+        actual: SpecId,
+    },
+    ContractIdMismatch {
+        abi_id: AbiId,
+        expected: ContractId,
+        actual: ContractId,
+    },
+}
+
+impl fmt::Display for SpecBindingMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AbiIdMismatch { expected, actual } => write!(
+                f,
+                "abi_id mismatch: expected {}, got {}",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+            Self::SpecIdMismatch {
+                abi_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "spec_id mismatch for abi_id {}: expected {}, got {}",
+                abi_id.to_hex(),
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+            Self::ContractIdMismatch {
+                abi_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "contract_id mismatch for abi_id {}: expected {}, got {}",
+                abi_id.to_hex(),
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpecBindingMismatch {}
+
+/// Pinned 3-layer caller identity `(spec_id, contract_id, abi_id)` bound to a subscribed
+/// gossip slot.
+///
+/// Whenever an `abi_id` has a [`SubscribedSpecBinding`], BOTH local `publish_and_gossip`
+/// admission and remote gossip intake enforce exact equality on `spec_id`, `contract_id`,
+/// and `abi_id` fail-closed, quarantining `(bundle_hash, abi_id)` on any mismatch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscribedSpecBinding {
+    pub spec_id: SpecId,
+    pub contract_id: ContractId,
+    pub abi_id: AbiId,
+}
+
+impl SubscribedSpecBinding {
+    #[must_use]
+    pub const fn new(spec_id: SpecId, contract_id: ContractId, abi_id: AbiId) -> Self {
+        Self {
+            spec_id,
+            contract_id,
+            abi_id,
+        }
+    }
+
+    pub fn parse_hex(spec_hex: &str, contract_hex: &str, abi_hex: &str) -> Result<Self, CoreError> {
+        Ok(Self {
+            spec_id: SpecId::parse_hex(spec_hex)?,
+            contract_id: ContractId::parse_hex(contract_hex)?,
+            abi_id: AbiId::parse_hex(abi_hex)?,
+        })
+    }
+
+    /// Parse a colon-separated triple `<spec_id>:<contract_id>:<abi_id>` (64 lowercase hex each).
+    pub fn parse_colon_triple(raw: &str) -> Result<Self, CoreError> {
+        let mut parts = raw.split(':');
+        let Some(spec_hex) = parts.next() else {
+            return Err(CoreError::InvalidDigest(
+                "expected <spec_id>:<contract_id>:<abi_id>".to_string(),
+            ));
+        };
+        let Some(contract_hex) = parts.next() else {
+            return Err(CoreError::InvalidDigest(
+                "expected <spec_id>:<contract_id>:<abi_id>".to_string(),
+            ));
+        };
+        let Some(abi_hex) = parts.next() else {
+            return Err(CoreError::InvalidDigest(
+                "expected <spec_id>:<contract_id>:<abi_id>".to_string(),
+            ));
+        };
+        if parts.next().is_some() {
+            return Err(CoreError::InvalidDigest(
+                "expected exactly 3 colon-separated digests <spec_id>:<contract_id>:<abi_id>"
+                    .to_string(),
+            ));
+        }
+        Self::parse_hex(spec_hex, contract_hex, abi_hex)
+    }
+
+    #[must_use]
+    pub const fn spec_id(&self) -> &SpecId {
+        &self.spec_id
+    }
+
+    #[must_use]
+    pub const fn contract_id(&self) -> &ContractId {
+        &self.contract_id
+    }
+
+    #[must_use]
+    pub const fn abi_id(&self) -> &AbiId {
+        &self.abi_id
+    }
+
+    /// Fail-closed check that `bundle`'s `(abi_id, spec_id, contract_id)` exactly match this pinned binding.
+    pub fn verify_bundle_identity(&self, bundle: &ImplBundle) -> Result<(), SpecBindingMismatch> {
+        let Self {
+            spec_id,
+            contract_id,
+            abi_id,
+        } = self;
+        if bundle.abi_id() != abi_id {
+            return Err(SpecBindingMismatch::AbiIdMismatch {
+                expected: abi_id.clone(),
+                actual: bundle.abi_id().clone(),
+            });
+        }
+        if bundle.spec_id() != spec_id {
+            return Err(SpecBindingMismatch::SpecIdMismatch {
+                abi_id: abi_id.clone(),
+                expected: spec_id.clone(),
+                actual: bundle.spec_id().clone(),
+            });
+        }
+        if bundle.contract_id() != contract_id {
+            return Err(SpecBindingMismatch::ContractIdMismatch {
+                abi_id: abi_id.clone(),
+                expected: contract_id.clone(),
+                actual: bundle.contract_id().clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fail-closed check that a verifier-minted `AdmissionReceipt`'s `(abi_id, spec_id, contract_id)`
+    /// exactly match this pinned binding.
+    pub fn verify_receipt_identity(
+        &self,
+        receipt: &AdmissionReceipt,
+    ) -> Result<(), SpecBindingMismatch> {
+        let Self {
+            spec_id,
+            contract_id,
+            abi_id,
+        } = self;
+        if receipt.abi_id() != abi_id {
+            return Err(SpecBindingMismatch::AbiIdMismatch {
+                expected: abi_id.clone(),
+                actual: receipt.abi_id().clone(),
+            });
+        }
+        if receipt.spec_id() != spec_id {
+            return Err(SpecBindingMismatch::SpecIdMismatch {
+                abi_id: abi_id.clone(),
+                expected: spec_id.clone(),
+                actual: receipt.spec_id().clone(),
+            });
+        }
+        if receipt.contract_id() != contract_id {
+            return Err(SpecBindingMismatch::ContractIdMismatch {
+                abi_id: abi_id.clone(),
+                expected: contract_id.clone(),
+                actual: receipt.contract_id().clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn insert_spec_binding(
+    table: &mut BTreeMap<AbiId, SubscribedSpecBinding>,
+    binding: SubscribedSpecBinding,
+) -> Result<(), CoreError> {
+    if let Some(existing) = table.get(&binding.abi_id) {
+        if existing == &binding {
+            return Ok(());
+        }
+        return Err(CoreError::Transport(format!(
+            "{E_GOSSIP_SPEC_BINDING_CONFLICT}: abi_id {} already pinned to (spec_id={}, contract_id={}), refusing conflicting binding (spec_id={}, contract_id={})",
+            binding.abi_id.to_hex(),
+            existing.spec_id.to_hex(),
+            existing.contract_id.to_hex(),
+            binding.spec_id.to_hex(),
+            binding.contract_id.to_hex(),
+        )));
+    }
+    if table.len() >= MAX_SUBSCRIBED_SPEC_BINDINGS {
+        return Err(CoreError::Transport(format!(
+            "{E_GOSSIP_SPEC_BINDING_CONFLICT}: pinned spec binding capacity ({MAX_SUBSCRIBED_SPEC_BINDINGS}) exceeded"
+        )));
+    }
+    table.insert(binding.abi_id.clone(), binding);
+    Ok(())
+}
 
 /// Per-peer DoS rate-limiting and byte-volume quota policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,12 +690,56 @@ pub struct GossipRoundReport {
 }
 
 /// Configuration for initializing a persistent `GossipMeshNode`.
+///
+/// For first-class pinned `(spec_id, contract_id, abi_id)` slot admission, call
+/// [`GossipMeshConfig::with_spec_bindings`] or construct [`PinnedGossipMeshConfig`]
+/// directly and pass it to [`GossipMeshNode::open_and_bind_pinned`].
 #[derive(Debug, Clone)]
 pub struct GossipMeshConfig {
     pub data_dir: PathBuf,
     pub subscribed_abis: Vec<AbiId>,
     pub seed_peers: Vec<EndpointAddr>,
     pub peer_exchange: PeerExchangePolicy,
+}
+
+impl GossipMeshConfig {
+    /// Attach explicit pinned `(spec_id, contract_id, abi_id)` slot bindings to this config.
+    #[must_use]
+    pub fn with_spec_bindings(
+        self,
+        subscribed_spec_bindings: Vec<SubscribedSpecBinding>,
+    ) -> PinnedGossipMeshConfig {
+        let Self {
+            data_dir,
+            subscribed_abis,
+            seed_peers,
+            peer_exchange,
+        } = self;
+        PinnedGossipMeshConfig {
+            data_dir,
+            subscribed_abis,
+            subscribed_spec_bindings,
+            seed_peers,
+            peer_exchange,
+        }
+    }
+}
+
+/// Configuration for initializing a persistent `GossipMeshNode` with mandatory pinned
+/// `(spec_id, contract_id, abi_id)` slot admission bindings.
+#[derive(Debug, Clone)]
+pub struct PinnedGossipMeshConfig {
+    pub data_dir: PathBuf,
+    pub subscribed_abis: Vec<AbiId>,
+    pub subscribed_spec_bindings: Vec<SubscribedSpecBinding>,
+    pub seed_peers: Vec<EndpointAddr>,
+    pub peer_exchange: PeerExchangePolicy,
+}
+
+impl From<GossipMeshConfig> for PinnedGossipMeshConfig {
+    fn from(config: GossipMeshConfig) -> Self {
+        config.with_spec_bindings(Vec::new())
+    }
 }
 
 type AnnounceDedupKey = (BundleHash, AbiId, u64, u64);
@@ -532,6 +803,7 @@ struct MeshInnerState {
     world_store_peer_quota: PeerQuotaTracker,
     learned_peers_by_sender: BoundedPeerMap<usize>,
     backoff_epoch: u64,
+    subscribed_spec_bindings: BTreeMap<AbiId, SubscribedSpecBinding>,
     engine: WorldStoreSyncEngine,
     slots: AtomicFsSlotTable,
     peer_exchange: PeerExchangePolicy,
@@ -642,8 +914,27 @@ impl GossipMeshNode {
         config: GossipMeshConfig,
         verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
-        Self::open_and_bind_with_quota(config, PeerQuotaPolicy::default_production(), verifier)
-            .await
+        Self::open_and_bind_pinned(
+            PinnedGossipMeshConfig::from(config),
+            PeerQuotaPolicy::default_production(),
+            verifier,
+        )
+        .await
+    }
+
+    /// Open `--data-dir` and bind a real `iroh::Endpoint` with mandatory pinned
+    /// `(spec_id, contract_id, abi_id)` slot bindings and the default production quota policy.
+    pub async fn open_and_bind_with_spec_bindings(
+        config: GossipMeshConfig,
+        subscribed_spec_bindings: Vec<SubscribedSpecBinding>,
+        verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
+    ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
+        Self::open_and_bind_pinned(
+            config.with_spec_bindings(subscribed_spec_bindings),
+            PeerQuotaPolicy::default_production(),
+            verifier,
+        )
+        .await
     }
 
     /// Open `--data-dir` and bind a real `iroh::Endpoint` with an explicit [`PeerQuotaPolicy`].
@@ -652,16 +943,36 @@ impl GossipMeshNode {
         quota_policy: PeerQuotaPolicy,
         verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
+        Self::open_and_bind_pinned(PinnedGossipMeshConfig::from(config), quota_policy, verifier)
+            .await
+    }
+
+    /// Open `--data-dir` and bind a real `iroh::Endpoint` with explicit [`PinnedGossipMeshConfig`]
+    /// and [`PeerQuotaPolicy`].
+    ///
+    /// Fails closed if `subscribed_spec_bindings` contains conflicting `(spec_id, contract_id)`
+    /// entries for the same `abi_id`, or if a recovered on-disk slot conflicts with a pinned binding.
+    pub async fn open_and_bind_pinned(
+        config: PinnedGossipMeshConfig,
+        quota_policy: PeerQuotaPolicy,
+        verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
+    ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
         let peer_quota = PeerQuotaTracker::new(quota_policy)
             .map_err(|err| CoreError::Transport(err.to_string()))?;
         let world_store_peer_quota = PeerQuotaTracker::new(PeerQuotaPolicy::default_production())
             .map_err(|err| CoreError::Transport(err.to_string()))?;
-        let GossipMeshConfig {
+        let PinnedGossipMeshConfig {
             data_dir,
             subscribed_abis,
+            subscribed_spec_bindings,
             seed_peers,
             peer_exchange,
         } = config;
+
+        let mut pinned_bindings: BTreeMap<AbiId, SubscribedSpecBinding> = BTreeMap::new();
+        for binding in subscribed_spec_bindings {
+            insert_spec_binding(&mut pinned_bindings, binding)?;
+        }
 
         let layout = DataDirLayout::open(data_dir)?;
         let secret_key = load_or_create_node_secret_key(&layout)?;
@@ -669,6 +980,23 @@ impl GossipMeshNode {
         let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf())?;
         let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf())?;
         let recovery = slots.recover_slot_dir()?;
+
+        for committed in &recovery.valid_committed_slots {
+            if let Some(binding) = pinned_bindings.get(&committed.abi_id) {
+                if committed.spec_id != binding.spec_id
+                    || committed.contract_id != binding.contract_id
+                {
+                    return Err(CoreError::Transport(format!(
+                        "{E_GOSSIP_SPEC_BINDING_MISMATCH}: recovered on-disk slot for abi_id {} has (spec_id={}, contract_id={}), expected pinned (spec_id={}, contract_id={})",
+                        committed.abi_id.to_hex(),
+                        committed.spec_id.to_hex(),
+                        committed.contract_id.to_hex(),
+                        binding.spec_id.to_hex(),
+                        binding.contract_id.to_hex(),
+                    )));
+                }
+            }
+        }
 
         let mut peer_book = DiskPeerBook::open(layout.peers_path().to_path_buf())?;
 
@@ -697,6 +1025,9 @@ impl GossipMeshNode {
         for abi in subscribed_abis {
             engine.subscribe(abi);
         }
+        for abi in pinned_bindings.keys() {
+            engine.subscribe(abi.clone());
+        }
 
         let state = Arc::new(Mutex::new(MeshInnerState {
             peer_book,
@@ -708,6 +1039,7 @@ impl GossipMeshNode {
             world_store_peer_quota,
             learned_peers_by_sender: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
             backoff_epoch: 0,
+            subscribed_spec_bindings: pinned_bindings,
             engine,
             slots,
             peer_exchange,
@@ -777,6 +1109,55 @@ impl GossipMeshNode {
             .lock()
             .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
         Ok(guard.slots.current_slot(abi_id))
+    }
+
+    /// Pin an explicit `(spec_id, contract_id, abi_id)` binding in runtime state and
+    /// subscribe `abi_id` on the local sync engine.
+    ///
+    /// Fails closed if a conflicting `(spec_id, contract_id)` is already pinned or committed
+    /// in memory for the same `abi_id`.
+    pub fn pin_spec_binding(&self, binding: SubscribedSpecBinding) -> Result<(), CoreError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+        if let Some(slot) = guard.slots.current_slot(&binding.abi_id) {
+            if slot.spec_id() != &binding.spec_id || slot.contract_id() != &binding.contract_id {
+                return Err(CoreError::Transport(format!(
+                    "{E_GOSSIP_SPEC_BINDING_CONFLICT}: active slot for abi_id {} has (spec_id={}, contract_id={}), cannot pin conflicting (spec_id={}, contract_id={})",
+                    binding.abi_id.to_hex(),
+                    slot.spec_id().to_hex(),
+                    slot.contract_id().to_hex(),
+                    binding.spec_id.to_hex(),
+                    binding.contract_id.to_hex(),
+                )));
+            }
+        }
+        let abi = binding.abi_id.clone();
+        insert_spec_binding(&mut guard.subscribed_spec_bindings, binding)?;
+        guard.engine.subscribe(abi);
+        Ok(())
+    }
+
+    /// Return all currently pinned `(spec_id, contract_id, abi_id)` bindings sorted by `abi_id`.
+    pub fn subscribed_spec_bindings(&self) -> Result<Vec<SubscribedSpecBinding>, CoreError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+        Ok(guard.subscribed_spec_bindings.values().cloned().collect())
+    }
+
+    /// Return the pinned `(spec_id, contract_id, abi_id)` binding for `abi_id`, if any.
+    pub fn spec_binding_for_abi(
+        &self,
+        abi_id: &AbiId,
+    ) -> Result<Option<SubscribedSpecBinding>, CoreError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+        Ok(guard.subscribed_spec_bindings.get(abi_id).cloned())
     }
 
     /// Return all recovered on-disk committed slots from `<data_dir>/slots/`.
@@ -926,6 +1307,11 @@ impl GossipMeshNode {
     /// Persist a self-consistent `ImplBundle` to disk and announce it to all known peers
     /// with `hop_ttl = MAX_GOSSIP_HOPS`.
     ///
+    /// If this node has a pinned [`SubscribedSpecBinding`] for `bundle.abi_id()`, BOTH
+    /// `bundle.spec_id()` and `bundle.contract_id()` MUST match fail-closed BEFORE the bundle
+    /// is persisted, admitted to the local slot, or gossiped. On mismatch, `(bundle_hash, abi_id)`
+    /// is quarantined immediately and the committed slot is untouched.
+    ///
     /// If this node is subscribed to `bundle.abi_id()`, it also verifies and commits locally
     /// through `AdmissionVerifierPort` -> `AtomicFsSlotTable`.
     pub async fn publish_and_gossip(
@@ -934,23 +1320,29 @@ impl GossipMeshNode {
         bundle: &ImplBundle,
     ) -> Result<BundleHash, CoreError> {
         let wire_bytes = bundle.to_wire_bytes()?;
-        let blob_hash = self.blobs.put_blob(&wire_bytes)?;
-        let entry = DocIndexEntry {
-            key: bundle.doc_key(),
-            author,
-            blob_hash: blob_hash.clone(),
-            claimed_len: wire_bytes.len() as u64,
-        };
-        self.docs.publish_entry(entry)?;
+        let blob_hash = BundleHash::of_bytes(&wire_bytes);
+        let quarantine_key = (blob_hash.clone(), bundle.abi_id().clone());
 
-        // If subscribed locally, verify across AdmissionVerifierPort before committing locally.
+        // Fail-closed pre-check against pinned `(spec_id, contract_id, abi_id)` binding
+        // BEFORE persisting to disk, admitting locally, or gossiping to peers.
         let is_subscribed = {
-            let guard = self
+            let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+            if let Some(binding) = guard.subscribed_spec_bindings.get(bundle.abi_id()) {
+                if let Err(mismatch) = binding.verify_bundle_identity(bundle) {
+                    guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+                    guard.quarantined.insert(quarantine_key);
+                    return Err(CoreError::Transport(format!(
+                        "{E_GOSSIP_SPEC_BINDING_MISMATCH}: {mismatch}"
+                    )));
+                }
+            }
             guard.engine.subscribed_abis().contains(bundle.abi_id())
         };
+
+        // If subscribed locally, verify across AdmissionVerifierPort before committing locally.
         if is_subscribed {
             let _verify_permit = tokio::time::timeout(
                 GOSSIP_RPC_TIMEOUT,
@@ -966,6 +1358,23 @@ impl GossipMeshNode {
                 .map_err(|e| CoreError::Verifier(format!("verifier task join error: {e}")))?;
             drop(_verify_permit);
             if let AdmissionVerdict::Verified(receipt) = verdict {
+                if receipt.spec_id() != bundle.spec_id()
+                    || receipt.contract_id() != bundle.contract_id()
+                    || receipt.abi_id() != bundle.abi_id()
+                    || receipt.artifact_blake3() != bundle.artifact_blake3()
+                    || receipt.bundle_blake3() != bundle.bundle_blake3()
+                {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+                    guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+                    guard.quarantined.insert(quarantine_key);
+                    return Err(CoreError::Transport(
+                        "local verifier receipt identity disagrees with published bundle (quarantined)"
+                            .to_string(),
+                    ));
+                }
                 let mut guard = self
                     .state
                     .lock()
@@ -974,21 +1383,34 @@ impl GossipMeshNode {
                     peer_book: _,
                     seen_announces: _,
                     in_flight_announces: _,
-                    quarantined: _,
+                    quarantined,
                     peer_strikes: _,
                     peer_quota: _,
                     world_store_peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
+                    subscribed_spec_bindings,
                     engine,
                     slots,
                     peer_exchange: _,
                     announces_received: _,
                     announces_forwarded: _,
-                    announces_quarantined: _,
+                    announces_quarantined,
                     announces_deduped: _,
                     slots_admitted_or_swapped,
                 } = &mut *guard;
+                if let Some(binding) = subscribed_spec_bindings.get(bundle.abi_id()) {
+                    if let Err(mismatch) = binding
+                        .verify_bundle_identity(bundle)
+                        .and_then(|()| binding.verify_receipt_identity(&receipt))
+                    {
+                        *announces_quarantined = announces_quarantined.saturating_add(1);
+                        quarantined.insert(quarantine_key);
+                        return Err(CoreError::Transport(format!(
+                            "{E_GOSSIP_SPEC_BINDING_MISMATCH}: {mismatch}"
+                        )));
+                    }
+                }
                 if let Ok(SwapOutcome::InstalledInitial { .. } | SwapOutcome::HotSwapped { .. }) =
                     engine.admit_verified_receipt(bundle.clone(), *receipt, slots)
                 {
@@ -997,8 +1419,17 @@ impl GossipMeshNode {
             }
         }
 
+        let stored_hash = self.blobs.put_blob(&wire_bytes)?;
+        let entry = DocIndexEntry {
+            key: bundle.doc_key(),
+            author,
+            blob_hash: stored_hash.clone(),
+            claimed_len: wire_bytes.len() as u64,
+        };
+        self.docs.publish_entry(entry)?;
+
         let dedup_key = (
-            blob_hash.clone(),
+            stored_hash.clone(),
             bundle.abi_id().clone(),
             bundle.claimed_step_bound(),
             bundle.claimed_stack_bytes(),
@@ -1016,7 +1447,7 @@ impl GossipMeshNode {
             origin_peer_id: self.endpoint.id().to_string(),
             abi_id: bundle.abi_id().to_hex(),
             artifact_blake3: bundle.artifact_blake3().to_hex(),
-            bundle_hash: blob_hash.to_hex(),
+            bundle_hash: stored_hash.to_hex(),
             step_bound: bundle.claimed_step_bound(),
             stack_bytes: bundle.claimed_stack_bytes(),
             hop_ttl: MAX_GOSSIP_HOPS,
@@ -1028,7 +1459,7 @@ impl GossipMeshNode {
             }
         }
 
-        Ok(blob_hash)
+        Ok(stored_hash)
     }
 
     /// Execute one periodic gossip maintenance round: advance strike-backoff epoch,
@@ -1071,12 +1502,24 @@ impl GossipMeshNode {
         }
 
         let current_peers = self.known_peers()?;
+        let pinned_bindings = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+            guard.subscribed_spec_bindings.clone()
+        };
         let entries = self.docs.list_all_entries()?;
         let mut bundles_reannounced = 0usize;
 
         for entry in entries.into_iter().take(MAX_GOSSIP_INV_ENTRIES) {
             if let Ok(raw) = self.blobs.get_blob(&entry.blob_hash, MAX_BUNDLE_BYTES) {
                 if let Ok(bundle) = ImplBundle::from_wire_bytes(&raw) {
+                    if let Some(binding) = pinned_bindings.get(bundle.abi_id()) {
+                        if binding.verify_bundle_identity(&bundle).is_err() {
+                            continue;
+                        }
+                    }
                     let announce = GossipWireMessage::GossipAnnounce {
                         origin_peer_id: self.endpoint.id().to_string(),
                         abi_id: bundle.abi_id().to_hex(),
@@ -1574,6 +2017,22 @@ impl GossipMeshNode {
             return Err("forged cost claim in gossip announce (rejected)".to_string());
         }
 
+        // 3b. Enforce pinned `(spec_id, contract_id, abi_id)` binding BEFORE invoking
+        //     verifier, persisting blob/docs, committing slot, or forwarding!
+        let pinned_binding_pre = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| "mesh state lock poisoned".to_string())?;
+            guard.subscribed_spec_bindings.get(&abi_id).cloned()
+        };
+        if let Some(binding) = pinned_binding_pre {
+            if let Err(mismatch) = binding.verify_bundle_identity(&bundle) {
+                self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
+                return Err(format!("{E_GOSSIP_SPEC_BINDING_MISMATCH}: {mismatch}"));
+            }
+        }
+
         // 4. Zero-trust verification across AdmissionVerifierPort (bounded concurrency semaphore).
         let _verify_permit = tokio::time::timeout(
             GOSSIP_RPC_TIMEOUT,
@@ -1605,8 +2064,10 @@ impl GossipMeshNode {
             }
         };
 
-        // Enforce strict proven step-bound & stack-bound checks with ZERO u64::MAX exemption!
-        if receipt.abi_id() != &abi_id
+        // Enforce strict 4-layer identity + proven step-bound & stack-bound checks with ZERO u64::MAX exemption!
+        if receipt.spec_id() != bundle.spec_id()
+            || receipt.contract_id() != bundle.contract_id()
+            || receipt.abi_id() != &abi_id
             || receipt.artifact_blake3() != &artifact_blake3
             || receipt.bundle_blake3() != bundle.bundle_blake3()
             || receipt.proven_step_bound_at_min() > step_bound
@@ -1614,6 +2075,25 @@ impl GossipMeshNode {
         {
             self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
             return Err("verifier receipt binding or proven bound mismatch (quarantined)".to_string());
+        }
+
+        // Re-check pinned `(spec_id, contract_id, abi_id)` against BOTH bundle and receipt
+        // before persisting blobs/docs (closes any race if `pin_spec_binding` ran concurrently).
+        let pinned_binding_post = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| "mesh state lock poisoned".to_string())?;
+            guard.subscribed_spec_bindings.get(&abi_id).cloned()
+        };
+        if let Some(binding) = pinned_binding_post {
+            if let Err(mismatch) = binding
+                .verify_bundle_identity(&bundle)
+                .and_then(|()| binding.verify_receipt_identity(&receipt))
+            {
+                self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
+                return Err(format!("{E_GOSSIP_SPEC_BINDING_MISMATCH}: {mismatch}"));
+            }
         }
 
         // 5. Verified! Persist blob + doc index entry so downstream hops can pull from us.
@@ -1644,6 +2124,17 @@ impl GossipMeshNode {
                 .state
                 .lock()
                 .map_err(|_| "mesh state lock poisoned".to_string())?;
+            if let Some(binding) = guard.subscribed_spec_bindings.get(&abi_id) {
+                if let Err(mismatch) = binding
+                    .verify_bundle_identity(&bundle)
+                    .and_then(|()| binding.verify_receipt_identity(&receipt))
+                {
+                    guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
+                    guard.record_peer_strike(sender_id);
+                    guard.quarantined.insert(quarantine_key);
+                    return Err(format!("{E_GOSSIP_SPEC_BINDING_MISMATCH}: {mismatch}"));
+                }
+            }
             guard.seen_announces.insert(dedup_key);
             if guard.engine.subscribed_abis().contains(&abi_id) {
                 let MeshInnerState {
@@ -1656,6 +2147,7 @@ impl GossipMeshNode {
                     world_store_peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
+                    subscribed_spec_bindings: _,
                     engine,
                     slots,
                     peer_exchange: _,
@@ -2569,6 +3061,460 @@ mod tests {
         honest_gossip.close().await;
         victim_task.abort();
         victim.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    fn build_bundle_with_identity(
+        spec_id: &SpecId,
+        contract_id: &ContractId,
+        abi_id: &AbiId,
+        step: u64,
+        stack: u64,
+        bytes: &[u8],
+        witness: &str,
+    ) -> ImplBundle {
+        use crate::core::{ImplBundleParams, IsaTarget};
+        ImplBundle::build(ImplBundleParams {
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            abi_id: abi_id.clone(),
+            isa_required: IsaTarget::X86_64Avx512,
+            claimed_step_bound: step,
+            claimed_stack_bytes: stack,
+            artifact_bytes: bytes.to_vec(),
+            witness_payload: witness.to_string(),
+        })
+        .expect("build bundle with identity")
+    }
+
+    #[test]
+    fn subscribed_spec_binding_unit_enforces_exact_three_layer_identity() {
+        let spec_ok = SpecId::from_digest(Blake3Hex32::of_bytes(b"unit-spec-ok"));
+        let spec_bad = SpecId::from_digest(Blake3Hex32::of_bytes(b"unit-spec-bad"));
+        let contract_ok = ContractId::from_digest(Blake3Hex32::of_bytes(b"unit-contract-ok"));
+        let contract_bad = ContractId::from_digest(Blake3Hex32::of_bytes(b"unit-contract-bad"));
+        let abi_ok = AbiId::from_digest(Blake3Hex32::of_bytes(b"unit-abi-ok"));
+        let abi_bad = AbiId::from_digest(Blake3Hex32::of_bytes(b"unit-abi-bad"));
+
+        let triple = format!(
+            "{}:{}:{}",
+            spec_ok.to_hex(),
+            contract_ok.to_hex(),
+            abi_ok.to_hex()
+        );
+        let binding =
+            SubscribedSpecBinding::parse_colon_triple(&triple).expect("valid colon triple");
+        assert_eq!(binding.spec_id(), &spec_ok);
+        assert_eq!(binding.contract_id(), &contract_ok);
+        assert_eq!(binding.abi_id(), &abi_ok);
+
+        assert!(SubscribedSpecBinding::parse_colon_triple("too:few").is_err());
+        assert!(SubscribedSpecBinding::parse_colon_triple(&format!("{triple}:extra")).is_err());
+
+        let honest = build_bundle_with_identity(
+            &spec_ok,
+            &contract_ok,
+            &abi_ok,
+            50,
+            64,
+            b"\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        let honest_receipt = mint_mesh_test_receipt(&honest, "honest");
+        assert_eq!(binding.verify_bundle_identity(&honest), Ok(()));
+        assert_eq!(binding.verify_receipt_identity(&honest_receipt), Ok(()));
+
+        let wrong_spec = build_bundle_with_identity(
+            &spec_bad,
+            &contract_ok,
+            &abi_ok,
+            10,
+            16,
+            b"\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        let wrong_spec_receipt = mint_mesh_test_receipt(&wrong_spec, "wrong-spec");
+        assert_eq!(
+            binding.verify_bundle_identity(&wrong_spec),
+            Err(SpecBindingMismatch::SpecIdMismatch {
+                abi_id: abi_ok.clone(),
+                expected: spec_ok.clone(),
+                actual: spec_bad.clone(),
+            })
+        );
+        assert_eq!(
+            binding.verify_receipt_identity(&wrong_spec_receipt),
+            Err(SpecBindingMismatch::SpecIdMismatch {
+                abi_id: abi_ok.clone(),
+                expected: spec_ok.clone(),
+                actual: spec_bad.clone(),
+            })
+        );
+
+        let wrong_contract = build_bundle_with_identity(
+            &spec_ok,
+            &contract_bad,
+            &abi_ok,
+            10,
+            16,
+            b"\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        let wrong_contract_receipt = mint_mesh_test_receipt(&wrong_contract, "wrong-contract");
+        assert_eq!(
+            binding.verify_bundle_identity(&wrong_contract),
+            Err(SpecBindingMismatch::ContractIdMismatch {
+                abi_id: abi_ok.clone(),
+                expected: contract_ok.clone(),
+                actual: contract_bad.clone(),
+            })
+        );
+        assert_eq!(
+            binding.verify_receipt_identity(&wrong_contract_receipt),
+            Err(SpecBindingMismatch::ContractIdMismatch {
+                abi_id: abi_ok.clone(),
+                expected: contract_ok.clone(),
+                actual: contract_bad.clone(),
+            })
+        );
+
+        let wrong_abi = build_bundle_with_identity(
+            &spec_ok,
+            &contract_ok,
+            &abi_bad,
+            10,
+            16,
+            b"\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        assert_eq!(
+            binding.verify_bundle_identity(&wrong_abi),
+            Err(SpecBindingMismatch::AbiIdMismatch {
+                expected: abi_ok.clone(),
+                actual: abi_bad,
+            })
+        );
+
+        let mut table = BTreeMap::new();
+        insert_spec_binding(&mut table, binding.clone()).expect("first insert");
+        insert_spec_binding(&mut table, binding.clone()).expect("idempotent re-insert");
+        let conflict = SubscribedSpecBinding::new(spec_bad, contract_ok, abi_ok);
+        let err = insert_spec_binding(&mut table, conflict).expect_err("conflict must fail closed");
+        assert!(err.to_string().contains(E_GOSSIP_SPEC_BINDING_CONFLICT));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_publish_and_gossip_rejects_and_quarantines_spoofed_spec_or_contract() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-local-pin-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+
+        let spec_ok = SpecId::from_digest(Blake3Hex32::of_bytes(b"local-pin-spec-ok"));
+        let spec_spoof = SpecId::from_digest(Blake3Hex32::of_bytes(b"local-pin-spec-spoof"));
+        let contract_ok = ContractId::from_digest(Blake3Hex32::of_bytes(b"local-pin-contract-ok"));
+        let contract_spoof =
+            ContractId::from_digest(Blake3Hex32::of_bytes(b"local-pin-contract-spoof"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"local-pin-abi"));
+        let binding = SubscribedSpecBinding::new(spec_ok.clone(), contract_ok.clone(), abi_id.clone());
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(AcceptTaggedVerifier);
+
+        // Conflicting startup bindings for the same abi_id must fail closed.
+        let conflict_binding =
+            SubscribedSpecBinding::new(spec_spoof.clone(), contract_ok.clone(), abi_id.clone());
+        let conflict_res = GossipMeshNode::open_and_bind_with_spec_bindings(
+            GossipMeshConfig {
+                data_dir: work.join("conflict"),
+                subscribed_abis: Vec::new(),
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            vec![binding.clone(), conflict_binding.clone()],
+            Arc::clone(&verifier),
+        )
+        .await;
+        assert!(
+            conflict_res.is_err(),
+            "conflicting spec bindings on startup must fail closed"
+        );
+
+        let (node, _) = GossipMeshNode::open_and_bind_with_spec_bindings(
+            GossipMeshConfig {
+                data_dir: work.join("node"),
+                subscribed_abis: Vec::new(),
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            vec![binding.clone()],
+            Arc::clone(&verifier),
+        )
+        .await
+        .expect("open pinned node");
+        assert_eq!(node.subscribed_spec_bindings().unwrap(), vec![binding.clone()]);
+
+        // 1. Honest bundle matching (spec_id, contract_id, abi_id) is admitted locally.
+        let honest = build_bundle_with_identity(
+            &spec_ok,
+            &contract_ok,
+            &abi_id,
+            100,
+            64,
+            b"\x48\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        node.publish_and_gossip(AuthorId::parse("honest").unwrap(), &honest)
+            .await
+            .expect("honest pinned bundle must admit");
+        let committed = node
+            .current_slot(&abi_id)
+            .unwrap()
+            .expect("honest slot committed");
+        assert_eq!(committed.artifact_blake3(), honest.artifact_blake3());
+
+        // 2. Spoofed spec_id with valid abi_id and strictly tighter bounds MUST fail closed + quarantine!
+        let spoof_spec = build_bundle_with_identity(
+            &spec_spoof,
+            &contract_ok,
+            &abi_id,
+            10,
+            16,
+            b"\xb8\x01\x00\x00\x00\xc3",
+            "HONEST_OK",
+        );
+        let spoof_spec_hash = BundleHash::of_bytes(&spoof_spec.to_wire_bytes().unwrap());
+        let err_spec = node
+            .publish_and_gossip(AuthorId::parse("attacker").unwrap(), &spoof_spec)
+            .await
+            .expect_err("spoofed spec_id must fail closed locally");
+        assert!(
+            err_spec.to_string().contains(E_GOSSIP_SPEC_BINDING_MISMATCH),
+            "unexpected error: {err_spec}"
+        );
+        assert!(node.is_quarantined(&spoof_spec_hash, &abi_id).unwrap());
+        assert!(!node.blobs().contains_blob(&spoof_spec_hash).unwrap());
+        assert_eq!(
+            node.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+            honest.artifact_blake3(),
+            "spoofed spec_id must NEVER overwrite committed slot"
+        );
+
+        // 3. Spoofed contract_id with valid abi_id + spec_id and tighter bounds MUST fail closed + quarantine!
+        let spoof_contract = build_bundle_with_identity(
+            &spec_ok,
+            &contract_spoof,
+            &abi_id,
+            5,
+            16,
+            b"\xb8\x02\x00\x00\x00\xc3",
+            "HONEST_OK",
+        );
+        let spoof_contract_hash = BundleHash::of_bytes(&spoof_contract.to_wire_bytes().unwrap());
+        let err_contract = node
+            .publish_and_gossip(AuthorId::parse("attacker").unwrap(), &spoof_contract)
+            .await
+            .expect_err("spoofed contract_id must fail closed locally");
+        assert!(
+            err_contract.to_string().contains(E_GOSSIP_SPEC_BINDING_MISMATCH),
+            "unexpected error: {err_contract}"
+        );
+        assert!(node.is_quarantined(&spoof_contract_hash, &abi_id).unwrap());
+        assert!(!node.blobs().contains_blob(&spoof_contract_hash).unwrap());
+        assert_eq!(
+            node.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+            honest.artifact_blake3(),
+            "spoofed contract_id must NEVER overwrite committed slot"
+        );
+
+        // 4. Attempting to re-pin conflicting spec at runtime fails closed.
+        let rebind_err = node
+            .pin_spec_binding(conflict_binding)
+            .expect_err("conflicting runtime pin must fail closed");
+        assert!(rebind_err.to_string().contains(E_GOSSIP_SPEC_BINDING_CONFLICT));
+
+        node.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_quic_gossip_rejects_quarantines_and_strikes_spoofed_spec_and_contract_ids() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-quic-pin-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+
+        let spec_ok = SpecId::from_digest(Blake3Hex32::of_bytes(b"quic-pin-spec-ok"));
+        let spec_spoof = SpecId::from_digest(Blake3Hex32::of_bytes(b"quic-pin-spec-spoof"));
+        let contract_ok = ContractId::from_digest(Blake3Hex32::of_bytes(b"quic-pin-contract-ok"));
+        let contract_spoof =
+            ContractId::from_digest(Blake3Hex32::of_bytes(b"quic-pin-contract-spoof"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"quic-pin-abi"));
+        let binding = SubscribedSpecBinding::new(spec_ok.clone(), contract_ok.clone(), abi_id.clone());
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(AcceptTaggedVerifier);
+
+        // Consumer B pins (spec_ok, contract_ok, abi_id).
+        let (peer_b, _) = GossipMeshNode::open_and_bind_with_spec_bindings(
+            GossipMeshConfig {
+                data_dir: work.join("peer-b"),
+                subscribed_abis: Vec::new(),
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            vec![binding],
+            Arc::clone(&verifier),
+        )
+        .await
+        .expect("bind peer B");
+        let b_task = peer_b.spawn_accept_loop();
+
+        // Publisher A is unpinned so it can act as an adversarial remote sender over real QUIC.
+        let (peer_a, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("peer-a"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![peer_b.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .expect("bind peer A");
+        let a_task = peer_a.spawn_accept_loop();
+
+        peer_a
+            .connect_and_hello(peer_b.endpoint_addr())
+            .await
+            .expect("A hello B");
+
+        // 1. Peer A gossips honest bundle -> Peer B admits and commits slot.
+        let honest_v1 = build_bundle_with_identity(
+            &spec_ok,
+            &contract_ok,
+            &abi_id,
+            120,
+            64,
+            b"\x31\xc0\xc3",
+            "HONEST_OK",
+        );
+        peer_a
+            .publish_and_gossip(AuthorId::parse("peer-a").unwrap(), &honest_v1)
+            .await
+            .expect("A publish honest v1");
+        let slot_after_v1 = peer_b
+            .current_slot(&abi_id)
+            .unwrap()
+            .expect("Peer B must commit honest v1");
+        assert_eq!(slot_after_v1.artifact_blake3(), honest_v1.artifact_blake3());
+        assert_eq!(peer_b.peer_strikes(&peer_a.endpoint_id()).unwrap(), 0);
+
+        // 2. Peer A sends matching-abi_id bundle with SPOOFED spec_id (and tighter bounds).
+        let spoof_spec = build_bundle_with_identity(
+            &spec_spoof,
+            &contract_ok,
+            &abi_id,
+            20,
+            16,
+            b"\xb8\xde\xad\x00\x00\xc3",
+            "HONEST_OK",
+        );
+        let spoof_spec_wire = spoof_spec.to_wire_bytes().unwrap();
+        let spoof_spec_hash = peer_a.blobs().put_blob(&spoof_spec_wire).unwrap();
+        let spoof_spec_announce = GossipWireMessage::GossipAnnounce {
+            origin_peer_id: peer_a.endpoint_id().to_string(),
+            abi_id: abi_id.to_hex(),
+            artifact_blake3: spoof_spec.artifact_blake3().to_hex(),
+            bundle_hash: spoof_spec_hash.to_hex(),
+            step_bound: 20,
+            stack_bytes: 16,
+            hop_ttl: MAX_GOSSIP_HOPS,
+        };
+        let err_spec =
+            send_gossip_message(peer_a.endpoint(), peer_b.endpoint_addr(), &spoof_spec_announce)
+                .await
+                .expect_err("Peer B must reject spoofed spec_id over live QUIC");
+        assert!(
+            err_spec.to_string().contains(E_GOSSIP_SPEC_BINDING_MISMATCH),
+            "expected {E_GOSSIP_SPEC_BINDING_MISMATCH}, got: {err_spec}"
+        );
+        assert!(peer_b.is_quarantined(&spoof_spec_hash, &abi_id).unwrap());
+        assert_eq!(peer_b.peer_strikes(&peer_a.endpoint_id()).unwrap(), 1);
+        assert!(!peer_b.blobs().contains_blob(&spoof_spec_hash).unwrap());
+        assert_eq!(
+            peer_b.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+            honest_v1.artifact_blake3(),
+            "committed slot must remain honest v1 after spoofed spec_id"
+        );
+
+        // 3. Peer A sends matching-abi_id + matching-spec_id bundle with SPOOFED contract_id.
+        let spoof_contract = build_bundle_with_identity(
+            &spec_ok,
+            &contract_spoof,
+            &abi_id,
+            15,
+            16,
+            b"\xb8\xbe\xef\x00\x00\xc3",
+            "HONEST_OK",
+        );
+        let spoof_contract_wire = spoof_contract.to_wire_bytes().unwrap();
+        let spoof_contract_hash = peer_a.blobs().put_blob(&spoof_contract_wire).unwrap();
+        let spoof_contract_announce = GossipWireMessage::GossipAnnounce {
+            origin_peer_id: peer_a.endpoint_id().to_string(),
+            abi_id: abi_id.to_hex(),
+            artifact_blake3: spoof_contract.artifact_blake3().to_hex(),
+            bundle_hash: spoof_contract_hash.to_hex(),
+            step_bound: 15,
+            stack_bytes: 16,
+            hop_ttl: MAX_GOSSIP_HOPS,
+        };
+        let err_contract = send_gossip_message(
+            peer_a.endpoint(),
+            peer_b.endpoint_addr(),
+            &spoof_contract_announce,
+        )
+        .await
+        .expect_err("Peer B must reject spoofed contract_id over live QUIC");
+        assert!(
+            err_contract
+                .to_string()
+                .contains(E_GOSSIP_SPEC_BINDING_MISMATCH),
+            "expected {E_GOSSIP_SPEC_BINDING_MISMATCH}, got: {err_contract}"
+        );
+        assert!(peer_b.is_quarantined(&spoof_contract_hash, &abi_id).unwrap());
+        assert_eq!(peer_b.peer_strikes(&peer_a.endpoint_id()).unwrap(), 2);
+        assert!(!peer_b.blobs().contains_blob(&spoof_contract_hash).unwrap());
+        assert_eq!(
+            peer_b.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+            honest_v1.artifact_blake3(),
+            "committed slot must remain honest v1 after spoofed contract_id"
+        );
+
+        // 4. Peer A sends a strictly tighter HONEST v2 matching all 3 layers -> Peer B hot-swaps!
+        let honest_v2 = build_bundle_with_identity(
+            &spec_ok,
+            &contract_ok,
+            &abi_id,
+            40,
+            32,
+            b"\x31\xc0\x90\xc3",
+            "HONEST_OK",
+        );
+        peer_a
+            .publish_and_gossip(AuthorId::parse("peer-a").unwrap(), &honest_v2)
+            .await
+            .expect("A publish honest v2");
+        let slot_after_v2 = peer_b
+            .current_slot(&abi_id)
+            .unwrap()
+            .expect("Peer B must hot-swap honest v2");
+        assert_eq!(slot_after_v2.artifact_blake3(), honest_v2.artifact_blake3());
+
+        a_task.abort();
+        b_task.abort();
+        peer_a.close().await;
+        peer_b.close().await;
         let _ = fs::remove_dir_all(&work);
     }
 }
