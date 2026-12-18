@@ -750,4 +750,56 @@ pub fn shadow_kernel(n: u64) -> i64 {
         assert!(resp.ok, "lexical shadowing kernel failed: {resp:?}");
         assert_eq!(resp.cases_passed, 2);
     }
+
+    #[test]
+    fn eval_json_rust_bang_is_bitwise_not_on_ints_and_logical_not_on_bool() {
+        let src = r#"
+/// @post ret >= 0
+/// @ct public(a, b) secret(flag)
+pub fn ct_select_bang(a: u64, b: u64, flag: u64) -> i64 {
+    let eq: u64 = (flag == 1u64) as u64;
+    let m: u64 = 0u64.wrapping_sub(eq);
+    let sel: u64 = (a & m) | (b & !m);
+    let inv_b: bool = !(a == b);
+    let _flag_u: u64 = inv_b as u64;
+    return sel as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("ct_select_bang".to_string()),
+            require_ct: true,
+            require_pre_count: 0,
+            require_post_count: 1,
+            max_nssa_stmts: None,
+            max_nssa_branches: Some(0),
+            max_eval_steps: None,
+            cases: vec![
+                // flag == 1 -> m = u64::MAX, !m = 0 -> selects a = 1234
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 1234 },
+                        EvalJsonArg::U64 { u64: 5678 },
+                        EvalJsonArg::U64 { u64: 1 },
+                    ],
+                    expected_ret: 1234,
+                    expected_bufs: vec![],
+                },
+                // flag == 0 -> m = 0, !m = u64::MAX -> selects b = 5678 (NOT 0!)
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 1234 },
+                        EvalJsonArg::U64 { u64: 5678 },
+                        EvalJsonArg::U64 { u64: 0 },
+                    ],
+                    expected_ret: 5678,
+                    expected_bufs: vec![],
+                },
+            ],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "Rust `!` bitwise-NOT @ct select failed: {resp:?}");
+        assert_eq!(resp.cases_passed, 2);
+        assert_eq!(resp.nssa_branch_count, 0);
+    }
 }

@@ -1102,6 +1102,15 @@ impl<'a> Interp<'a> {
                         Ok(Val::concrete(0u64.wrapping_sub(v.bits), RustType::I64))
                     }
                     UnaryOp::Not => Ok(Val::concrete(u64::from(v.bits == 0), RustType::Bool)),
+                    UnaryOp::RustNot => {
+                        if !v.untyped && v.ty == RustType::Bool {
+                            Ok(Val::concrete(u64::from(v.bits == 0), RustType::Bool))
+                        } else {
+                            let out_ty = if v.untyped { RustType::U64 } else { v.ty };
+                            let mask = out_ty.width_mask().unwrap_or(u64::MAX);
+                            Ok(Val::concrete((!v.bits) & mask, out_ty))
+                        }
+                    }
                     UnaryOp::BitNot => {
                         let out_ty = if v.untyped { RustType::U64 } else { v.ty };
                         let mask = out_ty.width_mask().unwrap_or(u64::MAX);

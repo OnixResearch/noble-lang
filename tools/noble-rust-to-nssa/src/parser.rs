@@ -647,7 +647,7 @@ impl Parser {
                 let span = self.bump().span;
                 let expr = self.parse_unary()?;
                 Ok(RustExpr::Unary {
-                    op: UnaryOp::Not,
+                    op: UnaryOp::RustNot,
                     expr: Box::new(expr),
                     span,
                 })

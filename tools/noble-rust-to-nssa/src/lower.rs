@@ -306,6 +306,35 @@ impl Lowerer {
                         self.emit(format!("{dst} = i64.eq {v}, {z}"));
                         Ok((dst, ExprType::Concrete(RustType::Bool)))
                     }
+                    UnaryOp::RustNot => match ety {
+                        ExprType::Concrete(RustType::Bool) => {
+                            let z = self.emit_const(0);
+                            let dst = self.fresh_tmp();
+                            self.emit(format!("{dst} = i64.eq {v}, {z}"));
+                            Ok((dst, ExprType::Concrete(RustType::Bool)))
+                        }
+                        ExprType::Concrete(RustType::U8)
+                        | ExprType::Concrete(RustType::U32)
+                        | ExprType::Concrete(RustType::U64)
+                        | ExprType::Concrete(RustType::I64)
+                        | ExprType::UntypedInt => {
+                            let out_ty = match ety {
+                                ExprType::Concrete(t) => t,
+                                ExprType::UntypedInt => RustType::U64,
+                            };
+                            let masked_v = self.emit_mask_for_type(v, out_ty);
+                            let mask_bits = out_ty.width_mask().unwrap_or(u64::MAX);
+                            let all_ones = self.emit_const(mask_bits);
+                            let dst = self.fresh_tmp();
+                            self.emit(format!("{dst} = i64.xor {masked_v}, {all_ones}"));
+                            Ok((dst, ExprType::Concrete(out_ty)))
+                        }
+                        ExprType::Concrete(other) => Err(TranspileError::with_span(
+                            "E_R2N_TYPE",
+                            *span,
+                            format!("unary `!` is unsupported on `{other:?}`"),
+                        )),
+                    },
                     UnaryOp::BitNot => {
                         let out_ty = match ety {
                             ExprType::Concrete(RustType::U8) => RustType::U8,

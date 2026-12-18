@@ -305,6 +305,8 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
+    /// Rust `!`: logical NOT on `bool`, bitwise NOT on integer types.
+    RustNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
