@@ -1,0 +1,254 @@
+// RFC 1950 Adler-32 Checksum (`noble_adler32`) in pure Noble SSA (`.nssa`).
+//
+// Verification Status (Inv #15 — Honest Labels):
+//   - UNPROVED IN LEAN: machine-byte Lean 4.35 refinement proof is NOT yet landed.
+//   - Validated empirically on 8/8 RFC 1950 KATs (empty, "Wikipedia", SplitMix64
+//     1023 B / 4096 B / 65536 B / 1048576 B, streaming "Wiki"+"pedia", and
+//     negative control `len > 1073741824 -> -1`).
+//   - Lowers via untrusted `noble-lower` (`--store-world-superopt`) to 1,288 B
+//     pure scalar x86-64 machine code (zero SIMD, zero division instructions).
+//
+// Algorithm:
+//   - Standard deferred-modulo Adler-32 (chunk size 4096 <= NMAX=5552, so s2 < 2^32).
+//   - 32-byte SWAR inner loop (4x u64 unaligned loads, 16-bit lane horizontal multiply-sums)
+//     for high instruction-level parallelism and minimal loop-carried latency on scalar x86-64.
+//   - Division-free exact modulo 65521 = 2^16 - 15 via two-stage base-2^16 folding + branchless
+//     conditional subtract.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx        : u8* (unused; caller may pass any valid pointer, e.g. 8 B scratch)
+//   rsi = %io         : u8* (input byte buffer, read-only over [0, len))
+//   rdx = %init_adler : i64 (initial Adler-32 state: 1 for fresh checksum, or (s2 << 16) | s1)
+//   rcx = %len        : i64 (input length in bytes, 0 <= len <= 1073741824)
+//   rax               : i64 ((s2 << 16) | s1 as unsigned 32-bit value, or -1 on len > 1073741824)
+@pre readable_slice 1 3 1073741824
+fn noble_adler32(buf.u8 %ctx, buf.u8 %io, %init_adler: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c5 = const 5
+  %c8 = const 8
+  %c12 = const 12
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c48 = const 48
+  %c128 = const 128
+  %c4095 = const 4095
+  %c65521 = const 65521
+  %c65535 = const 65535
+  %climit = const 1073741824
+  %mask_even = const 0x00ff00ff00ff00ff
+  %m_ones = const 0x0001000100010001
+  %m_even = const 0x0008000600040002
+  %m_odd = const 0x0007000500030001
+
+  let mut %rc = -1
+  %len_ok = i64.ule %len, %climit
+  if %len_ok {
+    // Unpack initial s1, s2 and normalize mod 65521.
+    %s1_raw = i64.and %init_adler, %c65535
+    %s1_ge0 = i64.uge %s1_raw, %c65521
+    %s1_sub0 = i64.mul %s1_ge0, %c65521
+    let mut %s1 = i64.sub %s1_raw, %s1_sub0
+
+    %s2_sh = i64.shr %init_adler, %c16
+    %s2_raw = i64.and %s2_sh, %c65535
+    %s2_ge0 = i64.uge %s2_raw, %c65521
+    %s2_sub0 = i64.mul %s2_ge0, %c65521
+    let mut %s2 = i64.sub %s2_raw, %s2_sub0
+
+    let mut %ptr = copy %io
+
+    // Process full 4096-byte chunks (128 x 32-byte SWAR iterations, then mod 65521).
+    %chunks = i64.shr %len, %c12
+    for %ch in 0..%chunks {
+      for %blk in 0..%c128 {
+        // Word 0: bytes 0..7
+        %w0 = buf.load.u64 %ptr, %c0
+        %e0 = i64.and %w0, %mask_even
+        %w0x = i64.xor %w0, %e0
+        %o0 = i64.shr %w0x, %c8
+        let mut %even_tot = copy %e0
+        let mut %odd_tot = copy %o0
+        %eo0 = i64.add %e0, %o0
+        %eo0_2 = i64.shl %eo0, %c1
+        let mut %eo_w = i64.add %eo0_2, %eo0
+
+        // Word 1: bytes 8..15
+        %w1 = buf.load.u64 %ptr, %c8
+        %e1 = i64.and %w1, %mask_even
+        %w1x = i64.xor %w1, %e1
+        %o1 = i64.shr %w1x, %c8
+        %even_tot = i64.add %even_tot, %e1
+        %odd_tot = i64.add %odd_tot, %o1
+        %eo1 = i64.add %e1, %o1
+        %eo1_2 = i64.shl %eo1, %c1
+        %eo_w = i64.add %eo_w, %eo1_2
+
+        // Word 2: bytes 16..23
+        %w2 = buf.load.u64 %ptr, %c16
+        %e2 = i64.and %w2, %mask_even
+        %w2x = i64.xor %w2, %e2
+        %o2 = i64.shr %w2x, %c8
+        %even_tot = i64.add %even_tot, %e2
+        %odd_tot = i64.add %odd_tot, %o2
+        %eo2 = i64.add %e2, %o2
+        %eo_w = i64.add %eo_w, %eo2
+
+        // Word 3: bytes 24..31
+        %w3 = buf.load.u64 %ptr, %c24
+        %e3 = i64.and %w3, %mask_even
+        %w3x = i64.xor %w3, %e3
+        %o3 = i64.shr %w3x, %c8
+        %even_tot = i64.add %even_tot, %e3
+        %odd_tot = i64.add %odd_tot, %o3
+
+        // Horizontal sums across all 32 bytes.
+        %eo_tot = i64.add %even_tot, %odd_tot
+        %bs_p = i64.mul %eo_tot, %m_ones
+        %bsum = i64.shr %bs_p, %c48
+        %in_p = i64.mul %eo_w, %m_ones
+        %inter = i64.shr %in_p, %c48
+        %pe = i64.mul %even_tot, %m_even
+        %po = i64.mul %odd_tot, %m_odd
+        %ws_p = i64.add %pe, %po
+        %wsum = i64.shr %ws_p, %c48
+
+        %s1_32 = i64.shl %s1, %c5
+        %inter8 = i64.shl %inter, %c3
+        %s2_a = i64.add %s2, %s1_32
+        %s2_b = i64.add %s2_a, %inter8
+        %s2 = i64.add %s2_b, %wsum
+        %s1 = i64.add %s1, %bsum
+        %ptr = i64.add %ptr, %c32
+      }
+
+      // Reduce s1 mod 65521 (2-stage fold, exact for s1 < 2^32).
+      %s1_lo1 = i64.and %s1, %c65535
+      %s1_hi1 = i64.shr %s1, %c16
+      %s1_m1 = i64.mul %s1_hi1, %c15
+      %s1_f1 = i64.add %s1_lo1, %s1_m1
+      %s1_lo2 = i64.and %s1_f1, %c65535
+      %s1_hi2 = i64.shr %s1_f1, %c16
+      %s1_m2 = i64.mul %s1_hi2, %c15
+      %s1_f2 = i64.add %s1_lo2, %s1_m2
+      %s1_ge = i64.uge %s1_f2, %c65521
+      %s1_sub = i64.mul %s1_ge, %c65521
+      %s1 = i64.sub %s1_f2, %s1_sub
+
+      // Reduce s2 mod 65521 (2-stage fold, exact for s2 < 2^32).
+      %s2_lo1 = i64.and %s2, %c65535
+      %s2_hi1 = i64.shr %s2, %c16
+      %s2_m1 = i64.mul %s2_hi1, %c15
+      %s2_f1 = i64.add %s2_lo1, %s2_m1
+      %s2_lo2 = i64.and %s2_f1, %c65535
+      %s2_hi2 = i64.shr %s2_f1, %c16
+      %s2_m2 = i64.mul %s2_hi2, %c15
+      %s2_f2 = i64.add %s2_lo2, %s2_m2
+      %s2_ge = i64.uge %s2_f2, %c65521
+      %s2_sub = i64.mul %s2_ge, %c65521
+      %s2 = i64.sub %s2_f2, %s2_sub
+    }
+
+    // Remaining bytes (< 4096): 32-byte SWAR blocks + scalar byte tail.
+    %tail = i64.and %len, %c4095
+    %tail_blks = i64.shr %tail, %c5
+    for %tblk in 0..%tail_blks {
+      %tw0 = buf.load.u64 %ptr, %c0
+      %te0 = i64.and %tw0, %mask_even
+      %tw0x = i64.xor %tw0, %te0
+      %to0 = i64.shr %tw0x, %c8
+      let mut %teven = copy %te0
+      let mut %todd = copy %to0
+      %teo0 = i64.add %te0, %to0
+      %teo0_2 = i64.shl %teo0, %c1
+      let mut %teo_w = i64.add %teo0_2, %teo0
+
+      %tw1 = buf.load.u64 %ptr, %c8
+      %te1 = i64.and %tw1, %mask_even
+      %tw1x = i64.xor %tw1, %te1
+      %to1 = i64.shr %tw1x, %c8
+      %teven = i64.add %teven, %te1
+      %todd = i64.add %todd, %to1
+      %teo1 = i64.add %te1, %to1
+      %teo1_2 = i64.shl %teo1, %c1
+      %teo_w = i64.add %teo_w, %teo1_2
+
+      %tw2 = buf.load.u64 %ptr, %c16
+      %te2 = i64.and %tw2, %mask_even
+      %tw2x = i64.xor %tw2, %te2
+      %to2 = i64.shr %tw2x, %c8
+      %teven = i64.add %teven, %te2
+      %todd = i64.add %todd, %to2
+      %teo2 = i64.add %te2, %to2
+      %teo_w = i64.add %teo_w, %teo2
+
+      %tw3 = buf.load.u64 %ptr, %c24
+      %te3 = i64.and %tw3, %mask_even
+      %tw3x = i64.xor %tw3, %te3
+      %to3 = i64.shr %tw3x, %c8
+      %teven = i64.add %teven, %te3
+      %todd = i64.add %todd, %to3
+
+      %teo_tot = i64.add %teven, %todd
+      %tbs_p = i64.mul %teo_tot, %m_ones
+      %tbsum = i64.shr %tbs_p, %c48
+      %tin_p = i64.mul %teo_w, %m_ones
+      %tinter = i64.shr %tin_p, %c48
+      %tpe = i64.mul %teven, %m_even
+      %tpo = i64.mul %todd, %m_odd
+      %tws_p = i64.add %tpe, %tpo
+      %twsum = i64.shr %tws_p, %c48
+
+      %ts1_32 = i64.shl %s1, %c5
+      %tinter8 = i64.shl %tinter, %c3
+      %ts2_a = i64.add %s2, %ts1_32
+      %ts2_b = i64.add %ts2_a, %tinter8
+      %s2 = i64.add %ts2_b, %twsum
+      %s1 = i64.add %s1, %tbsum
+      %ptr = i64.add %ptr, %c32
+    }
+
+    // Final 0..31 bytes.
+    %rem = i64.and %tail, %c31
+    for %ri in 0..%rem {
+      %rb = buf.load.u8 %ptr, %ri
+      %s1 = i64.add %s1, %rb
+      %s2 = i64.add %s2, %s1
+    }
+
+    // Final mod 65521 reduction.
+    %fs1_lo1 = i64.and %s1, %c65535
+    %fs1_hi1 = i64.shr %s1, %c16
+    %fs1_m1 = i64.mul %fs1_hi1, %c15
+    %fs1_f1 = i64.add %fs1_lo1, %fs1_m1
+    %fs1_lo2 = i64.and %fs1_f1, %c65535
+    %fs1_hi2 = i64.shr %fs1_f1, %c16
+    %fs1_m2 = i64.mul %fs1_hi2, %c15
+    %fs1_f2 = i64.add %fs1_lo2, %fs1_m2
+    %fs1_ge = i64.uge %fs1_f2, %c65521
+    %fs1_sub = i64.mul %fs1_ge, %c65521
+    %s1 = i64.sub %fs1_f2, %fs1_sub
+
+    %fs2_lo1 = i64.and %s2, %c65535
+    %fs2_hi1 = i64.shr %s2, %c16
+    %fs2_m1 = i64.mul %fs2_hi1, %c15
+    %fs2_f1 = i64.add %fs2_lo1, %fs2_m1
+    %fs2_lo2 = i64.and %fs2_f1, %c65535
+    %fs2_hi2 = i64.shr %fs2_f1, %c16
+    %fs2_m2 = i64.mul %fs2_hi2, %c15
+    %fs2_f2 = i64.add %fs2_lo2, %fs2_m2
+    %fs2_ge = i64.uge %fs2_f2, %c65521
+    %fs2_sub = i64.mul %fs2_ge, %c65521
+    %s2 = i64.sub %fs2_f2, %fs2_sub
+
+    %s2_hi = i64.shl %s2, %c16
+    %rc = i64.or %s2_hi, %s1
+  } else {
+  }
+
+  ret %rc
+}

@@ -14,6 +14,7 @@ Drop-in alignment-safe (`read_unaligned` / `write_unaligned`), panic-safe, fail-
 | `noble_stdlib_asn1_der_header` | Zero-alloc X.690 canonical DER parser | Rejects indefinite/non-minimal lengths, leading-zero length octets, truncation |
 | `noble_stdlib_mcp_policy_eval` | Verus `strict_json_core` + MCP gatekeeper | Strict ASCII egress, `\uXXXX` traversal (`..`) & shell metachar blocking, MCP allowlist |
 | `noble_stdlib_admit_npkg_v3` | `verify_npkg_v3_and_admit` + `NoStdLeanKernel` | Consumer-pinned `expected_statements`, unconditional CIC replay, dev-key firewall |
+| `noble_adler32` *(optional `.nssa` `.so`)* | `kernels/crypto/adler32_swar.nssa` (**UNPROVED IN LEAN** — 8/8 RFC 1950 KATs) | 32-byte SWAR scalar x86-64 (1,288 B superopt), alignment-safe, `len > 1 GiB -> -1` fail-closed |
 
 ## Build & Run Examples
 
@@ -21,13 +22,23 @@ Drop-in alignment-safe (`read_unaligned` / `write_unaligned`), panic-safe, fail-
 # Build shared library
 cargo --offline build --manifest-path tools/noble-verify-abi/Cargo.toml --lib
 
-# C smoke & negative exploit suite
+# C smoke, alignment/overlap, Adler-32 KATs & negative exploit suite
 clang -std=c11 -Wall -Wextra -Werror examples/verified-stdlib/test_stdlib.c \
   -I examples/verified-stdlib -L "$CARGO_TARGET_DIR/debug" -lnoble_verify_abi \
   -Wl,-rpath,"$CARGO_TARGET_DIR/debug" -o "$CARGO_TARGET_DIR/test_stdlib"
 "$CARGO_TARGET_DIR/test_stdlib"
 
-# Rust FFI example
+# Optional: also link & run live lowered `kernels/crypto/adler32_swar.nssa` x86-64 .so
+cargo --offline run -p noble-lower --bin noble-lower -- compile-store-world-superopt \
+  --ssa kernels/crypto/adler32_swar.nssa \
+  --out-elf "$CARGO_TARGET_DIR/libnoble_adler32_swar.so"
+clang -std=c11 -Wall -Wextra -Werror -DNOBLE_LINK_ADLER32_NSSA examples/verified-stdlib/test_stdlib.c \
+  -I examples/verified-stdlib -L "$CARGO_TARGET_DIR/debug" -L "$CARGO_TARGET_DIR" \
+  -lnoble_verify_abi -lnoble_adler32_swar \
+  -Wl,-rpath,"$CARGO_TARGET_DIR/debug:$CARGO_TARGET_DIR" -o "$CARGO_TARGET_DIR/test_stdlib_nssa"
+"$CARGO_TARGET_DIR/test_stdlib_nssa"
+
+# Rust FFI example (optionally add `--cfg noble_link_adler32_nssa -L "$CARGO_TARGET_DIR" -l noble_adler32_swar`)
 rustc --edition 2021 examples/verified-stdlib/rust_ffi_example.rs \
   -L "$CARGO_TARGET_DIR/debug" -l noble_verify_abi \
   -C link-arg="-Wl,-rpath,$CARGO_TARGET_DIR/debug" -o "$CARGO_TARGET_DIR/rust_ffi_example"

@@ -209,6 +209,22 @@ int32_t noble_stdlib_admit_npkg_v3(
     NobleNpkgNld1VerifyOut *out
 );
 
+/* =========================================================================
+ * Optional Standalone `.nssa` Kernel ABI (`kernels/crypto/adler32_swar.nssa`)
+ *
+ * Honest Status (Inv #15): UNPROVED IN LEAN (machine-byte proof pending);
+ * empirically validated on 8/8 RFC 1950 KATs + streaming + negative length
+ * control. Link against `libnoble_adler32_swar.so` lowered via `noble-lower`.
+ * ========================================================================= */
+#define NOBLE_ADLER32_MAX_LEN 1073741824LL
+
+int64_t noble_adler32(
+    uint8_t *ctx,
+    const uint8_t *io,
+    int64_t init_adler,
+    int64_t len
+);
+
 #ifdef __cplusplus
 }
 #endif

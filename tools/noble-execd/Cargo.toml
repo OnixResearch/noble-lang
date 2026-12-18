@@ -43,6 +43,11 @@ name = "execd_e2e"
 path = "tests/execd_e2e.rs"
 required-features = ["posix-host"]
 
+[[test]]
+name = "agent_eval_flagship_e2e"
+path = "tests/agent_eval_flagship_e2e.rs"
+required-features = ["posix-host"]
+
 [dependencies]
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
