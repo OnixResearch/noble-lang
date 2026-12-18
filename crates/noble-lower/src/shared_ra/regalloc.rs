@@ -82,6 +82,7 @@ pub fn allocate_registers(
 
     let mut assignments: BTreeMap<VReg, AssignedLoc> = BTreeMap::new();
     let mut unhandled: Vec<(u32, u32, VReg)> = Vec::new();
+    let mut hoistable_imm64_consts: BTreeMap<VReg, u64> = BTreeMap::new();
     let mut const_folded_vregs = 0usize;
     let mut dead_vregs = 0usize;
 
@@ -96,11 +97,17 @@ pub fn allocate_registers(
         };
 
         // Never fold entry args or return slot in CanonicalLinkedPcc; fold read-only constants in OptimizedLeaf.
+        // Exception: hot loop-used 64-bit constants that do not fit in `i32` (`movabs` on x86-64)
+        // compete for a physical register and gracefully fall back to `AssignedLoc::Const(val)` if evicted.
         if policy == RegAllocPolicy::OptimizedLeaf && !entry_set.contains(&vreg) {
             if let Some(&val) = liveness.single_def_consts.get(&vreg) {
-                assignments.insert(vreg, AssignedLoc::Const(val));
-                const_folded_vregs += 1;
-                continue;
+                if i32::try_from(val as i64).is_err() && iv.spill_weight >= 16 && !iv.is_empty() {
+                    hoistable_imm64_consts.insert(vreg, val);
+                } else {
+                    assignments.insert(vreg, AssignedLoc::Const(val));
+                    const_folded_vregs += 1;
+                    continue;
+                }
             }
         }
 
@@ -226,15 +233,28 @@ pub fn allocate_registers(
             .map(|(i, _)| i);
 
         let mut evicted = false;
+        let cur_is_hoist_const = hoistable_imm64_consts.contains_key(&cur_vreg);
         if let Some(v_idx) = best_victim_idx {
             let victim = active[v_idx];
             let victim_weight = liveness.intervals[&victim.vreg].spill_weight;
-            if victim_weight < cur_iv.spill_weight
-                || (victim_weight == cur_iv.spill_weight && victim.end > cur_end)
-            {
+            let victim_is_hoist_const = hoistable_imm64_consts.contains_key(&victim.vreg);
+            // Never let a hoisted 64-bit constant evict a real variable unless the constant is
+            // strictly hotter by >= 2x (prevents increasing spill frame pressure on real slots).
+            let allow_evict = if cur_is_hoist_const && !victim_is_hoist_const {
+                cur_iv.spill_weight >= victim_weight.saturating_mul(2) && cur_iv.spill_weight >= 64
+            } else {
+                victim_weight < cur_iv.spill_weight
+                    || (victim_weight == cur_iv.spill_weight && victim.end > cur_end)
+            };
+            if allow_evict {
                 active.swap_remove(v_idx);
                 reg_assigned.remove(&victim.vreg);
-                spilled.push(victim.vreg);
+                if let Some(&cval) = hoistable_imm64_consts.get(&victim.vreg) {
+                    assignments.insert(victim.vreg, AssignedLoc::Const(cval));
+                    const_folded_vregs += 1;
+                } else {
+                    spilled.push(victim.vreg);
+                }
 
                 reg_assigned.insert(cur_vreg, victim.reg);
                 active.push(ActiveEntry {
@@ -246,7 +266,12 @@ pub fn allocate_registers(
             }
         }
         if !evicted {
-            spilled.push(cur_vreg);
+            if let Some(&cval) = hoistable_imm64_consts.get(&cur_vreg) {
+                assignments.insert(cur_vreg, AssignedLoc::Const(cval));
+                const_folded_vregs += 1;
+            } else {
+                spilled.push(cur_vreg);
+            }
         }
     }
 

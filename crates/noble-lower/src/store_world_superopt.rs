@@ -31,7 +31,7 @@ use crate::store_world_locations::{
 use crate::store_world_regalloc::compile_store_world_regalloc;
 use crate::x86_typed::{
     AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp,
-    SpillDisp, SuperoptTypedInst, TypedAsmProgram, X86ExtEncodeError, Ymm,
+    SpillDisp, SuperoptTypedInst, TypedAsmItem, TypedAsmProgram, X86ExtEncodeError, Ymm,
 };
 
 /// Data-only schema identifier for untrusted superoptimizer witnesses.
@@ -98,6 +98,18 @@ pub struct SuperoptPassStats {
     pub avx2_add32_8x_loops: usize,
     pub avx2_copy32_loops: usize,
     pub avx2_instructions_emitted: usize,
+    #[serde(default)]
+    pub imm64_hoisted: usize,
+    #[serde(default)]
+    pub break_cmp_fused: usize,
+    #[serde(default)]
+    pub parallel_copy_blocks: usize,
+    #[serde(default)]
+    pub peephole_spills_elided: usize,
+    #[serde(default)]
+    pub peephole_moves_elided: usize,
+    #[serde(default)]
+    pub peephole_flags_elided: usize,
 }
 
 /// Optional output paths written by `noble-lower compile-store-world-superopt`.
@@ -291,7 +303,7 @@ struct LoopLabels {
 }
 
 /// Peephole-fused multi-statement pattern recognized in a flattened `StoreWorldStmt` sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FusedPeephole {
     /// 64-bit constant rotate left (`rol r64, k`, or `ror r64, 1` when `k == 63`).
     Rol64Imm {
@@ -315,8 +327,33 @@ enum FusedPeephole {
         dst: usize,
         consumed: usize,
     },
+    /// Fused `xor` + 32-bit constant rotate left (`rol32(lhs ^ rhs, k)`), zero-extending to 64 bits
+    /// (soundly gated by `known_u32` on both `lhs` and `rhs`). Eliminates intermediate xor temp spill.
+    XorRol32Imm {
+        lhs: usize,
+        rhs: usize,
+        shamt: u8,
+        dst: usize,
+        consumed: usize,
+    },
     /// 32-bit wrapping addition `(lhs + rhs) & 0xffffffff` -> 2–3 byte `add dst32, src32/imm`.
     Add32Wrap {
+        lhs: usize,
+        rhs: usize,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 32-bit 3-operand wrapping addition `((a + b) + c) & 0xffffffff` -> two 32-bit adds,
+    /// eliminating the intermediate sum temporary slot.
+    Add32Wrap3 {
+        a: usize,
+        b: usize,
+        c: usize,
+        dst: usize,
+        consumed: usize,
+    },
+    /// 32-bit wrapping subtraction `(lhs - rhs) & 0xffffffff` -> 2–3 byte `sub dst32, src32/imm`.
+    Sub32Wrap {
         lhs: usize,
         rhs: usize,
         dst: usize,
@@ -329,44 +366,70 @@ enum FusedPeephole {
         dst: usize,
         consumed: usize,
     },
+    /// 3-operand `lea dst, [a + b + disp]` fusing `t = add a, b; dst = add t, disp`.
+    AddAddImmLea {
+        a: usize,
+        b: usize,
+        disp: i32,
+        dst: usize,
+        consumed: usize,
+    },
+    /// Strength reduction `(x << 1) + x -> imul dst, x, 3`.
+    Shl1AddSelf {
+        src_x: usize,
+        dst: usize,
+        consumed: usize,
+    },
+    /// In-place parallel copy / permutation (`tmp_i = copy src_i; ...; dst_i = copy tmp_i`)
+    /// lowered via cycle decomposition with zero temporary stack slots.
+    ParallelCopyPerm {
+        moves: Vec<(usize, usize)>,
+        consumed: usize,
+    },
 }
 
 impl FusedPeephole {
-    const fn consumed(self) -> usize {
+    fn consumed(&self) -> usize {
         match self {
             Self::Rol64Imm { consumed, .. }
             | Self::Rol64Var { consumed, .. }
             | Self::Rol32Imm { consumed, .. }
+            | Self::XorRol32Imm { consumed, .. }
             | Self::Add32Wrap { consumed, .. }
-            | Self::Mul32ImmWrap { consumed, .. } => consumed,
+            | Self::Add32Wrap3 { consumed, .. }
+            | Self::Sub32Wrap { consumed, .. }
+            | Self::Mul32ImmWrap { consumed, .. }
+            | Self::AddAddImmLea { consumed, .. }
+            | Self::Shl1AddSelf { consumed, .. }
+            | Self::ParallelCopyPerm { consumed, .. } => *consumed,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Temporary slot consumption `(slot, writes_consumed, reads_consumed)` for a peephole match.
+#[derive(Clone, Debug)]
 struct PeepholeMatch {
     kind: FusedPeephole,
-    dead_temps: [usize; 3],
-    dead_temp_len: usize,
+    dead_temps: Vec<(usize, usize, usize)>,
 }
 
 impl PeepholeMatch {
     fn with_temps(kind: FusedPeephole, temps: &[usize]) -> Self {
-        let mut dead_temps = [0usize; 3];
-        let mut len = 0usize;
-        for &t in temps.iter().take(3) {
-            dead_temps[len] = t;
-            len += 1;
-        }
         Self {
             kind,
-            dead_temps,
-            dead_temp_len: len,
+            dead_temps: temps.iter().map(|&t| (t, 1, 1)).collect(),
         }
     }
 
-    fn temps(&self) -> &[usize] {
-        &self.dead_temps[..self.dead_temp_len]
+    fn with_temp_usage(kind: FusedPeephole, temps: Vec<(usize, usize, usize)>) -> Self {
+        Self {
+            kind,
+            dead_temps: temps,
+        }
+    }
+
+    fn temp_usages(&self) -> &[(usize, usize, usize)] {
+        &self.dead_temps
     }
 }
 
@@ -1110,22 +1173,108 @@ fn find_fused_conds(
     reads: &BTreeMap<usize, usize>,
     fused: &mut BTreeSet<usize>,
 ) {
+    let single_def_use = |s: usize| {
+        writes.get(&s).copied().unwrap_or(0) == 1 && reads.get(&s).copied().unwrap_or(0) == 1
+    };
     let mut seq = Vec::new();
     flatten_pairs(stmt, &mut seq);
-    for idx in 0..seq.len() {
-        if idx + 1 < seq.len() {
+    let mut idx = 0usize;
+    while idx < seq.len() {
+        // 4-stmt fused short-circuit:
+        //   d1 = cmp1(l1, r1); d2 = cmp2(l2, r2); comb = (or|and)(d1, d2); (break_if|ifnz)(comb)
+        if idx + 3 < seq.len() {
             if let (
-                StoreWorldStmt::BinOp { op, dst, .. },
-                StoreWorldStmt::IfNz { cond, .. },
-            ) = (seq[idx], seq[idx + 1])
+                StoreWorldStmt::BinOp {
+                    op: op1,
+                    dst: d1,
+                    lhs: _,
+                    rhs: _,
+                },
+                StoreWorldStmt::BinOp {
+                    op: op2,
+                    dst: d2,
+                    lhs: l2,
+                    rhs: r2,
+                },
+                StoreWorldStmt::BinOp {
+                    op: comb_op,
+                    dst: comb,
+                    lhs: cl,
+                    rhs: cr,
+                },
+                tail_stmt,
+            ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
             {
-                if is_cmp_op(*op)
-                    && *dst == *cond
-                    && writes.get(dst).copied().unwrap_or(0) == 1
-                    && reads.get(dst).copied().unwrap_or(0) == 1
-                {
-                    fused.insert(*dst);
+                let uses_d1_d2 = (*cl == *d1 && *cr == *d2) || (*cl == *d2 && *cr == *d1);
+                let base_ok = is_cmp_op(*op1)
+                    && is_cmp_op(*op2)
+                    && uses_d1_d2
+                    && *d1 != *d2
+                    && *d1 != *comb
+                    && *d2 != *comb
+                    && *d1 != *l2
+                    && *d1 != *r2
+                    && single_def_use(*d1)
+                    && single_def_use(*d2)
+                    && single_def_use(*comb);
+                if base_ok {
+                    match (comb_op, tail_stmt) {
+                        (ScalarBinOp::Bor, StoreWorldStmt::BreakIf { cond_slot })
+                            if *cond_slot == *comb =>
+                        {
+                            fused.insert(*d1);
+                            fused.insert(*d2);
+                            fused.insert(*comb);
+                            idx += 4;
+                            continue;
+                        }
+                        (
+                            ScalarBinOp::Band | ScalarBinOp::Bor,
+                            StoreWorldStmt::IfNz {
+                                cond,
+                                then_body,
+                                else_body,
+                            },
+                        ) if *cond == *comb => {
+                            fused.insert(*d1);
+                            fused.insert(*d2);
+                            fused.insert(*comb);
+                            find_fused_conds(then_body, writes, reads, fused);
+                            find_fused_conds(else_body, writes, reads, fused);
+                            idx += 4;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
+            }
+        }
+        // 2-stmt fused compare + branch / break_if:
+        if idx + 1 < seq.len() {
+            match (seq[idx], seq[idx + 1]) {
+                (
+                    StoreWorldStmt::BinOp { op, dst, .. },
+                    StoreWorldStmt::IfNz {
+                        cond,
+                        then_body,
+                        else_body,
+                    },
+                ) if is_cmp_op(*op) && *dst == *cond && single_def_use(*dst) => {
+                    fused.insert(*dst);
+                    find_fused_conds(then_body, writes, reads, fused);
+                    find_fused_conds(else_body, writes, reads, fused);
+                    idx += 2;
+                    continue;
+                }
+                (
+                    StoreWorldStmt::BinOp { op, dst, .. },
+                    StoreWorldStmt::BreakIf { cond_slot },
+                ) if is_cmp_op(*op) && *dst == *cond_slot && single_def_use(*dst) => {
+                    fused.insert(*dst);
+                    idx += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
         match seq[idx] {
@@ -1142,6 +1291,7 @@ fn find_fused_conds(
             }
             _ => {}
         }
+        idx += 1;
     }
 }
 
@@ -1584,6 +1734,208 @@ struct PeepholeCtx<'a> {
     eligible_temps: &'a BTreeSet<usize>,
 }
 
+/// Match any of the 3 canonical 32-bit masked constant rotate schemas starting at `seq[idx]`:
+/// - R3a: `t1 = shl x, k; t1m = and t1, 0xffffffff; t2 = shr x, 32-k; dst = or/xor t1m, t2`
+/// - R3b: `t2 = shr x, 32-k; t1 = shl x, k; t1m = and t1, 0xffffffff; dst = or/xor t1m, t2`
+/// - R3c: `t1 = shl/shr x, s1; t2 = shr/shl x, s2; t3 = or/xor t1, t2; dst = and t3, 0xffffffff`
+/// Returns `(src_x, shamt, dst, [temp0, temp1, temp2])`.
+fn match_rol32_imm_4(
+    seq: &[&StoreWorldStmt],
+    idx: usize,
+    ctx: &PeepholeCtx<'_>,
+    assumed_u32_slot: Option<usize>,
+) -> Option<(usize, u8, usize, [usize; 3])> {
+    if idx + 3 >= seq.len() {
+        return None;
+    }
+    let consts = ctx.consts;
+    let temp_ok = |s: usize| ctx.eligible_temps.contains(&s);
+    let is_u32 = |s: usize| {
+        assumed_u32_slot == Some(s)
+            || ctx.known_u32.contains(&s)
+            || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
+    };
+
+    // Variant R3a
+    if let (
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Shl,
+            dst: t1,
+            lhs: x1,
+            rhs: k_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Band,
+            dst: t1m,
+            lhs: m_lhs,
+            rhs: m_rhs,
+        },
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Shr,
+            dst: t2,
+            lhs: x2,
+            rhs: rk_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: comb_op,
+            dst,
+            lhs: c_lhs,
+            rhs: c_rhs,
+        },
+    ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+    {
+        if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+            && *x1 == *x2
+            && is_u32(*x1)
+            && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
+            && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
+            && *t1 != *x1
+            && *t1m != *x1
+            && *t2 != *x1
+            && *t1 != *t1m
+            && *t1 != *t2
+            && *t1m != *t2
+            && *dst != *t1
+            && *dst != *t1m
+            && *dst != *t2
+            && temp_ok(*t1)
+            && temp_ok(*t1m)
+            && temp_ok(*t2)
+        {
+            if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
+                let k = k_raw & 63;
+                let rk = rk_raw & 63;
+                if (1..=31).contains(&k) && k + rk == 32 {
+                    return Some((*x1, k as u8, *dst, [*t1, *t1m, *t2]));
+                }
+            }
+        }
+    }
+
+    // Variant R3b
+    if let (
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Shr,
+            dst: t2,
+            lhs: x2,
+            rhs: rk_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Shl,
+            dst: t1,
+            lhs: x1,
+            rhs: k_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Band,
+            dst: t1m,
+            lhs: m_lhs,
+            rhs: m_rhs,
+        },
+        StoreWorldStmt::BinOp {
+            op: comb_op,
+            dst,
+            lhs: c_lhs,
+            rhs: c_rhs,
+        },
+    ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+    {
+        if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+            && *x1 == *x2
+            && is_u32(*x1)
+            && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
+            && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
+            && *t1 != *x1
+            && *t1m != *x1
+            && *t2 != *x1
+            && *t1 != *t1m
+            && *t1 != *t2
+            && *t1m != *t2
+            && *dst != *t1
+            && *dst != *t1m
+            && *dst != *t2
+            && temp_ok(*t1)
+            && temp_ok(*t1m)
+            && temp_ok(*t2)
+        {
+            if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
+                let k = k_raw & 63;
+                let rk = rk_raw & 63;
+                if (1..=31).contains(&k) && k + rk == 32 {
+                    return Some((*x1, k as u8, *dst, [*t2, *t1, *t1m]));
+                }
+            }
+        }
+    }
+
+    // Variant R3c
+    if let (
+        StoreWorldStmt::BinOp {
+            op: op1,
+            dst: t1,
+            lhs: x1,
+            rhs: s1_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: op2,
+            dst: t2,
+            lhs: x2,
+            rhs: s2_slot,
+        },
+        StoreWorldStmt::BinOp {
+            op: comb_op,
+            dst: t3,
+            lhs: c_lhs,
+            rhs: c_rhs,
+        },
+        StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Band,
+            dst,
+            lhs: m_lhs,
+            rhs: m_rhs,
+        },
+    ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+    {
+        let shift_pair = match (*op1, *op2) {
+            (ScalarBinOp::Shl, ScalarBinOp::Shr) => Some((*s1_slot, *s2_slot)),
+            (ScalarBinOp::Shr, ScalarBinOp::Shl) => Some((*s2_slot, *s1_slot)),
+            _ => None,
+        };
+        if let Some((k_slot, rk_slot)) = shift_pair {
+            if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                && *x1 == *x2
+                && is_u32(*x1)
+                && ((*c_lhs == *t1 && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1))
+                && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t3)
+                && *t1 != *x1
+                && *t2 != *x1
+                && *t3 != *x1
+                && *t1 != *t2
+                && *t1 != *t3
+                && *t2 != *t3
+                && *dst != *t1
+                && *dst != *t2
+                && *dst != *t3
+                && temp_ok(*t1)
+                && temp_ok(*t2)
+                && temp_ok(*t3)
+            {
+                if let (Some(&k_raw), Some(&rk_raw)) =
+                    (consts.get(&k_slot), consts.get(&rk_slot))
+                {
+                    let k = k_raw & 63;
+                    let rk = rk_raw & 63;
+                    if (1..=31).contains(&k) && k + rk == 32 {
+                        return Some((*x1, k as u8, *dst, [*t1, *t2, *t3]));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Shared deterministic peephole matcher used identically by planning, liveness, and codegen.
 fn match_peephole_at(
     seq: &[&StoreWorldStmt],
@@ -1598,223 +1950,177 @@ fn match_peephole_at(
         known_u32.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
     };
 
-    // 1. 32-bit masked constant rotate (`rol r32, k` / `ror r32, 1`, 4 stmts):
-    if idx + 3 < seq.len() {
-        // Variant R3a:
-        //   t1  = shl x, k
-        //   t1m = and t1, 0xffffffff
-        //   t2  = shr x, (32 - k)
-        //   dst = or/xor t1m, t2
-        if let (
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Shl,
-                dst: t1,
-                lhs: x1,
-                rhs: k_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Band,
-                dst: t1m,
-                lhs: m_lhs,
-                rhs: m_rhs,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Shr,
-                dst: t2,
-                lhs: x2,
-                rhs: rk_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: comb_op,
-                dst,
-                lhs: c_lhs,
-                rhs: c_rhs,
-            },
-        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
-        {
-            if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
-                && *x1 == *x2
-                && is_u32(*x1)
-                && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
-                && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
-                && *t1 != *x1
-                && *t1m != *x1
-                && *t2 != *x1
-                && *t1 != *t1m
-                && *t1 != *t2
-                && *t1m != *t2
-                && *dst != *t1
-                && *dst != *t1m
-                && *dst != *t2
-                && temp_ok(*t1)
-                && temp_ok(*t1m)
-                && temp_ok(*t2)
-            {
-                if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
-                    let k = k_raw & 63;
-                    let rk = rk_raw & 63;
-                    if (1..=31).contains(&k) && k + rk == 32 {
-                        return Some(PeepholeMatch::with_temps(
-                            FusedPeephole::Rol32Imm {
-                                src_x: *x1,
-                                shamt: k as u8,
-                                dst: *dst,
-                                consumed: 4,
-                            },
-                            &[*t1, *t1m, *t2],
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Variant R3b:
-        //   t2  = shr x, (32 - k)
-        //   t1  = shl x, k
-        //   t1m = and t1, 0xffffffff
-        //   dst = or/xor t1m, t2
-        if let (
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Shr,
-                dst: t2,
-                lhs: x2,
-                rhs: rk_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Shl,
-                dst: t1,
-                lhs: x1,
-                rhs: k_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Band,
-                dst: t1m,
-                lhs: m_lhs,
-                rhs: m_rhs,
-            },
-            StoreWorldStmt::BinOp {
-                op: comb_op,
-                dst,
-                lhs: c_lhs,
-                rhs: c_rhs,
-            },
-        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
-        {
-            if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
-                && *x1 == *x2
-                && is_u32(*x1)
-                && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
-                && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
-                && *t1 != *x1
-                && *t1m != *x1
-                && *t2 != *x1
-                && *t1 != *t1m
-                && *t1 != *t2
-                && *t1m != *t2
-                && *dst != *t1
-                && *dst != *t1m
-                && *dst != *t2
-                && temp_ok(*t1)
-                && temp_ok(*t1m)
-                && temp_ok(*t2)
-            {
-                if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
-                    let k = k_raw & 63;
-                    let rk = rk_raw & 63;
-                    if (1..=31).contains(&k) && k + rk == 32 {
-                        return Some(PeepholeMatch::with_temps(
-                            FusedPeephole::Rol32Imm {
-                                src_x: *x1,
-                                shamt: k as u8,
-                                dst: *dst,
-                                consumed: 4,
-                            },
-                            &[*t2, *t1, *t1m],
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Variant R3c:
-        //   t1  = shl/shr x, s1
-        //   t2  = shr/shl x, s2
-        //   t3  = or/xor t1, t2
-        //   dst = and t3, 0xffffffff
-        if let (
-            StoreWorldStmt::BinOp {
-                op: op1,
-                dst: t1,
-                lhs: x1,
-                rhs: s1_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: op2,
-                dst: t2,
-                lhs: x2,
-                rhs: s2_slot,
-            },
-            StoreWorldStmt::BinOp {
-                op: comb_op,
-                dst: t3,
-                lhs: c_lhs,
-                rhs: c_rhs,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Band,
-                dst,
-                lhs: m_lhs,
-                rhs: m_rhs,
-            },
-        ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
-        {
-            let shift_pair = match (*op1, *op2) {
-                (ScalarBinOp::Shl, ScalarBinOp::Shr) => Some((*s1_slot, *s2_slot)),
-                (ScalarBinOp::Shr, ScalarBinOp::Shl) => Some((*s2_slot, *s1_slot)),
-                _ => None,
-            };
-            if let Some((k_slot, rk_slot)) = shift_pair {
-                if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
-                    && *x1 == *x2
-                    && is_u32(*x1)
-                    && ((*c_lhs == *t1 && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1))
-                    && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t3)
-                    && *t1 != *x1
-                    && *t2 != *x1
-                    && *t3 != *x1
-                    && *t1 != *t2
-                    && *t1 != *t3
-                    && *t2 != *t3
-                    && *dst != *t1
-                    && *dst != *t2
-                    && *dst != *t3
-                    && temp_ok(*t1)
-                    && temp_ok(*t2)
-                    && temp_ok(*t3)
-                {
-                    if let (Some(&k_raw), Some(&rk_raw)) =
-                        (consts.get(&k_slot), consts.get(&rk_slot))
+    // 0. Parallel copy / permutation block (`tmp_i = copy src_i; ...; dst_i = copy tmp_i`).
+    if let StoreWorldStmt::Copy {
+        dst: first_dst,
+        src: first_src,
+    } = seq[idx]
+    {
+        if temp_ok(*first_dst) && *first_dst != *first_src {
+            let mut first_map: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut first_srcs: BTreeSet<usize> = BTreeSet::new();
+            let mut k = 0usize;
+            while k < 32 && idx + k < seq.len() {
+                if let StoreWorldStmt::Copy { dst, src } = seq[idx + k] {
+                    if temp_ok(*dst)
+                        && *dst != *src
+                        && !first_map.contains_key(dst)
+                        && !first_map.contains_key(src)
+                        && !first_srcs.contains(dst)
                     {
-                        let k = k_raw & 63;
-                        let rk = rk_raw & 63;
-                        if (1..=31).contains(&k) && k + rk == 32 {
-                            return Some(PeepholeMatch::with_temps(
-                                FusedPeephole::Rol32Imm {
-                                    src_x: *x1,
-                                    shamt: k as u8,
-                                    dst: *dst,
-                                    consumed: 4,
-                                },
-                                &[*t1, *t2, *t3],
-                            ));
+                        first_map.insert(*dst, *src);
+                        first_srcs.insert(*src);
+                        k += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if k >= 1 && idx + 2 * k <= seq.len() {
+                let mut used_tmps: BTreeSet<usize> = BTreeSet::new();
+                let mut seen_dsts: BTreeSet<usize> = BTreeSet::new();
+                let mut moves: Vec<(usize, usize)> = Vec::with_capacity(k);
+                let mut ok = true;
+                for j in 0..k {
+                    if let StoreWorldStmt::Copy { dst, src } = seq[idx + k + j] {
+                        if let Some(&orig_src) = first_map.get(src) {
+                            if !first_map.contains_key(dst)
+                                && used_tmps.insert(*src)
+                                && seen_dsts.insert(*dst)
+                            {
+                                moves.push((*dst, orig_src));
+                                continue;
+                            }
                         }
+                    }
+                    ok = false;
+                    break;
+                }
+                if ok && used_tmps.len() == k {
+                    let temp_usages: Vec<(usize, usize, usize)> =
+                        first_map.keys().map(|&t| (t, 1, 1)).collect();
+                    return Some(PeepholeMatch::with_temp_usage(
+                        FusedPeephole::ParallelCopyPerm {
+                            moves,
+                            consumed: 2 * k,
+                        },
+                        temp_usages,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 1a. Fused `xor` + 32-bit masked constant rotate (`rol32(lhs ^ rhs, k)`, 5 stmts):
+    if idx + 4 < seq.len() {
+        if let StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Bxor,
+            dst: xor_d,
+            lhs,
+            rhs,
+        } = seq[idx]
+        {
+            if is_u32(*lhs)
+                && is_u32(*rhs)
+                && *xor_d != *lhs
+                && *xor_d != *rhs
+                && temp_ok(*xor_d)
+            {
+                if let Some((rot_x, shamt, dst, rtemps)) =
+                    match_rol32_imm_4(seq, idx + 1, ctx, Some(*xor_d))
+                {
+                    if rot_x == *xor_d
+                        && dst != *xor_d
+                        && !rtemps.contains(xor_d)
+                    {
+                        return Some(PeepholeMatch::with_temp_usage(
+                            FusedPeephole::XorRol32Imm {
+                                lhs: *lhs,
+                                rhs: *rhs,
+                                shamt,
+                                dst,
+                                consumed: 5,
+                            },
+                            vec![
+                                (*xor_d, 1, 2),
+                                (rtemps[0], 1, 1),
+                                (rtemps[1], 1, 1),
+                                (rtemps[2], 1, 1),
+                            ],
+                        ));
                     }
                 }
             }
         }
     }
 
-    // 2. 64-bit constant rotate (`rol r64, k` / `ror r64, 1`) and variable rotate (`rol r64, cl`), 3 stmts:
+    // 1b. 32-bit masked constant rotate (`rol r32, k` / `ror r32, 1`, 4 stmts):
+    if let Some((src_x, shamt, dst, rtemps)) = match_rol32_imm_4(seq, idx, ctx, None) {
+        return Some(PeepholeMatch::with_temps(
+            FusedPeephole::Rol32Imm {
+                src_x,
+                shamt,
+                dst,
+                consumed: 4,
+            },
+            &rtemps,
+        ));
+    }
+
+    // 2a. 3-operand 32-bit wrapping Add (`((a + b) + c) & 0xffffffff`, 3 stmts):
+    if idx + 2 < seq.len() {
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: t1,
+                lhs: a,
+                rhs: b,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: t2,
+                lhs: l2,
+                rhs: r2,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1], seq[idx + 2])
+        {
+            let third = if *l2 == *t1 && *r2 != *t1 {
+                Some(*r2)
+            } else if *r2 == *t1 && *l2 != *t1 {
+                Some(*l2)
+            } else {
+                None
+            };
+            if let Some(c) = third {
+                if match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t2)
+                    && *t1 != *t2
+                    && *t1 != *dst
+                    && *t2 != *dst
+                    && temp_ok(*t1)
+                    && temp_ok(*t2)
+                {
+                    return Some(PeepholeMatch::with_temps(
+                        FusedPeephole::Add32Wrap3 {
+                            a: *a,
+                            b: *b,
+                            c,
+                            dst: *dst,
+                            consumed: 3,
+                        },
+                        &[*t1, *t2],
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2b. 64-bit constant rotate (`rol r64, k` / `ror r64, 1`) and variable rotate (`rol r64, cl`), 3 stmts:
     if idx + 2 < seq.len() {
         if let (
             StoreWorldStmt::BinOp {
@@ -1902,7 +2208,12 @@ fn match_peephole_at(
         }
     }
 
-    // 3. 32-bit wrapping Add / Mul-by-const (`(lhs + rhs) & 0xffffffff` / `(x * c) & 0xffffffff`, 2 stmts):
+    // 3. 2-stmt peepholes:
+    //    - Add32Wrap (`(lhs + rhs) & 0xffffffff`)
+    //    - Sub32Wrap (`(lhs - rhs) & 0xffffffff`)
+    //    - Mul32ImmWrap (`(x * c) & 0xffffffff`)
+    //    - AddAddImmLea (`(a + b) + disp32 -> lea [a + b + disp32]`)
+    //    - Shl1AddSelf (`(x << 1) + x -> imul x, 3`)
     if idx + 1 < seq.len() {
         if let (
             StoreWorldStmt::BinOp {
@@ -1925,6 +2236,37 @@ fn match_peephole_at(
             {
                 return Some(PeepholeMatch::with_temps(
                     FusedPeephole::Add32Wrap {
+                        lhs: *lhs,
+                        rhs: *rhs,
+                        dst: *dst,
+                        consumed: 2,
+                    },
+                    &[*t],
+                ));
+            }
+        }
+
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Sub,
+                dst: t,
+                lhs,
+                rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) = (seq[idx], seq[idx + 1])
+        {
+            if match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t)
+                && *dst != *t
+                && temp_ok(*t)
+            {
+                return Some(PeepholeMatch::with_temps(
+                    FusedPeephole::Sub32Wrap {
                         lhs: *lhs,
                         rhs: *rhs,
                         dst: *dst,
@@ -1982,6 +2324,80 @@ fn match_peephole_at(
                 }
             }
         }
+
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: t,
+                lhs: a,
+                rhs: b,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) = (seq[idx], seq[idx + 1])
+        {
+            if *dst != *t
+                && temp_ok(*t)
+                && !consts.contains_key(a)
+                && !consts.contains_key(b)
+            {
+                let disp_opt = if *l2 == *t {
+                    consts.get(r2).copied().and_then(fits_i32)
+                } else if *r2 == *t {
+                    consts.get(l2).copied().and_then(fits_i32)
+                } else {
+                    None
+                };
+                if let Some(disp) = disp_opt {
+                    return Some(PeepholeMatch::with_temps(
+                        FusedPeephole::AddAddImmLea {
+                            a: *a,
+                            b: *b,
+                            disp,
+                            dst: *dst,
+                            consumed: 2,
+                        },
+                        &[*t],
+                    ));
+                }
+            }
+        }
+
+        if let (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: t,
+                lhs: x,
+                rhs: sh_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) = (seq[idx], seq[idx + 1])
+        {
+            if consts.get(sh_slot).copied() == Some(1)
+                && *t != *x
+                && *dst != *t
+                && temp_ok(*t)
+                && ((*l2 == *t && *r2 == *x) || (*l2 == *x && *r2 == *t))
+            {
+                return Some(PeepholeMatch::with_temps(
+                    FusedPeephole::Shl1AddSelf {
+                        src_x: *x,
+                        dst: *dst,
+                        consumed: 2,
+                    },
+                    &[*t],
+                ));
+            }
+        }
     }
 
     None
@@ -1990,7 +2406,7 @@ fn match_peephole_at(
 fn count_fused_peephole_temps(
     stmt: &StoreWorldStmt,
     ctx: &PeepholeCtx<'_>,
-    fused_counts: &mut BTreeMap<usize, usize>,
+    fused_counts: &mut BTreeMap<usize, (usize, usize)>,
 ) {
     let mut seq = Vec::new();
     flatten_pairs(stmt, &mut seq);
@@ -1998,8 +2414,10 @@ fn count_fused_peephole_temps(
     let mut i = 0usize;
     while i < seq.len() {
         if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, ctx) {
-            for &t in pm.temps() {
-                *fused_counts.entry(t).or_insert(0) += 1;
+            for &(t, w_used, r_used) in pm.temp_usages() {
+                let entry = fused_counts.entry(t).or_insert((0, 0));
+                entry.0 += w_used;
+                entry.1 += r_used;
                 sub64_defs.remove(&t);
             }
             let consumed = pm.kind.consumed();
@@ -2030,7 +2448,7 @@ fn count_fused_peephole_temps(
 
 /// Greatest-fixed-point resolution of peephole temporary slots: a slot `t` is dead (`SlotLoc::FusedTemp`)
 /// iff EVERY write and EVERY read of `t` across the entire function (including reused slot names across
-/// separate branches/blocks, e.g. Keccak absorb & squeeze phases!) belongs 1-to-1 to a matched peephole.
+/// separate branches/blocks, e.g. Keccak absorb & squeeze phases!) belongs 1-to-1 to matched peepholes.
 fn resolve_fused_peephole_temps(
     body: &StoreWorldStmt,
     consts: &BTreeMap<usize, u64>,
@@ -2047,7 +2465,7 @@ fn resolve_fused_peephole_temps(
     for s in arity..num_slots {
         let w = writes.get(&s).copied().unwrap_or(0);
         let r = reads.get(&s).copied().unwrap_or(0);
-        if w >= 1 && w == r && !consts.contains_key(&s) && !iter_slots.contains(&s) {
+        if w >= 1 && r >= w && !consts.contains_key(&s) && !iter_slots.contains(&s) {
             eligible.insert(s);
         }
     }
@@ -2061,10 +2479,10 @@ fn resolve_fused_peephole_temps(
         let mut counts = BTreeMap::new();
         count_fused_peephole_temps(body, &pctx, &mut counts);
         let mut changed = false;
-        for (&t, &cnt) in &counts {
+        for (&t, &(w_cnt, r_cnt)) in &counts {
             let w = writes.get(&t).copied().unwrap_or(0);
             let r = reads.get(&t).copied().unwrap_or(0);
-            if (cnt != w || cnt != r) && eligible.remove(&t) {
+            if (w_cnt != w || r_cnt != r) && eligible.remove(&t) {
                 changed = true;
             }
         }
@@ -2189,6 +2607,7 @@ struct LiveStats {
 
 struct LiveScanCtx<'a> {
     consts: &'a BTreeMap<usize, u64>,
+    hoistable_imm64: &'a BTreeMap<usize, u64>,
     known_u32: &'a BTreeSet<usize>,
     fused_temps: &'a BTreeSet<usize>,
     origins: &'a BTreeMap<usize, PtrOrigin>,
@@ -2275,19 +2694,23 @@ impl LiveStats {
         let mut i = 0usize;
         while i < seq.len() {
             if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, &pctx) {
-                for &t in pm.temps() {
+                for &(t, _, _) in pm.temp_usages() {
                     sub64_defs.remove(&t);
                 }
                 let p = self.pos;
                 self.pos += 1;
-                match pm.kind {
+                let touch_non_const = |this: &mut Self, slot: usize| {
+                    if !ctx.consts.contains_key(&slot) || ctx.hoistable_imm64.contains_key(&slot) {
+                        this.touch(slot, p, w);
+                    }
+                };
+                match &pm.kind {
                     FusedPeephole::Rol64Imm { src_x, dst, .. }
                     | FusedPeephole::Rol32Imm { src_x, dst, .. }
-                    | FusedPeephole::Mul32ImmWrap { src_x, dst, .. } => {
-                        if !ctx.consts.contains_key(&src_x) {
-                            self.touch(src_x, p, w);
-                        }
-                        self.touch(dst, p, w);
+                    | FusedPeephole::Mul32ImmWrap { src_x, dst, .. }
+                    | FusedPeephole::Shl1AddSelf { src_x, dst, .. } => {
+                        touch_non_const(self, *src_x);
+                        self.touch(*dst, p, w);
                     }
                     FusedPeephole::Rol64Var {
                         src_x,
@@ -2295,22 +2718,33 @@ impl LiveStats {
                         dst,
                         ..
                     } => {
-                        if !ctx.consts.contains_key(&src_x) {
-                            self.touch(src_x, p, w);
-                        }
-                        if !ctx.consts.contains_key(&rot_slot) {
-                            self.touch(rot_slot, p, w);
-                        }
-                        self.touch(dst, p, w);
+                        touch_non_const(self, *src_x);
+                        touch_non_const(self, *rot_slot);
+                        self.touch(*dst, p, w);
                     }
-                    FusedPeephole::Add32Wrap { lhs, rhs, dst, .. } => {
-                        if !ctx.consts.contains_key(&lhs) {
-                            self.touch(lhs, p, w);
+                    FusedPeephole::XorRol32Imm { lhs, rhs, dst, .. }
+                    | FusedPeephole::Add32Wrap { lhs, rhs, dst, .. }
+                    | FusedPeephole::Sub32Wrap { lhs, rhs, dst, .. } => {
+                        touch_non_const(self, *lhs);
+                        touch_non_const(self, *rhs);
+                        self.touch(*dst, p, w);
+                    }
+                    FusedPeephole::Add32Wrap3 { a, b, c, dst, .. } => {
+                        touch_non_const(self, *a);
+                        touch_non_const(self, *b);
+                        touch_non_const(self, *c);
+                        self.touch(*dst, p, w);
+                    }
+                    FusedPeephole::AddAddImmLea { a, b, dst, .. } => {
+                        touch_non_const(self, *a);
+                        touch_non_const(self, *b);
+                        self.touch(*dst, p, w);
+                    }
+                    FusedPeephole::ParallelCopyPerm { moves, .. } => {
+                        for &(dst, src) in moves {
+                            touch_non_const(self, src);
+                            self.touch(dst, p, w);
                         }
-                        if !ctx.consts.contains_key(&rhs) {
-                            self.touch(rhs, p, w);
-                        }
-                        self.touch(dst, p, w);
                     }
                 }
                 let consumed = pm.kind.consumed();
@@ -2336,10 +2770,11 @@ impl LiveStats {
         let w = 1u64 << (depth.min(6) * 3);
         let touch_use = |this: &mut Self, slot: usize, pos: usize| {
             if let Some(&(base_idx, _)) = ctx.folded_addr.get(&slot) {
-                if !ctx.consts.contains_key(&base_idx) {
+                if !ctx.consts.contains_key(&base_idx) || ctx.hoistable_imm64.contains_key(&base_idx)
+                {
                     this.touch(base_idx, pos, w);
                 }
-            } else if !ctx.consts.contains_key(&slot) {
+            } else if !ctx.consts.contains_key(&slot) || ctx.hoistable_imm64.contains_key(&slot) {
                 this.touch(slot, pos, w);
             }
         };
@@ -2358,7 +2793,7 @@ impl LiveStats {
             StoreWorldStmt::SetConst { dst, .. } => {
                 let p = self.pos;
                 self.pos += 1;
-                if !ctx.consts.contains_key(dst) {
+                if !ctx.consts.contains_key(dst) || ctx.hoistable_imm64.contains_key(dst) {
                     self.touch(*dst, p, w);
                 }
             }
@@ -2613,6 +3048,71 @@ fn intervals_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
+/// Collect top-level single-def 64-bit constants that cannot be encoded as x86-64 `imm32`
+/// (nor `0xffff_ffff` which folds to 2-byte `mov32ZextRR`), and therefore emit a 10-byte
+/// `movabs` at every use unless hoisted into a physical register.
+fn collect_hoistable_imm64_consts(
+    body: &StoreWorldStmt,
+    consts: &BTreeMap<usize, u64>,
+    reads: &BTreeMap<usize, usize>,
+) -> BTreeMap<usize, u64> {
+    fn collect_excluded(stmt: &StoreWorldStmt, excluded: &mut BTreeSet<usize>) {
+        match stmt {
+            StoreWorldStmt::Pair(a, b) => {
+                collect_excluded(a, excluded);
+                collect_excluded(b, excluded);
+            }
+            StoreWorldStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                excluded.insert(*cond);
+                collect_excluded(then_body, excluded);
+                collect_excluded(else_body, excluded);
+            }
+            StoreWorldStmt::ForLoop {
+                count_slot, body, ..
+            } => {
+                excluded.insert(*count_slot);
+                collect_excluded(body, excluded);
+            }
+            StoreWorldStmt::BreakIf { cond_slot } => {
+                excluded.insert(*cond_slot);
+            }
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl | ScalarBinOp::Shr,
+                rhs,
+                ..
+            } => {
+                excluded.insert(*rhs);
+            }
+            _ => {}
+        }
+    }
+
+    let mut excluded = BTreeSet::new();
+    collect_excluded(body, &mut excluded);
+
+    let mut seq = Vec::new();
+    flatten_pairs(body, &mut seq);
+
+    let mut out = BTreeMap::new();
+    for stmt in seq {
+        if let StoreWorldStmt::SetConst { dst, imm } = stmt {
+            if consts.get(dst).copied() == Some(*imm)
+                && fits_i32(*imm).is_none()
+                && *imm != 0xffff_ffff
+                && !excluded.contains(dst)
+                && reads.get(dst).copied().unwrap_or(0) >= 2
+            {
+                out.insert(*dst, *imm);
+            }
+        }
+    }
+    out
+}
+
 struct SuperoptPlan {
     slot_locs: Vec<SlotLoc>,
     saved_callee_regs: Vec<Gpr>,
@@ -2622,6 +3122,7 @@ struct SuperoptPlan {
     consts: BTreeMap<usize, u64>,
     known_u32: BTreeSet<usize>,
     fused_temps: BTreeSet<usize>,
+    imm64_hoisted: usize,
 }
 
 fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, CallError> {
@@ -2635,6 +3136,8 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
 
     let mut consts = BTreeMap::new();
     collect_scoped_single_def_consts(prog.body(), &writes, &reads, arity, &mut consts);
+
+    let hoistable_imm64 = collect_hoistable_imm64_consts(prog.body(), &consts, &reads);
 
     let known_u32 = collect_known_u32_slots(prog.body(), &consts, arity, num_slots);
 
@@ -2678,6 +3181,7 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     let mut scan_ord = 0usize;
     let scan_ctx = LiveScanCtx {
         consts: &consts,
+        hoistable_imm64: &hoistable_imm64,
         known_u32: &known_u32,
         fused_temps: &fused_temps,
         origins: &origins,
@@ -2714,9 +3218,19 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
         }
     }
 
-    // Collect live intervals for slots needing physical homes.
+    // Collect live intervals for slots needing physical homes (plus hot hoistable 64-bit constants).
     let mut active_slots: Vec<(usize, (usize, usize), u64)> = Vec::new();
     for (s, loc) in slot_locs.iter().enumerate() {
+        if hoistable_imm64.contains_key(&s) {
+            if let (Some(f), Some(l)) = (live.first[s], live.last[s]) {
+                if live.weight[s] >= 16 {
+                    // A 10-byte `movabs` per loop use costs ~1.5x a normal spill load;
+                    // hoist multi-use loop-hot 64-bit constants without displacing hotter loop state.
+                    active_slots.push((s, (f, l), live.weight[s].saturating_mul(3) / 2));
+                }
+            }
+            continue;
+        }
         if *loc != SlotLoc::Dead {
             continue;
         }
@@ -2736,6 +3250,7 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
 
     let mut reg_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); SUPEROPT_POOL.len()];
     let mut spill_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut imm64_hoisted = 0usize;
 
     // Allocate strictly by hot loop-weighted priority so cold entry args never displace hot
     // inner-loop limbs! Prefer `rdi` for arg0 and `rsi` for arg1 when free (zero prologue copy),
@@ -2746,6 +3261,7 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     const ARG1_POOL_ORDER: [usize; 11] = [1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10];
 
     for &(slot, iv, _) in &active_slots {
+        let is_hoist_const = hoistable_imm64.contains_key(&slot);
         let order = if slot == 0 && 0 < arity {
             &ARG0_POOL_ORDER
         } else if slot == 1 && 1 < arity {
@@ -2762,11 +3278,15 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
             {
                 slot_locs[slot] = SlotLoc::Reg(reg);
                 reg_intervals[reg_idx].push(iv);
+                if is_hoist_const {
+                    consts.remove(&slot);
+                    imm64_hoisted += 1;
+                }
                 placed = true;
                 break;
             }
         }
-        if !placed {
+        if !placed && !is_hoist_const {
             let mut spill_color = None;
             for (c_idx, c_ivs) in spill_intervals.iter_mut().enumerate() {
                 if !c_ivs.iter().any(|&other| intervals_overlap(iv, other)) {
@@ -2810,6 +3330,7 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
         consts,
         known_u32,
         fused_temps,
+        imm64_hoisted,
     })
 }
 
@@ -3574,7 +4095,7 @@ impl<'a> SuperoptEmitter<'a> {
         let lhs_loc = self.loc(lhs)?;
         let rhs_loc = self.loc(rhs)?;
 
-        // Superopt A.11: `x & 0xFFFFFFFF` -> 2–3 byte `mov dst32, src32`!
+        // Superopt A.11: `x & 0xFFFFFFFF` -> 2–3 byte `mov dst32, src32` (or 0 bytes if already known u32 in place)!
         if op == ScalarBinOp::Band {
             let other = if rhs_loc == SlotLoc::Const(0xffff_ffff) {
                 Some(lhs)
@@ -3584,6 +4105,10 @@ impl<'a> SuperoptEmitter<'a> {
                 None
             };
             if let Some(src_slot) = other {
+                if self.plan.known_u32.contains(&src_slot) && dst_loc == self.loc(src_slot)? {
+                    self.stats.mov32_zext_folded += 1;
+                    return Ok(());
+                }
                 let target = match dst_loc {
                     SlotLoc::Reg(dr) => dr,
                     _ => Gpr::Rax,
@@ -3636,6 +4161,20 @@ impl<'a> SuperoptEmitter<'a> {
             ScalarBinOp::Bxor => (AluOp::Bxor, true),
             _ => unreachable!(),
         };
+        let both_u32_bitwise = matches!(
+            op,
+            ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor
+        ) && (self.plan.known_u32.contains(&lhs)
+            || matches!(lhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff))
+            && (self.plan.known_u32.contains(&rhs)
+                || matches!(rhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff));
+        let emit_rr = |asm: &mut TypedAsmProgram<SuperoptTypedInst>, d: Gpr, s: Gpr| {
+            if both_u32_bitwise {
+                emit_alu32_rr(asm, alu_op, d, s);
+            } else {
+                emit_alu_rr(asm, alu_op, d, s);
+            }
+        };
 
         if let SlotLoc::Reg(dr) = dst_loc {
             if let SlotLoc::Const(c) = rhs_loc {
@@ -3663,17 +4202,17 @@ impl<'a> SuperoptEmitter<'a> {
             if let SlotLoc::Reg(rr) = rhs_loc {
                 if dr != rr {
                     self.load_slot_into(lhs, dr)?;
-                    emit_alu_rr(&mut self.asm, alu_op, dr, rr);
+                    emit_rr(&mut self.asm, dr, rr);
                     return Ok(());
                 } else if commutative {
                     let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
-                    emit_alu_rr(&mut self.asm, alu_op, dr, lr);
+                    emit_rr(&mut self.asm, dr, lr);
                     return Ok(());
                 }
             }
             if lhs_loc == SlotLoc::Reg(dr) {
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr(&mut self.asm, alu_op, dr, rr);
+                emit_rr(&mut self.asm, dr, rr);
                 return Ok(());
             }
         }
@@ -3702,7 +4241,7 @@ impl<'a> SuperoptEmitter<'a> {
             }
             _ => {
                 let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
-                emit_alu_rr(&mut self.asm, alu_op, Gpr::Rax, rr);
+                emit_rr(&mut self.asm, Gpr::Rax, rr);
             }
         }
         self.store_reg_to_slot(dst, Gpr::Rax)
@@ -3786,8 +4325,19 @@ impl<'a> SuperoptEmitter<'a> {
                     _ => Gpr::Rax,
                 };
                 if let SlotLoc::Const(c) = rhs_loc {
+                    let sh = (c & 63) as u8;
+                    if !is_shr && sh == 1 {
+                        if let (SlotLoc::Reg(dr), SlotLoc::Reg(lr)) = (dst_loc, self.loc(lhs)?) {
+                            if dr != lr {
+                                emit_lea(&mut self.asm, dr, lr, Some(lr), 0);
+                                self.stats.lea_folded += 1;
+                                self.stats.imm_shift_folded += 1;
+                                return Ok(());
+                            }
+                        }
+                    }
                     self.load_slot_into(lhs, target)?;
-                    emit_shift_imm(&mut self.asm, is_shr, target, (c & 63) as u8);
+                    emit_shift_imm(&mut self.asm, is_shr, target, sh);
                     self.stats.imm_shift_folded += 1;
                 } else {
                     self.load_slot_into(rhs, Gpr::Rcx)?;
@@ -4296,6 +4846,16 @@ impl<'a> SuperoptEmitter<'a> {
     }
 
     fn emit_peephole(&mut self, kind: FusedPeephole) -> Result<(), CallError> {
+        let is_non_mat = |loc: SlotLoc| {
+            matches!(
+                loc,
+                SlotLoc::Dead
+                    | SlotLoc::Const(_)
+                    | SlotLoc::FusedCond
+                    | SlotLoc::FusedTemp
+                    | SlotLoc::FoldedAddr { .. }
+            )
+        };
         match kind {
             FusedPeephole::Rol64Imm {
                 src_x,
@@ -4304,14 +4864,7 @@ impl<'a> SuperoptEmitter<'a> {
                 ..
             } => {
                 let dst_loc = self.loc(dst)?;
-                if matches!(
-                    dst_loc,
-                    SlotLoc::Dead
-                        | SlotLoc::Const(_)
-                        | SlotLoc::FusedCond
-                        | SlotLoc::FusedTemp
-                        | SlotLoc::FoldedAddr { .. }
-                ) {
+                if is_non_mat(dst_loc) {
                     return Ok(());
                 }
                 let target = match dst_loc {
@@ -4331,14 +4884,7 @@ impl<'a> SuperoptEmitter<'a> {
                 ..
             } => {
                 let dst_loc = self.loc(dst)?;
-                if matches!(
-                    dst_loc,
-                    SlotLoc::Dead
-                        | SlotLoc::Const(_)
-                        | SlotLoc::FusedCond
-                        | SlotLoc::FusedTemp
-                        | SlotLoc::FoldedAddr { .. }
-                ) {
+                if is_non_mat(dst_loc) {
                     return Ok(());
                 }
                 let target = match dst_loc {
@@ -4359,14 +4905,7 @@ impl<'a> SuperoptEmitter<'a> {
                 ..
             } => {
                 let dst_loc = self.loc(dst)?;
-                if matches!(
-                    dst_loc,
-                    SlotLoc::Dead
-                        | SlotLoc::Const(_)
-                        | SlotLoc::FusedCond
-                        | SlotLoc::FusedTemp
-                        | SlotLoc::FoldedAddr { .. }
-                ) {
+                if is_non_mat(dst_loc) {
                     return Ok(());
                 }
                 let target = match dst_loc {
@@ -4379,16 +4918,62 @@ impl<'a> SuperoptEmitter<'a> {
                 self.store_reg_to_slot(dst, target)
             }
 
+            FusedPeephole::XorRol32Imm {
+                lhs,
+                rhs,
+                shamt,
+                dst,
+                ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if is_non_mat(dst_loc) {
+                    return Ok(());
+                }
+                let lhs_loc = self.loc(lhs)?;
+                let rhs_loc = self.loc(rhs)?;
+                // Compute `target = (lhs ^ rhs) mod 2^32`, alias-safe when `dst` is in a reg.
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => {
+                        if rhs_loc == SlotLoc::Reg(dr) {
+                            let lr = self.materialize_in_reg(lhs, Gpr::Rax)?;
+                            emit_alu32_rr(&mut self.asm, AluOp::Bxor, dr, lr);
+                        } else if lhs_loc == SlotLoc::Reg(dr) {
+                            if let SlotLoc::Const(c) = rhs_loc {
+                                emit_alu32_ri(&mut self.asm, AluOp::Bxor, dr, (c as u32) as i32);
+                            } else {
+                                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                                emit_alu32_rr(&mut self.asm, AluOp::Bxor, dr, rr);
+                            }
+                        } else {
+                            self.load_slot_into(lhs, dr)?;
+                            if let SlotLoc::Const(c) = rhs_loc {
+                                emit_alu32_ri(&mut self.asm, AluOp::Bxor, dr, (c as u32) as i32);
+                            } else {
+                                let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                                emit_alu32_rr(&mut self.asm, AluOp::Bxor, dr, rr);
+                            }
+                        }
+                        dr
+                    }
+                    _ => {
+                        self.load_slot_into(lhs, Gpr::Rax)?;
+                        if let SlotLoc::Const(c) = rhs_loc {
+                            emit_alu32_ri(&mut self.asm, AluOp::Bxor, Gpr::Rax, (c as u32) as i32);
+                        } else {
+                            let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                            emit_alu32_rr(&mut self.asm, AluOp::Bxor, Gpr::Rax, rr);
+                        }
+                        Gpr::Rax
+                    }
+                };
+                emit_rol32_imm(&mut self.asm, target, shamt);
+                self.stats.rol32_fusions += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
             FusedPeephole::Add32Wrap { lhs, rhs, dst, .. } => {
                 let dst_loc = self.loc(dst)?;
-                if matches!(
-                    dst_loc,
-                    SlotLoc::Dead
-                        | SlotLoc::Const(_)
-                        | SlotLoc::FusedCond
-                        | SlotLoc::FusedTemp
-                        | SlotLoc::FoldedAddr { .. }
-                ) {
+                if is_non_mat(dst_loc) {
                     return Ok(());
                 }
                 let lhs_loc = self.loc(lhs)?;
@@ -4446,6 +5031,90 @@ impl<'a> SuperoptEmitter<'a> {
                 self.store_reg_to_slot(dst, target)
             }
 
+            FusedPeephole::Add32Wrap3 { a, b, c, dst, .. } => {
+                let dst_loc = self.loc(dst)?;
+                if is_non_mat(dst_loc) {
+                    return Ok(());
+                }
+                self.stats.alu32_wrap_folded += 1;
+                let a_loc = self.loc(a)?;
+                let b_loc = self.loc(b)?;
+                let c_loc = self.loc(c)?;
+
+                // Choose order so if any single operand already lives in `dr`, it goes first.
+                let (target, s0, s1, s2) = if let SlotLoc::Reg(dr) = dst_loc {
+                    let count_dr = usize::from(a_loc == SlotLoc::Reg(dr))
+                        + usize::from(b_loc == SlotLoc::Reg(dr))
+                        + usize::from(c_loc == SlotLoc::Reg(dr));
+                    if count_dr == 0 {
+                        (dr, a, b, c)
+                    } else if count_dr == 1 {
+                        if a_loc == SlotLoc::Reg(dr) {
+                            (dr, a, b, c)
+                        } else if b_loc == SlotLoc::Reg(dr) {
+                            (dr, b, a, c)
+                        } else {
+                            (dr, c, a, b)
+                        }
+                    } else {
+                        // Multiple operands alias `dr`; compute safely in `Gpr::Rax`.
+                        (Gpr::Rax, a, b, c)
+                    }
+                } else {
+                    (Gpr::Rax, a, b, c)
+                };
+
+                self.load_slot_into(s0, target)?;
+                for op_slot in [s1, s2] {
+                    match self.loc(op_slot)? {
+                        SlotLoc::Const(val) => {
+                            let imm32 = (val as u32) as i32;
+                            if imm32 == 0 {
+                                emit_mov32_zext_rr(&mut self.asm, target, target);
+                            } else {
+                                emit_alu32_ri(&mut self.asm, AluOp::Add, target, imm32);
+                                self.stats.imm_alu_folded += 1;
+                            }
+                        }
+                        _ => {
+                            let sr = self.materialize_in_reg(op_slot, Gpr::Rcx)?;
+                            emit_alu32_rr(&mut self.asm, AluOp::Add, target, sr);
+                        }
+                    }
+                }
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Sub32Wrap { lhs, rhs, dst, .. } => {
+                let dst_loc = self.loc(dst)?;
+                if is_non_mat(dst_loc) {
+                    return Ok(());
+                }
+                let lhs_loc = self.loc(lhs)?;
+                let rhs_loc = self.loc(rhs)?;
+                self.stats.alu32_wrap_folded += 1;
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) if rhs_loc != SlotLoc::Reg(dr) || lhs_loc == SlotLoc::Reg(dr) => {
+                        dr
+                    }
+                    _ => Gpr::Rax,
+                };
+                self.load_slot_into(lhs, target)?;
+                if let SlotLoc::Const(c) = rhs_loc {
+                    let imm32 = (c as u32) as i32;
+                    if imm32 == 0 {
+                        emit_mov32_zext_rr(&mut self.asm, target, target);
+                    } else {
+                        emit_alu32_ri(&mut self.asm, AluOp::Sub, target, imm32);
+                        self.stats.imm_alu_folded += 1;
+                    }
+                } else {
+                    let rr = self.materialize_in_reg(rhs, Gpr::Rcx)?;
+                    emit_alu32_rr(&mut self.asm, AluOp::Sub, target, rr);
+                }
+                self.store_reg_to_slot(dst, target)
+            }
+
             FusedPeephole::Mul32ImmWrap {
                 src_x,
                 imm32,
@@ -4453,14 +5122,7 @@ impl<'a> SuperoptEmitter<'a> {
                 ..
             } => {
                 let dst_loc = self.loc(dst)?;
-                if matches!(
-                    dst_loc,
-                    SlotLoc::Dead
-                        | SlotLoc::Const(_)
-                        | SlotLoc::FusedCond
-                        | SlotLoc::FusedTemp
-                        | SlotLoc::FoldedAddr { .. }
-                ) {
+                if is_non_mat(dst_loc) {
                     return Ok(());
                 }
                 let target = match dst_loc {
@@ -4473,6 +5135,108 @@ impl<'a> SuperoptEmitter<'a> {
                 self.stats.alu32_wrap_folded += 1;
                 self.store_reg_to_slot(dst, target)
             }
+
+            FusedPeephole::AddAddImmLea {
+                a, b, disp, dst, ..
+            } => {
+                let dst_loc = self.loc(dst)?;
+                if is_non_mat(dst_loc) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                let ar = self.materialize_in_reg(a, Gpr::Rax)?;
+                let br = self.materialize_in_reg(b, Gpr::Rcx)?;
+                emit_lea(&mut self.asm, target, ar, Some(br), disp);
+                self.stats.lea_folded += 1;
+                self.stats.imm_alu_folded += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::Shl1AddSelf { src_x, dst, .. } => {
+                let dst_loc = self.loc(dst)?;
+                if is_non_mat(dst_loc) {
+                    return Ok(());
+                }
+                let target = match dst_loc {
+                    SlotLoc::Reg(dr) => dr,
+                    _ => Gpr::Rax,
+                };
+                let sr = self.materialize_in_reg(src_x, Gpr::Rax)?;
+                emit_imul_rri(&mut self.asm, target, sr, 3);
+                self.stats.imm_mul_folded += 1;
+                self.store_reg_to_slot(dst, target)
+            }
+
+            FusedPeephole::ParallelCopyPerm { moves, .. } => {
+                let mut pending: Vec<(SlotLoc, SlotLoc)> = Vec::with_capacity(moves.len());
+                for (dst, src) in moves {
+                    let dl = self.loc(dst)?;
+                    if is_non_mat(dl) {
+                        continue;
+                    }
+                    let sl = self.loc(src)?;
+                    if dl != sl {
+                        pending.push((dl, sl));
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                self.stats.parallel_copy_blocks += 1;
+
+                // Cycle-safe parallel copy over physical locations (`Reg` / `Stack` / `Const`),
+                // using `Gpr::Rdx` (disjoint from `SUPEROPT_POOL`) as cycle-breaker and `Gpr::Rax`
+                // as stack-to-stack transfer scratch.
+                while !pending.is_empty() {
+                    if let Some(pos) = pending
+                        .iter()
+                        .position(|&(dl, _)| !pending.iter().any(|&(_, sl)| sl == dl))
+                    {
+                        let (dl, sl) = pending.remove(pos);
+                        self.emit_loc_move(dl, sl)?;
+                    } else {
+                        let (d0, s0) = pending.remove(0);
+                        self.emit_loc_move(SlotLoc::Reg(Gpr::Rdx), s0)?;
+                        for entry in &mut pending {
+                            if entry.1 == s0 {
+                                entry.1 = SlotLoc::Reg(Gpr::Rdx);
+                            }
+                        }
+                        pending.push((d0, SlotLoc::Reg(Gpr::Rdx)));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_loc_move(&mut self, dst: SlotLoc, src: SlotLoc) -> Result<(), CallError> {
+        if dst == src {
+            return Ok(());
+        }
+        match (dst, src) {
+            (SlotLoc::Reg(dr), SlotLoc::Reg(sr)) => {
+                emit_mov_rr(&mut self.asm, dr, sr);
+                Ok(())
+            }
+            (SlotLoc::Reg(dr), SlotLoc::Stack(off)) => emit_load_stack(&mut self.asm, dr, off),
+            (SlotLoc::Reg(dr), SlotLoc::Const(c)) => {
+                emit_mov_imm(&mut self.asm, dr, c, &mut self.stats);
+                Ok(())
+            }
+            (SlotLoc::Stack(off), SlotLoc::Reg(sr)) => emit_store_stack(&mut self.asm, off, sr),
+            (SlotLoc::Stack(d_off), SlotLoc::Stack(s_off)) => {
+                emit_load_stack(&mut self.asm, Gpr::Rax, s_off)?;
+                emit_store_stack(&mut self.asm, d_off, Gpr::Rax)
+            }
+            (SlotLoc::Stack(d_off), SlotLoc::Const(c)) => {
+                emit_mov_imm(&mut self.asm, Gpr::Rax, c, &mut self.stats);
+                emit_store_stack(&mut self.asm, d_off, Gpr::Rax)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -4488,11 +5252,11 @@ impl<'a> SuperoptEmitter<'a> {
         let mut i = 0usize;
         while i < seq.len() {
             if let Some(pm) = match_peephole_at(&seq, i, &sub64_defs, &pctx) {
-                for &t in pm.temps() {
+                for &(t, _, _) in pm.temp_usages() {
                     sub64_defs.remove(&t);
                 }
-                self.emit_peephole(pm.kind)?;
                 let consumed = pm.kind.consumed();
+                self.emit_peephole(pm.kind)?;
                 for s in &seq[i..(i + consumed)] {
                     update_sub64_defs_for_stmt(
                         s,
@@ -4504,17 +5268,188 @@ impl<'a> SuperoptEmitter<'a> {
                 i += consumed;
                 continue;
             }
-            if i + 1 < seq.len() {
+            // 4-stmt fused short-circuit:
+            //   d1 = cmp1(l1, r1); d2 = cmp2(l2, r2); comb = (or|and)(d1, d2); (break_if|ifnz)(comb)
+            if i + 3 < seq.len() {
                 if let (
-                    StoreWorldStmt::BinOp { op, dst, lhs, rhs },
-                    StoreWorldStmt::IfNz {
-                        cond,
-                        then_body,
-                        else_body,
+                    StoreWorldStmt::BinOp {
+                        op: op1,
+                        dst: d1,
+                        lhs: l1,
+                        rhs: r1,
                     },
-                ) = (seq[i], seq[i + 1])
+                    StoreWorldStmt::BinOp {
+                        op: op2,
+                        dst: d2,
+                        lhs: l2,
+                        rhs: r2,
+                    },
+                    StoreWorldStmt::BinOp {
+                        op: comb_op,
+                        dst: comb,
+                        lhs: cl,
+                        rhs: cr,
+                    },
+                    tail_stmt,
+                ) = (seq[i], seq[i + 1], seq[i + 2], seq[i + 3])
                 {
-                    if is_cmp_op(*op) && *dst == *cond && self.loc(*dst)? == SlotLoc::FusedCond {
+                    let uses_d1_d2 = (*cl == *d1 && *cr == *d2) || (*cl == *d2 && *cr == *d1);
+                    if is_cmp_op(*op1)
+                        && is_cmp_op(*op2)
+                        && uses_d1_d2
+                        && self.loc(*d1)? == SlotLoc::FusedCond
+                        && self.loc(*d2)? == SlotLoc::FusedCond
+                        && self.loc(*comb)? == SlotLoc::FusedCond
+                    {
+                        match (comb_op, tail_stmt) {
+                            (ScalarBinOp::Bor, StoreWorldStmt::BreakIf { cond_slot })
+                                if *cond_slot == *comb =>
+                            {
+                                let exit = self.loop_exit.ok_or_else(|| {
+                                    CallError::new(
+                                        "E_SW_BREAK_OUTSIDE_LOOP",
+                                        "break_if emitted outside any enclosing `for` loop",
+                                    )
+                                })?;
+                                let sw1 = self.emit_cmp_slots_maybe_swap(*l1, *r1)?;
+                                self.asm.jcc(cmp_jcc_swapped(*op1, sw1, true), exit);
+                                let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                self.asm.jcc(cmp_jcc_swapped(*op2, sw2, true), exit);
+                                self.stats.break_cmp_fused += 1;
+                                for s in &seq[i..(i + 4)] {
+                                    update_sub64_defs_for_stmt(
+                                        s,
+                                        &mut sub64_defs,
+                                        &self.plan.consts,
+                                        &self.plan.fused_temps,
+                                    );
+                                }
+                                i += 4;
+                                continue;
+                            }
+                            (
+                                ScalarBinOp::Band,
+                                StoreWorldStmt::IfNz {
+                                    cond,
+                                    then_body,
+                                    else_body,
+                                },
+                            ) if *cond == *comb => {
+                                let then_empty = self.is_effectively_nop(then_body);
+                                let else_empty = self.is_effectively_nop(else_body);
+                                if !(then_empty && else_empty) {
+                                    let sw1 = self.emit_cmp_slots_maybe_swap(*l1, *r1)?;
+                                    let j1_false = cmp_jcc_swapped(*op1, sw1, false);
+                                    if else_empty {
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_false, end_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), end_lbl);
+                                        self.emit_stmt(then_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    } else if then_empty {
+                                        let else_lbl = self.asm.new_label();
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_false, else_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, true), end_lbl);
+                                        self.asm.bind_label(else_lbl);
+                                        self.emit_stmt(else_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    } else {
+                                        let else_lbl = self.asm.new_label();
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_false, else_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), else_lbl);
+                                        self.emit_stmt(then_body)?;
+                                        self.asm.jmp(end_lbl);
+                                        self.asm.bind_label(else_lbl);
+                                        self.emit_stmt(else_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    }
+                                }
+                                for s in &seq[i..(i + 4)] {
+                                    update_sub64_defs_for_stmt(
+                                        s,
+                                        &mut sub64_defs,
+                                        &self.plan.consts,
+                                        &self.plan.fused_temps,
+                                    );
+                                }
+                                i += 4;
+                                continue;
+                            }
+                            (
+                                ScalarBinOp::Bor,
+                                StoreWorldStmt::IfNz {
+                                    cond,
+                                    then_body,
+                                    else_body,
+                                },
+                            ) if *cond == *comb => {
+                                let then_empty = self.is_effectively_nop(then_body);
+                                let else_empty = self.is_effectively_nop(else_body);
+                                if !(then_empty && else_empty) {
+                                    let sw1 = self.emit_cmp_slots_maybe_swap(*l1, *r1)?;
+                                    let j1_true = cmp_jcc_swapped(*op1, sw1, true);
+                                    if else_empty {
+                                        let then_lbl = self.asm.new_label();
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_true, then_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), end_lbl);
+                                        self.asm.bind_label(then_lbl);
+                                        self.emit_stmt(then_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    } else if then_empty {
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_true, end_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, true), end_lbl);
+                                        self.emit_stmt(else_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    } else {
+                                        let then_lbl = self.asm.new_label();
+                                        let else_lbl = self.asm.new_label();
+                                        let end_lbl = self.asm.new_label();
+                                        self.asm.jcc(j1_true, then_lbl);
+                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
+                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), else_lbl);
+                                        self.asm.bind_label(then_lbl);
+                                        self.emit_stmt(then_body)?;
+                                        self.asm.jmp(end_lbl);
+                                        self.asm.bind_label(else_lbl);
+                                        self.emit_stmt(else_body)?;
+                                        self.asm.bind_label(end_lbl);
+                                    }
+                                }
+                                for s in &seq[i..(i + 4)] {
+                                    update_sub64_defs_for_stmt(
+                                        s,
+                                        &mut sub64_defs,
+                                        &self.plan.consts,
+                                        &self.plan.fused_temps,
+                                    );
+                                }
+                                i += 4;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if i + 1 < seq.len() {
+                match (seq[i], seq[i + 1]) {
+                    (
+                        StoreWorldStmt::BinOp { op, dst, lhs, rhs },
+                        StoreWorldStmt::IfNz {
+                            cond,
+                            then_body,
+                            else_body,
+                        },
+                    ) if is_cmp_op(*op) && *dst == *cond && self.loc(*dst)? == SlotLoc::FusedCond => {
                         if !(self.is_effectively_nop(then_body)
                             && self.is_effectively_nop(else_body))
                         {
@@ -4541,6 +5476,38 @@ impl<'a> SuperoptEmitter<'a> {
                         i += 2;
                         continue;
                     }
+                    (
+                        StoreWorldStmt::BinOp { op, dst, lhs, rhs },
+                        StoreWorldStmt::BreakIf { cond_slot },
+                    ) if is_cmp_op(*op)
+                        && *dst == *cond_slot
+                        && self.loc(*dst)? == SlotLoc::FusedCond =>
+                    {
+                        let exit = self.loop_exit.ok_or_else(|| {
+                            CallError::new(
+                                "E_SW_BREAK_OUTSIDE_LOOP",
+                                "break_if emitted outside any enclosing `for` loop",
+                            )
+                        })?;
+                        let swapped = self.emit_cmp_slots_maybe_swap(*lhs, *rhs)?;
+                        self.asm.jcc(cmp_jcc_swapped(*op, swapped, true), exit);
+                        self.stats.break_cmp_fused += 1;
+                        update_sub64_defs_for_stmt(
+                            seq[i],
+                            &mut sub64_defs,
+                            &self.plan.consts,
+                            &self.plan.fused_temps,
+                        );
+                        update_sub64_defs_for_stmt(
+                            seq[i + 1],
+                            &mut sub64_defs,
+                            &self.plan.consts,
+                            &self.plan.fused_temps,
+                        );
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             update_sub64_defs_for_stmt(
@@ -4753,6 +5720,1039 @@ impl<'a> SuperoptEmitter<'a> {
 }
 
 // ============================================================================
+// Pass 4: Post-Emission Basic-Block Machine Peephole & Spill/Move Optimizer
+// ============================================================================
+
+fn spill_disp_offset(disp: SpillDisp) -> u32 {
+    match disp {
+        SpillDisp::Disp8(off) => u32::from(off),
+        SpillDisp::Disp32(off) => off,
+    }
+}
+
+fn load_spill_info(inst: SuperoptTypedInst) -> Option<(Gpr, u32)> {
+    match inst {
+        SuperoptTypedInst::Base(RegAllocInst::LoadSpill { dst, disp8 }) => {
+            Some((dst, u32::from(disp8)))
+        }
+        SuperoptTypedInst::Base(RegAllocInst::LoadSpillNeg128 { dst }) => Some((dst, 128)),
+        SuperoptTypedInst::Base(RegAllocInst::LoadSpill32 { dst, disp32 }) => Some((dst, disp32)),
+        _ => None,
+    }
+}
+
+fn store_spill_info(inst: SuperoptTypedInst) -> Option<(u32, Gpr)> {
+    match inst {
+        SuperoptTypedInst::Base(RegAllocInst::StoreSpill { disp8, src }) => {
+            Some((u32::from(disp8), src))
+        }
+        SuperoptTypedInst::Base(RegAllocInst::StoreSpillNeg128 { src }) => Some((128, src)),
+        SuperoptTypedInst::Base(RegAllocInst::StoreSpill32 { disp32, src }) => Some((disp32, src)),
+        _ => None,
+    }
+}
+
+/// Exact `(uses_mask, defs_mask, reads_flags, writes_all_flags, pure_reg_def, reads_spill_off, writes_spill_off)`
+/// for a single [`SuperoptTypedInst`] (exhaustive, zero wildcards).
+#[derive(Clone, Copy, Debug)]
+struct InstEffect {
+    uses_mask: u16,
+    defs_mask: u16,
+    reads_flags: bool,
+    writes_all_flags: bool,
+    /// True iff instruction has NO memory/stack/side effect and can be deleted when its def reg
+    /// (and flags, if `writes_all_flags`) are dead.
+    pure_elim_ok: bool,
+    /// True iff instruction resets abstract basic-block tracking (stack-pointer / call / ret / trap).
+    barrier: bool,
+    read_spill: Option<u32>,
+    write_spill: Option<u32>,
+}
+
+const fn rbit(g: Gpr) -> u16 {
+    1u16 << g.enc()
+}
+
+fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
+    let base = |uses_mask: u16,
+                defs_mask: u16,
+                reads_flags: bool,
+                writes_all_flags: bool,
+                pure_elim_ok: bool,
+                barrier: bool,
+                read_spill: Option<u32>,
+                write_spill: Option<u32>| InstEffect {
+        uses_mask,
+        defs_mask,
+        reads_flags,
+        writes_all_flags,
+        pure_elim_ok,
+        barrier,
+        read_spill,
+        write_spill,
+    };
+
+    match inst {
+        SuperoptTypedInst::Base(ri) => match ri {
+            RegAllocInst::PushReg(r) => {
+                base(rbit(r) | rbit(Gpr::Rsp), rbit(Gpr::Rsp), false, false, false, true, None, None)
+            }
+            RegAllocInst::PopReg(r) => {
+                base(rbit(Gpr::Rsp), rbit(r) | rbit(Gpr::Rsp), false, false, false, true, None, None)
+            }
+            RegAllocInst::MovRR { dst, src } => {
+                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+                base(rbit(src), rbit(dst), false, false, !barrier, barrier, None, None)
+            }
+            RegAllocInst::MovImm64 { dst, .. }
+            | RegAllocInst::MovImm32Z { dst, .. }
+            | RegAllocInst::MovImm32S { dst, .. } => {
+                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+                base(0, rbit(dst), false, false, !barrier, barrier, None, None)
+            }
+            RegAllocInst::XorSelf32 { dst } => {
+                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+                base(0, rbit(dst), false, true, !barrier, barrier, None, None)
+            }
+            RegAllocInst::AluRR { op: _, dst, src } => {
+                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+                base(rbit(dst) | rbit(src), rbit(dst), false, true, !barrier, barrier, None, None)
+            }
+            RegAllocInst::AluRI8 { op: _, dst, imm8: _ }
+            | RegAllocInst::AluRI32 { op: _, dst, imm32: _ } => {
+                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+                base(rbit(dst), rbit(dst), false, true, !barrier, barrier, None, None)
+            }
+            RegAllocInst::ImulRR { dst, src } => {
+                base(rbit(dst) | rbit(src), rbit(dst), false, false, true, false, None, None)
+            }
+            RegAllocInst::ShiftCl { op: _, dst } => {
+                base(rbit(dst) | rbit(Gpr::Rcx), rbit(dst), false, false, true, false, None, None)
+            }
+            RegAllocInst::ShiftImm8 { op: _, dst, shamt: _ }
+            | RegAllocInst::ShiftOne { op: _, dst } => {
+                base(rbit(dst), rbit(dst), false, false, true, false, None, None)
+            }
+            RegAllocInst::CmpRR { lhs, rhs } => {
+                base(rbit(lhs) | rbit(rhs), 0, false, true, true, false, None, None)
+            }
+            RegAllocInst::CmpRI8 { lhs, .. } | RegAllocInst::CmpRI32 { lhs, .. } => {
+                base(rbit(lhs), 0, false, true, true, false, None, None)
+            }
+            RegAllocInst::TestSelf(r) => {
+                base(rbit(r), 0, false, true, true, false, None, None)
+            }
+            RegAllocInst::IncReg(r) => {
+                base(rbit(r), rbit(r), false, false, true, false, None, None)
+            }
+            RegAllocInst::SetccAl(_) => {
+                // Partial write to AL: conservatively reads+writes Rax and reads flags.
+                base(rbit(Gpr::Rax), rbit(Gpr::Rax), true, false, false, false, None, None)
+            }
+            RegAllocInst::MovzxAl { dst } => {
+                base(rbit(Gpr::Rax), rbit(dst), false, false, true, false, None, None)
+            }
+            RegAllocInst::LoadSpill { dst, disp8 } => {
+                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(u32::from(disp8)), None)
+            }
+            RegAllocInst::LoadSpillNeg128 { dst } => {
+                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(128), None)
+            }
+            RegAllocInst::LoadSpill32 { dst, disp32 } => {
+                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(disp32), None)
+            }
+            RegAllocInst::StoreSpill { disp8, src } => {
+                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(u32::from(disp8)))
+            }
+            RegAllocInst::StoreSpillNeg128 { src } => {
+                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(128))
+            }
+            RegAllocInst::StoreSpill32 { disp32, src } => {
+                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(disp32))
+            }
+            RegAllocInst::CmpSpillImm8 { disp, .. } | RegAllocInst::CmpSpillImm32 { disp, .. } => {
+                base(rbit(Gpr::Rbp), 0, false, true, false, false, Some(spill_disp_offset(disp)), None)
+            }
+            RegAllocInst::LoadMemIdx { dst, base: b, idx }
+            | RegAllocInst::LoadMemIdxSubForcedRex {
+                dst, base: b, idx, ..
+            }
+            | RegAllocInst::LoadMemIdxSubCompact {
+                dst, base: b, idx, ..
+            } => base(rbit(b) | rbit(idx), rbit(dst), false, false, false, false, None, None),
+            RegAllocInst::LoadMemDisp { dst, base: b, .. } => {
+                base(rbit(b), rbit(dst), false, false, false, false, None, None)
+            }
+            RegAllocInst::StoreMemIdx { base: b, idx, src }
+            | RegAllocInst::StoreMemIdxSubForcedRex {
+                base: b, idx, src, ..
+            }
+            | RegAllocInst::StoreMemIdxSubCompact {
+                base: b, idx, src, ..
+            } => base(rbit(b) | rbit(idx) | rbit(src), 0, false, false, false, false, None, None),
+            RegAllocInst::StoreMemDisp { base: b, src, .. } => {
+                base(rbit(b) | rbit(src), 0, false, false, false, false, None, None)
+            }
+            RegAllocInst::Bswap16Reg(r)
+            | RegAllocInst::Bswap32Reg(r)
+            | RegAllocInst::Bswap64Reg(r) => {
+                base(rbit(r), rbit(r), false, false, true, false, None, None)
+            }
+            RegAllocInst::JccRel32 { .. }
+            | RegAllocInst::JccRel8 { .. }
+            | RegAllocInst::JmpRel32 { .. }
+            | RegAllocInst::JmpRel8 { .. }
+            | RegAllocInst::CallRel32 { .. }
+            | RegAllocInst::Ret
+            | RegAllocInst::Int3 => base(0xFFFF, 0xFFFF, true, false, false, true, None, None),
+        },
+        SuperoptTypedInst::Mov32ZextRR { dst, src }
+        | SuperoptTypedInst::ImulRRI8 { dst, src, .. }
+        | SuperoptTypedInst::ImulRRI32 { dst, src, .. }
+        | SuperoptTypedInst::Imul32RRI8 { dst, src, .. }
+        | SuperoptTypedInst::Imul32RRI32 { dst, src, .. } => {
+            base(rbit(src), rbit(dst), false, false, true, false, None, None)
+        }
+        SuperoptTypedInst::Alu32RR { op: _, dst, src } => {
+            base(rbit(dst) | rbit(src), rbit(dst), false, true, true, false, None, None)
+        }
+        SuperoptTypedInst::Alu32RI8 { op: _, dst, .. }
+        | SuperoptTypedInst::Alu32RI32 { op: _, dst, .. } => {
+            base(rbit(dst), rbit(dst), false, true, true, false, None, None)
+        }
+        SuperoptTypedInst::Rol64One(r)
+        | SuperoptTypedInst::Ror64One(r)
+        | SuperoptTypedInst::Rol64Imm8 { dst: r, .. }
+        | SuperoptTypedInst::Rol32One(r)
+        | SuperoptTypedInst::Ror32One(r)
+        | SuperoptTypedInst::Rol32Imm8 { dst: r, .. } => {
+            base(rbit(r), rbit(r), false, false, true, false, None, None)
+        }
+        SuperoptTypedInst::Rol64Cl(r) => {
+            base(rbit(r) | rbit(Gpr::Rcx), rbit(r), false, false, true, false, None, None)
+        }
+        SuperoptTypedInst::Neg64(r) => {
+            base(rbit(r), rbit(r), false, true, true, false, None, None)
+        }
+        SuperoptTypedInst::LeaDisp { dst, base: b, .. } => {
+            base(rbit(b), rbit(dst), false, false, true, false, None, None)
+        }
+        SuperoptTypedInst::LeaIdxDisp { dst, base: b, idx, .. } => {
+            base(rbit(b) | rbit(idx), rbit(dst), false, false, true, false, None, None)
+        }
+        SuperoptTypedInst::LoadMemIdxDisp { dst, base: b, idx, .. } => {
+            base(rbit(b) | rbit(idx), rbit(dst), false, false, false, false, None, None)
+        }
+        SuperoptTypedInst::StoreMemIdxDisp { base: b, idx, src, .. } => {
+            base(rbit(b) | rbit(idx) | rbit(src), 0, false, false, false, false, None, None)
+        }
+        SuperoptTypedInst::VmovdquLoad { base: b, .. }
+        | SuperoptTypedInst::VmovdquStore { base: b, .. } => {
+            base(rbit(b), 0, false, false, false, false, None, None)
+        }
+        SuperoptTypedInst::VmovdquLoadIdx { base: b, idx, .. }
+        | SuperoptTypedInst::VmovdquStoreIdx { base: b, idx, .. } => {
+            base(rbit(b) | rbit(idx), 0, false, false, false, false, None, None)
+        }
+        SuperoptTypedInst::Vpaddd { .. }
+        | SuperoptTypedInst::Vpxor { .. }
+        | SuperoptTypedInst::Vzeroupper => {
+            base(0, 0, false, false, false, false, None, None)
+        }
+    }
+}
+
+fn disp_kind_to_i32(d: DispKind) -> i32 {
+    match d {
+        DispKind::Zero => 0,
+        DispKind::Disp8(v) => i32::from(v),
+        DispKind::Disp32(v) => v,
+    }
+}
+
+/// Forward copy-source registers into read-only source operands of `inst` when the original
+/// source register still holds the exact same value number. Exposes dead `MovRR` instructions
+/// for backward elimination in Sub-pass 2.
+fn forward_superopt_read_operands(
+    inst: SuperoptTypedInst,
+    reg_vn: &[u32; 16],
+    reg_copy_src: &[Option<Gpr>; 16],
+) -> (SuperoptTypedInst, bool) {
+    let fwd = |r: Gpr| -> (Gpr, bool) {
+        if let Some(orig) = reg_copy_src[usize::from(r.enc())] {
+            if orig != r
+                && orig != Gpr::Rsp
+                && orig != Gpr::Rbp
+                && reg_vn[usize::from(orig.enc())] == reg_vn[usize::from(r.enc())]
+            {
+                return (orig, true);
+            }
+        }
+        (r, false)
+    };
+    match inst {
+        SuperoptTypedInst::Base(ri) => match ri {
+            RegAllocInst::AluRR { op, dst, src } => {
+                let (ns, c) = fwd(src);
+                (SuperoptTypedInst::Base(RegAllocInst::AluRR { op, dst, src: ns }), c)
+            }
+            RegAllocInst::ImulRR { dst, src } => {
+                let (ns, c) = fwd(src);
+                (SuperoptTypedInst::Base(RegAllocInst::ImulRR { dst, src: ns }), c)
+            }
+            RegAllocInst::CmpRR { lhs, rhs } => {
+                let (nl, c1) = fwd(lhs);
+                let (nr, c2) = fwd(rhs);
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::CmpRR { lhs: nl, rhs: nr }),
+                    c1 || c2,
+                )
+            }
+            RegAllocInst::CmpRI8 { lhs, imm8 } => {
+                let (nl, c) = fwd(lhs);
+                (SuperoptTypedInst::Base(RegAllocInst::CmpRI8 { lhs: nl, imm8 }), c)
+            }
+            RegAllocInst::CmpRI32 { lhs, imm32 } => {
+                let (nl, c) = fwd(lhs);
+                (SuperoptTypedInst::Base(RegAllocInst::CmpRI32 { lhs: nl, imm32 }), c)
+            }
+            RegAllocInst::TestSelf(r) => {
+                let (nr, c) = fwd(r);
+                (SuperoptTypedInst::Base(RegAllocInst::TestSelf(nr)), c)
+            }
+            RegAllocInst::StoreSpill { disp8, src } => {
+                let (ns, c) = fwd(src);
+                (SuperoptTypedInst::Base(RegAllocInst::StoreSpill { disp8, src: ns }), c)
+            }
+            RegAllocInst::StoreSpillNeg128 { src } => {
+                let (ns, c) = fwd(src);
+                (SuperoptTypedInst::Base(RegAllocInst::StoreSpillNeg128 { src: ns }), c)
+            }
+            RegAllocInst::StoreSpill32 { disp32, src } => {
+                let (ns, c) = fwd(src);
+                (SuperoptTypedInst::Base(RegAllocInst::StoreSpill32 { disp32, src: ns }), c)
+            }
+            RegAllocInst::LoadMemDisp {
+                width,
+                dst,
+                base,
+                disp,
+            } => {
+                let (nb, c) = fwd(base);
+                let nd = if c {
+                    DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+                } else {
+                    disp
+                };
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::LoadMemDisp {
+                        width,
+                        dst,
+                        base: nb,
+                        disp: nd,
+                    }),
+                    c,
+                )
+            }
+            RegAllocInst::StoreMemDisp {
+                width,
+                base,
+                disp,
+                src,
+            } => {
+                let (nb, c1) = fwd(base);
+                let (ns, c2) = fwd(src);
+                let nd = if c1 {
+                    DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+                } else {
+                    disp
+                };
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::StoreMemDisp {
+                        width,
+                        base: nb,
+                        disp: nd,
+                        src: ns,
+                    }),
+                    c1 || c2,
+                )
+            }
+            _ => (inst, false),
+        },
+        SuperoptTypedInst::Alu32RR { op, dst, src } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::Alu32RR { op, dst, src: ns }, c)
+        }
+        SuperoptTypedInst::Mov32ZextRR { dst, src } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::Mov32ZextRR { dst, src: ns }, c)
+        }
+        SuperoptTypedInst::ImulRRI8 { dst, src, imm8 } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::ImulRRI8 { dst, src: ns, imm8 }, c)
+        }
+        SuperoptTypedInst::ImulRRI32 { dst, src, imm32 } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::ImulRRI32 { dst, src: ns, imm32 }, c)
+        }
+        SuperoptTypedInst::Imul32RRI8 { dst, src, imm8 } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::Imul32RRI8 { dst, src: ns, imm8 }, c)
+        }
+        SuperoptTypedInst::Imul32RRI32 { dst, src, imm32 } => {
+            let (ns, c) = fwd(src);
+            (SuperoptTypedInst::Imul32RRI32 { dst, src: ns, imm32 }, c)
+        }
+        SuperoptTypedInst::LeaDisp { dst, base, disp } => {
+            let (nb, c) = fwd(base);
+            let nd = if c {
+                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+            } else {
+                disp
+            };
+            (SuperoptTypedInst::LeaDisp { dst, base: nb, disp: nd }, c)
+        }
+        SuperoptTypedInst::LeaIdxDisp {
+            dst,
+            base,
+            idx,
+            disp,
+        } => {
+            let (nb, c1) = fwd(base);
+            let (ni, c2) = fwd(idx);
+            let nd = if c1 {
+                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+            } else {
+                disp
+            };
+            (
+                SuperoptTypedInst::LeaIdxDisp {
+                    dst,
+                    base: nb,
+                    idx: ni,
+                    disp: nd,
+                },
+                c1 || c2,
+            )
+        }
+        SuperoptTypedInst::LoadMemIdxDisp {
+            width,
+            dst,
+            base,
+            idx,
+            disp,
+        } => {
+            let (nb, c1) = fwd(base);
+            let (ni, c2) = fwd(idx);
+            let nd = if c1 {
+                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+            } else {
+                disp
+            };
+            (
+                SuperoptTypedInst::LoadMemIdxDisp {
+                    width,
+                    dst,
+                    base: nb,
+                    idx: ni,
+                    disp: nd,
+                },
+                c1 || c2,
+            )
+        }
+        SuperoptTypedInst::StoreMemIdxDisp {
+            width,
+            base,
+            idx,
+            disp,
+            src,
+        } => {
+            let (nb, c1) = fwd(base);
+            let (ni, c2) = fwd(idx);
+            let (ns, c3) = fwd(src);
+            let nd = if c1 {
+                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
+            } else {
+                disp
+            };
+            (
+                SuperoptTypedInst::StoreMemIdxDisp {
+                    width,
+                    base: nb,
+                    idx: ni,
+                    disp: nd,
+                    src: ns,
+                },
+                c1 || c2 || c3,
+            )
+        }
+        _ => (inst, false),
+    }
+}
+
+/// Basic-block value-numbering, store-to-reload forwarding, dead-store/dead-move elimination,
+/// `mov + add/sub -> lea` fusion, redundant `test` elision, and fallthrough `jmp` elimination.
+/// Preserves every `LabelId` and emits strictly valid [`SuperoptTypedInst`] encodings.
+fn optimize_superopt_asm(
+    asm: TypedAsmProgram<SuperoptTypedInst>,
+    stats: &mut SuperoptPassStats,
+) -> TypedAsmProgram<SuperoptTypedInst> {
+    let mut items: Vec<TypedAsmItem<SuperoptTypedInst>> = asm.items().to_vec();
+
+    for _round in 0..3 {
+        let mut changed = false;
+
+        // --- Sub-pass 1: Forward basic-block value-numbering & spill/const/move forwarding ---
+        {
+            let mut out: Vec<TypedAsmItem<SuperoptTypedInst>> = Vec::with_capacity(items.len());
+            let mut reg_vn: [u32; 16] = [0; 16];
+            let mut reg_copy_src: [Option<Gpr>; 16] = [None; 16];
+            let mut next_vn: u32 = 0;
+            let mut const_vn: BTreeMap<u64, u32> = BTreeMap::new();
+            let mut vn_const: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut spill_vn: BTreeMap<u32, u32> = BTreeMap::new();
+
+            let reset_bb = |reg_vn: &mut [u32; 16],
+                            reg_copy_src: &mut [Option<Gpr>; 16],
+                            next_vn: &mut u32,
+                            const_vn: &mut BTreeMap<u64, u32>,
+                            vn_const: &mut BTreeMap<u32, u64>,
+                            spill_vn: &mut BTreeMap<u32, u32>| {
+                for (idx, slot) in reg_vn.iter_mut().enumerate() {
+                    *slot = idx as u32;
+                }
+                *reg_copy_src = [None; 16];
+                *next_vn = 16;
+                const_vn.clear();
+                vn_const.clear();
+                spill_vn.clear();
+            };
+            reset_bb(
+                &mut reg_vn,
+                &mut reg_copy_src,
+                &mut next_vn,
+                &mut const_vn,
+                &mut vn_const,
+                &mut spill_vn,
+            );
+
+            let kill_copy_src = |reg_copy_src: &mut [Option<Gpr>; 16], dst: Gpr| {
+                reg_copy_src[usize::from(dst.enc())] = None;
+                for slot in reg_copy_src.iter_mut() {
+                    if *slot == Some(dst) {
+                        *slot = None;
+                    }
+                }
+            };
+
+            let find_reg_with_vn = |reg_vn: &[u32; 16], target_vn: u32| -> Option<Gpr> {
+                // Prefer non-scratch allocatable regs first so forwarded sources stay live longer!
+                const PREF_GPRS: [Gpr; 14] = [
+                    Gpr::Rdi,
+                    Gpr::Rsi,
+                    Gpr::R8,
+                    Gpr::R9,
+                    Gpr::R10,
+                    Gpr::R11,
+                    Gpr::Rbx,
+                    Gpr::R12,
+                    Gpr::R13,
+                    Gpr::R14,
+                    Gpr::R15,
+                    Gpr::Rax,
+                    Gpr::Rcx,
+                    Gpr::Rdx,
+                ];
+                PREF_GPRS
+                    .into_iter()
+                    .find(|&g| reg_vn[usize::from(g.enc())] == target_vn)
+            };
+
+            for idx in 0..items.len() {
+                let item = items[idx];
+                match item {
+                    TypedAsmItem::Label(_)
+                    | TypedAsmItem::JccLabel { .. }
+                    | TypedAsmItem::JmpLabel { .. }
+                    | TypedAsmItem::CallSite { .. } => {
+                        reset_bb(
+                            &mut reg_vn,
+                            &mut reg_copy_src,
+                            &mut next_vn,
+                            &mut const_vn,
+                            &mut vn_const,
+                            &mut spill_vn,
+                        );
+                        out.push(item);
+                    }
+                    TypedAsmItem::Inst(raw_inst) => {
+                        let raw_eff = superopt_inst_effect(raw_inst);
+                        if raw_eff.barrier {
+                            reset_bb(
+                                &mut reg_vn,
+                                &mut reg_copy_src,
+                                &mut next_vn,
+                                &mut const_vn,
+                                &mut vn_const,
+                                &mut spill_vn,
+                            );
+                            out.push(item);
+                            continue;
+                        }
+
+                        // 1. Redundant MovRR elimination & alias propagation.
+                        if let SuperoptTypedInst::Base(RegAllocInst::MovRR { dst, src }) = raw_inst
+                        {
+                            let actual_src = match reg_copy_src[usize::from(src.enc())] {
+                                Some(orig)
+                                    if orig != Gpr::Rsp
+                                        && orig != Gpr::Rbp
+                                        && reg_vn[usize::from(orig.enc())]
+                                            == reg_vn[usize::from(src.enc())] =>
+                                {
+                                    orig
+                                }
+                                _ => src,
+                            };
+                            let s_vn = reg_vn[usize::from(actual_src.enc())];
+                            if reg_vn[usize::from(dst.enc())] == s_vn {
+                                stats.peephole_moves_elided += 1;
+                                changed = true;
+                                continue;
+                            }
+                            if actual_src != src {
+                                changed = true;
+                            }
+                            kill_copy_src(&mut reg_copy_src, dst);
+                            reg_vn[usize::from(dst.enc())] = s_vn;
+                            reg_copy_src[usize::from(dst.enc())] = Some(actual_src);
+                            out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
+                                RegAllocInst::MovRR {
+                                    dst,
+                                    src: actual_src,
+                                },
+                            )));
+                            continue;
+                        }
+
+                        // 2. Redundant constant materialization elimination / 10B movabs -> 3B mov r, r.
+                        let const_def = match raw_inst {
+                            SuperoptTypedInst::Base(RegAllocInst::XorSelf32 { dst }) => {
+                                let next_reads_flags = items.get(idx + 1).is_some_and(|ni| {
+                                    matches!(ni, TypedAsmItem::JccLabel { .. })
+                                        || matches!(
+                                            ni,
+                                            TypedAsmItem::Inst(i)
+                                                if superopt_inst_effect(*i).reads_flags
+                                        )
+                                });
+                                Some((dst, 0u64, false, !next_reads_flags))
+                            }
+                            SuperoptTypedInst::Base(RegAllocInst::MovImm32Z { dst, imm }) => {
+                                Some((dst, u64::from(imm), false, true))
+                            }
+                            SuperoptTypedInst::Base(RegAllocInst::MovImm32S { dst, imm }) => {
+                                Some((dst, (imm as i64) as u64, false, true))
+                            }
+                            SuperoptTypedInst::Base(RegAllocInst::MovImm64 { dst, imm }) => {
+                                Some((dst, imm, true, true))
+                            }
+                            _ => None,
+                        };
+                        if let Some((dst, cval, is_mov64, can_elide)) = const_def {
+                            let cur_vn = reg_vn[usize::from(dst.enc())];
+                            if can_elide && vn_const.get(&cur_vn).copied() == Some(cval) {
+                                stats.peephole_moves_elided += 1;
+                                changed = true;
+                                continue;
+                            }
+                            let c_vn = *const_vn.entry(cval).or_insert_with(|| {
+                                let v = next_vn;
+                                next_vn += 1;
+                                vn_const.insert(v, cval);
+                                v
+                            });
+                            if is_mov64 {
+                                if let Some(holder) = find_reg_with_vn(&reg_vn, c_vn) {
+                                    if holder != dst {
+                                        kill_copy_src(&mut reg_copy_src, dst);
+                                        reg_vn[usize::from(dst.enc())] = c_vn;
+                                        reg_copy_src[usize::from(dst.enc())] = Some(holder);
+                                        out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
+                                            RegAllocInst::MovRR { dst, src: holder },
+                                        )));
+                                        stats.peephole_moves_elided += 1;
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            kill_copy_src(&mut reg_copy_src, dst);
+                            reg_vn[usize::from(dst.enc())] = c_vn;
+                            out.push(item);
+                            continue;
+                        }
+
+                        // Forward copy-source operands into read-only slots before processing!
+                        let (inst, fwd_changed) =
+                            forward_superopt_read_operands(raw_inst, &reg_vn, &reg_copy_src);
+                        if fwd_changed {
+                            changed = true;
+                        }
+                        let eff = superopt_inst_effect(inst);
+
+                        // 3. Redundant StoreSpill elimination & spill value recording.
+                        if let Some((off, src)) = store_spill_info(inst) {
+                            let s_vn = reg_vn[usize::from(src.enc())];
+                            if spill_vn.get(&off).copied() == Some(s_vn) {
+                                stats.peephole_spills_elided += 1;
+                                changed = true;
+                                continue;
+                            }
+                            spill_vn.insert(off, s_vn);
+                            out.push(TypedAsmItem::Inst(inst));
+                            continue;
+                        }
+
+                        // 4. Store-to-reload & duplicate-reload forwarding (`LoadSpill` -> nop or `MovRR`).
+                        if let Some((dst, off)) = load_spill_info(inst) {
+                            if let Some(&s_vn) = spill_vn.get(&off) {
+                                if reg_vn[usize::from(dst.enc())] == s_vn {
+                                    stats.peephole_spills_elided += 1;
+                                    changed = true;
+                                    continue;
+                                }
+                                if let Some(holder) = find_reg_with_vn(&reg_vn, s_vn) {
+                                    kill_copy_src(&mut reg_copy_src, dst);
+                                    reg_vn[usize::from(dst.enc())] = s_vn;
+                                    reg_copy_src[usize::from(dst.enc())] = Some(holder);
+                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
+                                        RegAllocInst::MovRR { dst, src: holder },
+                                    )));
+                                    stats.peephole_spills_elided += 1;
+                                    changed = true;
+                                    continue;
+                                }
+                                kill_copy_src(&mut reg_copy_src, dst);
+                                reg_vn[usize::from(dst.enc())] = s_vn;
+                                out.push(TypedAsmItem::Inst(inst));
+                                continue;
+                            }
+                            let fresh = next_vn;
+                            next_vn += 1;
+                            kill_copy_src(&mut reg_copy_src, dst);
+                            reg_vn[usize::from(dst.enc())] = fresh;
+                            spill_vn.insert(off, fresh);
+                            out.push(TypedAsmItem::Inst(inst));
+                            continue;
+                        }
+
+                        // 5. General instruction: assign fresh value numbers to every defined GPR.
+                        if eff.defs_mask != 0 {
+                            for enc in 0..16u8 {
+                                if (eff.defs_mask & (1u16 << enc)) != 0 {
+                                    if let Ok(g) = Gpr::from_enc(enc) {
+                                        kill_copy_src(&mut reg_copy_src, g);
+                                    }
+                                    reg_vn[usize::from(enc)] = next_vn;
+                                    next_vn += 1;
+                                }
+                            }
+                        }
+                        out.push(TypedAsmItem::Inst(inst));
+                    }
+                }
+            }
+            items = out;
+        }
+
+        // --- Sub-pass 2: Backward basic-block dead-def, dead-spill-store & flag-liveness ---
+        let mut flags_live_after = vec![true; items.len()];
+        let mut keep = vec![true; items.len()];
+        {
+            let mut live_regs: u16 = 0xFFFF;
+            let mut flags_live: bool = true;
+            let mut dead_spills: BTreeSet<u32> = BTreeSet::new();
+
+            for idx in (0..items.len()).rev() {
+                match items[idx] {
+                    TypedAsmItem::Label(_) => {
+                        live_regs = 0xFFFF;
+                        flags_live = true;
+                        dead_spills.clear();
+                    }
+                    TypedAsmItem::JccLabel { .. } => {
+                        live_regs = 0xFFFF;
+                        flags_live = true;
+                        dead_spills.clear();
+                    }
+                    TypedAsmItem::JmpLabel { .. } | TypedAsmItem::CallSite { .. } => {
+                        live_regs = 0xFFFF;
+                        flags_live = false;
+                        dead_spills.clear();
+                    }
+                    TypedAsmItem::Inst(inst) => {
+                        flags_live_after[idx] = flags_live;
+                        let eff = superopt_inst_effect(inst);
+                        if matches!(inst, SuperoptTypedInst::Base(RegAllocInst::Ret)) {
+                            // SysV AMD64 return: rax + callee-saved regs + rbp/rsp live; scratch rcx/rdx dead.
+                            live_regs = rbit(Gpr::Rax)
+                                | rbit(Gpr::Rbx)
+                                | rbit(Gpr::Rbp)
+                                | rbit(Gpr::Rsp)
+                                | rbit(Gpr::R12)
+                                | rbit(Gpr::R13)
+                                | rbit(Gpr::R14)
+                                | rbit(Gpr::R15);
+                            flags_live = false;
+                            dead_spills.clear();
+                            continue;
+                        }
+                        if eff.barrier {
+                            live_regs = 0xFFFF;
+                            flags_live = true;
+                            dead_spills.clear();
+                            continue;
+                        }
+
+                        // Dead spill store overwritten in the same basic block before any read/exit.
+                        if let Some(w_off) = eff.write_spill {
+                            if dead_spills.contains(&w_off) {
+                                keep[idx] = false;
+                                stats.peephole_spills_elided += 1;
+                                changed = true;
+                                continue;
+                            }
+                            dead_spills.insert(w_off);
+                            live_regs |= eff.uses_mask;
+                            continue;
+                        }
+
+                        // Pure instruction whose defined regs (and flags, if written) are completely dead.
+                        let defs_dead = (eff.defs_mask & live_regs) == 0;
+                        let flags_dead = !eff.writes_all_flags || !flags_live;
+                        if eff.pure_elim_ok && defs_dead && flags_dead {
+                            keep[idx] = false;
+                            if eff.read_spill.is_some() {
+                                stats.peephole_spills_elided += 1;
+                            } else {
+                                stats.peephole_moves_elided += 1;
+                            }
+                            changed = true;
+                            continue;
+                        }
+
+                        if let Some(r_off) = eff.read_spill {
+                            dead_spills.remove(&r_off);
+                        }
+                        // Normal backward liveness transfer: kill defs (only for full-register writes),
+                        // then add uses.
+                        if !matches!(inst, SuperoptTypedInst::Base(RegAllocInst::SetccAl(_))) {
+                            live_regs &= !eff.defs_mask;
+                        }
+                        live_regs |= eff.uses_mask;
+                        if eff.writes_all_flags {
+                            flags_live = false;
+                        }
+                        if eff.reads_flags {
+                            flags_live = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Sub-pass 3: Peephole fusions (`mov + add/sub -> lea`, `add r, 1 -> inc`,
+        //                 redundant `test` after flag-setting ALU, fallthrough `jmp` elision) ---
+        {
+            let mut compact_items: Vec<TypedAsmItem<SuperoptTypedInst>> =
+                Vec::with_capacity(items.len());
+            let mut compact_flags: Vec<bool> = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                if keep[i] {
+                    compact_items.push(item);
+                    compact_flags.push(flags_live_after[i]);
+                }
+            }
+
+            let mut out: Vec<TypedAsmItem<SuperoptTypedInst>> =
+                Vec::with_capacity(compact_items.len());
+            let mut i = 0usize;
+            while i < compact_items.len() {
+                // Fallthrough `jmp L` immediately followed by `Label(L)`.
+                if i + 1 < compact_items.len() {
+                    if let (
+                        TypedAsmItem::JmpLabel { target },
+                        TypedAsmItem::Label(lbl),
+                    ) = (compact_items[i], compact_items[i + 1])
+                    {
+                        if target == lbl {
+                            stats.peephole_moves_elided += 1;
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                // Redundant `test r, r` immediately after 64-bit flag-setting ALU on `r`,
+                // followed by `je`/`jne`.
+                if i + 2 < compact_items.len() {
+                    if let (
+                        TypedAsmItem::Inst(alu_inst),
+                        TypedAsmItem::Inst(SuperoptTypedInst::Base(RegAllocInst::TestSelf(tr))),
+                        TypedAsmItem::JccLabel {
+                            cc: CondCode::Eq | CondCode::Ne,
+                            ..
+                        },
+                    ) = (compact_items[i], compact_items[i + 1], compact_items[i + 2])
+                    {
+                        let alu_dst = match alu_inst {
+                            SuperoptTypedInst::Base(
+                                RegAllocInst::AluRR { dst, .. }
+                                | RegAllocInst::AluRI8 { dst, .. }
+                                | RegAllocInst::AluRI32 { dst, .. },
+                            ) => Some(dst),
+                            _ => None,
+                        };
+                        if alu_dst == Some(tr) {
+                            out.push(compact_items[i]);
+                            out.push(compact_items[i + 2]);
+                            stats.peephole_flags_elided += 1;
+                            changed = true;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+
+                // `mov dst, src; add/sub dst, imm` -> `lea dst, [src + disp]` (when flags dead).
+                // `mov dst, src; add dst, src2` -> `lea dst, [src + src2]` (when flags dead).
+                if i + 1 < compact_items.len() && !compact_flags[i + 1] {
+                    if let (
+                        TypedAsmItem::Inst(SuperoptTypedInst::Base(RegAllocInst::MovRR {
+                            dst,
+                            src,
+                        })),
+                        TypedAsmItem::Inst(next_inst),
+                    ) = (compact_items[i], compact_items[i + 1])
+                    {
+                        if src != Gpr::Rbp && dst != Gpr::Rsp {
+                            match next_inst {
+                                SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+                                    op: AluOp::Add,
+                                    dst: d2,
+                                    imm8,
+                                }) if d2 == dst => {
+                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
+                                        dst,
+                                        base: src,
+                                        disp: DispKind::shortest_for_base(src, i32::from(imm8)),
+                                    }));
+                                    stats.lea_folded += 1;
+                                    changed = true;
+                                    i += 2;
+                                    continue;
+                                }
+                                SuperoptTypedInst::Base(RegAllocInst::AluRI32 {
+                                    op: AluOp::Add,
+                                    dst: d2,
+                                    imm32,
+                                }) if d2 == dst => {
+                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
+                                        dst,
+                                        base: src,
+                                        disp: DispKind::shortest_for_base(src, imm32),
+                                    }));
+                                    stats.lea_folded += 1;
+                                    changed = true;
+                                    i += 2;
+                                    continue;
+                                }
+                                SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+                                    op: AluOp::Sub,
+                                    dst: d2,
+                                    imm8,
+                                }) if d2 == dst && imm8 != i8::MIN => {
+                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
+                                        dst,
+                                        base: src,
+                                        disp: DispKind::shortest_for_base(src, -i32::from(imm8)),
+                                    }));
+                                    stats.lea_folded += 1;
+                                    changed = true;
+                                    i += 2;
+                                    continue;
+                                }
+                                SuperoptTypedInst::Base(RegAllocInst::AluRR {
+                                    op: AluOp::Add,
+                                    dst: d2,
+                                    src: src2,
+                                }) if d2 == dst && src2 != dst && src2 != Gpr::Rsp => {
+                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaIdxDisp {
+                                        dst,
+                                        base: src,
+                                        idx: src2,
+                                        disp: DispKind::shortest_for_base(src, 0),
+                                    }));
+                                    stats.lea_folded += 1;
+                                    changed = true;
+                                    i += 2;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                // Compact `add r, 1` -> 3-byte `inc r` when flags are dead.
+                if !compact_flags[i] {
+                    if let TypedAsmItem::Inst(SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
+                        op: AluOp::Add,
+                        dst,
+                        imm8: 1,
+                    })) = compact_items[i]
+                    {
+                        if dst != Gpr::Rsp && dst != Gpr::Rbp {
+                            out.push(TypedAsmItem::Inst(SuperoptTypedInst::Base(
+                                RegAllocInst::IncReg(dst),
+                            )));
+                            stats.peephole_moves_elided += 1;
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                out.push(compact_items[i]);
+                i += 1;
+            }
+            items = out;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let mut rebuilt = TypedAsmProgram::new();
+    for item in items {
+        match item {
+            TypedAsmItem::Inst(inst) => rebuilt.push(inst),
+            TypedAsmItem::Label(lbl) => rebuilt.bind_label(lbl),
+            TypedAsmItem::JccLabel { cc, target } => rebuilt.jcc(cc, target),
+            TypedAsmItem::JmpLabel { target } => rebuilt.jmp(target),
+            TypedAsmItem::CallSite { .. } => {
+                let _ = rebuilt.call_site();
+            }
+        }
+    }
+    rebuilt
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -4835,9 +6835,10 @@ pub fn compile_store_world_superopt(
     let mut simd_sites = emitter.simd_sites;
     let simd_label_ranges = emitter.simd_label_ranges;
     let mut stats = emitter.stats;
+    stats.imm64_hoisted = plan.imm64_hoisted;
     let loop_labels = emitter.loops;
-    let encoded = emitter
-        .asm
+    let optimized_asm = optimize_superopt_asm(emitter.asm, &mut stats);
+    let encoded = optimized_asm
         .encode_leaf(BranchRelaxPolicy::RelaxShort)
         .map_err(superopt_encode_err)?;
     stats.short_branch_relaxed = encoded.short_branch_count;
@@ -5008,7 +7009,15 @@ fn superopt_simd_xor_add_exec(buf.u8 %dst, buf.u8 %src1, buf.u8 %src2, %op: i64)
 }
 "#;
 
-fn find_clang_binary() -> String {
+pub fn find_clang_binary() -> String {
+    for var in ["NOBLE_CLANG", "CLANG", "CC"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return trimmed.to_string();
+            }
+        }
+    }
     let pinned = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
     if Path::new(pinned).is_file() {
         return pinned.to_string();
@@ -6988,6 +8997,7 @@ fn neg_ctrl_var_rot_mut(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %rot_in: i64)
         );
 
         let consts = BTreeMap::new();
+        let hoistable_imm64 = BTreeMap::new();
         let known_u32 = BTreeSet::new();
         let fused_temps = BTreeSet::new();
         let origins = BTreeMap::new();
@@ -6999,6 +9009,7 @@ fn neg_ctrl_var_rot_mut(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %rot_in: i64)
         live.touch(1, 0, 1);
         let ctx = LiveScanCtx {
             consts: &consts,
+            hoistable_imm64: &hoistable_imm64,
             known_u32: &known_u32,
             fused_temps: &fused_temps,
             origins: &origins,
