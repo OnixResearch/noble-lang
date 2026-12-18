@@ -39,4 +39,4 @@ Noble's zero-POSIX offline store core (`crates/noble-store-core`) and distribute
   - `nix flake check --offline -L`: **7/7 PASS** (`rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`, `verifier-provenance`, `noble-base-oleans`).
   - `./scripts/verify-verus.sh`: **532 verified, 0 errors**.
 
-Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion
+Upstream Friction: kiln: HTTP 500 on Kiln fleet host (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion

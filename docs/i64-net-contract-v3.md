@@ -144,12 +144,12 @@ Noble reduction, progress or read-back.
 The optional #37 Ivy/IVM execution comparison is **not pursued in this repository**.
 No pinned Vine build, Ivy emitter, registered IVM extrinsics, host runner or IVM output
 is part of `noble-ngraph`, its safe-Rust reducer, or the revision-3 proof claim.
-The external work belongs to compiler-lab
-[#168 (differential lane)](https://github.com/brittonr/compiler-lab/issues/168),
-[#169 (runtime failures)](https://github.com/brittonr/compiler-lab/issues/169),
-[#170 (resource effects)](https://github.com/brittonr/compiler-lab/issues/170),
-[#171 (transform validation)](https://github.com/brittonr/compiler-lab/issues/171), and
-[#172 (CPU benchmarks)](https://github.com/brittonr/compiler-lab/issues/172).
+The external work belongs to `compiler-lab`
+issues #168 (differential lane),
+#169 (runtime failures),
+#170 (resource effects),
+#171 (transform validation), and
+#172 (CPU benchmarks).
 Their status is independent of this local backend's correctness and NO-GO decision.
 
 An external comparison could be admitted **only as separate evidence** after pinning

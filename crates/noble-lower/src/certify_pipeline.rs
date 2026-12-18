@@ -1567,7 +1567,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let fallback = resolve_cargo_target_dir(Some(Path::new("/tmp/ws_example")));
-        assert!(!fallback.contains("/home/brittonr/.cargo-target"));
+        assert!(!fallback.is_empty());
+        if std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+        {
+            assert_eq!(fallback, "/tmp/ws_example/target");
+        }
     }
 }
 

@@ -2,11 +2,11 @@
 
 ## 1. Executive Summary
 
-We conducted a live engineering probe of [`paul-snively/mean-bean`](https://github.com/paul-snively/mean-bean) on `aspen3` as a candidate **4th polyglot independent Lean 4 kernel** (C++ `leanchecker-paranoid` + Rust `nanoda_bin` + Aeneas-verified Rust `con-ron` + **OCaml `bean`/`mean`**) over Noble's exact Lean 4.35 `lean4export` NDJSON proof exports.
+We conducted a live engineering probe of [`paul-snively/mean-bean`](https://github.com/paul-snively/mean-bean) on the reference AMD Zen 5 host as a candidate **4th polyglot independent Lean 4 kernel** (C++ `leanchecker-paranoid` + Rust `nanoda_bin` + Aeneas-verified Rust `con-ron` + **OCaml `bean`/`mean`**) over Noble's exact Lean 4.35 `lean4export` NDJSON proof exports.
 
 Key empirical findings:
 
-1. **Zero-dependency OCaml `bean` builds cleanly on `aspen3` with bare `ocamlopt` 5.4.1** in `< 2 s` (`1,795` audited LOC total across 4 files, well below the `2,000` LOC budget; native ELF binary `1.9 MiB`, zero third-party libraries).
+1. **Zero-dependency OCaml `bean` builds cleanly on the reference AMD Zen 5 host with bare `ocamlopt` 5.4.1** in `< 2 s` (`1,795` audited LOC total across 4 files, well below the `2,000` LOC budget; native ELF binary `1.9 MiB`, zero third-party libraries).
 2. **All 4 independent kernels agree (`exit 0`) on real Noble Lean 4.35 exports** that do not trigger `Nat.pow _ 0` folding (`NobleOptionBTactics.noble_ladder_demo_nonvacuous_witness`, `NobleOptionBTactics.noble_ladder_demo_arith`, and `NobleMemSem.memFramePreserved_refl`), up to `82,792` NDJSON lines / `1,494` declarations.
 3. **One concrete upstream bug blocks unpatched `bean` on `BitVec 64` / `UInt64` exports:** in `bean/bean_backend.ml:234`, `small_count` checks `Array.length v = 1` and omits `Array.length v = 0 -> Some 0` (the canonical representation of `Nat.zero` / `"0"`). As a result, unpatched `bean` honestly declines (`exit 2`: `literal application of Nat.pow is outside bean's verified claims`) whenever a proof folds `2 ^ 0` (e.g., `Nat.bitwise_lt_two_pow` inside `BitVec 64` theorems). A diagnostic 1-line fix adding `Array.length v = 0 -> Some 0` (matching `mean_backend.ml:170`) immediately clears both `NobleOptionBTactics.noble_ladder_demo_bv64_xor_inv` (`118,080` lines) and `NobleMemSem.readU64_writeU64_same` (`152,472` lines) with `exit 0`.
 4. **Critical security boundary (live-verified):** `bean` — just like `leanchecker-paranoid --fresh --from-export` and `nanoda_bin` for whitelisted axiom names — **accepts (`exit 0`) a forged `axiom propext : False`** and **accepts (`exit 0`) an arbitrary `axiom forged_bad : False`**, because Lean Kernel Arena checkers validate CIC well-formedness (`False : Prop : Type 0`), not an external axiom trust policy. Therefore, OCaml `bean`/`mean` MUST ONLY operate as an **additional polyglot type-checking veto** layered on top of Noble's `ExportDag` transitive Merkle axiom pins (`PINNED_PERMITTED_AXIOM_MERKLE_PINS`), `#print axioms`, `nanoda_bin` (8 MiB hard axiom errors), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`.
@@ -37,7 +37,7 @@ Key empirical findings:
 | `mean` CLI Driver | `mean/mean.ml` | 65 | — | `domainslib 0.5.0` |
 | **`mean` Total (`kernel + mean`)** | **5 files** | **1,929** | **<= 2,000** | **4 pinned `tcb.lock` libs** |
 
-*Note on `mean` availability on `aspen3`:* `ocaml5.4.1-zarith-1.14` and `ocaml5.4.1-yojson-3.0.0` are already present in the local Nix store, while `hc` (`0.5`) and `domainslib` (`0.5.0`) are not currently pre-built in the local store and require a dedicated Nix derivation (Section 6).
+*Note on `mean` availability on the reference AMD Zen 5 host:* `ocaml5.4.1-zarith-1.14` and `ocaml5.4.1-yojson-3.0.0` are already present in the local Nix store, while `hc` (`0.5`) and `domainslib` (`0.5.0`) are not currently pre-built in the local store and require a dedicated Nix derivation (Section 6).
 
 ---
 

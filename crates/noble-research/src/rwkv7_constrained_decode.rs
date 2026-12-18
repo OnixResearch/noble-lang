@@ -1,5 +1,5 @@
 //! `GPU-HW-30`: Closed-Loop Live Constrained `noble-ssa/0` Generation Inside Real 1.5B RWKV-7
-//! on NVIDIA GB10 (`spark-e442`).
+//! on NVIDIA GB10 (reference GPU host).
 //!
 //! Reuses the 14 pure Noble PTX 8.0 (`sm_80`) kernels from `lower_rwkv7_1b5` and appends
 //! kernel #15: `noble_apply_logit_mask_f32(float* logits, const uint32_t* allow_mask_bits, uint32_t vocab_size)`

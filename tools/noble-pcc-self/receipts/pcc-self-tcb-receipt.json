@@ -158,7 +158,7 @@
     "b3_abc_digest": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
   },
   "stage0_rust_differential_cross_check": {
-    "stage0_rust_binary": "/home/brittonr/.cargo-target/release/noble-pcc",
+    "stage0_rust_binary": "<target-dir>/release/noble-pcc",
     "stage0_rust_sha256": "729decfe440c909c48d2a8b3e547933cf799d9703896b438015bc2eed121c233",
     "stage0_rust_cross_checked": true,
     "self_certification_prohibited": true,

@@ -26,7 +26,7 @@ All 14 x86-64 System V AMD64 kernels (10 primitives + 4 hash-linked whole-protoc
 
 ## Live AMD Zen 5 Interleaved Performance Receipts (`tools/noble-compiler-lab-bench`)
 
-Measured on pinned CPU 2 (`aspen3`, 40 interleaved samples, 5 warmups, 72/72 bit-for-bit equivalence checks, `0` mismatches, `0` unverified RX bytes) against `clang 21.1.8 -O3 -march=native`:
+Measured on pinned CPU 2 (reference AMD Zen 5 host, 40 interleaved samples, 5 warmups, 72/72 bit-for-bit equivalence checks, `0` mismatches, `0` unverified RX bytes) against `clang 21.1.8 -O3 -march=native`:
 
 | Kernel | Wave 15 Baseline | Wave 17 Upgraded | `clang 21.1.8 -O3 -march=native` | Speedup vs Wave 15 / vs Clang `-O3 native` |
 |---|---:|---:|---:|---|

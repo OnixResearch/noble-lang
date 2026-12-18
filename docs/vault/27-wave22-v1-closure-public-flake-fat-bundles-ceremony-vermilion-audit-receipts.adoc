@@ -45,4 +45,4 @@ Wave 22 executed 5 file-disjoint parallel tracks plus coordinator-level P0/P1 au
 * `./tools/noble-release/test-cleanroom.sh`: **5/5 PASS (`829 ms`, `bwrap+ro-bundle+env-i`, 3 shipped `.npkg` bundles, 7/7 tamper kills)**.
 * `GIT_SSH_COMMAND="false" nix flake show --offline` & `nix build --offline .#checks.x86_64-linux.verifier-provenance`: **PASS** (`0` private `git+ssh://` inputs).
 
-Upstream Friction: none (pinned `brittonr/vermilion@e73578c7` verified cleanly without `--allow-unpinned-vermilion`; remaining 12 pre-existing `noble-pcc-elf-core` Vermilion VCs remain honestly tracked in default `MODULES_CSV` alongside mandatory Verus `452/452`).
+Upstream Friction: none (pinned `vermilion@e73578c7` verified cleanly without `--allow-unpinned-vermilion`; remaining 12 pre-existing `noble-pcc-elf-core` Vermilion VCs remain honestly tracked in default `MODULES_CSV` alongside mandatory Verus `452/452`).

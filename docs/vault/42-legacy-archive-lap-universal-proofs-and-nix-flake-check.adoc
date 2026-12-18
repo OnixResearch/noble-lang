@@ -35,4 +35,4 @@ This milestone archives all pre-NSSA legacy code onto a dedicated `legacy` branc
 * **Independent Verus + Vermilion + 3-ISA `#![no_std]` Rust builds:** Run locally via `./scripts/verify-verus.sh` (`532/532`, `0` errors), `./scripts/verify-vermilion-core.sh` (`12/12`, `2,465/2,465`), and `./scripts/check-zero-posix.sh` (`7/7`), because the pinned Verus binary and `vermilion` repo sit outside `flake.lock`.
 * **Live hardware execution & host/browser/GPU TCBs:** AMD Zen 5 `PROT_NONE` silicon fuzzing remains host-side hardware verification (`>= 5,000` live checks); browser WASM JIT (`T2_PORTABLE_BYTECODE`) and GPU drivers (`T3_ACCEL_IR`) remain explicitly disclosed outside Lean's TCB.
 
-Upstream Friction: OnixResearch/kiln: `aspen1` Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.
+Upstream Friction: OnixResearch/kiln: Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.

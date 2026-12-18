@@ -6,7 +6,7 @@
 
 == 1. Executive Summary
 
-Wave 10 executed all 5 parallel tracks of the 100x roadmap across `OnixResearch/noble-lang` and upstream `brittonr/vermilion` with **zero bypass of 100% formal proofs**, **zero `#[allow]`**, **`#![forbid(unsafe_code)]`**, and **another downward TCB LOC ratchet (`45,127 -> 45,109`, `-59.79%` cumulative from Wave 1)**:
+Wave 10 executed all 5 parallel tracks of the 100x roadmap across `OnixResearch/noble-lang` and upstream `vermilion` with **zero bypass of 100% formal proofs**, **zero `#[allow]`**, **`#![forbid(unsafe_code)]`**, and **another downward TCB LOC ratchet (`45,127 -> 45,109`, `-59.79%` cumulative from Wave 1)**:
 
 1. **Fast Pure-Lean Reflective Ring/AEAD Framework + Composed RFC 8439 §2.8 ChaCha20-Poly1305 AEAD E2E:**
    - `verification/gpu-lower/proofs/NobleReflectiveRingSem.lean` (**`1.255 s`** compile, **38** exported theorems): pure-Lean mod-`q` polynomial normalizer/checker, NTT/INTT linearity & butterfly roundtrips (`q = 3329` ML-KEM and `q = 8380417` ML-DSA), constant-time byte equality + zero-wipe, and constructive `NobleNonVacuous` witnesses.
@@ -21,11 +21,11 @@ Wave 10 executed all 5 parallel tracks of the 100x roadmap across `OnixResearch/
    - Wired `scripts/noble pull` with `--` path safety and ancestor symlink checks; authored 5-stage typed Lattice Nickel DAG `workflows/iroh-ai-factory.ncl` with native `Merge` + `Condition` nodes.
 4. **6-Class Adversarial Spec Red-Teamer (`tools/noble-spec-dossier/spec-breaker.mjs` + `spec-breaker.test.mjs`):**
    - Added `--red-team` / `--fail-on-exploit` (`E_SPEC_REDTEAM_EXPLOIT_FOUND` vs `status: "redteam_clean"`) covering `constant_degenerate`, `tail_truncation`, `off_by_one_boundary`, `non_canonical_accept`, `missing_failure_wipe`, and `unbounded_resource_dos` with structured plain-English human review counterexamples (`8/8` unit/red-team tests + `9/9` adversarial self-tests + `10/10` dossiers PASS).
-5. **Upstream Vermilion Demand-Driven Selective Spec Unfolding (`brittonr/vermilion` `c281608`):**
+5. **Upstream Vermilion Demand-Driven Selective Spec Unfolding (`vermilion` `c281608`):**
    - Replaced eager module-wide `vrml_norm` spec unfolding with transitive reachability pruning (`Render.lean`: `buildSpecDeps`/`reachableSpecs`) and 4-stage demand-driven unfolding (`Obligations.lean`).
    - **`pvh_pt_audit` (`--smt-budget 0`, zero Z3):** jumped `+62.7%` from `118/1,252` (`9.4%`, `21/54` fns) -> **`192/1,252` (`15.3%`, `24/54` fns, `+74` obs)**, proving `lemma_va_from_indices_2m` (`13/13`), `lemma_va_from_indices_4k` (`13/13`), and `lemma_same_4k_page_indices` (`12/12`) pure-Lean zero-Z3.
    - **Non-regression & Parity:** 3-core hard gate **`680/680` (`100.0%`, `57/57` fns, `z3=false`)**, 8-module subtotal **`1,404/1,486` (`94.5%`, `0` regressions)**, differential parity (`c303..c320`) **`18/18` PASS**, `tests/off_domain_models.lean` PASS.
 
 == 2. Upstream Friction
 
-Upstream Friction: `brittonr/vermilion`: eager module-wide spec unfolding in `vrml_norm` and `Render.lean` -> fixed upstream in `brittonr/vermilion` `c28160893e4187a6bef2fb425a3fb204161cdde8`.
+Upstream Friction: `vermilion`: eager module-wide spec unfolding in `vrml_norm` and `Render.lean` -> fixed upstream in `vermilion` `c28160893e4187a6bef2fb425a3fb204161cdde8`.

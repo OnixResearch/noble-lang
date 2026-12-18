@@ -24,6 +24,6 @@ Wave 11 closed all Wave-10 audit findings (`0 open`), completed **end-to-end com
 
 == 2. Honest Residual Boundary
 
-* **Vermilion `pvh_pt_audit` Wave 2 (`brittonr/vermilion`):** An experimental tactic edit pushed `check_no_writable_exec_aliases` to `36/38` but regressed 3 VA-index lemmas; it was reverted cleanly so `brittonr/vermilion` remains spotless at `c281608` (`192/1,252` `pvh_pt_audit`, `680/680` 3-core, `1,404/1,486` 8-module, `18/18` differential parity).
+* **Vermilion `pvh_pt_audit` Wave 2 (`vermilion`):** An experimental tactic edit pushed `check_no_writable_exec_aliases` to `36/38` but regressed 3 VA-index lemmas; it was reverted cleanly so `vermilion` remains spotless at `c281608` (`192/1,252` `pvh_pt_audit`, `680/680` 3-core, `1,404/1,486` 8-module, `18/18` differential parity).
 
 Upstream Friction: none

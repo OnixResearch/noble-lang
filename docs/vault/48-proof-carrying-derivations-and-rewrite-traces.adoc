@@ -34,4 +34,4 @@ Adapted Farid Zakaria's purely functional version control (`drvcs`) concepts int
 * **Independent Read-Only Adversarial Audit (`gate-recipes`, `gemini-4-hydrogen-xhigh`):**
   - Round 1 (`cebb07cb`): **0 P0 / 0 P1** across all Rust (`recipe.rs`, `mantle_*`, `recipe_runner.rs`, `noble.rs`), Lean (`NobleRewriteTraceSem.lean`), and `flake.nix` deliverables; caught 1 honesty P1 (Vault #48 initially committed before `nix flake check` and `gate-recipes` finished), corrected in this post-run receipt update.
 
-Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion
+Upstream Friction: kiln: HTTP 500 on Kiln fleet host (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion

@@ -5,7 +5,7 @@
 
 == 1. Executive Summary
 
-This vault note records verified receipts across three coordinated milestones on `OnixResearch/noble-lang` (and upstream `brittonr/chaoscontrol`):
+This vault note records verified receipts across three coordinated milestones on `OnixResearch/noble-lang` (and upstream `chaoscontrol`):
 
 1. **Adversarial Soundness Audit Closure (`14/15 CLOSED`, `H5` code/tooling closed; Independent Carbon Gate `PASS` — `0 P0 / 0 P1 / 0 P2`):**
    Closed all critical (`C1`, `C2`, `C3`), high (`H1`–`H4`, plus `H5` code/tooling), and medium (`M1`–`M7`) findings, then ran a ruthless read-only adversarial gate check on `gemini-4-carbon-high` (probed `underclass/claude-fable-5-2`, `underclass/claude-opus-5-5`, `underclass/gpt-6.2-astra`, `underclass/gpt-6-astra`, `mesh/gpt-6.2-astra`, `opencode-zen/*`, and `openrouter/*` first; all returned `429`/`401`/`402`). The Carbon gate caught `4 P1 + 2 P2` real bypass vectors (`P1-1..P1-4`, `P2-1..P2-2`), all 6 were closed and re-verified on `842ceb26`, earning final gate sign-off **`PASS` (`0 P0`, `0 P1`, `0 P2`, `18/18` TCB invariants clean)**.
@@ -14,7 +14,7 @@ This vault note records verified receipts across three coordinated milestones on
 3. **Wave 16 Performance, Determinism, & Audit Closure:**
    - **Triple-kernel-proved radix-$2^{64}$ `noble_poly1305_fast` (`1f31f2c1`):** `454 B` (`7.04x` smaller), `72 B` stack, **`228.85 ns` median / `205.46 ns` p10 (`4,267.3 MiB/s`)** — **`7.29x` faster** than Wave 15 and **`2.82x` faster than `clang 21.1.8 -O3 -march=native` (`644.31 ns`)**.
    - **Bounded early-exit `StoreWorldStmt::BreakIf` (`049d845c`):** Pure Lean `NobleBoundedBreakSem.lean` triple-kernel proved; 256-node 12 B relptr BST lookup accelerated **`283.94 ns -> 21.83 ns` (`13.01x` faster, `1.24x` faster than `clang -O3 -march=native` `27.06 ns`)**.
-   - **Live bare-metal ChaosControl PVH DST (`802ecef1` + upstream `brittonr/chaoscontrol @ 2d98c3b1`):** Added `DeterministicVm::enqueue_serial_input` / `run_until_bounded` / `chaoscontrol-pvh-run` upstream (`810/810` tests); proved `Run A == Run B == VmSnapshot/restore` (`13/13` serial commands, 3 pre-boot tamper controls) on the `73,728 B` Zero-C11 Pure Noble Static-PVH OS via Lattice DAG `workflows/noble-pvh-chaoscontrol-dst.ncl`.
+   - **Live bare-metal ChaosControl PVH DST (`802ecef1` + upstream `chaoscontrol @ 2d98c3b1`):** Added `DeterministicVm::enqueue_serial_input` / `run_until_bounded` / `chaoscontrol-pvh-run` upstream (`810/810` tests); proved `Run A == Run B == VmSnapshot/restore` (`13/13` serial commands, 3 pre-boot tamper controls) on the `73,728 B` Zero-C11 Pure Noble Static-PVH OS via Lattice DAG `workflows/noble-pvh-chaoscontrol-dst.ncl`.
    - **`audit-w15` Final Sign-Off (`1086f73a`, `b33658e2`):** All `4 P1 + 3 P2` + 3 follow-ups closed (`0 P0 / 0 P1 / 0 P2`).
 
 == 2. Soundness Audit Closure & Carbon Gate Matrix (`842ceb26`)
@@ -32,7 +32,7 @@ This vault note records verified receipts across three coordinated milestones on
 | `M1` | CLOSED | 6-dimension `preconditionImplies` lattice in `dossier.mjs` + `verify-noble-json.mjs` (`E_SUBSUMPTION_MISSING_PRECONDITION` / `E_SUBSUMPTION_STRONGER_PRECONDITION`). |
 | `M2` | CLOSED | `corpus_mutation_kill_rate` + non-omittable `mutation_evidence_scope` + `independent_human_review_required: true`. |
 | `M3` | CLOSED | `crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs`: `7,367` live AMD Zen 5 instruction-level ISA conformance checks across 19 instruction families (`0` mismatches). |
-| `M4` | CLOSED | `flake.nix` `.#verifierProvenance` pins all 7 verifier binary SHA-256s + Nix prefix; `scripts/verify-vermilion-core.sh` pins `brittonr/vermilion` revision fail-closed (`E_VERMILION_REVISION_MISMATCH`). |
+| `M4` | CLOSED | `flake.nix` `.#verifierProvenance` pins all 7 verifier binary SHA-256s + Nix prefix; `scripts/verify-vermilion-core.sh` pins `vermilion` revision fail-closed (`E_VERMILION_REVISION_MISMATCH`). |
 | `M5` | CLOSED | 2-level SP 800-208 / RFC 8554 HSS/LMS verifier (`H5xH5 = 1,024`, `H10xH10 = 1,048,576`) in `crates/noble-pcc/src/pqc_lms.rs` + crash-safe pre-advance monotonic OTS signer `tools/noble-human-signer/`. |
 | `M6` | CLOSED | Single canonical NSSA docs (`README.md`, `AGENTS.md`, `docs/vault/`); archived pre-NSSA v0 banners in `REVIEW.md` and `specs/README.md`. |
 | `M7` | CLOSED | Honest piece-wise PQC & Keccak `len <= 1,024` disclosures in `README.md`; `0` `#[allow(...)]` across all of `crates/noble-pcc/src/` enforced in `check-tcb-hygiene.sh`; removed silent `Default`/`#[serde(default)]` on `OomSuccessRegion` in `crates/noble-pcc-legacy/src/linkset.rs`. |
@@ -59,4 +59,4 @@ This vault note records verified receipts across three coordinated milestones on
 * `bun scripts/check-tcb-rule-ledger.mjs`: **30/30 rules**, `72` symbols, `100` tests, `21` bedrock files, `tcb_lock_verified: true`.
 * `cargo-octet check`: **`Errors: 0`** across all 4 TCB crates (`tools/noble-iroh-store`: `Findings: 0`, `Errors: 0`).
 
-Upstream Friction: brittonr/chaoscontrol: missing public DeterministicVm::enqueue_serial_input / run_until_bounded and PVH CLI runner -> fixed upstream in local main commit 2d98c3b1 (810/810 tests PASS) and consumed end-to-end in 802ecef1
+Upstream Friction: chaoscontrol: missing public DeterministicVm::enqueue_serial_input / run_until_bounded and PVH CLI runner -> fixed upstream in local main commit 2d98c3b1 (810/810 tests PASS) and consumed end-to-end in 802ecef1

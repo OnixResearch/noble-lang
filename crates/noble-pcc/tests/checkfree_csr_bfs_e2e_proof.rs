@@ -60,7 +60,40 @@ struct RegallocLinkedAllocMapInput {
     static_stack_bound_bytes: usize,
 }
 
-const NOBLE_LOWER_BIN: &str = "/home/brittonr/.cargo-target/release/noble-lower";
+fn find_noble_lower_bin() -> PathBuf {
+    if let Ok(bin) = std::env::var("NOBLE_LOWER_BIN") {
+        let p = PathBuf::from(bin.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
+        for sub in ["release/noble-lower", "debug/noble-lower"] {
+            let candidate = PathBuf::from(&dir).join(sub);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for sub in ["target/release/noble-lower", "target/debug/noble-lower"] {
+        let candidate = root.join(sub);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".cargo-target/release/noble-lower");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("noble-lower")
+}
 const LEAN_TOOLCHAIN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
 const CLANG_WRAPPER_BIN: &str =
@@ -320,7 +353,7 @@ fn compile_csr_bfs_kernel(
 ) -> (Vec<u8>, RegallocLinkedAllocMapInput) {
     let bin_path = tmp_dir.join("csr_bfs.bin");
     let map_path = tmp_dir.join("alloc_map.json");
-    let out = Command::new(NOBLE_LOWER_BIN)
+    let out = Command::new(find_noble_lower_bin())
         .args([
             "compile-store-world-regalloc",
             "--ssa",

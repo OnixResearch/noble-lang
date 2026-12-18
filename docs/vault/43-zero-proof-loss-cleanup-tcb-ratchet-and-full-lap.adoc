@@ -36,4 +36,4 @@ This wave removes ~1.78 GiB of archived pre-NSSA history from `main` (100% prese
 * `./scripts/check-zero-posix.sh`: **7/7 PASS** across all 10 FCIS `#![no_std]` cores (`x86_64`, `aarch64`, `riscv64gc`) and 3-target freestanding C99.
 * `./scripts/check-tcb-hygiene.sh`: **12/12 PASS** (`prod_loc=16,463 <= 16,463`, `197/197` Lean files zero-`sorry`/`bv_decide`, `0` `.olean`s, `29 <= 29` website `.mjs` closure).
 
-Upstream Friction: OnixResearch/kiln: `aspen1` Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.
+Upstream Friction: OnixResearch/kiln: Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.

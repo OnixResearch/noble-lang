@@ -784,7 +784,7 @@ mod tests {
         let good = vec![
             ControlOp::AcquireHandle {
                 handle_id: "h0".into(),
-                device: "spark-gb10:0".into(),
+                device: "gpu-node-0:0".into(),
             },
             ControlOp::Dispatch {
                 in_handle: "h0".into(),
@@ -801,7 +801,7 @@ mod tests {
         let dup = vec![
             ControlOp::AcquireHandle {
                 handle_id: "h0".into(),
-                device: "spark-gb10:0".into(),
+                device: "gpu-node-0:0".into(),
             },
             ControlOp::DupHandle {
                 in_handle: "h0".into(),
@@ -813,7 +813,7 @@ mod tests {
 
         let silent_drop = vec![ControlOp::AcquireHandle {
             handle_id: "h0".into(),
-            device: "spark-gb10:0".into(),
+            device: "gpu-node-0:0".into(),
         }];
         assert!(verify_linear_cuda_plan(&silent_drop, IndexWidth::I64).is_err());
 
@@ -852,7 +852,7 @@ mod tests {
         let good = vec![
             ControlOp::AcquireHandle {
                 handle_id: "s0".into(),
-                device: "spark-gb10:0".into(),
+                device: "gpu-node-0:0".into(),
             },
             ControlOp::AllocBuffer {
                 buf_id: "weights".into(),

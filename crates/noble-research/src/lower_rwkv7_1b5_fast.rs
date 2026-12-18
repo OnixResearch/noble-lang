@@ -1,6 +1,6 @@
 //! `GPU-HW-32`: Vectorized 128-bit (`ld.global.v4.u32`, 8x BF16 per load) & Batched (`B=16/64`)
-//! High-Throughput 1.5B RWKV-7 (`RWKV7-G1j-1.5B-20260831`) on NVIDIA GB10 (`spark-e442`) +
-//! Real 1.5B RWKV-7 on Apple M4 Metal (`cproof-brittonr`) via custom MSL WKV7 kernel + MLX BF16.
+//! High-Throughput 1.5B RWKV-7 (`RWKV7-G1j-1.5B-20260831`) on NVIDIA GB10 (reference GPU host) +
+//! Real 1.5B RWKV-7 on Apple M4 Metal (reference Apple Silicon host) via custom MSL WKV7 kernel + MLX BF16.
 //!
 //! Zero `unsafe` in Noble-owned Rust (`#![forbid(unsafe_code)]`).
 

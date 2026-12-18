@@ -42,4 +42,4 @@ Executed a 4-track production-readiness wave advancing Noble across reusable nat
 * **`./scripts/check-zero-posix.sh`:** **7/7 PASS** (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, freestanding C99).
 * **`tools/noble-iroh-store`:** **30/30 PASS** (`step6_adapter_e2e` `3/3`, `mantle_cli_interop` `3/3`, `chaos_three_node_quic` `4/4`, `daemon_gossip_persistence` `6/6`, `e2e_iroh_subprocess` `3/3`, lib `11/11`).
 
-Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion
+Upstream Friction: kiln: HTTP 500 on Kiln fleet host (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion

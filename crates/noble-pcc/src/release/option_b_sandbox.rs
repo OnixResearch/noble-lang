@@ -161,7 +161,7 @@ const OPTB_SANDBOX_NOFILE_CAP: u64 = 256;
 /// Maximum permitted host directory entries in any Option B crossing or Stage 1 work directory.
 const MAX_OPTB_CROSSING_DIR_ENTRIES: usize = 1;
 
-/// Default canonical host paths for OS-level sandboxing tools on `aspen3` / NixOS.
+/// Default canonical host paths for OS-level sandboxing tools on Linux / NixOS.
 const DEFAULT_BWRAP_PATH: &str = "/run/current-system/sw/bin/bwrap";
 const DEFAULT_PRLIMIT_PATH: &str = "/run/current-system/sw/bin/prlimit";
 const DEFAULT_SHELL_PATH: &str = "/run/current-system/sw/bin/sh";
@@ -401,7 +401,7 @@ impl OptionBSandboxPolicy {
         })
     }
 
-    /// Default hardened policy for `aspen3` / NixOS hosts.
+    /// Default hardened policy for Linux / NixOS hosts.
     pub fn default_hardened() -> Result<Self, ReleaseDenial> {
         Self::new(
             OptionBSandboxQuotas {

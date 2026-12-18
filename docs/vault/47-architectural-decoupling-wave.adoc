@@ -34,4 +34,4 @@ Closed five high-leverage architectural coupling bottlenecks across Noble and up
 * **`./scripts/check-zero-posix.sh`:** **7/7 PASS**.
 * **`./scripts/check-tcb-hygiene.sh`:** **12/12 PASS** (`noble-pcc` `prod_loc=16359 <= 16463`, `-104` LOC).
 
-Upstream Friction: OnixResearch/mantle: duplicated store schema/profile/error constants -> extracted #![no_std] crates/mantle-store-contract in fbf7c6b55aa361c7e332f784879cf92c0d9e7e26; kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion
+Upstream Friction: OnixResearch/mantle: duplicated store schema/profile/error constants -> extracted #![no_std] crates/mantle-store-contract in fbf7c6b55aa361c7e332f784879cf92c0d9e7e26; kiln: HTTP 500 on Kiln fleet host (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion

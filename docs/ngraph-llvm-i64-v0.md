@@ -40,7 +40,7 @@ text, so it cannot carry `ngraph-ir/0` alone.
 
 Two parameters and one output, not "any arity": the only consumer of these modules is compiler-lab's
 `llvm-pair-v1` lane, which reads the two-`i64`-to-`i64` shape only
-([`llvm_pair.rs`](https://github.com/brittonr/compiler-lab/blob/407ce5eded2bc428630a3b196c380f8ac614627a/src/validation/llvm_pair.rs)
+(`compiler-lab` `src/validation/llvm_pair.rs` `@ 407ce5eded2bc428630a3b196c380f8ac614627a`,
 `shape_reasons`). A wider interface would widen the ABI claim without a consumer.
 
 `noundef` is part of the obligation, not decoration: the Lean statement quantifies over every pair

@@ -141,7 +141,7 @@ let NobleExecdConfig = {
 }
 ```
 
-## Verification & Measured Latency (`aspen3`, Release Build)
+## Verification & Measured Latency (Reference AMD Zen 5 Host, Release Build)
 
 Run the full E2E suite (cold/warm exec, `argv` forwarding, `LibraryAdmit`, 5 fail-closed tamper/wrong-pubkey controls, symlink/no-clobber/unavailable/fs-verity-required controls, and 250-iteration interleaved latency benchmark):
 
@@ -149,7 +149,7 @@ Run the full E2E suite (cold/warm exec, `argv` forwarding, `LibraryAdmit`, 5 fai
 cargo test --release --manifest-path tools/noble-execd/Cargo.toml -- --nocapture
 ```
 
-Measured on `aspen3` (`250` interleaved iterations after `10` warmups, `verifications_total = 1`, `cache_hits = 509`, `0` extra verifications on warm hits):
+Measured on the reference AMD Zen 5 host (`250` interleaved iterations after `10` warmups, `verifications_total = 1`, `cache_hits = 509`, `0` extra verifications on warm hits):
 - **Warm `ExecAdmit` Unix socket RPC** (single-read `O_NOFOLLOW` + BLAKE3 + cache check): **`62.9 µs`** median
 - **Stock freestanding static-PIE ELF** (`fork+execve`, zero `ld-linux.so`): **`108.9 µs`** median (`71.6 µs` uncontended)
 - **Warm `noble-exec` end-to-end** (`noble-exec` process startup + Unix socket RPC + `CommandExt::exec` on `0o500` cached ELF): **`607.4 µs`** median (`+498.5 µs` delta, `5.58×` vs zero-libc static-PIE; most of the delta is dynamic glibc loader startup for `noble-exec` itself, which drops when built as a static musl binary).

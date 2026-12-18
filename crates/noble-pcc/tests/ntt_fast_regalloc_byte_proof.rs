@@ -147,13 +147,14 @@ fn find_noble_lower_bin() -> Option<PathBuf> {
         }
     }
     let root = repo_root();
-    [
+    let mut candidates = vec![
         root.join("target/release/noble-lower"),
         root.join("target/debug/noble-lower"),
-        PathBuf::from("/home/brittonr/.cargo-target/release/noble-lower"),
-    ]
-    .into_iter()
-    .find(|rel| rel.is_file())
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo-target/release/noble-lower"));
+    }
+    candidates.into_iter().find(|rel| rel.is_file())
 }
 
 fn extract_lean_chunk_group_bytes(lean_src: &str, group_prefix: &str) -> Vec<u8> {

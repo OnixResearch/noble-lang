@@ -107,7 +107,7 @@ FROM sections
 ORDER BY file_offset;
 ```
 
-## Honest AMD Zen 5 Benchmark Results (`aspen3`, CPU 2 Pinned)
+## Honest AMD Zen 5 Benchmark Results (Reference AMD Zen 5 Host, CPU 2 Pinned)
 
 - **Hardware:** AMD Ryzen AI MAX+ 395 (Zen 5, AVX-512), pinned to CPU 2 (`sched_setaffinity`), `CLOCK_MONOTONIC_RAW`.
 - **Workload:** Wave 15 9-kernel `libnoble_crypto.so` (`17,960 B` ELF, `13,864 B` `PF_X`, packed as `42,536 B` `libnoble_crypto.npkg` / `69,184 B` signed with 9-symbol receipts + LMS envelope) and minimal freestanding static ELF64 `tiny_compute.elf` (`1,464 B`, packed as `9,656 B` `tiny_compute.npkg`).

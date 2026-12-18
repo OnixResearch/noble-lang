@@ -1,6 +1,6 @@
 # Noble ChaosControl Deterministic Simulation Testing (`noble-chaoscontrol-dst`)
 
-Standalone deterministic simulation testing (DST) guest workload (`noble-dst-guest`) and campaign controller (`noble-dst-ctl`) exercising Noble's Verus-verified `#![no_std]` kernel primitives and crash-safe VirtIO-Blk storage state machines inside [ChaosControl](https://github.com/brittonr/chaoscontrol) deterministic KVM.
+Standalone deterministic simulation testing (DST) guest workload (`noble-dst-guest`) and campaign controller (`noble-dst-ctl`) exercising Noble's Verus-verified `#![no_std]` kernel primitives and crash-safe VirtIO-Blk storage state machines inside ChaosControl deterministic KVM.
 
 **Trust boundary:** Strictly outside Noble's Trusted Computing Base (`#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero `Deserialize` on proof/receipt witness types). Never fabricates Lean PCC `ReleaseReceipt`s.
 

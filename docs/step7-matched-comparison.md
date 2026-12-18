@@ -1,6 +1,6 @@
 # Step 7B: Broader Model Migrations & Matched Cost Comparisons
 
-> **Scope & Provenance:** Every line count, Lean 4.35 compile time, `leanexport` size, `nanoda_bin` (strict 8 MiB stack, `ulimit -s 8192`) declaration count/time/peak RSS, `con-ron --verified --jobs=1` declaration count/time/peak RSS, `leanchecker-paranoid --fresh` verdict, and `verification/pcc-route-coverage.json` entry below was measured live on `aspen3` against the Step 7B tree (`Lean 4.35.0`, `nanoda_bin 0.4.19`, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`). Zero `.olean` files are committed.
+> **Scope & Provenance:** Every line count, Lean 4.35 compile time, `leanexport` size, `nanoda_bin` (strict 8 MiB stack, `ulimit -s 8192`) declaration count/time/peak RSS, `con-ron --verified --jobs=1` declaration count/time/peak RSS, `leanchecker-paranoid --fresh` verdict, and `verification/pcc-route-coverage.json` entry below was measured live on the reference AMD Zen 5 host against the Step 7B tree (`Lean 4.35.0`, `nanoda_bin 0.4.19`, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`). Zero `.olean` files are committed.
 
 ---
 

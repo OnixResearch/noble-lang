@@ -6,7 +6,7 @@
 
 == 1. Executive Summary
 
-Wave 14 executed via a Neon swarm across four repositories (`OnixResearch/noble-lang`, `OnixResearch/compiler-lab`, `brittonr/chaoscontrol`, and `brittonr/vermilion`), closing **all three** residual boundaries recorded in Wave 13, resolving **100% of Wave-13 adversarial audit findings (`1 P0 / 2 P1 / 4 P2` -> `0 open`)**, rolling out **Octet Tier 1 `deny` (`1,426 -> 0` errors, `0 #[allow]`)** across all four active TCB crates, booting **bare-metal 72 KiB Pure Noble OS Static-PVH ELF64 directly inside ChaosControl deterministic KVM**, and pushing **Vermilion `pvh_pt_audit` Wave 3 to `696/1,252` (`55.6%`) / `826/1,252` (`66.0%` low-load) zero-Z3**:
+Wave 14 executed via a Neon swarm across four repositories (`OnixResearch/noble-lang`, `OnixResearch/compiler-lab`, `chaoscontrol`, and `vermilion`), closing **all three** residual boundaries recorded in Wave 13, resolving **100% of Wave-13 adversarial audit findings (`1 P0 / 2 P1 / 4 P2` -> `0 open`)**, rolling out **Octet Tier 1 `deny` (`1,426 -> 0` errors, `0 #[allow]`)** across all four active TCB crates, booting **bare-metal 72 KiB Pure Noble OS Static-PVH ELF64 directly inside ChaosControl deterministic KVM**, and pushing **Vermilion `pvh_pt_audit` Wave 3 to `696/1,252` (`55.6%`) / `826/1,252` (`66.0%` low-load) zero-Z3**:
 
 1. **Live Option B Independent Triple-Kernel Replay in `noble-witness-check verify-package-so --require-replayed` (`572e5e3b`, `3440e323`):**
    - Added `crates/noble-witness-check/src/live_replay_so.rs` (`#![forbid(unsafe_code)]`, `0 #[allow]`, zero `..` wildcards) performing genuine live per-symbol Option B triple-kernel replay (`nanoda_bin` strict 8 MiB stack + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh --from-export`) bound directly to `.dynsym` `STT_FUNC` `PF_X` bytes inside `ET_DYN` `libnoble_crypto.so`.
@@ -34,11 +34,11 @@ Wave 14 executed via a Neon swarm across four repositories (`OnixResearch/noble-
    - Added `[workspace.metadata.octet]` in root `Cargo.toml` and promoted all Tier 1 safety/bug-class/exhaustiveness/checked-arithmetic/ambient-effect lints to **`deny`** in `dylint.toml` across active TCB crates (`noble-pcc-core`, `noble-ssa`, `noble-pcc`, `noble-witness-check`).
    - Burned down **`1,426 -> 0` Octet Tier 1 errors** (`noble-pcc-core` `194 -> 0`, `noble-ssa` `575 -> 0`, `noble-pcc` `636 -> 0`, `noble-witness-check` `21 -> 0`) with **`0 #[allow(...)]`**, Verus `./scripts/verify-verus.sh` **`verified=402 errors=0`**, `cargo-octet check` exit `0` (`Errors: 0`), `crates/noble-pcc/src/` shrunk `28,065 -> 28,009` prod LOC (`-75.03%` from Wave 1 `112,171`), `./scripts/check-tcb-hygiene.sh` `10/10` PASS, and `bun scripts/check-tcb-rule-ledger.mjs` `30/30` rules / `19/19` bedrock files (`tcb_lock_verified: true`).
 
-6. **ChaosControl Direct Static-PVH Bare-Metal ELF64 Boot (`brittonr/chaoscontrol @ 3163dee3`):**
+6. **ChaosControl Direct Static-PVH Bare-Metal ELF64 Boot (`chaoscontrol @ 3163dee3`):**
    - Implemented `crates/chaoscontrol-vmm/src/pvh.rs` (`DeterministicVm::load_pvh_kernel` / `load_pvh_kernel_file`) + fixed single-vCPU `SIGEV_THREAD_ID` timer and `cli; hlt` terminal halt.
    - `14/14` unit tests + `4/4` live KVM tests (`tests/pvh_boot_kvm.rs`) booting the real **72 KiB zero-C11 Pure Noble OS Static-PVH ELF64** straight from `0x200000` into 64-bit long mode, emitting `NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8\nnoble> ` with bit-for-bit identical deterministic replay (`809` total `chaoscontrol-vmm` tests `0` failures, `rustfmt` + `clippy -D warnings` + `nix build .#default` PASS).
 
-7. **Vermilion `pvh_pt_audit` Wave 3 (`brittonr/vermilion @ ce38109`, Pure Lean Zero-Z3):**
+7. **Vermilion `pvh_pt_audit` Wave 3 (`vermilion @ ce38109`, Pure Lean Zero-Z3):**
    - **`pvh_pt_audit` (`--smt-budget 0`, 60s/unit):** **`436/1,252` (`34.8%`) -> `696/1,252` (`55.6%`)** under load 7.25 (`+313` gained / **`0` per-VC regressions**) and **`826/1,252` (`66.0%`, `timeouts=4`)** at low host load; **`24/24` (`138/138` obligations) `#vrml_audit` (`--twin-check`) PASS**.
    - **Zero-Regression Gates (`noble@d7a1102b`):** 3-core **`680/680` (`100.0%`, `57/57` `#vrml_audit`-clean)**, 8-module **`1,411/1,486` (`+5` over Wave 2 `1,406/1,486`, `8/8` `audit_passed=true`)**, and **`22/22`** differential parity (`c303..c324`) + `tests/off_domain_models.lean` PASS.
 
@@ -46,6 +46,6 @@ Wave 14 executed via a Neon swarm across four repositories (`OnixResearch/noble-
 
 * **Remaining Octet Tier 1 Warnings:** `cargo-octet check` reports `Errors: 0` and `21` non-blocking `raw_bool_parameter` warnings across `noble-pcc` (17), `noble-ssa` (2), and `noble-witness-check` (2) (tracked for domain-enum cleanup).
 * **Noble Crypto Scalar Stack-Slot Speed Gap (Active Wave 15 Target):** Benchmark Arm B quantified `3.7x–14.0x` Zen 5 latency gaps on heavy crypto kernels due to stack-slot `StoreWorld` lowering, lack of SIMD/rotate lowering, and per-call NTT zeta-table rebuilds; Wave 15 is directly implementing proved SIMD/regalloc/cached-zeta replacements.
-* **Local Mneme CLI Workspace (`aspen3`):** `docs/vault/*.adoc` passes `./scripts/sync-mneme-vault.sh --check-hygiene-only` (`7/10` TCB hygiene); live host-local CLI import remains blocked by a pre-existing missing blob in the host-local ledger.
+* **Local Mneme CLI Workspace (reference host):** `docs/vault/*.adoc` passes `./scripts/sync-mneme-vault.sh --check-hygiene-only` (`7/10` TCB hygiene); live host-local CLI import remains blocked by a pre-existing missing blob in the host-local ledger.
 
-Upstream Friction: OnixResearch/compiler-lab: noble-ssa/0 missing const/unsigned-cmp/JIT-timing and benchmark missing multi-lane --lane & c-O3-native -> ff45af3a54e9d220036390ce49663b9b7d5f8024; brittonr/chaoscontrol: missing direct Static-PVH bare-metal ELF boot + single-vCPU SIGEV_THREAD_ID/cli-hlt hang -> 3163dee3 (both fixed upstream on local main)
+Upstream Friction: OnixResearch/compiler-lab: noble-ssa/0 missing const/unsigned-cmp/JIT-timing and benchmark missing multi-lane --lane & c-O3-native -> ff45af3a54e9d220036390ce49663b9b7d5f8024; chaoscontrol: missing direct Static-PVH bare-metal ELF boot + single-vCPU SIGEV_THREAD_ID/cli-hlt hang -> 3163dee3 (both fixed upstream on local main)

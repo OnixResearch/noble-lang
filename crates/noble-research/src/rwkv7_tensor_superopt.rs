@@ -1,5 +1,5 @@
 //! `GPU-HW-34`: Hardware Tensor-Core `mma.sync` BF16 1.5B RWKV-7 (`B=64`) +
-//! Batched `B=16` Constrained `SSA-MASK-01` Neural Superoptimization on Live NVIDIA GB10 (`spark-e442`).
+//! Batched `B=16` Constrained `SSA-MASK-01` Neural Superoptimization on Live NVIDIA GB10 (reference GPU host).
 //!
 //! Extends the 17 pure Noble PTX 8.0 (`sm_80`) kernels from `lower_rwkv7_1b5_fast` with 3 new kernels:
 //! - `noble_bf16_mma_b64`: Native BF16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
