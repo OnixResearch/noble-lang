@@ -8,6 +8,7 @@ pub mod hygiene;
 pub mod mneme_vault;
 pub mod noble_cli;
 pub mod public_release;
+pub mod readme;
 pub mod zero_posix;
 
 // Worker 2 (xt-verus)

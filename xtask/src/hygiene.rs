@@ -12,7 +12,7 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-const PCC_PROD_LOC_CEILING: usize = 16_396;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_396;
 const MJS_CEILING: usize = 28;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[

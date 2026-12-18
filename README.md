@@ -165,35 +165,35 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 
 | Crate | Role | Production LOC |
 |---|---|---:|
-| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | 47,295 |
-| [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | 6,766 |
-| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | 49,983 |
-| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | 15,480 |
-| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of 16,396 lines. | 16,394 |
-| **Total** | | **135,918** |
+| [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->47,295<!-- /gen --> |
+| [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->6,766<!-- /gen --> |
+| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->49,983<!-- /gen --> |
+| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->15,480<!-- /gen --> |
+| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->16,396<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->16,394<!-- /gen --> |
+| **Total** | | **<!-- gen:loc.tcb-total -->135,918<!-- /gen -->** |
 
-The first three crates (104,044 lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is 639 lines, the seven-module base 48,307 and the 13-module transitive closure 73,656.
+The first three crates (<!-- gen:loc.bare-metal-core -->104,044<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,307<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,656<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
-- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of 1,477 lines that depends only on `noble-pcc-elf-core`.
+- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,497<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
 - [`tools/noble-stage0-check/`](tools/noble-stage0-check/) is a freestanding ISO C89 checker for `.npkg` containers and their proofs, with no libc dependency.
 
 Outside the TCB:
 
-- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (29,614 lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
+- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,614<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
 - Offline tooling such as [`tools/noble-nld1-export/`](tools/noble-nld1-export/) and [`tools/x86-oracle-ci/`](tools/x86-oracle-ci/).
 - [`crates/noble-research/`](crates/noble-research/), which holds exploratory prototypes. No TCB crate depends on it.
-- [`noble-pcc-core`](crates/noble-pcc-core/) (20,334 lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.
+- [`noble-pcc-core`](crates/noble-pcc-core/) (<!-- gen:loc.noble-pcc-core -->20,334<!-- /gen --> lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.
 
-The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) and checked at run time in [`toolchain.rs`](crates/noble-pcc/src/pcc_elf/toolchain.rs). Line counts exclude `#[cfg(test)]` code. Regenerate them with `cargo run --offline -p noble-ci-gates -- tcb-footprint-report`.
+The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) and checked at run time in [`toolchain.rs`](crates/noble-pcc/src/pcc_elf/toolchain.rs). The crate line counts exclude `#[cfg(test)]` code and come from `cargo run --offline -p noble-ci-gates -- tcb-footprint-report`.
 
 ## Verification status
 
 | Check | Result | Reproduce |
 |---|---|---|
-| Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; 699/699 pinned obligations, 654 `spec_fns`, 394 `pub const`s | `cargo xtask verify-verus` |
-| Lean 4.35 proofs | 243 `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
+| Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; <!-- gen:verus.obligations-verified -->699/699<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->654<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->394<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
+| Lean 4.35 proofs | <!-- gen:lean.files -->243<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 16/16 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |
@@ -201,7 +201,7 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 
 Two adversarial review passes ("Pass-3" and "Pass-4") each ended with no open P0 or P1 findings. Findings and fixes are recorded in [Vault 64](docs/vault/64-v1-production-readiness-audit-and-release-gate.adoc) and [Vault 65](docs/vault/65-noble-v2-100x-swarm-and-adversarial-audit.adoc).
 
-`cargo xtask check-tcb-hygiene` fails if the Verus, Lean-file and `noble-pcc` figures in this file or in the scope card drift from the tree, so update them together with the code.
+The line counts in the previous section and the Verus pin and Lean file counts in this table are generated. In this file's source they sit between `gen:` comment markers; `cargo xtask readme` rewrites them from the tree, and CI fails on `cargo xtask readme --check` when one is stale. The other results in the table are entered by hand from the runs that produce them.
 
 ## Repository layout
 
@@ -255,6 +255,7 @@ Run the gates before opening a pull request:
 cargo xtask check-tcb-hygiene
 cargo xtask check-zero-posix
 cargo xtask check-public-release
+cargo xtask readme --check
 cargo xtask verify-verus
 cargo xtask verify-vermilion-core
 cargo test --offline -p noble-verify-core --test schema_freeze_v1

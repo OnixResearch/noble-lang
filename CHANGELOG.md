@@ -73,6 +73,11 @@ this file.
     verified stdlib KAT suite.
 - **Honest Research Preview Framing (`c0428fac`):** Framed `README.md`
   explicitly as a Research Preview and reconciled live metrics.
+- **Generated README Figures (`cargo xtask readme`):** The TCB line counts,
+  Verus pin counts and `.lean` file count in `README.md` now sit in marked
+  regions that `cargo xtask readme` renders from the tree. `cargo xtask readme
+  --check` fails on a stale, malformed, unknown or missing region and runs as
+  its own CI job (`generated-docs-gate`).
 
 ---
 

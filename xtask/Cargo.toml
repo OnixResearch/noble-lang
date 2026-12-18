@@ -9,6 +9,7 @@ description = "Pure-Rust cargo xtask automation replacing repository bash and Py
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+noble-ci-gates = { path = "../crates/noble-ci-gates" }
 noble-verify-core = { path = "../crates/noble-verify-core" }
 noble-pcc-elf-core = { path = "../crates/noble-pcc-elf-core" }
 
