@@ -145,7 +145,14 @@ cargo xtask verify-verus
 
 # 6. Pure-sandbox Nix flake checks (when editing Lean proofs or Nix files)
 nix flake check --offline -L
+
+# 7. Generated README figures match the tree
+cargo xtask readme --check
 ```
+
+Figures in `README.md` between `<!-- gen:KEY -->` and `<!-- /gen -->` markers are
+rendered from the tree. Do not edit them by hand: run `cargo xtask readme` to
+update them, and `cargo xtask readme --list` to see every key and its value.
 
 When changing Stage0 C89 (`tools/noble-stage0-check/`), verify both freestanding
 zero-libc builds (`nm -u` = `0` undefined symbols under `-std=c89 -Wall -Wextra -Werror -pedantic -DSTAGE0_FREESTANDING`)

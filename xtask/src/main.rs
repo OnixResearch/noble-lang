@@ -13,6 +13,7 @@ Hygiene, TCB & CLI:
   check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean & docs-sync gates (16/16)
   check-public-release         Public-release governance, license, private-leak scan & 16/16 hygiene gate
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)
+  readme                       Render tree-derived facts into README.md's generated regions (--check, --list)
   sync-mneme-vault             Audit/sync docs/vault/*.adoc into Mneme (--check-hygiene-only, --dry-run)
   test-gate-coverage-controls  Run negative coverage-control tests
   noble                        Unified thin Noble CLI dispatcher (replaces scripts/noble)
@@ -56,6 +57,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "check-public-release" => xtask::public_release::run(args),
         "test-gate-coverage-controls" => xtask::hygiene::run_test_gate_coverage_controls(args),
         "check-zero-posix" => xtask::zero_posix::run(args),
+        "readme" => xtask::readme::run(args),
         "sync-mneme-vault" => xtask::mneme_vault::run(args),
         "noble" => xtask::noble_cli::run(args),
 
