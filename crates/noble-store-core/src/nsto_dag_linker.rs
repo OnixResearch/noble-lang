@@ -24,6 +24,7 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_verify_core::evidence::LeakagePolicyKind;
 use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
     check_hotswap_deps_survive, parse_and_verify_nsto, validate_nsto_dep_graph_acyclic,
@@ -46,6 +47,10 @@ pub const NSTO_DAG_PAGE_SIZE_4K: u64 = 4096;
 
 /// Domain separator for the canonical linked DAG state digest.
 pub const NSTO_DAG_DIGEST_DOMAIN: &[u8] = b"noble-nsto-dag-link/v1\0";
+/// Domain separator for checked compositional `.nsto` DAG peak-stack composition.
+pub const NSTO_DAG_STACK_COMPOSITION_DOMAIN: &[u8] = b"noble-nsto-dag-stack-compose/v1\0";
+/// Domain separator for non-widening `.nsto` DAG CT leakage policy composition.
+pub const NSTO_DAG_CT_COMPOSITION_DOMAIN: &[u8] = b"noble-nsto-dag-ct-compose/v1\0";
 
 /// Early-cutoff classification proving dependent callers remain admitted without re-proof.
 pub const CALLER_ADMITTED_UNDER_TIGHTER_CALLEE: &str = "caller_admitted_under_tighter_callee";
@@ -91,6 +96,12 @@ pub const E_NSTO_INVALID_MODULE_SLOT: &str = "E_NSTO_INVALID_MODULE_SLOT";
 pub const E_NSTO_BASE_ALLOC_OVERFLOW: &str = "E_NSTO_BASE_ALLOC_OVERFLOW";
 /// Denial code: callee lacks a registered `RefinementCalleeContract` for subtype hot-swap.
 pub const E_NSTO_REFINEMENT_CONTRACT_MISSING: &str = "E_NSTO_REFINEMENT_CONTRACT_MISSING";
+/// Denial code: composed root-to-leaf peak stack bound exceeds `abi_max_stack_bytes`.
+pub const E_NSTO_STACK_EXCEEDS_ABI_LIMIT: &str = "E_NSTO_STACK_EXCEEDS_ABI_LIMIT";
+/// Denial code: constant-time caller attempted to link a weaker / non-constant-time callee.
+pub const E_NSTO_CT_POLICY_DOWNGRADE: &str = "E_NSTO_CT_POLICY_DOWNGRADE";
+/// Denial code: linked `.nsto` DAG slot lacks an explicit `NstoCtPolicy` declaration.
+pub const E_NSTO_CT_POLICY_MISSING: &str = "E_NSTO_CT_POLICY_MISSING";
 
 /// Closed machine-readable error kind for multi-module `.nsto` DAG linking & hot-swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +127,9 @@ pub enum NstoDagLinkErrorKind {
     BaseAllocOverflow,
     RefinementContractMissing,
     SubtypeVarianceViolation,
+    StackExceedsAbiLimit,
+    CtPolicyDowngrade,
+    CtPolicyMissing,
     NstoCore(NstoErrorKind),
 }
 
@@ -143,6 +157,9 @@ impl NstoDagLinkErrorKind {
             Self::BaseAllocOverflow => E_NSTO_BASE_ALLOC_OVERFLOW,
             Self::RefinementContractMissing => E_NSTO_REFINEMENT_CONTRACT_MISSING,
             Self::SubtypeVarianceViolation => E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
+            Self::StackExceedsAbiLimit => E_NSTO_STACK_EXCEEDS_ABI_LIMIT,
+            Self::CtPolicyDowngrade => E_NSTO_CT_POLICY_DOWNGRADE,
+            Self::CtPolicyMissing => E_NSTO_CT_POLICY_MISSING,
             Self::NstoCore(k) => k.code(),
         }
     }
@@ -1502,6 +1519,522 @@ impl LinkedNstoDag {
             dag_digest_blake3: new_digest,
         })
     }
+
+    /// Compute and certify the compositional root-to-leaf peak stack bound of this linked
+    /// `.nsto` DAG against an explicit `abi_max_stack_bytes` budget via
+    /// [`compose_dag_peak_stack_bytes`].
+    pub fn compose_dag_peak_stack_bytes(
+        &self,
+        abi_max_stack_bytes: u64,
+    ) -> Result<ComposedDagStackBound, NstoDagLinkError> {
+        let mut nodes = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let callee_indices: Vec<usize> = slot
+                .bound_deps
+                .iter()
+                .map(|d| d.dep_slot_index)
+                .collect();
+            nodes.push(NstoDagStackNode {
+                module_name: slot.module_name.clone(),
+                local_peak_stack_bytes: slot.local_max_stack_bytes,
+                callee_indices,
+            });
+        }
+        compose_dag_peak_stack_bytes(&nodes, abi_max_stack_bytes)
+    }
+
+    /// Verify non-widening CT leakage composition across all linked edges of this `.nsto` DAG,
+    /// where `slot_policies[i]` gives the explicit [`NstoCtPolicy`] of `self.slots()[i]`.
+    ///
+    /// Fails closed with [`E_NSTO_CT_POLICY_MISSING`] if `slot_policies.len() != self.slots().len()`,
+    /// or [`E_NSTO_CT_POLICY_DOWNGRADE`] if any constant-time caller links a weaker callee.
+    pub fn compose_dag_ct_policy(
+        &self,
+        slot_policies: &[NstoCtPolicy],
+    ) -> Result<ComposedDagCtPolicy, NstoDagLinkError> {
+        if slot_policies.len() != self.slots.len() {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::CtPolicyMissing,
+                format!(
+                    "slot_policies length ({}) must exactly match linked DAG slot count ({})",
+                    slot_policies.len(),
+                    self.slots.len()
+                ),
+            ));
+        }
+        let mut nodes = Vec::with_capacity(self.slots.len());
+        for (slot, &ct_policy) in self.slots.iter().zip(slot_policies.iter()) {
+            let callee_indices: Vec<usize> = slot
+                .bound_deps
+                .iter()
+                .map(|d| d.dep_slot_index)
+                .collect();
+            nodes.push(NstoDagCtNode {
+                module_name: slot.module_name.clone(),
+                ct_policy,
+                callee_indices,
+            });
+        }
+        compose_dag_ct_policy(&nodes)
+    }
+
+    /// Verify non-widening CT leakage composition across this linked `.nsto` DAG using an explicit
+    /// `module_name -> NstoCtPolicy` map. Fails closed with [`E_NSTO_CT_POLICY_MISSING`] if ANY
+    /// linked module is absent (zero implicit fallback defaults).
+    pub fn compose_dag_ct_policy_by_name(
+        &self,
+        policies_by_module: &BTreeMap<&str, NstoCtPolicy>,
+    ) -> Result<ComposedDagCtPolicy, NstoDagLinkError> {
+        let mut slot_policies = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let Some(&policy) = policies_by_module.get(slot.module_name.as_str()) else {
+                return Err(NstoDagLinkError::new(
+                    NstoDagLinkErrorKind::CtPolicyMissing,
+                    format!(
+                        "linked .nsto module `{}` has no declared NstoCtPolicy",
+                        slot.module_name
+                    ),
+                ));
+            };
+            slot_policies.push(policy);
+        }
+        self.compose_dag_ct_policy(&slot_policies)
+    }
+}
+
+/// Closed non-widening constant-time leakage policy lattice for `.nsto` DAG composition.
+///
+/// Strict security order:
+/// `NonConstantTime (0) < ConstantTimeControlAndAddress (1) < ConstantTimeFullMicroarchFence (2)`.
+///
+/// A caller with policy `P_caller` may ONLY invoke callees with `P_callee >= P_caller`:
+/// - `ConstantTimeControlAndAddress` callers can NEVER silently link `NonConstantTime` callees.
+/// - `ConstantTimeFullMicroarchFence` callers can NEVER silently link `NonConstantTime` or
+///   unfenced `ConstantTimeControlAndAddress` callees.
+/// - `NonConstantTime` callers may safely invoke any stronger CT callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NstoCtPolicy {
+    NonConstantTime,
+    ConstantTimeControlAndAddress,
+    ConstantTimeFullMicroarchFence,
+}
+
+impl NstoCtPolicy {
+    pub const fn from_leakage_policy_kind(kind: LeakagePolicyKind) -> Self {
+        match kind {
+            LeakagePolicyKind::ConstantTimeControlAndAddress => Self::ConstantTimeControlAndAddress,
+            LeakagePolicyKind::ConstantTimeFullMicroarchFence => {
+                Self::ConstantTimeFullMicroarchFence
+            }
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::NonConstantTime => 0,
+            Self::ConstantTimeControlAndAddress => 1,
+            Self::ConstantTimeFullMicroarchFence => 2,
+        }
+    }
+
+    pub const fn wire_byte(self) -> u8 {
+        self.rank()
+    }
+
+    pub const fn is_constant_time(self) -> bool {
+        self.rank() >= 1
+    }
+
+    /// Returns `true` iff a callee with policy `self` is allowed to be called by a caller with
+    /// policy `caller_policy` without widening / downgrading the caller's CT guarantee.
+    pub const fn satisfies_caller_requirement(self, caller_policy: Self) -> bool {
+        self.rank() >= caller_policy.rank()
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonConstantTime => "non_constant_time",
+            Self::ConstantTimeControlAndAddress => "constant_time_control_and_address",
+            Self::ConstantTimeFullMicroarchFence => "constant_time_full_microarch_fence",
+        }
+    }
+}
+
+/// Node descriptor for checked compositional `.nsto` DAG stack-bound aggregation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NstoDagStackNode {
+    pub module_name: String,
+    pub local_peak_stack_bytes: u64,
+    /// Indices into the node slice naming direct callees invoked by this module.
+    pub callee_indices: Vec<usize>,
+}
+
+/// Sealed, private-constructor witness certifying the checked root-to-leaf peak stack bound
+/// across an acyclic `.nsto` call DAG.
+///
+/// Constructible SOLELY by [`compose_dag_peak_stack_bytes`]. Intentionally implements ZERO
+/// `Deserialize` and ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposedDagStackBound {
+    dag_peak_stack_bytes: u64,
+    abi_max_stack_bytes: u64,
+    per_node_inclusive_stack_bytes: Vec<u64>,
+    critical_path_node_indices: Vec<usize>,
+    composition_blake3: [u8; 32],
+}
+
+impl ComposedDagStackBound {
+    pub const fn dag_peak_stack_bytes(&self) -> u64 {
+        self.dag_peak_stack_bytes
+    }
+
+    pub const fn abi_max_stack_bytes(&self) -> u64 {
+        self.abi_max_stack_bytes
+    }
+
+    pub fn per_node_inclusive_stack_bytes(&self) -> &[u64] {
+        &self.per_node_inclusive_stack_bytes
+    }
+
+    pub fn critical_path_node_indices(&self) -> &[usize] {
+        &self.critical_path_node_indices
+    }
+
+    pub const fn composition_blake3(&self) -> &[u8; 32] {
+        &self.composition_blake3
+    }
+}
+
+/// Node descriptor for non-widening CT leakage policy composition across an `.nsto` call DAG.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NstoDagCtNode {
+    pub module_name: String,
+    pub ct_policy: NstoCtPolicy,
+    /// Indices into the node slice naming direct callees invoked by this module.
+    pub callee_indices: Vec<usize>,
+}
+
+/// Sealed, private-constructor witness certifying non-widening constant-time leakage composition
+/// across every edge of an acyclic `.nsto` call DAG.
+///
+/// Constructible SOLELY by [`compose_dag_ct_policy`]. Intentionally implements ZERO `Deserialize`
+/// and ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposedDagCtPolicy {
+    per_node_effective_ct_policy: Vec<NstoCtPolicy>,
+    strictest_dag_ct_policy: NstoCtPolicy,
+    weakest_dag_ct_policy: NstoCtPolicy,
+    checked_edge_count: usize,
+    composition_blake3: [u8; 32],
+}
+
+impl ComposedDagCtPolicy {
+    pub fn per_node_effective_ct_policy(&self) -> &[NstoCtPolicy] {
+        &self.per_node_effective_ct_policy
+    }
+
+    pub const fn strictest_dag_ct_policy(&self) -> NstoCtPolicy {
+        self.strictest_dag_ct_policy
+    }
+
+    pub const fn weakest_dag_ct_policy(&self) -> NstoCtPolicy {
+        self.weakest_dag_ct_policy
+    }
+
+    pub const fn checked_edge_count(&self) -> usize {
+        self.checked_edge_count
+    }
+
+    pub const fn composition_blake3(&self) -> &[u8; 32] {
+        &self.composition_blake3
+    }
+}
+
+fn validate_dag_topology_and_order<T, F>(
+    nodes: &[T],
+    mut callees_of: F,
+    mut name_of: impl FnMut(&T) -> &str,
+) -> Result<(Vec<usize>, usize), NstoDagLinkError>
+where
+    F: FnMut(&T) -> &[usize],
+{
+    if nodes.is_empty() {
+        return Err(NstoDagLinkError::new(
+            NstoDagLinkErrorKind::EmptyDag,
+            "cannot compose over an empty .nsto call DAG",
+        ));
+    }
+    if nodes.len() > MAX_LINKED_DAG_MODULES {
+        return Err(NstoDagLinkError::new(
+            NstoDagLinkErrorKind::TooManyModules,
+            format!(
+                "call DAG contains {} modules, exceeding MAX_LINKED_DAG_MODULES ({MAX_LINKED_DAG_MODULES})",
+                nodes.len()
+            ),
+        ));
+    }
+    let mut edge_from = Vec::new();
+    let mut edge_to = Vec::new();
+    for (caller_idx, node) in nodes.iter().enumerate() {
+        for &callee_idx in callees_of(node) {
+            if callee_idx >= nodes.len() {
+                return Err(NstoDagLinkError::new(
+                    NstoDagLinkErrorKind::MissingDependency,
+                    format!(
+                        "module `{}` references out-of-bounds callee index {callee_idx} (len={})",
+                        name_of(node),
+                        nodes.len()
+                    ),
+                ));
+            }
+            edge_from.push(callee_idx);
+            edge_to.push(caller_idx);
+        }
+    }
+    let edge_count = edge_from.len();
+    let mut rank_buf = vec![0usize; nodes.len()];
+    validate_nsto_dep_graph_acyclic(nodes.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
+        |err| match err {
+            NstoDepCoreError::DepGraphCycle => NstoDagLinkError::new(
+                NstoDagLinkErrorKind::CycleDetected,
+                "directed cycle detected in .nsto call DAG (rejected fail-closed)",
+            ),
+            NstoDepCoreError::DepGraphEdgeSliceMismatch
+            | NstoDepCoreError::DepGraphRankBufTooShort
+            | NstoDepCoreError::DepGraphNodeOutOfBounds
+            | NstoDepCoreError::DepRecordOutOfBounds
+            | NstoDepCoreError::InvalidHotswapSlot
+            | NstoDepCoreError::HotswapOldKeyMismatch
+            | NstoDepCoreError::HotswapDepEvicted
+            | NstoDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
+                NstoDagLinkErrorKind::CycleDetected,
+                format!("Verus call DAG acyclicity check failed: {err:?}"),
+            ),
+        },
+    )?;
+
+    let mut topo_order: Vec<usize> = (0..nodes.len()).collect();
+    topo_order.sort_by_key(|&idx| (rank_buf[idx], idx));
+    Ok((topo_order, edge_count))
+}
+
+/// Checked compositional stack-bound aggregation across an acyclic `.nsto` call DAG.
+///
+/// Computes the exact maximum root-to-leaf path sum using `u64::checked_add` in Verus-verified
+/// bottom-up topological order:
+/// - Rejects cycles fail-closed via Verus `validate_nsto_dep_graph_acyclic` (`E_NSTO_CYCLE_DETECTED`).
+/// - Rejects `u64` arithmetic overflow (`E_NSTO_STACK_BOUND_OVERFLOW`).
+/// - Rejects any path whose composed stack exceeds `abi_max_stack_bytes`
+///   (`E_NSTO_STACK_EXCEEDS_ABI_LIMIT`).
+pub fn compose_dag_peak_stack_bytes(
+    nodes: &[NstoDagStackNode],
+    abi_max_stack_bytes: u64,
+) -> Result<ComposedDagStackBound, NstoDagLinkError> {
+    let (topo_order, _edge_count) = validate_dag_topology_and_order(
+        nodes,
+        |n| &n.callee_indices,
+        |n| n.module_name.as_str(),
+    )?;
+
+    let mut inclusive_stack = vec![0u64; nodes.len()];
+    let mut best_callee: Vec<Option<usize>> = vec![None; nodes.len()];
+
+    for &idx in &topo_order {
+        let NstoDagStackNode {
+            module_name,
+            local_peak_stack_bytes,
+            callee_indices,
+        } = &nodes[idx];
+
+        let mut max_callee_stack = 0u64;
+        let mut chosen_callee: Option<usize> = None;
+        for &callee_idx in callee_indices {
+            let c_stack = inclusive_stack[callee_idx];
+            let better = match chosen_callee {
+                None => true,
+                Some(prev) => c_stack > max_callee_stack || (c_stack == max_callee_stack && callee_idx < prev),
+            };
+            if better {
+                max_callee_stack = c_stack;
+                chosen_callee = Some(callee_idx);
+            }
+        }
+
+        let composed = local_peak_stack_bytes
+            .checked_add(max_callee_stack)
+            .ok_or_else(|| {
+                NstoDagLinkError::new(
+                    NstoDagLinkErrorKind::StackBoundOverflow,
+                    format!(
+                        "compositional stack bound overflow for module `{module_name}` ({local_peak_stack_bytes} + {max_callee_stack})"
+                    ),
+                )
+            })?;
+
+        if composed > abi_max_stack_bytes {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::StackExceedsAbiLimit,
+                format!(
+                    "composed peak stack for module `{module_name}` ({composed}B) exceeds abi_max_stack_bytes ({abi_max_stack_bytes}B)"
+                ),
+            ));
+        }
+
+        inclusive_stack[idx] = composed;
+        best_callee[idx] = chosen_callee;
+    }
+
+    let mut dag_peak_stack_bytes = 0u64;
+    let mut worst_root_idx = 0usize;
+    for (idx, &inc) in inclusive_stack.iter().enumerate() {
+        if inc > dag_peak_stack_bytes {
+            dag_peak_stack_bytes = inc;
+            worst_root_idx = idx;
+        }
+    }
+
+    let mut critical_path_node_indices = Vec::new();
+    let mut cursor = Some(worst_root_idx);
+    while let Some(curr) = cursor {
+        critical_path_node_indices.push(curr);
+        cursor = best_callee[curr];
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(NSTO_DAG_STACK_COMPOSITION_DOMAIN);
+    hasher.update(&abi_max_stack_bytes.to_le_bytes());
+    hasher.update(&dag_peak_stack_bytes.to_le_bytes());
+    hasher.update(&(nodes.len() as u32).to_le_bytes());
+    for (idx, node) in nodes.iter().enumerate() {
+        let NstoDagStackNode {
+            module_name,
+            local_peak_stack_bytes,
+            callee_indices,
+        } = node;
+        hasher.update(&(module_name.len() as u32).to_le_bytes());
+        hasher.update(module_name.as_bytes());
+        hasher.update(&local_peak_stack_bytes.to_le_bytes());
+        hasher.update(&inclusive_stack[idx].to_le_bytes());
+        hasher.update(&(callee_indices.len() as u32).to_le_bytes());
+        for &c in callee_indices {
+            hasher.update(&(c as u32).to_le_bytes());
+        }
+    }
+    hasher.update(&(critical_path_node_indices.len() as u32).to_le_bytes());
+    for &p in &critical_path_node_indices {
+        hasher.update(&(p as u32).to_le_bytes());
+    }
+    let composition_blake3 = *hasher.finalize().as_bytes();
+
+    Ok(ComposedDagStackBound {
+        dag_peak_stack_bytes,
+        abi_max_stack_bytes,
+        per_node_inclusive_stack_bytes: inclusive_stack,
+        critical_path_node_indices,
+        composition_blake3,
+    })
+}
+
+/// Non-widening constant-time leakage contract composition across an acyclic `.nsto` call DAG.
+///
+/// Enforces fail-closed across EVERY call edge `(caller -> callee)` in Verus-verified bottom-up
+/// topological order:
+/// - Rejects cycles fail-closed (`E_NSTO_CYCLE_DETECTED`).
+/// - Rejects ANY CT downgrade (`callee.ct_policy.rank() < caller.ct_policy.rank()`, e.g., a
+///   `ConstantTime*` caller linking a `NonConstantTime` callee, or a `ConstantTimeFullMicroarchFence`
+///   caller linking an unfenced `ConstantTimeControlAndAddress` callee) with
+///   [`E_NSTO_CT_POLICY_DOWNGRADE`].
+/// - Permits safe strengthening (e.g., a `NonConstantTime` caller invoking a `ConstantTime*` callee).
+pub fn compose_dag_ct_policy(
+    nodes: &[NstoDagCtNode],
+) -> Result<ComposedDagCtPolicy, NstoDagLinkError> {
+    let (topo_order, checked_edge_count) = validate_dag_topology_and_order(
+        nodes,
+        |n| &n.callee_indices,
+        |n| n.module_name.as_str(),
+    )?;
+
+    let mut effective_policies = vec![NstoCtPolicy::NonConstantTime; nodes.len()];
+
+    for &idx in &topo_order {
+        let NstoDagCtNode {
+            module_name: caller_name,
+            ct_policy: caller_policy,
+            callee_indices,
+        } = &nodes[idx];
+
+        let mut subgraph_min = *caller_policy;
+        for &callee_idx in callee_indices {
+            let callee_node = &nodes[callee_idx];
+            if !callee_node.ct_policy.satisfies_caller_requirement(*caller_policy) {
+                return Err(NstoDagLinkError::new(
+                    NstoDagLinkErrorKind::CtPolicyDowngrade,
+                    format!(
+                        "CT leakage downgrade forbidden: caller `{caller_name}` ({}) cannot link callee `{}` ({})",
+                        caller_policy.as_str(),
+                        callee_node.module_name,
+                        callee_node.ct_policy.as_str()
+                    ),
+                ));
+            }
+            let callee_eff = effective_policies[callee_idx];
+            if !callee_eff.satisfies_caller_requirement(*caller_policy) {
+                return Err(NstoDagLinkError::new(
+                    NstoDagLinkErrorKind::CtPolicyDowngrade,
+                    format!(
+                        "transitive CT leakage downgrade forbidden: caller `{caller_name}` ({}) reaches weaker effective policy ({}) via `{}`",
+                        caller_policy.as_str(),
+                        callee_eff.as_str(),
+                        callee_node.module_name
+                    ),
+                ));
+            }
+            if callee_eff.rank() < subgraph_min.rank() {
+                subgraph_min = callee_eff;
+            }
+        }
+        effective_policies[idx] = subgraph_min;
+    }
+
+    let mut strictest = effective_policies[0];
+    let mut weakest = effective_policies[0];
+    for &p in &effective_policies {
+        if p.rank() > strictest.rank() {
+            strictest = p;
+        }
+        if p.rank() < weakest.rank() {
+            weakest = p;
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(NSTO_DAG_CT_COMPOSITION_DOMAIN);
+    hasher.update(&(nodes.len() as u32).to_le_bytes());
+    hasher.update(&(checked_edge_count as u32).to_le_bytes());
+    hasher.update(&[strictest.wire_byte(), weakest.wire_byte()]);
+    for (idx, node) in nodes.iter().enumerate() {
+        let NstoDagCtNode {
+            module_name,
+            ct_policy,
+            callee_indices,
+        } = node;
+        hasher.update(&(module_name.len() as u32).to_le_bytes());
+        hasher.update(module_name.as_bytes());
+        hasher.update(&[ct_policy.wire_byte(), effective_policies[idx].wire_byte()]);
+        hasher.update(&(callee_indices.len() as u32).to_le_bytes());
+        for &c in callee_indices {
+            hasher.update(&(c as u32).to_le_bytes());
+        }
+    }
+    let composition_blake3 = *hasher.finalize().as_bytes();
+
+    Ok(ComposedDagCtPolicy {
+        per_node_effective_ct_policy: effective_policies,
+        strictest_dag_ct_policy: strictest,
+        weakest_dag_ct_policy: weakest,
+        checked_edge_count,
+        composition_blake3,
+    })
 }
 
 /// Compile-time invariant check verifying page size and max file size alignment.
@@ -1768,6 +2301,333 @@ mod p0_4_p1_1_hotswap_tests {
             dag.base_table().slot(slot_b).expect("slot b").generation(),
             2,
             "sibling slot generation in ArtifactBaseTableCore MUST be preserved (NOT reset to 1)"
+        );
+    }
+
+    #[test]
+    fn compositional_dag_peak_stack_bytes_computes_exact_critical_path_and_rejects_cycles_and_overflow() {
+        // Diamond DAG: root(128) -> {left(192), right(512)} -> leaf(256)
+        // Exact max root-to-leaf path sum: 128 + 512 + 256 = 896 (NOT 128 + 192 + 512 + 256!)
+        let diamond = vec![
+            NstoDagStackNode {
+                module_name: String::from("leaf"),
+                local_peak_stack_bytes: 256,
+                callee_indices: vec![],
+            },
+            NstoDagStackNode {
+                module_name: String::from("left"),
+                local_peak_stack_bytes: 192,
+                callee_indices: vec![0],
+            },
+            NstoDagStackNode {
+                module_name: String::from("right"),
+                local_peak_stack_bytes: 512,
+                callee_indices: vec![0],
+            },
+            NstoDagStackNode {
+                module_name: String::from("root"),
+                local_peak_stack_bytes: 128,
+                callee_indices: vec![1, 2],
+            },
+        ];
+
+        let composed = compose_dag_peak_stack_bytes(&diamond, 1024).expect("diamond stack fits 1024B");
+        assert_eq!(composed.dag_peak_stack_bytes(), 896);
+        assert_eq!(composed.abi_max_stack_bytes(), 1024);
+        assert_eq!(
+            composed.per_node_inclusive_stack_bytes(),
+            &[256, 448, 768, 896]
+        );
+        assert_eq!(composed.critical_path_node_indices(), &[3, 2, 0]);
+
+        // Exact boundary fit (896 <= 896) succeeds; 895 fails closed with E_NSTO_STACK_EXCEEDS_ABI_LIMIT!
+        assert_eq!(
+            compose_dag_peak_stack_bytes(&diamond, 896)
+                .expect("exact boundary fits")
+                .dag_peak_stack_bytes(),
+            896
+        );
+        let err_abi_limit = compose_dag_peak_stack_bytes(&diamond, 895)
+            .expect_err("composed stack 896B > 895B abi limit must fail closed");
+        assert_eq!(err_abi_limit.code, E_NSTO_STACK_EXCEEDS_ABI_LIMIT);
+
+        // Arithmetic u64::MAX overflow in checked_add -> E_NSTO_STACK_BOUND_OVERFLOW
+        let overflow_dag = vec![
+            NstoDagStackNode {
+                module_name: String::from("leaf"),
+                local_peak_stack_bytes: u64::MAX - 16,
+                callee_indices: vec![],
+            },
+            NstoDagStackNode {
+                module_name: String::from("caller"),
+                local_peak_stack_bytes: 64,
+                callee_indices: vec![0],
+            },
+        ];
+        let err_overflow = compose_dag_peak_stack_bytes(&overflow_dag, u64::MAX)
+            .expect_err("u64 stack addition overflow must fail closed");
+        assert_eq!(err_overflow.code, E_NSTO_STACK_BOUND_OVERFLOW);
+
+        // Self-loop cycle (0 -> 0) -> E_NSTO_CYCLE_DETECTED
+        let self_cycle = vec![NstoDagStackNode {
+            module_name: String::from("rec"),
+            local_peak_stack_bytes: 64,
+            callee_indices: vec![0],
+        }];
+        assert_eq!(
+            compose_dag_peak_stack_bytes(&self_cycle, 4096)
+                .unwrap_err()
+                .code,
+            E_NSTO_CYCLE_DETECTED
+        );
+
+        // 3-node mutual recursion cycle (0 -> 1 -> 2 -> 0) -> E_NSTO_CYCLE_DETECTED
+        let three_cycle = vec![
+            NstoDagStackNode {
+                module_name: String::from("a"),
+                local_peak_stack_bytes: 32,
+                callee_indices: vec![1],
+            },
+            NstoDagStackNode {
+                module_name: String::from("b"),
+                local_peak_stack_bytes: 32,
+                callee_indices: vec![2],
+            },
+            NstoDagStackNode {
+                module_name: String::from("c"),
+                local_peak_stack_bytes: 32,
+                callee_indices: vec![0],
+            },
+        ];
+        assert_eq!(
+            compose_dag_peak_stack_bytes(&three_cycle, 4096)
+                .unwrap_err()
+                .code,
+            E_NSTO_CYCLE_DETECTED
+        );
+
+        // Out-of-bounds callee -> E_NSTO_MISSING_DEPENDENCY; empty DAG -> E_NSTO_EMPTY_DAG
+        let oob = vec![NstoDagStackNode {
+            module_name: String::from("dangling"),
+            local_peak_stack_bytes: 32,
+            callee_indices: vec![99],
+        }];
+        assert_eq!(
+            compose_dag_peak_stack_bytes(&oob, 4096).unwrap_err().code,
+            E_NSTO_MISSING_DEPENDENCY
+        );
+        assert_eq!(
+            compose_dag_peak_stack_bytes(&[], 4096).unwrap_err().code,
+            E_NSTO_EMPTY_DAG
+        );
+    }
+
+    #[test]
+    fn compositional_dag_ct_policy_enforces_non_widening_and_rejects_downgrades() {
+        // Positive: Public/NonConstantTime caller -> CT(ControlAndAddress) -> CT(FullMicroarchFence)
+        let safe_chain = vec![
+            NstoDagCtNode {
+                module_name: String::from("aead_leaf_fenced"),
+                ct_policy: NstoCtPolicy::ConstantTimeFullMicroarchFence,
+                callee_indices: vec![],
+            },
+            NstoDagCtNode {
+                module_name: String::from("crypto_mid_ct"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![0],
+            },
+            NstoDagCtNode {
+                module_name: String::from("public_handler"),
+                ct_policy: NstoCtPolicy::NonConstantTime,
+                callee_indices: vec![1],
+            },
+        ];
+        let ok = compose_dag_ct_policy(&safe_chain)
+            .expect("strengthening CT chain must be admitted");
+        assert_eq!(ok.checked_edge_count(), 2);
+        assert_eq!(
+            ok.strictest_dag_ct_policy(),
+            NstoCtPolicy::ConstantTimeFullMicroarchFence
+        );
+        assert_eq!(ok.weakest_dag_ct_policy(), NstoCtPolicy::NonConstantTime);
+        assert_eq!(
+            ok.per_node_effective_ct_policy(),
+            &[
+                NstoCtPolicy::ConstantTimeFullMicroarchFence,
+                NstoCtPolicy::ConstantTimeControlAndAddress,
+                NstoCtPolicy::NonConstantTime,
+            ]
+        );
+
+        // Negative #1: Direct CT caller -> NonConstantTime callee downgrade -> E_NSTO_CT_POLICY_DOWNGRADE
+        let direct_downgrade = vec![
+            NstoDagCtNode {
+                module_name: String::from("leaky_helper"),
+                ct_policy: NstoCtPolicy::NonConstantTime,
+                callee_indices: vec![],
+            },
+            NstoDagCtNode {
+                module_name: String::from("secret_signer"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![0],
+            },
+        ];
+        let err_direct = compose_dag_ct_policy(&direct_downgrade)
+            .expect_err("CT caller linking NonCT callee MUST fail closed");
+        assert_eq!(err_direct.code, E_NSTO_CT_POLICY_DOWNGRADE);
+
+        // Negative #2: FullMicroarchFence caller -> unfenced ControlAndAddress callee -> E_NSTO_CT_POLICY_DOWNGRADE
+        let fence_downgrade = vec![
+            NstoDagCtNode {
+                module_name: String::from("unfenced_ct"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![],
+            },
+            NstoDagCtNode {
+                module_name: String::from("fenced_ct_caller"),
+                ct_policy: NstoCtPolicy::ConstantTimeFullMicroarchFence,
+                callee_indices: vec![0],
+            },
+        ];
+        assert_eq!(
+            compose_dag_ct_policy(&fence_downgrade).unwrap_err().code,
+            E_NSTO_CT_POLICY_DOWNGRADE
+        );
+
+        // Negative #3: Diamond branch downgrade (CT root -> {CT left, NonCT right}) -> E_NSTO_CT_POLICY_DOWNGRADE
+        let diamond_downgrade = vec![
+            NstoDagCtNode {
+                module_name: String::from("ct_left"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![],
+            },
+            NstoDagCtNode {
+                module_name: String::from("non_ct_right"),
+                ct_policy: NstoCtPolicy::NonConstantTime,
+                callee_indices: vec![],
+            },
+            NstoDagCtNode {
+                module_name: String::from("ct_root"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![0, 1],
+            },
+        ];
+        assert_eq!(
+            compose_dag_ct_policy(&diamond_downgrade).unwrap_err().code,
+            E_NSTO_CT_POLICY_DOWNGRADE
+        );
+
+        // Negative #4: Cycle in CT call DAG -> E_NSTO_CYCLE_DETECTED
+        let ct_cycle = vec![
+            NstoDagCtNode {
+                module_name: String::from("a"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![1],
+            },
+            NstoDagCtNode {
+                module_name: String::from("b"),
+                ct_policy: NstoCtPolicy::ConstantTimeControlAndAddress,
+                callee_indices: vec![0],
+            },
+        ];
+        assert_eq!(
+            compose_dag_ct_policy(&ct_cycle).unwrap_err().code,
+            E_NSTO_CYCLE_DETECTED
+        );
+    }
+
+    #[test]
+    fn linked_nsto_dag_end_to_end_stack_and_ct_composition() {
+        let leaf_abi = tag("abi:ct:leaf");
+        let leaf = mk_unit(
+            "ct_leaf",
+            tag("spec:ct:leaf"),
+            tag("cid:ct:leaf"),
+            leaf_abi,
+            &[],
+            vec![0xC3],
+            192,
+            40,
+            None,
+        );
+        let leaf_b3 = compute_nsto_artifact_blake3(&leaf.nsto_bytes);
+
+        let mid_abi = tag("abi:ct:mid");
+        let mid = mk_unit(
+            "ct_mid",
+            tag("spec:ct:mid"),
+            tag("cid:ct:mid"),
+            mid_abi,
+            &[(leaf_b3, leaf_abi)],
+            vec![0x90, 0xC3],
+            128,
+            30,
+            None,
+        );
+        let mid_b3 = compute_nsto_artifact_blake3(&mid.nsto_bytes);
+
+        let root = mk_unit(
+            "ct_root",
+            tag("spec:ct:root"),
+            tag("cid:ct:root"),
+            tag("abi:ct:root"),
+            &[(mid_b3, mid_abi)],
+            vec![0x90, 0x90, 0xC3],
+            64,
+            20,
+            None,
+        );
+
+        let policy = NstoDagLinkPolicy {
+            expected_isa: Some(NstoIsa::X86_64Baseline),
+            base_addr_start: 0x8000_0000,
+            budget: NstoResourceBudget {
+                max_inclusive_stack_bytes: 1024,
+                max_inclusive_insn_bound: 1024,
+            },
+        };
+        let dag = link_nsto_dag(&[leaf, mid, root], &policy).expect("link 3-tier DAG");
+
+        // Stack composition directly over LinkedNstoDag: 64 + 128 + 192 = 384B
+        let stack_cert = dag
+            .compose_dag_peak_stack_bytes(512)
+            .expect("384B fits 512B ABI limit");
+        assert_eq!(stack_cert.dag_peak_stack_bytes(), 384);
+        assert_eq!(
+            dag.compose_dag_peak_stack_bytes(383).unwrap_err().code,
+            E_NSTO_STACK_EXCEEDS_ABI_LIMIT
+        );
+
+        // CT composition directly over LinkedNstoDag (positive)
+        let mut good_policies = BTreeMap::new();
+        good_policies.insert("ct_root", NstoCtPolicy::ConstantTimeControlAndAddress);
+        good_policies.insert("ct_mid", NstoCtPolicy::ConstantTimeControlAndAddress);
+        good_policies.insert("ct_leaf", NstoCtPolicy::ConstantTimeFullMicroarchFence);
+        let ct_cert = dag
+            .compose_dag_ct_policy_by_name(&good_policies)
+            .expect("non-widening CT DAG succeeds");
+        assert_eq!(ct_cert.checked_edge_count(), 2);
+
+        // CT composition over LinkedNstoDag: CT caller -> NonCT leaf MUST fail closed!
+        let mut bad_policies = BTreeMap::new();
+        bad_policies.insert("ct_root", NstoCtPolicy::ConstantTimeControlAndAddress);
+        bad_policies.insert("ct_mid", NstoCtPolicy::ConstantTimeControlAndAddress);
+        bad_policies.insert("ct_leaf", NstoCtPolicy::NonConstantTime);
+        assert_eq!(
+            dag.compose_dag_ct_policy_by_name(&bad_policies)
+                .unwrap_err()
+                .code,
+            E_NSTO_CT_POLICY_DOWNGRADE
+        );
+
+        // Missing policy declaration fails closed (zero silent default!)
+        let mut incomplete = BTreeMap::new();
+        incomplete.insert("ct_root", NstoCtPolicy::ConstantTimeControlAndAddress);
+        assert_eq!(
+            dag.compose_dag_ct_policy_by_name(&incomplete)
+                .unwrap_err()
+                .code,
+            E_NSTO_CT_POLICY_MISSING
         );
     }
 }
