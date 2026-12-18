@@ -73,6 +73,37 @@ pub struct FastCodegenStats {
     pub spilled_slots: usize,
     pub belady_cache_hits: usize,
     pub belady_evictions: usize,
+    /// Store-free search loops lowered with an AVX2 event-free skip-ahead fast path.
+    pub autovec_loops_vectorized: usize,
+    /// Byte-accumulation loops lowered with an AVX2 `vpsadbw` reduction fast path.
+    pub autovec_reductions_vectorized: usize,
+}
+
+/// Compile-time options for [`compile_store_world_fast_opts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastCodegenOptions {
+    /// Enable general structural AVX2 auto-vectorization of search/reduction loops.
+    pub autovec: bool,
+    /// Emit self-hosted translation-validation witnesses (`tv_cfg_regalloc` / `tv_peephole_equiv`).
+    pub emit_tv_witnesses: bool,
+}
+
+impl FastCodegenOptions {
+    /// Default production configuration: auto-vectorization on, witnesses off.
+    pub const PRODUCTION: Self = Self {
+        autovec: true,
+        emit_tv_witnesses: false,
+    };
+    /// Scalar baseline: auto-vectorization off, witnesses off.
+    pub const SCALAR: Self = Self {
+        autovec: false,
+        emit_tv_witnesses: false,
+    };
+    /// Auto-vectorization on and witness emission on.
+    pub const WITH_TV: Self = Self {
+        autovec: true,
+        emit_tv_witnesses: true,
+    };
 }
 
 /// Strictly data-only compiled artifact emitted by [`compile_store_world_fast`].
@@ -96,6 +127,60 @@ pub struct FastCompiledArtifact {
     pub text_bytes: Vec<u8>,
     #[serde(skip)]
     pub elf_bytes: Vec<u8>,
+}
+
+/// Fixed wire size of every self-hosted TV witness buffer (both checkers read `[0, 32768)`).
+pub const FAST_TV_WITNESS_BYTES: usize = 32_768;
+
+/// Which self-hosted `.nssa` checker a witness targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FastTvCheckerKind {
+    /// `kernels/verify/tv_cfg_regalloc.nssa`
+    CfgRegAlloc,
+    /// `kernels/verify/tv_peephole_equiv.nssa`
+    PeepholeEquiv,
+}
+
+/// One untrusted, data-only witness buffer for a self-hosted `.nssa` checker.
+///
+/// The checker ABI is `(witness: *const u8 [32768], work: *mut u8 [4096], witness_len, flags = 0)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastTvWitness {
+    pub checker: FastTvCheckerKind,
+    /// Exactly [`FAST_TV_WITNESS_BYTES`] bytes.
+    pub bytes: Vec<u8>,
+    /// Value to pass as the checker's `%witness_len` argument.
+    pub witness_len: u64,
+    /// `true` for CFG witnesses whose final block is the real function epilogue (`ret`), which
+    /// makes the checker enforce System V callee-saved preservation and `rax` equivalence.
+    pub ends_in_ret: bool,
+}
+
+/// Aggregate counters describing what the emitted witnesses cover.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastTvWitnessStats {
+    pub cfg_windows: usize,
+    pub cfg_ret_windows: usize,
+    pub cfg_src_ops: usize,
+    pub cfg_tgt_ops: usize,
+    pub cfg_blocks: usize,
+    pub cfg_covered_stmts: usize,
+    pub cfg_total_stmts: usize,
+    pub peephole_batches: usize,
+    pub peephole_rules: usize,
+    pub peephole_mov0: usize,
+    pub peephole_lea: usize,
+    pub peephole_rot: usize,
+    pub peephole_andn: usize,
+    pub peephole_deadmov: usize,
+}
+
+/// Witness bundle produced by [`compile_store_world_fast_with_tv`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FastTvWitnessBundle {
+    pub cfg_regalloc: Vec<FastTvWitness>,
+    pub peephole: Vec<FastTvWitness>,
+    pub stats: FastTvWitnessStats,
 }
 
 // ============================================================================
@@ -226,6 +311,51 @@ impl CondExpr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum AutoVecTarget {
+    /// Compare loaded bytes against `slot`'s low 8 bits (broadcast via `vpbroadcastb`).
+    SlotByte(usize),
+    /// Compare loaded bytes against an immediate byte constant.
+    ConstByte(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutoVecScanStream {
+    base: usize,
+    disp: i32,
+    target: AutoVecTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutoVecGuard {
+    /// Loop breaks before loads when `len_slot <u cursor + add_slot + add_imm`.
+    len_slot: usize,
+    add_slot: Option<usize>,
+    add_imm: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AutoVecPlan {
+    /// Contiguous store-free byte / byte-pair / SWAR zero-byte search loop.
+    ByteScan {
+        cursor_slot: usize,
+        stride: u8,
+        pre_breaks: Vec<CondExpr>,
+        bounds_guard: Option<AutoVecGuard>,
+        streams: Vec<AutoVecScanStream>,
+    },
+    /// Pure contiguous byte-accumulation reduction loop (`acc += b`, weighted, or 32-bit).
+    ByteSum {
+        cursor_slot: usize,
+        base: usize,
+        disp: i32,
+        acc_slot: usize,
+        is_u32: bool,
+        weight_imm: u64,
+        shift_imm: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FastStmt {
     SetConst {
         dst: usize,
@@ -335,6 +465,8 @@ enum FastStmt {
         iter_slot: usize,
         /// When `Some(cnt_slot)`, `iter_slot` is dead and the loop counts down `cnt_slot` to 0.
         countdown_slot: Option<usize>,
+        /// General structural AVX2 auto-vectorization plan (populated post-normalization).
+        autovec: Option<AutoVecPlan>,
         body: Vec<FastStmt>,
     },
     BreakIf {
@@ -764,6 +896,7 @@ fn flatten_store_world_stmt(
                 count_slot: *count_slot,
                 iter_slot: *iter_slot,
                 countdown_slot: None,
+                autovec: None,
                 body: fb,
             });
             Ok(())
@@ -823,6 +956,7 @@ fn unroll_constant_loops(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let maybe_trip = consts.get(&count_slot).copied();
@@ -890,6 +1024,7 @@ fn unroll_constant_loops(
                             count_slot: half_slot,
                             iter_slot,
                             countdown_slot,
+                            autovec,
                             body: unrolled_body,
                         });
                         continue;
@@ -910,6 +1045,7 @@ fn unroll_constant_loops(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: new_body,
                 });
             }
@@ -1438,6 +1574,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let nc = env.resolve_copy(count_slot);
@@ -1456,6 +1593,7 @@ fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx)
                     count_slot: nc,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: nb,
                 });
             }
@@ -1786,6 +1924,7 @@ fn recognize_idioms(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let mut mod_set = BTreeSet::new();
@@ -1835,6 +1974,7 @@ fn recognize_idioms(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: nb,
                 });
             }
@@ -2793,6 +2933,7 @@ fn licm_pass(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 // Compute converged loop-head live-in set BEFORE modifying body
@@ -3041,6 +3182,7 @@ fn licm_pass(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: new_body,
                 });
             }
@@ -3182,6 +3324,7 @@ fn fold_readonly_loads(stmts: Vec<FastStmt>, ctx: &mut OptCtx) -> Vec<FastStmt> 
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 active_u32_loads.clear();
@@ -3189,6 +3332,7 @@ fn fold_readonly_loads(stmts: Vec<FastStmt>, ctx: &mut OptCtx) -> Vec<FastStmt> 
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: fold_readonly_loads(body, ctx),
                 });
             }
@@ -3383,6 +3527,7 @@ fn fuse_branches(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let mut modified = BTreeSet::new();
@@ -3401,6 +3546,7 @@ fn fuse_branches(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: nb,
                 });
             }
@@ -3551,6 +3697,7 @@ fn dce_block(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let loop_exit_live = live.clone();
@@ -3592,6 +3739,7 @@ fn dce_block(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec,
                     body: new_body,
                 });
             }
@@ -3668,6 +3816,7 @@ fn normalize_loops(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec,
                 body,
             } => {
                 let mut body_uses = BTreeSet::new();
@@ -3704,10 +3853,1085 @@ fn normalize_loops(
                     count_slot: eff_count,
                     iter_slot,
                     countdown_slot: eff_countdown,
+                    autovec,
                     body: nb,
                 });
             }
             other => out.push(other),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Stage 2.9: General Structural AVX2 Auto-Vectorization (Zero Kernel Names)
+// ============================================================================
+
+#[derive(Clone, Default)]
+struct AutoVecFacts {
+    const_vals: BTreeMap<usize, u64>,
+    is_u8_val: BTreeSet<usize>,
+    byte_broadcast: BTreeMap<usize, AutoVecTarget>,
+}
+
+impl AutoVecFacts {
+    fn invalidate(&mut self, slot: usize) {
+        self.const_vals.remove(&slot);
+        self.is_u8_val.remove(&slot);
+        self.byte_broadcast.remove(&slot);
+    }
+
+    fn invalidate_set(&mut self, slots: &BTreeSet<usize>) {
+        for &s in slots {
+            self.invalidate(s);
+        }
+    }
+
+    fn step_stmt(&mut self, stmt: &FastStmt) {
+        match stmt {
+            FastStmt::SetConst { dst, imm } => {
+                self.invalidate(*dst);
+                self.const_vals.insert(*dst, *imm);
+                if *imm <= 255 {
+                    self.is_u8_val.insert(*dst);
+                }
+                let b = (*imm & 0xFF) as u8;
+                if *imm == u64::from(b).wrapping_mul(0x0101_0101_0101_0101) {
+                    self.byte_broadcast.insert(*dst, AutoVecTarget::ConstByte(b));
+                }
+            }
+            FastStmt::Copy { dst, src } => {
+                let c = self.const_vals.get(src).copied();
+                let u8f = self.is_u8_val.contains(src);
+                let bb = self.byte_broadcast.get(src).cloned();
+                self.invalidate(*dst);
+                if let Some(v) = c {
+                    self.const_vals.insert(*dst, v);
+                }
+                if u8f {
+                    self.is_u8_val.insert(*dst);
+                }
+                if let Some(t) = bb {
+                    self.byte_broadcast.insert(*dst, t);
+                }
+            }
+            FastStmt::Load {
+                width: LoadWidth::U8,
+                dst,
+                ..
+            } => {
+                self.invalidate(*dst);
+                self.is_u8_val.insert(*dst);
+            }
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Band,
+                dst,
+                imm,
+                ..
+            } if *imm <= 255 => {
+                self.invalidate(*dst);
+                self.is_u8_val.insert(*dst);
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let is_bcast = (self.const_vals.get(rhs) == Some(&0x0101_0101_0101_0101)
+                    && self.is_u8_val.contains(lhs))
+                    || (self.const_vals.get(lhs) == Some(&0x0101_0101_0101_0101)
+                        && self.is_u8_val.contains(rhs));
+                self.invalidate(*dst);
+                if is_bcast {
+                    // `dst` itself holds the exact broadcast byte in its low 8 bits and is live in the loop.
+                    self.byte_broadcast.insert(*dst, AutoVecTarget::SlotByte(*dst));
+                }
+            }
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut mods = BTreeSet::new();
+                collect_modified_slots(then_body, &mut mods);
+                collect_modified_slots(else_body, &mut mods);
+                self.invalidate_set(&mods);
+            }
+            FastStmt::ForLoop {
+                iter_slot,
+                countdown_slot,
+                body,
+                ..
+            } => {
+                let mut mods = BTreeSet::new();
+                mods.insert(*iter_slot);
+                if let Some(cs) = countdown_slot {
+                    mods.insert(*cs);
+                }
+                collect_modified_slots(body, &mut mods);
+                self.invalidate_set(&mods);
+            }
+            other => {
+                let mut defs = Vec::new();
+                collect_stmt_defs(other, &mut defs);
+                for d in defs {
+                    self.invalidate(d);
+                }
+            }
+        }
+    }
+}
+
+fn has_store_or_volatile(stmts: &[FastStmt]) -> bool {
+    for s in stmts {
+        match s {
+            FastStmt::Store { .. } => return true,
+            FastStmt::Load { volatile: true, .. } => return true,
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if has_store_or_volatile(then_body) || has_store_or_volatile(else_body) {
+                    return true;
+                }
+            }
+            FastStmt::ForLoop { body, .. } => {
+                if has_store_or_volatile(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_any_if_or_loop(stmts: &[FastStmt]) -> bool {
+    stmts
+        .iter()
+        .any(|s| matches!(s, FastStmt::IfNz { .. } | FastStmt::ForLoop { .. }))
+}
+
+fn extract_bounds_guard(
+    stmts: &[FastStmt],
+    idx: usize,
+    cursor_slot: usize,
+    body_mods: &BTreeSet<usize>,
+    loop_facts: &AutoVecFacts,
+) -> Option<(AutoVecGuard, usize, usize)> {
+    // Pattern: `pe = cursor + add_slot` (or `+ imm`) followed by `BreakIf(len <u pe | pe >u len)`
+    if idx + 1 >= stmts.len() {
+        return None;
+    }
+    let (pe_slot, add_slot, add_imm) = match &stmts[idx] {
+        FastStmt::BinOp {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            if *lhs == cursor_slot && !body_mods.contains(rhs) {
+                (*dst, Some(*rhs), 0u64)
+            } else if *rhs == cursor_slot && !body_mods.contains(lhs) {
+                (*dst, Some(*lhs), 0u64)
+            } else {
+                return None;
+            }
+        }
+        FastStmt::BinOpImm {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            imm,
+        } if *lhs == cursor_slot && fits_i32(*imm).is_some() => (*dst, None, *imm),
+        FastStmt::Lea {
+            dst,
+            base: Some(b),
+            idx: None,
+            disp,
+        } if *b == cursor_slot && *disp >= 0 => (*dst, None, *disp as u64),
+        _ => return None,
+    };
+    let len_slot = match &stmts[idx + 1] {
+        FastStmt::BreakIf {
+            cond:
+                CondExpr::CmpReg {
+                    op: CmpOp::Ult,
+                    lhs,
+                    rhs,
+                },
+        } if *rhs == pe_slot && !body_mods.contains(lhs) => *lhs,
+        FastStmt::BreakIf {
+            cond:
+                CondExpr::CmpReg {
+                    op: CmpOp::Ugt,
+                    lhs,
+                    rhs,
+                },
+        } if *lhs == pe_slot && !body_mods.contains(rhs) => *rhs,
+        _ => return None,
+    };
+    let (eff_add_slot, eff_add_imm) = match add_slot {
+        Some(s) => {
+            if let Some(&c) = loop_facts.const_vals.get(&s) {
+                if fits_i32(c).is_some() {
+                    (None, c)
+                } else {
+                    (Some(s), add_imm)
+                }
+            } else {
+                (Some(s), add_imm)
+            }
+        }
+        None => (None, add_imm),
+    };
+    Some((
+        AutoVecGuard {
+            len_slot,
+            add_slot: eff_add_slot,
+            add_imm: eff_add_imm,
+        },
+        pe_slot,
+        2,
+    ))
+}
+
+fn recognize_byte_sum(
+    count_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+    body: &[FastStmt],
+    body_mods: &BTreeSet<usize>,
+    after_loop_live: &BTreeSet<usize>,
+    loop_facts: &AutoVecFacts,
+) -> Option<AutoVecPlan> {
+    if has_store_or_volatile(body) || has_top_level_break(body) || has_any_if_or_loop(body) {
+        return None;
+    }
+    let (cursor_slot, work): (usize, &[FastStmt]) = if countdown_slot.is_none() {
+        if body_mods.contains(&iter_slot) {
+            return None;
+        }
+        (iter_slot, body)
+    } else {
+        match body.last()? {
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs,
+                imm: 1,
+            } if dst == lhs => {
+                let p = *dst;
+                let rest = &body[..body.len() - 1];
+                let mut rest_mods = BTreeSet::new();
+                collect_modified_slots(rest, &mut rest_mods);
+                if rest_mods.contains(&p) {
+                    return None;
+                }
+                (p, rest)
+            }
+            _ => return None,
+        }
+    };
+    if work.len() < 2 || work.len() > 3 {
+        return None;
+    }
+    let (b_slot, base, disp) = match &work[0] {
+        FastStmt::Load {
+            width: LoadWidth::U8,
+            be: false,
+            volatile: false,
+            dst,
+            base,
+            idx: Some((ix, 1)),
+            disp,
+        } if *ix == cursor_slot
+            && !body_mods.contains(base)
+            && !after_loop_live.contains(dst)
+            && disp.checked_add(32).is_some() =>
+        {
+            (*dst, *base, *disp)
+        }
+        _ => return None,
+    };
+
+    let (term_slot, weight_imm, shift_imm, acc_idx) = if work.len() == 2 {
+        (b_slot, 1u64, 0u8, 1usize)
+    } else {
+        match &work[1] {
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Mul,
+                dst,
+                lhs,
+                imm,
+            } if *lhs == b_slot && !after_loop_live.contains(dst) => (*dst, *imm, 0u8, 2usize),
+            FastStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst,
+                lhs,
+                rhs,
+            } if !after_loop_live.contains(dst) => {
+                if *lhs == b_slot {
+                    let k = *loop_facts.const_vals.get(rhs)?;
+                    (*dst, k, 0u8, 2usize)
+                } else if *rhs == b_slot {
+                    let k = *loop_facts.const_vals.get(lhs)?;
+                    (*dst, k, 0u8, 2usize)
+                } else {
+                    return None;
+                }
+            }
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Shl,
+                dst,
+                lhs,
+                imm,
+            } if *lhs == b_slot && *imm < 64 && !after_loop_live.contains(dst) => {
+                (*dst, 1u64, *imm as u8, 2usize)
+            }
+            _ => return None,
+        }
+    };
+
+    let (acc_slot, is_u32) = match &work[acc_idx] {
+        FastStmt::BinOp {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            rhs,
+        } if (*lhs == *dst && *rhs == term_slot) || (*rhs == *dst && *lhs == term_slot) => {
+            (*dst, false)
+        }
+        FastStmt::Alu32 {
+            op: Alu32Op::Add,
+            dst,
+            lhs,
+            rhs,
+        } if (*lhs == *dst && *rhs == term_slot) || (*rhs == *dst && *lhs == term_slot) => {
+            (*dst, true)
+        }
+        _ => return None,
+    };
+
+    if acc_slot == cursor_slot
+        || acc_slot == count_slot
+        || acc_slot == base
+        || acc_slot == b_slot
+        || acc_slot == term_slot
+        || Some(acc_slot) == countdown_slot
+    {
+        return None;
+    }
+
+    Some(AutoVecPlan::ByteSum {
+        cursor_slot,
+        base,
+        disp,
+        acc_slot,
+        is_u32,
+        weight_imm,
+        shift_imm,
+    })
+}
+
+fn recognize_swar_scan(
+    count_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+    body: &[FastStmt],
+    body_mods: &BTreeSet<usize>,
+    loop_head_live: &BTreeSet<usize>,
+    after_loop_live: &BTreeSet<usize>,
+    loop_facts: &AutoVecFacts,
+) -> Option<AutoVecPlan> {
+    if body.len() < 4 || has_store_or_volatile(body) {
+        return None;
+    }
+    // Last statement must be `p = p + 8`
+    let p_slot = match body.last()? {
+        FastStmt::BinOpImm {
+            op: ScalarBinOp::Add,
+            dst,
+            lhs,
+            imm: 8,
+        } if dst == lhs => *dst,
+        _ => return None,
+    };
+    if p_slot == count_slot || p_slot == iter_slot || Some(p_slot) == countdown_slot {
+        return None;
+    }
+    let prefix = &body[..body.len() - 1];
+    let mut prefix_mods = BTreeSet::new();
+    collect_modified_slots(prefix, &mut prefix_mods);
+    if prefix_mods.contains(&p_slot) {
+        return None;
+    }
+
+    // Penultimate statement must be `IfNz { cond: NonZero(z) | CmpImm(Ne, z, 0), else_body: [] }`
+    let z_slot = match prefix.last()? {
+        FastStmt::IfNz {
+            cond: CondExpr::NonZero(z),
+            else_body,
+            ..
+        } if else_body.is_empty() => *z,
+        FastStmt::IfNz {
+            cond:
+                CondExpr::CmpImm {
+                    op: CmpOp::Ne,
+                    lhs,
+                    imm: 0,
+                },
+            else_body,
+            ..
+        } if else_body.is_empty() => *lhs,
+        _ => return None,
+    };
+
+    let pre = &prefix[..prefix.len() - 1];
+    if has_any_if_or_loop(pre) {
+        return None;
+    }
+    let mut pre_mods = BTreeSet::new();
+    collect_modified_slots(pre, &mut pre_mods);
+    // Skipping 4 no-match iterations is sound iff nothing defined in `pre` is live at loop head or exit.
+    for &d in &pre_mods {
+        if loop_head_live.contains(&d) || after_loop_live.contains(&d) {
+            return None;
+        }
+    }
+
+    let mut bounds_guard: Option<AutoVecGuard> = None;
+    let mut pre_breaks: Vec<CondExpr> = Vec::new();
+    let mut u64_loads: BTreeMap<usize, (usize, i32)> = BTreeMap::new();
+    let mut xor_stream: BTreeMap<usize, AutoVecScanStream> = BTreeMap::new();
+    let mut and_7f: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut add_7f: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut or_hi: BTreeMap<usize, Vec<AutoVecScanStream>> = BTreeMap::new();
+    let mut or_hi_lo7: BTreeMap<usize, Vec<AutoVecScanStream>> = BTreeMap::new();
+    let mut zero_mask: BTreeMap<usize, Vec<AutoVecScanStream>> = BTreeMap::new();
+
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI8: u64 = 0x8080_8080_8080_8080;
+
+    let mut idx = 0usize;
+    while idx < pre.len() {
+        if bounds_guard.is_none() {
+            if let Some((g, _pe, step)) =
+                extract_bounds_guard(pre, idx, p_slot, body_mods, loop_facts)
+            {
+                bounds_guard = Some(g);
+                idx += step;
+                continue;
+            }
+        }
+        match &pre[idx] {
+            FastStmt::BreakIf { cond } => {
+                let mut cu = Vec::new();
+                cond.uses(&mut cu);
+                if cu.iter().any(|u| {
+                    pre_mods.contains(u)
+                        || *u == p_slot
+                        || *u == iter_slot
+                        || Some(*u) == countdown_slot
+                }) {
+                    return None;
+                }
+                pre_breaks.push(*cond);
+            }
+            FastStmt::Load {
+                width: LoadWidth::U64,
+                be: false,
+                volatile: false,
+                dst,
+                base,
+                idx: Some((ix, 1)),
+                disp,
+            } if *ix == p_slot && !body_mods.contains(base) && disp.checked_add(32).is_some() => {
+                u64_loads.insert(*dst, (*base, *disp));
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                if let (Some(&(base, disp)), Some(tgt)) =
+                    (u64_loads.get(lhs), loop_facts.byte_broadcast.get(rhs))
+                {
+                    xor_stream.insert(
+                        *dst,
+                        AutoVecScanStream {
+                            base,
+                            disp,
+                            target: tgt.clone(),
+                        },
+                    );
+                } else if let (Some(&(base, disp)), Some(tgt)) =
+                    (u64_loads.get(rhs), loop_facts.byte_broadcast.get(lhs))
+                {
+                    xor_stream.insert(
+                        *dst,
+                        AutoVecScanStream {
+                            base,
+                            disp,
+                            target: tgt.clone(),
+                        },
+                    );
+                } else if loop_facts.const_vals.get(rhs) == Some(&u64::MAX) {
+                    let st = or_hi_lo7.get(lhs)?.clone();
+                    zero_mask.insert(*dst, st);
+                } else if loop_facts.const_vals.get(lhs) == Some(&u64::MAX) {
+                    let st = or_hi_lo7.get(rhs)?.clone();
+                    zero_mask.insert(*dst, st);
+                } else {
+                    return None;
+                }
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                if xor_stream.contains_key(lhs) && loop_facts.const_vals.get(rhs) == Some(&LO7) {
+                    and_7f.insert(*dst, *lhs);
+                } else if xor_stream.contains_key(rhs)
+                    && loop_facts.const_vals.get(lhs) == Some(&LO7)
+                {
+                    and_7f.insert(*dst, *rhs);
+                } else if let (Some(a), Some(b)) = (zero_mask.get(lhs), zero_mask.get(rhs)) {
+                    let mut comb = a.clone();
+                    comb.extend(b.iter().cloned());
+                    zero_mask.insert(*dst, comb);
+                } else {
+                    return None;
+                }
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                if let Some(&x) = and_7f.get(lhs) {
+                    if loop_facts.const_vals.get(rhs) == Some(&LO7) {
+                        add_7f.insert(*dst, x);
+                    } else {
+                        return None;
+                    }
+                } else if let Some(&x) = and_7f.get(rhs) {
+                    if loop_facts.const_vals.get(lhs) == Some(&LO7) {
+                        add_7f.insert(*dst, x);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Bor,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                if add_7f.get(lhs) == Some(rhs) {
+                    let st = xor_stream.get(rhs)?.clone();
+                    or_hi.insert(*dst, vec![st]);
+                } else if add_7f.get(rhs) == Some(lhs) {
+                    let st = xor_stream.get(lhs)?.clone();
+                    or_hi.insert(*dst, vec![st]);
+                } else if let (Some(a), Some(b)) = (or_hi_lo7.get(lhs), or_hi_lo7.get(rhs)) {
+                    let mut comb = a.clone();
+                    comb.extend(b.iter().cloned());
+                    or_hi_lo7.insert(*dst, comb);
+                } else if let (Some(a), Some(b)) = (or_hi_lo7.get(lhs), or_hi.get(rhs)) {
+                    let mut comb = a.clone();
+                    comb.extend(b.iter().cloned());
+                    or_hi_lo7.insert(*dst, comb);
+                } else if let (Some(a), Some(b)) = (or_hi.get(lhs), or_hi_lo7.get(rhs)) {
+                    let mut comb = a.clone();
+                    comb.extend(b.iter().cloned());
+                    or_hi_lo7.insert(*dst, comb);
+                } else if let (Some(a), Some(b)) = (or_hi.get(lhs), or_hi.get(rhs)) {
+                    let mut comb = a.clone();
+                    comb.extend(b.iter().cloned());
+                    or_hi.insert(*dst, comb);
+                } else if loop_facts.const_vals.get(rhs) == Some(&LO7) {
+                    let st = or_hi
+                        .get(lhs)
+                        .or_else(|| or_hi_lo7.get(lhs))?
+                        .clone();
+                    or_hi_lo7.insert(*dst, st);
+                } else if loop_facts.const_vals.get(lhs) == Some(&LO7) {
+                    let st = or_hi
+                        .get(rhs)
+                        .or_else(|| or_hi_lo7.get(rhs))?
+                        .clone();
+                    or_hi_lo7.insert(*dst, st);
+                } else {
+                    return None;
+                }
+            }
+            FastStmt::AndNot { dst, not_lhs, rhs } => {
+                if loop_facts.const_vals.get(rhs) == Some(&HI8) {
+                    let st = or_hi
+                        .get(not_lhs)
+                        .or_else(|| or_hi_lo7.get(not_lhs))?
+                        .clone();
+                    zero_mask.insert(*dst, st);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+
+    let streams = zero_mask.get(&z_slot)?.clone();
+    if streams.is_empty() || streams.len() > 2 {
+        return None;
+    }
+    Some(AutoVecPlan::ByteScan {
+        cursor_slot: p_slot,
+        stride: 8,
+        pre_breaks,
+        bounds_guard,
+        streams,
+    })
+}
+
+fn match_byte_cond(
+    cond: &CondExpr,
+    u8_loads: &BTreeMap<usize, (usize, i32)>,
+    eq_preds: &BTreeMap<usize, Vec<AutoVecScanStream>>,
+    body_mods: &BTreeSet<usize>,
+    loop_facts: &AutoVecFacts,
+) -> Option<(Vec<AutoVecScanStream>, Option<usize>)> {
+    match *cond {
+        CondExpr::NonZero(s) => eq_preds.get(&s).cloned().map(|v| (v, Some(s))),
+        CondExpr::CmpImm {
+            op: CmpOp::Ne,
+            lhs,
+            imm: 0,
+        } => eq_preds.get(&lhs).cloned().map(|v| (v, Some(lhs))),
+        CondExpr::CmpImm {
+            op: CmpOp::Eq,
+            lhs,
+            imm,
+        } if (0..=255).contains(&imm) => {
+            let &(base, disp) = u8_loads.get(&lhs)?;
+            Some((
+                vec![AutoVecScanStream {
+                    base,
+                    disp,
+                    target: AutoVecTarget::ConstByte(imm as u8),
+                }],
+                None,
+            ))
+        }
+        CondExpr::CmpReg {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            if let Some(&(base, disp)) = u8_loads.get(&lhs) {
+                if !body_mods.contains(&rhs) {
+                    let target = match loop_facts.const_vals.get(&rhs).copied() {
+                        Some(v) if v <= 255 => AutoVecTarget::ConstByte(v as u8),
+                        _ => AutoVecTarget::SlotByte(rhs),
+                    };
+                    return Some((vec![AutoVecScanStream { base, disp, target }], None));
+                }
+            }
+            if let Some(&(base, disp)) = u8_loads.get(&rhs) {
+                if !body_mods.contains(&lhs) {
+                    let target = match loop_facts.const_vals.get(&lhs).copied() {
+                        Some(v) if v <= 255 => AutoVecTarget::ConstByte(v as u8),
+                        _ => AutoVecTarget::SlotByte(lhs),
+                    };
+                    return Some((vec![AutoVecScanStream { base, disp, target }], None));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn recognize_byte_scan(
+    count_slot: usize,
+    iter_slot: usize,
+    countdown_slot: Option<usize>,
+    body: &[FastStmt],
+    body_mods: &BTreeSet<usize>,
+    loop_head_live: &BTreeSet<usize>,
+    after_loop_live: &BTreeSet<usize>,
+    loop_facts: &AutoVecFacts,
+) -> Option<AutoVecPlan> {
+    if body.len() < 2 || has_store_or_volatile(body) {
+        return None;
+    }
+    let (cursor_slot, work): (usize, &[FastStmt]) = if countdown_slot.is_none() {
+        if body_mods.contains(&iter_slot) {
+            return None;
+        }
+        (iter_slot, body)
+    } else {
+        match body.last()? {
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Add,
+                dst,
+                lhs,
+                imm: 1,
+            } if dst == lhs && *dst != count_slot && Some(*dst) != countdown_slot => {
+                let p = *dst;
+                let rest = &body[..body.len() - 1];
+                let mut rest_mods = BTreeSet::new();
+                collect_modified_slots(rest, &mut rest_mods);
+                if rest_mods.contains(&p) {
+                    return None;
+                }
+                (p, rest)
+            }
+            _ => return None,
+        }
+    };
+
+    let mut bounds_guard: Option<AutoVecGuard> = None;
+    let mut pre_breaks: Vec<CondExpr> = Vec::new();
+    let mut u8_loads: BTreeMap<usize, (usize, i32)> = BTreeMap::new();
+    let mut eq_preds: BTreeMap<usize, Vec<AutoVecScanStream>> = BTreeMap::new();
+    let mut nomatch_defs: BTreeSet<usize> = BTreeSet::new();
+    let mut matched_streams: Option<Vec<AutoVecScanStream>> = None;
+    let mut matched_pred_slot: Option<usize> = None;
+
+    let mut idx = 0usize;
+    while idx < work.len() {
+        if matched_streams.is_none() && bounds_guard.is_none() {
+            if let Some((g, pe, step)) =
+                extract_bounds_guard(work, idx, cursor_slot, body_mods, loop_facts)
+            {
+                nomatch_defs.insert(pe);
+                bounds_guard = Some(g);
+                idx += step;
+                continue;
+            }
+        }
+        match &work[idx] {
+            FastStmt::Load {
+                width: LoadWidth::U8,
+                be: false,
+                volatile: false,
+                dst,
+                base,
+                idx: Some((ix, 1)),
+                disp,
+            } if matched_streams.is_none()
+                && *ix == cursor_slot
+                && !body_mods.contains(base)
+                && disp.checked_add(32).is_some() =>
+            {
+                nomatch_defs.insert(*dst);
+                u8_loads.insert(*dst, (*base, *disp));
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Eq,
+                dst,
+                lhs,
+                rhs,
+            } if matched_streams.is_none() => {
+                let cond = CondExpr::CmpReg {
+                    op: CmpOp::Eq,
+                    lhs: *lhs,
+                    rhs: *rhs,
+                };
+                let (st, _) = match_byte_cond(&cond, &u8_loads, &eq_preds, body_mods, loop_facts)?;
+                nomatch_defs.insert(*dst);
+                eq_preds.insert(*dst, st);
+            }
+            FastStmt::BinOpImm {
+                op: ScalarBinOp::Eq,
+                dst,
+                lhs,
+                imm,
+            } if matched_streams.is_none() && *imm <= 255 => {
+                let &(base, disp) = u8_loads.get(lhs)?;
+                nomatch_defs.insert(*dst);
+                eq_preds.insert(
+                    *dst,
+                    vec![AutoVecScanStream {
+                        base,
+                        disp,
+                        target: AutoVecTarget::ConstByte(*imm as u8),
+                    }],
+                );
+            }
+            FastStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst,
+                lhs,
+                rhs,
+            } if matched_streams.is_none() => {
+                let a = eq_preds.get(lhs)?;
+                let b = eq_preds.get(rhs)?;
+                let mut comb = a.clone();
+                comb.extend(b.iter().cloned());
+                nomatch_defs.insert(*dst);
+                eq_preds.insert(*dst, comb);
+            }
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } if matched_streams.is_none() && else_body.is_empty() => {
+                let (mut st, mut pslot) =
+                    match_byte_cond(cond, &u8_loads, &eq_preds, body_mods, loop_facts)?;
+                // Also recognize nested `if (b1 == n1) { if (b2 == n2) { ... } }`
+                if st.len() == 1 && then_body.len() == 1 {
+                    if let FastStmt::IfNz {
+                        cond: inner_cond,
+                        else_body: inner_else,
+                        ..
+                    } = &then_body[0]
+                    {
+                        if inner_else.is_empty() {
+                            if let Some((st2, _)) = match_byte_cond(
+                                inner_cond,
+                                &u8_loads,
+                                &eq_preds,
+                                body_mods,
+                                loop_facts,
+                            ) {
+                                st.extend(st2);
+                                // Outer `pslot` is strictly weaker than the widened 2-stream predicate!
+                                pslot = None;
+                            }
+                        }
+                    }
+                }
+                matched_streams = Some(st);
+                matched_pred_slot = pslot;
+            }
+            FastStmt::BreakIf { cond } => {
+                if matched_streams.is_none() {
+                    if let Some((st, pslot)) =
+                        match_byte_cond(cond, &u8_loads, &eq_preds, body_mods, loop_facts)
+                    {
+                        matched_streams = Some(st);
+                        matched_pred_slot = pslot;
+                    } else {
+                        let mut cu = Vec::new();
+                        cond.uses(&mut cu);
+                        if cu.iter().any(|u| {
+                            nomatch_defs.contains(u)
+                                || *u == cursor_slot
+                                || *u == iter_slot
+                                || Some(*u) == countdown_slot
+                        }) {
+                            return None;
+                        }
+                        pre_breaks.push(*cond);
+                    }
+                } else {
+                    // Trailing break after match `IfNz`: either `break_if %match_pred` (false when no match)
+                    // or a break depending only on slots unchanged on the no-match path (e.g., `found >= 0`).
+                    let is_same_match_pred = match (*cond, matched_pred_slot) {
+                        (CondExpr::NonZero(s), Some(ms)) => s == ms,
+                        (
+                            CondExpr::CmpImm {
+                                op: CmpOp::Ne,
+                                lhs,
+                                imm: 0,
+                            },
+                            Some(ms),
+                        ) => lhs == ms,
+                        _ => match_byte_cond(cond, &u8_loads, &eq_preds, body_mods, loop_facts)
+                            .is_some_and(|(st2, _)| Some(&st2) == matched_streams.as_ref()),
+                    };
+                    if !is_same_match_pred {
+                        let mut cu = Vec::new();
+                        cond.uses(&mut cu);
+                        if cu.iter().any(|u| {
+                            nomatch_defs.contains(u)
+                                || *u == cursor_slot
+                                || *u == iter_slot
+                                || Some(*u) == countdown_slot
+                        }) {
+                            return None;
+                        }
+                        pre_breaks.push(*cond);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+
+    for &d in &nomatch_defs {
+        if loop_head_live.contains(&d) || after_loop_live.contains(&d) {
+            return None;
+        }
+    }
+    let streams = matched_streams?;
+    if streams.is_empty() || streams.len() > 2 {
+        return None;
+    }
+    Some(AutoVecPlan::ByteScan {
+        cursor_slot,
+        stride: 1,
+        pre_breaks,
+        bounds_guard,
+        streams,
+    })
+}
+
+fn analyze_autovec_loops(
+    stmts: Vec<FastStmt>,
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    facts: &mut AutoVecFacts,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    let live_after = compute_live_after_vec(&stmts, live_out, break_live);
+    let mut out = Vec::with_capacity(stmts.len());
+    for (idx, stmt) in stmts.into_iter().enumerate() {
+        let after_i = &live_after[idx];
+        match stmt {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut tf = facts.clone();
+                let mut ef = facts.clone();
+                let nb_then = analyze_autovec_loops(then_body, after_i, break_live, &mut tf, ctx);
+                let nb_else = analyze_autovec_loops(else_body, after_i, break_live, &mut ef, ctx);
+                let mut mods = BTreeSet::new();
+                collect_modified_slots(&nb_then, &mut mods);
+                collect_modified_slots(&nb_else, &mut mods);
+                facts.invalidate_set(&mods);
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: nb_then,
+                    else_body: nb_else,
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                autovec: _,
+                body,
+            } => {
+                let mut body_mods = BTreeSet::new();
+                collect_modified_slots(&body, &mut body_mods);
+                let mut loop_facts = facts.clone();
+                loop_facts.invalidate(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    loop_facts.invalidate(cs);
+                }
+                loop_facts.invalidate_set(&body_mods);
+
+                // Compute exact loop-head live-in set
+                let mut head_live = after_i.clone();
+                for _ in 0..32 {
+                    let mut back = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back.insert(cs);
+                    } else {
+                        back.insert(iter_slot);
+                        back.insert(count_slot);
+                    }
+                    let bin = compute_live_in(&body, &back, Some(after_i));
+                    let mut next = after_i.clone();
+                    next.extend(bin);
+                    if next == head_live {
+                        break;
+                    }
+                    head_live = next;
+                }
+
+                let plan = if let Some(p) = recognize_byte_sum(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    &body,
+                    &body_mods,
+                    after_i,
+                    &loop_facts,
+                ) {
+                    ctx.stats.autovec_reductions_vectorized =
+                        ctx.stats.autovec_reductions_vectorized.saturating_add(1);
+                    ctx.stats.autovec_loops_vectorized =
+                        ctx.stats.autovec_loops_vectorized.saturating_add(1);
+                    Some(p)
+                } else if let Some(p) = recognize_swar_scan(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    &body,
+                    &body_mods,
+                    &head_live,
+                    after_i,
+                    &loop_facts,
+                ) {
+                    ctx.stats.autovec_loops_vectorized =
+                        ctx.stats.autovec_loops_vectorized.saturating_add(1);
+                    Some(p)
+                } else if let Some(p) = recognize_byte_scan(
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    &body,
+                    &body_mods,
+                    &head_live,
+                    after_i,
+                    &loop_facts,
+                ) {
+                    ctx.stats.autovec_loops_vectorized =
+                        ctx.stats.autovec_loops_vectorized.saturating_add(1);
+                    Some(p)
+                } else {
+                    None
+                };
+
+                let mut body_live_out = head_live;
+                if let Some(cs) = countdown_slot {
+                    body_live_out.insert(cs);
+                } else {
+                    body_live_out.insert(iter_slot);
+                    body_live_out.insert(count_slot);
+                }
+                let mut inner_facts = loop_facts;
+                let nb = analyze_autovec_loops(
+                    body,
+                    &body_live_out,
+                    Some(after_i),
+                    &mut inner_facts,
+                    ctx,
+                );
+                facts.invalidate(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    facts.invalidate(cs);
+                }
+                facts.invalidate_set(&body_mods);
+                out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    autovec: plan,
+                    body: nb,
+                });
+            }
+            other => {
+                facts.step_stmt(&other);
+                out.push(other);
+            }
         }
     }
     out
@@ -3742,6 +4966,7 @@ fn compute_live_in(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec: _,
                 body,
             } => {
                 let exit_live = live.clone();
@@ -3828,6 +5053,7 @@ fn compute_live_after_vec(
                 count_slot,
                 iter_slot,
                 countdown_slot,
+                autovec: _,
                 body,
             } => {
                 let exit_live = live.clone();
@@ -4157,6 +5383,7 @@ impl InterferenceBuilder {
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec: _,
                     body,
                 } => {
                     let inner_w = if cold {
@@ -4264,6 +5491,7 @@ fn collect_belady_backup_slots(
                     count_slot,
                     iter_slot,
                     countdown_slot,
+                    autovec: _,
                     body,
                 } => {
                     let mut head_live = la.clone();
@@ -4499,16 +5727,62 @@ enum AsmItem {
     Align16,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PeepX86InsnRec {
+    opcode: u16,
+    width: u8,
+    dst: u8,
+    src1: u8,
+    src2: u8,
+    scale: u8,
+    pad: u8,
+    imm: u64,
+}
+
+impl PeepX86InsnRec {
+    const fn simple(opcode: u16, width: u8, dst: u8, src1: u8, imm: u64) -> Self {
+        Self {
+            opcode,
+            width,
+            dst,
+            src1,
+            src2: 0,
+            scale: 0,
+            pad: 0,
+            imm,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PeepRuleRec {
+    rule_kind: u16,
+    subform: u16,
+    live_out_regs: u16,
+    flags_live_out: u8,
+    before: Vec<PeepX86InsnRec>,
+    after: Option<PeepX86InsnRec>,
+    rule_isa_req: u64,
+}
+
 struct X64Asm {
     items: Vec<AsmItem>,
     next_label: usize,
+    peep_rules: Option<Vec<PeepRuleRec>>,
 }
 
 impl X64Asm {
-    fn new() -> Self {
+    fn new(record_peep: bool) -> Self {
         Self {
             items: Vec::with_capacity(256),
             next_label: 0,
+            peep_rules: if record_peep { Some(Vec::new()) } else { None },
+        }
+    }
+
+    fn record_peep(&mut self, rule: PeepRuleRec) {
+        if let Some(rules) = &mut self.peep_rules {
+            rules.push(rule);
         }
     }
 
@@ -4655,6 +5929,18 @@ impl X64Asm {
 
     fn mov_r64_r64(&mut self, dst: Reg, src: Reg) {
         if dst == src {
+            if self.peep_rules.is_some() {
+                let d = dst.enc();
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 5,
+                    subform: 0,
+                    live_out_regs: 0xFFFF,
+                    flags_live_out: 0,
+                    before: vec![PeepX86InsnRec::simple(2, 64, d, d, 0)],
+                    after: None,
+                    rule_isa_req: 0,
+                });
+            }
             return;
         }
         let b = vec![
@@ -4677,6 +5963,18 @@ impl X64Asm {
     /// Materialize any 64-bit constant into `dst` using the shortest encoding!
     fn mov_r64_imm64(&mut self, dst: Reg, imm: u64) {
         if imm == 0 {
+            if self.peep_rules.is_some() && dst != Reg::Rsp {
+                let d = dst.enc();
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 1,
+                    subform: 0,
+                    live_out_regs: 0xFFFF,
+                    flags_live_out: 0,
+                    before: vec![PeepX86InsnRec::simple(1, 64, d, 0, 0)],
+                    after: Some(PeepX86InsnRec::simple(3, 32, d, d, 0)),
+                    rule_isa_req: 0,
+                });
+            }
             // `xor dst32, dst32` (2-3 bytes, zero-idiom on Zen 5!)
             let mut b = Vec::with_capacity(3);
             Self::push_rex_if_needed(&mut b, false, dst.hi(), false, dst.hi(), false);
@@ -4911,6 +6209,100 @@ impl X64Asm {
     }
 
     fn lea_r64(&mut self, dst: Reg, mem: MemAddr) {
+        if self.peep_rules.is_some() && dst != Reg::Rsp {
+            let d = dst.enc();
+            match mem {
+                MemAddr::BaseDisp { base, disp } => {
+                    let b = base.enc();
+                    let imm = disp as i64 as u64;
+                    self.record_peep(PeepRuleRec {
+                        rule_kind: 2,
+                        subform: 0,
+                        live_out_regs: 0xFFFF,
+                        flags_live_out: 0,
+                        before: vec![
+                            PeepX86InsnRec::simple(2, 64, d, b, 0),
+                            PeepX86InsnRec::simple(4, 64, d, 0, imm),
+                        ],
+                        after: Some(PeepX86InsnRec {
+                            opcode: 11,
+                            width: 64,
+                            dst: d,
+                            src1: b,
+                            src2: 255,
+                            scale: 1,
+                            pad: 0,
+                            imm,
+                        }),
+                        rule_isa_req: 0,
+                    });
+                }
+                MemAddr::BaseIdxDisp {
+                    base,
+                    idx,
+                    scale: 1,
+                    disp: 0,
+                } if idx != Reg::Rsp => {
+                    let b = base.enc();
+                    let ix = idx.enc();
+                    let (first, second) = if d == ix && b != ix { (ix, b) } else { (b, ix) };
+                    self.record_peep(PeepRuleRec {
+                        rule_kind: 2,
+                        subform: 1,
+                        live_out_regs: 0xFFFF,
+                        flags_live_out: 0,
+                        before: vec![
+                            PeepX86InsnRec::simple(2, 64, d, first, 0),
+                            PeepX86InsnRec::simple(5, 64, d, second, 0),
+                        ],
+                        after: Some(PeepX86InsnRec {
+                            opcode: 11,
+                            width: 64,
+                            dst: d,
+                            src1: b,
+                            src2: ix,
+                            scale: 1,
+                            pad: 0,
+                            imm: 0,
+                        }),
+                        rule_isa_req: 0,
+                    });
+                }
+                MemAddr::BaseIdxDisp {
+                    base,
+                    idx,
+                    scale,
+                    disp: 0,
+                } if matches!(scale, 2 | 4 | 8) && idx != Reg::Rsp && dst != base => {
+                    let b = base.enc();
+                    let ix = idx.enc();
+                    let k = u64::from(scale.trailing_zeros());
+                    self.record_peep(PeepRuleRec {
+                        rule_kind: 2,
+                        subform: 2,
+                        live_out_regs: 0xFFFF,
+                        flags_live_out: 0,
+                        before: vec![
+                            PeepX86InsnRec::simple(2, 64, d, ix, 0),
+                            PeepX86InsnRec::simple(6, 64, d, 0, k),
+                            PeepX86InsnRec::simple(5, 64, d, b, 0),
+                        ],
+                        after: Some(PeepX86InsnRec {
+                            opcode: 11,
+                            width: 64,
+                            dst: d,
+                            src1: b,
+                            src2: ix,
+                            scale,
+                            pad: 0,
+                            imm: 0,
+                        }),
+                        rule_isa_req: 0,
+                    });
+                }
+                _ => {}
+            }
+        }
         let (x, b_bit) = Self::mem_xb(mem);
         let mut buf = Vec::with_capacity(8);
         buf.push(Self::rex(true, dst.hi(), x, b_bit));
@@ -4932,6 +6324,57 @@ impl X64Asm {
     /// BMI1 `andn dst64, not_lhs64, rhs64` (`dst = (~not_lhs) & rhs`).
     /// Encoding: `VEX.LZ.0F38.W1 F2 /r` (reg = dst, vvvv = not_lhs, rm = rhs).
     fn andn_r64(&mut self, dst: Reg, not_lhs: Reg, rhs: Reg) {
+        if self.peep_rules.is_some() && dst != Reg::Rsp {
+            let d = dst.enc();
+            let x = not_lhs.enc();
+            let y = rhs.enc();
+            if d == x {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 4,
+                    subform: 0,
+                    live_out_regs: 0xFFFF,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(9, 64, d, 0, 0),
+                        PeepX86InsnRec::simple(10, 64, d, y, 0),
+                    ],
+                    after: Some(PeepX86InsnRec {
+                        opcode: 14,
+                        width: 64,
+                        dst: d,
+                        src1: x,
+                        src2: y,
+                        scale: 0,
+                        pad: 0,
+                        imm: 0,
+                    }),
+                    rule_isa_req: 1,
+                });
+            } else if d != y {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 4,
+                    subform: 1,
+                    live_out_regs: 0xFFFF,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(2, 64, d, x, 0),
+                        PeepX86InsnRec::simple(9, 64, d, 0, 0),
+                        PeepX86InsnRec::simple(10, 64, d, y, 0),
+                    ],
+                    after: Some(PeepX86InsnRec {
+                        opcode: 14,
+                        width: 64,
+                        dst: d,
+                        src1: x,
+                        src2: y,
+                        scale: 0,
+                        pad: 0,
+                        imm: 0,
+                    }),
+                    rule_isa_req: 1,
+                });
+            }
+        }
         let r_inv = u8::from(!dst.hi()) << 7;
         let x_inv = 1u8 << 6;
         let b_inv = u8::from(!rhs.hi()) << 5;
@@ -4950,6 +6393,51 @@ impl X64Asm {
     /// BMI2 `rorx dst32, src32, imm8` (`dst = rotr32(src, imm8)`, zero-extended to 64!).
     /// Encoding: `VEX.LZ.F2.0F3A.W0 F0 /r ib` (reg = dst, vvvv = 1111, rm = src).
     fn rorx_r32(&mut self, dst: Reg, src: Reg, imm: u8) {
+        let k1 = u64::from(imm & 31);
+        if self.peep_rules.is_some()
+            && dst != Reg::Rsp
+            && dst != SCRATCH
+            && src != SCRATCH
+            && (1..32).contains(&k1)
+        {
+            let d = dst.enc();
+            let s = src.enc();
+            let t = SCRATCH.enc();
+            let k2 = 32 - k1;
+            let live_out = !(1u16 << t);
+            if d == s {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 3,
+                    subform: 0,
+                    live_out_regs: live_out,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(2, 32, t, s, 0),
+                        PeepX86InsnRec::simple(7, 32, t, 0, k1),
+                        PeepX86InsnRec::simple(6, 32, s, 0, k2),
+                        PeepX86InsnRec::simple(8, 32, s, t, 0),
+                    ],
+                    after: Some(PeepX86InsnRec::simple(13, 32, d, s, k1)),
+                    rule_isa_req: 2,
+                });
+            } else {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 3,
+                    subform: 1,
+                    live_out_regs: live_out,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(2, 32, d, s, 0),
+                        PeepX86InsnRec::simple(7, 32, d, 0, k1),
+                        PeepX86InsnRec::simple(2, 32, t, s, 0),
+                        PeepX86InsnRec::simple(6, 32, t, 0, k2),
+                        PeepX86InsnRec::simple(8, 32, d, t, 0),
+                    ],
+                    after: Some(PeepX86InsnRec::simple(13, 32, d, s, k1)),
+                    rule_isa_req: 2,
+                });
+            }
+        }
         let r_inv = u8::from(!dst.hi()) << 7;
         let x_inv = 1u8 << 6;
         let b_inv = u8::from(!src.hi()) << 5;
@@ -4968,6 +6456,51 @@ impl X64Asm {
     /// BMI2 `rorx dst64, src64, imm8` (`dst = rotr64(src, imm8)`).
     /// Encoding: `VEX.LZ.F2.0F3A.W1 F0 /r ib`.
     fn rorx_r64(&mut self, dst: Reg, src: Reg, imm: u8) {
+        let k1 = u64::from(imm & 63);
+        if self.peep_rules.is_some()
+            && dst != Reg::Rsp
+            && dst != SCRATCH
+            && src != SCRATCH
+            && (1..64).contains(&k1)
+        {
+            let d = dst.enc();
+            let s = src.enc();
+            let t = SCRATCH.enc();
+            let k2 = 64 - k1;
+            let live_out = !(1u16 << t);
+            if d == s {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 3,
+                    subform: 0,
+                    live_out_regs: live_out,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(2, 64, t, s, 0),
+                        PeepX86InsnRec::simple(7, 64, t, 0, k1),
+                        PeepX86InsnRec::simple(6, 64, s, 0, k2),
+                        PeepX86InsnRec::simple(8, 64, s, t, 0),
+                    ],
+                    after: Some(PeepX86InsnRec::simple(13, 64, d, s, k1)),
+                    rule_isa_req: 2,
+                });
+            } else {
+                self.record_peep(PeepRuleRec {
+                    rule_kind: 3,
+                    subform: 1,
+                    live_out_regs: live_out,
+                    flags_live_out: 0,
+                    before: vec![
+                        PeepX86InsnRec::simple(2, 64, d, s, 0),
+                        PeepX86InsnRec::simple(7, 64, d, 0, k1),
+                        PeepX86InsnRec::simple(2, 64, t, s, 0),
+                        PeepX86InsnRec::simple(6, 64, t, 0, k2),
+                        PeepX86InsnRec::simple(8, 64, d, t, 0),
+                    ],
+                    after: Some(PeepX86InsnRec::simple(13, 64, d, s, k1)),
+                    rule_isa_req: 2,
+                });
+            }
+        }
         let r_inv = u8::from(!dst.hi()) << 7;
         let x_inv = 1u8 << 6;
         let b_inv = u8::from(!src.hi()) << 5;
@@ -5014,6 +6547,227 @@ impl X64Asm {
             byte2,
             0xF7,
             0xC0 | (dst.low3() << 3) | src.low3(),
+        ]);
+    }
+
+    // ------------------------------------------------------------------------
+    // AVX2 256-bit VEX + Helper Encodings (used by structural auto-vectorization)
+    // ------------------------------------------------------------------------
+
+    fn test_r32_r32(&mut self, lhs: Reg, rhs: Reg) {
+        let mut b = Vec::with_capacity(3);
+        Self::push_rex_if_needed(&mut b, false, rhs.hi(), false, lhs.hi(), false);
+        b.push(0x85);
+        b.push(0xC0 | (rhs.low3() << 3) | lhs.low3());
+        self.emit(b);
+    }
+
+    fn bsf_r32_r32(&mut self, dst: Reg, src: Reg) {
+        let mut b = Vec::with_capacity(4);
+        Self::push_rex_if_needed(&mut b, false, dst.hi(), false, src.hi(), false);
+        b.push(0x0F);
+        b.push(0xBC);
+        b.push(0xC0 | (dst.low3() << 3) | src.low3());
+        self.emit(b);
+    }
+
+    fn and_r32_imm8(&mut self, dst: Reg, imm: i8) {
+        let mut b = Vec::with_capacity(4);
+        Self::push_rex_if_needed(&mut b, false, false, false, dst.hi(), false);
+        b.push(0x83);
+        b.push(0xE0 | dst.low3());
+        b.push(imm as u8);
+        self.emit(b);
+    }
+
+    /// `vzeroupper` (`C5 F8 77`) — zero upper 128 bits of all YMM registers cleanly.
+    fn vzeroupper(&mut self) {
+        self.emit(vec![0xC5, 0xF8, 0x77]);
+    }
+
+    /// `vmovq xmm, r64` (`VEX.128.66.0F.W1 6E /r`).
+    fn vmovq_xmm_r64(&mut self, xmm: u8, gpr: Reg) {
+        let r_inv = u8::from(xmm < 8) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!gpr.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let byte2 = 0x80 | (0x0F << 3) | 0b01; // W=1, ~vvvv=1111, L=0, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0x6E,
+            0xC0 | ((xmm & 7) << 3) | gpr.low3(),
+        ]);
+    }
+
+    /// `vmovq r64, xmm` (`VEX.128.66.0F.W1 7E /r`).
+    fn vmovq_r64_xmm(&mut self, gpr: Reg, xmm: u8) {
+        let r_inv = u8::from(xmm < 8) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!gpr.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let byte2 = 0x80 | (0x0F << 3) | 0b01; // W=1, ~vvvv=1111, L=0, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0x7E,
+            0xC0 | ((xmm & 7) << 3) | gpr.low3(),
+        ]);
+    }
+
+    /// `vmovq xmm, m64` (`VEX.128.F3.0F.WIG 7E /r`).
+    fn vmovq_xmm_mem(&mut self, xmm: u8, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let r_inv = u8::from(xmm < 8) << 7;
+        let x_inv = u8::from(!x) << 6;
+        let b_inv = u8::from(!b_bit) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let byte2 = (0x0F << 3) | 0b10; // W=0, ~vvvv=1111, L=0, pp=F3
+        let mut buf = Vec::with_capacity(10);
+        buf.push(0xC4);
+        buf.push(byte1);
+        buf.push(byte2);
+        buf.push(0x7E);
+        Self::encode_mem_tail(&mut buf, xmm & 7, mem);
+        self.emit(buf);
+    }
+
+    /// `vpbroadcastb ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 78 /r`).
+    fn vpbroadcastb_ymm_xmm(&mut self, dst: u8, src: u8) {
+        let r_inv = u8::from(dst < 8) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(src < 8) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
+        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0x78,
+            0xC0 | ((dst & 7) << 3) | (src & 7),
+        ]);
+    }
+
+    /// `vmovdqu ymm_dst, m256` (`VEX.256.F3.0F.WIG 6F /r`).
+    fn vmovdqu_ymm_mem(&mut self, dst: u8, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let r_inv = u8::from(dst < 8) << 7;
+        let x_inv = u8::from(!x) << 6;
+        let b_inv = u8::from(!b_bit) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let byte2 = (0x0F << 3) | (1 << 2) | 0b10; // W=0, ~vvvv=1111, L=1, pp=F3
+        let mut buf = Vec::with_capacity(10);
+        buf.push(0xC4);
+        buf.push(byte1);
+        buf.push(byte2);
+        buf.push(0x6F);
+        Self::encode_mem_tail(&mut buf, dst & 7, mem);
+        self.emit(buf);
+    }
+
+    /// Generic 3-operand VEX `.66.0F.WIG` ALU (`vpcmpeqb`/`vpand`/`vpor`/`vpxor`/`vpsadbw`/`vpaddq`/`vpaddd`).
+    fn vex_66_0f_rrr(&mut self, opcode: u8, l256: bool, dst: u8, src1: u8, src2: u8) {
+        let r_inv = u8::from(dst < 8) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(src2 < 8) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let vvvv_inv = ((!src1) & 0x0F) << 3;
+        let byte2 = vvvv_inv | (u8::from(l256) << 2) | 0b01; // W=0, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            opcode,
+            0xC0 | ((dst & 7) << 3) | (src2 & 7),
+        ]);
+    }
+
+    fn vpcmpeqb_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0x74, true, dst, src1, src2);
+    }
+
+    fn vpand_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xDB, true, dst, src1, src2);
+    }
+
+    fn vpor_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xEB, true, dst, src1, src2);
+    }
+
+    fn vpxor_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xEF, true, dst, src1, src2);
+    }
+
+    fn vpsadbw_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xF6, true, dst, src1, src2);
+    }
+
+    fn vpaddq_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xD4, true, dst, src1, src2);
+    }
+
+    fn vpaddq_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xD4, false, dst, src1, src2);
+    }
+
+    fn vpaddd_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xFE, true, dst, src1, src2);
+    }
+
+    fn vpaddd_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex_66_0f_rrr(0xFE, false, dst, src1, src2);
+    }
+
+    /// `vpmovmskb r32_dst, ymm_src` (`VEX.256.66.0F.WIG D7 /r`).
+    fn vpmovmskb_r32_ymm(&mut self, dst: Reg, src: u8) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(src < 8) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xD7,
+            0xC0 | (dst.low3() << 3) | (src & 7),
+        ]);
+    }
+
+    /// `vextracti128 xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 39 /r ib`).
+    fn vextracti128(&mut self, dst: u8, src: u8, imm: u8) {
+        let r_inv = u8::from(src < 8) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(dst < 8) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
+        let byte2 = (0x0F << 3) | (1 << 2) | 0b01; // W=0, ~vvvv=1111, L=1, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0x39,
+            0xC0 | ((src & 7) << 3) | (dst & 7),
+            imm,
+        ]);
+    }
+
+    /// `vpsrldq xmm_dst, xmm_src, imm8` (`VEX.128.66.0F.WIG 73 /3 ib`).
+    fn vpsrldq_xmm(&mut self, dst: u8, src: u8, imm: u8) {
+        let r_inv = 1u8 << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(src < 8) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00001; // 0F
+        let vvvv_inv = ((!dst) & 0x0F) << 3;
+        let byte2 = vvvv_inv | 0b01; // W=0, L=0, pp=66
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0x73,
+            0xC0 | (3 << 3) | (src & 7),
+            imm,
         ]);
     }
 
@@ -5690,6 +7444,7 @@ impl<'a> Codegen<'a> {
                         count_slot,
                         iter_slot,
                         countdown_slot,
+                        autovec,
                         body,
                     } => {
                         let head_l = self.asm.new_label();
@@ -5805,8 +7560,28 @@ impl<'a> Codegen<'a> {
                                     self.asm.jcc(Jcc::E, exit_l);
                                 }
                             }
+                            if let Some(plan @ AutoVecPlan::ByteSum { .. }) = autovec {
+                                self.emit_autovec_byte_sum(
+                                    *count_slot,
+                                    *iter_slot,
+                                    Some(cs),
+                                    plan,
+                                    head_l,
+                                    exit_l,
+                                );
+                            }
                             self.asm.align16();
                             self.asm.bind(head_l);
+                            if let Some(plan @ AutoVecPlan::ByteScan { .. }) = autovec {
+                                self.emit_autovec_byte_scan(
+                                    *count_slot,
+                                    *iter_slot,
+                                    Some(cs),
+                                    plan,
+                                    la,
+                                    exit_l,
+                                );
+                            }
                             self.emit_block(
                                 body,
                                 &loop_back_live,
@@ -5842,8 +7617,28 @@ impl<'a> Codegen<'a> {
                             let cnt_r = self.load_home_to_reg(*count_slot, SCRATCH);
                             self.asm.test_r64_r64(cnt_r, cnt_r);
                             self.asm.jcc(Jcc::E, exit_l);
+                            if let Some(plan @ AutoVecPlan::ByteSum { .. }) = autovec {
+                                self.emit_autovec_byte_sum(
+                                    *count_slot,
+                                    *iter_slot,
+                                    None,
+                                    plan,
+                                    head_l,
+                                    exit_l,
+                                );
+                            }
                             self.asm.align16();
                             self.asm.bind(head_l);
+                            if let Some(plan @ AutoVecPlan::ByteScan { .. }) = autovec {
+                                self.emit_autovec_byte_scan(
+                                    *count_slot,
+                                    *iter_slot,
+                                    None,
+                                    plan,
+                                    la,
+                                    exit_l,
+                                );
+                            }
                             self.emit_block(
                                 body,
                                 &loop_back_live,
@@ -5939,6 +7734,664 @@ impl<'a> Codegen<'a> {
                 fallback
             }
             None => fallback,
+        }
+    }
+
+    fn load_home_to_xmm(&mut self, xmm: u8, slot: usize) {
+        match self.plan.homes.get(&slot).copied() {
+            Some(Home::Reg(r)) => self.asm.vmovq_xmm_r64(xmm, r),
+            Some(Home::Stack(off)) => self.asm.vmovq_xmm_mem(
+                xmm,
+                MemAddr::BaseDisp {
+                    base: Reg::Rsp,
+                    disp: off as i32,
+                },
+            ),
+            None => {
+                self.asm.mov_r64_imm64(SCRATCH, 0);
+                self.asm.vmovq_xmm_r64(xmm, SCRATCH);
+            }
+        }
+    }
+
+    fn pick_borrowed_caller_regs(&self, exclude_slots: &[usize], count: usize) -> Vec<Reg> {
+        const CALLER_POOL: [Reg; 8] = [
+            Reg::Rax,
+            Reg::Rcx,
+            Reg::Rdx,
+            Reg::Rsi,
+            Reg::Rdi,
+            Reg::R8,
+            Reg::R9,
+            Reg::R10,
+        ];
+        let mut excl = [false; 16];
+        for &s in exclude_slots {
+            if let Some(Home::Reg(r)) = self.plan.homes.get(&s).copied() {
+                excl[r.enc() as usize] = true;
+            }
+        }
+        CALLER_POOL
+            .iter()
+            .copied()
+            .filter(|r| !excl[r.enc() as usize])
+            .take(count)
+            .collect()
+    }
+
+    fn emit_autovec_byte_scan(
+        &mut self,
+        count_slot: usize,
+        iter_slot: usize,
+        countdown_slot: Option<usize>,
+        plan: &AutoVecPlan,
+        la: &BTreeSet<usize>,
+        exit_l: usize,
+    ) {
+        let AutoVecPlan::ByteScan {
+            cursor_slot,
+            stride,
+            pre_breaks,
+            bounds_guard,
+            streams,
+        } = plan
+        else {
+            return;
+        };
+        let cursor_slot = *cursor_slot;
+        let stride = *stride;
+        let bounds_guard = bounds_guard.as_ref();
+        let scalar_l = self.asm.new_label();
+        let empty_nu = BTreeMap::new();
+        for &cond in pre_breaks {
+            self.emit_cond_jump(cond, true, scalar_l, None, &empty_nu, la);
+        }
+
+        let iters_per_32: i32 = if stride == 8 { 4 } else { 32 };
+        let shift_per_32: u8 = if stride == 8 { 2 } else { 5 };
+        // Quick GPR-only short-trip exit before touching any YMM register!
+        if let Some(cs) = countdown_slot {
+            let cr = self.load_home_to_reg(cs, SCRATCH);
+            self.asm.alu_r64_imm(7, cr, iters_per_32);
+            self.asm.jcc(Jcc::B, scalar_l);
+        } else if let (Some(Home::Reg(cr)), Some(Home::Reg(ir))) = (
+            self.plan.homes.get(&count_slot).copied(),
+            self.plan.homes.get(&iter_slot).copied(),
+        ) {
+            self.asm.mov_r64_r64(SCRATCH, cr);
+            self.asm.sub_r64_r64(SCRATCH, ir);
+            self.asm.alu_r64_imm(7, SCRATCH, iters_per_32);
+            self.asm.jcc(Jcc::B, scalar_l);
+        }
+
+        let two_streams = streams.len() == 2;
+        let cursor_home = self.plan.homes.get(&cursor_slot).copied();
+        let cursor_is_reg = matches!(cursor_home, Some(Home::Reg(_)));
+        let mut excl = vec![cursor_slot];
+        if let Some(cs) = countdown_slot {
+            excl.push(cs);
+        } else {
+            excl.push(iter_slot);
+        }
+        let need_borrowed = 3usize + usize::from(two_streams) + usize::from(!cursor_is_reg);
+        let borrowed = self.pick_borrowed_caller_regs(&excl, need_borrowed);
+        if borrowed.len() < need_borrowed {
+            self.asm.bind(scalar_l);
+            return;
+        }
+        let r_chunks = borrowed[0];
+        let r_p_start = borrowed[1];
+        let r_b1 = borrowed[2];
+        let mut next_b = 3usize;
+        let r_b2 = if two_streams {
+            let r = borrowed[next_b];
+            next_b += 1;
+            Some(r)
+        } else {
+            None
+        };
+        let r_p = match cursor_home {
+            Some(Home::Reg(r)) => r,
+            _ => borrowed[next_b],
+        };
+
+        // Read Phase: stash all read-only inputs into xmm0..xmm10 BEFORE saving/overwriting borrowed GPRs!
+        match streams[0].target {
+            AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(0, s),
+            AutoVecTarget::ConstByte(b) => {
+                self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
+                self.asm.vmovq_xmm_r64(0, SCRATCH);
+            }
+        }
+        self.asm.vpbroadcastb_ymm_xmm(0, 0);
+        if two_streams {
+            match streams[1].target {
+                AutoVecTarget::SlotByte(s) => self.load_home_to_xmm(1, s),
+                AutoVecTarget::ConstByte(b) => {
+                    self.asm.mov_r64_imm64(SCRATCH, u64::from(b));
+                    self.asm.vmovq_xmm_r64(1, SCRATCH);
+                }
+            }
+            self.asm.vpbroadcastb_ymm_xmm(1, 1);
+        }
+        self.load_home_to_xmm(6, streams[0].base);
+        if two_streams {
+            self.load_home_to_xmm(7, streams[1].base);
+        }
+        if let Some(g) = bounds_guard {
+            self.load_home_to_xmm(8, g.len_slot);
+            if let Some(add_s) = g.add_slot {
+                self.load_home_to_xmm(9, add_s);
+            }
+        }
+        if let Some(cs) = countdown_slot {
+            self.load_home_to_xmm(10, cs);
+        } else {
+            self.load_home_to_xmm(10, count_slot);
+        }
+
+        // Save Phase: save borrowed GPRs into xmm11..xmm15
+        for (i, &reg) in borrowed.iter().enumerate() {
+            self.asm.vmovq_xmm_r64(11 + i as u8, reg);
+        }
+
+        let avx_restore = self.asm.new_label();
+        let avx_loop64 = self.asm.new_label();
+        let avx_tail32 = self.asm.new_label();
+        let avx_hit64 = self.asm.new_label();
+        let avx_hit32 = self.asm.new_label();
+        let avx_update = self.asm.new_label();
+
+        if let Some(Home::Stack(off)) = cursor_home {
+            self.asm.load_stack(r_p, off);
+        }
+        self.asm.mov_r64_r64(r_p_start, r_p);
+
+        // Compute `k_iter` into `r_chunks`
+        self.asm.vmovq_r64_xmm(r_chunks, 10);
+        if countdown_slot.is_none() {
+            if iter_slot == cursor_slot {
+                self.asm.sub_r64_r64(r_chunks, r_p);
+            } else {
+                let ir = self.load_home_to_reg(iter_slot, SCRATCH);
+                self.asm.sub_r64_r64(r_chunks, ir);
+            }
+        }
+        self.asm.shr_r64_imm(r_chunks, shift_per_32);
+
+        // Apply bounds guard (using `r_b1` as temporary before loading stream 0 base!)
+        if let Some(g) = bounds_guard {
+            self.asm.vmovq_r64_xmm(SCRATCH, 8); // len
+            if g.add_slot.is_some() {
+                self.asm.vmovq_r64_xmm(r_b1, 9);
+                if g.add_imm != 0 {
+                    self.asm.add_r64_imm(r_b1, g.add_imm as i32);
+                    self.asm.jcc(Jcc::B, avx_restore);
+                }
+            } else {
+                self.asm.mov_r64_imm64(r_b1, g.add_imm);
+            }
+            self.asm.cmp_r64_r64(SCRATCH, r_b1);
+            self.asm.jcc(Jcc::B, avx_restore);
+            self.asm.sub_r64_r64(SCRATCH, r_b1); // limit = len - guard_add
+            self.asm.cmp_r64_r64(SCRATCH, r_p);
+            self.asm.jcc(Jcc::B, avx_restore);
+            self.asm.sub_r64_r64(SCRATCH, r_p); // avail = limit - p
+            self.asm.shr_r64_imm(SCRATCH, 5); // k_guard = avail / 32
+            let keep_iter = self.asm.new_label();
+            self.asm.cmp_r64_r64(r_chunks, SCRATCH);
+            self.asm.jcc(Jcc::Be, keep_iter);
+            self.asm.mov_r64_r64(r_chunks, SCRATCH);
+            self.asm.bind(keep_iter);
+        }
+
+        self.asm.test_r64_r64(r_chunks, r_chunks);
+        self.asm.jcc(Jcc::E, avx_restore);
+
+        // Load stream base pointers
+        self.asm.vmovq_r64_xmm(r_b1, 6);
+        if let Some(rb2) = r_b2 {
+            self.asm.vmovq_r64_xmm(rb2, 7);
+        }
+        let d0 = streams[0].disp;
+        let d1 = if two_streams { streams[1].disp } else { 0 };
+
+        // 64-byte unrolled AVX2 scan loop
+        self.asm.alu_r64_imm(7, r_chunks, 2);
+        self.asm.jcc(Jcc::B, avx_tail32);
+        self.asm.align16();
+        self.asm.bind(avx_loop64);
+        self.asm.vmovdqu_ymm_mem(
+            2,
+            MemAddr::BaseIdxDisp {
+                base: r_b1,
+                idx: r_p,
+                scale: 1,
+                disp: d0,
+            },
+        );
+        self.asm.vmovdqu_ymm_mem(
+            3,
+            MemAddr::BaseIdxDisp {
+                base: r_b1,
+                idx: r_p,
+                scale: 1,
+                disp: d0 + 32,
+            },
+        );
+        self.asm.vpcmpeqb_ymm(2, 2, 0);
+        self.asm.vpcmpeqb_ymm(3, 3, 0);
+        if let Some(rb2) = r_b2 {
+            self.asm.vmovdqu_ymm_mem(
+                4,
+                MemAddr::BaseIdxDisp {
+                    base: rb2,
+                    idx: r_p,
+                    scale: 1,
+                    disp: d1,
+                },
+            );
+            self.asm.vmovdqu_ymm_mem(
+                5,
+                MemAddr::BaseIdxDisp {
+                    base: rb2,
+                    idx: r_p,
+                    scale: 1,
+                    disp: d1 + 32,
+                },
+            );
+            self.asm.vpcmpeqb_ymm(4, 4, 1);
+            self.asm.vpcmpeqb_ymm(5, 5, 1);
+            self.asm.vpand_ymm(2, 2, 4);
+            self.asm.vpand_ymm(3, 3, 5);
+        }
+        self.asm.vpor_ymm(4, 2, 3);
+        self.asm.vpmovmskb_r32_ymm(SCRATCH, 4);
+        self.asm.test_r32_r32(SCRATCH, SCRATCH);
+        self.asm.jcc(Jcc::Ne, avx_hit64);
+        self.asm.add_r64_imm(r_p, 64);
+        self.asm.sub_r64_imm(r_chunks, 2);
+        self.asm.alu_r64_imm(7, r_chunks, 2);
+        self.asm.jcc(Jcc::Ae, avx_loop64);
+
+        // Single 32-byte chunk
+        self.asm.bind(avx_tail32);
+        self.asm.test_r64_r64(r_chunks, r_chunks);
+        self.asm.jcc(Jcc::E, avx_update);
+        self.asm.vmovdqu_ymm_mem(
+            2,
+            MemAddr::BaseIdxDisp {
+                base: r_b1,
+                idx: r_p,
+                scale: 1,
+                disp: d0,
+            },
+        );
+        self.asm.vpcmpeqb_ymm(2, 2, 0);
+        if let Some(rb2) = r_b2 {
+            self.asm.vmovdqu_ymm_mem(
+                4,
+                MemAddr::BaseIdxDisp {
+                    base: rb2,
+                    idx: r_p,
+                    scale: 1,
+                    disp: d1,
+                },
+            );
+            self.asm.vpcmpeqb_ymm(4, 4, 1);
+            self.asm.vpand_ymm(2, 2, 4);
+        }
+        self.asm.vpmovmskb_r32_ymm(SCRATCH, 2);
+        self.asm.test_r32_r32(SCRATCH, SCRATCH);
+        self.asm.jcc(Jcc::Ne, avx_hit32);
+        self.asm.add_r64_imm(r_p, 32);
+        self.asm.jmp(avx_update);
+
+        // Exact hit landing via `bsf` (zero wasted scalar iterations!)
+        self.asm.bind(avx_hit64);
+        self.asm.vpmovmskb_r32_ymm(SCRATCH, 2);
+        self.asm.test_r32_r32(SCRATCH, SCRATCH);
+        self.asm.jcc(Jcc::Ne, avx_hit32);
+        self.asm.add_r64_imm(r_p, 32);
+        self.asm.vpmovmskb_r32_ymm(SCRATCH, 3);
+
+        self.asm.bind(avx_hit32);
+        self.asm.bsf_r32_r32(SCRATCH, SCRATCH);
+        if stride == 8 {
+            self.asm.and_r32_imm8(SCRATCH, -8);
+        }
+        self.asm.add_r64_r64(r_p, SCRATCH);
+
+        // Update cursor & loop counter
+        self.asm.bind(avx_update);
+        self.asm.mov_r64_r64(SCRATCH, r_p);
+        self.asm.sub_r64_r64(SCRATCH, r_p_start);
+        if stride == 8 {
+            self.asm.shr_r64_imm(SCRATCH, 3);
+        }
+        if let Some(Home::Stack(off)) = cursor_home {
+            self.asm.store_stack(off, r_p);
+        }
+        if let Some(cs) = countdown_slot {
+            match self.plan.homes.get(&cs).copied() {
+                Some(Home::Reg(cr)) => self.asm.sub_r64_r64(cr, SCRATCH),
+                Some(Home::Stack(off)) => {
+                    self.asm.load_stack(r_chunks, off);
+                    self.asm.sub_r64_r64(r_chunks, SCRATCH);
+                    self.asm.store_stack(off, r_chunks);
+                }
+                None => {}
+            }
+        } else if iter_slot != cursor_slot {
+            match self.plan.homes.get(&iter_slot).copied() {
+                Some(Home::Reg(ir)) => self.asm.add_r64_r64(ir, SCRATCH),
+                Some(Home::Stack(off)) => {
+                    self.asm.load_stack(r_chunks, off);
+                    self.asm.add_r64_r64(r_chunks, SCRATCH);
+                    self.asm.store_stack(off, r_chunks);
+                }
+                None => {}
+            }
+        }
+
+        // Restore borrowed GPRs + `vzeroupper`
+        self.asm.bind(avx_restore);
+        for (i, &reg) in borrowed.iter().enumerate() {
+            self.asm.vmovq_r64_xmm(reg, 11 + i as u8);
+        }
+        self.asm.vzeroupper();
+
+        // If AVX2 skipped all remaining iterations, jump directly to `exit_l`!
+        if let Some(cs) = countdown_slot {
+            let cr = self.load_home_to_reg(cs, SCRATCH);
+            self.asm.test_r64_r64(cr, cr);
+            self.asm.jcc(Jcc::E, exit_l);
+        } else {
+            match (
+                self.plan.homes.get(&iter_slot).copied(),
+                self.plan.homes.get(&count_slot).copied(),
+            ) {
+                (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
+                    self.asm.cmp_r64_r64(ir, cr);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
+                    self.asm.load_stack(SCRATCH, coff);
+                    self.asm.cmp_r64_r64(ir, SCRATCH);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
+                    self.asm.load_stack(SCRATCH, ioff);
+                    self.asm.cmp_r64_r64(SCRATCH, cr);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
+                    self.asm.load_stack(SCRATCH, ioff);
+                    self.asm.cmp_r64_mem(
+                        SCRATCH,
+                        MemAddr::BaseDisp {
+                            base: Reg::Rsp,
+                            disp: coff as i32,
+                        },
+                    );
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                _ => {}
+            }
+        }
+
+        self.asm.bind(scalar_l);
+    }
+
+    fn emit_autovec_byte_sum(
+        &mut self,
+        count_slot: usize,
+        iter_slot: usize,
+        countdown_slot: Option<usize>,
+        plan: &AutoVecPlan,
+        head_l: usize,
+        exit_l: usize,
+    ) {
+        let AutoVecPlan::ByteSum {
+            cursor_slot,
+            base,
+            disp,
+            acc_slot,
+            is_u32,
+            weight_imm,
+            shift_imm,
+        } = *plan
+        else {
+            return;
+        };
+        // Short-trip fast bypass before touching any YMM register!
+        let cnt_slot = countdown_slot.unwrap_or(count_slot);
+        let cr = self.load_home_to_reg(cnt_slot, SCRATCH);
+        self.asm.alu_r64_imm(7, cr, 32);
+        self.asm.jcc(Jcc::B, head_l);
+
+        let cursor_home = self.plan.homes.get(&cursor_slot).copied();
+        let acc_home = self.plan.homes.get(&acc_slot).copied();
+        let cursor_is_reg = matches!(cursor_home, Some(Home::Reg(_)));
+        let mut excl = vec![cursor_slot, acc_slot];
+        if let Some(cs) = countdown_slot {
+            excl.push(cs);
+        } else {
+            excl.push(iter_slot);
+        }
+        let need_borrowed = 2usize + usize::from(!cursor_is_reg);
+        let borrowed = self.pick_borrowed_caller_regs(&excl, need_borrowed);
+        if borrowed.len() < need_borrowed {
+            return;
+        }
+        let r_base = borrowed[0];
+        let r_chunks = borrowed[1];
+        let r_p = match cursor_home {
+            Some(Home::Reg(r)) => r,
+            _ => borrowed[2],
+        };
+
+        // Read Phase
+        self.load_home_to_xmm(6, base);
+        self.load_home_to_xmm(7, cnt_slot);
+
+        // Save Phase
+        for (i, &reg) in borrowed.iter().enumerate() {
+            self.asm.vmovq_xmm_r64(12 + i as u8, reg);
+        }
+
+        if let Some(Home::Stack(off)) = cursor_home {
+            self.asm.load_stack(r_p, off);
+        }
+        self.asm.vmovq_r64_xmm(r_base, 6);
+        self.asm.vmovq_r64_xmm(r_chunks, 7);
+        self.asm.shr_r64_imm(r_chunks, 5); // >= 1
+        self.asm.vmovq_xmm_r64(8, r_chunks); // save chunk count for counter update
+
+        self.asm.vpxor_ymm(0, 0, 0);
+        self.asm.vpxor_ymm(1, 1, 1);
+        self.asm.vpxor_ymm(2, 2, 2);
+
+        let sum64 = self.asm.new_label();
+        let sum32 = self.asm.new_label();
+        let sum_reduce = self.asm.new_label();
+
+        self.asm.alu_r64_imm(7, r_chunks, 2);
+        self.asm.jcc(Jcc::B, sum32);
+        self.asm.align16();
+        self.asm.bind(sum64);
+        self.asm.vmovdqu_ymm_mem(
+            3,
+            MemAddr::BaseIdxDisp {
+                base: r_base,
+                idx: r_p,
+                scale: 1,
+                disp,
+            },
+        );
+        self.asm.vmovdqu_ymm_mem(
+            4,
+            MemAddr::BaseIdxDisp {
+                base: r_base,
+                idx: r_p,
+                scale: 1,
+                disp: disp + 32,
+            },
+        );
+        self.asm.vpsadbw_ymm(3, 3, 0);
+        self.asm.vpsadbw_ymm(4, 4, 0);
+        if is_u32 {
+            self.asm.vpaddd_ymm(1, 1, 3);
+            self.asm.vpaddd_ymm(2, 2, 4);
+        } else {
+            self.asm.vpaddq_ymm(1, 1, 3);
+            self.asm.vpaddq_ymm(2, 2, 4);
+        }
+        self.asm.add_r64_imm(r_p, 64);
+        self.asm.sub_r64_imm(r_chunks, 2);
+        self.asm.alu_r64_imm(7, r_chunks, 2);
+        self.asm.jcc(Jcc::Ae, sum64);
+
+        if is_u32 {
+            self.asm.vpaddd_ymm(1, 1, 2);
+        } else {
+            self.asm.vpaddq_ymm(1, 1, 2);
+        }
+
+        self.asm.bind(sum32);
+        self.asm.test_r64_r64(r_chunks, r_chunks);
+        self.asm.jcc(Jcc::E, sum_reduce);
+        self.asm.vmovdqu_ymm_mem(
+            3,
+            MemAddr::BaseIdxDisp {
+                base: r_base,
+                idx: r_p,
+                scale: 1,
+                disp,
+            },
+        );
+        self.asm.vpsadbw_ymm(3, 3, 0);
+        if is_u32 {
+            self.asm.vpaddd_ymm(1, 1, 3);
+        } else {
+            self.asm.vpaddq_ymm(1, 1, 3);
+        }
+        self.asm.add_r64_imm(r_p, 32);
+
+        // Horizontal reduction -> SCRATCH
+        self.asm.bind(sum_reduce);
+        self.asm.vextracti128(2, 1, 1);
+        if is_u32 {
+            self.asm.vpaddd_xmm(1, 1, 2);
+            self.asm.vpsrldq_xmm(2, 1, 8);
+            self.asm.vpaddd_xmm(1, 1, 2);
+        } else {
+            self.asm.vpaddq_xmm(1, 1, 2);
+            self.asm.vpsrldq_xmm(2, 1, 8);
+            self.asm.vpaddq_xmm(1, 1, 2);
+        }
+        self.asm.vmovq_r64_xmm(SCRATCH, 1);
+        if shift_imm > 0 {
+            self.asm.shl_r64_imm(SCRATCH, shift_imm);
+        }
+        if weight_imm != 1 {
+            if let Some(imm32) = fits_i32(weight_imm) {
+                self.asm.imul_r64_r64_imm(SCRATCH, SCRATCH, imm32);
+            } else {
+                self.asm.mov_r64_imm64(r_chunks, weight_imm);
+                self.asm.imul_r64_r64(SCRATCH, r_chunks);
+            }
+        }
+        match acc_home {
+            Some(Home::Reg(ar)) => {
+                if is_u32 {
+                    self.asm.alu_r32_r32(0x01, ar, SCRATCH);
+                } else {
+                    self.asm.add_r64_r64(ar, SCRATCH);
+                }
+            }
+            Some(Home::Stack(off)) => {
+                self.asm.load_stack(r_chunks, off);
+                if is_u32 {
+                    self.asm.alu_r32_r32(0x01, r_chunks, SCRATCH);
+                } else {
+                    self.asm.add_r64_r64(r_chunks, SCRATCH);
+                }
+                self.asm.store_stack(off, r_chunks);
+            }
+            None => {}
+        }
+
+        if let Some(Home::Stack(off)) = cursor_home {
+            self.asm.store_stack(off, r_p);
+        }
+        self.asm.vmovq_r64_xmm(SCRATCH, 8);
+        self.asm.shl_r64_imm(SCRATCH, 5); // skipped_bytes
+        if let Some(cs) = countdown_slot {
+            match self.plan.homes.get(&cs).copied() {
+                Some(Home::Reg(cr_reg)) => self.asm.sub_r64_r64(cr_reg, SCRATCH),
+                Some(Home::Stack(off)) => {
+                    self.asm.load_stack(r_chunks, off);
+                    self.asm.sub_r64_r64(r_chunks, SCRATCH);
+                    self.asm.store_stack(off, r_chunks);
+                }
+                None => {}
+            }
+        } else if iter_slot != cursor_slot {
+            match self.plan.homes.get(&iter_slot).copied() {
+                Some(Home::Reg(ir)) => self.asm.add_r64_r64(ir, SCRATCH),
+                Some(Home::Stack(off)) => {
+                    self.asm.load_stack(r_chunks, off);
+                    self.asm.add_r64_r64(r_chunks, SCRATCH);
+                    self.asm.store_stack(off, r_chunks);
+                }
+                None => {}
+            }
+        }
+
+        // Restore borrowed GPRs + `vzeroupper`
+        for (i, &reg) in borrowed.iter().enumerate() {
+            self.asm.vmovq_r64_xmm(reg, 12 + i as u8);
+        }
+        self.asm.vzeroupper();
+
+        // If AVX2 consumed all iterations, jump directly to `exit_l`
+        if let Some(cs) = countdown_slot {
+            let cr2 = self.load_home_to_reg(cs, SCRATCH);
+            self.asm.test_r64_r64(cr2, cr2);
+            self.asm.jcc(Jcc::E, exit_l);
+        } else {
+            match (
+                self.plan.homes.get(&iter_slot).copied(),
+                self.plan.homes.get(&count_slot).copied(),
+            ) {
+                (Some(Home::Reg(ir)), Some(Home::Reg(cr2))) => {
+                    self.asm.cmp_r64_r64(ir, cr2);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
+                    self.asm.load_stack(SCRATCH, coff);
+                    self.asm.cmp_r64_r64(ir, SCRATCH);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Stack(ioff)), Some(Home::Reg(cr2))) => {
+                    self.asm.load_stack(SCRATCH, ioff);
+                    self.asm.cmp_r64_r64(SCRATCH, cr2);
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
+                    self.asm.load_stack(SCRATCH, ioff);
+                    self.asm.cmp_r64_mem(
+                        SCRATCH,
+                        MemAddr::BaseDisp {
+                            base: Reg::Rsp,
+                            disp: coff as i32,
+                        },
+                    );
+                    self.asm.jcc(Jcc::Ae, exit_l);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -6841,6 +9294,37 @@ impl<'a> Codegen<'a> {
 pub fn compile_store_world_fast(
     prog: &StoreWorldSsaProgram,
 ) -> Result<FastCompiledArtifact, CallError> {
+    compile_store_world_fast_opts(prog, FastCodegenOptions::PRODUCTION).map(|(a, _)| a)
+}
+
+/// Compile with self-hosted translation-validation witness emission enabled.
+pub fn compile_store_world_fast_with_tv(
+    prog: &StoreWorldSsaProgram,
+) -> Result<(FastCompiledArtifact, FastTvWitnessBundle), CallError> {
+    let (art, tv) = compile_store_world_fast_opts(prog, FastCodegenOptions::WITH_TV)?;
+    match tv {
+        Some(bundle) => Ok((art, bundle)),
+        None => Err(CallError::new(
+            "E_FAST_TV_MISSING",
+            "witness emission was requested but no witness bundle was produced",
+        )),
+    }
+}
+
+/// Parse `.nssa` source and compile via [`compile_store_world_fast_with_tv`].
+pub fn compile_store_world_ssa_fast_with_tv(
+    src: &str,
+    registry: &CalleeRegistry,
+) -> Result<(FastCompiledArtifact, FastTvWitnessBundle), CallError> {
+    let prog = parse_store_world_ssa(src, registry)?;
+    compile_store_world_fast_with_tv(&prog)
+}
+
+/// General entry point: compile under explicit [`FastCodegenOptions`].
+pub fn compile_store_world_fast_opts(
+    prog: &StoreWorldSsaProgram,
+    opts: FastCodegenOptions,
+) -> Result<(FastCompiledArtifact, Option<FastTvWitnessBundle>), CallError> {
     if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
     {
         return Err(CallError::new(
@@ -6894,6 +9378,11 @@ pub fn compile_store_world_fast(
     let (pruned2, entry_live) = dce_block(stmts, &exit_live, None, &mut ctx);
     stmts = pruned2;
 
+    if opts.autovec {
+        let mut facts = AutoVecFacts::default();
+        stmts = analyze_autovec_loops(stmts, &exit_live, None, &mut facts, &mut ctx);
+    }
+
     // 14-GPR loop-weighted interference graph coloring
     let mut plan = build_regalloc_plan(&stmts, prog.arity(), prog.ret_slot(), &mut ctx.stats);
 
@@ -6922,7 +9411,7 @@ pub fn compile_store_world_fast(
     // Emit machine code!
     let mut cg = Codegen {
         plan: &mut plan,
-        asm: X64Asm::new(),
+        asm: X64Asm::new(opts.emit_tv_witnesses),
         stats: &mut ctx.stats,
         cold_blocks: Vec::new(),
     };
@@ -6989,7 +9478,20 @@ pub fn compile_store_world_fast(
         cg.plan.homes = saved_homes;
     }
 
+    let recorded_peep_rules = cg.asm.peep_rules.take().unwrap_or_default();
     let text_bytes = cg.asm.finalize()?;
+    let tv_bundle: Option<FastTvWitnessBundle> = if opts.emit_tv_witnesses {
+        Some(build_tv_witness_bundle(
+            &stmts,
+            prog.arity().min(6),
+            prog.ret_slot(),
+            &entry_live,
+            &plan,
+            &recorded_peep_rules,
+        ))
+    } else {
+        None
+    };
     let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
 
     let saved_callee_regs: Vec<String> = plan
@@ -7004,24 +9506,1048 @@ pub fn compile_store_world_fast(
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
     let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+    let isa_required = if ctx.stats.autovec_loops_vectorized > 0 {
+        "x86_64+bmi1+bmi2+avx2".to_string()
+    } else {
+        "x86_64+bmi1+bmi2".to_string()
+    };
 
-    Ok(FastCompiledArtifact {
-        schema: "noble-nssa-fast-codegen/v1".to_string(),
-        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
-        fn_name: prog.fn_name().to_string(),
-        ssa_blake3: prog.ssa_blake3().to_string(),
-        isa_required: "x86_64+bmi1+bmi2".to_string(),
-        text_len: text_bytes.len(),
-        frame_bytes,
-        static_stack_bound_bytes,
-        saved_callee_regs,
-        text_blake3,
-        raw_text_blake3,
-        elf_blake3,
-        stats: ctx.stats,
-        text_bytes,
-        elf_bytes,
-    })
+    Ok((
+        FastCompiledArtifact {
+            schema: "noble-nssa-fast-codegen/v1".to_string(),
+            trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+            fn_name: prog.fn_name().to_string(),
+            ssa_blake3: prog.ssa_blake3().to_string(),
+            isa_required,
+            text_len: text_bytes.len(),
+            frame_bytes,
+            static_stack_bound_bytes,
+            saved_callee_regs,
+            text_blake3,
+            raw_text_blake3,
+            elf_blake3,
+            stats: ctx.stats,
+            text_bytes,
+            elf_bytes,
+        },
+        tv_bundle,
+    ))
+}
+
+// ============================================================================
+// Stage 5: Self-Hosted Translation-Validation Witness Emission
+// ============================================================================
+// Emits compact 32,768-byte binary witness buffers matching the EXACT wire formats of:
+//   1. `kernels/verify/tv_cfg_regalloc.nssa`  (CFG + RegAlloc + Callee-Saved + Stack Bound)
+//   2. `kernels/verify/tv_peephole_equiv.nssa` (Batched local x86-64 peephole rewrites)
+// Strictly untrusted data-only witnesses — validated independently by the self-hosted `.nssa` checkers.
+
+const TV_CFG_MAGIC: u64 = 0x4346_4752_4156_3031;
+const TV_PEEP_MAGIC: u64 = 0x5045_4550_4551_5631;
+const TV_CFG_CALLEE_SAVED: [u16; 5] = [3, 10, 11, 12, 13];
+const TV_CFG_ABI_ARGS: [u16; 6] = [5, 4, 2, 1, 6, 7];
+const TV_CFG_SCRATCH: u16 = 9; // R11
+
+fn tv_put_u8(buf: &mut [u8], off: usize, v: u8) {
+    buf[off] = v;
+}
+
+fn tv_put_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn tv_put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn tv_put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn tv_cfg_reg_id(r: Reg) -> Option<u16> {
+    match r {
+        Reg::Rax => Some(0),
+        Reg::Rcx => Some(1),
+        Reg::Rdx => Some(2),
+        Reg::Rbx => Some(3),
+        Reg::Rsi => Some(4),
+        Reg::Rdi => Some(5),
+        Reg::R8 => Some(6),
+        Reg::R9 => Some(7),
+        Reg::R10 => Some(8),
+        Reg::R11 => Some(9),
+        Reg::R12 => Some(10),
+        Reg::R13 => Some(11),
+        Reg::R14 => Some(12),
+        Reg::R15 => Some(13),
+        Reg::Rsp | Reg::Rbp => None,
+    }
+}
+
+fn tv_cfg_binop_code(op: ScalarBinOp) -> Option<u16> {
+    match op {
+        ScalarBinOp::Add => Some(0),
+        ScalarBinOp::Sub => Some(1),
+        ScalarBinOp::Mul => Some(2),
+        ScalarBinOp::Band => Some(3),
+        ScalarBinOp::Bor => Some(4),
+        ScalarBinOp::Bxor => Some(5),
+        ScalarBinOp::Shl => Some(6),
+        ScalarBinOp::Shr => Some(7),
+        ScalarBinOp::Eq
+        | ScalarBinOp::Ne
+        | ScalarBinOp::Ult
+        | ScalarBinOp::Ule
+        | ScalarBinOp::Slt
+        | ScalarBinOp::Sle => None,
+    }
+}
+
+fn tv_cfg_alu32_code(op: Alu32Op) -> u16 {
+    match op {
+        Alu32Op::Add => 0,
+        Alu32Op::Sub => 1,
+        Alu32Op::Band => 3,
+        Alu32Op::Bor => 4,
+        Alu32Op::Bxor => 5,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TvCfgLoc {
+    Reg(u16),
+    Slot(u16),
+}
+
+#[derive(Clone, Copy)]
+struct TvCfgSrcOp {
+    kind: u16,
+    bin_op: u16,
+    dst: u32,
+    lhs: u32,
+    rhs: u32,
+    imm: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TvCfgSrcBlk {
+    ops_start: u32,
+    ops_len: u32,
+    term_kind: u16,
+    cmp_op: u16,
+    lhs_or_ret: u32,
+    rhs: u32,
+    then_or_jmp: u32,
+    else_blk: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TvCfgTgtOp {
+    kind: u16,
+    bin_op: u16,
+    dst_or_slot: u16,
+    src1: u16,
+    src2_or_dst2: u16,
+    par_src2: u16,
+    imm: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TvCfgTgtBlk {
+    ops_start: u32,
+    ops_len: u32,
+    term_kind: u16,
+    cmp_op: u16,
+    lhs_reg: u16,
+    rhs_reg: u16,
+    then_or_jmp: u32,
+    else_blk: u32,
+    origin_kind: u16,
+    origin_src: u16,
+    origin_rank: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TvCfgLocEq {
+    loc_id: u32,
+    val_tag: u32,
+    val_data: u64,
+}
+
+struct TvCfgBuilder {
+    arity: usize,
+    abs_env: [(u32, u64); 46],
+    slot_loc: BTreeMap<usize, TvCfgLoc>,
+    cs_saved: Vec<(u16, u16)>,
+    protected_cs: [bool; 14],
+    next_synth_var: u32,
+    max_used_slots: u16,
+    src_blocks: Vec<TvCfgSrcBlk>,
+    tgt_blocks: Vec<TvCfgTgtBlk>,
+    entry_spans: Vec<(u32, u32)>,
+    src_ops: Vec<TvCfgSrcOp>,
+    tgt_ops: Vec<TvCfgTgtOp>,
+    entry_eqs: Vec<TvCfgLocEq>,
+    cur_src_start: u32,
+    cur_tgt_start: u32,
+    covered_stmts: usize,
+    budget_hit: bool,
+}
+
+impl TvCfgBuilder {
+    fn new(arity: usize, plan: &RegAllocPlan, max_existing_slot: usize) -> Self {
+        let mut abs_env = [(0u32, 0u64); 46];
+        for (a, &reg_id) in TV_CFG_ABI_ARGS.iter().take(arity).enumerate() {
+            abs_env[usize::from(reg_id)] = (1, a as u64);
+        }
+        for &cs in &TV_CFG_CALLEE_SAVED {
+            abs_env[usize::from(cs)] = (2, u64::from(cs));
+        }
+
+        let mut protected_cs = [false; 14];
+        for &cs in &TV_CFG_CALLEE_SAVED {
+            protected_cs[usize::from(cs)] = true;
+        }
+
+        let mut used_cs_ids = BTreeSet::new();
+        for &r in &plan.used_callee_regs {
+            if let Some(cid) = tv_cfg_reg_id(r) {
+                if TV_CFG_CALLEE_SAVED.contains(&cid) {
+                    used_cs_ids.insert(cid);
+                }
+            }
+        }
+        // Also ensure any callee-saved reg appearing in `plan.homes` is saved!
+        for &h in plan.homes.values() {
+            if let Home::Reg(r) = h {
+                if let Some(cid) = tv_cfg_reg_id(r) {
+                    if TV_CFG_CALLEE_SAVED.contains(&cid) {
+                        used_cs_ids.insert(cid);
+                    }
+                }
+            }
+        }
+
+        let mut cs_saved = Vec::new();
+        let mut next_stack_slot = 0u16;
+        for cid in used_cs_ids {
+            cs_saved.push((cid, next_stack_slot));
+            protected_cs[usize::from(cid)] = false;
+            next_stack_slot += 1;
+        }
+
+        let mut stack_off_to_slot: BTreeMap<u32, u16> = BTreeMap::new();
+        let mut slot_loc = BTreeMap::new();
+        let mut rbp_slot: Option<u16> = None;
+        for (&s, &h) in &plan.homes {
+            match h {
+                Home::Reg(r) => {
+                    if let Some(cid) = tv_cfg_reg_id(r) {
+                        slot_loc.insert(s, TvCfgLoc::Reg(cid));
+                    } else {
+                        // Map `Reg::Rbp` to a dedicated stack slot inside the 32-slot witness budget.
+                        let sl = match rbp_slot {
+                            Some(existing) => existing,
+                            None if next_stack_slot < 32 => {
+                                let alloc = next_stack_slot;
+                                next_stack_slot += 1;
+                                rbp_slot = Some(alloc);
+                                alloc
+                            }
+                            None => {
+                                slot_loc.insert(s, TvCfgLoc::Reg(TV_CFG_SCRATCH));
+                                continue;
+                            }
+                        };
+                        slot_loc.insert(s, TvCfgLoc::Slot(sl));
+                    }
+                }
+                Home::Stack(off) => {
+                    if let Some(&sl) = stack_off_to_slot.get(&off) {
+                        slot_loc.insert(s, TvCfgLoc::Slot(sl));
+                    } else if next_stack_slot < 32 {
+                        let sl = next_stack_slot;
+                        next_stack_slot += 1;
+                        stack_off_to_slot.insert(off, sl);
+                        slot_loc.insert(s, TvCfgLoc::Slot(sl));
+                    } else {
+                        slot_loc.insert(s, TvCfgLoc::Reg(TV_CFG_SCRATCH));
+                    }
+                }
+            }
+        }
+
+        Self {
+            arity,
+            abs_env,
+            slot_loc,
+            cs_saved,
+            protected_cs,
+            next_synth_var: (max_existing_slot as u32).saturating_add(1024),
+            max_used_slots: 0,
+            src_blocks: Vec::new(),
+            tgt_blocks: Vec::new(),
+            entry_spans: Vec::new(),
+            src_ops: Vec::new(),
+            tgt_ops: Vec::new(),
+            entry_eqs: Vec::new(),
+            cur_src_start: 0,
+            cur_tgt_start: 0,
+            covered_stmts: 0,
+            budget_hit: false,
+        }
+    }
+
+    fn kill_src_var(&mut self, var: u32) {
+        let v = u64::from(var);
+        for slot in &mut self.abs_env {
+            if slot.0 == 1 && slot.1 == v {
+                *slot = (0, 0);
+            }
+        }
+    }
+
+    fn snapshot_eqs(&mut self) -> (u32, u32) {
+        let start = self.entry_eqs.len() as u32;
+        for (loc, &(tag, val)) in self.abs_env.iter().enumerate() {
+            if tag != 0 && self.entry_eqs.len() < 512 {
+                self.entry_eqs.push(TvCfgLocEq {
+                    loc_id: loc as u32,
+                    val_tag: tag,
+                    val_data: val,
+                });
+            }
+        }
+        let len = (self.entry_eqs.len() as u32) - start;
+        (start, len)
+    }
+
+    fn emit_spill(&mut self, slot: u16, src_reg: u16) {
+        let val = self.abs_env[usize::from(src_reg)];
+        debug_assert!(val.0 != 0 && slot < 32);
+        self.abs_env[14 + usize::from(slot)] = val;
+        self.max_used_slots = self.max_used_slots.max(slot + 1);
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 2,
+            bin_op: 0,
+            dst_or_slot: slot,
+            src1: src_reg,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
+    fn emit_reload(&mut self, dst_reg: u16, slot: u16) {
+        let val = self.abs_env[14 + usize::from(slot)];
+        debug_assert!(val.0 != 0 && slot < 32);
+        self.abs_env[usize::from(dst_reg)] = val;
+        self.max_used_slots = self.max_used_slots.max(slot + 1);
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 3,
+            bin_op: 0,
+            dst_or_slot: dst_reg,
+            src1: slot,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
+    fn emit_pure_mov(&mut self, dst: u16, src: u16) {
+        if dst == src {
+            return;
+        }
+        let val = self.abs_env[usize::from(src)];
+        debug_assert!(val.0 != 0);
+        self.abs_env[usize::from(dst)] = val;
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 0,
+            bin_op: 0,
+            dst_or_slot: dst,
+            src1: src,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
+    fn emit_parcopy2(&mut self, dst1: u16, src1: u16, dst2: u16, src2: u16) {
+        debug_assert!(dst1 != dst2);
+        let v1 = self.abs_env[usize::from(src1)];
+        let v2 = self.abs_env[usize::from(src2)];
+        debug_assert!(v1.0 != 0 && v2.0 != 0);
+        self.abs_env[usize::from(dst1)] = v1;
+        self.abs_env[usize::from(dst2)] = v2;
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 5,
+            bin_op: 0,
+            dst_or_slot: dst1,
+            src1,
+            src2_or_dst2: dst2,
+            par_src2: src2,
+            imm: 0,
+        });
+    }
+
+    fn emit_src_const(&mut self, dst_var: u32, dst_reg: u16, imm: u64) {
+        self.kill_src_var(dst_var);
+        self.abs_env[usize::from(dst_reg)] = (1, u64::from(dst_var));
+        self.src_ops.push(TvCfgSrcOp {
+            kind: 0,
+            bin_op: 0,
+            dst: dst_var,
+            lhs: 0,
+            rhs: 0,
+            imm,
+        });
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 1,
+            bin_op: 0,
+            dst_or_slot: dst_reg,
+            src1: 0,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm,
+        });
+    }
+
+    fn emit_src_copy(&mut self, dst_var: u32, src_var: u32, dst_reg: u16, src_reg: u16) {
+        debug_assert_eq!(self.abs_env[usize::from(src_reg)], (1, u64::from(src_var)));
+        self.kill_src_var(dst_var);
+        self.abs_env[usize::from(dst_reg)] = (1, u64::from(dst_var));
+        self.src_ops.push(TvCfgSrcOp {
+            kind: 1,
+            bin_op: 0,
+            dst: dst_var,
+            lhs: src_var,
+            rhs: 0,
+            imm: 0,
+        });
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 0,
+            bin_op: 0,
+            dst_or_slot: dst_reg,
+            src1: src_reg,
+            src2_or_dst2: 0,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
+    fn emit_src_binop(
+        &mut self,
+        opb: u16,
+        dst_var: u32,
+        lhs_var: u32,
+        rhs_var: u32,
+        dst_reg: u16,
+        lhs_reg: u16,
+        rhs_reg: u16,
+    ) {
+        debug_assert_eq!(self.abs_env[usize::from(lhs_reg)], (1, u64::from(lhs_var)));
+        debug_assert_eq!(self.abs_env[usize::from(rhs_reg)], (1, u64::from(rhs_var)));
+        self.kill_src_var(dst_var);
+        self.abs_env[usize::from(dst_reg)] = (1, u64::from(dst_var));
+        self.src_ops.push(TvCfgSrcOp {
+            kind: 2,
+            bin_op: opb,
+            dst: dst_var,
+            lhs: lhs_var,
+            rhs: rhs_var,
+            imm: 0,
+        });
+        self.tgt_ops.push(TvCfgTgtOp {
+            kind: 4,
+            bin_op: opb,
+            dst_or_slot: dst_reg,
+            src1: lhs_reg,
+            src2_or_dst2: rhs_reg,
+            par_src2: 0,
+            imm: 0,
+        });
+    }
+
+    fn pick_temp_reg(&self, exclude: Option<u16>) -> u16 {
+        if Some(TV_CFG_SCRATCH) != exclude && !self.protected_cs[usize::from(TV_CFG_SCRATCH)] {
+            return TV_CFG_SCRATCH;
+        }
+        for r in [8u16, 7, 6, 0, 1, 2, 4, 5] {
+            if Some(r) != exclude && !self.protected_cs[usize::from(r)] {
+                return r;
+            }
+        }
+        TV_CFG_SCRATCH
+    }
+
+    fn dst_target(&self, slot: usize) -> (u16, Option<u16>) {
+        match self.slot_loc.get(&slot).copied() {
+            Some(TvCfgLoc::Reg(r)) if !self.protected_cs[usize::from(r)] => (r, None),
+            Some(TvCfgLoc::Slot(sl)) => (TV_CFG_SCRATCH, Some(sl)),
+            _ => (TV_CFG_SCRATCH, None),
+        }
+    }
+
+    fn ensure_var_in_reg(&mut self, slot: usize, exclude: Option<u16>) -> u16 {
+        let v = slot as u64;
+        // 1. Prefer its home register if it already holds `srcVar(slot)`.
+        if let Some(TvCfgLoc::Reg(hr)) = self.slot_loc.get(&slot).copied() {
+            if self.abs_env[usize::from(hr)] == (1, v) {
+                return hr;
+            }
+        }
+        // 2. Any register currently holding `srcVar(slot)`.
+        for r in 0..14u16 {
+            if self.abs_env[usize::from(r)] == (1, v) {
+                return r;
+            }
+        }
+        // 3. Reload from any stack slot holding `srcVar(slot)`.
+        for sl in 0..32u16 {
+            if self.abs_env[14 + usize::from(sl)] == (1, v) {
+                let dst = self.pick_temp_reg(exclude);
+                self.emit_reload(dst, sl);
+                return dst;
+            }
+        }
+        // 4. Materialize as `src::const(slot, 0)` so lockstep abstract state remains initialized.
+        let dst = match self.slot_loc.get(&slot).copied() {
+            Some(TvCfgLoc::Reg(hr))
+                if Some(hr) != exclude && !self.protected_cs[usize::from(hr)] =>
+            {
+                hr
+            }
+            _ => self.pick_temp_reg(exclude),
+        };
+        self.emit_src_const(slot as u32, dst, 0);
+        if let Some(TvCfgLoc::Slot(sl)) = self.slot_loc.get(&slot).copied() {
+            self.emit_spill(sl, dst);
+        }
+        dst
+    }
+
+    fn has_budget(&self, extra_src: usize, extra_tgt: usize) -> bool {
+        !self.budget_hit
+            && self.src_ops.len() + extra_src <= 248
+            && self.tgt_ops.len() + extra_tgt <= 488
+    }
+
+    fn emit_prologue(&mut self, entry_live: &BTreeSet<usize>) {
+        // Block 0: inserted prologue block anchored to src_0 (`rank = 1`)
+        let span0 = self.snapshot_eqs();
+        self.entry_spans.push(span0);
+        let t_start = self.tgt_ops.len() as u32;
+
+        // 1. Spill all used callee-saved registers
+        let cs_list = self.cs_saved.clone();
+        for (cs_reg, sl) in cs_list {
+            self.emit_spill(sl, cs_reg);
+        }
+
+        // 2. Move live entry arguments into their allocated homes
+        let mut reg_moves: Vec<(u16, u16)> = Vec::new();
+        for a in 0..self.arity.min(4) {
+            if !entry_live.contains(&a) {
+                continue;
+            }
+            let src_r = TV_CFG_ABI_ARGS[a];
+            match self.slot_loc.get(&a).copied() {
+                Some(TvCfgLoc::Slot(sl)) => self.emit_spill(sl, src_r),
+                Some(TvCfgLoc::Reg(dst_r)) if dst_r != src_r => reg_moves.push((dst_r, src_r)),
+                _ => {}
+            }
+        }
+        // Parallel move scheduling (using `parCopy2` for 2-cycles!)
+        let mut pending = reg_moves;
+        while !pending.is_empty() {
+            if let Some(pos) = pending
+                .iter()
+                .position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
+            {
+                let (d, s) = pending.remove(pos);
+                self.emit_pure_mov(d, s);
+            } else if pending.len() >= 2 {
+                // Check for a 2-cycle `(a <- b, b <- a)` -> emit native `parCopy2`!
+                let (d0, s0) = pending[0];
+                if let Some(p2) = pending.iter().position(|&(d, s)| d == s0 && s == d0) {
+                    pending.remove(p2);
+                    pending.remove(0);
+                    self.emit_parcopy2(d0, s0, s0, d0);
+                } else {
+                    // Break longer cycle via scratch `R11`
+                    self.emit_pure_mov(TV_CFG_SCRATCH, s0);
+                    pending[0].1 = TV_CFG_SCRATCH;
+                }
+            } else {
+                let (d, s) = pending.remove(0);
+                self.emit_pure_mov(d, s);
+            }
+        }
+
+        let t_len = (self.tgt_ops.len() as u32) - t_start;
+        self.tgt_blocks.push(TvCfgTgtBlk {
+            ops_start: t_start,
+            ops_len: t_len,
+            term_kind: 0, // jmp to tgt_1
+            cmp_op: 0,
+            lhs_reg: 0,
+            rhs_reg: 0,
+            then_or_jmp: 1,
+            else_blk: 0,
+            origin_kind: 1, // inserted
+            origin_src: 0,
+            origin_rank: 1,
+        });
+
+        // Start tgt_1 (fromSrc, origin_src = 0)
+        let span1 = self.snapshot_eqs();
+        self.entry_spans.push(span1);
+        self.cur_src_start = self.src_ops.len() as u32;
+        self.cur_tgt_start = self.tgt_ops.len() as u32;
+    }
+
+    fn maybe_split_block(&mut self) {
+        if self.src_blocks.len() >= 28 || self.tgt_blocks.len() >= 29 || self.entry_eqs.len() >= 450
+        {
+            return;
+        }
+        let s_len = (self.src_ops.len() as u32) - self.cur_src_start;
+        let t_len = (self.tgt_ops.len() as u32) - self.cur_tgt_start;
+        if s_len == 0 && t_len == 0 {
+            return;
+        }
+        let cur_src_id = self.src_blocks.len() as u32;
+        let next_src_id = cur_src_id + 1;
+        let next_tgt_id = (self.tgt_blocks.len() as u32) + 1;
+        self.src_blocks.push(TvCfgSrcBlk {
+            ops_start: self.cur_src_start,
+            ops_len: s_len,
+            term_kind: 0,
+            cmp_op: 0,
+            lhs_or_ret: 0,
+            rhs: 0,
+            then_or_jmp: next_src_id,
+            else_blk: 0,
+        });
+        self.tgt_blocks.push(TvCfgTgtBlk {
+            ops_start: self.cur_tgt_start,
+            ops_len: t_len,
+            term_kind: 0,
+            cmp_op: 0,
+            lhs_reg: 0,
+            rhs_reg: 0,
+            then_or_jmp: next_tgt_id,
+            else_blk: 0,
+            origin_kind: 0,
+            origin_src: cur_src_id as u16,
+            origin_rank: 0,
+        });
+        let span = self.snapshot_eqs();
+        self.entry_spans.push(span);
+        self.cur_src_start = self.src_ops.len() as u32;
+        self.cur_tgt_start = self.tgt_ops.len() as u32;
+    }
+
+    fn walk_stmts(&mut self, stmts: &[FastStmt]) {
+        for s in stmts {
+            if self.budget_hit {
+                return;
+            }
+            match s {
+                FastStmt::SetConst { dst, imm } => {
+                    if !self.has_budget(1, 2) {
+                        self.budget_hit = true;
+                        return;
+                    }
+                    let (dr, sp) = self.dst_target(*dst);
+                    self.emit_src_const(*dst as u32, dr, *imm);
+                    if let Some(sl) = sp {
+                        self.emit_spill(sl, dr);
+                    }
+                    self.covered_stmts += 1;
+                }
+                FastStmt::Copy { dst, src } => {
+                    if !self.has_budget(2, 4) {
+                        self.budget_hit = true;
+                        return;
+                    }
+                    let sr = self.ensure_var_in_reg(*src, None);
+                    let (dr, sp) = self.dst_target(*dst);
+                    self.emit_src_copy(*dst as u32, *src as u32, dr, sr);
+                    if let Some(sl) = sp {
+                        self.emit_spill(sl, dr);
+                    }
+                    self.covered_stmts += 1;
+                }
+                FastStmt::BinOp { op, dst, lhs, rhs } => {
+                    if !self.has_budget(3, 6) {
+                        self.budget_hit = true;
+                        return;
+                    }
+                    if let Some(opb) = tv_cfg_binop_code(*op) {
+                        let lr = self.ensure_var_in_reg(*lhs, None);
+                        let rr = if lhs == rhs {
+                            lr
+                        } else {
+                            self.ensure_var_in_reg(*rhs, Some(lr))
+                        };
+                        let (dr, sp) = self.dst_target(*dst);
+                        self.emit_src_binop(opb, *dst as u32, *lhs as u32, *rhs as u32, dr, lr, rr);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    } else {
+                        let (dr, sp) = self.dst_target(*dst);
+                        self.emit_src_const(*dst as u32, dr, 0);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    }
+                    self.covered_stmts += 1;
+                }
+                FastStmt::Alu32 { op, dst, lhs, rhs } => {
+                    if !self.has_budget(3, 6) {
+                        self.budget_hit = true;
+                        return;
+                    }
+                    let opb = tv_cfg_alu32_code(*op);
+                    let lr = self.ensure_var_in_reg(*lhs, None);
+                    let rr = if lhs == rhs {
+                        lr
+                    } else {
+                        self.ensure_var_in_reg(*rhs, Some(lr))
+                    };
+                    let (dr, sp) = self.dst_target(*dst);
+                    self.emit_src_binop(opb, *dst as u32, *lhs as u32, *rhs as u32, dr, lr, rr);
+                    if let Some(sl) = sp {
+                        self.emit_spill(sl, dr);
+                    }
+                    self.covered_stmts += 1;
+                }
+                FastStmt::BinOpImm { op, dst, lhs, imm } => {
+                    if !self.has_budget(3, 6) {
+                        self.budget_hit = true;
+                        return;
+                    }
+                    if let Some(opb) = tv_cfg_binop_code(*op) {
+                        let lr = self.ensure_var_in_reg(*lhs, None);
+                        let imm_reg = self.pick_temp_reg(Some(lr));
+                        let imm_var = self.next_synth_var;
+                        self.next_synth_var = self.next_synth_var.saturating_add(1);
+                        self.emit_src_const(imm_var, imm_reg, *imm);
+                        let (dr, sp) = self.dst_target(*dst);
+                        self.emit_src_binop(opb, *dst as u32, *lhs as u32, imm_var, dr, lr, imm_reg);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    } else {
+                        let (dr, sp) = self.dst_target(*dst);
+                        self.emit_src_const(*dst as u32, dr, 0);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    }
+                    self.covered_stmts += 1;
+                }
+                FastStmt::IfNz {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.maybe_split_block();
+                    self.walk_stmts(then_body);
+                    if !else_body.is_empty() && !self.budget_hit {
+                        self.maybe_split_block();
+                        self.walk_stmts(else_body);
+                    }
+                }
+                FastStmt::ForLoop {
+                    iter_slot,
+                    countdown_slot,
+                    body,
+                    ..
+                } => {
+                    self.maybe_split_block();
+                    if self.has_budget(1, 2) {
+                        let init_s = countdown_slot.unwrap_or(*iter_slot);
+                        let (dr, sp) = self.dst_target(init_s);
+                        self.emit_src_const(init_s as u32, dr, 0);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    }
+                    self.walk_stmts(body);
+                }
+                FastStmt::Store { .. } | FastStmt::BreakIf { .. } => {
+                    self.covered_stmts += 1;
+                }
+                other => {
+                    let mut defs = Vec::new();
+                    collect_stmt_defs(other, &mut defs);
+                    for d in defs {
+                        if !self.has_budget(1, 2) {
+                            self.budget_hit = true;
+                            return;
+                        }
+                        let (dr, sp) = self.dst_target(d);
+                        self.emit_src_const(d as u32, dr, 0);
+                        if let Some(sl) = sp {
+                            self.emit_spill(sl, dr);
+                        }
+                    }
+                    self.covered_stmts += 1;
+                }
+            }
+        }
+    }
+
+    fn finish_ret(mut self, ret_slot: usize) -> (FastTvWitness, usize, usize, usize, usize) {
+        // Ensure `ret_slot` is placed in `REG_RAX (0)`
+        let rv = ret_slot as u64;
+        if self.abs_env[0] != (1, rv) {
+            if let Some(r) = (0..14u16).find(|&r| self.abs_env[usize::from(r)] == (1, rv)) {
+                self.emit_pure_mov(0, r);
+            } else if let Some(sl) =
+                (0..32u16).find(|&sl| self.abs_env[14 + usize::from(sl)] == (1, rv))
+            {
+                self.emit_reload(0, sl);
+            } else {
+                self.emit_src_const(ret_slot as u32, 0, 0);
+            }
+        }
+        // Restore every spilled callee-saved register (none of them is RAX = 0!)
+        let cs_list = self.cs_saved.clone();
+        for (cs_reg, sl) in cs_list {
+            self.emit_reload(cs_reg, sl);
+        }
+
+        let cur_src_id = self.src_blocks.len() as u32;
+        let s_len = (self.src_ops.len() as u32) - self.cur_src_start;
+        let t_len = (self.tgt_ops.len() as u32) - self.cur_tgt_start;
+        self.src_blocks.push(TvCfgSrcBlk {
+            ops_start: self.cur_src_start,
+            ops_len: s_len,
+            term_kind: 2, // ret
+            cmp_op: 0,
+            lhs_or_ret: ret_slot as u32,
+            rhs: 0,
+            then_or_jmp: 0,
+            else_blk: 0,
+        });
+        self.tgt_blocks.push(TvCfgTgtBlk {
+            ops_start: self.cur_tgt_start,
+            ops_len: t_len,
+            term_kind: 2, // ret
+            cmp_op: 0,
+            lhs_reg: 0,
+            rhs_reg: 0,
+            then_or_jmp: 0,
+            else_blk: 0,
+            origin_kind: 0, // fromSrc
+            origin_src: cur_src_id as u16,
+            origin_rank: 0,
+        });
+
+        let peak_stack_bytes = u64::from(self.max_used_slots) * 8;
+        let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
+        tv_put_u64(&mut buf, 0, TV_CFG_MAGIC);
+        tv_put_u64(&mut buf, 8, self.arity as u64);
+        tv_put_u64(&mut buf, 16, 0); // src_entry
+        tv_put_u64(&mut buf, 24, 0); // tgt_entry
+        tv_put_u64(&mut buf, 32, self.src_blocks.len() as u64);
+        tv_put_u64(&mut buf, 40, self.tgt_blocks.len() as u64);
+        tv_put_u64(&mut buf, 48, peak_stack_bytes);
+        let counts = (self.src_ops.len() as u64)
+            | ((self.tgt_ops.len() as u64) << 16)
+            | ((self.entry_eqs.len() as u64) << 32);
+        tv_put_u64(&mut buf, 56, counts);
+
+        for (i, sb) in self.src_blocks.iter().enumerate() {
+            let b = 64 + i * 32;
+            tv_put_u32(&mut buf, b, sb.ops_start);
+            tv_put_u32(&mut buf, b + 4, sb.ops_len);
+            tv_put_u16(&mut buf, b + 8, sb.term_kind);
+            tv_put_u16(&mut buf, b + 10, sb.cmp_op);
+            tv_put_u32(&mut buf, b + 12, sb.lhs_or_ret);
+            tv_put_u32(&mut buf, b + 16, sb.rhs);
+            tv_put_u32(&mut buf, b + 20, sb.then_or_jmp);
+            tv_put_u32(&mut buf, b + 24, sb.else_blk);
+            tv_put_u32(&mut buf, b + 28, 0);
+        }
+        for (i, tb) in self.tgt_blocks.iter().enumerate() {
+            let b = 1088 + i * 32;
+            tv_put_u32(&mut buf, b, tb.ops_start);
+            tv_put_u32(&mut buf, b + 4, tb.ops_len);
+            tv_put_u16(&mut buf, b + 8, tb.term_kind);
+            tv_put_u16(&mut buf, b + 10, tb.cmp_op);
+            tv_put_u16(&mut buf, b + 12, tb.lhs_reg);
+            tv_put_u16(&mut buf, b + 14, tb.rhs_reg);
+            tv_put_u32(&mut buf, b + 16, tb.then_or_jmp);
+            tv_put_u32(&mut buf, b + 20, tb.else_blk);
+            tv_put_u16(&mut buf, b + 24, tb.origin_kind);
+            tv_put_u16(&mut buf, b + 26, tb.origin_src);
+            tv_put_u32(&mut buf, b + 28, tb.origin_rank);
+        }
+        for (i, &(st, ln)) in self.entry_spans.iter().enumerate() {
+            let b = 2112 + i * 8;
+            tv_put_u32(&mut buf, b, st);
+            tv_put_u32(&mut buf, b + 4, ln);
+        }
+        for (i, op) in self.src_ops.iter().enumerate() {
+            let b = 2368 + i * 24;
+            tv_put_u16(&mut buf, b, op.kind);
+            tv_put_u16(&mut buf, b + 2, op.bin_op);
+            tv_put_u32(&mut buf, b + 4, op.dst);
+            tv_put_u32(&mut buf, b + 8, op.lhs);
+            tv_put_u32(&mut buf, b + 12, op.rhs);
+            tv_put_u64(&mut buf, b + 16, op.imm);
+        }
+        for (i, op) in self.tgt_ops.iter().enumerate() {
+            let b = 8512 + i * 24;
+            tv_put_u16(&mut buf, b, op.kind);
+            tv_put_u16(&mut buf, b + 2, op.bin_op);
+            tv_put_u16(&mut buf, b + 4, op.dst_or_slot);
+            tv_put_u16(&mut buf, b + 6, op.src1);
+            tv_put_u16(&mut buf, b + 8, op.src2_or_dst2);
+            tv_put_u16(&mut buf, b + 10, op.par_src2);
+            tv_put_u32(&mut buf, b + 12, 0);
+            tv_put_u64(&mut buf, b + 16, op.imm);
+        }
+        for (i, eq) in self.entry_eqs.iter().enumerate() {
+            let b = 20_800 + i * 16;
+            tv_put_u32(&mut buf, b, eq.loc_id);
+            tv_put_u32(&mut buf, b + 4, eq.val_tag);
+            tv_put_u64(&mut buf, b + 8, eq.val_data);
+        }
+
+        let witness = FastTvWitness {
+            checker: FastTvCheckerKind::CfgRegAlloc,
+            bytes: buf,
+            witness_len: FAST_TV_WITNESS_BYTES as u64,
+            ends_in_ret: true,
+        };
+        (
+            witness,
+            self.src_ops.len(),
+            self.tgt_ops.len(),
+            self.tgt_blocks.len(),
+            self.covered_stmts,
+        )
+    }
+}
+
+fn encode_peep_batch_buf(host_isa_features: u64, rules: &[PeepRuleRec]) -> FastTvWitness {
+    let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
+    tv_put_u64(&mut buf, 0, TV_PEEP_MAGIC);
+    tv_put_u64(&mut buf, 8, rules.len() as u64);
+    tv_put_u64(&mut buf, 16, host_isa_features);
+    tv_put_u64(&mut buf, 24, 0);
+
+    for (idx, r) in rules.iter().enumerate() {
+        let rb = 32 + idx * 120;
+        tv_put_u16(&mut buf, rb, r.rule_kind);
+        tv_put_u16(&mut buf, rb + 2, r.subform);
+        tv_put_u16(&mut buf, rb + 4, r.live_out_regs);
+        tv_put_u8(&mut buf, rb + 6, r.flags_live_out);
+        tv_put_u8(&mut buf, rb + 7, r.before.len() as u8);
+        tv_put_u8(&mut buf, rb + 8, u8::from(r.after.is_some()));
+
+        for (i, ins) in r.before.iter().enumerate() {
+            let ib = rb + 16 + i * 16;
+            tv_put_u16(&mut buf, ib, ins.opcode);
+            tv_put_u8(&mut buf, ib + 2, ins.width);
+            tv_put_u8(&mut buf, ib + 3, ins.dst);
+            tv_put_u8(&mut buf, ib + 4, ins.src1);
+            tv_put_u8(&mut buf, ib + 5, ins.src2);
+            tv_put_u8(&mut buf, ib + 6, ins.scale);
+            tv_put_u8(&mut buf, ib + 7, ins.pad);
+            tv_put_u64(&mut buf, ib + 8, ins.imm);
+        }
+        if let Some(a) = r.after {
+            let ab = rb + 96;
+            tv_put_u16(&mut buf, ab, a.opcode);
+            tv_put_u8(&mut buf, ab + 2, a.width);
+            tv_put_u8(&mut buf, ab + 3, a.dst);
+            tv_put_u8(&mut buf, ab + 4, a.src1);
+            tv_put_u8(&mut buf, ab + 5, a.src2);
+            tv_put_u8(&mut buf, ab + 6, a.scale);
+            tv_put_u8(&mut buf, ab + 7, a.pad);
+            tv_put_u64(&mut buf, ab + 8, a.imm);
+        }
+        tv_put_u64(&mut buf, rb + 112, r.rule_isa_req);
+    }
+
+    FastTvWitness {
+        checker: FastTvCheckerKind::PeepholeEquiv,
+        bytes: buf,
+        witness_len: FAST_TV_WITNESS_BYTES as u64,
+        ends_in_ret: false,
+    }
+}
+
+fn build_tv_witness_bundle(
+    stmts: &[FastStmt],
+    arity: usize,
+    ret_slot: usize,
+    entry_live: &BTreeSet<usize>,
+    plan: &RegAllocPlan,
+    peep_rules: &[PeepRuleRec],
+) -> FastTvWitnessBundle {
+    let max_slot = plan
+        .homes
+        .keys()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(ret_slot)
+        .max(arity);
+    let mut cfg_b = TvCfgBuilder::new(arity, plan, max_slot);
+    cfg_b.emit_prologue(entry_live);
+    cfg_b.walk_stmts(stmts);
+    let (cfg_w, cfg_src_ops, cfg_tgt_ops, cfg_blocks, covered_stmts) = cfg_b.finish_ret(ret_slot);
+
+    let mut stats = FastTvWitnessStats {
+        cfg_windows: 1,
+        cfg_ret_windows: 1,
+        cfg_src_ops,
+        cfg_tgt_ops,
+        cfg_blocks,
+        cfg_covered_stmts: covered_stmts,
+        cfg_total_stmts: stmt_count_fast(stmts),
+        peephole_batches: 0,
+        peephole_rules: peep_rules.len(),
+        peephole_mov0: 0,
+        peephole_lea: 0,
+        peephole_rot: 0,
+        peephole_andn: 0,
+        peephole_deadmov: 0,
+    };
+
+    for r in peep_rules {
+        match r.rule_kind {
+            1 => stats.peephole_mov0 += 1,
+            2 => stats.peephole_lea += 1,
+            3 => stats.peephole_rot += 1,
+            4 => stats.peephole_andn += 1,
+            5 => stats.peephole_deadmov += 1,
+            _ => {}
+        }
+    }
+
+    let mut peephole = Vec::new();
+    // Host ISA bits: bit 0 = BMI1, bit 1 = BMI2 -> 0x3
+    for chunk in peep_rules.chunks(256) {
+        if !chunk.is_empty() {
+            peephole.push(encode_peep_batch_buf(0x3, chunk));
+        }
+    }
+    stats.peephole_batches = peephole.len();
+
+    FastTvWitnessBundle {
+        cfg_regalloc: vec![cfg_w],
+        peephole,
+        stats,
+    }
 }
 
 /// Parse `.nssa` source and compile via [`compile_store_world_fast`].
