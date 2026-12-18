@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod auth;
 pub mod nld1_cic;
 pub mod npkg_v3;
+pub mod self_fixedpoint;
 pub mod types;
 
 use alloc::{borrow::ToOwned, format, vec::Vec};
