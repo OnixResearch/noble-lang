@@ -691,7 +691,8 @@ impl Parser {
                 expr = RustExpr::Binary {
                     op: BinOp::WrappingSub,
                     lhs: Box::new(RustExpr::IntLit {
-                        value: 0,
+                        val: 0,
+                        signed: false,
                         ty: None,
                         span: mspan,
                     }),
