@@ -1,0 +1,32 @@
+Noble Isolated Non-TCB x86-64 Differential Oracle (tools/x86-oracle-ci)
+
+This directory contains an isolated, non-TCB Lean 4.35.0 shim of the decoder,
+cross-vendor portable-encoding checker (`portableEncodings`), and basic
+single-instruction execution subset from Rattle (`x86-model/x86/lean/`).
+
+Upstream Attribution:
+  Rattle
+  Copyright 2026 Anthropic PBC
+  Licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
+  This product includes software developed at Anthropic PBC.
+
+Third-Party Notices (preserved from upstream `x86-model/x86/NOTICE`):
+  The opcode maps in `X86/Decode/Map` and `X86/Encode/Map` were adapted from the
+  data files of Intel XED v2024.05.20, Copyright (c) 2016-2024 Intel Corporation,
+  licensed under the Apache License, Version 2.0. They were modified by upstream
+  (filtered, regrouped, extended, and rewritten in Lean). One fact (`bf16Sae` in
+  `X86/Decode/SimdField.lean`) is from Intel XED v2026.07.15,
+  Copyright (c) 2026 Intel Corporation, Apache-2.0.
+
+Modifications Made in Noble (`tools/x86-oracle-ci/`):
+  1. Subset extraction: retained only the 149-module closure required for
+     `X86.Decode.Encodable`, `X86.Encode.Portable`, and single-instruction
+     general/SIMD register semantics (`X86.Insn.General.{Arithmetic,Move,Shift,BitOps}`
+     and `X86.Insn.Simd.{SimdInt,SimdShuffle,SimdMove}`). `X86.Chip.*` (`measured`
+     chip profiles) is completely omitted.
+  2. Manual-only lock in `X86/Config/Profile.lean`: removed the narrowing
+     combinators (`withExactTraps`, `withCurrentCode`, `withOrderedShootdowns`,
+     `withOrderedStartup`) so they are statically absent from the Lean environment.
+  3. Added Noble-owned oracle harness modules (`Oracle/`, `OracleBuild.lean`,
+     `OracleAudit.lean`) under the same Apache-2.0 license, compiled strictly
+     with Noble's single pinned Lean 4.35.0 toolchain.

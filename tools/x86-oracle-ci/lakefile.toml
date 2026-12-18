@@ -1,0 +1,16 @@
+# Copyright 2026 OnixResearch / Noble contributors
+# SPDX-License-Identifier: Apache-2.0
+# Isolated non-TCB Lean 4.35.0 package for the x86-64 differential oracle.
+# Note: Prefer `lean --run tools/x86-oracle-ci/OracleBuild.lean --out <external-olean-dir>`
+# so zero `.olean` artifacts are ever created inside the repository tree.
+name = "noble_x86_oracle_ci"
+defaultTargets = ["X86", "Oracle"]
+leanOptions = { autoImplicit = false }
+
+[[lean_lib]]
+name = "X86"
+globs = ["X86.+"]
+
+[[lean_lib]]
+name = "Oracle"
+globs = ["Oracle.+"]
