@@ -16,7 +16,7 @@ Try Noble's reloc-free `.npkg` libraries as a **consumer** (no Nix, Rust, or Lea
 
 ### 1. Download (or build) & unpack the consumer tarball
 
-Download `noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `BLAKE3SUMS` from the release page (or build it locally inside `nix develop` with `./tools/noble-release/build-consumer-bundle.sh`), verify its BLAKE3 checksum, and unpack:
+Download `noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `BLAKE3SUMS` from the release page (or build it locally inside `nix develop` with `cargo xtask build-consumer-bundle`), verify its BLAKE3 checksum, and unpack:
 
 ```sh
 b3sum -c BLAKE3SUMS
@@ -28,7 +28,7 @@ Bundle layout (`~950 KiB` compressed):
 
 ```text
 noble-v0.1-alpha-x86_64-linux-consumer/
-├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (8,612 prod LOC)
+├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (15,480 prod LOC; incl. --show)
 ├── lib/libnoble_crypto.npkg             # 14 symbols (12,967 B .text, 0 B uncovered RX)
 ├── include/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader + CPUID fat dispatch (zero dlopen)
@@ -94,7 +94,7 @@ make -C examples/ff-consumer-demo run
 
 ## Path 2 — Verifier & Operator (`nix develop`, Unified `noble` CLI, or OCI Container)
 
-Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`60,200` prod LOC; `noble-pcc` `16,463` prod LOC).
+Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`135,918` prod LOC; `noble-pcc` `16,394 <= 16,396` prod LOC).
 
 ### Option A: Native `nix develop`
 
@@ -119,11 +119,12 @@ cargo build --locked --release --manifest-path tools/noble-human-signer/Cargo.to
 # Print version, 4-layer BLAKE3 identity scheme, SP 800-208 PQC posture, and frozen schemas
 noble version --json
 
-# Validate embedded golden fixtures for all 6 frozen wire/container schemas fail-closed
+# Validate embedded golden fixtures for all 9 frozen wire/container schemas fail-closed
 noble schemas --json
 
-# Read-only structural inspection of an .npkg container (NOT authentication or admission)
+# Read-only structural inspection of an .npkg container or NLD1/NDJSON proof export (NOT authentication or admission)
 noble inspect-npkg --npkg lib/libnoble_crypto.npkg --json
+noble verify show-export --help
 
 # Validate a strict-JSON noble-pinned-spec-manifest/v2 file (rejects v1 spec-only pins)
 noble verify-manifest --manifest pins/spec-pins.json --json
@@ -139,7 +140,7 @@ noble store mantle-info --help
 #### 2. Live Hardened Triple-Kernel Option B Replay & Pure-Sandbox `nix flake check`
 
 ```sh
-# Run the full 8/8 pure-sandbox Nix flake check (incl. Lean triple-kernel master, universal, PQC CNSA 2.0, NativeRefineExt+AArch64 & LAP)
+# Run pure-sandbox Nix flake checks (Lean triple-kernel master, universal, PQC CNSA 2.0, NativeRefineExt+AArch64, LAP & v2/CFG-RegAlloc modules)
 nix flake check --offline -L
 
 # Or run the live hardened bwrap + prlimit + cBPF seccomp Reflective ExecCert replay directly (0.886s / 1.29s demo)
@@ -155,15 +156,16 @@ cargo run --offline -p noble-tools --bin noble-tools -- crypto-so verify-and-smo
 cargo test --offline -p noble-witness-check --test witness_check_cli -- --ignored --exact live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness
 ```
 
-#### 4. Static TCB Hygiene (`12/12`), Zero-POSIX (`7/7`), Verus (`532/532`), Schema Freeze & TCB Footprint Report
+#### 4. Static TCB Hygiene (`16/16`), Public-Release Gate, Zero-POSIX (`7/7`), Verus (`2,366` verified, `699/699` obligations), Schema Freeze & TCB Footprint Report
 
 ```sh
-./scripts/check-tcb-hygiene.sh
-./scripts/check-zero-posix.sh
+cargo xtask check-tcb-hygiene
+cargo xtask check-public-release
+cargo xtask check-zero-posix
 cargo run --offline -p noble-ci-gates -- tcb-footprint-report
 cargo test --offline -p noble-verify-core --test schema_freeze_v1
-./scripts/verify-verus.sh
-./tools/noble-release/test-cleanroom.sh
+cargo xtask verify-verus
+cargo xtask test-cleanroom
 ```
 
 #### 5. Mantle Store (`Snix` + `Casita`) Chunked Option B Proof Dedup & Admission
@@ -181,8 +183,8 @@ cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test ma
 cargo test --offline --manifest-path tools/noble-agent-firewall/Cargo.toml
 
 # List bundled AI agent skills and launch untrusted JSON-RPC 2.0 stdio MCP server
-./scripts/noble skill list
-./scripts/noble mcp
+cargo xtask noble skill list
+cargo xtask noble mcp
 ```
 
 ### Option B: Clean-Room OCI / Docker Verifier Container
@@ -200,7 +202,7 @@ docker run --rm noble-verifier:v1.0-alpha \
   nix develop --command cargo test --offline -p noble-pcc --test option_b_reflective_cert_bench -- --nocapture
 
 # Launch the Noble MCP server over stdio from the container
-docker run --rm -i noble-verifier:v1.0-alpha ./scripts/noble mcp
+docker run --rm -i noble-verifier:v1.0-alpha cargo xtask noble mcp
 ```
 
 ---
@@ -210,6 +212,6 @@ docker run --rm -i noble-verifier:v1.0-alpha ./scripts/noble mcp
 Rebuild the deterministic consumer tarball (`dist/noble-v0.1-alpha-x86_64-linux-consumer.tar.gz` + `BLAKE3SUMS`) inside `nix develop`:
 
 ```sh
-./tools/noble-release/build-consumer-bundle.sh
-./tools/noble-release/test-cleanroom.sh
+cargo xtask build-consumer-bundle
+cargo xtask test-cleanroom
 ```
