@@ -1,0 +1,259 @@
+// Self-Hosted Core Systems Stdlib: Bounds-Checked LZ4 Raw Block Decompressor (`noble_stdlib_lz4_decompress`)
+// Pure Noble SSA (`.nssa`) — POD-only, zero-copy, pre-wrap bounds-checked, overlapping RLE safe.
+//
+// Implements standard LZ4 raw block decompression with strict fail-closed memory safety:
+//   - Literal runs with extended length bytes (multi-255 chains, pre-wrap overflow guarded)
+//   - 16-bit little-endian match offsets (`buf.load.u16`)
+//   - Extended match length bytes (multi-255 chains, pre-wrap overflow guarded)
+//   - Overlapping RLE match copies (`1 <= offset <= 7`) handled byte-by-byte safely
+//   - Fast 8-byte `u64` copy paths for literals and non-overlapping matches (`offset >= 8`)
+//   - Zero out-of-bounds read or write under any adversarial compressed stream
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %dst     : u8* (65536 B writable output buffer; never written past %dst + %dst_cap)
+//   rsi = %src     : u8* (65536 B readable compressed block; never read past %src + %src_len)
+//   rdx = %dst_cap : i64 (output buffer capacity; 0 <= %dst_cap <= 65536 unsigned, else -1)
+//   rcx = %src_len : i64 (compressed block length; 0 <= %src_len <= 65536 unsigned, else -1)
+//   rax            : i64 (>= 0: exact decompressed byte count written to %dst[0..rax),
+//                         -1: invalid %dst_cap or %src_len (> 65536 or negative),
+//                         -2: invalid zero match offset,
+//                         -3: out-of-bounds match offset (offset > dst_pos),
+//                         -4: output buffer overflow (literal or match exceeds %dst_cap),
+//                         -5: truncated or malformed input stream)
+@pre writable_const 0 65536
+@pre readable_const 1 65536
+fn noble_stdlib_lz4_decompress(buf.u8 %dst, buf.u8 %src, %dst_cap: i64, %src_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c15 = const 15
+  %c255 = const 255
+  %c65536 = const 65536
+
+  let mut %rc = -1
+  %cap_ok = i64.ule %dst_cap, %c65536
+  %len_ok = i64.ule %src_len, %c65536
+  %args_ok = i64.and %cap_ok, %len_ok
+
+  if %args_ok {
+    let mut %src_pos = 0
+    let mut %dst_pos = 0
+    let mut %err = 0
+    let mut %done = 0
+
+    for %_seq in 0..%src_len {
+      %stop_outer = i64.or %done, %err
+      break_if %stop_outer
+
+      %at_end = i64.ule %src_len, %src_pos
+      if %at_end {
+        %done = copy %c1
+      } else {
+        // 1. Read sequence token byte: high nibble = lit_len, low nibble = match_len - 4
+        %tok = buf.load.u8 %src, %src_pos
+        %src_pos = i64.add %src_pos, %c1
+        let mut %lit_len = i64.shr %tok, %c4
+        %match_nib = i64.and %tok, %c15
+
+        // 2. Extended literal length if lit_len == 15
+        %lit_ext = i64.eq %lit_len, %c15
+        if %lit_ext {
+          let mut %ext_done = 0
+          %rem_ext = i64.sub %src_len, %src_pos
+          for %_le in 0..%rem_ext {
+            %stop_le = i64.or %ext_done, %err
+            break_if %stop_le
+            %eb = buf.load.u8 %src, %src_pos
+            %src_pos = i64.add %src_pos, %c1
+            %lit_len = i64.add %lit_len, %eb
+
+            // Pre-wrap overflow guards against remaining src and dst extents
+            %src_rem_chk = i64.sub %src_len, %src_pos
+            %lit_oob_src = i64.ult %src_rem_chk, %lit_len
+            if %lit_oob_src {
+              %err = const -5
+            } else {
+              %dst_rem_chk = i64.sub %dst_cap, %dst_pos
+              %lit_oob_dst = i64.ult %dst_rem_chk, %lit_len
+              if %lit_oob_dst {
+                %err = const -4
+              } else {
+              }
+            }
+
+            %is_255 = i64.eq %eb, %c255
+            %not_255 = i64.eq %is_255, %c0
+            if %not_255 {
+              %ext_done = copy %c1
+            } else {
+            }
+          }
+
+          %no_err_le = i64.eq %err, %c0
+          %not_done_le = i64.eq %ext_done, %c0
+          %trunc_le = i64.and %no_err_le, %not_done_le
+          if %trunc_le {
+            %err = const -5
+          } else {
+          }
+        } else {
+        }
+
+        // 3. Copy literals (pre-wrap bounds checked on both src and dst)
+        %ok_lit = i64.eq %err, %c0
+        if %ok_lit {
+          %src_rem = i64.sub %src_len, %src_pos
+          %lit_trunc = i64.ult %src_rem, %lit_len
+          if %lit_trunc {
+            %err = const -5
+          } else {
+            %dst_rem = i64.sub %dst_cap, %dst_pos
+            %lit_ovf = i64.ult %dst_rem, %lit_len
+            if %lit_ovf {
+              %err = const -4
+            } else {
+              %lit_qwords = i64.shr %lit_len, %c3
+              %lit_tail = i64.and %lit_len, %c7
+              for %_lq in 0..%lit_qwords {
+                %qw = buf.load.u64 %src, %src_pos
+                buf.store.u64 %dst, %dst_pos, %qw
+                %src_pos = i64.add %src_pos, %c8
+                %dst_pos = i64.add %dst_pos, %c8
+              }
+              for %_lt in 0..%lit_tail {
+                %lb = buf.load.u8 %src, %src_pos
+                buf.store.u8 %dst, %dst_pos, %lb
+                %src_pos = i64.add %src_pos, %c1
+                %dst_pos = i64.add %dst_pos, %c1
+              }
+            }
+          }
+        } else {
+        }
+
+        // 4. End-of-block check or match decoding & copy
+        %ok_m = i64.eq %err, %c0
+        if %ok_m {
+          %eof_after_lit = i64.eq %src_pos, %src_len
+          if %eof_after_lit {
+            // Final sequence is literal-only: match nibble must be 0 (fail-closed on truncated match)
+            %nib_zero = i64.eq %match_nib, %c0
+            if %nib_zero {
+              %done = copy %c1
+            } else {
+              %err = const -5
+            }
+          } else {
+            %rem_off = i64.sub %src_len, %src_pos
+            %has_off = i64.ule %c2, %rem_off
+            if %has_off {
+              %offset = buf.load.u16 %src, %src_pos
+              %src_pos = i64.add %src_pos, %c2
+
+              %is_zero_off = i64.eq %offset, %c0
+              if %is_zero_off {
+                %err = const -2
+              } else {
+                %off_oob = i64.ult %dst_pos, %offset
+                if %off_oob {
+                  %err = const -3
+                } else {
+                  let mut %match_len = i64.add %match_nib, %c4
+                  %match_ext = i64.eq %match_nib, %c15
+                  if %match_ext {
+                    let mut %mext_done = 0
+                    %rem_mext = i64.sub %src_len, %src_pos
+                    for %_me in 0..%rem_mext {
+                      %stop_me = i64.or %mext_done, %err
+                      break_if %stop_me
+                      %meb = buf.load.u8 %src, %src_pos
+                      %src_pos = i64.add %src_pos, %c1
+                      %match_len = i64.add %match_len, %meb
+
+                      %dst_rem_me = i64.sub %dst_cap, %dst_pos
+                      %me_ovf = i64.ult %dst_rem_me, %match_len
+                      if %me_ovf {
+                        %err = const -4
+                      } else {
+                      }
+
+                      %me_255 = i64.eq %meb, %c255
+                      %me_not_255 = i64.eq %me_255, %c0
+                      if %me_not_255 {
+                        %mext_done = copy %c1
+                      } else {
+                      }
+                    }
+
+                    %no_err_me = i64.eq %err, %c0
+                    %not_done_me = i64.eq %mext_done, %c0
+                    %trunc_me = i64.and %no_err_me, %not_done_me
+                    if %trunc_me {
+                      %err = const -5
+                    } else {
+                    }
+                  } else {
+                  }
+
+                  %ok_mc = i64.eq %err, %c0
+                  if %ok_mc {
+                    %dst_rem_m = i64.sub %dst_cap, %dst_pos
+                    %m_ovf = i64.ult %dst_rem_m, %match_len
+                    if %m_ovf {
+                      %err = const -4
+                    } else {
+                      let mut %msrc = i64.sub %dst_pos, %offset
+                      %fast_m = i64.ule %c8, %offset
+                      if %fast_m {
+                        %mq = i64.shr %match_len, %c3
+                        %mt = i64.and %match_len, %c7
+                        for %_mq in 0..%mq {
+                          %mw = buf.load.u64 %dst, %msrc
+                          buf.store.u64 %dst, %dst_pos, %mw
+                          %msrc = i64.add %msrc, %c8
+                          %dst_pos = i64.add %dst_pos, %c8
+                        }
+                        for %_mt in 0..%mt {
+                          %mb1 = buf.load.u8 %dst, %msrc
+                          buf.store.u8 %dst, %dst_pos, %mb1
+                          %msrc = i64.add %msrc, %c1
+                          %dst_pos = i64.add %dst_pos, %c1
+                        }
+                      } else {
+                        // Overlapping RLE copy (1 <= offset <= 7): strict byte-by-byte
+                        for %_mb in 0..%match_len {
+                          %mb2 = buf.load.u8 %dst, %msrc
+                          buf.store.u8 %dst, %dst_pos, %mb2
+                          %msrc = i64.add %msrc, %c1
+                          %dst_pos = i64.add %dst_pos, %c1
+                        }
+                      }
+                    }
+                  } else {
+                  }
+                }
+              }
+            } else {
+              %err = const -5
+            }
+          }
+        } else {
+        }
+      }
+    }
+
+    %no_err = i64.eq %err, %c0
+    if %no_err {
+      %rc = copy %dst_pos
+    } else {
+      %rc = copy %err
+    }
+  } else {
+  }
+
+  ret %rc
+}

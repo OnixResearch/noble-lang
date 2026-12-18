@@ -1,0 +1,852 @@
+// Self-Hosted Core Systems Stdlib: RFC 8259 Strict Zero-Copy Structural JSON Validator
+// (`noble_stdlib_json_scan_validate`)
+// Pure Noble SSA (`.nssa`) — POD-only, zero-copy, bounded explicit nesting stack, pre-wrap bounds-checked.
+//
+// Enforces full RFC 8259 grammar fail-closed:
+//   - Objects (`{}`), arrays (`[]`), strings, strict numbers, `true`, `false`, `null`
+//   - RFC 8259 whitespace ONLY (`0x20`, `0x09`, `0x0A`, `0x0D`)
+//   - Strict strings: rejects unescaped control chars `0x00..0x1F`, validates all escapes
+//     (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with 4 ASCII hex digits),
+//     and validates strict RFC 3629 UTF-8 for all non-ASCII bytes inside strings
+//   - Strict numbers: rejects leading zeros (`00`, `01`, `-01`), bare `-`, trailing `.`,
+//     leading `+`/`.`, bare exponent (`1e`, `1e+`, `1e-`)
+//   - Rejects trailing commas, missing colons, non-string keys, mismatched brackets,
+//     empty/whitespace-only inputs, unclosed structures, and trailing garbage
+//   - Enforces explicit bounded nesting stack (`MAX_DEPTH = 64` in `%ctx[32..96)`)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (128 B writable:
+//                     [0..8)   u64 LE scanned byte offset / error offset
+//                     [8..16)  u64 LE max nesting depth observed (0..=64)
+//                     [16..24) u64 LE total JSON values scanned
+//                     [24..32) u64 LE final parser state
+//                     [32..96) 64-byte explicit container stack (1=ARRAY, 2=OBJECT))
+//   rsi = %io  : u8* (65536 B readable input buffer; never reads past %io + %len)
+//   rdx = %op  : i64 (1 = VALIDATE; any other op returns -44 with zero memory mutation)
+//   rcx = %len : i64 (input byte length; 0 <= %len <= 65536 unsigned, else -1 with zero mutation)
+//   rax        : i64 ( 0 = valid RFC 8259 JSON,
+//                     -1 = bad len,
+//                     -2 = unexpected EOF / empty / unclosed,
+//                     -3 = syntax / structural / trailing garbage error,
+//                     -4 = invalid string / escape / control char / UTF-8,
+//                     -5 = invalid number,
+//                     -6 = max nesting depth (64) exceeded,
+//                    -44 = unknown op)
+@pre writable_const 0 128
+@pre readable_const 1 65536
+fn noble_stdlib_json_scan_validate(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c64 = const 64
+  %c65536 = const 65536
+
+  // ASCII character constants
+  %ch_tab = const 9
+  %ch_lf = const 10
+  %ch_cr = const 13
+  %ch_sp = const 32
+  %ch_quot = const 34
+  %ch_plus = const 43
+  %ch_comma = const 44
+  %ch_minus = const 45
+  %ch_dot = const 46
+  %ch_slash = const 47
+  %ch_0 = const 48
+  %ch_1 = const 49
+  %ch_9 = const 57
+  %ch_colon = const 58
+  %ch_A = const 65
+  %ch_E = const 69
+  %ch_F = const 70
+  %ch_lbrack = const 91
+  %ch_bslash = const 92
+  %ch_rbrack = const 93
+  %ch_a = const 97
+  %ch_b = const 98
+  %ch_e = const 101
+  %ch_f = const 102
+  %ch_n = const 110
+  %ch_r = const 114
+  %ch_t = const 116
+  %ch_u = const 117
+  %ch_lbrace = const 123
+  %ch_rbrace = const 125
+
+  // UTF-8 range constants for strict string validation
+  %c_80 = const 128
+  %c_90 = const 144
+  %c_a0 = const 160
+  %c_c0 = const 192
+  %c_c2 = const 194
+  %c_e0 = const 224
+  %c_ed = const 237
+  %c_f0 = const 240
+  %c_f4 = const 244
+
+  // Little-endian 4-byte keyword masks
+  %kw_true = const 0x65757274
+  %kw_null = const 0x6c6c756e
+  %kw_fals = const 0x736c6166
+
+  let mut %rc = -44
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %len_ok = i64.ule %len, %c65536
+    if %len_ok {
+      // Parser states (%expect):
+      //   0 = EXPECT_VALUE (top-level, after ':', or after ',' in array)
+      //   1 = EXPECT_OBJ_KEY_OR_END (after '{')
+      //   2 = EXPECT_OBJ_KEY (after ',' in object)
+      //   3 = EXPECT_COLON (after object key string)
+      //   4 = EXPECT_ARR_VAL_OR_END (after '[')
+      //   5 = EXPECT_AFTER_VALUE (inside container after value; expects ',' or closing bracket)
+      //   6 = EXPECT_EOF (top-level value complete; only ws allowed until EOF)
+      let mut %pos = 0
+      let mut %depth = 0
+      let mut %max_depth = 0
+      let mut %val_count = 0
+      let mut %expect = 0
+      let mut %err = 0
+      let mut %done = 0
+
+      %max_steps = i64.add %len, %c1
+      for %_step in 0..%max_steps {
+        %stop_main = i64.or %done, %err
+        break_if %stop_main
+
+        // 1. Skip RFC 8259 whitespace: 0x20 (' '), 0x09 ('\t'), 0x0A ('\n'), 0x0D ('\r')
+        %ws_rem = i64.sub %len, %pos
+        for %_ws in 0..%ws_rem {
+          %wb = buf.load.u8 %io, %pos
+          %is_sp = i64.eq %wb, %ch_sp
+          %is_tab = i64.eq %wb, %ch_tab
+          %is_lf = i64.eq %wb, %ch_lf
+          %is_cr = i64.eq %wb, %ch_cr
+          %ws1 = i64.or %is_sp, %is_tab
+          %ws2 = i64.or %is_lf, %is_cr
+          %is_ws = i64.or %ws1, %ws2
+          %not_ws = i64.eq %is_ws, %c0
+          break_if %not_ws
+          %pos = i64.add %pos, %c1
+        }
+
+        // 2. Check EOF vs EXPECT_EOF
+        %at_eof = i64.ule %len, %pos
+        %is_eof_st = i64.eq %expect, %c6
+        if %is_eof_st {
+          if %at_eof {
+            %done = copy %c1
+          } else {
+            // Trailing non-whitespace garbage after top-level value
+            %err = const -3
+          }
+        } else {
+          if %at_eof {
+            // Unexpected EOF (empty input or unclosed structure)
+            %err = const -2
+          } else {
+            %b = buf.load.u8 %io, %pos
+            let mut %scan_str = 0
+            let mut %str_is_key = 0
+            let mut %want_val = 0
+
+            // Dispatch on %expect (0..5)
+            %st_0 = i64.eq %expect, %c0
+            if %st_0 {
+              %want_val = copy %c1
+            } else {
+              %st_4 = i64.eq %expect, %c4
+              if %st_4 {
+                %is_rb = i64.eq %b, %ch_rbrack
+                if %is_rb {
+                  // Empty array '[]': pop ARRAY (1)
+                  %pos = i64.add %pos, %c1
+                  %depth = i64.sub %depth, %c1
+                  %stk_idx = i64.add %c32, %depth
+                  %top_k = buf.load.u8 %ctx, %stk_idx
+                  %ok_arr = i64.eq %top_k, %c1
+                  if %ok_arr {
+                    %d_zero = i64.eq %depth, %c0
+                    if %d_zero {
+                      %expect = copy %c6
+                    } else {
+                      %expect = copy %c5
+                    }
+                  } else {
+                    %err = const -3
+                  }
+                } else {
+                  %want_val = copy %c1
+                }
+              } else {
+                %st_1 = i64.eq %expect, %c1
+                if %st_1 {
+                  %is_rcb = i64.eq %b, %ch_rbrace
+                  if %is_rcb {
+                    // Empty object '{}': pop OBJECT (2)
+                    %pos = i64.add %pos, %c1
+                    %depth = i64.sub %depth, %c1
+                    %stk_idx1 = i64.add %c32, %depth
+                    %top_k1 = buf.load.u8 %ctx, %stk_idx1
+                    %ok_obj = i64.eq %top_k1, %c2
+                    if %ok_obj {
+                      %d_zero1 = i64.eq %depth, %c0
+                      if %d_zero1 {
+                        %expect = copy %c6
+                      } else {
+                        %expect = copy %c5
+                      }
+                    } else {
+                      %err = const -3
+                    }
+                  } else {
+                    %is_q1 = i64.eq %b, %ch_quot
+                    if %is_q1 {
+                      %pos = i64.add %pos, %c1
+                      %scan_str = copy %c1
+                      %str_is_key = copy %c1
+                    } else {
+                      %err = const -3
+                    }
+                  }
+                } else {
+                  %st_2 = i64.eq %expect, %c2
+                  if %st_2 {
+                    // After ',' in object: MUST be a key string '"' (rejects trailing comma!)
+                    %is_q2 = i64.eq %b, %ch_quot
+                    if %is_q2 {
+                      %pos = i64.add %pos, %c1
+                      %scan_str = copy %c1
+                      %str_is_key = copy %c1
+                    } else {
+                      %err = const -3
+                    }
+                  } else {
+                    %st_3 = i64.eq %expect, %c3
+                    if %st_3 {
+                      // Expect ':' after object key
+                      %is_col = i64.eq %b, %ch_colon
+                      if %is_col {
+                        %pos = i64.add %pos, %c1
+                        %expect = copy %c0
+                      } else {
+                        %err = const -3
+                      }
+                    } else {
+                      // State 5: EXPECT_AFTER_VALUE (depth >= 1)
+                      %top_pos5 = i64.sub %depth, %c1
+                      %stk_idx5 = i64.add %c32, %top_pos5
+                      %top_k5 = buf.load.u8 %ctx, %stk_idx5
+                      %is_com = i64.eq %b, %ch_comma
+                      if %is_com {
+                        %pos = i64.add %pos, %c1
+                        %in_arr = i64.eq %top_k5, %c1
+                        if %in_arr {
+                          %expect = copy %c0
+                        } else {
+                          %expect = copy %c2
+                        }
+                      } else {
+                        %in_arr5 = i64.eq %top_k5, %c1
+                        if %in_arr5 {
+                          %is_rb5 = i64.eq %b, %ch_rbrack
+                          if %is_rb5 {
+                            %pos = i64.add %pos, %c1
+                            %depth = i64.sub %depth, %c1
+                            %d_zero5a = i64.eq %depth, %c0
+                            if %d_zero5a {
+                              %expect = copy %c6
+                            } else {
+                              %expect = copy %c5
+                            }
+                          } else {
+                            %err = const -3
+                          }
+                        } else {
+                          %is_rcb5 = i64.eq %b, %ch_rbrace
+                          if %is_rcb5 {
+                            %pos = i64.add %pos, %c1
+                            %depth = i64.sub %depth, %c1
+                            %d_zero5o = i64.eq %depth, %c0
+                            if %d_zero5o {
+                              %expect = copy %c6
+                            } else {
+                              %expect = copy %c5
+                            }
+                          } else {
+                            %err = const -3
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // 3. Value dispatch when %want_val == 1
+            if %want_val {
+              %is_lb = i64.eq %b, %ch_lbrack
+              if %is_lb {
+                %d_ok_a = i64.ult %depth, %c64
+                if %d_ok_a {
+                  %push_a = i64.add %c32, %depth
+                  buf.store.u8 %ctx, %push_a, %c1
+                  %depth = i64.add %depth, %c1
+                  %new_md_a = i64.ult %max_depth, %depth
+                  if %new_md_a {
+                    %max_depth = copy %depth
+                  } else {
+                  }
+                  %val_count = i64.add %val_count, %c1
+                  %pos = i64.add %pos, %c1
+                  %expect = copy %c4
+                } else {
+                  %err = const -6
+                }
+              } else {
+                %is_lcb = i64.eq %b, %ch_lbrace
+                if %is_lcb {
+                  %d_ok_o = i64.ult %depth, %c64
+                  if %d_ok_o {
+                    %push_o = i64.add %c32, %depth
+                    buf.store.u8 %ctx, %push_o, %c2
+                    %depth = i64.add %depth, %c1
+                    %new_md_o = i64.ult %max_depth, %depth
+                    if %new_md_o {
+                      %max_depth = copy %depth
+                    } else {
+                    }
+                    %val_count = i64.add %val_count, %c1
+                    %pos = i64.add %pos, %c1
+                    %expect = copy %c1
+                  } else {
+                    %err = const -6
+                  }
+                } else {
+                  %is_qv = i64.eq %b, %ch_quot
+                  if %is_qv {
+                    %pos = i64.add %pos, %c1
+                    %scan_str = copy %c1
+                    %str_is_key = copy %c0
+                  } else {
+                    %is_t = i64.eq %b, %ch_t
+                    if %is_t {
+                      // Literal "true"
+                      %rem_t = i64.sub %len, %pos
+                      %has_4t = i64.ule %c4, %rem_t
+                      if %has_4t {
+                        %wt = buf.load.u32 %io, %pos
+                        %ok_t = i64.eq %wt, %kw_true
+                        if %ok_t {
+                          %pos = i64.add %pos, %c4
+                          %val_count = i64.add %val_count, %c1
+                          %dz_t = i64.eq %depth, %c0
+                          if %dz_t {
+                            %expect = copy %c6
+                          } else {
+                            %expect = copy %c5
+                          }
+                        } else {
+                          %err = const -3
+                        }
+                      } else {
+                        %err = const -2
+                      }
+                    } else {
+                      %is_n = i64.eq %b, %ch_n
+                      if %is_n {
+                        // Literal "null"
+                        %rem_n = i64.sub %len, %pos
+                        %has_4n = i64.ule %c4, %rem_n
+                        if %has_4n {
+                          %wn = buf.load.u32 %io, %pos
+                          %ok_n = i64.eq %wn, %kw_null
+                          if %ok_n {
+                            %pos = i64.add %pos, %c4
+                            %val_count = i64.add %val_count, %c1
+                            %dz_n = i64.eq %depth, %c0
+                            if %dz_n {
+                              %expect = copy %c6
+                            } else {
+                              %expect = copy %c5
+                            }
+                          } else {
+                            %err = const -3
+                          }
+                        } else {
+                          %err = const -2
+                        }
+                      } else {
+                        %is_f = i64.eq %b, %ch_f
+                        if %is_f {
+                          // Literal "false"
+                          %rem_f = i64.sub %len, %pos
+                          %has_5f = i64.ule %c5, %rem_f
+                          if %has_5f {
+                            %wf = buf.load.u32 %io, %pos
+                            %p4 = i64.add %pos, %c4
+                            %b4 = buf.load.u8 %io, %p4
+                            %ok_f1 = i64.eq %wf, %kw_fals
+                            %ok_f2 = i64.eq %b4, %ch_e
+                            %ok_f = i64.and %ok_f1, %ok_f2
+                            if %ok_f {
+                              %pos = i64.add %pos, %c5
+                              %val_count = i64.add %val_count, %c1
+                              %dz_f = i64.eq %depth, %c0
+                              if %dz_f {
+                                %expect = copy %c6
+                              } else {
+                                %expect = copy %c5
+                              }
+                            } else {
+                              %err = const -3
+                            }
+                          } else {
+                            %err = const -2
+                          }
+                        } else {
+                          // Strict RFC 8259 Number: [ "-" ] int [ frac ] [ exp ]
+                          %is_min = i64.eq %b, %ch_minus
+                          %ge_0 = i64.ule %ch_0, %b
+                          %le_9 = i64.ule %b, %ch_9
+                          %is_dig = i64.and %ge_0, %le_9
+                          %is_num = i64.or %is_min, %is_dig
+                          if %is_num {
+                            if %is_min {
+                              %pos = i64.add %pos, %c1
+                            } else {
+                            }
+
+                            // Integer part
+                            %eof_n1 = i64.ule %len, %pos
+                            if %eof_n1 {
+                              %err = const -5
+                            } else {
+                              %d0 = buf.load.u8 %io, %pos
+                              %is_d0_zero = i64.eq %d0, %ch_0
+                              if %is_d0_zero {
+                                %pos = i64.add %pos, %c1
+                                // Reject leading zero followed by another digit
+                                %has_after0 = i64.ult %pos, %len
+                                if %has_after0 {
+                                  %d_after0 = buf.load.u8 %io, %pos
+                                  %a0_ge0 = i64.ule %ch_0, %d_after0
+                                  %a0_le9 = i64.ule %d_after0, %ch_9
+                                  %a0_dig = i64.and %a0_ge0, %a0_le9
+                                  if %a0_dig {
+                                    %err = const -5
+                                  } else {
+                                  }
+                                } else {
+                                }
+                              } else {
+                                %d0_ge1 = i64.ule %ch_1, %d0
+                                %d0_le9 = i64.ule %d0, %ch_9
+                                %d0_nz = i64.and %d0_ge1, %d0_le9
+                                if %d0_nz {
+                                  %pos = i64.add %pos, %c1
+                                  %int_rem = i64.sub %len, %pos
+                                  for %_id in 0..%int_rem {
+                                    %db = buf.load.u8 %io, %pos
+                                    %db_ge0 = i64.ule %ch_0, %db
+                                    %db_le9 = i64.ule %db, %ch_9
+                                    %db_ok = i64.and %db_ge0, %db_le9
+                                    %db_stop = i64.eq %db_ok, %c0
+                                    break_if %db_stop
+                                    %pos = i64.add %pos, %c1
+                                  }
+                                } else {
+                                  %err = const -5
+                                }
+                              }
+                            }
+
+                            // Optional fraction part: "." 1*DIGIT
+                            %ok_frac = i64.eq %err, %c0
+                            %has_frac = i64.ult %pos, %len
+                            %chk_frac = i64.and %ok_frac, %has_frac
+                            if %chk_frac {
+                              %fb = buf.load.u8 %io, %pos
+                              %is_dot = i64.eq %fb, %ch_dot
+                              if %is_dot {
+                                %pos = i64.add %pos, %c1
+                                %eof_f = i64.ule %len, %pos
+                                if %eof_f {
+                                  %err = const -5
+                                } else {
+                                  %fd0 = buf.load.u8 %io, %pos
+                                  %fd0_ge0 = i64.ule %ch_0, %fd0
+                                  %fd0_le9 = i64.ule %fd0, %ch_9
+                                  %fd0_ok = i64.and %fd0_ge0, %fd0_le9
+                                  if %fd0_ok {
+                                    %pos = i64.add %pos, %c1
+                                    %f_rem = i64.sub %len, %pos
+                                    for %_fd in 0..%f_rem {
+                                      %fdb = buf.load.u8 %io, %pos
+                                      %fdb_ge0 = i64.ule %ch_0, %fdb
+                                      %fdb_le9 = i64.ule %fdb, %ch_9
+                                      %fdb_ok = i64.and %fdb_ge0, %fdb_le9
+                                      %fdb_stop = i64.eq %fdb_ok, %c0
+                                      break_if %fdb_stop
+                                      %pos = i64.add %pos, %c1
+                                    }
+                                  } else {
+                                    %err = const -5
+                                  }
+                                }
+                              } else {
+                              }
+                            } else {
+                            }
+
+                            // Optional exponent part: ("e"|"E") ["+"|"-"] 1*DIGIT
+                            %ok_exp = i64.eq %err, %c0
+                            %has_exp = i64.ult %pos, %len
+                            %chk_exp = i64.and %ok_exp, %has_exp
+                            if %chk_exp {
+                              %eb_ch = buf.load.u8 %io, %pos
+                              %is_le = i64.eq %eb_ch, %ch_e
+                              %is_ue = i64.eq %eb_ch, %ch_E
+                              %is_exp = i64.or %is_le, %is_ue
+                              if %is_exp {
+                                %pos = i64.add %pos, %c1
+                                %has_es = i64.ult %pos, %len
+                                if %has_es {
+                                  %es_ch = buf.load.u8 %io, %pos
+                                  %is_ep = i64.eq %es_ch, %ch_plus
+                                  %is_em = i64.eq %es_ch, %ch_minus
+                                  %is_sgn = i64.or %is_ep, %is_em
+                                  if %is_sgn {
+                                    %pos = i64.add %pos, %c1
+                                  } else {
+                                  }
+                                } else {
+                                }
+
+                                %eof_e = i64.ule %len, %pos
+                                if %eof_e {
+                                  %err = const -5
+                                } else {
+                                  %ed0 = buf.load.u8 %io, %pos
+                                  %ed0_ge0 = i64.ule %ch_0, %ed0
+                                  %ed0_le9 = i64.ule %ed0, %ch_9
+                                  %ed0_ok = i64.and %ed0_ge0, %ed0_le9
+                                  if %ed0_ok {
+                                    %pos = i64.add %pos, %c1
+                                    %e_rem = i64.sub %len, %pos
+                                    for %_ed in 0..%e_rem {
+                                      %edb = buf.load.u8 %io, %pos
+                                      %edb_ge0 = i64.ule %ch_0, %edb
+                                      %edb_le9 = i64.ule %edb, %ch_9
+                                      %edb_ok = i64.and %edb_ge0, %edb_le9
+                                      %edb_stop = i64.eq %edb_ok, %c0
+                                      break_if %edb_stop
+                                      %pos = i64.add %pos, %c1
+                                    }
+                                  } else {
+                                    %err = const -5
+                                  }
+                                }
+                              } else {
+                              }
+                            } else {
+                            }
+
+                            %num_ok = i64.eq %err, %c0
+                            if %num_ok {
+                              %val_count = i64.add %val_count, %c1
+                              %dz_num = i64.eq %depth, %c0
+                              if %dz_num {
+                                %expect = copy %c6
+                              } else {
+                                %expect = copy %c5
+                              }
+                            } else {
+                            }
+                          } else {
+                            // Unexpected byte when expecting a JSON value
+                            %err = const -3
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } else {
+            }
+
+            // 4. Unified strict RFC 8259 string scanner (with escapes, \uXXXX, control-char ban, UTF-8)
+            if %scan_str {
+              let mut %str_done = 0
+              let mut %u8_st = 0
+              %str_rem = i64.sub %len, %pos
+              for %_si in 0..%str_rem {
+                %stop_s = i64.or %str_done, %err
+                break_if %stop_s
+                %eof_s = i64.ule %len, %pos
+                if %eof_s {
+                  %err = const -2
+                } else {
+                  %sb = buf.load.u8 %io, %pos
+                  %pos = i64.add %pos, %c1
+
+                  %in_u0 = i64.eq %u8_st, %c0
+                  if %in_u0 {
+                    %s_is_q = i64.eq %sb, %ch_quot
+                    if %s_is_q {
+                      %str_done = copy %c1
+                    } else {
+                      %s_is_bs = i64.eq %sb, %ch_bslash
+                      if %s_is_bs {
+                        %eof_esc = i64.ule %len, %pos
+                        if %eof_esc {
+                          %err = const -4
+                        } else {
+                          %esc = buf.load.u8 %io, %pos
+                          %pos = i64.add %pos, %c1
+                          %e_u = i64.eq %esc, %ch_u
+                          if %e_u {
+                            // \uXXXX: must have 4 ASCII hex digits
+                            %rem_u = i64.sub %len, %pos
+                            %has_4u = i64.ule %c4, %rem_u
+                            if %has_4u {
+                              for %_hx in 0..%c4 {
+                                %hb = buf.load.u8 %io, %pos
+                                %pos = i64.add %pos, %c1
+                                %h_ge0 = i64.ule %ch_0, %hb
+                                %h_le9 = i64.ule %hb, %ch_9
+                                %h_d = i64.and %h_ge0, %h_le9
+                                %h_geA = i64.ule %ch_A, %hb
+                                %h_leF = i64.ule %hb, %ch_F
+                                %h_U = i64.and %h_geA, %h_leF
+                                %h_gea = i64.ule %ch_a, %hb
+                                %h_lef = i64.ule %hb, %ch_f
+                                %h_l = i64.and %h_gea, %h_lef
+                                %h_ul = i64.or %h_U, %h_l
+                                %h_ok = i64.or %h_d, %h_ul
+                                %h_bad = i64.eq %h_ok, %c0
+                                if %h_bad {
+                                  %err = const -4
+                                } else {
+                                }
+                              }
+                            } else {
+                              %err = const -4
+                            }
+                          } else {
+                            // Single-char escapes: " \ / b f n r t
+                            %e1 = i64.eq %esc, %ch_quot
+                            %e2 = i64.eq %esc, %ch_bslash
+                            %e3 = i64.eq %esc, %ch_slash
+                            %e4 = i64.eq %esc, %ch_b
+                            %e5 = i64.eq %esc, %ch_f
+                            %e6 = i64.eq %esc, %ch_n
+                            %e7 = i64.eq %esc, %ch_r
+                            %e8 = i64.eq %esc, %ch_t
+                            %eo1 = i64.or %e1, %e2
+                            %eo2 = i64.or %e3, %e4
+                            %eo3 = i64.or %e5, %e6
+                            %eo4 = i64.or %e7, %e8
+                            %eo12 = i64.or %eo1, %eo2
+                            %eo34 = i64.or %eo3, %eo4
+                            %esc_ok = i64.or %eo12, %eo34
+                            %esc_bad = i64.eq %esc_ok, %c0
+                            if %esc_bad {
+                              %err = const -4
+                            } else {
+                            }
+                          }
+                        }
+                      } else {
+                        // Reject unescaped control characters 0x00..0x1F
+                        %is_ctrl = i64.ult %sb, %ch_sp
+                        if %is_ctrl {
+                          %err = const -4
+                        } else {
+                          %is_asc = i64.ult %sb, %c_80
+                          if %is_asc {
+                          } else {
+                            // Non-ASCII lead byte inside string: enforce RFC 3629 UTF-8
+                            %lt_c2 = i64.ult %sb, %c_c2
+                            if %lt_c2 {
+                              %err = const -4
+                            } else {
+                              %lt_e0 = i64.ult %sb, %c_e0
+                              if %lt_e0 {
+                                %u8_st = copy %c1
+                              } else {
+                                %is_e0 = i64.eq %sb, %c_e0
+                                if %is_e0 {
+                                  %u8_st = copy %c3
+                                } else {
+                                  %is_ed = i64.eq %sb, %c_ed
+                                  if %is_ed {
+                                    %u8_st = copy %c4
+                                  } else {
+                                    %lt_f0 = i64.ult %sb, %c_f0
+                                    if %lt_f0 {
+                                      %u8_st = copy %c2
+                                    } else {
+                                      %is_f0 = i64.eq %sb, %c_f0
+                                      if %is_f0 {
+                                        %u8_st = copy %c6
+                                      } else {
+                                        %lt_f4 = i64.ult %sb, %c_f4
+                                        if %lt_f4 {
+                                          %u8_st = copy %c5
+                                        } else {
+                                          %is_f4 = i64.eq %sb, %c_f4
+                                          if %is_f4 {
+                                            %u8_st = copy %c7
+                                          } else {
+                                            %err = const -4
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    // UTF-8 continuation byte inside string
+                    %u_ge80 = i64.ule %c_80, %sb
+                    %u_ltc0 = i64.ult %sb, %c_c0
+                    %u_cont = i64.and %u_ge80, %u_ltc0
+                    %us1 = i64.eq %u8_st, %c1
+                    if %us1 {
+                      if %u_cont {
+                        %u8_st = copy %c0
+                      } else {
+                        %err = const -4
+                      }
+                    } else {
+                      %us2 = i64.eq %u8_st, %c2
+                      if %us2 {
+                        if %u_cont {
+                          %u8_st = copy %c1
+                        } else {
+                          %err = const -4
+                        }
+                      } else {
+                        %us3 = i64.eq %u8_st, %c3
+                        if %us3 {
+                          %u_gea0 = i64.ule %c_a0, %sb
+                          %u_ok3 = i64.and %u_gea0, %u_ltc0
+                          if %u_ok3 {
+                            %u8_st = copy %c1
+                          } else {
+                            %err = const -4
+                          }
+                        } else {
+                          %us4 = i64.eq %u8_st, %c4
+                          if %us4 {
+                            %u_lta0 = i64.ult %sb, %c_a0
+                            %u_ok4 = i64.and %u_ge80, %u_lta0
+                            if %u_ok4 {
+                              %u8_st = copy %c1
+                            } else {
+                              %err = const -4
+                            }
+                          } else {
+                            %us5 = i64.eq %u8_st, %c5
+                            if %us5 {
+                              if %u_cont {
+                                %u8_st = copy %c2
+                              } else {
+                                %err = const -4
+                              }
+                            } else {
+                              %us6 = i64.eq %u8_st, %c6
+                              if %us6 {
+                                %u_ge90 = i64.ule %c_90, %sb
+                                %u_ok6 = i64.and %u_ge90, %u_ltc0
+                                if %u_ok6 {
+                                  %u8_st = copy %c2
+                                } else {
+                                  %err = const -4
+                                }
+                              } else {
+                                %u_lt90 = i64.ult %sb, %c_90
+                                %u_ok7 = i64.and %u_ge80, %u_lt90
+                                if %u_ok7 {
+                                  %u8_st = copy %c2
+                                } else {
+                                  %err = const -4
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Check string terminated cleanly
+              %s_no_err = i64.eq %err, %c0
+              if %s_no_err {
+                %s_not_done = i64.eq %str_done, %c0
+                if %s_not_done {
+                  %err = const -2
+                } else {
+                  if %str_is_key {
+                    %expect = copy %c3
+                  } else {
+                    %val_count = i64.add %val_count, %c1
+                    %dz_s = i64.eq %depth, %c0
+                    if %dz_s {
+                      %expect = copy %c6
+                    } else {
+                      %expect = copy %c5
+                    }
+                  }
+                }
+              } else {
+              }
+            } else {
+            }
+          }
+        }
+      }
+
+      buf.store.u64 %ctx, %c0, %pos
+      buf.store.u64 %ctx, %c8, %max_depth
+      buf.store.u64 %ctx, %c16, %val_count
+      buf.store.u64 %ctx, %c24, %expect
+
+      %final_ok = i64.eq %err, %c0
+      if %final_ok {
+        if %done {
+          %rc = copy %c0
+        } else {
+          %rc = const -2
+        }
+      } else {
+        %rc = copy %err
+      }
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  ret %rc
+}
