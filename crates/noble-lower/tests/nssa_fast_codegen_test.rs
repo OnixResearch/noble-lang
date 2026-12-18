@@ -38,17 +38,22 @@ fn repo_root() -> PathBuf {
 }
 
 fn find_clang_binary() -> String {
-    if let Ok(c) = std::env::var("NOBLE_CLANG") {
-        if !c.is_empty() && Path::new(&c).is_file() {
-            return c;
+    for env_key in ["NOBLE_CLANG", "CC"] {
+        if let Ok(c) = std::env::var(env_key) {
+            if !c.is_empty()
+                && (Path::new(&c).is_file()
+                    || Command::new(&c).arg("--version").output().is_ok())
+            {
+                return c;
+            }
         }
     }
-    if let Ok(c) = std::env::var("CC") {
-        if !c.is_empty() && Path::new(&c).is_file() {
-            return c;
+    for cand in ["clang", "cc", "gcc"] {
+        if Command::new(cand).arg("--version").output().is_ok() {
+            return cand.to_string();
         }
     }
-    "clang".to_string()
+    "cc".to_string()
 }
 
 const ABI_TRAMPOLINE_ASM: &str = r#"
