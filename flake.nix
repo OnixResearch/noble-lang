@@ -3564,6 +3564,35 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-self-fixedpoint-pcc-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-self-fixedpoint-pcc-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSelfFixedpointPccProof";
+        receiptName = "lean-tk-self-fixedpoint-pcc-proof.log";
+        passBanner = "TRIPLE_KERNEL_SELF_FIXEDPOINT_PCC_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleSelfFixedpointPccProof";
+            minDecls = 4000;
+            theorems = [
+              "NobleSelfFixedpointPccProof.selfPccElfAuditBytes_length"
+              "NobleSelfFixedpointPccProof.selfPccElfAudit_decode_exact"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_machine_contract"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_accept_sound"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_rejects_wx"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_rejects_exec_stack"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_rejects_dynamic"
+              "NobleSelfFixedpointPccProof.self_pcc_elf_audit_rejects_zero_exec"
+              "NobleSelfFixedpointPccProof.admit_ok_axiom_closure"
+              "NobleSelfFixedpointPccProof.admit_rejects_sorryAx"
+              "NobleSelfFixedpointPccProof.admit_rejects_cycle"
+              "NobleSelfFixedpointPccProof.self_fixedpoint_v_of_v_sound"
+              "NobleSelfFixedpointPccProof.self_fixedpoint_concrete_v_of_v"
+              "NobleSelfFixedpointPccProof.noble_self_fixedpoint_master_certificate"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3670,6 +3699,7 @@ ${verifyModuleCalls}
           lean-tk-blake3-superopt-byte-proof
           lean-tk-levenshtein-superopt-byte-proof
           lean-tk-literal-find-avx512-byte-proof
+          lean-tk-self-fixedpoint-pcc-proof
           ;
       };
 
