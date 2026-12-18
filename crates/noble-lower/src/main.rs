@@ -782,6 +782,160 @@ fn main() {
         println!("{out_str}");
         return;
     }
+    if args.get(1).map(String::as_str) == Some("compile-wasm") {
+        let rest = &args[2..];
+        let ssa_path = cli_arg_val(rest, "--ssa")
+            .or_else(|| cli_arg_val(rest, "--nssa"))
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let out_wasm = cli_arg_val(rest, "--out")
+            .or_else(|| cli_arg_val(rest, "--out-wasm"))
+            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
+            .map(PathBuf::from);
+        let Some(ssa_path) = ssa_path else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": "E_USAGE",
+                    "error": "compile-wasm requires --ssa <FILE.nssa> --out <OUT.wasm> [--min-pages N] [--max-pages N]"
+                })
+            );
+            std::process::exit(2);
+        };
+        let Some(out_wasm) = out_wasm else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": "E_USAGE",
+                    "error": "compile-wasm requires --out <OUT.wasm>"
+                })
+            );
+            std::process::exit(2);
+        };
+        let min_pages: u32 = match cli_arg_val(rest, "--min-pages") {
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) => v,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_USAGE",
+                            "error": format!("invalid --min-pages `{raw}`: {e}")
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => 1,
+        };
+        let max_pages: Option<u32> = match cli_arg_val(rest, "--max-pages") {
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "E_USAGE",
+                            "error": format!("invalid --max-pages `{raw}`: {e}")
+                        })
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => Some(4),
+        };
+        let src = match std::fs::read_to_string(&ssa_path) {
+            Ok(s) => s,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "E_IO",
+                        "error": format!("read {}: {e}", ssa_path.display())
+                    })
+                );
+                std::process::exit(1);
+            }
+        };
+        let opts = match noble_lower::wasm_emit::WasmEmitOptions::defined_memory(min_pages, max_pages) {
+            Ok(o) => o,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": e.code,
+                        "error": e.message
+                    })
+                );
+                std::process::exit(1);
+            }
+        };
+        let art = match noble_lower::wasm_emit::lower_store_world_source_to_wasm(&src, &opts) {
+            Ok(a) => a,
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": e.code,
+                        "error": e.message
+                    })
+                );
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = noble_lower::wasm_emit::validate_wasm_module_bytes(
+            &art.wasm_bytes,
+            &noble_lower::wasm_emit::WasmImportPolicy::deny_all(),
+        ) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": e.code,
+                    "error": e.message
+                })
+            );
+            std::process::exit(1);
+        }
+        if let Some(parent) = out_wasm.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Err(e) = std::fs::write(&out_wasm, &art.wasm_bytes) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "code": "E_IO",
+                    "error": format!("write {}: {e}", out_wasm.display())
+                })
+            );
+            std::process::exit(1);
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "ok",
+                "fn_name": art.metadata.fn_name,
+                "ssa_blake3": art.metadata.ssa_blake3,
+                "out_wasm": out_wasm.display().to_string(),
+                "wasm_bytes": art.wasm_bytes.len(),
+                "wasm_raw_blake3": art.metadata.wasm_raw_blake3,
+                "wasm_artifact_blake3": art.metadata.wasm_artifact_blake3,
+                "verification_tier": art.metadata.verification_tier.canonical_name(),
+                "host_wasm_jit_outside_lean_tcb": art.metadata.host_wasm_jit_outside_lean_tcb
+            })
+        );
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("compile-store-world-regalloc") {
         let rest = &args[2..];
         let ssa_path = cli_arg_val(rest, "--ssa")

@@ -101,14 +101,50 @@ fn artifact_dir() -> (PathBuf, bool) {
 }
 
 fn resolve_clang_bin() -> String {
-    std::env::var("NOBLE_CLANG")
-        .or_else(|_| std::env::var("NOBLE_HOST_CC"))
-        .or_else(|_| std::env::var("CC"))
-        .unwrap_or_else(|_| "clang".to_string())
+    for env_key in ["NOBLE_CLANG", "NOBLE_HOST_CC", "CC"] {
+        if let Ok(c) = std::env::var(env_key) {
+            if !c.is_empty()
+                && (Path::new(&c).is_file()
+                    || Command::new(&c).arg("--version").output().is_ok())
+            {
+                return c;
+            }
+        }
+    }
+    for cand in ["clang", "cc", "gcc"] {
+        if Command::new(cand).arg("--version").output().is_ok() {
+            return cand.to_string();
+        }
+    }
+    "cc".to_string()
 }
 
 fn resolve_bun_bin() -> String {
-    std::env::var("NOBLE_BUN_BIN").unwrap_or_else(|_| "bun".to_string())
+    for env_key in ["NOBLE_BUN_BIN", "BUN_BIN"] {
+        if let Ok(b) = std::env::var(env_key) {
+            if !b.is_empty()
+                && (Path::new(&b).is_file()
+                    || Command::new(&b).arg("--version").output().is_ok())
+            {
+                return b;
+            }
+        }
+    }
+    if Command::new("bun").arg("--version").output().is_ok() {
+        return "bun".to_string();
+    }
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        fallbacks.push(PathBuf::from(&home).join(".bun/bin/bun"));
+        fallbacks.push(PathBuf::from(&home).join(".nix-profile/bin/bun"));
+    }
+    fallbacks.push(PathBuf::from("/run/current-system/sw/bin/bun"));
+    for cand in fallbacks {
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    "bun".to_string()
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> u32 {

@@ -3463,6 +3463,107 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-adler32-avx512-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-adler32-avx512-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleAdler32Avx512ByteProof";
+        receiptName = "lean-tk-adler32-avx512-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_ADLER32_AVX512_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleAdler32Avx512ByteProof";
+            minDecls = 2200;
+            theorems = [
+              "NobleAdler32Avx512ByteProof.adler32Avx512Bytes_length"
+              "NobleAdler32Avx512ByteProof.adler32Avx512_all_10_blocks_decode_200_insts"
+              "NobleAdler32Avx512ByteProof.adler32Avx512_zero_memory_writes"
+              "NobleAdler32Avx512ByteProof.vnni_block64_refines_adler32Raw"
+              "NobleAdler32Avx512ByteProof.vnni_block256_step_sound"
+              "NobleAdler32Avx512ByteProof.nmax_5552_no_u32_overflow"
+              "NobleAdler32Avx512ByteProof.mod65521Fold2_eq_mod"
+              "NobleAdler32Avx512ByteProof.adler32ChunkedAlgo_eq_adler32Mod"
+              "NobleAdler32Avx512ByteProof.execAdlerAvx512_preserves_mem_and_callee_saved"
+              "NobleAdler32Avx512ByteProof.witness_325b_full_pipeline_kat"
+              "NobleAdler32Avx512ByteProof.neg_tamper_evex_fails_decode"
+              "NobleAdler32Avx512ByteProof.neg_oob_read_refused"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-blake3-superopt-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-blake3-superopt-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleBlake3SuperoptByteProof";
+        receiptName = "lean-tk-blake3-superopt-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_BLAKE3_SUPEROPT_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleBlake3SuperoptByteProof";
+            minDecls = 3800;
+            theorems = [
+              "NobleBlake3SuperoptByteProof.blake3SuperoptBytes_length"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_peak_stack_eq"
+              "NobleBlake3SuperoptByteProof.blake3AbiPre_non_vacuous"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_full_binary_decodes"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_op1_refines_spec"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_op2_refines_spec"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_invalid_op_fails_closed"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_empty_kat"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_64b_kat"
+              "NobleBlake3SuperoptByteProof.blake3Superopt_multichunk_kat"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-levenshtein-superopt-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-levenshtein-superopt-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLevenshteinSuperoptByteProof";
+        receiptName = "lean-tk-levenshtein-superopt-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_LEVENSHTEIN_SUPEROPT_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleLevenshteinSuperoptByteProof";
+            minDecls = 3700;
+            theorems = [
+              "NobleLevenshteinSuperoptByteProof.levSuperoptBytes_length"
+              "NobleLevenshteinSuperoptByteProof.levSuperoptBytes_decoded_inst_count"
+              "NobleLevenshteinSuperoptByteProof.levSuperoptBytes_decodes_all_1951_bytes"
+              "NobleLevenshteinSuperoptByteProof.neg_tamper_andn_vex_rejected"
+              "NobleLevenshteinSuperoptByteProof.myers_word1_bmi1_eq_noble"
+              "NobleLevenshteinSuperoptByteProof.superoptMultiWordStep_eq_noble"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-literal-find-avx512-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-literal-find-avx512-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLiteralFindAvx512ByteProof";
+        receiptName = "lean-tk-literal-find-avx512-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_LITERAL_FIND_AVX512_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleLiteralFindAvx512ByteProof";
+            minDecls = 4200;
+            theorems = [
+              "NobleLiteralFindAvx512ByteProof.literalFindAvx512Bytes_length"
+              "NobleLiteralFindAvx512ByteProof.literalFindSwarFastBytes_length"
+              "NobleLiteralFindAvx512ByteProof.literalFindSwarFast_decodes_scalar_only"
+              "NobleLiteralFindAvx512ByteProof.avx512_zero_writes"
+              "NobleLiteralFindAvx512ByteProof.literalFindAvx512_decodes"
+              "NobleLiteralFindAvx512ByteProof.avx512_abi_preserved"
+              "NobleLiteralFindAvx512ByteProof.avx512_refuse_bad_op"
+              "NobleLiteralFindAvx512ByteProof.avx512_masked_filter_complete"
+              "NobleLiteralFindAvx512ByteProof.avx512_first_match_sound"
+              "NobleLiteralFindAvx512ByteProof.swar_3byte_filter_complete"
+              "NobleLiteralFindAvx512ByteProof.witness_avx512_128B_chunk0_lazy_filter_and_hit"
+              "NobleLiteralFindAvx512ByteProof.witness_swar_fast_e2e"
+              "NobleLiteralFindAvx512ByteProof.neg_avx512_read_past_readable_refused"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3565,6 +3666,10 @@ ${verifyModuleCalls}
           lean-tk-native-refine-ext3
           lean-tk-zk-air-sem
           lean-tk-cfg-regalloc-valid
+          lean-tk-adler32-avx512-byte-proof
+          lean-tk-blake3-superopt-byte-proof
+          lean-tk-levenshtein-superopt-byte-proof
+          lean-tk-literal-find-avx512-byte-proof
           ;
       };
 

@@ -276,7 +276,7 @@ def decodeOneInst : List UInt8 → Option (AdlerAvx512Inst × Nat)
       let mod := modrm.toNat / 64
       let reg := rBit + (modrm.toNat / 8) % 8
       let rm := bBit + modrm.toNat % 8
-      if xInv = 1 ∧ rpInv = 1 ∧ fixed1 = 1 ∧ p2 = 0x48 then
+      if xInv = 1 ∧ rpInv = 1 ∧ (p0.toNat / 4) % 4 = 0 ∧ fixed1 = 1 ∧ p2 = 0x48 then
         if map = 1 ∧ pp = 1 ∧ wBit = 0 ∧ mod = 3 ∧ op = 0xEF then
           some (.vpxordZmm reg vvvv rm, 6)
         else if map = 1 ∧ pp = 1 ∧ wBit = 0 ∧ mod = 3 ∧ op = 0xF6 then
@@ -1171,7 +1171,8 @@ def evalVpadddXmm (a b : Zmm512) : Zmm512 :=
   Array.ofFn (n := 16) fun i => if i.val < 4 then zmmGetLane a i.val + zmmGetLane b i.val else 0
 
 def evalVpslldZmm (a : Zmm512) (imm8 : UInt8) : Zmm512 :=
-  Array.ofFn (n := 16) fun i => zmmGetLane a i.val <<< imm8.toUInt32
+  Array.ofFn (n := 16) fun i =>
+    if imm8.toNat < 32 then zmmGetLane a i.val <<< imm8.toUInt32 else 0
 
 def evalVextracti64x4 (a : Zmm512) (imm8 : UInt8) : Zmm512 :=
   let half := (imm8.toNat % 2) * 8

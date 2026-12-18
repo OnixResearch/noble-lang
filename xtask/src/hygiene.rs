@@ -224,6 +224,10 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleNativeRefineExt3.lean",
     "verification/gpu-lower/proofs/NobleZkAirSem.lean",
     "verification/gpu-lower/proofs/NobleCfgRegAllocValid.lean",
+    "verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean",
+    "verification/gpu-lower/proofs/NobleBlake3SuperoptByteProof.lean",
+    "verification/gpu-lower/proofs/NobleLevenshteinSuperoptByteProof.lean",
+    "verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
