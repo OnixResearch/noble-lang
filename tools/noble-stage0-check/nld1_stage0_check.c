@@ -24,6 +24,10 @@
 
 #include "nld1_stage0_check.h"
 
+#ifndef STAGE0_CIC_SEPARATE_TU
+#include "stage0_cic.c"
+#endif
+
 /* =========================================================================
  * 1. Freestanding Byte, u64, Constant-Time, UTF-8 & Hex Primitives
  * ========================================================================= */
@@ -472,7 +476,11 @@ const char *s0_err_str(int err) {
         case S0_ERR_NLD1_DEPTH_EXCEEDED: return "E_DELTA_DEPTH_EXCEEDED";
         case S0_ERR_NLD1_TRAILING_BYTES: return "E_DELTA_TRAILING_BYTES";
         case S0_ERR_NLD1_DECL_CYCLE: return "E_KERNEL_CYCLIC_DECL";
-        default: return "E_STAGE0_UNKNOWN";
+        default:
+            if (err >= 100 && err <= 125) {
+                return s0_cic_err_str(err);
+            }
+            return "E_STAGE0_UNKNOWN";
     }
 }
 
@@ -4116,6 +4124,27 @@ int s0_verify_nld1(
         return rc;
     }
 
+    /* Full iterative CIC typecheck replay over decoded NLD1 payload (stage0_cic). */
+    {
+        s0_cic_limits eff_lim;
+        if (policy != 0 && policy->cic_limits != 0) {
+            eff_lim.max_steps = policy->cic_limits->max_steps;
+            eff_lim.max_depth = policy->cic_limits->max_depth;
+            eff_lim.max_exprs = policy->cic_limits->max_exprs;
+            eff_lim.max_decls = policy->cic_limits->max_decls;
+            eff_lim.reject_unpinned_nested = policy->cic_limits->reject_unpinned_nested;
+        } else {
+            s0_cic_default_limits(&eff_lim);
+            if (policy != 0) {
+                eff_lim.reject_unpinned_nested = policy->reject_unpinned_nested;
+            }
+        }
+        rc = s0_cic_verify_nld1(wire, len, &eff_lim, &arena->cic, &sum.cic_report);
+        if (rc != S0_OK) {
+            return rc;
+        }
+    }
+
     if (out_summary != 0) {
         s0_memcpy((s0_u8 *)out_summary, (const s0_u8 *)&sum, sizeof(sum));
     }
@@ -4204,7 +4233,7 @@ static void s0_cli_usage(void) {
     fprintf(stderr,
         "                                [--pin-base <hex64>] [--pin-base-decls <u32>]\n"
         "                                [--insecure-structural-only]\n"
-        "  nld1_stage0_check nld1 <file> [--pin-base <hex64>] [--pin-base-decls <u32>]\n"
+        "  nld1_stage0_check nld1 <file> [--pin-base <hex64>] [--pin-base-decls <u32>] [--max-steps <u32>]\n"
     );
     fprintf(stderr,
         "  nld1_stage0_check blake3 <file>\n"
@@ -4445,9 +4474,12 @@ int main(int argc, char **argv) {
     if (s0_cstreq(argv[1], "nld1")) {
         s0_nld1_policy pol;
         s0_nld1_summary sum;
+        s0_cic_limits lim;
+        int has_lim = 0;
         int i;
 
         s0_memset((s0_u8 *)&pol, 0u, sizeof(pol));
+        s0_cic_default_limits(&lim);
         pol.reject_unpinned_nested = 1;
 
         for (i = 3; i < argc; i++) {
@@ -4460,10 +4492,18 @@ int main(int argc, char **argv) {
                     return S0_ERR_CLI_USAGE;
                 }
                 pol.pin_base_decl_count = 1;
+            } else if (s0_cstreq(argv[i], "--max-steps") && i + 1 < argc) {
+                if (!s0_parse_u32_dec(argv[++i], &lim.max_steps)) {
+                    return S0_ERR_CLI_USAGE;
+                }
+                has_lim = 1;
             } else {
                 s0_cli_usage();
                 return S0_ERR_CLI_USAGE;
             }
+        }
+        if (has_lim) {
+            pol.cic_limits = &lim;
         }
 
         rc = s0_cli_read_file(argv[2], g_cli_buf, S0_CLI_MAX_FILE, &file_len);
@@ -4476,10 +4516,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL %s\n", s0_err_str(rc));
             return rc;
         }
-        printf("OK nld1 base_decls=%u delta_decls=%u axioms=%u thms=%u defs=%u\n",
+        printf("OK nld1 base_decls=%u delta_decls=%u axioms=%u thms=%u defs=%u cic_checked=%u cic_steps=%u\n",
                (unsigned int)sum.base_decl_count, (unsigned int)sum.delta_decl_count,
                (unsigned int)sum.axiom_count, (unsigned int)sum.thm_count,
-               (unsigned int)sum.def_count);
+               (unsigned int)sum.def_count,
+               (unsigned int)sum.cic_report.checked_decls,
+               (unsigned int)sum.cic_report.steps_used);
         return S0_OK;
     }
 

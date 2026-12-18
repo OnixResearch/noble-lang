@@ -23,6 +23,8 @@
 #define NLD1_STAGE0_CHECK_H
 
 /* Fixed-width C89 types (zero <stdint.h> / <stdbool.h> / long long). */
+#ifndef S0_BASE_TYPES_DEFINED
+#define S0_BASE_TYPES_DEFINED
 typedef unsigned char  s0_u8;
 typedef unsigned short s0_u16;
 typedef unsigned int   s0_u32;
@@ -37,6 +39,9 @@ typedef struct {
 typedef char s0_assert_u8_size[sizeof(s0_u8) == 1 ? 1 : -1];
 typedef char s0_assert_u16_size[sizeof(s0_u16) == 2 ? 1 : -1];
 typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
+#endif
+
+#include "stage0_cic.h"
 
 /* =========================================================================
  * 1. Deterministic Error Codes (0 = OK, non-zero = fail-closed denial)
@@ -382,6 +387,7 @@ typedef struct {
     int    pin_base_decl_count;
     s0_u32 expected_base_decl_count;
     int    reject_unpinned_nested; /* non-zero: reject num_nested != 0 */
+    const s0_cic_limits *cic_limits; /* optional CIC step/depth/arena limits (0 = defaults) */
 } s0_nld1_policy;
 
 typedef struct {
@@ -416,6 +422,7 @@ typedef struct {
     s0_u32 axiom_count;
     s0_u32 thm_count;
     s0_u32 def_count;
+    s0_cic_report cic_report;
 } s0_nld1_summary;
 
 typedef struct {
@@ -466,6 +473,8 @@ struct s0_nld1_arena_s {
     s0_u32             expr_mark[S0_NLD1_ARENA_EXPRS];
     s0_u32             expr_mark_gen;
     s0_u32             name_chain[S0_NLD1_MAX_DEPTH];
+    /* Full iterative CIC typechecker arena (zero-malloc, zero-recursion) */
+    s0_cic_ctx         cic;
 };
 
 /* =========================================================================
