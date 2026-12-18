@@ -65,3 +65,4 @@ pub use noble_ssa::{
 };
 
 pub mod nssa_fast_codegen;
+pub mod adler32_avx512;
