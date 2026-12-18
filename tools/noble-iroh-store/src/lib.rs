@@ -21,6 +21,7 @@ pub mod disk_store;
 pub mod foundry_daemon;
 pub mod gossip_mesh;
 pub mod iroh_transport;
+pub mod spec_resolver;
 pub mod subtype_edge_store;
 pub mod superopt_market;
 pub mod witness_adapter;

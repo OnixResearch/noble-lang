@@ -31,6 +31,10 @@ use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
+use noble_iroh_store::spec_resolver::{
+    CandidateSource, SpecCandidateDecision, SpecCandidateSource, SpecIdentity,
+    SpecResolutionRequest, SpecResolver,
+};
 use noble_iroh_store::mantle_compat::{
     compare_candidate_against_persisted_incumbent, MantleCrunchBridgeExport, MantlePayloadKind,
     MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES, MAX_BRIDGE_EXPORT_BYTES,
@@ -67,7 +71,8 @@ fn print_usage() {
            mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
            bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
-           foundry-run          Run live zero-trust autonomous foundry closed loop (--standard <id|all>, --rounds <N>, --repo-root <dir>, --out <json>)\n\n\
+           foundry-run          Run live zero-trust autonomous foundry closed loop (--standard <id|all>, --rounds <N>, --repo-root <dir>, --out <json>)\n\
+           resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -876,6 +881,164 @@ async fn cmd_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn spec_decision_json(decision: &SpecCandidateDecision) -> serde_json::Value {
+    match decision {
+        SpecCandidateDecision::InstalledInitial {
+            bundle_hash,
+            artifact_blake3,
+            rank,
+        } => serde_json::json!({
+            "decision": decision.label(),
+            "bundle_hash": bundle_hash.to_hex(),
+            "artifact_blake3": artifact_blake3.to_hex(),
+            "proven_step_bound_at_min": rank.proven_step_bound_at_min(),
+            "proven_stack_bytes": rank.proven_stack_bytes()
+        }),
+        SpecCandidateDecision::HotSwapped {
+            bundle_hash,
+            previous_artifact,
+            new_artifact,
+            previous_rank,
+            new_rank,
+        } => serde_json::json!({
+            "decision": decision.label(),
+            "bundle_hash": bundle_hash.to_hex(),
+            "previous_artifact_blake3": previous_artifact.to_hex(),
+            "new_artifact_blake3": new_artifact.to_hex(),
+            "previous_rank": [previous_rank.proven_step_bound_at_min(), previous_rank.proven_stack_bytes()],
+            "new_rank": [new_rank.proven_step_bound_at_min(), new_rank.proven_stack_bytes()]
+        }),
+        SpecCandidateDecision::RetainedCurrent {
+            bundle_hash,
+            current_artifact,
+            candidate_artifact,
+            current_rank,
+            candidate_rank,
+        } => serde_json::json!({
+            "decision": decision.label(),
+            "bundle_hash": bundle_hash.to_hex(),
+            "current_artifact_blake3": current_artifact.to_hex(),
+            "candidate_artifact_blake3": candidate_artifact.to_hex(),
+            "current_rank": [current_rank.proven_step_bound_at_min(), current_rank.proven_stack_bytes()],
+            "candidate_rank": [candidate_rank.proven_step_bound_at_min(), candidate_rank.proven_stack_bytes()]
+        }),
+        SpecCandidateDecision::Rejected {
+            bundle_hash,
+            reason,
+            quarantined,
+        } => serde_json::json!({
+            "decision": decision.label(),
+            "bundle_hash": bundle_hash.as_ref().map(|h| h.to_hex()),
+            "code": reason.code(),
+            "reason": reason.to_string(),
+            "quarantined": quarantined
+        }),
+    }
+}
+
+async fn cmd_resolve_spec(args: &[String]) -> Result<(), String> {
+    let data_dir = PathBuf::from(req_flag(args, "--data-dir")?);
+    let identity = SpecIdentity::parse_hex(
+        &req_flag(args, "--spec-id")?,
+        &req_flag(args, "--contract-id")?,
+        &req_flag(args, "--abi-id")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let peers = all_flags(args, "--peer")?
+        .iter()
+        .map(|raw| parse_peer_addr(raw))
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let layout = DataDirLayout::open(data_dir).map_err(|e| e.to_string())?;
+    let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).map_err(|e| e.to_string())?;
+    let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf()).map_err(|e| e.to_string())?;
+    let slot_dir = opt_flag(args, "--slot-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| layout.root_dir().join("spec_slots"));
+    let (verify_mode, verifier) = build_cli_verifier(args, layout.root_dir().join(".staging"))?;
+    let slots = AtomicFsSlotTable::new(slot_dir).map_err(|e| e.to_string())?;
+    let mut resolver = SpecResolver::new(verifier, slots);
+
+    let live = if peers.is_empty() {
+        None
+    } else {
+        Some(
+            IrohRemoteClient::bind_loopback(peers)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let request = SpecResolutionRequest::new(identity.clone());
+    let resolution = {
+        let mut sources = vec![SpecCandidateSource::new(
+            CandidateSource::LocalDiskStore,
+            &blobs,
+            &docs,
+        )];
+        if let Some(client) = live.as_ref() {
+            sources.push(SpecCandidateSource::new(
+                CandidateSource::LiveIrohPeer,
+                client,
+                client,
+            ));
+        }
+        resolver.resolve(&request, &sources)
+    };
+    if let Some(client) = live {
+        client.close().await;
+    }
+    let outcome = resolution.map_err(|e| e.to_string())?;
+    if let Some(io_err) = resolver.slots().last_io_error() {
+        return Err(format!("atomic spec slot install failed: {io_err}"));
+    }
+
+    let abi_id = identity.abi_id();
+    let reports: Vec<serde_json::Value> = outcome
+        .reports
+        .iter()
+        .map(|r| {
+            let mut v = spec_decision_json(&r.decision);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("source".to_string(), serde_json::json!(r.source.label()));
+                obj.insert("doc_key".to_string(), serde_json::json!(r.doc_key));
+            }
+            v
+        })
+        .collect();
+    let resolved = outcome.resolved.as_ref().map(|s| {
+        serde_json::json!({
+            "artifact_blake3": s.artifact_blake3.to_hex(),
+            "bundle_blake3": s.bundle_blake3.to_hex(),
+            "proven_step_bound_at_min": s.rank.proven_step_bound_at_min(),
+            "proven_stack_bytes": s.rank.proven_stack_bytes(),
+            "caller_binding_digest": s.caller_binding_digest.to_hex(),
+            "artifact_path": resolver.slots().artifact_path(abi_id).display().to_string(),
+            "receipt_path": resolver.slots().receipt_path(abi_id).display().to_string()
+        })
+    });
+    let out = serde_json::json!({
+        "status": if outcome.resolved.is_some() { "resolved" } else { "unresolved" },
+        "verify_mode": verify_mode.as_str(),
+        "spec_id": identity.spec_id().to_hex(),
+        "contract_id": identity.contract_id().to_hex(),
+        "abi_id": abi_id.to_hex(),
+        "caller_binding_digest": identity.caller_binding_digest().to_hex(),
+        "candidates_seen": outcome.candidates_seen,
+        "installed_or_swapped": outcome.installed_or_swapped,
+        "retained_current": outcome.retained_current,
+        "rejected": outcome.rejected,
+        "quarantined_bundles": resolver.quarantined_count(),
+        "zero_caller_hash_churn": outcome.zero_caller_hash_churn,
+        "resolved": resolved,
+        "reports": reports
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    if outcome.resolved.is_none() {
+        return Err("no verified implementation resolved for the requested caller identity".to_string());
+    }
+    Ok(())
+}
+
 async fn cmd_watch_sync(args: &[String]) -> Result<(), String> {
     let abi_id = AbiId::parse_hex(&req_flag(args, "--abi-id")?).map_err(|e| e.to_string())?;
     let peer_raw = opt_flag(args, "--peer")
@@ -1515,6 +1678,7 @@ async fn main() {
         "bao-encode" => cmd_bao_encode(rest),
         "bao-verify" => cmd_bao_verify(rest),
         "foundry-run" => cmd_foundry_run(rest),
+        "resolve-spec" => cmd_resolve_spec(rest).await,
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
