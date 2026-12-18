@@ -3,7 +3,7 @@
 //! pre-checked for inline contracts & boundary counterexamples and immediately
 //! verified through the TCB `noble-ssa-ast` parser (`ssa_blake3`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noble_ssa_ast::{parse_store_world_ssa, Blake3Hex};
 
@@ -88,6 +88,7 @@ fn resolve_binary_scalar_type(
     }
 }
 
+#[derive(Clone)]
 struct VarInfo {
     ssa_name: String,
     ty: RustType,
@@ -128,6 +129,7 @@ fn body_needs_early_return_lowering(stmts: &[RustStmt]) -> bool {
 struct Lowerer {
     lines: Vec<String>,
     vars: BTreeMap<String, VarInfo>,
+    used_ssa_names: BTreeSet<String>,
     next_tmp: usize,
     indent: usize,
     loop_depth: usize,
@@ -142,6 +144,7 @@ impl Lowerer {
         Self {
             lines: Vec::new(),
             vars: BTreeMap::new(),
+            used_ssa_names: BTreeSet::new(),
             next_tmp: 0,
             indent: 0,
             loop_depth: 0,
@@ -149,6 +152,21 @@ impl Lowerer {
             ret_flag_ssa: String::new(),
             ret_val_ssa: String::new(),
             ret_zero_ssa: String::new(),
+        }
+    }
+
+    fn alloc_var_ssa(&mut self, name: &str) -> String {
+        let base = format!("%{name}");
+        if self.used_ssa_names.insert(base.clone()) {
+            return base;
+        }
+        let mut idx: usize = 1;
+        loop {
+            let cand = format!("%{name}_s{idx}");
+            if self.used_ssa_names.insert(cand.clone()) {
+                return cand;
+            }
+            idx = idx.saturating_add(1);
         }
     }
 
@@ -663,20 +681,11 @@ impl Lowerer {
                         (None, inferred) => inferred.default_concrete(),
                     };
                     let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
-                    let ssa_name = format!("%{name}");
+                    let ssa_name = self.alloc_var_ssa(name);
                     if *mutable {
                         self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
                     } else {
                         self.emit(format!("{ssa_name} = copy {val_ssa}"));
-                    }
-                    if self.vars.contains_key(name) && !is_top_level {
-                        return Err(TranspileError::with_span(
-                            "E_R2N_SHADOW",
-                            *span,
-                            format!(
-                                "variable `{name}` shadows an outer variable; use assignment or distinct name"
-                            ),
-                        ));
                     }
                     self.vars.insert(
                         name.clone(),
@@ -826,9 +835,9 @@ impl Lowerer {
                     let (cond_ssa, _) = self.lower_expr(cond)?;
                     self.emit(format!("if {cond_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
-                    let saved_vars: Vec<String> = self.vars.keys().cloned().collect();
+                    let saved_vars = self.vars.clone();
                     let _ = self.lower_stmts(then_body, false)?;
-                    self.vars.retain(|k, _| saved_vars.contains(k));
+                    self.vars = saved_vars.clone();
                     self.indent = self.indent.saturating_sub(1);
                     if else_body.is_empty() {
                         self.emit("}");
@@ -836,7 +845,7 @@ impl Lowerer {
                         self.emit("} else {");
                         self.indent = self.indent.saturating_add(1);
                         let _ = self.lower_stmts(else_body, false)?;
-                        self.vars.retain(|k, _| saved_vars.contains(k));
+                        self.vars = saved_vars;
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
                     }
@@ -858,14 +867,7 @@ impl Lowerer {
                         (None, ExprType::Concrete(et)) => et,
                         (None, ExprType::UntypedInt) => RustType::U64,
                     };
-                    let iter_ssa = format!("%{iter}");
-                    if self.vars.contains_key(iter) {
-                        return Err(TranspileError::with_span(
-                            "E_R2N_SHADOW",
-                            *span,
-                            format!("loop variable `{iter}` shadows an existing variable"),
-                        ));
-                    }
+                    let iter_ssa = self.alloc_var_ssa(iter);
                     let is_signed_bound = resolved_iter_ty.is_signed();
                     if is_signed_bound {
                         // Guard signed loops (`for (int64_t i = 0; i < n; i++)`) with `n > 0`
@@ -879,7 +881,7 @@ impl Lowerer {
                     self.emit(format!("for {iter_ssa} in 0..{end_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
                     self.loop_depth = self.loop_depth.saturating_add(1);
-                    let saved_vars: Vec<String> = self.vars.keys().cloned().collect();
+                    let saved_vars = self.vars.clone();
                     self.vars.insert(
                         iter.clone(),
                         VarInfo {
@@ -889,7 +891,7 @@ impl Lowerer {
                         },
                     );
                     let _ = self.lower_stmts(body, false)?;
-                    self.vars.retain(|k, _| saved_vars.contains(k));
+                    self.vars = saved_vars;
                     self.loop_depth = self.loop_depth.saturating_sub(1);
                     self.indent = self.indent.saturating_sub(1);
                     self.emit("}");
@@ -964,9 +966,9 @@ impl Lowerer {
                     self.emit(format!("{not_ret} = i64.eq {rf}, {rz}"));
                     self.emit(format!("if {not_ret} {{"));
                     self.indent = self.indent.saturating_add(1);
-                    let saved_vars: Vec<String> = self.vars.keys().cloned().collect();
+                    let saved_vars = self.vars.clone();
                     let _ = self.lower_stmts(remaining, false)?;
-                    self.vars.retain(|k, _| saved_vars.contains(k));
+                    self.vars = saved_vars;
                     self.indent = self.indent.saturating_sub(1);
                     self.emit("}");
                     break;
@@ -1010,6 +1012,7 @@ impl Lowerer {
         let mut param_sigs = Vec::with_capacity(func.params.len());
         for p in &func.params {
             let ssa_name = format!("%{}", p.name);
+            self.used_ssa_names.insert(ssa_name.clone());
             let sig = if p.ty.is_buf() {
                 format!("buf.u8 {ssa_name}")
             } else {

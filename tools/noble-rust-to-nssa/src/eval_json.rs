@@ -696,4 +696,58 @@ pub fn leaky_expr(a: u64, sec: u64) -> i64 {
         assert!(!r_leaky.ok);
         assert_eq!(r_leaky.error_code.as_deref(), Some("E_R2N_CT_SECRET_BRANCH"));
     }
+
+    #[test]
+    fn eval_json_supports_lexical_shadowing_in_blocks_and_loops() {
+        let src = r#"
+/// @pre arg_bounds 0 0 8
+pub fn shadow_kernel(n: u64) -> i64 {
+    if n > 8u64 {
+        return -1i64;
+    }
+    let x: u64 = 100u64;
+    let mut sum: u64 = 0u64;
+    let mut j: u64 = 7u64;
+    for j in 0..n {
+        let x: u64 = j.wrapping_add(1u64);
+        let x: u64 = x.wrapping_mul(2u64);
+        sum = sum.wrapping_add(x);
+    }
+    if n > 0u64 {
+        let x: u64 = 500u64;
+        sum = sum.wrapping_add(x);
+    }
+    // Outer `x` (100) and outer `j` (7) must remain intact after shadowed scopes exit!
+    let total: u64 = sum.wrapping_add(x).wrapping_add(j);
+    return total as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("shadow_kernel".to_string()),
+            require_ct: false,
+            require_pre_count: 1,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![
+                // n=0 -> sum=0, total = 0 + 100 + 7 = 107
+                EvalJsonCase {
+                    args: vec![EvalJsonArg::U64 { u64: 0 }],
+                    expected_ret: 107,
+                    expected_bufs: vec![],
+                },
+                // n=3 -> loop adds 2+4+6=12, if adds 500, total = 512 + 100 + 7 = 619
+                EvalJsonCase {
+                    args: vec![EvalJsonArg::U64 { u64: 3 }],
+                    expected_ret: 619,
+                    expected_bufs: vec![],
+                },
+            ],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "lexical shadowing kernel failed: {resp:?}");
+        assert_eq!(resp.cases_passed, 2);
+    }
 }
