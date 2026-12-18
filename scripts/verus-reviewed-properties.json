@@ -686,6 +686,30 @@
       "sha256": "1ee3e2df1ed9865813f083b305e87d12ece04577ad04d531046e7b31d49bc2a2",
       "source": "crates/noble-pcc-elf-core/src/extent_math.rs"
     },
+    "lib::lean_kernel_arena_core::HASHCONS_EMPTY_SLOT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const HASHCONS_EMPTY_SLOT: u32 = u32::MAX;",
+      "sha256": "64f532c7961d7322759a27c5880c3fabe224d5e42d50962837999c13b81f0148",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::HASHCONS_MAX_PROBES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const HASHCONS_MAX_PROBES: usize = 64;",
+      "sha256": "a5c6a2b0e63d74744a98be3473d145f563f1d7b62013dd2af5de58318238d80e",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::HASHCONS_MIN_TABLE_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const HASHCONS_MIN_TABLE_CAP: usize = 512;",
+      "sha256": "f195acc4b280943f6d5b125ddbbb028083fa980bb7a3ec5c6802934c9b52022d",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
     "lib::lean_kernel_ind_core::PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -6062,6 +6086,21 @@
       "signature": "pub proof fn lemma_instantiate_reduces_bvar_bound( idx: int, offset: int, n: int, bound_before: int, )",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
     },
+    "lib::lean_kernel_arena_core::lemma_open_addr_intern_injective": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(id_a == id_b) <==> spec_expr_key_eq(a, b), spec_open_addr_keys_injective(keys.push(new_key)), spec_open_addr_table_valid( table.update(slot, keys.len() as u32), keys.push(new_key), ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_open_addr_table_valid(table, keys), spec_open_addr_keys_injective(keys), (id_a as int) < keys.len(), (id_b as int) < keys.len(), spec_expr_key_eq(keys[id_a as int], a), spec_expr_key_eq(keys[id_b as int], b), 0 <= slot < table.len(), table[slot] == HASHCONS_EMPTY_SLOT, keys.len() < (HASHCONS_EMPTY_SLOT as int), forall|k: int| #![trigger keys[k]] 0 <= k < keys.len() ==> !spec_expr_key_eq(keys[k], new_key),"
+      ],
+      "sha256": "658c471e02d03853687865a8c5f881bdcb91854777f0b818ec8ec6c45f67b5a2",
+      "signature": "pub proof fn lemma_open_addr_intern_injective( table: Seq<u32>, keys: Seq<ExprShapeKey>, a: ExprShapeKey, b: ExprShapeKey, id_a: u32, id_b: u32, slot: int, new_key: ExprShapeKey, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
     "lib::lean_kernel_arena_core::lemma_skip_instantiate_preserves_all_bvars": {
       "attributes": [],
       "decreases": [],
@@ -6101,6 +6140,58 @@
       "requires": [],
       "sha256": "309f38ba22c393f5612e438af66f3fbc0486385a287dc54914384c76a844ec42",
       "signature": "pub fn memo_key_matches_query( entry: ClosedTermCacheKey, query: ClosedTermCacheKey, query_loose_bvar_range: u32, query_has_fvar: bool, allow_base_overlay: bool, base_env_epoch: u64, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::open_addr_advance_slot": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(next) => table_len > 0 && slot < table_len && next < table_len && (next as int) == spec_open_addr_next_slot(slot as int, table_len as int), None => table_len == 0 || slot >= table_len, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aa420e7176da47a84375f687f7e491f00dd38343d11a64d5d648b5807e87996e",
+      "signature": "pub const fn open_addr_advance_slot(slot: usize, table_len: usize) -> Option<usize>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::open_addr_initial_slot": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(slot) => table_len > 0 && slot < table_len, None => table_len == 0, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f3c94fac660781887483ad1f7d3352d9968f65f3d5e2e1a65ec5f1efcfc47030",
+      "signature": "pub const fn open_addr_initial_slot(hash: u64, table_len: usize) -> Option<usize>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::open_addr_probe_slot": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_open_addr_table_valid(table@, keys@), spec_open_addr_keys_injective(keys@), start_slot < table@.len(), ensures match res { OpenAddrProbeOutcome::Hit { expr_id } => (expr_id as int) < keys@.len() && spec_expr_key_eq(keys@[expr_id as int], key) && (forall|other: int| #![trigger keys@[other]] 0 <= other < keys@.len() && other != (expr_id as int) ==> !spec_expr_key_eq(keys@[other], key)), OpenAddrProbeOutcome::Empty { slot } => slot < table@.len() && table@[slot as int] == HASHCONS_EMPTY_SLOT, OpenAddrProbeOutcome::ProbeCapExceeded => spec_open_addr_no_match_before( table@, keys@, start_slot as int, if max_probes <= table@.len() { max_probes as int } else { table@.len() as int }, key, ), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e783920abf0101fe89e03ede4d9fa5d964f9af73306d13c9cf2e519238ff6ce3",
+      "signature": "pub fn open_addr_probe_slot( table: &[u32], keys: &[ExprShapeKey], start_slot: usize, max_probes: usize, key: ExprShapeKey, ) -> OpenAddrProbeOutcome",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::open_addr_should_grow": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (table_len == 0 || node_len >= table_len / 2), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8823fbeee4b192add68b5b894785e09efde7d14c735a3c68b9b684ddf2ae9aa8",
+      "signature": "pub const fn open_addr_should_grow(node_len: usize, table_len: usize) -> bool",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
     },
     "lib::lean_kernel_arena_core::resolve_layered_expr_slot": {
@@ -13782,6 +13873,36 @@
       "attributes": [],
       "definition": "pub open spec fn spec_memo_key_transparent_match( entry: ClosedTermCacheKey, query: ClosedTermCacheKey, query_loose_bvar_range: u32, query_has_fvar: bool, allow_base_overlay: bool, base_env_epoch: u64, ) -> bool { spec_is_closed_expr(query_loose_bvar_range, query_has_fvar) && entry.expr_id == query.expr_id && entry.kind == query.kind && entry.univ_context_hash == query.univ_context_hash && (entry.env_epoch == query.env_epoch || (allow_base_overlay && entry.env_epoch == base_env_epoch)) }",
       "sha256": "7734294f752e586ffb1dc0f2958f73ecf8e86d2286941cd3ebdca580f36e8784",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_open_addr_keys_injective": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_open_addr_keys_injective(keys: Seq<ExprShapeKey>) -> bool { forall|i: int, j: int| #![trigger keys[i], keys[j]] 0 <= i < j < keys.len() ==> !spec_expr_key_eq(keys[i], keys[j]) }",
+      "sha256": "c50c4563ca00dbe9d46bd3dd1c2d96ebd01b8aa6affb8054255c4fecd567ac48",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_open_addr_next_slot": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_open_addr_next_slot(slot: int, table_len: int) -> int { if slot + 1 < table_len { slot + 1 } else { 0 } }",
+      "sha256": "e27ae49e15faa8b614644a6ca11c0443cc161dd64539200fd48818adef9e5a76",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_open_addr_no_match_before": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_open_addr_no_match_before( table: Seq<u32>, keys: Seq<ExprShapeKey>, start_slot: int, steps: int, key: ExprShapeKey, ) -> bool { forall|p: int| #![trigger spec_open_addr_slot_at(start_slot, p, table.len() as int)] 0 <= p < steps ==> { let s = spec_open_addr_slot_at(start_slot, p, table.len() as int); table[s] != HASHCONS_EMPTY_SLOT && !spec_expr_key_eq(keys[table[s] as int], key) } }",
+      "sha256": "ed92db498a91d89e1a4ead1a639d95324f7d78e4af8c150e863d371b17c7ff03",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_open_addr_slot_at": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_open_addr_slot_at(start_slot: int, step: int, table_len: int) -> int { if start_slot + step < table_len { start_slot + step } else { start_slot + step - table_len } }",
+      "sha256": "3de0de69a71fe7a9190081c113dfc819105ac1e2d7614138a3521131bd1a0fb1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_open_addr_table_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_open_addr_table_valid(table: Seq<u32>, keys: Seq<ExprShapeKey>) -> bool { table.len() > 0 && keys.len() <= (HASHCONS_EMPTY_SLOT as int) && (forall|s: int| #![trigger table[s]] 0 <= s < table.len() && table[s] != HASHCONS_EMPTY_SLOT ==> (table[s] as int) < keys.len()) }",
+      "sha256": "953d80281faec0c35fec34416ab7e68463e6c5be7f828381b72a86618c5a42b9",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
     },
     "lib::lean_kernel_ind_core::driver::spec_apply_delta_overlay": {

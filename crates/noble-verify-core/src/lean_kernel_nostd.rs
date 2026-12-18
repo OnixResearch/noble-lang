@@ -33,9 +33,10 @@ use noble_pcc_elf_core::dag_scc_core::{is_valid_struct_proj_target, validate_quo
 use noble_pcc_elf_core::lean_kernel_arena_core::{
     can_skip_abstract_fvar, can_skip_instantiate, check_arena_alloc_capacity,
     checked_next_binder_offset, classify_instantiate_rev_bvar, compute_expr_meta,
-    is_expr_closed_for_memo, resolve_layered_expr_slot, shift_bvar_up_for_abstract,
-    ArenaCoreError, ArenaSlotLocation, ClosedTermCacheKey, ExprMeta, ExprNodeKind, MemoCacheKind,
-    SubstBVarAction,
+    is_expr_closed_for_memo, open_addr_advance_slot, open_addr_initial_slot, open_addr_should_grow,
+    resolve_layered_expr_slot, shift_bvar_up_for_abstract, ArenaCoreError, ArenaSlotLocation,
+    ClosedTermCacheKey, ExprMeta, ExprNodeKind, MemoCacheKind, SubstBVarAction,
+    HASHCONS_EMPTY_SLOT, HASHCONS_MAX_PROBES, HASHCONS_MIN_TABLE_CAP,
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
     check_decl_driver, check_driver_depth_and_step, decide_memo_insert, decide_memo_lookup,
@@ -66,6 +67,7 @@ use noble_pcc_elf_core::lean_kernel_whnf_core::{
     guard_k_like_reduction, guard_nat_lit_expand, guard_proj_reduction, guard_quot_reduction,
     guard_struct_eta_def_eq, guard_struct_eta_expand, validate_iota_ctor_args, CoreNatBuiltinOp,
     CoreQuotKind, CoreReducibilityHint, NatBuiltinOutcome, QuotReductionLayout, RecReductionLayout,
+    WhnfCoreError,
 };
 
 use crate::binary_delta_export::{
@@ -184,6 +186,167 @@ impl KernelCheckLimits {
             max_decls: 50_000,
         }
     }
+}
+
+/// Closed evaluation mode for [`crate::ports::NoStdLeanKernel`] and
+/// [`check_export_dag_kernel_with_mode`].
+///
+/// - [`KernelEvalMode::Standard`]: default production evaluation with Verus-verified closed-term
+///   WHNF/type memos, `ExprMeta` de Bruijn fast-skips, pinned `Nat.*` u128 arithmetic fast-path,
+///   multi-arg batch β-reduction, and lazy-δ identical-head short-circuits.
+/// - [`KernelEvalMode::PlainWayNoMemo`]: optimization-off differential oracle mode (`plain-way`
+///   `--no-memo --no-fastpath`) disabling ALL closed-term memos, metadata fast-skips, pinned
+///   `Nat.*` u128 shortcuts, batch β-reduction, and lazy-δ reducible-head short-circuits so CI
+///   can assert 100% verdict & error-code parity between optimized and plain evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelEvalMode {
+    Standard,
+    PlainWayNoMemo,
+}
+
+impl KernelEvalMode {
+    pub const fn uses_memos_and_fastpaths(self) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::PlainWayNoMemo => false,
+        }
+    }
+}
+
+/// Closed enum recording which conversion site triggered a δ-unfolding event (diagnostic
+/// telemetry only; MUST NEVER affect kernel accept/reject verdicts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaUnfoldContext {
+    /// Full WHNF loop (`KernelChecker::whnf`).
+    Whnf,
+    /// Lazy-δ left-hand side unfolding inside `is_def_eq_core`.
+    DefEqLeft,
+    /// Lazy-δ right-hand side unfolding inside `is_def_eq_core`.
+    DefEqRight,
+}
+
+/// Single recorded δ-unfolding telemetry event emitted by [`RecordingUnfoldObserver`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaUnfoldEvent {
+    pub decl_name: String,
+    pub context: DeltaUnfoldContext,
+}
+
+/// Zero-cost monomorphized observer trait for [`guard_delta_unfold_observed`] and
+/// `NoStdLeanKernel`.
+///
+/// Production `#![no_std]` callers use the zero-sized [`NoOpUnfoldObserver`] (`IS_NOOP = true`),
+/// allowing LLVM to dead-code-eliminate declaration name formatting and telemetry calls completely
+/// (0 bytes RAM, 0 runtime overhead).
+pub trait UnfoldObserver {
+    /// Compile-time flag indicating a no-op observer so callers can skip formatting display names.
+    const IS_NOOP: bool = false;
+
+    /// Invoked ONLY when the Verus-verified `guard_delta_unfold` authorizes unfolding a `Def`.
+    fn on_delta_unfold(&mut self, decl_name: &str, context: DeltaUnfoldContext);
+}
+
+impl<O: UnfoldObserver> UnfoldObserver for &mut O {
+    const IS_NOOP: bool = O::IS_NOOP;
+
+    #[inline]
+    fn on_delta_unfold(&mut self, decl_name: &str, context: DeltaUnfoldContext) {
+        (**self).on_delta_unfold(decl_name, context);
+    }
+}
+
+/// Zero-sized production [`UnfoldObserver`] paying ZERO runtime and ZERO RAM cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoOpUnfoldObserver;
+
+impl UnfoldObserver for NoOpUnfoldObserver {
+    const IS_NOOP: bool = true;
+
+    #[inline(always)]
+    fn on_delta_unfold(&mut self, _decl_name: &str, _context: DeltaUnfoldContext) {}
+}
+
+/// Bounded diagnostic [`UnfoldObserver`] recording up to `max_events` δ-unfold events without
+/// unbounded heap growth (counting overflow events in `dropped_events`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingUnfoldObserver {
+    events: Vec<DeltaUnfoldEvent>,
+    max_events: usize,
+    total_unfolds: u64,
+    dropped_events: u64,
+}
+
+impl RecordingUnfoldObserver {
+    pub fn with_capacity_limit(max_events: usize) -> Self {
+        Self {
+            events: Vec::new(),
+            max_events,
+            total_unfolds: 0,
+            dropped_events: 0,
+        }
+    }
+
+    pub fn events(&self) -> &[DeltaUnfoldEvent] {
+        &self.events
+    }
+
+    pub const fn max_events(&self) -> usize {
+        self.max_events
+    }
+
+    pub const fn total_unfolds(&self) -> u64 {
+        self.total_unfolds
+    }
+
+    pub const fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    pub fn unfolded_decl_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for ev in &self.events {
+            names.insert(ev.decl_name.clone());
+        }
+        names
+    }
+}
+
+impl UnfoldObserver for RecordingUnfoldObserver {
+    const IS_NOOP: bool = false;
+
+    fn on_delta_unfold(&mut self, decl_name: &str, context: DeltaUnfoldContext) {
+        self.total_unfolds = self.total_unfolds.saturating_add(1);
+        if self.events.len() < self.max_events {
+            self.events.push(DeltaUnfoldEvent {
+                decl_name: decl_name.to_string(),
+                context,
+            });
+        } else {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+    }
+}
+
+/// Parameterized `guard_delta_unfold` wrapper invoking `observer.on_delta_unfold` strictly AFTER
+/// the Verus-verified `guard_delta_unfold` authorizes unfolding.
+///
+/// For `O = NoOpUnfoldObserver`, this compiles away to the bare Verus `guard_delta_unfold` call
+/// with zero runtime or memory overhead.
+#[inline]
+pub fn guard_delta_unfold_observed<O: UnfoldObserver>(
+    observer: &mut O,
+    decl_name: &str,
+    context: DeltaUnfoldContext,
+    is_def_kind: bool,
+    has_value: bool,
+    expected_lps: usize,
+    actual_us: usize,
+) -> Result<bool, WhnfCoreError> {
+    let should_unfold = guard_delta_unfold(is_def_kind, has_value, expected_lps, actual_us)?;
+    if should_unfold && !O::IS_NOOP {
+        observer.on_delta_unfold(decl_name, context);
+    }
+    Ok(should_unfold)
 }
 
 /// Fail-closed error returned by [`check_export_dag_kernel`].
@@ -669,6 +832,290 @@ enum KExpr {
     },
 }
 
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn mix_u64(state: u64, v: u64) -> u64 {
+    splitmix64(state ^ splitmix64(v))
+}
+
+/// Deterministic `#![no_std]` structural hash for `KExpr` slot selection.
+///
+/// NOTE: Used ONLY to select the initial open-addressing probe slot. Every probe hit performs a
+/// MANDATORY full structural `==` comparison against `nodes[idx].expr` (NEVER hash-only).
+fn hash_kexpr(expr: &KExpr) -> u64 {
+    match expr {
+        KExpr::BVar(idx) => mix_u64(0x101, u64::from(*idx)),
+        KExpr::FVar(id) => mix_u64(0x202, u64::from(*id)),
+        KExpr::Sort(lvl) => mix_u64(0x303, u64::from(lvl.0)),
+        KExpr::Const { name, us } => {
+            let mut h = mix_u64(0x404, u64::from(*name));
+            h = mix_u64(h, us.len() as u64);
+            for u in us {
+                h = mix_u64(h, u64::from(u.0));
+            }
+            h
+        }
+        KExpr::App(f, a) => {
+            let h = mix_u64(0x505, u64::from(f.0));
+            mix_u64(h, u64::from(a.0))
+        }
+        KExpr::Lam { name, ty, body } => {
+            let h = mix_u64(0x606, u64::from(*name));
+            let h = mix_u64(h, u64::from(ty.0));
+            mix_u64(h, u64::from(body.0))
+        }
+        KExpr::ForallE { name, ty, body } => {
+            let h = mix_u64(0x707, u64::from(*name));
+            let h = mix_u64(h, u64::from(ty.0));
+            mix_u64(h, u64::from(body.0))
+        }
+        KExpr::LetE {
+            name,
+            ty,
+            val,
+            body,
+        } => {
+            let h = mix_u64(0x808, u64::from(*name));
+            let h = mix_u64(h, u64::from(ty.0));
+            let h = mix_u64(h, u64::from(val.0));
+            mix_u64(h, u64::from(body.0))
+        }
+        KExpr::Lit(KLiteral::Nat(s)) => {
+            let mut h = mix_u64(0x909, s.len() as u64);
+            for &b in s.as_bytes() {
+                h = h.wrapping_mul(0x1000_0000_01b3) ^ u64::from(b);
+            }
+            splitmix64(h)
+        }
+        KExpr::Lit(KLiteral::Str(s)) => {
+            let mut h = mix_u64(0xa0a, s.len() as u64);
+            for &b in s.as_bytes() {
+                h = h.wrapping_mul(0x1000_0000_01b3) ^ u64::from(b);
+            }
+            splitmix64(h)
+        }
+        KExpr::Proj {
+            type_name,
+            idx,
+            struct_expr,
+        } => {
+            let h = mix_u64(0xb0b, u64::from(*type_name));
+            let h = mix_u64(h, *idx);
+            mix_u64(h, u64::from(struct_expr.0))
+        }
+    }
+}
+
+/// Safe `#![no_std]` bounded-capacity open-addressing hash-consing index over `Vec<KExprNode>`.
+///
+/// Enforces:
+/// - Mandatory full structural `==` comparison on every probe hit (NEVER hash-only).
+/// - Fixed linear-probing cap (`HASHCONS_MAX_PROBES`, fail-closed `E_KERNEL_ALLOC_EXCEEDED`).
+/// - Zero `unsafe`, zero `#[allow]`.
+struct KExprHashIndex {
+    slots: Vec<u32>,
+    max_probes: usize,
+}
+
+impl KExprHashIndex {
+    fn new(initial_cap: usize) -> Self {
+        let cap = if initial_cap == 0 {
+            0
+        } else {
+            initial_cap
+                .max(HASHCONS_MIN_TABLE_CAP)
+                .checked_next_power_of_two()
+                .unwrap_or(HASHCONS_MIN_TABLE_CAP)
+        };
+        Self {
+            slots: vec![HASHCONS_EMPTY_SLOT; cap],
+            max_probes: HASHCONS_MAX_PROBES,
+        }
+    }
+
+    fn lookup_with_hash(
+        &self,
+        nodes: &[KExprNode],
+        base_len: usize,
+        expr: &KExpr,
+        hash: u64,
+    ) -> Result<Option<KExprId>, NoStdKernelError> {
+        let table_len = self.slots.len();
+        let Some(mut slot) = open_addr_initial_slot(hash, table_len) else {
+            return Ok(None);
+        };
+        let limit = self.max_probes.min(table_len);
+        for _ in 0..limit {
+            let entry = self.slots[slot];
+            if entry == HASHCONS_EMPTY_SLOT {
+                return Ok(None);
+            }
+            let local_idx = entry as usize;
+            if local_idx >= nodes.len() {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena hash index out-of-bounds slot",
+                ));
+            }
+            // Mandatory full structural equality comparison (NEVER hash-only!).
+            if nodes[local_idx].expr == *expr {
+                let global_id = base_len.checked_add(local_idx).ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "KExprArena global expression ID overflow",
+                    )
+                })?;
+                if global_id >= (HASHCONS_EMPTY_SLOT as usize) {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "KExprArena global expression ID collided with empty-slot sentinel",
+                    ));
+                }
+                return Ok(Some(KExprId(global_id as u32)));
+            }
+            slot = open_addr_advance_slot(slot, table_len).ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena open-addressing slot advance overflow",
+                )
+            })?;
+        }
+        Err(NoStdKernelError::new(
+            E_KERNEL_ALLOC_EXCEEDED,
+            format!(
+                "KExprArena hash-consing probe cap exceeded ({})",
+                self.max_probes
+            ),
+        ))
+    }
+
+    fn grow_and_rehash(
+        &mut self,
+        nodes: &[KExprNode],
+        max_nodes: usize,
+    ) -> Result<(), NoStdKernelError> {
+        let max_table_cap = max_nodes
+            .saturating_mul(2)
+            .max(HASHCONS_MIN_TABLE_CAP)
+            .checked_next_power_of_two()
+            .ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena hash table capacity overflow",
+                )
+            })?;
+        let next_cap = if self.slots.is_empty() {
+            HASHCONS_MIN_TABLE_CAP.min(max_table_cap)
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "KExprArena hash table growth overflow",
+                    )
+                })?
+                .min(max_table_cap)
+        };
+        if next_cap <= self.slots.len() || nodes.len() >= next_cap {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_ALLOC_EXCEEDED,
+                format!(
+                    "KExprArena hash table reached bounded capacity ({})",
+                    self.slots.len()
+                ),
+            ));
+        }
+        let mut new_slots = vec![HASHCONS_EMPTY_SLOT; next_cap];
+        let limit = self.max_probes.min(next_cap);
+        for (idx, node) in nodes.iter().enumerate() {
+            if idx >= (HASHCONS_EMPTY_SLOT as usize) {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena local index collided with empty-slot sentinel",
+                ));
+            }
+            let h = hash_kexpr(&node.expr);
+            let mut slot = open_addr_initial_slot(h, next_cap).ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena empty rehash table",
+                )
+            })?;
+            let mut placed = false;
+            for _ in 0..limit {
+                if new_slots[slot] == HASHCONS_EMPTY_SLOT {
+                    new_slots[slot] = idx as u32;
+                    placed = true;
+                    break;
+                }
+                slot = open_addr_advance_slot(slot, next_cap).ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "KExprArena rehash slot advance failed",
+                    )
+                })?;
+            }
+            if !placed {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    format!(
+                        "KExprArena hash-consing probe cap exceeded during rehash ({})",
+                        self.max_probes
+                    ),
+                ));
+            }
+        }
+        self.slots = new_slots;
+        Ok(())
+    }
+
+    fn reserve_empty_slot_with_hash(
+        &mut self,
+        nodes: &[KExprNode],
+        hash: u64,
+        max_nodes: usize,
+    ) -> Result<usize, NoStdKernelError> {
+        if open_addr_should_grow(nodes.len(), self.slots.len()) {
+            self.grow_and_rehash(nodes, max_nodes)?;
+        }
+        let table_len = self.slots.len();
+        let mut slot = open_addr_initial_slot(hash, table_len).ok_or_else(|| {
+            NoStdKernelError::new(
+                E_KERNEL_ALLOC_EXCEEDED,
+                "KExprArena hash table uninitialized",
+            )
+        })?;
+        let limit = self.max_probes.min(table_len);
+        for _ in 0..limit {
+            if self.slots[slot] == HASHCONS_EMPTY_SLOT {
+                return Ok(slot);
+            }
+            slot = open_addr_advance_slot(slot, table_len).ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "KExprArena open-addressing slot advance overflow",
+                )
+            })?;
+        }
+        Err(NoStdKernelError::new(
+            E_KERNEL_ALLOC_EXCEEDED,
+            format!(
+                "KExprArena hash-consing probe cap exceeded on insert ({})",
+                self.max_probes
+            ),
+        ))
+    }
+}
+
 struct KExprNode {
     expr: KExpr,
     loose_bvar_range: u32,
@@ -677,13 +1124,13 @@ struct KExprNode {
 
 struct FrozenExprArena {
     nodes: Vec<KExprNode>,
-    intern: BTreeMap<KExpr, KExprId>,
+    intern: KExprHashIndex,
 }
 
 struct KExprArena<'base> {
     base: Option<&'base FrozenExprArena>,
     nodes: Vec<KExprNode>,
-    intern: BTreeMap<KExpr, KExprId>,
+    intern: KExprHashIndex,
     max_nodes: usize,
 }
 
@@ -692,7 +1139,7 @@ impl<'base> KExprArena<'base> {
         Self {
             base: None,
             nodes: Vec::with_capacity(256),
-            intern: BTreeMap::new(),
+            intern: KExprHashIndex::new(HASHCONS_MIN_TABLE_CAP),
             max_nodes,
         }
     }
@@ -701,7 +1148,7 @@ impl<'base> KExprArena<'base> {
         Self {
             base: Some(base),
             nodes: Vec::with_capacity(128),
-            intern: BTreeMap::new(),
+            intern: KExprHashIndex::new(HASHCONS_MIN_TABLE_CAP),
             max_nodes: max_delta_nodes,
         }
     }
@@ -761,16 +1208,25 @@ impl<'base> KExprArena<'base> {
     }
 
     fn alloc(&mut self, expr: KExpr) -> Result<KExprId, NoStdKernelError> {
+        let hash = hash_kexpr(&expr);
+        self.alloc_with_hash(expr, hash)
+    }
+
+    fn alloc_with_hash(&mut self, expr: KExpr, hash: u64) -> Result<KExprId, NoStdKernelError> {
         if let Some(base) = self.base {
-            if let Some(&existing) = base.intern.get(&expr) {
+            if let Some(existing) = base.intern.lookup_with_hash(&base.nodes, 0, &expr, hash)? {
                 return Ok(existing);
             }
         }
-        if let Some(&existing) = self.intern.get(&expr) {
+        let base_len = self.base_len();
+        if let Some(existing) = self
+            .intern
+            .lookup_with_hash(&self.nodes, base_len, &expr, hash)?
+        {
             return Ok(existing);
         }
-        let id = check_arena_alloc_capacity(self.base_len(), self.nodes.len(), self.max_nodes)
-            .map_err(|err| match err {
+        let id = check_arena_alloc_capacity(base_len, self.nodes.len(), self.max_nodes).map_err(
+            |err| match err {
                 ArenaCoreError::ArenaCapacityExceeded => NoStdKernelError::new(
                     E_KERNEL_ALLOC_EXCEEDED,
                     format!(
@@ -786,7 +1242,14 @@ impl<'base> KExprArena<'base> {
                     E_KERNEL_ALLOC_EXCEEDED,
                     "expression arena id overflow",
                 ),
-            })?;
+            },
+        )?;
+        if id == HASHCONS_EMPTY_SLOT || self.nodes.len() >= (HASHCONS_EMPTY_SLOT as usize) {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_ALLOC_EXCEEDED,
+                "expression arena id collided with empty-slot sentinel",
+            ));
+        }
         let zero_meta = ExprMeta {
             loose_bvar_range: 0,
             has_fvar: false,
@@ -855,14 +1318,18 @@ impl<'base> KExprArena<'base> {
         } = compute_expr_meta(kind, bvar_idx, c1, c2, c3).map_err(|_| {
             NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "expression BVar metadata overflow")
         })?;
-        let kid = KExprId(id);
-        self.intern.insert(expr.clone(), kid);
+        // Reserve open-addressing slot BEFORE mutating `self.nodes` so probe-cap errors are atomic.
+        let slot = self
+            .intern
+            .reserve_empty_slot_with_hash(&self.nodes, hash, self.max_nodes)?;
+        let local_idx = self.nodes.len() as u32;
         self.nodes.push(KExprNode {
             expr,
             loose_bvar_range,
             has_fvar,
         });
-        Ok(kid)
+        self.intern.slots[slot] = local_idx;
+        Ok(KExprId(id))
     }
 
     fn mk_apps(&mut self, mut f: KExprId, args: &[KExprId]) -> Result<KExprId, NoStdKernelError> {
@@ -1751,9 +2218,11 @@ impl DeltaEnvOverlay {
 // 3. Embedded CIC Typechecker Engine
 // ============================================================================
 
-struct KernelChecker<'a> {
+struct KernelChecker<'a, O: UnfoldObserver = NoOpUnfoldObserver> {
     dag: KernelEnvSource<'a>,
     limits: KernelCheckLimits,
+    eval_mode: KernelEvalMode,
+    observer: O,
     steps: u64,
     levels: KLevelArena<'a>,
     exprs: KExprArena<'a>,
@@ -1784,13 +2253,20 @@ struct KernelChecker<'a> {
     base_env_epoch: u64,
 }
 
-impl<'a> KernelChecker<'a> {
-    fn new(dag: &'a ExportDag, limits: KernelCheckLimits) -> Self {
+impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
+    fn new_with_mode_and_observer(
+        dag: &'a ExportDag,
+        limits: KernelCheckLimits,
+        eval_mode: KernelEvalMode,
+        observer: O,
+    ) -> Self {
         let env = KernelEnvSource::FullDag(dag);
         let names = env.names();
         Self {
             dag: env,
             limits,
+            eval_mode,
+            observer,
             steps: 0,
             levels: KLevelArena::new(limits.max_expr_nodes),
             exprs: KExprArena::new(limits.max_expr_nodes),
@@ -1820,10 +2296,12 @@ impl<'a> KernelChecker<'a> {
         }
     }
 
-    fn new_with_delta(
+    fn new_with_delta_mode_and_observer(
         checkpoint: &'a BaseEnvCheckpoint,
         overlay: &'a DeltaEnvOverlay,
         limits: KernelCheckLimits,
+        eval_mode: KernelEvalMode,
+        observer: O,
     ) -> Self {
         let env = KernelEnvSource::DeltaOverlay {
             checkpoint,
@@ -1841,9 +2319,12 @@ impl<'a> KernelChecker<'a> {
         let env_epoch = base_env_epoch
             ^ (overlay.decls.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ 1;
+        let use_base_memos = eval_mode.uses_memos_and_fastpaths();
         Self {
             dag: env,
             limits,
+            eval_mode,
+            observer,
             steps: 0,
             levels: KLevelArena::with_base(&checkpoint.levels, limits.max_expr_nodes),
             exprs: KExprArena::with_base(&checkpoint.exprs, limits.max_expr_nodes),
@@ -1853,9 +2334,21 @@ impl<'a> KernelChecker<'a> {
             export_expr_map: BTreeMap::new(),
             lctx: Vec::with_capacity(64),
             next_fvar: 1,
-            base_checked_type_cache: Some(&checkpoint.checked_type_cache),
-            base_inferred_type_cache: Some(&checkpoint.inferred_type_cache),
-            base_closed_whnf_cache: Some(&checkpoint.closed_whnf_cache),
+            base_checked_type_cache: if use_base_memos {
+                Some(&checkpoint.checked_type_cache)
+            } else {
+                None
+            },
+            base_inferred_type_cache: if use_base_memos {
+                Some(&checkpoint.inferred_type_cache)
+            } else {
+                None
+            },
+            base_closed_whnf_cache: if use_base_memos {
+                Some(&checkpoint.closed_whnf_cache)
+            } else {
+                None
+            },
             checked_type_cache: BTreeMap::new(),
             inferred_type_cache: BTreeMap::new(),
             closed_whnf_cache: BTreeMap::new(),
@@ -1885,6 +2378,9 @@ impl<'a> KernelChecker<'a> {
 
     #[inline]
     fn lookup_closed_memo(&self, e: KExprId, kind: MemoCacheKind) -> Option<KExprId> {
+        if !self.eval_mode.uses_memos_and_fastpaths() {
+            return None;
+        }
         let lbr = self.exprs.loose_bvar_range(e);
         let has_fv = self.exprs.has_fvar(e);
         if !is_expr_closed_for_memo(lbr, has_fv) {
@@ -2421,7 +2917,11 @@ impl<'a> KernelChecker<'a> {
         offset: u32,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) {
+        if self.eval_mode.uses_memos_and_fastpaths() {
+            if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) {
+                return Ok(e);
+            }
+        } else if subst.is_empty() {
             return Ok(e);
         }
         self.check_budget(depth)?;
@@ -2541,11 +3041,13 @@ impl<'a> KernelChecker<'a> {
         offset: u32,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        if can_skip_abstract_fvar(
-            self.exprs.has_fvar(e),
-            self.exprs.loose_bvar_range(e),
-            offset,
-        ) {
+        if self.eval_mode.uses_memos_and_fastpaths()
+            && can_skip_abstract_fvar(
+                self.exprs.has_fvar(e),
+                self.exprs.loose_bvar_range(e),
+                offset,
+            )
+        {
             return Ok(e);
         }
         self.check_budget(depth)?;
@@ -3334,7 +3836,12 @@ impl<'a> KernelChecker<'a> {
                         }
                     );
                     if head_is_lam {
-                        while lam_chain < args.len() {
+                        let max_beta_batch = if self.eval_mode.uses_memos_and_fastpaths() {
+                            args.len()
+                        } else {
+                            args.len().min(1)
+                        };
+                        while lam_chain < max_beta_batch {
                             if let KExpr::Lam {
                                 name: _,
                                 ty: _,
@@ -3430,14 +3937,16 @@ impl<'a> KernelChecker<'a> {
                             }
                         }
                         WhnfStepAction::TryReduceNatBuiltin => {
-                            if let Some((name, _)) = const_head {
-                                if let Some(nat_res) = self.try_reduce_nat_builtin(
-                                    name,
-                                    &args,
-                                    depth.saturating_add(1),
-                                )? {
-                                    e = nat_res;
-                                    continue;
+                            if self.eval_mode.uses_memos_and_fastpaths() {
+                                if let Some((name, _)) = const_head {
+                                    if let Some(nat_res) = self.try_reduce_nat_builtin(
+                                        name,
+                                        &args,
+                                        depth.saturating_add(1),
+                                    )? {
+                                        e = nat_res;
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -3464,6 +3973,7 @@ impl<'a> KernelChecker<'a> {
     fn try_unfold_def(
         &mut self,
         e: KExprId,
+        context: DeltaUnfoldContext,
         depth: usize,
     ) -> Result<Option<KExprId>, NoStdKernelError> {
         let (head, args) = self.exprs.decompose_app(e);
@@ -3473,20 +3983,32 @@ impl<'a> KernelChecker<'a> {
         let Some(decl) = self.dag.get_decl(name) else {
             return Ok(None);
         };
-        let should_unfold = guard_delta_unfold(
-            decl.kind == ExportDeclKind::Def,
-            decl.value_expr.is_some(),
-            decl.level_params.len(),
-            us.len(),
-        )
+        let is_def_kind = decl.kind == ExportDeclKind::Def;
+        let has_value = decl.value_expr.is_some();
+        let expected_lps = decl.level_params.len();
+        let actual_us = us.len();
+        let should_unfold = if O::IS_NOOP {
+            guard_delta_unfold(is_def_kind, has_value, expected_lps, actual_us)
+        } else {
+            let disp = self.dag.names().display(name);
+            guard_delta_unfold_observed(
+                &mut self.observer,
+                &disp,
+                context,
+                is_def_kind,
+                has_value,
+                expected_lps,
+                actual_us,
+            )
+        }
         .map_err(|_| {
             NoStdKernelError::new(
                 E_KERNEL_UNIVERSE_ARITY_MISMATCH,
                 format!(
                     "def `{}` expects {} universe args, got {}",
                     self.dag.names().display(name),
-                    decl.level_params.len(),
-                    us.len()
+                    expected_lps,
+                    actual_us
                 ),
             )
         })?;
@@ -3517,16 +4039,20 @@ impl<'a> KernelChecker<'a> {
         let mut e = orig;
         loop {
             e = self.whnf_core(e, depth.saturating_add(1))?;
-            if let Some(unfolded) = self.try_unfold_def(e, depth.saturating_add(1))? {
+            if let Some(unfolded) =
+                self.try_unfold_def(e, DeltaUnfoldContext::Whnf, depth.saturating_add(1))?
+            {
                 e = unfolded;
                 continue;
             }
             break;
         }
-        if let DriverMemoInsertDecision::CacheExpr(id) =
-            decide_memo_insert(orig_lbr, orig_has_fv, DriverMemoVerdict::VerifiedExpr(e.0))
-        {
-            self.closed_whnf_cache.insert(orig, KExprId(id));
+        if self.eval_mode.uses_memos_and_fastpaths() {
+            if let DriverMemoInsertDecision::CacheExpr(id) =
+                decide_memo_insert(orig_lbr, orig_has_fv, DriverMemoVerdict::VerifiedExpr(e.0))
+            {
+                self.closed_whnf_cache.insert(orig, KExprId(id));
+            }
         }
         Ok(e)
     }
@@ -3982,13 +4508,15 @@ impl<'a> KernelChecker<'a> {
             }
         };
 
-        if let DriverMemoInsertDecision::CacheExpr(id) =
-            decide_memo_insert(e_lbr, e_has_fv, DriverMemoVerdict::VerifiedExpr(result.0))
-        {
-            let cached_id = KExprId(id);
-            self.inferred_type_cache.insert(e, cached_id);
-            if check {
-                self.checked_type_cache.insert(e, cached_id);
+        if self.eval_mode.uses_memos_and_fastpaths() {
+            if let DriverMemoInsertDecision::CacheExpr(id) =
+                decide_memo_insert(e_lbr, e_has_fv, DriverMemoVerdict::VerifiedExpr(result.0))
+            {
+                let cached_id = KExprId(id);
+                self.inferred_type_cache.insert(e, cached_id);
+                if check {
+                    self.checked_type_cache.insert(e, cached_id);
+                }
             }
         }
         Ok(result)
@@ -4358,11 +4886,15 @@ impl<'a> KernelChecker<'a> {
 
             // Lazy delta reduction: try matching identical heads before unfolding,
             // dispatched via Verus `is_def_eq_driver_step(DefEqStepInput::LazyDelta)`.
+            let left_hint = self.def_unfold_hint(t);
+            let right_hint = self.def_unfold_hint(s);
             let (th, targs) = self.exprs.decompose_app(t);
             let (sh, sargs) = self.exprs.decompose_app(s);
             let mut same_const_head_and_arity = false;
             let mut levels_and_args_eq = false;
-            if targs.len() == sargs.len() {
+            let allow_same_head_shortcut =
+                self.eval_mode.uses_memos_and_fastpaths() || left_hint.is_none();
+            if allow_same_head_shortcut && targs.len() == sargs.len() {
                 if let (
                     KExpr::Const { name: n1, us: u1 },
                     KExpr::Const { name: n2, us: u2 },
@@ -4376,8 +4908,6 @@ impl<'a> KernelChecker<'a> {
                 }
             }
 
-            let left_hint = self.def_unfold_hint(t);
-            let right_hint = self.def_unfold_hint(s);
             let (next_budget, delta_action) = is_def_eq_driver_step(
                 self.budget_state(),
                 depth,
@@ -4395,13 +4925,21 @@ impl<'a> KernelChecker<'a> {
             match delta_action {
                 DefEqStepAction::ReturnBool(b) => return Ok(b),
                 DefEqStepAction::UnfoldLeftDelta => {
-                    if let Some(ut) = self.try_unfold_def(t, depth.saturating_add(1))? {
+                    if let Some(ut) = self.try_unfold_def(
+                        t,
+                        DeltaUnfoldContext::DefEqLeft,
+                        depth.saturating_add(1),
+                    )? {
                         t = self.whnf_core(ut, depth.saturating_add(1))?;
                         continue;
                     }
                 }
                 DefEqStepAction::UnfoldRightDelta => {
-                    if let Some(us_e) = self.try_unfold_def(s, depth.saturating_add(1))? {
+                    if let Some(us_e) = self.try_unfold_def(
+                        s,
+                        DeltaUnfoldContext::DefEqRight,
+                        depth.saturating_add(1),
+                    )? {
                         s = self.whnf_core(us_e, depth.saturating_add(1))?;
                         continue;
                     }
@@ -7545,11 +8083,39 @@ fn build_reachable_topo_order_multi(
 }
 
 /// Independently typecheck `target_root` and its entire transitive declaration closure inside
-/// `dag` using the pure `#![no_std]` Lean 4.35 CIC kernel checker.
+/// `dag` using the pure `#![no_std]` Lean 4.35 CIC kernel checker (default `Standard` mode,
+/// zero-cost [`NoOpUnfoldObserver`]).
 pub fn check_export_dag_kernel(
     dag: &ExportDag,
     target_root: &str,
     limits: &KernelCheckLimits,
+) -> Result<NoStdKernelReport, NoStdKernelError> {
+    check_export_dag_kernel_with_mode(dag, target_root, limits, KernelEvalMode::Standard)
+}
+
+/// Independently typecheck `target_root` and its entire transitive declaration closure inside
+/// `dag` under an explicit [`KernelEvalMode`] (`Standard` vs `PlainWayNoMemo`), using the
+/// zero-cost [`NoOpUnfoldObserver`].
+pub fn check_export_dag_kernel_with_mode(
+    dag: &ExportDag,
+    target_root: &str,
+    limits: &KernelCheckLimits,
+    eval_mode: KernelEvalMode,
+) -> Result<NoStdKernelReport, NoStdKernelError> {
+    let mut noop = NoOpUnfoldObserver;
+    check_export_dag_kernel_with_observer(dag, target_root, limits, eval_mode, &mut noop)
+}
+
+/// Independently typecheck `target_root` and its entire transitive declaration closure inside
+/// `dag` under an explicit [`KernelEvalMode`] and parameterized [`UnfoldObserver`].
+///
+/// For `O = NoOpUnfoldObserver`, telemetry compiles away completely (zero runtime/RAM cost).
+pub fn check_export_dag_kernel_with_observer<O: UnfoldObserver>(
+    dag: &ExportDag,
+    target_root: &str,
+    limits: &KernelCheckLimits,
+    eval_mode: KernelEvalMode,
+    observer: &mut O,
 ) -> Result<NoStdKernelReport, NoStdKernelError> {
     let KernelCheckLimits {
         max_steps,
@@ -7579,7 +8145,8 @@ pub fn check_export_dag_kernel(
 
     let topo_blocks = build_reachable_topo_order(dag, root_name, limits)?;
 
-    let mut checker = KernelChecker::new(dag, *limits);
+    let mut checker =
+        KernelChecker::new_with_mode_and_observer(dag, *limits, eval_mode, observer);
     let mut checked_decls: usize = 0;
     let mut checked_theorems: usize = 0;
     let mut checked_defs: usize = 0;
@@ -7859,9 +8426,26 @@ pub fn checkpoint_base_env(
     max_export_bytes: usize,
     limits: &KernelCheckLimits,
 ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
+    checkpoint_base_env_with_mode(
+        base_ndjson,
+        roots,
+        max_export_bytes,
+        limits,
+        KernelEvalMode::Standard,
+    )
+}
+
+/// Parse `base_ndjson` and independently typecheck `roots` under an explicit [`KernelEvalMode`].
+pub fn checkpoint_base_env_with_mode(
+    base_ndjson: &[u8],
+    roots: BaseCheckpointRoots<'_>,
+    max_export_bytes: usize,
+    limits: &KernelCheckLimits,
+    eval_mode: KernelEvalMode,
+) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
     let base_dag = ExportDag::parse_ndjson(base_ndjson, max_export_bytes)
         .map_err(|e| NoStdKernelError::new(e.code, e.message))?;
-    checkpoint_base_dag(base_dag, roots, limits)
+    checkpoint_base_dag_with_mode(base_dag, roots, limits, eval_mode)
 }
 
 /// Independently typecheck every declaration in `roots` inside `base_dag` and freeze the
@@ -7871,6 +8455,16 @@ pub fn checkpoint_base_dag(
     base_dag: ExportDag,
     roots: BaseCheckpointRoots<'_>,
     limits: &KernelCheckLimits,
+) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
+    checkpoint_base_dag_with_mode(base_dag, roots, limits, KernelEvalMode::Standard)
+}
+
+/// Independently typecheck `roots` inside `base_dag` under an explicit [`KernelEvalMode`].
+pub fn checkpoint_base_dag_with_mode(
+    base_dag: ExportDag,
+    roots: BaseCheckpointRoots<'_>,
+    limits: &KernelCheckLimits,
+    eval_mode: KernelEvalMode,
 ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
     validate_limits(limits)?;
 
@@ -7927,7 +8521,12 @@ pub fn checkpoint_base_dag(
         nat_op_pin_ok,
         steps_used,
     ) = {
-        let mut checker = KernelChecker::new(&base_dag, *limits);
+        let mut checker = KernelChecker::new_with_mode_and_observer(
+            &base_dag,
+            *limits,
+            eval_mode,
+            NoOpUnfoldObserver,
+        );
 
         for block in &topo_blocks {
             for &nm in block {
@@ -8118,7 +8717,10 @@ pub fn checkpoint_base_dag(
 }
 
 mod delta_verify;
-pub use delta_verify::{verify_binary_delta_export, verify_delta_against_base_checkpoint};
+pub use delta_verify::{
+    verify_binary_delta_export, verify_binary_delta_export_with_mode,
+    verify_binary_delta_export_with_observer, verify_delta_against_base_checkpoint,
+};
 
 impl crate::ports::NoStdLeanKernel {
     /// Parse `base_ndjson` and independently typecheck `roots` to mint a sealed
@@ -8130,7 +8732,13 @@ impl crate::ports::NoStdLeanKernel {
         max_export_bytes: usize,
         limits: &KernelCheckLimits,
     ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-        checkpoint_base_env(base_ndjson, roots, max_export_bytes, limits)
+        checkpoint_base_env_with_mode(
+            base_ndjson,
+            roots,
+            max_export_bytes,
+            limits,
+            self.eval_mode(),
+        )
     }
 
     /// Independently typecheck `roots` in an already-parsed `ExportDag` to mint a sealed
@@ -8141,7 +8749,7 @@ impl crate::ports::NoStdLeanKernel {
         roots: BaseCheckpointRoots<'_>,
         limits: &KernelCheckLimits,
     ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-        checkpoint_base_dag(base_dag, roots, limits)
+        checkpoint_base_dag_with_mode(base_dag, roots, limits, self.eval_mode())
     }
 
     /// Decode and independently typecheck an `NLD1` binary Merkle-delta export directly on top
@@ -8152,7 +8760,25 @@ impl crate::ports::NoStdLeanKernel {
         delta_bytes: &[u8],
         policy: &DeltaVerifyPolicy,
     ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        verify_binary_delta_export(base_checkpoint, delta_bytes, policy)
+        verify_binary_delta_export_with_mode(base_checkpoint, delta_bytes, policy, self.eval_mode())
+    }
+
+    /// Decode and independently typecheck an `NLD1` binary Merkle-delta export directly on top
+    /// of a pre-verified [`BaseEnvCheckpoint`] with an explicit [`UnfoldObserver`].
+    pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
+        &self,
+        base_checkpoint: &BaseEnvCheckpoint,
+        delta_bytes: &[u8],
+        policy: &DeltaVerifyPolicy,
+        observer: &mut O,
+    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+        verify_binary_delta_export_with_observer(
+            base_checkpoint,
+            delta_bytes,
+            policy,
+            self.eval_mode(),
+            observer,
+        )
     }
 
     /// Alias for [`Self::verify_binary_delta_export`].
@@ -8162,7 +8788,7 @@ impl crate::ports::NoStdLeanKernel {
         delta_bytes: &[u8],
         policy: &DeltaVerifyPolicy,
     ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        verify_delta_against_base_checkpoint(base_checkpoint, delta_bytes, policy)
+        verify_binary_delta_export_with_mode(base_checkpoint, delta_bytes, policy, self.eval_mode())
     }
 }
 
@@ -9272,5 +9898,127 @@ theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
         let err3 = check_export_dag_kernel(&dag3, "BadRecInd.c0", &KernelCheckLimits::default_nostd())
             .expect_err("R2-P1-12: Ctor type referencing own Rec MUST fail closed");
         assert_eq!(err3.code, E_KERNEL_INVALID_CTOR);
+    }
+
+    #[test]
+    fn d6_kexpr_arena_open_addressing_collision_safety_and_probe_cap() {
+        // 1. Forced 64-bit hash collisions MUST NEVER alias distinct KExprs (AnTT C120/R127/R135).
+        let mut arena = KExprArena::new(4096);
+        let forced_hash: u64 = 0xdead_beef_cafe_babe;
+        let mut ids = Vec::new();
+        for i in 0..HASHCONS_MAX_PROBES {
+            let expr = KExpr::BVar(i as u32);
+            let id = arena
+                .alloc_with_hash(expr.clone(), forced_hash)
+                .expect("distinct colliding expr within probe cap must allocate");
+            assert_eq!(*arena.get(id), expr);
+            // Re-interning the exact same expression with the same colliding hash MUST deduplicate.
+            let id_again = arena
+                .alloc_with_hash(expr, forced_hash)
+                .expect("re-interning along collision chain must deduplicate");
+            assert_eq!(id_again, id);
+            ids.push(id);
+        }
+        // All 64 distinct expressions MUST have 64 distinct KExprIds (injectivity!).
+        let unique: BTreeSet<KExprId> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), HASHCONS_MAX_PROBES);
+
+        // 2. The (HASHCONS_MAX_PROBES + 1)-th colliding distinct expression MUST fail closed
+        //    with E_KERNEL_ALLOC_EXCEEDED (O(N^2) DoS guard) AND leave arena length unchanged.
+        let len_before = arena.len();
+        let err = arena
+            .alloc_with_hash(KExpr::BVar(HASHCONS_MAX_PROBES as u32), forced_hash)
+            .expect_err("exceeding HASHCONS_MAX_PROBES on adversarial collision chain MUST fail closed");
+        assert_eq!(err.code, E_KERNEL_ALLOC_EXCEEDED);
+        assert_eq!(arena.len(), len_before);
+
+        // 3. Layered (FrozenExprArena base + delta KExprArena) hash-consing & table growth.
+        let mut base_arena = KExprArena::new(4096);
+        let mut base_ids = Vec::new();
+        for i in 0..600u32 {
+            // Forces table growth & rehash (> 256 nodes in 512-slot table).
+            let id = base_arena
+                .alloc(KExpr::BVar(i))
+                .expect("base alloc across growth");
+            base_ids.push(id);
+        }
+        for i in 0..600u32 {
+            assert_eq!(
+                base_arena.alloc(KExpr::BVar(i)).expect("base dedup"),
+                base_ids[i as usize]
+            );
+        }
+        let frozen = base_arena.freeze();
+        let mut delta_arena = KExprArena::with_base(&frozen, 1024);
+        for i in 0..600u32 {
+            assert_eq!(
+                delta_arena.alloc(KExpr::BVar(i)).expect("delta hits base"),
+                base_ids[i as usize]
+            );
+        }
+        assert_eq!(delta_arena.delta_len(), 0);
+        let fresh = delta_arena
+            .alloc(KExpr::BVar(999))
+            .expect("fresh delta node");
+        assert_eq!(fresh, KExprId(600));
+        assert_eq!(delta_arena.delta_len(), 1);
+        assert_eq!(
+            delta_arena.alloc(KExpr::BVar(999)).expect("delta dedup"),
+            fresh
+        );
+    }
+
+    #[test]
+    fn d9_noop_unfold_observer_is_zero_sized_and_guard_matches() {
+        assert_eq!(core::mem::size_of::<NoOpUnfoldObserver>(), 0);
+        assert!(NoOpUnfoldObserver::IS_NOOP);
+        assert!(!RecordingUnfoldObserver::IS_NOOP);
+
+        let mut noop = NoOpUnfoldObserver;
+        let mut rec = RecordingUnfoldObserver::with_capacity_limit(2);
+
+        // Valid unfold -> Ok(true), recorded only in RecordingUnfoldObserver.
+        assert_eq!(
+            guard_delta_unfold_observed(&mut noop, "Foo.bar", DeltaUnfoldContext::Whnf, true, true, 1, 1),
+            Ok(true)
+        );
+        assert_eq!(
+            guard_delta_unfold_observed(&mut rec, "Foo.bar", DeltaUnfoldContext::Whnf, true, true, 1, 1),
+            Ok(true)
+        );
+        // Non-def -> Ok(false), NOT recorded.
+        assert_eq!(
+            guard_delta_unfold_observed(&mut noop, "Foo.ax", DeltaUnfoldContext::DefEqLeft, false, false, 0, 0),
+            Ok(false)
+        );
+        assert_eq!(
+            guard_delta_unfold_observed(&mut rec, "Foo.ax", DeltaUnfoldContext::DefEqLeft, false, false, 0, 0),
+            Ok(false)
+        );
+        // Universe arity mismatch -> Err, NOT recorded.
+        assert_eq!(
+            guard_delta_unfold_observed(&mut noop, "Foo.bad", DeltaUnfoldContext::DefEqRight, true, true, 2, 1),
+            Err(WhnfCoreError::UniverseArityMismatch)
+        );
+        assert_eq!(
+            guard_delta_unfold_observed(&mut rec, "Foo.bad", DeltaUnfoldContext::DefEqRight, true, true, 2, 1),
+            Err(WhnfCoreError::UniverseArityMismatch)
+        );
+        // Bounded capacity enforcement: record 2 more -> cap=2 keeps first 2, drops 1.
+        assert_eq!(
+            guard_delta_unfold_observed(&mut rec, "Foo.baz", DeltaUnfoldContext::DefEqLeft, true, true, 0, 0),
+            Ok(true)
+        );
+        assert_eq!(
+            guard_delta_unfold_observed(&mut rec, "Foo.qux", DeltaUnfoldContext::DefEqRight, true, true, 0, 0),
+            Ok(true)
+        );
+        assert_eq!(rec.total_unfolds(), 3);
+        assert_eq!(rec.events().len(), 2);
+        assert_eq!(rec.dropped_events(), 1);
+        assert_eq!(rec.events()[0].decl_name, "Foo.bar");
+        assert_eq!(rec.events()[0].context, DeltaUnfoldContext::Whnf);
+        assert_eq!(rec.events()[1].decl_name, "Foo.baz");
+        assert_eq!(rec.events()[1].context, DeltaUnfoldContext::DefEqLeft);
     }
 }

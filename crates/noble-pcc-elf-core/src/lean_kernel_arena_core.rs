@@ -12,6 +12,32 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Sentinel value marking an unoccupied slot in the open-addressing hash-consing table.
+/// Any valid arena local index MUST be strictly less than `HASHCONS_EMPTY_SLOT`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const HASHCONS_EMPTY_SLOT: u32 = u32::MAX;
+
+/// Hard upper bound on linear-probing steps per lookup/insert in `KExprArena`, preventing
+/// O(N^2) hash-collision DoS on adversarial `.npkg` v3 DAGs.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const HASHCONS_MAX_PROBES: usize = 64;
+
+/// Minimum initial power-of-two slot capacity for `KExprArena` open-addressing tables.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const HASHCONS_MIN_TABLE_CAP: usize = 512;
+
+/// Closed outcome of a bounded open-addressing hash-consing probe over `(table, keys)`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAddrProbeOutcome {
+    /// Structurally equal key already interned at `expr_id` (verified by full `==`, never hash-only).
+    Hit { expr_id: u32 },
+    /// First empty slot reached before probe cap (`table[slot] == HASHCONS_EMPTY_SLOT`).
+    Empty { slot: usize },
+    /// Probe cap reached with no hit and no empty slot: MUST fail closed (`E_KERNEL_ALLOC_EXCEEDED`).
+    ProbeCapExceeded,
+}
+
 /// Fail-closed error codes returned by the Verus-verified expression arena core.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +407,125 @@ pub proof fn lemma_closed_memo_non_aliasing(
                 entry, query, query_lbr, query_has_fvar, allow_base_overlay, base_env_epoch,
             ),
 {
+}
+
+/// Single-layer structural injectivity invariant for open-addressing hash-consing:
+/// distinct node indices ALWAYS carry distinct syntactic shape keys.
+pub open spec fn spec_open_addr_keys_injective(keys: Seq<ExprShapeKey>) -> bool {
+    forall|i: int, j: int|
+        #![trigger keys[i], keys[j]]
+        0 <= i < j < keys.len() ==> !spec_expr_key_eq(keys[i], keys[j])
+}
+
+/// Well-formedness invariant for an open-addressing slot table indexing `keys`:
+/// every non-empty slot holds a valid index `< keys.len()`, and `keys.len() <= HASHCONS_EMPTY_SLOT`.
+pub open spec fn spec_open_addr_table_valid(table: Seq<u32>, keys: Seq<ExprShapeKey>) -> bool {
+    table.len() > 0
+        && keys.len() <= (HASHCONS_EMPTY_SLOT as int)
+        && (forall|s: int|
+            #![trigger table[s]]
+            0 <= s < table.len() && table[s] != HASHCONS_EMPTY_SLOT ==>
+                (table[s] as int) < keys.len())
+}
+
+/// Mathematical wrap-around successor slot in linear probing.
+pub open spec fn spec_open_addr_next_slot(slot: int, table_len: int) -> int {
+    if slot + 1 < table_len { slot + 1 } else { 0 }
+}
+
+/// Exact slot visited at probe step `step` (`0 <= step <= table_len`) starting from `start_slot < table_len`.
+pub open spec fn spec_open_addr_slot_at(start_slot: int, step: int, table_len: int) -> int {
+    if start_slot + step < table_len {
+        start_slot + step
+    } else {
+        start_slot + step - table_len
+    }
+}
+
+/// Every probe step `0 <= p < steps` encountered an occupied slot with a structurally distinct key.
+pub open spec fn spec_open_addr_no_match_before(
+    table: Seq<u32>,
+    keys: Seq<ExprShapeKey>,
+    start_slot: int,
+    steps: int,
+    key: ExprShapeKey,
+) -> bool {
+    forall|p: int|
+        #![trigger spec_open_addr_slot_at(start_slot, p, table.len() as int)]
+        0 <= p < steps ==> {
+            let s = spec_open_addr_slot_at(start_slot, p, table.len() as int);
+            table[s] != HASHCONS_EMPTY_SLOT
+                && !spec_expr_key_eq(keys[table[s] as int], key)
+        }
+}
+
+/// Proves open-addressing hash-consing structural injectivity (`intern(a) == intern(b) ==> a == b`)
+/// and invariant preservation on fresh insertion into an empty slot:
+/// - Any two keys `a` and `b` whose structural probes resolve to `id_a` and `id_b` satisfy
+///   `id_a == id_b <==> spec_expr_key_eq(a, b)` unconditionally (immune to 64-bit hash collisions).
+/// - Appending a fresh `new_key` (distinct from all existing `keys`) and writing its index into an
+///   empty slot `slot` preserves BOTH `spec_open_addr_keys_injective` and `spec_open_addr_table_valid`.
+pub proof fn lemma_open_addr_intern_injective(
+    table: Seq<u32>,
+    keys: Seq<ExprShapeKey>,
+    a: ExprShapeKey,
+    b: ExprShapeKey,
+    id_a: u32,
+    id_b: u32,
+    slot: int,
+    new_key: ExprShapeKey,
+)
+    requires
+        spec_open_addr_table_valid(table, keys),
+        spec_open_addr_keys_injective(keys),
+        (id_a as int) < keys.len(),
+        (id_b as int) < keys.len(),
+        spec_expr_key_eq(keys[id_a as int], a),
+        spec_expr_key_eq(keys[id_b as int], b),
+        0 <= slot < table.len(),
+        table[slot] == HASHCONS_EMPTY_SLOT,
+        keys.len() < (HASHCONS_EMPTY_SLOT as int),
+        forall|k: int|
+            #![trigger keys[k]]
+            0 <= k < keys.len() ==> !spec_expr_key_eq(keys[k], new_key),
+    ensures
+        (id_a == id_b) <==> spec_expr_key_eq(a, b),
+        spec_open_addr_keys_injective(keys.push(new_key)),
+        spec_open_addr_table_valid(
+            table.update(slot, keys.len() as u32),
+            keys.push(new_key),
+        ),
+{
+    if id_a < id_b {
+        assert(!spec_expr_key_eq(keys[id_a as int], keys[id_b as int]));
+    } else if id_b < id_a {
+        assert(!spec_expr_key_eq(keys[id_b as int], keys[id_a as int]));
+    }
+    let next_keys = keys.push(new_key);
+    assert forall|i: int, j: int|
+        #![trigger next_keys[i], next_keys[j]]
+        0 <= i < j < next_keys.len() implies
+            !spec_expr_key_eq(next_keys[i], next_keys[j]) by {
+        if j < keys.len() {
+            assert(next_keys[i] == keys[i]);
+            assert(next_keys[j] == keys[j]);
+        } else {
+            assert(j == keys.len());
+            assert(next_keys[j] == new_key);
+            assert(next_keys[i] == keys[i]);
+        }
+    };
+    let next_table = table.update(slot, keys.len() as u32);
+    assert forall|s: int|
+        #![trigger next_table[s]]
+        0 <= s < next_table.len() && next_table[s] != HASHCONS_EMPTY_SLOT implies
+            (next_table[s] as int) < next_keys.len() by {
+        if s == slot {
+            assert(next_table[s] == keys.len() as u32);
+        } else {
+            assert(next_table[s] == table[s]);
+        }
+    };
 }
 
 } // verus!
@@ -879,4 +1024,170 @@ pub fn memo_key_matches_query(
         return false;
     }
     e_epoch == q_epoch || (allow_base_overlay && e_epoch == base_env_epoch)
+}
+
+/// Panic-free initial probe slot selector for open-addressing hash-consing tables.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Some(slot) => table_len > 0 && slot < table_len,
+            None => table_len == 0,
+        },
+))]
+pub const fn open_addr_initial_slot(hash: u64, table_len: usize) -> Option<usize> {
+    if table_len == 0 {
+        return None;
+    }
+    Some((hash as usize) % table_len)
+}
+
+/// Panic-free wrap-around linear-probing slot advancer (`(slot + 1) % table_len` without overflow).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Some(next) =>
+                table_len > 0
+                && slot < table_len
+                && next < table_len
+                && (next as int) == spec_open_addr_next_slot(slot as int, table_len as int),
+            None => table_len == 0 || slot >= table_len,
+        },
+))]
+pub const fn open_addr_advance_slot(slot: usize, table_len: usize) -> Option<usize> {
+    if table_len == 0 || slot >= table_len {
+        return None;
+    }
+    let next = slot + 1;
+    if next < table_len {
+        Some(next)
+    } else {
+        Some(0)
+    }
+}
+
+/// Verified load-factor growth predicate (`<= 50%` occupancy) for open-addressing hash-consing.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> (table_len == 0 || node_len >= table_len / 2),
+))]
+pub const fn open_addr_should_grow(node_len: usize, table_len: usize) -> bool {
+    table_len == 0 || node_len >= table_len / 2
+}
+
+/// Verus-verified bounded linear-probing open-addressing hash-cons lookup over `(table, keys)`.
+///
+/// Proves:
+/// - **Mandatory full structural equality (`expr_shape_key_eq`)** on every occupied slot hit
+///   (NEVER hash-only — immune to 64-bit hash collisions).
+/// - **Structural injectivity & uniqueness:** `Hit { expr_id }` guarantees `keys[expr_id] == key`
+///   AND every other index in `keys` is structurally distinct from `key`.
+/// - **Bounded probe termination:** terminates in `<= min(max_probes, table.len())` steps
+///   (`decreases limit - step`), failing closed with `OpenAddrProbeOutcome::ProbeCapExceeded`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_open_addr_table_valid(table@, keys@),
+        spec_open_addr_keys_injective(keys@),
+        start_slot < table@.len(),
+    ensures
+        match res {
+            OpenAddrProbeOutcome::Hit { expr_id } =>
+                (expr_id as int) < keys@.len()
+                && spec_expr_key_eq(keys@[expr_id as int], key)
+                && (forall|other: int|
+                    #![trigger keys@[other]]
+                    0 <= other < keys@.len() && other != (expr_id as int) ==>
+                        !spec_expr_key_eq(keys@[other], key)),
+            OpenAddrProbeOutcome::Empty { slot } =>
+                slot < table@.len()
+                && table@[slot as int] == HASHCONS_EMPTY_SLOT,
+            OpenAddrProbeOutcome::ProbeCapExceeded =>
+                spec_open_addr_no_match_before(
+                    table@,
+                    keys@,
+                    start_slot as int,
+                    if max_probes <= table@.len() { max_probes as int } else { table@.len() as int },
+                    key,
+                ),
+        },
+))]
+pub fn open_addr_probe_slot(
+    table: &[u32],
+    keys: &[ExprShapeKey],
+    start_slot: usize,
+    max_probes: usize,
+    key: ExprShapeKey,
+) -> OpenAddrProbeOutcome {
+    let table_len = table.len();
+    let limit = if max_probes <= table_len {
+        max_probes
+    } else {
+        table_len
+    };
+    let mut step: usize = 0;
+    let mut slot: usize = start_slot;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_open_addr_table_valid(table@, keys@),
+            spec_open_addr_keys_injective(keys@),
+            table_len == table@.len(),
+            table_len > 0,
+            start_slot < table_len,
+            limit == (if max_probes <= table_len { max_probes } else { table_len }),
+            0 <= step <= limit,
+            limit <= table_len,
+            slot < table_len,
+            (slot as int) == spec_open_addr_slot_at(start_slot as int, step as int, table_len as int),
+            spec_open_addr_no_match_before(table@, keys@, start_slot as int, step as int, key),
+        decreases limit - step,
+    ))]
+    while step < limit {
+        let entry = table[slot];
+        if entry == HASHCONS_EMPTY_SLOT {
+            return OpenAddrProbeOutcome::Empty { slot };
+        }
+        let idx = entry as usize;
+        if expr_shape_key_eq(keys[idx], key) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|other: int|
+                    #![trigger keys@[other]]
+                    0 <= other < keys@.len() && other != (idx as int) implies
+                        !spec_expr_key_eq(keys@[other], key) by {
+                    if (idx as int) < other {
+                        assert(!spec_expr_key_eq(keys@[idx as int], keys@[other]));
+                    } else {
+                        assert(!spec_expr_key_eq(keys@[other], keys@[idx as int]));
+                    }
+                };
+            }
+            return OpenAddrProbeOutcome::Hit { expr_id: entry };
+        }
+
+        let next_slot = if slot + 1 < table_len { slot + 1 } else { 0 };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tl = table_len as int;
+            assert(spec_open_addr_slot_at(start_slot as int, step as int, tl) == (slot as int));
+            assert(spec_open_addr_slot_at(start_slot as int, (step as int) + 1, tl) == (next_slot as int));
+            assert forall|p: int|
+                #![trigger spec_open_addr_slot_at(start_slot as int, p, tl)]
+                0 <= p < (step as int) + 1 implies {
+                    let s = spec_open_addr_slot_at(start_slot as int, p, tl);
+                    table@[s] != HASHCONS_EMPTY_SLOT
+                        && !spec_expr_key_eq(keys@[table@[s] as int], key)
+                } by {
+                if p < (step as int) {
+                    assert(spec_open_addr_no_match_before(table@, keys@, start_slot as int, step as int, key));
+                } else {
+                    assert(p == (step as int));
+                    assert(spec_open_addr_slot_at(start_slot as int, p, tl) == (slot as int));
+                }
+            };
+        }
+        slot = next_slot;
+        step = step + 1;
+    }
+
+    OpenAddrProbeOutcome::ProbeCapExceeded
 }

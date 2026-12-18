@@ -527,9 +527,14 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::lean_kernel_arena_core::lemma_hashcons_append_preserves_injectivity",
     "lib::lean_kernel_arena_core::lemma_hashcons_id_eq_iff_structural_eq",
     "lib::lean_kernel_arena_core::lemma_instantiate_reduces_bvar_bound",
+    "lib::lean_kernel_arena_core::lemma_open_addr_intern_injective",
     "lib::lean_kernel_arena_core::lemma_skip_instantiate_preserves_all_bvars",
     "lib::lean_kernel_arena_core::lookup_hashcons_slot",
     "lib::lean_kernel_arena_core::memo_key_matches_query",
+    "lib::lean_kernel_arena_core::open_addr_advance_slot",
+    "lib::lean_kernel_arena_core::open_addr_initial_slot",
+    "lib::lean_kernel_arena_core::open_addr_probe_slot",
+    "lib::lean_kernel_arena_core::open_addr_should_grow",
     "lib::lean_kernel_arena_core::resolve_layered_expr_slot",
     "lib::lean_kernel_arena_core::shift_bvar_up_for_abstract",
     "lib::lean_kernel_ind_core::bytes32_eq",
@@ -2236,7 +2241,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 694);
+        assert_eq!(REQUIRED_FUNCS.len(), 699);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));

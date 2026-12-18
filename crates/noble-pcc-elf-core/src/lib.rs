@@ -1506,6 +1506,94 @@ mod tests {
     }
 
     #[test]
+    fn lean_kernel_arena_core_open_addressing_injectivity_and_probe_cap() {
+        use crate::lean_kernel_arena_core::{
+            open_addr_advance_slot, open_addr_initial_slot, open_addr_probe_slot,
+            open_addr_should_grow, ExprNodeKind, ExprShapeKey, OpenAddrProbeOutcome,
+            HASHCONS_EMPTY_SLOT, HASHCONS_MAX_PROBES, HASHCONS_MIN_TABLE_CAP,
+        };
+
+        assert_eq!(HASHCONS_EMPTY_SLOT, u32::MAX);
+        assert_eq!(HASHCONS_MAX_PROBES, 64);
+        assert_eq!(HASHCONS_MIN_TABLE_CAP, 512);
+
+        assert_eq!(open_addr_initial_slot(123, 0), None);
+        assert_eq!(open_addr_initial_slot(10, 8), Some(2));
+        assert_eq!(open_addr_advance_slot(0, 0), None);
+        assert_eq!(open_addr_advance_slot(8, 8), None);
+        assert_eq!(open_addr_advance_slot(6, 8), Some(7));
+        assert_eq!(open_addr_advance_slot(7, 8), Some(0));
+
+        assert!(open_addr_should_grow(0, 0));
+        assert!(!open_addr_should_grow(3, 8));
+        assert!(open_addr_should_grow(4, 8));
+
+        let k0 = ExprShapeKey {
+            kind: ExprNodeKind::Sort,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        let k1 = ExprShapeKey {
+            kind: ExprNodeKind::BVar,
+            a: 1,
+            b: 0,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        let k2 = ExprShapeKey {
+            kind: ExprNodeKind::App,
+            a: 0,
+            b: 1,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        let k3 = ExprShapeKey {
+            kind: ExprNodeKind::Const,
+            a: 42,
+            b: 0,
+            c: 0,
+            d: 0,
+            aux_tag: 7,
+        };
+        let keys = [k0, k1, k2];
+        // Simulate hash collision at slot 2 -> wraps around slot 3 -> slot 0 -> slot 1 empty.
+        let table = [2u32, HASHCONS_EMPTY_SLOT, 0u32, 1u32];
+
+        // Full structural == finds k0, k1, k2 across the collision chain.
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, HASHCONS_MAX_PROBES, k0),
+            OpenAddrProbeOutcome::Hit { expr_id: 0 }
+        );
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, HASHCONS_MAX_PROBES, k1),
+            OpenAddrProbeOutcome::Hit { expr_id: 1 }
+        );
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, HASHCONS_MAX_PROBES, k2),
+            OpenAddrProbeOutcome::Hit { expr_id: 2 }
+        );
+        // Unseen colliding key k3 MUST NOT alias any existing entry; lands at empty slot 1.
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, HASHCONS_MAX_PROBES, k3),
+            OpenAddrProbeOutcome::Empty { slot: 1 }
+        );
+        // Tight probe cap (2 steps) on collision chain MUST fail closed with ProbeCapExceeded.
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, 2, k2),
+            OpenAddrProbeOutcome::ProbeCapExceeded
+        );
+        assert_eq!(
+            open_addr_probe_slot(&table, &keys, 2, 0, k0),
+            OpenAddrProbeOutcome::ProbeCapExceeded
+        );
+    }
+
+    #[test]
     fn lean_kernel_whnf_core_reduction_guards_and_def_eq_soundness() {
         use crate::lean_kernel_level_core::{level_node_param, level_node_succ, level_node_zero};
         use crate::lean_kernel_whnf_core::{

@@ -20,7 +20,10 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::lean_kernel_nostd::{check_export_dag_kernel, KernelCheckLimits, NoStdKernelError};
+use crate::lean_kernel_nostd::{
+    check_export_dag_kernel_with_mode, check_export_dag_kernel_with_observer, KernelCheckLimits,
+    KernelEvalMode, NoStdKernelError, UnfoldObserver,
+};
 use crate::npkg_core::{
     verify_npkg_container_bytes, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
 };
@@ -317,13 +320,41 @@ pub trait ProofKernelPort {
 }
 
 /// Default pure `#![no_std]` implementation of [`ProofKernelPort`]: executes BOTH
-/// `audit_option_b_export_nostd` (C1 AST/DAG closure) AND `check_export_dag_kernel` (CIC kernel).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NoStdLeanKernel;
+/// `audit_option_b_export_nostd` (C1 AST/DAG closure) AND `check_export_dag_kernel_with_mode`
+/// (CIC kernel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoStdLeanKernel {
+    eval_mode: KernelEvalMode,
+}
+
+impl Default for NoStdLeanKernel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl NoStdLeanKernel {
     pub const fn new() -> Self {
-        Self
+        Self {
+            eval_mode: KernelEvalMode::Standard,
+        }
+    }
+
+    /// Construct a [`NoStdLeanKernel`] configured with an explicit closed [`KernelEvalMode`].
+    pub const fn with_eval_mode(eval_mode: KernelEvalMode) -> Self {
+        Self { eval_mode }
+    }
+
+    /// Construct a `plain-way` (`--no-memo --no-fastpath`) differential verification kernel.
+    pub const fn plain_way_no_memo() -> Self {
+        Self {
+            eval_mode: KernelEvalMode::PlainWayNoMemo,
+        }
+    }
+
+    /// Returns the configured [`KernelEvalMode`] for this kernel instance.
+    pub const fn eval_mode(&self) -> KernelEvalMode {
+        self.eval_mode
     }
 
     /// Inherent entry point forwarding to [`ProofKernelPort::verify_option_b_export`].
@@ -334,7 +365,41 @@ impl NoStdLeanKernel {
         limits: &KernelCheckLimits,
     ) -> Result<CheckedExportReceipt, ProofKernelError> {
         let (dag, audit) = audit_option_b_export_nostd(raw_ndjson, binding)?;
-        let kernel = check_export_dag_kernel(&dag, &binding.theorem_name, limits)?;
+        let kernel =
+            check_export_dag_kernel_with_mode(&dag, &binding.theorem_name, limits, self.eval_mode)?;
+        Ok(CheckedExportReceipt {
+            export_blake3: audit.export_blake3(),
+            theorem_name: audit.theorem_name().to_string(),
+            theorem_type_blake3: audit.theorem_type_blake3(),
+            format_version: audit.format_version().to_string(),
+            checked_decls: kernel.checked_decls(),
+            checked_theorems: kernel.checked_theorems(),
+            checked_defs: kernel.checked_defs(),
+            verified_base_decls: audit.verified_base_decls(),
+            value_bound_defs: audit.value_bound_defs(),
+            axioms: kernel.axioms_used().to_vec(),
+            steps_used: kernel.steps_used(),
+            expr_nodes_allocated: kernel.expr_nodes_allocated(),
+            kernel_id: NOSTD_LEAN_KERNEL_ID,
+        })
+    }
+
+    /// Option B verification entrypoint parameterized with a diagnostic [`UnfoldObserver`].
+    pub fn verify_option_b_export_with_observer<O: UnfoldObserver>(
+        &self,
+        raw_ndjson: &[u8],
+        binding: &NoStdOptionBBinding,
+        limits: &KernelCheckLimits,
+        observer: &mut O,
+    ) -> Result<CheckedExportReceipt, ProofKernelError> {
+        let (dag, audit) = audit_option_b_export_nostd(raw_ndjson, binding)?;
+        let kernel = check_export_dag_kernel_with_observer(
+            &dag,
+            &binding.theorem_name,
+            limits,
+            self.eval_mode,
+            observer,
+        )?;
         Ok(CheckedExportReceipt {
             export_blake3: audit.export_blake3(),
             theorem_name: audit.theorem_name().to_string(),

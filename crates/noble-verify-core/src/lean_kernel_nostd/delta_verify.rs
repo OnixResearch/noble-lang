@@ -40,10 +40,11 @@ use crate::option_b_dag::{
 
 use super::{
     validate_limits, BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaEnvOverlay,
-    DeltaVerifyPolicy, KernelCheckLimits, KernelChecker, KernelEnvSource, NoStdKernelError,
-    VisitState, DELTA_ID_BIT, DELTA_NAME_BIT, E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL,
-    E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_CTOR,
-    E_KERNEL_INVALID_IND, E_KERNEL_INVALID_REC, E_KERNEL_UNKNOWN_CONST,
+    DeltaVerifyPolicy, KernelCheckLimits, KernelChecker, KernelEnvSource, KernelEvalMode,
+    NoOpUnfoldObserver, NoStdKernelError, UnfoldObserver, VisitState, DELTA_ID_BIT, DELTA_NAME_BIT,
+    E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED,
+    E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_CTOR, E_KERNEL_INVALID_IND, E_KERNEL_INVALID_REC,
+    E_KERNEL_UNKNOWN_CONST,
 };
 
 pub(super) fn decode_binder_info_byte(b: u8) -> BinderInfo {
@@ -1152,6 +1153,41 @@ pub fn verify_binary_delta_export(
     delta_bytes: &[u8],
     policy: &DeltaVerifyPolicy,
 ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+    verify_binary_delta_export_with_mode(
+        base_checkpoint,
+        delta_bytes,
+        policy,
+        KernelEvalMode::Standard,
+    )
+}
+
+/// Strictly decode an `NLD1` binary Merkle-delta wire payload and independently typecheck ONLY
+/// the delta declarations under an explicit [`KernelEvalMode`] (`Standard` vs `PlainWayNoMemo`).
+pub fn verify_binary_delta_export_with_mode(
+    base_checkpoint: &BaseEnvCheckpoint,
+    delta_bytes: &[u8],
+    policy: &DeltaVerifyPolicy,
+    eval_mode: KernelEvalMode,
+) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+    let mut noop = NoOpUnfoldObserver;
+    verify_binary_delta_export_with_observer(
+        base_checkpoint,
+        delta_bytes,
+        policy,
+        eval_mode,
+        &mut noop,
+    )
+}
+
+/// Strictly decode an `NLD1` binary Merkle-delta wire payload and independently typecheck ONLY
+/// the delta declarations under an explicit [`KernelEvalMode`] and parameterized [`UnfoldObserver`].
+pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
+    base_checkpoint: &BaseEnvCheckpoint,
+    delta_bytes: &[u8],
+    policy: &DeltaVerifyPolicy,
+    eval_mode: KernelEvalMode,
+    observer: &mut O,
+) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
     let DeltaVerifyPolicy {
         ref target_root,
         ref expected_statement,
@@ -1193,7 +1229,13 @@ pub fn verify_binary_delta_export(
     }
     let topo_blocks = build_delta_topo_order(base_checkpoint, &overlay, &limits)?;
 
-    let mut checker = KernelChecker::new_with_delta(base_checkpoint, &overlay, limits);
+    let mut checker = KernelChecker::new_with_delta_mode_and_observer(
+        base_checkpoint,
+        &overlay,
+        limits,
+        eval_mode,
+        observer,
+    );
     let mut delta_summaries: Vec<VerifiedDeclSummary> =
         Vec::with_capacity(overlay.decl_order.len());
 
