@@ -551,4 +551,82 @@ pub fn write_xor(out: &mut [u8], n: u64, mask: u64) -> i64 {
         assert!(resp.ok, "unexpected failure: {resp:?}");
         assert_eq!(resp.cases_passed, 1);
     }
+
+    #[test]
+    fn eval_json_supports_structured_early_return_in_guards_and_loops_with_rollback() {
+        let src = r#"
+/// @pre writable_const 0 16
+/// @pre readable_const 1 16
+/// @pre arg_bounds 2 0 16
+pub fn guarded_commit(state: &mut [u8], io: &[u8], n: u64) -> i64 {
+    if n < 2u64 {
+        return -1i64;
+    }
+    let mut sum: u64 = 0u64;
+    for i in 0..n {
+        let b: u64 = io[i & 15u64] as u64;
+        if b == 255u64 {
+            return -2i64;
+        }
+        sum = sum.wrapping_add(b);
+    }
+    write_u64_le(state, 0u64, sum);
+    return sum as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("guarded_commit".to_string()),
+            require_ct: false,
+            require_pre_count: 3,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![
+                // Guard early return: state untouched
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::Buf { buf: vec![9; 16] },
+                        EvalJsonArg::Buf { buf: vec![1; 16] },
+                        EvalJsonArg::U64 { u64: 1 },
+                    ],
+                    expected_ret: -1,
+                    expected_bufs: vec![ExpectedBuf {
+                        arg_idx: 0,
+                        bytes: vec![9; 16],
+                    }],
+                },
+                // Loop early return: state untouched (atomic rollback!)
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::Buf { buf: vec![7; 16] },
+                        EvalJsonArg::Buf { buf: vec![10, 255, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+                        EvalJsonArg::U64 { u64: 3 },
+                    ],
+                    expected_ret: -2,
+                    expected_bufs: vec![ExpectedBuf {
+                        arg_idx: 0,
+                        bytes: vec![7; 16],
+                    }],
+                },
+                // Valid commit: writes sum = 15 LE to state[0..8]
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::Buf { buf: vec![0; 16] },
+                        EvalJsonArg::Buf { buf: vec![4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+                        EvalJsonArg::U64 { u64: 3 },
+                    ],
+                    expected_ret: 15,
+                    expected_bufs: vec![ExpectedBuf {
+                        arg_idx: 0,
+                        bytes: vec![15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    }],
+                },
+            ],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "early-return kernel failed: {resp:?}");
+        assert_eq!(resp.cases_passed, 3);
+    }
 }

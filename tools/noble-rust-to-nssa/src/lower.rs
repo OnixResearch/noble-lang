@@ -94,12 +94,47 @@ struct VarInfo {
     mutable: bool,
 }
 
+fn stmt_contains_return(stmt: &RustStmt) -> bool {
+    match stmt {
+        RustStmt::Return { .. } => true,
+        RustStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => then_body.iter().any(stmt_contains_return) || else_body.iter().any(stmt_contains_return),
+        RustStmt::ForRange { body, .. } => body.iter().any(stmt_contains_return),
+        RustStmt::Let { .. }
+        | RustStmt::Assign { .. }
+        | RustStmt::IndexAssign { .. }
+        | RustStmt::HelperStmt { .. }
+        | RustStmt::Break { .. }
+        | RustStmt::BreakIf { .. } => false,
+    }
+}
+
+fn body_needs_early_return_lowering(stmts: &[RustStmt]) -> bool {
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_last = idx + 1 == stmts.len();
+        match stmt {
+            RustStmt::Return { .. } if !is_last => return true,
+            RustStmt::Return { .. } => {}
+            other if stmt_contains_return(other) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 struct Lowerer {
     lines: Vec<String>,
     vars: BTreeMap<String, VarInfo>,
     next_tmp: usize,
     indent: usize,
     loop_depth: usize,
+    early_ret_mode: bool,
+    ret_flag_ssa: String,
+    ret_val_ssa: String,
+    ret_zero_ssa: String,
 }
 
 impl Lowerer {
@@ -110,6 +145,10 @@ impl Lowerer {
             next_tmp: 0,
             indent: 0,
             loop_depth: 0,
+            early_ret_mode: false,
+            ret_flag_ssa: String::new(),
+            ret_val_ssa: String::new(),
+            ret_zero_ssa: String::new(),
         }
     }
 
@@ -573,7 +612,7 @@ impl Lowerer {
         is_top_level: bool,
     ) -> Result<Option<String>, TranspileError> {
         let mut ret_ssa: Option<String> = None;
-        for stmt in stmts {
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if ret_ssa.is_some() {
                 return Err(TranspileError::with_span(
                     "E_R2N_UNREACHABLE_AFTER_RET",
@@ -581,6 +620,7 @@ impl Lowerer {
                     "unreachable statement after top-level `return`",
                 ));
             }
+            let stmt_has_ret = self.early_ret_mode && stmt_contains_return(stmt);
             match stmt {
                 RustStmt::Let {
                     name,
@@ -857,6 +897,25 @@ impl Lowerer {
                     self.emit(format!("break_if {cond_ssa}"));
                 }
                 RustStmt::Return { value, span } => {
+                    if self.early_ret_mode {
+                        let (val_ssa, _) = self.lower_expr(value)?;
+                        let rv = self.ret_val_ssa.clone();
+                        let rf = self.ret_flag_ssa.clone();
+                        self.emit(format!("{rv} = copy {val_ssa}"));
+                        let one = self.emit_const(1);
+                        self.emit(format!("{rf} = copy {one}"));
+                        if self.loop_depth > 0 {
+                            self.emit(format!("break_if {one}"));
+                        }
+                        if is_top_level && stmt_idx + 1 < stmts.len() {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_UNREACHABLE_AFTER_RET",
+                                stmts[stmt_idx + 1].span(),
+                                "unreachable statement after top-level `return`",
+                            ));
+                        }
+                        break;
+                    }
                     if !is_top_level {
                         return Err(TranspileError::with_span(
                             "E_R2N_NON_TOPLEVEL_RETURN",
@@ -866,6 +925,27 @@ impl Lowerer {
                     }
                     let (val_ssa, _) = self.lower_expr(value)?;
                     ret_ssa = Some(val_ssa);
+                }
+            }
+            if stmt_has_ret && !matches!(stmt, RustStmt::Return { .. }) {
+                if self.loop_depth > 0 {
+                    let rf = self.ret_flag_ssa.clone();
+                    self.emit(format!("break_if {rf}"));
+                }
+                let remaining = &stmts[stmt_idx + 1..];
+                if !remaining.is_empty() {
+                    let not_ret = self.fresh_tmp();
+                    let rf = self.ret_flag_ssa.clone();
+                    let rz = self.ret_zero_ssa.clone();
+                    self.emit(format!("{not_ret} = i64.eq {rf}, {rz}"));
+                    self.emit(format!("if {not_ret} {{"));
+                    self.indent = self.indent.saturating_add(1);
+                    let saved_vars: Vec<String> = self.vars.keys().cloned().collect();
+                    let _ = self.lower_stmts(remaining, false)?;
+                    self.vars.retain(|k, _| saved_vars.contains(k));
+                    self.indent = self.indent.saturating_sub(1);
+                    self.emit("}");
+                    break;
                 }
             }
         }
@@ -939,14 +1019,30 @@ impl Lowerer {
                 }
             }
         }
-        let ret_ssa = self.lower_stmts(&func.body, true)?.ok_or_else(|| {
-            TranspileError::with_span(
-                "E_R2N_MISSING_RETURN",
-                func.span(),
-                "function body missing terminal `return <expr>;`",
-            )
-        })?;
-        self.emit(format!("ret {ret_ssa}"));
+        let needs_early = body_needs_early_return_lowering(&func.body);
+        if needs_early {
+            let rz = "%__r2n_ret_zero".to_string();
+            let rf = "%__r2n_ret_flag".to_string();
+            let rv = "%__r2n_ret_val".to_string();
+            self.emit(format!("{rz} = const 0"));
+            self.emit(format!("let mut {rf} = copy {rz}"));
+            self.emit(format!("let mut {rv} = copy {rz}"));
+            self.early_ret_mode = true;
+            self.ret_zero_ssa = rz;
+            self.ret_flag_ssa = rf;
+            self.ret_val_ssa = rv.clone();
+            let _ = self.lower_stmts(&func.body, true)?;
+            self.emit(format!("ret {rv}"));
+        } else {
+            let ret_ssa = self.lower_stmts(&func.body, true)?.ok_or_else(|| {
+                TranspileError::with_span(
+                    "E_R2N_MISSING_RETURN",
+                    func.span(),
+                    "function body missing terminal `return <expr>;`",
+                )
+            })?;
+            self.emit(format!("ret {ret_ssa}"));
+        }
         self.indent = 0;
         self.lines.push("}".to_string());
         Ok(format!("{}\n", self.lines.join("\n")))
