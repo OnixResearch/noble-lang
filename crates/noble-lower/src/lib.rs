@@ -63,3 +63,5 @@ pub use noble_research::{
 pub use noble_ssa::{
     affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
 };
+
+pub mod nssa_fast_codegen;

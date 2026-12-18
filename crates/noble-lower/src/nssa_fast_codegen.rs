@@ -1,0 +1,7034 @@
+#![forbid(unsafe_code)]
+//! General-Purpose Optimizing Compiler for `StoreWorldSsaProgram` (`.nssa` -> Fast x86-64+BMI1/BMI2).
+//!
+//! **Strict TCB Boundary (`AGENTS.md §3`):**
+//! - This module is 100% **UNTRUSTED** (`noble-lower`) and emits **ZERO** Lean source code,
+//!   **ZERO** proof tactics, **ZERO** theorem statements, and **ZERO** `independent_kernel_verified`
+//!   flags.
+//! - **100% General-Purpose (Zero Kernel-Name Dispatch / Zero Templates):** Every optimization
+//!   pass operates purely on the canonical `StoreWorldStmt` AST structure of any arbitrary leaf
+//!   `StoreWorldSsaProgram`. `prog.fn_name()` is used exclusively for ELF symbol export and
+//!   metadata reporting.
+//!
+//! ## Compiler Pipeline
+//! 1. **AST Flattening & Validation**: Flattens `Pair` trees into structured `FastStmt` IR.
+//! 2. **Constant-Trip `ForLoop` Unrolling**: Unrolls bounded constant-trip loops (`count <= 16`,
+//!    no `BreakIf` targeting the loop) with exact `iter_slot` substitution.
+//! 3. **Constant Propagation, Copy Propagation & Algebraic Folding**: Propagates constants and
+//!    copies while keeping non-`i32` 64-bit constants in loop-pinned registers instead of
+//!    re-materializing `movabs` inside hot loops.
+//! 4. **General Bitwise, Rotate, 32-Bit Width-Narrowing & Carry Idiom Recognition**:
+//!    - Upper-32-zero tracking -> 32-bit `Alu32` narrowing and redundant `& 0xffffffff` elision.
+//!    - `(x >> k | x << (32 - k)) & 0xffffffff` -> BMI2 `rorx r32, r32, k` (and 64-bit `rorx`).
+//!    - `x ^ (x & m)`, `(~a) & b`, De Morgan `~(a | C)` and `(~a & C) & (~b & C)` -> BMI1 `andn`.
+//!    - `base + idx * scale + disp` -> native x86-64 `[base + idx*scale + disp]` & 3-op `lea`.
+//!    - `u = a + b; cy = (u <u a)` -> fused carry-flag `add` + `setc`.
+//! 5. **Loop-Invariant Code Motion (LICM) & Associative Reassociation**: Hoists pure invariant
+//!    arithmetic and reassociates `(v + inv1) + inv2` / `[base + (v + inv)]` out of loops.
+//! 6. **Read-Only Load-to-Memory-Operand Folding**: In store-free straight-line regions, folds
+//!    read-only `[base + disp]` loads directly into x86-64 ALU memory operands (`add r32, [r64+disp]`).
+//! 7. **Branch-Condition Fusion, Cold-Branch Outlining & Backward-Liveness DCE**: Fuses
+//!    comparisons and `a | b` disjunctions directly into `cmp`/`test` + `jcc`, converts unused
+//!    loop induction variables to countdown loops (`dec; jnz`), and outlines rare inner loops.
+//! 8. **14-GPR Loop-Weighted Interference Graph Coloring + Block-Local Belady Register Cache**:
+//!    Allocates across all 14 GPRs (`rdi, rsi, rdx, rcx, rax, r8..r10` + callee-saved
+//!    `rbx, rbp, r12..r15`, reserving `r11` strictly as cycle-breaker/scratch) using RSP-relative
+//!    framing, loop-depth spill weights (`10^depth`), copy/2-operand coalescing, and optimal
+//!    Belady furthest-next-use caching inside high-pressure straight-line blocks.
+//! 9. **2-Pass Branch-Relaxed x86-64 + BMI1/BMI2 Emitter + PIC ELF64 `.so` Packager**.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_store_world_ir::{
+    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldSsaProgram, StoreWorldStmt,
+};
+use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
+
+use crate::nssa_call_emit::package_linked_pic_elf64_so;
+
+/// Data-only statistics collected by the general-purpose optimizing compiler.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastCodegenStats {
+    pub loops_unrolled: usize,
+    pub constants_folded: usize,
+    pub copies_propagated: usize,
+    pub dead_stmts_eliminated: usize,
+    pub ror32_fusions: usize,
+    pub ror64_fusions: usize,
+    pub andn_fusions: usize,
+    pub demorgan_fusions: usize,
+    pub alu32_narrowings: usize,
+    pub lea_fusions: usize,
+    pub addr_modes_folded: usize,
+    pub licm_hoisted: usize,
+    pub readonly_mem_folds: usize,
+    pub carry_fusions: usize,
+    pub branches_fused: usize,
+    pub countdown_loops: usize,
+    pub cold_branches_outlined: usize,
+    pub reg_allocated_slots: usize,
+    pub spilled_slots: usize,
+    pub belady_cache_hits: usize,
+    pub belady_evictions: usize,
+}
+
+/// Strictly data-only compiled artifact emitted by [`compile_store_world_fast`].
+/// Contains ZERO Lean proofs, ZERO theorem statements, and ZERO verification claims.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastCompiledArtifact {
+    pub schema: String,
+    pub trust_role: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub isa_required: String,
+    pub text_len: usize,
+    pub frame_bytes: usize,
+    pub static_stack_bound_bytes: usize,
+    pub saved_callee_regs: Vec<String>,
+    pub text_blake3: String,
+    pub raw_text_blake3: String,
+    pub elf_blake3: String,
+    pub stats: FastCodegenStats,
+    #[serde(skip)]
+    pub text_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub elf_bytes: Vec<u8>,
+}
+
+// ============================================================================
+// Internal IR (`FastStmt`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alu32Op {
+    Add,
+    Sub,
+    Band,
+    Bor,
+    Bxor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl CmpOp {
+    fn from_scalar(op: ScalarBinOp) -> Option<Self> {
+        match op {
+            ScalarBinOp::Eq => Some(Self::Eq),
+            ScalarBinOp::Ne => Some(Self::Ne),
+            ScalarBinOp::Ult => Some(Self::Ult),
+            ScalarBinOp::Ule => Some(Self::Ule),
+            ScalarBinOp::Slt => Some(Self::Slt),
+            ScalarBinOp::Sle => Some(Self::Sle),
+            ScalarBinOp::Add
+            | ScalarBinOp::Sub
+            | ScalarBinOp::Mul
+            | ScalarBinOp::Band
+            | ScalarBinOp::Bor
+            | ScalarBinOp::Bxor
+            | ScalarBinOp::Shl
+            | ScalarBinOp::Shr => None,
+        }
+    }
+
+    fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Ult => Self::Uge,
+            Self::Ule => Self::Ugt,
+            Self::Ugt => Self::Ule,
+            Self::Uge => Self::Ult,
+            Self::Slt => Self::Sge,
+            Self::Sle => Self::Sgt,
+            Self::Sgt => Self::Sle,
+            Self::Sge => Self::Slt,
+        }
+    }
+
+    fn flip_operands(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Ult => Self::Ugt,
+            Self::Ule => Self::Uge,
+            Self::Ugt => Self::Ult,
+            Self::Uge => Self::Ule,
+            Self::Slt => Self::Sgt,
+            Self::Sle => Self::Sge,
+            Self::Sgt => Self::Slt,
+            Self::Sge => Self::Sle,
+        }
+    }
+
+    fn jcc_code(self) -> Jcc {
+        match self {
+            Self::Eq => Jcc::E,
+            Self::Ne => Jcc::Ne,
+            Self::Ult => Jcc::B,
+            Self::Ule => Jcc::Be,
+            Self::Ugt => Jcc::A,
+            Self::Uge => Jcc::Ae,
+            Self::Slt => Jcc::L,
+            Self::Sle => Jcc::Le,
+            Self::Sgt => Jcc::G,
+            Self::Sge => Jcc::Ge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CondExpr {
+    NonZero(usize),
+    CmpReg { op: CmpOp, lhs: usize, rhs: usize },
+    CmpImm { op: CmpOp, lhs: usize, imm: i32 },
+    TestImm { lhs: usize, imm: u32, nonzero: bool },
+    SignNonNeg(usize),
+    SignNeg(usize),
+}
+
+impl CondExpr {
+    fn uses(&self, out: &mut Vec<usize>) {
+        match *self {
+            Self::NonZero(s) | Self::SignNonNeg(s) | Self::SignNeg(s) => out.push(s),
+            Self::CmpReg { lhs, rhs, .. } => {
+                out.push(lhs);
+                out.push(rhs);
+            }
+            Self::CmpImm { lhs, .. } | Self::TestImm { lhs, .. } => out.push(lhs),
+        }
+    }
+
+    fn rewrite_uses<F: FnMut(usize) -> usize>(&mut self, mut f: F) {
+        match self {
+            Self::NonZero(s) | Self::SignNonNeg(s) | Self::SignNeg(s) => *s = f(*s),
+            Self::CmpReg { lhs, rhs, .. } => {
+                *lhs = f(*lhs);
+                *rhs = f(*rhs);
+            }
+            Self::CmpImm { lhs, .. } | Self::TestImm { lhs, .. } => *lhs = f(*lhs),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FastStmt {
+    SetConst {
+        dst: usize,
+        imm: u64,
+    },
+    Copy {
+        dst: usize,
+        src: usize,
+    },
+    BinOp {
+        op: ScalarBinOp,
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+    },
+    BinOpImm {
+        op: ScalarBinOp,
+        dst: usize,
+        lhs: usize,
+        imm: u64,
+    },
+    BitNot {
+        dst: usize,
+        src: usize,
+    },
+    /// `dst = (~not_lhs) & rhs` (BMI1 `andn`)
+    AndNot {
+        dst: usize,
+        not_lhs: usize,
+        rhs: usize,
+    },
+    /// `dst = ((src as u32).rotate_right(imm)) as u64` (BMI2 `rorx r32`)
+    Ror32 {
+        dst: usize,
+        src: usize,
+        imm: u8,
+    },
+    /// `dst = src.rotate_right(imm)` (BMI2 `rorx r64`)
+    Ror64 {
+        dst: usize,
+        src: usize,
+        imm: u8,
+    },
+    /// 32-bit zero-extending ALU op (`add/sub/and/or/xor r32, r32`)
+    Alu32 {
+        op: Alu32Op,
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+    },
+    /// 32-bit zero-extending ALU op with memory operand (`op r32, dword ptr [base + disp]`)
+    Alu32Mem {
+        op: Alu32Op,
+        dst: usize,
+        lhs: usize,
+        base: usize,
+        disp: i32,
+    },
+    /// `dst_sum = lhs.wrapping_add(rhs); dst_carry = u64::from(dst_sum < lhs)`
+    AddCarry {
+        dst_sum: usize,
+        dst_carry: usize,
+        lhs: usize,
+        rhs: usize,
+    },
+    /// `u = lhs + rhs; v = u + carry_in; dst_carry = (u < lhs) | (v < u)` (with `carry_in <= 1`,
+    /// so `(u < lhs) + (v < u) == (u < lhs) | (v < u)` via 2-cycle `add; adc; add; adc`!).
+    AddCarryChain {
+        dst_sum: usize,
+        dst_carry: usize,
+        lhs: usize,
+        rhs: usize,
+        carry_in: usize,
+    },
+    /// `dst = base + idx * scale + disp` (`scale` in `{1, 2, 4, 8}`)
+    Lea {
+        dst: usize,
+        base: Option<usize>,
+        idx: Option<(usize, u8)>,
+        disp: i32,
+    },
+    Load {
+        width: LoadWidth,
+        be: bool,
+        volatile: bool,
+        dst: usize,
+        base: usize,
+        idx: Option<(usize, u8)>,
+        disp: i32,
+    },
+    Store {
+        width: StoreWidth,
+        be: bool,
+        volatile: bool,
+        base: usize,
+        idx: Option<(usize, u8)>,
+        disp: i32,
+        val: usize,
+    },
+    IfNz {
+        cond: CondExpr,
+        then_body: Vec<FastStmt>,
+        else_body: Vec<FastStmt>,
+    },
+    ForLoop {
+        count_slot: usize,
+        iter_slot: usize,
+        /// When `Some(cnt_slot)`, `iter_slot` is dead and the loop counts down `cnt_slot` to 0.
+        countdown_slot: Option<usize>,
+        body: Vec<FastStmt>,
+    },
+    BreakIf {
+        cond: CondExpr,
+    },
+}
+
+fn fits_i32(v: u64) -> Option<i32> {
+    let s = v as i64;
+    if s >= i64::from(i32::MIN) && s <= i64::from(i32::MAX) {
+        Some(s as i32)
+    } else {
+        None
+    }
+}
+
+fn can_encode_imm(op: ScalarBinOp, imm: u64) -> bool {
+    match op {
+        ScalarBinOp::Shl | ScalarBinOp::Shr => true,
+        ScalarBinOp::Band => imm == 0xffff_ffff || fits_i32(imm).is_some(),
+        ScalarBinOp::Add
+        | ScalarBinOp::Sub
+        | ScalarBinOp::Mul
+        | ScalarBinOp::Bor
+        | ScalarBinOp::Bxor
+        | ScalarBinOp::Eq
+        | ScalarBinOp::Ne
+        | ScalarBinOp::Ult
+        | ScalarBinOp::Ule
+        | ScalarBinOp::Slt
+        | ScalarBinOp::Sle => fits_i32(imm).is_some(),
+    }
+}
+
+fn is_commutative(op: ScalarBinOp) -> bool {
+    matches!(
+        op,
+        ScalarBinOp::Add
+            | ScalarBinOp::Mul
+            | ScalarBinOp::Band
+            | ScalarBinOp::Bor
+            | ScalarBinOp::Bxor
+            | ScalarBinOp::Eq
+            | ScalarBinOp::Ne
+    )
+}
+
+fn is_pure_stmt(stmt: &FastStmt) -> bool {
+    match stmt {
+        FastStmt::SetConst { .. }
+        | FastStmt::Copy { .. }
+        | FastStmt::BinOp { .. }
+        | FastStmt::BinOpImm { .. }
+        | FastStmt::BitNot { .. }
+        | FastStmt::AndNot { .. }
+        | FastStmt::Ror32 { .. }
+        | FastStmt::Ror64 { .. }
+        | FastStmt::Alu32 { .. }
+        | FastStmt::AddCarry { .. }
+        | FastStmt::AddCarryChain { .. }
+        | FastStmt::Lea { .. } => true,
+        FastStmt::Alu32Mem { .. }
+        | FastStmt::Load { .. }
+        | FastStmt::Store { .. }
+        | FastStmt::IfNz { .. }
+        | FastStmt::ForLoop { .. }
+        | FastStmt::BreakIf { .. } => false,
+    }
+}
+
+fn stmt_count_fast(stmts: &[FastStmt]) -> usize {
+    let mut n = 0usize;
+    for s in stmts {
+        n = n.saturating_add(1);
+        match s {
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n = n
+                    .saturating_add(stmt_count_fast(then_body))
+                    .saturating_add(stmt_count_fast(else_body));
+            }
+            FastStmt::ForLoop { body, .. } => {
+                n = n.saturating_add(stmt_count_fast(body));
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn has_top_level_break(stmts: &[FastStmt]) -> bool {
+    for s in stmts {
+        match s {
+            FastStmt::BreakIf { .. } => return true,
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if has_top_level_break(then_body) || has_top_level_break(else_body) {
+                    return true;
+                }
+            }
+            FastStmt::ForLoop { .. } => {
+                // Breaks inside an inner loop target the inner loop, not the outer loop.
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_any_loop(stmts: &[FastStmt]) -> bool {
+    for s in stmts {
+        match s {
+            FastStmt::ForLoop { .. } => return true,
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if has_any_loop(then_body) || has_any_loop(else_body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_modified_slots(stmts: &[FastStmt], out: &mut BTreeSet<usize>) {
+    for s in stmts {
+        match s {
+            FastStmt::SetConst { dst, .. }
+            | FastStmt::Copy { dst, .. }
+            | FastStmt::BinOp { dst, .. }
+            | FastStmt::BinOpImm { dst, .. }
+            | FastStmt::BitNot { dst, .. }
+            | FastStmt::AndNot { dst, .. }
+            | FastStmt::Ror32 { dst, .. }
+            | FastStmt::Ror64 { dst, .. }
+            | FastStmt::Alu32 { dst, .. }
+            | FastStmt::Alu32Mem { dst, .. }
+            | FastStmt::Lea { dst, .. }
+            | FastStmt::Load { dst, .. } => {
+                out.insert(*dst);
+            }
+            FastStmt::AddCarry {
+                dst_sum, dst_carry, ..
+            }
+            | FastStmt::AddCarryChain {
+                dst_sum, dst_carry, ..
+            } => {
+                out.insert(*dst_sum);
+                out.insert(*dst_carry);
+            }
+            FastStmt::Store { .. } | FastStmt::BreakIf { .. } => {}
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_modified_slots(then_body, out);
+                collect_modified_slots(else_body, out);
+            }
+            FastStmt::ForLoop {
+                iter_slot,
+                countdown_slot,
+                body,
+                ..
+            } => {
+                out.insert(*iter_slot);
+                if let Some(cs) = countdown_slot {
+                    out.insert(*cs);
+                }
+                collect_modified_slots(body, out);
+            }
+        }
+    }
+}
+
+fn collect_stmt_uses(stmt: &FastStmt, out: &mut Vec<usize>) {
+    match stmt {
+        FastStmt::SetConst { .. } => {}
+        FastStmt::Copy { src, .. }
+        | FastStmt::BitNot { src, .. }
+        | FastStmt::Ror32 { src, .. }
+        | FastStmt::Ror64 { src, .. } => out.push(*src),
+        FastStmt::BinOp { lhs, rhs, .. }
+        | FastStmt::Alu32 { lhs, rhs, .. }
+        | FastStmt::AddCarry { lhs, rhs, .. } => {
+            out.push(*lhs);
+            out.push(*rhs);
+        }
+        FastStmt::AddCarryChain {
+            lhs, rhs, carry_in, ..
+        } => {
+            out.push(*lhs);
+            out.push(*rhs);
+            out.push(*carry_in);
+        }
+        FastStmt::AndNot { not_lhs, rhs, .. } => {
+            out.push(*not_lhs);
+            out.push(*rhs);
+        }
+        FastStmt::BinOpImm { lhs, .. } => out.push(*lhs),
+        FastStmt::Alu32Mem { lhs, base, .. } => {
+            out.push(*lhs);
+            out.push(*base);
+        }
+        FastStmt::Lea { base, idx, .. } => {
+            if let Some(b) = base {
+                out.push(*b);
+            }
+            if let Some((i, _)) = idx {
+                out.push(*i);
+            }
+        }
+        FastStmt::Load { base, idx, .. } => {
+            out.push(*base);
+            if let Some((i, _)) = idx {
+                out.push(*i);
+            }
+        }
+        FastStmt::Store { base, idx, val, .. } => {
+            out.push(*base);
+            if let Some((i, _)) = idx {
+                out.push(*i);
+            }
+            out.push(*val);
+        }
+        FastStmt::IfNz { cond, .. } | FastStmt::BreakIf { cond } => cond.uses(out),
+        FastStmt::ForLoop { count_slot, .. } => out.push(*count_slot),
+    }
+}
+
+fn collect_stmt_defs(stmt: &FastStmt, out: &mut Vec<usize>) {
+    match stmt {
+        FastStmt::SetConst { dst, .. }
+        | FastStmt::Copy { dst, .. }
+        | FastStmt::BinOp { dst, .. }
+        | FastStmt::BinOpImm { dst, .. }
+        | FastStmt::BitNot { dst, .. }
+        | FastStmt::AndNot { dst, .. }
+        | FastStmt::Ror32 { dst, .. }
+        | FastStmt::Ror64 { dst, .. }
+        | FastStmt::Alu32 { dst, .. }
+        | FastStmt::Alu32Mem { dst, .. }
+        | FastStmt::Lea { dst, .. }
+        | FastStmt::Load { dst, .. } => out.push(*dst),
+        FastStmt::AddCarry {
+            dst_sum, dst_carry, ..
+        }
+        | FastStmt::AddCarryChain {
+            dst_sum, dst_carry, ..
+        } => {
+            out.push(*dst_sum);
+            out.push(*dst_carry);
+        }
+        FastStmt::Store { .. }
+        | FastStmt::IfNz { .. }
+        | FastStmt::ForLoop { .. }
+        | FastStmt::BreakIf { .. } => {}
+    }
+}
+
+fn collect_all_uses_recursive(stmts: &[FastStmt], out: &mut BTreeSet<usize>) {
+    let mut tmp = Vec::new();
+    for s in stmts {
+        tmp.clear();
+        collect_stmt_uses(s, &mut tmp);
+        for u in &tmp {
+            out.insert(*u);
+        }
+        match s {
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_all_uses_recursive(then_body, out);
+                collect_all_uses_recursive(else_body, out);
+            }
+            FastStmt::ForLoop { body, .. } => {
+                collect_all_uses_recursive(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flatten_store_world_stmt(
+    stmt: &StoreWorldStmt,
+    out: &mut Vec<FastStmt>,
+) -> Result<(), CallError> {
+    match stmt {
+        StoreWorldStmt::Nop => Ok(()),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            out.push(FastStmt::SetConst {
+                dst: *dst,
+                imm: *imm,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            if dst != src {
+                out.push(FastStmt::Copy {
+                    dst: *dst,
+                    src: *src,
+                });
+            }
+            Ok(())
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            out.push(FastStmt::BinOp {
+                op: *op,
+                dst: *dst,
+                lhs: *lhs,
+                rhs: *rhs,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Load {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(FastStmt::Load {
+                width: *width,
+                be: false,
+                volatile: *rc == MemRegionClass::MmioVolatile,
+                dst: *dst,
+                base: *base,
+                idx: Some((*idx, 1)),
+                disp: 0,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::LoadBE {
+            rc,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            out.push(FastStmt::Load {
+                width: *width,
+                be: true,
+                volatile: *rc == MemRegionClass::MmioVolatile,
+                dst: *dst,
+                base: *base,
+                idx: Some((*idx, 1)),
+                disp: 0,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Store {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(FastStmt::Store {
+                width: *width,
+                be: false,
+                volatile: *rc == MemRegionClass::MmioVolatile,
+                base: *base,
+                idx: Some((*idx, 1)),
+                disp: 0,
+                val: *val,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::StoreBE {
+            rc,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            out.push(FastStmt::Store {
+                width: *width,
+                be: true,
+                volatile: *rc == MemRegionClass::MmioVolatile,
+                base: *base,
+                idx: Some((*idx, 1)),
+                disp: 0,
+                val: *val,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => Err(CallError::new(
+            "E_FAST_UNSUPPORTED_CALL",
+            "nssa_fast_codegen supports leaf StoreWorldSsaProgram without Call/CallSW",
+        )),
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let mut tb = Vec::new();
+            let mut eb = Vec::new();
+            flatten_store_world_stmt(then_body, &mut tb)?;
+            flatten_store_world_stmt(else_body, &mut eb)?;
+            out.push(FastStmt::IfNz {
+                cond: CondExpr::NonZero(*cond),
+                then_body: tb,
+                else_body: eb,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let mut fb = Vec::new();
+            flatten_store_world_stmt(body, &mut fb)?;
+            out.push(FastStmt::ForLoop {
+                count_slot: *count_slot,
+                iter_slot: *iter_slot,
+                countdown_slot: None,
+                body: fb,
+            });
+            Ok(())
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            out.push(FastStmt::BreakIf {
+                cond: CondExpr::NonZero(*cond_slot),
+            });
+            Ok(())
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            flatten_store_world_stmt(a, out)?;
+            flatten_store_world_stmt(b, out)
+        }
+    }
+}
+
+// ============================================================================
+// Stage 2: General-Purpose Optimization Pipeline
+// ============================================================================
+
+struct OptCtx {
+    next_slot: usize,
+    stats: FastCodegenStats,
+}
+
+impl OptCtx {
+    fn alloc_slot(&mut self) -> usize {
+        let s = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        s
+    }
+}
+
+/// Pass 2.1: General constant-trip `ForLoop` unrolling (`count <= 16`, no `BreakIf` at loop level).
+fn unroll_constant_loops(
+    stmts: Vec<FastStmt>,
+    consts: &mut BTreeMap<usize, u64>,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            FastStmt::SetConst { dst, imm } => {
+                consts.insert(dst, imm);
+                out.push(FastStmt::SetConst { dst, imm });
+            }
+            FastStmt::Copy { dst, src } => {
+                if let Some(&v) = consts.get(&src) {
+                    consts.insert(dst, v);
+                } else {
+                    consts.remove(&dst);
+                }
+                out.push(FastStmt::Copy { dst, src });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let maybe_trip = consts.get(&count_slot).copied();
+                let body_n = stmt_count_fast(&body);
+                if let Some(trip) = maybe_trip {
+                    let can_unroll = trip <= 16
+                        && !has_top_level_break(&body)
+                        && (trip as usize).saturating_mul(body_n) <= 2500;
+                    if can_unroll {
+                        ctx.stats.loops_unrolled = ctx.stats.loops_unrolled.saturating_add(1);
+                        let mut modified = BTreeSet::new();
+                        collect_modified_slots(&body, &mut modified);
+                        for m in &modified {
+                            consts.remove(m);
+                        }
+                        for iter in 0..trip {
+                            out.push(FastStmt::SetConst {
+                                dst: iter_slot,
+                                imm: iter,
+                            });
+                            let mut inner_consts = consts.clone();
+                            inner_consts.insert(iter_slot, iter);
+                            let unrolled_iter =
+                                unroll_constant_loops(body.clone(), &mut inner_consts, ctx);
+                            out.extend(unrolled_iter);
+                            for m in &modified {
+                                consts.remove(m);
+                            }
+                        }
+                        out.push(FastStmt::SetConst {
+                            dst: iter_slot,
+                            imm: trip,
+                        });
+                        consts.insert(iter_slot, trip);
+                        continue;
+                    }
+                    // General 2x unrolling for constant even-trip inner loops (>= 32 iters,
+                    // no nested loops, no top-level BreakIf, iter_slot unused in body)!
+                    let mut body_uses = BTreeSet::new();
+                    collect_all_uses_recursive(&body, &mut body_uses);
+                    let can_unroll_2x = trip >= 32
+                        && (trip & 1) == 0
+                        && body_n <= 75
+                        && !has_top_level_break(&body)
+                        && !has_any_loop(&body)
+                        && !body_uses.contains(&iter_slot);
+                    if can_unroll_2x {
+                        ctx.stats.loops_unrolled = ctx.stats.loops_unrolled.saturating_add(1);
+                        let half_slot = ctx.alloc_slot();
+                        out.push(FastStmt::SetConst {
+                            dst: half_slot,
+                            imm: trip / 2,
+                        });
+                        consts.insert(half_slot, trip / 2);
+                        let mut modified = BTreeSet::new();
+                        collect_modified_slots(&body, &mut modified);
+                        modified.insert(iter_slot);
+                        for m in &modified {
+                            consts.remove(m);
+                        }
+                        let mut unrolled_body = Vec::with_capacity(body.len() * 2);
+                        unrolled_body.extend(body.iter().cloned());
+                        unrolled_body.extend(body);
+                        out.push(FastStmt::ForLoop {
+                            count_slot: half_slot,
+                            iter_slot,
+                            countdown_slot,
+                            body: unrolled_body,
+                        });
+                        continue;
+                    }
+                }
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&body, &mut modified);
+                modified.insert(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    modified.insert(cs);
+                }
+                for m in &modified {
+                    consts.remove(m);
+                }
+                let mut inner_consts = consts.clone();
+                let new_body = unroll_constant_loops(body, &mut inner_consts, ctx);
+                out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: new_body,
+                });
+            }
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut tc = consts.clone();
+                let mut ec = consts.clone();
+                let tb = unroll_constant_loops(then_body, &mut tc, ctx);
+                let eb = unroll_constant_loops(else_body, &mut ec, ctx);
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&tb, &mut modified);
+                collect_modified_slots(&eb, &mut modified);
+                for m in &modified {
+                    consts.remove(m);
+                }
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            other => {
+                let mut defs = Vec::new();
+                collect_stmt_defs(&other, &mut defs);
+                for d in defs {
+                    consts.remove(&d);
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Forward constant propagation, copy propagation, and algebraic folding.
+#[derive(Clone, Default)]
+struct PropEnv {
+    consts: BTreeMap<usize, u64>,
+    copies: BTreeMap<usize, usize>,
+    /// Deduplication map for large (non-i32) 64-bit constants: `imm -> canonical_slot`.
+    large_const_slot: BTreeMap<u64, usize>,
+}
+
+impl PropEnv {
+    fn resolve_copy(&self, mut s: usize) -> usize {
+        let mut hops = 0usize;
+        while let Some(&src) = self.copies.get(&s) {
+            if src == s || hops >= 16 {
+                break;
+            }
+            s = src;
+            hops += 1;
+        }
+        s
+    }
+
+    fn invalidate(&mut self, slot: usize) {
+        self.consts.remove(&slot);
+        self.copies.remove(&slot);
+        self.large_const_slot.retain(|_, &mut s| s != slot);
+        let to_remove: Vec<usize> = self
+            .copies
+            .iter()
+            .filter_map(|(&k, &v)| if v == slot { Some(k) } else { None })
+            .collect();
+        for k in to_remove {
+            self.copies.remove(&k);
+        }
+    }
+
+    fn set_const(&mut self, dst: usize, imm: u64) {
+        self.invalidate(dst);
+        self.consts.insert(dst, imm);
+        if fits_i32(imm).is_none() && imm > 0xffff_ffff {
+            self.large_const_slot.entry(imm).or_insert(dst);
+        }
+    }
+
+    fn set_copy(&mut self, dst: usize, src: usize) {
+        let root = self.resolve_copy(src);
+        let c = self.consts.get(&root).copied();
+        self.invalidate(dst);
+        if let Some(imm) = c {
+            self.consts.insert(dst, imm);
+        } else if root != dst {
+            self.copies.insert(dst, root);
+        }
+    }
+}
+
+fn propagate_and_fold(stmts: Vec<FastStmt>, env: &mut PropEnv, ctx: &mut OptCtx) -> Vec<FastStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            FastStmt::SetConst { dst, imm } => {
+                // Deduplicate identical large 64-bit constants so they share ONE register!
+                if fits_i32(imm).is_none() && imm > 0xffff_ffff {
+                    if let Some(&existing) = env.large_const_slot.get(&imm) {
+                        if existing != dst {
+                            env.invalidate(dst);
+                            env.consts.insert(dst, imm);
+                            env.copies.insert(dst, existing);
+                            ctx.stats.constants_folded =
+                                ctx.stats.constants_folded.saturating_add(1);
+                            out.push(FastStmt::Copy { dst, src: existing });
+                            continue;
+                        }
+                    }
+                }
+                env.set_const(dst, imm);
+                out.push(FastStmt::SetConst { dst, imm });
+            }
+            FastStmt::Copy { dst, src } => {
+                let r = env.resolve_copy(src);
+                if r != src {
+                    ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
+                }
+                if let Some(&imm) = env.consts.get(&r) {
+                    if fits_i32(imm).is_some() || imm <= 0xffff_ffff {
+                        env.set_const(dst, imm);
+                        out.push(FastStmt::SetConst { dst, imm });
+                        ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                        continue;
+                    }
+                }
+                if dst != r {
+                    env.set_copy(dst, r);
+                    out.push(FastStmt::Copy { dst, src: r });
+                }
+            }
+            FastStmt::BitNot { dst, src } => {
+                let r = env.resolve_copy(src);
+                if let Some(&v) = env.consts.get(&r) {
+                    let res = !v;
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                } else {
+                    env.invalidate(dst);
+                    out.push(FastStmt::BitNot { dst, src: r });
+                }
+            }
+            FastStmt::AndNot { dst, not_lhs, rhs } => {
+                let a = env.resolve_copy(not_lhs);
+                let b = env.resolve_copy(rhs);
+                if let (Some(&va), Some(&vb)) = (env.consts.get(&a), env.consts.get(&b)) {
+                    let res = (!va) & vb;
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                } else {
+                    env.invalidate(dst);
+                    out.push(FastStmt::AndNot {
+                        dst,
+                        not_lhs: a,
+                        rhs: b,
+                    });
+                }
+            }
+            FastStmt::Ror32 { dst, src, imm } => {
+                let r = env.resolve_copy(src);
+                if let Some(&v) = env.consts.get(&r) {
+                    let res = u64::from((v as u32).rotate_right(u32::from(imm)));
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                } else {
+                    env.invalidate(dst);
+                    out.push(FastStmt::Ror32 { dst, src: r, imm });
+                }
+            }
+            FastStmt::Ror64 { dst, src, imm } => {
+                let r = env.resolve_copy(src);
+                if let Some(&v) = env.consts.get(&r) {
+                    let res = v.rotate_right(u32::from(imm));
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                } else {
+                    env.invalidate(dst);
+                    out.push(FastStmt::Ror64 { dst, src: r, imm });
+                }
+            }
+            FastStmt::Alu32 { op, dst, lhs, rhs } => {
+                let a = env.resolve_copy(lhs);
+                let b = env.resolve_copy(rhs);
+                if let (Some(&va), Some(&vb)) = (env.consts.get(&a), env.consts.get(&b)) {
+                    let a32 = va as u32;
+                    let b32 = vb as u32;
+                    let res = u64::from(match op {
+                        Alu32Op::Add => a32.wrapping_add(b32),
+                        Alu32Op::Sub => a32.wrapping_sub(b32),
+                        Alu32Op::Band => a32 & b32,
+                        Alu32Op::Bor => a32 | b32,
+                        Alu32Op::Bxor => a32 ^ b32,
+                    });
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                } else {
+                    env.invalidate(dst);
+                    out.push(FastStmt::Alu32 {
+                        op,
+                        dst,
+                        lhs: a,
+                        rhs: b,
+                    });
+                }
+            }
+            FastStmt::Alu32Mem {
+                op,
+                dst,
+                lhs,
+                base,
+                disp,
+            } => {
+                let a = env.resolve_copy(lhs);
+                let b = env.resolve_copy(base);
+                env.invalidate(dst);
+                out.push(FastStmt::Alu32Mem {
+                    op,
+                    dst,
+                    lhs: a,
+                    base: b,
+                    disp,
+                });
+            }
+            FastStmt::AddCarry {
+                dst_sum,
+                dst_carry,
+                lhs,
+                rhs,
+            } => {
+                let a = env.resolve_copy(lhs);
+                let b = env.resolve_copy(rhs);
+                env.invalidate(dst_sum);
+                env.invalidate(dst_carry);
+                out.push(FastStmt::AddCarry {
+                    dst_sum,
+                    dst_carry,
+                    lhs: a,
+                    rhs: b,
+                });
+            }
+            FastStmt::AddCarryChain {
+                dst_sum,
+                dst_carry,
+                lhs,
+                rhs,
+                carry_in,
+            } => {
+                let a = env.resolve_copy(lhs);
+                let b = env.resolve_copy(rhs);
+                let c = env.resolve_copy(carry_in);
+                env.invalidate(dst_sum);
+                env.invalidate(dst_carry);
+                out.push(FastStmt::AddCarryChain {
+                    dst_sum,
+                    dst_carry,
+                    lhs: a,
+                    rhs: b,
+                    carry_in: c,
+                });
+            }
+            FastStmt::Lea {
+                dst,
+                base,
+                idx,
+                disp,
+            } => {
+                let nb = base.map(|b| env.resolve_copy(b));
+                let ni = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
+                env.invalidate(dst);
+                out.push(FastStmt::Lea {
+                    dst,
+                    base: nb,
+                    idx: ni,
+                    disp,
+                });
+            }
+            FastStmt::BinOp { op, dst, lhs, rhs } => {
+                let a = env.resolve_copy(lhs);
+                let b = env.resolve_copy(rhs);
+                if a != lhs || b != rhs {
+                    ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
+                }
+                let ca = env.consts.get(&a).copied();
+                let cb = env.consts.get(&b).copied();
+                if let (Some(va), Some(vb)) = (ca, cb) {
+                    let res = op.eval(va, vb);
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                    continue;
+                }
+                // Same-operand algebraic simplifications
+                if a == b {
+                    match op {
+                        ScalarBinOp::Sub | ScalarBinOp::Bxor | ScalarBinOp::Ne | ScalarBinOp::Ult | ScalarBinOp::Slt => {
+                            env.set_const(dst, 0);
+                            out.push(FastStmt::SetConst { dst, imm: 0 });
+                            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                            continue;
+                        }
+                        ScalarBinOp::Eq | ScalarBinOp::Ule | ScalarBinOp::Sle => {
+                            env.set_const(dst, 1);
+                            out.push(FastStmt::SetConst { dst, imm: 1 });
+                            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                            continue;
+                        }
+                        ScalarBinOp::Band | ScalarBinOp::Bor => {
+                            if dst != a {
+                                env.set_copy(dst, a);
+                                out.push(FastStmt::Copy { dst, src: a });
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                // Canonicalize commutative op with constant on LHS -> RHS
+                let (eff_op, eff_lhs, eff_rhs_const) = if let Some(vb) = cb {
+                    (op, a, Some(vb))
+                } else if let Some(va) = ca {
+                    if is_commutative(op) {
+                        (op, b, Some(va))
+                    } else {
+                        (op, a, None)
+                    }
+                } else {
+                    (op, a, None)
+                };
+
+                if let Some(imm) = eff_rhs_const {
+                    if let Some(simplified) = simplify_binop_imm(eff_op, dst, eff_lhs, imm, env, ctx)
+                    {
+                        if let Some(s) = simplified {
+                            out.push(s);
+                        }
+                        continue;
+                    }
+                    if can_encode_imm(eff_op, imm) {
+                        let norm_imm = match eff_op {
+                            ScalarBinOp::Shl | ScalarBinOp::Shr => imm & 63,
+                            _ => imm,
+                        };
+                        env.invalidate(dst);
+                        out.push(FastStmt::BinOpImm {
+                            op: eff_op,
+                            dst,
+                            lhs: eff_lhs,
+                            imm: norm_imm,
+                        });
+                        ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                        continue;
+                    }
+                }
+                env.invalidate(dst);
+                out.push(FastStmt::BinOp {
+                    op,
+                    dst,
+                    lhs: a,
+                    rhs: b,
+                });
+            }
+            FastStmt::BinOpImm { op, dst, lhs, imm } => {
+                let a = env.resolve_copy(lhs);
+                if a != lhs {
+                    ctx.stats.copies_propagated = ctx.stats.copies_propagated.saturating_add(1);
+                }
+                if let Some(&va) = env.consts.get(&a) {
+                    let res = op.eval(va, imm);
+                    env.set_const(dst, res);
+                    out.push(FastStmt::SetConst { dst, imm: res });
+                    ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                    continue;
+                }
+                if let Some(simplified) = simplify_binop_imm(op, dst, a, imm, env, ctx) {
+                    if let Some(s) = simplified {
+                        out.push(s);
+                    }
+                    continue;
+                }
+                // Fold `AddImm` chains in straight-line code (e.g. from 2x unrolling:
+                // `ptr = ptr + 32; ...; ptr = ptr + 32` -> folds `[ptr + 32 + 0..24]`!)
+                if let Some(FastStmt::BinOpImm {
+                    op: ScalarBinOp::Add,
+                    dst: pd,
+                    lhs: pl,
+                    imm: pimm,
+                }) = out.last().cloned()
+                {
+                    if op == ScalarBinOp::Add && pd == a && dst == a {
+                        if let (Some(i1), Some(i2)) = (fits_i32(pimm), fits_i32(imm)) {
+                            if let Some(sum) = i1.checked_add(i2) {
+                                out.pop();
+                                env.invalidate(dst);
+                                out.push(FastStmt::BinOpImm {
+                                    op: ScalarBinOp::Add,
+                                    dst,
+                                    lhs: pl,
+                                    imm: sum as i64 as u64,
+                                });
+                                ctx.stats.constants_folded =
+                                    ctx.stats.constants_folded.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                env.invalidate(dst);
+                out.push(FastStmt::BinOpImm {
+                    op,
+                    dst,
+                    lhs: a,
+                    imm,
+                });
+            }
+            FastStmt::Load {
+                width,
+                be,
+                volatile,
+                dst,
+                base,
+                idx,
+                disp,
+            } => {
+                let nb = env.resolve_copy(base);
+                let mut ndisp = disp;
+                let mut nidx = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
+                if let Some((i_slot, scale)) = nidx {
+                    if let Some(&iv) = env.consts.get(&i_slot) {
+                        let scaled = iv.wrapping_mul(u64::from(scale));
+                        if let Some(add_d) = fits_i32(scaled) {
+                            if let Some(sum) = ndisp.checked_add(add_d) {
+                                ndisp = sum;
+                                nidx = None;
+                                ctx.stats.addr_modes_folded =
+                                    ctx.stats.addr_modes_folded.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                env.invalidate(dst);
+                out.push(FastStmt::Load {
+                    width,
+                    be,
+                    volatile,
+                    dst,
+                    base: nb,
+                    idx: nidx,
+                    disp: ndisp,
+                });
+            }
+            FastStmt::Store {
+                width,
+                be,
+                volatile,
+                base,
+                idx,
+                disp,
+                val,
+            } => {
+                let nb = env.resolve_copy(base);
+                let nv = env.resolve_copy(val);
+                let mut ndisp = disp;
+                let mut nidx = idx.map(|(i, sc)| (env.resolve_copy(i), sc));
+                if let Some((i_slot, scale)) = nidx {
+                    if let Some(&iv) = env.consts.get(&i_slot) {
+                        let scaled = iv.wrapping_mul(u64::from(scale));
+                        if let Some(add_d) = fits_i32(scaled) {
+                            if let Some(sum) = ndisp.checked_add(add_d) {
+                                ndisp = sum;
+                                nidx = None;
+                                ctx.stats.addr_modes_folded =
+                                    ctx.stats.addr_modes_folded.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                out.push(FastStmt::Store {
+                    width,
+                    be,
+                    volatile,
+                    base: nb,
+                    idx: nidx,
+                    disp: ndisp,
+                    val: nv,
+                });
+            }
+            FastStmt::IfNz {
+                mut cond,
+                then_body,
+                else_body,
+            } => {
+                cond.rewrite_uses(|s| env.resolve_copy(s));
+                if let CondExpr::NonZero(cslot) = cond {
+                    if let Some(&cv) = env.consts.get(&cslot) {
+                        ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+                        let chosen = if cv != 0 { then_body } else { else_body };
+                        let simplified = propagate_and_fold(chosen, env, ctx);
+                        out.extend(simplified);
+                        continue;
+                    }
+                }
+                let mut tenv = env.clone();
+                let mut eenv = env.clone();
+                let tb = propagate_and_fold(then_body, &mut tenv, ctx);
+                let eb = propagate_and_fold(else_body, &mut eenv, ctx);
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&tb, &mut modified);
+                collect_modified_slots(&eb, &mut modified);
+                for m in &modified {
+                    env.invalidate(*m);
+                }
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let nc = env.resolve_copy(count_slot);
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&body, &mut modified);
+                modified.insert(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    modified.insert(cs);
+                }
+                for m in &modified {
+                    env.invalidate(*m);
+                }
+                let mut inner_env = env.clone();
+                let nb = propagate_and_fold(body, &mut inner_env, ctx);
+                out.push(FastStmt::ForLoop {
+                    count_slot: nc,
+                    iter_slot,
+                    countdown_slot,
+                    body: nb,
+                });
+            }
+            FastStmt::BreakIf { mut cond } => {
+                cond.rewrite_uses(|s| env.resolve_copy(s));
+                out.push(FastStmt::BreakIf { cond });
+            }
+        }
+    }
+    out
+}
+
+/// Returns `Some(None)` if eliminated completely (identity self-copy), `Some(Some(stmt))` if replaced.
+fn simplify_binop_imm(
+    op: ScalarBinOp,
+    dst: usize,
+    lhs: usize,
+    imm: u64,
+    env: &mut PropEnv,
+    ctx: &mut OptCtx,
+) -> Option<Option<FastStmt>> {
+    match (op, imm) {
+        (
+            ScalarBinOp::Add
+            | ScalarBinOp::Sub
+            | ScalarBinOp::Bor
+            | ScalarBinOp::Bxor
+            | ScalarBinOp::Shl
+            | ScalarBinOp::Shr,
+            0,
+        )
+        | (ScalarBinOp::Mul, 1)
+        | (ScalarBinOp::Band, u64::MAX) => {
+            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+            if dst == lhs {
+                Some(None)
+            } else {
+                env.set_copy(dst, lhs);
+                Some(Some(FastStmt::Copy { dst, src: lhs }))
+            }
+        }
+        (ScalarBinOp::Band | ScalarBinOp::Mul, 0) => {
+            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+            env.set_const(dst, 0);
+            Some(Some(FastStmt::SetConst { dst, imm: 0 }))
+        }
+        (ScalarBinOp::Bxor, u64::MAX) => {
+            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+            env.invalidate(dst);
+            Some(Some(FastStmt::BitNot { dst, src: lhs }))
+        }
+        (ScalarBinOp::Mul, p) if p.is_power_of_two() && p > 1 => {
+            ctx.stats.constants_folded = ctx.stats.constants_folded.saturating_add(1);
+            env.invalidate(dst);
+            Some(Some(FastStmt::BinOpImm {
+                op: ScalarBinOp::Shl,
+                dst,
+                lhs,
+                imm: u64::from(p.trailing_zeros()),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Count how many times each slot is read in a straight-line slice (conservatively counting
+/// nested control flow uses as >= 2 so we never fold across control-flow boundaries unsafely).
+fn count_local_uses(stmts: &[FastStmt]) -> BTreeMap<usize, usize> {
+    let mut counts = BTreeMap::new();
+    let mut tmp = Vec::new();
+    for s in stmts {
+        tmp.clear();
+        collect_stmt_uses(s, &mut tmp);
+        for u in &tmp {
+            *counts.entry(*u).or_insert(0) += 1;
+        }
+        match s {
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut nested = BTreeSet::new();
+                collect_all_uses_recursive(then_body, &mut nested);
+                collect_all_uses_recursive(else_body, &mut nested);
+                for u in nested {
+                    *counts.entry(u).or_insert(0) += 2;
+                }
+            }
+            FastStmt::ForLoop { body, .. } => {
+                let mut nested = BTreeSet::new();
+                collect_all_uses_recursive(body, &mut nested);
+                for u in nested {
+                    *counts.entry(u).or_insert(0) += 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// Infer which slots that are `{0, 1}` on loop entry remain `{0, 1}` across every write inside `body`.
+fn infer_loop_preserved_bools(
+    body: &[FastStmt],
+    entry_bools: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut bools = entry_bools.clone();
+    // Run simple optimistic propagation inside `body` to see which slots remain `{0,1}` at every def
+    for _ in 0..8 {
+        let mut bad = BTreeSet::new();
+        let mut local = bools.clone();
+        check_bool_writes(body, &mut local, &mut bad);
+        if bad.is_empty() {
+            break;
+        }
+        for b in bad {
+            bools.remove(&b);
+        }
+    }
+    bools
+}
+
+fn check_bool_writes(
+    stmts: &[FastStmt],
+    known_bool: &mut BTreeSet<usize>,
+    bad: &mut BTreeSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            FastStmt::SetConst { dst, imm } => {
+                if *imm <= 1 {
+                    known_bool.insert(*dst);
+                } else {
+                    known_bool.remove(dst);
+                    bad.insert(*dst);
+                }
+            }
+            FastStmt::Copy { dst, src } => {
+                if known_bool.contains(src) {
+                    known_bool.insert(*dst);
+                } else {
+                    known_bool.remove(dst);
+                    bad.insert(*dst);
+                }
+            }
+            FastStmt::BinOp { op, dst, lhs, rhs } => {
+                let res_bool = matches!(
+                    op,
+                    ScalarBinOp::Eq
+                        | ScalarBinOp::Ne
+                        | ScalarBinOp::Ult
+                        | ScalarBinOp::Ule
+                        | ScalarBinOp::Slt
+                        | ScalarBinOp::Sle
+                ) || (matches!(op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                    && known_bool.contains(lhs)
+                    && known_bool.contains(rhs))
+                    || (*op == ScalarBinOp::Band
+                        && (known_bool.contains(lhs) || known_bool.contains(rhs)));
+                if res_bool {
+                    known_bool.insert(*dst);
+                } else {
+                    known_bool.remove(dst);
+                    bad.insert(*dst);
+                }
+            }
+            FastStmt::BinOpImm { op, dst, imm, .. } => {
+                let res_bool = matches!(
+                    op,
+                    ScalarBinOp::Eq
+                        | ScalarBinOp::Ne
+                        | ScalarBinOp::Ult
+                        | ScalarBinOp::Ule
+                        | ScalarBinOp::Slt
+                        | ScalarBinOp::Sle
+                ) || (*op == ScalarBinOp::Band && *imm <= 1)
+                    || (*op == ScalarBinOp::Shr && (*imm & 63) == 63);
+                if res_bool {
+                    known_bool.insert(*dst);
+                } else {
+                    known_bool.remove(dst);
+                    bad.insert(*dst);
+                }
+            }
+            FastStmt::AddCarry {
+                dst_sum, dst_carry, ..
+            }
+            | FastStmt::AddCarryChain {
+                dst_sum, dst_carry, ..
+            } => {
+                known_bool.remove(dst_sum);
+                bad.insert(*dst_sum);
+                known_bool.insert(*dst_carry);
+            }
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut t = known_bool.clone();
+                let mut e = known_bool.clone();
+                check_bool_writes(then_body, &mut t, bad);
+                check_bool_writes(else_body, &mut e, bad);
+                let mut mods = BTreeSet::new();
+                collect_modified_slots(then_body, &mut mods);
+                collect_modified_slots(else_body, &mut mods);
+                for m in mods {
+                    if !t.contains(&m) || !e.contains(&m) {
+                        known_bool.remove(&m);
+                    }
+                }
+            }
+            FastStmt::ForLoop { body, iter_slot, countdown_slot, .. } => {
+                known_bool.remove(iter_slot);
+                bad.insert(*iter_slot);
+                if let Some(cs) = countdown_slot {
+                    known_bool.remove(cs);
+                    bad.insert(*cs);
+                }
+                check_bool_writes(body, known_bool, bad);
+            }
+            other => {
+                let mut defs = Vec::new();
+                collect_stmt_defs(other, &mut defs);
+                for d in defs {
+                    known_bool.remove(&d);
+                    bad.insert(d);
+                }
+            }
+        }
+    }
+}
+
+/// Pass 2.3: General Bitwise, Rotate, 32-bit Width-Narrowing, `ANDN`, De Morgan, `LEA`,
+/// Addressing-Mode Folding, and Carry-Out Fusion!
+fn recognize_idioms(
+    stmts: Vec<FastStmt>,
+    is_u32_in: &BTreeSet<usize>,
+    is_bool_in: &BTreeSet<usize>,
+    consts_in: &BTreeMap<usize, u64>,
+    live_out_after: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    // First compute exact live-after per statement!
+    let live_after_vec = compute_live_after_vec(&stmts, live_out_after, break_live);
+    let mut work = Vec::with_capacity(stmts.len());
+    let mut is_u32 = is_u32_in.clone();
+    let mut is_bool = is_bool_in.clone();
+    let mut consts = consts_in.clone();
+
+    // Track defining statement index in `work` for each slot (valid until overwritten)
+    #[derive(Clone, Debug)]
+    enum DefInfo {
+        ShrImm { src: usize, k: u8 },
+        ShlImm { src: usize, k: u8 },
+        AddReg { lhs: usize, rhs: usize },
+        AddImm { lhs: usize, imm: i32 },
+        SubReg { lhs: usize, rhs: usize },
+        BandReg { lhs: usize, rhs: usize },
+        BorReg { lhs: usize, rhs: usize },
+        BxorReg { lhs: usize, rhs: usize },
+        BitNot { src: usize },
+        AndNot { not_lhs: usize, rhs: usize },
+    }
+
+    let local_uses = count_local_uses(&stmts);
+    let is_single_use = |slot: usize| -> bool {
+        local_uses.get(&slot).copied().unwrap_or(0) == 1 && !live_out_after.contains(&slot)
+    };
+
+    let mut defs: BTreeMap<usize, DefInfo> = BTreeMap::new();
+    let mut def_ver: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut op_ver: BTreeMap<usize, (usize, usize)> = BTreeMap::new(); // slot -> (lhs_ver, rhs_ver)
+    let bump_ver = |slot: usize, ver: &mut BTreeMap<usize, usize>| -> usize {
+        let e = ver.entry(slot).or_insert(0);
+        *e = e.saturating_add(1);
+        *e
+    };
+    let get_ver = |slot: usize, ver: &BTreeMap<usize, usize>| -> usize {
+        ver.get(&slot).copied().unwrap_or(0)
+    };
+
+    for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
+        let stmt_live_after = &live_after_vec[stmt_idx];
+        match stmt {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut mod_set = BTreeSet::new();
+                collect_modified_slots(&then_body, &mut mod_set);
+                collect_modified_slots(&else_body, &mut mod_set);
+                let tb = recognize_idioms(
+                    then_body,
+                    &is_u32,
+                    &is_bool,
+                    &consts,
+                    stmt_live_after,
+                    break_live,
+                    ctx,
+                );
+                let eb = recognize_idioms(
+                    else_body,
+                    &is_u32,
+                    &is_bool,
+                    &consts,
+                    stmt_live_after,
+                    break_live,
+                    ctx,
+                );
+                for m in &mod_set {
+                    is_u32.remove(m);
+                    is_bool.remove(m);
+                    consts.remove(m);
+                    defs.remove(m);
+                    bump_ver(*m, &mut def_ver);
+                }
+                work.push(FastStmt::IfNz {
+                    cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let mut mod_set = BTreeSet::new();
+                collect_modified_slots(&body, &mut mod_set);
+                mod_set.insert(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    mod_set.insert(cs);
+                }
+                // Check which modified slots remain provably boolean `{0, 1}` across the loop!
+                let preserved_bools = infer_loop_preserved_bools(&body, &is_bool);
+                for m in &mod_set {
+                    is_u32.remove(m);
+                    if !preserved_bools.contains(m) {
+                        is_bool.remove(m);
+                    }
+                    consts.remove(m);
+                    defs.remove(m);
+                    bump_ver(*m, &mut def_ver);
+                }
+                let mut back_live = stmt_live_after.clone();
+                for _ in 0..16 {
+                    let mut b = back_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        b.insert(cs);
+                    } else {
+                        b.insert(iter_slot);
+                        b.insert(count_slot);
+                    }
+                    let bin = compute_live_in(&body, &b, Some(stmt_live_after));
+                    let mut next = stmt_live_after.clone();
+                    next.extend(bin);
+                    if next == back_live {
+                        break;
+                    }
+                    back_live = next;
+                }
+                let nb = recognize_idioms(
+                    body,
+                    &is_u32,
+                    &is_bool,
+                    &consts,
+                    &back_live,
+                    Some(stmt_live_after),
+                    ctx,
+                );
+                work.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: nb,
+                });
+            }
+            FastStmt::SetConst { dst, imm } => {
+                defs.remove(&dst);
+                consts.insert(dst, imm);
+                if imm <= 0xffff_ffff {
+                    is_u32.insert(dst);
+                } else {
+                    is_u32.remove(&dst);
+                }
+                if imm <= 1 {
+                    is_bool.insert(dst);
+                } else {
+                    is_bool.remove(&dst);
+                }
+                bump_ver(dst, &mut def_ver);
+                work.push(FastStmt::SetConst { dst, imm });
+            }
+            FastStmt::Copy { dst, src } => {
+                defs.remove(&dst);
+                if let Some(&c) = consts.get(&src) {
+                    consts.insert(dst, c);
+                } else {
+                    consts.remove(&dst);
+                }
+                if is_u32.contains(&src) {
+                    is_u32.insert(dst);
+                } else {
+                    is_u32.remove(&dst);
+                }
+                if is_bool.contains(&src) {
+                    is_bool.insert(dst);
+                } else {
+                    is_bool.remove(&dst);
+                }
+                bump_ver(dst, &mut def_ver);
+                work.push(FastStmt::Copy { dst, src });
+            }
+            FastStmt::Load {
+                width,
+                be,
+                volatile,
+                dst,
+                base,
+                mut idx,
+                mut disp,
+            } => {
+                // Addressing-mode folding on `idx`:
+                if let Some((i_slot, 1)) = idx {
+                    if let Some(DefInfo::ShlImm { src, k }) = defs.get(&i_slot).cloned() {
+                        if matches!(k, 1 | 2 | 3)
+                            && op_ver.get(&i_slot).map(|&(lv, _)| lv)
+                                == Some(get_ver(src, &def_ver))
+                        {
+                            idx = Some((src, 1u8 << k));
+                            ctx.stats.addr_modes_folded =
+                                ctx.stats.addr_modes_folded.saturating_add(1);
+                        }
+                    } else if let Some(DefInfo::AddImm { lhs, imm }) = defs.get(&i_slot).cloned() {
+                        if op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(lhs, &def_ver)) {
+                            if let Some(new_d) = disp.checked_add(imm) {
+                                idx = Some((lhs, 1));
+                                disp = new_d;
+                                ctx.stats.addr_modes_folded =
+                                    ctx.stats.addr_modes_folded.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                defs.remove(&dst);
+                consts.remove(&dst);
+                is_bool.remove(&dst);
+                if matches!(width, LoadWidth::U8 | LoadWidth::U16 | LoadWidth::U32) {
+                    is_u32.insert(dst);
+                } else {
+                    is_u32.remove(&dst);
+                }
+                bump_ver(dst, &mut def_ver);
+                work.push(FastStmt::Load {
+                    width,
+                    be,
+                    volatile,
+                    dst,
+                    base,
+                    idx,
+                    disp,
+                });
+            }
+            FastStmt::Store {
+                width,
+                be,
+                volatile,
+                base,
+                mut idx,
+                mut disp,
+                val,
+            } => {
+                if let Some((i_slot, 1)) = idx {
+                    if let Some(DefInfo::ShlImm { src, k }) = defs.get(&i_slot).cloned() {
+                        if matches!(k, 1 | 2 | 3)
+                            && op_ver.get(&i_slot).map(|&(lv, _)| lv)
+                                == Some(get_ver(src, &def_ver))
+                        {
+                            idx = Some((src, 1u8 << k));
+                            ctx.stats.addr_modes_folded =
+                                ctx.stats.addr_modes_folded.saturating_add(1);
+                        }
+                    } else if let Some(DefInfo::AddImm { lhs, imm }) = defs.get(&i_slot).cloned() {
+                        if op_ver.get(&i_slot).map(|&(lv, _)| lv) == Some(get_ver(lhs, &def_ver)) {
+                            if let Some(new_d) = disp.checked_add(imm) {
+                                idx = Some((lhs, 1));
+                                disp = new_d;
+                                ctx.stats.addr_modes_folded =
+                                    ctx.stats.addr_modes_folded.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                work.push(FastStmt::Store {
+                    width,
+                    be,
+                    volatile,
+                    base,
+                    idx,
+                    disp,
+                    val,
+                });
+            }
+            FastStmt::BitNot { dst, src } => {
+                // De Morgan: `!(a | C)` where C is a constant slot -> `AndNot(a, !C)`!
+                let mut replaced = None;
+                if let Some(DefInfo::BorReg { lhs, rhs }) = defs.get(&src).cloned() {
+                    if let Some(&(lv, rv)) = op_ver.get(&src) {
+                        if lv == get_ver(lhs, &def_ver) && rv == get_ver(rhs, &def_ver) {
+                            let c_pair = if let Some(&c) = consts.get(&rhs) {
+                                Some((lhs, c))
+                            } else if let Some(&c) = consts.get(&lhs) {
+                                Some((rhs, c))
+                            } else {
+                                None
+                            };
+                            if let Some((var_a, cval)) = c_pair {
+                                let inv_c = !cval;
+                                let cslot = ctx.alloc_slot();
+                                work.push(FastStmt::SetConst {
+                                    dst: cslot,
+                                    imm: inv_c,
+                                });
+                                consts.insert(cslot, inv_c);
+                                bump_ver(cslot, &mut def_ver);
+                                replaced = Some(FastStmt::AndNot {
+                                    dst,
+                                    not_lhs: var_a,
+                                    rhs: cslot,
+                                });
+                                ctx.stats.andn_fusions = ctx.stats.andn_fusions.saturating_add(1);
+                                ctx.stats.demorgan_fusions =
+                                    ctx.stats.demorgan_fusions.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                consts.remove(&dst);
+                is_u32.remove(&dst);
+                is_bool.remove(&dst);
+                if let Some(FastStmt::AndNot {
+                    dst: d,
+                    not_lhs,
+                    rhs,
+                }) = replaced
+                {
+                    let lv = get_ver(not_lhs, &def_ver);
+                    let rv = get_ver(rhs, &def_ver);
+                    defs.insert(d, DefInfo::AndNot { not_lhs, rhs });
+                    op_ver.insert(d, (lv, rv));
+                    bump_ver(d, &mut def_ver);
+                    work.push(FastStmt::AndNot {
+                        dst: d,
+                        not_lhs,
+                        rhs,
+                    });
+                } else {
+                    let sv = get_ver(src, &def_ver);
+                    defs.insert(dst, DefInfo::BitNot { src });
+                    op_ver.insert(dst, (sv, 0));
+                    bump_ver(dst, &mut def_ver);
+                    work.push(FastStmt::BitNot { dst, src });
+                }
+            }
+            FastStmt::BinOpImm { op, dst, lhs, imm } => {
+                // Pattern 1: `& 0xffffffff` -> 32-bit narrowing or 32-bit rotate or no-op!
+                if op == ScalarBinOp::Band && imm == 0xffff_ffff {
+                    // 1a: Already u32 -> Copy!
+                    if is_u32.contains(&lhs) {
+                        ctx.stats.alu32_narrowings = ctx.stats.alu32_narrowings.saturating_add(1);
+                        defs.remove(&dst);
+                        consts.remove(&dst);
+                        is_u32.insert(dst);
+                        bump_ver(dst, &mut def_ver);
+                        if dst != lhs {
+                            work.push(FastStmt::Copy { dst, src: lhs });
+                        }
+                        continue;
+                    }
+                    // 1b: 32-bit rotate: `((x >> k) | (x << (32 - k))) & 0xffffffff` with `is_u32[x]`!
+                    if let Some(DefInfo::BorReg {
+                        lhs: or_l,
+                        rhs: or_r,
+                    }) = defs.get(&lhs).cloned()
+                    {
+                        if let Some(&(lv, rv)) = op_ver.get(&lhs) {
+                            if lv == get_ver(or_l, &def_ver) && rv == get_ver(or_r, &def_ver) {
+                                let pair = (defs.get(&or_l).cloned(), defs.get(&or_r).cloned());
+                                let rot = match pair {
+                                    (
+                                        Some(DefInfo::ShrImm { src: s1, k: kr }),
+                                        Some(DefInfo::ShlImm { src: s2, k: kl }),
+                                    )
+                                    | (
+                                        Some(DefInfo::ShlImm { src: s2, k: kl }),
+                                        Some(DefInfo::ShrImm { src: s1, k: kr }),
+                                    ) if s1 == s2
+                                        && kr >= 1
+                                        && kr <= 31
+                                        && kr.saturating_add(kl) == 32
+                                        && is_u32.contains(&s1)
+                                        && op_ver.get(&or_l).map(|&(v, _)| v)
+                                            == Some(get_ver(s1, &def_ver))
+                                        && op_ver.get(&or_r).map(|&(v, _)| v)
+                                            == Some(get_ver(s1, &def_ver)) =>
+                                    {
+                                        Some((s1, kr))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((x_src, kr)) = rot {
+                                    ctx.stats.ror32_fusions =
+                                        ctx.stats.ror32_fusions.saturating_add(1);
+                                    defs.remove(&dst);
+                                    consts.remove(&dst);
+                                    is_u32.insert(dst);
+                                    bump_ver(dst, &mut def_ver);
+                                    work.push(FastStmt::Ror32 {
+                                        dst,
+                                        src: x_src,
+                                        imm: kr,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // 1c: `(a + b) & 0xffffffff` (and chained `((a + b) + c) & 0xffffffff`), Sub, Bxor, Band, Bor!
+                    if let Some(def_lhs) = defs.get(&lhs).cloned() {
+                        let valid_ver = |a: usize, b: usize| -> bool {
+                            op_ver.get(&lhs) == Some(&(get_ver(a, &def_ver), get_ver(b, &def_ver)))
+                        };
+                        match def_lhs {
+                            DefInfo::AddReg { lhs: a, rhs: b } if valid_ver(a, b) => {
+                                // Check if `a` itself is a single-use `AddReg(a0, a1)` whose result is only used here!
+                                // Rewrite `t1 = a0 + a1; t2 = t1 + b; dst = t2 & 0xffffffff` ->
+                                // `Alu32(Add, t1, a0, a1); Alu32(Add, dst, t1, b)`!
+                                if is_single_use(a) {
+                                    if let Some(DefInfo::AddReg { lhs: a0, rhs: a1 }) =
+                                        defs.get(&a).cloned()
+                                    {
+                                        if op_ver.get(&a)
+                                            == Some(&(
+                                                get_ver(a0, &def_ver),
+                                                get_ver(a1, &def_ver),
+                                            ))
+                                        {
+                                            // Narrow the earlier Add(a0, a1) -> Alu32(Add, a, a0, a1) in place!
+                                            for prev in work.iter_mut().rev() {
+                                                if let FastStmt::BinOp {
+                                                    op: ScalarBinOp::Add,
+                                                    dst: pd,
+                                                    lhs: pl,
+                                                    rhs: pr,
+                                                } = *prev
+                                                {
+                                                    if pd == a && pl == a0 && pr == a1 {
+                                                        *prev = FastStmt::Alu32 {
+                                                            op: Alu32Op::Add,
+                                                            dst: a,
+                                                            lhs: a0,
+                                                            rhs: a1,
+                                                        };
+                                                        is_u32.insert(a);
+                                                        ctx.stats.alu32_narrowings = ctx
+                                                            .stats
+                                                            .alu32_narrowings
+                                                            .saturating_add(1);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ctx.stats.alu32_narrowings =
+                                    ctx.stats.alu32_narrowings.saturating_add(1);
+                                defs.remove(&dst);
+                                consts.remove(&dst);
+                                is_u32.insert(dst);
+                                bump_ver(dst, &mut def_ver);
+                                work.push(FastStmt::Alu32 {
+                                    op: Alu32Op::Add,
+                                    dst,
+                                    lhs: a,
+                                    rhs: b,
+                                });
+                                continue;
+                            }
+                            DefInfo::SubReg { lhs: a, rhs: b } if valid_ver(a, b) => {
+                                ctx.stats.alu32_narrowings =
+                                    ctx.stats.alu32_narrowings.saturating_add(1);
+                                defs.remove(&dst);
+                                consts.remove(&dst);
+                                is_u32.insert(dst);
+                                bump_ver(dst, &mut def_ver);
+                                work.push(FastStmt::Alu32 {
+                                    op: Alu32Op::Sub,
+                                    dst,
+                                    lhs: a,
+                                    rhs: b,
+                                });
+                                continue;
+                            }
+                            DefInfo::BxorReg { lhs: a, rhs: b } if valid_ver(a, b) => {
+                                ctx.stats.alu32_narrowings =
+                                    ctx.stats.alu32_narrowings.saturating_add(1);
+                                defs.remove(&dst);
+                                consts.remove(&dst);
+                                is_u32.insert(dst);
+                                bump_ver(dst, &mut def_ver);
+                                work.push(FastStmt::Alu32 {
+                                    op: Alu32Op::Bxor,
+                                    dst,
+                                    lhs: a,
+                                    rhs: b,
+                                });
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Pattern 2: `Lea` for `(x << k) + imm32` (`k in 1..=3`)!
+                if op == ScalarBinOp::Add {
+                    if let Some(imm32) = fits_i32(imm) {
+                        if let Some(DefInfo::ShlImm { src, k }) = defs.get(&lhs).cloned() {
+                            if matches!(k, 1 | 2 | 3)
+                                && op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(src, &def_ver))
+                            {
+                                ctx.stats.lea_fusions = ctx.stats.lea_fusions.saturating_add(1);
+                                defs.remove(&dst);
+                                consts.remove(&dst);
+                                is_u32.remove(&dst);
+                                bump_ver(dst, &mut def_ver);
+                                work.push(FastStmt::Lea {
+                                    dst,
+                                    base: None,
+                                    idx: Some((src, 1u8 << k)),
+                                    disp: imm32,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Record DefInfo for downstream patterns
+                let lv = get_ver(lhs, &def_ver);
+                consts.remove(&dst);
+                let mut dst_u32 = false;
+                let mut dst_bool = false;
+                match op {
+                    ScalarBinOp::Shr => {
+                        defs.insert(
+                            dst,
+                            DefInfo::ShrImm {
+                                src: lhs,
+                                k: (imm & 63) as u8,
+                            },
+                        );
+                        op_ver.insert(dst, (lv, 0));
+                        if is_u32.contains(&lhs) || (imm & 63) >= 32 {
+                            dst_u32 = true;
+                        }
+                        if (imm & 63) == 63 {
+                            dst_bool = true;
+                        }
+                    }
+                    ScalarBinOp::Shl => {
+                        defs.insert(
+                            dst,
+                            DefInfo::ShlImm {
+                                src: lhs,
+                                k: (imm & 63) as u8,
+                            },
+                        );
+                        op_ver.insert(dst, (lv, 0));
+                    }
+                    ScalarBinOp::Add => {
+                        if let Some(imm32) = fits_i32(imm) {
+                            defs.insert(dst, DefInfo::AddImm { lhs, imm: imm32 });
+                            op_ver.insert(dst, (lv, 0));
+                        } else {
+                            defs.remove(&dst);
+                        }
+                    }
+                    ScalarBinOp::Band => {
+                        defs.remove(&dst);
+                        if imm <= 0xffff_ffff || is_u32.contains(&lhs) {
+                            dst_u32 = true;
+                        }
+                        if imm <= 1 || is_bool.contains(&lhs) {
+                            dst_bool = true;
+                        }
+                    }
+                    ScalarBinOp::Eq
+                    | ScalarBinOp::Ne
+                    | ScalarBinOp::Ult
+                    | ScalarBinOp::Ule
+                    | ScalarBinOp::Slt
+                    | ScalarBinOp::Sle => {
+                        defs.remove(&dst);
+                        dst_u32 = true;
+                        dst_bool = true;
+                    }
+                    _ => {
+                        defs.remove(&dst);
+                    }
+                }
+                if dst_u32 {
+                    is_u32.insert(dst);
+                } else {
+                    is_u32.remove(&dst);
+                }
+                if dst_bool {
+                    is_bool.insert(dst);
+                } else {
+                    is_bool.remove(&dst);
+                }
+                bump_ver(dst, &mut def_ver);
+                work.push(FastStmt::BinOpImm { op, dst, lhs, imm });
+            }
+            FastStmt::BinOp { op, dst, lhs, rhs } => {
+                // Pattern A: 32-bit XOR/AND/OR when BOTH operands are already known `is_u32`!
+                if matches!(op, ScalarBinOp::Bxor | ScalarBinOp::Band | ScalarBinOp::Bor)
+                    && is_u32.contains(&lhs)
+                    && is_u32.contains(&rhs)
+                {
+                    let alu_op = match op {
+                        ScalarBinOp::Bxor => Alu32Op::Bxor,
+                        ScalarBinOp::Band => Alu32Op::Band,
+                        _ => Alu32Op::Bor,
+                    };
+                    // Wait: still check Pattern B/C/D below for Bxor/Band/Bor first if applicable!
+                    // Actually for u32 XOR in BLAKE3, Alu32(Bxor) is strictly better (shorter encoding, zero-ext).
+                    if op == ScalarBinOp::Bxor {
+                        // Make sure it's not `x ^ (x & m)` (check below only if not u32? Wait: u32 `x ^ (x & m)` is fine as `andn` too!).
+                        let is_andn_cand = matches!(defs.get(&rhs), Some(DefInfo::BandReg { .. }))
+                            || matches!(defs.get(&lhs), Some(DefInfo::BandReg { .. }));
+                        if !is_andn_cand {
+                            ctx.stats.alu32_narrowings =
+                                ctx.stats.alu32_narrowings.saturating_add(1);
+                            let lv = get_ver(lhs, &def_ver);
+                            let rv = get_ver(rhs, &def_ver);
+                            defs.insert(dst, DefInfo::BxorReg { lhs, rhs });
+                            op_ver.insert(dst, (lv, rv));
+                            consts.remove(&dst);
+                            is_u32.insert(dst);
+                            bump_ver(dst, &mut def_ver);
+                            work.push(FastStmt::Alu32 {
+                                op: alu_op,
+                                dst,
+                                lhs,
+                                rhs,
+                            });
+                            continue;
+                        }
+                    }
+                }
+
+                // Pattern B: BMI1 `andn` from `x ^ (x & m)` (or `(x & m) ^ x`)!
+                if op == ScalarBinOp::Bxor {
+                    let try_andn = |and_slot: usize, other_slot: usize| -> Option<(usize, usize)> {
+                        if let Some(DefInfo::BandReg { lhs: a, rhs: b }) = defs.get(&and_slot) {
+                            if op_ver.get(&and_slot)
+                                == Some(&(get_ver(*a, &def_ver), get_ver(*b, &def_ver)))
+                            {
+                                if *a == other_slot {
+                                    return Some((*b, other_slot));
+                                } else if *b == other_slot {
+                                    return Some((*a, other_slot));
+                                }
+                            }
+                        }
+                        None
+                    };
+                    if let Some((mask_slot, x_slot)) =
+                        try_andn(rhs, lhs).or_else(|| try_andn(lhs, rhs))
+                    {
+                        ctx.stats.andn_fusions = ctx.stats.andn_fusions.saturating_add(1);
+                        let lv = get_ver(mask_slot, &def_ver);
+                        let rv = get_ver(x_slot, &def_ver);
+                        defs.insert(
+                            dst,
+                            DefInfo::AndNot {
+                                not_lhs: mask_slot,
+                                rhs: x_slot,
+                            },
+                        );
+                        op_ver.insert(dst, (lv, rv));
+                        consts.remove(&dst);
+                        if is_u32.contains(&x_slot) {
+                            is_u32.insert(dst);
+                        } else {
+                            is_u32.remove(&dst);
+                        }
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::AndNot {
+                            dst,
+                            not_lhs: mask_slot,
+                            rhs: x_slot,
+                        });
+                        continue;
+                    }
+                }
+
+                // Pattern C: BMI1 `andn` from `(!a) & b` and De Morgan `((!a) & c) & ((!b) & c)` -> `(!(a | b)) & c`!
+                if op == ScalarBinOp::Band {
+                    // C1: De Morgan combine two `AndNot` with identical `rhs`!
+                    if let (
+                        Some(DefInfo::AndNot {
+                            not_lhs: a1,
+                            rhs: c1,
+                        }),
+                        Some(DefInfo::AndNot {
+                            not_lhs: a2,
+                            rhs: c2,
+                        }),
+                    ) = (defs.get(&lhs).cloned(), defs.get(&rhs).cloned())
+                    {
+                        let same_c = c1 == c2
+                            || (consts.get(&c1).is_some() && consts.get(&c1) == consts.get(&c2));
+                        let dead_after =
+                            !stmt_live_after.contains(&lhs) && !stmt_live_after.contains(&rhs);
+                        if same_c
+                            && dead_after
+                            && op_ver.get(&lhs)
+                                == Some(&(get_ver(a1, &def_ver), get_ver(c1, &def_ver)))
+                            && op_ver.get(&rhs)
+                                == Some(&(get_ver(a2, &def_ver), get_ver(c2, &def_ver)))
+                        {
+                            let or_tmp = ctx.alloc_slot();
+                            work.push(FastStmt::BinOp {
+                                op: ScalarBinOp::Bor,
+                                dst: or_tmp,
+                                lhs: a1,
+                                rhs: a2,
+                            });
+                            bump_ver(or_tmp, &mut def_ver);
+                            ctx.stats.demorgan_fusions =
+                                ctx.stats.demorgan_fusions.saturating_add(1);
+                            let lv = get_ver(or_tmp, &def_ver);
+                            let rv = get_ver(c1, &def_ver);
+                            defs.insert(
+                                dst,
+                                DefInfo::AndNot {
+                                    not_lhs: or_tmp,
+                                    rhs: c1,
+                                },
+                            );
+                            op_ver.insert(dst, (lv, rv));
+                            consts.remove(&dst);
+                            is_u32.remove(&dst);
+                            bump_ver(dst, &mut def_ver);
+                            work.push(FastStmt::AndNot {
+                                dst,
+                                not_lhs: or_tmp,
+                                rhs: c1,
+                            });
+                            continue;
+                        }
+                    }
+                    // C2: `(!a) & b` or `b & (!a)`
+                    let not_pair = if let Some(DefInfo::BitNot { src: a }) = defs.get(&lhs).cloned()
+                    {
+                        if op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(a, &def_ver)) {
+                            Some((a, rhs))
+                        } else {
+                            None
+                        }
+                    } else if let Some(DefInfo::BitNot { src: a }) = defs.get(&rhs).cloned() {
+                        if op_ver.get(&rhs).map(|&(v, _)| v) == Some(get_ver(a, &def_ver)) {
+                            Some((a, lhs))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((a, b)) = not_pair {
+                        ctx.stats.andn_fusions = ctx.stats.andn_fusions.saturating_add(1);
+                        let lv = get_ver(a, &def_ver);
+                        let rv = get_ver(b, &def_ver);
+                        defs.insert(dst, DefInfo::AndNot { not_lhs: a, rhs: b });
+                        op_ver.insert(dst, (lv, rv));
+                        consts.remove(&dst);
+                        if is_u32.contains(&b) {
+                            is_u32.insert(dst);
+                        } else {
+                            is_u32.remove(&dst);
+                        }
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::AndNot {
+                            dst,
+                            not_lhs: a,
+                            rhs: b,
+                        });
+                        continue;
+                    }
+                }
+
+                // Pattern D0: Carry-Chain Fusion:
+                //   `AddCarry { dst_sum: u, dst_carry: cy1, lhs: a, rhs: b }`
+                //   `AddCarry { dst_sum: v, dst_carry: cy2, lhs: u, rhs: c }`  (with `is_bool[c]`!)
+                //   `dst = cy1 | cy2`  (with `u, cy1, cy2` dead after!)
+                // -> `AddCarryChain { dst_sum: v, dst_carry: dst, lhs: a, rhs: b, carry_in: c }`!
+                if op == ScalarBinOp::Bor && work.len() >= 2 {
+                    let chain_match = match (&work[work.len() - 2], &work[work.len() - 1]) {
+                        (
+                            FastStmt::AddCarry {
+                                dst_sum: u,
+                                dst_carry: cy1,
+                                lhs: a,
+                                rhs: b,
+                            },
+                            FastStmt::AddCarry {
+                                dst_sum: v,
+                                dst_carry: cy2,
+                                lhs: u2,
+                                rhs: c,
+                            },
+                        ) => {
+                            let carries_match =
+                                (lhs == *cy1 && rhs == *cy2) || (lhs == *cy2 && rhs == *cy1);
+                            let (u_ok, c_slot) = if u2 == u {
+                                (true, *c)
+                            } else if c == u {
+                                (true, *u2)
+                            } else {
+                                (false, *c)
+                            };
+                            let intermediates_dead = !stmt_live_after.contains(u)
+                                && (*cy1 == dst || !stmt_live_after.contains(cy1))
+                                && (*cy2 == dst || !stmt_live_after.contains(cy2));
+                            if carries_match
+                                && u_ok
+                                && intermediates_dead
+                                && is_bool.contains(&c_slot)
+                                && *v != dst
+                                && *a != *u
+                                && *b != *u
+                            {
+                                Some((*v, *a, *b, c_slot))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((v_dst, a, b, c_slot)) = chain_match {
+                        work.pop();
+                        work.pop();
+                        ctx.stats.carry_fusions = ctx.stats.carry_fusions.saturating_add(1);
+                        defs.remove(&dst);
+                        consts.remove(&dst);
+                        is_u32.insert(dst);
+                        is_bool.insert(dst);
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::AddCarryChain {
+                            dst_sum: v_dst,
+                            dst_carry: dst,
+                            lhs: a,
+                            rhs: b,
+                            carry_in: c_slot,
+                        });
+                        continue;
+                    }
+                }
+
+                // Pattern D: 64-bit Rotate Right `(x >> k) | (x << (64 - k))`!
+                if op == ScalarBinOp::Bor {
+                    let pair = (defs.get(&lhs).cloned(), defs.get(&rhs).cloned());
+                    let rot64 = match pair {
+                        (
+                            Some(DefInfo::ShrImm { src: s1, k: kr }),
+                            Some(DefInfo::ShlImm { src: s2, k: kl }),
+                        )
+                        | (
+                            Some(DefInfo::ShlImm { src: s2, k: kl }),
+                            Some(DefInfo::ShrImm { src: s1, k: kr }),
+                        ) if s1 == s2
+                            && kr >= 1
+                            && kr <= 63
+                            && kr.saturating_add(kl) == 64
+                            && op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(s1, &def_ver))
+                            && op_ver.get(&rhs).map(|&(v, _)| v) == Some(get_ver(s1, &def_ver)) =>
+                        {
+                            Some((s1, kr))
+                        }
+                        _ => None,
+                    };
+                    if let Some((x_src, kr)) = rot64 {
+                        ctx.stats.ror64_fusions = ctx.stats.ror64_fusions.saturating_add(1);
+                        defs.remove(&dst);
+                        consts.remove(&dst);
+                        is_u32.remove(&dst);
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::Ror64 {
+                            dst,
+                            src: x_src,
+                            imm: kr,
+                        });
+                        continue;
+                    }
+                }
+
+                // Pattern E: `Lea` for `base + (idx << k)` (`k in 1..=3`)!
+                if op == ScalarBinOp::Add {
+                    let lea_match =
+                        if let Some(DefInfo::ShlImm { src, k }) = defs.get(&rhs).cloned() {
+                            if matches!(k, 1 | 2 | 3)
+                                && op_ver.get(&rhs).map(|&(v, _)| v) == Some(get_ver(src, &def_ver))
+                            {
+                                Some((lhs, src, 1u8 << k))
+                            } else {
+                                None
+                            }
+                        } else if let Some(DefInfo::ShlImm { src, k }) = defs.get(&lhs).cloned() {
+                            if matches!(k, 1 | 2 | 3)
+                                && op_ver.get(&lhs).map(|&(v, _)| v) == Some(get_ver(src, &def_ver))
+                            {
+                                Some((rhs, src, 1u8 << k))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some((b_slot, i_slot, sc)) = lea_match {
+                        ctx.stats.lea_fusions = ctx.stats.lea_fusions.saturating_add(1);
+                        defs.remove(&dst);
+                        consts.remove(&dst);
+                        is_u32.remove(&dst);
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::Lea {
+                            dst,
+                            base: Some(b_slot),
+                            idx: Some((i_slot, sc)),
+                            disp: 0,
+                        });
+                        continue;
+                    }
+                }
+
+                // Pattern F: Carry-flag fusion `u = a + b; cy = (u <u a)` (or `u <u b`)!
+                if op == ScalarBinOp::Ult {
+                    let fuse_carry = match work.last() {
+                        Some(FastStmt::BinOp {
+                            op: ScalarBinOp::Add,
+                            dst: prev_dst,
+                            lhs: a,
+                            rhs: b,
+                        }) if *prev_dst == lhs
+                            && (*a == rhs || *b == rhs)
+                            && *prev_dst != dst
+                            && *a != *prev_dst
+                            && *b != *prev_dst =>
+                        {
+                            Some((*prev_dst, *a, *b))
+                        }
+                        _ => None,
+                    };
+                    if let Some((sum_dst, a, b)) = fuse_carry {
+                        work.pop();
+                        ctx.stats.carry_fusions = ctx.stats.carry_fusions.saturating_add(1);
+                        defs.remove(&dst);
+                        consts.remove(&dst);
+                        is_u32.insert(dst);
+                        is_bool.insert(dst);
+                        bump_ver(dst, &mut def_ver);
+                        work.push(FastStmt::AddCarry {
+                            dst_sum: sum_dst,
+                            dst_carry: dst,
+                            lhs: a,
+                            rhs: b,
+                        });
+                        continue;
+                    }
+                }
+
+                // Default: record DefInfo and push BinOp
+                let lv = get_ver(lhs, &def_ver);
+                let rv = get_ver(rhs, &def_ver);
+                consts.remove(&dst);
+                match op {
+                    ScalarBinOp::Add => {
+                        defs.insert(dst, DefInfo::AddReg { lhs, rhs });
+                        op_ver.insert(dst, (lv, rv));
+                        is_u32.remove(&dst);
+                        is_bool.remove(&dst);
+                    }
+                    ScalarBinOp::Sub => {
+                        defs.insert(dst, DefInfo::SubReg { lhs, rhs });
+                        op_ver.insert(dst, (lv, rv));
+                        is_u32.remove(&dst);
+                        is_bool.remove(&dst);
+                    }
+                    ScalarBinOp::Band => {
+                        defs.insert(dst, DefInfo::BandReg { lhs, rhs });
+                        op_ver.insert(dst, (lv, rv));
+                        if is_u32.contains(&lhs) || is_u32.contains(&rhs) {
+                            is_u32.insert(dst);
+                        } else {
+                            is_u32.remove(&dst);
+                        }
+                        if is_bool.contains(&lhs) || is_bool.contains(&rhs) {
+                            is_bool.insert(dst);
+                        } else {
+                            is_bool.remove(&dst);
+                        }
+                    }
+                    ScalarBinOp::Bor => {
+                        defs.insert(dst, DefInfo::BorReg { lhs, rhs });
+                        op_ver.insert(dst, (lv, rv));
+                        if is_u32.contains(&lhs) && is_u32.contains(&rhs) {
+                            is_u32.insert(dst);
+                        } else {
+                            is_u32.remove(&dst);
+                        }
+                        if is_bool.contains(&lhs) && is_bool.contains(&rhs) {
+                            is_bool.insert(dst);
+                        } else {
+                            is_bool.remove(&dst);
+                        }
+                    }
+                    ScalarBinOp::Bxor => {
+                        defs.insert(dst, DefInfo::BxorReg { lhs, rhs });
+                        op_ver.insert(dst, (lv, rv));
+                        if is_u32.contains(&lhs) && is_u32.contains(&rhs) {
+                            is_u32.insert(dst);
+                        } else {
+                            is_u32.remove(&dst);
+                        }
+                        if is_bool.contains(&lhs) && is_bool.contains(&rhs) {
+                            is_bool.insert(dst);
+                        } else {
+                            is_bool.remove(&dst);
+                        }
+                    }
+                    ScalarBinOp::Eq
+                    | ScalarBinOp::Ne
+                    | ScalarBinOp::Ult
+                    | ScalarBinOp::Ule
+                    | ScalarBinOp::Slt
+                    | ScalarBinOp::Sle => {
+                        defs.remove(&dst);
+                        is_u32.insert(dst);
+                        is_bool.insert(dst);
+                    }
+                    _ => {
+                        defs.remove(&dst);
+                        is_u32.remove(&dst);
+                        is_bool.remove(&dst);
+                    }
+                }
+                bump_ver(dst, &mut def_ver);
+                work.push(FastStmt::BinOp { op, dst, lhs, rhs });
+            }
+            other => {
+                let mut dvec = Vec::new();
+                collect_stmt_defs(&other, &mut dvec);
+                for d in dvec {
+                    defs.remove(&d);
+                    consts.remove(&d);
+                    match &other {
+                        FastStmt::Alu32 { .. }
+                        | FastStmt::Alu32Mem { .. }
+                        | FastStmt::Ror32 { .. } => {
+                            is_u32.insert(d);
+                            is_bool.remove(&d);
+                        }
+                        FastStmt::AddCarry { dst_carry, .. }
+                        | FastStmt::AddCarryChain { dst_carry, .. }
+                            if d == *dst_carry =>
+                        {
+                            is_u32.insert(d);
+                            is_bool.insert(d);
+                        }
+                        _ => {
+                            is_u32.remove(&d);
+                            is_bool.remove(&d);
+                        }
+                    }
+                    bump_ver(d, &mut def_ver);
+                }
+                work.push(other);
+            }
+        }
+    }
+    work
+}
+
+/// Pass 2.4: General Loop-Invariant Code Motion (LICM) + Associative Reassociation!
+///
+/// Soundness invariants:
+/// - A pure single-def statement `d = f(inv...)` is hoisted before a `ForLoop` ONLY when:
+///   1. `d` is written exactly once in the entire loop body (`write_counts[d] == 1`),
+///   2. every input `u` of `s` is loop-invariant (`!modified.contains(u)`),
+///   3. `d` is NOT live-out of the loop (`!exit_live.contains(&d)`, safe on 0-trip and `break_if`),
+///   4. `d` is NOT live-in at loop entry / backedge (`!loop_head_live.contains(&d)`), AND
+///   5. `d` was never read earlier in the loop body (`!seen_reads.contains(&d)`).
+/// - Associative reassociation (`t = v + inv`) requires `t != v && t != inv` and invalidates
+///   EVERY entry `(k -> (v, inv))` whenever ANY statement (including nested `IfNz`/`ForLoop`)
+///   modifies `k`, `v`, or `inv`.
+fn licm_pass(
+    stmts: Vec<FastStmt>,
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    let live_after = compute_live_after_vec(&stmts, live_out, break_live);
+    let mut out = Vec::with_capacity(stmts.len());
+    for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
+        let la = &live_after[stmt_idx];
+        match stmt {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: licm_pass(then_body, la, break_live, ctx),
+                    else_body: licm_pass(else_body, la, break_live, ctx),
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                // Compute converged loop-head live-in set BEFORE modifying body
+                let exit_live = la;
+                let mut head_live = exit_live.clone();
+                for _ in 0..32 {
+                    let mut back = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back.insert(cs);
+                    } else {
+                        back.insert(iter_slot);
+                        back.insert(count_slot);
+                    }
+                    let bin = compute_live_in(&body, &back, Some(exit_live));
+                    let mut next = exit_live.clone();
+                    next.extend(bin);
+                    if next == head_live {
+                        break;
+                    }
+                    head_live = next;
+                }
+                let mut loop_back = head_live.clone();
+                if let Some(cs) = countdown_slot {
+                    loop_back.insert(cs);
+                } else {
+                    loop_back.insert(iter_slot);
+                    loop_back.insert(count_slot);
+                }
+
+                // First optimize inner loops with exact backedge/break liveness
+                let inner_opt = licm_pass(body, &loop_back, Some(exit_live), ctx);
+
+                // Recompute loop-head live-in on `inner_opt`
+                let mut loop_head_live = exit_live.clone();
+                for _ in 0..32 {
+                    let mut back = loop_head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back.insert(cs);
+                    } else {
+                        back.insert(iter_slot);
+                        back.insert(count_slot);
+                    }
+                    let bin = compute_live_in(&inner_opt, &back, Some(exit_live));
+                    let mut next = exit_live.clone();
+                    next.extend(bin);
+                    if next == loop_head_live {
+                        break;
+                    }
+                    loop_head_live = next;
+                }
+
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&inner_opt, &mut modified);
+                modified.insert(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    modified.insert(cs);
+                }
+
+                // Count how many times each slot is written in the loop body (at top level or nested)
+                let mut write_counts: BTreeMap<usize, usize> = BTreeMap::new();
+                count_writes_recursive(&inner_opt, &mut write_counts);
+
+                // Count top-level uses for single-use reassociation checks
+                let local_uses = count_local_uses(&inner_opt);
+
+                let mut hoisted = Vec::new();
+                let mut new_body = Vec::with_capacity(inner_opt.len());
+
+                // Track simple top-level defs `t = v + inv` (`t != v && t != inv`) for associative reassociation!
+                let mut add_defs: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+                let mut seen_reads: BTreeSet<usize> = BTreeSet::new();
+
+                for s in inner_opt {
+                    let mut defs = Vec::new();
+                    collect_stmt_defs(&s, &mut defs);
+                    let mut uses = Vec::new();
+                    collect_stmt_uses(&s, &mut uses);
+
+                    let mut s_mods = BTreeSet::new();
+                    collect_modified_slots(std::slice::from_ref(&s), &mut s_mods);
+
+                    // 1) Pure loop-invariant statement written once at top level, strictly loop-local
+                    //    (not live-in at loop head, not live-out of loop, never read earlier in body):
+                    let single_def_hoistable = is_pure_stmt(&s)
+                        && defs.len() == 1
+                        && write_counts.get(&defs[0]).copied().unwrap_or(0) == 1
+                        && uses.iter().all(|u| !modified.contains(u))
+                        && defs[0] != iter_slot
+                        && Some(defs[0]) != countdown_slot
+                        && !exit_live.contains(&defs[0])
+                        && !loop_head_live.contains(&defs[0])
+                        && !seen_reads.contains(&defs[0]);
+
+                    if single_def_hoistable {
+                        let d = defs[0];
+                        modified.remove(&d);
+                        add_defs.retain(|&k, &mut (v, inv)| k != d && v != d && inv != d);
+                        for u in &uses {
+                            seen_reads.insert(*u);
+                        }
+                        hoisted.push(s);
+                        ctx.stats.licm_hoisted = ctx.stats.licm_hoisted.saturating_add(1);
+                        continue;
+                    }
+
+                    // 2) Associative reassociation: `t1 = v + inv1; t2 = t1 + imm` -> hoist `inv1 + imm`, emit `t2 = v + inv_sum`!
+                    if let FastStmt::BinOpImm {
+                        op: ScalarBinOp::Add,
+                        dst,
+                        lhs,
+                        imm,
+                    } = s
+                    {
+                        let rewritten = if local_uses.get(&lhs).copied().unwrap_or(0) == 1 {
+                            if let Some(&(v, inv1)) = add_defs.get(&lhs) {
+                                if !modified.contains(&inv1) {
+                                    let inv_sum = ctx.alloc_slot();
+                                    hoisted.push(FastStmt::BinOpImm {
+                                        op: ScalarBinOp::Add,
+                                        dst: inv_sum,
+                                        lhs: inv1,
+                                        imm,
+                                    });
+                                    ctx.stats.licm_hoisted =
+                                        ctx.stats.licm_hoisted.saturating_add(1);
+                                    Some(FastStmt::BinOp {
+                                        op: ScalarBinOp::Add,
+                                        dst,
+                                        lhs: v,
+                                        rhs: inv_sum,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        add_defs.retain(|&k, &mut (v, inv)| {
+                            !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
+                        });
+                        for u in &uses {
+                            seen_reads.insert(*u);
+                        }
+                        new_body.push(rewritten.unwrap_or(FastStmt::BinOpImm {
+                            op: ScalarBinOp::Add,
+                            dst,
+                            lhs,
+                            imm,
+                        }));
+                        continue;
+                    }
+
+                    // 3) Associative load address hoisting:
+                    //    `t = v + inv; Load { base, idx: Some((t, 1)), disp }` where `base` and `inv` are loop-invariant!
+                    //    -> hoist `base2 = base + inv`, emit `Load { base: base2, idx: Some((v, 1)), disp }`!
+                    if let FastStmt::Load {
+                        width,
+                        be,
+                        volatile,
+                        dst,
+                        base,
+                        idx: Some((i_slot, 1)),
+                        disp,
+                    } = s
+                    {
+                        let rewritten = if !modified.contains(&base) {
+                            if let Some(&(v, inv)) = add_defs.get(&i_slot) {
+                                if !modified.contains(&inv) {
+                                    let base2 = ctx.alloc_slot();
+                                    hoisted.push(FastStmt::BinOp {
+                                        op: ScalarBinOp::Add,
+                                        dst: base2,
+                                        lhs: base,
+                                        rhs: inv,
+                                    });
+                                    ctx.stats.licm_hoisted =
+                                        ctx.stats.licm_hoisted.saturating_add(1);
+                                    Some(FastStmt::Load {
+                                        width,
+                                        be,
+                                        volatile,
+                                        dst,
+                                        base: base2,
+                                        idx: Some((v, 1)),
+                                        disp,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        add_defs.retain(|&k, &mut (v, inv)| {
+                            !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
+                        });
+                        for u in &uses {
+                            seen_reads.insert(*u);
+                        }
+                        new_body.push(rewritten.unwrap_or(FastStmt::Load {
+                            width,
+                            be,
+                            volatile,
+                            dst,
+                            base,
+                            idx: Some((i_slot, 1)),
+                            disp,
+                        }));
+                        continue;
+                    }
+
+                    // Invalidate ANY `add_defs` entry whose key, `v`, or `inv` is modified by `s`
+                    // (including recursively inside nested `IfNz` or `ForLoop`!)
+                    add_defs.retain(|&k, &mut (v, inv)| {
+                        !s_mods.contains(&k) && !s_mods.contains(&v) && !s_mods.contains(&inv)
+                    });
+
+                    // Track `dst = var + inv` (or `inv + var`) ONLY when `dst != var && dst != inv`!
+                    if let FastStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst,
+                        lhs,
+                        rhs,
+                    } = s
+                    {
+                        if dst != lhs && dst != rhs {
+                            if modified.contains(&lhs) && !modified.contains(&rhs) {
+                                add_defs.insert(dst, (lhs, rhs));
+                            } else if !modified.contains(&lhs) && modified.contains(&rhs) {
+                                add_defs.insert(dst, (rhs, lhs));
+                            }
+                        }
+                    }
+
+                    collect_all_uses_recursive(std::slice::from_ref(&s), &mut seen_reads);
+                    new_body.push(s);
+                }
+
+                out.extend(hoisted);
+                out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: new_body,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn count_writes_recursive(stmts: &[FastStmt], counts: &mut BTreeMap<usize, usize>) {
+    let mut defs = Vec::new();
+    for s in stmts {
+        defs.clear();
+        collect_stmt_defs(s, &mut defs);
+        for d in &defs {
+            *counts.entry(*d).or_insert(0) += 1;
+        }
+        match s {
+            FastStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                count_writes_recursive(then_body, counts);
+                count_writes_recursive(else_body, counts);
+            }
+            FastStmt::ForLoop {
+                iter_slot,
+                countdown_slot,
+                body,
+                ..
+            } => {
+                *counts.entry(*iter_slot).or_insert(0) += 1;
+                if let Some(cs) = countdown_slot {
+                    *counts.entry(*cs).or_insert(0) += 1;
+                }
+                count_writes_recursive(body, counts);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pass 2.5: General Read-Only Load-to-Memory-Operand Folding in store-free straight-line regions!
+///
+/// Whenever `s = Load(U32, ram, LE, base, None, disp)` is executed and before ANY `Store`
+/// (and while `s` and `base` are unmodified), any `Alu32 { op: Add|Band|Bor|Bxor, dst, lhs, rhs }`
+/// consuming `s` can directly fold `s` into `Alu32Mem { op, dst, lhs: other, base, disp }`!
+/// This frees up registers and eliminates stack spills on high-pressure straight-line code!
+fn fold_readonly_loads(stmts: Vec<FastStmt>, ctx: &mut OptCtx) -> Vec<FastStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    // Active non-volatile u32 loads valid since last store: slot -> (base, disp)
+    let mut active_u32_loads: BTreeMap<usize, (usize, i32)> = BTreeMap::new();
+
+    for stmt in stmts {
+        match stmt {
+            FastStmt::Load {
+                width: LoadWidth::U32,
+                be: false,
+                volatile: false,
+                dst,
+                base,
+                idx: None,
+                disp,
+            } => {
+                // Invalidate any load whose base is `dst`
+                active_u32_loads.retain(|&k, &mut (b, _)| k != dst && b != dst);
+                if dst != base {
+                    active_u32_loads.insert(dst, (base, disp));
+                }
+                out.push(FastStmt::Load {
+                    width: LoadWidth::U32,
+                    be: false,
+                    volatile: false,
+                    dst,
+                    base,
+                    idx: None,
+                    disp,
+                });
+            }
+            FastStmt::Copy { dst, src } => {
+                let propagated = active_u32_loads.get(&src).copied();
+                active_u32_loads.retain(|&k, &mut (b, _)| k != dst && b != dst);
+                if let Some((base, disp)) = propagated {
+                    if dst != base {
+                        active_u32_loads.insert(dst, (base, disp));
+                    }
+                }
+                out.push(FastStmt::Copy { dst, src });
+            }
+            FastStmt::Alu32 { op, dst, lhs, rhs } => {
+                let folded = match op {
+                    Alu32Op::Add | Alu32Op::Band | Alu32Op::Bor | Alu32Op::Bxor => {
+                        if let Some(&(base, disp)) = active_u32_loads.get(&rhs) {
+                            Some((lhs, base, disp))
+                        } else if let Some(&(base, disp)) = active_u32_loads.get(&lhs) {
+                            Some((rhs, base, disp))
+                        } else {
+                            None
+                        }
+                    }
+                    Alu32Op::Sub => active_u32_loads
+                        .get(&rhs)
+                        .copied()
+                        .map(|(base, disp)| (lhs, base, disp)),
+                };
+                active_u32_loads.retain(|&k, &mut (b, _)| k != dst && b != dst);
+                if let Some((reg_lhs, base, disp)) = folded {
+                    ctx.stats.readonly_mem_folds = ctx.stats.readonly_mem_folds.saturating_add(1);
+                    out.push(FastStmt::Alu32Mem {
+                        op,
+                        dst,
+                        lhs: reg_lhs,
+                        base,
+                        disp,
+                    });
+                } else {
+                    out.push(FastStmt::Alu32 { op, dst, lhs, rhs });
+                }
+            }
+            FastStmt::Store { .. } => {
+                // Any store invalidates all tracked read-only loads (100% sound under arbitrary aliasing!)
+                active_u32_loads.clear();
+                out.push(stmt);
+            }
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                active_u32_loads.clear();
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: fold_readonly_loads(then_body, ctx),
+                    else_body: fold_readonly_loads(else_body, ctx),
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                active_u32_loads.clear();
+                out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: fold_readonly_loads(body, ctx),
+                });
+            }
+            other => {
+                let mut defs = Vec::new();
+                collect_stmt_defs(&other, &mut defs);
+                for d in defs {
+                    active_u32_loads.retain(|&k, &mut (b, _)| k != d && b != d);
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Pass 2.6: Branch-Condition Fusion (`BreakIf` disjunction splitting & comparison fusion)
+/// propagating known outer constants into `IfNz` and `ForLoop` bodies!
+fn fuse_branches(
+    stmts: Vec<FastStmt>,
+    consts_in: &BTreeMap<usize, u64>,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+
+    #[derive(Clone)]
+    enum CondDef {
+        CmpReg { op: CmpOp, lhs: usize, rhs: usize },
+        CmpImm { op: CmpOp, lhs: usize, imm: i32 },
+        Or { lhs: usize, rhs: usize },
+        BandImm { lhs: usize, imm: u32 },
+        Const(u64),
+    }
+
+    let mut cdefs: BTreeMap<usize, CondDef> = BTreeMap::new();
+    let mut consts: BTreeMap<usize, u64> = consts_in.clone();
+    let mut ver: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cver: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for (&k, &v) in consts_in {
+        cdefs.insert(k, CondDef::Const(v));
+        cver.insert(k, (0, 0));
+    }
+
+    let get_v = |s: usize, v: &BTreeMap<usize, usize>| v.get(&s).copied().unwrap_or(0);
+    let bump_v = |s: usize, v: &mut BTreeMap<usize, usize>| {
+        let e = v.entry(s).or_insert(0);
+        *e = e.saturating_add(1);
+    };
+
+    let resolve_cond = |slot: usize,
+                        cdefs: &BTreeMap<usize, CondDef>,
+                        ver: &BTreeMap<usize, usize>,
+                        cver: &BTreeMap<usize, (usize, usize)>|
+     -> Option<CondExpr> {
+        let def = cdefs.get(&slot)?;
+        let (lv, rv) = cver.get(&slot).copied()?;
+        match *def {
+            CondDef::CmpReg { op, lhs, rhs } => {
+                if lv != get_v(lhs, ver) || rv != get_v(rhs, ver) {
+                    return None;
+                }
+                // Check if `lhs` is constant 0 (e.g., `0 <= x` signed -> `SignNonNeg(x)`!)
+                if let Some(CondDef::Const(0)) = cdefs.get(&lhs) {
+                    match op {
+                        CmpOp::Sle => return Some(CondExpr::SignNonNeg(rhs)),
+                        CmpOp::Sgt => return Some(CondExpr::SignNeg(rhs)),
+                        _ => {}
+                    }
+                }
+                if let Some(CondDef::Const(0)) = cdefs.get(&rhs) {
+                    match op {
+                        CmpOp::Sge => return Some(CondExpr::SignNonNeg(lhs)),
+                        CmpOp::Slt => return Some(CondExpr::SignNeg(lhs)),
+                        _ => {}
+                    }
+                }
+                Some(CondExpr::CmpReg { op, lhs, rhs })
+            }
+            CondDef::CmpImm { op, lhs, imm } => {
+                if lv != get_v(lhs, ver) {
+                    return None;
+                }
+                if imm == 0 {
+                    match op {
+                        CmpOp::Sge => return Some(CondExpr::SignNonNeg(lhs)),
+                        CmpOp::Slt => return Some(CondExpr::SignNeg(lhs)),
+                        CmpOp::Ne => return Some(CondExpr::NonZero(lhs)),
+                        _ => {}
+                    }
+                }
+                // Check if `lhs = x & mask` and `op == Eq/Ne` with `imm == 0` or (`imm == 1` and `mask == 1`)!
+                if let Some(CondDef::BandImm {
+                    lhs: inner_x,
+                    imm: mask,
+                }) = cdefs.get(&lhs)
+                {
+                    if let Some(&(ilv, _)) = cver.get(&lhs) {
+                        if ilv == get_v(*inner_x, ver) {
+                            if imm == 0 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                                return Some(CondExpr::TestImm {
+                                    lhs: *inner_x,
+                                    imm: *mask,
+                                    nonzero: op == CmpOp::Ne,
+                                });
+                            }
+                            if imm == 1 && *mask == 1 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                                return Some(CondExpr::TestImm {
+                                    lhs: *inner_x,
+                                    imm: 1,
+                                    nonzero: op == CmpOp::Eq,
+                                });
+                            }
+                        }
+                    }
+                }
+                Some(CondExpr::CmpImm { op, lhs, imm })
+            }
+            CondDef::BandImm { lhs, imm } => {
+                if lv != get_v(lhs, ver) {
+                    return None;
+                }
+                Some(CondExpr::TestImm {
+                    lhs,
+                    imm,
+                    nonzero: true,
+                })
+            }
+            CondDef::Or { .. } | CondDef::Const(_) => None,
+        }
+    };
+
+    for stmt in stmts {
+        match stmt {
+            FastStmt::BreakIf {
+                cond: CondExpr::NonZero(slot),
+            } => {
+                // Split `break_if (a | b)` into `break_if a; break_if b`!
+                if let Some(CondDef::Or { lhs, rhs }) = cdefs.get(&slot).cloned() {
+                    if cver.get(&slot) == Some(&(get_v(lhs, &ver), get_v(rhs, &ver))) {
+                        let ca = resolve_cond(lhs, &cdefs, &ver, &cver)
+                            .unwrap_or(CondExpr::NonZero(lhs));
+                        let cb = resolve_cond(rhs, &cdefs, &ver, &cver)
+                            .unwrap_or(CondExpr::NonZero(rhs));
+                        ctx.stats.branches_fused = ctx.stats.branches_fused.saturating_add(1);
+                        out.push(FastStmt::BreakIf { cond: ca });
+                        out.push(FastStmt::BreakIf { cond: cb });
+                        continue;
+                    }
+                }
+                if let Some(fused) = resolve_cond(slot, &cdefs, &ver, &cver) {
+                    ctx.stats.branches_fused = ctx.stats.branches_fused.saturating_add(1);
+                    out.push(FastStmt::BreakIf { cond: fused });
+                } else {
+                    out.push(FastStmt::BreakIf {
+                        cond: CondExpr::NonZero(slot),
+                    });
+                }
+            }
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let new_cond = match cond {
+                    CondExpr::NonZero(slot) => {
+                        if let Some(fused) = resolve_cond(slot, &cdefs, &ver, &cver) {
+                            ctx.stats.branches_fused = ctx.stats.branches_fused.saturating_add(1);
+                            fused
+                        } else {
+                            CondExpr::NonZero(slot)
+                        }
+                    }
+                    other => other,
+                };
+                let tb = fuse_branches(then_body, &consts, ctx);
+                let eb = fuse_branches(else_body, &consts, ctx);
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&tb, &mut modified);
+                collect_modified_slots(&eb, &mut modified);
+                for m in modified {
+                    cdefs.remove(&m);
+                    consts.remove(&m);
+                    bump_v(m, &mut ver);
+                }
+                out.push(FastStmt::IfNz {
+                    cond: new_cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let mut modified = BTreeSet::new();
+                collect_modified_slots(&body, &mut modified);
+                modified.insert(iter_slot);
+                if let Some(cs) = countdown_slot {
+                    modified.insert(cs);
+                }
+                for m in &modified {
+                    cdefs.remove(m);
+                    consts.remove(m);
+                    bump_v(*m, &mut ver);
+                }
+                let nb = fuse_branches(body, &consts, ctx);
+                out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: nb,
+                });
+            }
+            FastStmt::SetConst { dst, imm } => {
+                cdefs.insert(dst, CondDef::Const(imm));
+                consts.insert(dst, imm);
+                cver.insert(dst, (0, 0));
+                bump_v(dst, &mut ver);
+                out.push(FastStmt::SetConst { dst, imm });
+            }
+            FastStmt::BinOp { op, dst, lhs, rhs } => {
+                let lv = get_v(lhs, &ver);
+                let rv = get_v(rhs, &ver);
+                consts.remove(&dst);
+                if let Some(cmp) = CmpOp::from_scalar(op) {
+                    // Check if lhs is a small constant (e.g. `0 <= x` -> `x >= 0`!)
+                    if let Some(&c) = consts.get(&lhs) {
+                        if let Some(imm32) = fits_i32(c) {
+                            cdefs.insert(
+                                dst,
+                                CondDef::CmpImm {
+                                    op: cmp.flip_operands(),
+                                    lhs: rhs,
+                                    imm: imm32,
+                                },
+                            );
+                            cver.insert(dst, (rv, 0));
+                        } else {
+                            cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
+                            cver.insert(dst, (lv, rv));
+                        }
+                    } else if let Some(&c) = consts.get(&rhs) {
+                        if let Some(imm32) = fits_i32(c) {
+                            cdefs.insert(
+                                dst,
+                                CondDef::CmpImm {
+                                    op: cmp,
+                                    lhs,
+                                    imm: imm32,
+                                },
+                            );
+                            cver.insert(dst, (lv, 0));
+                        } else {
+                            cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
+                            cver.insert(dst, (lv, rv));
+                        }
+                    } else {
+                        cdefs.insert(dst, CondDef::CmpReg { op: cmp, lhs, rhs });
+                        cver.insert(dst, (lv, rv));
+                    }
+                } else if op == ScalarBinOp::Bor {
+                    cdefs.insert(dst, CondDef::Or { lhs, rhs });
+                    cver.insert(dst, (lv, rv));
+                } else {
+                    cdefs.remove(&dst);
+                }
+                bump_v(dst, &mut ver);
+                out.push(FastStmt::BinOp { op, dst, lhs, rhs });
+            }
+            FastStmt::BinOpImm { op, dst, lhs, imm } => {
+                let lv = get_v(lhs, &ver);
+                consts.remove(&dst);
+                if let Some(cmp) = CmpOp::from_scalar(op) {
+                    if let Some(imm32) = fits_i32(imm) {
+                        cdefs.insert(
+                            dst,
+                            CondDef::CmpImm {
+                                op: cmp,
+                                lhs,
+                                imm: imm32,
+                            },
+                        );
+                        cver.insert(dst, (lv, 0));
+                    } else {
+                        cdefs.remove(&dst);
+                    }
+                } else if op == ScalarBinOp::Band && imm <= u64::from(u32::MAX) {
+                    cdefs.insert(
+                        dst,
+                        CondDef::BandImm {
+                            lhs,
+                            imm: imm as u32,
+                        },
+                    );
+                    cver.insert(dst, (lv, 0));
+                } else {
+                    cdefs.remove(&dst);
+                }
+                bump_v(dst, &mut ver);
+                out.push(FastStmt::BinOpImm { op, dst, lhs, imm });
+            }
+            other => {
+                let mut defs = Vec::new();
+                collect_stmt_defs(&other, &mut defs);
+                for d in defs {
+                    cdefs.remove(&d);
+                    consts.remove(&d);
+                    bump_v(d, &mut ver);
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Backward liveness + Dead Code Elimination!
+/// Returns the live-in set at the start of `stmts`.
+fn dce_block(
+    stmts: Vec<FastStmt>,
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    ctx: &mut OptCtx,
+) -> (Vec<FastStmt>, BTreeSet<usize>) {
+    let mut live = live_out.clone();
+    let mut rev_out = Vec::with_capacity(stmts.len());
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+
+    for stmt in stmts.into_iter().rev() {
+        match stmt {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (tb, live_t) = dce_block(then_body, &live, break_live, ctx);
+                let (eb, live_e) = dce_block(else_body, &live, break_live, ctx);
+                if tb.is_empty() && eb.is_empty() {
+                    ctx.stats.dead_stmts_eliminated =
+                        ctx.stats.dead_stmts_eliminated.saturating_add(1);
+                    continue;
+                }
+                live = live_t;
+                live.extend(live_e);
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+                rev_out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let loop_exit_live = live.clone();
+                // Compute converged loop-head liveness FIRST without deleting body statements!
+                let mut head_live = loop_exit_live.clone();
+                for _ in 0..32 {
+                    let mut back_live = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back_live.insert(cs);
+                    } else {
+                        back_live.insert(iter_slot);
+                        back_live.insert(count_slot);
+                    }
+                    let body_in = compute_live_in(&body, &back_live, Some(&loop_exit_live));
+                    let mut next_head = loop_exit_live.clone();
+                    next_head.extend(body_in);
+                    if next_head == head_live {
+                        break;
+                    }
+                    head_live = next_head;
+                }
+                let mut final_back = head_live.clone();
+                if let Some(cs) = countdown_slot {
+                    final_back.insert(cs);
+                } else {
+                    final_back.insert(iter_slot);
+                    final_back.insert(count_slot);
+                }
+                let (new_body, body_in) = dce_block(body, &final_back, Some(&loop_exit_live), ctx);
+                live = loop_exit_live;
+                live.extend(body_in);
+                if let Some(cs) = countdown_slot {
+                    live.remove(&cs);
+                } else {
+                    live.remove(&iter_slot);
+                }
+                live.insert(count_slot);
+                rev_out.push(FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body: new_body,
+                });
+            }
+            FastStmt::BreakIf { cond } => {
+                if let Some(bl) = break_live {
+                    live.extend(bl.iter().copied());
+                }
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+                rev_out.push(FastStmt::BreakIf { cond });
+            }
+            other => {
+                defs.clear();
+                collect_stmt_defs(&other, &mut defs);
+                let removable = match &other {
+                    FastStmt::Load { volatile, .. } => !volatile,
+                    _ => is_pure_stmt(&other),
+                };
+                if removable && !defs.is_empty() && defs.iter().all(|d| !live.contains(d)) {
+                    ctx.stats.dead_stmts_eliminated =
+                        ctx.stats.dead_stmts_eliminated.saturating_add(1);
+                    continue;
+                }
+                for d in &defs {
+                    live.remove(d);
+                }
+                uses.clear();
+                collect_stmt_uses(&other, &mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+                rev_out.push(other);
+            }
+        }
+    }
+
+    rev_out.reverse();
+    (rev_out, live)
+}
+
+/// Normalize `ForLoop`s after DCE:
+/// 1. If `iter_slot` is never used inside `body` AND never live after the loop, convert to a
+///    1-register countdown loop (`countdown_slot = Some(fresh_slot)`), saving a register and
+///    enabling `dec; jnz`!
+/// 2. If `iter_slot` IS used and `count_slot` is modified inside `body` (or `count_slot == iter_slot`),
+///    insert `Copy { dst: snap, src: count_slot }` right before the loop to match `eval_sw_stmt`!
+fn normalize_loops(
+    stmts: Vec<FastStmt>,
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    ctx: &mut OptCtx,
+) -> Vec<FastStmt> {
+    // Compute exact live-after set for each statement in `stmts`
+    let live_after = compute_live_after_vec(&stmts, live_out, break_live);
+    let mut out = Vec::with_capacity(stmts.len());
+    for (idx, stmt) in stmts.into_iter().enumerate() {
+        let after_i = &live_after[idx];
+        match stmt {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(FastStmt::IfNz {
+                    cond,
+                    then_body: normalize_loops(then_body, after_i, break_live, ctx),
+                    else_body: normalize_loops(else_body, after_i, break_live, ctx),
+                });
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let mut body_uses = BTreeSet::new();
+                collect_all_uses_recursive(&body, &mut body_uses);
+                let mut body_mods = BTreeSet::new();
+                collect_modified_slots(&body, &mut body_mods);
+
+                let iter_needed = body_uses.contains(&iter_slot) || after_i.contains(&iter_slot);
+                let (eff_count, eff_countdown) = if !iter_needed && countdown_slot.is_none() {
+                    ctx.stats.countdown_loops = ctx.stats.countdown_loops.saturating_add(1);
+                    (count_slot, Some(ctx.alloc_slot()))
+                } else if iter_needed && (body_mods.contains(&count_slot) || count_slot == iter_slot)
+                {
+                    let snap = ctx.alloc_slot();
+                    out.push(FastStmt::Copy {
+                        dst: snap,
+                        src: count_slot,
+                    });
+                    (snap, None)
+                } else {
+                    (count_slot, countdown_slot)
+                };
+
+                let mut body_live_out = after_i.clone();
+                body_live_out.extend(body_uses.iter().copied());
+                if let Some(cs) = eff_countdown {
+                    body_live_out.insert(cs);
+                } else {
+                    body_live_out.insert(iter_slot);
+                    body_live_out.insert(eff_count);
+                }
+                let nb = normalize_loops(body, &body_live_out, Some(after_i), ctx);
+                out.push(FastStmt::ForLoop {
+                    count_slot: eff_count,
+                    iter_slot,
+                    countdown_slot: eff_countdown,
+                    body: nb,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn compute_live_in(
+    stmts: &[FastStmt],
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+) -> BTreeSet<usize> {
+    let mut live = live_out.clone();
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    for s in stmts.iter().rev() {
+        match s {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let lt = compute_live_in(then_body, &live, break_live);
+                let le = compute_live_in(else_body, &live, break_live);
+                live = lt;
+                live.extend(le);
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let exit_live = live.clone();
+                let mut head_live = exit_live.clone();
+                for _ in 0..32 {
+                    let mut back = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back.insert(*cs);
+                    } else {
+                        back.insert(*iter_slot);
+                        back.insert(*count_slot);
+                    }
+                    let body_in = compute_live_in(body, &back, Some(&exit_live));
+                    let mut next = exit_live.clone();
+                    next.extend(body_in);
+                    if next == head_live {
+                        break;
+                    }
+                    head_live = next;
+                }
+                live = head_live;
+                if let Some(cs) = countdown_slot {
+                    live.remove(cs);
+                } else {
+                    live.remove(iter_slot);
+                }
+                live.insert(*count_slot);
+            }
+            FastStmt::BreakIf { cond } => {
+                if let Some(bl) = break_live {
+                    live.extend(bl.iter().copied());
+                }
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+            other => {
+                defs.clear();
+                collect_stmt_defs(other, &mut defs);
+                for d in &defs {
+                    live.remove(d);
+                }
+                uses.clear();
+                collect_stmt_uses(other, &mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+        }
+    }
+    live
+}
+
+fn compute_live_after_vec(
+    stmts: &[FastStmt],
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+) -> Vec<BTreeSet<usize>> {
+    let mut res = vec![BTreeSet::new(); stmts.len()];
+    let mut live = live_out.clone();
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    for (idx, s) in stmts.iter().enumerate().rev() {
+        res[idx] = live.clone();
+        match s {
+            FastStmt::IfNz {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let lt = compute_live_in(then_body, &live, break_live);
+                let le = compute_live_in(else_body, &live, break_live);
+                live = lt;
+                live.extend(le);
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+            FastStmt::ForLoop {
+                count_slot,
+                iter_slot,
+                countdown_slot,
+                body,
+            } => {
+                let exit_live = live.clone();
+                let mut head_live = exit_live.clone();
+                for _ in 0..32 {
+                    let mut back = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        back.insert(*cs);
+                    } else {
+                        back.insert(*iter_slot);
+                        back.insert(*count_slot);
+                    }
+                    let body_in = compute_live_in(body, &back, Some(&exit_live));
+                    let mut next = exit_live.clone();
+                    next.extend(body_in);
+                    if next == head_live {
+                        break;
+                    }
+                    head_live = next;
+                }
+                live = head_live;
+                if let Some(cs) = countdown_slot {
+                    live.remove(cs);
+                } else {
+                    live.remove(iter_slot);
+                }
+                live.insert(*count_slot);
+            }
+            FastStmt::BreakIf { cond } => {
+                if let Some(bl) = break_live {
+                    live.extend(bl.iter().copied());
+                }
+                uses.clear();
+                cond.uses(&mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+            other => {
+                defs.clear();
+                collect_stmt_defs(other, &mut defs);
+                for d in &defs {
+                    live.remove(d);
+                }
+                uses.clear();
+                collect_stmt_uses(other, &mut uses);
+                for u in &uses {
+                    live.insert(*u);
+                }
+            }
+        }
+    }
+    res
+}
+
+// ============================================================================
+// Stage 3: Full 14-GPR Loop-Weighted Interference Graph Coloring Allocator
+// ============================================================================
+
+/// All 16 x86-64 GPRs (hardware encoding 0..15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+enum Reg {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+impl Reg {
+    const fn enc(self) -> u8 {
+        self as u8
+    }
+
+    const fn low3(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    const fn hi(self) -> bool {
+        (self as u8) >= 8
+    }
+
+    const fn is_callee_saved(self) -> bool {
+        matches!(
+            self,
+            Self::Rbx | Self::Rbp | Self::R12 | Self::R13 | Self::R14 | Self::R15
+        )
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rax => "rax",
+            Self::Rcx => "rcx",
+            Self::Rdx => "rdx",
+            Self::Rbx => "rbx",
+            Self::Rsp => "rsp",
+            Self::Rbp => "rbp",
+            Self::Rsi => "rsi",
+            Self::Rdi => "rdi",
+            Self::R8 => "r8",
+            Self::R9 => "r9",
+            Self::R10 => "r10",
+            Self::R11 => "r11",
+            Self::R12 => "r12",
+            Self::R13 => "r13",
+            Self::R14 => "r14",
+            Self::R15 => "r15",
+        }
+    }
+}
+
+/// 14 allocatable GPRs (caller-saved first so simple kernels push 0 callee-saved regs!).
+/// `Rsp` is the stack pointer; `R11` is reserved strictly as zero-conflict scratch / cycle breaker.
+const ALLOC_POOL: [Reg; 14] = [
+    Reg::Rdi,
+    Reg::Rsi,
+    Reg::Rdx,
+    Reg::Rcx,
+    Reg::Rax,
+    Reg::R8,
+    Reg::R9,
+    Reg::R10,
+    Reg::Rbx,
+    Reg::Rbp,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+];
+
+const ENTRY_REGS: [Reg; 4] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx];
+const SCRATCH: Reg = Reg::R11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    Reg(Reg),
+    Stack(u32),
+}
+
+struct RegAllocPlan {
+    homes: BTreeMap<usize, Home>,
+    /// Extra spill slots reserved for Belady local eviction of `Home::Reg` slots when needed.
+    belady_spill_slots: BTreeMap<usize, u32>,
+    used_callee_regs: Vec<Reg>,
+    frame_bytes: u32,
+}
+
+struct InterferenceBuilder {
+    adj: BTreeMap<usize, BTreeSet<usize>>,
+    weight: BTreeMap<usize, u64>,
+    /// Affinity pairs `(a, b) -> score` for copy coalescing and 2-operand dying-operand reuse.
+    affinity: BTreeMap<(usize, usize), u64>,
+    /// Fixed register preference `slot -> (reg, score)`.
+    reg_pref: BTreeMap<usize, (Reg, u64)>,
+}
+
+impl InterferenceBuilder {
+    fn new() -> Self {
+        Self {
+            adj: BTreeMap::new(),
+            weight: BTreeMap::new(),
+            affinity: BTreeMap::new(),
+            reg_pref: BTreeMap::new(),
+        }
+    }
+
+    fn ensure(&mut self, s: usize) {
+        self.adj.entry(s).or_default();
+        self.weight.entry(s).or_insert(0);
+    }
+
+    fn add_weight(&mut self, s: usize, w: u64) {
+        self.ensure(s);
+        let e = self.weight.entry(s).or_insert(0);
+        *e = e.saturating_add(w);
+    }
+
+    fn add_edge(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.ensure(a);
+        self.ensure(b);
+        self.adj.entry(a).or_default().insert(b);
+        self.adj.entry(b).or_default().insert(a);
+    }
+
+    fn add_clique(&mut self, set: &BTreeSet<usize>) {
+        let items: Vec<usize> = set.iter().copied().collect();
+        for (i, &a) in items.iter().enumerate() {
+            self.ensure(a);
+            for &b in &items[i + 1..] {
+                self.add_edge(a, b);
+            }
+        }
+    }
+
+    fn add_def_interference(&mut self, d: usize, live_after: &BTreeSet<usize>, except: Option<usize>) {
+        self.ensure(d);
+        for &l in live_after {
+            if l != d && Some(l) != except {
+                self.add_edge(d, l);
+            }
+        }
+    }
+
+    fn add_affinity(&mut self, a: usize, b: usize, score: u64) {
+        if a == b {
+            return;
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        let e = self.affinity.entry(key).or_insert(0);
+        *e = e.saturating_add(score);
+    }
+
+    fn walk(
+        &mut self,
+        stmts: &[FastStmt],
+        live_out: &BTreeSet<usize>,
+        break_live: Option<&BTreeSet<usize>>,
+        depth: u32,
+        cold: bool,
+    ) {
+        let w = if cold {
+            1u64
+        } else {
+            10u64.saturating_pow(depth.min(6))
+        };
+        let live_after = compute_live_after_vec(stmts, live_out, break_live);
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+
+        for (i, s) in stmts.iter().enumerate() {
+            let la = &live_after[i];
+            uses.clear();
+            defs.clear();
+            collect_stmt_uses(s, &mut uses);
+            collect_stmt_defs(s, &mut defs);
+
+            for &u in &uses {
+                self.add_weight(u, w);
+            }
+            for &d in &defs {
+                self.add_weight(d, w);
+            }
+
+            match s {
+                FastStmt::Copy { dst, src } => {
+                    self.add_def_interference(*dst, la, Some(*src));
+                    self.add_affinity(*dst, *src, w.saturating_mul(4));
+                }
+                FastStmt::BinOp { op, dst, lhs, rhs } => {
+                    self.add_def_interference(*dst, la, None);
+                    // Prefer reusing dying operand in 2-operand x86 ALU ops!
+                    if !la.contains(lhs) {
+                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
+                    }
+                    if is_commutative(*op) && !la.contains(rhs) {
+                        self.add_affinity(*dst, *rhs, w.saturating_mul(3));
+                    }
+                }
+                FastStmt::BinOpImm { dst, lhs, .. }
+                | FastStmt::BitNot { dst, src: lhs }
+                | FastStmt::Alu32Mem { dst, lhs, .. } => {
+                    self.add_def_interference(*dst, la, None);
+                    if !la.contains(lhs) {
+                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
+                    }
+                }
+                FastStmt::Alu32 { op, dst, lhs, rhs } => {
+                    self.add_def_interference(*dst, la, None);
+                    if !la.contains(lhs) {
+                        self.add_affinity(*dst, *lhs, w.saturating_mul(3));
+                    }
+                    if !matches!(op, Alu32Op::Sub) && !la.contains(rhs) {
+                        self.add_affinity(*dst, *rhs, w.saturating_mul(3));
+                    }
+                }
+                FastStmt::AddCarry {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                }
+                | FastStmt::AddCarryChain {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    self.add_edge(*dst_sum, *dst_carry);
+                    self.add_def_interference(*dst_sum, la, None);
+                    self.add_def_interference(*dst_carry, la, None);
+                    if !la.contains(lhs) {
+                        self.add_affinity(*dst_sum, *lhs, w.saturating_mul(3));
+                    }
+                    if !la.contains(rhs) {
+                        self.add_affinity(*dst_sum, *rhs, w.saturating_mul(3));
+                    }
+                }
+                FastStmt::IfNz {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.add_clique(la);
+                    let is_cold_nested_loop =
+                        depth > 0 && else_body.is_empty() && has_any_loop(then_body);
+                    let then_cold = cold || is_cold_nested_loop;
+                    self.walk(then_body, la, break_live, depth, then_cold);
+                    self.walk(else_body, la, break_live, depth, cold);
+                }
+                FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body,
+                } => {
+                    let inner_w = if cold {
+                        1u64
+                    } else {
+                        10u64.saturating_pow(depth.saturating_add(1).min(6))
+                    };
+                    let exit_live = la.clone();
+                    let mut head_live = exit_live.clone();
+                    for _ in 0..32 {
+                        let mut back = head_live.clone();
+                        if let Some(cs) = countdown_slot {
+                            back.insert(*cs);
+                        } else {
+                            back.insert(*iter_slot);
+                            back.insert(*count_slot);
+                        }
+                        let body_in = compute_live_in(body, &back, Some(&exit_live));
+                        let mut next = exit_live.clone();
+                        next.extend(body_in);
+                        if next == head_live {
+                            break;
+                        }
+                        head_live = next;
+                    }
+                    let mut loop_back = head_live.clone();
+                    if let Some(cs) = countdown_slot {
+                        loop_back.insert(*cs);
+                        self.add_weight(*cs, inner_w.saturating_mul(2));
+                    } else {
+                        loop_back.insert(*iter_slot);
+                        loop_back.insert(*count_slot);
+                        self.add_weight(*iter_slot, inner_w.saturating_mul(2));
+                        self.add_weight(*count_slot, inner_w);
+                    }
+                    // Everything live across the loop backedge interferes with each other!
+                    self.add_clique(&loop_back);
+                    self.walk(
+                        body,
+                        &loop_back,
+                        Some(&exit_live),
+                        depth.saturating_add(1),
+                        cold,
+                    );
+                }
+                FastStmt::BreakIf { .. } => {
+                    if let Some(bl) = break_live {
+                        self.add_clique(bl);
+                    }
+                }
+                _ => {
+                    for &d in &defs {
+                        self.add_def_interference(d, la, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_touches_stack(run: &[FastStmt], homes: &BTreeMap<usize, Home>) -> bool {
+    let mut uses = Vec::new();
+    let mut defs = Vec::new();
+    for s in run {
+        uses.clear();
+        defs.clear();
+        collect_stmt_uses(s, &mut uses);
+        collect_stmt_defs(s, &mut defs);
+        if uses
+            .iter()
+            .chain(defs.iter())
+            .any(|slot| matches!(homes.get(slot), Some(Home::Stack(_))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_belady_backup_slots(
+    stmts: &[FastStmt],
+    live_out: &BTreeSet<usize>,
+    break_live: Option<&BTreeSet<usize>>,
+    homes: &BTreeMap<usize, Home>,
+    out: &mut BTreeSet<usize>,
+) {
+    let live_after = compute_live_after_vec(stmts, live_out, break_live);
+    let mut i = 0usize;
+    while i < stmts.len() {
+        if matches!(
+            stmts[i],
+            FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
+        ) {
+            let la = &live_after[i];
+            match &stmts[i] {
+                FastStmt::IfNz {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_belady_backup_slots(then_body, la, break_live, homes, out);
+                    collect_belady_backup_slots(else_body, la, break_live, homes, out);
+                }
+                FastStmt::ForLoop {
+                    count_slot,
+                    iter_slot,
+                    countdown_slot,
+                    body,
+                } => {
+                    let mut head_live = la.clone();
+                    for _ in 0..32 {
+                        let mut back = head_live.clone();
+                        if let Some(cs) = countdown_slot {
+                            back.insert(*cs);
+                        } else {
+                            back.insert(*iter_slot);
+                            back.insert(*count_slot);
+                        }
+                        let bin = compute_live_in(body, &back, Some(la));
+                        let mut next = la.clone();
+                        next.extend(bin);
+                        if next == head_live {
+                            break;
+                        }
+                        head_live = next;
+                    }
+                    let mut loop_back = head_live;
+                    if let Some(cs) = countdown_slot {
+                        loop_back.insert(*cs);
+                    } else {
+                        loop_back.insert(*iter_slot);
+                        loop_back.insert(*count_slot);
+                    }
+                    collect_belady_backup_slots(body, &loop_back, Some(la), homes, out);
+                }
+                _ => {}
+            }
+            i += 1;
+        } else {
+            let start = i;
+            while i < stmts.len()
+                && !matches!(
+                    stmts[i],
+                    FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
+                )
+            {
+                i += 1;
+            }
+            let run = &stmts[start..i];
+            if run_touches_stack(run, homes) {
+                let run_out = &live_after[i - 1];
+                let run_in = compute_live_in(run, run_out, break_live);
+                for &s in &run_in {
+                    if matches!(homes.get(&s), Some(Home::Reg(_))) {
+                        out.insert(s);
+                    }
+                }
+                let mut defs = Vec::new();
+                for s in run {
+                    defs.clear();
+                    collect_stmt_defs(s, &mut defs);
+                    for &d in &defs {
+                        if matches!(homes.get(&d), Some(Home::Reg(_))) {
+                            out.insert(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_regalloc_plan(
+    stmts: &[FastStmt],
+    arity: usize,
+    ret_slot: usize,
+    stats: &mut FastCodegenStats,
+) -> RegAllocPlan {
+    let mut exit_live = BTreeSet::new();
+    exit_live.insert(ret_slot);
+
+    let entry_live = compute_live_in(stmts, &exit_live, None);
+
+    let mut ib = InterferenceBuilder::new();
+    ib.add_clique(&entry_live);
+    for a in 0..arity.min(4) {
+        if entry_live.contains(&a) {
+            ib.ensure(a);
+            ib.reg_pref.insert(a, (ENTRY_REGS[a], 50));
+        }
+    }
+    ib.ensure(ret_slot);
+    ib.reg_pref.entry(ret_slot).or_insert((Reg::Rax, 20));
+    ib.walk(stmts, &exit_live, None, 0, false);
+
+    // Sort slots by descending loop-weighted priority (ties broken deterministically by slot id).
+    let mut order: Vec<usize> = ib.adj.keys().copied().collect();
+    order.sort_by(|a, b| {
+        let wa = ib.weight.get(a).copied().unwrap_or(0);
+        let wb = ib.weight.get(b).copied().unwrap_or(0);
+        wb.cmp(&wa).then_with(|| a.cmp(b))
+    });
+
+    let mut color: BTreeMap<usize, Reg> = BTreeMap::new();
+    let mut homes: BTreeMap<usize, Home> = BTreeMap::new();
+    let mut next_stack_off: u32 = 0;
+
+    for slot in order {
+        let mut forbidden = [false; 16];
+        if let Some(neighbors) = ib.adj.get(&slot) {
+            for &n in neighbors {
+                if let Some(&r) = color.get(&n) {
+                    forbidden[r.enc() as usize] = true;
+                }
+            }
+        }
+
+        // Compute preference scores for each available GPR
+        let mut scores = [0i64; 16];
+        for (idx, &r) in ALLOC_POOL.iter().enumerate() {
+            // Slight bias toward caller-saved regs when scores tie
+            scores[r.enc() as usize] = -(idx as i64);
+        }
+        if let Some(&(pref_r, sc)) = ib.reg_pref.get(&slot) {
+            scores[pref_r.enc() as usize] += sc as i64;
+        }
+        // Affinity with already-colored slots
+        for (&(a, b), &sc) in &ib.affinity {
+            let other = if a == slot {
+                Some(b)
+            } else if b == slot {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(o) = other {
+                if let Some(&r) = color.get(&o) {
+                    scores[r.enc() as usize] += (sc as i64).min(1_000_000);
+                }
+            }
+        }
+
+        let best = ALLOC_POOL
+            .iter()
+            .copied()
+            .filter(|r| !forbidden[r.enc() as usize])
+            .max_by_key(|r| scores[r.enc() as usize]);
+
+        if let Some(r) = best {
+            color.insert(slot, r);
+            homes.insert(slot, Home::Reg(r));
+            stats.reg_allocated_slots = stats.reg_allocated_slots.saturating_add(1);
+        } else {
+            homes.insert(slot, Home::Stack(next_stack_off));
+            next_stack_off = next_stack_off.saturating_add(8);
+            stats.spilled_slots = stats.spilled_slots.saturating_add(1);
+        }
+    }
+
+    // Reserve Belady backup spill slots ONLY for `Home::Reg` slots that are actually live
+    // in a straight-line run touching at least one `Home::Stack` slot!
+    let mut belady_spill_slots = BTreeMap::new();
+    if stats.spilled_slots > 0 {
+        let mut reg_slots_needing_backup = BTreeSet::new();
+        collect_belady_backup_slots(stmts, &exit_live, None, &homes, &mut reg_slots_needing_backup);
+        for slot in reg_slots_needing_backup {
+            if matches!(homes.get(&slot), Some(Home::Reg(_))) {
+                belady_spill_slots.insert(slot, next_stack_off);
+                next_stack_off = next_stack_off.saturating_add(8);
+            }
+        }
+    }
+
+    let mut used_callee_set = BTreeSet::new();
+    for &r in color.values() {
+        if r.is_callee_saved() {
+            used_callee_set.insert(r);
+        }
+    }
+    // If Belady local cache may use all 14 GPRs in spilled functions, ensure all callee-saved regs
+    // in ALLOC_POOL are saved if any slot spilled!
+    if stats.spilled_slots > 0 {
+        for &r in &ALLOC_POOL {
+            if r.is_callee_saved() {
+                used_callee_set.insert(r);
+            }
+        }
+    }
+    let used_callee_regs: Vec<Reg> = used_callee_set.into_iter().collect();
+
+    // Align frame size to 16 bytes (when non-zero)
+    let frame_bytes = if next_stack_off == 0 {
+        0
+    } else {
+        (next_stack_off.saturating_add(15)) & !15u32
+    };
+
+    RegAllocPlan {
+        homes,
+        belady_spill_slots,
+        used_callee_regs,
+        frame_bytes,
+    }
+}
+
+// ============================================================================
+// Stage 4: Clean x86-64 + BMI1/BMI2 Machine Code Assembler (`X64Asm`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Jcc {
+    E = 0x4,
+    Ne = 0x5,
+    B = 0x2,
+    Ae = 0x3,
+    Be = 0x6,
+    A = 0x7,
+    S = 0x8,
+    Ns = 0x9,
+    L = 0xC,
+    Ge = 0xD,
+    Le = 0xE,
+    G = 0xF,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemAddr {
+    BaseDisp { base: Reg, disp: i32 },
+    BaseIdxDisp { base: Reg, idx: Reg, scale: u8, disp: i32 },
+    IdxDisp { idx: Reg, scale: u8, disp: i32 },
+}
+
+#[derive(Clone, Debug)]
+enum AsmItem {
+    Bytes(Vec<u8>),
+    Label(usize),
+    Jmp(usize),
+    Jcc(Jcc, usize),
+    Align16,
+}
+
+struct X64Asm {
+    items: Vec<AsmItem>,
+    next_label: usize,
+}
+
+impl X64Asm {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(256),
+            next_label: 0,
+        }
+    }
+
+    fn new_label(&mut self) -> usize {
+        let l = self.next_label;
+        self.next_label = self.next_label.saturating_add(1);
+        l
+    }
+
+    fn bind(&mut self, label: usize) {
+        self.items.push(AsmItem::Label(label));
+    }
+
+    fn align16(&mut self) {
+        self.items.push(AsmItem::Align16);
+    }
+
+    fn jmp(&mut self, label: usize) {
+        self.items.push(AsmItem::Jmp(label));
+    }
+
+    fn jcc(&mut self, cc: Jcc, label: usize) {
+        self.items.push(AsmItem::Jcc(cc, label));
+    }
+
+    fn emit(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.items.push(AsmItem::Bytes(bytes));
+        }
+    }
+
+    fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
+        0x40 | (u8::from(w) << 3) | (u8::from(r) << 2) | (u8::from(x) << 1) | u8::from(b)
+    }
+
+    fn push_rex_if_needed(buf: &mut Vec<u8>, w: bool, r: bool, x: bool, b: bool, force: bool) {
+        if w || r || x || b || force {
+            buf.push(Self::rex(w, r, x, b));
+        }
+    }
+
+    fn scale_bits(scale: u8) -> u8 {
+        match scale {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => 0,
+        }
+    }
+
+    /// Encode ModRM + optional SIB + displacement for `mem`, given 3-bit `reg_field` (`0..7`).
+    /// Returns `(x_bit, b_bit)` for REX prefix.
+    fn encode_mem_tail(buf: &mut Vec<u8>, reg_field: u8, mem: MemAddr) {
+        let rf = (reg_field & 7) << 3;
+        match mem {
+            MemAddr::BaseDisp { base, disp } => {
+                let b_low = base.low3();
+                let need_sib = b_low == 4; // rsp or r12
+                if disp == 0 && b_low != 5 {
+                    // mod = 00
+                    buf.push(rf | b_low);
+                    if need_sib {
+                        buf.push(0x24); // scale=0, index=4(none), base=4
+                    }
+                } else if (-128..=127).contains(&disp) {
+                    // mod = 01
+                    buf.push(0x40 | rf | b_low);
+                    if need_sib {
+                        buf.push(0x24);
+                    }
+                    buf.push(disp as i8 as u8);
+                } else {
+                    // mod = 10
+                    buf.push(0x80 | rf | b_low);
+                    if need_sib {
+                        buf.push(0x24);
+                    }
+                    buf.extend_from_slice(&disp.to_le_bytes());
+                }
+            }
+            MemAddr::BaseIdxDisp {
+                base,
+                idx,
+                scale,
+                disp,
+            } => {
+                let b_low = base.low3();
+                let i_low = idx.low3();
+                let sib = (Self::scale_bits(scale) << 6) | (i_low << 3) | b_low;
+                if disp == 0 && b_low != 5 {
+                    buf.push(rf | 4);
+                    buf.push(sib);
+                } else if (-128..=127).contains(&disp) {
+                    buf.push(0x40 | rf | 4);
+                    buf.push(sib);
+                    buf.push(disp as i8 as u8);
+                } else {
+                    buf.push(0x80 | rf | 4);
+                    buf.push(sib);
+                    buf.extend_from_slice(&disp.to_le_bytes());
+                }
+            }
+            MemAddr::IdxDisp { idx, scale, disp } => {
+                // mod=00, rm=4, SIB base=5 (no base) + disp32
+                let i_low = idx.low3();
+                let sib = (Self::scale_bits(scale) << 6) | (i_low << 3) | 5;
+                buf.push(rf | 4);
+                buf.push(sib);
+                buf.extend_from_slice(&disp.to_le_bytes());
+            }
+        }
+    }
+
+    fn mem_xb(mem: MemAddr) -> (bool, bool) {
+        match mem {
+            MemAddr::BaseDisp { base, .. } => (false, base.hi()),
+            MemAddr::BaseIdxDisp { base, idx, .. } => (idx.hi(), base.hi()),
+            MemAddr::IdxDisp { idx, .. } => (idx.hi(), false),
+        }
+    }
+
+    fn push_reg(&mut self, r: Reg) {
+        let mut b = Vec::with_capacity(2);
+        if r.hi() {
+            b.push(Self::rex(false, false, false, true));
+        }
+        b.push(0x50 | r.low3());
+        self.emit(b);
+    }
+
+    fn pop_reg(&mut self, r: Reg) {
+        let mut b = Vec::with_capacity(2);
+        if r.hi() {
+            b.push(Self::rex(false, false, false, true));
+        }
+        b.push(0x58 | r.low3());
+        self.emit(b);
+    }
+
+    fn ret(&mut self) {
+        self.emit(vec![0xC3]);
+    }
+
+    fn mov_r64_r64(&mut self, dst: Reg, src: Reg) {
+        if dst == src {
+            return;
+        }
+        let b = vec![
+            Self::rex(true, src.hi(), false, dst.hi()),
+            0x89,
+            0xC0 | (src.low3() << 3) | dst.low3(),
+        ];
+        self.emit(b);
+    }
+
+    /// `mov dst32, src32` (zero-extends low 32 bits to 64 bits).
+    fn mov_r32_r32(&mut self, dst: Reg, src: Reg) {
+        let mut b = Vec::with_capacity(3);
+        Self::push_rex_if_needed(&mut b, false, src.hi(), false, dst.hi(), false);
+        b.push(0x89);
+        b.push(0xC0 | (src.low3() << 3) | dst.low3());
+        self.emit(b);
+    }
+
+    /// Materialize any 64-bit constant into `dst` using the shortest encoding!
+    fn mov_r64_imm64(&mut self, dst: Reg, imm: u64) {
+        if imm == 0 {
+            // `xor dst32, dst32` (2-3 bytes, zero-idiom on Zen 5!)
+            let mut b = Vec::with_capacity(3);
+            Self::push_rex_if_needed(&mut b, false, dst.hi(), false, dst.hi(), false);
+            b.push(0x31);
+            b.push(0xC0 | (dst.low3() << 3) | dst.low3());
+            self.emit(b);
+        } else if imm <= u64::from(u32::MAX) {
+            // `mov dst32, imm32` (5-6 bytes, zero-extends to 64!)
+            let mut b = Vec::with_capacity(6);
+            Self::push_rex_if_needed(&mut b, false, false, false, dst.hi(), false);
+            b.push(0xB8 | dst.low3());
+            b.extend_from_slice(&(imm as u32).to_le_bytes());
+            self.emit(b);
+        } else if let Some(s32) = fits_i32(imm) {
+            // `mov r/m64, imm32` sign-extended (7 bytes, e.g. -1, -2, -44!)
+            let mut b = Vec::with_capacity(7);
+            b.push(Self::rex(true, false, false, dst.hi()));
+            b.push(0xC7);
+            b.push(0xC0 | dst.low3());
+            b.extend_from_slice(&s32.to_le_bytes());
+            self.emit(b);
+        } else {
+            // `movabs dst64, imm64` (10 bytes)
+            let mut b = Vec::with_capacity(10);
+            b.push(Self::rex(true, false, false, dst.hi()));
+            b.push(0xB8 | dst.low3());
+            b.extend_from_slice(&imm.to_le_bytes());
+            self.emit(b);
+        }
+    }
+
+    fn alu_r64_r64(&mut self, opcode: u8, dst: Reg, src: Reg) {
+        let b = vec![
+            Self::rex(true, src.hi(), false, dst.hi()),
+            opcode,
+            0xC0 | (src.low3() << 3) | dst.low3(),
+        ];
+        self.emit(b);
+    }
+
+    fn alu_r32_r32(&mut self, opcode: u8, dst: Reg, src: Reg) {
+        let mut b = Vec::with_capacity(3);
+        Self::push_rex_if_needed(&mut b, false, src.hi(), false, dst.hi(), false);
+        b.push(opcode);
+        b.push(0xC0 | (src.low3() << 3) | dst.low3());
+        self.emit(b);
+    }
+
+    /// `op dst32, dword ptr [mem]` (opcode: 0x03 add, 0x2B sub, 0x23 and, 0x0B or, 0x33 xor)
+    fn alu_r32_mem(&mut self, opcode: u8, dst: Reg, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(8);
+        Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
+        buf.push(opcode);
+        Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+        self.emit(buf);
+    }
+
+    /// `op dst64, imm32` (ext: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp)
+    fn alu_r64_imm(&mut self, ext: u8, dst: Reg, imm: i32) {
+        let mut b = Vec::with_capacity(7);
+        b.push(Self::rex(true, false, false, dst.hi()));
+        if (-128..=127).contains(&imm) {
+            b.push(0x83);
+            b.push(0xC0 | ((ext & 7) << 3) | dst.low3());
+            b.push(imm as i8 as u8);
+        } else {
+            b.push(0x81);
+            b.push(0xC0 | ((ext & 7) << 3) | dst.low3());
+            b.extend_from_slice(&imm.to_le_bytes());
+        }
+        self.emit(b);
+    }
+
+    fn add_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.alu_r64_r64(0x01, dst, src);
+    }
+    fn sub_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.alu_r64_r64(0x29, dst, src);
+    }
+    fn and_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.alu_r64_r64(0x21, dst, src);
+    }
+    fn or_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.alu_r64_r64(0x09, dst, src);
+    }
+    fn xor_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.alu_r64_r64(0x31, dst, src);
+    }
+    fn cmp_r64_r64(&mut self, lhs: Reg, rhs: Reg) {
+        self.alu_r64_r64(0x39, lhs, rhs);
+    }
+    fn cmp_r64_mem(&mut self, lhs: Reg, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(8);
+        buf.push(Self::rex(true, lhs.hi(), x, b_bit));
+        buf.push(0x3B);
+        Self::encode_mem_tail(&mut buf, lhs.low3(), mem);
+        self.emit(buf);
+    }
+    fn test_r64_r64(&mut self, lhs: Reg, rhs: Reg) {
+        self.alu_r64_r64(0x85, lhs, rhs);
+    }
+
+    fn test_r32_imm32(&mut self, lhs: Reg, imm: u32) {
+        let mut b = Vec::with_capacity(7);
+        Self::push_rex_if_needed(&mut b, false, false, false, lhs.hi(), false);
+        b.push(0xF7);
+        b.push(0xC0 | lhs.low3());
+        b.extend_from_slice(&imm.to_le_bytes());
+        self.emit(b);
+    }
+
+    fn add_r64_imm(&mut self, dst: Reg, imm: i32) {
+        if imm == 1 {
+            self.inc_r64(dst);
+        } else if imm == -1 {
+            self.dec_r64(dst);
+        } else if imm != 0 {
+            self.alu_r64_imm(0, dst, imm);
+        }
+    }
+
+    fn adc_r64_imm0(&mut self, dst: Reg) {
+        // `adc dst64, 0` (`REX.W 83 /2 00`) — 4 bytes, 1 cycle latency, zero partial-reg merge!
+        self.emit(vec![
+            Self::rex(true, false, false, dst.hi()),
+            0x83,
+            0xD0 | dst.low3(),
+            0x00,
+        ]);
+    }
+
+    fn sub_r64_imm(&mut self, dst: Reg, imm: i32) {
+        if imm == 1 {
+            self.dec_r64(dst);
+        } else if imm == -1 {
+            self.inc_r64(dst);
+        } else if imm != 0 {
+            self.alu_r64_imm(5, dst, imm);
+        }
+    }
+
+    fn inc_r64(&mut self, dst: Reg) {
+        self.emit(vec![
+            Self::rex(true, false, false, dst.hi()),
+            0xFF,
+            0xC0 | dst.low3(),
+        ]);
+    }
+
+    fn dec_r64(&mut self, dst: Reg) {
+        self.emit(vec![
+            Self::rex(true, false, false, dst.hi()),
+            0xFF,
+            0xC8 | dst.low3(),
+        ]);
+    }
+
+    fn not_r64(&mut self, dst: Reg) {
+        self.emit(vec![
+            Self::rex(true, false, false, dst.hi()),
+            0xF7,
+            0xD0 | dst.low3(),
+        ]);
+    }
+
+    fn imul_r64_r64(&mut self, dst: Reg, src: Reg) {
+        self.emit(vec![
+            Self::rex(true, dst.hi(), false, src.hi()),
+            0x0F,
+            0xAF,
+            0xC0 | (dst.low3() << 3) | src.low3(),
+        ]);
+    }
+
+    fn imul_r64_r64_imm(&mut self, dst: Reg, src: Reg, imm: i32) {
+        let mut b = Vec::with_capacity(8);
+        b.push(Self::rex(true, dst.hi(), false, src.hi()));
+        if (-128..=127).contains(&imm) {
+            b.push(0x6B);
+            b.push(0xC0 | (dst.low3() << 3) | src.low3());
+            b.push(imm as i8 as u8);
+        } else {
+            b.push(0x69);
+            b.push(0xC0 | (dst.low3() << 3) | src.low3());
+            b.extend_from_slice(&imm.to_le_bytes());
+        }
+        self.emit(b);
+    }
+
+    fn shl_r64_imm(&mut self, dst: Reg, k: u8) {
+        let k = k & 63;
+        if k == 0 {
+            return;
+        }
+        if k == 1 {
+            self.emit(vec![
+                Self::rex(true, false, false, dst.hi()),
+                0xD1,
+                0xE0 | dst.low3(),
+            ]);
+        } else {
+            self.emit(vec![
+                Self::rex(true, false, false, dst.hi()),
+                0xC1,
+                0xE0 | dst.low3(),
+                k,
+            ]);
+        }
+    }
+
+    fn shr_r64_imm(&mut self, dst: Reg, k: u8) {
+        let k = k & 63;
+        if k == 0 {
+            return;
+        }
+        if k == 1 {
+            self.emit(vec![
+                Self::rex(true, false, false, dst.hi()),
+                0xD1,
+                0xE8 | dst.low3(),
+            ]);
+        } else {
+            self.emit(vec![
+                Self::rex(true, false, false, dst.hi()),
+                0xC1,
+                0xE8 | dst.low3(),
+                k,
+            ]);
+        }
+    }
+
+    fn lea_r64(&mut self, dst: Reg, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(8);
+        buf.push(Self::rex(true, dst.hi(), x, b_bit));
+        buf.push(0x8D);
+        Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+        self.emit(buf);
+    }
+
+    /// 32-bit `lea dst32, [mem]` (computes low 32 bits of effective address, zero-extended to 64!).
+    fn lea_r32(&mut self, dst: Reg, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(8);
+        Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
+        buf.push(0x8D);
+        Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+        self.emit(buf);
+    }
+
+    /// BMI1 `andn dst64, not_lhs64, rhs64` (`dst = (~not_lhs) & rhs`).
+    /// Encoding: `VEX.LZ.0F38.W1 F2 /r` (reg = dst, vvvv = not_lhs, rm = rhs).
+    fn andn_r64(&mut self, dst: Reg, not_lhs: Reg, rhs: Reg) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!rhs.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
+        let vvvv_inv = ((!not_lhs.enc()) & 0x0F) << 3;
+        let byte2 = 0x80 | vvvv_inv; // W=1, L=0, pp=00
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xF2,
+            0xC0 | (dst.low3() << 3) | rhs.low3(),
+        ]);
+    }
+
+    /// BMI2 `rorx dst32, src32, imm8` (`dst = rotr32(src, imm8)`, zero-extended to 64!).
+    /// Encoding: `VEX.LZ.F2.0F3A.W0 F0 /r ib` (reg = dst, vvvv = 1111, rm = src).
+    fn rorx_r32(&mut self, dst: Reg, src: Reg, imm: u8) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!src.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
+        let byte2 = (0x0F << 3) | 0b11; // W=0, ~vvvv=1111, L=0, pp=11 (F2)
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xF0,
+            0xC0 | (dst.low3() << 3) | src.low3(),
+            imm & 31,
+        ]);
+    }
+
+    /// BMI2 `rorx dst64, src64, imm8` (`dst = rotr64(src, imm8)`).
+    /// Encoding: `VEX.LZ.F2.0F3A.W1 F0 /r ib`.
+    fn rorx_r64(&mut self, dst: Reg, src: Reg, imm: u8) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!src.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00011; // 0F3A
+        let byte2 = 0x80 | (0x0F << 3) | 0b11; // W=1, ~vvvv=1111, L=0, pp=11 (F2)
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xF0,
+            0xC0 | (dst.low3() << 3) | src.low3(),
+            imm & 63,
+        ]);
+    }
+
+    /// BMI2 `shlx dst64, src64, cnt64` (`VEX.LZ.66.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
+    fn shlx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!src.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
+        let vvvv_inv = ((!cnt.enc()) & 0x0F) << 3;
+        let byte2 = 0x80 | vvvv_inv | 0b01; // W=1, L=0, pp=01 (66)
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xF7,
+            0xC0 | (dst.low3() << 3) | src.low3(),
+        ]);
+    }
+
+    /// BMI2 `shrx dst64, src64, cnt64` (`VEX.LZ.F2.0F38.W1 F7 /r`, reg=dst, vvvv=cnt, rm=src).
+    fn shrx_r64(&mut self, dst: Reg, src: Reg, cnt: Reg) {
+        let r_inv = u8::from(!dst.hi()) << 7;
+        let x_inv = 1u8 << 6;
+        let b_inv = u8::from(!src.hi()) << 5;
+        let byte1 = r_inv | x_inv | b_inv | 0b00010; // 0F38
+        let vvvv_inv = ((!cnt.enc()) & 0x0F) << 3;
+        let byte2 = 0x80 | vvvv_inv | 0b11; // W=1, L=0, pp=11 (F2)
+        self.emit(vec![
+            0xC4,
+            byte1,
+            byte2,
+            0xF7,
+            0xC0 | (dst.low3() << 3) | src.low3(),
+        ]);
+    }
+
+    /// `setcc dst8` followed by `movzx dst32, dst8` (zero-extends to 64 bits).
+    fn setcc_zext(&mut self, cc: Jcc, dst: Reg) {
+        // setcc r/m8 (force REX for rsp/rbp/rsi/rdi so low byte is accessed)
+        let force_rex = dst.enc() >= 4;
+        let mut b = Vec::with_capacity(8);
+        Self::push_rex_if_needed(&mut b, false, false, false, dst.hi(), force_rex);
+        b.push(0x0F);
+        b.push(0x90 | (cc as u8));
+        b.push(0xC0 | dst.low3());
+        // movzx dst32, dst8
+        Self::push_rex_if_needed(&mut b, false, dst.hi(), false, dst.hi(), force_rex);
+        b.push(0x0F);
+        b.push(0xB6);
+        b.push(0xC0 | (dst.low3() << 3) | dst.low3());
+        self.emit(b);
+    }
+
+    fn load_mem(&mut self, width: LoadWidth, dst: Reg, mem: MemAddr) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(10);
+        match width {
+            LoadWidth::U8 => {
+                // movzx dst32, byte ptr [mem]
+                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
+                buf.push(0x0F);
+                buf.push(0xB6);
+                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+            }
+            LoadWidth::U16 => {
+                // movzx dst32, word ptr [mem]
+                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
+                buf.push(0x0F);
+                buf.push(0xB7);
+                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+            }
+            LoadWidth::U32 => {
+                // mov dst32, dword ptr [mem] (zero-extends to 64)
+                Self::push_rex_if_needed(&mut buf, false, dst.hi(), x, b_bit, false);
+                buf.push(0x8B);
+                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+            }
+            LoadWidth::U64 => {
+                // mov dst64, qword ptr [mem]
+                buf.push(Self::rex(true, dst.hi(), x, b_bit));
+                buf.push(0x8B);
+                Self::encode_mem_tail(&mut buf, dst.low3(), mem);
+            }
+        }
+        self.emit(buf);
+    }
+
+    fn store_mem(&mut self, width: StoreWidth, mem: MemAddr, val: Reg) {
+        let (x, b_bit) = Self::mem_xb(mem);
+        let mut buf = Vec::with_capacity(10);
+        match width {
+            StoreWidth::U8 => {
+                let force_rex = val.enc() >= 4;
+                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, force_rex);
+                buf.push(0x88);
+                Self::encode_mem_tail(&mut buf, val.low3(), mem);
+            }
+            StoreWidth::U16 => {
+                buf.push(0x66);
+                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, false);
+                buf.push(0x89);
+                Self::encode_mem_tail(&mut buf, val.low3(), mem);
+            }
+            StoreWidth::U32 => {
+                Self::push_rex_if_needed(&mut buf, false, val.hi(), x, b_bit, false);
+                buf.push(0x89);
+                Self::encode_mem_tail(&mut buf, val.low3(), mem);
+            }
+            StoreWidth::U64 => {
+                buf.push(Self::rex(true, val.hi(), x, b_bit));
+                buf.push(0x89);
+                Self::encode_mem_tail(&mut buf, val.low3(), mem);
+            }
+        }
+        self.emit(buf);
+    }
+
+    fn bswap_for_width(&mut self, reg: Reg, byte_len: usize) {
+        match byte_len {
+            2 => {
+                // rol r16, 8 (`66 [REX.B] C1 C0+r 08`)
+                let mut b = Vec::with_capacity(5);
+                b.push(0x66);
+                Self::push_rex_if_needed(&mut b, false, false, false, reg.hi(), false);
+                b.push(0xC1);
+                b.push(0xC0 | reg.low3());
+                b.push(8);
+                self.emit(b);
+            }
+            4 => {
+                // bswap r32 (`[REX.B] 0F C8+r`)
+                let mut b = Vec::with_capacity(3);
+                Self::push_rex_if_needed(&mut b, false, false, false, reg.hi(), false);
+                b.push(0x0F);
+                b.push(0xC8 | reg.low3());
+                self.emit(b);
+            }
+            8 => {
+                // bswap r64 (`REX.W [B] 0F C8+r`)
+                self.emit(vec![
+                    Self::rex(true, false, false, reg.hi()),
+                    0x0F,
+                    0xC8 | reg.low3(),
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    fn load_stack(&mut self, dst: Reg, off: u32) {
+        self.load_mem(
+            LoadWidth::U64,
+            dst,
+            MemAddr::BaseDisp {
+                base: Reg::Rsp,
+                disp: off as i32,
+            },
+        );
+    }
+
+    fn store_stack(&mut self, off: u32, src: Reg) {
+        self.store_mem(
+            StoreWidth::U64,
+            MemAddr::BaseDisp {
+                base: Reg::Rsp,
+                disp: off as i32,
+            },
+            src,
+        );
+    }
+
+    /// 2-pass iterative branch relaxation (`rel8` whenever distance fits in `i8`, else `rel32`).
+    fn finalize(self) -> Result<Vec<u8>, CallError> {
+        let mut is_short = vec![true; self.items.len()];
+        let mut label_off = vec![0usize; self.next_label];
+
+        for _ in 0..32 {
+            let mut pc = 0usize;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    AsmItem::Bytes(b) => pc = pc.saturating_add(b.len()),
+                    AsmItem::Label(l) => label_off[*l] = pc,
+                    AsmItem::Jmp(_) => pc = pc.saturating_add(if is_short[idx] { 2 } else { 5 }),
+                    AsmItem::Jcc(_, _) => {
+                        pc = pc.saturating_add(if is_short[idx] { 2 } else { 6 })
+                    }
+                    AsmItem::Align16 => {
+                        let pad = (16 - (pc & 15)) & 15;
+                        pc = pc.saturating_add(pad);
+                    }
+                }
+            }
+
+            let mut changed = false;
+            pc = 0;
+            for (idx, item) in self.items.iter().enumerate() {
+                match item {
+                    AsmItem::Bytes(b) => pc = pc.saturating_add(b.len()),
+                    AsmItem::Label(_) => {}
+                    AsmItem::Align16 => {
+                        let pad = (16 - (pc & 15)) & 15;
+                        pc = pc.saturating_add(pad);
+                    }
+                    AsmItem::Jmp(target) => {
+                        let len = if is_short[idx] { 2 } else { 5 };
+                        pc = pc.saturating_add(len);
+                        let delta = label_off[*target] as isize - pc as isize;
+                        if is_short[idx] && !(-128..=127).contains(&delta) {
+                            is_short[idx] = false;
+                            changed = true;
+                        }
+                    }
+                    AsmItem::Jcc(_, target) => {
+                        let len = if is_short[idx] { 2 } else { 6 };
+                        pc = pc.saturating_add(len);
+                        let delta = label_off[*target] as isize - pc as isize;
+                        if is_short[idx] && !(-128..=127).contains(&delta) {
+                            is_short[idx] = false;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut code = Vec::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            match item {
+                AsmItem::Bytes(b) => code.extend_from_slice(b),
+                AsmItem::Label(_) => {}
+                AsmItem::Align16 => {
+                    let mut pad = (16 - (code.len() & 15)) & 15;
+                    while pad > 0 {
+                        // Canonical multi-byte NOPs (AMD/Intel recommended)
+                        let nop: &[u8] = match pad {
+                            1 => &[0x90],
+                            2 => &[0x66, 0x90],
+                            3 => &[0x0F, 0x1F, 0x00],
+                            4 => &[0x0F, 0x1F, 0x40, 0x00],
+                            5 => &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+                            6 => &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+                            7 => &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+                            8 => &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+                            _ => &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        };
+                        code.extend_from_slice(nop);
+                        pad -= nop.len();
+                    }
+                }
+                AsmItem::Jmp(target) => {
+                    if is_short[idx] {
+                        let next_pc = code.len().saturating_add(2);
+                        let delta = label_off[*target] as isize - next_pc as isize;
+                        code.push(0xEB);
+                        code.push(delta as i8 as u8);
+                    } else {
+                        let next_pc = code.len().saturating_add(5);
+                        let delta = label_off[*target] as isize - next_pc as isize;
+                        let rel32 = i32::try_from(delta).map_err(|_| {
+                            CallError::new("E_FAST_BRANCH_RANGE", "jmp target exceeds i32 range")
+                        })?;
+                        code.push(0xE9);
+                        code.extend_from_slice(&rel32.to_le_bytes());
+                    }
+                }
+                AsmItem::Jcc(cc, target) => {
+                    if is_short[idx] {
+                        let next_pc = code.len().saturating_add(2);
+                        let delta = label_off[*target] as isize - next_pc as isize;
+                        code.push(0x70 | (*cc as u8));
+                        code.push(delta as i8 as u8);
+                    } else {
+                        let next_pc = code.len().saturating_add(6);
+                        let delta = label_off[*target] as isize - next_pc as isize;
+                        let rel32 = i32::try_from(delta).map_err(|_| {
+                            CallError::new("E_FAST_BRANCH_RANGE", "jcc target exceeds i32 range")
+                        })?;
+                        code.push(0x0F);
+                        code.push(0x80 | (*cc as u8));
+                        code.extend_from_slice(&rel32.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(code)
+    }
+}
+
+// ============================================================================
+// Stage 5: Code Generator with Block-Local Belady Register Cache & Outlining
+// ============================================================================
+
+/// Emit parallel register-to-register moves `dst <- src` using `SCRATCH` (`r11`) to break cycles.
+fn emit_parallel_reg_moves(asm: &mut X64Asm, moves: &[(Reg, Reg)]) {
+    let mut pending: Vec<(Reg, Reg)> = moves.iter().copied().filter(|(d, s)| d != s).collect();
+    while !pending.is_empty() {
+        // Find a move `(d, s)` whose `d` is NOT read as a `src` by any other pending move
+        if let Some(pos) = pending
+            .iter()
+            .position(|&(d, _)| !pending.iter().any(|&(_, s2)| s2 == d))
+        {
+            let (d, s) = pending.remove(pos);
+            asm.mov_r64_r64(d, s);
+        } else {
+            // Cycle! Break it via SCRATCH (`r11`)
+            let (d, s) = pending[0];
+            asm.mov_r64_r64(SCRATCH, d);
+            for item in &mut pending {
+                if item.1 == d {
+                    item.1 = SCRATCH;
+                }
+            }
+            let _ = s;
+        }
+    }
+}
+
+/// Block-local Belady register state used inside straight-line sequences when spilled slots exist!
+struct BeladyCache {
+    /// Current register holding `slot`, if any.
+    slot_reg: BTreeMap<usize, Reg>,
+    /// Current slot occupying `reg`, if any.
+    reg_slot: [Option<usize>; 16],
+    /// Whether `slot`'s value in its current register is newer than its stack/spill slot.
+    dirty: BTreeSet<usize>,
+}
+
+impl BeladyCache {
+    fn from_live_in(live_in: &BTreeSet<usize>, plan: &RegAllocPlan) -> Self {
+        let mut slot_reg = BTreeMap::new();
+        let mut reg_slot = [None; 16];
+        let mut dirty = BTreeSet::new();
+        for &s in live_in {
+            if let Some(&Home::Reg(r)) = plan.homes.get(&s) {
+                slot_reg.insert(s, r);
+                reg_slot[r.enc() as usize] = Some(s);
+                // `Home::Reg` slots do not have their current value in `belady_spill_slots` yet!
+                dirty.insert(s);
+            }
+        }
+        Self {
+            slot_reg,
+            reg_slot,
+            dirty,
+        }
+    }
+
+    fn stack_off_of(&self, slot: usize, plan: &RegAllocPlan) -> u32 {
+        match plan.homes.get(&slot).copied() {
+            Some(Home::Stack(off)) => off,
+            Some(Home::Reg(_)) => plan.belady_spill_slots.get(&slot).copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// Evict the slot in `ALLOC_POOL` (not in `pinned`) whose next use is furthest away!
+    fn pick_victim(
+        &self,
+        pinned: &[Reg],
+        next_use: &BTreeMap<usize, usize>,
+        live_after: &BTreeSet<usize>,
+    ) -> Reg {
+        // 1. Free register first
+        for &r in &ALLOC_POOL {
+            if !pinned.contains(&r) && self.reg_slot[r.enc() as usize].is_none() {
+                return r;
+            }
+        }
+        // 2. Register holding a slot that is NO LONGER LIVE!
+        for &r in &ALLOC_POOL {
+            if pinned.contains(&r) {
+                continue;
+            }
+            if let Some(s) = self.reg_slot[r.enc() as usize] {
+                if !live_after.contains(&s) && !next_use.contains_key(&s) {
+                    return r;
+                }
+            }
+        }
+        // 3. Furthest next use (Belady's optimal MIN!)
+        let mut best_r = ALLOC_POOL[0];
+        let mut best_dist = 0usize;
+        let mut found = false;
+        for &r in &ALLOC_POOL {
+            if pinned.contains(&r) {
+                continue;
+            }
+            let s = match self.reg_slot[r.enc() as usize] {
+                Some(s) => s,
+                None => return r,
+            };
+            let dist = next_use.get(&s).copied().unwrap_or(usize::MAX);
+            if !found || dist > best_dist {
+                best_dist = dist;
+                best_r = r;
+                found = true;
+            }
+        }
+        best_r
+    }
+
+    fn evict_reg(&mut self, r: Reg, plan: &RegAllocPlan, asm: &mut X64Asm, stats: &mut FastCodegenStats, live_now: &BTreeSet<usize>) {
+        if let Some(old_s) = self.reg_slot[r.enc() as usize].take() {
+            self.slot_reg.remove(&old_s);
+            if self.dirty.remove(&old_s) && live_now.contains(&old_s) {
+                let off = self.stack_off_of(old_s, plan);
+                asm.store_stack(off, r);
+                stats.belady_evictions = stats.belady_evictions.saturating_add(1);
+            }
+        }
+    }
+
+    fn ensure_read(
+        &mut self,
+        slot: usize,
+        pinned: &[Reg],
+        next_use: &BTreeMap<usize, usize>,
+        live_now: &BTreeSet<usize>,
+        plan: &RegAllocPlan,
+        asm: &mut X64Asm,
+        stats: &mut FastCodegenStats,
+    ) -> Reg {
+        if let Some(&r) = self.slot_reg.get(&slot) {
+            if matches!(plan.homes.get(&slot), Some(Home::Stack(_))) {
+                stats.belady_cache_hits = stats.belady_cache_hits.saturating_add(1);
+            }
+            return r;
+        }
+        let r = self.pick_victim(pinned, next_use, live_now);
+        self.evict_reg(r, plan, asm, stats, live_now);
+        let off = self.stack_off_of(slot, plan);
+        asm.load_stack(r, off);
+        self.slot_reg.insert(slot, r);
+        self.reg_slot[r.enc() as usize] = Some(slot);
+        self.dirty.remove(&slot);
+        r
+    }
+
+    fn alloc_write(
+        &mut self,
+        dst: usize,
+        prefer: Option<Reg>,
+        pinned: &[Reg],
+        next_use: &BTreeMap<usize, usize>,
+        live_after: &BTreeSet<usize>,
+        plan: &RegAllocPlan,
+        asm: &mut X64Asm,
+        stats: &mut FastCodegenStats,
+    ) -> Reg {
+        // If `dst` already has a reg and it's not pinned, reuse it!
+        if let Some(&r) = self.slot_reg.get(&dst) {
+            if !pinned.contains(&r) {
+                self.dirty.insert(dst);
+                return r;
+            }
+        }
+        // If `prefer` is free or holds a dead value (and not pinned), grab it!
+        if let Some(pr) = prefer {
+            if !pinned.contains(&pr) {
+                let usable = match self.reg_slot[pr.enc() as usize] {
+                    None => true,
+                    Some(s) => s == dst || !live_after.contains(&s),
+                };
+                if usable {
+                    if let Some(old_r) = self.slot_reg.remove(&dst) {
+                        self.reg_slot[old_r.enc() as usize] = None;
+                    }
+                    if let Some(old_s) = self.reg_slot[pr.enc() as usize].take() {
+                        self.slot_reg.remove(&old_s);
+                        self.dirty.remove(&old_s);
+                    }
+                    self.slot_reg.insert(dst, pr);
+                    self.reg_slot[pr.enc() as usize] = Some(dst);
+                    self.dirty.insert(dst);
+                    return pr;
+                }
+            }
+        }
+        // Otherwise pick a victim (preferring dst's canonical home reg if free/dead)
+        if let Some(old_r) = self.slot_reg.remove(&dst) {
+            self.reg_slot[old_r.enc() as usize] = None;
+        }
+        let r = self.pick_victim(pinned, next_use, live_after);
+        self.evict_reg(r, plan, asm, stats, live_after);
+        self.slot_reg.insert(dst, r);
+        self.reg_slot[r.enc() as usize] = Some(dst);
+        self.dirty.insert(dst);
+        r
+    }
+
+    /// Synchronize all `live_out` slots back to their canonical `Home::Reg` / `Home::Stack`!
+    fn sync_to_homes(&mut self, live_out: &BTreeSet<usize>, plan: &RegAllocPlan, asm: &mut X64Asm) {
+        // 1. Flush any dirty `Home::Stack` slots that are live_out
+        for &s in live_out {
+            if let Some(&Home::Stack(off)) = plan.homes.get(&s) {
+                if let Some(&r) = self.slot_reg.get(&s) {
+                    if self.dirty.contains(&s) {
+                        asm.store_stack(off, r);
+                    }
+                }
+            }
+        }
+        // 2. Parallel-move live_out `Home::Reg` slots currently in registers to their target regs
+        let mut reg_moves = Vec::new();
+        let mut reloads = Vec::new();
+        for &s in live_out {
+            if let Some(&Home::Reg(target_r)) = plan.homes.get(&s) {
+                if let Some(&cur_r) = self.slot_reg.get(&s) {
+                    if cur_r != target_r {
+                        reg_moves.push((target_r, cur_r));
+                    }
+                } else {
+                    let off = self.stack_off_of(s, plan);
+                    reloads.push((target_r, off));
+                }
+            }
+        }
+        emit_parallel_reg_moves(asm, &reg_moves);
+        for (target_r, off) in reloads {
+            asm.load_stack(target_r, off);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ColdBlock {
+    entry_label: usize,
+    resume_label: usize,
+    body: Vec<FastStmt>,
+    live_out: BTreeSet<usize>,
+    break_label: Option<usize>,
+    break_live: Option<BTreeSet<usize>>,
+    homes_snapshot: BTreeMap<usize, Home>,
+}
+
+struct Codegen<'a> {
+    plan: &'a mut RegAllocPlan,
+    asm: X64Asm,
+    stats: &'a mut FastCodegenStats,
+    cold_blocks: Vec<ColdBlock>,
+}
+
+impl<'a> Codegen<'a> {
+    fn emit_cond_jump(
+        &mut self,
+        cond: CondExpr,
+        jump_if_true: bool,
+        target: usize,
+        cache: Option<&mut BeladyCache>,
+        next_use: &BTreeMap<usize, usize>,
+        live_now: &BTreeSet<usize>,
+    ) {
+        let get_r = |slot: usize, pinned: &[Reg], cache: &mut Option<&mut BeladyCache>, asm: &mut X64Asm, stats: &mut FastCodegenStats| -> Reg {
+            if let Some(c) = cache.as_deref_mut() {
+                c.ensure_read(slot, pinned, next_use, live_now, self.plan, asm, stats)
+            } else {
+                match self.plan.homes.get(&slot).copied() {
+                    Some(Home::Reg(r)) => r,
+                    Some(Home::Stack(off)) => {
+                        asm.load_stack(SCRATCH, off);
+                        SCRATCH
+                    }
+                    None => SCRATCH,
+                }
+            }
+        };
+        let mut cache_opt = cache;
+        match cond {
+            CondExpr::NonZero(s) => {
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                self.asm.test_r64_r64(r, r);
+                self.asm.jcc(if jump_if_true { Jcc::Ne } else { Jcc::E }, target);
+            }
+            CondExpr::SignNonNeg(s) => {
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                self.asm.test_r64_r64(r, r);
+                self.asm.jcc(if jump_if_true { Jcc::Ns } else { Jcc::S }, target);
+            }
+            CondExpr::SignNeg(s) => {
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                self.asm.test_r64_r64(r, r);
+                self.asm.jcc(if jump_if_true { Jcc::S } else { Jcc::Ns }, target);
+            }
+            CondExpr::TestImm { lhs, imm, nonzero } => {
+                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                self.asm.test_r32_imm32(r, imm);
+                let want_nz = if jump_if_true { nonzero } else { !nonzero };
+                self.asm.jcc(if want_nz { Jcc::Ne } else { Jcc::E }, target);
+            }
+            CondExpr::CmpImm { op, lhs, imm } => {
+                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                if imm == 0 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    self.asm.test_r64_r64(r, r);
+                } else {
+                    self.asm.alu_r64_imm(7, r, imm);
+                }
+                let cc = if jump_if_true {
+                    op.jcc_code()
+                } else {
+                    op.invert().jcc_code()
+                };
+                self.asm.jcc(cc, target);
+            }
+            CondExpr::CmpReg { op, lhs, rhs } => {
+                let cc = if jump_if_true {
+                    op.jcc_code()
+                } else {
+                    op.invert().jcc_code()
+                };
+                let rl = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                if cache_opt.is_some() {
+                    let rr = get_r(rhs, &[rl], &mut cache_opt, &mut self.asm, self.stats);
+                    self.asm.cmp_r64_r64(rl, rr);
+                } else {
+                    match self.plan.homes.get(&rhs).copied() {
+                        Some(Home::Reg(rr)) => self.asm.cmp_r64_r64(rl, rr),
+                        Some(Home::Stack(off)) => self.asm.cmp_r64_mem(
+                            rl,
+                            MemAddr::BaseDisp {
+                                base: Reg::Rsp,
+                                disp: off as i32,
+                            },
+                        ),
+                        None => self.asm.cmp_r64_r64(rl, SCRATCH),
+                    }
+                }
+                self.asm.jcc(cc, target);
+            }
+        }
+    }
+
+    fn emit_block(
+        &mut self,
+        stmts: &[FastStmt],
+        live_out: &BTreeSet<usize>,
+        break_label: Option<usize>,
+        break_live: Option<&BTreeSet<usize>>,
+        loop_depth: usize,
+    ) {
+        let live_after = compute_live_after_vec(stmts, live_out, break_live);
+        let use_belady = self.plan.frame_bytes > 0;
+
+        // Partition `stmts` into maximal straight-line runs vs control-flow statements!
+        let mut i = 0usize;
+        while i < stmts.len() {
+            if matches!(
+                stmts[i],
+                FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
+            ) {
+                let la = &live_after[i];
+                let empty_nu = BTreeMap::new();
+                match &stmts[i] {
+                    FastStmt::BreakIf { cond } => {
+                        if let Some(blab) = break_label {
+                            self.emit_cond_jump(*cond, true, blab, None, &empty_nu, la);
+                        }
+                    }
+                    FastStmt::IfNz {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        // General Cold-Branch Outlining heuristic:
+                        // Inside a loop, an `IfNz` with empty `else_body` and a `then_body`
+                        // containing a nested loop is a rare/cold path -> outline after loop!
+                        if loop_depth > 0 && else_body.is_empty() && has_any_loop(then_body) {
+                            let cold_entry = self.asm.new_label();
+                            let resume = self.asm.new_label();
+                            self.emit_cond_jump(*cond, true, cold_entry, None, &empty_nu, la);
+                            self.asm.bind(resume);
+                            self.cold_blocks.push(ColdBlock {
+                                entry_label: cold_entry,
+                                resume_label: resume,
+                                body: then_body.clone(),
+                                live_out: la.clone(),
+                                break_label,
+                                break_live: break_live.cloned(),
+                                homes_snapshot: self.plan.homes.clone(),
+                            });
+                            self.stats.cold_branches_outlined =
+                                self.stats.cold_branches_outlined.saturating_add(1);
+                        } else if else_body.is_empty() {
+                            let skip = self.asm.new_label();
+                            self.emit_cond_jump(*cond, false, skip, None, &empty_nu, la);
+                            self.emit_block(then_body, la, break_label, break_live, loop_depth);
+                            self.asm.bind(skip);
+                        } else if then_body.is_empty() {
+                            let skip = self.asm.new_label();
+                            self.emit_cond_jump(*cond, true, skip, None, &empty_nu, la);
+                            self.emit_block(else_body, la, break_label, break_live, loop_depth);
+                            self.asm.bind(skip);
+                        } else {
+                            let else_l = self.asm.new_label();
+                            let end_l = self.asm.new_label();
+                            self.emit_cond_jump(*cond, false, else_l, None, &empty_nu, la);
+                            self.emit_block(then_body, la, break_label, break_live, loop_depth);
+                            self.asm.jmp(end_l);
+                            self.asm.bind(else_l);
+                            self.emit_block(else_body, la, break_label, break_live, loop_depth);
+                            self.asm.bind(end_l);
+                        }
+                    }
+                    FastStmt::ForLoop {
+                        count_slot,
+                        iter_slot,
+                        countdown_slot,
+                        body,
+                    } => {
+                        let head_l = self.asm.new_label();
+                        let exit_l = self.asm.new_label();
+                        let cold_start = self.cold_blocks.len();
+
+                        // Compute backedge live set for loop body
+                        let mut head_live = la.clone();
+                        for _ in 0..32 {
+                            let mut back = head_live.clone();
+                            if let Some(cs) = countdown_slot {
+                                back.insert(*cs);
+                            } else {
+                                back.insert(*iter_slot);
+                                back.insert(*count_slot);
+                            }
+                            let bin = compute_live_in(body, &back, Some(la));
+                            let mut next = la.clone();
+                            next.extend(bin);
+                            if next == head_live {
+                                break;
+                            }
+                            head_live = next;
+                        }
+                        let mut loop_back_live = head_live;
+                        if let Some(cs) = countdown_slot {
+                            loop_back_live.insert(*cs);
+                        } else {
+                            loop_back_live.insert(*iter_slot);
+                            loop_back_live.insert(*count_slot);
+                        }
+
+                        // General Loop Spill Promotion: if this ForLoop touches any
+                        // `Home::Stack` slots and free GPRs exist in `ALLOC_POOL` unused anywhere
+                        // inside the loop (including nested blocks), hoist those stack slots into
+                        // free GPRs across the entire loop!
+                        let mut promoted: Vec<(usize, u32, Reg, bool)> = Vec::new();
+                        if self.plan.frame_bytes > 0 {
+                            let mut used_in_loop = BTreeSet::new();
+                            collect_all_uses_recursive(body, &mut used_in_loop);
+                            let mut mods_in_loop = BTreeSet::new();
+                            collect_modified_slots(body, &mut mods_in_loop);
+                            used_in_loop.insert(*count_slot);
+                            if let Some(cs) = *countdown_slot {
+                                used_in_loop.insert(cs);
+                                mods_in_loop.insert(cs);
+                            } else {
+                                used_in_loop.insert(*iter_slot);
+                                mods_in_loop.insert(*iter_slot);
+                            }
+                            let mut busy_regs = [false; 16];
+                            for &s in loop_back_live
+                                .iter()
+                                .chain(la.iter())
+                                .chain(used_in_loop.iter())
+                                .chain(mods_in_loop.iter())
+                            {
+                                if let Some(Home::Reg(r)) = self.plan.homes.get(&s).copied() {
+                                    busy_regs[r.enc() as usize] = true;
+                                }
+                            }
+                            let free_regs: Vec<Reg> = ALLOC_POOL
+                                .iter()
+                                .copied()
+                                .filter(|r| !busy_regs[r.enc() as usize])
+                                .collect();
+                            if !free_regs.is_empty() {
+                                // Rank spilled slots used/modified in this loop by frequency
+                                let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
+                                for &s in used_in_loop.iter().chain(mods_in_loop.iter()) {
+                                    if matches!(self.plan.homes.get(&s), Some(Home::Stack(_))) {
+                                        *freq.entry(s).or_insert(0) += 1;
+                                    }
+                                }
+                                let mut cands: Vec<(usize, usize)> = freq.into_iter().collect();
+                                cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                for ((slot, _), reg) in cands.into_iter().zip(free_regs.into_iter())
+                                {
+                                    if let Some(Home::Stack(off)) =
+                                        self.plan.homes.get(&slot).copied()
+                                    {
+                                        let need_load = loop_back_live.contains(&slot)
+                                            || slot == *count_slot
+                                            || la.contains(&slot);
+                                        let need_store =
+                                            mods_in_loop.contains(&slot) && la.contains(&slot);
+                                        if need_load {
+                                            self.asm.load_stack(reg, off);
+                                        }
+                                        self.plan.homes.insert(slot, Home::Reg(reg));
+                                        promoted.push((slot, off, reg, need_store));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(cs) = *countdown_slot {
+                            // Countdown loop: `cs = count; test cs, cs; jz exit; head: body; dec cs; jnz head; exit:`
+                            let c_reg = self.load_home_to_reg(*count_slot, SCRATCH);
+                            match self.plan.homes.get(&cs).copied() {
+                                Some(Home::Reg(r)) => {
+                                    self.asm.mov_r64_r64(r, c_reg);
+                                    self.asm.test_r64_r64(r, r);
+                                    self.asm.jcc(Jcc::E, exit_l);
+                                }
+                                Some(Home::Stack(off)) => {
+                                    self.asm.store_stack(off, c_reg);
+                                    self.asm.test_r64_r64(c_reg, c_reg);
+                                    self.asm.jcc(Jcc::E, exit_l);
+                                }
+                                None => {
+                                    self.asm.test_r64_r64(c_reg, c_reg);
+                                    self.asm.jcc(Jcc::E, exit_l);
+                                }
+                            }
+                            self.asm.align16();
+                            self.asm.bind(head_l);
+                            self.emit_block(
+                                body,
+                                &loop_back_live,
+                                Some(exit_l),
+                                Some(la),
+                                loop_depth.saturating_add(1),
+                            );
+                            match self.plan.homes.get(&cs).copied() {
+                                Some(Home::Reg(r)) => {
+                                    self.asm.dec_r64(r);
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                Some(Home::Stack(off)) => {
+                                    self.asm.load_stack(SCRATCH, off);
+                                    self.asm.dec_r64(SCRATCH);
+                                    self.asm.store_stack(off, SCRATCH);
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                None => {}
+                            }
+                            self.asm.bind(exit_l);
+                        } else {
+                            // Standard bottom-tested induction loop:
+                            // `iter = 0; test count, count; jz exit; head: body; inc iter; cmp iter, count; jne head; exit:`
+                            match self.plan.homes.get(iter_slot).copied() {
+                                Some(Home::Reg(r)) => self.asm.mov_r64_imm64(r, 0),
+                                Some(Home::Stack(off)) => {
+                                    self.asm.mov_r64_imm64(SCRATCH, 0);
+                                    self.asm.store_stack(off, SCRATCH);
+                                }
+                                None => {}
+                            }
+                            let cnt_r = self.load_home_to_reg(*count_slot, SCRATCH);
+                            self.asm.test_r64_r64(cnt_r, cnt_r);
+                            self.asm.jcc(Jcc::E, exit_l);
+                            self.asm.align16();
+                            self.asm.bind(head_l);
+                            self.emit_block(
+                                body,
+                                &loop_back_live,
+                                Some(exit_l),
+                                Some(la),
+                                loop_depth.saturating_add(1),
+                            );
+                            match (
+                                self.plan.homes.get(iter_slot).copied(),
+                                self.plan.homes.get(count_slot).copied(),
+                            ) {
+                                (Some(Home::Reg(ir)), Some(Home::Reg(cr))) => {
+                                    self.asm.inc_r64(ir);
+                                    self.asm.cmp_r64_r64(ir, cr);
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                (Some(Home::Reg(ir)), Some(Home::Stack(coff))) => {
+                                    self.asm.inc_r64(ir);
+                                    self.asm.load_stack(SCRATCH, coff);
+                                    self.asm.cmp_r64_r64(ir, SCRATCH);
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                (Some(Home::Stack(ioff)), Some(Home::Reg(cr))) => {
+                                    self.asm.load_stack(SCRATCH, ioff);
+                                    self.asm.inc_r64(SCRATCH);
+                                    self.asm.store_stack(ioff, SCRATCH);
+                                    self.asm.cmp_r64_r64(SCRATCH, cr);
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                (Some(Home::Stack(ioff)), Some(Home::Stack(coff))) => {
+                                    self.asm.load_stack(SCRATCH, ioff);
+                                    self.asm.inc_r64(SCRATCH);
+                                    self.asm.store_stack(ioff, SCRATCH);
+                                    self.asm.cmp_r64_mem(
+                                        SCRATCH,
+                                        MemAddr::BaseDisp {
+                                            base: Reg::Rsp,
+                                            disp: coff as i32,
+                                        },
+                                    );
+                                    self.asm.jcc(Jcc::Ne, head_l);
+                                }
+                                _ => {}
+                            }
+                            self.asm.bind(exit_l);
+                        }
+
+                        // Restore promoted stack slots cleanly after loop exit!
+                        for (slot, off, reg, need_store) in promoted {
+                            self.plan.homes.insert(slot, Home::Stack(off));
+                            if need_store {
+                                self.asm.store_stack(off, reg);
+                            }
+                        }
+
+                        // Emit any cold blocks outlined from inside this loop right after `exit_l`
+                        // (jumping over them if we're not at function end — wait: emit at function end instead so ZERO jump-over is needed!)
+                        let _ = cold_start;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            } else {
+                // Maximal straight-line run `[i..end)`!
+                let start = i;
+                while i < stmts.len()
+                    && !matches!(
+                        stmts[i],
+                        FastStmt::IfNz { .. } | FastStmt::ForLoop { .. } | FastStmt::BreakIf { .. }
+                    )
+                {
+                    i += 1;
+                }
+                let run = &stmts[start..i];
+                let run_la = &live_after[start..i];
+                let run_out = &live_after[i - 1];
+                let run_in = compute_live_in(run, run_out, break_live);
+                let run_has_spill = use_belady && run_touches_stack(run, &self.plan.homes);
+                if run_has_spill {
+                    self.emit_straight_line_belady(run, run_la, &run_in, run_out);
+                } else {
+                    self.emit_straight_line_direct(run, run_la);
+                }
+            }
+        }
+    }
+
+    fn load_home_to_reg(&mut self, slot: usize, fallback: Reg) -> Reg {
+        match self.plan.homes.get(&slot).copied() {
+            Some(Home::Reg(r)) => r,
+            Some(Home::Stack(off)) => {
+                self.asm.load_stack(fallback, off);
+                fallback
+            }
+            None => fallback,
+        }
+    }
+
+    fn emit_straight_line_direct(&mut self, run: &[FastStmt], run_la: &[BTreeSet<usize>]) {
+        for (idx, stmt) in run.iter().enumerate() {
+            let _la = &run_la[idx];
+            let mut op_regs = BTreeMap::new();
+            let mut uses = Vec::new();
+            collect_stmt_uses(stmt, &mut uses);
+            for u in uses {
+                let r = match self.plan.homes.get(&u).copied() {
+                    Some(Home::Reg(r)) => r,
+                    _ => SCRATCH,
+                };
+                op_regs.insert(u, r);
+            }
+            let mut defs = Vec::new();
+            collect_stmt_defs(stmt, &mut defs);
+            let reg_of = |s: usize, homes: &BTreeMap<usize, Home>| -> Reg {
+                match homes.get(&s).copied() {
+                    Some(Home::Reg(r)) => r,
+                    _ => SCRATCH,
+                }
+            };
+            match stmt {
+                FastStmt::AddCarry {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                } => {
+                    let sr = reg_of(*dst_sum, &self.plan.homes);
+                    let cr = reg_of(*dst_carry, &self.plan.homes);
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    if cr != lr && cr != rr && cr != sr {
+                        self.asm.mov_r64_imm64(cr, 0);
+                        if sr == lr {
+                            self.asm.add_r64_r64(sr, rr);
+                        } else if sr == rr {
+                            self.asm.add_r64_r64(sr, lr);
+                        } else {
+                            self.asm.mov_r64_r64(sr, lr);
+                            self.asm.add_r64_r64(sr, rr);
+                        }
+                        self.asm.adc_r64_imm0(cr);
+                    } else {
+                        if sr == lr {
+                            self.asm.add_r64_r64(sr, rr);
+                        } else if sr == rr {
+                            self.asm.add_r64_r64(sr, lr);
+                        } else {
+                            self.asm.mov_r64_r64(sr, lr);
+                            self.asm.add_r64_r64(sr, rr);
+                        }
+                        self.asm.setcc_zext(Jcc::B, cr);
+                    }
+                }
+                FastStmt::AddCarryChain {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                    carry_in,
+                } => {
+                    let sr = reg_of(*dst_sum, &self.plan.homes);
+                    let cr = reg_of(*dst_carry, &self.plan.homes);
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    let cin = op_regs[carry_in];
+                    let c_acc = if cr != lr && cr != rr && cr != cin && cr != sr {
+                        cr
+                    } else {
+                        SCRATCH
+                    };
+                    if sr == cin {
+                        self.asm.mov_r64_r64(SCRATCH, cin);
+                        self.asm.mov_r64_r64(sr, lr);
+                        self.asm.add_r64_r64(sr, rr);
+                        self.asm.setcc_zext(Jcc::B, cr);
+                        self.asm.add_r64_r64(sr, SCRATCH);
+                        self.asm.adc_r64_imm0(cr);
+                        continue;
+                    }
+                    self.asm.mov_r64_imm64(c_acc, 0);
+                    if sr == lr {
+                        self.asm.add_r64_r64(sr, rr);
+                    } else if sr == rr {
+                        self.asm.add_r64_r64(sr, lr);
+                    } else {
+                        self.asm.mov_r64_r64(sr, lr);
+                        self.asm.add_r64_r64(sr, rr);
+                    }
+                    self.asm.adc_r64_imm0(c_acc);
+                    self.asm.add_r64_r64(sr, cin);
+                    self.asm.adc_r64_imm0(c_acc);
+                    if c_acc != cr {
+                        self.asm.mov_r64_r64(cr, c_acc);
+                    }
+                }
+                other => {
+                    let dst_r = defs.first().map(|&d| reg_of(d, &self.plan.homes));
+                    self.emit_leaf_inst_split(other, dst_r, &op_regs);
+                }
+            }
+        }
+    }
+
+    fn emit_straight_line_belady(
+        &mut self,
+        run: &[FastStmt],
+        run_la: &[BTreeSet<usize>],
+        run_in: &BTreeSet<usize>,
+        run_out: &BTreeSet<usize>,
+    ) {
+        // Precompute next-use table backwards for every index in `run`!
+        let mut next_uses: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); run.len() + 1];
+        let mut uses = Vec::new();
+        for idx in (0..run.len()).rev() {
+            let mut m = next_uses[idx + 1].clone();
+            uses.clear();
+            collect_stmt_uses(&run[idx], &mut uses);
+            for &u in &uses {
+                m.insert(u, idx);
+            }
+            next_uses[idx] = m;
+        }
+
+        let mut cache = BeladyCache::from_live_in(run_in, self.plan);
+
+        for (idx, stmt) in run.iter().enumerate() {
+            let la = &run_la[idx];
+            let nu_after = &next_uses[idx + 1];
+            // Live set right BEFORE executing this statement (needed when evicting during reads!)
+            let mut live_before = la.clone();
+            uses.clear();
+            collect_stmt_uses(stmt, &mut uses);
+            for &u in &uses {
+                live_before.insert(u);
+            }
+            let mut defs = Vec::new();
+            collect_stmt_defs(stmt, &mut defs);
+            for &d in &defs {
+                if !uses.contains(&d) {
+                    live_before.remove(&d);
+                }
+            }
+
+            // Ensure all used operands are in registers simultaneously (pinned)!
+            let mut pinned = Vec::new();
+            let mut op_regs: BTreeMap<usize, Reg> = BTreeMap::new();
+            for &u in &uses {
+                if let Some(&r) = op_regs.get(&u) {
+                    let _ = r;
+                    continue;
+                }
+                let r = cache.ensure_read(
+                    u,
+                    &pinned,
+                    &next_uses[idx],
+                    &live_before,
+                    self.plan,
+                    &mut self.asm,
+                    self.stats,
+                );
+                pinned.push(r);
+                op_regs.insert(u, r);
+            }
+
+            // Allocate destination register(s), preferring a dying operand register for 2-op ALU!
+            match stmt {
+                FastStmt::Copy { dst, src } => {
+                    if dst == src {
+                        continue;
+                    }
+                    let sr = op_regs[src];
+                    // If `src` dies here and `dst != src`, zero-cost register rename!
+                    if !la.contains(src) {
+                        if let Some(old_r) = cache.slot_reg.remove(dst) {
+                            cache.reg_slot[old_r.enc() as usize] = None;
+                        }
+                        cache.slot_reg.remove(src);
+                        cache.dirty.remove(src);
+                        cache.slot_reg.insert(*dst, sr);
+                        cache.reg_slot[sr.enc() as usize] = Some(*dst);
+                        cache.dirty.insert(*dst);
+                        continue;
+                    }
+                    let dr = cache.alloc_write(
+                        *dst,
+                        None,
+                        &pinned,
+                        nu_after,
+                        la,
+                        self.plan,
+                        &mut self.asm,
+                        self.stats,
+                    );
+                    self.asm.mov_r64_r64(dr, sr);
+                }
+                FastStmt::AddCarry {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                } => {
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    let pref = if lhs == dst_sum || !la.contains(lhs) {
+                        Some(lr)
+                    } else if rhs == dst_sum || !la.contains(rhs) {
+                        Some(rr)
+                    } else {
+                        None
+                    };
+                    // Allow reusing `lr`/`rr` for `dst_sum` if dying or same slot
+                    let mut sum_pin = Vec::new();
+                    if la.contains(lhs) && *dst_sum != *lhs {
+                        sum_pin.push(lr);
+                    }
+                    if la.contains(rhs) && *dst_sum != *rhs {
+                        sum_pin.push(rr);
+                    }
+                    let sr = cache.alloc_write(
+                        *dst_sum,
+                        pref,
+                        &sum_pin,
+                        nu_after,
+                        la,
+                        self.plan,
+                        &mut self.asm,
+                        self.stats,
+                    );
+                    let mut c_pin = sum_pin;
+                    c_pin.push(sr);
+                    let cr = cache.alloc_write(
+                        *dst_carry,
+                        None,
+                        &c_pin,
+                        nu_after,
+                        la,
+                        self.plan,
+                        &mut self.asm,
+                        self.stats,
+                    );
+                    if cr != lr && cr != rr && cr != sr {
+                        self.asm.mov_r64_imm64(cr, 0);
+                        if sr == lr {
+                            self.asm.add_r64_r64(sr, rr);
+                        } else if sr == rr {
+                            self.asm.add_r64_r64(sr, lr);
+                        } else {
+                            self.asm.mov_r64_r64(sr, lr);
+                            self.asm.add_r64_r64(sr, rr);
+                        }
+                        self.asm.adc_r64_imm0(cr);
+                    } else {
+                        if sr == lr {
+                            self.asm.add_r64_r64(sr, rr);
+                        } else if sr == rr {
+                            self.asm.add_r64_r64(sr, lr);
+                        } else {
+                            self.asm.mov_r64_r64(sr, lr);
+                            self.asm.add_r64_r64(sr, rr);
+                        }
+                        self.asm.setcc_zext(Jcc::B, cr);
+                    }
+                }
+                FastStmt::AddCarryChain {
+                    dst_sum,
+                    dst_carry,
+                    lhs,
+                    rhs,
+                    carry_in,
+                } => {
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    let cin = op_regs[carry_in];
+                    let pref = if lhs == dst_sum || !la.contains(lhs) {
+                        Some(lr)
+                    } else if rhs == dst_sum || !la.contains(rhs) {
+                        Some(rr)
+                    } else {
+                        None
+                    };
+                    let mut sum_pin = vec![cin];
+                    if la.contains(lhs) && *dst_sum != *lhs {
+                        sum_pin.push(lr);
+                    }
+                    if la.contains(rhs) && *dst_sum != *rhs {
+                        sum_pin.push(rr);
+                    }
+                    let sr = cache.alloc_write(
+                        *dst_sum,
+                        pref,
+                        &sum_pin,
+                        nu_after,
+                        la,
+                        self.plan,
+                        &mut self.asm,
+                        self.stats,
+                    );
+                    let mut c_pin = sum_pin;
+                    c_pin.push(sr);
+                    let cr = cache.alloc_write(
+                        *dst_carry,
+                        None,
+                        &c_pin,
+                        nu_after,
+                        la,
+                        self.plan,
+                        &mut self.asm,
+                        self.stats,
+                    );
+                    let c_acc = if cr != lr && cr != rr && cr != cin && cr != sr {
+                        cr
+                    } else {
+                        SCRATCH
+                    };
+                    self.asm.mov_r64_imm64(c_acc, 0);
+                    if sr == lr {
+                        self.asm.add_r64_r64(sr, rr);
+                    } else if sr == rr {
+                        self.asm.add_r64_r64(sr, lr);
+                    } else {
+                        self.asm.mov_r64_r64(sr, lr);
+                        self.asm.add_r64_r64(sr, rr);
+                    }
+                    self.asm.adc_r64_imm0(c_acc);
+                    self.asm.add_r64_r64(sr, cin);
+                    self.asm.adc_r64_imm0(c_acc);
+                    if c_acc != cr {
+                        self.asm.mov_r64_r64(cr, c_acc);
+                    }
+                }
+                other => {
+                    let mut dst_reg_opt = None;
+                    if defs.len() == 1 {
+                        let d = defs[0];
+                        let reusable = |u: usize| u == d || !la.contains(&u);
+                        // Prefer reusing `d`'s own register or a dying operand for 2-op ALU!
+                        let pref = match other {
+                            FastStmt::BinOp { op, lhs, rhs, .. } => {
+                                if reusable(*lhs) {
+                                    Some(op_regs[lhs])
+                                } else if is_commutative(*op) && reusable(*rhs) {
+                                    Some(op_regs[rhs])
+                                } else {
+                                    None
+                                }
+                            }
+                            FastStmt::Alu32 { op, lhs, rhs, .. } => {
+                                if reusable(*lhs) {
+                                    Some(op_regs[lhs])
+                                } else if !matches!(op, Alu32Op::Sub) && reusable(*rhs) {
+                                    Some(op_regs[rhs])
+                                } else {
+                                    None
+                                }
+                            }
+                            FastStmt::BinOpImm { lhs, .. }
+                            | FastStmt::BitNot { src: lhs, .. } => {
+                                if reusable(*lhs) {
+                                    Some(op_regs[lhs])
+                                } else {
+                                    None
+                                }
+                            }
+                            FastStmt::Alu32Mem { lhs, base, .. } => {
+                                if reusable(*lhs) && op_regs[lhs] != op_regs[base] {
+                                    Some(op_regs[lhs])
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        let mut write_pin: Vec<Reg> = pinned
+                            .iter()
+                            .copied()
+                            .filter(|&r| {
+                                Some(r) != pref
+                                    || uses
+                                        .iter()
+                                        .any(|u| op_regs[u] == r && *u != d && la.contains(u))
+                            })
+                            .collect();
+                        match other {
+                            FastStmt::BinOp {
+                                op: ScalarBinOp::Sub,
+                                lhs,
+                                rhs,
+                                ..
+                            }
+                            | FastStmt::Alu32 {
+                                op: Alu32Op::Sub,
+                                lhs,
+                                rhs,
+                                ..
+                            } => {
+                                if op_regs[rhs] != op_regs[lhs] {
+                                    write_pin.push(op_regs[rhs]);
+                                }
+                            }
+                            FastStmt::Alu32Mem { base, .. } => {
+                                write_pin.push(op_regs[base]);
+                            }
+                            _ => {}
+                        }
+                        let dr = cache.alloc_write(
+                            d,
+                            pref,
+                            &write_pin,
+                            nu_after,
+                            la,
+                            self.plan,
+                            &mut self.asm,
+                            self.stats,
+                        );
+                        dst_reg_opt = Some((d, dr));
+                    }
+
+                    self.emit_leaf_inst_split(other, dst_reg_opt.map(|(_, r)| r), &op_regs);
+                }
+            }
+
+            // Reclaim dead registers immediately so next instructions see free regs!
+            for &u in &uses {
+                if !la.contains(&u) && !defs.contains(&u) {
+                    if let Some(r) = cache.slot_reg.remove(&u) {
+                        if cache.reg_slot[r.enc() as usize] == Some(u) {
+                            cache.reg_slot[r.enc() as usize] = None;
+                        }
+                        cache.dirty.remove(&u);
+                    }
+                }
+            }
+        }
+
+        cache.sync_to_homes(run_out, self.plan, &mut self.asm);
+    }
+
+    /// Emit any leaf `FastStmt` with explicit destination register `dst_r` and read map `op_regs`!
+    fn emit_leaf_inst_split(
+        &mut self,
+        stmt: &FastStmt,
+        dst_r: Option<Reg>,
+        op_regs: &BTreeMap<usize, Reg>,
+    ) {
+        match stmt {
+            FastStmt::SetConst { imm, .. } => {
+                if let Some(dr) = dst_r {
+                    self.asm.mov_r64_imm64(dr, *imm);
+                }
+            }
+            FastStmt::Copy { src, .. } => {
+                if let Some(dr) = dst_r {
+                    self.asm.mov_r64_r64(dr, op_regs[src]);
+                }
+            }
+            FastStmt::BitNot { src, .. } => {
+                if let Some(dr) = dst_r {
+                    let sr = op_regs[src];
+                    self.asm.mov_r64_r64(dr, sr);
+                    self.asm.not_r64(dr);
+                }
+            }
+            FastStmt::AndNot { not_lhs, rhs, .. } => {
+                if let Some(dr) = dst_r {
+                    self.asm.andn_r64(dr, op_regs[not_lhs], op_regs[rhs]);
+                }
+            }
+            FastStmt::Ror32 { src, imm, .. } => {
+                if let Some(dr) = dst_r {
+                    self.asm.rorx_r32(dr, op_regs[src], *imm);
+                }
+            }
+            FastStmt::Ror64 { src, imm, .. } => {
+                if let Some(dr) = dst_r {
+                    self.asm.rorx_r64(dr, op_regs[src], *imm);
+                }
+            }
+            FastStmt::Alu32 { op, lhs, rhs, .. } => {
+                if let Some(dr) = dst_r {
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    match op {
+                        Alu32Op::Add => {
+                            if dr == lr {
+                                self.asm.alu_r32_r32(0x01, dr, rr);
+                            } else if dr == rr {
+                                self.asm.alu_r32_r32(0x01, dr, lr);
+                            } else {
+                                self.asm.lea_r32(
+                                    dr,
+                                    MemAddr::BaseIdxDisp {
+                                        base: lr,
+                                        idx: rr,
+                                        scale: 1,
+                                        disp: 0,
+                                    },
+                                );
+                            }
+                        }
+                        Alu32Op::Sub => {
+                            if dr == lr {
+                                self.asm.alu_r32_r32(0x29, dr, rr);
+                            } else if dr == rr {
+                                self.asm.mov_r32_r32(SCRATCH, lr);
+                                self.asm.alu_r32_r32(0x29, SCRATCH, rr);
+                                self.asm.mov_r32_r32(dr, SCRATCH);
+                            } else {
+                                self.asm.mov_r32_r32(dr, lr);
+                                self.asm.alu_r32_r32(0x29, dr, rr);
+                            }
+                        }
+                        Alu32Op::Band | Alu32Op::Bor | Alu32Op::Bxor => {
+                            let opc = match op {
+                                Alu32Op::Band => 0x21,
+                                Alu32Op::Bor => 0x09,
+                                _ => 0x31,
+                            };
+                            if dr == lr {
+                                self.asm.alu_r32_r32(opc, dr, rr);
+                            } else if dr == rr {
+                                self.asm.alu_r32_r32(opc, dr, lr);
+                            } else {
+                                self.asm.mov_r32_r32(dr, lr);
+                                self.asm.alu_r32_r32(opc, dr, rr);
+                            }
+                        }
+                    }
+                }
+            }
+            FastStmt::Alu32Mem {
+                op,
+                lhs,
+                base,
+                disp,
+                ..
+            } => {
+                if let Some(dr) = dst_r {
+                    let lr = op_regs[lhs];
+                    let br = op_regs[base];
+                    let opc = match op {
+                        Alu32Op::Add => 0x03,
+                        Alu32Op::Sub => 0x2B,
+                        Alu32Op::Band => 0x23,
+                        Alu32Op::Bor => 0x0B,
+                        Alu32Op::Bxor => 0x33,
+                    };
+                    if dr == br {
+                        self.asm.mov_r32_r32(SCRATCH, lr);
+                        self.asm.alu_r32_mem(
+                            opc,
+                            SCRATCH,
+                            MemAddr::BaseDisp {
+                                base: br,
+                                disp: *disp,
+                            },
+                        );
+                        self.asm.mov_r32_r32(dr, SCRATCH);
+                    } else {
+                        if dr != lr {
+                            self.asm.mov_r32_r32(dr, lr);
+                        }
+                        self.asm.alu_r32_mem(
+                            opc,
+                            dr,
+                            MemAddr::BaseDisp {
+                                base: br,
+                                disp: *disp,
+                            },
+                        );
+                    }
+                }
+            }
+            FastStmt::Lea {
+                base, idx, disp, ..
+            } => {
+                if let Some(dr) = dst_r {
+                    let mem = match (base, idx) {
+                        (Some(b), Some((i, sc))) => MemAddr::BaseIdxDisp {
+                            base: op_regs[b],
+                            idx: op_regs[i],
+                            scale: *sc,
+                            disp: *disp,
+                        },
+                        (Some(b), None) => MemAddr::BaseDisp {
+                            base: op_regs[b],
+                            disp: *disp,
+                        },
+                        (None, Some((i, sc))) => MemAddr::IdxDisp {
+                            idx: op_regs[i],
+                            scale: *sc,
+                            disp: *disp,
+                        },
+                        (None, None) => {
+                            self.asm.mov_r64_imm64(dr, *disp as i64 as u64);
+                            return;
+                        }
+                    };
+                    self.asm.lea_r64(dr, mem);
+                }
+            }
+            FastStmt::BinOp { op, lhs, rhs, .. } => {
+                if let Some(dr) = dst_r {
+                    let lr = op_regs[lhs];
+                    let rr = op_regs[rhs];
+                    match op {
+                        ScalarBinOp::Add => {
+                            if dr == lr {
+                                self.asm.add_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.add_r64_r64(dr, lr);
+                            } else {
+                                self.asm.lea_r64(
+                                    dr,
+                                    MemAddr::BaseIdxDisp {
+                                        base: lr,
+                                        idx: rr,
+                                        scale: 1,
+                                        disp: 0,
+                                    },
+                                );
+                            }
+                        }
+                        ScalarBinOp::Sub => {
+                            if dr == lr {
+                                self.asm.sub_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.mov_r64_r64(SCRATCH, lr);
+                                self.asm.sub_r64_r64(SCRATCH, rr);
+                                self.asm.mov_r64_r64(dr, SCRATCH);
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.sub_r64_r64(dr, rr);
+                            }
+                        }
+                        ScalarBinOp::Mul => {
+                            if dr == lr {
+                                self.asm.imul_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.imul_r64_r64(dr, lr);
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.imul_r64_r64(dr, rr);
+                            }
+                        }
+                        ScalarBinOp::Band => {
+                            if dr == lr {
+                                self.asm.and_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.and_r64_r64(dr, lr);
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.and_r64_r64(dr, rr);
+                            }
+                        }
+                        ScalarBinOp::Bor => {
+                            if dr == lr {
+                                self.asm.or_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.or_r64_r64(dr, lr);
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.or_r64_r64(dr, rr);
+                            }
+                        }
+                        ScalarBinOp::Bxor => {
+                            if dr == lr {
+                                self.asm.xor_r64_r64(dr, rr);
+                            } else if dr == rr {
+                                self.asm.xor_r64_r64(dr, lr);
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.xor_r64_r64(dr, rr);
+                            }
+                        }
+                        ScalarBinOp::Shl => {
+                            self.asm.shlx_r64(dr, lr, rr);
+                        }
+                        ScalarBinOp::Shr => {
+                            self.asm.shrx_r64(dr, lr, rr);
+                        }
+                        ScalarBinOp::Eq
+                        | ScalarBinOp::Ne
+                        | ScalarBinOp::Ult
+                        | ScalarBinOp::Ule
+                        | ScalarBinOp::Slt
+                        | ScalarBinOp::Sle => {
+                            self.asm.cmp_r64_r64(lr, rr);
+                            let cc = match CmpOp::from_scalar(*op) {
+                                Some(c) => c.jcc_code(),
+                                None => Jcc::E,
+                            };
+                            self.asm.setcc_zext(cc, dr);
+                        }
+                    }
+                }
+            }
+            FastStmt::BinOpImm { op, lhs, imm, .. } => {
+                if let Some(dr) = dst_r {
+                    let lr = op_regs[lhs];
+                    match op {
+                        ScalarBinOp::Add => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                if dr == lr {
+                                    self.asm.add_r64_imm(dr, i32v);
+                                } else {
+                                    self.asm
+                                        .lea_r64(dr, MemAddr::BaseDisp { base: lr, disp: i32v });
+                                }
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.add_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Sub => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                if dr == lr {
+                                    self.asm.sub_r64_imm(dr, i32v);
+                                } else if let Some(neg) = i32v.checked_neg() {
+                                    self.asm
+                                        .lea_r64(dr, MemAddr::BaseDisp { base: lr, disp: neg });
+                                } else {
+                                    self.asm.mov_r64_r64(dr, lr);
+                                    self.asm.sub_r64_imm(dr, i32v);
+                                }
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.sub_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Mul => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                self.asm.imul_r64_r64_imm(dr, lr, i32v);
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.imul_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Band => {
+                            if *imm == 0xffff_ffff {
+                                self.asm.mov_r32_r32(dr, lr);
+                            } else if let Some(i32v) = fits_i32(*imm) {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.alu_r64_imm(4, dr, i32v);
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.and_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Bor => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.alu_r64_imm(1, dr, i32v);
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.or_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Bxor => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.alu_r64_imm(6, dr, i32v);
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.xor_r64_r64(dr, SCRATCH);
+                            }
+                        }
+                        ScalarBinOp::Shl => {
+                            let k = (*imm & 63) as u8;
+                            if k == 1 && dr != lr {
+                                self.asm.lea_r64(
+                                    dr,
+                                    MemAddr::BaseIdxDisp {
+                                        base: lr,
+                                        idx: lr,
+                                        scale: 1,
+                                        disp: 0,
+                                    },
+                                );
+                            } else {
+                                self.asm.mov_r64_r64(dr, lr);
+                                self.asm.shl_r64_imm(dr, k);
+                            }
+                        }
+                        ScalarBinOp::Shr => {
+                            let k = (*imm & 63) as u8;
+                            self.asm.mov_r64_r64(dr, lr);
+                            self.asm.shr_r64_imm(dr, k);
+                        }
+                        ScalarBinOp::Eq
+                        | ScalarBinOp::Ne
+                        | ScalarBinOp::Ult
+                        | ScalarBinOp::Ule
+                        | ScalarBinOp::Slt
+                        | ScalarBinOp::Sle => {
+                            if let Some(i32v) = fits_i32(*imm) {
+                                if i32v == 0 && matches!(op, ScalarBinOp::Eq | ScalarBinOp::Ne) {
+                                    self.asm.test_r64_r64(lr, lr);
+                                } else {
+                                    self.asm.alu_r64_imm(7, lr, i32v);
+                                }
+                            } else {
+                                self.asm.mov_r64_imm64(SCRATCH, *imm);
+                                self.asm.cmp_r64_r64(lr, SCRATCH);
+                            }
+                            let cc = match CmpOp::from_scalar(*op) {
+                                Some(c) => c.jcc_code(),
+                                None => Jcc::E,
+                            };
+                            self.asm.setcc_zext(cc, dr);
+                        }
+                    }
+                }
+            }
+            FastStmt::Load {
+                width,
+                be,
+                base,
+                idx,
+                disp,
+                ..
+            } => {
+                if let Some(dr) = dst_r {
+                    let mem = match idx {
+                        Some((i_slot, sc)) => MemAddr::BaseIdxDisp {
+                            base: op_regs[base],
+                            idx: op_regs[i_slot],
+                            scale: *sc,
+                            disp: *disp,
+                        },
+                        None => MemAddr::BaseDisp {
+                            base: op_regs[base],
+                            disp: *disp,
+                        },
+                    };
+                    self.asm.load_mem(*width, dr, mem);
+                    if *be {
+                        self.asm.bswap_for_width(dr, width.byte_len());
+                    }
+                }
+            }
+            FastStmt::Store {
+                width,
+                be,
+                base,
+                idx,
+                disp,
+                val,
+                ..
+            } => {
+                let mem = match idx {
+                    Some((i_slot, sc)) => MemAddr::BaseIdxDisp {
+                        base: op_regs[base],
+                        idx: op_regs[i_slot],
+                        scale: *sc,
+                        disp: *disp,
+                    },
+                    None => MemAddr::BaseDisp {
+                        base: op_regs[base],
+                        disp: *disp,
+                    },
+                };
+                let vr = op_regs[val];
+                if *be && width.byte_len() > 1 {
+                    self.asm.mov_r64_r64(SCRATCH, vr);
+                    self.asm.bswap_for_width(SCRATCH, width.byte_len());
+                    self.asm.store_mem(*width, mem, SCRATCH);
+                } else {
+                    self.asm.store_mem(*width, mem, vr);
+                }
+            }
+            FastStmt::AddCarry { .. }
+            | FastStmt::AddCarryChain { .. }
+            | FastStmt::IfNz { .. }
+            | FastStmt::ForLoop { .. }
+            | FastStmt::BreakIf { .. } => {}
+        }
+    }
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+/// Compile any arbitrary leaf [`StoreWorldSsaProgram`] to fast x86-64+BMI1/BMI2 machine code
+/// and a standalone PIC ELF64 `.so` shared library.
+///
+/// **Zero-Cheat Guarantee:** Never branches on `prog.fn_name()`; all passes are 100% general
+/// IR optimizations on `StoreWorldStmt`.
+pub fn compile_store_world_fast(
+    prog: &StoreWorldSsaProgram,
+) -> Result<FastCompiledArtifact, CallError> {
+    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
+    {
+        return Err(CallError::new(
+            "E_FAST_UNSUPPORTED_CALL",
+            "nssa_fast_codegen compiles leaf StoreWorldSsaProgram without external callees",
+        ));
+    }
+
+    let mut stmts = Vec::new();
+    flatten_store_world_stmt(prog.body(), &mut stmts)?;
+
+    let mut ctx = OptCtx {
+        next_slot: prog.num_slots(),
+        stats: FastCodegenStats::default(),
+    };
+
+    let mut exit_live = BTreeSet::new();
+    exit_live.insert(prog.ret_slot());
+
+    // Pass 1: Unroll constant-trip loops (<= 16 iters, no top-level BreakIf)
+    let mut init_consts = BTreeMap::new();
+    stmts = unroll_constant_loops(stmts, &mut init_consts, &mut ctx);
+
+    // Fixpoint optimization rounds (propagate -> idioms -> licm -> propagate -> dce)
+    for _round in 0..3 {
+        let mut penv = PropEnv::default();
+        stmts = propagate_and_fold(stmts, &mut penv, &mut ctx);
+        stmts = recognize_idioms(
+            stmts,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &exit_live,
+            None,
+            &mut ctx,
+        );
+        stmts = licm_pass(stmts, &exit_live, None, &mut ctx);
+        let mut penv2 = PropEnv::default();
+        stmts = propagate_and_fold(stmts, &mut penv2, &mut ctx);
+        let (pruned, _) = dce_block(stmts, &exit_live, None, &mut ctx);
+        stmts = pruned;
+    }
+
+    // Fold read-only loads into ALU memory operands in store-free straight-line regions
+    stmts = fold_readonly_loads(stmts, &mut ctx);
+
+    // Branch fusion + final DCE + loop countdown/snapshot normalization
+    stmts = fuse_branches(stmts, &BTreeMap::new(), &mut ctx);
+    let (pruned, _) = dce_block(stmts, &exit_live, None, &mut ctx);
+    stmts = normalize_loops(pruned, &exit_live, None, &mut ctx);
+    let (pruned2, entry_live) = dce_block(stmts, &exit_live, None, &mut ctx);
+    stmts = pruned2;
+
+    // 14-GPR loop-weighted interference graph coloring
+    let mut plan = build_regalloc_plan(&stmts, prog.arity(), prog.ret_slot(), &mut ctx.stats);
+
+    // Move live entry arguments `0..arity` from `[Rdi, Rsi, Rdx, Rcx]` into their assigned homes!
+    let mut arg_reg_moves = Vec::new();
+    let mut arg_stack_stores = Vec::new();
+    for a in 0..prog.arity().min(4) {
+        if entry_live.contains(&a) {
+            match plan.homes.get(&a).copied() {
+                Some(Home::Reg(target)) => arg_reg_moves.push((target, ENTRY_REGS[a])),
+                Some(Home::Stack(off)) => arg_stack_stores.push((off, ENTRY_REGS[a])),
+                None => {}
+            }
+        }
+    }
+    let entry_zero_inits: Vec<(usize, Home)> = entry_live
+        .iter()
+        .copied()
+        .filter(|&s| s >= prog.arity().min(4))
+        .filter_map(|s| plan.homes.get(&s).copied().map(|h| (s, h)))
+        .collect();
+    let ret_home = plan.homes.get(&prog.ret_slot()).copied();
+    let used_callee_regs = plan.used_callee_regs.clone();
+    let frame_bytes_u32 = plan.frame_bytes;
+
+    // Emit machine code!
+    let mut cg = Codegen {
+        plan: &mut plan,
+        asm: X64Asm::new(),
+        stats: &mut ctx.stats,
+        cold_blocks: Vec::new(),
+    };
+
+    // Prologue: push used callee-saved regs + allocate RSP-relative frame if needed
+    for &r in &used_callee_regs {
+        cg.asm.push_reg(r);
+    }
+    if frame_bytes_u32 > 0 {
+        cg.asm.sub_r64_imm(Reg::Rsp, frame_bytes_u32 as i32);
+    }
+
+    for (off, src_r) in arg_stack_stores {
+        cg.asm.store_stack(off, src_r);
+    }
+    emit_parallel_reg_moves(&mut cg.asm, &arg_reg_moves);
+
+    // Zero-initialize any non-argument slot that is somehow live-in at entry (matches `eval_store_world_ssa`)
+    for (_s, home) in entry_zero_inits {
+        match home {
+            Home::Reg(r) => cg.asm.mov_r64_imm64(r, 0),
+            Home::Stack(off) => {
+                cg.asm.mov_r64_imm64(SCRATCH, 0);
+                cg.asm.store_stack(off, SCRATCH);
+            }
+        }
+    }
+
+    // Emit body
+    cg.emit_block(&stmts, &exit_live, None, None, 0);
+
+    // Return value -> Rax
+    match ret_home {
+        Some(Home::Reg(r)) => cg.asm.mov_r64_r64(Reg::Rax, r),
+        Some(Home::Stack(off)) => cg.asm.load_stack(Reg::Rax, off),
+        None => cg.asm.mov_r64_imm64(Reg::Rax, 0),
+    }
+
+    // Epilogue
+    if frame_bytes_u32 > 0 {
+        cg.asm.add_r64_imm(Reg::Rsp, frame_bytes_u32 as i32);
+    }
+    for &r in used_callee_regs.iter().rev() {
+        cg.asm.pop_reg(r);
+    }
+    cg.asm.ret();
+
+    // Emit outlined cold blocks AFTER `ret` (zero fallthrough jump cost on hot path!)
+    let mut cold_idx = 0usize;
+    while cold_idx < cg.cold_blocks.len() {
+        let cb = cg.cold_blocks[cold_idx].clone();
+        cold_idx += 1;
+        let saved_homes = cg.plan.homes.clone();
+        cg.plan.homes = cb.homes_snapshot;
+        cg.asm.bind(cb.entry_label);
+        cg.emit_block(
+            &cb.body,
+            &cb.live_out,
+            cb.break_label,
+            cb.break_live.as_ref(),
+            1,
+        );
+        cg.asm.jmp(cb.resume_label);
+        cg.plan.homes = saved_homes;
+    }
+
+    let text_bytes = cg.asm.finalize()?;
+    let elf_bytes = package_linked_pic_elf64_so(prog.fn_name(), &text_bytes, &[])?;
+
+    let saved_callee_regs: Vec<String> = plan
+        .used_callee_regs
+        .iter()
+        .map(|r| r.name().to_string())
+        .collect();
+    let frame_bytes = plan.frame_bytes as usize;
+    let push_bytes = plan.used_callee_regs.len().saturating_mul(8);
+    let static_stack_bound_bytes = frame_bytes.saturating_add(push_bytes).saturating_add(8);
+
+    let text_blake3 = hash_pcc_text_bytes(&text_bytes);
+    let raw_text_blake3 = blake3::hash(&text_bytes).to_hex().to_string();
+    let elf_blake3 = blake3::hash(&elf_bytes).to_hex().to_string();
+
+    Ok(FastCompiledArtifact {
+        schema: "noble-nssa-fast-codegen/v1".to_string(),
+        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+        fn_name: prog.fn_name().to_string(),
+        ssa_blake3: prog.ssa_blake3().to_string(),
+        isa_required: "x86_64+bmi1+bmi2".to_string(),
+        text_len: text_bytes.len(),
+        frame_bytes,
+        static_stack_bound_bytes,
+        saved_callee_regs,
+        text_blake3,
+        raw_text_blake3,
+        elf_blake3,
+        stats: ctx.stats,
+        text_bytes,
+        elf_bytes,
+    })
+}
+
+/// Parse `.nssa` source and compile via [`compile_store_world_fast`].
+pub fn compile_store_world_ssa_fast(
+    src: &str,
+    registry: &CalleeRegistry,
+) -> Result<FastCompiledArtifact, CallError> {
+    let prog = parse_store_world_ssa(src, registry)?;
+    compile_store_world_fast(&prog)
+}
