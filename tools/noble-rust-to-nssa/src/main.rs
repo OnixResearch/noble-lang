@@ -5,10 +5,12 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use noble_rust_to_nssa::dossier::render_dossier_markdown;
+use noble_rust_to_nssa::eval_json::{evaluate_json_request, EvalJsonRequest};
 use noble_rust_to_nssa::parsers::{
     build_asn1_der_dossier, build_cbor_canon_dossier, ASN1_DER_RUST_SOURCE, CBOR_CANON_RUST_SOURCE,
 };
@@ -203,6 +205,25 @@ fn cmd_check(src_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_eval_json(input_path: Option<&Path>) -> Result<(), String> {
+    let raw = match input_path {
+        Some(p) => fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("read stdin: {e}"))?;
+            buf
+        }
+    };
+    let req: EvalJsonRequest =
+        serde_json::from_str(&raw).map_err(|e| format!("parse eval-json request: {e}"))?;
+    let resp = evaluate_json_request(&req);
+    let out = serde_json::to_string(&resp).map_err(|e| format!("serialize response: {e}"))?;
+    println!("{out}");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -238,8 +259,9 @@ fn main() {
             };
             cmd_check(Path::new(src))
         }
+        Some("eval-json") => cmd_eval_json(args.get(2).map(Path::new)),
         _ => {
-            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | lift <in.rs|in.c> [out.nssa] | check <in.rs|in.c>>");
+            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | lift <in.rs|in.c> [out.nssa] | check <in.rs|in.c> | eval-json [req.json]>");
             process::exit(2);
         }
     };

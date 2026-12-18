@@ -7,6 +7,7 @@ pub mod ast;
 pub mod c_subset;
 pub mod diff_fuzz;
 pub mod dossier;
+pub mod eval_json;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
@@ -27,6 +28,10 @@ pub use diff_fuzz::{
 pub use dossier::{
     blake3_domain_hex, canonical_json_string, render_dossier_markdown, synthesize_frozen_dossier,
     DossierError, FrozenSpecDossier,
+};
+pub use eval_json::{
+    evaluate_json_request, EvalJsonArg, EvalJsonCase, EvalJsonRequest, EvalJsonResponse,
+    ExpectedBuf,
 };
 pub use lower::{lower_parsed_fn_to_nssa, transpile_rust_to_nssa};
 pub use parser::parse_rust_subset;

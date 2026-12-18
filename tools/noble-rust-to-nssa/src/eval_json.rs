@@ -1,0 +1,554 @@
+#![forbid(unsafe_code)]
+//! Structured JSON request/response verification harness (`eval-json`) for `noble-rust-to-nssa`.
+//!
+//! Strictly outside the Noble PCC TCB (`trust_role = "untrusted_authoring_preflight"`,
+//! `execution_admitted = false`). Transpiles Rust-subset or C-subset source to canonical `.nssa`,
+//! enforces inline `@pre`/`@post`/`@inv`/`@ct` contracts and optional SSA budgets, parses the
+//! emitted `.nssa` back through `noble-ssa-ast::parse_store_world_ssa`, and executes concrete
+//! differential test vectors via `eval_nssa_program`.
+
+use noble_ssa_ast::{parse_store_world_ssa, StoreWorldStmt};
+use serde::{Deserialize, Serialize};
+
+use crate::c_subset::lift_source_to_nssa;
+use crate::diff_fuzz::{eval_nssa_program, NssaArg, DEFAULT_NSSA_MAX_STEPS};
+
+/// Hard upper bound on test cases accepted in a single JSON request.
+pub const MAX_EVAL_JSON_CASES: usize = 512;
+
+/// Hard upper bound on interpreter steps per case.
+pub const MAX_EVAL_JSON_STEPS: usize = 500_000;
+
+/// Trust-role marker matching `check` CLI honesty disclosures.
+pub const EVAL_JSON_TRUST_ROLE: &str = "untrusted_authoring_preflight";
+
+/// Single concrete argument in an `eval-json` test case.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum EvalJsonArg {
+    Scalar { scalar: i64 },
+    U64 { u64: u64 },
+    Buf { buf: Vec<u8> },
+}
+
+impl EvalJsonArg {
+    fn to_nssa_arg(&self) -> NssaArg {
+        match self {
+            Self::Scalar { scalar } => NssaArg::Scalar(*scalar as u64),
+            Self::U64 { u64: v } => NssaArg::Scalar(*v),
+            Self::Buf { buf } => NssaArg::Buf(buf.clone()),
+        }
+    }
+}
+
+/// Expected post-call contents of a mutable buffer argument (`&mut [u8]`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ExpectedBuf {
+    pub arg_idx: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// One concrete differential test vector.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EvalJsonCase {
+    pub args: Vec<EvalJsonArg>,
+    pub expected_ret: i64,
+    #[serde(default)]
+    pub expected_bufs: Vec<ExpectedBuf>,
+}
+
+/// JSON input accepted by `noble-rust-to-nssa eval-json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EvalJsonRequest {
+    pub source: String,
+    #[serde(default)]
+    pub expected_fn: Option<String>,
+    #[serde(default)]
+    pub require_ct: bool,
+    #[serde(default)]
+    pub require_pre_count: usize,
+    #[serde(default)]
+    pub require_post_count: usize,
+    #[serde(default)]
+    pub max_nssa_stmts: Option<usize>,
+    #[serde(default)]
+    pub max_nssa_branches: Option<usize>,
+    #[serde(default)]
+    pub max_eval_steps: Option<usize>,
+    #[serde(default)]
+    pub cases: Vec<EvalJsonCase>,
+}
+
+/// Deterministic structured JSON output emitted by `noble-rust-to-nssa eval-json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvalJsonResponse {
+    pub ok: bool,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub line: usize,
+    pub column: usize,
+    pub counterexample: Option<String>,
+    pub hint: Option<String>,
+    pub lang: Option<String>,
+    pub fn_name: Option<String>,
+    pub ssa_blake3: Option<String>,
+    pub num_slots: usize,
+    pub frame_bytes: usize,
+    pub nssa_stmt_count: usize,
+    pub nssa_branch_count: usize,
+    pub ct_checked: bool,
+    pub pre_count: usize,
+    pub post_count: usize,
+    pub inv_count: usize,
+    pub cases_passed: usize,
+    pub cases_total: usize,
+    pub first_failure: Option<String>,
+    pub trust_role: &'static str,
+    pub execution_admitted: bool,
+}
+
+impl EvalJsonResponse {
+    fn base_error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error_code: Some(code.into()),
+            error_message: Some(message.into()),
+            line: 0,
+            column: 0,
+            counterexample: None,
+            hint: None,
+            lang: None,
+            fn_name: None,
+            ssa_blake3: None,
+            num_slots: 0,
+            frame_bytes: 0,
+            nssa_stmt_count: 0,
+            nssa_branch_count: 0,
+            ct_checked: false,
+            pre_count: 0,
+            post_count: 0,
+            inv_count: 0,
+            cases_passed: 0,
+            cases_total: 0,
+            first_failure: None,
+            trust_role: EVAL_JSON_TRUST_ROLE,
+            execution_admitted: false,
+        }
+    }
+}
+
+fn count_ssa_metrics(stmt: &StoreWorldStmt) -> (usize, usize) {
+    match stmt {
+        StoreWorldStmt::Nop => (0, 0),
+        StoreWorldStmt::SetConst { .. }
+        | StoreWorldStmt::Copy { .. }
+        | StoreWorldStmt::BinOp { .. }
+        | StoreWorldStmt::Load { .. }
+        | StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { .. }
+        | StoreWorldStmt::Call { .. }
+        | StoreWorldStmt::CallSW { .. } => (1, 0),
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            let (ts, tb) = count_ssa_metrics(then_body);
+            let (es, eb) = count_ssa_metrics(else_body);
+            (
+                1usize.saturating_add(ts).saturating_add(es),
+                1usize.saturating_add(tb).saturating_add(eb),
+            )
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => {
+            let (bs, bb) = count_ssa_metrics(body);
+            (1usize.saturating_add(bs), bb)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let (as_, ab) = count_ssa_metrics(a);
+            let (bs, bb) = count_ssa_metrics(b);
+            (as_.saturating_add(bs), ab.saturating_add(bb))
+        }
+    }
+}
+
+/// Evaluates an [`EvalJsonRequest`] through the full Rust/C -> `.nssa` -> `noble-ssa-ast` ->
+/// `eval_nssa_program` pipeline and returns a deterministic structured receipt.
+#[must_use]
+pub fn evaluate_json_request(req: &EvalJsonRequest) -> EvalJsonResponse {
+    if req.cases.len() > MAX_EVAL_JSON_CASES {
+        return EvalJsonResponse::base_error(
+            "E_EVAL_TOO_MANY_CASES",
+            format!(
+                "request supplies {} cases, exceeding cap {}",
+                req.cases.len(),
+                MAX_EVAL_JSON_CASES
+            ),
+        );
+    }
+
+    let max_steps = req
+        .max_eval_steps
+        .unwrap_or(DEFAULT_NSSA_MAX_STEPS)
+        .clamp(1, MAX_EVAL_JSON_STEPS);
+
+    let (out, lang) = match lift_source_to_nssa(&req.source) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let mut resp = EvalJsonResponse::base_error(err.code, err.message);
+            resp.line = err.line;
+            resp.column = err.column;
+            resp.counterexample = err.counterexample;
+            resp.hint = err.hint;
+            resp.cases_total = req.cases.len();
+            return resp;
+        }
+    };
+
+    let prog = match parse_store_world_ssa(&out.nssa_source) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut resp = EvalJsonResponse::base_error(
+                "E_EVAL_NSSA_PARSE",
+                format!("noble-ssa-ast rejected emitted .nssa: {e}"),
+            );
+            resp.lang = Some(lang.to_string());
+            resp.fn_name = Some(out.fn_name);
+            resp.cases_total = req.cases.len();
+            return resp;
+        }
+    };
+
+    let (stmt_count, branch_count) = count_ssa_metrics(prog.body());
+    let mut resp = EvalJsonResponse {
+        ok: false,
+        error_code: None,
+        error_message: None,
+        line: 0,
+        column: 0,
+        counterexample: None,
+        hint: None,
+        lang: Some(lang.to_string()),
+        fn_name: Some(out.fn_name.clone()),
+        ssa_blake3: Some(out.ssa_blake3.as_str().to_string()),
+        num_slots: out.num_slots,
+        frame_bytes: out.frame_bytes,
+        nssa_stmt_count: stmt_count,
+        nssa_branch_count: branch_count,
+        ct_checked: out.contracts.ct.is_some(),
+        pre_count: out.contracts.pre.len(),
+        post_count: out.contracts.post.len(),
+        inv_count: out.contracts.inv.len(),
+        cases_passed: 0,
+        cases_total: req.cases.len(),
+        first_failure: None,
+        trust_role: EVAL_JSON_TRUST_ROLE,
+        execution_admitted: false,
+    };
+
+    if let Some(expected_fn) = &req.expected_fn {
+        if out.fn_name != *expected_fn {
+            resp.error_code = Some("E_EVAL_FN_NAME_MISMATCH".to_string());
+            resp.error_message = Some(format!(
+                "expected function `{expected_fn}`, got `{}`",
+                out.fn_name
+            ));
+            return resp;
+        }
+    }
+    if req.require_ct && out.contracts.ct.is_none() {
+        resp.error_code = Some("E_EVAL_CT_REQUIRED".to_string());
+        resp.error_message = Some("missing required `/// @ct public(...) secret(...)` annotation".to_string());
+        resp.hint = Some("add `/// @ct public(...) secret(...)` doc comment on the function".to_string());
+        return resp;
+    }
+    if out.contracts.pre.len() < req.require_pre_count {
+        resp.error_code = Some("E_EVAL_PRE_REQUIRED".to_string());
+        resp.error_message = Some(format!(
+            "expected >= {} `@pre` directives, got {}",
+            req.require_pre_count,
+            out.contracts.pre.len()
+        ));
+        return resp;
+    }
+    if out.contracts.post.len() < req.require_post_count {
+        resp.error_code = Some("E_EVAL_POST_REQUIRED".to_string());
+        resp.error_message = Some(format!(
+            "expected >= {} `@post` directives, got {}",
+            req.require_post_count,
+            out.contracts.post.len()
+        ));
+        return resp;
+    }
+    if let Some(cap) = req.max_nssa_stmts {
+        if stmt_count > cap {
+            resp.error_code = Some("E_EVAL_STMT_BUDGET_EXCEEDED".to_string());
+            resp.error_message = Some(format!(
+                "emitted .nssa has {stmt_count} statements, exceeding budget {cap}"
+            ));
+            return resp;
+        }
+    }
+    if let Some(cap) = req.max_nssa_branches {
+        if branch_count > cap {
+            resp.error_code = Some("E_EVAL_BRANCH_BUDGET_EXCEEDED".to_string());
+            resp.error_message = Some(format!(
+                "emitted .nssa has {branch_count} conditional branches, exceeding budget {cap}"
+            ));
+            return resp;
+        }
+    }
+
+    for (idx, case) in req.cases.iter().enumerate() {
+        let nssa_args: Vec<NssaArg> = case.args.iter().map(EvalJsonArg::to_nssa_arg).collect();
+        match eval_nssa_program(&prog, &nssa_args, max_steps) {
+            Err(e) => {
+                if resp.first_failure.is_none() {
+                    resp.error_code = Some("E_EVAL_RUNTIME".to_string());
+                    resp.error_message = Some(format!("case {idx} runtime error: {e}"));
+                    resp.first_failure = Some(format!("case {idx}: runtime error: {e}"));
+                }
+            }
+            Ok((got_ret, out_bufs)) => {
+                if got_ret != case.expected_ret {
+                    if resp.first_failure.is_none() {
+                        resp.error_code = Some("E_EVAL_WRONG_RETURN".to_string());
+                        let msg = format!(
+                            "case {idx}: expected ret {}, got {got_ret}",
+                            case.expected_ret
+                        );
+                        resp.error_message = Some(msg.clone());
+                        resp.first_failure = Some(msg);
+                    }
+                    continue;
+                }
+                let mut bufs_ok = true;
+                for eb in &case.expected_bufs {
+                    match out_bufs.get(eb.arg_idx).and_then(|b| b.as_ref()) {
+                        Some(actual) if actual == &eb.bytes => {}
+                        Some(actual) => {
+                            bufs_ok = false;
+                            if resp.first_failure.is_none() {
+                                resp.error_code = Some("E_EVAL_WRONG_BUFFER".to_string());
+                                let msg = format!(
+                                    "case {idx}: buf arg {} mismatch (expected {:?}, got {:?})",
+                                    eb.arg_idx,
+                                    &eb.bytes[..eb.bytes.len().min(16)],
+                                    &actual[..actual.len().min(16)]
+                                );
+                                resp.error_message = Some(msg.clone());
+                                resp.first_failure = Some(msg);
+                            }
+                            break;
+                        }
+                        None => {
+                            bufs_ok = false;
+                            if resp.first_failure.is_none() {
+                                resp.error_code = Some("E_EVAL_MISSING_BUFFER".to_string());
+                                let msg = format!(
+                                    "case {idx}: arg {} is not a buffer",
+                                    eb.arg_idx
+                                );
+                                resp.error_message = Some(msg.clone());
+                                resp.first_failure = Some(msg);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if bufs_ok {
+                    resp.cases_passed = resp.cases_passed.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if resp.cases_passed == resp.cases_total && resp.error_code.is_none() {
+        resp.ok = true;
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_json_accepts_valid_ct_kernel_and_checks_vectors() {
+        let src = r#"
+/// @pre readable_const 0 16
+/// @pre arg_bounds 1 0 16
+/// @post ret >= 0
+/// @ct public(len) secret(key)
+pub fn ct_xor_fold(key: &[u8], len: u64) -> i64 {
+    let mut acc: u64 = 0u64;
+    for i in 0..len {
+        let b: u64 = key[i & 15u64] as u64;
+        acc = acc ^ b;
+    }
+    return (acc & 255u64) as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("ct_xor_fold".to_string()),
+            require_ct: true,
+            require_pre_count: 2,
+            require_post_count: 1,
+            max_nssa_stmts: Some(128),
+            max_nssa_branches: Some(0),
+            max_eval_steps: None,
+            cases: vec![
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::Buf { buf: vec![0x12, 0x34, 0x56, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+                        EvalJsonArg::U64 { u64: 3 },
+                    ],
+                    expected_ret: (0x12 ^ 0x34 ^ 0x56) as i64,
+                    expected_bufs: vec![],
+                },
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::Buf { buf: vec![0xff; 16] },
+                        EvalJsonArg::U64 { u64: 4 },
+                    ],
+                    expected_ret: 0,
+                    expected_bufs: vec![],
+                },
+            ],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "unexpected failure: {resp:?}");
+        assert_eq!(resp.cases_passed, 2);
+        assert_eq!(resp.nssa_branch_count, 0);
+        assert!(resp.ct_checked);
+        assert!(!resp.execution_admitted);
+        assert_eq!(resp.trust_role, EVAL_JSON_TRUST_ROLE);
+    }
+
+    #[test]
+    fn eval_json_rejects_secret_branch_and_wrong_return_and_branch_budget() {
+        let leaky = r#"
+/// @ct public(pub_x) secret(sec_k)
+pub fn leaky(pub_x: u64, sec_k: u64) -> i64 {
+    let mut out: u64 = pub_x;
+    if sec_k != 0u64 {
+        out = out ^ 1u64;
+    }
+    return out as i64;
+}
+"#;
+        let req_leaky = EvalJsonRequest {
+            source: leaky.to_string(),
+            expected_fn: Some("leaky".to_string()),
+            require_ct: true,
+            require_pre_count: 0,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![],
+        };
+        let r_leaky = evaluate_json_request(&req_leaky);
+        assert!(!r_leaky.ok);
+        assert!(r_leaky.error_code.as_deref().unwrap_or("").contains("CT"));
+
+        let ok_src = r#"
+pub fn add_one(x: u64) -> i64 {
+    return x.wrapping_add(1u64) as i64;
+}
+"#;
+        let req_wrong = EvalJsonRequest {
+            source: ok_src.to_string(),
+            expected_fn: Some("add_one".to_string()),
+            require_ct: false,
+            require_pre_count: 0,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![EvalJsonCase {
+                args: vec![EvalJsonArg::U64 { u64: 5 }],
+                expected_ret: 7,
+                expected_bufs: vec![],
+            }],
+        };
+        let r_wrong = evaluate_json_request(&req_wrong);
+        assert!(!r_wrong.ok);
+        assert_eq!(r_wrong.error_code.as_deref(), Some("E_EVAL_WRONG_RETURN"));
+        assert_eq!(r_wrong.cases_passed, 0);
+
+        let branched = r#"
+pub fn clamp(x: u64) -> i64 {
+    let mut r: u64 = x;
+    if r > 10u64 {
+        r = 10u64;
+    }
+    return r as i64;
+}
+"#;
+        let req_branch = EvalJsonRequest {
+            source: branched.to_string(),
+            expected_fn: Some("clamp".to_string()),
+            require_ct: false,
+            require_pre_count: 0,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: Some(0),
+            max_eval_steps: None,
+            cases: vec![],
+        };
+        let r_branch = evaluate_json_request(&req_branch);
+        assert!(!r_branch.ok);
+        assert_eq!(
+            r_branch.error_code.as_deref(),
+            Some("E_EVAL_BRANCH_BUDGET_EXCEEDED")
+        );
+    }
+
+    #[test]
+    fn eval_json_verifies_mutable_output_buffers() {
+        let src = r#"
+/// @pre writable_const 0 8
+/// @pre arg_bounds 1 0 8
+pub fn write_xor(out: &mut [u8], n: u64, mask: u64) -> i64 {
+    for i in 0..n {
+        let v: u64 = (out[i & 7u64] as u64) ^ (mask & 255u64);
+        out[i & 7u64] = v as u8;
+    }
+    return n as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("write_xor".to_string()),
+            require_ct: false,
+            require_pre_count: 2,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![EvalJsonCase {
+                args: vec![
+                    EvalJsonArg::Buf { buf: vec![1, 2, 3, 4, 0, 0, 0, 0] },
+                    EvalJsonArg::U64 { u64: 4 },
+                    EvalJsonArg::U64 { u64: 0x0f },
+                ],
+                expected_ret: 4,
+                expected_bufs: vec![ExpectedBuf {
+                    arg_idx: 0,
+                    bytes: vec![1 ^ 0x0f, 2 ^ 0x0f, 3 ^ 0x0f, 4 ^ 0x0f, 0, 0, 0, 0],
+                }],
+            }],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "unexpected failure: {resp:?}");
+        assert_eq!(resp.cases_passed, 1);
+    }
+}
