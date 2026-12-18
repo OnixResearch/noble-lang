@@ -802,4 +802,52 @@ pub fn ct_select_bang(a: u64, b: u64, flag: u64) -> i64 {
         assert_eq!(resp.cases_passed, 2);
         assert_eq!(resp.nssa_branch_count, 0);
     }
+
+    #[test]
+    fn eval_json_supports_wrapping_neg_in_ct_masking() {
+        let src = r#"
+/// @post ret >= 0
+/// @ct public(a, b) secret(flag)
+pub fn ct_select_wneg(a: u64, b: u64, flag: u64) -> i64 {
+    let eq: u64 = (flag == 1u64) as u64;
+    let m: u64 = eq.wrapping_neg();
+    let sel: u64 = (a & m) | (b & !m);
+    return sel as i64;
+}
+"#;
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("ct_select_wneg".to_string()),
+            require_ct: true,
+            require_pre_count: 0,
+            require_post_count: 1,
+            max_nssa_stmts: None,
+            max_nssa_branches: Some(0),
+            max_eval_steps: None,
+            cases: vec![
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 111 },
+                        EvalJsonArg::U64 { u64: 222 },
+                        EvalJsonArg::U64 { u64: 1 },
+                    ],
+                    expected_ret: 111,
+                    expected_bufs: vec![],
+                },
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 111 },
+                        EvalJsonArg::U64 { u64: 222 },
+                        EvalJsonArg::U64 { u64: 0 },
+                    ],
+                    expected_ret: 222,
+                    expected_bufs: vec![],
+                },
+            ],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(resp.ok, "wrapping_neg @ct select failed: {resp:?}");
+        assert_eq!(resp.cases_passed, 2);
+        assert_eq!(resp.nssa_branch_count, 0);
+    }
 }

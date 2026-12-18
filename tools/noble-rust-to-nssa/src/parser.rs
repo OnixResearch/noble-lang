@@ -680,6 +680,26 @@ impl Parser {
             let (method, mspan) = self.expect_ident("method name")?;
             self.expect(&TokenKind::LParen, "`(` after method name")?;
             let mut args = self.parse_arg_list()?;
+            if method == "wrapping_neg" {
+                if !args.is_empty() {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_PARSE",
+                        mspan,
+                        format!("method `.wrapping_neg` expects 0 arguments, got {}", args.len()),
+                    ));
+                }
+                expr = RustExpr::Binary {
+                    op: BinOp::WrappingSub,
+                    lhs: Box::new(RustExpr::IntLit {
+                        value: 0,
+                        ty: None,
+                        span: mspan,
+                    }),
+                    rhs: Box::new(expr),
+                    span,
+                };
+                continue;
+            }
             let op = match method.as_str() {
                 "wrapping_add" => BinOp::WrappingAdd,
                 "wrapping_sub" => BinOp::WrappingSub,
@@ -693,7 +713,7 @@ impl Parser {
                         "E_R2N_UNSUPPORTED",
                         mspan,
                         format!(
-                            "unsupported method `.{other}(...)` (supported: wrapping_add, wrapping_sub, wrapping_mul, rotate_left, rotate_right, rotate_left_u32, rotate_right_u32)"
+                            "unsupported method `.{other}(...)` (supported: wrapping_add, wrapping_sub, wrapping_mul, wrapping_neg, rotate_left, rotate_right, rotate_left_u32, rotate_right_u32)"
                         ),
                     ));
                 }
