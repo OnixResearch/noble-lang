@@ -1,0 +1,302 @@
+// Self-Hosted Pure Noble SSA (.nssa) Admission & Capability Gatekeeper (`agent_eval_admit`)
+// for `AgentEvalRuntime` / `noble-execd` (Write Once -> Native x86-64 + wasm32).
+//
+// Single canonical source compiled to BOTH:
+//   1. Native x86-64 System V AMD64 machine code (`noble-lower::store_world_regalloc`)
+//   2. WebAssembly 1.0 portable bytecode (`noble-lower::wasm_emit`, `T2_PORTABLE_BYTECODE`)
+//
+// Zero raw pointers, zero dynamic allocation, pre-wrap bounds checks, constant-time 32-byte
+// BLAKE3 digest equality (4 x u64 XOR+OR reduction), strict capability attenuation, resource
+// budget ceilings, ISA feature-mask subset check, and monotonic anti-replay nonce watermark.
+//
+// ABI (System V AMD64 StoreWorld 4-arg / wasm32 `(i64, i64, i64, i64) -> i64`):
+//   arg0 (`rdi`): %manifest     : read-only slice `[0..%manifest_len)`, <= 4096 B (never mutated)
+//   arg1 (`rsi`): %policy       : writable 128 B policy + anti-replay state + audit output
+//   arg2 (`rdx`): %manifest_len : exact wire byte length of `%manifest`
+//   arg3 (`rcx`): %flags        : bit 0 = DRY_RUN (skip nonce watermark update on ALLOW);
+//                                 bits 1..63 reserved (must be 0, else -13)
+//   ret  (`rax`): i64 decision  : 0 = ALLOW, negative = distinct fail-closed denial code
+//
+// Manifest Wire Layout (`%manifest`, 128 B header + optional trailer `[128..declared_total_len)`):
+//   [0..8)    u64 magic              = 0x4D4441454C424F4E ("NOBLEADM" LE)
+//   [8..12)   u32 version            = 1
+//   [12..16)  u32 header_bytes       = 128
+//   [16..24)  u64 declared_total_len (must equal %manifest_len, 128 <= len <= policy_max <= 4096)
+//   [24..32)  u64 reserved_zero_0    (must be 0)
+//   [32..64)  u8[32] artifact_blake3 (4 x u64 LE, constant-time compared against %policy[0..32))
+//   [64..72)  u64 req_rights         (non-zero, must satisfy req_rights subset grant_rights)
+//   [72..80)  u64 req_stack_bytes    (1 <= req_stack_bytes <= max_stack_bytes)
+//   [80..88)  u64 req_mem_bytes      (1 <= req_mem_bytes <= max_mem_bytes)
+//   [88..96)  u64 req_fuel           (1 <= req_fuel <= max_fuel)
+//   [96..104) u64 required_isa       (non-zero, must satisfy required_isa subset host_isa_mask)
+//   [104..112) u64 nonce             (strictly greater than last_seen_nonce, unsigned; saturates at u64::MAX)
+//   [112..120) u64 trailer_len       (pre-wrap <= 3968 and 128 + trailer_len == declared_total_len)
+//   [120..128) u64 reserved_zero_1   (must be 0)
+//
+// Policy & Audit Buffer Layout (`%policy`, 128 B):
+//   [0..32)   u8[32] expected_blake3 (4 x u64 LE)
+//   [32..40)  u64 grant_rights
+//   [40..48)  u64 max_stack_bytes
+//   [48..56)  u64 max_mem_bytes
+//   [56..64)  u64 max_fuel
+//   [64..72)  u64 host_isa_mask
+//   [72..80)  u64 policy_max_manifest_bytes (must satisfy 128 <= v <= 4096)
+//   [80..88)  u64 reserved_policy_flags     (must be 0)
+//   [88..96)  u64 last_seen_nonce           (updated to manifest.nonce ONLY on ALLOW when DRY_RUN==0)
+//   [96..104) i64 audit.decision            (exact return code)
+//   [104..112) u64 audit.failed_check_mask  (bitmask of failed checks; 0 on ALLOW)
+//   [112..120) u64 audit.effective_rights   (req_rights & grant_rights on ALLOW; 0 on DENY)
+//   [120..128) u64 audit.accepted_nonce     (manifest.nonce on ALLOW; last_seen_nonce on DENY)
+//
+// Return Codes & failed_check_mask bits:
+//     0 : ADMIT_ALLOW             (mask 0)
+//    -1 : E_ADMIT_TRUNCATED       (bit 0  = 1)
+//    -2 : E_ADMIT_OVERSIZED       (bit 1  = 2)
+//    -3 : E_ADMIT_BAD_MAGIC       (bit 2  = 4)
+//    -4 : E_ADMIT_BAD_VERSION     (bit 3  = 8)
+//    -5 : E_ADMIT_BAD_FRAMING     (bit 4  = 16)
+//    -6 : E_ADMIT_DIGEST_MISMATCH (bit 5  = 32)
+//    -7 : E_ADMIT_CAP_ESCALATION  (bit 6  = 64)
+//    -8 : E_ADMIT_STACK_EXCEEDED  (bit 7  = 128)
+//    -9 : E_ADMIT_MEM_EXCEEDED    (bit 8  = 256)
+//   -10 : E_ADMIT_FUEL_EXCEEDED   (bit 9  = 512)
+//   -11 : E_ADMIT_ISA_MISMATCH    (bit 10 = 1024)
+//   -12 : E_ADMIT_REPLAY_NONCE    (bit 11 = 2048)
+//   -13 : E_ADMIT_BAD_POLICY      (bit 12 = 4096)
+@pre readable_slice 0 2 4096
+@pre writable_const 1 128
+fn agent_eval_admit(buf.u8 %manifest, buf.u8 %policy, %manifest_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c128 = const 128
+  %c3968 = const 3968
+  %c4096 = const 4096
+  %all_ones = const -1
+  %magic_expected = const 0x4d4441454c424f4e
+
+  %policy_max_len = buf.load.u64 %policy, %c72
+  %policy_resv = buf.load.u64 %policy, %c80
+  %last_nonce = buf.load.u64 %policy, %c88
+
+  let mut %decision = -13
+  let mut %fail_mask = 4096
+  let mut %eff_rights = 0
+  let mut %out_nonce = 0
+  %out_nonce = copy %last_nonce
+
+  // Step 1: Validate caller flags and policy header before reading any manifest byte.
+  %not_flag_mask = i64.xor %c1, %all_ones
+  %unknown_flags = i64.and %flags, %not_flag_mask
+  %flags_bad = i64.ne %unknown_flags, %c0
+  %pmax_lo = i64.ult %policy_max_len, %c128
+  %pmax_hi = i64.ult %c4096, %policy_max_len
+  %presv_nz = i64.ne %policy_resv, %c0
+  %pb1 = i64.or %flags_bad, %pmax_lo
+  %pb2 = i64.or %pb1, %pmax_hi
+  %policy_bad = i64.or %pb2, %presv_nz
+
+  if %policy_bad {
+    %decision = const -13
+    %fail_mask = const 4096
+  } else {
+    // Step 2: Pre-wrap manifest wire length bounds before touching %manifest.
+    %is_trunc = i64.ult %manifest_len, %c128
+    if %is_trunc {
+      %decision = const -1
+      %fail_mask = const 1
+    } else {
+      %gt_hard = i64.ult %c4096, %manifest_len
+      %gt_pol = i64.ult %policy_max_len, %manifest_len
+      %is_over = i64.or %gt_hard, %gt_pol
+      if %is_over {
+        %decision = const -2
+        %fail_mask = const 2
+      } else {
+        // Step 3: Framing header magic, version, and exact pre-wrap length invariants.
+        %magic = buf.load.u64 %manifest, %c0
+        %magic_bad = i64.ne %magic, %magic_expected
+        if %magic_bad {
+          %decision = const -3
+          %fail_mask = const 4
+        } else {
+          %version = buf.load.u32 %manifest, %c8
+          %ver_bad = i64.ne %version, %c1
+          if %ver_bad {
+            %decision = const -4
+            %fail_mask = const 8
+          } else {
+            %hdr_bytes = buf.load.u32 %manifest, %c12
+            %decl_total = buf.load.u64 %manifest, %c16
+            %resv0 = buf.load.u64 %manifest, %c24
+            %trailer_len = buf.load.u64 %manifest, %c112
+            %resv1 = buf.load.u64 %manifest, %c120
+
+            %hdr_bad = i64.ne %hdr_bytes, %c128
+            %tot_bad = i64.ne %decl_total, %manifest_len
+            %r0_bad = i64.ne %resv0, %c0
+            %r1_bad = i64.ne %resv1, %c0
+            %tr_hi = i64.ult %c3968, %trailer_len
+            %tr_sum = i64.add %c128, %trailer_len
+            %tr_sum_bad = i64.ne %tr_sum, %decl_total
+
+            %fb1 = i64.or %hdr_bad, %tot_bad
+            %fb2 = i64.or %fb1, %r0_bad
+            %fb3 = i64.or %fb2, %r1_bad
+            %fb4 = i64.or %fb3, %tr_hi
+            %framing_bad = i64.or %fb4, %tr_sum_bad
+
+            if %framing_bad {
+              %decision = const -5
+              %fail_mask = const 16
+            } else {
+              // Step 4: Constant-time 32-byte BLAKE3 digest comparison (all 4 x u64 words unconditionally).
+              %m_d0 = buf.load.u64 %manifest, %c32
+              %m_d1 = buf.load.u64 %manifest, %c40
+              %m_d2 = buf.load.u64 %manifest, %c48
+              %m_d3 = buf.load.u64 %manifest, %c56
+
+              %p_d0 = buf.load.u64 %policy, %c0
+              %p_d1 = buf.load.u64 %policy, %c8
+              %p_d2 = buf.load.u64 %policy, %c16
+              %p_d3 = buf.load.u64 %policy, %c24
+
+              %dx0 = i64.xor %m_d0, %p_d0
+              %dx1 = i64.xor %m_d1, %p_d1
+              %dx2 = i64.xor %m_d2, %p_d2
+              %dx3 = i64.xor %m_d3, %p_d3
+              %do01 = i64.or %dx0, %dx1
+              %do23 = i64.or %dx2, %dx3
+              %digest_diff = i64.or %do01, %do23
+              %err_digest = i64.ne %digest_diff, %c0
+
+              // Step 5: Capability-rights attenuation (req_rights != 0 && req_rights subset grant_rights).
+              %req_rights = buf.load.u64 %manifest, %c64
+              %grant_rights = buf.load.u64 %policy, %c32
+              %not_grant = i64.xor %grant_rights, %all_ones
+              %escalated = i64.and %req_rights, %not_grant
+              %cap_esc = i64.ne %escalated, %c0
+              %cap_zero = i64.eq %req_rights, %c0
+              %err_cap = i64.or %cap_esc, %cap_zero
+
+              // Step 6: Stack, memory, and fuel budget ceilings (each strictly in [1..=max]).
+              %req_stack = buf.load.u64 %manifest, %c72
+              %max_stack = buf.load.u64 %policy, %c40
+              %stack_zero = i64.eq %req_stack, %c0
+              %stack_over = i64.ult %max_stack, %req_stack
+              %err_stack = i64.or %stack_zero, %stack_over
+
+              %req_mem = buf.load.u64 %manifest, %c80
+              %max_mem = buf.load.u64 %policy, %c48
+              %mem_zero = i64.eq %req_mem, %c0
+              %mem_over = i64.ult %max_mem, %req_mem
+              %err_mem = i64.or %mem_zero, %mem_over
+
+              %req_fuel = buf.load.u64 %manifest, %c88
+              %max_fuel = buf.load.u64 %policy, %c56
+              %fuel_zero = i64.eq %req_fuel, %c0
+              %fuel_over = i64.ult %max_fuel, %req_fuel
+              %err_fuel = i64.or %fuel_zero, %fuel_over
+
+              // Step 7: ISA feature-mask compatibility (required_isa != 0 && required_isa subset host_isa).
+              %req_isa = buf.load.u64 %manifest, %c96
+              %host_isa = buf.load.u64 %policy, %c64
+              %not_host_isa = i64.xor %host_isa, %all_ones
+              %missing_isa = i64.and %req_isa, %not_host_isa
+              %isa_missing = i64.ne %missing_isa, %c0
+              %isa_zero = i64.eq %req_isa, %c0
+              %err_isa = i64.or %isa_missing, %isa_zero
+
+              // Step 8: Monotonic anti-replay nonce (unsigned nonce > last_seen_nonce).
+              %nonce = buf.load.u64 %manifest, %c104
+              %err_nonce = i64.ule %nonce, %last_nonce
+
+              // Aggregate exact failed_check_mask unconditionally before branching.
+              %m_dig = i64.shl %err_digest, %c5
+              %m_cap = i64.shl %err_cap, %c6
+              %m_stk = i64.shl %err_stack, %c7
+              %m_mem = i64.shl %err_mem, %c8
+              %m_ful = i64.shl %err_fuel, %c9
+              %m_isa = i64.shl %err_isa, %c10
+              %m_non = i64.shl %err_nonce, %c11
+
+              %fm1 = i64.or %m_dig, %m_cap
+              %fm2 = i64.or %fm1, %m_stk
+              %fm3 = i64.or %fm2, %m_mem
+              %fm4 = i64.or %fm3, %m_ful
+              %fm5 = i64.or %fm4, %m_isa
+              %fail_mask = i64.or %fm5, %m_non
+
+              if %err_digest {
+                %decision = const -6
+              } else {
+                if %err_cap {
+                  %decision = const -7
+                } else {
+                  if %err_stack {
+                    %decision = const -8
+                  } else {
+                    if %err_mem {
+                      %decision = const -9
+                    } else {
+                      if %err_fuel {
+                        %decision = const -10
+                      } else {
+                        if %err_isa {
+                          %decision = const -11
+                        } else {
+                          if %err_nonce {
+                            %decision = const -12
+                          } else {
+                            %decision = const 0
+                            %eff_rights = i64.and %req_rights, %grant_rights
+                            %out_nonce = copy %nonce
+                            %dry_run = i64.and %flags, %c1
+                            %do_bump = i64.eq %dry_run, %c0
+                            if %do_bump {
+                              buf.store.u64 %policy, %c88, %nonce
+                            } else {
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  buf.store.u64 %policy, %c96, %decision
+  buf.store.u64 %policy, %c104, %fail_mask
+  buf.store.u64 %policy, %c112, %eff_rights
+  buf.store.u64 %policy, %c120, %out_nonce
+  ret %decision
+}
