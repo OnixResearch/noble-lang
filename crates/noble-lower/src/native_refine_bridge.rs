@@ -23,9 +23,14 @@ use noble_ssa::nssa_store_world_ir::{StoreWorldEntryPre, StoreWorldSsaProgram, S
 use noble_verify_core::pilot_binding::{HintFragment, LocationHints};
 use serde::Serialize;
 
+use crate::shared_ra::mir::{MirBinOp, MirFunc, MirInst, MirTerminator, VReg};
 use crate::store_world_locations::{
     LocationReport, LoopHeadReport, SlotLocation, SlotLocationEntry, LOCATIONS_SCHEMA,
 };
+
+/// Schema identifier for untrusted data-only CFG + RegAlloc witness bundles
+/// consumed by `NobleCfgRegAllocValid.validateCfgRegAlloc` (`Leap #1 / D2`).
+pub const CFG_REGALLOC_WITNESS_SCHEMA: &str = "noble-cfg-regalloc-witness/v1";
 
 /// Schema identifier for untrusted `locations/v2 -> NobleNativeRefineExt` bridge reports.
 pub const NATIVE_REFINE_BRIDGE_SCHEMA: &str = "noble-native-refine-bridge/v1";
@@ -1361,6 +1366,1379 @@ pub fn emit_proof_carrying_rewrite_opt_bytes(
     })
 }
 
+// ============================================================================
+// Untrusted Data-Only CFG & RegAlloc Witness Emitter (`Leap #1 / D2`)
+//
+// Strictly outside the TCB (`compiler_trust_role: "untrusted"`,
+// `execution_admitted: false`). Emits ONLY pure data structures matching
+// `NobleCfgRegAllocValid.lean` (`Origin::From`/`Inserted` + per-block entry
+// equations + concrete `peak_stack_bytes`). NEVER emits Lean proof tactics,
+// Lean theorem statements, or verification claims (Inv #1, #15, #16, #17).
+// ============================================================================
+
+/// Allocatable System V AMD64 GPR matching `NobleCfgRegAllocValid.CfgPhysReg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CfgWitnessPhysReg {
+    Rax,
+    Rcx,
+    Rdx,
+    Rbx,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+}
+
+impl CfgWitnessPhysReg {
+    pub const ALL_CALLEE_SAVED: [Self; 5] =
+        [Self::Rbx, Self::R12, Self::R13, Self::R14, Self::R15];
+
+    pub const ABI_ARG_REGS: [Self; 6] = [
+        Self::Rdi,
+        Self::Rsi,
+        Self::Rdx,
+        Self::Rcx,
+        Self::R8,
+        Self::R9,
+    ];
+
+    pub const fn is_callee_saved(self) -> bool {
+        matches!(
+            self,
+            Self::Rbx | Self::R12 | Self::R13 | Self::R14 | Self::R15
+        )
+    }
+
+    pub const fn tag_u8(self) -> u8 {
+        match self {
+            Self::Rax => 0,
+            Self::Rcx => 1,
+            Self::Rdx => 2,
+            Self::Rbx => 3,
+            Self::Rsi => 4,
+            Self::Rdi => 5,
+            Self::R8 => 6,
+            Self::R9 => 7,
+            Self::R10 => 8,
+            Self::R11 => 9,
+            Self::R12 => 10,
+            Self::R13 => 11,
+            Self::R14 => 12,
+            Self::R15 => 13,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rax => "rax",
+            Self::Rcx => "rcx",
+            Self::Rdx => "rdx",
+            Self::Rbx => "rbx",
+            Self::Rsi => "rsi",
+            Self::Rdi => "rdi",
+            Self::R8 => "r8",
+            Self::R9 => "r9",
+            Self::R10 => "r10",
+            Self::R11 => "r11",
+            Self::R12 => "r12",
+            Self::R13 => "r13",
+            Self::R14 => "r14",
+            Self::R15 => "r15",
+        }
+    }
+}
+
+/// Target storage location matching `NobleCfgRegAllocValid.CfgLoc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CfgWitnessLoc {
+    Reg { reg: CfgWitnessPhysReg },
+    Slot { idx: u32 },
+}
+
+/// Pure 64-bit ALU op matching `NobleCfgRegAllocValid.CfgBinOp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CfgWitnessBinOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl CfgWitnessBinOp {
+    pub const fn tag_u8(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::BitAnd => 3,
+            Self::BitOr => 4,
+            Self::BitXor => 5,
+            Self::Shl => 6,
+            Self::Shr => 7,
+        }
+    }
+}
+
+/// Pure 64-bit branch comparison matching `NobleCfgRegAllocValid.CfgCmpOp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CfgWitnessCmpOp {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+}
+
+impl CfgWitnessCmpOp {
+    pub const fn tag_u8(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Ult => 2,
+            Self::Ule => 3,
+        }
+    }
+}
+
+/// Source CFG op matching `NobleCfgRegAllocValid.CfgSrcOp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CfgWitnessSrcOp {
+    Const {
+        dst: u32,
+        imm: u64,
+    },
+    Copy {
+        dst: u32,
+        src: u32,
+    },
+    BinOp {
+        bin_op: CfgWitnessBinOp,
+        dst: u32,
+        lhs: u32,
+        rhs: u32,
+    },
+}
+
+/// Source CFG terminator matching `NobleCfgRegAllocValid.CfgSrcTerm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "term", rename_all = "snake_case")]
+pub enum CfgWitnessSrcTerm {
+    Jmp {
+        target: u32,
+    },
+    Branch {
+        cmp: CfgWitnessCmpOp,
+        lhs: u32,
+        rhs: u32,
+        then_blk: u32,
+        else_blk: u32,
+    },
+    Ret {
+        val: u32,
+    },
+}
+
+/// Source CFG basic block matching `NobleCfgRegAllocValid.CfgSrcBlock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgWitnessSrcBlock {
+    pub ops: Vec<CfgWitnessSrcOp>,
+    pub term: CfgWitnessSrcTerm,
+}
+
+/// Source CFG matching `NobleCfgRegAllocValid.SourceCfg`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgWitnessSourceCfg {
+    pub arity: u32,
+    pub entry: u32,
+    pub blocks: Vec<CfgWitnessSrcBlock>,
+}
+
+/// Target CFG op matching `NobleCfgRegAllocValid.CfgTgtOp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CfgWitnessTgtOp {
+    MovReg {
+        dst: CfgWitnessPhysReg,
+        src: CfgWitnessPhysReg,
+    },
+    MovImm {
+        dst: CfgWitnessPhysReg,
+        imm: u64,
+    },
+    Spill {
+        slot: u32,
+        src: CfgWitnessPhysReg,
+    },
+    Reload {
+        dst: CfgWitnessPhysReg,
+        slot: u32,
+    },
+    BinOp {
+        bin_op: CfgWitnessBinOp,
+        dst: CfgWitnessPhysReg,
+        lhs: CfgWitnessPhysReg,
+        rhs: CfgWitnessPhysReg,
+    },
+}
+
+/// Target CFG terminator matching `NobleCfgRegAllocValid.CfgTgtTerm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "term", rename_all = "snake_case")]
+pub enum CfgWitnessTgtTerm {
+    Jmp {
+        target: u32,
+    },
+    Branch {
+        cmp: CfgWitnessCmpOp,
+        lhs: CfgWitnessPhysReg,
+        rhs: CfgWitnessPhysReg,
+        then_blk: u32,
+        else_blk: u32,
+    },
+    Ret,
+}
+
+/// Target CFG basic block matching `NobleCfgRegAllocValid.CfgTgtBlock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgWitnessTgtBlock {
+    pub ops: Vec<CfgWitnessTgtOp>,
+    pub term: CfgWitnessTgtTerm,
+}
+
+/// Target CFG matching `NobleCfgRegAllocValid.TargetCfg`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgWitnessTargetCfg {
+    pub entry: u32,
+    pub blocks: Vec<CfgWitnessTgtBlock>,
+}
+
+/// Rattle-inspired block origin matching `NobleCfgRegAllocValid.CfgOrigin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CfgBlockOrigin {
+    From { src_block: u32 },
+    Inserted { src_anchor: u32, rank: u32 },
+}
+
+/// Symbolic value tracked in entry equations matching `NobleCfgRegAllocValid.CfgValRef`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CfgWitnessValRef {
+    SrcVar { var: u32 },
+    SavedCs { reg: CfgWitnessPhysReg },
+    ConstVal { imm: u64 },
+}
+
+/// Single location-to-value equivalence equation matching `NobleCfgRegAllocValid.CfgLocEq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct CfgWitnessLocEq {
+    pub loc: CfgWitnessLoc,
+    pub val: CfgWitnessValRef,
+}
+
+/// Per-target-block entry equations paired with its CFG origin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgBlockEntryEquations {
+    pub target_block: u32,
+    pub origin: CfgBlockOrigin,
+    pub entries: Vec<CfgWitnessLocEq>,
+}
+
+/// Untrusted, strictly data-only CFG reshaping + equation-based register-allocation witness
+/// (`Serialize` only — ZERO `Deserialize`, ZERO Lean tactics, ZERO Lean statements, Inv #1/#16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CfgRegAllocWitnessData {
+    pub schema: &'static str,
+    pub compiler_trust_role: &'static str,
+    pub execution_admitted: bool,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub source_cfg: CfgWitnessSourceCfg,
+    pub target_cfg: CfgWitnessTargetCfg,
+    pub origins: Vec<CfgBlockOrigin>,
+    pub block_entries: Vec<CfgBlockEntryEquations>,
+    pub peak_stack_bytes: u32,
+    pub witness_blake3: String,
+}
+
+/// Compute a deterministic domain-separated BLAKE3 digest over every field of a
+/// [`CfgRegAllocWitnessData`] payload (zero `..` struct wildcards, Inv #16).
+pub fn compute_cfg_regalloc_witness_blake3(
+    fn_name: &str,
+    ssa_blake3: &str,
+    source_cfg: &CfgWitnessSourceCfg,
+    target_cfg: &CfgWitnessTargetCfg,
+    origins: &[CfgBlockOrigin],
+    block_entries: &[CfgBlockEntryEquations],
+    peak_stack_bytes: u32,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-cfg-regalloc-witness/v1\0");
+    hash_str(&mut hasher, fn_name);
+    hash_str(&mut hasher, ssa_blake3);
+    hasher.update(&peak_stack_bytes.to_le_bytes());
+
+    let CfgWitnessSourceCfg {
+        arity,
+        entry: src_entry,
+        blocks: src_blocks,
+    } = source_cfg;
+    hasher.update(&arity.to_le_bytes());
+    hasher.update(&src_entry.to_le_bytes());
+    hasher.update(&(src_blocks.len() as u64).to_le_bytes());
+    for blk in src_blocks {
+        let CfgWitnessSrcBlock { ops, term } = blk;
+        hasher.update(&(ops.len() as u64).to_le_bytes());
+        for op in ops {
+            match op {
+                CfgWitnessSrcOp::Const { dst, imm } => {
+                    hasher.update(&[1]);
+                    hasher.update(&dst.to_le_bytes());
+                    hasher.update(&imm.to_le_bytes());
+                }
+                CfgWitnessSrcOp::Copy { dst, src } => {
+                    hasher.update(&[2]);
+                    hasher.update(&dst.to_le_bytes());
+                    hasher.update(&src.to_le_bytes());
+                }
+                CfgWitnessSrcOp::BinOp {
+                    bin_op,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    hasher.update(&[3, bin_op.tag_u8()]);
+                    hasher.update(&dst.to_le_bytes());
+                    hasher.update(&lhs.to_le_bytes());
+                    hasher.update(&rhs.to_le_bytes());
+                }
+            }
+        }
+        match term {
+            CfgWitnessSrcTerm::Jmp { target } => {
+                hasher.update(&[10]);
+                hasher.update(&target.to_le_bytes());
+            }
+            CfgWitnessSrcTerm::Branch {
+                cmp,
+                lhs,
+                rhs,
+                then_blk,
+                else_blk,
+            } => {
+                hasher.update(&[11, cmp.tag_u8()]);
+                hasher.update(&lhs.to_le_bytes());
+                hasher.update(&rhs.to_le_bytes());
+                hasher.update(&then_blk.to_le_bytes());
+                hasher.update(&else_blk.to_le_bytes());
+            }
+            CfgWitnessSrcTerm::Ret { val } => {
+                hasher.update(&[12]);
+                hasher.update(&val.to_le_bytes());
+            }
+        }
+    }
+
+    let CfgWitnessTargetCfg {
+        entry: tgt_entry,
+        blocks: tgt_blocks,
+    } = target_cfg;
+    hasher.update(&tgt_entry.to_le_bytes());
+    hasher.update(&(tgt_blocks.len() as u64).to_le_bytes());
+    for blk in tgt_blocks {
+        let CfgWitnessTgtBlock { ops, term } = blk;
+        hasher.update(&(ops.len() as u64).to_le_bytes());
+        for op in ops {
+            match op {
+                CfgWitnessTgtOp::MovReg { dst, src } => {
+                    hasher.update(&[20, dst.tag_u8(), src.tag_u8()]);
+                }
+                CfgWitnessTgtOp::MovImm { dst, imm } => {
+                    hasher.update(&[21, dst.tag_u8()]);
+                    hasher.update(&imm.to_le_bytes());
+                }
+                CfgWitnessTgtOp::Spill { slot, src } => {
+                    hasher.update(&[22, src.tag_u8()]);
+                    hasher.update(&slot.to_le_bytes());
+                }
+                CfgWitnessTgtOp::Reload { dst, slot } => {
+                    hasher.update(&[23, dst.tag_u8()]);
+                    hasher.update(&slot.to_le_bytes());
+                }
+                CfgWitnessTgtOp::BinOp {
+                    bin_op,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    hasher.update(&[24, bin_op.tag_u8(), dst.tag_u8(), lhs.tag_u8(), rhs.tag_u8()]);
+                }
+            }
+        }
+        match term {
+            CfgWitnessTgtTerm::Jmp { target } => {
+                hasher.update(&[30]);
+                hasher.update(&target.to_le_bytes());
+            }
+            CfgWitnessTgtTerm::Branch {
+                cmp,
+                lhs,
+                rhs,
+                then_blk,
+                else_blk,
+            } => {
+                hasher.update(&[31, cmp.tag_u8(), lhs.tag_u8(), rhs.tag_u8()]);
+                hasher.update(&then_blk.to_le_bytes());
+                hasher.update(&else_blk.to_le_bytes());
+            }
+            CfgWitnessTgtTerm::Ret => {
+                hasher.update(&[32]);
+            }
+        }
+    }
+
+    hasher.update(&(origins.len() as u64).to_le_bytes());
+    for origin in origins {
+        match origin {
+            CfgBlockOrigin::From { src_block } => {
+                hasher.update(&[40]);
+                hasher.update(&src_block.to_le_bytes());
+            }
+            CfgBlockOrigin::Inserted { src_anchor, rank } => {
+                hasher.update(&[41]);
+                hasher.update(&src_anchor.to_le_bytes());
+                hasher.update(&rank.to_le_bytes());
+            }
+        }
+    }
+
+    hasher.update(&(block_entries.len() as u64).to_le_bytes());
+    for be in block_entries {
+        let CfgBlockEntryEquations {
+            target_block,
+            origin,
+            entries,
+        } = be;
+        hasher.update(&target_block.to_le_bytes());
+        match origin {
+            CfgBlockOrigin::From { src_block } => {
+                hasher.update(&[50]);
+                hasher.update(&src_block.to_le_bytes());
+            }
+            CfgBlockOrigin::Inserted { src_anchor, rank } => {
+                hasher.update(&[51]);
+                hasher.update(&src_anchor.to_le_bytes());
+                hasher.update(&rank.to_le_bytes());
+            }
+        }
+        hasher.update(&(entries.len() as u64).to_le_bytes());
+        for eq in entries {
+            let CfgWitnessLocEq { loc, val } = eq;
+            match loc {
+                CfgWitnessLoc::Reg { reg } => {
+                    hasher.update(&[60, reg.tag_u8()]);
+                }
+                CfgWitnessLoc::Slot { idx } => {
+                    hasher.update(&[61]);
+                    hasher.update(&idx.to_le_bytes());
+                }
+            }
+            match val {
+                CfgWitnessValRef::SrcVar { var } => {
+                    hasher.update(&[70]);
+                    hasher.update(&var.to_le_bytes());
+                }
+                CfgWitnessValRef::SavedCs { reg } => {
+                    hasher.update(&[71, reg.tag_u8()]);
+                }
+                CfgWitnessValRef::ConstVal { imm } => {
+                    hasher.update(&[72]);
+                    hasher.update(&imm.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    hasher.finalize().to_hex().to_string()
+}
+
+fn map_mir_bin_op(op: MirBinOp) -> Option<CfgWitnessBinOp> {
+    match op {
+        MirBinOp::Add => Some(CfgWitnessBinOp::Add),
+        MirBinOp::Sub => Some(CfgWitnessBinOp::Sub),
+        MirBinOp::Mul => Some(CfgWitnessBinOp::Mul),
+        MirBinOp::Band => Some(CfgWitnessBinOp::BitAnd),
+        MirBinOp::Bor => Some(CfgWitnessBinOp::BitOr),
+        MirBinOp::Bxor => Some(CfgWitnessBinOp::BitXor),
+        MirBinOp::Shl => Some(CfgWitnessBinOp::Shl),
+        MirBinOp::Shr => Some(CfgWitnessBinOp::Shr),
+        MirBinOp::Udiv
+        | MirBinOp::Urem
+        | MirBinOp::Rol
+        | MirBinOp::Eq
+        | MirBinOp::Ne
+        | MirBinOp::Ult
+        | MirBinOp::Ule
+        | MirBinOp::Slt
+        | MirBinOp::Sle => None,
+    }
+}
+
+fn map_mir_cmp_op(op: MirBinOp) -> Option<CfgWitnessCmpOp> {
+    match op {
+        MirBinOp::Eq => Some(CfgWitnessCmpOp::Eq),
+        MirBinOp::Ne => Some(CfgWitnessCmpOp::Ne),
+        MirBinOp::Ult => Some(CfgWitnessCmpOp::Ult),
+        MirBinOp::Ule => Some(CfgWitnessCmpOp::Ule),
+        MirBinOp::Add
+        | MirBinOp::Sub
+        | MirBinOp::Mul
+        | MirBinOp::Udiv
+        | MirBinOp::Urem
+        | MirBinOp::Band
+        | MirBinOp::Bor
+        | MirBinOp::Bxor
+        | MirBinOp::Shl
+        | MirBinOp::Shr
+        | MirBinOp::Rol
+        | MirBinOp::Slt
+        | MirBinOp::Sle => None,
+    }
+}
+
+fn extract_source_cfg_from_mir(mir: &MirFunc) -> Result<CfgWitnessSourceCfg, String> {
+    mir.validate()
+        .map_err(|e| format!("E_CFG_WITNESS_INVALID_MIR: {e}"))?;
+    if mir.arity > 6 {
+        return Err(format!(
+            "E_CFG_WITNESS_ARITY: arity {} exceeds SysV ABI 6-register limit",
+            mir.arity
+        ));
+    }
+    for (idx, vreg) in mir.entry_vregs.iter().enumerate() {
+        if vreg.0 as usize != idx {
+            return Err(format!(
+                "E_CFG_WITNESS_ENTRY_VREG: entry_vregs[{idx}] is v{}, expected v{idx}",
+                vreg.0
+            ));
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(mir.blocks.len());
+    for blk in &mir.blocks {
+        if !blk.params.is_empty() {
+            return Err(format!(
+                "E_CFG_WITNESS_BLOCK_PARAMS: bb{} has {} block params (unsupported in scalar witness subset)",
+                blk.id.0,
+                blk.params.len()
+            ));
+        }
+        let non_nop: Vec<&MirInst> = blk
+            .insts
+            .iter()
+            .filter(|inst| !matches!(inst, MirInst::Nop))
+            .collect();
+
+        let (fuse_last, term) = match &blk.terminator {
+            MirTerminator::Jump(edge) => {
+                if !edge.args.is_empty() {
+                    return Err(format!(
+                        "E_CFG_WITNESS_EDGE_ARGS: jump edge in bb{} carries block args",
+                        blk.id.0
+                    ));
+                }
+                (false, CfgWitnessSrcTerm::Jmp { target: edge.target.0 })
+            }
+            MirTerminator::Return { value } => (false, CfgWitnessSrcTerm::Ret { val: value.0 }),
+            MirTerminator::CondBranch {
+                cond,
+                then_edge,
+                else_edge,
+            } => {
+                if !then_edge.args.is_empty() || !else_edge.args.is_empty() {
+                    return Err(format!(
+                        "E_CFG_WITNESS_EDGE_ARGS: cond branch in bb{} carries block args",
+                        blk.id.0
+                    ));
+                }
+                let Some(MirInst::BinOp {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                }) = non_nop.last().copied()
+                else {
+                    return Err(format!(
+                        "E_CFG_WITNESS_UNFUSED_BRANCH: bb{} CondBranch must follow a scalar comparison BinOp",
+                        blk.id.0
+                    ));
+                };
+                if dst != cond {
+                    return Err(format!(
+                        "E_CFG_WITNESS_UNFUSED_BRANCH: bb{} CondBranch cond v{} != trailing cmp dst v{}",
+                        blk.id.0, cond.0, dst.0
+                    ));
+                }
+                let Some(cmp) = map_mir_cmp_op(*op) else {
+                    return Err(format!(
+                        "E_CFG_WITNESS_UNSUPPORTED_CMP: bb{} uses unsupported branch comparison {op:?}",
+                        blk.id.0
+                    ));
+                };
+                (
+                    true,
+                    CfgWitnessSrcTerm::Branch {
+                        cmp,
+                        lhs: lhs.0,
+                        rhs: rhs.0,
+                        then_blk: then_edge.target.0,
+                        else_blk: else_edge.target.0,
+                    },
+                )
+            }
+            MirTerminator::Trap { code } => {
+                return Err(format!(
+                    "E_CFG_WITNESS_TRAP: bb{} terminates with Trap({code})",
+                    blk.id.0
+                ));
+            }
+        };
+
+        let body_slice = if fuse_last {
+            &non_nop[..non_nop.len().saturating_sub(1)]
+        } else {
+            &non_nop[..]
+        };
+
+        let mut ops = Vec::with_capacity(body_slice.len());
+        for inst in body_slice {
+            match inst {
+                MirInst::Nop => {}
+                MirInst::Const { dst, imm } => {
+                    ops.push(CfgWitnessSrcOp::Const {
+                        dst: dst.0,
+                        imm: *imm,
+                    });
+                }
+                MirInst::Copy { dst, src } => {
+                    ops.push(CfgWitnessSrcOp::Copy {
+                        dst: dst.0,
+                        src: src.0,
+                    });
+                }
+                MirInst::BinOp {
+                    op,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    let Some(bin_op) = map_mir_bin_op(*op) else {
+                        return Err(format!(
+                            "E_CFG_WITNESS_UNSUPPORTED_OP: bb{} uses unsupported BinOp {op:?}",
+                            blk.id.0
+                        ));
+                    };
+                    ops.push(CfgWitnessSrcOp::BinOp {
+                        bin_op,
+                        dst: dst.0,
+                        lhs: lhs.0,
+                        rhs: rhs.0,
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "E_CFG_WITNESS_UNSUPPORTED_OP: bb{} contains unsupported MIR op {other:?}",
+                        blk.id.0
+                    ));
+                }
+            }
+        }
+        blocks.push(CfgWitnessSrcBlock { ops, term });
+    }
+
+    Ok(CfgWitnessSourceCfg {
+        arity: mir.arity as u32,
+        entry: 0,
+        blocks,
+    })
+}
+
+fn collect_src_cfg_vregs(src: &CfgWitnessSourceCfg) -> BTreeSet<u32> {
+    let mut vars = BTreeSet::new();
+    for a in 0..src.arity {
+        vars.insert(a);
+    }
+    for blk in &src.blocks {
+        for op in &blk.ops {
+            match op {
+                CfgWitnessSrcOp::Const { dst, imm: _ } => {
+                    vars.insert(*dst);
+                }
+                CfgWitnessSrcOp::Copy { dst, src } => {
+                    vars.insert(*dst);
+                    vars.insert(*src);
+                }
+                CfgWitnessSrcOp::BinOp {
+                    bin_op: _,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    vars.insert(*dst);
+                    vars.insert(*lhs);
+                    vars.insert(*rhs);
+                }
+            }
+        }
+        match &blk.term {
+            CfgWitnessSrcTerm::Jmp { target: _ } => {}
+            CfgWitnessSrcTerm::Branch {
+                cmp: _,
+                lhs,
+                rhs,
+                then_blk: _,
+                else_blk: _,
+            } => {
+                vars.insert(*lhs);
+                vars.insert(*rhs);
+            }
+            CfgWitnessSrcTerm::Ret { val } => {
+                vars.insert(*val);
+            }
+        }
+    }
+    vars
+}
+
+fn step_abs_env_inserted(
+    env: &BTreeMap<CfgWitnessLoc, CfgWitnessValRef>,
+    ops: &[CfgWitnessTgtOp],
+    peak_stack_bytes: u32,
+) -> Result<BTreeMap<CfgWitnessLoc, CfgWitnessValRef>, String> {
+    let mut cur = env.clone();
+    for op in ops {
+        match op {
+            CfgWitnessTgtOp::MovReg { dst, src } => {
+                let sv = cur
+                    .get(&CfgWitnessLoc::Reg { reg: *src })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "E_CFG_WITNESS_UNDEF_READ: inserted MovReg reads undefined {}",
+                            src.name()
+                        )
+                    })?;
+                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+            }
+            CfgWitnessTgtOp::MovImm { dst, imm } => {
+                cur.insert(
+                    CfgWitnessLoc::Reg { reg: *dst },
+                    CfgWitnessValRef::ConstVal { imm: *imm },
+                );
+            }
+            CfgWitnessTgtOp::Spill { slot, src } => {
+                let end_bytes = slot
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+                if end_bytes > peak_stack_bytes {
+                    return Err(format!(
+                        "E_CFG_WITNESS_STACK_BOUND: spill slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
+                    ));
+                }
+                let sv = cur
+                    .get(&CfgWitnessLoc::Reg { reg: *src })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "E_CFG_WITNESS_UNDEF_READ: inserted Spill reads undefined {}",
+                            src.name()
+                        )
+                    })?;
+                cur.insert(CfgWitnessLoc::Slot { idx: *slot }, sv);
+            }
+            CfgWitnessTgtOp::Reload { dst, slot } => {
+                let end_bytes = slot
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+                if end_bytes > peak_stack_bytes {
+                    return Err(format!(
+                        "E_CFG_WITNESS_STACK_BOUND: reload slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
+                    ));
+                }
+                let sv = cur
+                    .get(&CfgWitnessLoc::Slot { idx: *slot })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("E_CFG_WITNESS_UNINIT_SLOT: inserted Reload reads uninitialized slot {slot}")
+                    })?;
+                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+            }
+            CfgWitnessTgtOp::BinOp { .. } => {
+                return Err(
+                    "E_CFG_WITNESS_INSERTED_BINOP: BinOp forbidden inside Origin::Inserted block"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn step_abs_env_from_src(
+    env: &BTreeMap<CfgWitnessLoc, CfgWitnessValRef>,
+    src_ops: &[CfgWitnessSrcOp],
+    tgt_ops: &[CfgWitnessTgtOp],
+    peak_stack_bytes: u32,
+) -> Result<BTreeMap<CfgWitnessLoc, CfgWitnessValRef>, String> {
+    let mut cur = env.clone();
+    let mut s_idx = 0usize;
+    for top in tgt_ops {
+        match top {
+            CfgWitnessTgtOp::Spill { slot, src } => {
+                let end_bytes = slot
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+                if end_bytes > peak_stack_bytes {
+                    return Err(format!(
+                        "E_CFG_WITNESS_STACK_BOUND: spill slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
+                    ));
+                }
+                let sv = cur
+                    .get(&CfgWitnessLoc::Reg { reg: *src })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("E_CFG_WITNESS_UNDEF_READ: spill reads undefined {}", src.name())
+                    })?;
+                cur.insert(CfgWitnessLoc::Slot { idx: *slot }, sv);
+            }
+            CfgWitnessTgtOp::Reload { dst, slot } => {
+                let end_bytes = slot
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+                if end_bytes > peak_stack_bytes {
+                    return Err(format!(
+                        "E_CFG_WITNESS_STACK_BOUND: reload slot {slot} ({end_bytes}B) > peak {peak_stack_bytes}B"
+                    ));
+                }
+                let sv = cur
+                    .get(&CfgWitnessLoc::Slot { idx: *slot })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!("E_CFG_WITNESS_UNINIT_SLOT: reload reads uninitialized slot {slot}")
+                    })?;
+                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+            }
+            CfgWitnessTgtOp::BinOp {
+                bin_op,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let Some(CfgWitnessSrcOp::BinOp {
+                    bin_op: s_op,
+                    dst: s_dst,
+                    lhs: s_lhs,
+                    rhs: s_rhs,
+                }) = src_ops.get(s_idx)
+                else {
+                    return Err("E_CFG_WITNESS_SRC_OP_MISMATCH: unexpected target BinOp".to_string());
+                };
+                if bin_op != s_op
+                    || cur.get(&CfgWitnessLoc::Reg { reg: *lhs })
+                        != Some(&CfgWitnessValRef::SrcVar { var: *s_lhs })
+                    || cur.get(&CfgWitnessLoc::Reg { reg: *rhs })
+                        != Some(&CfgWitnessValRef::SrcVar { var: *s_rhs })
+                {
+                    return Err("E_CFG_WITNESS_BINOP_OPERAND_MISMATCH".to_string());
+                }
+                cur.retain(|_, v| *v != CfgWitnessValRef::SrcVar { var: *s_dst });
+                cur.insert(
+                    CfgWitnessLoc::Reg { reg: *dst },
+                    CfgWitnessValRef::SrcVar { var: *s_dst },
+                );
+                s_idx += 1;
+            }
+            CfgWitnessTgtOp::MovImm { dst, imm } => {
+                if let Some(CfgWitnessSrcOp::Const {
+                    dst: s_dst,
+                    imm: s_imm,
+                }) = src_ops.get(s_idx)
+                {
+                    if imm == s_imm {
+                        cur.retain(|_, v| *v != CfgWitnessValRef::SrcVar { var: *s_dst });
+                        cur.insert(
+                            CfgWitnessLoc::Reg { reg: *dst },
+                            CfgWitnessValRef::SrcVar { var: *s_dst },
+                        );
+                        s_idx += 1;
+                        continue;
+                    }
+                }
+                cur.insert(
+                    CfgWitnessLoc::Reg { reg: *dst },
+                    CfgWitnessValRef::ConstVal { imm: *imm },
+                );
+            }
+            CfgWitnessTgtOp::MovReg { dst, src } => {
+                if let Some(CfgWitnessSrcOp::Copy {
+                    dst: s_dst,
+                    src: s_src,
+                }) = src_ops.get(s_idx)
+                {
+                    if cur.get(&CfgWitnessLoc::Reg { reg: *src })
+                        == Some(&CfgWitnessValRef::SrcVar { var: *s_src })
+                    {
+                        cur.retain(|_, v| *v != CfgWitnessValRef::SrcVar { var: *s_dst });
+                        cur.insert(
+                            CfgWitnessLoc::Reg { reg: *dst },
+                            CfgWitnessValRef::SrcVar { var: *s_dst },
+                        );
+                        s_idx += 1;
+                        continue;
+                    }
+                }
+                let sv = cur
+                    .get(&CfgWitnessLoc::Reg { reg: *src })
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "E_CFG_WITNESS_UNDEF_READ: MovReg reads undefined {}",
+                            src.name()
+                        )
+                    })?;
+                cur.insert(CfgWitnessLoc::Reg { reg: *dst }, sv);
+            }
+        }
+    }
+    if s_idx != src_ops.len() {
+        return Err(format!(
+            "E_CFG_WITNESS_SRC_OPS_UNCONSUMED: consumed {s_idx}/{} source ops",
+            src_ops.len()
+        ));
+    }
+    Ok(cur)
+}
+
+/// Emit a strictly **untrusted, data-only** [`CfgRegAllocWitnessData`] bundle from a validated
+/// [`MirFunc`] with optional hoisted-spill / split-edge loop reshaping.
+///
+/// - Reshapes the CFG with an `Origin::Inserted` prologue (saving used callee-saved registers
+///   into concrete stack slots) and, when `hoisted_spill_vreg` is provided for a loop-invariant
+///   virtual register, inserts an `Origin::Inserted` hoisted-spill preheader and an
+///   `Origin::Inserted` split-edge reload block.
+/// - Computes exact per-block entry equations via bounded fixed-point intersection starting from
+///   an empty stack (`stackMem0` completely arbitrary, Inv #17).
+/// - Emits ZERO Lean proof tactics, ZERO Lean theorem statements, and `execution_admitted: false`.
+pub fn emit_cfg_regalloc_witness_from_mir(
+    mir: &MirFunc,
+    hoisted_spill_vreg: Option<VReg>,
+) -> Result<CfgRegAllocWitnessData, String> {
+    let source_cfg = extract_source_cfg_from_mir(mir)?;
+    let used_vregs = collect_src_cfg_vregs(&source_cfg);
+
+    // Reserve Rax (return value) and R8 (split-edge reload scratch).
+    // Allocate callee-saved registers first so prologue/epilogue save-restore is exercised.
+    const ALLOC_POOL: [CfgWitnessPhysReg; 12] = [
+        CfgWitnessPhysReg::Rbx,
+        CfgWitnessPhysReg::R12,
+        CfgWitnessPhysReg::R13,
+        CfgWitnessPhysReg::R14,
+        CfgWitnessPhysReg::R15,
+        CfgWitnessPhysReg::R10,
+        CfgWitnessPhysReg::R11,
+        CfgWitnessPhysReg::R9,
+        CfgWitnessPhysReg::Rdx,
+        CfgWitnessPhysReg::Rcx,
+        CfgWitnessPhysReg::Rsi,
+        CfgWitnessPhysReg::Rdi,
+    ];
+    if used_vregs.len() > ALLOC_POOL.len() {
+        return Err(format!(
+            "E_CFG_WITNESS_REG_PRESSURE: {} virtual regs exceed {} pool regs in bridge emitter",
+            used_vregs.len(),
+            ALLOC_POOL.len()
+        ));
+    }
+
+    let mut vreg_to_reg: BTreeMap<u32, CfgWitnessPhysReg> = BTreeMap::new();
+    for (idx, &v) in used_vregs.iter().enumerate() {
+        vreg_to_reg.insert(v, ALLOC_POOL[idx]);
+    }
+
+    // Track callee-saved registers actually clobbered by our allocation.
+    let mut saved_cs_slots: Vec<(CfgWitnessPhysReg, u32)> = Vec::new();
+    for &cs in &CfgWitnessPhysReg::ALL_CALLEE_SAVED {
+        if vreg_to_reg.values().any(|&r| r == cs) {
+            let slot_idx = saved_cs_slots.len() as u32;
+            saved_cs_slots.push((cs, slot_idx));
+        }
+    }
+
+    // Optional hoisted-spill / split-edge reshape on loop 0.
+    let mut hoisted_plan: Option<(u32, u32, u32, u32, BTreeSet<u32>)> = None;
+    let mut num_slots = saved_cs_slots.len() as u32;
+    if let (Some(hv), Some(lp)) = (hoisted_spill_vreg, mir.loops.first()) {
+        if !vreg_to_reg.contains_key(&hv.0) {
+            return Err(format!(
+                "E_CFG_WITNESS_HOIST_VREG: hoisted vreg v{} not present in source CFG",
+                hv.0
+            ));
+        }
+        let body_set: BTreeSet<u32> = lp.body_blocks.iter().map(|b| b.0).collect();
+        // Verify hoisted vreg is loop-invariant (never written inside body_blocks or header).
+        let mut loop_all = body_set.clone();
+        loop_all.insert(lp.header_block.0);
+        for &sb_id in &loop_all {
+            if let Some(sb) = source_cfg.blocks.get(sb_id as usize) {
+                for op in &sb.ops {
+                    let dst = match op {
+                        CfgWitnessSrcOp::Const { dst, imm: _ }
+                        | CfgWitnessSrcOp::Copy { dst, src: _ }
+                        | CfgWitnessSrcOp::BinOp {
+                            bin_op: _,
+                            dst,
+                            lhs: _,
+                            rhs: _,
+                        } => *dst,
+                    };
+                    if dst == hv.0 {
+                        return Err(format!(
+                            "E_CFG_WITNESS_HOIST_MUTATED: v{} is written inside loop block bb{sb_id}",
+                            hv.0
+                        ));
+                    }
+                }
+            }
+        }
+        let hoist_slot = num_slots;
+        num_slots += 1;
+        hoisted_plan = Some((
+            hv.0,
+            hoist_slot,
+            lp.header_block.0,
+            lp.body_entry_block.0,
+            body_set,
+        ));
+    }
+
+    let peak_stack_bytes = num_slots
+        .checked_mul(8)
+        .ok_or_else(|| "E_CFG_WITNESS_STACK_OVERFLOW".to_string())?;
+
+    // Target block layout:
+    //   0: Inserted prologue (src_anchor = 0, rank = 1)
+    //   1..=N: From(s) for each source block s in 0..N
+    //   Optional N+1: Inserted hoisted-spill preheader (src_anchor = header, rank = 0)
+    //   Optional N+2: Inserted split-edge reload block (src_anchor = body_entry, rank = 0)
+    let src_count = source_cfg.blocks.len() as u32;
+    let from_tgt_id = |s: u32| -> u32 { s + 1 };
+    let preheader_tgt_id = hoisted_plan.as_ref().map(|_| src_count + 1);
+    let split_reload_tgt_id = hoisted_plan.as_ref().map(|_| src_count + 2);
+
+    let mut tgt_blocks: Vec<CfgWitnessTgtBlock> = Vec::new();
+    let mut origins: Vec<CfgBlockOrigin> = Vec::new();
+
+    // tBlk 0: Prologue (Origin::Inserted { src_anchor: 0, rank: 1 }).
+    let mut prologue_ops = Vec::new();
+    for &(cs_reg, slot_idx) in &saved_cs_slots {
+        prologue_ops.push(CfgWitnessTgtOp::Spill {
+            slot: slot_idx,
+            src: cs_reg,
+        });
+    }
+    for arg_idx in 0..source_cfg.arity {
+        let src_abi = CfgWitnessPhysReg::ABI_ARG_REGS[arg_idx as usize];
+        let dst_reg = vreg_to_reg[&arg_idx];
+        if dst_reg != src_abi {
+            prologue_ops.push(CfgWitnessTgtOp::MovReg {
+                dst: dst_reg,
+                src: src_abi,
+            });
+        }
+    }
+    tgt_blocks.push(CfgWitnessTgtBlock {
+        ops: prologue_ops,
+        term: CfgWitnessTgtTerm::Jmp {
+            target: from_tgt_id(0),
+        },
+    });
+    origins.push(CfgBlockOrigin::Inserted {
+        src_anchor: 0,
+        rank: 1,
+    });
+
+    // tBlk 1..=N: From(s) blocks.
+    for (s_idx_usize, s_blk) in source_cfg.blocks.iter().enumerate() {
+        let s_idx = s_idx_usize as u32;
+        let in_hoisted_body = hoisted_plan
+            .as_ref()
+            .is_some_and(|(_, _, _, _, body_set)| body_set.contains(&s_idx));
+        let reg_for_read = |v: u32| -> CfgWitnessPhysReg {
+            if let Some((hv, _, _, _, _)) = hoisted_plan.as_ref() {
+                if in_hoisted_body && v == *hv {
+                    return CfgWitnessPhysReg::R8;
+                }
+            }
+            vreg_to_reg[&v]
+        };
+        let mut ops = Vec::with_capacity(s_blk.ops.len());
+        for sop in &s_blk.ops {
+            match sop {
+                CfgWitnessSrcOp::Const { dst, imm } => {
+                    ops.push(CfgWitnessTgtOp::MovImm {
+                        dst: vreg_to_reg[dst],
+                        imm: *imm,
+                    });
+                }
+                CfgWitnessSrcOp::Copy { dst, src } => {
+                    ops.push(CfgWitnessTgtOp::MovReg {
+                        dst: vreg_to_reg[dst],
+                        src: reg_for_read(*src),
+                    });
+                }
+                CfgWitnessSrcOp::BinOp {
+                    bin_op,
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
+                    ops.push(CfgWitnessTgtOp::BinOp {
+                        bin_op: *bin_op,
+                        dst: vreg_to_reg[dst],
+                        lhs: reg_for_read(*lhs),
+                        rhs: reg_for_read(*rhs),
+                    });
+                }
+            }
+        }
+
+        let map_edge_target = |dst_src: u32| -> u32 {
+            if let Some((_, _, header, body_entry, body_set)) = hoisted_plan.as_ref() {
+                if dst_src == *header && !body_set.contains(&s_idx) && s_idx != *header {
+                    if let Some(pre_id) = preheader_tgt_id {
+                        return pre_id;
+                    }
+                }
+                if s_idx == *header && dst_src == *body_entry {
+                    if let Some(split_id) = split_reload_tgt_id {
+                        return split_id;
+                    }
+                }
+            }
+            from_tgt_id(dst_src)
+        };
+
+        let term = match &s_blk.term {
+            CfgWitnessSrcTerm::Jmp { target } => CfgWitnessTgtTerm::Jmp {
+                target: map_edge_target(*target),
+            },
+            CfgWitnessSrcTerm::Branch {
+                cmp,
+                lhs,
+                rhs,
+                then_blk,
+                else_blk,
+            } => CfgWitnessTgtTerm::Branch {
+                cmp: *cmp,
+                lhs: reg_for_read(*lhs),
+                rhs: reg_for_read(*rhs),
+                then_blk: map_edge_target(*then_blk),
+                else_blk: map_edge_target(*else_blk),
+            },
+            CfgWitnessSrcTerm::Ret { val } => {
+                let val_reg = reg_for_read(*val);
+                if val_reg != CfgWitnessPhysReg::Rax {
+                    ops.push(CfgWitnessTgtOp::MovReg {
+                        dst: CfgWitnessPhysReg::Rax,
+                        src: val_reg,
+                    });
+                }
+                for &(cs_reg, slot_idx) in &saved_cs_slots {
+                    ops.push(CfgWitnessTgtOp::Reload {
+                        dst: cs_reg,
+                        slot: slot_idx,
+                    });
+                }
+                CfgWitnessTgtTerm::Ret
+            }
+        };
+
+        tgt_blocks.push(CfgWitnessTgtBlock { ops, term });
+        origins.push(CfgBlockOrigin::From { src_block: s_idx });
+    }
+
+    // Optional hoisted-spill preheader + split-edge reload inserted blocks.
+    if let Some((hv, hoist_slot, header, body_entry, _)) = hoisted_plan {
+        tgt_blocks.push(CfgWitnessTgtBlock {
+            ops: vec![CfgWitnessTgtOp::Spill {
+                slot: hoist_slot,
+                src: vreg_to_reg[&hv],
+            }],
+            term: CfgWitnessTgtTerm::Jmp {
+                target: from_tgt_id(header),
+            },
+        });
+        origins.push(CfgBlockOrigin::Inserted {
+            src_anchor: header,
+            rank: 0,
+        });
+
+        tgt_blocks.push(CfgWitnessTgtBlock {
+            ops: vec![CfgWitnessTgtOp::Reload {
+                dst: CfgWitnessPhysReg::R8,
+                slot: hoist_slot,
+            }],
+            term: CfgWitnessTgtTerm::Jmp {
+                target: from_tgt_id(body_entry),
+            },
+        });
+        origins.push(CfgBlockOrigin::Inserted {
+            src_anchor: body_entry,
+            rank: 0,
+        });
+    }
+
+    let target_cfg = CfgWitnessTargetCfg {
+        entry: 0,
+        blocks: tgt_blocks,
+    };
+
+    // Bounded fixed-point dataflow intersection to derive exact per-block entry equations.
+    let mut init_env: BTreeMap<CfgWitnessLoc, CfgWitnessValRef> = BTreeMap::new();
+    for arg_idx in 0..source_cfg.arity {
+        init_env.insert(
+            CfgWitnessLoc::Reg {
+                reg: CfgWitnessPhysReg::ABI_ARG_REGS[arg_idx as usize],
+            },
+            CfgWitnessValRef::SrcVar { var: arg_idx },
+        );
+    }
+    for &cs in &CfgWitnessPhysReg::ALL_CALLEE_SAVED {
+        init_env.insert(
+            CfgWitnessLoc::Reg { reg: cs },
+            CfgWitnessValRef::SavedCs { reg: cs },
+        );
+    }
+
+    let n_tgt = target_cfg.blocks.len();
+    let mut entry_envs: Vec<Option<BTreeMap<CfgWitnessLoc, CfgWitnessValRef>>> = vec![None; n_tgt];
+    entry_envs[0] = Some(init_env);
+
+    const MAX_FIXPOINT_ROUNDS: usize = 64;
+    let mut converged = false;
+    for _round in 0..MAX_FIXPOINT_ROUNDS {
+        let mut changed = false;
+        for t_idx in 0..n_tgt {
+            let Some(ref cur_entry) = entry_envs[t_idx] else {
+                continue;
+            };
+            let exit_env = match origins[t_idx] {
+                CfgBlockOrigin::Inserted {
+                    src_anchor: _,
+                    rank: _,
+                } => step_abs_env_inserted(cur_entry, &target_cfg.blocks[t_idx].ops, peak_stack_bytes)?,
+                CfgBlockOrigin::From { src_block } => step_abs_env_from_src(
+                    cur_entry,
+                    &source_cfg.blocks[src_block as usize].ops,
+                    &target_cfg.blocks[t_idx].ops,
+                    peak_stack_bytes,
+                )?,
+            };
+            let succs: Vec<usize> = match target_cfg.blocks[t_idx].term {
+                CfgWitnessTgtTerm::Jmp { target } => vec![target as usize],
+                CfgWitnessTgtTerm::Branch {
+                    cmp: _,
+                    lhs: _,
+                    rhs: _,
+                    then_blk,
+                    else_blk,
+                } => vec![then_blk as usize, else_blk as usize],
+                CfgWitnessTgtTerm::Ret => Vec::new(),
+            };
+            for succ in succs {
+                match &mut entry_envs[succ] {
+                    None => {
+                        entry_envs[succ] = Some(exit_env.clone());
+                        changed = true;
+                    }
+                    Some(existing) => {
+                        let before_len = existing.len();
+                        existing.retain(|loc, val| exit_env.get(loc) == Some(val));
+                        if existing.len() != before_len {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err("E_CFG_WITNESS_FIXPOINT: equation inference did not converge within 64 rounds".to_string());
+    }
+
+    let mut block_entries = Vec::with_capacity(n_tgt);
+    for t_idx in 0..n_tgt {
+        let env = entry_envs[t_idx].as_ref().ok_or_else(|| {
+            format!("E_CFG_WITNESS_UNREACHABLE_BLOCK: target block tBlk {t_idx} unreachable from entry")
+        })?;
+        let entries: Vec<CfgWitnessLocEq> = env
+            .iter()
+            .map(|(&loc, &val)| CfgWitnessLocEq { loc, val })
+            .collect();
+        block_entries.push(CfgBlockEntryEquations {
+            target_block: t_idx as u32,
+            origin: origins[t_idx],
+            entries,
+        });
+    }
+
+    let witness_blake3 = compute_cfg_regalloc_witness_blake3(
+        &mir.name,
+        &mir.ssa_blake3,
+        &source_cfg,
+        &target_cfg,
+        &origins,
+        &block_entries,
+        peak_stack_bytes,
+    );
+
+    Ok(CfgRegAllocWitnessData {
+        schema: CFG_REGALLOC_WITNESS_SCHEMA,
+        compiler_trust_role: COMPILER_TRUST_ROLE_UNTRUSTED,
+        execution_admitted: false,
+        fn_name: mir.name.clone(),
+        ssa_blake3: mir.ssa_blake3.clone(),
+        source_cfg,
+        target_cfg,
+        origins,
+        block_entries,
+        peak_stack_bytes,
+        witness_blake3,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,5 +2867,520 @@ fn add_two(%a: i64, %b: i64) -> i64 {
         assert!(emitted.byte_len_non_increasing);
         assert!(emitted.step_bound_non_increasing);
         assert_eq!(emitted.rewrite_trace_blake3.len(), 64);
+    }
+
+    const SPLIT_LOOP_MIR_KERNEL: &str = r#"
+fn split_loop_mix(%n: i64, %seed: i64) -> i64 {
+  let mut %acc = 0
+  for %i in 0..%n {
+    %acc = i64.add %acc, %seed
+    %acc = i64.xor %acc, %i
+  }
+  ret %acc
+}
+"#;
+
+    fn render_lean_phys_reg(r: CfgWitnessPhysReg) -> &'static str {
+        match r {
+            CfgWitnessPhysReg::Rax => ".rax",
+            CfgWitnessPhysReg::Rcx => ".rcx",
+            CfgWitnessPhysReg::Rdx => ".rdx",
+            CfgWitnessPhysReg::Rbx => ".rbx",
+            CfgWitnessPhysReg::Rsi => ".rsi",
+            CfgWitnessPhysReg::Rdi => ".rdi",
+            CfgWitnessPhysReg::R8 => ".r8",
+            CfgWitnessPhysReg::R9 => ".r9",
+            CfgWitnessPhysReg::R10 => ".r10",
+            CfgWitnessPhysReg::R11 => ".r11",
+            CfgWitnessPhysReg::R12 => ".r12",
+            CfgWitnessPhysReg::R13 => ".r13",
+            CfgWitnessPhysReg::R14 => ".r14",
+            CfgWitnessPhysReg::R15 => ".r15",
+        }
+    }
+
+    fn render_lean_bin_op(op: CfgWitnessBinOp) -> &'static str {
+        match op {
+            CfgWitnessBinOp::Add => ".add",
+            CfgWitnessBinOp::Sub => ".sub",
+            CfgWitnessBinOp::Mul => ".mul",
+            CfgWitnessBinOp::BitAnd => ".bitAnd",
+            CfgWitnessBinOp::BitOr => ".bitOr",
+            CfgWitnessBinOp::BitXor => ".bitXor",
+            CfgWitnessBinOp::Shl => ".shl",
+            CfgWitnessBinOp::Shr => ".shr",
+        }
+    }
+
+    fn render_lean_cmp_op(op: CfgWitnessCmpOp) -> &'static str {
+        match op {
+            CfgWitnessCmpOp::Eq => ".eq",
+            CfgWitnessCmpOp::Ne => ".ne",
+            CfgWitnessCmpOp::Ult => ".ult",
+            CfgWitnessCmpOp::Ule => ".ule",
+        }
+    }
+
+    fn render_lean_loc(loc: CfgWitnessLoc) -> String {
+        match loc {
+            CfgWitnessLoc::Reg { reg } => format!(".reg {}", render_lean_phys_reg(reg)),
+            CfgWitnessLoc::Slot { idx } => format!(".slot {idx}"),
+        }
+    }
+
+    fn render_lean_val_ref(val: CfgWitnessValRef) -> String {
+        match val {
+            CfgWitnessValRef::SrcVar { var } => format!(".srcVar {var}"),
+            CfgWitnessValRef::SavedCs { reg } => format!(".savedCs {}", render_lean_phys_reg(reg)),
+            CfgWitnessValRef::ConstVal { imm } => format!(".constVal {imm}"),
+        }
+    }
+
+    fn render_lean_source_cfg(src: &CfgWitnessSourceCfg) -> String {
+        let mut blks = Vec::with_capacity(src.blocks.len());
+        for b in &src.blocks {
+            let ops: Vec<String> = b
+                .ops
+                .iter()
+                .map(|op| match op {
+                    CfgWitnessSrcOp::Const { dst, imm } => format!(".const {dst} {imm}"),
+                    CfgWitnessSrcOp::Copy { dst, src } => format!(".copy {dst} {src}"),
+                    CfgWitnessSrcOp::BinOp {
+                        bin_op,
+                        dst,
+                        lhs,
+                        rhs,
+                    } => format!(
+                        ".binOp {} {dst} {lhs} {rhs}",
+                        render_lean_bin_op(*bin_op)
+                    ),
+                })
+                .collect();
+            let term = match b.term {
+                CfgWitnessSrcTerm::Jmp { target } => format!(".jmp {target}"),
+                CfgWitnessSrcTerm::Branch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_blk,
+                    else_blk,
+                } => format!(
+                    ".branch {} {lhs} {rhs} {then_blk} {else_blk}",
+                    render_lean_cmp_op(cmp)
+                ),
+                CfgWitnessSrcTerm::Ret { val } => format!(".ret {val}"),
+            };
+            blks.push(format!("{{ ops := [{}], term := {term} }}", ops.join(", ")));
+        }
+        format!(
+            "{{ arity := {}, entry := {}, blocks := [{}] }}",
+            src.arity,
+            src.entry,
+            blks.join(", ")
+        )
+    }
+
+    fn render_lean_target_cfg(tgt: &CfgWitnessTargetCfg) -> String {
+        let mut blks = Vec::with_capacity(tgt.blocks.len());
+        for b in &tgt.blocks {
+            let ops: Vec<String> = b
+                .ops
+                .iter()
+                .map(|op| match op {
+                    CfgWitnessTgtOp::MovReg { dst, src } => format!(
+                        ".movReg {} {}",
+                        render_lean_phys_reg(*dst),
+                        render_lean_phys_reg(*src)
+                    ),
+                    CfgWitnessTgtOp::MovImm { dst, imm } => {
+                        format!(".movImm {} {imm}", render_lean_phys_reg(*dst))
+                    }
+                    CfgWitnessTgtOp::Spill { slot, src } => {
+                        format!(".spill {slot} {}", render_lean_phys_reg(*src))
+                    }
+                    CfgWitnessTgtOp::Reload { dst, slot } => {
+                        format!(".reload {} {slot}", render_lean_phys_reg(*dst))
+                    }
+                    CfgWitnessTgtOp::BinOp {
+                        bin_op,
+                        dst,
+                        lhs,
+                        rhs,
+                    } => format!(
+                        ".binOp {} {} {} {}",
+                        render_lean_bin_op(*bin_op),
+                        render_lean_phys_reg(*dst),
+                        render_lean_phys_reg(*lhs),
+                        render_lean_phys_reg(*rhs)
+                    ),
+                })
+                .collect();
+            let term = match b.term {
+                CfgWitnessTgtTerm::Jmp { target } => format!(".jmp {target}"),
+                CfgWitnessTgtTerm::Branch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_blk,
+                    else_blk,
+                } => format!(
+                    ".branch {} {} {} {then_blk} {else_blk}",
+                    render_lean_cmp_op(cmp),
+                    render_lean_phys_reg(lhs),
+                    render_lean_phys_reg(rhs)
+                ),
+                CfgWitnessTgtTerm::Ret => ".ret".to_string(),
+            };
+            blks.push(format!("{{ ops := [{}], term := {term} }}", ops.join(", ")));
+        }
+        format!("{{ entry := {}, blocks := [{}] }}", tgt.entry, blks.join(", "))
+    }
+
+    fn render_lean_reshape_witness(origins: &[CfgBlockOrigin]) -> String {
+        let items: Vec<String> = origins
+            .iter()
+            .map(|o| match o {
+                CfgBlockOrigin::From { src_block } => format!(".fromSrc {src_block}"),
+                CfgBlockOrigin::Inserted { src_anchor, rank } => {
+                    format!(".inserted {src_anchor} {rank}")
+                }
+            })
+            .collect();
+        format!("{{ origins := [{}] }}", items.join(", "))
+    }
+
+    fn render_lean_regalloc_witness(
+        entries: &[CfgBlockEntryEquations],
+        peak_stack_bytes: u32,
+    ) -> String {
+        let blks: Vec<String> = entries
+            .iter()
+            .map(|be| {
+                let eqs: Vec<String> = be
+                    .entries
+                    .iter()
+                    .map(|eq| {
+                        format!(
+                            "{{ loc := {}, val := {} }}",
+                            render_lean_loc(eq.loc),
+                            render_lean_val_ref(eq.val)
+                        )
+                    })
+                    .collect();
+                format!("[{}]", eqs.join(", "))
+            })
+            .collect();
+        format!(
+            "{{ peakStackBytes := {peak_stack_bytes}, blockEntries := [{}] }}",
+            blks.join(", ")
+        )
+    }
+
+    fn resolve_pinned_lean_bin_for_test(repo_root: &std::path::Path) -> std::path::PathBuf {
+        if let Ok(env_bin) = std::env::var("NOBLE_LEAN") {
+            let p = std::path::PathBuf::from(env_bin);
+            if p.is_file() {
+                return p;
+            }
+        }
+        let pins_path = repo_root.join("pins/verifier-toolchain.json");
+        let pins_raw = std::fs::read_to_string(&pins_path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", pins_path.display()));
+        let pins_json: serde_json::Value = serde_json::from_str(&pins_raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pins_path.display()));
+        let bin_str = pins_json
+            .get("default_lean_bin")
+            .and_then(|v| v.as_str())
+            .expect("pins/verifier-toolchain.json missing default_lean_bin");
+        std::path::PathBuf::from(bin_str)
+    }
+
+    #[test]
+    fn cfg_regalloc_witness_data_only_emission_from_split_loop_mir() {
+        let empty_callees = noble_ssa::nssa_call_ir::CalleeRegistry::with_builtin_proved_kernels();
+        let prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(
+            SPLIT_LOOP_MIR_KERNEL,
+            &empty_callees,
+        )
+            .unwrap_or_else(|e| panic!("parse failed: {}", e.message));
+        let mir = MirFunc::from_store_world_program(&prog).expect("MIR lowering must succeed");
+        let seed_vreg = VReg(1);
+        let witness = emit_cfg_regalloc_witness_from_mir(&mir, Some(seed_vreg))
+            .expect("data-only CFG+RegAlloc witness emission must succeed");
+
+        assert_eq!(witness.schema, CFG_REGALLOC_WITNESS_SCHEMA);
+        assert_eq!(witness.compiler_trust_role, COMPILER_TRUST_ROLE_UNTRUSTED);
+        assert!(!witness.execution_admitted);
+        assert_eq!(witness.fn_name, "split_loop_mix");
+        assert_eq!(witness.witness_blake3.len(), 64);
+        assert_eq!(witness.origins.len(), witness.target_cfg.blocks.len());
+        assert_eq!(witness.block_entries.len(), witness.target_cfg.blocks.len());
+
+        let inserted_count = witness
+            .origins
+            .iter()
+            .filter(|o| matches!(o, CfgBlockOrigin::Inserted { .. }))
+            .count();
+        let from_count = witness
+            .origins
+            .iter()
+            .filter(|o| matches!(o, CfgBlockOrigin::From { .. }))
+            .count();
+        assert_eq!(
+            inserted_count, 3,
+            "expected 3 Inserted blocks (prologue + hoisted-spill preheader + split-edge reload)"
+        );
+        assert_eq!(from_count, witness.source_cfg.blocks.len());
+        assert!(
+            witness.peak_stack_bytes >= 16 && witness.peak_stack_bytes % 8 == 0,
+            "peak_stack_bytes must cover callee-saved slots + hoisted spill slot"
+        );
+
+        // Determinism check: identical emission produces byte-identical BLAKE3 digest.
+        let witness2 = emit_cfg_regalloc_witness_from_mir(&mir, Some(seed_vreg))
+            .expect("second emission must succeed");
+        assert_eq!(witness, witness2);
+
+        // Data-only check: serialized JSON contains zero Lean proof syntax/tactics.
+        let rendered_json = serde_json::to_string(&witness).expect("JSON serialize");
+        for forbidden in ["theorem ", "by decide", "sorry", "Lean.", "validate_cfg_regalloc_sound"] {
+            assert!(
+                !rendered_json.contains(forbidden),
+                "data-only witness JSON must not contain `{forbidden}`"
+            );
+        }
+
+        // Fail-closed negative check: hoisting a loop-mutated vreg (`%acc` = `mir.ret_vreg`) MUST fail.
+        let mutated_err = emit_cfg_regalloc_witness_from_mir(&mir, Some(mir.ret_vreg))
+            .expect_err("hoisting mutated loop variable must fail closed");
+        assert!(
+            mutated_err.contains("E_CFG_WITNESS_HOIST_MUTATED"),
+            "unexpected error: {mutated_err}"
+        );
+    }
+
+    #[test]
+    fn cfg_regalloc_witness_live_lean_435_positive_and_tamper_fail_closed() {
+        let empty_callees = noble_ssa::nssa_call_ir::CalleeRegistry::with_builtin_proved_kernels();
+        let prog = noble_ssa::nssa_store_world_ir::parse_store_world_ssa(
+            SPLIT_LOOP_MIR_KERNEL,
+            &empty_callees,
+        )
+            .unwrap_or_else(|e| panic!("parse failed: {}", e.message));
+        let mir = MirFunc::from_store_world_program(&prog).expect("MIR lowering must succeed");
+        let witness = emit_cfg_regalloc_witness_from_mir(&mir, Some(VReg(1)))
+            .expect("split-loop witness emission must succeed");
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root from CARGO_MANIFEST_DIR");
+        let lean_bin = resolve_pinned_lean_bin_for_test(repo_root);
+        assert!(
+            lean_bin.is_file(),
+            "pinned Lean 4.35 binary missing at {}",
+            lean_bin.display()
+        );
+
+        let proofs_dir = repo_root.join("verification/gpu-lower/proofs");
+        let validator_lean = proofs_dir.join("NobleCfgRegAllocValid.lean");
+        assert!(
+            validator_lean.is_file(),
+            "validator Lean module missing at {}",
+            validator_lean.display()
+        );
+
+        let unique_tag = format!(
+            "noble-cfg-ra-live-lean-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_dir = std::env::temp_dir().join(unique_tag);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let test_result = (|| -> Result<(), String> {
+            // 1. Compile NobleCfgRegAllocValid.lean into tmp_dir (NEVER inside proofs_dir!).
+            let olean_out = tmp_dir.join("NobleCfgRegAllocValid.olean");
+            let compile_out = std::process::Command::new(&lean_bin)
+                .arg("-o")
+                .arg(&olean_out)
+                .arg("-R")
+                .arg(&proofs_dir)
+                .arg(&validator_lean)
+                .env("LEAN_PATH", &tmp_dir)
+                .output()
+                .map_err(|e| format!("failed spawning lean compile: {e}"))?;
+            if !compile_out.status.success() {
+                return Err(format!(
+                    "Lean compile of NobleCfgRegAllocValid failed:\n{}{}",
+                    String::from_utf8_lossy(&compile_out.stdout),
+                    String::from_utf8_lossy(&compile_out.stderr)
+                ));
+            }
+
+            // Locate the preheader (spill), split-edge (reload), and exit (ret) blocks.
+            let preheader_idx = witness
+                .target_cfg
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(idx, b)| {
+                    *idx > 0
+                        && matches!(witness.origins[*idx], CfgBlockOrigin::Inserted { .. })
+                        && b.ops
+                            .iter()
+                            .any(|op| matches!(op, CfgWitnessTgtOp::Spill { .. }))
+                })
+                .map(|(i, _)| i)
+                .ok_or_else(|| "missing hoisted-spill preheader block".to_string())?;
+            let split_reload_idx = witness
+                .target_cfg
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(idx, b)| {
+                    *idx > 0
+                        && matches!(witness.origins[*idx], CfgBlockOrigin::Inserted { .. })
+                        && b.ops
+                            .iter()
+                            .any(|op| matches!(op, CfgWitnessTgtOp::Reload { .. }))
+                })
+                .map(|(i, _)| i)
+                .ok_or_else(|| "missing split-edge reload block".to_string())?;
+            let ret_idx = witness
+                .target_cfg
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(_, b)| matches!(b.term, CfgWitnessTgtTerm::Ret))
+                .map(|(i, _)| i)
+                .ok_or_else(|| "missing returning target block".to_string())?;
+
+            // Build 5 tampered witnesses from the real emitted witness.
+            // Tamper 1: forged entry equation at block 0 (`rax = srcVar 0`).
+            let mut forged_entries = witness.block_entries.clone();
+            forged_entries[0].entries.push(CfgWitnessLocEq {
+                loc: CfgWitnessLoc::Reg {
+                    reg: CfgWitnessPhysReg::Rax,
+                },
+                val: CfgWitnessValRef::SrcVar { var: 0 },
+            });
+
+            // Tamper 2: clobber live loop register (`rbx`) across the split-edge block.
+            let mut clobbered_split_tgt = witness.target_cfg.clone();
+            clobbered_split_tgt.blocks[split_reload_idx]
+                .ops
+                .push(CfgWitnessTgtOp::MovImm {
+                    dst: CfgWitnessPhysReg::Rbx,
+                    imm: 0xdead_beef,
+                });
+
+            // Tamper 3: remove hoisted spill in preheader -> uninitialized stack reload from arbitrary stackMem0.
+            let mut uninit_spill_tgt = witness.target_cfg.clone();
+            uninit_spill_tgt.blocks[preheader_idx].ops.clear();
+
+            // Tamper 4: shrink peak_stack_bytes by 8 so the highest spill slot exceeds peak_stack_bytes.
+            let shrunk_peak = witness.peak_stack_bytes.saturating_sub(8);
+
+            // Tamper 5: drop callee-saved reloads in the returning block.
+            let mut clobbered_cs_tgt = witness.target_cfg.clone();
+            clobbered_cs_tgt.blocks[ret_idx]
+                .ops
+                .retain(|op| !matches!(op, CfgWitnessTgtOp::Reload { .. }));
+
+            let harness_src = format!(
+                r#"import NobleCfgRegAllocValid
+open NobleCfgRegAllocValid
+
+def emittedSrc : SourceCfg := {src_cfg}
+def emittedTgt : TargetCfg := {tgt_cfg}
+def emittedCfgW : CfgReshapeWitness := {cfg_w}
+def emittedRaW : RegAllocEntriesWitness := {ra_w}
+
+theorem live_emitted_split_loop_valid :
+    validateCfgRegAlloc emittedSrc emittedTgt emittedCfgW emittedRaW = true := by
+  decide
+
+theorem live_emitted_split_loop_sound
+    (args : Nat → UInt64) (initRegs : CfgPhysReg → UInt64) (stackMem0 : CfgMem)
+    (hArgs : initArgsMatch emittedSrc.arity args initRegs)
+    (srcFuel : Nat) (retVal : UInt64)
+    (hSrc : execSourceCfg emittedSrc args srcFuel = some retVal) :
+    ∃ tgtFuel res,
+      execTargetCfg emittedTgt initRegs stackMem0 tgtFuel = some res ∧
+      res.retVal = retVal ∧
+      calleeSavedPreserved initRegs res.finalRegs ∧
+      res.maxStackBytes ≤ {peak_stack} :=
+  validate_cfg_regalloc_sound emittedSrc emittedTgt emittedCfgW emittedRaW
+    live_emitted_split_loop_valid args initRegs stackMem0 hArgs srcFuel retVal hSrc
+
+def tamperedForgedRaW : RegAllocEntriesWitness := {forged_ra_w}
+theorem live_tamper1_forged_entry_rejected :
+    validateCfgRegAlloc emittedSrc emittedTgt emittedCfgW tamperedForgedRaW = false := by
+  decide
+
+def tamperedClobberSplitTgt : TargetCfg := {clobber_split_tgt}
+theorem live_tamper2_clobber_split_rejected :
+    validateCfgRegAlloc emittedSrc tamperedClobberSplitTgt emittedCfgW emittedRaW = false := by
+  decide
+
+def tamperedUninitSpillTgt : TargetCfg := {uninit_spill_tgt}
+theorem live_tamper3_uninit_stack_reload_rejected :
+    validateCfgRegAlloc emittedSrc tamperedUninitSpillTgt emittedCfgW emittedRaW = false := by
+  decide
+
+def tamperedShrunkPeakRaW : RegAllocEntriesWitness := {shrunk_ra_w}
+theorem live_tamper4_exceeded_peak_stack_rejected :
+    validateCfgRegAlloc emittedSrc emittedTgt emittedCfgW tamperedShrunkPeakRaW = false := by
+  decide
+
+def tamperedClobberCsTgt : TargetCfg := {clobber_cs_tgt}
+theorem live_tamper5_callee_saved_clobber_rejected :
+    validateCfgRegAlloc emittedSrc tamperedClobberCsTgt emittedCfgW emittedRaW = false := by
+  decide
+"#,
+                src_cfg = render_lean_source_cfg(&witness.source_cfg),
+                tgt_cfg = render_lean_target_cfg(&witness.target_cfg),
+                cfg_w = render_lean_reshape_witness(&witness.origins),
+                ra_w = render_lean_regalloc_witness(
+                    &witness.block_entries,
+                    witness.peak_stack_bytes
+                ),
+                peak_stack = witness.peak_stack_bytes,
+                forged_ra_w = render_lean_regalloc_witness(
+                    &forged_entries,
+                    witness.peak_stack_bytes
+                ),
+                clobber_split_tgt = render_lean_target_cfg(&clobbered_split_tgt),
+                uninit_spill_tgt = render_lean_target_cfg(&uninit_spill_tgt),
+                shrunk_ra_w = render_lean_regalloc_witness(&witness.block_entries, shrunk_peak),
+                clobber_cs_tgt = render_lean_target_cfg(&clobbered_cs_tgt),
+            );
+
+            let harness_path = tmp_dir.join("CheckEmittedSplitLoop.lean");
+            std::fs::write(&harness_path, harness_src)
+                .map_err(|e| format!("failed writing harness: {e}"))?;
+
+            let check_out = std::process::Command::new(&lean_bin)
+                .arg(&harness_path)
+                .env("LEAN_PATH", &tmp_dir)
+                .output()
+                .map_err(|e| format!("failed spawning lean check: {e}"))?;
+            if !check_out.status.success() {
+                return Err(format!(
+                    "Live Lean 4.35 check of emitted split-loop witness failed:\n{}{}",
+                    String::from_utf8_lossy(&check_out.stdout),
+                    String::from_utf8_lossy(&check_out.stderr)
+                ));
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        test_result.expect("live Lean 4.35 split-loop witness integration test must pass");
     }
 }

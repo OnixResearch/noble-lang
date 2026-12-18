@@ -53,6 +53,11 @@ pub const CORE_TYPE_OWNERS: &[(&str, &str)] = &[
     ("RetContInv", "NobleRegionBridge.lean"),
     ("FaultInv", "NobleRegionBridge.lean"),
     ("ResourceAccInv", "NobleRegionBridge.lean"),
+    // Leap #1 / D2 equation-based CFG & RegAlloc witness validator contract types
+    ("SourceCfg", "NobleCfgRegAllocValid.lean"),
+    ("TargetCfg", "NobleCfgRegAllocValid.lean"),
+    ("CfgReshapeWitness", "NobleCfgRegAllocValid.lean"),
+    ("RegAllocEntriesWitness", "NobleCfgRegAllocValid.lean"),
 ];
 
 /// Frozen historical multi-file core types (one-way downward ratchet: zero new files permitted).
@@ -134,6 +139,7 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleFastVcSound.lean",
     "NobleNativeRefineExt3.lean",
     "NobleZkAirSem.lean",
+    "NobleCfgRegAllocValid.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
