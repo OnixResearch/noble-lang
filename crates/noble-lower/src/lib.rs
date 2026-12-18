@@ -67,3 +67,4 @@ pub use noble_ssa::{
 pub mod nssa_fast_codegen;
 pub mod adler32_avx512;
 pub mod blake3_superopt_x86;
+pub mod levenshtein_superopt;
