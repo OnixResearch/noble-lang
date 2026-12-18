@@ -38,6 +38,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -151,6 +152,7 @@ __asm__(
     "  retq\n"
     ".size call_kernel_checked, .-call_kernel_checked\n"
     ".section .note.GNU-stack,\"\",@progbits\n"
+    ".previous\n"
 );
 
 /* -------------------------------------------------------------------------
@@ -591,20 +593,377 @@ static void ref_blake3_compress(const uint8_t ctx[48], const uint8_t block[64], 
 }
 
 /* -------------------------------------------------------------------------
- * Global Counters & Signal Handler
+ * Global Counters, CPUID/Microcode Audit, AVX-512VL Masked-EVEX PROT_NONE
+ * Fuzzing & Signal Handler
  * ------------------------------------------------------------------------- */
 static volatile sig_atomic_t g_sigsegv_count = 0;
+static volatile sig_atomic_t g_expect_guard_sigsegv = 0;
+static sigjmp_buf g_guard_jmp;
 static uint64_t g_total_calls = 0;
 static uint64_t g_mismatches = 0;
 static uint64_t g_callee_clobbers = 0;
 static uint64_t g_canary_violations = 0;
 
 static void crash_handler(int sig) {
+    if (sig == SIGSEGV && g_expect_guard_sigsegv) {
+        g_expect_guard_sigsegv = 0;
+        siglongjmp(g_guard_jmp, 1);
+    }
     g_sigsegv_count++;
     const char msg[] = "FATAL: unexpected signal during PROT_NONE fuzzing\n";
     ssize_t unused = write(STDERR_FILENO, msg, sizeof(msg) - 1);
     (void)unused;
     _exit(128 + sig);
+}
+
+static void cpuid_query(
+    uint32_t leaf, uint32_t subleaf,
+    uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx
+) {
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    __asm__ __volatile__(
+        "cpuid"
+        : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+        : "a"(leaf), "c"(subleaf)
+    );
+    *eax = a; *ebx = b; *ecx = c; *edx = d;
+}
+
+static uint64_t xgetbv_query(uint32_t xcr) {
+    uint32_t eax = 0, edx = 0;
+    __asm__ __volatile__(
+        ".byte 0x0f, 0x01, 0xd0" /* xgetbv */
+        : "=a"(eax), "=d"(edx)
+        : "c"(xcr)
+    );
+    return ((uint64_t)edx << 32) | (uint64_t)eax;
+}
+
+typedef struct {
+    char vendor[16];
+    uint32_t family;
+    uint32_t model;
+    uint32_t stepping;
+    int is_amd_zen5;
+    int has_avx512f;
+    int has_avx512vl;
+    int has_os_avx512;
+    int has_pku;
+    int has_ospke;
+    int cpuid_80000021_eax_bit4_invlpgb_fix;
+    char microcode_status[32];
+    char microcode_raw[32];
+} CpuMicrocodeAudit;
+
+static void probe_cpu_and_microcode(CpuMicrocodeAudit *out) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->microcode_status, sizeof(out->microcode_status), "%s", "masked_or_unknown");
+    snprintf(out->microcode_raw, sizeof(out->microcode_raw), "%s", "masked/unknown");
+
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    cpuid_query(0, 0, &a, &b, &c, &d);
+    uint32_t max_leaf = a;
+    memcpy(out->vendor + 0, &b, 4);
+    memcpy(out->vendor + 4, &d, 4);
+    memcpy(out->vendor + 8, &c, 4);
+    out->vendor[12] = '\0';
+
+    if (max_leaf >= 1) {
+        cpuid_query(1, 0, &a, &b, &c, &d);
+        uint32_t base_family = (a >> 8) & 0xFu;
+        uint32_t ext_family  = (a >> 20) & 0xFFu;
+        uint32_t base_model  = (a >> 4) & 0xFu;
+        uint32_t ext_model   = (a >> 16) & 0xFu;
+        out->stepping = a & 0xFu;
+        out->family = (base_family == 0xFu) ? (base_family + ext_family) : base_family;
+        out->model  = (base_family == 0x6u || base_family == 0xFu)
+                      ? ((ext_model << 4) | base_model) : base_model;
+        int has_osxsave = (int)((c >> 27) & 1u);
+        if (has_osxsave) {
+            uint64_t xcr0 = xgetbv_query(0);
+            /* XCR0 bits 1(SSE), 2(AVX), 5(opmask), 6(ZMM_Hi256), 7(Hi16_ZMM) = 0xE6 */
+            out->has_os_avx512 = ((xcr0 & 0xE6ULL) == 0xE6ULL) ? 1 : 0;
+        }
+    }
+
+    if (max_leaf >= 7) {
+        cpuid_query(7, 0, &a, &b, &c, &d);
+        out->has_avx512f  = (int)((b >> 16) & 1u);
+        out->has_avx512vl = (int)((b >> 31) & 1u);
+        out->has_pku      = (int)((c >> 3) & 1u);
+        out->has_ospke    = (int)((c >> 4) & 1u);
+    }
+
+    cpuid_query(0x80000000u, 0, &a, &b, &c, &d);
+    if (a >= 0x80000021u) {
+        cpuid_query(0x80000021u, 0, &a, &b, &c, &d);
+        out->cpuid_80000021_eax_bit4_invlpgb_fix = (int)((a >> 4) & 1u);
+    }
+
+    out->is_amd_zen5 = (strcmp(out->vendor, "AuthenticAMD") == 0 && out->family == 0x1Au) ? 1 : 0;
+
+    /* Read /proc/cpuinfo microcode level with honest masked/unknown fallback */
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f != NULL) {
+        char line[256];
+        while (fgets(line, sizeof(line), f) != NULL) {
+            if (strncmp(line, "microcode", 9) == 0) {
+                const char *colon = strchr(line, ':');
+                if (colon != NULL) {
+                    const char *p = colon + 1;
+                    while (*p == ' ' || *p == '\t') p++;
+                    char tok[32];
+                    size_t n = 0;
+                    while (*p != '\0' && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t' &&
+                           n + 1 < sizeof(tok)) {
+                        if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+                            (*p >= 'A' && *p <= 'F') || *p == 'x' || *p == 'X') {
+                            tok[n++] = *p;
+                        }
+                        p++;
+                    }
+                    tok[n] = '\0';
+                    if (n > 0) {
+                        uint64_t parsed = strtoull(tok, NULL, 0);
+                        if (parsed != 0ULL) {
+                            snprintf(out->microcode_status, sizeof(out->microcode_status), "%s", "observed");
+                            snprintf(out->microcode_raw, sizeof(out->microcode_raw), "%s", tok);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
+}
+
+typedef void (*evex_mask_fn)(const uint8_t *src_rdi, uint8_t *dst_rsi, uint32_t mask_edx);
+
+typedef struct {
+    int supported;
+    const char *skipped_reason;
+    uint64_t checks;
+    uint64_t mismatches;
+    uint64_t canary_violations;
+    uint64_t guard_fault_neg_controls_passed;
+} EvexMaskedProtNoneResult;
+
+static evex_mask_fn make_wx_evex_stub(const uint8_t *code, size_t len, size_t *out_pg) {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) { perror("sysconf"); exit(2); }
+    size_t pg = (size_t)ps;
+    uint8_t *buf = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) { perror("mmap evex stub"); exit(2); }
+    memcpy(buf, code, len);
+    if (mprotect(buf, pg, PROT_READ | PROT_EXEC) != 0) { perror("mprotect evex stub"); exit(2); }
+    *out_pg = pg;
+    return (evex_mask_fn)(void *)buf;
+}
+
+/*
+ * AVX-512VL Masked Load/Store PROT_NONE Guard-Page Boundary Suite (Zen 4/5 Quirk):
+ * Exercises EVEX 128-bit and 256-bit vmovdqu32 masked loads ({k1}{z}) and masked
+ * stores ({k1}) positioned so unselected (masked-off) lanes overhang directly into
+ * BOTH the lower and upper PROT_NONE guard pages. Also runs two sigsetjmp negative
+ * controls enabling an active lane inside the PROT_NONE guard page to prove the
+ * hardware guard pages genuinely trap SIGSEGV.
+ */
+static EvexMaskedProtNoneResult run_avx512vl_masked_evex_prot_none_fuzz(
+    const CpuMicrocodeAudit *cpu
+) {
+    EvexMaskedProtNoneResult res;
+    memset(&res, 0, sizeof(res));
+
+    if (!cpu->has_avx512f || !cpu->has_avx512vl || !cpu->has_os_avx512) {
+        res.supported = 0;
+        res.skipped_reason = "cpuid_avx512f_avx512vl_or_xcr0_unavailable";
+        return res;
+    }
+    res.supported = 1;
+    res.skipped_reason = "none";
+
+    /* Verified via llvm-mc --triple=x86_64-unknown-linux-gnu --show-encoding:
+     *   kmovw k1, edx                         : c5 f8 92 ca
+     *   vmovdqu32 ymm0 {k1}{z}, [rdi]         : 62 f1 7e a9 6f 07
+     *   vmovdqu32 [rsi], ymm0                 : 62 f1 7e 28 7f 06
+     *   vmovdqu32 ymm0, [rdi]                 : 62 f1 7e 28 6f 07
+     *   vmovdqu32 [rsi] {k1}, ymm0            : 62 f1 7e 29 7f 06
+     *   vmovdqu32 xmm0 {k1}{z}, [rdi]         : 62 f1 7e 89 6f 07
+     *   vmovdqu32 [rsi], xmm0                 : 62 f1 7e 08 7f 06
+     *   vmovdqu32 xmm0, [rdi]                 : 62 f1 7e 08 6f 07
+     *   vmovdqu32 [rsi] {k1}, xmm0            : 62 f1 7e 09 7f 06
+     *   vzeroupper; ret                       : c5 f8 77 c3 */
+    static const uint8_t code_ld256[] = {
+        0xc5, 0xf8, 0x92, 0xca,
+        0x62, 0xf1, 0x7e, 0xa9, 0x6f, 0x07,
+        0x62, 0xf1, 0x7e, 0x28, 0x7f, 0x06,
+        0xc5, 0xf8, 0x77, 0xc3
+    };
+    static const uint8_t code_st256[] = {
+        0xc5, 0xf8, 0x92, 0xca,
+        0x62, 0xf1, 0x7e, 0x28, 0x6f, 0x07,
+        0x62, 0xf1, 0x7e, 0x29, 0x7f, 0x06,
+        0xc5, 0xf8, 0x77, 0xc3
+    };
+    static const uint8_t code_ld128[] = {
+        0xc5, 0xf8, 0x92, 0xca,
+        0x62, 0xf1, 0x7e, 0x89, 0x6f, 0x07,
+        0x62, 0xf1, 0x7e, 0x08, 0x7f, 0x06,
+        0xc5, 0xf8, 0x77, 0xc3
+    };
+    static const uint8_t code_st128[] = {
+        0xc5, 0xf8, 0x92, 0xca,
+        0x62, 0xf1, 0x7e, 0x08, 0x6f, 0x07,
+        0x62, 0xf1, 0x7e, 0x09, 0x7f, 0x06,
+        0xc5, 0xf8, 0x77, 0xc3
+    };
+
+    size_t pg = 0;
+    evex_mask_fn fn_ld256 = make_wx_evex_stub(code_ld256, sizeof(code_ld256), &pg);
+    evex_mask_fn fn_st256 = make_wx_evex_stub(code_st256, sizeof(code_st256), &pg);
+    evex_mask_fn fn_ld128 = make_wx_evex_stub(code_ld128, sizeof(code_ld128), &pg);
+    evex_mask_fn fn_st128 = make_wx_evex_stub(code_st128, sizeof(code_st128), &pg);
+
+    GuardedRegion reg = guarded_alloc(4096);
+    uint8_t *payload = reg.raw + reg.page_size;
+    uint8_t *payload_end = payload + reg.payload_size;
+
+    /* 256-bit (8 lanes x 4 B) & 128-bit (4 lanes x 4 B) across upper & lower PROT_NONE edges */
+    for (int width_idx = 0; width_idx < 2; width_idx++) {
+        int lanes = (width_idx == 0) ? 8 : 4;
+        evex_mask_fn fn_ld = (width_idx == 0) ? fn_ld256 : fn_ld128;
+        evex_mask_fn fn_st = (width_idx == 0) ? fn_st256 : fn_st128;
+
+        for (int round = 0; round < 32; round++) {
+            for (int k = 0; k <= lanes; k++) {
+                /* A. Upper-edge PROT_NONE overhang:
+                 *    ptr = payload_end - k*4 -> lanes [0..k-1] in RW, lanes [k..lanes-1] in PROT_NONE */
+                uint32_t avail_hi = (k == 0) ? 0u : ((1u << (unsigned)k) - 1u);
+                uint32_t mask_hi = avail_hi & (uint32_t)((round == 0) ? 0xFFu : rng_u64());
+                uint8_t *ptr_hi = payload_end - (size_t)k * 4u;
+
+                /* Masked Load {k1}{z} overhanging UPPER PROT_NONE guard page */
+                memset(payload, 0x5A, reg.payload_size);
+                uint32_t src_words[8];
+                memset(src_words, 0, sizeof(src_words));
+                for (int l = 0; l < k; l++) {
+                    src_words[l] = (uint32_t)rng_u64();
+                    store_u32_le(ptr_hi + (size_t)l * 4u, src_words[l]);
+                }
+                uint32_t dst_words[8];
+                memset(dst_words, 0xCC, sizeof(dst_words));
+                fn_ld(ptr_hi, (uint8_t *)dst_words, mask_hi);
+                res.checks++;
+                for (int l = 0; l < lanes; l++) {
+                    uint32_t exp = ((mask_hi >> (unsigned)l) & 1u) ? src_words[l] : 0u;
+                    if (dst_words[l] != exp) { res.mismatches++; break; }
+                }
+                if (!guarded_check_canaries(&reg, ptr_hi, (size_t)k * 4u)) {
+                    res.canary_violations++;
+                }
+
+                /* Masked Store {k1} overhanging UPPER PROT_NONE guard page */
+                memset(payload, 0x5A, reg.payload_size);
+                uint32_t init_words[8], write_words[8];
+                memset(init_words, 0, sizeof(init_words));
+                for (int l = 0; l < lanes; l++) write_words[l] = (uint32_t)rng_u64();
+                for (int l = 0; l < k; l++) {
+                    init_words[l] = (uint32_t)rng_u64();
+                    store_u32_le(ptr_hi + (size_t)l * 4u, init_words[l]);
+                }
+                fn_st((const uint8_t *)write_words, ptr_hi, mask_hi);
+                res.checks++;
+                for (int l = 0; l < k; l++) {
+                    uint32_t exp = ((mask_hi >> (unsigned)l) & 1u) ? write_words[l] : init_words[l];
+                    if (load_u32_le(ptr_hi + (size_t)l * 4u) != exp) { res.mismatches++; break; }
+                }
+                if (!guarded_check_canaries(&reg, ptr_hi, (size_t)k * 4u)) {
+                    res.canary_violations++;
+                }
+
+                /* B. Lower-edge PROT_NONE overhang:
+                 *    ptr = payload - (lanes - k)*4 -> lanes [0..lanes-k-1] in PROT_NONE,
+                 *    lanes [lanes-k..lanes-1] in RW starting at `payload`. */
+                int skip = lanes - k;
+                uint32_t avail_lo = (k == 0) ? 0u : (((1u << (unsigned)k) - 1u) << (unsigned)skip);
+                uint32_t mask_lo = avail_lo & (uint32_t)((round == 0) ? 0xFFu : rng_u64());
+                uint8_t *ptr_lo = payload - (size_t)skip * 4u;
+
+                /* Masked Load {k1}{z} overhanging LOWER PROT_NONE guard page */
+                memset(payload, 0x5A, reg.payload_size);
+                memset(src_words, 0, sizeof(src_words));
+                for (int l = skip; l < lanes; l++) {
+                    src_words[l] = (uint32_t)rng_u64();
+                    store_u32_le(payload + (size_t)(l - skip) * 4u, src_words[l]);
+                }
+                memset(dst_words, 0xCC, sizeof(dst_words));
+                fn_ld(ptr_lo, (uint8_t *)dst_words, mask_lo);
+                res.checks++;
+                for (int l = 0; l < lanes; l++) {
+                    uint32_t exp = ((mask_lo >> (unsigned)l) & 1u) ? src_words[l] : 0u;
+                    if (dst_words[l] != exp) { res.mismatches++; break; }
+                }
+                if (!guarded_check_canaries(&reg, payload, (size_t)k * 4u)) {
+                    res.canary_violations++;
+                }
+
+                /* Masked Store {k1} overhanging LOWER PROT_NONE guard page */
+                memset(payload, 0x5A, reg.payload_size);
+                memset(init_words, 0, sizeof(init_words));
+                for (int l = 0; l < lanes; l++) write_words[l] = (uint32_t)rng_u64();
+                for (int l = skip; l < lanes; l++) {
+                    init_words[l] = (uint32_t)rng_u64();
+                    store_u32_le(payload + (size_t)(l - skip) * 4u, init_words[l]);
+                }
+                fn_st((const uint8_t *)write_words, ptr_lo, mask_lo);
+                res.checks++;
+                for (int l = skip; l < lanes; l++) {
+                    uint32_t exp = ((mask_lo >> (unsigned)l) & 1u) ? write_words[l] : init_words[l];
+                    if (load_u32_le(payload + (size_t)(l - skip) * 4u) != exp) {
+                        res.mismatches++;
+                        break;
+                    }
+                }
+                if (!guarded_check_canaries(&reg, payload, (size_t)k * 4u)) {
+                    res.canary_violations++;
+                }
+            }
+        }
+    }
+
+    /* Non-vacuous positive-fault negative controls: enabling a single active lane
+     * inside the UPPER or LOWER PROT_NONE guard page MUST trap SIGSEGV! */
+    {
+        uint32_t tmp_out[8];
+        memset(tmp_out, 0, sizeof(tmp_out));
+        /* Upper guard fault: lane 7 lands in upper PROT_NONE (ptr = payload_end - 28, mask = 0x80) */
+        g_expect_guard_sigsegv = 1;
+        if (sigsetjmp(g_guard_jmp, 1) == 0) {
+            fn_ld256(payload_end - 28, (uint8_t *)tmp_out, 0x80u);
+            g_expect_guard_sigsegv = 0;
+            res.mismatches++; /* MUST have faulted! */
+        } else {
+            res.guard_fault_neg_controls_passed++;
+        }
+
+        /* Lower guard fault: lane 0 lands in lower PROT_NONE (ptr = payload - 4, mask = 0x01) */
+        g_expect_guard_sigsegv = 1;
+        if (sigsetjmp(g_guard_jmp, 1) == 0) {
+            fn_st256((const uint8_t *)tmp_out, payload - 4, 0x01u);
+            g_expect_guard_sigsegv = 0;
+            res.mismatches++; /* MUST have faulted! */
+        } else {
+            res.guard_fault_neg_controls_passed++;
+        }
+    }
+
+    guarded_free(&reg);
+    munmap((void *)(uintptr_t)fn_ld256, pg);
+    munmap((void *)(uintptr_t)fn_st256, pg);
+    munmap((void *)(uintptr_t)fn_ld128, pg);
+    munmap((void *)(uintptr_t)fn_st128, pg);
+    return res;
 }
 
 static int64_t invoke_checked(
@@ -639,9 +998,73 @@ static noble_kernel_fn must_sym(void *handle, const char *name) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <libnoble_crypto.so> [--rounds-per-kernel N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <libnoble_crypto.so> [--rounds-per-kernel N] | --evex-prot-none-only\n", argv[0]);
         return 2;
     }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+
+    CpuMicrocodeAudit cpu_audit;
+    probe_cpu_and_microcode(&cpu_audit);
+    EvexMaskedProtNoneResult evex_res = run_avx512vl_masked_evex_prot_none_fuzz(&cpu_audit);
+
+    if (strcmp(argv[1], "--evex-prot-none-only") == 0) {
+        int evex_ok = (evex_res.mismatches == 0 && evex_res.canary_violations == 0 &&
+                       (!evex_res.supported ||
+                        (evex_res.checks >= 1000 && evex_res.guard_fault_neg_controls_passed == 2)));
+        printf(
+            "{\n"
+            "  \"schema\": \"noble-zen5-evex-prot-none-selftest/v1\",\n"
+            "  \"passed\": %s,\n"
+            "  \"cpu_microcode_audit\": {\n"
+            "    \"vendor\": \"%s\",\n"
+            "    \"family\": %" PRIu32 ",\n"
+            "    \"model\": %" PRIu32 ",\n"
+            "    \"stepping\": %" PRIu32 ",\n"
+            "    \"is_amd_zen5\": %s,\n"
+            "    \"has_pku\": %s,\n"
+            "    \"has_ospke\": %s,\n"
+            "    \"cpuid_80000021_eax_bit4_invlpgb_fix\": %s,\n"
+            "    \"microcode_status\": \"%s\",\n"
+            "    \"microcode\": \"%s\",\n"
+            "    \"residual_assumption\": \"PhysicalCpuSilicon\"\n"
+            "  },\n"
+            "  \"avx512vl_masked_evex_prot_none\": {\n"
+            "    \"supported\": %s,\n"
+            "    \"skipped_reason\": \"%s\",\n"
+            "    \"checks\": %" PRIu64 ",\n"
+            "    \"mismatches\": %" PRIu64 ",\n"
+            "    \"canary_violations\": %" PRIu64 ",\n"
+            "    \"guard_fault_neg_controls_passed\": %" PRIu64 "\n"
+            "  }\n"
+            "}\n",
+            evex_ok ? "true" : "false",
+            cpu_audit.vendor,
+            cpu_audit.family,
+            cpu_audit.model,
+            cpu_audit.stepping,
+            cpu_audit.is_amd_zen5 ? "true" : "false",
+            cpu_audit.has_pku ? "true" : "false",
+            cpu_audit.has_ospke ? "true" : "false",
+            cpu_audit.cpuid_80000021_eax_bit4_invlpgb_fix ? "true" : "false",
+            cpu_audit.microcode_status,
+            cpu_audit.microcode_raw,
+            evex_res.supported ? "true" : "false",
+            evex_res.skipped_reason,
+            evex_res.checks,
+            evex_res.mismatches,
+            evex_res.canary_violations,
+            evex_res.guard_fault_neg_controls_passed
+        );
+        return evex_ok ? 0 : 1;
+    }
+
     const char *so_path = argv[1];
     uint64_t rounds = 800; /* 9 kernels x >= 800 rounds -> >= 10,000 live calls (>= 9,500 gate) */
     for (int i = 2; i < argc; i++) {
@@ -650,10 +1073,6 @@ int main(int argc, char **argv) {
         }
     }
     if (rounds < 100) rounds = 100;
-
-    signal(SIGSEGV, crash_handler);
-    signal(SIGBUS, crash_handler);
-    signal(SIGILL, crash_handler);
 
     void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -1287,8 +1706,12 @@ int main(int argc, char **argv) {
     guarded_free(&reg_b);
     dlclose(handle);
 
+    int evex_ok = (evex_res.mismatches == 0 && evex_res.canary_violations == 0 &&
+                   (!evex_res.supported ||
+                    (evex_res.checks >= 1000 && evex_res.guard_fault_neg_controls_passed == 2)));
     int passed = (g_total_calls >= 9500 && g_mismatches == 0 && g_sigsegv_count == 0 &&
-                  g_callee_clobbers == 0 && g_canary_violations == 0 && neg_controls_passed > 0);
+                  g_callee_clobbers == 0 && g_canary_violations == 0 && neg_controls_passed > 0 &&
+                  evex_ok);
 
     printf(
         "{\n"
@@ -1305,6 +1728,27 @@ int main(int argc, char **argv) {
         "  \"guard_page_prot\": \"PROT_NONE\",\n"
         "  \"guard_page_boundary_modes\": [\"lower_edge\", \"upper_edge\"],\n"
         "  \"callee_saved_checked\": [\"rbx\", \"rbp\", \"r12\", \"r13\", \"r14\", \"r15\"],\n"
+        "  \"cpu_microcode_audit\": {\n"
+        "    \"vendor\": \"%s\",\n"
+        "    \"family\": %" PRIu32 ",\n"
+        "    \"model\": %" PRIu32 ",\n"
+        "    \"stepping\": %" PRIu32 ",\n"
+        "    \"is_amd_zen5\": %s,\n"
+        "    \"has_pku\": %s,\n"
+        "    \"has_ospke\": %s,\n"
+        "    \"cpuid_80000021_eax_bit4_invlpgb_fix\": %s,\n"
+        "    \"microcode_status\": \"%s\",\n"
+        "    \"microcode\": \"%s\",\n"
+        "    \"residual_assumption\": \"PhysicalCpuSilicon\"\n"
+        "  },\n"
+        "  \"avx512vl_masked_evex_prot_none\": {\n"
+        "    \"supported\": %s,\n"
+        "    \"skipped_reason\": \"%s\",\n"
+        "    \"checks\": %" PRIu64 ",\n"
+        "    \"mismatches\": %" PRIu64 ",\n"
+        "    \"canary_violations\": %" PRIu64 ",\n"
+        "    \"guard_fault_neg_controls_passed\": %" PRIu64 "\n"
+        "  },\n"
         "  \"per_kernel_calls\": {\n"
         "    \"noble_rfc8439_ct_verify\": %" PRIu64 ",\n"
         "    \"noble_chacha20_block\": %" PRIu64 ",\n"
@@ -1325,6 +1769,22 @@ int main(int argc, char **argv) {
         g_callee_clobbers,
         g_canary_violations,
         neg_controls_passed,
+        cpu_audit.vendor,
+        cpu_audit.family,
+        cpu_audit.model,
+        cpu_audit.stepping,
+        cpu_audit.is_amd_zen5 ? "true" : "false",
+        cpu_audit.has_pku ? "true" : "false",
+        cpu_audit.has_ospke ? "true" : "false",
+        cpu_audit.cpuid_80000021_eax_bit4_invlpgb_fix ? "true" : "false",
+        cpu_audit.microcode_status,
+        cpu_audit.microcode_raw,
+        evex_res.supported ? "true" : "false",
+        evex_res.skipped_reason,
+        evex_res.checks,
+        evex_res.mismatches,
+        evex_res.canary_violations,
+        evex_res.guard_fault_neg_controls_passed,
         calls_ct,
         calls_chacha,
         calls_poly,

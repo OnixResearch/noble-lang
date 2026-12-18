@@ -2,11 +2,16 @@
   X86_64HardeningSem.lean — Pure Lean 4.35 Machine-Code Hardening Suite
   =====================================================================
   Covers four hardware-level security properties for Pure Noble x86-64 binaries:
-    1. PKU / WRPKRU (20-cycle Hardware Domain Isolation)
-       - 0x0F 0x01 0xEF (WRPKRU) & 0x0F 0x01 0xEE (RDPKRU) opcodes
+    1. PKU / WRPKRU (20-cycle Hardware Domain Isolation & Zen 3–5 `wrpkruKeepsBuffer` Hardening)
+       - 0x0F 0x01 0xEF (WRPKRU), 0x0F 0x01 0xEE (RDPKRU), 0x0F 0xAE 0xF0 (MFENCE) opcodes
        - 16-domain PKRU permission model (`pkruAllowRead`, `pkruAllowWrite`)
        - `pku_no_wrpkru_preserves_domain` + `pku_domain_isolation_no_cross_write`
-       - Negative control: `neg_wrpkru_gadget_rejected`
+       - Zen 3–5 `wrpkruKeepsBuffer` store-buffer model (Apache-2.0 attribution to
+         `anthropics/rattle` `x86-model`, `MEMORY.md` #24): `WRPKRU` does NOT drain
+         older buffered stores -> domain-switch trampolines require `MFENCE; WRPKRU; MFENCE`
+       - `pku_wrpkru_fenced_drains_store_buffer` + `checkWrpkruFencedBytes_implies_bracketed`
+       - Negative controls: `neg_wrpkru_gadget_rejected`,
+         `neg_wrpkru_without_mfence_rejected`, `neg_unfenced_wrpkru_leaks_store_buffer`
     2. Mathematically Proved Constant-Time (`secret` Taint Grade)
        - Public/secret labels (`ValLabel.pub | .sec`) & observable leakage trace
          (`LeakEvent.branch | .memAddr | .divLat`)
@@ -398,6 +403,394 @@ def rdpkruBenignBytes : List UInt8 :=
 
 theorem pos_rdpkru_accepted : checkNoWrpkru rdpkruBenignBytes = true := by
   decide
+
+/-! -------------------------------------------------------------------------
+    Part 1B: Zen 3–5 `wrpkruKeepsBuffer` Domain-Switch `MFENCE` Hardening
+    -------------------------------------------------------------------------
+    Empirical silicon behavior (Apache-2.0 attribution to `anthropics/rattle`
+    `x86-model`, `x86/docs/MEMORY.md` entry 24 & `X86/Chip/Standing.lean`):
+    Although AMD APM claims `WRPKRU` orders loads and stores on both sides,
+    live Zen 3–5 silicon does NOT drain the store buffer at `WRPKRU`
+    (`wrpkruKeepsBuffer`, matching Intel SDM). Consequently, trusted domain-
+    switch trampolines that legitimately execute `WRPKRU` (`0x0F 0x01 0xEF`)
+    MUST bracket every `WRPKRU` with explicit `MFENCE` (`0x0F 0xAE 0xF0`):
+      `MFENCE; WRPKRU; MFENCE` (`0x0F 0xAE 0xF0  0x0F 0x01 0xEF  0x0F 0xAE 0xF0`).
+    Unprivileged SIPs continue to ban `WRPKRU` completely via `checkNoWrpkru`.
+ -/
+
+/-- Exact x86-64 `MFENCE` (`0x0F 0xAE 0xF0`) opcode bytes. -/
+def OPC_MFENCE_B1 : UInt8 := 0xAE
+def OPC_MFENCE_B2 : UInt8 := 0xF0
+
+/-- True iff byte window `[i, i+2]` in `code` is `MFENCE` (`0x0F 0xAE 0xF0`). -/
+def isMfenceAt (code : List UInt8) (i : Nat) : Bool :=
+  code[i]? == some OPC_ESC_0F &&
+  code[i + 1]? == some OPC_MFENCE_B1 &&
+  code[i + 2]? == some OPC_MFENCE_B2
+
+/-- True iff byte window `[i, i+2]` in `code` is `WRPKRU` (`0x0F 0x01 0xEF`). -/
+def isWrpkruAt (code : List UInt8) (i : Nat) : Bool :=
+  code[i]? == some OPC_ESC_0F &&
+  code[i + 1]? == some OPC_0F_01 &&
+  code[i + 2]? == some OPC_WRPKRU
+
+/-- Auxiliary bounded byte-window scanner verifying that every offset `< n`
+    starting `0x0F 0x01 0xEF` (`WRPKRU`) is immediately bracketed by
+    `0x0F 0xAE 0xF0` (`MFENCE`) before AND after. -/
+def checkWrpkruFencedAux (code : List UInt8) : Nat → Bool
+  | 0 => true
+  | n + 1 =>
+    (if isWrpkruAt code n then
+       decide (3 ≤ n) && isMfenceAt code (n - 3) && isMfenceAt code (n + 3)
+     else
+       true) &&
+    checkWrpkruFencedAux code n
+
+/-- Fail-closed byte-level PKU domain-switch fence scanner: scans EVERY byte
+    offset in `code` (including unaligned/overlapping windows) and accepts iff
+    every `0x0F 0x01 0xEF` (`WRPKRU`) is immediately preceded by `MFENCE`
+    (`0x0F 0xAE 0xF0`) and immediately followed by `MFENCE` (`0x0F 0xAE 0xF0`). -/
+def checkWrpkruFencedBytes (code : List UInt8) : Bool :=
+  checkWrpkruFencedAux code code.length
+
+private theorem checkWrpkruFencedAux_sound (code : List UInt8) (n i : Nat)
+    (hi : i < n)
+    (hcheck : checkWrpkruFencedAux code n = true)
+    (hwr : isWrpkruAt code i = true) :
+    3 ≤ i ∧ isMfenceAt code (i - 3) = true ∧ isMfenceAt code (i + 3) = true := by
+  induction n with
+  | zero => exact absurd hi (Nat.not_lt_zero _)
+  | succ k ih =>
+    simp only [checkWrpkruFencedAux, Bool.and_eq_true] at hcheck
+    by_cases heq : i = k
+    · subst heq
+      have hcur := hcheck.1
+      rw [hwr] at hcur
+      simp only [↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hcur
+      exact ⟨hcur.1.1, hcur.1.2, hcur.2⟩
+    · exact ih (by omega) hcheck.2
+
+/-- Byte-level soundness: if `checkWrpkruFencedBytes code = true`, then EVERY
+    `WRPKRU` byte window (`0x0F 0x01 0xEF`) at any offset `i < code.length` is
+    immediately bracketed by `MFENCE` (`0x0F 0xAE 0xF0`) at `i - 3` and `i + 3`. -/
+theorem checkWrpkruFencedBytes_implies_bracketed (code : List UInt8) (i : Nat)
+    (hi : i < code.length)
+    (hcheck : checkWrpkruFencedBytes code = true)
+    (hwr : isWrpkruAt code i = true) :
+    3 ≤ i ∧ isMfenceAt code (i - 3) = true ∧ isMfenceAt code (i + 3) = true :=
+  checkWrpkruFencedAux_sound code code.length i hi hcheck hwr
+
+/-- Decoded instruction set for PKU domain-switch trampoline execution under
+    x86-TSO with Zen 3–5 `wrpkruKeepsBuffer` store-buffer semantics. -/
+inductive PkuSwitchInstr where
+  | nop      : PkuSwitchInstr
+  | movEaxImm : UInt32 → PkuSwitchInstr
+  | mfence   : PkuSwitchInstr
+  | rdpkru   : PkuSwitchInstr
+  | wrpkru   : PkuSwitchInstr
+  | domLoad  : Fin 16 → Nat → PkuSwitchInstr
+  | domStore : Fin 16 → Nat → UInt32 → PkuSwitchInstr
+  | ret      : PkuSwitchInstr
+  deriving DecidableEq, Repr
+
+/-- Buffered PKU CPU state explicitly modeling a per-core FIFO store buffer
+    that `WRPKRU` does NOT drain (`wrpkruKeepsBuffer`) and `MFENCE` DOES drain. -/
+structure PkuBufferedState where
+  pc       : Nat
+  eax      : UInt32
+  pkru     : PkruReg
+  mainMem  : Fin 16 → Nat → UInt32
+  storeBuf : List (Fin 16 × Nat × UInt32)
+  halted   : Bool
+  fault    : Bool
+
+/-- Drain a FIFO store buffer completely into `mainMem`. -/
+def drainPkuStoreBuf (m : Fin 16 → Nat → UInt32) :
+    List (Fin 16 × Nat × UInt32) → (Fin 16 → Nat → UInt32)
+  | [] => m
+  | (d, a, v) :: rest =>
+    drainPkuStoreBuf (fun d' a' => if d' == d && a' == a then v else m d' a') rest
+
+/-- Single-instruction semantics under Zen 3–5 `wrpkruKeepsBuffer`:
+    - `domStore` appends to `storeBuf` (does not immediately reach `mainMem`)
+    - `mfence` drains `storeBuf` completely into `mainMem` (`storeBuf := []`)
+    - `wrpkru` updates `pkru := eax` WITHOUT draining `storeBuf`! -/
+def execPkuSwitchInstr (s : PkuBufferedState) (instr : PkuSwitchInstr) : PkuBufferedState :=
+  match instr with
+  | .nop => { s with pc := s.pc + 1 }
+  | .movEaxImm imm => { s with pc := s.pc + 1, eax := imm }
+  | .mfence =>
+    { s with pc := s.pc + 1,
+             mainMem := drainPkuStoreBuf s.mainMem s.storeBuf,
+             storeBuf := [] }
+  | .rdpkru => { s with pc := s.pc + 1, eax := s.pkru }
+  | .wrpkru =>
+    -- Zen 3–5 `wrpkruKeepsBuffer`: PKRU changes immediately while `storeBuf` is UNCHANGED!
+    { s with pc := s.pc + 1, pkru := s.eax }
+  | .domLoad dom _ =>
+    if pkruAllowRead s.pkru dom then
+      { s with pc := s.pc + 1 }
+    else
+      { s with halted := true, fault := true }
+  | .domStore dom addr val =>
+    if pkruAllowWrite s.pkru dom then
+      { s with pc := s.pc + 1, storeBuf := s.storeBuf ++ [(dom, addr, val)] }
+    else
+      { s with halted := true, fault := true }
+  | .ret => { s with pc := s.pc + 1, halted := true }
+
+/-- Collect `(executedInstr, storeBufAtExecution)` trace over `n` steps. -/
+def execPkuSwitchTrace (prog : List PkuSwitchInstr) :
+    Nat → PkuBufferedState → List (PkuSwitchInstr × List (Fin 16 × Nat × UInt32))
+  | 0, _ => []
+  | n + 1, s =>
+    if s.halted then []
+    else
+      match prog[s.pc]? with
+      | none => []
+      | some instr =>
+        (instr, s.storeBuf) :: execPkuSwitchTrace prog n (execPkuSwitchInstr s instr)
+
+/-- Static instruction-stream checker enforcing `MFENCE; WRPKRU; MFENCE`
+    bracketing on every `WRPKRU` domain switch. -/
+def checkWrpkruFencedStreamAux : Bool → Bool → List PkuSwitchInstr → Bool
+  | _, needPostMfence, [] => !needPostMfence
+  | _, true, .mfence :: rest => checkWrpkruFencedStreamAux true false rest
+  | _, true, _ :: _ => false
+  | prevWasMfence, false, .wrpkru :: rest =>
+    prevWasMfence && checkWrpkruFencedStreamAux false true rest
+  | _, false, .mfence :: rest => checkWrpkruFencedStreamAux true false rest
+  | _, false, _ :: rest => checkWrpkruFencedStreamAux false false rest
+
+/-- Top-level fail-closed checker for `MFENCE`-bracketed `WRPKRU` streams. -/
+def checkWrpkruFencedStream (prog : List PkuSwitchInstr) : Bool :=
+  checkWrpkruFencedStreamAux false false prog
+
+private theorem drop_getElem?_pku {α : Type} (l : List α) (pc : Nat) (x : α) (xs : List α)
+    (hdrop : l.drop pc = x :: xs) :
+    l[pc]? = some x ∧ l.drop (pc + 1) = xs := by
+  have h1 : l[pc]? = (l.drop pc)[0]? := by
+    rw [List.getElem?_drop, Nat.add_zero]
+  rw [hdrop] at h1
+  simp only [List.getElem?_cons_zero] at h1
+  have h2 : l.drop (pc + 1) = (l.drop pc).drop 1 := by
+    rw [List.drop_drop, Nat.add_comm]
+  rw [hdrop] at h2
+  simp only [List.drop_succ_cons, List.drop_zero] at h2
+  exact ⟨h1, h2⟩
+
+private theorem pku_wrpkru_fenced_drains_aux (prog : List PkuSwitchInstr)
+    (n : Nat) (s : PkuBufferedState) (rem : List PkuSwitchInstr)
+    (prevWasMfence needPostMfence : Bool)
+    (hrem : prog.drop s.pc = rem)
+    (hcheck : checkWrpkruFencedStreamAux prevWasMfence needPostMfence rem = true)
+    (hbuf : prevWasMfence = true → s.storeBuf = []) :
+    ∀ ev ∈ execPkuSwitchTrace prog n s, ev.1 = .wrpkru → ev.2 = [] := by
+  induction n generalizing s rem prevWasMfence needPostMfence with
+  | zero =>
+    intro ev hev
+    simp [execPkuSwitchTrace] at hev
+  | succ n ih =>
+    intro ev hev hwr
+    simp only [execPkuSwitchTrace] at hev
+    cases hhalt : s.halted with
+    | true =>
+      simp [hhalt] at hev
+    | false =>
+      simp only [hhalt, Bool.false_eq_true, ↓reduceIte] at hev
+      cases rem with
+      | nil =>
+        have hnone : prog[s.pc]? = none := by
+          have h1 : prog[s.pc]? = (prog.drop s.pc)[0]? := by
+            rw [List.getElem?_drop, Nat.add_zero]
+          rw [hrem] at h1
+          exact h1
+        rw [hnone] at hev
+        simp at hev
+      | cons instr rest =>
+        have ⟨hget, hdropNext⟩ := drop_getElem?_pku prog s.pc instr rest hrem
+        rw [hget] at hev
+        simp only [List.mem_cons] at hev
+        cases needPostMfence with
+        | true =>
+          cases instr with
+          | mfence =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq =>
+              rw [hEq] at hwr
+              cases hwr
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s .mfence) rest true false
+                hdropNext hcheck (fun _ => rfl) ev hTail hwr
+          | nop => simp [checkWrpkruFencedStreamAux] at hcheck
+          | movEaxImm _ => simp [checkWrpkruFencedStreamAux] at hcheck
+          | rdpkru => simp [checkWrpkruFencedStreamAux] at hcheck
+          | wrpkru => simp [checkWrpkruFencedStreamAux] at hcheck
+          | domLoad _ _ => simp [checkWrpkruFencedStreamAux] at hcheck
+          | domStore _ _ _ => simp [checkWrpkruFencedStreamAux] at hcheck
+          | ret => simp [checkWrpkruFencedStreamAux] at hcheck
+        | false =>
+          cases instr with
+          | wrpkru =>
+            simp only [checkWrpkruFencedStreamAux, Bool.and_eq_true] at hcheck
+            cases hev with
+            | inl hEq =>
+              rw [hEq]
+              exact hbuf hcheck.1
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s .wrpkru) rest false true
+                hdropNext hcheck.2 (fun h => by cases h) ev hTail hwr
+          | mfence =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq =>
+              rw [hEq] at hwr
+              cases hwr
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s .mfence) rest true false
+                hdropNext hcheck (fun _ => rfl) ev hTail hwr
+          | nop =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s .nop) rest false false
+                hdropNext hcheck (fun h => by cases h) ev hTail hwr
+          | movEaxImm imm =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s (.movEaxImm imm)) rest false false
+                hdropNext hcheck (fun h => by cases h) ev hTail hwr
+          | rdpkru =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              exact ih (execPkuSwitchInstr s .rdpkru) rest false false
+                hdropNext hcheck (fun h => by cases h) ev hTail hwr
+          | domLoad d a =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              simp only [execPkuSwitchInstr] at hTail
+              split at hTail
+              · exact ih { s with pc := s.pc + 1 } rest false false
+                  hdropNext hcheck (fun h => by cases h) ev hTail hwr
+              · cases n with
+                | zero => simp [execPkuSwitchTrace] at hTail
+                | succ m => simp [execPkuSwitchTrace] at hTail
+          | domStore d a v =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              simp only [execPkuSwitchInstr] at hTail
+              split at hTail
+              · exact ih { s with pc := s.pc + 1, storeBuf := s.storeBuf ++ [(d, a, v)] } rest
+                  false false hdropNext hcheck (fun h => by cases h) ev hTail hwr
+              · cases n with
+                | zero => simp [execPkuSwitchTrace] at hTail
+                | succ m => simp [execPkuSwitchTrace] at hTail
+          | ret =>
+            simp only [checkWrpkruFencedStreamAux] at hcheck
+            cases hev with
+            | inl hEq => rw [hEq] at hwr; cases hwr
+            | inr hTail =>
+              cases n with
+              | zero => simp [execPkuSwitchTrace] at hTail
+              | succ m => simp [execPkuSwitchTrace, execPkuSwitchInstr] at hTail
+
+/-- Theorem 1d (Zen 3–5 `wrpkruKeepsBuffer` Soundness): For ANY PKU domain-switch
+    stream passing `checkWrpkruFencedStream`, ANY initial buffered CPU state at
+    `pc = 0` (even with arbitrary dirty pre-existing buffered stores!), and ANY
+    step budget `n`, EVERY `WRPKRU` domain switch executes with a strictly empty
+    store buffer (`storeBuf = []`), preventing pre-switch stores from crossing
+    the PKU domain boundary. -/
+theorem pku_wrpkru_fenced_drains_store_buffer (prog : List PkuSwitchInstr)
+    (n : Nat) (s0 : PkuBufferedState)
+    (hpc : s0.pc = 0)
+    (hcheck : checkWrpkruFencedStream prog = true) :
+    ∀ ev ∈ execPkuSwitchTrace prog n s0, ev.1 = .wrpkru → ev.2 = [] := by
+  have hdrop : prog.drop s0.pc = prog := by rw [hpc]; exact List.drop_zero
+  exact pku_wrpkru_fenced_drains_aux prog n s0 prog false false hdrop hcheck (fun h => by cases h)
+
+/-- Concrete positive control: properly bracketed `MFENCE; WRPKRU; MFENCE`
+    (`0x0F 0xAE 0xF0  0x0F 0x01 0xEF  0x0F 0xAE 0xF0`). -/
+def wrpkruFencedBytes : List UInt8 :=
+  [0x90, 0xB8, 0x00, 0x00, 0x00, 0x00,
+   0x0F, 0xAE, 0xF0,
+   0x0F, 0x01, 0xEF,
+   0x0F, 0xAE, 0xF0,
+   0xC3]
+
+def wrpkruFencedProg : List PkuSwitchInstr :=
+  [.nop, .movEaxImm 0, .mfence, .wrpkru, .mfence, .ret]
+
+/-- Half-fenced negative controls: missing trailing `MFENCE` or missing leading `MFENCE`. -/
+def wrpkruHalfFencedPreOnlyBytes : List UInt8 :=
+  [0x90, 0xB8, 0x00, 0x00, 0x00, 0x00,
+   0x0F, 0xAE, 0xF0,
+   0x0F, 0x01, 0xEF,
+   0xC3]
+
+def wrpkruHalfFencedPostOnlyBytes : List UInt8 :=
+  [0x90, 0xB8, 0x00, 0x00, 0x00, 0x00,
+   0x0F, 0x01, 0xEF,
+   0x0F, 0xAE, 0xF0,
+   0xC3]
+
+def wrpkruUnfencedProg : List PkuSwitchInstr :=
+  [.nop, .movEaxImm 0, .wrpkru, .ret]
+
+def wrpkruHalfFencedPreOnlyProg : List PkuSwitchInstr :=
+  [.nop, .movEaxImm 0, .mfence, .wrpkru, .ret]
+
+def wrpkruHalfFencedPostOnlyProg : List PkuSwitchInstr :=
+  [.nop, .movEaxImm 0, .wrpkru, .mfence, .ret]
+
+/-- Positive control 1b: properly bracketed `MFENCE; WRPKRU; MFENCE` passes
+    both raw byte-window scanning and decoded stream checking. -/
+theorem pos_wrpkru_with_mfence_accepted :
+    checkWrpkruFencedBytes wrpkruFencedBytes = true ∧
+    checkWrpkruFencedStream wrpkruFencedProg = true := by
+  decide
+
+/-- Negative Control 1b (Zen 3–5 `wrpkruKeepsBuffer`): a bare `WRPKRU` without
+    `MFENCE` — as well as half-fenced `MFENCE; WRPKRU` (missing trailing `MFENCE`)
+    and `WRPKRU; MFENCE` (missing leading `MFENCE`) — is rejected fail-closed at
+    BOTH the raw byte level and the instruction-stream level. -/
+theorem neg_wrpkru_without_mfence_rejected :
+    checkWrpkruFencedBytes wrpkruGadgetBytes = false ∧
+    checkWrpkruFencedBytes wrpkruHalfFencedPreOnlyBytes = false ∧
+    checkWrpkruFencedBytes wrpkruHalfFencedPostOnlyBytes = false ∧
+    checkWrpkruFencedStream wrpkruUnfencedProg = false ∧
+    checkWrpkruFencedStream wrpkruHalfFencedPreOnlyProg = false ∧
+    checkWrpkruFencedStream wrpkruHalfFencedPostOnlyProg = false := by
+  decide
+
+/-- Concrete Zen 3–5 `wrpkruKeepsBuffer` counterexample program: writes to domain 0,
+    switches PKRU to disable domain 0 (`0x00000003`) WITHOUT a preceding `MFENCE`. -/
+def wrpkruUnfencedLeakProg : List PkuSwitchInstr :=
+  [.domStore ⟨0, by decide⟩ 0 0xDEADBEEF,
+   .movEaxImm 0x00000003,
+   .wrpkru,
+   .ret]
+
+/-- Negative Control 1c: Constructively exhibits a buffered domain-0 store still
+    in-flight inside `storeBuf` at the exact step an unfenced `WRPKRU` switches
+    protection keys (Zen 3–5 `wrpkruKeepsBuffer` hazard). -/
+theorem neg_unfenced_wrpkru_leaks_store_buffer :
+    ∃ ev ∈ execPkuSwitchTrace wrpkruUnfencedLeakProg 4
+            { pc := 0, eax := 0, pkru := 0, mainMem := fun _ _ => 0,
+              storeBuf := [], halted := false, fault := false },
+      ev.1 = .wrpkru ∧ ev.2 ≠ [] := by
+  refine ⟨(.wrpkru, [(⟨0, by decide⟩, 0, 0xDEADBEEF)]), ?_, rfl, ?_⟩
+  · decide
+  · decide
 
 
 /-! =========================================================================

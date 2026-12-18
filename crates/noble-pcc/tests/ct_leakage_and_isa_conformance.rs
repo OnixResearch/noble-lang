@@ -1637,3 +1637,181 @@ fn test_h2_live_triple_kernel_replay() {
         String::from_utf8_lossy(&par_out.stderr)
     );
 }
+
+fn check_wrpkru_fenced_bytes_rust(code: &[u8]) -> bool {
+    const MFENCE: [u8; 3] = [0x0F, 0xAE, 0xF0];
+    const WRPKRU: [u8; 3] = [0x0F, 0x01, 0xEF];
+    for i in 0..code.len() {
+        if code.get(i..i + 3) == Some(&WRPKRU) {
+            let pre_ok = i >= 3 && code.get(i - 3..i) == Some(&MFENCE);
+            let post_ok = code.get(i + 3..i + 6) == Some(&MFENCE);
+            if !(pre_ok && post_ok) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn test_a2_zen5_wrpkru_without_mfence_rejected_and_pt_disclosure() {
+    let root = repo_root();
+    let proofs_dir = root.join("verification/gpu-lower/proofs");
+    let hardening_path = proofs_dir.join("X86_64HardeningSem.lean");
+    let pt_path = proofs_dir.join("X86_64PageTableTsoSem.lean");
+
+    let hardening_src = fs::read_to_string(&hardening_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", hardening_path.display()));
+    let pt_src = fs::read_to_string(&pt_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", pt_path.display()));
+
+    let hardening_code = strip_lean_comments(&hardening_src);
+    let pt_code = strip_lean_comments(&pt_src);
+
+    for (name, code) in [
+        ("X86_64HardeningSem.lean", &hardening_code),
+        ("X86_64PageTableTsoSem.lean", &pt_code),
+    ] {
+        for forbidden in ["sorry", "admit", "native_decide", "bv_decide"] {
+            assert!(
+                !code.contains(forbidden),
+                "forbidden token `{forbidden}` found in {name}"
+            );
+        }
+    }
+
+    for required in [
+        "def checkWrpkruFencedBytes",
+        "def checkWrpkruFencedStream",
+        "theorem checkWrpkruFencedBytes_implies_bracketed",
+        "theorem pku_wrpkru_fenced_drains_store_buffer",
+        "theorem pos_wrpkru_with_mfence_accepted",
+        "theorem neg_wrpkru_without_mfence_rejected",
+        "theorem neg_unfenced_wrpkru_leaks_store_buffer",
+    ] {
+        assert!(
+            hardening_code.contains(required),
+            "missing `{required}` in X86_64HardeningSem.lean"
+        );
+    }
+
+    for required in [
+        "structure AmdZen5PageWalkHyp",
+        "def stopsLoadPassesWalk",
+        "def shootdownCompleteZen5",
+        "theorem pt_serializing_barrier_flushes_both_tlbs_and_stops_readahead",
+        "theorem neg_data_pf_retains_stale_code_tlb",
+        "theorem neg_fetch_pf_retains_stale_data_tlb",
+        "theorem neg_lfence_does_not_stop_load_passes_walk",
+        "theorem neg_single_tlbsync_insufficient_erratum_1718",
+    ] {
+        assert!(
+            pt_code.contains(required),
+            "missing `{required}` in X86_64PageTableTsoSem.lean"
+        );
+    }
+
+    // Exact byte-vector parity with `X86_64HardeningSem.lean`
+    let bare_wrpkru =
+        extract_lean_flat_byte_list(&hardening_src, "def wrpkruGadgetBytes : List UInt8 :=");
+    let pre_only = extract_lean_flat_byte_list(
+        &hardening_src,
+        "def wrpkruHalfFencedPreOnlyBytes : List UInt8 :=",
+    );
+    let post_only = extract_lean_flat_byte_list(
+        &hardening_src,
+        "def wrpkruHalfFencedPostOnlyBytes : List UInt8 :=",
+    );
+    let fenced =
+        extract_lean_flat_byte_list(&hardening_src, "def wrpkruFencedBytes : List UInt8 :=");
+
+    assert!(
+        !check_wrpkru_fenced_bytes_rust(&bare_wrpkru),
+        "bare WRPKRU without MFENCE must be rejected fail-closed"
+    );
+    assert!(
+        !check_wrpkru_fenced_bytes_rust(&pre_only),
+        "half-fenced MFENCE; WRPKRU (missing trailing MFENCE) must be rejected"
+    );
+    assert!(
+        !check_wrpkru_fenced_bytes_rust(&post_only),
+        "half-fenced WRPKRU; MFENCE (missing leading MFENCE) must be rejected"
+    );
+    assert!(
+        check_wrpkru_fenced_bytes_rust(&fenced),
+        "properly bracketed MFENCE; WRPKRU; MFENCE must be accepted"
+    );
+    // Unaligned WRPKRU hidden inside an immediate operand (missing MFENCE bracket)
+    let unaligned_smuggled: [u8; 8] = [0xB8, 0x0F, 0x01, 0xEF, 0x00, 0x90, 0x90, 0xC3];
+    assert!(
+        !check_wrpkru_fenced_bytes_rust(&unaligned_smuggled),
+        "unaligned WRPKRU byte window without MFENCE bracketing must be rejected"
+    );
+
+    // Live Lean 4.35 kernel compilation & axiom audit into private temp dir (zero stray .oleans)
+    let lean_bin = Path::new(PINNED_LEAN_BIN_DIR).join("lean");
+    let tmp = PrivateTempDir::create("a2-pku-pt-lean");
+    let olean_dir = tmp.path().join("oleans");
+    fs::create_dir_all(&olean_dir).expect("create temp olean dir");
+
+    for mod_name in ["X86_64HardeningSem", "X86_64PageTableTsoSem"] {
+        let src = proofs_dir.join(format!("{mod_name}.lean"));
+        let out_olean = olean_dir.join(format!("{mod_name}.olean"));
+        let out = Command::new(&lean_bin)
+            .env("LEAN_PATH", &olean_dir)
+            .arg("-R")
+            .arg(&proofs_dir)
+            .arg("-o")
+            .arg(&out_olean)
+            .arg(&src)
+            .output()
+            .unwrap_or_else(|e| panic!("failed running lean on {mod_name}: {e}"));
+        assert!(
+            out.status.success(),
+            "lean failed on {mod_name}:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let axiom_probe = tmp.path().join("check_a2_axioms.lean");
+    fs::write(
+        &axiom_probe,
+        concat!(
+            "import X86_64HardeningSem\n",
+            "import X86_64PageTableTsoSem\n",
+            "#print axioms X86_64HardeningSem.checkWrpkruFencedBytes_implies_bracketed\n",
+            "#print axioms X86_64HardeningSem.pku_wrpkru_fenced_drains_store_buffer\n",
+            "#print axioms X86_64HardeningSem.neg_wrpkru_without_mfence_rejected\n",
+            "#print axioms X86_64HardeningSem.neg_unfenced_wrpkru_leaks_store_buffer\n",
+            "#print axioms X86_64PageTableTsoSem.pt_serializing_barrier_flushes_both_tlbs_and_stops_readahead\n",
+            "#print axioms X86_64PageTableTsoSem.neg_data_pf_retains_stale_code_tlb\n",
+            "#print axioms X86_64PageTableTsoSem.neg_lfence_does_not_stop_load_passes_walk\n",
+            "#print axioms X86_64PageTableTsoSem.neg_single_tlbsync_insufficient_erratum_1718\n",
+        ),
+    )
+    .expect("write axiom probe");
+    let ax_out = Command::new(&lean_bin)
+        .env("LEAN_PATH", &olean_dir)
+        .arg(&axiom_probe)
+        .output()
+        .expect("run lean axiom probe");
+    assert!(
+        ax_out.status.success(),
+        "axiom probe failed:\n{}\n{}",
+        String::from_utf8_lossy(&ax_out.stdout),
+        String::from_utf8_lossy(&ax_out.stderr)
+    );
+    let ax_stdout = String::from_utf8_lossy(&ax_out.stdout);
+    assert!(
+        ax_stdout.contains("X86_64HardeningSem.neg_wrpkru_without_mfence_rejected")
+            && ax_stdout.contains("X86_64PageTableTsoSem.neg_lfence_does_not_stop_load_passes_walk"),
+        "missing expected axiom output:\n{ax_stdout}"
+    );
+    for forbidden_ax in ["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"] {
+        assert!(
+            !ax_stdout.contains(forbidden_ax),
+            "forbidden axiom `{forbidden_ax}` detected:\n{ax_stdout}"
+        );
+    }
+}

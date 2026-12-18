@@ -1,0 +1,59 @@
+= Rattle Evaluation Adoption & AMD Zen 5 Silicon Quirk / Errata Ledger (`2026-12-18`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, zen5, x86-64, errata, pku, wrpkru, mfence, evex, avx512vl, tlb, page-table, rattle, receipts
+:updated: 2026-12-18
+
+== 1. Summary & Attribution
+
+Following the red-teamed comparative evaluation of `anthropics/rattle` (`x86-model`, `x86/docs/{MEMORY,COVERAGE,ERRATA,THEOREMS}.md`, and `x86/lean/X86/Chip/Standing.lean`; Copyright 2026 Anthropic PBC, `SPDX-License-Identifier: Apache-2.0`), Noble adopted Wave-1 items **`A1`** (Zen 5 Silicon Quirk & Errata Ledger) and **`A2`** (PKU `MFENCE` Hardening, Page-Table Weak-Memory Disclosure, and AVX-512VL Masked-EVEX `PROT_NONE` Fuzzing) with **`0` prod LOC added to `crates/noble-pcc/src/`**, **`0` `unsafe`**, **`0` `#[allow]`**, and **`0` external TCB dependencies**.
+
+Noble does **not** import `x86-model/x86/lean` (`60.9k` LOC) into its Lean TCB base closure and explicitly rejects Rattle's unsound `measured` chip profiles and `withOrderedShootdowns` / `withCurrentCode` / `withExactTraps` narrowings. Instead, this ledger records the four concrete empirical AMD Zen 5 hardware quirks uncovered by Rattle's silicon testing and documents Noble's proof-level, runtime-fuzzing, and `ResidualAssumption` closures.
+
+== 2. AMD Zen 5 Silicon Quirk & Errata Ledger
+
+[cols="1,2,3,3"]
+|===
+| ID | Rattle Reference (Apache-2.0) | Empirical AMD Zen 5 Hardware Behavior | Noble Mitigation & Residual Boundary
+
+| **Q1 (`wrpkruKeepsBuffer`)**
+| `MEMORY.md` #24; `X86/Chip/Standing.lean` (`wrpkruKeepsBuffer => onBoth`)
+| Although AMD APM states `WRPKRU` orders loads and stores on both sides, empirical Zen 3–5 silicon does **not** drain the core's store buffer at `WRPKRU` (`0x0F 0x01 0xEF`), matching Intel's weaker SDM rule. Pre-switch buffered stores can remain in-flight across a protection-key domain switch.
+| `verification/gpu-lower/proofs/X86_64HardeningSem.lean` (Part 1B) models `wrpkruKeepsBuffer` explicitly (`PkuBufferedState`, `execPkuSwitchInstr`), requires `MFENCE; WRPKRU; MFENCE` (`0x0F 0xAE 0xF0 0x0F 0x01 0xEF 0x0F 0xAE 0xF0`) on domain-switch trampolines (`checkWrpkruFencedBytes`, `checkWrpkruFencedStream`), proves `pku_wrpkru_fenced_drains_store_buffer` and `checkWrpkruFencedBytes_implies_bracketed`, and proves fail-closed negative controls `neg_wrpkru_without_mfence_rejected` (rejecting bare and half-fenced `WRPKRU`) and `neg_unfenced_wrpkru_leaks_store_buffer`. Unprivileged SIPs continue to ban `WRPKRU` completely (`checkNoWrpkru`).
+
+| **Q2 (EVEX Masked-Op Unselected-Lane Translation)**
+| `MEMORY.md` #12, #35; `X86/Chip/Standing.lean` (`unselectedLaneTranslated`, `dirtyMarkedApart`, `maskedAlignmentChecked`)
+| On AMD Zen 4/5, unselected (masked-off) lanes of EVEX masked vector operands still perform address translation, mark pages dirty, and match hardware data breakpoints/watchpoints near page boundaries.
+| `tools/noble-crypto-so/zen5_prot_none_fuzz.c` adds a CPUID/XCR0-gated AVX-512VL 128-bit and 256-bit masked `vmovdqu32` (`{k1}{z}` load and `{k1}` store) boundary suite executing with unselected lanes overhanging directly into **both** lower and upper `PROT_NONE` guard pages, paired with two `sigsetjmp` positive-fault negative controls proving that enabling a single active lane inside either `PROT_NONE` guard page raises `SIGSEGV`.
+
+| **Q3 (`loadPassesWalk`, Split-TLB `#PF` & Zen 5 Errata `1566`/`1567`/`1617`/`1621`/`1718`)**
+| `MEMORY.md` #33, #34, #36; `ERRATA.md`; `X86/Chip/Standing.lean` (`loadPassesWalk => onAmd`, `invlpgbSplits`, `invlpgbPassesIssuer`, `invlpgbKeepsCode`, `invlpgbSkipsOtherAsid`)
+| (1) On AMD Zen 3–5, a younger load may execute ahead of an older access awaiting a page walk (`y = 1; map a \|\| store a; r = y` observing `r = 0` with no fault); `LFENCE` does **not** stop `loadPassesWalk` in the AMD architecture/model (`MFENCE` or a serializing instruction is required). (2) Split I-TLB / D-TLB: a data `#PF` leaves stale `codeTlb` entries executing at the same VA on both Intel and AMD, and a fetch `#PF` leaves stale `dataTlb` entries on AMD Zen. (3) `INVLPGB` shootdowns are unordered and split; Noble **never** assumes `withOrderedShootdowns`. (4) Published AMD Zen 5 errata (Revision Guides 58251 / 58730): `1566` (wrong RSP after `ADD`/`SUB`), `1567` (`REP CMPSB`/`SCASB` loses state — unused in Noble hot paths), `1617` (TLB keeps entry from unexecuted store), `1621` (spurious `#PF` on newly mapped page), `1718` (translation survives `INVLPGB` + single `TLBSYNC` unless a second `TLBSYNC` executes or CPUID `8000_0021h` EAX bit 4 is set).
+| `verification/gpu-lower/proofs/X86_64PageTableTsoSem.lean` (Part C) defines the required non-default hypothesis structure `AmdZen5PageWalkHyp`, proves `pt_serializing_barrier_flushes_both_tlbs_and_stops_readahead`, and proves four fail-closed negative controls: `neg_data_pf_retains_stale_code_tlb`, `neg_fetch_pf_retains_stale_data_tlb`, `neg_lfence_does_not_stop_load_passes_walk`, and `neg_single_tlbsync_insufficient_erratum_1718`. Errata `1566`/`1567`/`1617`/`1621` remain disclosed under `ResidualAssumption::PhysicalCpuSilicon`.
+
+| **Q4 (AMD Erratum `1339` EVEX Prefix Leniency)**
+| `X86/Config/Choice.lean` (`zeroingIgnored`, `broadcastIgnored`, `highVectorIgnored`, `highMaskIgnored`, `storeEvexBitIgnored`); `X86/Chip/Standing.lean`; `THEOREMS.md` (`portableEncodings`)
+| AMD erratum `1339` causes Zen 4 decoders to silently ignore invalid EVEX zeroing (`z=1` with `k0`), broadcast (`b=1` on register forms), and high vector/mask bits (`alwaysOn := [.zen4]`, `neverOn := [.zen5]`), whereas Zen 5 and Intel fault with `#UD`.
+| Noble's Lean encoders and byte-level decoders emit and accept only canonical, minimal `portableEncodings` (zero redundant prefixes, zero `z=1` with `k0`, zero `b=1` on register forms, exact EVEX `W`/`L'L`/`mm`/`pp` fields), preventing Zen-4-only encoding drift.
+|===
+
+== 3. Honest `/proc/cpuinfo` Microcode Disclosure & `ResidualAssumption` Fallback
+
+`tools/noble-crypto-so/zen5_prot_none_fuzz.c` probes host CPUID (`0`, `1`, `7`, `0x80000021` EAX bit 4) plus `/proc/cpuinfo` `microcode` and emits a `cpu_microcode_audit` block in its JSON receipt:
+
+* **Bare-metal / exposed microcode:** Records exact sanitized hex string (e.g., `microcode_status: "observed"`, `microcode: "0xb700037"` on AMD Family `26` Model `112` Stepping `0`) alongside `cpuid_80000021_eax_bit4_invlpgb_fix` (`false` on this Zen 5 host, empirically confirming erratum `1718` applies on live hardware).
+* **VM / container / masked microcode fallback:** Whenever `/proc/cpuinfo` cannot be opened, lacks a `microcode` line, or reports `0x0`, the harness reports `microcode_status: "masked_or_unknown"`, `microcode: "masked/unknown"`, and `"residual_assumption": "PhysicalCpuSilicon"`. Microcode patch state is **never** guessed or claimed discharged by Lean proofs; `docs/SCOPE_CARD.md §4` item 8 records the mandatory `ResidualAssumption::PhysicalCpuSilicon` boundary.
+
+== 4. Verified Receipts
+
+* **Lean 4.35 Triple-Kernel Verification (strict `ulimit -s 8192` / `8,388,608` B stack, `unpermitted_axiom_hard_error: true`, axioms `⊆ [propext, Classical.choice, Quot.sound]`, `0` `sorry`, `0` native axioms):**
+  - `X86_64HardeningSem.lean`: `nanoda_bin` **`3,304` declarations PASS**, `con-ron --verified --jobs=1` **`2,943` declarations PASS**, `leanchecker-paranoid --fresh --from-export` **`Lean default kernel accepts the solution`**.
+  - `X86_64PageTableTsoSem.lean`: `nanoda_bin` **`2,890` declarations PASS**, `con-ron --verified --jobs=1` **`2,577` declarations PASS**, `leanchecker-paranoid --fresh --from-export` **`Lean default kernel accepts the solution`**.
+  - Downstream `NobleLifecycleMonotonicity.lean` compiled cleanly against updated `X86_64PageTableTsoSem`.
+* **Live AMD Zen 5 Masked-EVEX `PROT_NONE` Silicon Fuzzing (`tools/noble-crypto-so/zen5_prot_none_fuzz.c`, compiled cleanly with both `clang 21.1.8` and `gcc` under `-std=c99 -O2 -Wall -Wextra -Werror`):**
+  - Host silicon: `AuthenticAMD`, Family `26` (`0x1A` Zen 5), Model `112` (`0x70`), Stepping `0`, `has_pku: true`, `has_ospke: true`, `microcode: 0xb700037` (`observed`), `cpuid_80000021_eax_bit4_invlpgb_fix: false`.
+  - AVX-512VL masked `vmovdqu32` (128-bit & 256-bit `{k1}{z}` loads + `{k1}` stores flush against lower & upper `PROT_NONE` guard pages): **`1,792` live checks, `0` mismatches, `0` canary violations, `2/2` active-lane `SIGSEGV` guard-fault negative controls passed**.
+* **Rust Regression & Live ISA Conformance Suite (`cargo test --offline -p noble-pcc --test ct_leakage_and_isa_conformance`, `0` LOC added to `crates/noble-pcc/src/`):**
+  - **`4` passed, `0` failed** (`test_a2_zen5_wrpkru_without_mfence_rejected_and_pt_disclosure` verifying static Lean hygiene, Rust-vs-Lean byte-window parity rejecting bare/half-fenced/unaligned `WRPKRU`, and live Lean 4.35 compilation + `#print axioms` audit; `test_m3_live_zen5_instruction_level_isa_conformance` `7,367` checks `0` mismatches; `test_h2_live_zen5_shipped_ct_gates_and_secret_branch_negative_control` `1,024` calls `0` mismatches).
+
+Upstream Friction: none

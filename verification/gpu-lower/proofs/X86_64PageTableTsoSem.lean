@@ -7,6 +7,12 @@
     aligned directly with `crates/noble-lower/src/pure_noble_os.rs`.
   - Part B: Multi-Core x86-TSO Store-Buffer Machine & ARMv8 Release-Acquire
     Cross-Core SPSC Lock-Free Ring-Buffer Soundness (`os_linear_ring` / `os_smp_sched`).
+  - Part C: AMD Zen 3–5 Page-Walk, Split-TLB & Shootdown Weak-Memory Disclosure
+    (Apache-2.0 attribution to `anthropics/rattle` `x86-model`, `MEMORY.md` #33/#34/#36,
+    `ERRATA.md` 1617/1621/1718, `X86/Chip/Standing.lean`): explicitly models
+    `loadPassesWalk` (bypassing `LFENCE`), split I-TLB/D-TLB stale entries surviving
+    `#PF`, and Zen 5 erratum 1718 (`INVLPGB`/`TLBSYNC`) without ever assuming
+    `withOrderedShootdowns`.
 
   Verification invariants:
   - Pure Lean 4.35 kernel, 0 `sorryAx`, 0 `admit`, 0 custom `axiom`.
@@ -1588,5 +1594,214 @@ theorem tso_ring_bounded_no_overflow
   have hOrd := hInv.hOrder
   have hBnd := hInv.hBounded
   exact ⟨by omega, by omega⟩
+
+-- ============================================================================
+-- PART C: AMD Zen 3–5 Page-Walk, Split-TLB & Shootdown Weak-Memory Disclosure
+-- ============================================================================
+-- Empirical silicon hazards (Apache-2.0 attribution to `anthropics/rattle`
+-- `x86-model`, `x86/docs/{MEMORY,ERRATA}.md` & `X86/Chip/Standing.lean`):
+--   1. `loadPassesWalk` (`MEMORY.md` #34, `Standing.lean`: `onAmd`):
+--      On AMD Zen 3–5, younger loads can execute ahead of an older access
+--      waiting for a page walk (`y = 1; map a || store a; r = y` yields `r = 0`
+--      with no fault). `LFENCE` does NOT stop `loadPassesWalk` in the AMD
+--      architecture/model; `MFENCE` or a serializing instruction is required.
+--   2. Stale Code TLB after Data `#PF` & Stale Data TLB after Fetch `#PF`
+--      (`MEMORY.md` #33): a raised `#PF` evicts translations ONLY for the
+--      faulting access kind (data vs fetch), leaving stale entries in the other
+--      TLB intact until an explicit `INVLPG`/CR3 reload + serializing barrier.
+--   3. Unordered `INVLPGB` & Zen 5 Erratum 1718 (`MEMORY.md` #36, `ERRATA.md`):
+--      Noble NEVER assumes `withOrderedShootdowns` (`invlpgbSplits`,
+--      `invlpgbPassesIssuer`, `invlpgbKeepsCode`, `invlpgbSkipsOtherAsid`).
+--      On Zen 5 without CPUID `8000_0021h` EAX bit 4, a single `INVLPGB +
+--      TLBSYNC` can leave a stale translation unless a second `TLBSYNC` or a
+--      full serializing IPI shootdown is executed.
+
+/-- Hardware TLB partition: split data TLB (D-TLB) vs instruction/code TLB (I-TLB). -/
+inductive TlbAccessKind where
+  | data
+  | code
+  deriving DecidableEq, Repr
+
+/-- Explicit memory/TLB barrier kinds for dynamic page-table transitions on AMD Zen 3–5. -/
+inductive AmdPageWalkBarrier where
+  | none
+  | lfence
+  | mfence
+  | serializingCr3Invlpg
+  | invlpgbSingleTlbsync
+  | invlpgbDoubleTlbsync
+  deriving DecidableEq, Repr
+
+/-- Whether `b` stops AMD `loadPassesWalk` read-ahead (`MEMORY.md` #34).
+    Crucially, `LFENCE` alone returns `false`! Only `MFENCE` or a full
+    serializing instruction (`CR3`/`INVLPG`/`CPUID`) stops `loadPassesWalk`. -/
+def stopsLoadPassesWalk : AmdPageWalkBarrier → Bool
+  | .none                 => false
+  | .lfence               => false
+  | .mfence               => true
+  | .serializingCr3Invlpg => true
+  | .invlpgbSingleTlbsync => false
+  | .invlpgbDoubleTlbsync => false
+
+/-- Whether `b` guarantees cross-core shootdown completion on AMD Zen 5 under
+    erratum 1718 (`ERRATA.md`), parameterized by CPUID `8000_0021h` EAX bit 4
+    (`cpuidInvLpgbFix`). Never assumes Rattle's unsound `withOrderedShootdowns`. -/
+def shootdownCompleteZen5 (cpuidInvLpgbFix : Bool) : AmdPageWalkBarrier → Bool
+  | .serializingCr3Invlpg => true
+  | .invlpgbDoubleTlbsync => true
+  | .invlpgbSingleTlbsync => cpuidInvLpgbFix
+  | .mfence               => false
+  | .lfence               => false
+  | .none                 => false
+
+/-- Split I-TLB / D-TLB state per core, explicitly separating data and code
+    cached translations so `#PF` eviction cannot silently conflate them. -/
+structure SplitTlbState where
+  dataTlb : List (UInt64 × WalkResult)
+  codeTlb : List (UInt64 × WalkResult)
+  deriving DecidableEq, Repr
+
+/-- Lookup a cached translation for virtual page `va` in a TLB list. -/
+def tlbHasEntry (tlb : List (UInt64 × WalkResult)) (va : UInt64) : Bool :=
+  tlb.any (fun p => p.1 == va)
+
+/-- Evict all entries matching `va` from a single TLB partition. -/
+def tlbEvictVa (tlb : List (UInt64 × WalkResult)) (va : UInt64) : List (UInt64 × WalkResult) :=
+  tlb.filter (fun p => p.1 != va)
+
+/-- Hardware `#PF` eviction semantics (`MEMORY.md` #33): a raised data `#PF` at
+    `va` evicts `va` from `dataTlb` ONLY (leaving stale `codeTlb` entries intact);
+    a raised fetch `#PF` at `va` evicts `va` from `codeTlb` ONLY (leaving stale
+    `dataTlb` entries intact on Zen). -/
+def splitTlbOnPageFault (st : SplitTlbState) (kind : TlbAccessKind) (va : UInt64) :
+    SplitTlbState :=
+  match kind with
+  | .data => { st with dataTlb := tlbEvictVa st.dataTlb va }
+  | .code => { st with codeTlb := tlbEvictVa st.codeTlb va }
+
+/-- Full serializing `INVLPG` / `CR3` reload barrier evicts `va` from BOTH
+    `dataTlb` and `codeTlb`. -/
+def splitTlbOnSerializingInvlpg (st : SplitTlbState) (va : UInt64) : SplitTlbState :=
+  { dataTlb := tlbEvictVa st.dataTlb va
+    codeTlb := tlbEvictVa st.codeTlb va }
+
+/-- Litmus machine for AMD `loadPassesWalk` (`MEMORY.md` #34):
+    Models `y = 1; map a || store a; <barrier>; r = y` on AMD Zen 3–5.
+    When `stopsLoadPassesWalk barrier = false`, the reader may observe `r = 0`
+    even though `store a` did not fault (its page walk saw `map a` after `y = 1`,
+    while the younger load `r = y` executed ahead of the walk!). -/
+def amdLoadPassesWalkMayObserveStale (barrier : AmdPageWalkBarrier) : Bool :=
+  !stopsLoadPassesWalk barrier
+
+/-- Required non-default hardware disclosure structure for dynamic page-table
+    transitions on AMD Zen 3–5 silicon. Every dynamic-PT proof MUST explicitly
+    carry these hypotheses rather than silently assuming plain TSO or
+    `withOrderedShootdowns`. -/
+structure AmdZen5PageWalkHyp where
+  /-- Barrier placed between page-walk-dependent access and subsequent load. -/
+  walkBarrier       : AmdPageWalkBarrier
+  /-- Shootdown barrier used across cores after PTE revocation/remap. -/
+  shootdownBarrier  : AmdPageWalkBarrier
+  /-- Observed CPUID `8000_0021h` EAX bit 4 (`false` if unknown/masked). -/
+  cpuidInvLpgbFix   : Bool
+  /-- Explicit proof obligation: barrier stops AMD `loadPassesWalk`. -/
+  hStopsReadAhead   : stopsLoadPassesWalk walkBarrier = true
+  /-- Explicit proof obligation: cross-core shootdown handles Zen 5 erratum 1718
+      without assuming `withOrderedShootdowns`. -/
+  hShootdownSound   : shootdownCompleteZen5 cpuidInvLpgbFix shootdownBarrier = true
+  /-- Explicit proof obligation: code TLB invalidation is performed explicitly
+      (never relying on a data `#PF` to flush I-TLB). -/
+  hExplicitCodeFlush : shootdownBarrier = .serializingCr3Invlpg
+
+private theorem tlbHasEntry_evict_false (tlb : List (UInt64 × WalkResult)) (va : UInt64) :
+    tlbHasEntry (tlbEvictVa tlb va) va = false := by
+  induction tlb with
+  | nil => rfl
+  | cons hd tl ih =>
+    unfold tlbEvictVa tlbHasEntry at ih ⊢
+    simp only [List.filter_cons]
+    cases hne : (hd.1 != va) with
+    | true =>
+      simp only [↓reduceIte, List.any_cons, Bool.or_eq_false_iff]
+      have hbeq : (hd.1 == va) = false := by
+        cases hb : (hd.1 == va)
+        · rfl
+        · simp [bne, hb] at hne
+      exact ⟨hbeq, ih⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      exact ih
+
+/-- Theorem C.1 (`pt_serializing_barrier_flushes_both_tlbs_and_stops_readahead`):
+    Under any satisfied `AmdZen5PageWalkHyp`, the serializing shootdown barrier
+    simultaneously evicts `va` from BOTH `dataTlb` and `codeTlb`, stops AMD
+    `loadPassesWalk` stale read-ahead (`amdLoadPassesWalkMayObserveStale = false`),
+    and guarantees Zen 5 erratum-1718-safe shootdown completion. -/
+theorem pt_serializing_barrier_flushes_both_tlbs_and_stops_readahead
+    (hyp : AmdZen5PageWalkHyp) (st : SplitTlbState) (va : UInt64) :
+    let st' := splitTlbOnSerializingInvlpg st va
+    tlbHasEntry st'.dataTlb va = false ∧
+    tlbHasEntry st'.codeTlb va = false ∧
+    amdLoadPassesWalkMayObserveStale hyp.walkBarrier = false ∧
+    shootdownCompleteZen5 hyp.cpuidInvLpgbFix hyp.shootdownBarrier = true := by
+  refine ⟨tlbHasEntry_evict_false st.dataTlb va,
+          tlbHasEntry_evict_false st.codeTlb va,
+          ?_, hyp.hShootdownSound⟩
+  unfold amdLoadPassesWalkMayObserveStale
+  rw [hyp.hStopsReadAhead]
+  rfl
+
+/-- Concrete stale executable walk result cached in both D-TLB and I-TLB. -/
+def staleExecWalk : WalkResult :=
+  { physAddr := RX_LOAD_VADDR
+    physByte := RX_LOAD_VADDR
+    effWrite := false
+    effUser  := false
+    effExec  := true
+    isHuge2M := false }
+
+/-- Concrete split TLB containing `RX_LOAD_VADDR` in both D-TLB and I-TLB. -/
+def splitTlbWithBoth : SplitTlbState :=
+  { dataTlb := [(RX_LOAD_VADDR, staleExecWalk)]
+    codeTlb := [(RX_LOAD_VADDR, staleExecWalk)] }
+
+/-- Fail-closed negative control C.1: a data `#PF` evicts `dataTlb` ONLY,
+    leaving the stale executable `codeTlb` entry intact (`MEMORY.md` #33). -/
+theorem neg_data_pf_retains_stale_code_tlb :
+    let st' := splitTlbOnPageFault splitTlbWithBoth .data RX_LOAD_VADDR
+    tlbHasEntry st'.dataTlb RX_LOAD_VADDR = false ∧
+    tlbHasEntry st'.codeTlb RX_LOAD_VADDR = true := by
+  decide
+
+/-- Fail-closed negative control C.2: a fetch `#PF` evicts `codeTlb` ONLY,
+    leaving the stale `dataTlb` entry intact on AMD Zen (`MEMORY.md` #33). -/
+theorem neg_fetch_pf_retains_stale_data_tlb :
+    let st' := splitTlbOnPageFault splitTlbWithBoth .code RX_LOAD_VADDR
+    tlbHasEntry st'.codeTlb RX_LOAD_VADDR = false ∧
+    tlbHasEntry st'.dataTlb RX_LOAD_VADDR = true := by
+  decide
+
+/-- Fail-closed negative control C.3: `LFENCE` alone does NOT stop AMD
+    `loadPassesWalk` (`stopsLoadPassesWalk .lfence = false`, stale `r = 0`
+    observable in `y = 1; map a || store a; lfence; r = y`), whereas `MFENCE`
+    and serializing `CR3`/`INVLPG` DO stop it (`MEMORY.md` #34). -/
+theorem neg_lfence_does_not_stop_load_passes_walk :
+    stopsLoadPassesWalk .none = false ∧
+    stopsLoadPassesWalk .lfence = false ∧
+    amdLoadPassesWalkMayObserveStale .lfence = true ∧
+    stopsLoadPassesWalk .mfence = true ∧
+    stopsLoadPassesWalk .serializingCr3Invlpg = true := by
+  decide
+
+/-- Fail-closed negative control C.4 (AMD Zen 5 Erratum 1718): without confirmed
+    CPUID `8000_0021h` EAX bit 4 (`cpuidInvLpgbFix = false`), a single
+    `INVLPGB + TLBSYNC` does NOT guarantee shootdown completion; a second
+    `TLBSYNC` or serializing `CR3`/`INVLPG` shootdown is required. -/
+theorem neg_single_tlbsync_insufficient_erratum_1718 :
+    shootdownCompleteZen5 false .invlpgbSingleTlbsync = false ∧
+    shootdownCompleteZen5 false .invlpgbDoubleTlbsync = true ∧
+    shootdownCompleteZen5 false .serializingCr3Invlpg = true ∧
+    shootdownCompleteZen5 true .invlpgbSingleTlbsync = true := by
+  decide
 
 end X86_64PageTableTsoSem
