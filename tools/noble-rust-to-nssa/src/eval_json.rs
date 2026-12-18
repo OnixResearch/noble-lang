@@ -629,4 +629,71 @@ pub fn guarded_commit(state: &mut [u8], io: &[u8], n: u64) -> i64 {
         assert!(resp.ok, "early-return kernel failed: {resp:?}");
         assert_eq!(resp.cases_passed, 3);
     }
+
+    #[test]
+    fn eval_json_supports_if_else_expressions_and_enforces_ct_policy() {
+        let ok_src = r#"
+pub fn select_slot(idx: u64, b0: u64, b1: u64, b2: u64) -> i64 {
+    let val: u64 = if idx == 0u64 { b0 } else if idx == 1u64 { b1 } else { b2 };
+    return val as i64;
+}
+"#;
+        let req_ok = EvalJsonRequest {
+            source: ok_src.to_string(),
+            expected_fn: Some("select_slot".to_string()),
+            require_ct: false,
+            require_pre_count: 0,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 1 },
+                        EvalJsonArg::U64 { u64: 10 },
+                        EvalJsonArg::U64 { u64: 20 },
+                        EvalJsonArg::U64 { u64: 30 },
+                    ],
+                    expected_ret: 20,
+                    expected_bufs: vec![],
+                },
+                EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 9 },
+                        EvalJsonArg::U64 { u64: 10 },
+                        EvalJsonArg::U64 { u64: 20 },
+                        EvalJsonArg::U64 { u64: 30 },
+                    ],
+                    expected_ret: 30,
+                    expected_bufs: vec![],
+                },
+            ],
+        };
+        let r_ok = evaluate_json_request(&req_ok);
+        assert!(r_ok.ok, "if-expression failed: {r_ok:?}");
+        assert_eq!(r_ok.cases_passed, 2);
+
+        let leaky_if_expr = r#"
+/// @ct public(a) secret(sec)
+pub fn leaky_expr(a: u64, sec: u64) -> i64 {
+    let out: u64 = if sec != 0u64 { a } else { 0u64 };
+    return out as i64;
+}
+"#;
+        let req_leaky = EvalJsonRequest {
+            source: leaky_if_expr.to_string(),
+            expected_fn: Some("leaky_expr".to_string()),
+            require_ct: true,
+            require_pre_count: 0,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![],
+        };
+        let r_leaky = evaluate_json_request(&req_leaky);
+        assert!(!r_leaky.ok);
+        assert_eq!(r_leaky.error_code.as_deref(), Some("E_R2N_CT_SECRET_BRANCH"));
+    }
 }

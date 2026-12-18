@@ -176,6 +176,28 @@ impl CtChecker {
                 }
                 Ok(any)
             }
+            RustExpr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => {
+                if self.expr_is_secret(cond)? {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_CT_SECRET_BRANCH",
+                        *span,
+                        "secret-dependent `if` expression violates `@ct` constant-time policy",
+                    )
+                    .with_counterexample(format!(
+                        "{}=0 takes one branch while {}=1 takes the other",
+                        self.secret_param_label, self.secret_param_label
+                    ))
+                    .with_hint("replace secret `if` expression with branchless bitmasking"));
+                }
+                let t_sec = self.expr_is_secret(then_expr)?;
+                let e_sec = self.expr_is_secret(else_expr)?;
+                Ok(t_sec || e_sec)
+            }
         }
     }
 
@@ -1131,6 +1153,19 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Val::concrete(0, RustType::U64))
             }
+            RustExpr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                span: _,
+            } => {
+                let cv = self.eval_expr(cond, strict)?;
+                if cv.bits != 0 {
+                    self.eval_expr(then_expr, strict)
+                } else {
+                    self.eval_expr(else_expr, strict)
+                }
+            }
             RustExpr::Binary { op, lhs, rhs, span } => {
                 // True short-circuit evaluation for `&&` and `||` (matches lowered control flow!)
                 if matches!(op, BinOp::LogAnd) {
@@ -1405,6 +1440,16 @@ fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
             args,
             span: _,
         } => args.iter().all(|a| all_vars_bound(a, vars)),
+        RustExpr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            span: _,
+        } => {
+            all_vars_bound(cond, vars)
+                && all_vars_bound(then_expr, vars)
+                && all_vars_bound(else_expr, vars)
+        }
     }
 }
 

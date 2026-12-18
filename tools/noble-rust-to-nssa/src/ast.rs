@@ -359,6 +359,12 @@ pub enum RustExpr {
         args: Vec<RustExpr>,
         span: SourceSpan,
     },
+    IfExpr {
+        cond: Box<RustExpr>,
+        then_expr: Box<RustExpr>,
+        else_expr: Box<RustExpr>,
+        span: SourceSpan,
+    },
 }
 
 impl RustExpr {
@@ -372,6 +378,12 @@ impl RustExpr {
             }
             | Self::BoolLit { val: _, span }
             | Self::Var { name: _, span }
+            | Self::IfExpr {
+                cond: _,
+                then_expr: _,
+                else_expr: _,
+                span,
+            }
             | Self::Unary {
                 op: _,
                 expr: _,

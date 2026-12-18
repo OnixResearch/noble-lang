@@ -802,6 +802,39 @@ impl Parser {
                     })
                 }
             }
+            TokenKind::If => {
+                if self.nesting >= MAX_NESTING_DEPTH {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_NESTING_LIMIT",
+                        tok.span,
+                        format!("expression nesting depth exceeds limit {MAX_NESTING_DEPTH}"),
+                    ));
+                }
+                self.nesting = self.nesting.saturating_add(1);
+                let res = (|| -> Result<RustExpr, TranspileError> {
+                    let cond = self.parse_expr()?;
+                    self.expect(&TokenKind::LBrace, "`{` after `if` expression condition")?;
+                    let then_expr = self.parse_expr()?;
+                    self.expect(&TokenKind::RBrace, "`}` closing `if` expression branch")?;
+                    self.expect(&TokenKind::Else, "`else` in `if` expression")?;
+                    let else_expr = if self.peek().kind == TokenKind::If {
+                        self.parse_primary()?
+                    } else {
+                        self.expect(&TokenKind::LBrace, "`{` after `else` in `if` expression")?;
+                        let e = self.parse_expr()?;
+                        self.expect(&TokenKind::RBrace, "`}` closing `else` expression branch")?;
+                        e
+                    };
+                    Ok(RustExpr::IfExpr {
+                        cond: Box::new(cond),
+                        then_expr: Box::new(then_expr),
+                        else_expr: Box::new(else_expr),
+                        span: tok.span,
+                    })
+                })();
+                self.nesting = self.nesting.saturating_sub(1);
+                res
+            }
             other => Err(TranspileError::with_span(
                 "E_R2N_PARSE",
                 tok.span,
@@ -910,6 +943,16 @@ fn check_no_recursion_expr(fn_name: &str, expr: &RustExpr) -> Result<(), Transpi
         RustExpr::Binary { op: _, lhs, rhs, span: _ } => {
             check_no_recursion_expr(fn_name, lhs)?;
             check_no_recursion_expr(fn_name, rhs)
+        }
+        RustExpr::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+            span: _,
+        } => {
+            check_no_recursion_expr(fn_name, cond)?;
+            check_no_recursion_expr(fn_name, then_expr)?;
+            check_no_recursion_expr(fn_name, else_expr)
         }
         RustExpr::Index { buf: _, idx, span: _ } => check_no_recursion_expr(fn_name, idx),
         RustExpr::IntLit { .. } | RustExpr::BoolLit { .. } | RustExpr::Var { .. } => Ok(()),

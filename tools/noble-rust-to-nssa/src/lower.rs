@@ -603,6 +603,30 @@ impl Lowerer {
                 };
                 Ok((final_ssa, ExprType::Concrete(out_ty)))
             }
+            RustExpr::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => {
+                let (cond_ssa, _) = self.lower_expr(cond)?;
+                let zero = self.emit_const(0);
+                let dst = self.fresh_tmp();
+                self.emit(format!("let mut {dst} = copy {zero}"));
+                self.emit(format!("if {cond_ssa} {{"));
+                self.indent = self.indent.saturating_add(1);
+                let (t_ssa, t_ty) = self.lower_expr(then_expr)?;
+                self.emit(format!("{dst} = copy {t_ssa}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("} else {");
+                self.indent = self.indent.saturating_add(1);
+                let (e_ssa, e_ty) = self.lower_expr(else_expr)?;
+                self.emit(format!("{dst} = copy {e_ssa}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("}");
+                let unified = resolve_binary_scalar_type(t_ty, e_ty, *span, "if-expression branches")?;
+                Ok((dst, ExprType::Concrete(unified)))
+            }
         }
     }
 
