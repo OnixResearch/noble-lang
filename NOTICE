@@ -1,0 +1,100 @@
+Noble (OnixResearch/noble-lang)
+Copyright 2026 OnixResearch
+
+This product includes software developed at OnixResearch
+(https://github.com/OnixResearch/noble-lang).
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Consolidated Third-Party Attributions & Notices
+================================================================================
+
+1. Rattle (`x86-model`) — Isolated Non-TCB x86-64 Differential Oracle
+   Location: `tools/x86-oracle-ci/`
+   Upstream Attribution:
+     Rattle
+     Copyright 2026 Anthropic PBC
+     Licensed under the Apache License, Version 2.0
+     (see `tools/x86-oracle-ci/LICENSE` and `tools/x86-oracle-ci/NOTICE`).
+     This product includes software developed at Anthropic PBC.
+
+   Modifications Made in Noble (`tools/x86-oracle-ci/`):
+   - Subset extraction: retained only the 149-module Lean closure required for
+     `X86.Decode.Encodable`, `X86.Encode.Portable`, and single-instruction
+     general/SIMD register semantics (`X86.Insn.General.{Arithmetic,Move,Shift,BitOps}`
+     and `X86.Insn.Simd.{SimdInt,SimdShuffle,SimdMove}`). `X86.Chip.*`
+     (`measured` chip profiles) is completely omitted.
+   - Manual-only lock in `X86/Config/Profile.lean`: removed the narrowing
+     combinators (`withExactTraps`, `withCurrentCode`, `withOrderedShootdowns`,
+     `withOrderedStartup`) so they are statically absent from the Lean environment.
+   - Added Noble-owned oracle harness modules (`Oracle/`, `OracleBuild.lean`,
+     `OracleAudit.lean`) under the Apache-2.0 license, compiled strictly with
+     Noble's single pinned Lean 4.35.0 toolchain outside Noble's TCB.
+
+   Additional Hardware Documentation Attribution:
+   - Noble's AMD Zen 5 silicon quirk and errata disclosures in `docs/SCOPE_CARD.md`
+     and `docs/vault/66-rattle-adoption-and-zen5-hardware-errata-ledger.adoc`
+     reference empirical findings documented in `anthropics/rattle`
+     (`x86-model`, `x86/docs/{MEMORY,COVERAGE,ERRATA,THEOREMS}.md`, and
+     `X86/Chip/Standing.lean`; Copyright 2026 Anthropic PBC, Apache-2.0).
+
+--------------------------------------------------------------------------------
+
+2. Intel XED Opcode Maps (preserved from upstream `x86-model/x86/NOTICE`)
+   Location: `tools/x86-oracle-ci/X86/Decode/Map`,
+             `tools/x86-oracle-ci/X86/Encode/Map`,
+             `tools/x86-oracle-ci/X86/Decode/SimdField.lean`
+
+   The opcode maps in `X86/Decode/Map` and `X86/Encode/Map` were adapted from
+   the data files of Intel XED v2024.05.20, Copyright (c) 2016-2024 Intel
+   Corporation, licensed under the Apache License, Version 2.0. They were
+   modified by upstream (filtered, regrouped, extended, and rewritten in Lean).
+   One fact (`bf16Sae` in `X86/Decode/SimdField.lean`) is from Intel XED
+   v2026.07.15, Copyright (c) 2026 Intel Corporation, Apache-2.0.
+
+--------------------------------------------------------------------------------
+
+3. Lean 4 & Independent Proof-Checking Tool Dependencies
+   Location: `flake.nix`, `nix/lean-release.nix`, `nix/verifiers.nix`,
+             `pins/verifier-toolchain.json`
+
+   Noble's Nix flake and verifier harnesses fetch the official upstream
+   `leanprover/lean4` v4.35.0 release archive (Apache-2.0, Copyright Lean FRO /
+   Lean 4 contributors), including the bundled proof-checking tools `lean`,
+   `leanexport`, `nanoda_bin`, `con-ron`, and `leanchecker-paranoid`. These
+   binaries are pinned external tool dependencies, not source code authored by
+   or vendored inside this repository.
+
+   Verus (MIT License, Copyright Verus contributors) is likewise used as an
+   external verification toolchain for `crates/noble-pcc-elf-core` and
+   `crates/noble-pcc-core`.
+
+--------------------------------------------------------------------------------
+
+4. Cryptographic Specifications, Rust Crates & Bootstrap Conventions
+   - BLAKE3 Cryptographic Hash Function:
+     Noble implements BLAKE3-256 across Rust, Lean 4.35, `.nssa`, and ISO C89
+     following the public BLAKE3 specification, and depends on the `blake3`
+     Rust crate (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception;
+     Copyright (c) 2019-2026 Jack O'Connor and Samuel Neves).
+   - Public Cryptographic & Protocol Standards (clean-room implementations and
+     formal Lean 4.35 reference models):
+     * NIST FIPS 202 — SHA-3 Standard: Permutation-Based Hash and
+       Extendable-Output Functions (`SHA3-384`, `SHA3-512`, `SHAKE256`)
+     * NIST FIPS 203 — Module-Lattice-Based Key-Encapsulation Mechanism
+       Standard (`ML-KEM-1024`)
+     * NIST FIPS 204 — Module-Lattice-Based Digital Signature Standard
+       (`ML-DSA-87`)
+     * NIST SP 800-208 & IETF RFC 8554 — Leighton-Micali Hash-Based
+       Signatures (`LMS` / `HSS` with `SHAKE256`)
+     * IETF RFC 8439 — ChaCha20 and Poly1305 for IETF Protocols
+     * IETF RFC 1071 — Computing the Internet Checksum
+   - Freestanding C89 Bootstrap Conventions:
+     `tools/noble-stage0-check/` targets the zero-libc, zero-allocation,
+     zero-recursion ISO C89 subset compatible with the `oriansj/stage0-posix`
+     (`hex0` -> `M2-Planet`) bootstrap architecture.
+   - Workspace Rust Dependencies:
+     Host crates additionally depend on standard Rust ecosystem crates listed
+     in `Cargo.lock` (including `serde` and `serde_json`, dual-licensed under
+     MIT OR Apache-2.0). Zero-POSIX core crate `crates/noble-pcc-elf-core` has
+     zero external Cargo dependencies.
