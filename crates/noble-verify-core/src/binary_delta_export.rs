@@ -131,6 +131,35 @@ pub const E_DELTA_UNPINNED_NESTED_INDUCTIVE: &str = "E_DELTA_UNPINNED_NESTED_IND
 pub const E_DELTA_DEPTH_EXCEEDED: &str = "E_DELTA_DEPTH_EXCEEDED";
 /// Denial code: encoding from text `leanexport` or `ExportDag` failed.
 pub const E_DELTA_ENCODE_FAILED: &str = "E_DELTA_ENCODE_FAILED";
+/// Denial code: producer Lean version is below the forward-only `>= 4.35.0` floor or below
+/// the admitted profile's `min_producer_version`.
+pub const E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION: &str = "E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION";
+/// Denial code: malformed or empty semantic base-closure profile identifier (`SemProfileId`).
+pub const E_NLD1_INVALID_PROFILE_ID: &str = "E_NLD1_INVALID_PROFILE_ID";
+/// Denial code: duplicate `profile_id` or duplicate `(base_closure_blake3, base_decl_count)` in
+/// [`BaseProfileAllowlist`].
+pub const E_NLD1_DUPLICATE_BASE_PROFILE: &str = "E_NLD1_DUPLICATE_BASE_PROFILE";
+/// Denial code: `NLD1` export base closure or requested `profile_id` is absent from
+/// [`BaseProfileAllowlist`].
+pub const E_NLD1_UNKNOWN_BASE_PROFILE: &str = "E_NLD1_UNKNOWN_BASE_PROFILE";
+/// Denial code: [`BaseProfileAllowlist`] cannot be constructed empty.
+pub const E_NLD1_PROFILE_TABLE_EMPTY: &str = "E_NLD1_PROFILE_TABLE_EMPTY";
+/// Denial code: [`BaseProfileAllowlist`] exceeded `MAX_BASE_PROFILE_ALLOWLIST_ENTRIES`.
+pub const E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED: &str = "E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED";
+
+/// Minimum supported Lean major version for producer-agnostic `NLD1` base-closure admission.
+pub const MIN_PRODUCER_LEAN_MAJOR: u16 = 4;
+/// Minimum supported Lean minor version (`>= 4.35.0` forward-only floor; `< 4.35` rejected).
+pub const MIN_PRODUCER_LEAN_MINOR: u16 = 35;
+/// Minimum supported Lean patch version at the `4.35.0` floor.
+pub const MIN_PRODUCER_LEAN_PATCH: u16 = 0;
+/// Hard upper bound on entries in a [`BaseProfileAllowlist`].
+pub const MAX_BASE_PROFILE_ALLOWLIST_ENTRIES: usize = 64;
+/// Hard upper bound on byte length of a [`SemProfileId`].
+pub const MAX_SEM_PROFILE_ID_BYTES: usize = 128;
+/// Domain separation tag for canonical [`BaseProfileAllowlist`] digest commitments.
+pub const NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN: &str =
+    "noble-nld1-base-profile-allowlist/v1";
 
 const NAME_TAG_STR: u8 = 1;
 const NAME_TAG_NUM: u8 = 2;
@@ -2410,9 +2439,462 @@ pub fn seal_nld1_payload_digest(wire: &mut [u8]) -> Result<[u8; 32], BinaryDelta
     Ok(digest)
 }
 
+// ============================================================================
+// 5. Producer-Agnostic Forward-Only Versioned Base-Closure Profile Allowlist
+// ============================================================================
+
+/// Validated forward-only Lean producer version (`>= 4.35.0`).
+///
+/// Private fields make pre-`4.35.0` downgrade versions unrepresentable: every value MUST be
+/// constructed via [`ProducerLeanVersion::new`] or [`ProducerLeanVersion::parse_strict`], which
+/// fail closed with [`E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION`] on any version `< 4.35.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProducerLeanVersion {
+    major: u16,
+    minor: u16,
+    patch: u16,
+}
+
+impl ProducerLeanVersion {
+    /// Minimum audited forward-only baseline (`Lean 4.35.0`).
+    pub const LEAN_4_35_0: Self = Self {
+        major: MIN_PRODUCER_LEAN_MAJOR,
+        minor: MIN_PRODUCER_LEAN_MINOR,
+        patch: MIN_PRODUCER_LEAN_PATCH,
+    };
+
+    /// Construct a validated forward-only [`ProducerLeanVersion`], failing closed with
+    /// [`E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION`] on any `(major, minor, patch) < (4, 35, 0)`.
+    pub fn new(major: u16, minor: u16, patch: u16) -> Result<Self, BinaryDeltaError> {
+        let floor = (
+            MIN_PRODUCER_LEAN_MAJOR,
+            MIN_PRODUCER_LEAN_MINOR,
+            MIN_PRODUCER_LEAN_PATCH,
+        );
+        if (major, minor, patch) < floor {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!(
+                    "producer Lean version {major}.{minor}.{patch} violates monotonic >= {}.{}.{} floor",
+                    MIN_PRODUCER_LEAN_MAJOR, MIN_PRODUCER_LEAN_MINOR, MIN_PRODUCER_LEAN_PATCH
+                ),
+            ));
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+
+    /// Strictly parse a canonical `"major.minor.patch"` version string (no leading zeros except
+    /// `"0"`, no suffixes) and enforce the monotonic `>= 4.35.0` floor.
+    pub fn parse_strict(raw: &str) -> Result<Self, BinaryDeltaError> {
+        let mut parts = raw.split('.');
+        let s_major = parts.next().ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!("malformed producer Lean version `{raw}` (expected major.minor.patch)"),
+            )
+        })?;
+        let s_minor = parts.next().ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!("malformed producer Lean version `{raw}` (missing minor)"),
+            )
+        })?;
+        let s_patch = parts.next().ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!("malformed producer Lean version `{raw}` (missing patch)"),
+            )
+        })?;
+        if parts.next().is_some() {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!("malformed producer Lean version `{raw}` (too many components)"),
+            ));
+        }
+        let parse_u16_canon = |seg: &str, label: &str| -> Result<u16, BinaryDeltaError> {
+            if !is_canonical_decimal_nat(seg) {
+                return Err(BinaryDeltaError::new(
+                    E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                    format!("non-canonical {label} component `{seg}` in `{raw}`"),
+                ));
+            }
+            seg.parse::<u16>().map_err(|_| {
+                BinaryDeltaError::new(
+                    E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                    format!("{label} component `{seg}` overflows u16 in `{raw}`"),
+                )
+            })
+        };
+        let major = parse_u16_canon(s_major, "major")?;
+        let minor = parse_u16_canon(s_minor, "minor")?;
+        let patch = parse_u16_canon(s_patch, "patch")?;
+        Self::new(major, minor, patch)
+    }
+
+    pub const fn major(self) -> u16 {
+        self.major
+    }
+
+    pub const fn minor(self) -> u16 {
+        self.minor
+    }
+
+    pub const fn patch(self) -> u16 {
+        self.patch
+    }
+
+    /// True iff `self` is greater than or equal to `min_required`.
+    pub fn meets_minimum(self, min_required: Self) -> bool {
+        self >= min_required
+    }
+
+    fn hash_into(self, hasher: &mut blake3::Hasher) {
+        let Self {
+            major,
+            minor,
+            patch,
+        } = self;
+        hasher.update(&major.to_le_bytes());
+        hasher.update(&minor.to_le_bytes());
+        hasher.update(&patch.to_le_bytes());
+    }
+}
+
+impl fmt::Display for ProducerLeanVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            major,
+            minor,
+            patch,
+        } = *self;
+        write!(f, "{major}.{minor}.{patch}")
+    }
+}
+
+/// Validated canonical semantic base-closure profile identifier (e.g. `"noble-base-defs/v1"`,
+/// `"noble-lean435-init/v1"`, `"noble-lean436-init/v1"`).
+///
+/// Restricted to non-empty ASCII `[a-z0-9._:/-]`, `<= MAX_SEM_PROFILE_ID_BYTES`, with zero
+/// path-traversal `..` sequences.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemProfileId(String);
+
+impl SemProfileId {
+    pub fn new(raw: impl Into<String>) -> Result<Self, BinaryDeltaError> {
+        let s = raw.into();
+        if s.is_empty() || s.len() > MAX_SEM_PROFILE_ID_BYTES {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_INVALID_PROFILE_ID,
+                format!(
+                    "SemProfileId length {} outside 1..={MAX_SEM_PROFILE_ID_BYTES}",
+                    s.len()
+                ),
+            ));
+        }
+        if s.contains("..") {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_INVALID_PROFILE_ID,
+                format!("SemProfileId `{s}` must not contain `..`"),
+            ));
+        }
+        for b in s.bytes() {
+            let valid = matches!(
+                b,
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'/' | b'-'
+            );
+            if !valid {
+                return Err(BinaryDeltaError::new(
+                    E_NLD1_INVALID_PROFILE_ID,
+                    format!("SemProfileId `{s}` contains forbidden byte 0x{b:02x}"),
+                ));
+            }
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SemProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Single audited base-closure profile binding `(profile_id, min_producer_version,
+/// base_closure_blake3, base_decl_count)`.
+///
+/// Private fields enforce non-zero `base_closure_blake3` and monotonic `min_producer_version >= 4.35.0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedBaseProfile {
+    profile_id: SemProfileId,
+    min_producer_version: ProducerLeanVersion,
+    base_closure_blake3: [u8; 32],
+    base_decl_count: u32,
+}
+
+impl PinnedBaseProfile {
+    pub fn new(
+        profile_id: SemProfileId,
+        min_producer_version: ProducerLeanVersion,
+        base_closure_blake3: [u8; 32],
+        base_decl_count: u32,
+    ) -> Result<Self, BinaryDeltaError> {
+        if base_closure_blake3 == [0u8; 32] {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_BASE_CLOSURE_MISMATCH,
+                format!(
+                    "PinnedBaseProfile `{profile_id}` forbids all-zero placeholder base_closure_blake3"
+                ),
+            ));
+        }
+        // Defense-in-depth monotonic floor check even though ProducerLeanVersion enforces it.
+        if !min_producer_version.meets_minimum(ProducerLeanVersion::LEAN_4_35_0) {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!(
+                    "PinnedBaseProfile `{profile_id}` min_producer_version {min_producer_version} < {}",
+                    ProducerLeanVersion::LEAN_4_35_0
+                ),
+            ));
+        }
+        Ok(Self {
+            profile_id,
+            min_producer_version,
+            base_closure_blake3,
+            base_decl_count,
+        })
+    }
+
+    pub fn profile_id(&self) -> &SemProfileId {
+        &self.profile_id
+    }
+
+    pub const fn min_producer_version(&self) -> ProducerLeanVersion {
+        self.min_producer_version
+    }
+
+    pub const fn base_closure_blake3(&self) -> [u8; 32] {
+        self.base_closure_blake3
+    }
+
+    pub const fn base_decl_count(&self) -> u32 {
+        self.base_decl_count
+    }
+
+    fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let Self {
+            ref profile_id,
+            min_producer_version,
+            base_closure_blake3,
+            base_decl_count,
+        } = *self;
+        let id_bytes = profile_id.as_str().as_bytes();
+        hasher.update(&(id_bytes.len() as u64).to_le_bytes());
+        hasher.update(id_bytes);
+        min_producer_version.hash_into(hasher);
+        hasher.update(&base_closure_blake3);
+        hasher.update(&base_decl_count.to_le_bytes());
+    }
+}
+
+/// Immutable, canonically ordered, producer-agnostic allowlist of audited [`PinnedBaseProfile`]
+/// entries.
+///
+/// Allows Option B / `.npkg` v3 consumers to admit `NLD1` binary Merkle-delta exports across
+/// multiple audited forward Lean releases (`>= 4.35.0`) without hardcoding a single `4.35` pin,
+/// while rejecting unknown base closures and `< min_producer_version` downgrades fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseProfileAllowlist {
+    profiles: Vec<PinnedBaseProfile>,
+    table_digest_blake3: [u8; 32],
+}
+
+/// Canonical alias matching the producer-agnostic `BaseClosureProfileTable` specification term.
+pub type BaseClosureProfileTable = BaseProfileAllowlist;
+
+impl BaseProfileAllowlist {
+    /// Construct a validated, canonically sorted [`BaseProfileAllowlist`].
+    ///
+    /// Enforces:
+    /// - Non-empty (`E_NLD1_PROFILE_TABLE_EMPTY`)
+    /// - `<= MAX_BASE_PROFILE_ALLOWLIST_ENTRIES` (`E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED`)
+    /// - Unique `profile_id` and unique `(base_closure_blake3, base_decl_count)`
+    ///   (`E_NLD1_DUPLICATE_BASE_PROFILE`)
+    pub fn new(mut profiles: Vec<PinnedBaseProfile>) -> Result<Self, BinaryDeltaError> {
+        if profiles.is_empty() {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_PROFILE_TABLE_EMPTY,
+                "BaseProfileAllowlist requires at least one PinnedBaseProfile",
+            ));
+        }
+        if profiles.len() > MAX_BASE_PROFILE_ALLOWLIST_ENTRIES {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED,
+                format!(
+                    "BaseProfileAllowlist count {} exceeds MAX_BASE_PROFILE_ALLOWLIST_ENTRIES ({MAX_BASE_PROFILE_ALLOWLIST_ENTRIES})",
+                    profiles.len()
+                ),
+            ));
+        }
+        profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_closures: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&(profiles.len() as u64).to_le_bytes());
+
+        for profile in &profiles {
+            if !seen_ids.insert(profile.profile_id.as_str().to_string()) {
+                return Err(BinaryDeltaError::new(
+                    E_NLD1_DUPLICATE_BASE_PROFILE,
+                    format!("duplicate SemProfileId `{}` in BaseProfileAllowlist", profile.profile_id),
+                ));
+            }
+            let key = (profile.base_closure_blake3, profile.base_decl_count);
+            if !seen_closures.insert(key) {
+                return Err(BinaryDeltaError::new(
+                    E_NLD1_DUPLICATE_BASE_PROFILE,
+                    format!(
+                        "duplicate (base_closure_blake3, base_decl_count={}) for profile `{}`",
+                        profile.base_decl_count, profile.profile_id
+                    ),
+                ));
+            }
+            profile.hash_into(&mut hasher);
+        }
+
+        let table_digest_blake3 = *hasher.finalize().as_bytes();
+        Ok(Self {
+            profiles,
+            table_digest_blake3,
+        })
+    }
+
+    pub fn profiles(&self) -> &[PinnedBaseProfile] {
+        &self.profiles
+    }
+
+    pub const fn table_digest_blake3(&self) -> [u8; 32] {
+        self.table_digest_blake3
+    }
+
+    pub fn get_by_profile_id(&self, profile_id: &SemProfileId) -> Option<&PinnedBaseProfile> {
+        self.profiles
+            .binary_search_by(|p| p.profile_id.cmp(profile_id))
+            .ok()
+            .and_then(|idx| self.profiles.get(idx))
+    }
+
+    /// Admit a decoded [`BinaryDeltaExport`] by matching its `(base_closure_blake3,
+    /// base_decl_count)` against this allowlist and enforcing the matched profile's forward-only
+    /// `min_producer_version` (`>= 4.35.0`).
+    pub fn admit_delta(
+        &self,
+        delta: &BinaryDeltaExport,
+        producer_version: ProducerLeanVersion,
+    ) -> Result<&PinnedBaseProfile, BinaryDeltaError> {
+        if !producer_version.meets_minimum(ProducerLeanVersion::LEAN_4_35_0) {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!(
+                    "producer Lean version {producer_version} below forward-only floor {}",
+                    ProducerLeanVersion::LEAN_4_35_0
+                ),
+            ));
+        }
+        let target_hash = delta.base_closure_blake3();
+        let target_count = delta.base_decl_count();
+        let matched = self.profiles.iter().find(|p| {
+            p.base_closure_blake3 == target_hash && p.base_decl_count == target_count
+        });
+        let Some(profile) = matched else {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNKNOWN_BASE_PROFILE,
+                format!(
+                    "no allowlisted PinnedBaseProfile matches delta base_decl_count={target_count}"
+                ),
+            ));
+        };
+        if !producer_version.meets_minimum(profile.min_producer_version) {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!(
+                    "producer Lean version {producer_version} < profile `{}` min_producer_version {}",
+                    profile.profile_id, profile.min_producer_version
+                ),
+            ));
+        }
+        Ok(profile)
+    }
+
+    /// Admit a decoded [`BinaryDeltaExport`] against an explicitly named `profile_id`, enforcing
+    /// both exact `(base_closure_blake3, base_decl_count)` equality and `producer_version >=
+    /// profile.min_producer_version`.
+    pub fn admit_delta_for_profile(
+        &self,
+        profile_id: &SemProfileId,
+        delta: &BinaryDeltaExport,
+        producer_version: ProducerLeanVersion,
+    ) -> Result<&PinnedBaseProfile, BinaryDeltaError> {
+        let Some(profile) = self.get_by_profile_id(profile_id) else {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNKNOWN_BASE_PROFILE,
+                format!("profile `{profile_id}` is absent from BaseProfileAllowlist"),
+            ));
+        };
+        if !producer_version.meets_minimum(profile.min_producer_version) {
+            return Err(BinaryDeltaError::new(
+                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+                format!(
+                    "producer Lean version {producer_version} < profile `{}` min_producer_version {}",
+                    profile.profile_id, profile.min_producer_version
+                ),
+            ));
+        }
+        if delta.base_closure_blake3() != profile.base_closure_blake3
+            || delta.base_decl_count() != profile.base_decl_count
+        {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_BASE_CLOSURE_MISMATCH,
+                format!(
+                    "delta base closure disagrees with profile `{}` (delta decls={}, profile decls={})",
+                    profile.profile_id,
+                    delta.base_decl_count(),
+                    profile.base_decl_count
+                ),
+            ));
+        }
+        Ok(profile)
+    }
+
+    /// Strictly decode raw `NLD1` wire bytes and admit against this allowlist in one call.
+    pub fn admit_wire_bytes(
+        &self,
+        wire: &[u8],
+        producer_version: ProducerLeanVersion,
+    ) -> Result<(BinaryDeltaExport, &PinnedBaseProfile), BinaryDeltaError> {
+        let decoded = decode_binary_delta_export(wire)?;
+        let profile = self.admit_delta(&decoded, producer_version)?;
+        Ok((decoded, profile))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lean_kernel_nostd::{
+        checkpoint_base_env, verify_binary_delta_export, BaseCheckpointRoots, DeltaVerifyPolicy,
+        KernelCheckLimits,
+    };
 
     #[test]
     fn roundtrip_synthetic_delta_and_wire_guards() {
@@ -2469,5 +2951,328 @@ mod tests {
             decode_binary_delta_export(&trunc).unwrap_err().code,
             E_DELTA_TRUNCATED
         );
+    }
+
+    #[test]
+    fn producer_lean_version_enforces_monotonic_4_35_floor() {
+        let v435 = ProducerLeanVersion::new(4, 35, 0).expect("4.35.0 allowed");
+        assert_eq!(v435, ProducerLeanVersion::LEAN_4_35_0);
+        assert_eq!(format!("{v435}"), "4.35.0");
+
+        let v435_1 = ProducerLeanVersion::parse_strict("4.35.1").expect("4.35.1 allowed");
+        let v436 = ProducerLeanVersion::parse_strict("4.36.0").expect("4.36.0 allowed");
+        let v500 = ProducerLeanVersion::parse_strict("5.0.0").expect("5.0.0 allowed");
+        assert!(v435_1.meets_minimum(v435));
+        assert!(v436.meets_minimum(v435_1));
+        assert!(v500.meets_minimum(v436));
+        assert!(!v435.meets_minimum(v436));
+
+        for (maj, min, pat) in [(4, 34, 99), (4, 34, 0), (4, 0, 0), (3, 99, 99), (0, 0, 0)] {
+            let err = ProducerLeanVersion::new(maj, min, pat).unwrap_err();
+            assert_eq!(err.code, E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION);
+        }
+        for bad in ["4.34.9", "4.34.0", "3.50.0", "4.35", "4.35.0.1", "04.35.0", "4.35.0-rc1", ""] {
+            let err = ProducerLeanVersion::parse_strict(bad).unwrap_err();
+            assert_eq!(err.code, E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION);
+        }
+    }
+
+    #[test]
+    fn base_profile_allowlist_multi_profile_forward_admission_and_rejections() {
+        let text = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseProp\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"DeltaThm\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}\n",
+            "{\"ie\":3,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}\n",
+            "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":2}}\n",
+            "{\"ie\":4,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":2,\"type\":4,\"value\":3}}\n"
+        );
+        let dag = ExportDag::parse_ndjson(text.as_bytes(), 1024 * 1024).expect("parse text");
+        let mut base_names = BTreeSet::new();
+        base_names.insert("BaseProp".to_string());
+        let base_hash_435 = compute_base_closure_blake3(&dag, &base_names).expect("base hash");
+        let base_hash_436 = *blake3::hash(b"simulated-lean-4.36-init-base-closure").as_bytes();
+
+        let id_435 = SemProfileId::new("noble-lean435-base/v1").expect("valid profile id");
+        let id_436 = SemProfileId::new("noble-lean436-base/v2").expect("valid profile id");
+        assert_eq!(
+            SemProfileId::new("").unwrap_err().code,
+            E_NLD1_INVALID_PROFILE_ID
+        );
+        assert_eq!(
+            SemProfileId::new("UpperCase").unwrap_err().code,
+            E_NLD1_INVALID_PROFILE_ID
+        );
+        assert_eq!(
+            SemProfileId::new("bad/../path").unwrap_err().code,
+            E_NLD1_INVALID_PROFILE_ID
+        );
+
+        let v435 = ProducerLeanVersion::new(4, 35, 0).expect("4.35.0");
+        let v436 = ProducerLeanVersion::new(4, 36, 0).expect("4.36.0");
+        let v437 = ProducerLeanVersion::new(4, 37, 2).expect("4.37.2");
+
+        // All-zero placeholder base closure hash must be rejected
+        assert_eq!(
+            PinnedBaseProfile::new(id_435.clone(), v435, [0u8; 32], 1).unwrap_err().code,
+            E_DELTA_BASE_CLOSURE_MISMATCH
+        );
+
+        let p435 = PinnedBaseProfile::new(id_435.clone(), v435, base_hash_435, 1).expect("p435");
+        let p436 = PinnedBaseProfile::new(id_436.clone(), v436, base_hash_436, 42).expect("p436");
+
+        // Empty and duplicate allowlists fail closed
+        assert_eq!(
+            BaseProfileAllowlist::new(Vec::new()).unwrap_err().code,
+            E_NLD1_PROFILE_TABLE_EMPTY
+        );
+        assert_eq!(
+            BaseProfileAllowlist::new(alloc::vec![p435.clone(), p435.clone()]).unwrap_err().code,
+            E_NLD1_DUPLICATE_BASE_PROFILE
+        );
+
+        // Canonical order & digest are independent of insertion order
+        let table_ab =
+            BaseClosureProfileTable::new(alloc::vec![p435.clone(), p436.clone()]).expect("ab");
+        let table_ba =
+            BaseClosureProfileTable::new(alloc::vec![p436.clone(), p435.clone()]).expect("ba");
+        assert_eq!(table_ab.table_digest_blake3(), table_ba.table_digest_blake3());
+
+        // Wire built against p435 is admitted for Lean 4.35.0 AND forward Lean 4.37.2
+        let wire_435 =
+            encode_delta_from_text_export(text, &base_names, base_hash_435).expect("encode 435");
+        let (dec_a, prof_a) = table_ab.admit_wire_bytes(&wire_435, v435).expect("admit 4.35");
+        assert_eq!(prof_a.profile_id(), &id_435);
+        let (_, prof_fwd) = table_ab.admit_wire_bytes(&wire_435, v437).expect("admit 4.37 fwd");
+        assert_eq!(prof_fwd.profile_id(), &id_435);
+
+        // Profile p436 requires >= 4.36.0: Lean 4.35.0 MUST be rejected as downgrade!
+        let mut wire_436 = wire_435.clone();
+        wire_436[8..40].copy_from_slice(&base_hash_436);
+        wire_436[40..44].copy_from_slice(&42u32.to_le_bytes());
+        seal_nld1_payload_digest(&mut wire_436).expect("reseal 436");
+        let err_downgrade = table_ab.admit_wire_bytes(&wire_436, v435).unwrap_err();
+        assert_eq!(err_downgrade.code, E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION);
+        let (_, prof_436) = table_ab.admit_wire_bytes(&wire_436, v436).expect("admit 4.36");
+        assert_eq!(prof_436.profile_id(), &id_436);
+
+        // Explicit named profile check rejects closure mismatch and downgrade
+        assert_eq!(
+            table_ab.admit_delta_for_profile(&id_436, &dec_a, v436).unwrap_err().code,
+            E_DELTA_BASE_CLOSURE_MISMATCH
+        );
+        assert_eq!(
+            table_ab.admit_delta_for_profile(&id_436, &dec_a, v435).unwrap_err().code,
+            E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION
+        );
+
+        // Unknown base closure hash fails closed with E_NLD1_UNKNOWN_BASE_PROFILE
+        let mut wire_unknown = wire_435.clone();
+        wire_unknown[8] ^= 0x80;
+        seal_nld1_payload_digest(&mut wire_unknown).expect("reseal unknown");
+        assert_eq!(
+            table_ab.admit_wire_bytes(&wire_unknown, v436).unwrap_err().code,
+            E_NLD1_UNKNOWN_BASE_PROFILE
+        );
+    }
+
+    #[test]
+    fn direct_nld1_exporter_live_parity_replay_and_tamper() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        // Locate Lean 4.35 binaries via NOBLE_LEAN_BIN_DIR or PATH (zero hardcoded /nix/store paths)
+        let find_bin = |name: &str| -> Option<PathBuf> {
+            if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {
+                let p = PathBuf::from(dir).join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            let path_var = std::env::var_os("PATH")?;
+            for entry in std::env::split_paths(&path_var) {
+                let p = entry.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+        let (Some(lean_bin), Some(leanexport_bin)) = (find_bin("lean"), find_bin("leanexport")) else {
+            // Skip cleanly only when invoked in an environment without Lean on PATH.
+            return;
+        };
+        let lean_bin_dir = lean_bin.parent().expect("lean parent dir").to_path_buf();
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let exporter_lean = repo_root.join("tools/noble-nld1-export/DirectNld1Export.lean");
+        assert!(exporter_lean.is_file(), "DirectNld1Export.lean must exist");
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("noble-direct-nld1-live-{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let base_lean = tmp.join("DirectBase.lean");
+        let delta_lean = tmp.join("DirectDelta.lean");
+        std::fs::write(
+            &base_lean,
+            concat!(
+                "inductive TinyTag where | a | b\n",
+                "def tinyAdd (x y : Nat) : Nat := x + y\n",
+                "theorem tinyBaseThm : tinyAdd 1 2 = 3 := rfl\n",
+            ),
+        )
+        .expect("write base lean");
+        std::fs::write(
+            &delta_lean,
+            concat!(
+                "import DirectBase\n",
+                "theorem directDeltaThm : tinyAdd 4 5 = 9 := rfl\n",
+                "theorem directQuotPropextThm (p q : Prop) (hpq : p ↔ q) : p = q := propext hpq\n",
+            ),
+        )
+        .expect("write delta lean");
+
+        let run_path = format!(
+            "{}:{}",
+            lean_bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        let st1 = Command::new(&lean_bin)
+            .args(["-R", tmp.to_str().unwrap(), "-o"])
+            .arg(tmp.join("DirectBase.olean"))
+            .arg(&base_lean)
+            .env("PATH", &run_path)
+            .env("LEAN_PATH", &tmp)
+            .status()
+            .expect("compile DirectBase");
+        assert!(st1.success(), "DirectBase.lean compilation failed");
+
+        let st2 = Command::new(&lean_bin)
+            .args(["-R", tmp.to_str().unwrap(), "-o"])
+            .arg(tmp.join("DirectDelta.olean"))
+            .arg(&delta_lean)
+            .env("PATH", &run_path)
+            .env("LEAN_PATH", &tmp)
+            .status()
+            .expect("compile DirectDelta");
+        assert!(st2.success(), "DirectDelta.lean compilation failed");
+
+        // 1. Reference path: leanexport -> BaseEnvCheckpoint + encode_delta_from_text_export
+        let base_export = Command::new(&leanexport_bin)
+            .args(["DirectBase", "--", "tinyBaseThm", "TinyTag"])
+            .env("PATH", &run_path)
+            .env("LEAN_PATH", &tmp)
+            .output()
+            .expect("leanexport DirectBase");
+        assert!(base_export.status.success(), "leanexport DirectBase failed");
+        let full_export = Command::new(&leanexport_bin)
+            .args([
+                "DirectDelta",
+                "--",
+                "directDeltaThm",
+                "directQuotPropextThm",
+            ])
+            .env("PATH", &run_path)
+            .env("LEAN_PATH", &tmp)
+            .output()
+            .expect("leanexport DirectDelta");
+        assert!(full_export.status.success(), "leanexport DirectDelta failed");
+
+        let limits = KernelCheckLimits::default_nostd();
+        let checkpoint = checkpoint_base_env(
+            &base_export.stdout,
+            BaseCheckpointRoots::AllDeclsInDag,
+            16 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint base env");
+        let full_text = core::str::from_utf8(&full_export.stdout).expect("utf8 export");
+        let ref_wire = encode_delta_from_text_export(
+            full_text,
+            checkpoint.base_decl_names(),
+            checkpoint.closure_blake3(),
+        )
+        .expect("reference encode_delta_from_text_export");
+
+        // 2. Direct Lean 4.35 -> NLD1 binary exporter (zero leanexport NDJSON!)
+        let direct_nld1_path = tmp.join("DirectDelta.nld1");
+        let direct_out = Command::new(&lean_bin)
+            .arg("--run")
+            .arg(&exporter_lean)
+            .args([
+                "DirectDelta",
+                "-o",
+                direct_nld1_path.to_str().unwrap(),
+                "--base-module",
+                "DirectBase",
+                "--base-roots",
+                "tinyBaseThm,TinyTag",
+                "--",
+                "directDeltaThm",
+                "directQuotPropextThm",
+            ])
+            .env("PATH", &run_path)
+            .env("LEAN_PATH", &tmp)
+            .output()
+            .expect("run DirectNld1Export.lean");
+        assert!(
+            direct_out.status.success(),
+            "DirectNld1Export.lean failed: {}",
+            String::from_utf8_lossy(&direct_out.stderr)
+        );
+        let direct_wire = std::fs::read(&direct_nld1_path).expect("read DirectDelta.nld1");
+
+        // 3. Exact base_closure_blake3 + wire + NoStdLeanKernel CIC replay + profile allowlist
+        let direct_dec = decode_binary_delta_export(&direct_wire).expect("decode direct NLD1");
+        let ref_dec = decode_binary_delta_export(&ref_wire).expect("decode ref NLD1");
+        assert_eq!(direct_dec.base_closure_blake3(), checkpoint.closure_blake3());
+        assert_eq!(direct_dec.base_decl_count(), checkpoint.base_decl_count() as u32);
+        assert_eq!(direct_dec.delta_decl_count(), ref_dec.delta_decl_count());
+        assert_eq!(direct_wire, ref_wire, "direct NLD1 must match reference byte-for-byte");
+
+        let profile = PinnedBaseProfile::new(
+            SemProfileId::new("direct-base/v1").unwrap(),
+            ProducerLeanVersion::LEAN_4_35_0,
+            checkpoint.closure_blake3(),
+            checkpoint.base_decl_count() as u32,
+        )
+        .expect("profile");
+        let allowlist = BaseProfileAllowlist::new(alloc::vec![profile]).expect("allowlist");
+        let _ = allowlist
+            .admit_wire_bytes(&direct_wire, ProducerLeanVersion::LEAN_4_35_0)
+            .expect("allowlist admit");
+
+        let policy = DeltaVerifyPolicy::for_target_root("directDeltaThm");
+        let report =
+            verify_binary_delta_export(&checkpoint, &direct_wire, &policy).expect("CIC replay ok");
+        assert!(report.delta_checked_decls() >= 1);
+        let policy2 = DeltaVerifyPolicy::for_target_root("directQuotPropextThm");
+        let report2 = verify_binary_delta_export(&checkpoint, &direct_wire, &policy2)
+            .expect("CIC replay propext ok");
+        assert!(report2.delta_checked_decls() >= 1);
+
+        // 4. 1-bit tamper on direct NLD1 MUST fail closed
+        let mut tampered = direct_wire.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        assert_eq!(
+            verify_binary_delta_export(&checkpoint, &tampered, &policy)
+                .unwrap_err()
+                .code,
+            E_DELTA_PAYLOAD_HASH_MISMATCH
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
