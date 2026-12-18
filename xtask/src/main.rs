@@ -10,7 +10,7 @@ Usage: cargo xtask <command> [args...]
 Pure-Rust automation replacing all repository bash and Python scripts.
 
 Hygiene, TCB & CLI:
-  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS & zero-script gates (14/14)
+  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script & Lean anti-bypass gates (15/15)
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)
   sync-mneme-vault             Audit/sync docs/vault/*.adoc into Mneme (--check-hygiene-only, --dry-run)
   test-gate-coverage-controls  Run negative coverage-control tests

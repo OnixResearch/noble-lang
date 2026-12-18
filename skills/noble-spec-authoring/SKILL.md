@@ -116,3 +116,13 @@ See `tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.lms-approval.jso
 - **During Impl Phase:** Implementation and synthesis agents receive the frozen dossier as **strictly read-only input**.
   - `enforceSpecWriteSeparation` rejects any attempt by an implementation agent to modify `spec_id`, `pure_spec_ast`, oracle vectors, or the frozen dossier with **`E_SPEC_WRITE_FORBIDDEN`**.
   - If an implementation agent discovers a genuine ambiguity in a frozen spec, STOP and issue a versioned erratum (see `tools/noble-spec-dossier/dossiers/r5-nvme-queue-behavioral.v2.erratum.json`) requiring fresh human sign-off — never silently weaken a frozen spec.
+
+---
+
+## 6. Twin-Spec Multi-Variant Refinement Under a Single Frozen `spec_id`
+
+A frozen `spec_id` + `contract_id` dossier is deliberately algorithm- and layout-agnostic so multiple implementations can share one immutable source of truth (see [`../noble-nssa-synth/references/twin-spec-and-checked-emitter.md`](../noble-nssa-synth/references/twin-spec-and-checked-emitter.md)):
+
+1. **Plain `.nssa` Reference Twin First:** Implementation agents author a simple, readable `.nssa` reference twin first against the frozen `spec_id`, using it to validate edge cases and extract reusable Lean semantic lemmas.
+2. **Fast / SIMD / Superopt Variants Against Identical `spec_id` + `contract_id`:** Optimized variants (AVX2/AVX-512VL, regalloc/superopt, or heuristics behind a narrow fail-closed `.nssa` emitter enforcing pre-wrap bounds checks) MUST prove refinement against the **exact same** frozen `spec_id` + `contract_id` without modifying the dossier (`E_SPEC_WRITE_FORBIDDEN`).
+3. **Non-Admittable Dev Diagnostics:** Incremental `--only` or single-function checks during spec/twin iteration are strictly `DevDiagnostic`s (`admitted: false`) and NEVER substitute for full consumer-owned Option B triple-kernel certification.

@@ -413,7 +413,7 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("1/14 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
+    Ok("1/15 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
 }
 
 // ============================================================================
@@ -442,7 +442,7 @@ fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
     if !missing.is_empty() {
         return Err("Missing #![forbid(unsafe_code)] in workspace crate root".to_string());
     }
-    Ok("2/14 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
+    Ok("2/15 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
 }
 
 // ============================================================================
@@ -620,7 +620,7 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
         }
         return Err("Proof-witness Deserialize scan failed".to_string());
     }
-    Ok("3/14 Zero Deserialize derives on proof-witness types".to_string())
+    Ok("3/15 Zero Deserialize derives on proof-witness types".to_string())
 }
 
 // ============================================================================
@@ -675,7 +675,7 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
             "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/".to_string(),
         );
     }
-    Ok("4/14 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
+    Ok("4/15 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
 }
 
 // ============================================================================
@@ -704,7 +704,7 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("5/14 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
+    Ok("5/15 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
 }
 
 // ============================================================================
@@ -963,7 +963,7 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
         return Err("Canonical Lean sorry/admit/native_decide/bv_decide scan failed".to_string());
     }
     Ok(
-        "6/14 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
+        "6/15 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
             .to_string(),
     )
 }
@@ -977,7 +977,7 @@ fn gate7_mneme_vault(root: &Path) -> Result<String, String> {
         eprintln!("{err}");
         return Err("Mneme vault hygiene gate failed".to_string());
     }
-    Ok("7/14 Mneme vault hygiene gate clean".to_string())
+    Ok("7/15 Mneme vault hygiene gate clean".to_string())
 }
 
 // ============================================================================
@@ -1048,7 +1048,7 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
         );
     }
     Ok(
-        "8/14 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+        "8/15 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
             .to_string(),
     )
 }
@@ -1067,7 +1067,7 @@ fn gate9_agents_md_size(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "9/14 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
+        "9/15 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
     ))
 }
 
@@ -1278,7 +1278,7 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "10/14 noble-pcc production-LOC ceiling ratchet clean ({summary})"
+        "10/15 noble-pcc production-LOC ceiling ratchet clean ({summary})"
     ))
 }
 
@@ -1541,7 +1541,7 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "11/14 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
+        "11/15 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
     ))
 }
 
@@ -1589,7 +1589,7 @@ fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "12/14 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
+        "12/15 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
         tracked.len(),
         allowed.len()
     ))
@@ -1815,7 +1815,7 @@ fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "13/14 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
+        "13/15 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
         allowlist.len()
     ))
 }
@@ -1905,7 +1905,7 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
     }
     match check_script_ratchet_entries(&entries) {
         Ok(allowed_found) => Ok(format!(
-            "14/14 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
+            "14/15 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
             APPROVED_SCRIPT_ALLOWLIST.len()
         )),
         Err(violations) => {
@@ -1921,6 +1921,970 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
 }
 
 // ============================================================================
+// Gate 15: Whole-Library Lean Anti-Bypass & Import-Graph Lint
+//          (Inspired by X86/Proofs/Proved.lean; strictly supplementary CI
+//           defense-in-depth — NEVER a replacement for triple-kernel Lean 4.35
+//           replay via nanoda_bin 8 MiB + con-ron + leanchecker-paranoid --fresh)
+// ============================================================================
+
+/// Grandfathered meta-level tactic/elaborator `partial def` allowlist (strict downward ratchet).
+/// Every semantic spec and proof module outside these tactic helpers MUST have zero `partial` decls.
+const PARTIAL_DECL_TACTIC_ALLOWLIST: &[(&str, usize)] = &[
+    ("verification/gpu-lower/proofs/NobleOptionBTactics.lean", 1),
+    ("verification/gpu-lower/proofs/X86_64LoopInv.lean", 4),
+    ("verification/gpu-lower/proofs/X86_64MemSem.lean", 7),
+];
+
+/// Built-in Lean 4 library root namespaces resolved outside `verification/gpu-lower/proofs/`.
+const LEAN_BUILTIN_IMPORT_ROOTS: &[&str] = &["Init", "Lean", "Std", "Lake"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeanBypassAttrKind {
+    ImplementedBy,
+    Extern,
+    Export,
+    Init,
+    BuiltinInit,
+}
+
+impl LeanBypassAttrKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ImplementedBy => "implemented_by",
+            Self::Extern => "extern",
+            Self::Export => "export",
+            Self::Init => "init",
+            Self::BuiltinInit => "builtin_init",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeanBypassKind {
+    BypassAttribute(LeanBypassAttrKind),
+    InitializeCommand,
+    UnsafeModifier,
+    PartialDecl,
+}
+
+impl LeanBypassKind {
+    pub fn error_code(self) -> &'static str {
+        match self {
+            Self::BypassAttribute(LeanBypassAttrKind::ImplementedBy) => {
+                "E_LEAN_BYPASS_IMPLEMENTED_BY"
+            }
+            Self::BypassAttribute(LeanBypassAttrKind::Extern) => "E_LEAN_BYPASS_EXTERN",
+            Self::BypassAttribute(LeanBypassAttrKind::Export) => "E_LEAN_BYPASS_EXPORT",
+            Self::BypassAttribute(LeanBypassAttrKind::Init) => "E_LEAN_BYPASS_INIT",
+            Self::BypassAttribute(LeanBypassAttrKind::BuiltinInit) => "E_LEAN_BYPASS_BUILTIN_INIT",
+            Self::InitializeCommand => "E_LEAN_BYPASS_INITIALIZE",
+            Self::UnsafeModifier => "E_LEAN_BYPASS_UNSAFE",
+            Self::PartialDecl => "E_LEAN_BYPASS_PARTIAL_DECL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanBypassFinding {
+    pub line: usize,
+    pub kind: LeanBypassKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeanTokKind {
+    AtLBracket,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Dot,
+    Newline,
+    Ident(String),
+    GuillemetIdent(String),
+    Literal,
+    Other(char),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeanCodeToken {
+    line: usize,
+    kind: LeanTokKind,
+}
+
+fn is_lean_tok_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
+}
+
+fn tokenize_lean_segment(
+    chars: &[char],
+    mut i: usize,
+    line: &mut usize,
+    out: &mut Vec<LeanCodeToken>,
+    stop_at_rbrace: bool,
+    depth: usize,
+) -> usize {
+    if depth > 256 {
+        return chars.len();
+    }
+    let mut brace_depth = 0usize;
+    let n = chars.len();
+    while i < n {
+        let c = chars[i];
+        if stop_at_rbrace && c == '}' {
+            if brace_depth == 0 {
+                return i;
+            }
+            brace_depth -= 1;
+            out.push(LeanCodeToken {
+                line: *line,
+                kind: LeanTokKind::RBrace,
+            });
+            i += 1;
+            continue;
+        }
+        if stop_at_rbrace && c == '{' {
+            brace_depth += 1;
+            out.push(LeanCodeToken {
+                line: *line,
+                kind: LeanTokKind::LBrace,
+            });
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            out.push(LeanCodeToken {
+                line: *line,
+                kind: LeanTokKind::Newline,
+            });
+            *line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Raw string literal: r"..." or r#"..."# (not preceded by ident char).
+        if c == 'r' && (i == 0 || !is_lean_tok_ident_char(chars[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                let start_line = *line;
+                j += 1;
+                while j < n {
+                    let ch = chars[j];
+                    if ch == '\n' {
+                        *line += 1;
+                    }
+                    if ch == '"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && j + 1 + matched < n
+                            && chars[j + 1 + matched] == '#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            j += matched + 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                out.push(LeanCodeToken {
+                    line: start_line,
+                    kind: LeanTokKind::Literal,
+                });
+                i = j;
+                continue;
+            }
+        }
+        // Ordinary or interpolated string literal (`ident!"...{expr}..."`).
+        if c == '"' {
+            let start_line = *line;
+            let interpolated =
+                i >= 2 && chars[i - 1] == '!' && is_lean_tok_ident_char(chars[i - 2]);
+            out.push(LeanCodeToken {
+                line: start_line,
+                kind: LeanTokKind::Literal,
+            });
+            i += 1;
+            while i < n {
+                let ch = chars[i];
+                if ch == '\\' {
+                    i += 1;
+                    if i < n {
+                        if chars[i] == '\n' {
+                            *line += 1;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == '\n' {
+                    *line += 1;
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    i += 1;
+                    break;
+                }
+                if interpolated && ch == '{' {
+                    i += 1;
+                    i = tokenize_lean_segment(chars, i, line, out, true, depth + 1);
+                    if i < n && chars[i] == '}' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Character literal (avoiding trailing apostrophes on identifiers like `hlim'`).
+        if c == '\'' && (i == 0 || !is_lean_tok_ident_char(chars[i - 1])) {
+            let mut j = i + 1;
+            if j < n && chars[j] == '\\' {
+                j += 1;
+                let mut steps = 0usize;
+                while j < n && chars[j] != '\n' && chars[j] != '\'' && steps < 8 {
+                    j += 1;
+                    steps += 1;
+                }
+                if j < n && chars[j] == '\'' {
+                    out.push(LeanCodeToken {
+                        line: *line,
+                        kind: LeanTokKind::Literal,
+                    });
+                    i = j + 1;
+                    continue;
+                }
+            } else if j + 1 < n && chars[j] != '\n' && chars[j] != '\'' && chars[j + 1] == '\'' {
+                out.push(LeanCodeToken {
+                    line: *line,
+                    kind: LeanTokKind::Literal,
+                });
+                i += 3;
+                continue;
+            }
+        }
+        // Guillemet identifier `«...»`.
+        if c == '«' {
+            let start_line = *line;
+            let mut inner = String::new();
+            i += 1;
+            while i < n {
+                if chars[i] == '»' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    *line += 1;
+                }
+                inner.push(chars[i]);
+                i += 1;
+            }
+            out.push(LeanCodeToken {
+                line: start_line,
+                kind: LeanTokKind::GuillemetIdent(inner),
+            });
+            continue;
+        }
+        if c == '@' && chars.get(i + 1) == Some(&'[') {
+            out.push(LeanCodeToken {
+                line: *line,
+                kind: LeanTokKind::AtLBracket,
+            });
+            i += 2;
+            continue;
+        }
+        if is_unicode_word_char(c) {
+            let start_line = *line;
+            let mut word = String::new();
+            word.push(c);
+            i += 1;
+            while i < n && is_lean_tok_ident_char(chars[i]) {
+                word.push(chars[i]);
+                i += 1;
+            }
+            out.push(LeanCodeToken {
+                line: start_line,
+                kind: LeanTokKind::Ident(word),
+            });
+            continue;
+        }
+        let kind = match c {
+            '[' => LeanTokKind::LBracket,
+            ']' => LeanTokKind::RBracket,
+            '(' => LeanTokKind::LParen,
+            ')' => LeanTokKind::RParen,
+            '{' => LeanTokKind::LBrace,
+            '}' => LeanTokKind::RBrace,
+            ',' => LeanTokKind::Comma,
+            '.' => LeanTokKind::Dot,
+            other => LeanTokKind::Other(other),
+        };
+        out.push(LeanCodeToken { line: *line, kind });
+        i += 1;
+    }
+    i
+}
+
+fn tokenize_lean_code(src: &str) -> Vec<LeanCodeToken> {
+    let cleaned = strip_lean_comments(src);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut tokens = Vec::new();
+    let mut line = 1usize;
+    let _ = tokenize_lean_segment(&chars, 0, &mut line, &mut tokens, false, 0);
+    tokens
+}
+
+fn classify_bypass_attr_segment(seg: &str) -> Option<LeanBypassAttrKind> {
+    match seg {
+        "implemented_by" => Some(LeanBypassAttrKind::ImplementedBy),
+        "extern" => Some(LeanBypassAttrKind::Extern),
+        "export" => Some(LeanBypassAttrKind::Export),
+        "init" => Some(LeanBypassAttrKind::Init),
+        "builtin_init" => Some(LeanBypassAttrKind::BuiltinInit),
+        _ => None,
+    }
+}
+
+fn check_attribute_item(item: &[LeanCodeToken], findings: &mut Vec<LeanBypassFinding>) {
+    let mut k = 0usize;
+    while k < item.len() {
+        match &item[k].kind {
+            LeanTokKind::Newline => {
+                k += 1;
+            }
+            LeanTokKind::Ident(s) if s == "local" || s == "scoped" => {
+                k += 1;
+            }
+            LeanTokKind::AtLBracket
+            | LeanTokKind::LBracket
+            | LeanTokKind::RBracket
+            | LeanTokKind::LParen
+            | LeanTokKind::RParen
+            | LeanTokKind::LBrace
+            | LeanTokKind::RBrace
+            | LeanTokKind::Comma
+            | LeanTokKind::Dot
+            | LeanTokKind::Ident(_)
+            | LeanTokKind::GuillemetIdent(_)
+            | LeanTokKind::Literal
+            | LeanTokKind::Other(_) => break,
+        }
+    }
+    if k >= item.len() {
+        return;
+    }
+    let first_line = item[k].line;
+    let mut segments: Vec<&str> = Vec::new();
+    match &item[k].kind {
+        LeanTokKind::Ident(s) | LeanTokKind::GuillemetIdent(s) => {
+            segments.push(s.as_str());
+            k += 1;
+        }
+        LeanTokKind::AtLBracket
+        | LeanTokKind::LBracket
+        | LeanTokKind::RBracket
+        | LeanTokKind::LParen
+        | LeanTokKind::RParen
+        | LeanTokKind::LBrace
+        | LeanTokKind::RBrace
+        | LeanTokKind::Comma
+        | LeanTokKind::Dot
+        | LeanTokKind::Newline
+        | LeanTokKind::Literal
+        | LeanTokKind::Other(_) => return,
+    }
+    while k + 1 < item.len() && matches!(item[k].kind, LeanTokKind::Dot) {
+        match &item[k + 1].kind {
+            LeanTokKind::Ident(s) | LeanTokKind::GuillemetIdent(s) => {
+                segments.push(s.as_str());
+                k += 2;
+            }
+            LeanTokKind::AtLBracket
+            | LeanTokKind::LBracket
+            | LeanTokKind::RBracket
+            | LeanTokKind::LParen
+            | LeanTokKind::RParen
+            | LeanTokKind::LBrace
+            | LeanTokKind::RBrace
+            | LeanTokKind::Comma
+            | LeanTokKind::Dot
+            | LeanTokKind::Newline
+            | LeanTokKind::Literal
+            | LeanTokKind::Other(_) => break,
+        }
+    }
+    if let Some(&last_seg) = segments.last() {
+        if let Some(attr_kind) = classify_bypass_attr_segment(last_seg) {
+            findings.push(LeanBypassFinding {
+                line: first_line,
+                kind: LeanBypassKind::BypassAttribute(attr_kind),
+                detail: format!("@[{}]", segments.join(".")),
+            });
+        }
+    }
+}
+
+fn scan_attribute_bracket_list(
+    tokens: &[LeanCodeToken],
+    start_idx: usize,
+    findings: &mut Vec<LeanBypassFinding>,
+) -> usize {
+    let mut i = start_idx;
+    let mut depth = 0usize;
+    let mut item_start = start_idx;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            LeanTokKind::AtLBracket
+            | LeanTokKind::LBracket
+            | LeanTokKind::LParen
+            | LeanTokKind::LBrace => {
+                depth += 1;
+            }
+            LeanTokKind::RBracket => {
+                if depth == 0 {
+                    check_attribute_item(&tokens[item_start..i], findings);
+                    return i + 1;
+                }
+                depth -= 1;
+            }
+            LeanTokKind::RParen | LeanTokKind::RBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            LeanTokKind::Comma if depth == 0 => {
+                check_attribute_item(&tokens[item_start..i], findings);
+                item_start = i + 1;
+            }
+            LeanTokKind::Comma
+            | LeanTokKind::Dot
+            | LeanTokKind::Newline
+            | LeanTokKind::Ident(_)
+            | LeanTokKind::GuillemetIdent(_)
+            | LeanTokKind::Literal
+            | LeanTokKind::Other(_) => {}
+        }
+        i += 1;
+    }
+    // Fail closed on unclosed `[`: inspect trailing attribute item through EOF.
+    check_attribute_item(&tokens[item_start..tokens.len()], findings);
+    tokens.len()
+}
+
+fn next_non_newline_index(tokens: &[LeanCodeToken], mut idx: usize) -> Option<usize> {
+    while idx < tokens.len() {
+        if !matches!(tokens[idx].kind, LeanTokKind::Newline) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Scan a Lean 4 source file (after lexer-aware comment stripping) for compiler-bypass
+/// attributes (`@[implemented_by]`, `@[extern]`, `@[export]`, `@[init]`, `@[builtin_init]`,
+/// and `attribute [...]` equivalents), `initialize`/`builtin_initialize` commands,
+/// `unsafe` modifiers/declarations, and `partial` declarations.
+///
+/// NOTE: Lean's namespace command `export Foo (bar)` is explicitly permitted (only `@[export]`
+/// / `attribute [export]` C-ABI attributes are flagged), and variables/fields named `init` are
+/// explicitly permitted (only `@[init]` / `attribute [init]` / `initialize` are flagged).
+pub fn scan_lean_anti_bypass(src: &str) -> Vec<LeanBypassFinding> {
+    let tokens = tokenize_lean_code(src);
+    let mut findings = Vec::new();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match &tok.kind {
+            LeanTokKind::Newline => {
+                at_stmt_start = true;
+                i += 1;
+            }
+            LeanTokKind::Other(';') => {
+                at_stmt_start = true;
+                i += 1;
+            }
+            LeanTokKind::AtLBracket => {
+                i = scan_attribute_bracket_list(&tokens, i + 1, &mut findings);
+                at_stmt_start = false;
+            }
+            LeanTokKind::Ident(word) if word == "attribute" => {
+                if let Some(next_idx) = next_non_newline_index(&tokens, i + 1) {
+                    if matches!(tokens[next_idx].kind, LeanTokKind::LBracket) {
+                        i = scan_attribute_bracket_list(&tokens, next_idx + 1, &mut findings);
+                        at_stmt_start = false;
+                        continue;
+                    }
+                }
+                at_stmt_start = false;
+                i += 1;
+            }
+            LeanTokKind::Ident(word) if word == "implemented_by" => {
+                findings.push(LeanBypassFinding {
+                    line: tok.line,
+                    kind: LeanBypassKind::BypassAttribute(LeanBypassAttrKind::ImplementedBy),
+                    detail: "implemented_by".to_string(),
+                });
+                at_stmt_start = false;
+                i += 1;
+            }
+            LeanTokKind::Ident(word) if word == "builtin_init" => {
+                findings.push(LeanBypassFinding {
+                    line: tok.line,
+                    kind: LeanBypassKind::BypassAttribute(LeanBypassAttrKind::BuiltinInit),
+                    detail: "builtin_init".to_string(),
+                });
+                at_stmt_start = false;
+                i += 1;
+            }
+            LeanTokKind::Ident(word)
+                if at_stmt_start && (word == "initialize" || word == "builtin_initialize") =>
+            {
+                findings.push(LeanBypassFinding {
+                    line: tok.line,
+                    kind: LeanBypassKind::InitializeCommand,
+                    detail: word.clone(),
+                });
+                at_stmt_start = false;
+                i += 1;
+            }
+            LeanTokKind::Ident(word) if word == "unsafe" => {
+                let mut detail = "unsafe".to_string();
+                let mut next_i = i + 1;
+                if let Some(next_idx) = next_non_newline_index(&tokens, i + 1) {
+                    if let LeanTokKind::Ident(kw) = &tokens[next_idx].kind {
+                        detail = format!("unsafe {kw}");
+                        // Claim `unsafe partial` as an unallowlistable UnsafeModifier
+                        // rather than also counting it as a benign `partial def`.
+                        if kw == "partial" {
+                            next_i = next_idx + 1;
+                        }
+                    }
+                }
+                findings.push(LeanBypassFinding {
+                    line: tok.line,
+                    kind: LeanBypassKind::UnsafeModifier,
+                    detail,
+                });
+                at_stmt_start = false;
+                i = next_i;
+            }
+            LeanTokKind::Ident(word) if word == "partial" => {
+                let mut probe = i + 1;
+                while let Some(next_idx) = next_non_newline_index(&tokens, probe) {
+                    match &tokens[next_idx].kind {
+                        LeanTokKind::Ident(kw)
+                            if matches!(
+                                kw.as_str(),
+                                "noncomputable" | "private" | "protected" | "nonrec"
+                            ) =>
+                        {
+                            probe = next_idx + 1;
+                        }
+                        LeanTokKind::Ident(kw)
+                            if matches!(kw.as_str(), "def" | "instance" | "abbrev") =>
+                        {
+                            findings.push(LeanBypassFinding {
+                                line: tok.line,
+                                kind: LeanBypassKind::PartialDecl,
+                                detail: format!("partial {kw}"),
+                            });
+                            break;
+                        }
+                        LeanTokKind::AtLBracket
+                        | LeanTokKind::LBracket
+                        | LeanTokKind::RBracket
+                        | LeanTokKind::LParen
+                        | LeanTokKind::RParen
+                        | LeanTokKind::LBrace
+                        | LeanTokKind::RBrace
+                        | LeanTokKind::Comma
+                        | LeanTokKind::Dot
+                        | LeanTokKind::Newline
+                        | LeanTokKind::Ident(_)
+                        | LeanTokKind::GuillemetIdent(_)
+                        | LeanTokKind::Literal
+                        | LeanTokKind::Other(_) => break,
+                    }
+                }
+                at_stmt_start = false;
+                i += 1;
+            }
+            LeanTokKind::Ident(word)
+                if at_stmt_start
+                    && matches!(word.as_str(), "private" | "protected" | "local" | "scoped") =>
+            {
+                // Preserve statement-start state across leading visibility modifiers so
+                // `private initialize ...` is caught identically to `initialize ...`.
+                i += 1;
+            }
+            LeanTokKind::LBracket
+            | LeanTokKind::RBracket
+            | LeanTokKind::LParen
+            | LeanTokKind::RParen
+            | LeanTokKind::LBrace
+            | LeanTokKind::RBrace
+            | LeanTokKind::Comma
+            | LeanTokKind::Dot
+            | LeanTokKind::Ident(_)
+            | LeanTokKind::GuillemetIdent(_)
+            | LeanTokKind::Literal
+            | LeanTokKind::Other(_) => {
+                at_stmt_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    findings
+}
+
+/// Extract Lean 4 header `import` module names from a source file (after comment stripping).
+pub fn extract_lean_header_imports(src: &str) -> Vec<String> {
+    let cleaned = strip_lean_comments(src);
+    let mut imports = Vec::new();
+    for raw_line in cleaned.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "module" || line == "prelude" {
+            continue;
+        }
+        loop {
+            if let Some(rest) = line.strip_prefix("public ") {
+                line = rest.trim_start();
+            } else if let Some(rest) = line.strip_prefix("private ") {
+                line = rest.trim_start();
+            } else if let Some(rest) = line.strip_prefix("meta ") {
+                line = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+        let Some(after_import) = line.strip_prefix("import") else {
+            break;
+        };
+        if !after_import
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
+            break;
+        }
+        let mut iter = after_import.split_whitespace().peekable();
+        if iter.peek() == Some(&"all") {
+            let _ = iter.next();
+        }
+        for tok in iter {
+            if tok
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                && !tok.starts_with('.')
+                && !tok.ends_with('.')
+            {
+                imports.push(tok.to_string());
+            }
+        }
+    }
+    imports
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanImportGraphReport {
+    pub total_modules: usize,
+    pub local_import_edges: usize,
+    pub broken_local_imports: Vec<(String, String)>,
+    pub cycles: Vec<Vec<String>>,
+    pub unimported_modules: Vec<String>,
+    pub unregistered_unimported_modules: Vec<String>,
+    pub isolated_modules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DfsColor {
+    White,
+    Gray,
+    Black,
+}
+
+fn dfs_find_import_cycles(
+    node: &str,
+    adj: &BTreeMap<String, Vec<String>>,
+    colors: &mut BTreeMap<String, DfsColor>,
+    stack: &mut Vec<String>,
+    cycles: &mut Vec<Vec<String>>,
+) {
+    colors.insert(node.to_string(), DfsColor::Gray);
+    stack.push(node.to_string());
+    if let Some(neighbors) = adj.get(node) {
+        for next in neighbors {
+            let color = colors.get(next).copied().unwrap_or(DfsColor::White);
+            match color {
+                DfsColor::Gray => {
+                    if let Some(pos) = stack.iter().position(|m| m == next) {
+                        let mut cycle = stack[pos..].to_vec();
+                        cycle.push(next.clone());
+                        cycles.push(cycle);
+                    }
+                }
+                DfsColor::White => {
+                    dfs_find_import_cycles(next, adj, colors, stack, cycles);
+                }
+                DfsColor::Black => {}
+            }
+        }
+    }
+    let _ = stack.pop();
+    colors.insert(node.to_string(), DfsColor::Black);
+}
+
+/// Compute the deterministic local Lean import graph across a set of `module_name -> source`
+/// entries, checking local import resolution, acyclicity, and reporting unimported/orphan modules.
+pub fn analyze_lean_import_graph(
+    module_sources: &BTreeMap<String, String>,
+    required_modules: &BTreeSet<String>,
+) -> LeanImportGraphReport {
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut broken_local_imports = Vec::new();
+    let mut local_import_edges = 0usize;
+
+    for module in module_sources.keys() {
+        adj.insert(module.clone(), Vec::new());
+        in_degree.insert(module.clone(), 0);
+    }
+
+    for (module, src) in module_sources {
+        let mut seen_targets = BTreeSet::new();
+        for imp in extract_lean_header_imports(src) {
+            if module_sources.contains_key(&imp) {
+                if seen_targets.insert(imp.clone()) {
+                    if let Some(list) = adj.get_mut(module) {
+                        list.push(imp.clone());
+                    }
+                    if let Some(deg) = in_degree.get_mut(&imp) {
+                        *deg += 1;
+                    }
+                    local_import_edges += 1;
+                }
+            } else {
+                let root_ns = imp.split('.').next().unwrap_or("");
+                if !LEAN_BUILTIN_IMPORT_ROOTS.contains(&root_ns) {
+                    broken_local_imports.push((module.clone(), imp));
+                }
+            }
+        }
+    }
+
+    let mut colors: BTreeMap<String, DfsColor> = module_sources
+        .keys()
+        .map(|m| (m.clone(), DfsColor::White))
+        .collect();
+    let mut stack = Vec::new();
+    let mut cycles = Vec::new();
+    for module in module_sources.keys() {
+        if colors.get(module).copied().unwrap_or(DfsColor::White) == DfsColor::White {
+            dfs_find_import_cycles(module, &adj, &mut colors, &mut stack, &mut cycles);
+        }
+    }
+
+    let mut unimported_modules = Vec::new();
+    let mut unregistered_unimported_modules = Vec::new();
+    let mut isolated_modules = Vec::new();
+    for (module, &deg) in &in_degree {
+        if deg == 0 {
+            unimported_modules.push(module.clone());
+            if !required_modules.contains(module) {
+                unregistered_unimported_modules.push(module.clone());
+            }
+            let out_deg = adj.get(module).map_or(0, Vec::len);
+            if out_deg == 0 {
+                isolated_modules.push(module.clone());
+            }
+        }
+    }
+
+    LeanImportGraphReport {
+        total_modules: module_sources.len(),
+        local_import_edges,
+        broken_local_imports,
+        cycles,
+        unimported_modules,
+        unregistered_unimported_modules,
+        isolated_modules,
+    }
+}
+
+fn lean_module_name_from_proofs_path(proofs_dir: &Path, path: &Path) -> Result<String, String> {
+    let rel = path.strip_prefix(proofs_dir).map_err(|e| {
+        format!(
+            "failed to strip {} from {}: {e}",
+            proofs_dir.display(),
+            path.display()
+        )
+    })?;
+    let without_ext = rel.with_extension("");
+    let mut parts = Vec::new();
+    for comp in without_ext.components() {
+        let s = comp.as_os_str().to_str().ok_or_else(|| {
+            format!(
+                "non-UTF8 path component in Lean proof path: {}",
+                path.display()
+            )
+        })?;
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return Err(format!("empty Lean module name for {}", path.display()));
+    }
+    Ok(parts.join("."))
+}
+
+fn check_partial_decl_ratchet(
+    rel: &str,
+    partial_hits: &[LeanBypassFinding],
+    partial_allowlist: &BTreeMap<&str, usize>,
+) -> Result<usize, Vec<String>> {
+    if partial_hits.is_empty() {
+        return Ok(0);
+    }
+    if let Some(&ceiling) = partial_allowlist.get(rel) {
+        if partial_hits.len() > ceiling {
+            return Err(vec![format!(
+                "{}: {}: allowlisted tactic `partial` decl count increased ({} > ceiling {ceiling})",
+                LeanBypassKind::PartialDecl.error_code(),
+                rel,
+                partial_hits.len()
+            )]);
+        }
+        return Ok(partial_hits.len());
+    }
+    let errs = partial_hits
+        .iter()
+        .map(|f| {
+            format!(
+                "{}: {}:{}: unallowlisted `{}` in non-tactic Lean module",
+                f.kind.error_code(),
+                rel,
+                f.line,
+                f.detail
+            )
+        })
+        .collect();
+    Err(errs)
+}
+
+fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, String> {
+    let proofs_dir = root.join("verification/gpu-lower/proofs");
+    let mut all_files = Vec::new();
+    walk_files(&proofs_dir, &mut all_files)?;
+    all_files.retain(|p| p.extension().and_then(|s| s.to_str()) == Some("lean"));
+    all_files.sort();
+    if all_files.is_empty() {
+        return Err(format!(
+            "gate15 scanned zero .lean files under {}",
+            proofs_dir.display()
+        ));
+    }
+
+    let partial_allowlist: BTreeMap<&str, usize> =
+        PARTIAL_DECL_TACTIC_ALLOWLIST.iter().copied().collect();
+    let partial_allowlist_total: usize = partial_allowlist.values().sum();
+
+    let mut module_sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut allowlisted_partial_total = 0usize;
+
+    for path in &all_files {
+        let rel = rel_str(root, path);
+        let mod_name = lean_module_name_from_proofs_path(&proofs_dir, path)?;
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("gate15 failed reading {}: {e}", path.display()))?;
+        let findings = scan_lean_anti_bypass(&src);
+        let mut partial_hits: Vec<LeanBypassFinding> = Vec::new();
+        for f in findings {
+            match f.kind {
+                LeanBypassKind::BypassAttribute(_)
+                | LeanBypassKind::InitializeCommand
+                | LeanBypassKind::UnsafeModifier => {
+                    errors.push(format!(
+                        "{}: {}:{}: forbidden Lean anti-bypass construct `{}`",
+                        f.kind.error_code(),
+                        rel,
+                        f.line,
+                        f.detail
+                    ));
+                }
+                LeanBypassKind::PartialDecl => {
+                    partial_hits.push(f);
+                }
+            }
+        }
+        match check_partial_decl_ratchet(&rel, &partial_hits, &partial_allowlist) {
+            Ok(n) => allowlisted_partial_total += n,
+            Err(mut errs) => errors.append(&mut errs),
+        }
+        module_sources.insert(mod_name, src);
+    }
+
+    let mut required_modules = BTreeSet::new();
+    for rel in REQUIRED_LEAN_FILES {
+        if let Some(stem) = rel
+            .strip_prefix("verification/gpu-lower/proofs/")
+            .and_then(|s| s.strip_suffix(".lean"))
+        {
+            required_modules.insert(stem.replace('/', "."));
+        }
+    }
+    let graph = analyze_lean_import_graph(&module_sources, &required_modules);
+    for (importer, missing) in &graph.broken_local_imports {
+        errors.push(format!(
+            "E_LEAN_BROKEN_IMPORT: `{importer}` imports missing local module `{missing}`"
+        ));
+    }
+    for cycle in &graph.cycles {
+        errors.push(format!(
+            "E_LEAN_IMPORT_CYCLE: cyclic Lean import detected: {}",
+            cycle.join(" -> ")
+        ));
+    }
+
+    if !errors.is_empty() {
+        for e in &errors {
+            eprintln!("{e}");
+        }
+        return Err(
+            "Whole-library Lean anti-bypass & import-graph lint failed (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)"
+                .to_string(),
+        );
+    }
+
+    Ok(format!(
+        "15/15 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",
+        graph.total_modules,
+        graph.local_import_edges,
+        graph.unimported_modules.len(),
+        graph.unregistered_unimported_modules.len(),
+        graph.isolated_modules.len(),
+    ))
+}
+
+// ============================================================================
 // Public Entrypoints
 // ============================================================================
 
@@ -1928,15 +2892,16 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
             println!(
-                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 14 permanent static TCB hygiene & anti-regression gates."
+                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 15 permanent static TCB hygiene & anti-regression gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
             );
             return Ok(());
         }
         return Err(format!("unknown argument `{first}` for check-tcb-hygiene"));
     }
 
+    type HygieneGateFn = fn(&Path) -> Result<String, String>;
     let root = repo_root()?;
-    let gates: [fn(&Path) -> Result<String, String>; 14] = [
+    let gates: [HygieneGateFn; 15] = [
         gate1_zero_allow,
         gate2_forbid_unsafe,
         gate3_zero_witness_deserialize,
@@ -1951,6 +2916,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         gate12_js_website_closure,
         gate13_hardcoded_nix_store,
         gate14_zero_bash_python_scripts,
+        gate15_lean_anti_bypass_and_import_graph,
     ];
 
     let mut failed = 0usize;
@@ -2183,5 +3149,233 @@ pub fn prod_two() -> u32 {
             check_script_ratchet_entries(&with_shebang).expect_err("extensionless sh must fail");
         assert_eq!(errs_sb.len(), 1);
         assert!(errs_sb[0].contains("scripts/sneaky"));
+    }
+
+    #[test]
+    fn gate15_lean_anti_bypass_catches_forged_attributes_unsafe_init_and_partial() {
+        let forged = "\
+@[implemented_by fastImpl]
+def slowSpec (x : Nat) : Nat := x
+
+@[simp, local extern 2 \"c_fast_add\"]
+opaque cAdd : Nat → Nat → Nat
+
+@[export my_c_abi_symbol]
+def exportedFn (x : Nat) : Nat := x
+
+@[init myInitHook]
+def globalHook : Nat := 0
+
+@[builtin_init]
+def builtinHook : IO Unit := pure ()
+
+attribute [Compiler.implemented_by altImpl] slowSpec
+attribute [extern \"c_alt\"] cAdd
+attribute [export alt_sym] exportedFn
+attribute [init] globalHook
+
+initialize refVal : Nat ← pure 0
+private builtin_initialize builtinRef : Nat ← pure 0
+
+unsafe def badDef : Nat := 0
+unsafe theorem badThm : True := trivial
+unsafe inductive BadInd | mk
+unsafe structure BadStruct where x : Nat
+unsafe partial def badLoop : Nat := badLoop
+unsafe section
+unsafe axiom badAxiom : False
+
+private partial def rogueHelper : Nat := rogueHelper
+";
+        let findings = scan_lean_anti_bypass(forged);
+        let kinds: Vec<LeanBypassKind> = findings.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::ImplementedBy),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Extern),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Export),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Init),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::BuiltinInit),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::ImplementedBy),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Extern),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Export),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Init),
+                LeanBypassKind::InitializeCommand,
+                LeanBypassKind::InitializeCommand,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::UnsafeModifier,
+                LeanBypassKind::PartialDecl,
+            ]
+        );
+        // Verify `unsafe partial def` was classified strictly as `UnsafeModifier`, not `PartialDecl`.
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.kind == LeanBypassKind::PartialDecl)
+                .count(),
+            1
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == LeanBypassKind::UnsafeModifier && f.detail == "unsafe partial")
+        );
+    }
+
+    #[test]
+    fn gate15_lean_anti_bypass_handles_comments_namespace_export_init_vars_and_smuggling() {
+        let clean = "\
+/- Outer block comment mentioning @[implemented_by evil] and unsafe def foo
+   /- Nested block comment mentioning @[extern \"c_fn\"] @[export sym] @[init] -/
+   Still inside outer block comment: @[builtin_init] partial def loop := loop
+-/
+-- Line comment: @[implemented_by x] @[extern \"y\"] @[export z] @[init] unsafe axiom boom : False
+
+namespace Foo
+  def bar : Nat := 1
+end Foo
+
+-- Lean namespace re-export command MUST be allowed (only @[export] C-ABI attr is forbidden).
+export Foo (bar)
+
+-- Ordinary variable/field named `init` and benign identifier substrings MUST be allowed.
+structure InitState where
+  init : Nat
+  partial_word : Nat
+  external_ref : Nat
+  export_count : Nat
+
+def initState (init : InitState) : Nat := init.init
+
+-- Documentation string literals mentioning forbidden constructs do not trigger false positives.
+def docNote : String := \"Never use @[implemented_by foo], @[extern], or unsafe def in proofs\"
+def rawNote : String := r#\"@[export c_sym] unsafe theorem fake : True := trivial\"#
+";
+        let clean_hits = scan_lean_anti_bypass(clean);
+        assert!(
+            clean_hits.is_empty(),
+            "expected zero findings on clean Lean fixture, got: {clean_hits:?}"
+        );
+
+        // String-literal fake comment delimiters MUST NOT mask real bypass attributes/unsafe code!
+        let smuggled = "\
+def decoy1 : String := \"/-\"
+@[/- nested /- comment -/ -/ implemented_by evil] def target : Nat := 0
+@[extern \"sneaky]bracket\"] opaque cfn : Nat
+unsafe def sneaky : Nat := 1
+def decoy2 : String := \"-/\"
+";
+        let smuggled_hits = scan_lean_anti_bypass(smuggled);
+        let smuggled_kinds: Vec<LeanBypassKind> = smuggled_hits.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            smuggled_kinds,
+            vec![
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::ImplementedBy),
+                LeanBypassKind::BypassAttribute(LeanBypassAttrKind::Extern),
+                LeanBypassKind::UnsafeModifier,
+            ]
+        );
+
+        // Partial-decl downward ratchet rejects unallowlisted modules and ceiling increases.
+        let allowlist: BTreeMap<&str, usize> =
+            PARTIAL_DECL_TACTIC_ALLOWLIST.iter().copied().collect();
+        let one_partial = scan_lean_anti_bypass("partial def f : Nat := f\n");
+        let two_partials =
+            scan_lean_anti_bypass("partial def f : Nat := f\nprivate partial def g : Nat := g\n");
+        assert_eq!(
+            check_partial_decl_ratchet(
+                "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
+                &one_partial,
+                &allowlist,
+            ),
+            Ok(1)
+        );
+        let over_cap = check_partial_decl_ratchet(
+            "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
+            &two_partials,
+            &allowlist,
+        )
+        .expect_err("exceeding tactic partial ceiling must fail");
+        assert!(over_cap[0].contains("E_LEAN_BYPASS_PARTIAL_DECL"));
+        let unallowlisted = check_partial_decl_ratchet(
+            "verification/gpu-lower/proofs/NobleNewProofSem.lean",
+            &one_partial,
+            &allowlist,
+        )
+        .expect_err("unallowlisted partial def must fail");
+        assert!(unallowlisted[0].contains("E_LEAN_BYPASS_PARTIAL_DECL"));
+    }
+
+    #[test]
+    fn gate15_lean_import_graph_detects_orphans_broken_imports_and_cycles() {
+        let mut clean_mods = BTreeMap::new();
+        clean_mods.insert(
+            "Base".to_string(),
+            "import Lean\ndef base : Nat := 0\n".to_string(),
+        );
+        clean_mods.insert(
+            "RootProof".to_string(),
+            "/- comment -/\nimport Base\nimport Std.Data.HashMap.Lemmas\ntheorem ok : True := trivial\n"
+                .to_string(),
+        );
+        clean_mods.insert(
+            "OrphanLeaf".to_string(),
+            "def standalone : Nat := 1\n".to_string(),
+        );
+        let mut req = BTreeSet::new();
+        req.insert("RootProof".to_string());
+
+        let report = analyze_lean_import_graph(&clean_mods, &req);
+        assert_eq!(report.total_modules, 3);
+        assert_eq!(report.local_import_edges, 1);
+        assert!(report.broken_local_imports.is_empty());
+        assert!(report.cycles.is_empty());
+        assert_eq!(
+            report.unimported_modules,
+            vec!["OrphanLeaf".to_string(), "RootProof".to_string()]
+        );
+        assert_eq!(
+            report.unregistered_unimported_modules,
+            vec!["OrphanLeaf".to_string()]
+        );
+        assert_eq!(report.isolated_modules, vec!["OrphanLeaf".to_string()]);
+
+        // Broken local import detection.
+        let mut broken_mods = clean_mods.clone();
+        broken_mods.insert(
+            "Broken".to_string(),
+            "import DoesNotExistMod\n".to_string(),
+        );
+        let broken_report = analyze_lean_import_graph(&broken_mods, &req);
+        assert_eq!(
+            broken_report.broken_local_imports,
+            vec![("Broken".to_string(), "DoesNotExistMod".to_string())]
+        );
+
+        // Cycle detection.
+        let mut cyclic_mods = BTreeMap::new();
+        cyclic_mods.insert("ModA".to_string(), "import ModB\n".to_string());
+        cyclic_mods.insert("ModB".to_string(), "import ModA\n".to_string());
+        let cyclic_report = analyze_lean_import_graph(&cyclic_mods, &BTreeSet::new());
+        assert_eq!(cyclic_report.cycles.len(), 1);
+        assert_eq!(
+            cyclic_report.cycles[0],
+            vec!["ModA".to_string(), "ModB".to_string(), "ModA".to_string()]
+        );
+    }
+
+    #[test]
+    fn gate15_whole_library_lean_anti_bypass_passes_on_repo() {
+        let root = repo_root().expect("repo root");
+        let msg = gate15_lean_anti_bypass_and_import_graph(&root)
+            .expect("Gate 15 must pass on repository proofs");
+        assert!(msg.contains("15/15"));
+        assert!(msg.contains("supplementary CI defense-in-depth"));
     }
 }

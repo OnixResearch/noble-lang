@@ -120,3 +120,20 @@ Every new x86-64 / AVX2 / AVX-512 codegen path MUST pass **`>= 5,000` live hardw
 - Set `NIX_HARDENING_ENABLE=""` and `-fno-stack-protector` for freestanding `-nostdlib` C objects.
 
 Once silicon fuzzing passes cleanly, proceed to the **`noble-proof-scaling`** skill for pure Lean 4.35 triple-kernel verification and `certify_option_b` admission.
+
+---
+
+## 6. Twin-Spec Authoring, Checked Emitters & Non-Admittable Dev Diagnostics
+
+For non-trivial, SIMD, or superoptimized kernels, follow the full playbook in [`references/twin-spec-and-checked-emitter.md`](references/twin-spec-and-checked-emitter.md):
+
+1. **Twin-Spec Workflow Under a Frozen `spec_id` + `contract_id`:**
+   - Author the **plain, readable `.nssa` reference twin** first (`1:1` with the pure spec) to establish lemmas and an executable differential oracle.
+   - Freeze `spec_id` + `contract_id` via a 100%-mutation-kill Dual-Spec Dossier (`E_SPEC_MUTANT_SURVIVED`, `spec-breaker.mjs`, LMS approval). Never alter a frozen dossier (`E_SPEC_WRITE_FORBIDDEN`).
+   - Author fast / SIMD / superopt `.nssa` variants second and prove refinement against the **exact same** frozen `spec_id` + `contract_id`.
+2. **Unproved Heuristic Behind a Narrow Fail-Closed `.nssa` Emitter:**
+   - Keep complex search, matching, or scheduling heuristics **outside** the formal proof boundary.
+   - Route heuristic proposals through a narrow, fail-closed `.nssa` emitter that NEVER trusts heuristic indices/lengths, enforces **pre-wrap mathematical bounds checks** (`off <= len && width <= len - off`), validates semantic preconditions, and deterministically falls back or returns an error with zero partial writes on rejection.
+3. **Incremental `--only` Dev Checks Are Strictly `DevDiagnostic`s:**
+   - Any filtered/incremental check (`--only <prefix>`, single-kernel `noble-synth-check`, or static hygiene scan) is strictly a non-admittable **`DevDiagnostic`** (`admitted: false`) — NEVER `ReleaseEvidence`, NEVER `ReleaseReceipt`, and NEVER release authority (Noble TCB Invariants #1, #15, #16).
+   - Release admission always requires full, unfiltered, consumer-owned Option B replay (`certify_option_b` + triple-kernel Lean 4.35 `nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid --fresh`).
