@@ -40,8 +40,12 @@ pub mod io;
 pub mod mcp_eval_server;
 #[cfg(feature = "posix-host")]
 pub mod microvm_bench;
+#[cfg(feature = "posix-host")]
+pub mod pku_sip_sandbox;
 pub mod ports;
 pub mod rpc;
+#[cfg(feature = "posix-host")]
+pub mod snapshot_clone;
 pub mod store_linked_port;
 
 #[cfg(feature = "posix-host")]
