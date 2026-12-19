@@ -3659,6 +3659,38 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-sqlite-core-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-sqlite-core-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSqliteCoreByteProof";
+        receiptName = "lean-tk-sqlite-core-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_SQLITE_CORE_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleSqliteCoreByteProof";
+            minDecls = 2400;
+            theorems = [
+              "NobleSqliteCoreByteProof.sqlVarintDecode_sound"
+              "NobleSqliteCoreByteProof.sqlVarintDecode_encode_roundtrip"
+              "NobleSqliteCoreByteProof.sqlVarintDecode_all_cont_prefix_none"
+              "NobleSqliteCoreByteProof.sqlVarint_edge_cases_and_truncation"
+              "NobleSqliteCoreByteProof.sqlBtreeSearch_complete"
+              "NobleSqliteCoreByteProof.neg_sqlBtreeSearch_absent_and_unsorted"
+              "NobleSqliteCoreByteProof.sqlWalChecksum_append"
+              "NobleSqliteCoreByteProof.sqlWalStep_w0_flip_changes_state"
+              "NobleSqliteCoreByteProof.sqlWalStep_w1_flip_changes_state"
+              "NobleSqliteCoreByteProof.walReplay_rejects_corrupt_frame"
+              "NobleSqliteCoreByteProof.sqlFilterAgg_avx512_equiv_scalar"
+              "NobleSqliteCoreByteProof.sqlFilterSumAvx512_bytes_verified"
+              "NobleSqliteCoreByteProof.sqlBtreeBsearchX86_bytes_verified"
+              "NobleSqliteCoreByteProof.sqlVarintBatchX86_bytes_verified"
+              "NobleSqliteCoreByteProof.sqlWalChecksumX86_bytes_verified"
+              "NobleSqliteCoreByteProof.neg_sql_tampered_opcodes_rejected"
+              "NobleSqliteCoreByteProof.neg_sql_mid_insn_branch_target_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3768,6 +3800,7 @@ ${verifyModuleCalls}
           lean-tk-self-fixedpoint-pcc-proof
           lean-tk-self-tv-checkers-byte-proof
           lean-tk-pure-microvm-fastpath-proof
+          lean-tk-sqlite-core-byte-proof
           ;
       };
 
