@@ -843,15 +843,18 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
                 %state = copy %c12
              
           } else {
-                %plain_ok = i64.or %tk_star, %tk_ident
+                %plain_col_ok = i64.or %is_col_id, %is_col_val
+                %plain_ok = i64.or %tk_star, %plain_col_ok
                 if %plain_ok {
                   %sel_is_agg = copy %c0
                   %state = copy %c15
-                } else if %tk_unsup {
-                  %err = const -105
-               
-            } else {
-                  %err = const -103
+                } else {
+                  %u10 = i64.or %tk_ident, %tk_unsup
+                  if %u10 {
+                    %err = const -105
+                  } else {
+                    %err = const -103
+                  }
                 }
               }
             }
@@ -895,10 +898,10 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
                 }
              
           } else {
-                if %tk_ident {
+                %plain_col11 = i64.or %is_col_id, %is_col_val
+                if %plain_col11 {
                   %state = copy %c15
-               
-            } else {
+                } else {
                   %k_cnt2 = i64.eq %tok_kw, 23
                   %k_sum2 = i64.eq %tok_kw, %c24
                   %k_min2 = i64.eq %tok_kw, 25
@@ -907,11 +910,11 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
                   %ka22 = i64.or %k_min2, %k_max2
                   %is_agg2 = i64.or %ka21, %ka22
                   %is_agg2_w = i64.and %tk_word, %is_agg2
-                  %mix2 = i64.or %is_agg2_w, %tk_unsup
+                  %mix2a = i64.or %is_agg2_w, %tk_unsup
+                  %mix2 = i64.or %mix2a, %tk_ident
                   if %mix2 {
                     %err = const -105
-                 
-              } else {
+                  } else {
                     %err = const -103
                   }
                 }
@@ -934,24 +937,28 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             if %is_s13 {
               %cur_is_cnt = i64.eq %cur_agg, 23
               if %cur_is_cnt {
-                %cnt_arg_ok = i64.or %tk_star, %tk_ident
+                %cnt_col_ok = i64.or %is_col_id, %is_col_val
+                %cnt_arg_ok = i64.or %tk_star, %cnt_col_ok
                 if %cnt_arg_ok {
                   %state = copy %c14
-                } else if %tk_unsup {
-                  %err = const -105
-               
-            } else {
-                  %err = const -103
+                } else {
+                  %u13a = i64.or %tk_ident, %tk_unsup
+                  if %u13a {
+                    %err = const -105
+                  } else {
+                    %err = const -103
+                  }
                 }
-             
-          } else {
-                if %tk_ident {
+              } else {
+                if %is_col_val {
                   %state = copy %c14
-                } else if %tk_unsup {
-                  %err = const -105
-               
-            } else {
-                  %err = const -103
+                } else {
+                  %u13b = i64.or %tk_ident, %tk_unsup
+                  if %u13b {
+                    %err = const -105
+                  } else {
+                    %err = const -103
+                  }
                 }
               }
             }
@@ -1038,20 +1045,27 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 18: ST_SEL_WHERE_COL
             %is_s18 = i64.eq %st, 18
             if %is_s18 {
-              if %tk_ident {
-                %where_col_is_id = copy %is_col_id
+              if %is_col_id {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %where_col_is_id = copy %c1
+                  %where_col_hash = copy %tok_hash
+                  %state = const 19
+                }
+              } else if %is_col_val {
+                %where_col_is_id = copy %c0
                 %where_col_hash = copy %tok_hash
                 %state = const 19
-             
-          } else {
+              } else {
                 %k_not18 = i64.eq %tok_kw, 30
                 %tk_not18 = i64.and %tk_word, %k_not18
                 %u18a = i64.or %tk_unsup, %tk_not18
-                %u18 = i64.or %u18a, %tk_lp
+                %u18b = i64.or %u18a, %tk_lp
+                %u18 = i64.or %u18b, %tk_ident
                 if %u18 {
                   %err = const -105
-               
-            } else {
+                } else {
                   %err = const -103
                 }
               }
@@ -1064,33 +1078,52 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
               %tk_betw = i64.and %tk_word, %k_betw
               %k_not19 = i64.eq %tok_kw, 30
               %tk_not19 = i64.and %tk_word, %k_not19
-              if %tk_eq {
-                %where_op = copy %c1
-                %where_first_eq = copy %c1
-                %state = const 20
-              } else if %tk_ge {
-                %where_op = copy %c2
-                %state = const 20
-              } else if %tk_le {
-                %where_op = copy %c3
-                %state = const 20
-              } else if %tk_gt {
-                %where_op = copy %c4
-                %state = const 20
-              } else if %tk_lt {
-                %where_op = copy %c5
-                %state = const 20
-              } else if %tk_betw {
-                %state = const 21
-             
-          } else {
-                %u19a = i64.or %tk_ne, %tk_unsup
-                %u19 = i64.or %u19a, %tk_not19
-                if %u19 {
-                  %err = const -105
-               
-            } else {
-                  %err = const -103
+              if %where_col_is_id {
+                if %tk_eq {
+                  %where_op = copy %c1
+                  %where_first_eq = copy %c1
+                  %state = const 20
+                } else {
+                  %c19a = i64.or %tk_ge, %tk_le
+                  %c19b = i64.or %tk_gt, %tk_lt
+                  %c19c = i64.or %tk_ne, %tk_betw
+                  %c19d = i64.or %tk_unsup, %tk_not19
+                  %c19e = i64.or %c19a, %c19b
+                  %c19f = i64.or %c19c, %c19d
+                  %u19id = i64.or %c19e, %c19f
+                  if %u19id {
+                    %err = const -105
+                  } else {
+                    %err = const -103
+                  }
+                }
+              } else {
+                if %tk_eq {
+                  %where_op = copy %c1
+                  %where_first_eq = copy %c1
+                  %state = const 20
+                } else if %tk_ge {
+                  %where_op = copy %c2
+                  %state = const 20
+                } else if %tk_le {
+                  %where_op = copy %c3
+                  %state = const 20
+                } else if %tk_gt {
+                  %where_op = copy %c4
+                  %state = const 20
+                } else if %tk_lt {
+                  %where_op = copy %c5
+                  %state = const 20
+                } else if %tk_betw {
+                  %state = const 21
+                } else {
+                  %u19a = i64.or %tk_ne, %tk_unsup
+                  %u19 = i64.or %u19a, %tk_not19
+                  if %u19 {
+                    %err = const -105
+                  } else {
+                    %err = const -103
+                  }
                 }
               }
             }
@@ -1209,10 +1242,10 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
                   %state = const 31
                 }
               } else if %tk_ord24 {
-                if %sel_is_agg {
+                %no_ord24 = i64.or %sel_is_agg, %where_is_point_id
+                if %no_ord24 {
                   %err = const -105
                 } else {
-                  %where_is_point_id = copy %c0
                   %has_order = copy %c1
                   %state = const 26
                 }
@@ -1284,11 +1317,13 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 27: ST_SEL_ORDER_COL
             %is_s27 = i64.eq %st, 27
             if %is_s27 {
-              if %tk_ident {
+              %ord_col_ok = i64.or %is_col_id, %is_col_val
+              if %ord_col_ok {
                 %order_by_val = copy %is_col_val
                 %state = const 28
-             
-          } else {
+              } else if %tk_ident {
+                %err = const -105
+              } else {
                 %err = const -103
               }
             }
@@ -1539,13 +1574,15 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 43: ST_INS_COL1
             %is_s43 = i64.eq %st, 43
             if %is_s43 {
-              if %tk_ident {
-                if %is_col_val {
-                  %ins_swap = copy %c1
-                }
+              if %is_col_id {
+                %ins_swap = copy %c0
                 %state = const 44
-             
-          } else {
+              } else if %is_col_val {
+                %ins_swap = copy %c1
+                %state = const 44
+              } else if %tk_ident {
+                %err = const -105
+              } else {
                 %err = const -103
               }
             }
@@ -1554,19 +1591,29 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             if %is_s44 {
               if %tk_cm {
                 %state = const 49
-             
-          } else {
+              } else {
                 %err = const -103
               }
             }
             // 49: ST_INS_COL2
             %is_s49 = i64.eq %st, 49
             if %is_s49 {
-              if %tk_ident {
-                %state = copy %c48
-             
-          } else {
-                %err = const -103
+              if %ins_swap {
+                if %is_col_id {
+                  %state = copy %c48
+                } else if %tk_ident {
+                  %err = const -105
+                } else {
+                  %err = const -103
+                }
+              } else {
+                if %is_col_val {
+                  %state = copy %c48
+                } else if %tk_ident {
+                  %err = const -105
+                } else {
+                  %err = const -103
+                }
               }
             }
             // 48: ST_INS_COL_RPAREN
@@ -1840,10 +1887,11 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 62: ST_UPD_COL
             %is_s62 = i64.eq %st, 62
             if %is_s62 {
-              if %tk_ident {
+              if %is_col_val {
                 %state = const 63
-             
-          } else {
+              } else if %tk_ident {
+                %err = const -105
+              } else {
                 %err = const -103
               }
             }
@@ -1890,10 +1938,11 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 66: ST_UPD_WCOL
             %is_s66 = i64.eq %st, 66
             if %is_s66 {
-              if %tk_ident {
+              if %is_col_id {
                 %state = const 67
-             
-          } else {
+              } else if %tk_ident {
+                %err = const -105
+              } else {
                 %err = const -103
               }
             }
@@ -1981,10 +2030,11 @@ fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) 
             // 73: ST_DEL_WCOL
             %is_s73 = i64.eq %st, 73
             if %is_s73 {
-              if %tk_ident {
+              if %is_col_id {
                 %state = const 74
-             
-          } else {
+              } else if %tk_ident {
+                %err = const -105
+              } else {
                 %err = const -103
               }
             }
