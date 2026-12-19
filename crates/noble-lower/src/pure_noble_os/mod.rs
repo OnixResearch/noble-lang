@@ -205,6 +205,7 @@ mod asm_nos;
 mod asm_r5_hw;
 mod composed_root;
 mod elf_layout;
+pub mod fastpath_image;
 mod layout;
 mod os_images;
 mod r5_composed;

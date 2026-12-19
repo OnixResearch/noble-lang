@@ -1,0 +1,348 @@
+// Track 2: Pure Noble OS Zero-C11 VirtIO-Net/RESP + SIP Ring Fastpath Kernel.
+//
+// Strictly follows Noble SSA waist invariants:
+//   - Zero raw pointers (POD index/handle-addressed 4096 B %arena + 128 B %io mailbox).
+//   - Strict volatile copy-out -> validate -> use (zero double-fetch): every input
+//     descriptor word in %io[0..56) is read ONCE into SSA registers before any
+//     validation or state mutation, and never re-read from memory.
+//   - Pre-wrap mathematical bounds checks: `frame_off <= 2048` and `1 <= frame_len <= 1518`
+//     are verified BEFORE computing `frame_off + frame_len <= 2048` (overflow impossible).
+//   - Masked slot addressing: `slot_base = 64 + ((slot_idx & 15) << 6)` is statically
+//     bounded to `[64, 1024]`, keeping all 64 B slot writes strictly inside `[64, 1088) < 4096`.
+//   - Fail-closed with distinct negative error codes for every rejection class.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %arena : u8* (4096 B, writable)
+//   rsi = %io    : u8* ( 128 B, writable, disjoint from %arena)
+//   rdx = %op    : i64 (0 = INIT_RING, 1 = INGEST_AND_DISPATCH, 2 = QUERY_TELEMETRY)
+//   rcx = %arg   : i64 (reserved, must be 0)
+//   rax = result : i64
+//
+// %arena layout (little-endian u64):
+//   Header [0..64):
+//     +0   magic               (0x5649525446503031 = "VIRTFP01")
+//     +8   ring_cap            (16)
+//     +16  rx_head             (monotonic accepted ring cursor)
+//     +24  tx_tail             (monotonic committed dispatch count)
+//     +32  cap_policy_mask     (allowed capability bits <= 0x1F)
+//     +40  accepted_frames     (telemetry counter)
+//     +48  rejected_frames     (telemetry counter)
+//     +56  total_payload_bytes (telemetry counter)
+//   Descriptor Ring [64..1088): 16 slots x 64 B at `64 + ((slot & 15) << 6)`:
+//     +0   desc_flags   (bit0=VALID, bit1=RESP, bit2=SIP)
+//     +8   ring_idx     (0..15)
+//     +16  frame_off    (0..2048, payload offset relative to payload arena [2048..4096))
+//     +24  frame_len    (1..=1518)
+//     +32  req_caps     (authorized capability bitmask)
+//     +40  proto_op     (RESP: 1=GET/2=SET/3=PING; SIP: target slot 0..=3)
+//     +48  hdr_magic    (RESP: 0x52455350; SIP: 0x53495031)
+//     +56  dispatch_tag (1=DISPATCHED_RESP, 2=DISPATCHED_SIP)
+//   Payload Arena [2048..4096): 2048 B validated frame payload window.
+//
+// %io layout (little-endian u64):
+//   Input descriptor [0..64) (volatile copy-out ONCE on op=1):
+//     +0   in_slot_idx
+//     +8   in_flags
+//     +16  in_frame_off
+//     +24  in_frame_len
+//     +32  in_req_caps
+//     +40  in_proto_op
+//     +48  in_hdr_magic
+//     +56  in_cap_policy (used by op=0 INIT_RING, must be <= 0x1F)
+//   Deterministic status & telemetry output [64..128):
+//     +64  out_status          (0=OK, 1=RESP, 2=SIP, or negative error code)
+//     +72  out_dispatched_slot (validated slot index, or 0 on error/query)
+//     +80  out_frame_end       (frame_off + frame_len on success, 0 on error/query)
+//     +88  out_rx_head
+//     +96  out_tx_tail
+//     +104 out_accepted
+//     +112 out_rejected
+//     +120 out_total_bytes
+//
+// Return codes:
+//    0  OK (INIT_RING / QUERY_TELEMETRY)
+//    1  DISPATCHED_RESP
+//    2  DISPATCHED_SIP
+//   -1  ERR_UNINIT_RING
+//   -2  ERR_OOB_RING_INDEX
+//   -3  ERR_OVERSIZED_OR_EMPTY_FRAME
+//   -4  ERR_UNAUTH_CAP
+//   -5  ERR_OOB_PAYLOAD_SPAN
+//   -6  ERR_MALFORMED_FRAME
+//   -7  ERR_INVALID_OP
+@pre writable_const 0 4096
+@pre writable_const 1 128
+fn os_virtio_fastpath_exec(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c8 = const 8
+  %c9 = const 9
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %cap_max = const 0x1F
+  %max_frame_len = const 1518
+  %payload_cap = const 2048
+  %ring_magic = const 0x5649525446503031
+  %resp_magic = const 0x52455350
+  %sip_magic = const 0x53495031
+
+  let mut %rc = -7
+  let mut %out_slot = 0
+  let mut %out_end = 0
+
+  %arg_ok = i64.eq %arg, %c0
+  if %arg_ok {
+    // ---------------- op 0 = INIT_RING ----------------
+    %is_init = i64.eq %op, %c0
+    if %is_init {
+      // Volatile copy-out policy once.
+      %in_policy = buf.load.u64 %io, %c56
+      %pol_ok = i64.ule %in_policy, %cap_max
+      if %pol_ok {
+        buf.store.u64 %arena, %c0, %ring_magic
+        buf.store.u64 %arena, %c8, %c16
+        buf.store.u64 %arena, %c16, %c0
+        buf.store.u64 %arena, %c24, %c0
+        buf.store.u64 %arena, %c32, %in_policy
+        buf.store.u64 %arena, %c40, %c0
+        buf.store.u64 %arena, %c48, %c0
+        buf.store.u64 %arena, %c56, %c0
+
+        buf.store.u64 %io, %c64, %c0
+        buf.store.u64 %io, %c72, %c0
+        buf.store.u64 %io, %c80, %c0
+        buf.store.u64 %io, %c88, %c0
+        buf.store.u64 %io, %c96, %c0
+        buf.store.u64 %io, %c104, %c0
+        buf.store.u64 %io, %c112, %c0
+        buf.store.u64 %io, %c120, %c0
+        %rc = const 0
+      } else {
+        %rc = const -4
+        buf.store.u64 %io, %c64, %rc
+      }
+    } else {
+      // ---------------- op 1 = INGEST_AND_DISPATCH ----------------
+      %is_ingest = i64.eq %op, %c1
+      if %is_ingest {
+        // Phase 1: Single-read volatile copy-out (ZERO double-fetch).
+        // Every descriptor word in %io[0..56) is read exactly once into SSA values.
+        %d_slot = buf.load.u64 %io, %c0
+        %d_flags = buf.load.u64 %io, %c8
+        %d_off = buf.load.u64 %io, %c16
+        %d_len = buf.load.u64 %io, %c24
+        %d_caps = buf.load.u64 %io, %c32
+        %d_pop = buf.load.u64 %io, %c40
+        %d_magic = buf.load.u64 %io, %c48
+
+        // Read arena header state once.
+        %a_magic = buf.load.u64 %arena, %c0
+        %a_head = buf.load.u64 %arena, %c16
+        %a_tail = buf.load.u64 %arena, %c24
+        %a_policy = buf.load.u64 %arena, %c32
+        %a_acc = buf.load.u64 %arena, %c40
+        %a_rej = buf.load.u64 %arena, %c48
+        %a_bytes = buf.load.u64 %arena, %c56
+
+        let mut %new_head = 0
+        let mut %new_tail = 0
+        let mut %new_acc = 0
+        let mut %new_rej = 0
+        let mut %new_bytes = 0
+        %new_head = copy %a_head
+        %new_tail = copy %a_tail
+        %new_acc = copy %a_acc
+        %new_rej = copy %a_rej
+        %new_bytes = copy %a_bytes
+
+        // Phase 2: Fail-closed validation on copied-out SSA registers only.
+        %magic_ok = i64.eq %a_magic, %ring_magic
+        if %magic_ok {
+          %slot_ok = i64.ult %d_slot, %c16
+          if %slot_ok {
+            %len_ge1 = i64.ule %c1, %d_len
+            %len_lemax = i64.ule %d_len, %max_frame_len
+            %len_ok = i64.and %len_ge1, %len_lemax
+            if %len_ok {
+              // Pre-wrap mathematical bounds check: d_off <= 2048 and d_len <= 1518
+              // guarantee d_off + d_len <= 3566 (cannot wrap u64) before checking <= 2048.
+              %off_ok = i64.ule %d_off, %payload_cap
+              if %off_ok {
+                %frame_end = i64.add %d_off, %d_len
+                %span_ok = i64.ule %frame_end, %payload_cap
+                if %span_ok {
+                  // Capability authorization: nonzero subset of policy mask.
+                  %caps_nz = i64.ne %d_caps, %c0
+                  %caps_and = i64.and %d_caps, %a_policy
+                  %caps_sub = i64.eq %caps_and, %d_caps
+                  %caps_ok = i64.and %caps_nz, %caps_sub
+                  if %caps_ok {
+                    // Protocol dispatch: RESP (flags=3) or SIP (flags=5).
+                    %is_resp_fl = i64.eq %d_flags, %c3
+                    %is_resp_mg = i64.eq %d_magic, %resp_magic
+                    %pop_ge1 = i64.ule %c1, %d_pop
+                    %pop_le3 = i64.ule %d_pop, %c3
+                    %resp_p0 = i64.and %is_resp_fl, %is_resp_mg
+                    %resp_p1 = i64.and %pop_ge1, %pop_le3
+                    %is_resp = i64.and %resp_p0, %resp_p1
+                    if %is_resp {
+                      %req_resp = i64.and %d_caps, %c5
+                      %resp_cap_ok = i64.eq %req_resp, %c5
+                      if %resp_cap_ok {
+                        %rc = const 1
+                      } else {
+                        %rc = const -4
+                      }
+                    } else {
+                      %is_sip_fl = i64.eq %d_flags, %c5
+                      %is_sip_mg = i64.eq %d_magic, %sip_magic
+                      %sip_slot_ok = i64.ult %d_pop, %c4
+                      %sip_p0 = i64.and %is_sip_fl, %is_sip_mg
+                      %is_sip = i64.and %sip_p0, %sip_slot_ok
+                      if %is_sip {
+                        %req_sip = i64.and %d_caps, %c9
+                        %sip_cap_ok = i64.eq %req_sip, %c9
+                        if %sip_cap_ok {
+                          %rc = const 2
+                        } else {
+                          %rc = const -4
+                        }
+                      } else {
+                        %rc = const -6
+                      }
+                    }
+
+                    // Phase 3: Commit validated descriptor or record rejection telemetry.
+                    %disp_ok = i64.gt %rc, %c0
+                    if %disp_ok {
+                      // Masked slot base: 64 + ((d_slot & 15) << 6) in [64, 1024].
+                      %smask = i64.and %d_slot, %c15
+                      %soff = i64.shl %smask, %c6
+                      %sb = i64.add %c64, %soff
+                      %sb8 = i64.add %sb, %c8
+                      %sb16 = i64.add %sb, %c16
+                      %sb24 = i64.add %sb, %c24
+                      %sb32 = i64.add %sb, %c32
+                      %sb40 = i64.add %sb, %c40
+                      %sb48 = i64.add %sb, %c48
+                      %sb56 = i64.add %sb, %c56
+
+                      buf.store.u64 %arena, %sb, %d_flags
+                      buf.store.u64 %arena, %sb8, %d_slot
+                      buf.store.u64 %arena, %sb16, %d_off
+                      buf.store.u64 %arena, %sb24, %d_len
+                      buf.store.u64 %arena, %sb32, %d_caps
+                      buf.store.u64 %arena, %sb40, %d_pop
+                      buf.store.u64 %arena, %sb48, %d_magic
+                      buf.store.u64 %arena, %sb56, %rc
+
+                      %new_head = i64.add %a_head, %c1
+                      %new_tail = i64.add %a_tail, %c1
+                      %new_acc = i64.add %a_acc, %c1
+                      %new_bytes = i64.add %a_bytes, %d_len
+                      buf.store.u64 %arena, %c16, %new_head
+                      buf.store.u64 %arena, %c24, %new_tail
+                      buf.store.u64 %arena, %c40, %new_acc
+                      buf.store.u64 %arena, %c56, %new_bytes
+
+                      %out_slot = copy %d_slot
+                      %out_end = copy %frame_end
+                    } else {
+                      %new_rej = i64.add %a_rej, %c1
+                      buf.store.u64 %arena, %c48, %new_rej
+                    }
+                  } else {
+                    %rc = const -4
+                    %new_rej = i64.add %a_rej, %c1
+                    buf.store.u64 %arena, %c48, %new_rej
+                  }
+                } else {
+                  %rc = const -5
+                  %new_rej = i64.add %a_rej, %c1
+                  buf.store.u64 %arena, %c48, %new_rej
+                }
+              } else {
+                %rc = const -5
+                %new_rej = i64.add %a_rej, %c1
+                buf.store.u64 %arena, %c48, %new_rej
+              }
+            } else {
+              %rc = const -3
+              %new_rej = i64.add %a_rej, %c1
+              buf.store.u64 %arena, %c48, %new_rej
+            }
+          } else {
+            %rc = const -2
+            %new_rej = i64.add %a_rej, %c1
+            buf.store.u64 %arena, %c48, %new_rej
+          }
+
+          buf.store.u64 %io, %c64, %rc
+          buf.store.u64 %io, %c72, %out_slot
+          buf.store.u64 %io, %c80, %out_end
+          buf.store.u64 %io, %c88, %new_head
+          buf.store.u64 %io, %c96, %new_tail
+          buf.store.u64 %io, %c104, %new_acc
+          buf.store.u64 %io, %c112, %new_rej
+          buf.store.u64 %io, %c120, %new_bytes
+        } else {
+          %rc = const -1
+          buf.store.u64 %io, %c64, %rc
+          buf.store.u64 %io, %c72, %c0
+          buf.store.u64 %io, %c80, %c0
+        }
+      } else {
+        // ---------------- op 2 = QUERY_TELEMETRY ----------------
+        %is_query = i64.eq %op, %c2
+        if %is_query {
+          %q_magic = buf.load.u64 %arena, %c0
+          %q_ok = i64.eq %q_magic, %ring_magic
+          if %q_ok {
+            %q_head = buf.load.u64 %arena, %c16
+            %q_tail = buf.load.u64 %arena, %c24
+            %q_acc = buf.load.u64 %arena, %c40
+            %q_rej = buf.load.u64 %arena, %c48
+            %q_bytes = buf.load.u64 %arena, %c56
+
+            buf.store.u64 %io, %c64, %c0
+            buf.store.u64 %io, %c72, %c0
+            buf.store.u64 %io, %c80, %c0
+            buf.store.u64 %io, %c88, %q_head
+            buf.store.u64 %io, %c96, %q_tail
+            buf.store.u64 %io, %c104, %q_acc
+            buf.store.u64 %io, %c112, %q_rej
+            buf.store.u64 %io, %c120, %q_bytes
+            %rc = const 0
+          } else {
+            %rc = const -1
+            buf.store.u64 %io, %c64, %rc
+          }
+        } else {
+          %rc = const -7
+        }
+      }
+    }
+  } else {
+    %rc = const -7
+  }
+
+  ret %rc
+}
