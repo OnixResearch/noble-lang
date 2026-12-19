@@ -865,57 +865,51 @@ impl TableBTree {
             return Ok(());
         }
 
-        // Leaf split required! Split roughly in half by total cell byte weight.
-        let split_idx = choose_byte_balanced_split(&raw_cells);
-        let left_cells = &raw_cells[..split_idx];
-        let right_cells = &raw_cells[split_idx..];
-        let split_key = leaf_entries[split_idx - 1].0;
+        // Leaf split required! Partition into byte-fitting contiguous chunks (2-way when possible,
+        // multi-way e.g. 3-way when heterogeneous cell sizes like [1500, 3000, 1500] require it).
+        let max_leaf_bytes = usable.saturating_sub(PageType::TableLeaf.header_size());
+        let chunks = partition_contiguous_byte_fitting(&raw_cells, max_leaf_bytes)?;
 
         if path.is_empty() {
-            // Splitting the root leaf page: move left & right into two new child leaves,
+            // Splitting the root leaf page: move every chunk into a newly allocated child leaf,
             // and turn `current` (root_page) into a TableInterior (0x05) page.
-            let left_page_no = store.alloc_page()?;
-            let right_page_no = store.alloc_page()?;
-
-            let left_buf = build_compacted_page(
-                left_page_no,
-                None,
-                PageType::TableLeaf,
-                None,
-                left_cells,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("left split leaf overflow".to_string()))?;
-            let right_buf = build_compacted_page(
-                right_page_no,
-                None,
-                PageType::TableLeaf,
-                None,
-                right_cells,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("right split leaf overflow".to_string()))?;
-
-            store.write_page(left_page_no, left_buf)?;
-            store.write_page(right_page_no, right_buf)?;
+            let mut child_pages = Vec::with_capacity(chunks.len());
+            for &(start, end) in &chunks {
+                let child_no = store.alloc_page()?;
+                let child_buf = build_compacted_page(
+                    child_no,
+                    None,
+                    PageType::TableLeaf,
+                    None,
+                    &raw_cells[start..end],
+                    page_size,
+                    usable,
+                )?
+                .ok_or_else(|| SqliteError::BTreeCorrupt("root split child leaf overflow".to_string()))?;
+                store.write_page(child_no, child_buf)?;
+                child_pages.push(child_no);
+            }
 
             let root_p1_hdr = if current == PageNumber::PAGE_ONE {
                 Some(store.page1_header_bytes()?)
             } else {
                 None
             };
-            let sep_cell = encode_table_interior_cell(TableInteriorCell {
-                left_child: left_page_no,
-                key: split_key,
-            });
+            let mut sep_cells = Vec::with_capacity(chunks.len() - 1);
+            for j in 0..(chunks.len() - 1) {
+                let split_key = leaf_entries[chunks[j].1 - 1].0;
+                sep_cells.push(encode_table_interior_cell(TableInteriorCell {
+                    left_child: child_pages[j],
+                    key: split_key,
+                }));
+            }
+            let final_right = child_pages[chunks.len() - 1];
             let root_buf = build_compacted_page(
                 current,
                 root_p1_hdr.as_ref(),
                 PageType::TableInterior,
-                Some(right_page_no),
-                &[sep_cell],
+                Some(final_right),
+                &sep_cells,
                 page_size,
                 usable,
             )?
@@ -924,43 +918,48 @@ impl TableBTree {
             return Ok(());
         }
 
-        // Non-root leaf split: reuse `current` for left half, allocate new page for right half.
-        let right_page_no = store.alloc_page()?;
-        let left_buf = build_compacted_page(
-            current,
-            None,
-            PageType::TableLeaf,
-            None,
-            left_cells,
-            page_size,
-            usable,
-        )?
-        .ok_or_else(|| SqliteError::BTreeCorrupt("non-root left leaf overflow".to_string()))?;
-        let right_buf = build_compacted_page(
-            right_page_no,
-            None,
-            PageType::TableLeaf,
-            None,
-            right_cells,
-            page_size,
-            usable,
-        )?
-        .ok_or_else(|| SqliteError::BTreeCorrupt("non-root right leaf overflow".to_string()))?;
-        store.write_page(current, left_buf)?;
-        store.write_page(right_page_no, right_buf)?;
+        // Non-root leaf split: reuse `current` for chunk 0, allocate new leaf pages for chunks 1..k.
+        let mut child_pages = Vec::with_capacity(chunks.len());
+        child_pages.push(current);
+        for _ in 1..chunks.len() {
+            child_pages.push(store.alloc_page()?);
+        }
+        for (j, &(start, end)) in chunks.iter().enumerate() {
+            let buf = build_compacted_page(
+                child_pages[j],
+                None,
+                PageType::TableLeaf,
+                None,
+                &raw_cells[start..end],
+                page_size,
+                usable,
+            )?
+            .ok_or_else(|| SqliteError::BTreeCorrupt("non-root split leaf overflow".to_string()))?;
+            store.write_page(child_pages[j], buf)?;
+        }
 
-        Self::propagate_split_upward(store, &mut path, current, split_key, right_page_no)
+        let mut promoted = Vec::with_capacity(chunks.len() - 1);
+        for j in 0..(chunks.len() - 1) {
+            let split_key = leaf_entries[chunks[j].1 - 1].0;
+            promoted.push(TableInteriorCell {
+                left_child: child_pages[j],
+                key: split_key,
+            });
+        }
+        let final_right = child_pages[chunks.len() - 1];
+
+        Self::propagate_split_upward(store, &mut path, promoted, final_right)
     }
 
     fn propagate_split_upward(
         store: &mut PageStore,
         path: &mut Vec<(PageNumber, usize)>,
-        mut left_child: PageNumber,
-        mut sep_key: i64,
+        mut promoted_entries: Vec<TableInteriorCell>,
         mut right_child: PageNumber,
     ) -> SqliteResult<()> {
         let usable = store.usable_size()?;
         let page_size = store.page_size();
+        let max_interior_bytes = usable.saturating_sub(PageType::TableInterior.header_size());
 
         while let Some((parent_no, child_slot)) = path.pop() {
             let (mut entries, mut right_most) = {
@@ -972,7 +971,7 @@ impl TableBTree {
                     ));
                 }
                 let count = usize::from(hdr.cell_count);
-                let mut list = Vec::with_capacity(count + 1);
+                let mut list = Vec::with_capacity(count + promoted_entries.len());
                 for i in 0..count {
                     let off = hdr.cell_pointer(parent_no, page, i)?;
                     list.push(parse_table_interior_cell(page, off, usable)?);
@@ -985,18 +984,9 @@ impl TableBTree {
 
             if child_slot < entries.len() {
                 entries[child_slot].left_child = right_child;
-                entries.insert(
-                    child_slot,
-                    TableInteriorCell {
-                        left_child,
-                        key: sep_key,
-                    },
-                );
+                entries.splice(child_slot..child_slot, promoted_entries);
             } else {
-                entries.push(TableInteriorCell {
-                    left_child,
-                    key: sep_key,
-                });
+                entries.extend(promoted_entries);
                 right_most = right_child;
             }
 
@@ -1023,59 +1013,54 @@ impl TableBTree {
                 return Ok(());
             }
 
-            // Parent interior page overflowed -> split interior page!
-            let mid = entries.len() / 2;
-            let promoted_key = entries[mid].key;
-            let left_right_most = entries[mid].left_child;
-            let left_entries = &raw_cells[..mid];
-            let right_entries = &raw_cells[mid + 1..];
+            // Parent interior page overflowed -> byte-fitting 2-way or multi-way split!
+            let PromotedPartition { chunks, seps } =
+                partition_promoted_byte_fitting(&raw_cells, max_interior_bytes)?;
 
             if path.is_empty() {
-                // Splitting the root interior page.
-                let new_left = store.alloc_page()?;
-                let new_right = store.alloc_page()?;
-                let left_buf = build_compacted_page(
-                    new_left,
-                    None,
-                    PageType::TableInterior,
-                    Some(left_right_most),
-                    left_entries,
-                    page_size,
-                    usable,
-                )?
-                .ok_or_else(|| {
-                    SqliteError::BTreeCorrupt("split root left interior overflow".to_string())
-                })?;
-                let right_buf = build_compacted_page(
-                    new_right,
-                    None,
-                    PageType::TableInterior,
-                    Some(right_most),
-                    right_entries,
-                    page_size,
-                    usable,
-                )?
-                .ok_or_else(|| {
-                    SqliteError::BTreeCorrupt("split root right interior overflow".to_string())
-                })?;
-                store.write_page(new_left, left_buf)?;
-                store.write_page(new_right, right_buf)?;
+                let mut child_pages = Vec::with_capacity(chunks.len());
+                for (j, &(start, end)) in chunks.iter().enumerate() {
+                    let child_no = store.alloc_page()?;
+                    let chunk_rmp = if j < seps.len() {
+                        entries[seps[j]].left_child
+                    } else {
+                        right_most
+                    };
+                    let buf = build_compacted_page(
+                        child_no,
+                        None,
+                        PageType::TableInterior,
+                        Some(chunk_rmp),
+                        &raw_cells[start..end],
+                        page_size,
+                        usable,
+                    )?
+                    .ok_or_else(|| {
+                        SqliteError::BTreeCorrupt("split root child interior overflow".to_string())
+                    })?;
+                    store.write_page(child_no, buf)?;
+                    child_pages.push(child_no);
+                }
 
                 let root_p1 = if parent_no == PageNumber::PAGE_ONE {
                     Some(store.page1_header_bytes()?)
                 } else {
                     None
                 };
-                let root_cell = encode_table_interior_cell(TableInteriorCell {
-                    left_child: new_left,
-                    key: promoted_key,
-                });
+                let mut root_cells = Vec::with_capacity(seps.len());
+                for (j, &sep_idx) in seps.iter().enumerate() {
+                    root_cells.push(encode_table_interior_cell(TableInteriorCell {
+                        left_child: child_pages[j],
+                        key: entries[sep_idx].key,
+                    }));
+                }
+                let final_right = child_pages[chunks.len() - 1];
                 let root_buf = build_compacted_page(
                     parent_no,
                     root_p1.as_ref(),
                     PageType::TableInterior,
-                    Some(new_right),
-                    &[root_cell],
+                    Some(final_right),
+                    &root_cells,
                     page_size,
                     usable,
                 )?
@@ -1084,38 +1069,42 @@ impl TableBTree {
                 return Ok(());
             }
 
-            // Non-root interior split: reuse `parent_no` as left, allocate new page for right.
-            let new_right = store.alloc_page()?;
-            let left_buf = build_compacted_page(
-                parent_no,
-                None,
-                PageType::TableInterior,
-                Some(left_right_most),
-                left_entries,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| {
-                SqliteError::BTreeCorrupt("non-root left interior overflow".to_string())
-            })?;
-            let right_buf = build_compacted_page(
-                new_right,
-                None,
-                PageType::TableInterior,
-                Some(right_most),
-                right_entries,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| {
-                SqliteError::BTreeCorrupt("non-root right interior overflow".to_string())
-            })?;
-            store.write_page(parent_no, left_buf)?;
-            store.write_page(new_right, right_buf)?;
+            // Non-root interior split: reuse `parent_no` as chunk 0, allocate new pages for 1..k.
+            let mut child_pages = Vec::with_capacity(chunks.len());
+            child_pages.push(parent_no);
+            for _ in 1..chunks.len() {
+                child_pages.push(store.alloc_page()?);
+            }
+            for (j, &(start, end)) in chunks.iter().enumerate() {
+                let chunk_rmp = if j < seps.len() {
+                    entries[seps[j]].left_child
+                } else {
+                    right_most
+                };
+                let buf = build_compacted_page(
+                    child_pages[j],
+                    None,
+                    PageType::TableInterior,
+                    Some(chunk_rmp),
+                    &raw_cells[start..end],
+                    page_size,
+                    usable,
+                )?
+                .ok_or_else(|| {
+                    SqliteError::BTreeCorrupt("non-root split interior overflow".to_string())
+                })?;
+                store.write_page(child_pages[j], buf)?;
+            }
 
-            left_child = parent_no;
-            sep_key = promoted_key;
-            right_child = new_right;
+            promoted_entries = seps
+                .iter()
+                .enumerate()
+                .map(|(j, &sep_idx)| TableInteriorCell {
+                    left_child: child_pages[j],
+                    key: entries[sep_idx].key,
+                })
+                .collect();
+            right_child = child_pages[chunks.len() - 1];
         }
         Ok(())
     }
@@ -1721,45 +1710,42 @@ impl IndexBTree {
             return Ok(());
         }
 
-        // Classic B-tree leaf split: promote median entry into parent interior node (NOT duplicated in leaf!).
-        let mid = entries.len() / 2;
-        let left_cells = &raw_cells[..mid];
-        let promoted_leaf_body = raw_cells[mid].clone();
-        let right_cells = &raw_cells[mid + 1..];
+        // Classic B-tree leaf split: byte-fitting 2-way or multi-way partition promoting
+        // separator entry/entries into the parent interior node (NOT duplicated in leaves).
+        let max_idx_leaf_bytes = usable.saturating_sub(PageType::IndexLeaf.header_size());
+        let PromotedPartition { chunks, seps } =
+            partition_promoted_byte_fitting(&raw_cells, max_idx_leaf_bytes)?;
 
         if path.is_empty() {
-            let new_left = store.alloc_page()?;
-            let new_right = store.alloc_page()?;
-            let left_buf = build_compacted_page(
-                new_left,
-                None,
-                PageType::IndexLeaf,
-                None,
-                left_cells,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("index root left split overflow".to_string()))?;
-            let right_buf = build_compacted_page(
-                new_right,
-                None,
-                PageType::IndexLeaf,
-                None,
-                right_cells,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("index root right split overflow".to_string()))?;
-            store.write_page(new_left, left_buf)?;
-            store.write_page(new_right, right_buf)?;
+            let mut child_pages = Vec::with_capacity(chunks.len());
+            for &(start, end) in &chunks {
+                let child_no = store.alloc_page()?;
+                let buf = build_compacted_page(
+                    child_no,
+                    None,
+                    PageType::IndexLeaf,
+                    None,
+                    &raw_cells[start..end],
+                    page_size,
+                    usable,
+                )?
+                .ok_or_else(|| SqliteError::BTreeCorrupt("index root split leaf overflow".to_string()))?;
+                store.write_page(child_no, buf)?;
+                child_pages.push(child_no);
+            }
 
-            let sep_cell = prepend_left_child(new_left, &promoted_leaf_body);
+            let sep_cells: Vec<Vec<u8>> = seps
+                .iter()
+                .enumerate()
+                .map(|(j, &sep_idx)| prepend_left_child(child_pages[j], &raw_cells[sep_idx]))
+                .collect();
+            let final_right = child_pages[chunks.len() - 1];
             let root_buf = build_compacted_page(
                 current,
                 None,
                 PageType::IndexInterior,
-                Some(new_right),
-                &[sep_cell],
+                Some(final_right),
+                &sep_cells,
                 page_size,
                 usable,
             )?
@@ -1768,42 +1754,44 @@ impl IndexBTree {
             return Ok(());
         }
 
-        let right_page = store.alloc_page()?;
-        let left_buf = build_compacted_page(
-            current,
-            None,
-            PageType::IndexLeaf,
-            None,
-            left_cells,
-            page_size,
-            usable,
-        )?
-        .ok_or_else(|| SqliteError::BTreeCorrupt("index left leaf overflow".to_string()))?;
-        let right_buf = build_compacted_page(
-            right_page,
-            None,
-            PageType::IndexLeaf,
-            None,
-            right_cells,
-            page_size,
-            usable,
-        )?
-        .ok_or_else(|| SqliteError::BTreeCorrupt("index right leaf overflow".to_string()))?;
-        store.write_page(current, left_buf)?;
-        store.write_page(right_page, right_buf)?;
+        let mut child_pages = Vec::with_capacity(chunks.len());
+        child_pages.push(current);
+        for _ in 1..chunks.len() {
+            child_pages.push(store.alloc_page()?);
+        }
+        for (j, &(start, end)) in chunks.iter().enumerate() {
+            let buf = build_compacted_page(
+                child_pages[j],
+                None,
+                PageType::IndexLeaf,
+                None,
+                &raw_cells[start..end],
+                page_size,
+                usable,
+            )?
+            .ok_or_else(|| SqliteError::BTreeCorrupt("index non-root split leaf overflow".to_string()))?;
+            store.write_page(child_pages[j], buf)?;
+        }
 
-        Self::propagate_index_split(store, &mut path, current, promoted_leaf_body, right_page)
+        let promoted: Vec<(PageNumber, Vec<u8>)> = seps
+            .iter()
+            .enumerate()
+            .map(|(j, &sep_idx)| (child_pages[j], raw_cells[sep_idx].clone()))
+            .collect();
+        let final_right = child_pages[chunks.len() - 1];
+
+        Self::propagate_index_split(store, &mut path, promoted, final_right)
     }
 
     fn propagate_index_split(
         store: &mut PageStore,
         path: &mut Vec<(PageNumber, usize)>,
-        mut left_child: PageNumber,
-        mut promoted_body: Vec<u8>,
+        mut promoted_entries: Vec<(PageNumber, Vec<u8>)>,
         mut right_child: PageNumber,
     ) -> SqliteResult<()> {
         let usable = store.usable_size()?;
         let page_size = store.page_size();
+        let max_idx_interior_bytes = usable.saturating_sub(PageType::IndexInterior.header_size());
 
         while let Some((parent_no, slot)) = path.pop() {
             // Read existing interior entries as `(left_child, body_without_left_child)`.
@@ -1811,7 +1799,7 @@ impl IndexBTree {
                 let page = store.get_page(parent_no)?;
                 let hdr = BTreePageHeader::decode(parent_no, page, usable)?;
                 let count = usize::from(hdr.cell_count);
-                let mut list = Vec::with_capacity(count + 1);
+                let mut list = Vec::with_capacity(count + promoted_entries.len());
                 for i in 0..count {
                     let off = hdr.cell_pointer(parent_no, page, i)?;
                     let cell = parse_index_cell(page, off, usable, true)?;
@@ -1829,9 +1817,9 @@ impl IndexBTree {
 
             if slot < entries.len() {
                 entries[slot].0 = right_child;
-                entries.insert(slot, (left_child, promoted_body));
+                entries.splice(slot..slot, promoted_entries);
             } else {
-                entries.push((left_child, promoted_body));
+                entries.extend(promoted_entries);
                 right_most = right_child;
             }
 
@@ -1853,46 +1841,47 @@ impl IndexBTree {
                 return Ok(());
             }
 
-            // Interior index page overflowed -> split!
-            let mid = entries.len() / 2;
-            let left_rmp = entries[mid].0;
-            let next_promoted_body = entries[mid].1.clone();
-            let left_raw = &raw_cells[..mid];
-            let right_raw = &raw_cells[mid + 1..];
+            // Interior index page overflowed -> byte-fitting 2-way or multi-way split!
+            let PromotedPartition { chunks, seps } =
+                partition_promoted_byte_fitting(&raw_cells, max_idx_interior_bytes)?;
 
             if path.is_empty() {
-                let new_left = store.alloc_page()?;
-                let new_right = store.alloc_page()?;
-                let left_buf = build_compacted_page(
-                    new_left,
-                    None,
-                    PageType::IndexInterior,
-                    Some(left_rmp),
-                    left_raw,
-                    page_size,
-                    usable,
-                )?
-                .ok_or_else(|| SqliteError::BTreeCorrupt("index split root left overflow".to_string()))?;
-                let right_buf = build_compacted_page(
-                    new_right,
-                    None,
-                    PageType::IndexInterior,
-                    Some(right_most),
-                    right_raw,
-                    page_size,
-                    usable,
-                )?
-                .ok_or_else(|| SqliteError::BTreeCorrupt("index split root right overflow".to_string()))?;
-                store.write_page(new_left, left_buf)?;
-                store.write_page(new_right, right_buf)?;
+                let mut child_pages = Vec::with_capacity(chunks.len());
+                for (j, &(start, end)) in chunks.iter().enumerate() {
+                    let child_no = store.alloc_page()?;
+                    let chunk_rmp = if j < seps.len() {
+                        entries[seps[j]].0
+                    } else {
+                        right_most
+                    };
+                    let buf = build_compacted_page(
+                        child_no,
+                        None,
+                        PageType::IndexInterior,
+                        Some(chunk_rmp),
+                        &raw_cells[start..end],
+                        page_size,
+                        usable,
+                    )?
+                    .ok_or_else(|| {
+                        SqliteError::BTreeCorrupt("index split root child overflow".to_string())
+                    })?;
+                    store.write_page(child_no, buf)?;
+                    child_pages.push(child_no);
+                }
 
-                let root_cell = prepend_left_child(new_left, &next_promoted_body);
+                let root_cells: Vec<Vec<u8>> = seps
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &sep_idx)| prepend_left_child(child_pages[j], &entries[sep_idx].1))
+                    .collect();
+                let final_right = child_pages[chunks.len() - 1];
                 let root_buf = build_compacted_page(
                     parent_no,
                     None,
                     PageType::IndexInterior,
-                    Some(new_right),
-                    &[root_cell],
+                    Some(final_right),
+                    &root_cells,
                     page_size,
                     usable,
                 )?
@@ -1901,33 +1890,38 @@ impl IndexBTree {
                 return Ok(());
             }
 
-            let new_right = store.alloc_page()?;
-            let left_buf = build_compacted_page(
-                parent_no,
-                None,
-                PageType::IndexInterior,
-                Some(left_rmp),
-                left_raw,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("index non-root left overflow".to_string()))?;
-            let right_buf = build_compacted_page(
-                new_right,
-                None,
-                PageType::IndexInterior,
-                Some(right_most),
-                right_raw,
-                page_size,
-                usable,
-            )?
-            .ok_or_else(|| SqliteError::BTreeCorrupt("index non-root right overflow".to_string()))?;
-            store.write_page(parent_no, left_buf)?;
-            store.write_page(new_right, right_buf)?;
+            let mut child_pages = Vec::with_capacity(chunks.len());
+            child_pages.push(parent_no);
+            for _ in 1..chunks.len() {
+                child_pages.push(store.alloc_page()?);
+            }
+            for (j, &(start, end)) in chunks.iter().enumerate() {
+                let chunk_rmp = if j < seps.len() {
+                    entries[seps[j]].0
+                } else {
+                    right_most
+                };
+                let buf = build_compacted_page(
+                    child_pages[j],
+                    None,
+                    PageType::IndexInterior,
+                    Some(chunk_rmp),
+                    &raw_cells[start..end],
+                    page_size,
+                    usable,
+                )?
+                .ok_or_else(|| {
+                    SqliteError::BTreeCorrupt("index non-root split interior overflow".to_string())
+                })?;
+                store.write_page(child_pages[j], buf)?;
+            }
 
-            left_child = parent_no;
-            promoted_body = next_promoted_body;
-            right_child = new_right;
+            promoted_entries = seps
+                .iter()
+                .enumerate()
+                .map(|(j, &sep_idx)| (child_pages[j], entries[sep_idx].1.clone()))
+                .collect();
+            right_child = child_pages[chunks.len() - 1];
         }
         Ok(())
     }
@@ -2100,18 +2094,161 @@ fn prepend_left_child(left_child: PageNumber, leaf_body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn choose_byte_balanced_split(cells: &[Vec<u8>]) -> usize {
-    if cells.len() <= 2 {
-        return 1;
+/// Partition `cells` into contiguous byte-fitting chunks (`chunks.len() >= 2`) for Table Leaf
+/// splits. Picks the most balanced 2-way split when one fits within `max_page_bytes`, and falls
+/// back to a greedy multi-way (e.g. 3-way) split when heterogeneous cell sizes make no 2-way
+/// partition fit (such as `[1500 B, 3000 B, 1500 B]` on a 4096 B page).
+fn partition_contiguous_byte_fitting(
+    cells: &[Vec<u8>],
+    max_page_bytes: usize,
+) -> SqliteResult<Vec<(usize, usize)>> {
+    let n = cells.len();
+    if n < 2 {
+        return Err(SqliteError::BTreeCorrupt(
+            "cannot split table leaf with fewer than 2 cells".to_string(),
+        ));
     }
-    let total_bytes: usize = cells.iter().map(|c| c.len() + 2).sum();
-    let target = total_bytes / 2;
-    let mut acc = 0usize;
-    for (idx, cell) in cells.iter().enumerate() {
-        acc += cell.len() + 2;
-        if acc >= target && idx + 1 < cells.len() {
-            return (idx + 1).max(1);
+
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0usize);
+    for cell in cells {
+        let cost = cell.len() + 2;
+        if cost > max_page_bytes {
+            return Err(SqliteError::BTreeCorrupt(format!(
+                "single table leaf cell ({} bytes) exceeds page capacity {}",
+                cost, max_page_bytes
+            )));
+        }
+        prefix.push(prefix[prefix.len() - 1] + cost);
+    }
+    let total = prefix[n];
+
+    // Prefer the most byte-balanced valid 2-way split when one exists.
+    let mut best_two_way: Option<(usize, usize)> = None;
+    for (split, &left) in prefix.iter().enumerate().take(n).skip(1) {
+        let right = total - left;
+        if left <= max_page_bytes && right <= max_page_bytes {
+            let diff = left.abs_diff(right);
+            if best_two_way.is_none_or(|(_, best_diff)| diff < best_diff) {
+                best_two_way = Some((split, diff));
+            }
         }
     }
-    cells.len() / 2
+    if let Some((split, _)) = best_two_way {
+        return Ok(vec![(0, split), (split, n)]);
+    }
+
+    // No 2-way split fits -> pack greedily into minimal contiguous byte-fitting chunks (3+ way).
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start;
+        let mut used = 0usize;
+        while end < n {
+            let cost = cells[end].len() + 2;
+            if end > start && used + cost > max_page_bytes {
+                break;
+            }
+            used += cost;
+            end += 1;
+        }
+        chunks.push((start, end));
+        start = end;
+    }
+    if chunks.len() < 2 {
+        return Err(SqliteError::BTreeCorrupt(
+            "failed to partition overflowing table leaf".to_string(),
+        ));
+    }
+    Ok(chunks)
+}
+
+struct PromotedPartition {
+    chunks: Vec<(usize, usize)>,
+    seps: Vec<usize>,
+}
+
+/// Partition `cells` into non-empty byte-fitting chunks separated by promoted separator cells
+/// (`chunks.len() == seps.len() + 1 >= 2`) for Table Interior, Index Leaf, and Index Interior splits.
+fn partition_promoted_byte_fitting(
+    cells: &[Vec<u8>],
+    max_page_bytes: usize,
+) -> SqliteResult<PromotedPartition> {
+    let n = cells.len();
+    if n < 3 {
+        return Err(SqliteError::BTreeCorrupt(format!(
+            "cannot perform promoted B-tree split with only {} cells",
+            n
+        )));
+    }
+
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0usize);
+    for cell in cells {
+        let cost = cell.len() + 2;
+        if cost > max_page_bytes {
+            return Err(SqliteError::BTreeCorrupt(format!(
+                "single B-tree cell ({} bytes) exceeds page capacity {}",
+                cost, max_page_bytes
+            )));
+        }
+        prefix.push(prefix[prefix.len() - 1] + cost);
+    }
+    let total = prefix[n];
+
+    // Prefer the most byte-balanced valid 2-way promoted split when one exists.
+    let mut best_two_way: Option<(usize, usize)> = None;
+    for sep in 1..(n - 1) {
+        let left = prefix[sep];
+        let right = total - prefix[sep + 1];
+        if left <= max_page_bytes && right <= max_page_bytes {
+            let diff = left.abs_diff(right);
+            if best_two_way.is_none_or(|(_, best_diff)| diff < best_diff) {
+                best_two_way = Some((sep, diff));
+            }
+        }
+    }
+    if let Some((sep, _)) = best_two_way {
+        return Ok(PromotedPartition {
+            chunks: vec![(0, sep), (sep + 1, n)],
+            seps: vec![sep],
+        });
+    }
+
+    // No 2-way split fits -> pack greedily into byte-fitting chunks separated by promoted cells.
+    let mut chunks = Vec::new();
+    let mut seps = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        if total - prefix[start] <= max_page_bytes {
+            chunks.push((start, n));
+            break;
+        }
+        if start + 2 >= n {
+            return Err(SqliteError::BTreeCorrupt(
+                "insufficient trailing cells for multi-way promoted B-tree split".to_string(),
+            ));
+        }
+        let max_end = n - 2;
+        let mut end = start;
+        let mut used = 0usize;
+        while end < max_end {
+            let cost = cells[end].len() + 2;
+            if end > start && used + cost > max_page_bytes {
+                break;
+            }
+            used += cost;
+            end += 1;
+        }
+        chunks.push((start, end));
+        seps.push(end);
+        start = end + 1;
+    }
+
+    if chunks.len() < 2 || chunks.len() != seps.len() + 1 {
+        return Err(SqliteError::BTreeCorrupt(
+            "failed to partition overflowing B-tree node".to_string(),
+        ));
+    }
+    Ok(PromotedPartition { chunks, seps })
 }

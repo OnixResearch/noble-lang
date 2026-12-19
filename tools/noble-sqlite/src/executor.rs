@@ -5,14 +5,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::btree::{IndexBTree, PageStore, TableBTree};
+use crate::btree::{cmp_index_records, IndexBTree, PageStore, TableBTree};
 use crate::page::PageNumber;
 use crate::sql_parser::{
     parse_sql, BinaryOp, ColumnDef, ColumnType, Expr, JoinKind, SelectItem, SelectStmt, Statement,
     TableRef, UnaryOp,
 };
 use crate::sqlite3_compat::{
-    decode_table_row, encode_index_entry, encode_table_row, open_sqlite3_db, SchemaCatalog,
+    decode_table_row, encode_index_entry, encode_table_row, extract_index_key_values,
+    open_sqlite3_db, SchemaCatalog,
 };
 use crate::varint::decode_record;
 use crate::wal::{
@@ -594,17 +595,91 @@ impl Database {
         }
 
         let affected = updates.len();
-        for (old_rowid, new_rowid, new_vals) in updates {
-            let rec = encode_table_row(&schema, &new_vals)?;
+        // Phase 1: delete old rowids for any row whose INTEGER PRIMARY KEY changed so PK swaps
+        // succeed while duplicate new PKs still fail closed on Phase 2 (`replace = false`).
+        for &(old_rowid, new_rowid, _) in &updates {
             if old_rowid != new_rowid {
                 TableBTree::delete(&mut self.store, schema.root_page, old_rowid)?;
-                TableBTree::insert(&mut self.store, schema.root_page, new_rowid, &rec, false)?;
-            } else {
-                TableBTree::insert(&mut self.store, schema.root_page, new_rowid, &rec, true)?;
             }
+        }
+        // Phase 2: write updated rows.
+        for (old_rowid, new_rowid, new_vals) in updates {
+            let rec = encode_table_row(&schema, &new_vals)?;
+            let replace = old_rowid == new_rowid;
+            TableBTree::insert(&mut self.store, schema.root_page, new_rowid, &rec, replace)?;
         }
 
         if affected > 0 {
+            // Validate all column-level UNIQUE / non-integer PRIMARY KEY constraints and
+            // UNIQUE secondary indexes over the post-update table state (atomic rollback via
+            // `run_write_stmt` if any constraint is violated).
+            let unique_cols: Vec<usize> = schema
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(idx, c)| {
+                    (c.unique || c.primary_key) && schema.integer_pk_col != Some(*idx)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let unique_indexes: Vec<_> = self
+                .catalog
+                .indexes_for_table(&schema.name)
+                .into_iter()
+                .filter(|idx| idx.unique)
+                .cloned()
+                .collect();
+
+            if !unique_cols.is_empty() || !unique_indexes.is_empty() {
+                let post_rows = TableBTree::scan_all(&self.store, schema.root_page)?;
+                let mut decoded_rows = Vec::with_capacity(post_rows.len());
+                for (rid, payload) in &post_rows {
+                    decoded_rows.push(decode_table_row(&schema, *rid, payload)?);
+                }
+
+                for col_idx in unique_cols {
+                    let mut col_vals: Vec<&Value> = decoded_rows
+                        .iter()
+                        .filter_map(|r| {
+                            let v = &r[col_idx];
+                            if matches!(v, Value::Null) {
+                                None
+                            } else {
+                                Some(v)
+                            }
+                        })
+                        .collect();
+                    col_vals.sort_by(|a, b| a.cmp_sqlite(b));
+                    for pair in col_vals.windows(2) {
+                        if pair[0].cmp_sqlite(pair[1]) == Ordering::Equal {
+                            return Err(SqliteError::ConstraintViolation(format!(
+                                "UNIQUE constraint failed: {}.{}",
+                                schema.name, schema.columns[col_idx].name
+                            )));
+                        }
+                    }
+                }
+
+                for idx in &unique_indexes {
+                    let mut keys: Vec<Vec<Value>> = Vec::with_capacity(decoded_rows.len());
+                    for row_vals in &decoded_rows {
+                        let key_tuple = extract_index_key_values(&schema, idx, row_vals)?;
+                        if key_tuple.iter().all(|v| !matches!(v, Value::Null)) {
+                            keys.push(key_tuple);
+                        }
+                    }
+                    keys.sort_by(|a, b| cmp_index_records(a, b));
+                    for pair in keys.windows(2) {
+                        if cmp_index_records(&pair[0], &pair[1]) == Ordering::Equal {
+                            return Err(SqliteError::ConstraintViolation(format!(
+                                "UNIQUE constraint failed: index {}",
+                                idx.name
+                            )));
+                        }
+                    }
+                }
+            }
+
             self.catalog
                 .rebuild_indexes_for_table(&mut self.store, &schema.name)?;
         }

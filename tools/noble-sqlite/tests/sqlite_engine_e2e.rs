@@ -962,3 +962,216 @@ fn depth3_interior_page_splits_table_and_index_integrity() {
         );
     }
 }
+
+#[test]
+fn heterogeneous_btree_splits_table_and_index_integrity() {
+    // Regression test for P1 #1: heterogeneous table cell widths on both root & non-root splits
+    // (including 3-way split [1500, 3000, 1500]) AND heterogeneous index key widths.
+    let shapes: &[(&str, &[usize])] = &[
+        ("table_200_1500_3000", &[200, 1500, 3000]),
+        ("table_1500_3000_200", &[1500, 3000, 200]),
+        ("table_1500_3000_1500_threeway", &[1500, 3000, 1500]),
+    ];
+
+    for &(label, lens) in shapes {
+        let tmp = TempDbGuard::new(label);
+        let mut db = Database::open(tmp.path()).expect("open shape db");
+        db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);")
+            .expect("create h");
+
+        // Trigger root leaf split with exact shape.
+        for (i, &len) in lens.iter().enumerate() {
+            let id = (i as i64 + 1) * 10;
+            let text = "A".repeat(len);
+            db.execute(&format!("INSERT INTO h VALUES ({}, '{}');", id, text))
+                .unwrap_or_else(|e| panic!("shape {} root insert #{} failed: {}", label, i, e));
+        }
+
+        // Also trigger non-root leaf splits with the same adversarial shapes at multiple key bands.
+        for band in 1..=6_i64 {
+            for (i, &len) in lens.iter().enumerate() {
+                let id = band * 100 + (i as i64 + 1) * 10;
+                let text = "B".repeat(len);
+                db.execute(&format!("INSERT INTO h VALUES ({}, '{}');", id, text))
+                    .unwrap_or_else(|e| {
+                        panic!("shape {} non-root band {} insert #{} failed: {}", label, band, i, e)
+                    });
+            }
+        }
+
+        assert_eq!(
+            noble_query_lines(&mut db, "PRAGMA integrity_check;"),
+            vec!["ok".to_string()]
+        );
+        db.checkpoint().expect("checkpoint shape db");
+        assert_eq!(
+            run_sqlite3(tmp.path(), "PRAGMA integrity_check;"),
+            vec!["ok".to_string()],
+            "sqlite3 integrity_check failed for shape {}",
+            label
+        );
+        let q = "SELECT id, LENGTH(payload) FROM h ORDER BY id;";
+        assert_eq!(
+            noble_query_lines(&mut db, q),
+            run_sqlite3(tmp.path(), q),
+            "parity mismatch for shape {}",
+            label
+        );
+    }
+
+    // Heterogeneous IndexBTree key widths (mixing 8 B keys with 980 B keys across 220 rows,
+    // exercising both IndexLeaf and IndexInterior heterogeneous splits).
+    let tmp_idx = TempDbGuard::new("hetero-index-splits");
+    let mut db_idx = Database::open(tmp_idx.path()).expect("open hetero index db");
+    db_idx
+        .execute_script(
+            "BEGIN;\n\
+             CREATE TABLE hi (id INTEGER PRIMARY KEY, k TEXT NOT NULL);\n\
+             CREATE INDEX idx_hi_k ON hi (k);\n",
+        )
+        .expect("create hi");
+
+    let long_pad = "Z".repeat(960);
+    let mut sql = String::new();
+    for step in 0..220_i64 {
+        let id = ((step * 137) % 220) + 1;
+        let key = if id % 3 == 0 {
+            format!("m{:04}_{}", id, long_pad)
+        } else if id % 3 == 1 {
+            format!("s{:04}", id)
+        } else {
+            format!("x{:04}_{}", id, "Y".repeat(420))
+        };
+        sql.push_str(&format!("INSERT INTO hi VALUES ({}, '{}');\n", id, key));
+    }
+    sql.push_str("COMMIT;\n");
+    db_idx
+        .execute_script(&sql)
+        .expect("insert 220 heterogeneous index keys");
+
+    assert_eq!(
+        noble_query_lines(&mut db_idx, "PRAGMA integrity_check;"),
+        vec!["ok".to_string()]
+    );
+    db_idx.checkpoint().expect("checkpoint hetero index db");
+    assert_eq!(
+        run_sqlite3(tmp_idx.path(), "PRAGMA integrity_check;"),
+        vec!["ok".to_string()],
+        "sqlite3 integrity_check failed on heterogeneous index split DB"
+    );
+    let target_long = format!("m0099_{}", long_pad);
+    let idx_queries = [
+        "SELECT COUNT(*), MIN(id), MAX(id) FROM hi;".to_string(),
+        "SELECT id, LENGTH(k) FROM hi WHERE k = 's0010';".to_string(),
+        format!("SELECT id, LENGTH(k) FROM hi WHERE k = '{}';", target_long),
+        "SELECT id, LENGTH(k) FROM hi ORDER BY k ASC, id ASC LIMIT 25;".to_string(),
+    ];
+    for q in &idx_queries {
+        assert_eq!(
+            noble_query_lines(&mut db_idx, q),
+            run_sqlite3(tmp_idx.path(), q),
+            "heterogeneous index parity mismatch on `{}`",
+            q
+        );
+    }
+}
+
+#[test]
+fn unique_constraints_enforced_on_update_and_create_unique_index() {
+    let tmp = TempDbGuard::new("unique-constraints");
+    let mut db = Database::open(tmp.path()).expect("open unique db");
+
+    // 1. Column UNIQUE enforced on UPDATE with atomic rollback on conflict.
+    db.execute_script(
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE);\n\
+         INSERT INTO u VALUES (1, 'a@x'), (2, 'b@x'), (3, NULL), (4, NULL);\n",
+    )
+    .expect("seed u");
+    let err_upd_col = db
+        .execute("UPDATE u SET email = 'a@x' WHERE id = 2;")
+        .unwrap_err();
+    assert_eq!(err_upd_col.code(), "ERR_CONSTRAINT");
+    // Atomic rollback preserved original rows.
+    assert_eq!(
+        noble_query_lines(&mut db, "SELECT id, email FROM u ORDER BY id;"),
+        vec![
+            "1|a@x".to_string(),
+            "2|b@x".to_string(),
+            "3|".to_string(),
+            "4|".to_string(),
+        ]
+    );
+
+    // Valid unique-value swap across two rows must succeed.
+    db.execute(
+        "UPDATE u SET email = CASE WHEN id = 1 THEN 'b@x' ELSE 'a@x' END WHERE id IN (1, 2);",
+    )
+    .expect("swap unique values");
+    assert_eq!(
+        noble_query_lines(&mut db, "SELECT id, email FROM u WHERE id IN (1, 2) ORDER BY id;"),
+        vec!["1|b@x".to_string(), "2|a@x".to_string()]
+    );
+
+    // 2. Non-integer PRIMARY KEY enforced on UPDATE.
+    db.execute_script(
+        "CREATE TABLE p (code TEXT PRIMARY KEY, val INTEGER);\n\
+         INSERT INTO p VALUES ('k1', 10), ('k2', 20);\n",
+    )
+    .expect("seed p");
+    let err_upd_pk = db
+        .execute("UPDATE p SET code = 'k1' WHERE code = 'k2';")
+        .unwrap_err();
+    assert_eq!(err_upd_pk.code(), "ERR_CONSTRAINT");
+    assert_eq!(
+        noble_query_lines(&mut db, "SELECT code, val FROM p ORDER BY code;"),
+        vec!["k1|10".to_string(), "k2|20".to_string()]
+    );
+
+    // 3. UNIQUE INDEX enforced on UPDATE.
+    db.execute_script(
+        "CREATE TABLE tagged (id INTEGER PRIMARY KEY, tag TEXT);\n\
+         CREATE UNIQUE INDEX idx_tagged_tag ON tagged (tag);\n\
+         INSERT INTO tagged VALUES (1, 'alpha'), (2, 'beta'), (3, NULL), (4, NULL);\n",
+    )
+    .expect("seed tagged");
+    let err_upd_idx = db
+        .execute("UPDATE tagged SET tag = 'alpha' WHERE id = 2;")
+        .unwrap_err();
+    assert_eq!(err_upd_idx.code(), "ERR_CONSTRAINT");
+    assert_eq!(
+        noble_query_lines(&mut db, "SELECT id, tag FROM tagged ORDER BY id;"),
+        vec![
+            "1|alpha".to_string(),
+            "2|beta".to_string(),
+            "3|".to_string(),
+            "4|".to_string(),
+        ]
+    );
+
+    // 4. CREATE UNIQUE INDEX backfill rejects pre-existing duplicate non-NULL rows atomically.
+    db.execute_script(
+        "CREATE TABLE dup_src (id INTEGER PRIMARY KEY, code TEXT);\n\
+         INSERT INTO dup_src VALUES (1, 'dup'), (2, 'ok'), (3, 'dup');\n",
+    )
+    .expect("seed dup_src");
+    let err_backfill = db
+        .execute("CREATE UNIQUE INDEX idx_dup_code ON dup_src (code);")
+        .unwrap_err();
+    assert_eq!(err_backfill.code(), "ERR_CONSTRAINT");
+    // Index must NOT have been registered in catalog/sqlite_master after failure.
+    assert!(db.catalog().get_index("idx_dup_code").is_none());
+
+    // After removing the duplicate (leaving multiple NULLs + distinct non-NULLs), CREATE UNIQUE INDEX succeeds.
+    db.execute("UPDATE dup_src SET code = NULL WHERE id = 3;")
+        .expect("clear duplicate");
+    db.execute("INSERT INTO dup_src VALUES (4, NULL);")
+        .expect("second NULL allowed");
+    db.execute("CREATE UNIQUE INDEX idx_dup_code ON dup_src (code);")
+        .expect("create unique index after dedup");
+
+    db.checkpoint().expect("checkpoint unique db");
+    assert_eq!(
+        run_sqlite3(tmp.path(), "PRAGMA integrity_check;"),
+        vec!["ok".to_string()]
+    );
+}

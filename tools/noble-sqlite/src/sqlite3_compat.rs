@@ -1,11 +1,12 @@
 //! SQLite3 format v3 `.db` interoperability: `sqlite_master` catalog parsing/writing,
 //! rowid-aliased `INTEGER PRIMARY KEY` record encoding/decoding, and WAL-aware file opening.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::btree::{IndexBTree, PageStore, TableBTree};
+use crate::btree::{cmp_index_records, IndexBTree, PageStore, TableBTree};
 use crate::page::PageNumber;
 use crate::sql_parser::{parse_single_statement, ColumnDef, ColumnType, Statement};
 use crate::varint::{decode_record, encode_record};
@@ -60,7 +61,7 @@ impl SchemaCatalog {
     pub fn load_from_store(store: &PageStore) -> SqliteResult<Self> {
         let mut catalog = Self::new();
         let master_rows = TableBTree::scan_all(store, PageNumber::PAGE_ONE)?;
-        let mut pending_indexes: Vec<(String, String, PageNumber, String)> = Vec::new();
+        let mut pending_indexes: Vec<(String, String, PageNumber, Option<String>)> = Vec::new();
 
         for (_rowid, payload) in master_rows {
             let vals = decode_record(&payload)?;
@@ -112,12 +113,6 @@ impl SchemaCatalog {
                 }
             };
 
-            if name.starts_with("sqlite_") {
-                continue;
-            }
-            let Some(sql) = sql_opt else {
-                continue;
-            };
             if rootpage_i64 <= 0 {
                 continue;
             }
@@ -127,6 +122,12 @@ impl SchemaCatalog {
             let root_page = PageNumber::new(root_page_u32)?;
 
             if obj_type.eq_ignore_ascii_case("table") {
+                if name.starts_with("sqlite_") {
+                    continue;
+                }
+                let Some(sql) = sql_opt else {
+                    continue;
+                };
                 let stmt = parse_single_statement(&sql)?;
                 let Statement::CreateTable {
                     if_not_exists: _,
@@ -153,35 +154,70 @@ impl SchemaCatalog {
                     },
                 );
             } else if obj_type.eq_ignore_ascii_case("index") {
-                pending_indexes.push((name, tbl_name, root_page, sql));
+                pending_indexes.push((name, tbl_name, root_page, sql_opt));
             }
         }
 
-        for (name, tbl_name, root_page, sql) in pending_indexes {
-            let stmt = parse_single_statement(&sql)?;
-            let Statement::CreateIndex {
-                if_not_exists: _,
-                unique,
-                name: _,
-                table: _,
-                columns,
-            } = stmt
-            else {
-                continue;
-            };
-            let key = name.to_ascii_lowercase();
-            catalog.index_order.push(key.clone());
-            catalog.indexes.insert(
-                key,
-                IndexSchema {
-                    name,
-                    table_name: tbl_name,
-                    root_page,
-                    columns,
+        let mut autoindex_ordinal: HashMap<String, usize> = HashMap::new();
+        for (name, tbl_name, root_page, sql_opt) in pending_indexes {
+            if let Some(sql) = sql_opt {
+                let stmt = parse_single_statement(&sql)?;
+                let Statement::CreateIndex {
+                    if_not_exists: _,
                     unique,
-                    sql,
-                },
-            );
+                    name: _,
+                    table: _,
+                    columns,
+                } = stmt
+                else {
+                    continue;
+                };
+                let key = name.to_ascii_lowercase();
+                catalog.index_order.push(key.clone());
+                catalog.indexes.insert(
+                    key,
+                    IndexSchema {
+                        name,
+                        table_name: tbl_name,
+                        root_page,
+                        columns,
+                        unique,
+                        sql,
+                    },
+                );
+            } else if name.starts_with("sqlite_autoindex_") {
+                // Match sqlite_autoindex_<table>_<n> to the corresponding UNIQUE / non-integer PK column.
+                let tbl_key = tbl_name.to_ascii_lowercase();
+                let ordinal = autoindex_ordinal.entry(tbl_key.clone()).or_insert(0);
+                let target_ord = *ordinal;
+                *ordinal += 1;
+                if let Some(table) = catalog.tables.get(&tbl_key) {
+                    let auto_col = table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| {
+                            (c.unique || c.primary_key) && table.integer_pk_col != Some(*i)
+                        })
+                        .nth(target_ord)
+                        .map(|(_, c)| c.name.clone());
+                    if let Some(col_name) = auto_col {
+                        let key = name.to_ascii_lowercase();
+                        catalog.index_order.push(key.clone());
+                        catalog.indexes.insert(
+                            key,
+                            IndexSchema {
+                                name,
+                                table_name: tbl_name,
+                                root_page,
+                                columns: vec![col_name],
+                                unique: true,
+                                sql: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
         }
 
         Ok(catalog)
@@ -240,13 +276,50 @@ impl SchemaCatalog {
         ])?;
         TableBTree::insert(store, PageNumber::PAGE_ONE, next_id, &master_record, false)?;
 
+        let integer_pk_col = detect_integer_pk_col(&columns);
+
+        // Emit standard SQLite3 `sqlite_autoindex_<table>_<n>` entries for every inline
+        // `UNIQUE` or non-integer `PRIMARY KEY` column so official sqlite3 opens the schema cleanly.
+        let mut auto_num = 0usize;
+        let mut master_rowid = next_id;
+        for (idx, col) in columns.iter().enumerate() {
+            if (col.unique || col.primary_key) && integer_pk_col != Some(idx) {
+                auto_num += 1;
+                let auto_name = format!("sqlite_autoindex_{}_{}", name, auto_num);
+                let auto_root = IndexBTree::create_empty(store)?;
+                master_rowid = master_rowid
+                    .checked_add(1)
+                    .ok_or_else(|| SqliteError::Overflow("sqlite_master rowid overflow".to_string()))?;
+                let auto_rec = encode_record(&[
+                    Value::Text("index".to_string()),
+                    Value::Text(auto_name.clone()),
+                    Value::Text(name.clone()),
+                    Value::Integer(i64::from(auto_root.get())),
+                    Value::Null,
+                ])?;
+                TableBTree::insert(store, PageNumber::PAGE_ONE, master_rowid, &auto_rec, false)?;
+                let auto_key = auto_name.to_ascii_lowercase();
+                self.index_order.push(auto_key.clone());
+                self.indexes.insert(
+                    auto_key,
+                    IndexSchema {
+                        name: auto_name,
+                        table_name: name.clone(),
+                        root_page: auto_root,
+                        columns: vec![col.name.clone()],
+                        unique: true,
+                        sql: String::new(),
+                    },
+                );
+            }
+        }
+
         store.header.schema_cookie = store.header.schema_cookie.wrapping_add(1);
         store.header.schema_format = 4;
         store.header.text_encoding = 1;
         store.header.file_change_counter = store.header.file_change_counter.wrapping_add(1);
         store.sync_header_to_page1()?;
 
-        let integer_pk_col = detect_integer_pk_col(&columns);
         self.table_order.push(key.clone());
         self.tables.insert(
             key.clone(),
@@ -303,12 +376,30 @@ impl SchemaCatalog {
             sql: sql.clone(),
         };
 
-        // Backfill existing rows from the table into the Index B-tree.
+        // Backfill existing rows from the table into the Index B-tree, enforcing UNIQUE if set.
         let existing_rows = TableBTree::scan_all(store, table.root_page)?;
+        let mut unique_keys: Vec<Vec<Value>> = Vec::new();
         for (rowid, payload) in existing_rows {
             let row_vals = decode_table_row(&table, rowid, &payload)?;
+            if unique {
+                let key_tuple = extract_index_key_values(&table, &idx_schema, &row_vals)?;
+                if key_tuple.iter().all(|v| !matches!(v, Value::Null)) {
+                    unique_keys.push(key_tuple);
+                }
+            }
             let idx_rec = encode_index_entry(&table, &idx_schema, rowid, &row_vals)?;
             IndexBTree::insert(store, root_page, &idx_rec)?;
+        }
+        if unique && unique_keys.len() >= 2 {
+            unique_keys.sort_by(|a, b| cmp_index_records(a, b));
+            for pair in unique_keys.windows(2) {
+                if cmp_index_records(&pair[0], &pair[1]) == Ordering::Equal {
+                    return Err(SqliteError::ConstraintViolation(format!(
+                        "UNIQUE constraint failed: index {}",
+                        idx_schema.name
+                    )));
+                }
+            }
         }
 
         let next_id = TableBTree::max_rowid(store, PageNumber::PAGE_ONE)?
@@ -418,14 +509,13 @@ pub fn encode_table_row(schema: &TableSchema, values: &[Value]) -> SqliteResult<
     encode_record(&record_vals)
 }
 
-/// Encode an SQLite3 secondary index entry record: `[indexed_col_1, ..., indexed_col_k, rowid]`.
-pub fn encode_index_entry(
+/// Extract the indexed column values (without trailing `rowid`) for a row.
+pub fn extract_index_key_values(
     table: &TableSchema,
     index: &IndexSchema,
-    rowid: i64,
     row_values: &[Value],
-) -> SqliteResult<Vec<u8>> {
-    let mut vals = Vec::with_capacity(index.columns.len() + 1);
+) -> SqliteResult<Vec<Value>> {
+    let mut vals = Vec::with_capacity(index.columns.len());
     for col_name in &index.columns {
         let (col_idx, _) = table.find_column(col_name).ok_or_else(|| {
             SqliteError::SchemaError(format!(
@@ -436,6 +526,17 @@ pub fn encode_index_entry(
         let v = row_values.get(col_idx).cloned().unwrap_or(Value::Null);
         vals.push(v);
     }
+    Ok(vals)
+}
+
+/// Encode an SQLite3 secondary index entry record: `[indexed_col_1, ..., indexed_col_k, rowid]`.
+pub fn encode_index_entry(
+    table: &TableSchema,
+    index: &IndexSchema,
+    rowid: i64,
+    row_values: &[Value],
+) -> SqliteResult<Vec<u8>> {
+    let mut vals = extract_index_key_values(table, index, row_values)?;
     vals.push(Value::Integer(rowid));
     encode_record(&vals)
 }
