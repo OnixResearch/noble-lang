@@ -1,0 +1,387 @@
+// 100% Pure Noble SSA (`.nssa`) SQLite3 Crash-Safe WAL Engine (`sql_wal_engine_exec`).
+//
+// Implements the exact SQLite3 Write-Ahead Log v3007000 binary format (magic `0x377f0682`,
+// little-endian cumulative checksum `s0 += w0 + s1; s1 += w1 + s0`, big-endian header &
+// frame fields) directly on flat linear `%db` (524,288 B = 128 x 4096 B pages, pages 1..=127)
+// and `%wal` (262,144 B = 32 B WAL header + up to 63 x 4120 B frames) arenas.
+//
+// Operations (`%op`):
+//   1 = WAL_INIT                  : initialize 32 B WAL header (`%arg` = ckpt_seq)
+//   2 = WAL_APPEND_FRAME          : append 4120 B frame (`%arg` = page_no | (commit_db_pages << 32))
+//   3 = WAL_RECOVER_AND_CHECKPOINT: verify WAL header + salt chain + cumulative checksums,
+//                                   ignore trailing uncommitted frames (`db_size == 0`),
+//                                   checkpoint committed frames into `%db`, return committed count
+//   4 = WAL_VERIFY                : read-only WAL audit, return committed frame count or `< 0`
+//
+// Error codes (fail-closed, zero partial checkpoint on error):
+//   -20 = invalid WAL magic (must be 0x377f0682)
+//   -21 = invalid WAL format (!= 3007000) or page size (!= 4096)
+//   -22 = WAL header cumulative checksum mismatch
+//   -23 = WAL frame invalid page_no or commit db_size
+//   -24 = WAL frame salt-1 / salt-2 mismatch
+//   -25 = WAL frame cumulative checksum mismatch (1-bit tamper detected)
+//   -26 = WAL_APPEND_FRAME invalid page_no (must be 1..=127)
+//   -27 = WAL_APPEND_FRAME invalid commit db_size (must be 0 or 2..=127)
+//   -28 = WAL arena full (max 63 frames)
+//   -29 = unknown op
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %db  : u8* (524,288 B SQLite3 database arena)
+//   rsi = %wal : u8* (262,144 B SQLite3 WAL arena)
+//   rdx = %op  : i64 (operation selector 1..=4)
+//   rcx = %arg : i64 (op-specific parameter)
+//   rax        : i64 (status / frame count, `< 0` on error)
+@pre writable_const 0 524288
+@pre writable_const 1 262144
+fn sql_wal_engine_exec(buf.u8 %db, buf.u8 %wal, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c63 = const 63
+  %c127 = const 127
+  %c512 = const 512
+  %c4096 = const 4096
+  %c4120 = const 4120
+  %c32768 = const 32768
+  %wal_magic = const 0x377F0682
+  %wal_fmt = const 3007000
+  %mask32 = const 0xFFFFFFFF
+  %salt1_base = const 0x5A3C96E1
+  %salt2_base = const 0xA5C3691E
+  %salt1_mul = const 0x9E3779B1
+  %salt2_mul = const 0x85EBCA77
+
+  let mut %rc = -29
+
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    // WAL_INIT: zero entire 262,144 B WAL arena (32,768 x u64).
+    for %zi in 0..%c32768 {
+      %zoff = i64.shl %zi, %c3
+      buf.store.u64 %wal, %zoff, %c0
+    }
+
+    %ckpt = i64.and %arg, %mask32
+    %m1 = i64.mul %ckpt, %salt1_mul
+    %m1_32 = i64.and %m1, %mask32
+    let mut %s1_val = i64.xor %salt1_base, %m1_32
+    %s1_zero = i64.eq %s1_val, %c0
+    if %s1_zero {
+      %s1_val = copy %salt1_base
+    }
+    %m2 = i64.mul %ckpt, %salt2_mul
+    %m2_32 = i64.and %m2, %mask32
+    let mut %s2_val = i64.xor %salt2_base, %m2_32
+    %s2_zero = i64.eq %s2_val, %c0
+    if %s2_zero {
+      %s2_val = copy %salt2_base
+    }
+
+    buf.store_be.u32 %wal, %c0, %wal_magic
+    buf.store_be.u32 %wal, %c4, %wal_fmt
+    buf.store_be.u32 %wal, %c8, %c4096
+    buf.store_be.u32 %wal, %c12, %ckpt
+    buf.store_be.u32 %wal, %c16, %s1_val
+    buf.store_be.u32 %wal, %c20, %s2_val
+
+    // Compute LE cumulative checksum over WAL header [0..24) (3 u32 pairs).
+    let mut %hs0 = 0
+    let mut %hs1 = 0
+    for %hi in 0..%c3 {
+      %ho0 = i64.shl %hi, %c3
+      %ho1 = i64.add %ho0, %c4
+      %hw0 = buf.load.u32 %wal, %ho0
+      %hw1 = buf.load.u32 %wal, %ho1
+      %ht0 = i64.add %hs0, %hw0
+      %ht1 = i64.add %ht0, %hs1
+      %hs0 = i64.and %ht1, %mask32
+      %hu0 = i64.add %hs1, %hw1
+      %hu1 = i64.add %hu0, %hs0
+      %hs1 = i64.and %hu1, %mask32
+    }
+
+    buf.store_be.u32 %wal, %c24, %hs0
+    buf.store_be.u32 %wal, %c28, %hs1
+    %rc = copy %c0
+  } else {
+    %is_op2 = i64.eq %op, %c2
+    %is_op3 = i64.eq %op, %c3
+    %is_op4 = i64.eq %op, %c4
+    %is_op34 = i64.or %is_op3, %is_op4
+    %is_valid_op = i64.or %is_op2, %is_op34
+
+    if %is_valid_op {
+      // Shared WAL header verification for ops 2, 3, and 4.
+      %h_magic = buf.load_be.u32 %wal, %c0
+      %h_fmt = buf.load_be.u32 %wal, %c4
+      %h_pgsz = buf.load_be.u32 %wal, %c8
+      %hdr_salt1 = buf.load_be.u32 %wal, %c16
+      %hdr_salt2 = buf.load_be.u32 %wal, %c20
+      %hdr_c0 = buf.load_be.u32 %wal, %c24
+      %hdr_c1 = buf.load_be.u32 %wal, %c28
+
+      let mut %hdr_err = 0
+      %mag_bad = i64.ne %h_magic, %wal_magic
+      if %mag_bad {
+        %hdr_err = const -20
+      } else {
+        %fmt_bad = i64.ne %h_fmt, %wal_fmt
+        %pg_bad = i64.ne %h_pgsz, %c4096
+        %fp_bad = i64.or %fmt_bad, %pg_bad
+        if %fp_bad {
+          %hdr_err = const -21
+        }
+      }
+
+      let mut %s0 = 0
+      let mut %s1 = 0
+      %hdr_ok1 = i64.eq %hdr_err, %c0
+      if %hdr_ok1 {
+        for %ci in 0..%c3 {
+          %co0 = i64.shl %ci, %c3
+          %co1 = i64.add %co0, %c4
+          %cw0 = buf.load.u32 %wal, %co0
+          %cw1 = buf.load.u32 %wal, %co1
+          %ct0 = i64.add %s0, %cw0
+          %ct1 = i64.add %ct0, %s1
+          %s0 = i64.and %ct1, %mask32
+          %cu0 = i64.add %s1, %cw1
+          %cu1 = i64.add %cu0, %s0
+          %s1 = i64.and %cu1, %mask32
+        }
+        %c0_bad = i64.ne %s0, %hdr_c0
+        %c1_bad = i64.ne %s1, %hdr_c1
+        %ck_bad = i64.or %c0_bad, %c1_bad
+        if %ck_bad {
+          %hdr_err = const -22
+        }
+      }
+
+      %hdr_ok = i64.eq %hdr_err, %c0
+      if %hdr_ok {
+        // Shared Pass 1: walk & verify all occupied WAL frames in order.
+        let mut %scan_err = 0
+        let mut %frame_count = 0
+        let mut %last_commit_count = 0
+        let mut %last_commit_db_size = 0
+
+        for %fi in 0..%c63 {
+          %foff_mul = i64.mul %fi, %c4120
+          %foff = i64.add %c32, %foff_mul
+          %foff4 = i64.add %foff, %c4
+          %foff8 = i64.add %foff, %c8
+          %foff12 = i64.add %foff, %c12
+          %foff16 = i64.add %foff, %c16
+          %foff20 = i64.add %foff, %c20
+
+          %f_pg = buf.load_be.u32 %wal, %foff
+          %f_dbsz = buf.load_be.u32 %wal, %foff4
+          %f_s1 = buf.load_be.u32 %wal, %foff8
+          %f_s2 = buf.load_be.u32 %wal, %foff12
+          %f_c0 = buf.load_be.u32 %wal, %foff16
+          %f_c1 = buf.load_be.u32 %wal, %foff20
+
+          %or1 = i64.or %f_pg, %f_dbsz
+          %or2 = i64.or %f_s1, %f_s2
+          %or3 = i64.or %f_c0, %f_c1
+          %or12 = i64.or %or1, %or2
+          %any_nz = i64.or %or12, %or3
+          %is_empty = i64.eq %any_nz, %c0
+          break_if %is_empty
+
+          // Validate page_no in [1..=127] and db_size in {0} U [2..=127].
+          %pg_lt1 = i64.ult %f_pg, %c1
+          %pg_gt = i64.ugt %f_pg, %c127
+          %pg_inv = i64.or %pg_lt1, %pg_gt
+          let mut %db_inv = 0
+          %db_nz = i64.ne %f_dbsz, %c0
+          if %db_nz {
+            %db_lt2 = i64.ult %f_dbsz, %c2
+            %db_gt = i64.ugt %f_dbsz, %c127
+            %db_inv = i64.or %db_lt2, %db_gt
+          }
+          %meta_inv = i64.or %pg_inv, %db_inv
+          if %meta_inv {
+            %scan_err = const -23
+            break_if %c1
+          }
+
+          // Validate salt-1 and salt-2 match WAL header.
+          %s1_bad = i64.ne %f_s1, %hdr_salt1
+          %s2_bad = i64.ne %f_s2, %hdr_salt2
+          %salt_bad = i64.or %s1_bad, %s2_bad
+          if %salt_bad {
+            %scan_err = const -24
+            break_if %c1
+          }
+
+          // Update cumulative checksum over frame header [0..8) (1 LE pair).
+          %fw0 = buf.load.u32 %wal, %foff
+          %fw1 = buf.load.u32 %wal, %foff4
+          %ft0 = i64.add %s0, %fw0
+          %ft1 = i64.add %ft0, %s1
+          %s0 = i64.and %ft1, %mask32
+          %fu0 = i64.add %s1, %fw1
+          %fu1 = i64.add %fu0, %s0
+          %s1 = i64.and %fu1, %mask32
+
+          // Update cumulative checksum over 4096 B page payload [24..4120) (512 LE pairs).
+          %fpay = i64.add %foff, %c24
+          for %pi in 0..%c512 {
+            %po0 = i64.shl %pi, %c3
+            %pa0 = i64.add %fpay, %po0
+            %pa1 = i64.add %pa0, %c4
+            %pw0 = buf.load.u32 %wal, %pa0
+            %pw1 = buf.load.u32 %wal, %pa1
+            %pt0 = i64.add %s0, %pw0
+            %pt1 = i64.add %pt0, %s1
+            %s0 = i64.and %pt1, %mask32
+            %pu0 = i64.add %s1, %pw1
+            %pu1 = i64.add %pu0, %s0
+            %s1 = i64.and %pu1, %mask32
+          }
+
+          %fc0_bad = i64.ne %s0, %f_c0
+          %fc1_bad = i64.ne %s1, %f_c1
+          %fck_bad = i64.or %fc0_bad, %fc1_bad
+          if %fck_bad {
+            %scan_err = const -25
+            break_if %c1
+          }
+
+          %frame_count = i64.add %fi, %c1
+          if %db_nz {
+            %last_commit_count = copy %frame_count
+            %last_commit_db_size = copy %f_dbsz
+          }
+        }
+
+        %scan_ok = i64.eq %scan_err, %c0
+        if %scan_ok {
+          if %is_op2 {
+            // WAL_APPEND_FRAME: validate %arg and append frame at %frame_count.
+            %new_pg = i64.and %arg, %mask32
+            %new_dbsz_raw = i64.shr %arg, %c32
+            %new_dbsz = i64.and %new_dbsz_raw, %mask32
+
+            %npg_lt1 = i64.ult %new_pg, %c1
+            %npg_gt = i64.ugt %new_pg, %c127
+            %npg_bad = i64.or %npg_lt1, %npg_gt
+            if %npg_bad {
+              %rc = const -26
+            } else {
+              let mut %ndb_bad = 0
+              %ndb_nz = i64.ne %new_dbsz, %c0
+              if %ndb_nz {
+                %ndb_lt2 = i64.ult %new_dbsz, %c2
+                %ndb_gt = i64.ugt %new_dbsz, %c127
+                %ndb_bad = i64.or %ndb_lt2, %ndb_gt
+              }
+              if %ndb_bad {
+                %rc = const -27
+              } else {
+                %wal_full = i64.uge %frame_count, %c63
+                if %wal_full {
+                  %rc = const -28
+                } else {
+                  %soff_mul = i64.mul %frame_count, %c4120
+                  %soff = i64.add %c32, %soff_mul
+                  %soff4 = i64.add %soff, %c4
+                  %soff8 = i64.add %soff, %c8
+                  %soff12 = i64.add %soff, %c12
+                  %soff16 = i64.add %soff, %c16
+                  %soff20 = i64.add %soff, %c20
+                  %spay = i64.add %soff, %c24
+
+                  buf.store_be.u32 %wal, %soff, %new_pg
+                  buf.store_be.u32 %wal, %soff4, %new_dbsz
+                  buf.store_be.u32 %wal, %soff8, %hdr_salt1
+                  buf.store_be.u32 %wal, %soff12, %hdr_salt2
+
+                  // Copy 4096 B page from %db[(new_pg - 1) * 4096 ..] into WAL frame payload.
+                  %pg_m1 = i64.sub %new_pg, %c1
+                  %db_src = i64.shl %pg_m1, %c12
+                  for %wi in 0..%c512 {
+                    %woff = i64.shl %wi, %c3
+                    %src_a = i64.add %db_src, %woff
+                    %dst_a = i64.add %spay, %woff
+                    %qword = buf.load.u64 %db, %src_a
+                    buf.store.u64 %wal, %dst_a, %qword
+                  }
+
+                  // Hash new frame header [0..8) and payload [24..4120) into running (s0, s1).
+                  %nw0 = buf.load.u32 %wal, %soff
+                  %nw1 = buf.load.u32 %wal, %soff4
+                  %nt0 = i64.add %s0, %nw0
+                  %nt1 = i64.add %nt0, %s1
+                  %s0 = i64.and %nt1, %mask32
+                  %nu0 = i64.add %s1, %nw1
+                  %nu1 = i64.add %nu0, %s0
+                  %s1 = i64.and %nu1, %mask32
+
+                  for %qi in 0..%c512 {
+                    %qo0 = i64.shl %qi, %c3
+                    %qa0 = i64.add %spay, %qo0
+                    %qa1 = i64.add %qa0, %c4
+                    %qw0 = buf.load.u32 %wal, %qa0
+                    %qw1 = buf.load.u32 %wal, %qa1
+                    %qt0 = i64.add %s0, %qw0
+                    %qt1 = i64.add %qt0, %s1
+                    %s0 = i64.and %qt1, %mask32
+                    %qu0 = i64.add %s1, %qw1
+                    %qu1 = i64.add %qu0, %s0
+                    %s1 = i64.and %qu1, %mask32
+                  }
+
+                  buf.store_be.u32 %wal, %soff16, %s0
+                  buf.store_be.u32 %wal, %soff20, %s1
+                  %rc = i64.add %frame_count, %c1
+                }
+              }
+            }
+          } else {
+            // op == 3 (WAL_RECOVER_AND_CHECKPOINT) or op == 4 (WAL_VERIFY)
+            if %is_op3 {
+              %has_commit = i64.ugt %last_commit_count, %c0
+              if %has_commit {
+                for %ci in 0..%last_commit_count {
+                  %coff_mul = i64.mul %ci, %c4120
+                  %coff = i64.add %c32, %coff_mul
+                  %c_pg = buf.load_be.u32 %wal, %coff
+                  %c_pg_m1 = i64.sub %c_pg, %c1
+                  %db_dst = i64.shl %c_pg_m1, %c12
+                  %cpay = i64.add %coff, %c24
+                  for %wi in 0..%c512 {
+                    %woff = i64.shl %wi, %c3
+                    %src_a = i64.add %cpay, %woff
+                    %dst_a = i64.add %db_dst, %woff
+                    %qword = buf.load.u64 %wal, %src_a
+                    buf.store.u64 %db, %dst_a, %qword
+                  }
+                }
+                // Update SQLite3 in-header page count [28..32) to committed db_size.
+                buf.store_be.u32 %db, %c28, %last_commit_db_size
+              }
+            }
+            %rc = copy %last_commit_count
+          }
+        } else {
+          %rc = copy %scan_err
+        }
+      } else {
+        %rc = copy %hdr_err
+      }
+    }
+  }
+
+  ret %rc
+}

@@ -1,0 +1,2197 @@
+// 100% Pure Noble SSA (`.nssa`) SQLite3 Multi-Page B-Tree Pager (`sql_pager_btree_exec`).
+//
+// Operates directly on a flat linear SQLite3 v3 `.db` arena (`%db`, 524,288 B = 128 x 4096 B;
+// valid database pages are 1..=127 at offsets 0..520192, and slot 127 at 520192..524288 is a
+// zero-restored 4096 B scratch page used only during leaf splits and compactions) and a 256 B
+// command/result buffer (`%io`).
+//
+// Emits 100% standard SQLite3 binary format v3 readable by official `sqlite3` 3.53.3 with
+// `PRAGMA integrity_check = ok` and exact SQL parity on:
+//   CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER)
+//
+// Operations (`%op`):
+//   1 = OP_INIT_DB        : initialize valid 2-page SQLite3 v3 DB (Page 1 sqlite_master, Page 2 items root)
+//   2 = OP_INSERT_ROW     : insert (rowid=io[0..8), val=io[8..16)) in sorted i64 rowid order,
+//                           reject duplicate (-2), split full leaves & promote/grow 0x05 interior root
+//   3 = OP_POINT_LOOKUP   : lookup rowid=io[0..8), write val to io[8..16), return 1 found / 0 absent / <0 err
+//   4 = OP_RANGE_SCAN_AGG : scan all items leaves in order, filter lo=io[0..8) <= val <= hi=io[8..16),
+//                           write (count, sum, min, max) to io[16..48), return count
+//   5 = OP_UPDATE_ROW     : update val=io[8..16) in-place for rowid=io[0..8), return 1 updated / 0 absent
+//   6 = OP_DELETE_ROW     : delete rowid=io[0..8), compact leaf (0 fragmentation), unlink empty leaf onto
+//                           SQLite3 freelist if needed, return 1 deleted / 0 absent
+//   7 = OP_VALIDATE_DB    : full SQLite3 structural audit (0 valid, -10..-18 distinct corruption codes)
+//
+// Return / Error Codes:
+//   -1  = unknown op
+//   -2  = duplicate rowid on OP_INSERT_ROW
+//   -3  = database arena full (exceeded 127 pages or interior root full)
+//   -10 = invalid SQLite3 header magic ("SQLite format 3\0")
+//   -11 = invalid header page size / format / encoding / version
+//   -12 = invalid page_count (<2 or >127) or file_change_counter != version_valid_for
+//   -13 = invalid Page 1 (sqlite_master) B-tree header or cell
+//   -14 = invalid Page 2 root page type (must be 0x05 or 0x0D)
+//   -15 = invalid interior Page 2 bounds or child page number / type
+//   -16 = interior Page 2 separator keys not strictly ascending
+//   -17 = invalid leaf page bounds, empty non-root leaf, or malformed cell/record
+//   -18 = leaf rowids not strictly ascending or violate parent separator bounds
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %db  : u8* (524,288 B flat SQLite3 database arena)
+//   rsi = %io  : u8* (256 B command / result buffer)
+//   rdx = %op  : i64 (operation 1..=7)
+//   rcx = %arg : i64 (reserved, 0)
+//   rax        : i64 (result or negative error code)
+@pre writable_const 0 524288
+@pre writable_const 1 256
+fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c16 = const 16
+  %c18 = const 18
+  %c19 = const 19
+  %c20 = const 20
+  %c21 = const 21
+  %c22 = const 22
+  %c23 = const 23
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c56 = const 56
+  %c57 = const 57
+  %c64 = const 64
+  %c92 = const 92
+  %c96 = const 96
+  %c100 = const 100
+  %c103 = const 103
+  %c105 = const 105
+  %c108 = const 108
+  %c127 = const 127
+  %c128 = const 128
+  %c255 = const 255
+  %c512 = const 512
+  %c1024 = const 1024
+  %c4017 = const 4017
+  %c4096 = const 4096
+  %c1shl56 = const 0x0100_0000_0000_0000
+  %scratch_off = const 520192
+  %magic_hi = const 0x5351_4C69_7465_2066
+  %magic_lo = const 0x6F72_6D61_7420_3300
+  %sqlite_ver = const 3053003
+  %mask32 = const 0xFFFF_FFFF
+
+  let mut %rc = -1
+
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    // =========================================================================
+    // OP_INIT_DB: Initialize exact 2-page SQLite3 v3 database
+    // =========================================================================
+    // Zero Pages 1 & 2 (8192 bytes = 1024 x u64).
+    for %zi in 0..%c1024 {
+      %zoff = i64.shl %zi, %c3
+      buf.store.u64 %db, %zoff, %c0
+    }
+
+    // 100-byte SQLite3 database header at [0..100).
+    buf.store_be.u64 %db, %c0, %magic_hi
+    buf.store_be.u64 %db, %c8, %magic_lo
+    buf.store_be.u16 %db, %c16, %c4096
+    buf.store.u8 %db, %c18, %c1
+    buf.store.u8 %db, %c19, %c1
+    buf.store.u8 %db, %c20, %c0
+    buf.store.u8 %db, %c21, %c64
+    buf.store.u8 %db, %c22, %c32
+    buf.store.u8 %db, %c23, %c32
+    buf.store_be.u32 %db, %c24, %c1
+    buf.store_be.u32 %db, %c28, %c2
+    buf.store_be.u32 %db, %c40, %c1
+    buf.store_be.u32 %db, %c44, %c4
+    buf.store_be.u32 %db, %c56, %c1
+    buf.store_be.u32 %db, %c92, %c1
+    buf.store_be.u32 %db, %c96, %sqlite_ver
+
+    // Page 1 B-tree header (0x0D leaf, 1 cell at offset 4017).
+    buf.store.u8 %db, %c100, %c13
+    buf.store_be.u16 %db, %c103, %c1
+    buf.store_be.u16 %db, %c105, %c4017
+    buf.store_be.u16 %db, %c108, %c4017
+
+    // Page 1 sqlite_master cell 0 at [4017..4096) (79 bytes):
+    // ("table", "items", "items", rootpage=2, "CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER)")
+    %sm0 = const 0x4D01_0617_1717_017B
+    %sm1 = const 0x7461_626C_6569_7465
+    %sm2 = const 0x6D73_6974_656D_7302
+    %sm3 = const 0x4352_4541_5445_2054
+    %sm4 = const 0x4142_4C45_2069_7465
+    %sm5 = const 0x6D73_2869_6420_494E
+    %sm6 = const 0x5445_4745_5220_5052
+    %sm7 = const 0x494D_4152_5920_4B45
+    %sm8 = const 0x592C_2076_616C_2049
+    %sm9 = const 0x4E54_4547
+    %sm10 = const 0x4552
+    %sm11 = const 0x29
+    %o4025 = const 4025
+    %o4033 = const 4033
+    %o4041 = const 4041
+    %o4049 = const 4049
+    %o4057 = const 4057
+    %o4065 = const 4065
+    %o4073 = const 4073
+    %o4081 = const 4081
+    %o4089 = const 4089
+    %o4093 = const 4093
+    %o4095 = const 4095
+    buf.store_be.u64 %db, %c4017, %sm0
+    buf.store_be.u64 %db, %o4025, %sm1
+    buf.store_be.u64 %db, %o4033, %sm2
+    buf.store_be.u64 %db, %o4041, %sm3
+    buf.store_be.u64 %db, %o4049, %sm4
+    buf.store_be.u64 %db, %o4057, %sm5
+    buf.store_be.u64 %db, %o4065, %sm6
+    buf.store_be.u64 %db, %o4073, %sm7
+    buf.store_be.u64 %db, %o4081, %sm8
+    buf.store_be.u32 %db, %o4089, %sm9
+    buf.store_be.u16 %db, %o4093, %sm10
+    buf.store.u8 %db, %o4095, %sm11
+
+    // Page 2 empty 0x0D leaf table page for `items` (at offset 4096).
+    %o4099 = const 4099
+    %o4101 = const 4101
+    buf.store.u8 %db, %c4096, %c13
+    buf.store_be.u16 %db, %o4099, %c0
+    buf.store_be.u16 %db, %o4101, %c4096
+
+    %rc = copy %c0
+  } else {
+    %is_op2 = i64.eq %op, %c2
+    %is_op3 = i64.eq %op, %c3
+    %is_op4 = i64.eq %op, %c4
+    %is_op5 = i64.eq %op, %c5
+    %is_op6 = i64.eq %op, %c6
+    %is_op7 = i64.eq %op, %c7
+
+    %is_key_op_a = i64.or %is_op2, %is_op3
+    %is_key_op_b = i64.or %is_op5, %is_op6
+    %is_key_op = i64.or %is_key_op_a, %is_key_op_b
+
+    if %is_key_op {
+      // =======================================================================
+      // SHARED B-TREE DESCENT + LEAF BINARY SEARCH (ops 2, 3, 5, 6)
+      // =======================================================================
+      %target_rowid = buf.load.u64 %io, %c0
+      %io_val = buf.load.u64 %io, %c8
+
+      // Quick header & root sanity check.
+      %hm0 = buf.load_be.u64 %db, %c0
+      %hm1 = buf.load_be.u64 %db, %c8
+      %h_pgsz = buf.load_be.u16 %db, %c16
+      let mut %page_count = buf.load_be.u32 %db, %c28
+      %p2_type = buf.load.u8 %db, %c4096
+
+      let mut %hdr_err = 0
+      %m0_bad = i64.ne %hm0, %magic_hi
+      %m1_bad = i64.ne %hm1, %magic_lo
+      %m_bad = i64.or %m0_bad, %m1_bad
+      if %m_bad {
+        %hdr_err = const -10
+      } else {
+        %ps_bad = i64.ne %h_pgsz, %c4096
+        if %ps_bad {
+          %hdr_err = const -11
+        } else {
+          %pc_lt2 = i64.ult %page_count, %c2
+          %pc_gt = i64.ugt %page_count, %c127
+          %pc_bad = i64.or %pc_lt2, %pc_gt
+          if %pc_bad {
+            %hdr_err = const -12
+          } else {
+            %p2_is_leaf = i64.eq %p2_type, %c13
+            %p2_is_int = i64.eq %p2_type, %c5
+            %p2_ok = i64.or %p2_is_leaf, %p2_is_int
+            %p2_bad = i64.eq %p2_ok, %c0
+            if %p2_bad {
+              %hdr_err = const -14
+            }
+          }
+        }
+      }
+
+      %hdr_ok = i64.eq %hdr_err, %c0
+      if %hdr_ok {
+        let mut %is_root_int = 0
+        let mut %root_k = 0
+        let mut %child_idx = 0
+        let mut %leaf_pg = 2
+        let mut %desc_err = 0
+
+        %p2_int = i64.eq %p2_type, %c5
+        if %p2_int {
+          %is_root_int = copy %c1
+          %o4099 = const 4099
+          %o4101 = const 4101
+          %o4104 = const 4104
+          %o4108 = const 4108
+          %root_k = buf.load_be.u16 %db, %o4099
+          %r_cstart = buf.load_be.u16 %db, %o4101
+          %r_ptrend = i64.add %c12, %root_k
+          %r_ptrend2 = i64.add %r_ptrend, %root_k
+          %rk_zero = i64.eq %root_k, %c0
+          %rk_ov = i64.ugt %r_ptrend2, %r_cstart
+          %rc_ov = i64.ugt %r_cstart, %c4096
+          %rb1 = i64.or %rk_zero, %rk_ov
+          %rb2 = i64.or %rb1, %rc_ov
+          if %rb2 {
+            %desc_err = const -15
+          } else {
+            // Binary search interior Page 2 for smallest child_idx with target_rowid <=_s key[child_idx].
+            let mut %ilo = 0
+            let mut %ihi = copy %root_k
+            for %istep in 0..%c12 {
+              %idone = i64.uge %ilo, %ihi
+              break_if %idone
+              %idiff = i64.sub %ihi, %ilo
+              %ihalf = i64.shr %idiff, %c1
+              %imid = i64.add %ilo, %ihalf
+              %ip_sh = i64.shl %imid, %c1
+              %ip_off = i64.add %o4108, %ip_sh
+              %ic_rel = buf.load_be.u16 %db, %ip_off
+              %ic_oob1 = i64.ult %ic_rel, %r_cstart
+              %ic_end5 = i64.add %ic_rel, %c5
+              %ic_oob2 = i64.ugt %ic_end5, %c4096
+              %ic_oob = i64.or %ic_oob1, %ic_oob2
+              if %ic_oob {
+                %desc_err = const -15
+                break_if %c1
+              }
+              // Decode interior cell key varint at 4096 + ic_rel + 4.
+              %kv_base = i64.add %c4096, %ic_rel
+              %kv_off = i64.add %kv_base, %c4
+              let mut %kv_val = 0
+              for %vk in 0..%c9 {
+                %va = i64.add %kv_off, %vk
+                %vb = buf.load.u8 %db, %va
+                %is9 = i64.eq %vk, %c8
+                if %is9 {
+                  %vsh = i64.shl %kv_val, %c8
+                  %kv_val = i64.or %vsh, %vb
+                  break_if %c1
+                } else {
+                  %vsh = i64.shl %kv_val, %c7
+                  %vl7 = i64.and %vb, %c127
+                  %kv_val = i64.or %vsh, %vl7
+                  %vhi = i64.and %vb, %c128
+                  %vdn = i64.eq %vhi, %c0
+                  break_if %vdn
+                }
+              }
+              // If kv_val <_s target_rowid then ilo = imid + 1 else ihi = imid.
+              %k_lt = i64.slt %kv_val, %target_rowid
+              if %k_lt {
+                %ilo = i64.add %imid, %c1
+              } else {
+                %ihi = copy %imid
+              }
+            }
+            %desc_ok1 = i64.eq %desc_err, %c0
+            if %desc_ok1 {
+              %child_idx = copy %ilo
+              %in_cells = i64.ult %child_idx, %root_k
+              if %in_cells {
+                %cp_sh = i64.shl %child_idx, %c1
+                %cp_off = i64.add %o4108, %cp_sh
+                %cc_rel = buf.load_be.u16 %db, %cp_off
+                %cc_abs = i64.add %c4096, %cc_rel
+                %leaf_pg = buf.load_be.u32 %db, %cc_abs
+              } else {
+                %leaf_pg = buf.load_be.u32 %db, %o4104
+              }
+              %lp_lt3 = i64.ult %leaf_pg, %c3
+              %lp_gt = i64.ugt %leaf_pg, %page_count
+              %lp_bad = i64.or %lp_lt3, %lp_gt
+              if %lp_bad {
+                %desc_err = const -15
+              }
+            }
+          }
+        }
+
+        %desc_ok = i64.eq %desc_err, %c0
+        if %desc_ok {
+          // Validate target leaf page header.
+          %leaf_m1 = i64.sub %leaf_pg, %c1
+          let mut %leaf_off = i64.shl %leaf_m1, %c12
+          %l_type = buf.load.u8 %db, %leaf_off
+          %l_not_leaf = i64.ne %l_type, %c13
+          if %l_not_leaf {
+            %rc = const -15
+          } else {
+            %lo3 = i64.add %leaf_off, %c3
+            %lo5 = i64.add %leaf_off, %c5
+            %lo8 = i64.add %leaf_off, %c8
+            let mut %l_cnt = buf.load_be.u16 %db, %lo3
+            let mut %l_cstart = buf.load_be.u16 %db, %lo5
+            %l_ptrend = i64.add %c8, %l_cnt
+            %l_ptrend2 = i64.add %l_ptrend, %l_cnt
+            %lb1 = i64.ugt %l_ptrend2, %l_cstart
+            %lb2 = i64.ugt %l_cstart, %c4096
+            %lb_bad = i64.or %lb1, %lb2
+            if %lb_bad {
+              %rc = const -17
+            } else {
+              // Binary search leaf_off for lower bound of target_rowid (signed i64).
+              let mut %llo = 0
+              let mut %lhi = copy %l_cnt
+              let mut %l_err = 0
+              for %lstep in 0..%c10 {
+                %ldone = i64.uge %llo, %lhi
+                break_if %ldone
+                %ldiff = i64.sub %lhi, %llo
+                %lhalf = i64.shr %ldiff, %c1
+                %lmid = i64.add %llo, %lhalf
+                %lp_sh = i64.shl %lmid, %c1
+                %lp_addr = i64.add %lo8, %lp_sh
+                %c_rel = buf.load_be.u16 %db, %lp_addr
+                %c_oob1 = i64.ult %c_rel, %l_cstart
+                %c_oob2 = i64.uge %c_rel, %c4096
+                %c_oob = i64.or %c_oob1, %c_oob2
+                if %c_oob {
+                  %l_err = const -17
+                  break_if %c1
+                }
+                %c_abs = i64.add %leaf_off, %c_rel
+                // Decode payload_size varint to skip it.
+                let mut %pl_len = 0
+                for %pk in 0..%c9 {
+                  %pa = i64.add %c_abs, %pk
+                  %pb = buf.load.u8 %db, %pa
+                  %pl_len = i64.add %pk, %c1
+                  %pis9 = i64.eq %pk, %c8
+                  break_if %pis9
+                  %phi = i64.and %pb, %c128
+                  %pdn = i64.eq %phi, %c0
+                  break_if %pdn
+                }
+                %rv_abs = i64.add %c_abs, %pl_len
+                let mut %c_rowid = 0
+                for %rk in 0..%c9 {
+                  %ra = i64.add %rv_abs, %rk
+                  %rb = buf.load.u8 %db, %ra
+                  %ris9 = i64.eq %rk, %c8
+                  if %ris9 {
+                    %rsh = i64.shl %c_rowid, %c8
+                    %c_rowid = i64.or %rsh, %rb
+                    break_if %c1
+                  } else {
+                    %rsh = i64.shl %c_rowid, %c7
+                    %rl7 = i64.and %rb, %c127
+                    %c_rowid = i64.or %rsh, %rl7
+                    %rhi = i64.and %rb, %c128
+                    %rdn = i64.eq %rhi, %c0
+                    break_if %rdn
+                  }
+                }
+                %r_lt = i64.slt %c_rowid, %target_rowid
+                if %r_lt {
+                  %llo = i64.add %lmid, %c1
+                } else {
+                  %lhi = copy %lmid
+                }
+              }
+
+              %l_ok = i64.eq %l_err, %c0
+              if %l_ok {
+                // Probe cell at %llo to check exact match and record offset.
+                let mut %found = 0
+                let mut %found_rec_off = 0
+                let mut %found_pl_val = 0
+                %llo_in = i64.ult %llo, %l_cnt
+                if %llo_in {
+                  %fp_sh = i64.shl %llo, %c1
+                  %fp_addr = i64.add %lo8, %fp_sh
+                  %fc_rel = buf.load_be.u16 %db, %fp_addr
+                  %fc_oob1 = i64.ult %fc_rel, %l_cstart
+                  %fc_oob2 = i64.uge %fc_rel, %c4096
+                  %fc_oob = i64.or %fc_oob1, %fc_oob2
+                  if %fc_oob {
+                    %l_err = const -17
+                  } else {
+                    %fc_abs = i64.add %leaf_off, %fc_rel
+                    let mut %fpl_val = 0
+                    let mut %fpl_len = 0
+                    for %pk in 0..%c9 {
+                      %pa = i64.add %fc_abs, %pk
+                      %pb = buf.load.u8 %db, %pa
+                      %pis9 = i64.eq %pk, %c8
+                      if %pis9 {
+                        %psh = i64.shl %fpl_val, %c8
+                        %fpl_val = i64.or %psh, %pb
+                        %fpl_len = copy %c9
+                        break_if %c1
+                      } else {
+                        %psh = i64.shl %fpl_val, %c7
+                        %pl7 = i64.and %pb, %c127
+                        %fpl_val = i64.or %psh, %pl7
+                        %fpl_len = i64.add %pk, %c1
+                        %phi = i64.and %pb, %c128
+                        %pdn = i64.eq %phi, %c0
+                        break_if %pdn
+                      }
+                    }
+                    %frv_abs = i64.add %fc_abs, %fpl_len
+                    let mut %fc_rowid = 0
+                    let mut %frv_len = 0
+                    for %rk in 0..%c9 {
+                      %ra = i64.add %frv_abs, %rk
+                      %rb = buf.load.u8 %db, %ra
+                      %ris9 = i64.eq %rk, %c8
+                      if %ris9 {
+                        %rsh = i64.shl %fc_rowid, %c8
+                        %fc_rowid = i64.or %rsh, %rb
+                        %frv_len = copy %c9
+                        break_if %c1
+                      } else {
+                        %rsh = i64.shl %fc_rowid, %c7
+                        %rl7 = i64.and %rb, %c127
+                        %fc_rowid = i64.or %rsh, %rl7
+                        %frv_len = i64.add %rk, %c1
+                        %rhi = i64.and %rb, %c128
+                        %rdn = i64.eq %rhi, %c0
+                        break_if %rdn
+                      }
+                    }
+                    %eq_id = i64.eq %fc_rowid, %target_rowid
+                    if %eq_id {
+                      %found = copy %c1
+                      %found_rec_off = i64.add %frv_abs, %frv_len
+                      %found_pl_val = copy %fpl_val
+                    }
+                  }
+                }
+
+                %l_ok2 = i64.eq %l_err, %c0
+                if %l_ok2 {
+                  // -----------------------------------------------------------
+                  // Dispatch to OP_POINT_LOOKUP (3), OP_UPDATE_ROW (5),
+                  // OP_DELETE_ROW (6), or OP_INSERT_ROW (2)
+                  // -----------------------------------------------------------
+                  if %is_op3 {
+                    // OP_POINT_LOOKUP
+                    if %found {
+                      %rhdr_len = buf.load.u8 %db, %found_rec_off
+                      %st1_off = i64.add %found_rec_off, %c2
+                      %st1 = buf.load.u8 %db, %st1_off
+                      %b_off = i64.add %found_rec_off, %rhdr_len
+                      let mut %dec_v = 0
+                      %is_st6 = i64.eq %st1, %c6
+                      if %is_st6 {
+                        %dec_v = buf.load_be.u64 %db, %b_off
+                      } else {
+                        %is_st8 = i64.eq %st1, %c8
+                        if %is_st8 {
+                          %dec_v = copy %c0
+                        } else {
+                          %is_st9 = i64.eq %st1, %c9
+                          if %is_st9 {
+                            %dec_v = copy %c1
+                          } else {
+                            %is_st1 = i64.eq %st1, %c1
+                            if %is_st1 {
+                              %raw1 = buf.load.u8 %db, %b_off
+                              %s1b = i64.and %raw1, %c128
+                              %neg1 = i64.ne %s1b, %c0
+                              if %neg1 {
+                                %m1 = const 0xFFFF_FFFF_FFFF_FF00
+                                %dec_v = i64.or %raw1, %m1
+                              } else {
+                                %dec_v = copy %raw1
+                              }
+                            } else {
+                              %is_st2 = i64.eq %st1, %c2
+                              if %is_st2 {
+                                %raw2 = buf.load_be.u16 %db, %b_off
+                                %bit15 = const 0x8000
+                                %s2b = i64.and %raw2, %bit15
+                                %neg2 = i64.ne %s2b, %c0
+                                if %neg2 {
+                                  %m2 = const 0xFFFF_FFFF_FFFF_0000
+                                  %dec_v = i64.or %raw2, %m2
+                                } else {
+                                  %dec_v = copy %raw2
+                                }
+                              } else {
+                                %is_st4 = i64.eq %st1, %c4
+                                if %is_st4 {
+                                  %raw4 = buf.load_be.u32 %db, %b_off
+                                  %bit31 = const 0x8000_0000
+                                  %s4b = i64.and %raw4, %bit31
+                                  %neg4 = i64.ne %s4b, %c0
+                                  if %neg4 {
+                                    %m4 = const 0xFFFF_FFFF_0000_0000
+                                    %dec_v = i64.or %raw4, %m4
+                                  } else {
+                                    %dec_v = copy %raw4
+                                  }
+                                } else {
+                                  %is_st3 = i64.eq %st1, %c3
+                                  if %is_st3 {
+                                    %b0 = buf.load.u8 %db, %b_off
+                                    %bo1 = i64.add %b_off, %c1
+                                    %b1 = buf.load.u8 %db, %bo1
+                                    %bo2 = i64.add %b_off, %c2
+                                    %b2 = buf.load.u8 %db, %bo2
+                                    %t0 = i64.shl %b0, %c16
+                                    %t1 = i64.shl %b1, %c8
+                                    %t2 = i64.or %t0, %t1
+                                    %raw3 = i64.or %t2, %b2
+                                    %bit23 = const 0x80_0000
+                                    %s3b = i64.and %raw3, %bit23
+                                    %neg3 = i64.ne %s3b, %c0
+                                    if %neg3 {
+                                      %m3 = const 0xFFFF_FFFF_FF00_0000
+                                      %dec_v = i64.or %raw3, %m3
+                                    } else {
+                                      %dec_v = copy %raw3
+                                    }
+                                  } else {
+                                    %is_st5 = i64.eq %st1, %c5
+                                    if %is_st5 {
+                                      %hi4 = buf.load_be.u32 %db, %b_off
+                                      %bo4 = i64.add %b_off, %c4
+                                      %lo2 = buf.load_be.u16 %db, %bo4
+                                      %hsh = i64.shl %hi4, %c16
+                                      %raw5 = i64.or %hsh, %lo2
+                                      %bit47 = const 0x8000_0000_0000
+                                      %s5b = i64.and %raw5, %bit47
+                                      %neg5 = i64.ne %s5b, %c0
+                                      if %neg5 {
+                                        %m5 = const 0xFFFF_0000_0000_0000
+                                        %dec_v = i64.or %raw5, %m5
+                                      } else {
+                                        %dec_v = copy %raw5
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      buf.store.u64 %io, %c8, %dec_v
+                      %rc = copy %c1
+                    } else {
+                      buf.store.u64 %io, %c8, %c0
+                      %rc = copy %c0
+                    }
+                  } else if %is_op5 {
+                    // OP_UPDATE_ROW
+                    if %found {
+                      %rhdr_len = buf.load.u8 %db, %found_rec_off
+                      %st1_off = i64.add %found_rec_off, %c2
+                      %st1 = buf.load.u8 %db, %st1_off
+                      %ok_hdr = i64.eq %rhdr_len, %c3
+                      %ok_st6 = i64.eq %st1, %c6
+                      %ok_upd = i64.and %ok_hdr, %ok_st6
+                      if %ok_upd {
+                        %val_off = i64.add %found_rec_off, %c3
+                        buf.store_be.u64 %db, %val_off, %io_val
+                        // Bump file_change_counter & version_valid_for.
+                        %fcc = buf.load_be.u32 %db, %c24
+                        %fcc1 = i64.add %fcc, %c1
+                        %fcc_m = i64.and %fcc1, %mask32
+                        buf.store_be.u32 %db, %c24, %fcc_m
+                        buf.store_be.u32 %db, %c92, %fcc_m
+                        %rc = copy %c1
+                      } else {
+                        %rc = const -17
+                      }
+                    } else {
+                      %rc = copy %c0
+                    }
+                  } else if %is_op6 {
+                    // OP_DELETE_ROW: compact leaf into SCRATCH_OFF skipping %llo, copy back,
+                    // and if a non-root leaf becomes empty unlink it onto SQLite3 freelist.
+                    if %found {
+                      // Zero SCRATCH_OFF (4096 B = 512 x u64).
+                      for %zi in 0..%c512 {
+                        %zoff = i64.shl %zi, %c3
+                        %za = i64.add %scratch_off, %zoff
+                        buf.store.u64 %db, %za, %c0
+                      }
+                      buf.store.u8 %db, %scratch_off, %c13
+                      let mut %dst_cstart = 4096
+                      let mut %dst_cnt = 0
+                      for %ci in 0..%l_cnt {
+                        %skip = i64.eq %ci, %llo
+                        if %skip {
+                        } else {
+                          %sp_sh = i64.shl %ci, %c1
+                          %sp_addr = i64.add %lo8, %sp_sh
+                          %sc_rel = buf.load_be.u16 %db, %sp_addr
+                          %sc_abs = i64.add %leaf_off, %sc_rel
+                          // Compute cell byte length = pl_len + rv_len + pl_val.
+                          let mut %spl_v = 0
+                          let mut %spl_l = 0
+                          for %pk in 0..%c9 {
+                            %pa = i64.add %sc_abs, %pk
+                            %pb = buf.load.u8 %db, %pa
+                            %pis9 = i64.eq %pk, %c8
+                            if %pis9 {
+                              %psh = i64.shl %spl_v, %c8
+                              %spl_v = i64.or %psh, %pb
+                              %spl_l = copy %c9
+                              break_if %c1
+                            } else {
+                              %psh = i64.shl %spl_v, %c7
+                              %pl7 = i64.and %pb, %c127
+                              %spl_v = i64.or %psh, %pl7
+                              %spl_l = i64.add %pk, %c1
+                              %phi = i64.and %pb, %c128
+                              %pdn = i64.eq %phi, %c0
+                              break_if %pdn
+                            }
+                          }
+                          %srv_abs = i64.add %sc_abs, %spl_l
+                          let mut %srv_l = 0
+                          for %rk in 0..%c9 {
+                            %ra = i64.add %srv_abs, %rk
+                            %rb = buf.load.u8 %db, %ra
+                            %srv_l = i64.add %rk, %c1
+                            %ris9 = i64.eq %rk, %c8
+                            break_if %ris9
+                            %rhi = i64.and %rb, %c128
+                            %rdn = i64.eq %rhi, %c0
+                            break_if %rdn
+                          }
+                          %clen1 = i64.add %spl_l, %srv_l
+                          %clen = i64.add %clen1, %spl_v
+                          %dst_cstart = i64.sub %dst_cstart, %clen
+                          %dst_abs = i64.add %scratch_off, %dst_cstart
+                          for %bi in 0..%clen {
+                            %sa = i64.add %sc_abs, %bi
+                            %da = i64.add %dst_abs, %bi
+                            %bv = buf.load.u8 %db, %sa
+                            buf.store.u8 %db, %da, %bv
+                          }
+                          %dp_sh = i64.shl %dst_cnt, %c1
+                          %dp_base = i64.add %scratch_off, %c8
+                          %dp_addr = i64.add %dp_base, %dp_sh
+                          buf.store_be.u16 %db, %dp_addr, %dst_cstart
+                          %dst_cnt = i64.add %dst_cnt, %c1
+                        }
+                      }
+                      %so3 = i64.add %scratch_off, %c3
+                      %so5 = i64.add %scratch_off, %c5
+                      buf.store_be.u16 %db, %so3, %dst_cnt
+                      buf.store_be.u16 %db, %so5, %dst_cstart
+
+                      // Copy SCRATCH_OFF back to leaf_off and zero SCRATCH_OFF.
+                      for %wi in 0..%c512 {
+                        %woff = i64.shl %wi, %c3
+                        %sa = i64.add %scratch_off, %woff
+                        %da = i64.add %leaf_off, %woff
+                        %qv = buf.load.u64 %db, %sa
+                        buf.store.u64 %db, %da, %qv
+                        buf.store.u64 %db, %sa, %c0
+                      }
+
+                      // If non-root leaf became empty, unlink it from interior Page 2 & push to freelist.
+                      %became_empty = i64.eq %dst_cnt, %c0
+                      %need_unlink = i64.and %became_empty, %is_root_int
+                      if %need_unlink {
+                        %o4099 = const 4099
+                        %o4101 = const 4101
+                        %o4104 = const 4104
+                        %o4108 = const 4108
+                        %rm_idx = i64.sub %root_k, %c1
+                        let mut %drop_idx = copy %child_idx
+                        let mut %new_rm = buf.load_be.u32 %db, %o4104
+                        %is_rm = i64.eq %child_idx, %root_k
+                        if %is_rm {
+                          // Dropping rightmost child: promote cell[root_k - 1].left_child to rightmost, drop cell[root_k - 1].
+                          %drop_idx = copy %rm_idx
+                          %lp_sh = i64.shl %rm_idx, %c1
+                          %lp_off = i64.add %o4108, %lp_sh
+                          %lc_rel = buf.load_be.u16 %db, %lp_off
+                          %lc_abs = i64.add %c4096, %lc_rel
+                          %new_rm = buf.load_be.u32 %db, %lc_abs
+                        }
+                        // Rebuild interior Page 2 in SCRATCH_OFF without cell %drop_idx.
+                        buf.store.u8 %db, %scratch_off, %c5
+                        %srm_off = i64.add %scratch_off, %c8
+                        buf.store_be.u32 %db, %srm_off, %new_rm
+                        let mut %ic_start = 4096
+                        let mut %ic_cnt = 0
+                        for %ri in 0..%root_k {
+                          %rskip = i64.eq %ri, %drop_idx
+                          if %rskip {
+                          } else {
+                            %rp_sh = i64.shl %ri, %c1
+                            %rp_off = i64.add %o4108, %rp_sh
+                            %rc_rel = buf.load_be.u16 %db, %rp_off
+                            %rc_abs = i64.add %c4096, %rc_rel
+                            %rk_abs = i64.add %rc_abs, %c4
+                            let mut %rk_len = 0
+                            for %kk in 0..%c9 {
+                              %ka = i64.add %rk_abs, %kk
+                              %kb = buf.load.u8 %db, %ka
+                              %rk_len = i64.add %kk, %c1
+                              %kis9 = i64.eq %kk, %c8
+                              break_if %kis9
+                              %khi = i64.and %kb, %c128
+                              %kdn = i64.eq %khi, %c0
+                              break_if %kdn
+                            }
+                            %ic_len = i64.add %c4, %rk_len
+                            %ic_start = i64.sub %ic_start, %ic_len
+                            %id_abs = i64.add %scratch_off, %ic_start
+                            for %bi in 0..%ic_len {
+                              %sa = i64.add %rc_abs, %bi
+                              %da = i64.add %id_abs, %bi
+                              %bv = buf.load.u8 %db, %sa
+                              buf.store.u8 %db, %da, %bv
+                            }
+                            %idp_sh = i64.shl %ic_cnt, %c1
+                            %idp_base = i64.add %scratch_off, %c12
+                            %idp_addr = i64.add %idp_base, %idp_sh
+                            buf.store_be.u16 %db, %idp_addr, %ic_start
+                            %ic_cnt = i64.add %ic_cnt, %c1
+                          }
+                        }
+                        buf.store_be.u16 %db, %so3, %ic_cnt
+                        buf.store_be.u16 %db, %so5, %ic_start
+                        for %wi in 0..%c512 {
+                          %woff = i64.shl %wi, %c3
+                          %sa = i64.add %scratch_off, %woff
+                          %da = i64.add %c4096, %woff
+                          %qv = buf.load.u64 %db, %sa
+                          buf.store.u64 %db, %da, %qv
+                          buf.store.u64 %db, %sa, %c0
+                        }
+
+                        // Push freed %leaf_pg onto SQLite3 freelist trunk (hdr[32..36), hdr[36..40)).
+                        %fl_trunk = buf.load_be.u32 %db, %c32
+                        %fl_total = buf.load_be.u32 %db, %c36
+                        %fl_empty = i64.eq %fl_trunk, %c0
+                        if %fl_empty {
+                          // Make %leaf_pg the freelist trunk (next=0, leaf_count=0).
+                          for %wi in 0..%c512 {
+                            %woff = i64.shl %wi, %c3
+                            %da = i64.add %leaf_off, %woff
+                            buf.store.u64 %db, %da, %c0
+                          }
+                          buf.store_be.u32 %db, %c32, %leaf_pg
+                          buf.store_be.u32 %db, %c36, %c1
+                        } else {
+                          %ft_m1 = i64.sub %fl_trunk, %c1
+                          %ft_off = i64.shl %ft_m1, %c12
+                          %ft_cnt_off = i64.add %ft_off, %c4
+                          %ft_cnt = buf.load_be.u32 %db, %ft_cnt_off
+                          %ft_slot_sh = i64.shl %ft_cnt, %c2
+                          %ft_base8 = i64.add %ft_off, %c8
+                          %ft_slot = i64.add %ft_base8, %ft_slot_sh
+                          buf.store_be.u32 %db, %ft_slot, %leaf_pg
+                          %ft_cnt1 = i64.add %ft_cnt, %c1
+                          buf.store_be.u32 %db, %ft_cnt_off, %ft_cnt1
+                          %fl_tot1 = i64.add %fl_total, %c1
+                          buf.store_be.u32 %db, %c36, %fl_tot1
+                        }
+
+                        // If Page 2 now has 0 interior cells, collapse rightmost child back into Page 2!
+                        %root_empty = i64.eq %ic_cnt, %c0
+                        if %root_empty {
+                          %rm_m1 = i64.sub %new_rm, %c1
+                          %rm_off = i64.shl %rm_m1, %c12
+                          for %wi in 0..%c512 {
+                            %woff = i64.shl %wi, %c3
+                            %sa = i64.add %rm_off, %woff
+                            %da = i64.add %c4096, %woff
+                            %qv = buf.load.u64 %db, %sa
+                            buf.store.u64 %db, %da, %qv
+                          }
+                          // Push %new_rm onto freelist trunk too (trunk guaranteed non-zero now).
+                          %ft2 = buf.load_be.u32 %db, %c32
+                          %ft2_tot = buf.load_be.u32 %db, %c36
+                          %ft2_m1 = i64.sub %ft2, %c1
+                          %ft2_off = i64.shl %ft2_m1, %c12
+                          %ft2_cnt_off = i64.add %ft2_off, %c4
+                          %ft2_cnt = buf.load_be.u32 %db, %ft2_cnt_off
+                          %ft2_sh = i64.shl %ft2_cnt, %c2
+                          %ft2_b8 = i64.add %ft2_off, %c8
+                          %ft2_slot = i64.add %ft2_b8, %ft2_sh
+                          buf.store_be.u32 %db, %ft2_slot, %new_rm
+                          %ft2_cnt1 = i64.add %ft2_cnt, %c1
+                          buf.store_be.u32 %db, %ft2_cnt_off, %ft2_cnt1
+                          %ft2_tot1 = i64.add %ft2_tot, %c1
+                          buf.store_be.u32 %db, %c36, %ft2_tot1
+                        }
+                      }
+
+                      // Bump file_change_counter & version_valid_for.
+                      %fcc = buf.load_be.u32 %db, %c24
+                      %fcc1 = i64.add %fcc, %c1
+                      %fcc_m = i64.and %fcc1, %mask32
+                      buf.store_be.u32 %db, %c24, %fcc_m
+                      buf.store_be.u32 %db, %c92, %fcc_m
+                      %rc = copy %c1
+                    } else {
+                      %rc = copy %c0
+                    }
+                  } else {
+                    // =========================================================
+                    // OP_INSERT_ROW (op == 2)
+                    // =========================================================
+                    if %found {
+                      %rc = const -2
+                    } else {
+                      // Compute encoded varint length of %target_rowid (1..=9).
+                      let mut %rv_len = 9
+                      %rv_lt56 = i64.ult %target_rowid, %c1shl56
+                      if %rv_lt56 {
+                        %rv_len = copy %c1
+                        let mut %rv_tmp = i64.shr %target_rowid, %c7
+                        for %ek in 0..%c7 {
+                          %rv_z = i64.eq %rv_tmp, %c0
+                          break_if %rv_z
+                          %rv_len = i64.add %rv_len, %c1
+                          %rv_tmp = i64.shr %rv_tmp, %c7
+                        }
+                      }
+                      // Cell = 1B payload_len (11) + rv_len + 11B record = 12 + rv_len.
+                      %new_cell_len = i64.add %c12, %rv_len
+
+                      // Check if target leaf has enough space for 1 new pointer + new_cell_len.
+                      %l_cnt_p1 = i64.add %l_cnt, %c1
+                      %l_ptr_sh = i64.shl %l_cnt_p1, %c1
+                      %l_need_end = i64.add %c8, %l_ptr_sh
+                      %l_need_tot = i64.add %l_need_end, %new_cell_len
+                      %fits = i64.ule %l_need_tot, %l_cstart
+
+                      let mut %split_err = 0
+                      let mut %ins_leaf_off = copy %leaf_off
+                      let mut %ins_idx = copy %llo
+
+                      if %fits {
+                      } else {
+                        // -----------------------------------------------------
+                        // LEAF PAGE SPLIT!
+                        // -----------------------------------------------------
+                        %mid = i64.shr %l_cnt, %c1
+                        %mid_zero = i64.eq %mid, %c0
+                        if %mid_zero {
+                          %split_err = const -3
+                        } else {
+                          if %is_root_int {
+                            // Case 2: Page 2 is ALREADY 0x05 interior root.
+                            // Need 1 new page (new_right_pg = page_count + 1 <= 127) and room in Page 2.
+                            %new_pc = i64.add %page_count, %c1
+                            %pc_ov = i64.ugt %new_pc, %c127
+                            %o4101 = const 4101
+                            %o4104 = const 4104
+                            %o4108 = const 4108
+                            %r_cstart = buf.load_be.u16 %db, %o4101
+                            %rk_p1 = i64.add %root_k, %c1
+                            %rk_sh = i64.shl %rk_p1, %c1
+                            %r_need = i64.add %c12, %rk_sh
+                            %r_need13 = i64.add %r_need, %c13
+                            %r_full = i64.ugt %r_need13, %r_cstart
+                            %no_room = i64.or %pc_ov, %r_full
+                            if %no_room {
+                              %split_err = const -3
+                            } else {
+                              %new_right_pg = copy %new_pc
+                              %page_count = copy %new_pc
+                              buf.store_be.u32 %db, %c28, %page_count
+                              %nr_m1 = i64.sub %new_right_pg, %c1
+                              %nr_off = i64.shl %nr_m1, %c12
+
+                              // Zero SCRATCH_OFF (for left half) and nr_off (for right half).
+                              for %zi in 0..%c512 {
+                                %zoff = i64.shl %zi, %c3
+                                %za1 = i64.add %scratch_off, %zoff
+                                %za2 = i64.add %nr_off, %zoff
+                                buf.store.u64 %db, %za1, %c0
+                                buf.store.u64 %db, %za2, %c0
+                              }
+                              buf.store.u8 %db, %scratch_off, %c13
+                              buf.store.u8 %db, %nr_off, %c13
+
+                              // Copy cells 0..mid into SCRATCH_OFF (capturing sep_key = last rowid)
+                              // and cells mid..l_cnt into nr_off.
+                              let mut %lh_cstart = 4096
+                              let mut %lh_cnt = 0
+                              let mut %rh_cstart = 4096
+                              let mut %rh_cnt = 0
+                              let mut %sep_key = 0
+
+                              for %ci in 0..%l_cnt {
+                                %sp_sh = i64.shl %ci, %c1
+                                %sp_addr = i64.add %lo8, %sp_sh
+                                %sc_rel = buf.load_be.u16 %db, %sp_addr
+                                %sc_abs = i64.add %leaf_off, %sc_rel
+                                let mut %spl_v = 0
+                                let mut %spl_l = 0
+                                for %pk in 0..%c9 {
+                                  %pa = i64.add %sc_abs, %pk
+                                  %pb = buf.load.u8 %db, %pa
+                                  %pis9 = i64.eq %pk, %c8
+                                  if %pis9 {
+                                    %psh = i64.shl %spl_v, %c8
+                                    %spl_v = i64.or %psh, %pb
+                                    %spl_l = copy %c9
+                                    break_if %c1
+                                  } else {
+                                    %psh = i64.shl %spl_v, %c7
+                                    %pl7 = i64.and %pb, %c127
+                                    %spl_v = i64.or %psh, %pl7
+                                    %spl_l = i64.add %pk, %c1
+                                    %phi = i64.and %pb, %c128
+                                    %pdn = i64.eq %phi, %c0
+                                    break_if %pdn
+                                  }
+                                }
+                                %srv_abs = i64.add %sc_abs, %spl_l
+                                let mut %srv_v = 0
+                                let mut %srv_l = 0
+                                for %rk in 0..%c9 {
+                                  %ra = i64.add %srv_abs, %rk
+                                  %rb = buf.load.u8 %db, %ra
+                                  %ris9 = i64.eq %rk, %c8
+                                  if %ris9 {
+                                    %rsh = i64.shl %srv_v, %c8
+                                    %srv_v = i64.or %rsh, %rb
+                                    %srv_l = copy %c9
+                                    break_if %c1
+                                  } else {
+                                    %rsh = i64.shl %srv_v, %c7
+                                    %rl7 = i64.and %rb, %c127
+                                    %srv_v = i64.or %rsh, %rl7
+                                    %srv_l = i64.add %rk, %c1
+                                    %rhi = i64.and %rb, %c128
+                                    %rdn = i64.eq %rhi, %c0
+                                    break_if %rdn
+                                  }
+                                }
+                                %clen1 = i64.add %spl_l, %srv_l
+                                %clen = i64.add %clen1, %spl_v
+
+                                %in_left = i64.ult %ci, %mid
+                                if %in_left {
+                                  %lh_cstart = i64.sub %lh_cstart, %clen
+                                  %da_base = i64.add %scratch_off, %lh_cstart
+                                  for %bi in 0..%clen {
+                                    %sa = i64.add %sc_abs, %bi
+                                    %da = i64.add %da_base, %bi
+                                    %bv = buf.load.u8 %db, %sa
+                                    buf.store.u8 %db, %da, %bv
+                                  }
+                                  %dp_sh = i64.shl %lh_cnt, %c1
+                                  %dp_b8 = i64.add %scratch_off, %c8
+                                  %dp_addr = i64.add %dp_b8, %dp_sh
+                                  buf.store_be.u16 %db, %dp_addr, %lh_cstart
+                                  %lh_cnt = i64.add %lh_cnt, %c1
+                                  %sep_key = copy %srv_v
+                                } else {
+                                  %rh_cstart = i64.sub %rh_cstart, %clen
+                                  %da_base = i64.add %nr_off, %rh_cstart
+                                  for %bi in 0..%clen {
+                                    %sa = i64.add %sc_abs, %bi
+                                    %da = i64.add %da_base, %bi
+                                    %bv = buf.load.u8 %db, %sa
+                                    buf.store.u8 %db, %da, %bv
+                                  }
+                                  %dp_sh = i64.shl %rh_cnt, %c1
+                                  %dp_b8 = i64.add %nr_off, %c8
+                                  %dp_addr = i64.add %dp_b8, %dp_sh
+                                  buf.store_be.u16 %db, %dp_addr, %rh_cstart
+                                  %rh_cnt = i64.add %rh_cnt, %c1
+                                }
+                              }
+
+                              %so3 = i64.add %scratch_off, %c3
+                              %so5 = i64.add %scratch_off, %c5
+                              buf.store_be.u16 %db, %so3, %lh_cnt
+                              buf.store_be.u16 %db, %so5, %lh_cstart
+                              %nro3 = i64.add %nr_off, %c3
+                              %nro5 = i64.add %nr_off, %c5
+                              buf.store_be.u16 %db, %nro3, %rh_cnt
+                              buf.store_be.u16 %db, %nro5, %rh_cstart
+
+                              // Copy SCRATCH_OFF back to leaf_off and zero SCRATCH_OFF.
+                              for %wi in 0..%c512 {
+                                %woff = i64.shl %wi, %c3
+                                %sa = i64.add %scratch_off, %woff
+                                %da = i64.add %leaf_off, %woff
+                                %qv = buf.load.u64 %db, %sa
+                                buf.store.u64 %db, %da, %qv
+                                buf.store.u64 %db, %sa, %c0
+                              }
+
+                              // Encode interior cell (leaf_pg, sep_key) into Page 2 (0x05).
+                              let mut %sk_len = 9
+                              %sk_lt56 = i64.ult %sep_key, %c1shl56
+                              if %sk_lt56 {
+                                %sk_len = copy %c1
+                                let mut %sk_tmp = i64.shr %sep_key, %c7
+                                for %ek in 0..%c7 {
+                                  %sk_z = i64.eq %sk_tmp, %c0
+                                  break_if %sk_z
+                                  %sk_len = i64.add %sk_len, %c1
+                                  %sk_tmp = i64.shr %sk_tmp, %c7
+                                }
+                              }
+                              %ic_len = i64.add %c4, %sk_len
+                              %new_r_cstart = i64.sub %r_cstart, %ic_len
+                              %ic_abs = i64.add %c4096, %new_r_cstart
+                              buf.store_be.u32 %db, %ic_abs, %leaf_pg
+                              %ic_kabs = i64.add %ic_abs, %c4
+                              %sk_is9 = i64.eq %sk_len, %c9
+                              if %sk_is9 {
+                                for %ek in 0..%c8 {
+                                  %ek7 = i64.mul %ek, %c7
+                                  %sh = i64.sub %c57, %ek7
+                                  %sv = i64.shr %sep_key, %sh
+                                  %l7 = i64.and %sv, %c127
+                                  %ob = i64.or %l7, %c128
+                                  %ka = i64.add %ic_kabs, %ek
+                                  buf.store.u8 %db, %ka, %ob
+                                }
+                                %lb8 = i64.and %sep_key, %c255
+                                %ka8 = i64.add %ic_kabs, %c8
+                                buf.store.u8 %db, %ka8, %lb8
+                              } else {
+                                %sk_m1 = i64.sub %sk_len, %c1
+                                for %ek in 0..%sk_len {
+                                  %rem = i64.sub %sk_m1, %ek
+                                  %sh = i64.mul %rem, %c7
+                                  %sv = i64.shr %sep_key, %sh
+                                  let mut %ob = i64.and %sv, %c127
+                                  %rem_nz = i64.ne %rem, %c0
+                                  if %rem_nz {
+                                    %ob = i64.or %ob, %c128
+                                  }
+                                  %ka = i64.add %ic_kabs, %ek
+                                  buf.store.u8 %db, %ka, %ob
+                                }
+                              }
+
+                              // Insert new interior cell into Page 2 at %child_idx.
+                              %is_rm = i64.eq %child_idx, %root_k
+                              if %is_rm {
+                                // Was rightmost: append cell at root_k, set rightmost = new_right_pg.
+                                %np_sh = i64.shl %root_k, %c1
+                                %np_off = i64.add %o4108, %np_sh
+                                buf.store_be.u16 %db, %np_off, %new_r_cstart
+                                buf.store_be.u32 %db, %o4104, %new_right_pg
+                              } else {
+                                // Was cell[child_idx]: update its left_child -> new_right_pg in-place,
+                                // shift cell_ptrs[child_idx..root_k] right by 1, store new cell at child_idx.
+                                %op_sh = i64.shl %child_idx, %c1
+                                %op_off = i64.add %o4108, %op_sh
+                                %oc_rel = buf.load_be.u16 %db, %op_off
+                                %oc_abs = i64.add %c4096, %oc_rel
+                                buf.store_be.u32 %db, %oc_abs, %new_right_pg
+
+                                %shift_n = i64.sub %root_k, %child_idx
+                                for %si in 0..%shift_n {
+                                  %rev = i64.sub %root_k, %c1
+                                  %src_i = i64.sub %rev, %si
+                                  %dst_i = i64.add %src_i, %c1
+                                  %s_sh = i64.shl %src_i, %c1
+                                  %d_sh = i64.shl %dst_i, %c1
+                                  %sa = i64.add %o4108, %s_sh
+                                  %da = i64.add %o4108, %d_sh
+                                  %pv = buf.load_be.u16 %db, %sa
+                                  buf.store_be.u16 %db, %da, %pv
+                                }
+                                buf.store_be.u16 %db, %op_off, %new_r_cstart
+                              }
+                              %o4099 = const 4099
+                              buf.store_be.u16 %db, %o4099, %rk_p1
+                              buf.store_be.u16 %db, %o4101, %new_r_cstart
+
+                              // Select target leaf for %target_rowid.
+                              %go_left = i64.sle %target_rowid, %sep_key
+                              if %go_left {
+                                %ins_leaf_off = copy %leaf_off
+                              } else {
+                                %ins_leaf_off = copy %nr_off
+                              }
+                            }
+                          } else {
+                            // Case 1: Page 2 is currently a 0x0D leaf (FIRST SPLIT!).
+                            // Allocate left_pg = page_count + 1, right_pg = page_count + 2.
+                            %new_pc = i64.add %page_count, %c2
+                            %pc_ov = i64.ugt %new_pc, %c127
+                            if %pc_ov {
+                              %split_err = const -3
+                            } else {
+                              %left_pg = i64.add %page_count, %c1
+                              %right_pg = copy %new_pc
+                              %page_count = copy %new_pc
+                              buf.store_be.u32 %db, %c28, %page_count
+                              %lp_m1 = i64.sub %left_pg, %c1
+                              %rp_m1 = i64.sub %right_pg, %c1
+                              %lp_off = i64.shl %lp_m1, %c12
+                              %rp_off = i64.shl %rp_m1, %c12
+
+                              for %zi in 0..%c512 {
+                                %zoff = i64.shl %zi, %c3
+                                %za1 = i64.add %lp_off, %zoff
+                                %za2 = i64.add %rp_off, %zoff
+                                buf.store.u64 %db, %za1, %c0
+                                buf.store.u64 %db, %za2, %c0
+                              }
+                              buf.store.u8 %db, %lp_off, %c13
+                              buf.store.u8 %db, %rp_off, %c13
+
+                              let mut %lh_cstart = 4096
+                              let mut %lh_cnt = 0
+                              let mut %rh_cstart = 4096
+                              let mut %rh_cnt = 0
+                              let mut %sep_key = 0
+
+                              for %ci in 0..%l_cnt {
+                                %sp_sh = i64.shl %ci, %c1
+                                %sp_addr = i64.add %lo8, %sp_sh
+                                %sc_rel = buf.load_be.u16 %db, %sp_addr
+                                %sc_abs = i64.add %leaf_off, %sc_rel
+                                let mut %spl_v = 0
+                                let mut %spl_l = 0
+                                for %pk in 0..%c9 {
+                                  %pa = i64.add %sc_abs, %pk
+                                  %pb = buf.load.u8 %db, %pa
+                                  %pis9 = i64.eq %pk, %c8
+                                  if %pis9 {
+                                    %psh = i64.shl %spl_v, %c8
+                                    %spl_v = i64.or %psh, %pb
+                                    %spl_l = copy %c9
+                                    break_if %c1
+                                  } else {
+                                    %psh = i64.shl %spl_v, %c7
+                                    %pl7 = i64.and %pb, %c127
+                                    %spl_v = i64.or %psh, %pl7
+                                    %spl_l = i64.add %pk, %c1
+                                    %phi = i64.and %pb, %c128
+                                    %pdn = i64.eq %phi, %c0
+                                    break_if %pdn
+                                  }
+                                }
+                                %srv_abs = i64.add %sc_abs, %spl_l
+                                let mut %srv_v = 0
+                                let mut %srv_l = 0
+                                for %rk in 0..%c9 {
+                                  %ra = i64.add %srv_abs, %rk
+                                  %rb = buf.load.u8 %db, %ra
+                                  %ris9 = i64.eq %rk, %c8
+                                  if %ris9 {
+                                    %rsh = i64.shl %srv_v, %c8
+                                    %srv_v = i64.or %rsh, %rb
+                                    %srv_l = copy %c9
+                                    break_if %c1
+                                  } else {
+                                    %rsh = i64.shl %srv_v, %c7
+                                    %rl7 = i64.and %rb, %c127
+                                    %srv_v = i64.or %rsh, %rl7
+                                    %srv_l = i64.add %rk, %c1
+                                    %rhi = i64.and %rb, %c128
+                                    %rdn = i64.eq %rhi, %c0
+                                    break_if %rdn
+                                  }
+                                }
+                                %clen1 = i64.add %spl_l, %srv_l
+                                %clen = i64.add %clen1, %spl_v
+
+                                %in_left = i64.ult %ci, %mid
+                                if %in_left {
+                                  %lh_cstart = i64.sub %lh_cstart, %clen
+                                  %da_base = i64.add %lp_off, %lh_cstart
+                                  for %bi in 0..%clen {
+                                    %sa = i64.add %sc_abs, %bi
+                                    %da = i64.add %da_base, %bi
+                                    %bv = buf.load.u8 %db, %sa
+                                    buf.store.u8 %db, %da, %bv
+                                  }
+                                  %dp_sh = i64.shl %lh_cnt, %c1
+                                  %dp_b8 = i64.add %lp_off, %c8
+                                  %dp_addr = i64.add %dp_b8, %dp_sh
+                                  buf.store_be.u16 %db, %dp_addr, %lh_cstart
+                                  %lh_cnt = i64.add %lh_cnt, %c1
+                                  %sep_key = copy %srv_v
+                                } else {
+                                  %rh_cstart = i64.sub %rh_cstart, %clen
+                                  %da_base = i64.add %rp_off, %rh_cstart
+                                  for %bi in 0..%clen {
+                                    %sa = i64.add %sc_abs, %bi
+                                    %da = i64.add %da_base, %bi
+                                    %bv = buf.load.u8 %db, %sa
+                                    buf.store.u8 %db, %da, %bv
+                                  }
+                                  %dp_sh = i64.shl %rh_cnt, %c1
+                                  %dp_b8 = i64.add %rp_off, %c8
+                                  %dp_addr = i64.add %dp_b8, %dp_sh
+                                  buf.store_be.u16 %db, %dp_addr, %rh_cstart
+                                  %rh_cnt = i64.add %rh_cnt, %c1
+                                }
+                              }
+
+                              %lpo3 = i64.add %lp_off, %c3
+                              %lpo5 = i64.add %lp_off, %c5
+                              buf.store_be.u16 %db, %lpo3, %lh_cnt
+                              buf.store_be.u16 %db, %lpo5, %lh_cstart
+                              %rpo3 = i64.add %rp_off, %c3
+                              %rpo5 = i64.add %rp_off, %c5
+                              buf.store_be.u16 %db, %rpo3, %rh_cnt
+                              buf.store_be.u16 %db, %rpo5, %rh_cstart
+
+                              // Rebuild Page 2 as 0x05 interior root with 1 cell (left_pg, sep_key), rightmost = right_pg.
+                              for %zi in 0..%c512 {
+                                %zoff = i64.shl %zi, %c3
+                                %za = i64.add %c4096, %zoff
+                                buf.store.u64 %db, %za, %c0
+                              }
+                              let mut %sk_len = 9
+                              %sk_lt56 = i64.ult %sep_key, %c1shl56
+                              if %sk_lt56 {
+                                %sk_len = copy %c1
+                                let mut %sk_tmp = i64.shr %sep_key, %c7
+                                for %ek in 0..%c7 {
+                                  %sk_z = i64.eq %sk_tmp, %c0
+                                  break_if %sk_z
+                                  %sk_len = i64.add %sk_len, %c1
+                                  %sk_tmp = i64.shr %sk_tmp, %c7
+                                }
+                              }
+                              %ic_len = i64.add %c4, %sk_len
+                              %ic_rel = i64.sub %c4096, %ic_len
+                              %o4099 = const 4099
+                              %o4101 = const 4101
+                              %o4104 = const 4104
+                              %o4108 = const 4108
+                              buf.store.u8 %db, %c4096, %c5
+                              buf.store_be.u16 %db, %o4099, %c1
+                              buf.store_be.u16 %db, %o4101, %ic_rel
+                              buf.store_be.u32 %db, %o4104, %right_pg
+                              buf.store_be.u16 %db, %o4108, %ic_rel
+                              %ic_abs = i64.add %c4096, %ic_rel
+                              buf.store_be.u32 %db, %ic_abs, %left_pg
+                              %ic_kabs = i64.add %ic_abs, %c4
+                              %sk_is9 = i64.eq %sk_len, %c9
+                              if %sk_is9 {
+                                for %ek in 0..%c8 {
+                                  %ek7 = i64.mul %ek, %c7
+                                  %sh = i64.sub %c57, %ek7
+                                  %sv = i64.shr %sep_key, %sh
+                                  %l7 = i64.and %sv, %c127
+                                  %ob = i64.or %l7, %c128
+                                  %ka = i64.add %ic_kabs, %ek
+                                  buf.store.u8 %db, %ka, %ob
+                                }
+                                %lb8 = i64.and %sep_key, %c255
+                                %ka8 = i64.add %ic_kabs, %c8
+                                buf.store.u8 %db, %ka8, %lb8
+                              } else {
+                                %sk_m1 = i64.sub %sk_len, %c1
+                                for %ek in 0..%sk_len {
+                                  %rem = i64.sub %sk_m1, %ek
+                                  %sh = i64.mul %rem, %c7
+                                  %sv = i64.shr %sep_key, %sh
+                                  let mut %ob = i64.and %sv, %c127
+                                  %rem_nz = i64.ne %rem, %c0
+                                  if %rem_nz {
+                                    %ob = i64.or %ob, %c128
+                                  }
+                                  %ka = i64.add %ic_kabs, %ek
+                                  buf.store.u8 %db, %ka, %ob
+                                }
+                              }
+
+                              %go_left = i64.sle %target_rowid, %sep_key
+                              if %go_left {
+                                %ins_leaf_off = copy %lp_off
+                              } else {
+                                %ins_leaf_off = copy %rp_off
+                              }
+                            }
+                          }
+
+                          // After split, binary-search %ins_leaf_off for exact sorted %ins_idx.
+                          %sp_ok = i64.eq %split_err, %c0
+                          if %sp_ok {
+                            %tlo3 = i64.add %ins_leaf_off, %c3
+                            %tlo8 = i64.add %ins_leaf_off, %c8
+                            %t_cnt = buf.load_be.u16 %db, %tlo3
+                            let mut %tlo = 0
+                            let mut %thi = copy %t_cnt
+                            for %tstep in 0..%c10 {
+                              %tdone = i64.uge %tlo, %thi
+                              break_if %tdone
+                              %tdiff = i64.sub %thi, %tlo
+                              %thalf = i64.shr %tdiff, %c1
+                              %tmid = i64.add %tlo, %thalf
+                              %tp_sh = i64.shl %tmid, %c1
+                              %tp_addr = i64.add %tlo8, %tp_sh
+                              %tc_rel = buf.load_be.u16 %db, %tp_addr
+                              %tc_abs = i64.add %ins_leaf_off, %tc_rel
+                              let mut %tpl_l = 0
+                              for %pk in 0..%c9 {
+                                %pa = i64.add %tc_abs, %pk
+                                %pb = buf.load.u8 %db, %pa
+                                %tpl_l = i64.add %pk, %c1
+                                %pis9 = i64.eq %pk, %c8
+                                break_if %pis9
+                                %phi = i64.and %pb, %c128
+                                %pdn = i64.eq %phi, %c0
+                                break_if %pdn
+                              }
+                              %trv_abs = i64.add %tc_abs, %tpl_l
+                              let mut %tc_rowid = 0
+                              for %rk in 0..%c9 {
+                                %ra = i64.add %trv_abs, %rk
+                                %rb = buf.load.u8 %db, %ra
+                                %ris9 = i64.eq %rk, %c8
+                                if %ris9 {
+                                  %rsh = i64.shl %tc_rowid, %c8
+                                  %tc_rowid = i64.or %rsh, %rb
+                                  break_if %c1
+                                } else {
+                                  %rsh = i64.shl %tc_rowid, %c7
+                                  %rl7 = i64.and %rb, %c127
+                                  %tc_rowid = i64.or %rsh, %rl7
+                                  %rhi = i64.and %rb, %c128
+                                  %rdn = i64.eq %rhi, %c0
+                                  break_if %rdn
+                                }
+                              }
+                              %tr_lt = i64.slt %tc_rowid, %target_rowid
+                              if %tr_lt {
+                                %tlo = i64.add %tmid, %c1
+                              } else {
+                                %thi = copy %tmid
+                              }
+                            }
+                            %ins_idx = copy %tlo
+                          }
+                        }
+                      }
+
+                      // Write the new leaf cell into %ins_leaf_off at %ins_idx.
+                      %sp_ok2 = i64.eq %split_err, %c0
+                      if %sp_ok2 {
+                        %io3 = i64.add %ins_leaf_off, %c3
+                        %io5 = i64.add %ins_leaf_off, %c5
+                        %io8 = i64.add %ins_leaf_off, %c8
+                        %cur_cnt = buf.load_be.u16 %db, %io3
+                        %cur_cstart = buf.load_be.u16 %db, %io5
+                        %new_cstart = i64.sub %cur_cstart, %new_cell_len
+                        %cell_abs = i64.add %ins_leaf_off, %new_cstart
+
+                        // Byte 0: payload_size = 11 (0x0B).
+                        buf.store.u8 %db, %cell_abs, %c11
+                        // Bytes [1..1+rv_len): SQLite3 varint(target_rowid).
+                        %rv_dst = i64.add %cell_abs, %c1
+                        %rv_is9 = i64.eq %rv_len, %c9
+                        if %rv_is9 {
+                          for %ek in 0..%c8 {
+                            %ek7 = i64.mul %ek, %c7
+                            %sh = i64.sub %c57, %ek7
+                            %sv = i64.shr %target_rowid, %sh
+                            %l7 = i64.and %sv, %c127
+                            %ob = i64.or %l7, %c128
+                            %ka = i64.add %rv_dst, %ek
+                            buf.store.u8 %db, %ka, %ob
+                          }
+                          %lb8 = i64.and %target_rowid, %c255
+                          %ka8 = i64.add %rv_dst, %c8
+                          buf.store.u8 %db, %ka8, %lb8
+                        } else {
+                          %rv_m1 = i64.sub %rv_len, %c1
+                          for %ek in 0..%rv_len {
+                            %rem = i64.sub %rv_m1, %ek
+                            %sh = i64.mul %rem, %c7
+                            %sv = i64.shr %target_rowid, %sh
+                            let mut %ob = i64.and %sv, %c127
+                            %rem_nz = i64.ne %rem, %c0
+                            if %rem_nz {
+                              %ob = i64.or %ob, %c128
+                            }
+                            %ka = i64.add %rv_dst, %ek
+                            buf.store.u8 %db, %ka, %ob
+                          }
+                        }
+                        // Record payload (11 bytes): [0x03, 0x00, 0x06, be64(val)].
+                        %rec_dst = i64.add %rv_dst, %rv_len
+                        %rec_d1 = i64.add %rec_dst, %c1
+                        %rec_d2 = i64.add %rec_dst, %c2
+                        %rec_d3 = i64.add %rec_dst, %c3
+                        buf.store.u8 %db, %rec_dst, %c3
+                        buf.store.u8 %db, %rec_d1, %c0
+                        buf.store.u8 %db, %rec_d2, %c6
+                        buf.store_be.u64 %db, %rec_d3, %io_val
+
+                        // Shift cell pointers [ins_idx..cur_cnt) right by 1 slot.
+                        %shift_n = i64.sub %cur_cnt, %ins_idx
+                        for %si in 0..%shift_n {
+                          %rev = i64.sub %cur_cnt, %c1
+                          %src_i = i64.sub %rev, %si
+                          %dst_i = i64.add %src_i, %c1
+                          %s_sh = i64.shl %src_i, %c1
+                          %d_sh = i64.shl %dst_i, %c1
+                          %sa = i64.add %io8, %s_sh
+                          %da = i64.add %io8, %d_sh
+                          %pv = buf.load_be.u16 %db, %sa
+                          buf.store_be.u16 %db, %da, %pv
+                        }
+                        %ip_sh = i64.shl %ins_idx, %c1
+                        %ip_addr = i64.add %io8, %ip_sh
+                        buf.store_be.u16 %db, %ip_addr, %new_cstart
+                        %new_cnt = i64.add %cur_cnt, %c1
+                        buf.store_be.u16 %db, %io3, %new_cnt
+                        buf.store_be.u16 %db, %io5, %new_cstart
+
+                        // Bump file_change_counter & version_valid_for.
+                        %fcc = buf.load_be.u32 %db, %c24
+                        %fcc1 = i64.add %fcc, %c1
+                        %fcc_m = i64.and %fcc1, %mask32
+                        buf.store_be.u32 %db, %c24, %fcc_m
+                        buf.store_be.u32 %db, %c92, %fcc_m
+                        %rc = copy %c1
+                      } else {
+                        %rc = copy %split_err
+                      }
+                    }
+                  }
+                } else {
+                  %rc = copy %l_err
+                }
+              } else {
+                %rc = copy %l_err
+              }
+            }
+          }
+        } else {
+          %rc = copy %desc_err
+        }
+      } else {
+        %rc = copy %hdr_err
+      }
+    } else if %is_op4 {
+      // =======================================================================
+      // OP_RANGE_SCAN_AGG: Walk all leaves in B-tree order, filter lo <=_s val <=_s hi
+      // =======================================================================
+      %lo_val = buf.load.u64 %io, %c0
+      %hi_val = buf.load.u64 %io, %c8
+      %page_count = buf.load_be.u32 %db, %c28
+      %p2_type = buf.load.u8 %db, %c4096
+
+      %pc_lt2 = i64.ult %page_count, %c2
+      %pc_gt = i64.ugt %page_count, %c127
+      %pc_bad = i64.or %pc_lt2, %pc_gt
+      if %pc_bad {
+        %rc = const -12
+      } else {
+        let mut %agg_err = 0
+        let mut %agg_cnt = 0
+        let mut %agg_sum = 0
+        let mut %agg_min = 0
+        let mut %agg_max = 0
+
+        let mut %num_leaves = 0
+        let mut %is_int = 0
+        let mut %root_k = 0
+        %p2_leaf = i64.eq %p2_type, %c13
+        %p2_int = i64.eq %p2_type, %c5
+        if %p2_leaf {
+          %num_leaves = copy %c1
+        } else if %p2_int {
+          %is_int = copy %c1
+          %o4099 = const 4099
+          %root_k = buf.load_be.u16 %db, %o4099
+          %num_leaves = i64.add %root_k, %c1
+          %nl_gt = i64.ugt %num_leaves, %c127
+          if %nl_gt {
+            %agg_err = const -15
+          }
+        } else {
+          %agg_err = const -14
+        }
+
+        %a_ok1 = i64.eq %agg_err, %c0
+        if %a_ok1 {
+          %o4104 = const 4104
+          %o4108 = const 4108
+          for %li in 0..%num_leaves {
+            let mut %cur_pg = 2
+            if %is_int {
+              %in_k = i64.ult %li, %root_k
+              if %in_k {
+                %lp_sh = i64.shl %li, %c1
+                %lp_off = i64.add %o4108, %lp_sh
+                %lc_rel = buf.load_be.u16 %db, %lp_off
+                %lc_abs = i64.add %c4096, %lc_rel
+                %cur_pg = buf.load_be.u32 %db, %lc_abs
+              } else {
+                %cur_pg = buf.load_be.u32 %db, %o4104
+              }
+              %cp_lt3 = i64.ult %cur_pg, %c3
+              %cp_gt = i64.ugt %cur_pg, %page_count
+              %cp_bad = i64.or %cp_lt3, %cp_gt
+              if %cp_bad {
+                %agg_err = const -15
+                break_if %c1
+              }
+            }
+            %cp_m1 = i64.sub %cur_pg, %c1
+            %cp_off = i64.shl %cp_m1, %c12
+            %cp_type = buf.load.u8 %db, %cp_off
+            %cp_not_leaf = i64.ne %cp_type, %c13
+            if %cp_not_leaf {
+              %agg_err = const -15
+              break_if %c1
+            }
+            %co3 = i64.add %cp_off, %c3
+            %co5 = i64.add %cp_off, %c5
+            %co8 = i64.add %cp_off, %c8
+            %ccnt = buf.load_be.u16 %db, %co3
+            %ccstart = buf.load_be.u16 %db, %co5
+            %cptrend = i64.add %c8, %ccnt
+            %cptrend2 = i64.add %cptrend, %ccnt
+            %cb_ov = i64.ugt %cptrend2, %ccstart
+            if %cb_ov {
+              %agg_err = const -17
+              break_if %c1
+            }
+
+            for %ci in 0..%ccnt {
+              %cp_sh = i64.shl %ci, %c1
+              %cp_addr = i64.add %co8, %cp_sh
+              %c_rel = buf.load_be.u16 %db, %cp_addr
+              %c_abs = i64.add %cp_off, %c_rel
+              // Skip payload_size and rowid varints.
+              let mut %pl_l = 0
+              for %pk in 0..%c9 {
+                %pa = i64.add %c_abs, %pk
+                %pb = buf.load.u8 %db, %pa
+                %pl_l = i64.add %pk, %c1
+                %pis9 = i64.eq %pk, %c8
+                break_if %pis9
+                %phi = i64.and %pb, %c128
+                %pdn = i64.eq %phi, %c0
+                break_if %pdn
+              }
+              %rv_abs = i64.add %c_abs, %pl_l
+              let mut %rv_l = 0
+              for %rk in 0..%c9 {
+                %ra = i64.add %rv_abs, %rk
+                %rb = buf.load.u8 %db, %ra
+                %rv_l = i64.add %rk, %c1
+                %ris9 = i64.eq %rk, %c8
+                break_if %ris9
+                %rhi = i64.and %rb, %c128
+                %rdn = i64.eq %rhi, %c0
+                break_if %rdn
+              }
+              %rec_off = i64.add %rv_abs, %rv_l
+              %rhdr_len = buf.load.u8 %db, %rec_off
+              %st1_off = i64.add %rec_off, %c2
+              %st1 = buf.load.u8 %db, %st1_off
+              %b_off = i64.add %rec_off, %rhdr_len
+              let mut %dec_v = 0
+              %is_st6 = i64.eq %st1, %c6
+              if %is_st6 {
+                %dec_v = buf.load_be.u64 %db, %b_off
+              } else {
+                %is_st8 = i64.eq %st1, %c8
+                if %is_st8 {
+                  %dec_v = copy %c0
+                } else {
+                  %is_st9 = i64.eq %st1, %c9
+                  if %is_st9 {
+                    %dec_v = copy %c1
+                  } else {
+                    %is_st1 = i64.eq %st1, %c1
+                    if %is_st1 {
+                      %raw1 = buf.load.u8 %db, %b_off
+                      %s1b = i64.and %raw1, %c128
+                      %neg1 = i64.ne %s1b, %c0
+                      if %neg1 {
+                        %m1 = const 0xFFFF_FFFF_FFFF_FF00
+                        %dec_v = i64.or %raw1, %m1
+                      } else {
+                        %dec_v = copy %raw1
+                      }
+                    } else {
+                      %is_st2 = i64.eq %st1, %c2
+                      if %is_st2 {
+                        %raw2 = buf.load_be.u16 %db, %b_off
+                        %bit15 = const 0x8000
+                        %s2b = i64.and %raw2, %bit15
+                        %neg2 = i64.ne %s2b, %c0
+                        if %neg2 {
+                          %m2 = const 0xFFFF_FFFF_FFFF_0000
+                          %dec_v = i64.or %raw2, %m2
+                        } else {
+                          %dec_v = copy %raw2
+                        }
+                      } else {
+                        %is_st4 = i64.eq %st1, %c4
+                        if %is_st4 {
+                          %raw4 = buf.load_be.u32 %db, %b_off
+                          %bit31 = const 0x8000_0000
+                          %s4b = i64.and %raw4, %bit31
+                          %neg4 = i64.ne %s4b, %c0
+                          if %neg4 {
+                            %m4 = const 0xFFFF_FFFF_0000_0000
+                            %dec_v = i64.or %raw4, %m4
+                          } else {
+                            %dec_v = copy %raw4
+                          }
+                        } else {
+                          %is_st3 = i64.eq %st1, %c3
+                          if %is_st3 {
+                            %b0 = buf.load.u8 %db, %b_off
+                            %bo1 = i64.add %b_off, %c1
+                            %b1 = buf.load.u8 %db, %bo1
+                            %bo2 = i64.add %b_off, %c2
+                            %b2 = buf.load.u8 %db, %bo2
+                            %t0 = i64.shl %b0, %c16
+                            %t1 = i64.shl %b1, %c8
+                            %t2 = i64.or %t0, %t1
+                            %raw3 = i64.or %t2, %b2
+                            %bit23 = const 0x80_0000
+                            %s3b = i64.and %raw3, %bit23
+                            %neg3 = i64.ne %s3b, %c0
+                            if %neg3 {
+                              %m3 = const 0xFFFF_FFFF_FF00_0000
+                              %dec_v = i64.or %raw3, %m3
+                            } else {
+                              %dec_v = copy %raw3
+                            }
+                          } else {
+                            %is_st5 = i64.eq %st1, %c5
+                            if %is_st5 {
+                              %hi4 = buf.load_be.u32 %db, %b_off
+                              %bo4 = i64.add %b_off, %c4
+                              %lo2 = buf.load_be.u16 %db, %bo4
+                              %hsh = i64.shl %hi4, %c16
+                              %raw5 = i64.or %hsh, %lo2
+                              %bit47 = const 0x8000_0000_0000
+                              %s5b = i64.and %raw5, %bit47
+                              %neg5 = i64.ne %s5b, %c0
+                              if %neg5 {
+                                %m5 = const 0xFFFF_0000_0000_0000
+                                %dec_v = i64.or %raw5, %m5
+                              } else {
+                                %dec_v = copy %raw5
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Filter: lo_val <=_s dec_v <=_s hi_val.
+              %ge_lo = i64.sle %lo_val, %dec_v
+              %le_hi = i64.sle %dec_v, %hi_val
+              %in_rng = i64.and %ge_lo, %le_hi
+              if %in_rng {
+                %first = i64.eq %agg_cnt, %c0
+                if %first {
+                  %agg_min = copy %dec_v
+                  %agg_max = copy %dec_v
+                } else {
+                  %is_min = i64.slt %dec_v, %agg_min
+                  if %is_min {
+                    %agg_min = copy %dec_v
+                  }
+                  %is_max = i64.sgt %dec_v, %agg_max
+                  if %is_max {
+                    %agg_max = copy %dec_v
+                  }
+                }
+                %agg_cnt = i64.add %agg_cnt, %c1
+                %agg_sum = i64.add %agg_sum, %dec_v
+              }
+            }
+          }
+        }
+
+        %a_ok = i64.eq %agg_err, %c0
+        if %a_ok {
+          buf.store.u64 %io, %c16, %agg_cnt
+          buf.store.u64 %io, %c24, %agg_sum
+          buf.store.u64 %io, %c32, %agg_min
+          buf.store.u64 %io, %c40, %agg_max
+          %rc = copy %agg_cnt
+        } else {
+          %rc = copy %agg_err
+        }
+      }
+    } else if %is_op7 {
+      // =======================================================================
+      // OP_VALIDATE_DB: Full SQLite3 structural integrity audit (-10..-18)
+      // =======================================================================
+      let mut %verr = 0
+
+      // -10: Magic header "SQLite format 3\0"
+      %hm0 = buf.load_be.u64 %db, %c0
+      %hm1 = buf.load_be.u64 %db, %c8
+      %m0_bad = i64.ne %hm0, %magic_hi
+      %m1_bad = i64.ne %hm1, %magic_lo
+      %m_bad = i64.or %m0_bad, %m1_bad
+      if %m_bad {
+        %verr = const -10
+      }
+
+      // -11: Page size 4096, format versions, payload fractions, schema format 4, UTF-8 encoding 1
+      %v_ok1 = i64.eq %verr, %c0
+      if %v_ok1 {
+        %h_pgsz = buf.load_be.u16 %db, %c16
+        %h_wv = buf.load.u8 %db, %c18
+        %h_rv = buf.load.u8 %db, %c19
+        %h_res = buf.load.u8 %db, %c20
+        %h_mf = buf.load.u8 %db, %c21
+        %h_nf = buf.load.u8 %db, %c22
+        %h_lf = buf.load.u8 %db, %c23
+        %h_sf = buf.load_be.u32 %db, %c44
+        %h_enc = buf.load_be.u32 %db, %c56
+        %b1 = i64.ne %h_pgsz, %c4096
+        %wv_lt1 = i64.ult %h_wv, %c1
+        %wv_gt2 = i64.ugt %h_wv, %c2
+        %rv_lt1 = i64.ult %h_rv, %c1
+        %rv_gt2 = i64.ugt %h_rv, %c2
+        %b2 = i64.or %wv_lt1, %wv_gt2
+        %b3 = i64.or %rv_lt1, %rv_gt2
+        %b4 = i64.ne %h_res, %c0
+        %b5 = i64.ne %h_mf, %c64
+        %b6 = i64.ne %h_nf, %c32
+        %b7 = i64.ne %h_lf, %c32
+        %b8 = i64.ne %h_sf, %c4
+        %b9 = i64.ne %h_enc, %c1
+        %ba = i64.or %b1, %b2
+        %bb = i64.or %b3, %b4
+        %bc = i64.or %b5, %b6
+        %bd = i64.or %b7, %b8
+        %be = i64.or %ba, %bb
+        %bf = i64.or %bc, %bd
+        %bg = i64.or %be, %bf
+        %bh = i64.or %bg, %b9
+        if %bh {
+          %verr = const -11
+        }
+      }
+
+      // -12: Page count in [2..=127] and file_change_counter == version_valid_for
+      let mut %vpc = 0
+      %v_ok2 = i64.eq %verr, %c0
+      if %v_ok2 {
+        %vpc = buf.load_be.u32 %db, %c28
+        %fcc = buf.load_be.u32 %db, %c24
+        %vvf = buf.load_be.u32 %db, %c92
+        %pc_lt2 = i64.ult %vpc, %c2
+        %pc_gt = i64.ugt %vpc, %c127
+        %fcc_ne = i64.ne %fcc, %vvf
+        %p12a = i64.or %pc_lt2, %pc_gt
+        %p12b = i64.or %p12a, %fcc_ne
+        if %p12b {
+          %verr = const -12
+        }
+      }
+
+      // -13: Page 1 sqlite_master B-tree page header & cell bounds
+      %v_ok3 = i64.eq %verr, %c0
+      if %v_ok3 {
+        %p1_t = buf.load.u8 %db, %c100
+        %p1_cnt = buf.load_be.u16 %db, %c103
+        %p1_cs = buf.load_be.u16 %db, %c105
+        %p1_p0 = buf.load_be.u16 %db, %c108
+        %p1_pe = i64.add %c108, %p1_cnt
+        %p1_pe2 = i64.add %p1_pe, %p1_cnt
+        %e1 = i64.ne %p1_t, %c13
+        %e2 = i64.eq %p1_cnt, %c0
+        %e3 = i64.ugt %p1_pe2, %p1_cs
+        %e4 = i64.uge %p1_cs, %c4096
+        %e5 = i64.ult %p1_p0, %p1_cs
+        %e6 = i64.uge %p1_p0, %c4096
+        %ea = i64.or %e1, %e2
+        %eb = i64.or %e3, %e4
+        %ec = i64.or %e5, %e6
+        %ed = i64.or %ea, %eb
+        %ee = i64.or %ed, %ec
+        if %ee {
+          %verr = const -13
+        }
+      }
+
+      // -14..-18: Page 2 (`items` root) and all reachable leaf pages
+      %v_ok4 = i64.eq %verr, %c0
+      if %v_ok4 {
+        %p2_t = buf.load.u8 %db, %c4096
+        %p2_is_leaf = i64.eq %p2_t, %c13
+        %p2_is_int = i64.eq %p2_t, %c5
+        let mut %v_leaves = 0
+        let mut %v_root_k = 0
+        let mut %v_is_int = 0
+
+        if %p2_is_leaf {
+          %v_leaves = copy %c1
+        } else if %p2_is_int {
+          %v_is_int = copy %c1
+          %o4099 = const 4099
+          %o4101 = const 4101
+          %o4104 = const 4104
+          %o4108 = const 4108
+          %v_root_k = buf.load_be.u16 %db, %o4099
+          %r_cs = buf.load_be.u16 %db, %o4101
+          %r_rm = buf.load_be.u32 %db, %o4104
+          %r_pe = i64.add %c12, %v_root_k
+          %r_pe2 = i64.add %r_pe, %v_root_k
+          %rk0 = i64.eq %v_root_k, %c0
+          %rpe_ov = i64.ugt %r_pe2, %r_cs
+          %rcs_ov = i64.ugt %r_cs, %c4096
+          %rm_lt3 = i64.ult %r_rm, %c3
+          %rm_gt = i64.ugt %r_rm, %vpc
+          %v_leaves = i64.add %v_root_k, %c1
+          %vl_gt = i64.ugt %v_leaves, %c127
+          %ra = i64.or %rk0, %rpe_ov
+          %rb = i64.or %rcs_ov, %rm_lt3
+          %rc_ = i64.or %rm_gt, %vl_gt
+          %rd = i64.or %ra, %rb
+          %re = i64.or %rd, %rc_
+          if %re {
+            %verr = const -15
+          } else {
+            // Audit all interior cells: bounds, child page numbers, strictly ascending keys.
+            let mut %prev_sep = 0
+            for %ki in 0..%v_root_k {
+              %kp_sh = i64.shl %ki, %c1
+              %kp_off = i64.add %o4108, %kp_sh
+              %kc_rel = buf.load_be.u16 %db, %kp_off
+              %ko1 = i64.ult %kc_rel, %r_cs
+              %kc_e5 = i64.add %kc_rel, %c5
+              %ko2 = i64.ugt %kc_e5, %c4096
+              %ko = i64.or %ko1, %ko2
+              if %ko {
+                %verr = const -15
+                break_if %c1
+              }
+              %kc_abs = i64.add %c4096, %kc_rel
+              %k_ch = buf.load_be.u32 %db, %kc_abs
+              %ch_lt3 = i64.ult %k_ch, %c3
+              %ch_gt = i64.ugt %k_ch, %vpc
+              %ch_bad = i64.or %ch_lt3, %ch_gt
+              if %ch_bad {
+                %verr = const -15
+                break_if %c1
+              }
+              %kv_off = i64.add %kc_abs, %c4
+              let mut %kv_val = 0
+              let mut %kv_len = 0
+              for %vk in 0..%c9 {
+                %va = i64.add %kv_off, %vk
+                %vb = buf.load.u8 %db, %va
+                %is9 = i64.eq %vk, %c8
+                if %is9 {
+                  %vsh = i64.shl %kv_val, %c8
+                  %kv_val = i64.or %vsh, %vb
+                  %kv_len = copy %c9
+                  break_if %c1
+                } else {
+                  %vsh = i64.shl %kv_val, %c7
+                  %vl7 = i64.and %vb, %c127
+                  %kv_val = i64.or %vsh, %vl7
+                  %kv_len = i64.add %vk, %c1
+                  %vhi = i64.and %vb, %c128
+                  %vdn = i64.eq %vhi, %c0
+                  break_if %vdn
+                }
+              }
+              %kc_end1 = i64.add %kc_rel, %c4
+              %kc_end = i64.add %kc_end1, %kv_len
+              %ke_ov = i64.ugt %kc_end, %c4096
+              if %ke_ov {
+                %verr = const -16
+                break_if %c1
+              }
+              %has_prev = i64.ugt %ki, %c0
+              if %has_prev {
+                %not_asc = i64.sle %kv_val, %prev_sep
+                if %not_asc {
+                  %verr = const -16
+                  break_if %c1
+                }
+              }
+              %prev_sep = copy %kv_val
+            }
+          }
+        } else {
+          %verr = const -14
+        }
+
+        // Audit every leaf page: bounds, non-empty child leaf, record sanity, strictly ascending rowids,
+        // and separator key bounds against interior Page 2!
+        %v_ok5 = i64.eq %verr, %c0
+        if %v_ok5 {
+          %o4104 = const 4104
+          %o4108 = const 4108
+          let mut %has_global_prev = 0
+          let mut %global_prev_rowid = 0
+          let mut %prev_sep_bound = 0
+
+          for %li in 0..%v_leaves {
+            let mut %cur_pg = 2
+            let mut %has_hi_bound = 0
+            let mut %hi_sep_bound = 0
+
+            if %v_is_int {
+              %in_k = i64.ult %li, %v_root_k
+              if %in_k {
+                %lp_sh = i64.shl %li, %c1
+                %lp_off = i64.add %o4108, %lp_sh
+                %lc_rel = buf.load_be.u16 %db, %lp_off
+                %lc_abs = i64.add %c4096, %lc_rel
+                %cur_pg = buf.load_be.u32 %db, %lc_abs
+                %kv_off = i64.add %lc_abs, %c4
+                let mut %kv_val = 0
+                for %vk in 0..%c9 {
+                  %va = i64.add %kv_off, %vk
+                  %vb = buf.load.u8 %db, %va
+                  %is9 = i64.eq %vk, %c8
+                  if %is9 {
+                    %vsh = i64.shl %kv_val, %c8
+                    %kv_val = i64.or %vsh, %vb
+                    break_if %c1
+                  } else {
+                    %vsh = i64.shl %kv_val, %c7
+                    %vl7 = i64.and %vb, %c127
+                    %kv_val = i64.or %vsh, %vl7
+                    %vhi = i64.and %vb, %c128
+                    %vdn = i64.eq %vhi, %c0
+                    break_if %vdn
+                  }
+                }
+                %has_hi_bound = copy %c1
+                %hi_sep_bound = copy %kv_val
+              } else {
+                %cur_pg = buf.load_be.u32 %db, %o4104
+              }
+            }
+
+            %cp_m1 = i64.sub %cur_pg, %c1
+            %cp_off = i64.shl %cp_m1, %c12
+            %cp_type = buf.load.u8 %db, %cp_off
+            %cp_not_leaf = i64.ne %cp_type, %c13
+            if %cp_not_leaf {
+              %verr = const -15
+              break_if %c1
+            }
+
+            %co3 = i64.add %cp_off, %c3
+            %co5 = i64.add %cp_off, %c5
+            %co8 = i64.add %cp_off, %c8
+            %ccnt = buf.load_be.u16 %db, %co3
+            %ccs = buf.load_be.u16 %db, %co5
+            %cpe = i64.add %c8, %ccnt
+            %cpe2 = i64.add %cpe, %ccnt
+            %l_ov1 = i64.ugt %cpe2, %ccs
+            %l_ov2 = i64.ugt %ccs, %c4096
+            %l_empty_child = i64.eq %ccnt, %c0
+            %l_ec_bad = i64.and %v_is_int, %l_empty_child
+            %lb_a = i64.or %l_ov1, %l_ov2
+            %lb_b = i64.or %lb_a, %l_ec_bad
+            if %lb_b {
+              %verr = const -17
+              break_if %c1
+            }
+
+            for %ci in 0..%ccnt {
+              %cp_sh = i64.shl %ci, %c1
+              %cp_addr = i64.add %co8, %cp_sh
+              %c_rel = buf.load_be.u16 %db, %cp_addr
+              %coob1 = i64.ult %c_rel, %ccs
+              %coob2 = i64.uge %c_rel, %c4096
+              %coob = i64.or %coob1, %coob2
+              if %coob {
+                %verr = const -17
+                break_if %c1
+              }
+              %c_abs = i64.add %cp_off, %c_rel
+              let mut %pl_v = 0
+              let mut %pl_l = 0
+              for %pk in 0..%c9 {
+                %pa = i64.add %c_abs, %pk
+                %pb = buf.load.u8 %db, %pa
+                %pis9 = i64.eq %pk, %c8
+                if %pis9 {
+                  %psh = i64.shl %pl_v, %c8
+                  %pl_v = i64.or %psh, %pb
+                  %pl_l = copy %c9
+                  break_if %c1
+                } else {
+                  %psh = i64.shl %pl_v, %c7
+                  %pl7 = i64.and %pb, %c127
+                  %pl_v = i64.or %psh, %pl7
+                  %pl_l = i64.add %pk, %c1
+                  %phi = i64.and %pb, %c128
+                  %pdn = i64.eq %phi, %c0
+                  break_if %pdn
+                }
+              }
+              %rv_rel = i64.add %c_rel, %pl_l
+              %rv_oob = i64.uge %rv_rel, %c4096
+              if %rv_oob {
+                %verr = const -17
+                break_if %c1
+              }
+              %rv_abs = i64.add %cp_off, %rv_rel
+              let mut %rw_v = 0
+              let mut %rw_l = 0
+              for %rk in 0..%c9 {
+                %ra = i64.add %rv_abs, %rk
+                %rb = buf.load.u8 %db, %ra
+                %ris9 = i64.eq %rk, %c8
+                if %ris9 {
+                  %rsh = i64.shl %rw_v, %c8
+                  %rw_v = i64.or %rsh, %rb
+                  %rw_l = copy %c9
+                  break_if %c1
+                } else {
+                  %rsh = i64.shl %rw_v, %c7
+                  %rl7 = i64.and %rb, %c127
+                  %rw_v = i64.or %rsh, %rl7
+                  %rw_l = i64.add %rk, %c1
+                  %rhi = i64.and %rb, %c128
+                  %rdn = i64.eq %rhi, %c0
+                  break_if %rdn
+                }
+              }
+              %ce1 = i64.add %rv_rel, %rw_l
+              %ce_end = i64.add %ce1, %pl_v
+              %ce_ov = i64.ugt %ce_end, %c4096
+              %pl_lt3 = i64.ult %pl_v, %c3
+              %ce_bad = i64.or %ce_ov, %pl_lt3
+              if %ce_bad {
+                %verr = const -17
+                break_if %c1
+              }
+              // Check record header sanity (hdr_len == 3, st0 == 0, st1 valid integer type matching pl_v).
+              %rec_abs = i64.add %cp_off, %ce1
+              %rec_o1 = i64.add %rec_abs, %c1
+              %rec_o2 = i64.add %rec_abs, %c2
+              %rh_l = buf.load.u8 %db, %rec_abs
+              %rst0 = buf.load.u8 %db, %rec_o1
+              %rst1 = buf.load.u8 %db, %rec_o2
+              %rh_bad = i64.ne %rh_l, %c3
+              %rs0_bad = i64.ne %rst0, %c0
+              let mut %exp_blen = 99
+              %is6 = i64.eq %rst1, %c6
+              if %is6 {
+                %exp_blen = copy %c8
+              } else {
+                %is8 = i64.eq %rst1, %c8
+                %is9 = i64.eq %rst1, %c9
+                %is0 = i64.eq %rst1, %c0
+                %z1 = i64.or %is8, %is9
+                %z2 = i64.or %z1, %is0
+                if %z2 {
+                  %exp_blen = copy %c0
+                } else {
+                  %is1 = i64.eq %rst1, %c1
+                  if %is1 {
+                    %exp_blen = copy %c1
+                  } else {
+                    %is2 = i64.eq %rst1, %c2
+                    if %is2 {
+                      %exp_blen = copy %c2
+                    } else {
+                      %is3 = i64.eq %rst1, %c3
+                      if %is3 {
+                        %exp_blen = copy %c3
+                      } else {
+                        %is4 = i64.eq %rst1, %c4
+                        if %is4 {
+                          %exp_blen = copy %c4
+                        } else {
+                          %is5 = i64.eq %rst1, %c5
+                          if %is5 {
+                            %exp_blen = copy %c6
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              %exp_pl = i64.add %c3, %exp_blen
+              %pl_mis = i64.ne %pl_v, %exp_pl
+              %rb1 = i64.or %rh_bad, %rs0_bad
+              %rb2 = i64.or %rb1, %pl_mis
+              if %rb2 {
+                %verr = const -17
+                break_if %c1
+              }
+
+              // Strictly ascending rowids across the entire table + parent separator bounds!
+              if %has_global_prev {
+                %not_asc = i64.sle %rw_v, %global_prev_rowid
+                if %not_asc {
+                  %verr = const -18
+                  break_if %c1
+                }
+              }
+              %has_global_prev = copy %c1
+              %global_prev_rowid = copy %rw_v
+
+              %has_lo_sep = i64.ugt %li, %c0
+              %check_lo = i64.and %v_is_int, %has_lo_sep
+              if %check_lo {
+                %lo_viol = i64.sle %rw_v, %prev_sep_bound
+                if %lo_viol {
+                  %verr = const -18
+                  break_if %c1
+                }
+              }
+              if %has_hi_bound {
+                %hi_viol = i64.sgt %rw_v, %hi_sep_bound
+                if %hi_viol {
+                  %verr = const -18
+                  break_if %c1
+                }
+              }
+            }
+
+            %v_brk = i64.ne %verr, %c0
+            break_if %v_brk
+            if %has_hi_bound {
+              %prev_sep_bound = copy %hi_sep_bound
+            }
+          }
+        }
+      }
+
+      %rc = copy %verr
+    }
+  }
+
+  ret %rc
+}
