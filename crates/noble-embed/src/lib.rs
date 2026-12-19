@@ -63,6 +63,7 @@ pub use spec_hotswap::{
     SpecBaoChunkPacket, SpecBaoStream, SpecHandle, SpecHotSwapError, SpecHotSwapErrorKind,
     SpecHotSwapReceipt, SpecRollbackReceipt,
 };
+pub mod shared_ring_io;
 
 #[cfg(feature = "std")]
 use loader_view::{has_dynsym_section, sole_export_text};
