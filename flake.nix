@@ -3725,6 +3725,38 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-sqlite-composed-npkg-v3-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-sqlite-composed-npkg-v3-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSqliteComposedNpkgV3Proof";
+        receiptName = "lean-tk-sqlite-composed-npkg-v3-proof.log";
+        passBanner = "TRIPLE_KERNEL_SQLITE_COMPOSED_NPKG_V3_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleSqliteComposedNpkgV3Proof";
+            minDecls = 500;
+            theorems = [
+              "NobleSqliteComposedNpkgV3Proof.sqlWorld_disjoint_addr_ne"
+              "NobleSqliteComposedNpkgV3Proof.sqlWorld_addr_lt_1mib"
+              "NobleSqliteComposedNpkgV3Proof.sqlWorldSubArenas_pairwise_disjoint_and_in_bounds"
+              "NobleSqliteComposedNpkgV3Proof.sqlVdbeRoot_inclusive_stack_and_layout_verified"
+              "NobleSqliteComposedNpkgV3Proof.sqlVdbeRoot_any_bounded_callee_stack_safe"
+              "NobleSqliteComposedNpkgV3Proof.txBegin_gt61_pages_fail_closed"
+              "NobleSqliteComposedNpkgV3Proof.multiRowAutoGuard_gt61_fail_closed"
+              "NobleSqliteComposedNpkgV3Proof.walCommit_gt63_dirty_fail_closed"
+              "NobleSqliteComposedNpkgV3Proof.vdbeDispatchLoop_negative_callee_aborts"
+              "NobleSqliteComposedNpkgV3Proof.neg_sqlVdbeRoot_fail_closed_controls"
+              "NobleSqliteComposedNpkgV3Proof.sqlVdbeRoot_abi_frame_verified"
+              "NobleSqliteComposedNpkgV3Proof.neg_sqlVdbeRoot_frame_mismatch_rejected"
+              "NobleSqliteComposedNpkgV3Proof.noble_sqlite_vdbe_root_composed_cert"
+              "NobleSqliteComposedNpkgV3Proof.noble_sqlite_leaf_filter_sum_cert"
+              "NobleSqliteComposedNpkgV3Proof.noble_sqlite_leaf_btree_bsearch_cert"
+              "NobleSqliteComposedNpkgV3Proof.noble_sqlite_leaf_varint_batch_cert"
+              "NobleSqliteComposedNpkgV3Proof.noble_sqlite_leaf_wal_checksum_cert"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3836,6 +3868,7 @@ ${verifyModuleCalls}
           lean-tk-pure-microvm-fastpath-proof
           lean-tk-sqlite-core-byte-proof
           lean-tk-pure-sqlite-nssa-byte-proof
+          lean-tk-sqlite-composed-npkg-v3-proof
           ;
       };
 
