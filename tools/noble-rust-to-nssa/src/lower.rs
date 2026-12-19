@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use noble_ssa_ast::{parse_store_world_ssa, Blake3Hex};
 
 use crate::ast::{
-    AssignOp, AuthoringMetadata, BinOp, LoweringDialect, RustExpr, RustFn, RustStmt, RustType,
-    SourceSpan, TranspileError, TranspileOutput, UnaryOp, CHECKED_ERR_ARITH_OVERFLOW,
-    CHECKED_ERR_INDEX_OOB,
+    AssignOp, AuthoringMetadata, BinOp, LoweringDialect, MatchArmExpr, MatchArmStmt, MatchPattern,
+    RustExpr, RustFn, RustStmt, RustStructDef, RustType, SourceSpan, TranspileError,
+    TranspileOutput, UnaryOp, VarType, CHECKED_ERR_ARITH_OVERFLOW, CHECKED_ERR_INDEX_OOB,
 };
+use crate::contracts::analyze_for_loop_hoistable_accesses;
 use crate::parser::parse_rust_subset;
 use crate::precheck::precheck_rust_fn_with_dialect;
 
@@ -96,17 +97,43 @@ struct VarInfo {
     mutable: bool,
 }
 
+#[derive(Clone)]
+struct StructVarInfo {
+    struct_name: String,
+    mutable: bool,
+    fields: BTreeMap<String, VarInfo>,
+}
+
 fn stmt_contains_return(stmt: &RustStmt) -> bool {
     match stmt {
-        RustStmt::Return { .. } => true,
+        RustStmt::Return { value: _, span: _ } => true,
         RustStmt::If {
+            cond: _,
             then_body,
             else_body,
-            ..
+            span: _,
         } => then_body.iter().any(stmt_contains_return) || else_body.iter().any(stmt_contains_return),
-        RustStmt::ForRange { body, .. } => body.iter().any(stmt_contains_return),
+        RustStmt::Match {
+            scrutinee: _,
+            arms,
+            span: _,
+        } => arms
+            .iter()
+            .any(|arm| arm.body.iter().any(stmt_contains_return)),
+        RustStmt::ForRange {
+            iter: _,
+            iter_ty: _,
+            end: _,
+            end_source: _,
+            invariants: _,
+            body,
+            span: _,
+            end_line: _,
+        } => body.iter().any(stmt_contains_return),
         RustStmt::Let { .. }
+        | RustStmt::LetUninit { .. }
         | RustStmt::Assign { .. }
+        | RustStmt::FieldAssign { .. }
         | RustStmt::IndexAssign { .. }
         | RustStmt::HelperStmt { .. }
         | RustStmt::Break { .. }
@@ -163,9 +190,15 @@ fn parse_bound_u64(raw: &str) -> Option<u64> {
 struct Lowerer {
     dialect: LoweringDialect,
     lines: Vec<String>,
+    struct_defs: BTreeMap<String, RustStructDef>,
     vars: BTreeMap<String, VarInfo>,
+    struct_vars: BTreeMap<String, StructVarInfo>,
     read_bounds: BTreeMap<String, CheckedBufBound>,
     write_bounds: BTreeMap<String, CheckedBufBound>,
+    /// Active pre-wrap hoisted bounds for `(buf_name, idx_ssa)` -> max proved byte width.
+    hoisted_reads: BTreeMap<(String, String), u64>,
+    hoisted_writes: BTreeMap<(String, String), u64>,
+    hoisted_bounds_count: usize,
     used_ssa_names: BTreeSet<String>,
     next_tmp: usize,
     indent: usize,
@@ -181,9 +214,14 @@ impl Lowerer {
         Self {
             dialect,
             lines: Vec::new(),
+            struct_defs: BTreeMap::new(),
             vars: BTreeMap::new(),
+            struct_vars: BTreeMap::new(),
             read_bounds: BTreeMap::new(),
             write_bounds: BTreeMap::new(),
+            hoisted_reads: BTreeMap::new(),
+            hoisted_writes: BTreeMap::new(),
+            hoisted_bounds_count: 0,
             used_ssa_names: BTreeSet::new(),
             next_tmp: 0,
             indent: 0,
@@ -616,6 +654,113 @@ impl Lowerer {
         }
     }
 
+    /// Emits a pre-wrap mathematical loop-hoisted bounds predicate guaranteeing that
+    /// for EVERY `0 <= i < end_ssa`, `i + width <= extent` holds without overflow.
+    fn emit_hoisted_for_bound_ok(
+        &mut self,
+        bound: &CheckedBufBound,
+        end_ssa: &str,
+        width: u64,
+    ) -> String {
+        match bound {
+            CheckedBufBound::ConstBytes(ext) => {
+                if *ext < width {
+                    let z = self.emit_const(0);
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.eq {end_ssa}, {z}"));
+                    ok
+                } else if width == 1 {
+                    let ext_c = self.emit_const(*ext);
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.ule {end_ssa}, {ext_c}"));
+                    ok
+                } else {
+                    // Since ext >= width and ext < 2^62, ext - width + 1 never overflows:
+                    // end == 0 => 0 <= ext - width + 1 (true);
+                    // end >= 1 => end - 1 <= ext - width iff end <= ext - width + 1.
+                    let max_end = ext.saturating_sub(width).saturating_add(1);
+                    let max_c = self.emit_const(max_end);
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.ule {end_ssa}, {max_c}"));
+                    ok
+                }
+            }
+            CheckedBufBound::SliceParam { len_ssa, max_len } => {
+                let max_c = self.emit_const(*max_len);
+                let len_ok = self.fresh_tmp();
+                self.emit(format!("{len_ok} = i64.ule {len_ssa}, {max_c}"));
+                if width == 1 {
+                    let end_ok = self.fresh_tmp();
+                    self.emit(format!("{end_ok} = i64.ule {end_ssa}, {len_ssa}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {len_ok}, {end_ok}"));
+                    ok
+                } else {
+                    let z = self.emit_const(0);
+                    let one = self.emit_const(1);
+                    let w_c = self.emit_const(width);
+                    let end_zero = self.fresh_tmp();
+                    self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
+                    let has_room = self.fresh_tmp();
+                    self.emit(format!("{has_room} = i64.uge {len_ssa}, {w_c}"));
+                    let rem = self.fresh_tmp();
+                    self.emit(format!("{rem} = i64.sub {len_ssa}, {w_c}"));
+                    let end_m1 = self.fresh_tmp();
+                    self.emit(format!("{end_m1} = i64.sub {end_ssa}, {one}"));
+                    let fits = self.fresh_tmp();
+                    self.emit(format!("{fits} = i64.ule {end_m1}, {rem}"));
+                    let nonempty_ok = self.fresh_tmp();
+                    self.emit(format!("{nonempty_ok} = i64.and {has_room}, {fits}"));
+                    let end_ok = self.fresh_tmp();
+                    self.emit(format!("{end_ok} = i64.or {end_zero}, {nonempty_ok}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {len_ok}, {end_ok}"));
+                    ok
+                }
+            }
+            CheckedBufBound::WritableTable {
+                cap_ssa,
+                stride,
+                max_cap,
+            } => {
+                let max_c = self.emit_const(*max_cap);
+                let cap_ok = self.fresh_tmp();
+                self.emit(format!("{cap_ok} = i64.ule {cap_ssa}, {max_c}"));
+                let stride_c = self.emit_const(*stride);
+                let ext = self.fresh_tmp();
+                self.emit(format!("{ext} = i64.mul {cap_ssa}, {stride_c}"));
+                if width == 1 {
+                    let end_ok = self.fresh_tmp();
+                    self.emit(format!("{end_ok} = i64.ule {end_ssa}, {ext}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {cap_ok}, {end_ok}"));
+                    ok
+                } else {
+                    let z = self.emit_const(0);
+                    let one = self.emit_const(1);
+                    let w_c = self.emit_const(width);
+                    let end_zero = self.fresh_tmp();
+                    self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
+                    let has_room = self.fresh_tmp();
+                    self.emit(format!("{has_room} = i64.uge {ext}, {w_c}"));
+                    let rem = self.fresh_tmp();
+                    self.emit(format!("{rem} = i64.sub {ext}, {w_c}"));
+                    let end_m1 = self.fresh_tmp();
+                    self.emit(format!("{end_m1} = i64.sub {end_ssa}, {one}"));
+                    let fits = self.fresh_tmp();
+                    self.emit(format!("{fits} = i64.ule {end_m1}, {rem}"));
+                    let nonempty_ok = self.fresh_tmp();
+                    self.emit(format!("{nonempty_ok} = i64.and {has_room}, {fits}"));
+                    let end_ok = self.fresh_tmp();
+                    self.emit(format!("{end_ok} = i64.or {end_zero}, {nonempty_ok}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {cap_ok}, {end_ok}"));
+                    ok
+                }
+            }
+        }
+    }
+
     fn emit_checked_buf_load(
         &mut self,
         access: CheckedBufAccess<'_>,
@@ -628,6 +773,15 @@ impl Lowerer {
             width,
             span,
         } = access;
+        if self
+            .hoisted_reads
+            .get(&(buf_name.to_string(), idx_ssa.to_string()))
+            .is_some_and(|&max_w| width <= max_w)
+        {
+            let dst = self.fresh_tmp();
+            self.emit(format!("{dst} = {load_op} {buf_ssa}, {idx_ssa}"));
+            return Ok(dst);
+        }
         let bound = self.read_bounds.get(buf_name).cloned().ok_or_else(|| {
             TranspileError::with_span(
                 "E_R2N_CHECKED_MISSING_BUF_BOUND",
@@ -683,6 +837,14 @@ impl Lowerer {
             width,
             span,
         } = access;
+        if self
+            .hoisted_writes
+            .get(&(buf_name.to_string(), idx_ssa.to_string()))
+            .is_some_and(|&max_w| width <= max_w)
+        {
+            self.emit(format!("{store_op} {buf_ssa}, {idx_ssa}, {val_ssa}"));
+            return Ok(());
+        }
         let bound = self.write_bounds.get(buf_name).cloned().ok_or_else(|| {
             TranspileError::with_span(
                 "E_R2N_CHECKED_MISSING_BUF_BOUND",
@@ -1322,6 +1484,264 @@ impl Lowerer {
                 let unified = resolve_binary_scalar_type(t_ty, e_ty, *span, "if-expression branches")?;
                 Ok((dst, ExprType::Concrete(unified)))
             }
+            RustExpr::StructLit {
+                struct_name: _,
+                fields: _,
+                span,
+            } => Err(TranspileError::with_span(
+                "E_R2N_TYPE",
+                *span,
+                "POD struct literal cannot be used directly as a scalar expression; bind it to a local or access a field",
+            )),
+            RustExpr::FieldAccess { base, field, span } => match base.as_ref() {
+                RustExpr::Var { name, span: bspan } => {
+                    let sinfo = self.struct_vars.get(name).ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_TYPE",
+                            *bspan,
+                            format!("variable `{name}` is not a POD struct"),
+                        )
+                    })?;
+                    let finfo = sinfo.fields.get(field).ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_FIELD",
+                            *span,
+                            format!("struct `{}` has no field `{field}`", sinfo.struct_name),
+                        )
+                    })?;
+                    Ok((finfo.ssa_name.clone(), ExprType::Concrete(finfo.ty)))
+                }
+                RustExpr::StructLit {
+                    struct_name,
+                    fields,
+                    span: lit_span,
+                } => {
+                    let field_map = self.lower_struct_lit_values(struct_name, fields, *lit_span)?;
+                    let (fssa, fty) = field_map.get(field).cloned().ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_FIELD",
+                            *span,
+                            format!("struct `{struct_name}` has no field `{field}`"),
+                        )
+                    })?;
+                    Ok((fssa, ExprType::Concrete(fty)))
+                }
+                _ => Err(TranspileError::with_span(
+                    "E_R2N_TYPE",
+                    *span,
+                    "field access base must be a POD struct variable or struct literal",
+                )),
+            },
+            RustExpr::MatchExpr {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let (scrut_ssa, _) = self.lower_expr(scrutinee)?;
+                let zero = self.emit_const(0);
+                let dst = self.fresh_tmp();
+                self.emit(format!("let mut {dst} = copy {zero}"));
+                let checked = self.is_checked();
+                if checked {
+                    let nt = self.emit_not_trapped();
+                    self.emit(format!("if {nt} {{"));
+                    self.indent = self.indent.saturating_add(1);
+                }
+                let out_ty = self.lower_match_expr_arms(&scrut_ssa, arms, &dst, *span)?;
+                if checked {
+                    self.indent = self.indent.saturating_sub(1);
+                    self.emit("}");
+                }
+                Ok((dst, ExprType::Concrete(out_ty)))
+            }
+        }
+    }
+
+    fn emit_pattern_cond(&mut self, scrut_ssa: &str, pattern: &MatchPattern) -> Option<String> {
+        match pattern {
+            MatchPattern::Wildcard { span: _ } => None,
+            MatchPattern::Ints(atoms) => {
+                let mut acc: Option<String> = None;
+                for atom in atoms {
+                    let c = self.emit_const(atom.bits);
+                    let eq = self.fresh_tmp();
+                    self.emit(format!("{eq} = i64.eq {scrut_ssa}, {c}"));
+                    acc = match acc {
+                        None => Some(eq),
+                        Some(prev) => {
+                            let joined = self.fresh_tmp();
+                            self.emit(format!("{joined} = i64.or {prev}, {eq}"));
+                            Some(joined)
+                        }
+                    };
+                }
+                acc
+            }
+        }
+    }
+
+    fn lower_match_expr_arms(
+        &mut self,
+        scrut_ssa: &str,
+        arms: &[MatchArmExpr],
+        dst: &str,
+        span: SourceSpan,
+    ) -> Result<RustType, TranspileError> {
+        let Some((first, rest)) = arms.split_first() else {
+            return Err(TranspileError::with_span(
+                "E_R2N_MATCH_NON_EXHAUSTIVE",
+                span,
+                "non-exhaustive `match` expression",
+            ));
+        };
+        if let Some(cond_ssa) = self.emit_pattern_cond(scrut_ssa, &first.pattern) {
+            self.emit(format!("if {cond_ssa} {{"));
+            self.indent = self.indent.saturating_add(1);
+            let (b_ssa, b_ty) = self.lower_expr(&first.body)?;
+            self.emit(format!("{dst} = copy {b_ssa}"));
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("} else {");
+            self.indent = self.indent.saturating_add(1);
+            let r_ty = self.lower_match_expr_arms(scrut_ssa, rest, dst, span)?;
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("}");
+            resolve_binary_scalar_type(
+                b_ty,
+                ExprType::Concrete(r_ty),
+                span,
+                "match-expression arms",
+            )
+        } else {
+            let (b_ssa, b_ty) = self.lower_expr(&first.body)?;
+            self.emit(format!("{dst} = copy {b_ssa}"));
+            Ok(b_ty.default_concrete())
+        }
+    }
+
+    fn lower_match_stmt_arms(
+        &mut self,
+        scrut_ssa: &str,
+        arms: &[MatchArmStmt],
+    ) -> Result<(), TranspileError> {
+        let Some((first, rest)) = arms.split_first() else {
+            return Ok(());
+        };
+        if let Some(cond_ssa) = self.emit_pattern_cond(scrut_ssa, &first.pattern) {
+            self.emit(format!("if {cond_ssa} {{"));
+            self.indent = self.indent.saturating_add(1);
+            let saved_vars = self.vars.clone();
+            let saved_structs = self.struct_vars.clone();
+            let _ = self.lower_stmts(&first.body, false)?;
+            self.vars = saved_vars.clone();
+            self.struct_vars = saved_structs.clone();
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("} else {");
+            self.indent = self.indent.saturating_add(1);
+            self.lower_match_stmt_arms(scrut_ssa, rest)?;
+            self.vars = saved_vars;
+            self.struct_vars = saved_structs;
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("}");
+        } else {
+            let saved_vars = self.vars.clone();
+            let saved_structs = self.struct_vars.clone();
+            let _ = self.lower_stmts(&first.body, false)?;
+            self.vars = saved_vars;
+            self.struct_vars = saved_structs;
+        }
+        Ok(())
+    }
+
+    fn lower_struct_lit_values(
+        &mut self,
+        struct_name: &str,
+        fields: &[(String, RustExpr, SourceSpan)],
+        span: SourceSpan,
+    ) -> Result<BTreeMap<String, (String, RustType)>, TranspileError> {
+        let def = self.struct_defs.get(struct_name).cloned().ok_or_else(|| {
+            TranspileError::with_span(
+                "E_R2N_UNKNOWN_STRUCT",
+                span,
+                format!("unknown POD struct `{struct_name}`"),
+            )
+        })?;
+        let mut out = BTreeMap::new();
+        for (fname, fexpr, fspan) in fields {
+            let fdef = def.field(fname).ok_or_else(|| {
+                TranspileError::with_span(
+                    "E_R2N_UNKNOWN_FIELD",
+                    *fspan,
+                    format!("struct `{struct_name}` has no field `{fname}`"),
+                )
+            })?;
+            let (raw_ssa, inferred_ety) = self.lower_expr(fexpr)?;
+            if let ExprType::Concrete(inferred) = inferred_ety {
+                check_compatible_signedness(
+                    fdef.ty,
+                    inferred,
+                    *fspan,
+                    "struct field initialization",
+                )?;
+            }
+            let masked = self.emit_mask_for_type(raw_ssa, fdef.ty);
+            out.insert(fname.clone(), (masked, fdef.ty));
+        }
+        Ok(out)
+    }
+
+    fn emit_assign_scalar(
+        &mut self,
+        target_ssa: &str,
+        target_ty: RustType,
+        op: AssignOp,
+        val_ssa: String,
+    ) {
+        let checked = self.is_checked();
+        match op {
+            AssignOp::Assign => {
+                let masked = self.emit_mask_for_type(val_ssa, target_ty);
+                self.emit(format!("{target_ssa} = copy {masked}"));
+            }
+            AssignOp::AddAssign => {
+                if checked {
+                    let res = self.emit_checked_add(target_ssa, &val_ssa, target_ty);
+                    self.emit(format!("{target_ssa} = copy {res}"));
+                } else {
+                    let tmp = self.fresh_tmp();
+                    self.emit(format!("{tmp} = i64.add {target_ssa}, {val_ssa}"));
+                    let masked = self.emit_mask_for_type(tmp, target_ty);
+                    self.emit(format!("{target_ssa} = copy {masked}"));
+                }
+            }
+            AssignOp::SubAssign => {
+                if checked {
+                    let res = self.emit_checked_sub(target_ssa, &val_ssa, target_ty);
+                    self.emit(format!("{target_ssa} = copy {res}"));
+                } else {
+                    let tmp = self.fresh_tmp();
+                    self.emit(format!("{tmp} = i64.sub {target_ssa}, {val_ssa}"));
+                    let masked = self.emit_mask_for_type(tmp, target_ty);
+                    self.emit(format!("{target_ssa} = copy {masked}"));
+                }
+            }
+            AssignOp::BitOrAssign => {
+                let tmp = self.fresh_tmp();
+                self.emit(format!("{tmp} = i64.or {target_ssa}, {val_ssa}"));
+                let masked = self.emit_mask_for_type(tmp, target_ty);
+                self.emit(format!("{target_ssa} = copy {masked}"));
+            }
+            AssignOp::BitAndAssign => {
+                let tmp = self.fresh_tmp();
+                self.emit(format!("{tmp} = i64.and {target_ssa}, {val_ssa}"));
+                let masked = self.emit_mask_for_type(tmp, target_ty);
+                self.emit(format!("{target_ssa} = copy {masked}"));
+            }
+            AssignOp::BitXorAssign => {
+                let tmp = self.fresh_tmp();
+                self.emit(format!("{tmp} = i64.xor {target_ssa}, {val_ssa}"));
+                let masked = self.emit_mask_for_type(tmp, target_ty);
+                self.emit(format!("{target_ssa} = copy {masked}"));
+            }
         }
     }
 
@@ -1348,78 +1768,323 @@ impl Lowerer {
                     ty,
                     init,
                     span,
-                } => {
-                    if checked {
-                        let ssa_name = self.alloc_var_ssa(name);
-                        let rz = self.ret_zero_ssa.clone();
-                        self.emit(format!("let mut {ssa_name} = copy {rz}"));
-                        let nt = self.emit_not_trapped();
-                        self.emit(format!("if {nt} {{"));
-                        self.indent = self.indent.saturating_add(1);
-                        let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
-                        let final_ty = match (*ty, inferred_ety) {
-                            (Some(declared), ExprType::Concrete(inferred)) => {
-                                check_compatible_signedness(
-                                    declared,
-                                    inferred,
-                                    *span,
-                                    "variable initialization",
-                                )?;
-                                declared
+                } => match init {
+                    RustExpr::StructLit {
+                        struct_name,
+                        fields,
+                        span: lit_span,
+                    } => {
+                        let def = self.struct_defs.get(struct_name).cloned().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_UNKNOWN_STRUCT",
+                                *lit_span,
+                                format!("unknown POD struct `{struct_name}`"),
+                            )
+                        })?;
+                        let mut field_infos = BTreeMap::new();
+                        if checked {
+                            let rz = self.ret_zero_ssa.clone();
+                            for fdef in &def.fields {
+                                let fssa = self.alloc_var_ssa(&format!("{name}__{}", fdef.name));
+                                self.emit(format!("let mut {fssa} = copy {rz}"));
+                                field_infos.insert(
+                                    fdef.name.clone(),
+                                    VarInfo {
+                                        ssa_name: fssa,
+                                        ty: fdef.ty,
+                                        mutable: *mutable,
+                                    },
+                                );
                             }
-                            (Some(declared), ExprType::UntypedInt) => declared,
-                            (None, inferred) => inferred.default_concrete(),
-                        };
-                        let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
-                        self.emit(format!("{ssa_name} = copy {val_ssa}"));
-                        self.indent = self.indent.saturating_sub(1);
-                        self.emit("}");
-                        self.vars.insert(
-                            name.clone(),
-                            VarInfo {
-                                ssa_name,
-                                ty: final_ty,
-                                mutable: *mutable,
-                            },
-                        );
-                    } else {
-                        let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
-                        let final_ty = match (*ty, inferred_ety) {
-                            (Some(declared), ExprType::Concrete(inferred)) => {
-                                check_compatible_signedness(
-                                    declared,
-                                    inferred,
-                                    *span,
-                                    "variable initialization",
-                                )?;
-                                declared
+                            let nt = self.emit_not_trapped();
+                            self.emit(format!("if {nt} {{"));
+                            self.indent = self.indent.saturating_add(1);
+                            let lowered =
+                                self.lower_struct_lit_values(struct_name, fields, *lit_span)?;
+                            for fdef in &def.fields {
+                                if let (Some(fi), Some((vssa, _))) =
+                                    (field_infos.get(&fdef.name), lowered.get(&fdef.name))
+                                {
+                                    self.emit(format!("{} = copy {vssa}", fi.ssa_name));
+                                }
                             }
-                            (Some(declared), ExprType::UntypedInt) => declared,
-                            (None, inferred) => inferred.default_concrete(),
-                        };
-                        let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
-                        let ssa_name = self.alloc_var_ssa(name);
-                        if *mutable {
-                            self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
+                            self.indent = self.indent.saturating_sub(1);
+                            self.emit("}");
                         } else {
-                            self.emit(format!("{ssa_name} = copy {val_ssa}"));
+                            let lowered =
+                                self.lower_struct_lit_values(struct_name, fields, *lit_span)?;
+                            for fdef in &def.fields {
+                                let fssa = self.alloc_var_ssa(&format!("{name}__{}", fdef.name));
+                                if let Some((vssa, _)) = lowered.get(&fdef.name) {
+                                    if *mutable {
+                                        self.emit(format!("let mut {fssa} = copy {vssa}"));
+                                    } else {
+                                        self.emit(format!("{fssa} = copy {vssa}"));
+                                    }
+                                }
+                                field_infos.insert(
+                                    fdef.name.clone(),
+                                    VarInfo {
+                                        ssa_name: fssa,
+                                        ty: fdef.ty,
+                                        mutable: *mutable,
+                                    },
+                                );
+                            }
                         }
-                        self.vars.insert(
+                        self.vars.remove(name);
+                        self.struct_vars.insert(
                             name.clone(),
-                            VarInfo {
-                                ssa_name,
-                                ty: final_ty,
+                            StructVarInfo {
+                                struct_name: struct_name.clone(),
                                 mutable: *mutable,
+                                fields: field_infos,
                             },
                         );
                     }
-                }
+                    RustExpr::Var {
+                        name: src_name,
+                        span: _,
+                    } if self.struct_vars.contains_key(src_name) => {
+                        let src_info = self.struct_vars.get(src_name).cloned().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_UNDEF_VAR",
+                                *span,
+                                format!("undefined struct variable `{src_name}`"),
+                            )
+                        })?;
+                        let mut field_infos = BTreeMap::new();
+                        for (fname, src_f) in &src_info.fields {
+                            let fssa = self.alloc_var_ssa(&format!("{name}__{fname}"));
+                            if *mutable || checked {
+                                self.emit(format!("let mut {fssa} = copy {}", src_f.ssa_name));
+                            } else {
+                                self.emit(format!("{fssa} = copy {}", src_f.ssa_name));
+                            }
+                            field_infos.insert(
+                                fname.clone(),
+                                VarInfo {
+                                    ssa_name: fssa,
+                                    ty: src_f.ty,
+                                    mutable: *mutable,
+                                },
+                            );
+                        }
+                        self.vars.remove(name);
+                        self.struct_vars.insert(
+                            name.clone(),
+                            StructVarInfo {
+                                struct_name: src_info.struct_name,
+                                mutable: *mutable,
+                                fields: field_infos,
+                            },
+                        );
+                    }
+                    _ => {
+                        let prim_ty = match ty {
+                            Some(VarType::Prim(pt)) => Some(*pt),
+                            Some(VarType::Struct(sname)) => {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_TYPE",
+                                    *span,
+                                    format!("expected struct `{sname}` initializer for `{name}`"),
+                                ));
+                            }
+                            None => None,
+                        };
+                        if checked {
+                            let ssa_name = self.alloc_var_ssa(name);
+                            let rz = self.ret_zero_ssa.clone();
+                            self.emit(format!("let mut {ssa_name} = copy {rz}"));
+                            let nt = self.emit_not_trapped();
+                            self.emit(format!("if {nt} {{"));
+                            self.indent = self.indent.saturating_add(1);
+                            let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
+                            let final_ty = match (prim_ty, inferred_ety) {
+                                (Some(declared), ExprType::Concrete(inferred)) => {
+                                    check_compatible_signedness(
+                                        declared,
+                                        inferred,
+                                        *span,
+                                        "variable initialization",
+                                    )?;
+                                    declared
+                                }
+                                (Some(declared), ExprType::UntypedInt) => declared,
+                                (None, inferred) => inferred.default_concrete(),
+                            };
+                            let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
+                            self.emit(format!("{ssa_name} = copy {val_ssa}"));
+                            self.indent = self.indent.saturating_sub(1);
+                            self.emit("}");
+                            self.struct_vars.remove(name);
+                            self.vars.insert(
+                                name.clone(),
+                                VarInfo {
+                                    ssa_name,
+                                    ty: final_ty,
+                                    mutable: *mutable,
+                                },
+                            );
+                        } else {
+                            let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
+                            let final_ty = match (prim_ty, inferred_ety) {
+                                (Some(declared), ExprType::Concrete(inferred)) => {
+                                    check_compatible_signedness(
+                                        declared,
+                                        inferred,
+                                        *span,
+                                        "variable initialization",
+                                    )?;
+                                    declared
+                                }
+                                (Some(declared), ExprType::UntypedInt) => declared,
+                                (None, inferred) => inferred.default_concrete(),
+                            };
+                            let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
+                            let ssa_name = self.alloc_var_ssa(name);
+                            if *mutable {
+                                self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
+                            } else {
+                                self.emit(format!("{ssa_name} = copy {val_ssa}"));
+                            }
+                            self.struct_vars.remove(name);
+                            self.vars.insert(
+                                name.clone(),
+                                VarInfo {
+                                    ssa_name,
+                                    ty: final_ty,
+                                    mutable: *mutable,
+                                },
+                            );
+                        }
+                    }
+                },
+                RustStmt::LetUninit {
+                    name,
+                    mutable: _,
+                    ty,
+                    span,
+                } => match ty {
+                    VarType::Prim(pt) => {
+                        let ssa_name = self.alloc_var_ssa(name);
+                        if checked || self.early_ret_mode {
+                            let rz = self.ret_zero_ssa.clone();
+                            self.emit(format!("let mut {ssa_name} = copy {rz}"));
+                        }
+                        self.struct_vars.remove(name);
+                        self.vars.insert(
+                            name.clone(),
+                            VarInfo {
+                                ssa_name,
+                                ty: *pt,
+                                mutable: true,
+                            },
+                        );
+                    }
+                    VarType::Struct(sname) => {
+                        let def = self.struct_defs.get(sname).cloned().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_UNKNOWN_STRUCT",
+                                *span,
+                                format!("unknown POD struct `{sname}`"),
+                            )
+                        })?;
+                        let mut field_infos = BTreeMap::new();
+                        for fdef in &def.fields {
+                            let fssa = self.alloc_var_ssa(&format!("{name}__{}", fdef.name));
+                            if checked || self.early_ret_mode {
+                                let rz = self.ret_zero_ssa.clone();
+                                self.emit(format!("let mut {fssa} = copy {rz}"));
+                            }
+                            field_infos.insert(
+                                fdef.name.clone(),
+                                VarInfo {
+                                    ssa_name: fssa,
+                                    ty: fdef.ty,
+                                    mutable: true,
+                                },
+                            );
+                        }
+                        self.vars.remove(name);
+                        self.struct_vars.insert(
+                            name.clone(),
+                            StructVarInfo {
+                                struct_name: sname.clone(),
+                                mutable: true,
+                                fields: field_infos,
+                            },
+                        );
+                    }
+                },
                 RustStmt::Assign {
                     name,
                     op,
                     value,
                     span,
                 } => {
+                    if let Some(target_struct) = self.struct_vars.get(name).cloned() {
+                        if !target_struct.mutable {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_IMMUTABLE",
+                                *span,
+                                format!("cannot assign to immutable struct variable `{name}`"),
+                            ));
+                        }
+                        if checked {
+                            let nt = self.emit_not_trapped();
+                            self.emit(format!("if {nt} {{"));
+                            self.indent = self.indent.saturating_add(1);
+                        }
+                        match value {
+                            RustExpr::StructLit {
+                                struct_name,
+                                fields,
+                                span: lit_span,
+                            } => {
+                                let lowered =
+                                    self.lower_struct_lit_values(struct_name, fields, *lit_span)?;
+                                for (fname, finfo) in &target_struct.fields {
+                                    if let Some((vssa, _)) = lowered.get(fname) {
+                                        self.emit(format!("{} = copy {vssa}", finfo.ssa_name));
+                                    }
+                                }
+                            }
+                            RustExpr::Var {
+                                name: src_name,
+                                span: src_span,
+                            } => {
+                                let src_info =
+                                    self.struct_vars.get(src_name).cloned().ok_or_else(|| {
+                                        TranspileError::with_span(
+                                            "E_R2N_TYPE",
+                                            *src_span,
+                                            format!("variable `{src_name}` is not a POD struct"),
+                                        )
+                                    })?;
+                                for (fname, dst_f) in &target_struct.fields {
+                                    if let Some(src_f) = src_info.fields.get(fname) {
+                                        self.emit(format!(
+                                            "{} = copy {}",
+                                            dst_f.ssa_name, src_f.ssa_name
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_TYPE",
+                                    *span,
+                                    format!("cannot assign scalar expression to POD struct `{name}`"),
+                                ));
+                            }
+                        }
+                        if checked {
+                            self.indent = self.indent.saturating_sub(1);
+                            self.emit("}");
+                        }
+                        continue;
+                    }
                     let info = self.lookup_var(name, *span)?;
                     if !info.mutable {
                         return Err(TranspileError::with_span(
@@ -1439,52 +2104,50 @@ impl Lowerer {
                     if let ExprType::Concrete(vt) = val_ety {
                         check_compatible_signedness(target_ty, vt, *span, "assignment")?;
                     }
-                    match op {
-                        AssignOp::Assign => {
-                            let masked = self.emit_mask_for_type(val_ssa, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
-                        }
-                        AssignOp::AddAssign => {
-                            if checked {
-                                let res = self.emit_checked_add(&target_ssa, &val_ssa, target_ty);
-                                self.emit(format!("{target_ssa} = copy {res}"));
-                            } else {
-                                let tmp = self.fresh_tmp();
-                                self.emit(format!("{tmp} = i64.add {target_ssa}, {val_ssa}"));
-                                let masked = self.emit_mask_for_type(tmp, target_ty);
-                                self.emit(format!("{target_ssa} = copy {masked}"));
-                            }
-                        }
-                        AssignOp::SubAssign => {
-                            if checked {
-                                let res = self.emit_checked_sub(&target_ssa, &val_ssa, target_ty);
-                                self.emit(format!("{target_ssa} = copy {res}"));
-                            } else {
-                                let tmp = self.fresh_tmp();
-                                self.emit(format!("{tmp} = i64.sub {target_ssa}, {val_ssa}"));
-                                let masked = self.emit_mask_for_type(tmp, target_ty);
-                                self.emit(format!("{target_ssa} = copy {masked}"));
-                            }
-                        }
-                        AssignOp::BitOrAssign => {
-                            let tmp = self.fresh_tmp();
-                            self.emit(format!("{tmp} = i64.or {target_ssa}, {val_ssa}"));
-                            let masked = self.emit_mask_for_type(tmp, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
-                        }
-                        AssignOp::BitAndAssign => {
-                            let tmp = self.fresh_tmp();
-                            self.emit(format!("{tmp} = i64.and {target_ssa}, {val_ssa}"));
-                            let masked = self.emit_mask_for_type(tmp, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
-                        }
-                        AssignOp::BitXorAssign => {
-                            let tmp = self.fresh_tmp();
-                            self.emit(format!("{tmp} = i64.xor {target_ssa}, {val_ssa}"));
-                            let masked = self.emit_mask_for_type(tmp, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
-                        }
+                    self.emit_assign_scalar(&target_ssa, target_ty, *op, val_ssa);
+                    if checked {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
                     }
+                }
+                RustStmt::FieldAssign {
+                    base,
+                    field,
+                    op,
+                    value,
+                    span,
+                } => {
+                    let sinfo = self.struct_vars.get(base).cloned().ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_TYPE",
+                            *span,
+                            format!("variable `{base}` is not a POD struct"),
+                        )
+                    })?;
+                    if !sinfo.mutable {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_IMMUTABLE",
+                            *span,
+                            format!("cannot mutate field `{base}.{field}` on immutable struct `{base}`"),
+                        ));
+                    }
+                    let finfo = sinfo.fields.get(field).cloned().ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_FIELD",
+                            *span,
+                            format!("struct `{}` has no field `{field}`", sinfo.struct_name),
+                        )
+                    })?;
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
+                    let (val_ssa, val_ety) = self.lower_expr(value)?;
+                    if let ExprType::Concrete(vt) = val_ety {
+                        check_compatible_signedness(finfo.ty, vt, *span, "field assignment")?;
+                    }
+                    self.emit_assign_scalar(&finfo.ssa_name, finfo.ty, *op, val_ssa);
                     if checked {
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
@@ -1625,8 +2288,10 @@ impl Lowerer {
                     self.emit(format!("if {cond_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
                     let saved_vars = self.vars.clone();
+                    let saved_structs = self.struct_vars.clone();
                     let _ = self.lower_stmts(then_body, false)?;
                     self.vars = saved_vars.clone();
+                    self.struct_vars = saved_structs.clone();
                     self.indent = self.indent.saturating_sub(1);
                     if else_body.is_empty() {
                         self.emit("}");
@@ -1635,9 +2300,34 @@ impl Lowerer {
                         self.indent = self.indent.saturating_add(1);
                         let _ = self.lower_stmts(else_body, false)?;
                         self.vars = saved_vars;
+                        self.struct_vars = saved_structs;
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
                     }
+                    if checked {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
+                }
+                RustStmt::Match {
+                    scrutinee,
+                    arms,
+                    span: _,
+                } => {
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
+                    let (scrut_ssa, _) = self.lower_expr(scrutinee)?;
+                    if checked {
+                        let nt_m = self.emit_not_trapped();
+                        self.emit(format!("if {nt_m} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
+                    self.lower_match_stmt_arms(&scrut_ssa, arms)?;
                     if checked {
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
@@ -1649,9 +2339,15 @@ impl Lowerer {
                     iter,
                     iter_ty,
                     end,
+                    end_source: _,
+                    invariants,
                     body,
                     span,
+                    end_line: _,
                 } => {
+                    for inv in invariants {
+                        self.emit(format!("// @invariant {}", inv.expr));
+                    }
                     if checked {
                         let nt = self.emit_not_trapped();
                         self.emit(format!("if {nt} {{"));
@@ -1667,7 +2363,6 @@ impl Lowerer {
                         (None, ExprType::Concrete(et)) => et,
                         (None, ExprType::UntypedInt) => RustType::U64,
                     };
-                    let iter_ssa = self.alloc_var_ssa(iter);
                     let is_signed_bound = resolved_iter_ty.is_signed();
                     if checked {
                         let nt_loop = self.emit_not_trapped();
@@ -1683,23 +2378,138 @@ impl Lowerer {
                         self.emit(format!("if {pos} {{"));
                         self.indent = self.indent.saturating_add(1);
                     }
-                    self.emit(format!("for {iter_ssa} in 0..{end_ssa} {{"));
-                    self.indent = self.indent.saturating_add(1);
-                    self.loop_depth = self.loop_depth.saturating_add(1);
-                    let saved_vars = self.vars.clone();
-                    self.vars.insert(
-                        iter.clone(),
-                        VarInfo {
-                            ssa_name: iter_ssa,
-                            ty: resolved_iter_ty,
-                            mutable: false,
-                        },
-                    );
-                    let _ = self.lower_stmts(body, false)?;
-                    self.vars = saved_vars;
-                    self.loop_depth = self.loop_depth.saturating_sub(1);
-                    self.indent = self.indent.saturating_sub(1);
-                    self.emit("}");
+
+                    let read_keys: BTreeSet<String> = self.read_bounds.keys().cloned().collect();
+                    let write_keys: BTreeSet<String> = self.write_bounds.keys().cloned().collect();
+                    let hoist_plan = if checked {
+                        Some(analyze_for_loop_hoistable_accesses(
+                            iter,
+                            body,
+                            &read_keys,
+                            &write_keys,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some(plan) = hoist_plan.filter(|p| !p.accesses.is_empty()) {
+                        let mut hoisted_ok: Option<String> = None;
+                        for acc in &plan.accesses {
+                            let bound_opt = if acc.is_write {
+                                self.write_bounds.get(&acc.buf_name).cloned()
+                            } else {
+                                self.read_bounds.get(&acc.buf_name).cloned()
+                            };
+                            if let Some(bound) = bound_opt {
+                                let ok = self.emit_hoisted_for_bound_ok(&bound, &end_ssa, acc.width);
+                                hoisted_ok = match hoisted_ok {
+                                    None => Some(ok),
+                                    Some(prev) => {
+                                        let combined = self.fresh_tmp();
+                                        self.emit(format!("{combined} = i64.and {prev}, {ok}"));
+                                        Some(combined)
+                                    }
+                                };
+                            }
+                        }
+                        let cond_ssa = hoisted_ok.unwrap_or_else(|| self.emit_const(1));
+                        self.emit(format!("if {cond_ssa} {{"));
+                        self.indent = self.indent.saturating_add(1);
+
+                        let iter_ssa_fast = self.alloc_var_ssa(iter);
+                        let saved_hoisted_reads = self.hoisted_reads.clone();
+                        let saved_hoisted_writes = self.hoisted_writes.clone();
+                        for acc in &plan.accesses {
+                            let key = (acc.buf_name.clone(), iter_ssa_fast.clone());
+                            if acc.is_write {
+                                let entry = self.hoisted_writes.entry(key).or_insert(0);
+                                *entry = (*entry).max(acc.width);
+                            } else {
+                                let entry = self.hoisted_reads.entry(key).or_insert(0);
+                                *entry = (*entry).max(acc.width);
+                            }
+                        }
+                        self.hoisted_bounds_count =
+                            self.hoisted_bounds_count.saturating_add(plan.accesses.len());
+
+                        self.emit(format!("for {iter_ssa_fast} in 0..{end_ssa} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        self.loop_depth = self.loop_depth.saturating_add(1);
+                        let saved_vars = self.vars.clone();
+                        let saved_structs = self.struct_vars.clone();
+                        self.vars.insert(
+                            iter.clone(),
+                            VarInfo {
+                                ssa_name: iter_ssa_fast,
+                                ty: resolved_iter_ty,
+                                mutable: false,
+                            },
+                        );
+                        let _ = self.lower_stmts(body, false)?;
+                        self.vars = saved_vars;
+                        self.struct_vars = saved_structs;
+                        self.loop_depth = self.loop_depth.saturating_sub(1);
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+
+                        self.hoisted_reads = saved_hoisted_reads;
+                        self.hoisted_writes = saved_hoisted_writes;
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("} else {");
+                        self.indent = self.indent.saturating_add(1);
+                        if plan.can_fast_trap_directly {
+                            let err_ssa = self.emit_const(CHECKED_ERR_INDEX_OOB as u64);
+                            let one = self.emit_const(1);
+                            let rv = self.ret_val_ssa.clone();
+                            let rf = self.ret_flag_ssa.clone();
+                            self.emit(format!("{rv} = copy {err_ssa}"));
+                            self.emit(format!("{rf} = copy {one}"));
+                        } else {
+                            let iter_ssa_fb = self.alloc_var_ssa(iter);
+                            self.emit(format!("for {iter_ssa_fb} in 0..{end_ssa} {{"));
+                            self.indent = self.indent.saturating_add(1);
+                            self.loop_depth = self.loop_depth.saturating_add(1);
+                            let saved_vars = self.vars.clone();
+                            let saved_structs = self.struct_vars.clone();
+                            self.vars.insert(
+                                iter.clone(),
+                                VarInfo {
+                                    ssa_name: iter_ssa_fb,
+                                    ty: resolved_iter_ty,
+                                    mutable: false,
+                                },
+                            );
+                            let _ = self.lower_stmts(body, false)?;
+                            self.vars = saved_vars;
+                            self.struct_vars = saved_structs;
+                            self.loop_depth = self.loop_depth.saturating_sub(1);
+                            self.indent = self.indent.saturating_sub(1);
+                            self.emit("}");
+                        }
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    } else {
+                        let iter_ssa = self.alloc_var_ssa(iter);
+                        self.emit(format!("for {iter_ssa} in 0..{end_ssa} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        self.loop_depth = self.loop_depth.saturating_add(1);
+                        let saved_vars = self.vars.clone();
+                        let saved_structs = self.struct_vars.clone();
+                        self.vars.insert(
+                            iter.clone(),
+                            VarInfo {
+                                ssa_name: iter_ssa,
+                                ty: resolved_iter_ty,
+                                mutable: false,
+                            },
+                        );
+                        let _ = self.lower_stmts(body, false)?;
+                        self.vars = saved_vars;
+                        self.struct_vars = saved_structs;
+                        self.loop_depth = self.loop_depth.saturating_sub(1);
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
                     if is_signed_bound {
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
@@ -1843,7 +2653,10 @@ impl Lowerer {
         Ok(ret_ssa)
     }
 
-    fn lower_fn(mut self, func: &RustFn) -> Result<String, TranspileError> {
+    fn lower_fn(mut self, func: &RustFn) -> Result<(String, usize), TranspileError> {
+        for s in &func.structs {
+            self.struct_defs.insert(s.name.clone(), s.clone());
+        }
         // NOTE: `func.proof_hints` (`// @cut`, `// @model`) are 100% ERASED here and emit
         // ZERO comments, tokens, or instructions into the generated `.nssa`.
         match self.dialect {
@@ -1952,7 +2765,7 @@ impl Lowerer {
         }
         self.indent = 0;
         self.lines.push("}".to_string());
-        Ok(format!("{}\n", self.lines.join("\n")))
+        Ok((format!("{}\n", self.lines.join("\n")), self.hoisted_bounds_count))
     }
 }
 
@@ -1970,7 +2783,7 @@ pub fn lower_parsed_fn_to_nssa_with_dialect(
     dialect: LoweringDialect,
 ) -> Result<TranspileOutput, TranspileError> {
     let report = precheck_rust_fn_with_dialect(&func, dialect)?;
-    let nssa_source = Lowerer::new(dialect).lower_fn(&func)?;
+    let (nssa_source, hoisted_bounds_count) = Lowerer::new(dialect).lower_fn(&func)?;
     let parsed = parse_store_world_ssa(&nssa_source).map_err(|e| {
         TranspileError::with_span(
             "E_R2N_NSSA_VERIFY_FAILED",
@@ -2000,6 +2813,7 @@ pub fn lower_parsed_fn_to_nssa_with_dialect(
         dialect,
         metadata: AuthoringMetadata::for_dialect(dialect),
         precheck_vectors_run: report.vectors_checked,
+        hoisted_bounds_count,
     })
 }
 

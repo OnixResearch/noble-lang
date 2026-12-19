@@ -16,7 +16,7 @@
 use crate::ast::{
     AssignOp, BinOp, ContractAnnotations, LoweringDialect, RustExpr, RustFn, RustParam,
     RustPreDirective, RustStmt, RustType, SourceLang, SourceSpan, TranspileError, TranspileOutput,
-    UnaryOp, UntrustedProofHint, MAX_NESTING_DEPTH,
+    UnaryOp, UntrustedProofHint, VarType, MAX_NESTING_DEPTH,
 };
 use crate::lexer::{lex_rust_subset, lex_rust_subset_with_line_offset, Token, TokenKind};
 use crate::lower::{
@@ -37,6 +37,8 @@ impl CParser {
         let eof_fallback = tokens.last().cloned().unwrap_or(Token {
             kind: TokenKind::Eof,
             span: SourceSpan::new(1, 1),
+            start_byte: 0,
+            end_byte: 0,
         });
         Self {
             tokens,
@@ -227,6 +229,7 @@ impl CParser {
 
         let func = RustFn {
             source_lang: SourceLang::C,
+            structs: Vec::new(),
             pre_directives,
             contracts,
             proof_hints,
@@ -410,7 +413,7 @@ impl CParser {
         Ok(RustStmt::Let {
             name,
             mutable: !is_const,
-            ty: Some(ty),
+            ty: Some(VarType::Prim(ty)),
             init,
             span,
         })
@@ -570,12 +573,20 @@ impl CParser {
 
         self.expect(&TokenKind::RParen, "`)` after `for` header")?;
         let body = self.parse_block()?;
+        let end_line = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.span.line)
+            .unwrap_or(tok.span.line);
         Ok(RustStmt::ForRange {
             iter,
             iter_ty: Some(iter_ty),
             end,
+            end_source: String::new(),
+            invariants: Vec::new(),
             body,
             span: tok.span,
+            end_line,
         })
     }
 

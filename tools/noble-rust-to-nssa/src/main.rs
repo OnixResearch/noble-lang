@@ -18,7 +18,7 @@ use noble_rust_to_nssa::x86_gate::{
     asn1_der_gate_instrs, cbor_canon_gate_instrs, encode_gate_bytes, GateInstr,
 };
 use noble_rust_to_nssa::{
-    lift_source_to_nssa_with_dialect, run_dev_only_filter, transpile_rust_to_nssa,
+    lift_source_to_nssa_with_dialect, run_dev_only_filter, run_stdio_lsp, transpile_rust_to_nssa,
     transpile_rust_to_nssa_with_dialect, LoweringDialect, TranspileOutput,
 };
 
@@ -397,8 +397,23 @@ fn main() {
         Some("lift") => parse_common_flags(&args[2..]).and_then(|f| cmd_lift(&f)),
         Some("check") => parse_common_flags(&args[2..]).and_then(|f| cmd_check(&f)),
         Some("eval-json") => cmd_eval_json(args.get(2).map(Path::new)),
+        Some("lsp") | Some("--lsp") => {
+            match parse_common_flags(&args[2..]) {
+                Ok(flags) => {
+                    if !flags.positional.is_empty() || flags.only.is_some() || flags.emit_hints.is_some() {
+                        Err("usage: noble-rust-to-nssa lsp [--dialect=strict|checked]".to_string())
+                    } else {
+                        match run_stdio_lsp(flags.dialect) {
+                            Ok(code) => process::exit(code),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
         _ => {
-            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs> [out.nssa] | lift [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> [out.nssa] | check [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> | eval-json [req.json]>");
+            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs> [out.nssa] | lift [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> [out.nssa] | check [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> | eval-json [req.json] | lsp [--dialect=strict|checked]>");
             process::exit(2);
         }
     };

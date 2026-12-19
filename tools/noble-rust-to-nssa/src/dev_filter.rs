@@ -189,6 +189,8 @@ fn extract_chunk_header(tokens: &[Token]) -> Result<(String, bool), TranspileErr
             Some(Token {
                 kind: TokenKind::Ident(name),
                 span: _,
+                start_byte: _,
+                end_byte: _,
             }) => Ok((name.clone(), true)),
             Some(other) => Err(TranspileError::with_span(
                 "E_R2N_PARSE",

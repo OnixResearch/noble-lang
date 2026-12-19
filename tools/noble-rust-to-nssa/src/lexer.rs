@@ -12,6 +12,8 @@ use crate::ast::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Fn,
+    Struct,
+    Match,
     Let,
     Mut,
     If,
@@ -47,6 +49,8 @@ pub enum TokenKind {
     Dot,
     DotDot,
     Arrow,
+    FatArrow,
+    Hash,
     Plus,
     Minus,
     Star,
@@ -80,6 +84,8 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: SourceSpan,
+    pub start_byte: usize,
+    pub end_byte: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -643,6 +649,8 @@ pub fn lex_rust_subset_with_line_offset(
             let ident = &src[start..i];
             let kind = match ident {
                 "fn" => TokenKind::Fn,
+                "struct" => TokenKind::Struct,
+                "match" => TokenKind::Match,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,
                 "if" => TokenKind::If,
@@ -665,6 +673,8 @@ pub fn lex_rust_subset_with_line_offset(
             tokens.push(Token {
                 kind,
                 span: tok_span,
+                start_byte: start,
+                end_byte: i,
             });
             continue;
         }
@@ -681,6 +691,8 @@ pub fn lex_rust_subset_with_line_offset(
             tokens.push(Token {
                 kind: TokenKind::IntLit { val, signed, ty },
                 span: tok_span,
+                start_byte: start,
+                end_byte: i,
             });
             continue;
         }
@@ -689,6 +701,7 @@ pub fn lex_rust_subset_with_line_offset(
         let next = bytes.get(i.saturating_add(1)).copied();
         let two_char = match (b, next) {
             (b'-', Some(b'>')) => Some(TokenKind::Arrow),
+            (b'=', Some(b'>')) => Some(TokenKind::FatArrow),
             (b'.', Some(b'.')) => Some(TokenKind::DotDot),
             (b'<', Some(b'<')) => Some(TokenKind::Shl),
             (b'>', Some(b'>')) => Some(TokenKind::Shr),
@@ -708,11 +721,15 @@ pub fn lex_rust_subset_with_line_offset(
             _ => None,
         };
         if let Some(kind) = two_char {
+            let start = i;
+            let end = i.saturating_add(2);
             tokens.push(Token {
                 kind,
                 span: tok_span,
+                start_byte: start,
+                end_byte: end,
             });
-            i = i.saturating_add(2);
+            i = end;
             col = col.saturating_add(2);
             continue;
         }
@@ -728,6 +745,7 @@ pub fn lex_rust_subset_with_line_offset(
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
             b'.' => TokenKind::Dot,
+            b'#' => TokenKind::Hash,
             b'+' => TokenKind::Plus,
             b'-' => TokenKind::Minus,
             b'*' => TokenKind::Star,
@@ -747,17 +765,23 @@ pub fn lex_rust_subset_with_line_offset(
                 ));
             }
         };
+        let start = i;
+        let end = i.saturating_add(1);
         tokens.push(Token {
             kind: single,
             span: tok_span,
+            start_byte: start,
+            end_byte: end,
         });
-        i = i.saturating_add(1);
+        i = end;
         col = col.saturating_add(1);
     }
 
     tokens.push(Token {
         kind: TokenKind::Eof,
         span: SourceSpan::new(line, col),
+        start_byte: src.len(),
+        end_byte: src.len(),
     });
     let pre_directives = contracts.pre.clone();
     Ok(LexOutput {

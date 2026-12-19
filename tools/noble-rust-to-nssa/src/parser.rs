@@ -5,31 +5,207 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{
-    AssignOp, BinOp, ContractAnnotations, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
-    RustType, SourceLang, SourceSpan, TranspileError, UnaryOp, UntrustedProofHint,
-    MAX_NESTING_DEPTH,
+    AssignOp, BinOp, ContractAnnotations, ContractClause, MatchArmExpr, MatchArmStmt,
+    MatchIntPattern, MatchPattern, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
+    RustStructDef, RustType, SourceLang, SourceSpan, StructFieldDef, TranspileError, UnaryOp,
+    UntrustedProofHint, VarType, MAX_NESTING_DEPTH,
 };
+use crate::contracts::{check_definite_assignment, extract_requires_bounds};
 use crate::lexer::{lex_rust_subset, lex_rust_subset_with_line_offset, Token, TokenKind};
 
-struct Parser {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructLitMode {
+    Allowed,
+    Disallowed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttrKind {
+    Requires,
+    Ensures,
+    Invariant,
+}
+
+struct ParsedAttr {
+    kind: AttrKind,
+    clause: ContractClause,
+}
+
+struct Parser<'a> {
+    src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    struct_lit_mode: StructLitMode,
+    known_structs: BTreeSet<String>,
     eof_fallback: Token,
 }
 
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, tokens: Vec<Token>) -> Self {
         let eof_fallback = tokens.last().cloned().unwrap_or(Token {
             kind: TokenKind::Eof,
             span: SourceSpan::new(1, 1),
+            start_byte: src.len(),
+            end_byte: src.len(),
         });
         Self {
+            src,
             tokens,
             pos: 0,
             nesting: 0,
+            struct_lit_mode: StructLitMode::Allowed,
+            known_structs: BTreeSet::new(),
             eof_fallback,
         }
+    }
+
+    fn slice_source(&self, start_byte: usize, end_byte: usize) -> String {
+        if start_byte <= end_byte && end_byte <= self.src.len() {
+            self.src[start_byte..end_byte].trim().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn parse_outer_attr(&mut self) -> Result<ParsedAttr, TranspileError> {
+        let hash_tok = self.expect(&TokenKind::Hash, "`#`")?;
+        self.expect(&TokenKind::LBracket, "`[` in attribute")?;
+        let (attr_name, name_span) = self.expect_ident("attribute name")?;
+        let kind = match attr_name.as_str() {
+            "requires" => AttrKind::Requires,
+            "ensures" => AttrKind::Ensures,
+            "invariant" => AttrKind::Invariant,
+            other => {
+                return Err(TranspileError::with_span(
+                    "E_R2N_UNSUPPORTED_ATTR",
+                    name_span,
+                    format!(
+                        "unsupported attribute `#[{other}(...)]`; supported attributes are `#[requires(...)]`, `#[ensures(...)]`, and `#[invariant(...)]`"
+                    ),
+                )
+                .with_hint("remove unsupported attributes or use `#[requires(...)]` / `#[ensures(...)]` / `#[invariant(...)]`"));
+            }
+        };
+        self.expect(&TokenKind::LParen, "`(` in contract attribute")?;
+        if self.peek().kind == TokenKind::RParen {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                hash_tok.span,
+                format!("empty `#[{attr_name}()]` attribute"),
+            )
+            .with_hint(format!(
+                "provide a non-empty predicate inside `#[{attr_name}(...)]`"
+            )));
+        }
+        let expr_start = self.peek().start_byte;
+        let saved_mode = self.struct_lit_mode;
+        self.struct_lit_mode = StructLitMode::Allowed;
+        let parsed_res = self.parse_expr();
+        self.struct_lit_mode = saved_mode;
+        let _expr = parsed_res.map_err(|err| {
+            TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                err.span(),
+                format!("invalid `#[{attr_name}(...)]` expression: {}", err.message),
+            )
+        })?;
+        let expr_end = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.end_byte)
+            .unwrap_or(expr_start);
+        self.expect(&TokenKind::RParen, "`)` closing contract attribute")?;
+        self.expect(&TokenKind::RBracket, "`]` closing contract attribute")?;
+        let raw_expr = self.slice_source(expr_start, expr_end);
+        if raw_expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                hash_tok.span,
+                format!("empty `#[{attr_name}(...)]` expression"),
+            ));
+        }
+        Ok(ParsedAttr {
+            kind,
+            clause: ContractClause {
+                span: hash_tok.span,
+                expr: raw_expr,
+            },
+        })
+    }
+
+    fn parse_struct_def(&mut self) -> Result<RustStructDef, TranspileError> {
+        let struct_tok = self.expect(&TokenKind::Struct, "`struct`")?;
+        let (name, name_span) = self.expect_ident("struct name")?;
+        if self.known_structs.contains(&name) {
+            return Err(TranspileError::with_span(
+                "E_R2N_STRUCT_DEF",
+                name_span,
+                format!("duplicate POD struct definition `{name}`"),
+            ));
+        }
+        self.expect(&TokenKind::LBrace, "`{` in struct definition")?;
+        let mut fields = Vec::new();
+        let mut field_names: BTreeSet<String> = BTreeSet::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::Pub {
+                self.bump();
+            }
+            let (fname, fspan) = self.expect_ident("struct field name")?;
+            if !field_names.insert(fname.clone()) {
+                return Err(TranspileError::with_span(
+                    "E_R2N_STRUCT_DEF",
+                    fspan,
+                    format!("duplicate field `{fname}` in struct `{name}`"),
+                ));
+            }
+            self.expect(&TokenKind::Colon, "`:` after struct field name")?;
+            let fty = self.parse_type()?;
+            if fty.is_buf() {
+                return Err(TranspileError::with_span(
+                    "E_R2N_UNSUPPORTED",
+                    fspan,
+                    format!(
+                        "POD struct `{name}` field `{fname}` must be a scalar (`u8`/`u32`/`u64`/`i64`/`bool`), not a slice"
+                    ),
+                ));
+            }
+            fields.push(StructFieldDef {
+                name: fname,
+                ty: fty,
+                span: fspan,
+            });
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` closing struct definition")?;
+        if fields.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_STRUCT_DEF",
+                struct_tok.span,
+                format!("POD struct `{name}` must declare at least one scalar field"),
+            ));
+        }
+        self.known_structs.insert(name.clone());
+        Ok(RustStructDef {
+            name,
+            fields,
+            span: struct_tok.span,
+        })
+    }
+
+    fn parse_var_type(&mut self) -> Result<VarType, TranspileError> {
+        if let TokenKind::Ident(name) = &self.peek().kind {
+            if self.known_structs.contains(name) {
+                let sname = name.clone();
+                self.bump();
+                return Ok(VarType::Struct(sname));
+            }
+        }
+        Ok(VarType::Prim(self.parse_type()?))
     }
 
     fn peek(&self) -> &Token {
@@ -133,9 +309,33 @@ impl Parser {
     fn parse_fn(
         &mut self,
         pre_directives: Vec<RustPreDirective>,
-        contracts: ContractAnnotations,
+        mut contracts: ContractAnnotations,
         proof_hints: Vec<UntrustedProofHint>,
     ) -> Result<RustFn, TranspileError> {
+        let mut structs = Vec::new();
+        loop {
+            let is_pub_struct = self.peek().kind == TokenKind::Pub
+                && self.peek_offset(1).kind == TokenKind::Struct;
+            let is_struct = self.peek().kind == TokenKind::Struct;
+            if is_pub_struct {
+                self.bump();
+                structs.push(self.parse_struct_def()?);
+            } else if is_struct {
+                structs.push(self.parse_struct_def()?);
+            } else {
+                break;
+            }
+        }
+
+        while self.peek().kind == TokenKind::Hash {
+            let attr = self.parse_outer_attr()?;
+            match attr.kind {
+                AttrKind::Requires => contracts.requires.push(attr.clause),
+                AttrKind::Ensures => contracts.post.push(attr.clause),
+                AttrKind::Invariant => contracts.inv.push(attr.clause),
+            }
+        }
+
         if self.peek().kind == TokenKind::Pub {
             self.bump();
         }
@@ -189,6 +389,7 @@ impl Parser {
 
         let func = RustFn {
             source_lang: SourceLang::Rust,
+            structs,
             pre_directives,
             contracts,
             proof_hints,
@@ -224,10 +425,36 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<RustStmt, TranspileError> {
+        if self.peek().kind == TokenKind::Hash {
+            let mut loop_invs = Vec::new();
+            while self.peek().kind == TokenKind::Hash {
+                let attr = self.parse_outer_attr()?;
+                match attr.kind {
+                    AttrKind::Invariant => loop_invs.push(attr.clause),
+                    AttrKind::Requires | AttrKind::Ensures => {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_CONTRACT_SYNTAX",
+                            attr.clause.span,
+                            "`#[requires(...)]` and `#[ensures(...)]` may only annotate a `fn`, not a statement inside a block",
+                        ));
+                    }
+                }
+            }
+            if self.peek().kind != TokenKind::For {
+                return Err(TranspileError::with_span(
+                    "E_R2N_CONTRACT_SYNTAX",
+                    self.peek().span,
+                    "`#[invariant(...)]` inside a function body must immediately precede a `for` loop",
+                ));
+            }
+            return self.parse_for_with_invariants(loop_invs);
+        }
+
         match self.peek().kind.clone() {
             TokenKind::Let => self.parse_let(),
             TokenKind::If => self.parse_if(),
-            TokenKind::For => self.parse_for(),
+            TokenKind::For => self.parse_for_with_invariants(Vec::new()),
+            TokenKind::Match => self.parse_match_stmt(),
             TokenKind::While | TokenKind::Loop => {
                 let tok = self.bump();
                 Err(TranspileError::with_span(
@@ -268,6 +495,33 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 let span = self.peek().span;
+                if self.peek_offset(1).kind == TokenKind::Dot
+                    && matches!(self.peek_offset(2).kind, TokenKind::Ident(_))
+                    && matches!(
+                        self.peek_offset(3).kind,
+                        TokenKind::Eq
+                            | TokenKind::PlusEq
+                            | TokenKind::MinusEq
+                            | TokenKind::PipeEq
+                            | TokenKind::AmpEq
+                            | TokenKind::CaretEq
+                    )
+                {
+                    self.bump(); // base ident
+                    self.bump(); // .
+                    let (field, _) = self.expect_ident("field name")?;
+                    let op_tok = self.bump();
+                    let op = Self::assign_op_from_token(&op_tok)?;
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, "`;`")?;
+                    return Ok(RustStmt::FieldAssign {
+                        base: name,
+                        field,
+                        op,
+                        value,
+                        span,
+                    });
+                }
                 match self.peek_offset(1).kind {
                     TokenKind::LBracket => {
                         self.bump(); // ident
@@ -299,21 +553,7 @@ impl Parser {
                     | TokenKind::CaretEq => {
                         self.bump(); // ident
                         let op_tok = self.bump();
-                        let op = match op_tok.kind {
-                            TokenKind::Eq => AssignOp::Assign,
-                            TokenKind::PlusEq => AssignOp::AddAssign,
-                            TokenKind::MinusEq => AssignOp::SubAssign,
-                            TokenKind::PipeEq => AssignOp::BitOrAssign,
-                            TokenKind::AmpEq => AssignOp::BitAndAssign,
-                            TokenKind::CaretEq => AssignOp::BitXorAssign,
-                            other => {
-                                return Err(TranspileError::with_span(
-                                    "E_R2N_PARSE",
-                                    op_tok.span,
-                                    format!("unexpected assignment operator `{other:?}`"),
-                                ));
-                            }
-                        };
+                        let op = Self::assign_op_from_token(&op_tok)?;
                         let value = self.parse_expr()?;
                         self.expect(&TokenKind::Semi, "`;`")?;
                         Ok(RustStmt::Assign {
@@ -353,6 +593,22 @@ impl Parser {
         }
     }
 
+    fn assign_op_from_token(op_tok: &Token) -> Result<AssignOp, TranspileError> {
+        match op_tok.kind {
+            TokenKind::Eq => Ok(AssignOp::Assign),
+            TokenKind::PlusEq => Ok(AssignOp::AddAssign),
+            TokenKind::MinusEq => Ok(AssignOp::SubAssign),
+            TokenKind::PipeEq => Ok(AssignOp::BitOrAssign),
+            TokenKind::AmpEq => Ok(AssignOp::BitAndAssign),
+            TokenKind::CaretEq => Ok(AssignOp::BitXorAssign),
+            ref other => Err(TranspileError::with_span(
+                "E_R2N_PARSE",
+                op_tok.span,
+                format!("unexpected assignment operator `{other:?}`"),
+            )),
+        }
+    }
+
     fn parse_let(&mut self) -> Result<RustStmt, TranspileError> {
         let tok = self.expect(&TokenKind::Let, "`let`")?;
         let mutable = if self.peek().kind == TokenKind::Mut {
@@ -364,10 +620,28 @@ impl Parser {
         let (name, _) = self.expect_ident("variable name")?;
         let ty = if self.peek().kind == TokenKind::Colon {
             self.bump();
-            Some(self.parse_type()?)
+            Some(self.parse_var_type()?)
         } else {
             None
         };
+        if self.peek().kind == TokenKind::Semi {
+            self.bump();
+            let Some(declared) = ty else {
+                return Err(TranspileError::with_span(
+                    "E_R2N_PARSE",
+                    tok.span,
+                    format!(
+                        "uninitialized `let` declaration for `{name}` requires an explicit type annotation (e.g. `let mut {name}: u64;`)"
+                    ),
+                ));
+            };
+            return Ok(RustStmt::LetUninit {
+                name,
+                mutable,
+                ty: declared,
+                span: tok.span,
+            });
+        }
         self.expect(&TokenKind::Eq, "`=` in `let`")?;
         let init = self.parse_expr()?;
         self.expect(&TokenKind::Semi, "`;` after `let`")?;
@@ -380,9 +654,17 @@ impl Parser {
         })
     }
 
+    fn parse_expr_no_struct_lit(&mut self) -> Result<RustExpr, TranspileError> {
+        let saved = self.struct_lit_mode;
+        self.struct_lit_mode = StructLitMode::Disallowed;
+        let res = self.parse_expr();
+        self.struct_lit_mode = saved;
+        res
+    }
+
     fn parse_if(&mut self) -> Result<RustStmt, TranspileError> {
         let tok = self.expect(&TokenKind::If, "`if`")?;
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_no_struct_lit()?;
         // Recognize `if cond { break; }` directly as `BreakIf`
         if self.peek().kind == TokenKind::LBrace
             && self.peek_offset(1).kind == TokenKind::Break
@@ -418,7 +700,10 @@ impl Parser {
         })
     }
 
-    fn parse_for(&mut self) -> Result<RustStmt, TranspileError> {
+    fn parse_for_with_invariants(
+        &mut self,
+        invariants: Vec<ContractClause>,
+    ) -> Result<RustStmt, TranspileError> {
         let tok = self.expect(&TokenKind::For, "`for`")?;
         let (iter, _) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "`in`")?;
@@ -438,13 +723,229 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::DotDot, "`..` in `for` range")?;
-        let end = self.parse_expr()?;
+        let end_start = self.peek().start_byte;
+        let end = self.parse_expr_no_struct_lit()?;
+        let end_stop = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.end_byte)
+            .unwrap_or(end_start);
+        let end_source = self.slice_source(end_start, end_stop);
         let body = self.parse_block()?;
+        let end_line = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.span.line)
+            .unwrap_or(tok.span.line);
         Ok(RustStmt::ForRange {
             iter,
             iter_ty: None,
             end,
+            end_source,
+            invariants,
             body,
+            span: tok.span,
+            end_line,
+        })
+    }
+
+    fn parse_match_int_atom(&mut self) -> Result<MatchIntPattern, TranspileError> {
+        if self.peek().kind == TokenKind::Minus {
+            let minus_tok = self.bump();
+            let lit_tok = self.bump();
+            match lit_tok.kind {
+                TokenKind::IntLit {
+                    val,
+                    signed: _,
+                    ty: _,
+                } => Ok(MatchIntPattern {
+                    bits: 0u64.wrapping_sub(val),
+                    signed: true,
+                    span: minus_tok.span,
+                }),
+                other => Err(TranspileError::with_span(
+                    "E_R2N_PARSE",
+                    lit_tok.span,
+                    format!("expected integer literal after `-` in `match` pattern, got `{other:?}`"),
+                )),
+            }
+        } else {
+            let lit_tok = self.bump();
+            match lit_tok.kind {
+                TokenKind::IntLit {
+                    val,
+                    signed,
+                    ty: _,
+                } => Ok(MatchIntPattern {
+                    bits: val,
+                    signed,
+                    span: lit_tok.span,
+                }),
+                other => Err(TranspileError::with_span(
+                    "E_R2N_UNSUPPORTED",
+                    lit_tok.span,
+                    format!(
+                        "unsupported `match` pattern `{other:?}`; only integer constants and `_` wildcard are supported"
+                    ),
+                )),
+            }
+        }
+    }
+
+    fn parse_match_pattern(&mut self) -> Result<MatchPattern, TranspileError> {
+        if let TokenKind::Ident(name) = self.peek().kind.clone() {
+            let tok = self.bump();
+            if name == "_" {
+                return Ok(MatchPattern::Wildcard { span: tok.span });
+            }
+            return Err(TranspileError::with_span(
+                "E_R2N_UNSUPPORTED",
+                tok.span,
+                format!(
+                    "unsupported `match` binding pattern `{name}`; only integer constants and `_` wildcard are supported"
+                ),
+            ));
+        }
+        let mut atoms = vec![self.parse_match_int_atom()?];
+        while self.peek().kind == TokenKind::Pipe {
+            self.bump();
+            atoms.push(self.parse_match_int_atom()?);
+        }
+        Ok(MatchPattern::Ints(atoms))
+    }
+
+    fn validate_match_arms(
+        match_span: SourceSpan,
+        patterns: &[&MatchPattern],
+    ) -> Result<(), TranspileError> {
+        let mut seen_wildcard = false;
+        let mut seen_vals: BTreeSet<u64> = BTreeSet::new();
+        for pat in patterns {
+            if seen_wildcard {
+                return Err(TranspileError::with_span(
+                    "E_R2N_MATCH_UNREACHABLE_ARM",
+                    pat.span(),
+                    "unreachable `match` arm after `_` wildcard",
+                )
+                .with_hint("move `_ => ...` to be the final arm of the `match`"));
+            }
+            match pat {
+                MatchPattern::Wildcard { span: _ } => {
+                    seen_wildcard = true;
+                }
+                MatchPattern::Ints(atoms) => {
+                    for atom in atoms {
+                        if !seen_vals.insert(atom.bits) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MATCH_DUPLICATE_ARM",
+                                atom.span,
+                                format!("duplicate integer pattern `{}` in `match`", atom.bits),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !seen_wildcard {
+            return Err(TranspileError::with_span(
+                "E_R2N_MATCH_NON_EXHAUSTIVE",
+                match_span,
+                "non-exhaustive `match` on integer tag: missing final `_ => ...` wildcard arm",
+            )
+            .with_hint("add a final wildcard arm `_ => ...` to guarantee total coverage"));
+        }
+        Ok(())
+    }
+
+    fn parse_match_stmt(&mut self) -> Result<RustStmt, TranspileError> {
+        if self.nesting >= MAX_NESTING_DEPTH {
+            return Err(TranspileError::with_span(
+                "E_R2N_NESTING_TOO_DEEP",
+                self.peek().span,
+                format!("nesting depth exceeds maximum {MAX_NESTING_DEPTH}"),
+            ));
+        }
+        let tok = self.expect(&TokenKind::Match, "`match`")?;
+        let scrutinee = self.parse_expr_no_struct_lit()?;
+        self.expect(&TokenKind::LBrace, "`{` in `match`")?;
+        self.nesting = self.nesting.saturating_add(1);
+        let mut arms = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let arm_span = self.peek().span;
+            let pattern = self.parse_match_pattern()?;
+            self.expect(&TokenKind::FatArrow, "`=>` in `match` arm")?;
+            let body = if self.peek().kind == TokenKind::LBrace {
+                let b = self.parse_block()?;
+                if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                }
+                b
+            } else {
+                let s = self.parse_stmt()?;
+                if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                }
+                vec![s]
+            };
+            arms.push(MatchArmStmt {
+                pattern,
+                body,
+                span: arm_span,
+            });
+        }
+        self.nesting = self.nesting.saturating_sub(1);
+        self.expect(&TokenKind::RBrace, "`}` closing `match`")?;
+        let pat_refs: Vec<&MatchPattern> = arms.iter().map(|a| &a.pattern).collect();
+        Self::validate_match_arms(tok.span, &pat_refs)?;
+        Ok(RustStmt::Match {
+            scrutinee,
+            arms,
+            span: tok.span,
+        })
+    }
+
+    fn parse_match_expr(&mut self, tok: Token) -> Result<RustExpr, TranspileError> {
+        if self.nesting >= MAX_NESTING_DEPTH {
+            return Err(TranspileError::with_span(
+                "E_R2N_NESTING_TOO_DEEP",
+                tok.span,
+                format!("nesting depth exceeds maximum {MAX_NESTING_DEPTH}"),
+            ));
+        }
+        let scrutinee = self.parse_expr_no_struct_lit()?;
+        self.expect(&TokenKind::LBrace, "`{` in `match` expression")?;
+        self.nesting = self.nesting.saturating_add(1);
+        let mut arms = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let arm_span = self.peek().span;
+            let pattern = self.parse_match_pattern()?;
+            self.expect(&TokenKind::FatArrow, "`=>` in `match` expression arm")?;
+            let body = if self.peek().kind == TokenKind::LBrace {
+                self.bump();
+                let e = self.parse_expr()?;
+                self.expect(&TokenKind::RBrace, "`}` closing `match` arm expression")?;
+                e
+            } else {
+                self.parse_expr()?
+            };
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            } else if self.peek().kind != TokenKind::RBrace {
+                self.expect(&TokenKind::Comma, "`,` or `}` after `match` expression arm")?;
+            }
+            arms.push(MatchArmExpr {
+                pattern,
+                body,
+                span: arm_span,
+            });
+        }
+        self.nesting = self.nesting.saturating_sub(1);
+        self.expect(&TokenKind::RBrace, "`}` closing `match` expression")?;
+        let pat_refs: Vec<&MatchPattern> = arms.iter().map(|a| &a.pattern).collect();
+        Self::validate_match_arms(tok.span, &pat_refs)?;
+        Ok(RustExpr::MatchExpr {
+            scrutinee: Box::new(scrutinee),
+            arms,
             span: tok.span,
         })
     }
@@ -680,8 +1181,17 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         while self.peek().kind == TokenKind::Dot {
             let span = self.bump().span;
-            let (method, mspan) = self.expect_ident("method name")?;
-            self.expect(&TokenKind::LParen, "`(` after method name")?;
+            let (member, mspan) = self.expect_ident("method or field name")?;
+            if self.peek().kind != TokenKind::LParen {
+                expr = RustExpr::FieldAccess {
+                    base: Box::new(expr),
+                    field: member,
+                    span,
+                };
+                continue;
+            }
+            self.bump(); // (
+            let method = member;
             let mut args = self.parse_arg_list()?;
             if method == "wrapping_neg" {
                 if !args.is_empty() {
@@ -740,6 +1250,35 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_struct_lit(
+        &mut self,
+        struct_name: String,
+        span: SourceSpan,
+    ) -> Result<RustExpr, TranspileError> {
+        self.expect(&TokenKind::LBrace, "`{` in struct literal")?;
+        let mut fields = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let (fname, fspan) = self.expect_ident("struct field name")?;
+            self.expect(&TokenKind::Colon, "`:` in struct literal")?;
+            let saved = self.struct_lit_mode;
+            self.struct_lit_mode = StructLitMode::Allowed;
+            let fval = self.parse_expr()?;
+            self.struct_lit_mode = saved;
+            fields.push((fname, fval, fspan));
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` closing struct literal")?;
+        Ok(RustExpr::StructLit {
+            struct_name,
+            fields,
+            span,
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<RustExpr, TranspileError> {
         let tok = self.bump();
         match tok.kind {
@@ -758,12 +1297,23 @@ impl Parser {
                 span: tok.span,
             }),
             TokenKind::LParen => {
+                let saved = self.struct_lit_mode;
+                self.struct_lit_mode = StructLitMode::Allowed;
                 let inner = self.parse_expr()?;
+                self.struct_lit_mode = saved;
                 self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
             }
+            TokenKind::Match => self.parse_match_expr(tok),
             TokenKind::Ident(name) => {
-                if self.peek().kind == TokenKind::LBracket {
+                let looks_like_struct_lit = self.struct_lit_mode == StructLitMode::Allowed
+                    && self.peek().kind == TokenKind::LBrace
+                    && (self.known_structs.contains(&name)
+                        || (matches!(self.peek_offset(1).kind, TokenKind::Ident(_))
+                            && self.peek_offset(2).kind == TokenKind::Colon));
+                if looks_like_struct_lit {
+                    self.parse_struct_lit(name, tok.span)
+                } else if self.peek().kind == TokenKind::LBracket {
                     self.bump();
                     let idx = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket, "`]`")?;
@@ -836,7 +1386,7 @@ impl Parser {
                 }
                 self.nesting = self.nesting.saturating_add(1);
                 let res = (|| -> Result<RustExpr, TranspileError> {
-                    let cond = self.parse_expr()?;
+                    let cond = self.parse_expr_no_struct_lit()?;
                     self.expect(&TokenKind::LBrace, "`{` after `if` expression condition")?;
                     let then_expr = self.parse_expr()?;
                     self.expect(&TokenKind::RBrace, "`}` closing `if` expression branch")?;
@@ -899,7 +1449,7 @@ fn validate_clause_expr(expr: &str, span: SourceSpan, kind: &str) -> Result<(), 
             format!("invalid `{kind}` expression `{expr}`: {}", err.message),
         )
     })?;
-    let mut parser = Parser::new(lexed.tokens);
+    let mut parser = Parser::new(expr, lexed.tokens);
     let _parsed = parser.parse_expr().map_err(|err| {
         TranspileError::with_span(
             "E_R2N_CONTRACT_SYNTAX",
@@ -928,7 +1478,7 @@ pub fn parse_contract_expr(expr: &str, span: SourceSpan) -> Result<RustExpr, Tra
             format!("invalid contract expression `{expr}`: {}", err.message),
         )
     })?;
-    let mut parser = Parser::new(lexed.tokens);
+    let mut parser = Parser::new(expr, lexed.tokens);
     let parsed = parser.parse_expr().map_err(|err| {
         TranspileError::with_span(
             "E_R2N_CONTRACT_SYNTAX",
@@ -979,7 +1529,40 @@ fn check_no_recursion_expr(fn_name: &str, expr: &RustExpr) -> Result<(), Transpi
             check_no_recursion_expr(fn_name, else_expr)
         }
         RustExpr::Index { buf: _, idx, span: _ } => check_no_recursion_expr(fn_name, idx),
-        RustExpr::IntLit { .. } | RustExpr::BoolLit { .. } | RustExpr::Var { .. } => Ok(()),
+        RustExpr::StructLit {
+            struct_name: _,
+            fields,
+            span: _,
+        } => {
+            for (_, fexpr, _) in fields {
+                check_no_recursion_expr(fn_name, fexpr)?;
+            }
+            Ok(())
+        }
+        RustExpr::FieldAccess {
+            base,
+            field: _,
+            span: _,
+        } => check_no_recursion_expr(fn_name, base),
+        RustExpr::MatchExpr {
+            scrutinee,
+            arms,
+            span: _,
+        } => {
+            check_no_recursion_expr(fn_name, scrutinee)?;
+            for arm in arms {
+                check_no_recursion_expr(fn_name, &arm.body)?;
+            }
+            Ok(())
+        }
+        RustExpr::IntLit {
+            val: _,
+            signed: _,
+            ty: _,
+            span: _,
+        }
+        | RustExpr::BoolLit { val: _, span: _ }
+        | RustExpr::Var { name: _, span: _ } => Ok(()),
     }
 }
 
@@ -989,7 +1572,22 @@ fn check_no_recursion_stmts(fn_name: &str, stmts: &[RustStmt]) -> Result<(), Tra
             RustStmt::Let { name: _, mutable: _, ty: _, init, span: _ } => {
                 check_no_recursion_expr(fn_name, init)?;
             }
+            RustStmt::LetUninit {
+                name: _,
+                mutable: _,
+                ty: _,
+                span: _,
+            } => {}
             RustStmt::Assign { name: _, op: _, value, span: _ } => {
+                check_no_recursion_expr(fn_name, value)?;
+            }
+            RustStmt::FieldAssign {
+                base: _,
+                field: _,
+                op: _,
+                value,
+                span: _,
+            } => {
                 check_no_recursion_expr(fn_name, value)?;
             }
             RustStmt::IndexAssign { buf: _, idx, value, span: _ } => {
@@ -1013,13 +1611,29 @@ fn check_no_recursion_stmts(fn_name: &str, stmts: &[RustStmt]) -> Result<(), Tra
                 check_no_recursion_stmts(fn_name, then_body)?;
                 check_no_recursion_stmts(fn_name, else_body)?;
             }
+            RustStmt::Match {
+                scrutinee,
+                arms,
+                span: _,
+            } => {
+                check_no_recursion_expr(fn_name, scrutinee)?;
+                for arm in arms {
+                    check_no_recursion_stmts(fn_name, &arm.body)?;
+                }
+            }
             RustStmt::ForRange {
                 iter: _,
                 iter_ty: _,
                 end,
+                end_source: _,
+                invariants,
                 body,
                 span: _,
+                end_line: _,
             } => {
+                for inv in invariants {
+                    validate_clause_expr(&inv.expr, inv.span, "#[invariant]")?;
+                }
                 check_no_recursion_expr(fn_name, end)?;
                 check_no_recursion_stmts(fn_name, body)?;
             }
@@ -1245,6 +1859,9 @@ pub(crate) fn validate_contracts(func: &RustFn) -> Result<(), TranspileError> {
         }
     }
 
+    let _ = extract_requires_bounds(func)?;
+    check_definite_assignment(func)?;
+
     Ok(())
 }
 
@@ -1257,6 +1874,6 @@ pub fn parse_rust_subset_with_line_offset(
     start_line: usize,
 ) -> Result<RustFn, TranspileError> {
     let lexed = lex_rust_subset_with_line_offset(src, start_line)?;
-    let mut parser = Parser::new(lexed.tokens);
+    let mut parser = Parser::new(src, lexed.tokens);
     parser.parse_fn(lexed.pre_directives, lexed.contracts, lexed.proof_hints)
 }

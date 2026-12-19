@@ -11,9 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    AssignOp, BinOp, LoweringDialect, RustExpr, RustFn, RustStmt, RustType, SourceLang,
-    SourceSpan, TranspileError, UnaryOp, CHECKED_ERR_ARITH_OVERFLOW, CHECKED_ERR_INDEX_OOB,
+    AssignOp, BinOp, LoweringDialect, MatchArmExpr, MatchArmStmt, MatchPattern, RustExpr, RustFn,
+    RustStmt, RustStructDef, RustType, SourceLang, SourceSpan, TranspileError, UnaryOp, VarType,
+    CHECKED_ERR_ARITH_OVERFLOW, CHECKED_ERR_INDEX_OOB,
 };
+use crate::contracts::extract_requires_bounds;
 use crate::parser::parse_contract_expr;
 
 const MAX_PRECHECK_STEPS_PER_VECTOR: usize = 4_096;
@@ -98,10 +100,24 @@ fn extract_pre_constraints(func: &RustFn) -> Vec<PreConstraint> {
 struct CtChecker {
     secret_vars: BTreeSet<String>,
     secret_bufs: BTreeSet<String>,
+    secret_fields: BTreeMap<String, BTreeSet<String>>,
     secret_param_label: String,
 }
 
 impl CtChecker {
+    fn struct_lit_secret_fields(
+        &self,
+        fields: &[(String, RustExpr, SourceSpan)],
+    ) -> Result<BTreeSet<String>, TranspileError> {
+        let mut sfields = BTreeSet::new();
+        for (fname, fexpr, _) in fields {
+            if self.expr_is_secret(fexpr)? {
+                sfields.insert(fname.clone());
+            }
+        }
+        Ok(sfields)
+    }
+
     fn expr_is_secret(&self, expr: &RustExpr) -> Result<bool, TranspileError> {
         match expr {
             RustExpr::IntLit {
@@ -111,9 +127,12 @@ impl CtChecker {
                 span: _,
             }
             | RustExpr::BoolLit { val: _, span: _ } => Ok(false),
-            RustExpr::Var { name, span: _ } => {
-                Ok(self.secret_vars.contains(name) || self.secret_bufs.contains(name))
-            }
+            RustExpr::Var { name, span: _ } => Ok(self.secret_vars.contains(name)
+                || self.secret_bufs.contains(name)
+                || self
+                    .secret_fields
+                    .get(name)
+                    .is_some_and(|fs| !fs.is_empty())),
             RustExpr::Unary {
                 op: _,
                 expr,
@@ -198,6 +217,73 @@ impl CtChecker {
                 let e_sec = self.expr_is_secret(else_expr)?;
                 Ok(t_sec || e_sec)
             }
+            RustExpr::StructLit {
+                struct_name: _,
+                fields,
+                span: _,
+            } => {
+                let mut any = false;
+                for (_, fexpr, _) in fields {
+                    if self.expr_is_secret(fexpr)? {
+                        any = true;
+                    }
+                }
+                Ok(any)
+            }
+            RustExpr::FieldAccess {
+                base,
+                field,
+                span: _,
+            } => match base.as_ref() {
+                RustExpr::Var { name, span: _ } => Ok(self
+                    .secret_fields
+                    .get(name)
+                    .is_some_and(|fs| fs.contains(field))
+                    || self.secret_vars.contains(name)),
+                RustExpr::StructLit {
+                    struct_name: _,
+                    fields,
+                    span: _,
+                } => {
+                    for (fname, fexpr, _) in fields {
+                        if fname == field {
+                            return self.expr_is_secret(fexpr);
+                        }
+                    }
+                    Ok(false)
+                }
+                other => self.expr_is_secret(other),
+            },
+            RustExpr::MatchExpr {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                if self.expr_is_secret(scrutinee)? {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_CT_SECRET_BRANCH",
+                        *span,
+                        "secret-dependent `match` scrutinee violates `@ct` constant-time policy",
+                    )
+                    .with_counterexample(format!(
+                        "{}=0 vs {}=1 dispatches distinct `match` arms",
+                        self.secret_param_label, self.secret_param_label
+                    ))
+                    .with_hint("replace secret `match` with branchless constant-time selection"));
+                }
+                let mut any = false;
+                for MatchArmExpr {
+                    pattern: _,
+                    body,
+                    span: _,
+                } in arms
+                {
+                    if self.expr_is_secret(body)? {
+                        any = true;
+                    }
+                }
+                Ok(any)
+            }
         }
     }
 
@@ -210,21 +296,89 @@ impl CtChecker {
                     ty: _,
                     init,
                     span: _,
-                } => {
-                    if self.expr_is_secret(init)? {
-                        self.secret_vars.insert(name.clone());
-                    } else {
+                } => match init {
+                    RustExpr::StructLit {
+                        struct_name: _,
+                        fields,
+                        span: _,
+                    } => {
+                        let sfields = self.struct_lit_secret_fields(fields)?;
                         self.secret_vars.remove(name);
+                        self.secret_fields.insert(name.clone(), sfields);
                     }
+                    RustExpr::Var {
+                        name: src_name,
+                        span: _,
+                    } if self.secret_fields.contains_key(src_name) => {
+                        let copied = self
+                            .secret_fields
+                            .get(src_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.secret_vars.remove(name);
+                        self.secret_fields.insert(name.clone(), copied);
+                    }
+                    other => {
+                        self.secret_fields.remove(name);
+                        if self.expr_is_secret(other)? {
+                            self.secret_vars.insert(name.clone());
+                        } else {
+                            self.secret_vars.remove(name);
+                        }
+                    }
+                },
+                RustStmt::LetUninit {
+                    name,
+                    mutable: _,
+                    ty: _,
+                    span: _,
+                } => {
+                    self.secret_vars.remove(name);
+                    self.secret_fields.remove(name);
                 }
                 RustStmt::Assign {
                     name,
                     op: _,
                     value,
                     span: _,
+                } => match value {
+                    RustExpr::StructLit {
+                        struct_name: _,
+                        fields,
+                        span: _,
+                    } => {
+                        let sfields = self.struct_lit_secret_fields(fields)?;
+                        self.secret_fields.insert(name.clone(), sfields);
+                    }
+                    RustExpr::Var {
+                        name: src_name,
+                        span: _,
+                    } if self.secret_fields.contains_key(src_name) => {
+                        let copied = self
+                            .secret_fields
+                            .get(src_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.secret_fields.insert(name.clone(), copied);
+                    }
+                    other => {
+                        if self.expr_is_secret(other)? {
+                            self.secret_vars.insert(name.clone());
+                        }
+                    }
+                },
+                RustStmt::FieldAssign {
+                    base,
+                    field,
+                    op: _,
+                    value,
+                    span: _,
                 } => {
                     if self.expr_is_secret(value)? {
-                        self.secret_vars.insert(name.clone());
+                        self.secret_fields
+                            .entry(base.clone())
+                            .or_default()
+                            .insert(field.clone());
                     }
                 }
                 RustStmt::IndexAssign {
@@ -297,12 +451,41 @@ impl CtChecker {
                     self.check_stmts(then_body)?;
                     self.check_stmts(else_body)?;
                 }
+                RustStmt::Match {
+                    scrutinee,
+                    arms,
+                    span,
+                } => {
+                    if self.expr_is_secret(scrutinee)? {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_CT_SECRET_BRANCH",
+                            *span,
+                            "secret-dependent `match` branch violates `@ct` constant-time policy",
+                        )
+                        .with_counterexample(format!(
+                            "{}=0 vs {}=1 dispatches distinct `match` arms",
+                            self.secret_param_label, self.secret_param_label
+                        ))
+                        .with_hint("replace secret `match` with branchless bitmasking"));
+                    }
+                    for MatchArmStmt {
+                        pattern: _,
+                        body,
+                        span: _,
+                    } in arms
+                    {
+                        self.check_stmts(body)?;
+                    }
+                }
                 RustStmt::ForRange {
                     iter: _,
                     iter_ty: _,
                     end,
+                    end_source: _,
+                    invariants: _,
                     body,
                     span,
+                    end_line: _,
                 } => {
                     if self.expr_is_secret(end)? {
                         return Err(TranspileError::with_span(
@@ -368,6 +551,7 @@ fn run_ct_check(func: &RustFn) -> Result<bool, TranspileError> {
     let mut checker = CtChecker {
         secret_vars,
         secret_bufs,
+        secret_fields: BTreeMap::new(),
         secret_param_label,
     };
     checker.check_stmts(&func.body)?;
@@ -438,7 +622,11 @@ impl BoundaryVector {
     }
 }
 
-fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<BoundaryVector> {
+fn build_boundary_vectors(
+    func: &RustFn,
+    constraints: &[PreConstraint],
+    requires_bounds: &BTreeMap<usize, (u64, u64)>,
+) -> Vec<BoundaryVector> {
     let mut const_extents: BTreeMap<usize, u64> = BTreeMap::new();
     let mut slice_len_map: BTreeMap<usize, (usize, u64)> = BTreeMap::new();
     let mut scalar_bounds: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
@@ -461,6 +649,15 @@ fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<B
             PreConstraint::ArgBounds { arg_idx, lo, hi } => {
                 scalar_bounds.insert(arg_idx, (lo, hi));
             }
+        }
+    }
+
+    for (&arg_idx, &(req_lo, req_hi)) in requires_bounds {
+        let entry = scalar_bounds.entry(arg_idx).or_insert((req_lo, req_hi));
+        entry.0 = entry.0.max(req_lo);
+        entry.1 = entry.1.min(req_hi);
+        if entry.0 > entry.1 {
+            entry.1 = entry.0;
         }
     }
 
@@ -613,7 +810,9 @@ struct Interp<'a> {
     dialect: LoweringDialect,
     trapped: Option<i64>,
     vec_desc: String,
+    structs: BTreeMap<String, &'a RustStructDef>,
     vars: BTreeMap<String, Val>,
+    struct_vars: BTreeMap<String, BTreeMap<String, Val>>,
     bufs: BTreeMap<String, SimBuf>,
     inv_exprs: &'a [(SourceSpan, String, RustExpr)],
     steps: usize,
@@ -1241,12 +1440,148 @@ impl<'a> Interp<'a> {
                 let r = self.eval_expr(rhs, strict)?;
                 self.eval_binop(*op, l, r, *span, strict)
             }
+            RustExpr::StructLit {
+                struct_name: _,
+                fields: _,
+                span,
+            } => Err(TranspileError::with_span(
+                "E_R2N_TYPE",
+                *span,
+                "POD struct literal cannot be evaluated as a scalar directly",
+            )),
+            RustExpr::FieldAccess { base, field, span } => match base.as_ref() {
+                RustExpr::Var { name, span: _ } => {
+                    let svals = self.struct_vars.get(name).ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_TYPE",
+                            *span,
+                            format!("variable `{name}` is not a POD struct"),
+                        )
+                    })?;
+                    svals.get(field).copied().ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_FIELD",
+                            *span,
+                            format!("struct variable `{name}` has no field `{field}`"),
+                        )
+                    })
+                }
+                RustExpr::StructLit {
+                    struct_name,
+                    fields,
+                    span: _,
+                } => {
+                    let def = self.structs.get(struct_name).copied().ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_STRUCT",
+                            *span,
+                            format!("unknown POD struct `{struct_name}`"),
+                        )
+                    })?;
+                    let mut target = None;
+                    for (fname, fexpr, _) in fields {
+                        let fv = self.eval_expr(fexpr, strict)?;
+                        if fname == field {
+                            let fty = def.field(fname).map(|f| f.ty).unwrap_or(fv.ty);
+                            target = Some(Val::concrete(fv.bits, fty));
+                        }
+                    }
+                    target.ok_or_else(|| {
+                        TranspileError::with_span(
+                            "E_R2N_UNKNOWN_FIELD",
+                            *span,
+                            format!("struct `{struct_name}` has no field `{field}`"),
+                        )
+                    })
+                }
+                _ => Err(TranspileError::with_span(
+                    "E_R2N_TYPE",
+                    *span,
+                    "field access base must be a POD struct variable or struct literal",
+                )),
+            },
+            RustExpr::MatchExpr {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let sv = self.eval_expr(scrutinee, strict)?;
+                for MatchArmExpr {
+                    pattern,
+                    body,
+                    span: _,
+                } in arms
+                {
+                    if Self::pattern_matches(pattern, sv.bits) {
+                        return self.eval_expr(body, strict);
+                    }
+                }
+                Err(TranspileError::with_span(
+                    "E_R2N_MATCH_NON_EXHAUSTIVE",
+                    *span,
+                    "non-exhaustive `match` expression",
+                ))
+            }
         }
     }
 
-    fn check_invs(&mut self) -> Result<(), TranspileError> {
-        for (span, raw, expr) in self.inv_exprs {
-            if !all_vars_bound(expr, &self.vars) {
+    fn pattern_matches(pattern: &MatchPattern, bits: u64) -> bool {
+        match pattern {
+            MatchPattern::Wildcard { span: _ } => true,
+            MatchPattern::Ints(atoms) => atoms.iter().any(|a| a.bits == bits),
+        }
+    }
+
+    fn eval_struct_lit(
+        &mut self,
+        struct_name: &str,
+        fields: &[(String, RustExpr, SourceSpan)],
+        span: SourceSpan,
+        strict: bool,
+    ) -> Result<BTreeMap<String, Val>, TranspileError> {
+        let def = self.structs.get(struct_name).copied().ok_or_else(|| {
+            TranspileError::with_span(
+                "E_R2N_UNKNOWN_STRUCT",
+                span,
+                format!("unknown POD struct `{struct_name}`"),
+            )
+        })?;
+        let mut out = BTreeMap::new();
+        for (fname, fexpr, fspan) in fields {
+            let fdef = def.field(fname).ok_or_else(|| {
+                TranspileError::with_span(
+                    "E_R2N_UNKNOWN_FIELD",
+                    *fspan,
+                    format!("struct `{struct_name}` has no field `{fname}`"),
+                )
+            })?;
+            let fv = self.eval_expr(fexpr, strict)?;
+            if strict
+                && !fv.untyped
+                && fv.ty.is_signed() != fdef.ty.is_signed()
+                && !matches!(fv.ty, RustType::Bool)
+                && !matches!(fdef.ty, RustType::Bool)
+            {
+                return Err(TranspileError::with_span(
+                    "E_R2N_MIXED_SIGNEDNESS",
+                    *fspan,
+                    format!(
+                        "mixed signed/unsigned initializer for field `{struct_name}.{fname}` ({:?} vs {:?})",
+                        fdef.ty, fv.ty
+                    ),
+                ));
+            }
+            out.insert(fname.clone(), Val::concrete(fv.bits, fdef.ty));
+        }
+        Ok(out)
+    }
+
+    fn check_inv_list(
+        &mut self,
+        invs: &[(SourceSpan, String, RustExpr)],
+    ) -> Result<(), TranspileError> {
+        for (span, raw, expr) in invs {
+            if !all_vars_bound(expr, &self.vars, &self.struct_vars) {
                 continue;
             }
             let val = self.eval_expr(expr, false)?;
@@ -1254,13 +1589,17 @@ impl<'a> Interp<'a> {
                 return Err(TranspileError::with_span(
                     "E_R2N_CONTRACT_COUNTEREXAMPLE",
                     *span,
-                    format!("loop invariant `@inv {raw}` failed on concrete boundary run"),
+                    format!("loop invariant `{raw}` failed on concrete boundary run"),
                 )
                 .with_counterexample(self.vec_desc.clone())
-                .with_hint("strengthen loop bounds/updates or fix the `@inv` predicate"));
+                .with_hint("strengthen loop bounds/updates or fix the loop invariant predicate"));
             }
         }
         Ok(())
+    }
+
+    fn check_invs(&mut self) -> Result<(), TranspileError> {
+        self.check_inv_list(self.inv_exprs)
     }
 
     fn exec_stmts(&mut self, stmts: &[RustStmt]) -> Result<StmtFlow, TranspileError> {
@@ -1275,77 +1614,150 @@ impl<'a> Interp<'a> {
                     ty,
                     init,
                     span,
-                } => {
-                    let v = self.eval_expr(init, true)?;
-                    let final_ty = match ty {
-                        Some(declared) => {
-                            if !v.untyped
-                                && v.ty.is_signed() != declared.is_signed()
-                                && !matches!(v.ty, RustType::Bool)
-                                && !matches!(declared, RustType::Bool)
-                            {
+                } => match init {
+                    RustExpr::StructLit {
+                        struct_name,
+                        fields,
+                        span: lit_span,
+                    } => {
+                        let svals = self.eval_struct_lit(struct_name, fields, *lit_span, true)?;
+                        self.vars.remove(name);
+                        self.struct_vars.insert(name.clone(), svals);
+                    }
+                    RustExpr::Var {
+                        name: src_name,
+                        span: _,
+                    } if self.struct_vars.contains_key(src_name) => {
+                        let copied = self
+                            .struct_vars
+                            .get(src_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.vars.remove(name);
+                        self.struct_vars.insert(name.clone(), copied);
+                    }
+                    _ => {
+                        let v = self.eval_expr(init, true)?;
+                        let final_ty = match ty {
+                            Some(VarType::Prim(declared)) => {
+                                if !v.untyped
+                                    && v.ty.is_signed() != declared.is_signed()
+                                    && !matches!(v.ty, RustType::Bool)
+                                    && !matches!(declared, RustType::Bool)
+                                {
+                                    return Err(TranspileError::with_span(
+                                        "E_R2N_MIXED_SIGNEDNESS",
+                                        *span,
+                                        format!(
+                                            "mixed signed/unsigned initialization of `{name}` ({declared:?} vs {:?})",
+                                            v.ty
+                                        ),
+                                    ));
+                                }
+                                *declared
+                            }
+                            Some(VarType::Struct(sname)) => {
                                 return Err(TranspileError::with_span(
-                                    "E_R2N_MIXED_SIGNEDNESS",
+                                    "E_R2N_TYPE",
                                     *span,
-                                    format!(
-                                        "mixed signed/unsigned initialization of `{name}` ({declared:?} vs {:?})",
-                                        v.ty
-                                    ),
+                                    format!("expected struct `{sname}` initializer for `{name}`"),
                                 ));
                             }
-                            *declared
+                            None => v.ty,
+                        };
+                        self.struct_vars.remove(name);
+                        self.vars
+                            .insert(name.clone(), Val::concrete(v.bits, final_ty));
+                    }
+                },
+                RustStmt::LetUninit {
+                    name,
+                    mutable: _,
+                    ty,
+                    span: _,
+                } => match ty {
+                    VarType::Prim(pt) => {
+                        self.struct_vars.remove(name);
+                        self.vars.insert(name.clone(), Val::concrete(0, *pt));
+                    }
+                    VarType::Struct(sname) => {
+                        self.vars.remove(name);
+                        let mut fields = BTreeMap::new();
+                        if let Some(def) = self.structs.get(sname) {
+                            for f in &def.fields {
+                                fields.insert(f.name.clone(), Val::concrete(0, f.ty));
+                            }
                         }
-                        None => v.ty,
-                    };
-                    self.vars.insert(name.clone(), Val::concrete(v.bits, final_ty));
-                }
+                        self.struct_vars.insert(name.clone(), fields);
+                    }
+                },
                 RustStmt::Assign {
                     name,
                     op,
                     value,
                     span,
                 } => {
+                    if let RustExpr::StructLit {
+                        struct_name,
+                        fields,
+                        span: lit_span,
+                    } = value
+                    {
+                        let svals = self.eval_struct_lit(struct_name, fields, *lit_span, true)?;
+                        self.struct_vars.insert(name.clone(), svals);
+                    } else if let RustExpr::Var {
+                        name: src_name,
+                        span: _,
+                    } = value
+                    {
+                        if let Some(copied) = self.struct_vars.get(src_name).cloned() {
+                            self.struct_vars.insert(name.clone(), copied);
+                            continue;
+                        }
+                        let rhs = self.eval_expr(value, true)?;
+                        let cur = self
+                            .vars
+                            .get(name)
+                            .copied()
+                            .unwrap_or(Val::concrete(0, rhs.ty));
+                        let next = self.apply_assign_op(name, *op, cur, rhs, *span)?;
+                        self.vars.insert(name.clone(), next);
+                    } else {
+                        let rhs = self.eval_expr(value, true)?;
+                        let cur = self
+                            .vars
+                            .get(name)
+                            .copied()
+                            .unwrap_or(Val::concrete(0, rhs.ty));
+                        let next = self.apply_assign_op(name, *op, cur, rhs, *span)?;
+                        self.vars.insert(name.clone(), next);
+                    }
+                }
+                RustStmt::FieldAssign {
+                    base,
+                    field,
+                    op,
+                    value,
+                    span,
+                } => {
                     let rhs = self.eval_expr(value, true)?;
                     let cur = self
-                        .vars
-                        .get(name)
+                        .struct_vars
+                        .get(base)
+                        .and_then(|m| m.get(field))
                         .copied()
-                        .unwrap_or(Val::concrete(0, rhs.ty));
-                    let next = match op {
-                        AssignOp::Assign => {
-                            if !rhs.untyped
-                                && rhs.ty.is_signed() != cur.ty.is_signed()
-                                && !matches!(rhs.ty, RustType::Bool)
-                                && !matches!(cur.ty, RustType::Bool)
-                            {
-                                return Err(TranspileError::with_span(
-                                    "E_R2N_MIXED_SIGNEDNESS",
-                                    *span,
-                                    format!(
-                                        "mixed signed/unsigned assignment to `{name}` ({:?} vs {:?})",
-                                        cur.ty, rhs.ty
-                                    ),
-                                ));
-                            }
-                            Val::concrete(rhs.bits, cur.ty)
-                        }
-                        AssignOp::AddAssign => {
-                            self.eval_binop(BinOp::Add, cur, rhs, *span, true)?
-                        }
-                        AssignOp::SubAssign => {
-                            self.eval_binop(BinOp::Sub, cur, rhs, *span, true)?
-                        }
-                        AssignOp::BitOrAssign => {
-                            self.eval_binop(BinOp::BitOr, cur, rhs, *span, false)?
-                        }
-                        AssignOp::BitAndAssign => {
-                            self.eval_binop(BinOp::BitAnd, cur, rhs, *span, false)?
-                        }
-                        AssignOp::BitXorAssign => {
-                            self.eval_binop(BinOp::BitXor, cur, rhs, *span, false)?
-                        }
-                    };
-                    self.vars.insert(name.clone(), next);
+                        .ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_UNKNOWN_FIELD",
+                                *span,
+                                format!("struct variable `{base}` has no field `{field}`"),
+                            )
+                        })?;
+                    let label = format!("{base}.{field}");
+                    let next = self.apply_assign_op(&label, *op, cur, rhs, *span)?;
+                    if let Some(smap) = self.struct_vars.get_mut(base) {
+                        smap.insert(field.clone(), next);
+                    }
                 }
                 RustStmt::IndexAssign {
                     buf,
@@ -1388,13 +1800,42 @@ impl<'a> Interp<'a> {
                         return Ok(flow);
                     }
                 }
+                RustStmt::Match {
+                    scrutinee,
+                    arms,
+                    span: _,
+                } => {
+                    let sv = self.eval_expr(scrutinee, true)?;
+                    for MatchArmStmt {
+                        pattern,
+                        body,
+                        span: _,
+                    } in arms
+                    {
+                        if Self::pattern_matches(pattern, sv.bits) {
+                            let flow = self.exec_stmts(body)?;
+                            if !matches!(flow, StmtFlow::Continue) {
+                                return Ok(flow);
+                            }
+                            break;
+                        }
+                    }
+                }
                 RustStmt::ForRange {
                     iter,
                     iter_ty,
                     end,
+                    end_source: _,
+                    invariants,
                     body,
                     span,
+                    end_line: _,
                 } => {
+                    let mut loop_invs = Vec::with_capacity(invariants.len());
+                    for clause in invariants {
+                        let parsed = parse_contract_expr(&clause.expr, clause.span)?;
+                        loop_invs.push((clause.span, clause.expr.clone(), parsed));
+                    }
                     let ev = self.eval_expr(end, true)?;
                     let resolved_iter_ty = match iter_ty {
                         Some(it) => {
@@ -1434,6 +1875,7 @@ impl<'a> Interp<'a> {
                         self.vars
                             .insert(iter.clone(), Val::concrete(i, resolved_iter_ty));
                         self.check_invs()?;
+                        self.check_inv_list(&loop_invs)?;
                         match self.exec_stmts(body)? {
                             StmtFlow::Continue => {}
                             StmtFlow::Break => break,
@@ -1469,9 +1911,47 @@ impl<'a> Interp<'a> {
         }
         Ok(StmtFlow::Continue)
     }
+
+    fn apply_assign_op(
+        &mut self,
+        name: &str,
+        op: AssignOp,
+        cur: Val,
+        rhs: Val,
+        span: SourceSpan,
+    ) -> Result<Val, TranspileError> {
+        match op {
+            AssignOp::Assign => {
+                if !rhs.untyped
+                    && rhs.ty.is_signed() != cur.ty.is_signed()
+                    && !matches!(rhs.ty, RustType::Bool)
+                    && !matches!(cur.ty, RustType::Bool)
+                {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_MIXED_SIGNEDNESS",
+                        span,
+                        format!(
+                            "mixed signed/unsigned assignment to `{name}` ({:?} vs {:?})",
+                            cur.ty, rhs.ty
+                        ),
+                    ));
+                }
+                Ok(Val::concrete(rhs.bits, cur.ty))
+            }
+            AssignOp::AddAssign => self.eval_binop(BinOp::Add, cur, rhs, span, true),
+            AssignOp::SubAssign => self.eval_binop(BinOp::Sub, cur, rhs, span, true),
+            AssignOp::BitOrAssign => self.eval_binop(BinOp::BitOr, cur, rhs, span, false),
+            AssignOp::BitAndAssign => self.eval_binop(BinOp::BitAnd, cur, rhs, span, false),
+            AssignOp::BitXorAssign => self.eval_binop(BinOp::BitXor, cur, rhs, span, false),
+        }
+    }
 }
 
-fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
+fn all_vars_bound(
+    expr: &RustExpr,
+    vars: &BTreeMap<String, Val>,
+    struct_vars: &BTreeMap<String, BTreeMap<String, Val>>,
+) -> bool {
     match expr {
         RustExpr::IntLit {
             val: _,
@@ -1480,7 +1960,9 @@ fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
             span: _,
         }
         | RustExpr::BoolLit { val: _, span: _ } => true,
-        RustExpr::Var { name, span: _ } => vars.contains_key(name),
+        RustExpr::Var { name, span: _ } => {
+            vars.contains_key(name) || struct_vars.contains_key(name)
+        }
         RustExpr::Unary {
             op: _,
             expr,
@@ -1490,32 +1972,59 @@ fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
             expr,
             ty: _,
             span: _,
-        } => all_vars_bound(expr, vars),
+        } => all_vars_bound(expr, vars, struct_vars),
         RustExpr::Binary {
             op: _,
             lhs,
             rhs,
             span: _,
-        } => all_vars_bound(lhs, vars) && all_vars_bound(rhs, vars),
+        } => all_vars_bound(lhs, vars, struct_vars) && all_vars_bound(rhs, vars, struct_vars),
         RustExpr::Index {
             buf: _,
             idx,
             span: _,
-        } => all_vars_bound(idx, vars),
+        } => all_vars_bound(idx, vars, struct_vars),
         RustExpr::HelperCall {
             name: _,
             args,
             span: _,
-        } => args.iter().all(|a| all_vars_bound(a, vars)),
+        } => args.iter().all(|a| all_vars_bound(a, vars, struct_vars)),
         RustExpr::IfExpr {
             cond,
             then_expr,
             else_expr,
             span: _,
         } => {
-            all_vars_bound(cond, vars)
-                && all_vars_bound(then_expr, vars)
-                && all_vars_bound(else_expr, vars)
+            all_vars_bound(cond, vars, struct_vars)
+                && all_vars_bound(then_expr, vars, struct_vars)
+                && all_vars_bound(else_expr, vars, struct_vars)
+        }
+        RustExpr::StructLit {
+            struct_name: _,
+            fields,
+            span: _,
+        } => fields
+            .iter()
+            .all(|(_, e, _)| all_vars_bound(e, vars, struct_vars)),
+        RustExpr::FieldAccess {
+            base,
+            field,
+            span: _,
+        } => match base.as_ref() {
+            RustExpr::Var { name, span: _ } => struct_vars
+                .get(name)
+                .is_some_and(|m| m.contains_key(field)),
+            other => all_vars_bound(other, vars, struct_vars),
+        },
+        RustExpr::MatchExpr {
+            scrutinee,
+            arms,
+            span: _,
+        } => {
+            all_vars_bound(scrutinee, vars, struct_vars)
+                && arms
+                    .iter()
+                    .all(|a| all_vars_bound(&a.body, vars, struct_vars))
         }
     }
 }
@@ -1534,8 +2043,14 @@ pub fn precheck_rust_fn_with_dialect(
 ) -> Result<PrecheckReport, TranspileError> {
     let ct_policy_checked = run_ct_check(func)?;
     let constraints = extract_pre_constraints(func);
-    let vectors = build_boundary_vectors(func, &constraints);
+    let requires_bounds = extract_requires_bounds(func)?;
+    let vectors = build_boundary_vectors(func, &constraints, &requires_bounds);
 
+    let mut req_exprs = Vec::with_capacity(func.contracts.requires.len());
+    for clause in &func.contracts.requires {
+        let parsed = parse_contract_expr(&clause.expr, clause.span)?;
+        req_exprs.push((clause.span, clause.expr.clone(), parsed));
+    }
     let mut post_exprs = Vec::with_capacity(func.contracts.post.len());
     for clause in &func.contracts.post {
         let parsed = parse_contract_expr(&clause.expr, clause.span)?;
@@ -1546,19 +2061,40 @@ pub fn precheck_rust_fn_with_dialect(
         let parsed = parse_contract_expr(&clause.expr, clause.span)?;
         inv_exprs.push((clause.span, clause.expr.clone(), parsed));
     }
+    let mut struct_map: BTreeMap<String, &RustStructDef> = BTreeMap::new();
+    for s in &func.structs {
+        struct_map.insert(s.name.clone(), s);
+    }
 
+    let mut vectors_checked: usize = 0;
     for vec in &vectors {
         let mut interp = Interp {
             source_lang: func.source_lang,
             dialect,
             trapped: None,
             vec_desc: vec.format_inputs(),
+            structs: struct_map.clone(),
             vars: vec.scalar_args.clone(),
+            struct_vars: BTreeMap::new(),
             bufs: vec.buf_args.clone(),
             inv_exprs: &inv_exprs,
             steps: 0,
             hit_step_budget: false,
         };
+        let mut req_satisfied = true;
+        for (_, _, req_expr) in &req_exprs {
+            if all_vars_bound(req_expr, &interp.vars, &interp.struct_vars) {
+                let ok = interp.eval_expr(req_expr, false)?;
+                if ok.bits == 0 {
+                    req_satisfied = false;
+                    break;
+                }
+            }
+        }
+        if !req_satisfied {
+            continue;
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
         let flow = interp.exec_stmts(&func.body)?;
         if !interp.hit_step_budget {
             if let StmtFlow::Return(rv) = flow {
@@ -1567,7 +2103,7 @@ pub fn precheck_rust_fn_with_dialect(
                 interp.vars.insert("ret".to_string(), ret_val);
                 interp.vars.insert("result".to_string(), ret_val);
                 for (span, raw, expr) in &post_exprs {
-                    if !all_vars_bound(expr, &interp.vars) {
+                    if !all_vars_bound(expr, &interp.vars, &interp.struct_vars) {
                         continue;
                     }
                     let ok = interp.eval_expr(expr, false)?;
@@ -1593,7 +2129,7 @@ pub fn precheck_rust_fn_with_dialect(
     }
 
     Ok(PrecheckReport {
-        vectors_checked: vectors.len(),
+        vectors_checked,
         ct_policy_checked,
         post_clauses_checked: post_exprs.len(),
         inv_clauses_checked: inv_exprs.len(),

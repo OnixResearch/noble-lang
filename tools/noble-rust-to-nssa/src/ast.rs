@@ -544,9 +544,85 @@ impl RustParam {
     }
 }
 
+/// Variable type specification for `let` bindings (scalar/slice or POD struct).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarType {
+    Prim(RustType),
+    Struct(String),
+}
+
+/// Single scalar POD field inside a [`RustStructDef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructFieldDef {
+    pub name: String,
+    pub ty: RustType,
+    pub span: SourceSpan,
+}
+
+/// Plain-old-data (`struct`) definition lowered strictly to scalar SSA values (zero raw pointers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RustStructDef {
+    pub name: String,
+    pub fields: Vec<StructFieldDef>,
+    pub span: SourceSpan,
+}
+
+impl RustStructDef {
+    pub fn field(&self, name: &str) -> Option<&StructFieldDef> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+/// Single integer constant atom inside a `match` arm pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchIntPattern {
+    pub bits: u64,
+    pub signed: bool,
+    pub span: SourceSpan,
+}
+
+/// Pattern for a `match` arm over integer tags/constants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchPattern {
+    /// One or more integer constants joined by `|` (e.g. `0` or `1 | 2 | 3`).
+    Ints(Vec<MatchIntPattern>),
+    /// Catch-all wildcard `_`.
+    Wildcard { span: SourceSpan },
+}
+
+impl MatchPattern {
+    pub const fn is_wildcard(&self) -> bool {
+        matches!(self, Self::Wildcard { span: _ })
+    }
+
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Ints(atoms) => atoms.first().map(|a| a.span).unwrap_or_default(),
+            Self::Wildcard { span } => *span,
+        }
+    }
+}
+
+/// Expression-level `match` arm (`pat => expr`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchArmExpr {
+    pub pattern: MatchPattern,
+    pub body: RustExpr,
+    pub span: SourceSpan,
+}
+
+/// Statement-level `match` arm (`pat => { stmts }` or `pat => stmt`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchArmStmt {
+    pub pattern: MatchPattern,
+    pub body: Vec<RustStmt>,
+    pub span: SourceSpan,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustFn {
     pub source_lang: SourceLang,
+    pub structs: Vec<RustStructDef>,
     pub pre_directives: Vec<RustPreDirective>,
     pub contracts: ContractAnnotations,
     /// Strictly erased untrusted solver hints (`// @cut`, `// @model`); NEVER emitted to `.nssa`.
@@ -666,6 +742,21 @@ pub enum RustExpr {
         else_expr: Box<RustExpr>,
         span: SourceSpan,
     },
+    StructLit {
+        struct_name: String,
+        fields: Vec<(String, RustExpr, SourceSpan)>,
+        span: SourceSpan,
+    },
+    FieldAccess {
+        base: Box<RustExpr>,
+        field: String,
+        span: SourceSpan,
+    },
+    MatchExpr {
+        scrutinee: Box<RustExpr>,
+        arms: Vec<MatchArmExpr>,
+        span: SourceSpan,
+    },
 }
 
 impl RustExpr {
@@ -710,6 +801,21 @@ impl RustExpr {
                 name: _,
                 args: _,
                 span,
+            }
+            | Self::StructLit {
+                struct_name: _,
+                fields: _,
+                span,
+            }
+            | Self::FieldAccess {
+                base: _,
+                field: _,
+                span,
+            }
+            | Self::MatchExpr {
+                scrutinee: _,
+                arms: _,
+                span,
             } => *span,
         }
     }
@@ -724,12 +830,25 @@ pub enum RustStmt {
     Let {
         name: String,
         mutable: bool,
-        ty: Option<RustType>,
+        ty: Option<VarType>,
         init: RustExpr,
+        span: SourceSpan,
+    },
+    LetUninit {
+        name: String,
+        mutable: bool,
+        ty: VarType,
         span: SourceSpan,
     },
     Assign {
         name: String,
+        op: AssignOp,
+        value: RustExpr,
+        span: SourceSpan,
+    },
+    FieldAssign {
+        base: String,
+        field: String,
         op: AssignOp,
         value: RustExpr,
         span: SourceSpan,
@@ -751,12 +870,20 @@ pub enum RustStmt {
         else_body: Vec<RustStmt>,
         span: SourceSpan,
     },
+    Match {
+        scrutinee: RustExpr,
+        arms: Vec<MatchArmStmt>,
+        span: SourceSpan,
+    },
     ForRange {
         iter: String,
         iter_ty: Option<RustType>,
         end: RustExpr,
+        end_source: String,
+        invariants: Vec<ContractClause>,
         body: Vec<RustStmt>,
         span: SourceSpan,
+        end_line: usize,
     },
     Break {
         span: SourceSpan,
@@ -781,8 +908,21 @@ impl RustStmt {
                 init: _,
                 span,
             }
+            | Self::LetUninit {
+                name: _,
+                mutable: _,
+                ty: _,
+                span,
+            }
             | Self::Assign {
                 name: _,
+                op: _,
+                value: _,
+                span,
+            }
+            | Self::FieldAssign {
+                base: _,
+                field: _,
                 op: _,
                 value: _,
                 span,
@@ -804,12 +944,20 @@ impl RustStmt {
                 else_body: _,
                 span,
             }
+            | Self::Match {
+                scrutinee: _,
+                arms: _,
+                span,
+            }
             | Self::ForRange {
                 iter: _,
                 iter_ty: _,
                 end: _,
+                end_source: _,
+                invariants: _,
                 body: _,
                 span,
+                end_line: _,
             }
             | Self::Break { span }
             | Self::BreakIf { cond: _, span }
@@ -833,6 +981,8 @@ pub struct TranspileOutput {
     pub dialect: LoweringDialect,
     pub metadata: AuthoringMetadata,
     pub precheck_vectors_run: usize,
+    /// Number of `for i in 0..len` checked slice bounds hoisted out of loops into pre-wrap checks.
+    pub hoisted_bounds_count: usize,
 }
 
 impl TranspileOutput {
