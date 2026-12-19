@@ -38,6 +38,8 @@ pub mod fabric_runner;
 pub mod io;
 #[cfg(feature = "posix-host")]
 pub mod mcp_eval_server;
+#[cfg(feature = "posix-host")]
+pub mod microvm_bench;
 pub mod ports;
 pub mod rpc;
 pub mod store_linked_port;

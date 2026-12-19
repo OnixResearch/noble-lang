@@ -14,6 +14,7 @@
 //! independently verified by trusted `noble-pcc` + pure Lean 4.35 + `nanoda_bin`.
 
 pub mod aarch64_lower;
+pub mod aarch64_superopt;
 pub mod aarch64_typed;
 pub mod avx2_emit;
 pub mod bp_o1_dispatch;
