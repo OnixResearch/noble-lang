@@ -40,6 +40,8 @@ fn print_usage() {
            verify-npkg            Static/live zero-unsafe verification of single-file .npkg container\n\
            verify-option-b-export Check a statement; --nonvacuous-theorem NAME with --live-replay,\n\
                                   --ssa, --prog-def and --entry-pre-def certifies StoreWorld and emits a receipt\n\
+           export-option-b-ssa    Elaborate untrusted StoreWorld Lean 4.35 in bwrap/seccomp sandbox,\n\
+                                  verify against consumer-derived .nssa AST, and write .ndjson (admitted: false)\n\
            certify-native-refine  Verify @pre/@post/@inv NSSA + NobleNativeRefine + NobleRegionBridge\n\
                                   Option B export via #![no_std] NoStdLeanKernel and emit a receipt\n\
            show-export            Read-only ASCII-escaped audit view (--show <ROOT> [--hashes])\n\
@@ -220,6 +222,71 @@ fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> 
     Ok(())
 }
 
+fn run_export_option_b_ssa(rest: &[String]) -> Result<(), WitnessCheckError> {
+    check_flag_allowlist(
+        rest,
+        "export-option-b-ssa",
+        &[
+            "--ssa", "--lean", "--module", "--artifact-bin", "--spec-id", "--contract-id",
+            "--abi-id", "--max-stack-bytes", "--target-theorem", "--artifact-def", "--prog-def",
+            "--entry-pre-def", "--nonvacuous-theorem", "--proof-dir", "--out-ndjson",
+            "--base-cache-dir", "--lean-bin", "--timeout-ms",
+        ],
+        &["--artifact-chunked"],
+    )?;
+    let ssa_source = read_text(&req_arg(rest, "--ssa", "export-option-b-ssa")?, "ssa")?;
+    let untrusted_lean_source = read_text(&req_arg(rest, "--lean", "export-option-b-ssa")?, "lean")?;
+    let module_name = req_arg(rest, "--module", "export-option-b-ssa")?;
+    let artifact_bytes = read_bytes(&req_arg(rest, "--artifact-bin", "export-option-b-ssa")?, "artifact-bin")?;
+    let spec_id_hex = req_arg(rest, "--spec-id", "export-option-b-ssa")?;
+    let contract_id_hex = req_arg(rest, "--contract-id", "export-option-b-ssa")?;
+    let abi_id_hex = req_arg(rest, "--abi-id", "export-option-b-ssa")?;
+    let max_stack_bytes = parse_opt_u64_checked(rest, "--max-stack-bytes")
+        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
+        .ok_or_else(|| WitnessCheckError::new("E_USAGE", "export-option-b-ssa requires --max-stack-bytes <U64>"))?;
+    let target_theorem = req_arg(rest, "--target-theorem", "export-option-b-ssa")?;
+    let artifact_def_name = req_arg(rest, "--artifact-def", "export-option-b-ssa")?;
+    let prog_def_name = req_arg(rest, "--prog-def", "export-option-b-ssa")?;
+    let entry_pre_def_name = req_arg(rest, "--entry-pre-def", "export-option-b-ssa")?;
+    let nonvacuous_theorem_name = req_arg(rest, "--nonvacuous-theorem", "export-option-b-ssa")?;
+    let proof_dir = PathBuf::from(req_arg(rest, "--proof-dir", "export-option-b-ssa")?);
+    let out_ndjson = PathBuf::from(req_arg(rest, "--out-ndjson", "export-option-b-ssa")?);
+    let base_cache_dir = opt_arg(rest, "--base-cache-dir")?.map(PathBuf::from);
+    let tc_env = capture_toolchain_env();
+    let lean_bin = opt_arg(rest, "--lean-bin")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_default_lean_bin(&tc_env));
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
+    let summary = noble_witness_check::option_b::export_store_world_option_b_ssa(
+        &noble_witness_check::option_b::OptionBExportSsaRequest {
+            ssa_source: &ssa_source,
+            untrusted_lean_source: &untrusted_lean_source,
+            module_name: &module_name,
+            artifact_bytes: &artifact_bytes,
+            artifact_chunked,
+            spec_id_hex: &spec_id_hex,
+            contract_id_hex: &contract_id_hex,
+            abi_id_hex: &abi_id_hex,
+            max_stack_bytes,
+            target_theorem: &target_theorem,
+            artifact_def_name: &artifact_def_name,
+            prog_def_name: &prog_def_name,
+            entry_pre_def_name: &entry_pre_def_name,
+            nonvacuous_theorem_name: &nonvacuous_theorem_name,
+            proof_dir: &proof_dir,
+            out_ndjson: &out_ndjson,
+            base_cache_dir: base_cache_dir.as_deref(),
+            lean_bin: &lean_bin,
+            timeout_ms,
+        },
+    )?;
+    emit_ok(&summary);
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -241,6 +308,7 @@ fn main() {
         "verify-package-so" => handle_result(run_verify_package_so_cli(rest).map(|v| emit_ok(&v))),
         "verify-npkg" => handle_result(run_verify_npkg_cli_with_env(rest, &capture_toolchain_env()).map(|v| emit_ok(&v))),
         "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
+        "export-option-b-ssa" => handle_result(run_export_option_b_ssa(rest)),
         "certify-native-refine" => handle_result(run_certify_native_refine_cli(rest).map(|v| emit_ok(&v))),
         "show-export" => handle_show_result(run_show_export_cli(rest)),
         "--show" => handle_show_result(run_show_export_cli(&args[1..])),

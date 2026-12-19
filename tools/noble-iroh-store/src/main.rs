@@ -1187,9 +1187,11 @@ fn cmd_mantle_put_chunked(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("invalid --chunk-bytes: {e}"))?,
         None => DEFAULT_CASTORE_CHUNK_BYTES,
     };
+    let max_payload = usize::try_from(noble_iroh_store::mantle_compat::MAX_CASTORE_PAYLOAD_BYTES)
+        .unwrap_or(usize::MAX);
     let bytes = noble_iroh_store::fs_slot::read_regular_file_nofollow(
         &input_path,
-        noble_iroh_store::core::MAX_BUNDLE_BYTES,
+        max_payload,
     )
     .map_err(|e| noble_iroh_store::local_disk::map_read_err(&input_path, e).to_string())?;
     let expected = noble_iroh_store::core::Blake3Hex32::of_bytes(&bytes);

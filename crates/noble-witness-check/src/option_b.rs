@@ -26,9 +26,11 @@ use serde::Serialize;
 use crate::{CertifiedExecutionBound, decode_strict_hex_32, werr, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE, OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE};
 
 mod certification;
+mod export;
 mod release_bundle;
 mod witness; pub mod wasm_t2;
 pub use certification::{certify_npkg_store_world, certify_store_world_export, CertifiedStoreWorldSymbols, StoreWorldSymbolRequest};
+pub use export::{export_store_world_option_b_ssa, OptionBExportSsaRequest, OptionBExportSsaSummary};
 pub use release_bundle::{certify_npkg_store_world_release_bundle, certify_release_bundle_slices, CertifiedReleaseBundle, CertifiedReleaseSlice, ClaimEvidenceTier, ReleaseBundleSymbolRequest, ReleaseSymbolSliceSpec, SymbolSliceEvidence, SymbolSliceKey, E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN, E_RELEASE_MISSING_SPEC_VERIFIED, E_RELEASE_NON_UNIVERSAL_EVIDENCE, RELEASE_BUNDLE_ADMISSION_DOMAIN, RELEASE_BUNDLE_ADMISSION_SCHEMA};
 pub use witness::certify_option_b_export_witness;
 

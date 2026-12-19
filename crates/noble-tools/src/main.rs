@@ -26,6 +26,7 @@ fn print_usage() {
            mcp-server       [--self-test]\n\
            crypto-so        [build --out-dir <DIR> ... | verify-and-smoke ... | iroh-hotswap ... | inspect-chunks]\n\
            release-bundle   [--stage-dir <DIR> --witness-bin <BIN> --pack-bin <BIN> ... | --blake3-file <FILE>]\n\
+           option-b-sketch  <render-sw-lean|sign-dev-manifest> [args...]\n\
            view             <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
            workflow         <build|verify|pack|run|inspect|view> [args...]"
     );
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         "mcp-server" => noble_tools::mcp_server::run_cli(&root, &args[1..]),
         "crypto-so" => noble_tools::crypto_so::run_cli(&root, &args[1..]),
         "release-bundle" => noble_tools::release_bundle::run_cli(&root, &args[1..]),
+        "option-b-sketch" => noble_tools::option_b_sketch::run_cli(&args[1..]),
         "view" => noble_tools::view::run_view_cli(&args[1..]).map_err(|e| e.to_string()),
         "workflow" => noble_tools::workflow_cli::run_cli(&args[1..]),
         "--help" | "-h" | "help" => {

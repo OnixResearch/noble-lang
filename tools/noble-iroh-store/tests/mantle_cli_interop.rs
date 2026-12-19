@@ -776,3 +776,63 @@ fn cli_mantle_admit_cross_restart_incumbent_preference_and_bridge_export_verify(
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mantle_put_and_get_chunked_accepts_large_option_b_ndjson_above_4mib() {
+    let root = fresh_temp_dir("large-optb-ndjson");
+    let store_dir = root.join("store");
+    let large_in = root.join("large_proof.ndjson");
+    let large_out = root.join("large_proof_roundtrip.ndjson");
+
+    // 5 MiB (> MAX_BUNDLE_BYTES = 4 MiB, <= MAX_CASTORE_PAYLOAD_BYTES = 64 MiB) newline-aligned payload
+    let mut payload = Vec::with_capacity(5 * 1024 * 1024 + 1024);
+    for idx in 0..85_000u32 {
+        payload.extend_from_slice(
+            format!("{{\"ie\":{idx},\"const\":\"X86_64StoreWorldSem.decl_{idx:06}\"}}\n").as_bytes(),
+        );
+    }
+    assert!(payload.len() > 4 * 1024 * 1024);
+    fs::write(&large_in, &payload).expect("write 5 MiB ndjson");
+
+    let put = Command::new(bin_path())
+        .args([
+            "mantle-put-chunked",
+            "--state-dir",
+            store_dir.to_str().unwrap(),
+            "--backend",
+            "snix",
+            "--input",
+            large_in.to_str().unwrap(),
+            "--chunk-bytes",
+            "131072",
+        ])
+        .output()
+        .expect("run mantle-put-chunked on 5 MiB payload");
+    assert!(
+        put.status.success(),
+        "mantle-put-chunked must accept payloads up to MAX_CASTORE_PAYLOAD_BYTES: stderr={}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+    let put_json: serde_json::Value = serde_json::from_slice(&put.stdout).unwrap();
+    let digest = put_json["full_blob_blake3"].as_str().unwrap();
+
+    let get = Command::new(bin_path())
+        .args([
+            "mantle-get-chunked",
+            "--state-dir",
+            store_dir.to_str().unwrap(),
+            "--backend",
+            "snix",
+            "--blake3",
+            digest,
+            "--out",
+            large_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mantle-get-chunked on 5 MiB payload");
+    assert!(get.status.success(), "stderr={}", String::from_utf8_lossy(&get.stderr));
+    let fetched = fs::read(&large_out).expect("read roundtrip 5 MiB payload");
+    assert_eq!(fetched, payload);
+
+    let _ = fs::remove_dir_all(&root);
+}
