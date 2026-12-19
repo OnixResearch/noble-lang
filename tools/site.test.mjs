@@ -147,6 +147,8 @@ describe('noble-lang.org WASM Studio static site build', () => {
         '/studio.html',
         '/explorer/',
         '/explorer/index.html',
+        '/arena/',
+        '/arena/index.html',
         '/studio.mjs',
         '/blake3.mjs',
         '/noble-kernels.wasm',
@@ -655,6 +657,193 @@ fn bad_multi(%n: i64) -> i64 {
       const truncReport = inspectContainerBytes('short.npkg', new Uint8Array([0x4e, 0x50, 0x4b]));
       expect(truncReport.kind).toBe('invalid');
       expect(truncReport.verdictClass).toBe('err');
+    } finally {
+      if (server) server.stop(true);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('Noble Arena (/arena/index.html) passes static HTTP, zero-XSS, CSP, ?api= guard, verbatim Lean bytes, and live BLAKE3 verification gates', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noble-arena-test-'));
+    let server = null;
+    try {
+      const outDir = path.join(tmpDir, 'site-dist');
+      buildSite({ root: ROOT, outDir, revision: 'arena-test' });
+
+      // 1. sitemap.txt and index.html link cleanly to /arena/
+      const sitemap = readFileSync(path.join(outDir, 'sitemap.txt'), 'utf8');
+      expect(sitemap).toContain(`${ORIGIN}/arena/`);
+      const indexHtml = readFileSync(path.join(outDir, 'index.html'), 'utf8');
+      expect(indexHtml).toContain('./arena/index.html');
+
+      // 2. Zero unsafe XSS sinks, zero forbidden leaks, zero external CSP-violating asset URLs
+      const arenaHtml = readFileSync(path.join(outDir, 'arena/index.html'), 'utf8');
+      for (const sink of [
+        'innerHTML',
+        'outerHTML',
+        'insertAdjacentHTML',
+        'document.write',
+        'eval(',
+        'new Function',
+        'javascript:',
+      ]) {
+        expect(arenaHtml).not.toContain(sink);
+      }
+
+      const nixStorePrefix = ['/nix', '/store/'].join('');
+      expect(arenaHtml).not.toContain(nixStorePrefix);
+      const forbiddenLeakNeedles = [
+        ['britton', 'r'].join(''),
+        ['aspen', '3'].join(''),
+        ['aspen', '1'].join(''),
+        ['spark', '-'].join(''),
+        ['britton', '-desktop'].join(''),
+        ['172.16', '.2.'].join(''),
+      ];
+      for (const forbidden of forbiddenLeakNeedles) {
+        expect(arenaHtml).not.toContain(forbidden);
+      }
+
+      // CSP compliance: zero external fonts/CDNs/scripts/stylesheets/images
+      expect(arenaHtml).not.toMatch(/<(?:script|link|img|iframe)[^>]+(?:src|href)\s*=\s*["']https?:\/\//i);
+      expect(arenaHtml).not.toMatch(/@import\s+url\s*\(/i);
+
+      // 3. Valid inline module syntax & strict import closure (ONLY ../blake3.mjs)
+      const scriptMatch = arenaHtml.match(/<script\s+type="module">([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const transpiler = new Bun.Transpiler({ loader: 'js' });
+      const scan = transpiler.scan(scriptMatch[1]);
+      const importedPaths = scan.imports.map((i) => i.path).sort();
+      expect(importedPaths).toEqual(['../blake3.mjs']);
+
+      const specs = extractStaticModuleSpecifiers(arenaHtml);
+      expect(specs).toEqual(['../blake3.mjs']);
+      const resolvedBlake3 = new URL('../blake3.mjs', `${ORIGIN}/arena/index.html`);
+      expect(resolvedBlake3.origin).toBe(ORIGIN);
+      expect(existsSync(path.join(outDir, resolvedBlake3.pathname.replace(/^\/+/, '')))).toBe(true);
+
+      // Honest mode labels & API contract markers
+      expect(arenaHtml).toContain('LIVE ZEN 5 RING-0');
+      expect(arenaHtml).toContain('BROWSER INTERACTIVE VERIFIER');
+      expect(arenaHtml).toContain('ADMITTED: FALSE');
+      expect(arenaHtml).toContain('INSTRUCTIONS EXECUTED:');
+      expect(arenaHtml).toContain('noble-arena-state/v1');
+      expect(arenaHtml).toContain('/api/state');
+      expect(arenaHtml).toContain('/api/events');
+      expect(arenaHtml).toContain('/api/sql');
+      expect(arenaHtml).toContain('/api/db/download');
+      expect(arenaHtml).toContain('/api/attack/preset');
+      expect(arenaHtml).toContain('/api/attack/flip-byte');
+      expect(arenaHtml).toContain('/api/hotswap');
+      expect(arenaHtml).toContain('/api/teleport');
+      expect(arenaHtml).toContain('/api/autopilot');
+
+      // 4. Bit-exact verbatim x86-64 bytes vs NobleSqliteBehavioralRefineProof.lean (86 / 150 / 163 B) + live BLAKE3
+      const leanSource = readFileSync(
+        path.join(ROOT, 'verification', 'gpu-lower', 'proofs', 'NobleSqliteBehavioralRefineProof.lean'),
+        'utf8',
+      );
+      const extractLeanBytes = (prefix, segCount) => {
+        const out = [];
+        for (let i = 0; i < segCount; i++) {
+          const re = new RegExp(`def ${prefix}_seg${i} : List UInt8 := \\[([\\s\\S]*?)\\]`);
+          const m = leanSource.match(re);
+          expect(m).not.toBeNull();
+          for (const h of m[1].match(/0x[0-9A-Fa-f]{2}/g) || []) {
+            out.push(parseInt(h, 16));
+          }
+        }
+        return new Uint8Array(out);
+      };
+
+      const expectedLeanKernels = new Map([
+        ['sql_btree_bsearch_x86', { len: 86, bytes: extractLeanBytes('sqlBtreeBsearchX86Bytes', 2) }],
+        ['sql_wal_checksum_x86', { len: 150, bytes: extractLeanBytes('sqlWalChecksumX86Bytes', 3) }],
+        ['sql_varint_batch_x86', { len: 163, bytes: extractLeanBytes('sqlVarintBatchX86Bytes', 3) }],
+      ]);
+
+      const kernelsStart = scriptMatch[1].indexOf('const VERBATIM_KERNELS = [');
+      const kernelsEnd = scriptMatch[1].indexOf('const PINNED_SPEC_ID =');
+      expect(kernelsStart).toBeGreaterThan(0);
+      expect(kernelsEnd).toBeGreaterThan(kernelsStart);
+      const embeddedKernels = new Function(
+        'blake3Hex',
+        `${scriptMatch[1].slice(kernelsStart, kernelsEnd)}\nreturn VERBATIM_KERNELS;`,
+      )(blake3Hex);
+
+      expect(embeddedKernels.length).toBe(3);
+      for (const ek of embeddedKernels) {
+        const expected = expectedLeanKernels.get(ek.id);
+        expect(expected).toBeDefined();
+        expect(ek.bytes.length).toBe(expected.len);
+        expect(Array.from(ek.bytes)).toEqual(Array.from(expected.bytes));
+        expect(ek.pinnedBlake3).toBe(blake3Hex(expected.bytes));
+
+        // 1-byte mutation MUST diverge under BLAKE3
+        const mutated = new Uint8Array(ek.bytes);
+        mutated[ek.defaultMutOffset] = ek.defaultMutByte;
+        expect(mutated[ek.defaultMutOffset]).not.toBe(ek.bytes[ek.defaultMutOffset]);
+        expect(blake3Hex(mutated)).not.toBe(ek.pinnedBlake3);
+      }
+
+      // 5. Strict ?api= URL validation guard (reject SSRF / untrusted origins / bad schemes)
+      const guardStart = scriptMatch[1].indexOf('function resolveValidatedApiBase(');
+      const guardEnd = scriptMatch[1].indexOf('// 3. SAFE DOM HELPERS');
+      expect(guardStart).toBeGreaterThan(0);
+      expect(guardEnd).toBeGreaterThan(guardStart);
+      const resolveValidatedApiBase = new Function(
+        `${scriptMatch[1].slice(guardStart, guardEnd)}\nreturn resolveValidatedApiBase;`,
+      )();
+
+      expect(resolveValidatedApiBase('', ORIGIN).ok).toBe(true);
+      expect(resolveValidatedApiBase('', ORIGIN).base).toBe('');
+      expect(resolveValidatedApiBase('?api=http://127.0.0.1:8787', ORIGIN)).toMatchObject({
+        ok: true,
+        base: 'http://127.0.0.1:8787',
+      });
+      expect(resolveValidatedApiBase('?api=http://localhost:8787', ORIGIN)).toMatchObject({
+        ok: true,
+        base: 'http://localhost:8787',
+      });
+      expect(resolveValidatedApiBase(`?api=${ORIGIN}`, ORIGIN)).toMatchObject({
+        ok: true,
+        base: ORIGIN,
+      });
+      for (const badApi of [
+        '?api=https://evil.example',
+        '?api=http://127.0.0.1.evil.com:8787',
+        '?api=http://127.0.0.1',
+        '?api=https://127.0.0.1:8787',
+        '?api=http://user:pass@127.0.0.1:8787',
+        '?api=file:///etc/passwd',
+        '?api=ftp://127.0.0.1:21',
+      ]) {
+        const res = resolveValidatedApiBase(badApi, ORIGIN);
+        expect(res.ok).toBe(false);
+        expect(res.base).toBe('');
+      }
+
+      // 6. Live static HTTP verification of /arena/ and /arena/index.html
+      server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(req) {
+          let pathname = new URL(req.url).pathname;
+          if (pathname.endsWith('/')) pathname += 'index.html';
+          const filePath = path.join(outDir, pathname.replace(/^\/+/, ''));
+          if (!existsSync(filePath)) return new Response('Not Found', { status: 404 });
+          return new Response(readFileSync(filePath), { status: 200 });
+        },
+      });
+      const base = `http://127.0.0.1:${server.port}`;
+
+      for (const ep of ['/arena/', '/arena/index.html']) {
+        const res = await fetch(`${base}${ep}`);
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain('NOBLE ARENA');
+        expect(html).toContain('../blake3.mjs');
+      }
     } finally {
       if (server) server.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });

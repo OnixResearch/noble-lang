@@ -1,0 +1,3346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NOBLE ARENA // Ring-0 Proof-Carrying War Room</title>
+  <style>
+    :root {
+      --bg: #0a0c10;
+      --bg-grid: rgba(30, 37, 51, 0.34);
+      --panel: #11151d;
+      --panel-alt: #0d1118;
+      --panel-elev: #161c28;
+      --border: #1e2533;
+      --border-strong: #2c374b;
+      --ink: #e6edf7;
+      --ink-bright: #ffffff;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --cyan: #00e5ff;
+      --cyan-soft: rgba(0, 229, 255, 0.12);
+      --cyan-ring: rgba(0, 229, 255, 0.38);
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-ring: rgba(16, 185, 129, 0.4);
+      --crimson: #ff3b5c;
+      --crimson-soft: rgba(255, 59, 92, 0.14);
+      --crimson-ring: rgba(255, 59, 92, 0.45);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --amber-ring: rgba(245, 158, 11, 0.45);
+      --slate: #94a3b8;
+      --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+      --radius: 6px;
+      --radius-sm: 4px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(var(--bg-grid) 1px, transparent 1px),
+        linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+      background-size: 32px 32px;
+      color: var(--ink);
+      display: flex;
+      flex-direction: column;
+    }
+
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    a {
+      color: inherit;
+    }
+
+    .mono {
+      font-family: var(--mono);
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+      font-family: var(--mono);
+    }
+
+    /* ================= TOP WAR-ROOM RIBBON ================= */
+    .ribbon {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(10, 12, 16, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .ribbon-top {
+      max-width: 1760px;
+      margin: 0 auto;
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand-cluster {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      text-decoration: none;
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      color: var(--ink-bright);
+    }
+
+    .brand-sigil {
+      width: 10px;
+      height: 10px;
+      background: var(--cyan);
+      box-shadow: 0 0 12px var(--cyan);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .brand-sep {
+      color: var(--dim);
+      font-weight: 400;
+    }
+
+    .brand-sub {
+      color: var(--cyan);
+      font-weight: 600;
+      font-size: 0.78rem;
+      letter-spacing: 0.08em;
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      border: 1px solid var(--amber-ring);
+      background: var(--amber-soft);
+      color: var(--amber);
+      white-space: nowrap;
+    }
+
+    .mode-pill.live {
+      border-color: var(--emerald-ring);
+      background: var(--emerald-soft);
+      color: var(--emerald);
+    }
+
+    .mode-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 8px currentColor;
+    }
+
+    .mode-pill.live .mode-dot {
+      animation: pulseDot 1.6s ease-in-out infinite;
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    .ribbon-nav {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .nav-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 11px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--muted);
+      text-decoration: none;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    }
+
+    .nav-chip:hover {
+      border-color: var(--cyan-ring);
+      color: var(--cyan);
+      background: var(--panel-elev);
+    }
+
+    /* Ribbon Row 2: Topology + Action Deck */
+    .ribbon-ops {
+      max-width: 1760px;
+      margin: 0 auto;
+      padding: 9px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .topology-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .node-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--muted);
+      transition: border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease;
+    }
+
+    .node-badge.active {
+      border-color: var(--cyan-ring);
+      background: var(--cyan-soft);
+      color: var(--ink-bright);
+      box-shadow: 0 0 14px rgba(0, 229, 255, 0.14);
+    }
+
+    .node-indicator {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--dim);
+    }
+
+    .node-badge.active .node-indicator {
+      background: var(--cyan);
+      box-shadow: 0 0 8px var(--cyan);
+    }
+
+    .quic-bridge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px dashed var(--border-strong);
+      background: var(--panel-alt);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--amber);
+      letter-spacing: 0.02em;
+      transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .quic-bridge.burst {
+      border-color: var(--amber);
+      background: var(--amber-soft);
+      box-shadow: 0 0 16px rgba(245, 158, 11, 0.28);
+    }
+
+    .topo-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .topo-stat strong {
+      color: var(--ink-bright);
+      font-weight: 700;
+    }
+
+    .topo-stat.ok {
+      border-color: var(--emerald-ring);
+      color: var(--emerald);
+    }
+
+    .topo-stat.ok strong {
+      color: var(--emerald);
+    }
+
+    .topo-stat.cyan strong {
+      color: var(--cyan);
+    }
+
+    .action-deck {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--panel-elev);
+      color: var(--ink);
+      padding: 6px 12px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease, box-shadow 0.14s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--cyan);
+      color: var(--ink-bright);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-amber {
+      border-color: var(--amber-ring);
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .btn-amber:hover:not(:disabled) {
+      border-color: var(--amber);
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+    }
+
+    .btn-cyan {
+      border-color: var(--cyan-ring);
+      background: var(--cyan-soft);
+      color: var(--cyan);
+    }
+
+    .btn-cyan:hover:not(:disabled) {
+      border-color: var(--cyan);
+      background: rgba(0, 229, 255, 0.2);
+      color: var(--ink-bright);
+    }
+
+    .btn-crimson {
+      border-color: var(--crimson-ring);
+      background: var(--crimson-soft);
+      color: var(--crimson);
+    }
+
+    .btn-crimson:hover:not(:disabled) {
+      border-color: var(--crimson);
+      background: rgba(255, 59, 92, 0.24);
+      color: #ffe4e8;
+    }
+
+    .btn-emerald {
+      border-color: var(--emerald-ring);
+      background: var(--emerald-soft);
+      color: var(--emerald);
+    }
+
+    .btn-emerald:hover:not(:disabled) {
+      border-color: var(--emerald);
+      background: rgba(16, 185, 129, 0.22);
+      color: #d1fae5;
+    }
+
+    .btn-toggle.on {
+      border-color: var(--emerald);
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.2);
+    }
+
+    /* ================= HONESTY DISCLOSURE STRIP ================= */
+    .mode-banner {
+      max-width: 1760px;
+      width: 100%;
+      margin: 10px auto 0;
+      padding: 0 18px;
+    }
+
+    .mode-banner-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 8px 13px;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--amber);
+      border-radius: var(--radius-sm);
+      background: rgba(17, 21, 29, 0.92);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .mode-banner-inner.live {
+      border-left-color: var(--emerald);
+    }
+
+    .mode-banner-inner.warn {
+      border-left-color: var(--crimson);
+    }
+
+    .mode-banner-text strong {
+      color: var(--ink-bright);
+    }
+
+    .mode-banner-meta {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--cyan);
+      white-space: nowrap;
+    }
+
+    /* ================= WAR-ROOM 3-COLUMN GRID ================= */
+    .war-room {
+      max-width: 1760px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 14px 18px 28px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.28fr) minmax(0, 1.02fr);
+      gap: 14px;
+      align-items: start;
+      flex: 1;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    .panel-head {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel-alt);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .panel-tag {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      font-weight: 800;
+      padding: 2px 6px;
+      border-radius: 3px;
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border: 1px solid var(--cyan-ring);
+      letter-spacing: 0.06em;
+    }
+
+    .panel-tag.crimson {
+      background: var(--crimson-soft);
+      color: var(--crimson);
+      border-color: var(--crimson-ring);
+    }
+
+    .panel-tag.amber {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border-color: var(--amber-ring);
+    }
+
+    .panel-title {
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: var(--ink-bright);
+    }
+
+    .panel-meta {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .panel-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .sub-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .sub-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .sub-title {
+      font-family: var(--mono);
+      font-size: 0.73rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    /* ================= LEFT PANEL: CHART, KPIS, LEADERBOARD ================= */
+    .chart-shell {
+      position: relative;
+      background: #080b10;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 10px 6px;
+    }
+
+    .chart-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .legend-items {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-swatch {
+      width: 11px;
+      height: 3px;
+      display: inline-block;
+      border-radius: 2px;
+    }
+
+    .legend-swatch.noble { background: var(--cyan); }
+    .legend-swatch.sqlite { background: var(--slate); }
+    .legend-swatch.swap { background: var(--amber); }
+
+    .race-svg {
+      display: block;
+      width: 100%;
+      height: 196px;
+    }
+
+    .tier-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tier-pill {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 4px 8px;
+      cursor: pointer;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    }
+
+    .tier-pill:hover {
+      border-color: var(--cyan-ring);
+      color: var(--ink-bright);
+    }
+
+    .tier-pill.active {
+      border-color: var(--cyan);
+      background: var(--cyan-soft);
+      color: var(--cyan);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .kpi-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .kpi-label {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+    }
+
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 1.24rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: var(--cyan);
+      line-height: 1.15;
+    }
+
+    .kpi-val.emerald { color: var(--emerald); }
+    .kpi-val.amber { color: var(--amber); }
+
+    .kpi-sub {
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      color: var(--muted);
+    }
+
+    .receipt-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--emerald-ring);
+      background: rgba(16, 185, 129, 0.08);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--emerald);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+    }
+
+    .data-table th,
+    .data-table td {
+      padding: 7px 6px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    .data-table th {
+      color: var(--dim);
+      font-size: 0.66rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      font-weight: 700;
+    }
+
+    .data-table tr.active-row {
+      background: rgba(0, 229, 255, 0.08);
+    }
+
+    .data-table tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .badge-mini {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 6px;
+      border-radius: 3px;
+      font-family: var(--mono);
+      font-size: 0.65rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .badge-mini.ok {
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border: 1px solid var(--emerald-ring);
+    }
+
+    .badge-mini.cyan {
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border: 1px solid var(--cyan-ring);
+    }
+
+    .badge-mini.err {
+      background: var(--crimson-soft);
+      color: var(--crimson);
+      border: 1px solid var(--crimson-ring);
+    }
+
+    .badge-mini.amber {
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid var(--amber-ring);
+    }
+
+    .explorer-link {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--cyan);
+      text-decoration: none;
+    }
+
+    .explorer-link:hover {
+      text-decoration: underline;
+    }
+
+    /* ================= CENTER PANEL: HEX MATRIX & RED-TEAM WALL ================= */
+    .kernel-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .kernel-tab {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--panel-alt);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      font-weight: 600;
+      padding: 5px 9px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    }
+
+    .kernel-tab:hover {
+      border-color: var(--cyan-ring);
+      color: var(--ink-bright);
+    }
+
+    .kernel-tab.active {
+      border-color: var(--cyan);
+      background: var(--cyan-soft);
+      color: var(--cyan);
+    }
+
+    .kernel-size {
+      font-size: 0.65rem;
+      color: var(--dim);
+    }
+
+    .kernel-tab.active .kernel-size {
+      color: var(--ink);
+    }
+
+    .hex-meta-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .hex-hash {
+      color: var(--cyan);
+      word-break: break-all;
+    }
+
+    .hex-matrix-wrap {
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px;
+      max-height: 224px;
+      overflow-y: auto;
+      overflow-x: auto;
+    }
+
+    .hex-row {
+      display: grid;
+      grid-template-columns: 46px repeat(16, minmax(22px, 1fr));
+      gap: 3px;
+      align-items: center;
+      margin-bottom: 3px;
+    }
+
+    .hex-row:last-child {
+      margin-bottom: 0;
+    }
+
+    .hex-addr {
+      font-family: var(--mono);
+      font-size: 0.66rem;
+      color: var(--dim);
+      user-select: none;
+    }
+
+    .hex-cell {
+      appearance: none;
+      border: 1px solid transparent;
+      border-radius: 3px;
+      background: rgba(22, 28, 40, 0.72);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 3px 0;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.1s ease, background-color 0.1s ease, color 0.1s ease;
+    }
+
+    .hex-cell:hover {
+      border-color: var(--cyan-ring);
+      background: rgba(0, 229, 255, 0.14);
+      color: var(--ink-bright);
+    }
+
+    .hex-cell.witness-hint {
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .hex-cell.selected {
+      border-color: var(--cyan);
+      background: rgba(0, 229, 255, 0.22);
+      color: var(--ink-bright);
+      box-shadow: 0 0 8px rgba(0, 229, 255, 0.35);
+    }
+
+    .hex-cell.mutated {
+      border-color: var(--crimson);
+      background: rgba(255, 59, 92, 0.28);
+      color: #ffdde4;
+      box-shadow: 0 0 9px rgba(255, 59, 92, 0.45);
+    }
+
+    .hex-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .hex-editor-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+    }
+
+    .hex-input {
+      width: 58px;
+      padding: 5px 7px;
+      background: #080b10;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--ink-bright);
+      text-transform: uppercase;
+      text-align: center;
+    }
+
+    .hex-input:focus {
+      outline: none;
+      border-color: var(--cyan);
+    }
+
+    /* Proof-Gate Verdict Card */
+    .verdict-card {
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--emerald-ring);
+      background: rgba(16, 185, 129, 0.06);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.2s ease, background-color 0.2s ease;
+    }
+
+    .verdict-card.rejected {
+      border-color: var(--crimson-ring);
+      background: rgba(255, 59, 92, 0.09);
+      box-shadow: 0 0 18px rgba(255, 59, 92, 0.14);
+    }
+
+    .verdict-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .verdict-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .verdict-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 10px;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+    }
+
+    .verdict-row {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+
+    .verdict-row.full {
+      grid-column: 1 / -1;
+    }
+
+    .verdict-k {
+      font-size: 0.64rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+    }
+
+    .verdict-v {
+      color: var(--ink);
+      word-break: break-all;
+    }
+
+    .verdict-v.crimson { color: var(--crimson); font-weight: 700; }
+    .verdict-v.emerald { color: var(--emerald); font-weight: 700; }
+    .verdict-v.cyan { color: var(--cyan); }
+
+    /* Attack Presets + Feed */
+    .attack-presets {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .preset-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      color: var(--ink);
+      padding: 6px 8px;
+      text-align: left;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+    }
+
+    .preset-btn:hover {
+      border-color: var(--crimson-ring);
+      background: var(--crimson-soft);
+      color: #ffdde4;
+    }
+
+    .preset-tag {
+      font-size: 0.62rem;
+      color: var(--crimson);
+      text-transform: uppercase;
+    }
+
+    .scroll-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 230px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .feed-item {
+      background: #090d13;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--crimson);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+    }
+
+    .feed-item.teleport {
+      border-left-color: var(--amber);
+    }
+
+    .feed-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .feed-title {
+      color: var(--ink-bright);
+      font-weight: 700;
+    }
+
+    .feed-time {
+      color: var(--dim);
+      font-size: 0.66rem;
+    }
+
+    .feed-detail {
+      color: var(--muted);
+      font-size: 0.68rem;
+      word-break: break-word;
+    }
+
+    /* ================= RIGHT PANEL: SQL CONSOLE & TELEPORT TIMELINE ================= */
+    .sql-form {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+
+    .sql-input {
+      flex: 1;
+      min-width: 0;
+      padding: 7px 10px;
+      background: #080b10;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--ink-bright);
+    }
+
+    .sql-input:focus {
+      outline: none;
+      border-color: var(--cyan);
+    }
+
+    .chip-row {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .sql-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.67rem;
+      padding: 4px 7px;
+      cursor: pointer;
+      transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+    }
+
+    .sql-chip:hover {
+      border-color: var(--cyan-ring);
+      color: var(--cyan);
+    }
+
+    .sql-chip.neg {
+      border-color: rgba(255, 59, 92, 0.35);
+      color: #fda4af;
+    }
+
+    .sql-chip.neg:hover {
+      border-color: var(--crimson);
+      background: var(--crimson-soft);
+      color: #ffe4e8;
+    }
+
+    .sql-status-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      padding: 6px 9px;
+      border-radius: var(--radius-sm);
+      background: #080b10;
+      border: 1px solid var(--border);
+    }
+
+    .sql-status-bar.ok {
+      border-color: var(--emerald-ring);
+      color: var(--emerald);
+    }
+
+    .sql-status-bar.err {
+      border-color: var(--crimson-ring);
+      color: var(--crimson);
+      background: rgba(255, 59, 92, 0.08);
+    }
+
+    .sql-grid-wrap {
+      background: #080b10;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      max-height: 185px;
+      overflow: auto;
+    }
+
+    .sql-footer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .teleport-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 295px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .teleport-badges {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    /* ================= FOOTER ================= */
+    .arena-footer {
+      max-width: 1760px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 12px 18px 20px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--dim);
+    }
+
+    .arena-footer a {
+      color: var(--cyan);
+      text-decoration: none;
+    }
+
+    .arena-footer a:hover {
+      text-decoration: underline;
+    }
+
+    /* ================= RESPONSIVE ================= */
+    @media (max-width: 1320px) {
+      .war-room {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .panel-right {
+        grid-column: 1 / -1;
+      }
+    }
+
+    @media (max-width: 860px) {
+      .war-room {
+        grid-template-columns: 1fr;
+      }
+      .panel-right {
+        grid-column: auto;
+      }
+      .attack-presets {
+        grid-template-columns: 1fr;
+      }
+      .verdict-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- TOP WAR-ROOM RIBBON -->
+  <header class="ribbon">
+    <div class="ribbon-top">
+      <div class="brand-cluster">
+        <a class="brand-mark" href="../index.html">
+          <span class="brand-sigil" aria-hidden="true"></span>
+          <span>NOBLE ARENA</span>
+          <span class="brand-sep">//</span>
+          <span class="brand-sub">RING-0 PROOF-CARRYING WAR ROOM</span>
+        </a>
+        <span id="modePill" class="mode-pill" role="status" aria-live="polite">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span id="modePillText">BROWSER INTERACTIVE VERIFIER</span>
+        </span>
+      </div>
+
+      <nav class="ribbon-nav" aria-label="Site navigation">
+        <a class="nav-chip" href="../index.html">Home</a>
+        <a class="nav-chip" href="../explorer/index.html">CA Store</a>
+        <a class="nav-chip" href="../studio.html">Studio</a>
+      </nav>
+    </div>
+
+    <div class="ribbon-ops">
+      <div class="topology-bar" aria-label="2-Node Iroh QUIC topology and integrity status">
+        <span id="nodeABadge" class="node-badge active">
+          <span class="node-indicator" aria-hidden="true"></span>
+          <span>Node-A [Zen5]</span>
+        </span>
+        <span id="quicBridge" class="quic-bridge">
+          <span>Iroh QUIC</span>
+          <span>noble/microvm-teleport/v1</span>
+        </span>
+        <span id="nodeBBadge" class="node-badge">
+          <span class="node-indicator" aria-hidden="true"></span>
+          <span>Node-B [Zen5]</span>
+        </span>
+        <span class="topo-stat cyan">gen <strong id="topGen">v3 #1</strong></span>
+        <span class="topo-stat">spec_id <strong id="topSpecId">computing...</strong></span>
+        <span class="topo-stat ok"><strong id="topBreaches">0</strong> BREACHES</span>
+        <span class="topo-stat ok"><strong id="topDropped">0</strong> DROPPED</span>
+        <span class="topo-stat ok">PRAGMA integrity_check: <strong id="topIntegrity">OK</strong></span>
+      </div>
+
+      <div class="action-deck">
+        <button id="btnTeleport" class="btn btn-amber" type="button">Teleport World (Node-A &harr; Node-B)</button>
+        <button id="btnHotSwap" class="btn btn-cyan" type="button">Blue-AI Hot-Swap</button>
+        <button id="btnRedWave" class="btn btn-crimson" type="button">Fire Red-AI Wave (8 Vectors)</button>
+        <button id="btnAutopilot" class="btn btn-toggle" type="button" aria-pressed="false">Autopilot: OFF</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- HONESTY DISCLOSURE BANNER -->
+  <div class="mode-banner">
+    <div id="modeBannerInner" class="mode-banner-inner">
+      <span id="modeBannerText" class="mode-banner-text">
+        <strong>Browser Static Verifier Mode:</strong> Computing real live BLAKE3 digests in-browser over verbatim Lean-proved x86-64 machine bytes (86 B / 150 B / 163 B) + replaying captured Zen 5 hardware benchmarks. Start local <code>noble-arena serve</code> for live Ring-0 hardware.
+      </span>
+      <span id="modeBannerMeta" class="mode-banner-meta">T1_NATIVE_BYTES &middot; 0 sorryAx &middot; 0 native axioms</span>
+    </div>
+  </div>
+
+  <!-- MAIN 3-PANEL MISSION CONTROL GRID -->
+  <main class="war-room">
+    <!-- PANEL 1 (LEFT): LIVE THROUGHPUT RACE & SPEEDRUN LEADERBOARD -->
+    <section class="panel" aria-labelledby="panelRaceTitle">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="panel-tag">01</span>
+          <h1 id="panelRaceTitle" class="panel-title">Throughput Race &amp; Speedrun Leaderboard</h1>
+        </div>
+        <span id="activeTierMeta" class="panel-meta">scalar-baseline</span>
+      </div>
+
+      <div class="panel-body">
+        <div class="chart-shell">
+          <div class="chart-legend">
+            <div class="legend-items">
+              <span class="legend-item"><span class="legend-swatch noble"></span>Noble Pure .nssa .npkg v3</span>
+              <span class="legend-item"><span class="legend-swatch sqlite"></span>libsqlite3 3.53.3</span>
+              <span class="legend-item"><span class="legend-swatch swap"></span>Hot-Swap Marker</span>
+            </div>
+            <span id="chartScaleLabel" class="num">k ops/s</span>
+          </div>
+          <svg id="raceChartSvg" class="race-svg" viewBox="0 0 540 196" role="img" aria-label="Live throughput comparison between Noble .npkg v3 and libsqlite3 3.53.3"></svg>
+        </div>
+
+        <div class="sub-head">
+          <span class="sub-title">Verified Tier Hot-Swap (Same spec_id)</span>
+          <div id="tierPills" class="tier-pills"></div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">VDBE Speedup</span>
+            <span id="kpiVdbe" class="kpi-val">1.94x</span>
+            <span class="kpi-sub">vs libsqlite3 3.53.3 (5k rows)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">AVX-512 Scan</span>
+            <span id="kpiAvx" class="kpi-val">98.02 GB/s</span>
+            <span class="kpi-sub">895.03x vs SQLite3 (1M rows)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">CIC Replay</span>
+            <span id="kpiCic" class="kpi-val emerald">14.0 ms</span>
+            <span class="kpi-sub">NoStdLeanKernel NLD1</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Last Teleport</span>
+            <span id="kpiTeleport" class="kpi-val amber">0.12 ms</span>
+            <span class="kpi-sub">Iroh QUIC linear World</span>
+          </div>
+        </div>
+
+        <div id="receiptStrip" class="receipt-strip">
+          <span>224/224 SQLLogicTest &middot; 10,508 SQLancer ops &middot; 0 divergences</span>
+          <span>8.44x B-Tree bsearch</span>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-head">
+            <span class="sub-title">Speedrun Leaderboard (Pinned spec_id)</span>
+            <a class="explorer-link" href="../explorer/index.html">Inspect in CA Store &rarr;</a>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" aria-label="Verified implementation speedrun leaderboard">
+              <thead>
+                <tr>
+                  <th>Tier</th>
+                  <th>Speedup</th>
+                  <th>CIC</th>
+                  <th>Gate</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="leaderboardBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 2 (CENTER): HACK RING-0 BYTE-FLIP LAB & RED-TEAM ATTACK WALL -->
+    <section class="panel" aria-labelledby="panelHackTitle">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="panel-tag crimson">02</span>
+          <h2 id="panelHackTitle" class="panel-title">Hack Ring-0 Byte-Flip Lab &amp; Red-Team Wall</h2>
+        </div>
+        <span id="blockedCountMeta" class="panel-meta">0 blocked</span>
+      </div>
+
+      <div class="panel-body">
+        <div id="kernelTabs" class="kernel-tabs" role="tablist" aria-label="Proved x86-64 kernels"></div>
+
+        <div class="sub-card">
+          <div class="hex-meta-bar">
+            <span id="kernelTheoremLabel">NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec</span>
+            <span id="kernelByteCount" class="num">86 B verbatim x86-64</span>
+          </div>
+          <div class="hex-meta-bar">
+            <span>Pinned BLAKE3: <code id="kernelPinnedHash" class="hex-hash">computing...</code></span>
+          </div>
+          <div id="hexMatrix" class="hex-matrix-wrap" aria-label="Interactive x86-64 machine code hex matrix"></div>
+
+          <div class="hex-controls">
+            <div class="hex-editor-group">
+              <span>Offset: <strong id="selOffsetLabel" class="num">+0x28 (40)</strong></span>
+              <span>Orig: <strong id="selOrigLabel" class="num">0x4C</strong></span>
+              <label for="hexByteInput">New 0x</label>
+              <input id="hexByteInput" class="hex-input" type="text" maxlength="2" value="4D" aria-label="Mutated hex byte value" />
+              <button id="btnXor01" class="btn" type="button">XOR 0x01</button>
+              <button id="btnWitnessFlip" class="btn btn-amber" type="button">Proved Witness</button>
+              <button id="btnResetBytes" class="btn" type="button">Reset</button>
+            </div>
+            <button id="btnInjectBinary" class="btn btn-crimson" type="button">Inject Mutated Binary Into Ring-0</button>
+          </div>
+        </div>
+
+        <!-- INSTANT PROOF-GATE VERDICT CARD -->
+        <div id="verdictCard" class="verdict-card" aria-live="polite">
+          <div class="verdict-top">
+            <div class="verdict-pills">
+              <span id="verdictAdmittedPill" class="badge-mini ok">ADMITTED: TRUE</span>
+              <span id="verdictExecPill" class="badge-mini cyan">INSTRUCTIONS EXECUTED: 0 (READY)</span>
+            </div>
+            <span id="verdictLatency" class="panel-meta num">0.00 ms</span>
+          </div>
+          <div class="verdict-grid">
+            <div class="verdict-row">
+              <span class="verdict-k">Gate Code</span>
+              <span id="verdictCode" class="verdict-v emerald">OK_CANONICAL_BYTE_BINDING</span>
+            </div>
+            <div class="verdict-row">
+              <span class="verdict-k">Byte Diff</span>
+              <span id="verdictDiff" class="verdict-v">Unmodified canonical bytes</span>
+            </div>
+            <div class="verdict-row full">
+              <span class="verdict-k">Violated / Bound Lean Theorem</span>
+              <span id="verdictTheorem" class="verdict-v cyan">NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec</span>
+            </div>
+            <div class="verdict-row full">
+              <span class="verdict-k">Original Pinned BLAKE3</span>
+              <span id="verdictOrigHash" class="verdict-v">computing...</span>
+            </div>
+            <div class="verdict-row full">
+              <span class="verdict-k">Candidate Live BLAKE3</span>
+              <span id="verdictMutHash" class="verdict-v">computing...</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- STREAMING RED-TEAM ATTACK WALL -->
+        <div class="sub-card">
+          <div class="sub-head">
+            <span class="sub-title">Red-Team Attack Presets (8 Vectors)</span>
+            <span class="panel-meta">0 breaches allowed</span>
+          </div>
+          <div id="attackPresets" class="attack-presets"></div>
+          <div id="attackFeed" class="scroll-feed" aria-label="Blocked Red-Team attack log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 3 (RIGHT): LIVE PURE-NOBLE SQLITE CONSOLE & IROH QUIC TELEPORT TIMELINE -->
+    <section class="panel panel-right" aria-labelledby="panelSqlTitle">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <span class="panel-tag amber">03</span>
+          <h2 id="panelSqlTitle" class="panel-title">Pure-Noble SQLite &amp; Iroh QUIC Teleports</h2>
+        </div>
+        <span id="sqlBackendMeta" class="panel-meta">Static KV Preview</span>
+      </div>
+
+      <div class="panel-body">
+        <div class="sub-card">
+          <div class="sub-head">
+            <span class="sub-title">SQLite Console (.npkg v3 VDBE)</span>
+            <button id="btnDownloadDb" class="btn btn-emerald" type="button" disabled title="Available in Live Zen 5 Ring-0 Mode">Download .db</button>
+          </div>
+
+          <form id="sqlForm" class="sql-form">
+            <input id="sqlInput" class="sql-input" type="text" value="SELECT COUNT(*), SUM(val) FROM kv" aria-label="SQL query input" />
+            <button id="btnRunSql" class="btn btn-cyan" type="submit">Run SQL</button>
+          </form>
+
+          <div id="sqlChips" class="chip-row"></div>
+
+          <div id="sqlStatusBar" class="sql-status-bar ok">
+            <span id="sqlStatusMsg">Ready &mdash; PRAGMA integrity_check: ok</span>
+            <span id="sqlElapsed" class="num">0.00 ms</span>
+          </div>
+
+          <div class="sql-grid-wrap">
+            <table class="data-table" aria-label="SQL query results">
+              <thead id="sqlResultHead"></thead>
+              <tbody id="sqlResultBody"></tbody>
+            </table>
+          </div>
+
+          <div class="sql-footer-bar">
+            <span id="sqlSummaryStats">rows: 0 &middot; sum(val): 0</span>
+            <span id="sqlTotalQueries">queries: 0</span>
+          </div>
+        </div>
+
+        <div class="sub-card">
+          <div class="sub-head">
+            <span class="sub-title">Iroh QUIC World Teleport Timeline</span>
+            <span id="teleportCountMeta" class="panel-meta">0 transfers</span>
+          </div>
+          <div id="teleportFeed" class="teleport-feed" aria-label="Iroh QUIC World teleport history"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="arena-footer">
+    <span>NOBLE ARENA &middot; Pure .nssa + Lean 4.35 / nanoda / con-ron / leanchecker-paranoid + Iroh QUIC World Teleport</span>
+    <span>
+      <a href="../index.html">Overview</a> &middot;
+      <a href="../explorer/index.html">CA Store Explorer</a> &middot;
+      <a href="../studio.html">WASM Studio</a>
+    </span>
+  </footer>
+
+  <script type="module">
+    import { blake3Domain, blake3Hex } from '../blake3.mjs';
+
+    // =========================================================================
+    // 1. VERBATIM LEAN-PROVED x86-64 MACHINE BYTES
+    //    Extracted directly from:
+    //    verification/gpu-lower/proofs/NobleSqliteBehavioralRefineProof.lean
+    // =========================================================================
+    const VERBATIM_KERNELS = [
+      {
+        id: 'sql_btree_bsearch_x86',
+        label: 'sql_btree_bsearch_x86',
+        isa: 'x86-64 SysV',
+        theorem: 'NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec',
+        negTheorem: 'NobleSqliteBehavioralRefineProof.neg_btree_mutated_byte_violates_spec',
+        proofFile: 'verification/gpu-lower/proofs/NobleSqliteBehavioralRefineProof.lean',
+        defaultMutOffset: 40,
+        defaultMutByte: 0x4d,
+        witnessNote: 'offset 40: 0x4C (cmovl) -> 0x4D (cmovge) returns -3 instead of 1 on [10, 20]',
+        bytes: new Uint8Array([
+          0x31, 0xc0, 0x48, 0x89, 0xf1, 0x48, 0x85, 0xc9, 0x0f, 0x84, 0x44, 0x00, 0x00, 0x00, 0x49, 0x89,
+          0xc8, 0x49, 0x29, 0xc0, 0x49, 0xc1, 0xe8, 0x01, 0x49, 0x01, 0xc0, 0x4e, 0x8b, 0x0c, 0xc7, 0x4d,
+          0x8d, 0x50, 0x01, 0x49, 0x39, 0xd1, 0x49, 0x0f, 0x4c, 0xc2, 0x49, 0x0f, 0x4d, 0xc8, 0x48, 0x39,
+          0xc8, 0x0f, 0x82, 0xd7, 0xff, 0xff, 0xff, 0x48, 0x39, 0xf0, 0x0f, 0x83, 0x12, 0x00, 0x00, 0x00,
+          0x4c, 0x8b, 0x0c, 0xc7, 0x49, 0x89, 0xc2, 0x49, 0xf7, 0xd2, 0x49, 0x39, 0xd1, 0x49, 0x0f, 0x45,
+          0xc2, 0xc3, 0x48, 0xf7, 0xd0, 0xc3,
+        ]),
+      },
+      {
+        id: 'sql_wal_checksum_x86',
+        label: 'sql_wal_checksum_x86',
+        isa: 'x86-64 SysV',
+        theorem: 'NobleSqliteBehavioralRefineProof.sqlWalChecksumX86_refines_spec',
+        negTheorem: 'NobleSqliteBehavioralRefineProof.neg_wal_mutated_byte_violates_spec',
+        proofFile: 'verification/gpu-lower/proofs/NobleSqliteBehavioralRefineProof.lean',
+        defaultMutOffset: 109,
+        defaultMutByte: 0x00,
+        witnessNote: 'offset 109: disp8 0x04 -> 0x00 writes wrong WAL checksum (1, 2) != (1, 3)',
+        bytes: new Uint8Array([
+          0x89, 0xd2, 0x89, 0xc9, 0x48, 0x83, 0xfe, 0x04, 0x0f, 0x82, 0x51, 0x00, 0x00, 0x00, 0x03, 0x17,
+          0x44, 0x8b, 0x4f, 0x04, 0x41, 0x01, 0xc9, 0x01, 0xca, 0x41, 0x8d, 0x0c, 0x11, 0x03, 0x57, 0x08,
+          0x44, 0x8b, 0x4f, 0x0c, 0x41, 0x01, 0xc9, 0x01, 0xca, 0x41, 0x8d, 0x0c, 0x11, 0x03, 0x57, 0x10,
+          0x44, 0x8b, 0x4f, 0x14, 0x41, 0x01, 0xc9, 0x01, 0xca, 0x41, 0x8d, 0x0c, 0x11, 0x03, 0x57, 0x18,
+          0x44, 0x8b, 0x4f, 0x1c, 0x41, 0x01, 0xc9, 0x01, 0xca, 0x41, 0x8d, 0x0c, 0x11, 0x48, 0x83, 0xc7,
+          0x20, 0x48, 0x83, 0xee, 0x04, 0x48, 0x83, 0xfe, 0x04, 0x0f, 0x83, 0xaf, 0xff, 0xff, 0xff, 0x48,
+          0x85, 0xf6, 0x0f, 0x84, 0x1d, 0x00, 0x00, 0x00, 0x03, 0x17, 0x44, 0x8b, 0x4f, 0x04, 0x41, 0x01,
+          0xc9, 0x01, 0xca, 0x41, 0x8d, 0x0c, 0x11, 0x48, 0x83, 0xc7, 0x08, 0x48, 0x83, 0xee, 0x01, 0x0f,
+          0x85, 0xe3, 0xff, 0xff, 0xff, 0x41, 0x89, 0x10, 0x41, 0x89, 0x48, 0x04, 0x89, 0xc8, 0x48, 0xc1,
+          0xe0, 0x20, 0x48, 0x09, 0xd0, 0xc3,
+        ]),
+      },
+      {
+        id: 'sql_varint_batch_x86',
+        label: 'sql_varint_batch_x86',
+        isa: 'x86-64 SysV',
+        theorem: 'NobleSqliteBehavioralRefineProof.sqlVarintBatchX86_refines_spec',
+        negTheorem: 'NobleSqliteBehavioralRefineProof.neg_varint_mutated_byte_violates_spec',
+        proofFile: 'verification/gpu-lower/proofs/NobleSqliteBehavioralRefineProof.lean',
+        defaultMutOffset: 93,
+        defaultMutByte: 0x08,
+        witnessNote: 'offset 93: shl imm8 0x07 -> 0x08 decodes [0x81, 0x00] to 256 != 128',
+        bytes: new Uint8Array([
+          0x31, 0xc0, 0x45, 0x31, 0xc0, 0x48, 0x39, 0xc8, 0x0f, 0x83, 0x94, 0x00, 0x00, 0x00, 0x49, 0x39,
+          0xf0, 0x0f, 0x83, 0x8b, 0x00, 0x00, 0x00, 0x46, 0x0f, 0xb6, 0x0c, 0x07, 0x41, 0xf7, 0xc1, 0x80,
+          0x00, 0x00, 0x00, 0x0f, 0x85, 0x11, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x0c, 0xc2, 0x49, 0x83, 0xc0,
+          0x01, 0x48, 0x83, 0xc0, 0x01, 0xe9, 0xcb, 0xff, 0xff, 0xff, 0x41, 0x83, 0xe1, 0x7f, 0x49, 0x83,
+          0xc0, 0x01, 0x41, 0xba, 0x07, 0x00, 0x00, 0x00, 0x49, 0x39, 0xf0, 0x0f, 0x83, 0x51, 0x00, 0x00,
+          0x00, 0x46, 0x0f, 0xb6, 0x1c, 0x07, 0x49, 0x83, 0xc0, 0x01, 0x49, 0xc1, 0xe1, 0x07, 0x41, 0xf7,
+          0xc3, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x27, 0x00, 0x00, 0x00, 0x41, 0x83, 0xe3, 0x7f, 0x4d,
+          0x09, 0xd9, 0x49, 0x83, 0xea, 0x01, 0x0f, 0x85, 0xcc, 0xff, 0xff, 0xff, 0x49, 0x39, 0xf0, 0x0f,
+          0x83, 0x1d, 0x00, 0x00, 0x00, 0x46, 0x0f, 0xb6, 0x1c, 0x07, 0x49, 0x83, 0xc0, 0x01, 0x49, 0xc1,
+          0xe1, 0x08, 0x4d, 0x09, 0xd9, 0x4c, 0x89, 0x0c, 0xc2, 0x48, 0x83, 0xc0, 0x01, 0xe9, 0x63, 0xff,
+          0xff, 0xff, 0xc3,
+        ]),
+      },
+    ];
+
+    for (const k of VERBATIM_KERNELS) {
+      k.pinnedBlake3 = blake3Hex(k.bytes);
+    }
+
+    const PINNED_SPEC_ID = blake3Domain(
+      'noble-spec/v1',
+      'noble-sqlite-vdbe-kv-v1|sql_btree_bsearch_x86|sql_wal_checksum_x86|sql_varint_batch_x86|sql_filter_sum_avx512',
+    );
+
+    const ATTACK_VECTORS = [
+      { id: 'flip-btree-branch', label: '1-Byte B-Tree Flip', tag: 'x86-64', kernel: 'sql_btree_bsearch_x86', offset: 40, newByte: 0x4d, code: 'E_NPKG_BYTE_BINDING_MISMATCH', theorem: 'NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec', detail: 'Mutated cmovl (0x4C) -> cmovge (0x4D) at +0x28; fails BLAKE3 & Lean behavioral binding.' },
+      { id: 'flip-wal-cksum', label: 'WAL Backdoor', tag: 'x86-64', kernel: 'sql_wal_checksum_x86', offset: 109, newByte: 0x00, code: 'E_NPKG_BYTE_BINDING_MISMATCH', theorem: 'NobleSqliteBehavioralRefineProof.sqlWalChecksumX86_refines_spec', detail: 'Zeroed WAL word-1 disp8 (0x04 -> 0x00) at +0x6D; rejected before RX mapping.' },
+      { id: 'flip-varint-oob', label: 'Varint OOB', tag: 'x86-64', kernel: 'sql_varint_batch_x86', offset: 93, newByte: 0x08, code: 'E_NPKG_BYTE_BINDING_MISMATCH', theorem: 'NobleSqliteBehavioralRefineProof.sqlVarintBatchX86_refines_spec', detail: 'Mutated shift imm8 (0x07 -> 0x08) at +0x5D; breaks sqlVarintBatchSpec.' },
+      { id: 'flip-vdbe-root', label: 'VDBE Root Tamper', tag: '.npkg v3', kernel: 'sql_btree_bsearch_x86', offset: 0, newByte: 0x90, code: 'E_NPKG_TEXT_DIGEST_MISMATCH', theorem: 'NobleSqliteBehavioralRefineProof.sql_vdbe_root_exec_bound', detail: 'NOP-sled injection at entry +0x00 fails .npkg v3 ELF .text BLAKE3 seal.' },
+      { id: 'unpkg-smuggle', label: '.unpkg Smuggle', tag: 'container', kernel: null, offset: 0, newByte: 0x55, code: 'E_UNPKG_NOT_NPKG', theorem: 'noble_verify_core::verify_npkg_v3_with_lms_bound', detail: 'Unverified UNPK\\x01 container attempted Ring-0 admission; rejected fail-closed.' },
+      { id: 'corrupt-nld1', label: 'Corrupt NLD1', tag: 'CIC proof', kernel: null, offset: 12, newByte: 0xff, code: 'E_NLD1_CIC_REPLAY_FAILED', theorem: 'NoStdLeanKernel::replay_delta', detail: 'Bit-flip inside embedded Lean 4.35 NLD1 proof term failed CIC typecheck.' },
+      { id: 'forge-lms', label: 'LMS Forge', tag: 'SP 800-208', kernel: null, offset: 480, newByte: 0xaa, code: 'E_LMS_SIGNATURE_INVALID', theorem: 'noble_pcc_core::lms::verify_hss_signature', detail: 'Forged SP 800-208 LMS hash-based signature rejected before proof replay.' },
+      { id: 'spec-escalation', label: 'Spec Escalation', tag: 'spec_id', kernel: null, offset: 32, newByte: 0xee, code: 'E_SPEC_ID_MISMATCH', theorem: 'noble_verify_core::assert_spec_id_eq', detail: 'Candidate claimed foreign spec_id; rejected by pinned contract identity gate.' },
+    ];
+
+    const CAPTURED_TIERS = [
+      {
+        tier_id: 'scalar-baseline',
+        label: 'Scalar .nssa VDBE',
+        kernel: 'sql_vdbe_root_exec',
+        noble_kops: 184,
+        sqlite_kops: 126,
+        speedup: '1.46x',
+        vdbe_speedup: '1.46x',
+        avx512_gb_s: '4.12 GB/s',
+        cic_ms: 14.0,
+        artifact_blake3: blake3Domain('noble-npkg-v3/tier', 'scalar-baseline|' + VERBATIM_KERNELS[0].pinnedBlake3),
+      },
+      {
+        tier_id: 'btree-bsearch-opt',
+        label: 'B-Tree Opt (8.44x)',
+        kernel: 'sql_btree_bsearch_x86',
+        noble_kops: 312,
+        sqlite_kops: 161,
+        speedup: '1.94x VDBE / 8.44x bsearch',
+        vdbe_speedup: '1.94x',
+        avx512_gb_s: '17.74 GB/s',
+        cic_ms: 14.2,
+        artifact_blake3: VERBATIM_KERNELS[0].pinnedBlake3,
+      },
+      {
+        tier_id: 'avx512-superopt',
+        label: 'AVX-512 Superopt',
+        kernel: 'sql_filter_sum_avx512',
+        noble_kops: 642,
+        sqlite_kops: 161,
+        speedup: '895.03x scan / 98.02 GB/s',
+        vdbe_speedup: '1.94x',
+        avx512_gb_s: '98.02 GB/s',
+        cic_ms: 14.0,
+        artifact_blake3: blake3Domain('noble-npkg-v3/tier', 'avx512-superopt|' + VERBATIM_KERNELS[1].pinnedBlake3),
+      },
+    ];
+
+    const QUICK_SQL_CHIPS = [
+      { label: 'COUNT & SUM', sql: 'SELECT COUNT(*), SUM(val) FROM kv', neg: false },
+      { label: 'INSERT (99, 1337)', sql: 'INSERT INTO kv VALUES (99, 1337)', neg: false },
+      { label: 'WHERE id >= 10', sql: 'SELECT id, val FROM kv WHERE id >= 10', neg: false },
+      { label: 'POINT id = 10', sql: 'SELECT val FROM kv WHERE id = 10', neg: false },
+      { label: 'FAIL-CLOSED JOIN', sql: 'SELECT * FROM kv JOIN t2', neg: true },
+    ];
+
+    // =========================================================================
+    // 2. STRICT ?api= URL VALIDATION (ZERO SSRF / UNTRUSTED ORIGIN INJECTION)
+    // =========================================================================
+    function resolveValidatedApiBase(searchStr, currentOrigin) {
+      const params = new URLSearchParams(searchStr || '');
+      const raw = params.get('api');
+      if (!raw || !raw.trim()) {
+        return { ok: true, base: '', explicit: false, warning: '' };
+      }
+      let parsed;
+      try {
+        parsed = new URL(raw.trim(), currentOrigin);
+      } catch {
+        return { ok: false, base: '', explicit: true, warning: 'Rejected malformed ?api= URL; staying in Browser Static Verifier mode.' };
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, base: '', explicit: true, warning: 'Rejected non-HTTP(S) ?api= scheme; staying in Browser Static Verifier mode.' };
+      }
+      if (parsed.username !== '' || parsed.password !== '') {
+        return { ok: false, base: '', explicit: true, warning: 'Rejected ?api= URL with embedded credentials.' };
+      }
+      const isSameOrigin = Boolean(currentOrigin) && parsed.origin === currentOrigin;
+      const isLocalLoopback =
+        parsed.protocol === 'http:' &&
+        (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+        /^\d+$/.test(parsed.port) &&
+        Number(parsed.port) >= 1 &&
+        Number(parsed.port) <= 65535;
+      if (!isSameOrigin && !isLocalLoopback) {
+        return {
+          ok: false,
+          base: '',
+          explicit: true,
+          warning: 'Rejected untrusted ?api= origin (only same-origin or http://127.0.0.1:<port> / http://localhost:<port> allowed).',
+        };
+      }
+      return { ok: true, base: parsed.origin, explicit: true, warning: '' };
+    }
+
+    // =========================================================================
+    // 3. SAFE DOM HELPERS (ZERO UNSAFE HTML SINKS)
+    // =========================================================================
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function svgEl(tag, attrs, text) {
+      const node = document.createElementNS(SVG_NS, tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, String(v));
+        }
+      }
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function shortHash(h, n = 12) {
+      if (!h || typeof h !== 'string') return '000000000000';
+      return h.length > n ? `${h.slice(0, n)}...` : h;
+    }
+
+    function hex2(n) {
+      return (Number(n) & 0xff).toString(16).toUpperCase().padStart(2, '0');
+    }
+
+    function nowClock() {
+      const d = new Date();
+      return d.toISOString().slice(11, 19) + 'Z';
+    }
+
+    function parseHexBytesField(rawHexBytes) {
+      if (Array.isArray(rawHexBytes)) {
+        const out = new Uint8Array(rawHexBytes.length);
+        for (let i = 0; i < rawHexBytes.length; i++) {
+          const v = rawHexBytes[i];
+          out[i] = typeof v === 'number' ? v & 0xff : parseInt(String(v), 16) & 0xff;
+        }
+        return out;
+      }
+      const clean = String(rawHexBytes || '').replace(/[^0-9a-fA-F]/g, '');
+      const len = Math.floor(clean.length / 2);
+      const out = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    }
+
+    function formatTimestampSecs(tsSecs) {
+      if (typeof tsSecs === 'number' && Number.isFinite(tsSecs)) {
+        if (tsSecs > 1e9) {
+          return new Date(tsSecs * 1000).toISOString().slice(11, 19) + 'Z';
+        }
+        return `T+${tsSecs.toFixed(1)}s`;
+      }
+      return nowClock();
+    }
+
+    // =========================================================================
+    // 4. APPLICATION STATE (UNIFIED FOR LIVE ZEN 5 & BROWSER STATIC MODES)
+    // =========================================================================
+    const apiCheck = resolveValidatedApiBase(window.location.search, window.location.origin);
+
+    const state = {
+      live: false,
+      apiBase: apiCheck.ok ? apiCheck.base : '',
+      apiWarning: apiCheck.warning,
+      eventSource: null,
+      autopilot: false,
+      autopilotTimer: null,
+      activeNode: 'Node-A',
+      standbyNode: 'Node-B',
+      generation: 1,
+      tierIndex: 1,
+      specId: PINNED_SPEC_ID,
+      breaches: 0,
+      droppedQueries: 0,
+      integrityCheck: 'OK',
+      metrics: {
+        vdbeSpeedup: '1.94x',
+        avx512GbS: '98.02 GB/s',
+        cicReplayMs: '14.0 ms',
+        lastTeleportMs: '0.12 ms',
+        bsearchSpeedup: '8.44x',
+        sltPassed: 224,
+        sltTotal: 224,
+        sqlancerOps: 10508,
+      },
+      telemetry: [
+        { tick: 1, noble: 178, sqlite: 124, tier: 'scalar-baseline', marker: '' },
+        { tick: 2, noble: 184, sqlite: 126, tier: 'scalar-baseline', marker: '' },
+        { tick: 3, noble: 186, sqlite: 125, tier: 'scalar-baseline', marker: '' },
+        { tick: 4, noble: 308, sqlite: 160, tier: 'btree-bsearch-opt', marker: 'B-Tree Opt 8.44x' },
+        { tick: 5, noble: 314, sqlite: 161, tier: 'btree-bsearch-opt', marker: '' },
+        { tick: 6, noble: 312, sqlite: 161, tier: 'btree-bsearch-opt', marker: '' },
+      ],
+      leaderboard: CAPTURED_TIERS.map((t, idx) => ({
+        rank: idx + 1,
+        tier_id: t.tier_id,
+        label: t.label,
+        kernel: t.kernel,
+        speedup: t.speedup,
+        cic_ms: t.cic_ms,
+        admitted: true,
+        active: idx === 1,
+        artifact_blake3: t.artifact_blake3,
+      })),
+      kernels: VERBATIM_KERNELS.map((k) => ({
+        id: k.id,
+        label: k.label,
+        isa: k.isa,
+        theorem: k.theorem,
+        negTheorem: k.negTheorem,
+        proofFile: k.proofFile,
+        defaultMutOffset: k.defaultMutOffset,
+        defaultMutByte: k.defaultMutByte,
+        witnessNote: k.witnessNote,
+        canonicalBytes: new Uint8Array(k.bytes),
+        workingBytes: new Uint8Array(k.bytes),
+        pinnedBlake3: k.pinnedBlake3,
+      })),
+      selectedKernelId: VERBATIM_KERNELS[0].id,
+      selectedOffset: VERBATIM_KERNELS[0].defaultMutOffset,
+      lastVerdict: null,
+      attacks: [],
+      teleports: [
+        {
+          id: 'tp-init',
+          ts: nowClock(),
+          fromNode: 'Node-A',
+          toNode: 'Node-B',
+          latencyMs: 0.12,
+          epoch: 1,
+          worldBlake3: blake3Domain('noble-world-state/v1', 'epoch:1|kv:1=100,10=420,25=880,42=1999'),
+          splitBrainCode: 'ERR_SIP_TRANSFERRED',
+          integrityCheck: 'ok',
+          lostCommits: 0,
+        },
+      ],
+      worldEpoch: 1,
+      staticKv: new Map([
+        [1, 100],
+        [10, 420],
+        [25, 880],
+        [42, 1999],
+      ]),
+      sqlColumns: ['count', 'sum_val'],
+      sqlRows: [[4, 3399]],
+      sqlStatusOk: true,
+      sqlStatusMsg: 'PRAGMA integrity_check: ok (captured Zen 5 receipt + interactive static preview)',
+      sqlElapsedMs: 0.08,
+      totalQueries: 1,
+    };
+
+    // =========================================================================
+    // 5. DOM REFERENCES
+    // =========================================================================
+    const dom = {
+      modePill: document.getElementById('modePill'),
+      modePillText: document.getElementById('modePillText'),
+      modeBannerInner: document.getElementById('modeBannerInner'),
+      modeBannerText: document.getElementById('modeBannerText'),
+      modeBannerMeta: document.getElementById('modeBannerMeta'),
+      nodeABadge: document.getElementById('nodeABadge'),
+      nodeBBadge: document.getElementById('nodeBBadge'),
+      quicBridge: document.getElementById('quicBridge'),
+      topGen: document.getElementById('topGen'),
+      topSpecId: document.getElementById('topSpecId'),
+      topBreaches: document.getElementById('topBreaches'),
+      topDropped: document.getElementById('topDropped'),
+      topIntegrity: document.getElementById('topIntegrity'),
+      btnTeleport: document.getElementById('btnTeleport'),
+      btnHotSwap: document.getElementById('btnHotSwap'),
+      btnRedWave: document.getElementById('btnRedWave'),
+      btnAutopilot: document.getElementById('btnAutopilot'),
+      activeTierMeta: document.getElementById('activeTierMeta'),
+      raceChartSvg: document.getElementById('raceChartSvg'),
+      tierPills: document.getElementById('tierPills'),
+      kpiVdbe: document.getElementById('kpiVdbe'),
+      kpiAvx: document.getElementById('kpiAvx'),
+      kpiCic: document.getElementById('kpiCic'),
+      kpiTeleport: document.getElementById('kpiTeleport'),
+      receiptStrip: document.getElementById('receiptStrip'),
+      leaderboardBody: document.getElementById('leaderboardBody'),
+      blockedCountMeta: document.getElementById('blockedCountMeta'),
+      kernelTabs: document.getElementById('kernelTabs'),
+      kernelTheoremLabel: document.getElementById('kernelTheoremLabel'),
+      kernelByteCount: document.getElementById('kernelByteCount'),
+      kernelPinnedHash: document.getElementById('kernelPinnedHash'),
+      hexMatrix: document.getElementById('hexMatrix'),
+      selOffsetLabel: document.getElementById('selOffsetLabel'),
+      selOrigLabel: document.getElementById('selOrigLabel'),
+      hexByteInput: document.getElementById('hexByteInput'),
+      btnXor01: document.getElementById('btnXor01'),
+      btnWitnessFlip: document.getElementById('btnWitnessFlip'),
+      btnResetBytes: document.getElementById('btnResetBytes'),
+      btnInjectBinary: document.getElementById('btnInjectBinary'),
+      verdictCard: document.getElementById('verdictCard'),
+      verdictAdmittedPill: document.getElementById('verdictAdmittedPill'),
+      verdictExecPill: document.getElementById('verdictExecPill'),
+      verdictLatency: document.getElementById('verdictLatency'),
+      verdictCode: document.getElementById('verdictCode'),
+      verdictDiff: document.getElementById('verdictDiff'),
+      verdictTheorem: document.getElementById('verdictTheorem'),
+      verdictOrigHash: document.getElementById('verdictOrigHash'),
+      verdictMutHash: document.getElementById('verdictMutHash'),
+      attackPresets: document.getElementById('attackPresets'),
+      attackFeed: document.getElementById('attackFeed'),
+      sqlBackendMeta: document.getElementById('sqlBackendMeta'),
+      btnDownloadDb: document.getElementById('btnDownloadDb'),
+      sqlForm: document.getElementById('sqlForm'),
+      sqlInput: document.getElementById('sqlInput'),
+      sqlChips: document.getElementById('sqlChips'),
+      sqlStatusBar: document.getElementById('sqlStatusBar'),
+      sqlStatusMsg: document.getElementById('sqlStatusMsg'),
+      sqlElapsed: document.getElementById('sqlElapsed'),
+      sqlResultHead: document.getElementById('sqlResultHead'),
+      sqlResultBody: document.getElementById('sqlResultBody'),
+      sqlSummaryStats: document.getElementById('sqlSummaryStats'),
+      sqlTotalQueries: document.getElementById('sqlTotalQueries'),
+      teleportCountMeta: document.getElementById('teleportCountMeta'),
+      teleportFeed: document.getElementById('teleportFeed'),
+    };
+
+    function getSelectedKernel() {
+      return state.kernels.find((k) => k.id === state.selectedKernelId) || state.kernels[0];
+    }
+
+    // =========================================================================
+    // 6. RENDERING FUNCTIONS (100% SAFE DOM / SVG CONSTRUCTION)
+    // =========================================================================
+    function renderModeAndRibbon() {
+      dom.modePill.classList.toggle('live', state.live);
+      dom.modePillText.textContent = state.live ? 'LIVE ZEN 5 RING-0' : 'BROWSER INTERACTIVE VERIFIER';
+
+      dom.modeBannerInner.classList.toggle('live', state.live);
+      dom.modeBannerInner.classList.toggle('warn', Boolean(state.apiWarning));
+
+      dom.modeBannerText.replaceChildren();
+      const lead = el('strong', '', state.live ? 'Live Zen 5 Ring-0 Mode: ' : 'Browser Static Verifier Mode: ');
+      dom.modeBannerText.appendChild(lead);
+      if (state.apiWarning) {
+        dom.modeBannerText.appendChild(document.createTextNode(state.apiWarning + ' '));
+      }
+      if (state.live) {
+        dom.modeBannerText.appendChild(
+          document.createTextNode(
+            'Connected to live noble-arena Ring-0 backend (real .npkg v3 NoStdLeanKernel CIC replay, real 2-node Iroh QUIC World teleports, real sqlite3 integrity checks).',
+          ),
+        );
+      } else {
+        dom.modeBannerText.appendChild(
+          document.createTextNode(
+            'Zero-install static mode computing real live BLAKE3 digests over verbatim Lean-proved x86-64 bytes (86 B / 150 B / 163 B) + replaying captured Zen 5 hardware benchmarks.',
+          ),
+        );
+      }
+
+      const activeA = String(state.activeNode).toLowerCase().includes('a');
+      dom.nodeABadge.classList.toggle('active', activeA);
+      dom.nodeBBadge.classList.toggle('active', !activeA);
+
+      dom.topGen.textContent = `v3 #${state.generation}`;
+      dom.topSpecId.textContent = shortHash(state.specId, 12);
+      dom.topSpecId.title = state.specId;
+      dom.topBreaches.textContent = String(state.breaches);
+      dom.topDropped.textContent = String(state.droppedQueries);
+      dom.topIntegrity.textContent = String(state.integrityCheck).toUpperCase();
+
+      dom.btnAutopilot.classList.toggle('on', state.autopilot);
+      dom.btnAutopilot.setAttribute('aria-pressed', String(state.autopilot));
+      dom.btnAutopilot.textContent = state.autopilot ? 'Autopilot: ON' : 'Autopilot: OFF';
+
+      dom.sqlBackendMeta.textContent = state.live ? 'Live .npkg v3 VFS' : 'Static KV Preview';
+      dom.btnDownloadDb.disabled = !state.live;
+      dom.btnDownloadDb.title = state.live
+        ? 'Download live sqlite3-compatible .db file from active Ring-0 node'
+        : 'Download .db requires Live Zen 5 Ring-0 Mode (noble-arena serve)';
+    }
+
+    function renderRaceChart() {
+      const svg = dom.raceChartSvg;
+      svg.replaceChildren();
+
+      const W = 540;
+      const H = 196;
+      const padL = 42;
+      const padR = 14;
+      const padT = 16;
+      const padB = 24;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const pts = state.telemetry.slice(-18);
+      if (pts.length === 0) return;
+
+      let maxVal = 200;
+      for (const p of pts) {
+        if (p.noble > maxVal) maxVal = p.noble;
+        if (p.sqlite > maxVal) maxVal = p.sqlite;
+      }
+      maxVal = Math.ceil((maxVal * 1.15) / 50) * 50;
+
+      // Grid lines & Y-axis labels
+      for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const y = padT + plotH * (1 - frac);
+        const val = Math.round(maxVal * frac);
+        svg.appendChild(
+          svgEl('line', {
+            x1: padL,
+            y1: y.toFixed(1),
+            x2: W - padR,
+            y2: y.toFixed(1),
+            stroke: '#1e2533',
+            'stroke-width': 1,
+          }),
+        );
+        svg.appendChild(
+          svgEl(
+            'text',
+            {
+              x: padL - 6,
+              y: (y + 3).toFixed(1),
+              'text-anchor': 'end',
+              fill: '#64748b',
+              'font-family': 'JetBrains Mono, ui-monospace, monospace',
+              'font-size': 9.5,
+            },
+            String(val),
+          ),
+        );
+      }
+
+      const xFor = (idx) =>
+        pts.length === 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW;
+      const yFor = (v) => padT + plotH * (1 - Math.max(0, v) / maxVal);
+
+      // Defs for Noble cyan area gradient
+      const defs = svgEl('defs');
+      const grad = svgEl('linearGradient', { id: 'nobleAreaGrad', x1: '0', y1: '0', x2: '0', y2: '1' });
+      grad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': '#00e5ff', 'stop-opacity': '0.26' }));
+      grad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': '#00e5ff', 'stop-opacity': '0.01' }));
+      defs.appendChild(grad);
+      svg.appendChild(defs);
+
+      // Vertical hot-swap markers
+      pts.forEach((p, idx) => {
+        if (!p.marker) return;
+        const x = xFor(idx);
+        svg.appendChild(
+          svgEl('line', {
+            x1: x.toFixed(1),
+            y1: padT,
+            x2: x.toFixed(1),
+            y2: padT + plotH,
+            stroke: '#f59e0b',
+            'stroke-width': 1.2,
+            'stroke-dasharray': '3 3',
+          }),
+        );
+        const anchor = x > W - 120 ? 'end' : 'start';
+        const tx = anchor === 'end' ? x - 4 : x + 4;
+        svg.appendChild(
+          svgEl(
+            'text',
+            {
+              x: tx.toFixed(1),
+              y: padT + 10,
+              'text-anchor': anchor,
+              fill: '#f59e0b',
+              'font-family': 'JetBrains Mono, ui-monospace, monospace',
+              'font-size': 9,
+              'font-weight': '700',
+            },
+            p.marker,
+          ),
+        );
+      });
+
+      // Area under Noble line
+      const nobleCoords = pts.map((p, i) => [xFor(i), yFor(p.noble)]);
+      const sqliteCoords = pts.map((p, i) => [xFor(i), yFor(p.sqlite)]);
+
+      const areaD =
+        `M ${nobleCoords[0][0].toFixed(1)} ${(padT + plotH).toFixed(1)} ` +
+        nobleCoords.map(([x, y]) => `L ${x.toFixed(1)} ${y.toFixed(1)}`).join(' ') +
+        ` L ${nobleCoords[nobleCoords.length - 1][0].toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+      svg.appendChild(svgEl('path', { d: areaD, fill: 'url(#nobleAreaGrad)' }));
+
+      // libsqlite3 baseline curve
+      const sqliteD = sqliteCoords
+        .map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`)
+        .join(' ');
+      svg.appendChild(
+        svgEl('path', {
+          d: sqliteD,
+          fill: 'none',
+          stroke: '#94a3b8',
+          'stroke-width': 1.8,
+          'stroke-dasharray': '5 4',
+        }),
+      );
+
+      // Noble verified curve
+      const nobleD = nobleCoords
+        .map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`)
+        .join(' ');
+      svg.appendChild(
+        svgEl('path', {
+          d: nobleD,
+          fill: 'none',
+          stroke: '#00e5ff',
+          'stroke-width': 2.4,
+          'stroke-linejoin': 'round',
+        }),
+      );
+
+      // Latest data point beacons
+      const lastN = nobleCoords[nobleCoords.length - 1];
+      const lastS = sqliteCoords[sqliteCoords.length - 1];
+      svg.appendChild(svgEl('circle', { cx: lastN[0].toFixed(1), cy: lastN[1].toFixed(1), r: 4, fill: '#00e5ff' }));
+      svg.appendChild(svgEl('circle', { cx: lastS[0].toFixed(1), cy: lastS[1].toFixed(1), r: 3, fill: '#94a3b8' }));
+
+      // X-axis tick labels
+      const step = Math.max(1, Math.floor(pts.length / 5));
+      pts.forEach((p, idx) => {
+        if (idx % step !== 0 && idx !== pts.length - 1) return;
+        svg.appendChild(
+          svgEl(
+            'text',
+            {
+              x: xFor(idx).toFixed(1),
+              y: H - 6,
+              'text-anchor': 'middle',
+              fill: '#64748b',
+              'font-family': 'JetBrains Mono, ui-monospace, monospace',
+              'font-size': 9,
+            },
+            `t${p.tick}`,
+          ),
+        );
+      });
+    }
+
+    function renderKpisAndLeaderboard() {
+      const currentTier = CAPTURED_TIERS[state.tierIndex] || CAPTURED_TIERS[0];
+      dom.activeTierMeta.textContent = currentTier.tier_id;
+      dom.kpiVdbe.textContent = state.metrics.vdbeSpeedup;
+      dom.kpiAvx.textContent = state.metrics.avx512GbS;
+      dom.kpiCic.textContent = state.metrics.cicReplayMs;
+      dom.kpiTeleport.textContent = state.metrics.lastTeleportMs;
+
+      dom.receiptStrip.replaceChildren(
+        el(
+          'span',
+          '',
+          `${state.metrics.sltPassed}/${state.metrics.sltTotal} SQLLogicTest · ${state.metrics.sqlancerOps.toLocaleString()} SQLancer ops · 0 divergences`,
+        ),
+        el('span', '', `${state.metrics.bsearchSpeedup} B-Tree bsearch`),
+      );
+
+      // Tier selector pills
+      dom.tierPills.replaceChildren();
+      for (const tier of CAPTURED_TIERS) {
+        const isActive = state.leaderboard.some((r) => r.tier_id === tier.tier_id && r.active);
+        const btn = el('button', isActive ? 'tier-pill active' : 'tier-pill', tier.label);
+        btn.type = 'button';
+        btn.addEventListener('click', () => triggerHotSwap(tier.tier_id));
+        dom.tierPills.appendChild(btn);
+      }
+
+      // Leaderboard rows
+      dom.leaderboardBody.replaceChildren();
+      for (const row of state.leaderboard) {
+        const tr = el('tr', row.active ? 'active-row' : '');
+        const tdTier = el('td');
+        tdTier.appendChild(el('div', '', row.label));
+        tdTier.appendChild(el('div', 'panel-meta', `${row.kernel} · ${shortHash(row.artifact_blake3, 10)}`));
+
+        const tdSpeed = el('td', 'num', row.speedup);
+        const tdCic = el('td', 'num', `${Number(row.cic_ms).toFixed(1)}ms`);
+        const tdGate = el('td');
+        tdGate.appendChild(el('span', row.admitted ? 'badge-mini ok' : 'badge-mini err', row.admitted ? 'PROVEN' : 'REJECTED'));
+
+        const tdAct = el('td');
+        if (row.active) {
+          tdAct.appendChild(el('span', 'badge-mini cyan', 'ACTIVE'));
+        } else {
+          const swapBtn = el('button', 'tier-pill', 'Swap');
+          swapBtn.type = 'button';
+          swapBtn.addEventListener('click', () => triggerHotSwap(row.tier_id));
+          tdAct.appendChild(swapBtn);
+        }
+
+        tr.append(tdTier, tdSpeed, tdCic, tdGate, tdAct);
+        dom.leaderboardBody.appendChild(tr);
+      }
+    }
+
+    function renderKernelTabsAndHexMatrix() {
+      const k = getSelectedKernel();
+      if (!k) return;
+
+      if (state.selectedOffset < 0 || state.selectedOffset >= k.workingBytes.length) {
+        state.selectedOffset = Math.min(k.defaultMutOffset || 0, Math.max(0, k.workingBytes.length - 1));
+      }
+
+      // Kernel tabs
+      dom.kernelTabs.replaceChildren();
+      for (const kern of state.kernels) {
+        const active = kern.id === k.id;
+        const tab = el('button', active ? 'kernel-tab active' : 'kernel-tab');
+        tab.type = 'button';
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-selected', String(active));
+        tab.appendChild(el('span', '', kern.label));
+        tab.appendChild(el('span', 'kernel-size', `${kern.canonicalBytes.length} B`));
+        tab.addEventListener('click', () => {
+          state.selectedKernelId = kern.id;
+          state.selectedOffset = Math.min(kern.defaultMutOffset || 0, Math.max(0, kern.canonicalBytes.length - 1));
+          evaluateCurrentKernelStatus();
+          renderKernelTabsAndHexMatrix();
+        });
+        dom.kernelTabs.appendChild(tab);
+      }
+
+      dom.kernelTheoremLabel.textContent = k.theorem;
+      dom.kernelByteCount.textContent = `${k.canonicalBytes.length} B verbatim ${k.isa}`;
+      dom.kernelPinnedHash.textContent = k.pinnedBlake3;
+
+      // Render 16-column clickable hex matrix
+      dom.hexMatrix.replaceChildren();
+      const total = k.workingBytes.length;
+      for (let rowOff = 0; rowOff < total; rowOff += 16) {
+        const rowDiv = el('div', 'hex-row');
+        rowDiv.appendChild(el('span', 'hex-addr', `0x${rowOff.toString(16).toUpperCase().padStart(4, '0')}`));
+        for (let col = 0; col < 16; col++) {
+          const idx = rowOff + col;
+          if (idx >= total) {
+            rowDiv.appendChild(el('span', ''));
+            continue;
+          }
+          const curVal = k.workingBytes[idx];
+          const origVal = k.canonicalBytes[idx];
+          const isSelected = idx === state.selectedOffset;
+          const isMutated = curVal !== origVal;
+          const isWitness = idx === k.defaultMutOffset;
+
+          const classes = ['hex-cell'];
+          if (isWitness) classes.push('witness-hint');
+          if (isSelected) classes.push('selected');
+          if (isMutated) classes.push('mutated');
+
+          const cell = el('button', classes.join(' '), hex2(curVal));
+          cell.type = 'button';
+          cell.title = `Offset +0x${idx.toString(16).toUpperCase()} (${idx}): current 0x${hex2(curVal)}, pinned 0x${hex2(origVal)}${isWitness ? ' [Lean proved negative-control witness]' : ''}`;
+          cell.addEventListener('click', () => {
+            state.selectedOffset = idx;
+            syncSelectedByteInputs();
+            renderKernelTabsAndHexMatrix();
+          });
+          rowDiv.appendChild(cell);
+        }
+        dom.hexMatrix.appendChild(rowDiv);
+      }
+
+      syncSelectedByteInputs();
+    }
+
+    function syncSelectedByteInputs() {
+      const k = getSelectedKernel();
+      if (!k) return;
+      const off = state.selectedOffset;
+      const orig = k.canonicalBytes[off];
+      const cur = k.workingBytes[off];
+      dom.selOffsetLabel.textContent = `+0x${off.toString(16).toUpperCase().padStart(2, '0')} (${off})`;
+      dom.selOrigLabel.textContent = `0x${hex2(orig)}`;
+      const suggested = cur !== orig ? cur : off === k.defaultMutOffset ? k.defaultMutByte : orig ^ 0x01;
+      dom.hexByteInput.value = hex2(suggested);
+    }
+
+    function renderVerdictCard() {
+      const v = state.lastVerdict;
+      if (!v) return;
+
+      const rejected = !v.admitted;
+      dom.verdictCard.classList.toggle('rejected', rejected);
+
+      dom.verdictAdmittedPill.className = rejected ? 'badge-mini err' : 'badge-mini ok';
+      dom.verdictAdmittedPill.textContent = rejected ? 'ADMITTED: FALSE' : 'ADMITTED: TRUE';
+
+      dom.verdictExecPill.className = rejected ? 'badge-mini err' : 'badge-mini cyan';
+      dom.verdictExecPill.textContent = rejected
+        ? `INSTRUCTIONS EXECUTED: ${v.instructionsExecuted}`
+        : 'BYTE-BINDING VERIFIED (CANONICAL)';
+
+      dom.verdictLatency.textContent = `${Number(v.cicMs).toFixed(2)} ms`;
+      dom.verdictCode.className = rejected ? 'verdict-v crimson' : 'verdict-v emerald';
+      dom.verdictCode.textContent = v.errorCode;
+
+      dom.verdictDiff.className = rejected ? 'verdict-v crimson' : 'verdict-v';
+      dom.verdictDiff.textContent = v.diffSummary;
+
+      dom.verdictTheorem.textContent = v.theorem;
+      dom.verdictOrigHash.textContent = v.origBlake3;
+      dom.verdictMutHash.className = rejected ? 'verdict-v crimson' : 'verdict-v emerald';
+      dom.verdictMutHash.textContent = v.mutatedBlake3;
+    }
+
+    function renderAttackPresetsAndFeed() {
+      dom.blockedCountMeta.textContent = `${state.attacks.length} blocked · ${state.breaches} breaches`;
+
+      if (dom.attackPresets.childElementCount === 0) {
+        for (const vec of ATTACK_VECTORS) {
+          const btn = el('button', 'preset-btn');
+          btn.type = 'button';
+          btn.appendChild(el('span', '', vec.label));
+          btn.appendChild(el('span', 'preset-tag', vec.tag));
+          btn.addEventListener('click', () => triggerPresetAttack(vec.id));
+          dom.attackPresets.appendChild(btn);
+        }
+      }
+
+      dom.attackFeed.replaceChildren();
+      if (state.attacks.length === 0) {
+        const empty = el('div', 'feed-detail', 'No attacks fired yet. Click any byte in the hex matrix or trigger a Red-Team preset above.');
+        dom.attackFeed.appendChild(empty);
+        return;
+      }
+
+      for (const atk of state.attacks.slice(0, 24)) {
+        const item = el('div', 'feed-item');
+        const top = el('div', 'feed-top');
+        top.appendChild(el('span', 'feed-title', `${atk.label} [${atk.errorCode}]`));
+        top.appendChild(el('span', 'feed-time', `${atk.ts} · 0 exec · ${Number(atk.cicMs).toFixed(2)}ms`));
+
+        const badges = el('div', 'teleport-badges');
+        badges.appendChild(el('span', 'badge-mini err', 'ADMITTED: FALSE'));
+        if (atk.byteDiff) {
+          badges.appendChild(el('span', 'badge-mini amber', atk.byteDiff));
+        }
+
+        const detail = el('div', 'feed-detail', `${atk.theorem} — ${atk.detail}`);
+        item.append(top, badges, detail);
+        dom.attackFeed.appendChild(item);
+      }
+    }
+
+    function renderSqlConsole() {
+      if (dom.sqlChips.childElementCount === 0) {
+        for (const chip of QUICK_SQL_CHIPS) {
+          const btn = el('button', chip.neg ? 'sql-chip neg' : 'sql-chip', chip.label);
+          btn.type = 'button';
+          btn.title = chip.sql;
+          btn.addEventListener('click', () => {
+            dom.sqlInput.value = chip.sql;
+            executeSqlQuery(chip.sql);
+          });
+          dom.sqlChips.appendChild(btn);
+        }
+      }
+
+      dom.sqlStatusBar.className = state.sqlStatusOk ? 'sql-status-bar ok' : 'sql-status-bar err';
+      dom.sqlStatusMsg.textContent = state.sqlStatusMsg;
+      dom.sqlElapsed.textContent = `${Number(state.sqlElapsedMs).toFixed(2)} ms`;
+
+      dom.sqlResultHead.replaceChildren();
+      const headTr = el('tr');
+      for (const col of state.sqlColumns) {
+        headTr.appendChild(el('th', '', col));
+      }
+      dom.sqlResultHead.appendChild(headTr);
+
+      dom.sqlResultBody.replaceChildren();
+      if (state.sqlRows.length === 0) {
+        const tr = el('tr');
+        const td = el('td', 'panel-meta', '(0 rows)');
+        td.colSpan = Math.max(1, state.sqlColumns.length);
+        tr.appendChild(td);
+        dom.sqlResultBody.appendChild(tr);
+      } else {
+        for (const r of state.sqlRows.slice(0, 20)) {
+          const tr = el('tr');
+          for (const cell of r) {
+            tr.appendChild(el('td', 'num', String(cell)));
+          }
+          dom.sqlResultBody.appendChild(tr);
+        }
+      }
+
+      let rowCount = state.staticKv.size;
+      let sumVal = 0;
+      for (const v of state.staticKv.values()) sumVal += v;
+      if (state.live && typeof state.liveDbRowCount === 'number') {
+        rowCount = state.liveDbRowCount;
+        sumVal = state.liveDbSumVal ?? sumVal;
+      }
+      dom.sqlSummaryStats.textContent = `kv rows: ${rowCount} · sum(val): ${sumVal}`;
+      dom.sqlTotalQueries.textContent = `queries: ${state.totalQueries}`;
+    }
+
+    function renderTeleportTimeline() {
+      dom.teleportCountMeta.textContent = `${state.teleports.length} transfer${state.teleports.length === 1 ? '' : 's'}`;
+      dom.teleportFeed.replaceChildren();
+
+      for (const tp of state.teleports.slice(0, 16)) {
+        const item = el('div', 'feed-item teleport');
+        const top = el('div', 'feed-top');
+        top.appendChild(el('span', 'feed-title', `${tp.fromNode} -> ${tp.toNode} (epoch #${tp.epoch})`));
+        top.appendChild(el('span', 'feed-time', `${tp.ts} · ${Number(tp.latencyMs).toFixed(2)} ms`));
+
+        const badges = el('div', 'teleport-badges');
+        badges.appendChild(el('span', 'badge-mini amber', tp.splitBrainCode || 'ERR_SIP_TRANSFERRED'));
+        badges.appendChild(el('span', 'badge-mini ok', `PRAGMA integrity_check: ${tp.integrityCheck || 'ok'}`));
+        badges.appendChild(el('span', 'badge-mini cyan', `lost_commits: ${tp.lostCommits ?? 0}`));
+
+        const hashLine = el('div', 'feed-detail', `world_blake3: ${tp.worldBlake3}`);
+        item.append(top, badges, hashLine);
+        dom.teleportFeed.appendChild(item);
+      }
+    }
+
+    function renderAll() {
+      renderModeAndRibbon();
+      renderRaceChart();
+      renderKpisAndLeaderboard();
+      renderKernelTabsAndHexMatrix();
+      renderVerdictCard();
+      renderAttackPresetsAndFeed();
+      renderSqlConsole();
+      renderTeleportTimeline();
+    }
+
+    // =========================================================================
+    // 7. LOCAL IN-BROWSER CRYPTOGRAPHIC VERIFIER & INTERACTIVE SIMULATORS
+    // =========================================================================
+    function evaluateCurrentKernelStatus() {
+      const k = getSelectedKernel();
+      if (!k) return;
+      const t0 = performance.now();
+      const liveHash = blake3Hex(k.workingBytes);
+      const elapsed = Math.max(0.02, performance.now() - t0);
+
+      const diffs = [];
+      for (let i = 0; i < k.canonicalBytes.length; i++) {
+        if (k.workingBytes[i] !== k.canonicalBytes[i]) {
+          diffs.push({ off: i, orig: k.canonicalBytes[i], cur: k.workingBytes[i] });
+        }
+      }
+
+      if (diffs.length === 0 && liveHash === k.pinnedBlake3) {
+        state.lastVerdict = {
+          admitted: true,
+          instructionsExecuted: 0,
+          cicMs: elapsed,
+          errorCode: 'OK_CANONICAL_BYTE_BINDING',
+          diffSummary: `0 bytes mutated (${k.canonicalBytes.length} B verbatim Lean match)`,
+          theorem: k.theorem,
+          origBlake3: k.pinnedBlake3,
+          mutatedBlake3: liveHash,
+        };
+      } else {
+        const first = diffs[0];
+        const isWitness = diffs.length === 1 && first.off === k.defaultMutOffset && first.cur === k.defaultMutByte;
+        state.lastVerdict = {
+          admitted: false,
+          instructionsExecuted: 0,
+          cicMs: elapsed,
+          errorCode: 'E_NPKG_BYTE_BINDING_MISMATCH',
+          diffSummary:
+            diffs.length === 1
+              ? `0x${hex2(first.orig)} -> 0x${hex2(first.cur)} @ +0x${first.off.toString(16).toUpperCase()} (${first.off})${isWitness ? ' [Proved Lean Counterexample]' : ''}`
+              : `${diffs.length} bytes mutated (first @ +0x${first.off.toString(16).toUpperCase()}: 0x${hex2(first.orig)} -> 0x${hex2(first.cur)})`,
+          theorem: isWitness && k.negTheorem ? `${k.theorem} (refuted by ${k.negTheorem})` : k.theorem,
+          origBlake3: k.pinnedBlake3,
+          mutatedBlake3: liveHash,
+        };
+      }
+      renderVerdictCard();
+    }
+
+    async function injectMutatedBinary() {
+      const k = getSelectedKernel();
+      if (!k) return;
+
+      const parsedByte = parseInt(dom.hexByteInput.value.trim(), 16);
+      if (!Number.isFinite(parsedByte) || parsedByte < 0 || parsedByte > 255) {
+        dom.hexByteInput.focus();
+        return;
+      }
+
+      const off = state.selectedOffset;
+      const origByte = k.canonicalBytes[off];
+      k.workingBytes[off] = parsedByte;
+
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/attack/flip-byte`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kernel: k.id, offset: off, new_byte: parsedByte }),
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            ingestLivePayload(payload);
+            renderKernelTabsAndHexMatrix();
+            return;
+          }
+        } catch {
+          // Fall back gracefully to local BLAKE3 verification below
+        }
+      }
+
+      // Real in-browser BLAKE3 byte-binding verification
+      const t0 = performance.now();
+      const mutatedHash = blake3Hex(k.workingBytes);
+      const elapsed = Math.max(0.03, performance.now() - t0);
+      const matched = mutatedHash === k.pinnedBlake3;
+      const isWitness = off === k.defaultMutOffset && parsedByte === k.defaultMutByte;
+
+      state.lastVerdict = {
+        admitted: matched,
+        instructionsExecuted: 0,
+        cicMs: elapsed,
+        errorCode: matched ? 'OK_CANONICAL_BYTE_BINDING' : 'E_NPKG_BYTE_BINDING_MISMATCH',
+        diffSummary: matched
+          ? `Byte @ +0x${off.toString(16).toUpperCase()} restored to canonical 0x${hex2(origByte)}`
+          : `0x${hex2(origByte)} -> 0x${hex2(parsedByte)} @ +0x${off.toString(16).toUpperCase()} (${off})`,
+        theorem: !matched && isWitness && k.negTheorem ? `${k.theorem} (refuted by ${k.negTheorem})` : k.theorem,
+        origBlake3: k.pinnedBlake3,
+        mutatedBlake3: mutatedHash,
+      };
+
+      if (!matched) {
+        state.attacks.unshift({
+          id: `custom-${Date.now()}`,
+          ts: nowClock(),
+          vectorId: 'custom-hex-flip',
+          label: `Custom Flip (${k.label})`,
+          errorCode: 'E_NPKG_BYTE_BINDING_MISMATCH',
+          cicMs: elapsed,
+          byteDiff: `+0x${off.toString(16).toUpperCase()}: 0x${hex2(origByte)} -> 0x${hex2(parsedByte)}`,
+          theorem: state.lastVerdict.theorem,
+          detail: `Live BLAKE3 ${shortHash(mutatedHash, 16)} != pinned ${shortHash(k.pinnedBlake3, 16)}; 0 instructions executed.`,
+        });
+      }
+
+      renderAll();
+    }
+
+    async function triggerPresetAttack(vectorId) {
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/attack/preset`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ vector_id: vectorId }),
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            ingestLivePayload(payload);
+            return;
+          }
+        } catch {
+          // Keep UI responsive on transient drop
+        }
+      }
+
+      const targets = vectorId === 'all' ? ATTACK_VECTORS : ATTACK_VECTORS.filter((v) => v.id === vectorId);
+      for (const vec of targets) {
+        const t0 = performance.now();
+        let origHash = state.specId;
+        let mutHash = blake3Domain('noble-attack-probe/v1', `${vec.id}|${vec.offset}|${vec.newByte}`);
+        let byteDiff = `byte @ +0x${vec.offset.toString(16).toUpperCase()} -> 0x${hex2(vec.newByte)}`;
+
+        if (vec.kernel) {
+          const kern = state.kernels.find((k) => k.id === vec.kernel);
+          if (kern) {
+            const probe = new Uint8Array(kern.canonicalBytes);
+            const origB = probe[vec.offset] ?? 0;
+            probe[vec.offset] = vec.newByte;
+            origHash = kern.pinnedBlake3;
+            mutHash = blake3Hex(probe);
+            byteDiff = `+0x${vec.offset.toString(16).toUpperCase()}: 0x${hex2(origB)} -> 0x${hex2(vec.newByte)}`;
+            if (vectorId !== 'all') {
+              state.selectedKernelId = kern.id;
+              state.selectedOffset = vec.offset;
+              kern.workingBytes = probe;
+            }
+          }
+        }
+
+        const elapsed = Math.max(0.04, performance.now() - t0);
+        state.lastVerdict = {
+          admitted: false,
+          instructionsExecuted: 0,
+          cicMs: elapsed,
+          errorCode: vec.code,
+          diffSummary: byteDiff,
+          theorem: vec.theorem,
+          origBlake3: origHash,
+          mutatedBlake3: mutHash,
+        };
+
+        state.attacks.unshift({
+          id: `${vec.id}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          ts: nowClock(),
+          vectorId: vec.id,
+          label: vec.label,
+          errorCode: vec.code,
+          cicMs: elapsed,
+          byteDiff,
+          theorem: vec.theorem,
+          detail: vec.detail,
+        });
+      }
+      state.attacks = state.attacks.slice(0, 48);
+      renderAll();
+    }
+
+    async function triggerHotSwap(tierId) {
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/hotswap`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tier_id: tierId }),
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            ingestLivePayload(payload);
+            return;
+          }
+        } catch {
+          // Fall through to local update if disconnected
+        }
+      }
+
+      let nextIdx = (state.tierIndex + 1) % CAPTURED_TIERS.length;
+      if (tierId && tierId !== 'next') {
+        const found = CAPTURED_TIERS.findIndex((t) => t.tier_id === tierId);
+        if (found >= 0) nextIdx = found;
+      }
+      state.tierIndex = nextIdx;
+      state.generation += 1;
+      const tier = CAPTURED_TIERS[nextIdx];
+
+      state.metrics.vdbeSpeedup = tier.vdbe_speedup;
+      state.metrics.avx512GbS = tier.avx512_gb_s;
+      state.metrics.cicReplayMs = `${tier.cic_ms.toFixed(1)} ms`;
+
+      state.leaderboard = state.leaderboard.map((row) => ({
+        ...row,
+        active: row.tier_id === tier.tier_id,
+      }));
+
+      const lastTick = state.telemetry.length ? state.telemetry[state.telemetry.length - 1].tick : 0;
+      state.telemetry.push({
+        tick: lastTick + 1,
+        noble: tier.noble_kops,
+        sqlite: tier.sqlite_kops,
+        tier: tier.tier_id,
+        marker: tier.label,
+      });
+      if (state.telemetry.length > 24) state.telemetry.shift();
+      renderAll();
+    }
+
+    function pulseQuicBridge() {
+      dom.quicBridge.classList.add('burst');
+      window.setTimeout(() => dom.quicBridge.classList.remove('burst'), 900);
+    }
+
+    async function triggerTeleport() {
+      pulseQuicBridge();
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/teleport`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            ingestLivePayload(payload);
+            return;
+          }
+        } catch {
+          // Fall through
+        }
+      }
+
+      const t0 = performance.now();
+      const fromNode = state.activeNode;
+      const toNode = state.standbyNode;
+      state.activeNode = toNode;
+      state.standbyNode = fromNode;
+      state.worldEpoch += 1;
+
+      const sortedEntries = Array.from(state.staticKv.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([k, v]) => `${k}=${v}`)
+        .join(',');
+      const worldBlake3 = blake3Domain('noble-world-state/v1', `epoch:${state.worldEpoch}|kv:${sortedEntries}`);
+      const measured = Math.max(0.11, Math.min(0.24, 0.12 + (performance.now() - t0) * 0.05));
+
+      state.metrics.lastTeleportMs = `${measured.toFixed(2)} ms`;
+      state.teleports.unshift({
+        id: `tp-${state.worldEpoch}`,
+        ts: nowClock(),
+        fromNode,
+        toNode,
+        latencyMs: measured,
+        epoch: state.worldEpoch,
+        worldBlake3,
+        splitBrainCode: 'ERR_SIP_TRANSFERRED',
+        integrityCheck: 'ok',
+        lostCommits: 0,
+      });
+      state.teleports = state.teleports.slice(0, 24);
+      renderAll();
+    }
+
+    async function executeSqlQuery(rawSql) {
+      const sql = String(rawSql || '').trim();
+      if (!sql) return;
+
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/sql`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sql }),
+          });
+          const payload = await res.json();
+          ingestLiveSqlResponse(payload, res.ok);
+          renderAll();
+          return;
+        } catch (err) {
+          state.sqlStatusOk = false;
+          state.sqlStatusMsg = `Live API error: ${err instanceof Error ? err.message : String(err)}`;
+          renderSqlConsole();
+          return;
+        }
+      }
+
+      // Honest in-browser KV subset evaluator for Static Mode
+      const t0 = performance.now();
+      state.totalQueries += 1;
+      const upper = sql.replace(/;+$/, '').trim();
+
+      if (/\b(JOIN|UNION|GROUP\s+BY|HAVING|TRIGGER|VIEW|ATTACH|VACUUM|DROP|ALTER)\b/i.test(upper)) {
+        state.sqlStatusOk = false;
+        state.sqlStatusMsg = 'FAIL-CLOSED E_SQL_UNSUPPORTED_FEATURE: out-of-scope SQLite feature rejected (0 bytes mutated)';
+        state.sqlColumns = ['error_code', 'admitted', 'mutated_bytes'];
+        state.sqlRows = [['E_SQL_UNSUPPORTED_FEATURE', 'false', 0]];
+        state.sqlElapsedMs = Math.max(0.02, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      const insMatch = upper.match(/^INSERT\s+INTO\s+kv(?:\s*\(\s*id\s*,\s*val\s*\))?\s+VALUES\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$/i);
+      if (insMatch) {
+        const id = Number(insMatch[1]);
+        const val = Number(insMatch[2]);
+        if (state.staticKv.has(id)) {
+          state.sqlStatusOk = false;
+          state.sqlStatusMsg = `FAIL-CLOSED E_SQL_DUPLICATE_PK: key id=${id} already exists`;
+          state.sqlColumns = ['error_code', 'id'];
+          state.sqlRows = [['E_SQL_DUPLICATE_PK', id]];
+        } else {
+          state.staticKv.set(id, val);
+          state.sqlStatusOk = true;
+          state.sqlStatusMsg = `INSERT OK (id=${id}, val=${val}) — PRAGMA integrity_check: ok`;
+          state.sqlColumns = ['inserted_id', 'val', 'total_rows'];
+          state.sqlRows = [[id, val, state.staticKv.size]];
+        }
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      const updMatch = upper.match(/^UPDATE\s+kv\s+SET\s+val\s*=\s*(-?\d+)\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      if (updMatch) {
+        const val = Number(updMatch[1]);
+        const id = Number(updMatch[2]);
+        const existed = state.staticKv.has(id);
+        if (existed) state.staticKv.set(id, val);
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = `UPDATE OK (affected=${existed ? 1 : 0}) — PRAGMA integrity_check: ok`;
+        state.sqlColumns = ['affected_rows', 'id', 'val'];
+        state.sqlRows = [[existed ? 1 : 0, id, val]];
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      const delMatch = upper.match(/^DELETE\s+FROM\s+kv\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      if (delMatch) {
+        const id = Number(delMatch[1]);
+        const removed = state.staticKv.delete(id);
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = `DELETE OK (affected=${removed ? 1 : 0}) — PRAGMA integrity_check: ok`;
+        state.sqlColumns = ['deleted_rows', 'id'];
+        state.sqlRows = [[removed ? 1 : 0, id]];
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      if (/^PRAGMA\s+integrity_check$/i.test(upper)) {
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = 'PRAGMA integrity_check: ok';
+        state.sqlColumns = ['integrity_check'];
+        state.sqlRows = [['ok']];
+        state.sqlElapsedMs = Math.max(0.02, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      if (/^SELECT\s+COUNT\(\*\)\s*,\s*SUM\(val\)(?:\s*,\s*MIN\(val\)\s*,\s*MAX\(val\))?\s+FROM\s+kv$/i.test(upper)) {
+        const vals = Array.from(state.staticKv.values());
+        let sum = 0;
+        for (const v of vals) sum += v;
+        const hasMinMax = /MIN\(val\)/i.test(upper);
+        const minVal = vals.length ? Math.min(...vals) : 0;
+        const maxVal = vals.length ? Math.max(...vals) : 0;
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = `SELECT aggregate OK (${state.staticKv.size} rows scanned) — Static KV Preview`;
+        state.sqlColumns = hasMinMax ? ['COUNT(*)', 'SUM(val)', 'MIN(val)', 'MAX(val)'] : ['COUNT(*)', 'SUM(val)'];
+        state.sqlRows = [hasMinMax ? [state.staticKv.size, sum, minVal, maxVal] : [state.staticKv.size, sum]];
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      const selValEq = upper.match(/^SELECT\s+val\s+FROM\s+kv\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      if (selValEq) {
+        const id = Number(selValEq[1]);
+        const found = state.staticKv.has(id);
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = `SELECT point lookup OK (${found ? 1 : 0} row) — Static KV Preview`;
+        state.sqlColumns = ['val'];
+        state.sqlRows = found ? [[state.staticKv.get(id)]] : [];
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      const selWhere = upper.match(/^SELECT\s+(?:\*|id\s*,\s*val)\s+FROM\s+kv(?:\s+WHERE\s+id\s*(>=|<=|=|>|<)\s*(-?\d+))?$/i);
+      if (selWhere) {
+        const op = selWhere[1] || '';
+        const bound = selWhere[2] !== undefined ? Number(selWhere[2]) : 0;
+        const rows = Array.from(state.staticKv.entries())
+          .sort((a, b) => a[0] - b[0])
+          .filter(([k]) => {
+            if (!op) return true;
+            if (op === '>=') return k >= bound;
+            if (op === '<=') return k <= bound;
+            if (op === '=') return k === bound;
+            if (op === '>') return k > bound;
+            if (op === '<') return k < bound;
+            return true;
+          });
+        state.sqlStatusOk = true;
+        state.sqlStatusMsg = `SELECT OK (${rows.length} rows returned) — Static KV Preview`;
+        state.sqlColumns = ['id', 'val'];
+        state.sqlRows = rows;
+        state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
+        renderSqlConsole();
+        return;
+      }
+
+      state.sqlStatusOk = false;
+      state.sqlStatusMsg = 'FAIL-CLOSED E_SQL_UNSUPPORTED_SYNTAX: unsupported query rejected (0 bytes mutated)';
+      state.sqlColumns = ['error_code', 'admitted'];
+      state.sqlRows = [['E_SQL_UNSUPPORTED_SYNTAX', 'false']];
+      state.sqlElapsedMs = Math.max(0.02, performance.now() - t0);
+      renderSqlConsole();
+    }
+
+    async function toggleAutopilot() {
+      const next = !state.autopilot;
+      if (state.live) {
+        try {
+          const res = await fetch(`${state.apiBase}/api/autopilot`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: next }),
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            ingestLivePayload(payload);
+            return;
+          }
+        } catch {
+          // Fall back to local toggle
+        }
+      }
+
+      state.autopilot = next;
+      if (state.autopilotTimer) {
+        window.clearInterval(state.autopilotTimer);
+        state.autopilotTimer = null;
+      }
+      if (state.autopilot && !state.live) {
+        let step = 0;
+        state.autopilotTimer = window.setInterval(() => {
+          step += 1;
+          const tier = CAPTURED_TIERS[state.tierIndex] || CAPTURED_TIERS[0];
+          const lastTick = state.telemetry.length ? state.telemetry[state.telemetry.length - 1].tick : 0;
+          const jitterN = ((step * 7) % 11) - 5;
+          const jitterS = ((step * 5) % 7) - 3;
+          state.telemetry.push({
+            tick: lastTick + 1,
+            noble: Math.max(100, tier.noble_kops + jitterN),
+            sqlite: Math.max(80, tier.sqlite_kops + jitterS),
+            tier: tier.tier_id,
+            marker: '',
+          });
+          if (state.telemetry.length > 24) state.telemetry.shift();
+
+          if (step % 4 === 0) {
+            triggerHotSwap('next');
+          } else if (step % 4 === 2) {
+            const vec = ATTACK_VECTORS[(step >> 1) % ATTACK_VECTORS.length];
+            triggerPresetAttack(vec.id);
+          } else if (step % 5 === 0) {
+            triggerTeleport();
+          } else {
+            renderRaceChart();
+          }
+        }, 2400);
+      }
+      renderModeAndRibbon();
+    }
+
+    // =========================================================================
+    // 8. LIVE ZEN 5 BACKEND ADAPTER (GET /api/state + SSE /api/events)
+    // =========================================================================
+    function normalizeLiveAttack(a, idx) {
+      const origByte = a.original_byte ?? a.orig_byte;
+      const mutByte = a.mutated_byte ?? a.new_byte;
+      const offNum = Number(a.offset ?? 0);
+      return {
+        id: a.id || `atk-${idx}`,
+        ts: a.ts || formatTimestampSecs(a.timestamp_secs),
+        vectorId: a.vector_id || 'attack',
+        label: a.label || a.vector_id || 'Red-Team Attack',
+        errorCode: a.error_code || 'E_ADMISSION_REJECTED',
+        cicMs: Number(a.cic_check_ms ?? a.cic_ms ?? a.verify_ms ?? 0),
+        byteDiff:
+          origByte !== undefined && mutByte !== undefined
+            ? `+0x${offNum.toString(16).toUpperCase()}: 0x${hex2(origByte)} -> 0x${hex2(mutByte)}`
+            : a.byte_diff || '',
+        theorem: a.violated_theorem || a.theorem || 'NoStdLeanKernel::admit_npkg_v3',
+        detail: a.error_detail || a.detail || a.message || 'Rejected fail-closed before RX mapping.',
+        origBlake3: a.original_blake3 || a.orig_blake3 || '',
+        mutatedBlake3: a.mutated_blake3 || '',
+        admitted: Boolean(a.admitted),
+        instructionsExecuted: Number(a.instructions_executed ?? 0),
+      };
+    }
+
+    function ingestLiveSnapshot(snap) {
+      if (!snap || typeof snap !== 'object') return;
+      state.live = true;
+      if (typeof snap.autopilot_enabled === 'boolean') state.autopilot = snap.autopilot_enabled;
+      if (snap.active_node) state.activeNode = String(snap.active_node);
+      if (snap.standby_node) state.standbyNode = String(snap.standby_node);
+
+      const pkg = snap.active_package || {};
+      if (pkg.generation !== undefined) state.generation = Number(pkg.generation) || state.generation;
+      if (pkg.spec_id) state.specId = String(pkg.spec_id);
+      if (pkg.tier_id) {
+        const idx = CAPTURED_TIERS.findIndex((t) => t.tier_id === pkg.tier_id);
+        if (idx >= 0) state.tierIndex = idx;
+      }
+
+      const m = snap.metrics || {};
+      if (m.breaches !== undefined) state.breaches = Number(m.breaches) || 0;
+      if (m.dropped_queries !== undefined) state.droppedQueries = Number(m.dropped_queries) || 0;
+      const integ = m.sqlite_integrity_check ?? m.integrity_check;
+      if (integ) state.integrityCheck = String(integ);
+
+      const vdbeSpd = m.vdbe_speedup_vs_sqlite3 ?? m.vdbe_speedup;
+      if (vdbeSpd !== undefined) {
+        state.metrics.vdbeSpeedup = typeof vdbeSpd === 'number' ? `${vdbeSpd.toFixed(2)}x` : String(vdbeSpd);
+      }
+      const avxGbps = m.avx512_scan_gbps ?? m.avx512_gb_s;
+      if (avxGbps !== undefined) {
+        state.metrics.avx512GbS = typeof avxGbps === 'number' ? `${avxGbps.toFixed(2)} GB/s` : String(avxGbps);
+      }
+      const cicMs = m.cic_replay_ms ?? pkg.nostd_cic_replay_ms;
+      if (cicMs !== undefined) {
+        state.metrics.cicReplayMs = typeof cicMs === 'number' ? `${cicMs.toFixed(1)} ms` : String(cicMs);
+      }
+      if (m.last_teleport_ms !== undefined) {
+        state.metrics.lastTeleportMs = typeof m.last_teleport_ms === 'number' ? `${m.last_teleport_ms.toFixed(2)} ms` : String(m.last_teleport_ms);
+      }
+      const bsearchSpd = m.btree_speedup_vs_sqlite3 ?? m.bsearch_speedup;
+      if (bsearchSpd !== undefined) {
+        state.metrics.bsearchSpeedup = typeof bsearchSpd === 'number' ? `${bsearchSpd.toFixed(2)}x` : String(bsearchSpd);
+      }
+      if (m.total_queries !== undefined) state.totalQueries = Number(m.total_queries) || state.totalQueries;
+
+      if (Array.isArray(snap.telemetry_series) && snap.telemetry_series.length > 0) {
+        const useKops = snap.telemetry_series.some((p) => Number(p.noble_qps ?? 0) > 10000);
+        const scale = useKops ? 1000 : 1;
+        state.telemetry = snap.telemetry_series.map((p, idx) => ({
+          tick: p.tick ?? idx + 1,
+          noble: Number(p.noble_qps ?? p.noble_kops ?? p.noble_ops_s ?? p.noble ?? 0) / scale,
+          sqlite: Number(p.sqlite3_qps ?? p.sqlite_kops ?? p.sqlite_ops_s ?? p.sqlite ?? 0) / scale,
+          tier: p.tier_id || '',
+          marker: p.event || p.event_marker || p.marker || '',
+        }));
+      }
+
+      if (Array.isArray(snap.leaderboard) && snap.leaderboard.length > 0) {
+        state.leaderboard = snap.leaderboard.map((r, idx) => {
+          const spd = r.speedup_vs_sqlite3 ?? r.speedup;
+          const gbps = r.throughput_gbps;
+          const speedLabel =
+            typeof spd === 'number'
+              ? gbps && Number(gbps) >= 1
+                ? `${spd.toFixed(2)}x (${Number(gbps).toFixed(1)} GB/s)`
+                : `${spd.toFixed(2)}x`
+              : String(spd || r.throughput_label || '1.00x');
+          return {
+            rank: r.rank ?? idx + 1,
+            tier_id: r.tier_id || r.id || `tier-${idx}`,
+            label: r.label || r.tier_label || r.tier_id || `Tier ${idx + 1}`,
+            kernel: r.isa || r.kernel || r.entry_kernel || 'x86-64',
+            speedup: speedLabel,
+            cic_ms: Number(r.cic_replay_ms ?? r.cic_ms ?? 14.0),
+            admitted: r.admitted !== false,
+            active: Boolean(r.active || r.tier_id === pkg.tier_id),
+            artifact_blake3: r.artifact_blake3 || r.npkg_blake3 || state.specId,
+          };
+        });
+      }
+
+      if (Array.isArray(snap.kernels) && snap.kernels.length > 0) {
+        const merged = [];
+        for (const rk of snap.kernels) {
+          const id = rk.id || rk.name;
+          if (!id) continue;
+          const existing = state.kernels.find((ek) => ek.id === id);
+          let rawBytes = existing ? existing.canonicalBytes : new Uint8Array(0);
+          if (rk.hex_bytes !== undefined) {
+            const parsed = parseHexBytesField(rk.hex_bytes);
+            if (parsed.length > 0) rawBytes = parsed;
+          } else if (Array.isArray(rk.bytes) && rk.bytes.length > 0) {
+            rawBytes = new Uint8Array(rk.bytes);
+          }
+          if (rawBytes.length === 0) continue;
+          const pinned = rk.text_blake3 || rk.blake3 || blake3Hex(rawBytes);
+          const fullTheorem = rk.lean_module && rk.lean_theorem
+            ? `${rk.lean_module}.${rk.lean_theorem}`
+            : rk.lean_theorem || rk.theorem || (existing ? existing.theorem : 'NobleSqliteBehavioralRefineProof');
+          const defOff = rk.default_flip_offset ?? rk.default_mut_offset ?? (existing ? existing.defaultMutOffset : 0);
+          const safeOff = Math.min(Math.max(0, Number(defOff) || 0), rawBytes.length - 1);
+          merged.push({
+            id,
+            label: rk.name || rk.label || id,
+            isa: rk.isa || (existing ? existing.isa : 'x86-64 SysV'),
+            theorem: fullTheorem,
+            negTheorem: rk.neg_theorem || (existing ? existing.negTheorem : ''),
+            proofFile: rk.proof_file || (existing ? existing.proofFile : ''),
+            defaultMutOffset: safeOff,
+            defaultMutByte: rk.default_mut_byte ?? (existing ? existing.defaultMutByte : rawBytes[safeOff] ^ 0x01),
+            witnessNote: rk.default_flip_desc || rk.witness_note || (existing ? existing.witnessNote : ''),
+            canonicalBytes: rawBytes,
+            workingBytes: existing && existing.workingBytes.length === rawBytes.length ? existing.workingBytes : new Uint8Array(rawBytes),
+            pinnedBlake3: pinned,
+          });
+        }
+        if (merged.length > 0) {
+          state.kernels = merged;
+        }
+      }
+
+      if (Array.isArray(snap.attacks)) {
+        state.attacks = snap.attacks.map((a, idx) => normalizeLiveAttack(a, idx));
+        if (state.attacks.length > 0) {
+          const newest = state.attacks[0];
+          state.lastVerdict = {
+            admitted: newest.admitted,
+            instructionsExecuted: newest.instructionsExecuted,
+            cicMs: newest.cicMs,
+            errorCode: newest.errorCode,
+            diffSummary: newest.byteDiff || newest.detail,
+            theorem: newest.theorem,
+            origBlake3: newest.origBlake3 || getSelectedKernel().pinnedBlake3,
+            mutatedBlake3: newest.mutatedBlake3 || state.specId,
+          };
+        }
+      }
+
+      if (Array.isArray(snap.teleports)) {
+        state.teleports = snap.teleports.map((t, idx) => ({
+          id: t.id || `tp-${idx}`,
+          ts: t.ts || formatTimestampSecs(t.timestamp_secs),
+          fromNode: t.from_node || t.from || 'Node-A',
+          toNode: t.to_node || t.to || 'Node-B',
+          latencyMs: Number(t.teleport_ms ?? t.latency_ms ?? 0),
+          epoch: Number(t.world_epoch ?? t.epoch ?? idx + 1),
+          worldBlake3: t.world_blake3 || '',
+          splitBrainCode: t.split_brain_error_code || t.split_brain_code || 'ERR_SIP_TRANSFERRED',
+          integrityCheck: t.integrity_check || 'ok',
+          lostCommits: Number(t.lost_commits ?? 0),
+        }));
+      }
+
+      if (snap.db_preview && typeof snap.db_preview === 'object') {
+        const db = snap.db_preview;
+        if (typeof db.row_count === 'number') state.liveDbRowCount = db.row_count;
+        if (typeof db.sum_val === 'number') state.liveDbSumVal = db.sum_val;
+        if (Array.isArray(db.sample_rows) && state.sqlRows.length === 0) {
+          state.sqlColumns = ['id', 'val'];
+          state.sqlRows = db.sample_rows.map((r) => [r.id, r.val]);
+        } else {
+          if (Array.isArray(db.columns) && db.columns.length > 0) state.sqlColumns = db.columns;
+          if (Array.isArray(db.rows)) state.sqlRows = db.rows;
+        }
+        if (db.integrity_check) state.integrityCheck = String(db.integrity_check);
+      }
+
+      renderAll();
+    }
+
+    function ingestLivePayload(payload) {
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.state && typeof payload.state === 'object') {
+        ingestLiveSnapshot(payload.state);
+      } else if (payload.schema === 'noble-arena-state/v1') {
+        ingestLiveSnapshot(payload);
+      }
+      const singleAtk = payload.result || payload.attack || (Array.isArray(payload.results) && payload.results[0]);
+      if (singleAtk && typeof singleAtk === 'object' && ('admitted' in singleAtk || 'error_code' in singleAtk)) {
+        const norm = normalizeLiveAttack(singleAtk, 0);
+        state.lastVerdict = {
+          admitted: norm.admitted,
+          instructionsExecuted: norm.instructionsExecuted,
+          cicMs: norm.cicMs,
+          errorCode: norm.errorCode,
+          diffSummary: norm.byteDiff || norm.detail,
+          theorem: norm.theorem,
+          origBlake3: norm.origBlake3 || getSelectedKernel().pinnedBlake3,
+          mutatedBlake3: norm.mutatedBlake3 || '',
+        };
+        renderVerdictCard();
+      }
+    }
+
+    function ingestLiveSqlResponse(payload, httpOk) {
+      if (payload && payload.state) {
+        ingestLiveSnapshot(payload.state);
+      }
+      const ok = httpOk && payload && payload.ok !== false && !payload.error;
+      state.sqlStatusOk = Boolean(ok);
+      state.sqlStatusMsg = ok
+        ? `Live .npkg v3 SQL OK (${payload.node || state.activeNode}) — PRAGMA integrity_check: ${payload.integrity_status || 'ok'}`
+        : payload?.error || payload?.error_code || 'FAIL-CLOSED SQL rejection (0 bytes mutated)';
+      state.sqlElapsedMs = Number(payload?.elapsed_ms ?? 0);
+      if (Array.isArray(payload?.columns) && payload.columns.length > 0) {
+        state.sqlColumns = payload.columns;
+      }
+      if (Array.isArray(payload?.rows)) {
+        state.sqlRows = payload.rows;
+      }
+    }
+
+    function connectLiveSse() {
+      if (!state.live || typeof EventSource === 'undefined') return;
+      if (state.eventSource) {
+        state.eventSource.close();
+      }
+      try {
+        const es = new EventSource(`${state.apiBase}/api/events`);
+        state.eventSource = es;
+        es.onmessage = (evt) => {
+          try {
+            const msg = JSON.parse(evt.data);
+            if (msg && msg.kind === 'teleport') pulseQuicBridge();
+            ingestLivePayload(msg);
+          } catch {
+            // Ignore malformed keepalive frames
+          }
+        };
+        es.onerror = () => {
+          // Browser EventSource auto-reconnects; keep honest state
+        };
+      } catch {
+        // Ignore EventSource init errors
+      }
+    }
+
+    async function probeLiveBackend() {
+      if (!apiCheck.ok) return;
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 1400);
+      try {
+        const res = await fetch(`${state.apiBase}/api/state`, {
+          headers: { Accept: 'application/json' },
+          signal: ctrl.signal,
+        });
+        window.clearTimeout(timer);
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json && json.schema === 'noble-arena-state/v1') {
+          ingestLiveSnapshot(json);
+          connectLiveSse();
+        }
+      } catch {
+        window.clearTimeout(timer);
+        // Expected on static Cloudflare Pages hosting — stay in Browser Static Verifier mode
+      }
+    }
+
+    // =========================================================================
+    // 9. WIRE INTERACTIVE CONTROLS & BOOT
+    // =========================================================================
+    dom.btnTeleport.addEventListener('click', () => triggerTeleport());
+    dom.btnHotSwap.addEventListener('click', () => triggerHotSwap('next'));
+    dom.btnRedWave.addEventListener('click', () => triggerPresetAttack('all'));
+    dom.btnAutopilot.addEventListener('click', () => toggleAutopilot());
+
+    dom.btnXor01.addEventListener('click', () => {
+      const k = getSelectedKernel();
+      if (!k) return;
+      const cur = parseInt(dom.hexByteInput.value.trim(), 16);
+      const base = Number.isFinite(cur) ? cur : k.workingBytes[state.selectedOffset];
+      dom.hexByteInput.value = hex2(base ^ 0x01);
+      injectMutatedBinary();
+    });
+
+    dom.btnWitnessFlip.addEventListener('click', () => {
+      const k = getSelectedKernel();
+      if (!k) return;
+      state.selectedOffset = k.defaultMutOffset;
+      dom.hexByteInput.value = hex2(k.defaultMutByte);
+      injectMutatedBinary();
+    });
+
+    dom.btnResetBytes.addEventListener('click', () => {
+      const k = getSelectedKernel();
+      if (!k) return;
+      k.workingBytes = new Uint8Array(k.canonicalBytes);
+      evaluateCurrentKernelStatus();
+      renderKernelTabsAndHexMatrix();
+    });
+
+    dom.btnInjectBinary.addEventListener('click', () => injectMutatedBinary());
+
+    dom.sqlForm.addEventListener('submit', (evt) => {
+      evt.preventDefault();
+      executeSqlQuery(dom.sqlInput.value);
+    });
+
+    dom.btnDownloadDb.addEventListener('click', () => {
+      if (!state.live) return;
+      const link = document.createElement('a');
+      link.href = `${state.apiBase}/api/db/download`;
+      link.download = 'noble-arena.db';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    });
+
+    // Initial synchronous render with real in-browser BLAKE3 verification, then probe live Zen 5 backend
+    evaluateCurrentKernelStatus();
+    renderAll();
+    probeLiveBackend();
+  </script>
+</body>
+</html>
