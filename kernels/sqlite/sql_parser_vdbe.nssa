@@ -1,0 +1,2362 @@
+// 100% Pure Noble SSA (`.nssa`) SQL Lexer, Parser & Flat VDBE Bytecode Compiler (`sql_parse_to_vdbe`)
+//
+// Zero Rust SQL parsing/lexing/planning: compiles directly to native x86-64 (`compile_store_world_ssa_fast`)
+// and WebAssembly 1.0 (`wasm_emit`) via `noble-lower`.
+//
+// Canonical Flat VDBE Output ABI (`%vdbe_out[0..1024)`, little-endian u64 words):
+//   [0]  magic       : 0x5644_4245_4E4F_424C ("LOBNEBDV" / Noble VDBE v1)
+//   [8]  stmt_kind   : 1=CREATE_TABLE, 2=INSERT, 3=SELECT_POINT, 4=SELECT_RANGE_AGG,
+//                      5=SELECT_SCAN, 6=UPDATE, 7=DELETE, 8=BEGIN, 9=COMMIT,
+//                      10=ROLLBACK, 11=PRAGMA_INTEGRITY_CHECK
+//   [16] arg0 (i64)  : id / lo bound / column count (CREATE_TABLE)
+//   [24] arg1 (i64)  : val / hi bound
+//   [32] arg2 (i64)  : aggregate bitmask (bit0=COUNT, bit1=SUM, bit2=MIN, bit3=MAX),
+//                      or SELECT_SCAN flags (bit0=has_where, bit1=order_desc, bit2=has_order, bit3=order_by_val),
+//                      or if_not_exists flag (CREATE_TABLE), or has_where (SELECT_POINT)
+//   [40] arg3 (i64)  : limit (-1 if none), multi-row count (INSERT), or has_where (SELECT_RANGE_AGG)
+//   [48] num_ops     : number of 32-byte flat VDBE instructions at %vdbe_out[64 .. 64 + num_ops*32)
+//   [56] table_hash  : deterministic FNV-1a 64-bit hash of ASCII-lowercased table identifier (0 if no table)
+//   [64..]           : flat VDBE instructions (opcode: u64, p1: i64, p2: i64, p3: i64):
+//                        1=VDBE_OP_INIT, 2=VDBE_OP_OPEN_RW, 3=VDBE_OP_SEEK_ROWID,
+//                        4=VDBE_OP_INSERT, 5=VDBE_OP_UPDATE, 6=VDBE_OP_DELETE,
+//                        7=VDBE_OP_SCAN_AGG, 8=VDBE_OP_SCAN_ROWS, 9=VDBE_OP_TX_BEGIN,
+//                        10=VDBE_OP_TX_COMMIT, 11=VDBE_OP_TX_ROLLBACK,
+//                        12=VDBE_OP_VALIDATE, 13=VDBE_OP_HALT
+//
+// Return Value (`rax`):
+//    0    : success (valid VDBE plan written to %vdbe_out)
+//   -100  : %sql_len > 4096 (unsigned)
+//   -101  : empty / whitespace-only input
+//   -102  : unknown SQL statement keyword (e.g. DROP, ATTACH)
+//   -103  : syntax error / truncated SQL / illegal character
+//   -104  : signed 64-bit integer literal overflow (outside -9223372036854775807..=9223372036854775807)
+//   -105  : unsupported SQL construct (e.g. JOIN, GROUP BY, AVG, string literal, float, unconditional UPDATE/DELETE)
+//   -109  : trailing garbage tokens after valid SQL (whole-input exhaustion, Invariant #13)
+//
+// On any error, %vdbe_out[0..64) is guaranteed zeroed (magic = 0, num_ops = 0).
+@pre readable_const 0 4096
+@pre writable_const 1 1024
+fn sql_parse_to_vdbe(buf.u8 %sql, buf.u8 %vdbe_out, %sql_len: i64, %flags: i64) -> i64 {
+  // Core scalar constants reused across lexer, parser, and emitter.
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c14 = const 14
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c57 = const 57
+  %c64 = const 64
+  %c65 = const 65
+  %c90 = const 90
+  %c95 = const 95
+  %c97 = const 97
+  %c122 = const 122
+  %c4096 = const 4096
+  %cneg1 = const -1
+  %c99 = const 99
+
+  %fnv_basis = const 0xcbf29ce484222325
+  %fnv_prime = const 0x100000001b3
+  %vdbe_magic = const 0x5644_4245_4E4F_424C
+  %i64_max_val = const 9223372036854775807
+  %i64_min_sym = const -9223372036854775807
+  %i64_max_div10 = const 922337203685477580
+
+  // Always zero the 64-byte output header first so all error paths fail closed.
+  buf.store.u64 %vdbe_out, %c0, %c0
+  buf.store.u64 %vdbe_out, %c8, %c0
+  buf.store.u64 %vdbe_out, %c16, %c0
+  buf.store.u64 %vdbe_out, %c24, %c0
+  buf.store.u64 %vdbe_out, %c32, %c0
+  buf.store.u64 %vdbe_out, %c40, %c0
+  buf.store.u64 %vdbe_out, %c48, %c0
+  buf.store.u64 %vdbe_out, %c56, %c0
+
+  // Touch %flags in a no-op dependency so unused-parameter hygiene stays clean.
+  %flags_ignored = i64.and %flags, %c0
+  let mut %rc = copy %flags_ignored
+
+  %len_ok = i64.ule %sql_len, %c4096
+  if %len_ok {
+    %is_empty_len = i64.eq %sql_len, %c0
+    if %is_empty_len {
+      %rc = const -101
+   
+} else {
+      // Parser and lexer state slots (declared at top level for definite assignment).
+      let mut %pos = const 0
+      let mut %err = const 0
+      let mut %done = const 0
+      let mut %state = const 0
+
+      // Per-token outputs from the single-pass lexer.
+      let mut %tok_kind = const 0
+      let mut %tok_kw = const 0
+      let mut %tok_val = const 0
+      let mut %tok_hash = const 0
+      let mut %tok_len = const 0
+      let mut %kw_lo = const 0
+      let mut %kw_hi = const 0
+
+      // Statement accumulator fields.
+      let mut %stmt_kind = const 0
+      let mut %in_select = const 0
+      let mut %arg0 = const 0
+      let mut %arg1 = const 0
+      let mut %arg2 = const 0
+      let mut %arg3 = copy %cneg1
+      let mut %table_hash = const 0
+
+      // CREATE TABLE / INSERT state.
+      let mut %col_count = const 0
+      let mut %ins_swap = const 0
+      let mut %ins_rows = const 0
+      let mut %tmp_v1 = const 0
+      let mut %tmp_v2 = const 0
+
+      // SELECT state.
+      let mut %sel_is_agg = const 0
+      let mut %agg_mask = const 0
+      let mut %cur_agg = const 0
+      let mut %has_where = const 0
+      let mut %where_col_is_id = const 0
+      let mut %where_col_hash = const 0
+      let mut %where_is_point_id = const 0
+      let mut %where_op = const 0
+      let mut %where_first_eq = const 0
+      let mut %where_lo = copy %i64_min_sym
+      let mut %where_hi = copy %i64_max_val
+      let mut %has_lo = const 0
+      let mut %has_hi = const 0
+      let mut %has_order = const 0
+      let mut %order_desc = const 0
+      let mut %order_by_val = const 0
+      let mut %limit_val = copy %cneg1
+
+      // Bounded single-pass lex-and-parse loop: at most sql_len + 1 tokens (final step is TOK_EOF).
+      %max_tokens = i64.add %sql_len, %c1
+      for %tok_step in 0..%max_tokens {
+        %stop_loop = i64.or %err, %done
+        break_if %stop_loop
+
+        // ------------------------------------------------------------------
+        // Phase 1: Skip ASCII whitespace (' ', '\t', '\n', '\r')
+        // ------------------------------------------------------------------
+        %rem_ws = i64.sub %sql_len, %pos
+        for %wi in 0..%rem_ws {
+          %wb = buf.load.u8 %sql, %pos
+          %w_sp = i64.eq %wb, %c32
+          %w_tb = i64.eq %wb, %c9
+          %w_lf = i64.eq %wb, %c10
+          %w_cr = i64.eq %wb, %c13
+          %w_ab = i64.or %w_sp, %w_tb
+          %w_cd = i64.or %w_lf, %w_cr
+          %is_ws = i64.or %w_ab, %w_cd
+          %not_ws = i64.eq %is_ws, %c0
+          break_if %not_ws
+          %pos = i64.add %pos, %c1
+        }
+
+        // Reset token outputs for this step.
+        %tok_kind = copy %c0
+        %tok_kw = copy %c0
+        %tok_val = copy %c0
+        %tok_hash = copy %c0
+        %tok_len = copy %c0
+        %kw_lo = copy %c0
+        %kw_hi = copy %c0
+
+        // ------------------------------------------------------------------
+        // Phase 2: Lex next token if %pos < %sql_len
+        // ------------------------------------------------------------------
+        %has_more = i64.ult %pos, %sql_len
+        if %has_more {
+          %b0 = buf.load.u8 %sql, %pos
+
+          // Check identifier start: A-Z | a-z | '_'
+          %ge_A0 = i64.ule %c65, %b0
+          %le_Z0 = i64.ule %b0, %c90
+          %up0 = i64.and %ge_A0, %le_Z0
+          %ge_a0 = i64.ule %c97, %b0
+          %le_z0 = i64.ule %b0, %c122
+          %lo0 = i64.and %ge_a0, %le_z0
+          %un0 = i64.eq %b0, %c95
+          %al0 = i64.or %up0, %lo0
+          %is_id_start = i64.or %al0, %un0
+
+          // Check digit start: '0'..'9'
+          %ge_0 = i64.ule %c48, %b0
+          %le_9 = i64.ule %b0, %c57
+          %is_dig_start = i64.and %ge_0, %le_9
+
+          // Check negative integer start: '-' immediately followed by '0'..'9'
+          let mut %is_neg_int = const 0
+          %is_minus0 = i64.eq %b0, 45
+          if %is_minus0 {
+            %p1 = i64.add %pos, %c1
+            %p1_ok = i64.ult %p1, %sql_len
+            if %p1_ok {
+              %b1 = buf.load.u8 %sql, %p1
+              %g0_1 = i64.ule %c48, %b1
+              %l9_1 = i64.ule %b1, %c57
+              %is_neg_int = i64.and %g0_1, %l9_1
+            }
+          }
+
+          %is_int_start = i64.or %is_dig_start, %is_neg_int
+
+          if %is_id_start {
+            // Lex identifier/keyword: case-fold ASCII A-Z -> a-z, compute FNV-1a 64-bit hash,
+            // and pack up to 16 lowercase bytes into (%kw_lo, %kw_hi) for exact keyword matching.
+            %tok_kind = copy %c1
+            %tok_hash = copy %fnv_basis
+            %rem_id = i64.sub %sql_len, %pos
+            for %ii in 0..%rem_id {
+              %ib = buf.load.u8 %sql, %pos
+              %i_gA = i64.ule %c65, %ib
+              %i_lZ = i64.ule %ib, %c90
+              %i_up = i64.and %i_gA, %i_lZ
+              %i_ga = i64.ule %c97, %ib
+              %i_lz = i64.ule %ib, %c122
+              %i_lo = i64.and %i_ga, %i_lz
+              %i_g0 = i64.ule %c48, %ib
+              %i_l9 = i64.ule %ib, %c57
+              %i_dg = i64.and %i_g0, %i_l9
+              %i_un = i64.eq %ib, %c95
+              %i_c1 = i64.or %i_up, %i_lo
+              %i_c2 = i64.or %i_dg, %i_un
+              %i_ok = i64.or %i_c1, %i_c2
+              %i_stop = i64.eq %i_ok, %c0
+              break_if %i_stop
+
+              let mut %lb = copy %ib
+              if %i_up {
+                %lb = i64.add %ib, %c32
+              }
+
+              // FNV-1a 64-bit update on case-folded byte
+              %hx = i64.xor %tok_hash, %lb
+              %tok_hash = i64.mul %hx, %fnv_prime
+
+              // Exact byte packing for length <= 16
+              %in_lo = i64.ult %tok_len, %c8
+              if %in_lo {
+                %sh0 = i64.shl %tok_len, %c3
+                %pbyte0 = i64.shl %lb, %sh0
+                %kw_lo = i64.or %kw_lo, %pbyte0
+             
+          } else {
+                %in_hi = i64.ult %tok_len, %c16
+                if %in_hi {
+                  %k8 = i64.sub %tok_len, %c8
+                  %sh1 = i64.shl %k8, %c3
+                  %pbyte1 = i64.shl %lb, %sh1
+                  %kw_hi = i64.or %kw_hi, %pbyte1
+                }
+              }
+
+              %tok_len = i64.add %tok_len, %c1
+              %pos = i64.add %pos, %c1
+            }
+
+            // Exact keyword classification by (tok_len, kw_lo, kw_hi) — zero hash-collision risk.
+            %l2 = i64.eq %tok_len, %c2
+            if %l2 {
+              %m_by = i64.eq %kw_lo, 0x0000000000007962
+              if %m_by {
+                %tok_kw = const 19
+              }
+              %m_if = i64.eq %kw_lo, 0x0000000000006669
+              if %m_if {
+                %tok_kw = const 29
+              }
+              %m_or = i64.eq %kw_lo, 0x000000000000726f
+              if %m_or {
+                %tok_kw = copy %c99
+              }
+              %m_in = i64.eq %kw_lo, 0x0000000000006e69
+              if %m_in {
+                %tok_kw = copy %c99
+              }
+              %m_is = i64.eq %kw_lo, 0x0000000000007369
+              if %m_is {
+                %tok_kw = copy %c99
+              }
+              %m_as = i64.eq %kw_lo, 0x0000000000007361
+              if %m_as {
+                %tok_kw = copy %c99
+              }
+            }
+            %l3 = i64.eq %tok_len, %c3
+            if %l3 {
+              %m_and = i64.eq %kw_lo, 0x0000000000646e61
+              if %m_and {
+                %tok_kw = copy %c10
+              }
+              %m_set = i64.eq %kw_lo, 0x0000000000746573
+              if %m_set {
+                %tok_kw = copy %c12
+              }
+              %m_asc = i64.eq %kw_lo, 0x0000000000637361
+              if %m_asc {
+                %tok_kw = const 20
+              }
+              %m_sum = i64.eq %kw_lo, 0x00000000006d7573
+              if %m_sum {
+                %tok_kw = copy %c24
+              }
+              %m_min = i64.eq %kw_lo, 0x00000000006e696d
+              if %m_min {
+                %tok_kw = const 25
+              }
+              %m_max = i64.eq %kw_lo, 0x000000000078616d
+              if %m_max {
+                %tok_kw = const 26
+              }
+              %m_not = i64.eq %kw_lo, 0x0000000000746f6e
+              if %m_not {
+                %tok_kw = const 30
+              }
+              %m_avg = i64.eq %kw_lo, 0x0000000000677661
+              if %m_avg {
+                %tok_kw = copy %c99
+              }
+            }
+            %l4 = i64.eq %tok_len, %c4
+            if %l4 {
+              %m_into = i64.eq %kw_lo, 0x000000006f746e69
+              if %m_into {
+                %tok_kw = copy %c3
+              }
+              %m_from = i64.eq %kw_lo, 0x000000006d6f7266
+              if %m_from {
+                %tok_kw = copy %c7
+              }
+              %m_desc = i64.eq %kw_lo, 0x0000000063736564
+              if %m_desc {
+                %tok_kw = const 21
+              }
+              %m_null = i64.eq %kw_lo, 0x000000006c6c756e
+              if %m_null {
+                %tok_kw = copy %c32
+              }
+              %m_join = i64.eq %kw_lo, 0x000000006e696f6a
+              if %m_join {
+                %tok_kw = copy %c99
+              }
+              %m_left = i64.eq %kw_lo, 0x000000007466656c
+              if %m_left {
+                %tok_kw = copy %c99
+              }
+              %m_like = i64.eq %kw_lo, 0x00000000656b696c
+              if %m_like {
+                %tok_kw = copy %c99
+              }
+              %m_case = i64.eq %kw_lo, 0x0000000065736163
+              if %m_case {
+                %tok_kw = copy %c99
+              }
+            }
+            %l5 = i64.eq %tok_len, %c5
+            if %l5 {
+              %m_table = i64.eq %kw_lo, 0x000000656c626174
+              if %m_table {
+                %tok_kw = copy %c6
+              }
+              %m_where = i64.eq %kw_lo, 0x0000006572656877
+              if %m_where {
+                %tok_kw = copy %c8
+              }
+              %m_begin = i64.eq %kw_lo, 0x0000006e69676562
+              if %m_begin {
+                %tok_kw = copy %c14
+              }
+              %m_order = i64.eq %kw_lo, 0x000000726564726f
+              if %m_order {
+                %tok_kw = const 18
+              }
+              %m_limit = i64.eq %kw_lo, 0x00000074696d696c
+              if %m_limit {
+                %tok_kw = const 22
+              }
+              %m_count = i64.eq %kw_lo, 0x000000746e756f63
+              if %m_count {
+                %tok_kw = const 23
+              }
+              %m_inner = i64.eq %kw_lo, 0x00000072656e6e69
+              if %m_inner {
+                %tok_kw = copy %c99
+              }
+              %m_right = i64.eq %kw_lo, 0x0000007468676972
+              if %m_right {
+                %tok_kw = copy %c99
+              }
+              %m_outer = i64.eq %kw_lo, 0x000000726574756f
+              if %m_outer {
+                %tok_kw = copy %c99
+              }
+              %m_cross = i64.eq %kw_lo, 0x00000073736f7263
+              if %m_cross {
+                %tok_kw = copy %c99
+              }
+              %m_group = i64.eq %kw_lo, 0x00000070756f7267
+              if %m_group {
+                %tok_kw = copy %c99
+              }
+              %m_union = i64.eq %kw_lo, 0x0000006e6f696e75
+              if %m_union {
+                %tok_kw = copy %c99
+              }
+            }
+            %l6 = i64.eq %tok_len, %c6
+            if %l6 {
+              %m_select = i64.eq %kw_lo, 0x00007463656c6573
+              if %m_select {
+                %tok_kw = copy %c1
+              }
+              %m_insert = i64.eq %kw_lo, 0x0000747265736e69
+              if %m_insert {
+                %tok_kw = copy %c2
+              }
+              %m_values = i64.eq %kw_lo, 0x00007365756c6176
+              if %m_values {
+                %tok_kw = copy %c4
+              }
+              %m_create = i64.eq %kw_lo, 0x0000657461657263
+              if %m_create {
+                %tok_kw = copy %c5
+              }
+              %m_update = i64.eq %kw_lo, 0x0000657461647075
+              if %m_update {
+                %tok_kw = copy %c11
+              }
+              %m_delete = i64.eq %kw_lo, 0x00006574656c6564
+              if %m_delete {
+                %tok_kw = copy %c13
+              }
+              %m_commit = i64.eq %kw_lo, 0x000074696d6d6f63
+              if %m_commit {
+                %tok_kw = copy %c16
+              }
+              %m_pragma = i64.eq %kw_lo, 0x0000616d67617270
+              if %m_pragma {
+                %tok_kw = const 27
+              }
+              %m_exists = i64.eq %kw_lo, 0x0000737473697865
+              if %m_exists {
+                %tok_kw = const 31
+              }
+              %m_having = i64.eq %kw_lo, 0x0000676e69766168
+              if %m_having {
+                %tok_kw = copy %c99
+              }
+              %m_offset = i64.eq %kw_lo, 0x000074657366666f
+              if %m_offset {
+                %tok_kw = copy %c99
+              }
+            }
+            %l7 = i64.eq %tok_len, %c7
+            if %l7 {
+              %m_between = i64.eq %kw_lo, 0x006e656577746562
+              if %m_between {
+                %tok_kw = copy %c9
+              }
+            }
+            %l8 = i64.eq %tok_len, %c8
+            if %l8 {
+              %m_rollback = i64.eq %kw_lo, 0x6b6361626c6c6f72
+              if %m_rollback {
+                %tok_kw = const 17
+              }
+              %m_distinct = i64.eq %kw_lo, 0x74636e6974736964
+              if %m_distinct {
+                %tok_kw = copy %c99
+              }
+            }
+            %l9 = i64.eq %tok_len, %c9
+            if %l9 {
+              %mr_lo = i64.eq %kw_lo, 0x6e696e7275746572
+              %mr_hi = i64.eq %kw_hi, 0x0000000000000067
+              %m_ret = i64.and %mr_lo, %mr_hi
+              if %m_ret {
+                %tok_kw = copy %c99
+              }
+            }
+            %l11 = i64.eq %tok_len, %c11
+            if %l11 {
+              %mt_lo = i64.eq %kw_lo, 0x746361736e617274
+              %mt_hi = i64.eq %kw_hi, 0x00000000006e6f69
+              %m_trn = i64.and %mt_lo, %mt_hi
+              if %m_trn {
+                %tok_kw = copy %c15
+              }
+            }
+            %l15 = i64.eq %tok_len, %c15
+            if %l15 {
+              %mi_lo = i64.eq %kw_lo, 0x7469726765746e69
+              %mi_hi = i64.eq %kw_hi, 0x006b636568635f79
+              %m_ic = i64.and %mi_lo, %mi_hi
+              if %m_ic {
+                %tok_kw = const 28
+              }
+            }
+          } else if %is_int_start {
+            // Lex signed 64-bit integer literal in [-9223372036854775807..=9223372036854775807]
+            // with strict pre-multiply overflow detection (-104).
+            %tok_kind = copy %c2
+            if %is_neg_int {
+              %pos = i64.add %pos, %c1
+            }
+            let mut %acc = const 0
+            %rem_num = i64.sub %sql_len, %pos
+            for %ni in 0..%rem_num {
+              %nb = buf.load.u8 %sql, %pos
+              %n_g0 = i64.ule %c48, %nb
+              %n_l9 = i64.ule %nb, %c57
+              %n_dg = i64.and %n_g0, %n_l9
+              %n_stop = i64.eq %n_dg, %c0
+              break_if %n_stop
+
+              %dig = i64.sub %nb, %c48
+              %ov_gt = i64.ugt %acc, %i64_max_div10
+              %ov_eq = i64.eq %acc, %i64_max_div10
+              %ov_d = i64.ugt %dig, %c7
+              %ov_edge = i64.and %ov_eq, %ov_d
+              %is_ov = i64.or %ov_gt, %ov_edge
+              if %is_ov {
+                %err = const -104
+              }
+              break_if %err
+
+              %acc10 = i64.mul %acc, %c10
+              %acc = i64.add %acc10, %dig
+              %pos = i64.add %pos, %c1
+            }
+
+            %no_num_err = i64.eq %err, %c0
+            if %no_num_err {
+              // Reject malformed numeric suffixes (e.g. 12.34 -> -105, 123abc -> -103).
+              %has_tail = i64.ult %pos, %sql_len
+              if %has_tail {
+                %tb = buf.load.u8 %sql, %pos
+                %is_dot = i64.eq %tb, 46
+                if %is_dot {
+                  %err = const -105
+               
+            } else {
+                  %t_gA = i64.ule %c65, %tb
+                  %t_lZ = i64.ule %tb, %c90
+                  %t_up = i64.and %t_gA, %t_lZ
+                  %t_ga = i64.ule %c97, %tb
+                  %t_lz = i64.ule %tb, %c122
+                  %t_lo = i64.and %t_ga, %t_lz
+                  %t_un = i64.eq %tb, %c95
+                  %t_al = i64.or %t_up, %t_lo
+                  %t_bad = i64.or %t_al, %t_un
+                  if %t_bad {
+                    %err = const -103
+                  }
+                }
+              }
+            }
+
+            %num_ok = i64.eq %err, %c0
+            if %num_ok {
+              if %is_neg_int {
+                %tok_val = i64.sub %c0, %acc
+             
+          } else {
+                %tok_val = copy %acc
+              }
+            }
+         
+      } else {
+            // Lex punctuation and comparison operators.
+            let mut %matched_punct = const 0
+            %is_lp = i64.eq %b0, 40
+            if %is_lp {
+              %tok_kind = copy %c3
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_rp = i64.eq %b0, 41
+            if %is_rp {
+              %tok_kind = copy %c4
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_cm = i64.eq %b0, 44
+            if %is_cm {
+              %tok_kind = copy %c5
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_sm = i64.eq %b0, 59
+            if %is_sm {
+              %tok_kind = copy %c6
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_st = i64.eq %b0, 42
+            if %is_st {
+              %tok_kind = copy %c7
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_eq = i64.eq %b0, 61
+            if %is_eq {
+              %tok_kind = copy %c8
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_gt = i64.eq %b0, 62
+            if %is_gt {
+              %tok_kind = copy %c11
+              %pos = i64.add %pos, %c1
+              %gt_next_ok = i64.ult %pos, %sql_len
+              if %gt_next_ok {
+                %gnb = buf.load.u8 %sql, %pos
+                %gt_eq = i64.eq %gnb, 61
+                if %gt_eq {
+                  %tok_kind = copy %c9
+                  %pos = i64.add %pos, %c1
+                }
+              }
+              %matched_punct = copy %c1
+            }
+            %is_lt = i64.eq %b0, 60
+            if %is_lt {
+              %tok_kind = copy %c12
+              %pos = i64.add %pos, %c1
+              %lt_next_ok = i64.ult %pos, %sql_len
+              if %lt_next_ok {
+                %lnb = buf.load.u8 %sql, %pos
+                %lt_eq = i64.eq %lnb, 61
+                if %lt_eq {
+                  %tok_kind = copy %c10
+                  %pos = i64.add %pos, %c1
+               
+            } else {
+                  %lt_gt = i64.eq %lnb, 62
+                  if %lt_gt {
+                    %tok_kind = copy %c13
+                    %pos = i64.add %pos, %c1
+                  }
+                }
+              }
+              %matched_punct = copy %c1
+            }
+            %is_bang = i64.eq %b0, 33
+            if %is_bang {
+              %pos = i64.add %pos, %c1
+              %bn_ok = i64.ult %pos, %sql_len
+              if %bn_ok {
+                %bnb = buf.load.u8 %sql, %pos
+                %bn_eq = i64.eq %bnb, 61
+                if %bn_eq {
+                  %tok_kind = copy %c13
+                  %pos = i64.add %pos, %c1
+               
+            } else {
+                  %err = const -103
+                }
+             
+          } else {
+                %err = const -103
+              }
+              %matched_punct = copy %c1
+            }
+            if %is_minus0 {
+              %tok_kind = copy %c14
+              %pos = i64.add %pos, %c1
+              %matched_punct = copy %c1
+            }
+            %is_squote = i64.eq %b0, 39
+            %is_dquote = i64.eq %b0, 34
+            %is_quote = i64.or %is_squote, %is_dquote
+            if %is_quote {
+              %err = const -105
+              %matched_punct = copy %c1
+            }
+            %unmatched_p = i64.eq %matched_punct, %c0
+            if %unmatched_p {
+              %err = const -103
+            }
+          }
+        }
+
+        // ------------------------------------------------------------------
+        // Phase 3: Parser State Machine (dispatched on snapshot %st)
+        // ------------------------------------------------------------------
+        %lex_ok = i64.eq %err, %c0
+        if %lex_ok {
+          %st = copy %state
+          %tk_eof = i64.eq %tok_kind, %c0
+          %tk_word = i64.eq %tok_kind, %c1
+          %tk_int = i64.eq %tok_kind, %c2
+          %tk_lp = i64.eq %tok_kind, %c3
+          %tk_rp = i64.eq %tok_kind, %c4
+          %tk_cm = i64.eq %tok_kind, %c5
+          %tk_sm = i64.eq %tok_kind, %c6
+          %tk_star = i64.eq %tok_kind, %c7
+          %tk_eq = i64.eq %tok_kind, %c8
+          %tk_ge = i64.eq %tok_kind, %c9
+          %tk_le = i64.eq %tok_kind, %c10
+          %tk_gt = i64.eq %tok_kind, %c11
+          %tk_lt = i64.eq %tok_kind, %c12
+          %tk_ne = i64.eq %tok_kind, %c13
+
+          %kw_is_0 = i64.eq %tok_kw, %c0
+          %tk_ident = i64.and %tk_word, %kw_is_0
+          %kw_is_unsup = i64.eq %tok_kw, %c99
+          %tk_unsup = i64.and %tk_word, %kw_is_unsup
+
+          // Helper flags for common column names "id" and "val".
+          %id_l = i64.eq %tok_len, %c2
+          %id_v = i64.eq %kw_lo, 0x0000000000006469
+          %id_a = i64.and %tk_ident, %id_l
+          %is_col_id = i64.and %id_a, %id_v
+
+          %vl_l = i64.eq %tok_len, %c3
+          %vl_v = i64.eq %kw_lo, 0x00000000006c6176
+          %vl_a = i64.and %tk_ident, %vl_l
+          %is_col_val = i64.and %vl_a, %vl_v
+
+          // === State 0: ST_START ===
+          %is_s0 = i64.eq %st, %c0
+          if %is_s0 {
+            if %tk_eof {
+              %err = const -101
+            } else if %tk_word {
+              let mut %started = const 0
+              %k_sel = i64.eq %tok_kw, %c1
+              if %k_sel {
+                %in_select = copy %c1
+                %state = copy %c10
+                %started = copy %c1
+              }
+              %k_ins = i64.eq %tok_kw, %c2
+              if %k_ins {
+                %stmt_kind = copy %c2
+                %state = copy %c40
+                %started = copy %c1
+              }
+              %k_crt = i64.eq %tok_kw, %c5
+              if %k_crt {
+                %stmt_kind = copy %c1
+                %state = const 50
+                %started = copy %c1
+              }
+              %k_upd = i64.eq %tok_kw, %c11
+              if %k_upd {
+                %stmt_kind = copy %c6
+                %state = const 60
+                %started = copy %c1
+              }
+              %k_del = i64.eq %tok_kw, %c13
+              if %k_del {
+                %stmt_kind = copy %c7
+                %state = const 70
+                %started = copy %c1
+              }
+              %k_beg = i64.eq %tok_kw, %c14
+              if %k_beg {
+                %stmt_kind = copy %c8
+                %state = const 80
+                %started = copy %c1
+              }
+              %k_com = i64.eq %tok_kw, %c16
+              if %k_com {
+                %stmt_kind = copy %c9
+                %state = const 80
+                %started = copy %c1
+              }
+              %k_rol = i64.eq %tok_kw, 17
+              if %k_rol {
+                %stmt_kind = copy %c10
+                %state = const 80
+                %started = copy %c1
+              }
+              %k_prg = i64.eq %tok_kw, 27
+              if %k_prg {
+                %stmt_kind = copy %c11
+                %state = const 85
+                %started = copy %c1
+              }
+              %no_start = i64.eq %started, %c0
+              if %no_start {
+                %err = const -102
+              }
+           
+        } else {
+              %err = const -103
+            }
+          }
+
+          // === States 10..35: SELECT ===
+          %ge10 = i64.ule %c10, %st
+          %le35 = i64.ule %st, 35
+          %in_sel_st = i64.and %ge10, %le35
+          if %in_sel_st {
+            // 10: ST_SEL_ITEM_FIRST
+            %is_s10 = i64.eq %st, %c10
+            if %is_s10 {
+              %k_cnt = i64.eq %tok_kw, 23
+              %k_sum = i64.eq %tok_kw, %c24
+              %k_min = i64.eq %tok_kw, 25
+              %k_max = i64.eq %tok_kw, 26
+              %ka1 = i64.or %k_cnt, %k_sum
+              %ka2 = i64.or %k_min, %k_max
+              %is_agg_kw = i64.or %ka1, %ka2
+              %is_agg_tok = i64.and %tk_word, %is_agg_kw
+              if %is_agg_tok {
+                %sel_is_agg = copy %c1
+                %cur_agg = copy %tok_kw
+                if %k_cnt {
+                  %agg_mask = i64.or %agg_mask, %c1
+                }
+                if %k_sum {
+                  %agg_mask = i64.or %agg_mask, %c2
+                }
+                if %k_min {
+                  %agg_mask = i64.or %agg_mask, %c4
+                }
+                if %k_max {
+                  %agg_mask = i64.or %agg_mask, %c8
+                }
+                %state = copy %c12
+             
+          } else {
+                %plain_ok = i64.or %tk_star, %tk_ident
+                if %plain_ok {
+                  %sel_is_agg = copy %c0
+                  %state = copy %c15
+                } else if %tk_unsup {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+
+            // 11: ST_SEL_ITEM_NEXT (after comma in projection list)
+            %is_s11 = i64.eq %st, %c11
+            if %is_s11 {
+              if %sel_is_agg {
+                %k_cnt1 = i64.eq %tok_kw, 23
+                %k_sum1 = i64.eq %tok_kw, %c24
+                %k_min1 = i64.eq %tok_kw, 25
+                %k_max1 = i64.eq %tok_kw, 26
+                %ka11 = i64.or %k_cnt1, %k_sum1
+                %ka12 = i64.or %k_min1, %k_max1
+                %is_agg_kw1 = i64.or %ka11, %ka12
+                %is_agg_tok1 = i64.and %tk_word, %is_agg_kw1
+                if %is_agg_tok1 {
+                  %cur_agg = copy %tok_kw
+                  if %k_cnt1 {
+                    %agg_mask = i64.or %agg_mask, %c1
+                  }
+                  if %k_sum1 {
+                    %agg_mask = i64.or %agg_mask, %c2
+                  }
+                  if %k_min1 {
+                    %agg_mask = i64.or %agg_mask, %c4
+                  }
+                  if %k_max1 {
+                    %agg_mask = i64.or %agg_mask, %c8
+                  }
+                  %state = copy %c12
+               
+            } else {
+                  %mix_unsup = i64.or %tk_ident, %tk_unsup
+                  if %mix_unsup {
+                    %err = const -105
+                 
+              } else {
+                    %err = const -103
+                  }
+                }
+             
+          } else {
+                if %tk_ident {
+                  %state = copy %c15
+               
+            } else {
+                  %k_cnt2 = i64.eq %tok_kw, 23
+                  %k_sum2 = i64.eq %tok_kw, %c24
+                  %k_min2 = i64.eq %tok_kw, 25
+                  %k_max2 = i64.eq %tok_kw, 26
+                  %ka21 = i64.or %k_cnt2, %k_sum2
+                  %ka22 = i64.or %k_min2, %k_max2
+                  %is_agg2 = i64.or %ka21, %ka22
+                  %is_agg2_w = i64.and %tk_word, %is_agg2
+                  %mix2 = i64.or %is_agg2_w, %tk_unsup
+                  if %mix2 {
+                    %err = const -105
+                 
+              } else {
+                    %err = const -103
+                  }
+                }
+              }
+            }
+
+            // 12: ST_SEL_AGG_LPAREN
+            %is_s12 = i64.eq %st, %c12
+            if %is_s12 {
+              if %tk_lp {
+                %state = copy %c13
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 13: ST_SEL_AGG_ARG
+            %is_s13 = i64.eq %st, %c13
+            if %is_s13 {
+              %cur_is_cnt = i64.eq %cur_agg, 23
+              if %cur_is_cnt {
+                %cnt_arg_ok = i64.or %tk_star, %tk_ident
+                if %cnt_arg_ok {
+                  %state = copy %c14
+                } else if %tk_unsup {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+             
+          } else {
+                if %tk_ident {
+                  %state = copy %c14
+                } else if %tk_unsup {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+
+            // 14: ST_SEL_AGG_RPAREN
+            %is_s14 = i64.eq %st, %c14
+            if %is_s14 {
+              if %tk_rp {
+                %state = copy %c15
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 15: ST_SEL_AFTER_ITEM
+            %is_s15 = i64.eq %st, %c15
+            if %is_s15 {
+              %k_from = i64.eq %tok_kw, %c7
+              %tk_from = i64.and %tk_word, %k_from
+              if %tk_cm {
+                %state = copy %c11
+              } else if %tk_from {
+                %state = copy %c16
+              } else if %tk_unsup {
+                %err = const -105
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 16: ST_SEL_TABLE
+            %is_s16 = i64.eq %st, %c16
+            if %is_s16 {
+              if %tk_ident {
+                %table_hash = copy %tok_hash
+                %state = const 17
+              } else if %tk_lp {
+                %err = const -105
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 17: ST_SEL_AFTER_FROM
+            %is_s17 = i64.eq %st, 17
+            if %is_s17 {
+              %k_wh = i64.eq %tok_kw, %c8
+              %tk_wh = i64.and %tk_word, %k_wh
+              %k_ord = i64.eq %tok_kw, 18
+              %tk_ord = i64.and %tk_word, %k_ord
+              %k_lim = i64.eq %tok_kw, 22
+              %tk_lim = i64.and %tk_word, %k_lim
+              if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_wh {
+                %has_where = copy %c1
+                %state = const 18
+              } else if %tk_ord {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %has_order = copy %c1
+                  %state = const 26
+                }
+              } else if %tk_lim {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %state = const 29
+                }
+              } else if %tk_unsup {
+                %err = const -105
+             
+          } else {
+                %err = const -109
+              }
+            }
+
+            // 18: ST_SEL_WHERE_COL
+            %is_s18 = i64.eq %st, 18
+            if %is_s18 {
+              if %tk_ident {
+                %where_col_is_id = copy %is_col_id
+                %where_col_hash = copy %tok_hash
+                %state = const 19
+             
+          } else {
+                %k_not18 = i64.eq %tok_kw, 30
+                %tk_not18 = i64.and %tk_word, %k_not18
+                %u18a = i64.or %tk_unsup, %tk_not18
+                %u18 = i64.or %u18a, %tk_lp
+                if %u18 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+
+            // 19: ST_SEL_WHERE_OP
+            %is_s19 = i64.eq %st, 19
+            if %is_s19 {
+              %k_betw = i64.eq %tok_kw, %c9
+              %tk_betw = i64.and %tk_word, %k_betw
+              %k_not19 = i64.eq %tok_kw, 30
+              %tk_not19 = i64.and %tk_word, %k_not19
+              if %tk_eq {
+                %where_op = copy %c1
+                %where_first_eq = copy %c1
+                %state = const 20
+              } else if %tk_ge {
+                %where_op = copy %c2
+                %state = const 20
+              } else if %tk_le {
+                %where_op = copy %c3
+                %state = const 20
+              } else if %tk_gt {
+                %where_op = copy %c4
+                %state = const 20
+              } else if %tk_lt {
+                %where_op = copy %c5
+                %state = const 20
+              } else if %tk_betw {
+                %state = const 21
+             
+          } else {
+                %u19a = i64.or %tk_ne, %tk_unsup
+                %u19 = i64.or %u19a, %tk_not19
+                if %u19 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+
+            // 20: ST_SEL_WHERE_VAL
+            %is_s20 = i64.eq %st, 20
+            if %is_s20 {
+              if %tk_int {
+                %op_eq = i64.eq %where_op, %c1
+                if %op_eq {
+                  %where_lo = copy %tok_val
+                  %where_hi = copy %tok_val
+                  %has_lo = copy %c1
+                  %has_hi = copy %c1
+                  %not_agg20 = i64.eq %sel_is_agg, %c0
+                  %pt_ok = i64.and %where_col_is_id, %not_agg20
+                  if %pt_ok {
+                    %where_is_point_id = copy %c1
+                  }
+                }
+                %op_ge = i64.eq %where_op, %c2
+                if %op_ge {
+                  %where_lo = copy %tok_val
+                  %has_lo = copy %c1
+                }
+                %op_le = i64.eq %where_op, %c3
+                if %op_le {
+                  %where_hi = copy %tok_val
+                  %has_hi = copy %c1
+                }
+                %op_gt = i64.eq %where_op, %c4
+                if %op_gt {
+                  %at_max = i64.eq %tok_val, %i64_max_val
+                  if %at_max {
+                    %err = const -104
+                  } else {
+                    %where_lo = i64.add %tok_val, %c1
+                    %has_lo = copy %c1
+                  }
+                }
+                %op_lt = i64.eq %where_op, %c5
+                if %op_lt {
+                  %at_min = i64.eq %tok_val, %i64_min_sym
+                  if %at_min {
+                    %err = const -104
+                  } else {
+                    %where_hi = i64.sub %tok_val, %c1
+                    %has_hi = copy %c1
+                  }
+                }
+                %state = copy %c24
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 21: ST_SEL_BETW_LO
+            %is_s21 = i64.eq %st, 21
+            if %is_s21 {
+              if %tk_int {
+                %where_lo = copy %tok_val
+                %has_lo = copy %c1
+                %state = const 22
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 22: ST_SEL_BETW_AND
+            %is_s22 = i64.eq %st, 22
+            if %is_s22 {
+              %k_and22 = i64.eq %tok_kw, %c10
+              %tk_and22 = i64.and %tk_word, %k_and22
+              if %tk_and22 {
+                %state = const 23
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 23: ST_SEL_BETW_HI
+            %is_s23 = i64.eq %st, 23
+            if %is_s23 {
+              if %tk_int {
+                %where_hi = copy %tok_val
+                %has_hi = copy %c1
+                %state = const 25
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 24: ST_SEL_AFTER_WHERE1
+            %is_s24 = i64.eq %st, %c24
+            if %is_s24 {
+              %k_and24 = i64.eq %tok_kw, %c10
+              %tk_and24 = i64.and %tk_word, %k_and24
+              %k_ord24 = i64.eq %tok_kw, 18
+              %tk_ord24 = i64.and %tk_word, %k_ord24
+              %k_lim24 = i64.eq %tok_kw, 22
+              %tk_lim24 = i64.and %tk_word, %k_lim24
+              if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_and24 {
+                if %where_first_eq {
+                  %err = const -105
+               
+            } else {
+                  %where_is_point_id = copy %c0
+                  %state = const 31
+                }
+              } else if %tk_ord24 {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %where_is_point_id = copy %c0
+                  %has_order = copy %c1
+                  %state = const 26
+                }
+              } else if %tk_lim24 {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %state = const 29
+                }
+              } else if %tk_unsup {
+                %err = const -105
+             
+          } else {
+                %err = const -109
+              }
+            }
+
+            // 25: ST_SEL_AFTER_WHERE_FINAL
+            %is_s25 = i64.eq %st, 25
+            if %is_s25 {
+              %k_and25 = i64.eq %tok_kw, %c10
+              %tk_and25 = i64.and %tk_word, %k_and25
+              %k_ord25 = i64.eq %tok_kw, 18
+              %tk_ord25 = i64.and %tk_word, %k_ord25
+              %k_lim25 = i64.eq %tok_kw, 22
+              %tk_lim25 = i64.and %tk_word, %k_lim25
+              if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_ord25 {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %has_order = copy %c1
+                  %state = const 26
+                }
+              } else if %tk_lim25 {
+                if %sel_is_agg {
+                  %err = const -105
+                } else {
+                  %state = const 29
+                }
+             
+          } else {
+                %u25 = i64.or %tk_and25, %tk_unsup
+                if %u25 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -109
+                }
+              }
+            }
+
+            // 26: ST_SEL_ORDER_BY
+            %is_s26 = i64.eq %st, 26
+            if %is_s26 {
+              %k_by26 = i64.eq %tok_kw, 19
+              %tk_by26 = i64.and %tk_word, %k_by26
+              if %tk_by26 {
+                %state = const 27
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 27: ST_SEL_ORDER_COL
+            %is_s27 = i64.eq %st, 27
+            if %is_s27 {
+              if %tk_ident {
+                %order_by_val = copy %is_col_val
+                %state = const 28
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 28: ST_SEL_AFTER_ORDER_COL
+            %is_s28 = i64.eq %st, 28
+            if %is_s28 {
+              %k_asc28 = i64.eq %tok_kw, 20
+              %tk_asc28 = i64.and %tk_word, %k_asc28
+              %k_dsc28 = i64.eq %tok_kw, 21
+              %tk_dsc28 = i64.and %tk_word, %k_dsc28
+              %k_lim28 = i64.eq %tok_kw, 22
+              %tk_lim28 = i64.and %tk_word, %k_lim28
+              if %tk_asc28 {
+                %order_desc = copy %c0
+                %state = const 30
+              } else if %tk_dsc28 {
+                %order_desc = copy %c1
+                %state = const 30
+              } else if %tk_lim28 {
+                %state = const 29
+              } else if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+             
+          } else {
+                %u28 = i64.or %tk_cm, %tk_unsup
+                if %u28 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -109
+                }
+              }
+            }
+
+            // 29: ST_SEL_LIMIT_VAL
+            %is_s29 = i64.eq %st, 29
+            if %is_s29 {
+              if %tk_int {
+                %lim_neg = i64.slt %tok_val, %c0
+                if %lim_neg {
+                  %err = const -103
+               
+            } else {
+                  %limit_val = copy %tok_val
+                  %state = const 90
+                }
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 30: ST_SEL_AFTER_ORDER_DIR
+            %is_s30 = i64.eq %st, 30
+            if %is_s30 {
+              %k_lim30 = i64.eq %tok_kw, 22
+              %tk_lim30 = i64.and %tk_word, %k_lim30
+              if %tk_lim30 {
+                %state = const 29
+              } else if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+             
+          } else {
+                %u30 = i64.or %tk_cm, %tk_unsup
+                if %u30 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -109
+                }
+              }
+            }
+
+            // 31: ST_SEL_WHERE2_COL
+            %is_s31 = i64.eq %st, 31
+            if %is_s31 {
+              if %tk_ident {
+                %same_col = i64.eq %tok_hash, %where_col_hash
+                if %same_col {
+                  %state = copy %c32
+               
+            } else {
+                  %err = const -105
+                }
+             
+          } else {
+                %err = const -103
+              }
+            }
+
+            // 32: ST_SEL_WHERE2_OP
+            %is_s32 = i64.eq %st, %c32
+            if %is_s32 {
+              if %tk_ge {
+                %where_op = copy %c2
+                %state = const 33
+              } else if %tk_le {
+                %where_op = copy %c3
+                %state = const 33
+              } else if %tk_gt {
+                %where_op = copy %c4
+                %state = const 33
+              } else if %tk_lt {
+                %where_op = copy %c5
+                %state = const 33
+             
+          } else {
+                %u32a = i64.or %tk_eq, %tk_ne
+                %u32 = i64.or %u32a, %tk_unsup
+                if %u32 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+
+            // 33: ST_SEL_WHERE2_VAL
+            %is_s33 = i64.eq %st, 33
+            if %is_s33 {
+              if %tk_int {
+                %op2_ge = i64.eq %where_op, %c2
+                if %op2_ge {
+                  if %has_lo {
+                    %gt_cur = i64.sgt %tok_val, %where_lo
+                    if %gt_cur {
+                      %where_lo = copy %tok_val
+                    }
+                 
+              } else {
+                    %where_lo = copy %tok_val
+                    %has_lo = copy %c1
+                  }
+                }
+                %op2_le = i64.eq %where_op, %c3
+                if %op2_le {
+                  if %has_hi {
+                    %lt_cur = i64.slt %tok_val, %where_hi
+                    if %lt_cur {
+                      %where_hi = copy %tok_val
+                    }
+                 
+              } else {
+                    %where_hi = copy %tok_val
+                    %has_hi = copy %c1
+                  }
+                }
+                %op2_gt = i64.eq %where_op, %c4
+                if %op2_gt {
+                  %at_max2 = i64.eq %tok_val, %i64_max_val
+                  if %at_max2 {
+                    %err = const -104
+                  } else {
+                    %nv_lo = i64.add %tok_val, %c1
+                    if %has_lo {
+                      %gt_cur2 = i64.sgt %nv_lo, %where_lo
+                      if %gt_cur2 {
+                        %where_lo = copy %nv_lo
+                      }
+                   
+                } else {
+                      %where_lo = copy %nv_lo
+                      %has_lo = copy %c1
+                    }
+                  }
+                }
+                %op2_lt = i64.eq %where_op, %c5
+                if %op2_lt {
+                  %at_min2 = i64.eq %tok_val, %i64_min_sym
+                  if %at_min2 {
+                    %err = const -104
+                  } else {
+                    %nv_hi = i64.sub %tok_val, %c1
+                    if %has_hi {
+                      %lt_cur2 = i64.slt %nv_hi, %where_hi
+                      if %lt_cur2 {
+                        %where_hi = copy %nv_hi
+                      }
+                   
+                } else {
+                      %where_hi = copy %nv_hi
+                      %has_hi = copy %c1
+                    }
+                  }
+                }
+                %state = const 25
+             
+          } else {
+                %err = const -103
+              }
+            }
+          }
+
+          // === States 36..49: INSERT ===
+          %ge36 = i64.ule 36, %st
+          %le49 = i64.ule %st, 49
+          %in_ins_st = i64.and %ge36, %le49
+          if %in_ins_st {
+            // 40: ST_INS_INTO
+            %is_s40 = i64.eq %st, %c40
+            if %is_s40 {
+              %k_into = i64.eq %tok_kw, %c3
+              %tk_into = i64.and %tk_word, %k_into
+              if %tk_into {
+                %state = const 41
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 41: ST_INS_TABLE
+            %is_s41 = i64.eq %st, 41
+            if %is_s41 {
+              if %tk_ident {
+                %table_hash = copy %tok_hash
+                %ins_swap = copy %c0
+                %ins_rows = copy %c0
+                %state = const 42
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 42: ST_INS_COLS_OR_VALUES
+            %is_s42 = i64.eq %st, 42
+            if %is_s42 {
+              %k_vals42 = i64.eq %tok_kw, %c4
+              %tk_vals42 = i64.and %tk_word, %k_vals42
+              %k_sel42 = i64.eq %tok_kw, %c1
+              %tk_sel42 = i64.and %tk_word, %k_sel42
+              if %tk_vals42 {
+                %state = const 45
+              } else if %tk_lp {
+                %state = const 43
+              } else if %tk_sel42 {
+                %err = const -105
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 43: ST_INS_COL1
+            %is_s43 = i64.eq %st, 43
+            if %is_s43 {
+              if %tk_ident {
+                if %is_col_val {
+                  %ins_swap = copy %c1
+                }
+                %state = const 44
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 44: ST_INS_COL_COMMA
+            %is_s44 = i64.eq %st, 44
+            if %is_s44 {
+              if %tk_cm {
+                %state = const 49
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 49: ST_INS_COL2
+            %is_s49 = i64.eq %st, 49
+            if %is_s49 {
+              if %tk_ident {
+                %state = copy %c48
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 48: ST_INS_COL_RPAREN
+            %is_s48 = i64.eq %st, %c48
+            if %is_s48 {
+              if %tk_rp {
+                %state = const 47
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 47: ST_INS_VALUES_KW
+            %is_s47 = i64.eq %st, 47
+            if %is_s47 {
+              %k_vals47 = i64.eq %tok_kw, %c4
+              %tk_vals47 = i64.and %tk_word, %k_vals47
+              %k_sel47 = i64.eq %tok_kw, %c1
+              %tk_sel47 = i64.and %tk_word, %k_sel47
+              if %tk_vals47 {
+                %state = const 45
+              } else if %tk_sel47 {
+                %err = const -105
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 45: ST_INS_VAL_LPAREN
+            %is_s45 = i64.eq %st, 45
+            if %is_s45 {
+              if %tk_lp {
+                %state = const 46
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 46: ST_INS_V1
+            %is_s46 = i64.eq %st, 46
+            if %is_s46 {
+              if %tk_int {
+                %tmp_v1 = copy %tok_val
+                %state = const 36
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 36: ST_INS_V_COMMA
+            %is_s36 = i64.eq %st, 36
+            if %is_s36 {
+              if %tk_cm {
+                %state = const 37
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 37: ST_INS_V2
+            %is_s37 = i64.eq %st, 37
+            if %is_s37 {
+              if %tk_int {
+                %tmp_v2 = copy %tok_val
+                %state = const 38
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 38: ST_INS_V_RPAREN
+            %is_s38 = i64.eq %st, 38
+            if %is_s38 {
+              if %tk_rp {
+                %rows_ok = i64.ult %ins_rows, %c24
+                if %rows_ok {
+                  let mut %rid = copy %tmp_v1
+                  let mut %rval = copy %tmp_v2
+                  if %ins_swap {
+                    %rid = copy %tmp_v2
+                    %rval = copy %tmp_v1
+                  }
+                  %is_row0 = i64.eq %ins_rows, %c0
+                  if %is_row0 {
+                    %arg0 = copy %rid
+                    %arg1 = copy %rval
+                  }
+                  // Stream VDBE_OP_INSERT (4) into slot index (2 + ins_rows):
+                  // byte offset = 64 + (2 + ins_rows) * 32 = 128 + ins_rows * 32 (< 896 < 1024).
+                  %row_off0 = i64.shl %ins_rows, %c5
+                  %op_off = i64.add %row_off0, 128
+                  %op_off1 = i64.add %op_off, %c8
+                  %op_off2 = i64.add %op_off, %c16
+                  %op_off3 = i64.add %op_off, %c24
+                  buf.store.u64 %vdbe_out, %op_off, %c4
+                  buf.store.u64 %vdbe_out, %op_off1, %rid
+                  buf.store.u64 %vdbe_out, %op_off2, %rval
+                  buf.store.u64 %vdbe_out, %op_off3, %ins_rows
+
+                  %ins_rows = i64.add %ins_rows, %c1
+                  %arg3 = copy %ins_rows
+                  %state = const 39
+               
+            } else {
+                  %err = const -105
+                }
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 39: ST_INS_AFTER_ROW
+            %is_s39 = i64.eq %st, 39
+            if %is_s39 {
+              if %tk_cm {
+                %state = const 45
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_eof {
+                %done = copy %c1
+              } else if %tk_unsup {
+                %err = const -105
+             
+          } else {
+                %err = const -109
+              }
+            }
+          }
+
+          // === States 50..59: CREATE TABLE ===
+          %ge50 = i64.ule 50, %st
+          %le59 = i64.ule %st, 59
+          %in_crt_st = i64.and %ge50, %le59
+          if %in_crt_st {
+            // 50: ST_CRT_TABLE
+            %is_s50 = i64.eq %st, 50
+            if %is_s50 {
+              %k_tbl = i64.eq %tok_kw, %c6
+              %tk_tbl = i64.and %tk_word, %k_tbl
+              if %tk_tbl {
+                %state = const 51
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 51: ST_CRT_NAME_OR_IF
+            %is_s51 = i64.eq %st, 51
+            if %is_s51 {
+              %k_if51 = i64.eq %tok_kw, 29
+              %tk_if51 = i64.and %tk_word, %k_if51
+              if %tk_if51 {
+                %state = const 52
+              } else if %tk_ident {
+                %table_hash = copy %tok_hash
+                %state = const 54
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 52: ST_CRT_NOT
+            %is_s52 = i64.eq %st, 52
+            if %is_s52 {
+              %k_not52 = i64.eq %tok_kw, 30
+              %tk_not52 = i64.and %tk_word, %k_not52
+              if %tk_not52 {
+                %state = const 53
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 53: ST_CRT_EXISTS
+            %is_s53 = i64.eq %st, 53
+            if %is_s53 {
+              %k_ex53 = i64.eq %tok_kw, 31
+              %tk_ex53 = i64.and %tk_word, %k_ex53
+              if %tk_ex53 {
+                %arg2 = copy %c1
+                %state = const 59
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 59: ST_CRT_NAME_ONLY
+            %is_s59 = i64.eq %st, 59
+            if %is_s59 {
+              if %tk_ident {
+                %table_hash = copy %tok_hash
+                %state = const 54
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 54: ST_CRT_LPAREN
+            %is_s54 = i64.eq %st, 54
+            if %is_s54 {
+              if %tk_lp {
+                %col_count = copy %c0
+                %state = const 55
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 55: ST_CRT_COL_NAME
+            %is_s55 = i64.eq %st, 55
+            if %is_s55 {
+              if %tk_ident {
+                %col_count = i64.add %col_count, %c1
+                %state = copy %c56
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 56: ST_CRT_COL_SPEC
+            %is_s56 = i64.eq %st, %c56
+            if %is_s56 {
+              %k_not56 = i64.eq %tok_kw, 30
+              %k_nul56 = i64.eq %tok_kw, %c32
+              %k_spec_ok = i64.or %k_not56, %k_nul56
+              %tk_spec_kw = i64.and %tk_word, %k_spec_ok
+              %spec_ok = i64.or %tk_ident, %tk_spec_kw
+              if %tk_cm {
+                %state = const 55
+              } else if %tk_rp {
+                %arg0 = copy %col_count
+                %state = const 90
+              } else if %spec_ok {
+                // Consume column type/constraint keywords (INTEGER, PRIMARY, KEY, NOT, NULL, etc.)
+                %state = copy %c56
+             
+          } else {
+                %err = const -103
+              }
+            }
+          }
+
+          // === States 60..69: UPDATE ===
+          %ge60 = i64.ule 60, %st
+          %le69 = i64.ule %st, 69
+          %in_upd_st = i64.and %ge60, %le69
+          if %in_upd_st {
+            // 60: ST_UPD_TABLE
+            %is_s60 = i64.eq %st, 60
+            if %is_s60 {
+              if %tk_ident {
+                %table_hash = copy %tok_hash
+                %state = const 61
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 61: ST_UPD_SET
+            %is_s61 = i64.eq %st, 61
+            if %is_s61 {
+              %k_set61 = i64.eq %tok_kw, %c12
+              %tk_set61 = i64.and %tk_word, %k_set61
+              if %tk_set61 {
+                %state = const 62
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 62: ST_UPD_COL
+            %is_s62 = i64.eq %st, 62
+            if %is_s62 {
+              if %tk_ident {
+                %state = const 63
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 63: ST_UPD_EQ
+            %is_s63 = i64.eq %st, 63
+            if %is_s63 {
+              if %tk_eq {
+                %state = copy %c64
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 64: ST_UPD_VAL
+            %is_s64 = i64.eq %st, %c64
+            if %is_s64 {
+              if %tk_int {
+                %arg1 = copy %tok_val
+                %state = copy %c65
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 65: ST_UPD_WHERE
+            %is_s65 = i64.eq %st, %c65
+            if %is_s65 {
+              %k_wh65 = i64.eq %tok_kw, %c8
+              %tk_wh65 = i64.and %tk_word, %k_wh65
+              if %tk_wh65 {
+                %state = const 66
+             
+          } else {
+                %u65a = i64.or %tk_cm, %tk_eof
+                %u65 = i64.or %u65a, %tk_sm
+                if %u65 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+            // 66: ST_UPD_WCOL
+            %is_s66 = i64.eq %st, 66
+            if %is_s66 {
+              if %tk_ident {
+                %state = const 67
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 67: ST_UPD_WEQ
+            %is_s67 = i64.eq %st, 67
+            if %is_s67 {
+              if %tk_eq {
+                %state = const 68
+             
+          } else {
+                %k_bw67 = i64.eq %tok_kw, %c9
+                %tk_bw67 = i64.and %tk_word, %k_bw67
+                %c67a = i64.or %tk_ge, %tk_le
+                %c67b = i64.or %tk_gt, %tk_lt
+                %c67c = i64.or %tk_ne, %tk_bw67
+                %c67d = i64.or %c67a, %c67b
+                %u67 = i64.or %c67d, %c67c
+                if %u67 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+            // 68: ST_UPD_WID
+            %is_s68 = i64.eq %st, 68
+            if %is_s68 {
+              if %tk_int {
+                %arg0 = copy %tok_val
+                %state = copy %c90
+             
+          } else {
+                %err = const -103
+              }
+            }
+          }
+
+          // === States 70..79: DELETE ===
+          %ge70 = i64.ule 70, %st
+          %le79 = i64.ule %st, 79
+          %in_del_st = i64.and %ge70, %le79
+          if %in_del_st {
+            // 70: ST_DEL_FROM
+            %is_s70 = i64.eq %st, 70
+            if %is_s70 {
+              %k_fr70 = i64.eq %tok_kw, %c7
+              %tk_fr70 = i64.and %tk_word, %k_fr70
+              if %tk_fr70 {
+                %state = const 71
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 71: ST_DEL_TABLE
+            %is_s71 = i64.eq %st, 71
+            if %is_s71 {
+              if %tk_ident {
+                %table_hash = copy %tok_hash
+                %state = const 72
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 72: ST_DEL_WHERE
+            %is_s72 = i64.eq %st, 72
+            if %is_s72 {
+              %k_wh72 = i64.eq %tok_kw, %c8
+              %tk_wh72 = i64.and %tk_word, %k_wh72
+              if %tk_wh72 {
+                %state = const 73
+             
+          } else {
+                %u72 = i64.or %tk_eof, %tk_sm
+                if %u72 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+            // 73: ST_DEL_WCOL
+            %is_s73 = i64.eq %st, 73
+            if %is_s73 {
+              if %tk_ident {
+                %state = const 74
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 74: ST_DEL_WEQ
+            %is_s74 = i64.eq %st, 74
+            if %is_s74 {
+              if %tk_eq {
+                %state = const 75
+             
+          } else {
+                %k_bw74 = i64.eq %tok_kw, %c9
+                %tk_bw74 = i64.and %tk_word, %k_bw74
+                %c74a = i64.or %tk_ge, %tk_le
+                %c74b = i64.or %tk_gt, %tk_lt
+                %c74c = i64.or %tk_ne, %tk_bw74
+                %c74d = i64.or %c74a, %c74b
+                %u74 = i64.or %c74d, %c74c
+                if %u74 {
+                  %err = const -105
+               
+            } else {
+                  %err = const -103
+                }
+              }
+            }
+            // 75: ST_DEL_WID
+            %is_s75 = i64.eq %st, 75
+            if %is_s75 {
+              if %tk_int {
+                %arg0 = copy %tok_val
+                %state = copy %c90
+             
+          } else {
+                %err = const -103
+              }
+            }
+          }
+
+          // === States 80..91: TX / PRAGMA / Whole-Input Exhaustion ===
+          %ge80 = i64.ule 80, %st
+          if %ge80 {
+            // 80: ST_TX_OPT_TRANS (BEGIN/COMMIT/ROLLBACK [TRANSACTION])
+            %is_s80 = i64.eq %st, 80
+            if %is_s80 {
+              %k_tr80 = i64.eq %tok_kw, %c15
+              %tk_tr80 = i64.and %tk_word, %k_tr80
+              if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_tr80 {
+                %state = copy %c90
+             
+          } else {
+                %err = const -109
+              }
+            }
+            // 85: ST_PRAGMA_NAME
+            %is_s85 = i64.eq %st, 85
+            if %is_s85 {
+              %k_ic85 = i64.eq %tok_kw, 28
+              %tk_ic85 = i64.and %tk_word, %k_ic85
+              if %tk_ic85 {
+                %state = copy %c90
+              } else if %tk_word {
+                %err = const -105
+             
+          } else {
+                %err = const -103
+              }
+            }
+            // 90: ST_EXPECT_SEMI_OR_EOF
+            %is_s90 = i64.eq %st, %c90
+            if %is_s90 {
+              if %tk_eof {
+                %done = copy %c1
+              } else if %tk_sm {
+                %state = const 91
+              } else if %tk_unsup {
+                %err = const -105
+             
+          } else {
+                %err = const -109
+              }
+            }
+            // 91: ST_AFTER_SEMI (Invariant #13: strictly EOF after optional single semicolon!)
+            %is_s91 = i64.eq %st, 91
+            if %is_s91 {
+              if %tk_eof {
+                %done = copy %c1
+             
+          } else {
+                %err = const -109
+              }
+            }
+          }
+        }
+      }
+
+      // --------------------------------------------------------------------
+      // Phase 4: Emit Flat VDBE Bytecode Header + Ops (or fail-closed cleanup)
+      // --------------------------------------------------------------------
+      %ok_err = i64.eq %err, %c0
+      %parse_ok = i64.and %ok_err, %done
+      if %parse_ok {
+        // Finalize SELECT classification & header arguments.
+        if %in_select {
+          if %sel_is_agg {
+            %stmt_kind = copy %c4
+            %arg0 = copy %where_lo
+            %arg1 = copy %where_hi
+            %arg2 = copy %agg_mask
+            %arg3 = copy %has_where
+          } else if %where_is_point_id {
+            %stmt_kind = copy %c3
+            %arg0 = copy %where_lo
+            %arg1 = copy %c0
+            %arg2 = copy %c1
+            %arg3 = copy %limit_val
+         
+      } else {
+            %stmt_kind = copy %c5
+            if %has_where {
+              %arg0 = copy %where_lo
+              %arg1 = copy %where_hi
+           
+        } else {
+              %arg0 = copy %c0
+              %arg1 = copy %c0
+            }
+            %f_desc = i64.shl %order_desc, %c1
+            %f_ord = i64.shl %has_order, %c2
+            %f_val = i64.shl %order_by_val, %c3
+            %f_ab = i64.or %has_where, %f_desc
+            %f_cd = i64.or %f_ord, %f_val
+            %arg2 = i64.or %f_ab, %f_cd
+            %arg3 = copy %limit_val
+          }
+        }
+
+        // Emit VDBE_OP_INIT (1) at op[0] = offset 64.
+        buf.store.u64 %vdbe_out, %c64, %c1
+        buf.store.u64 %vdbe_out, 72, %c0
+        buf.store.u64 %vdbe_out, 80, %c0
+        buf.store.u64 %vdbe_out, 88, %c0
+
+        let mut %num_ops = const 0
+
+        // Kind 1: CREATE_TABLE -> INIT, OPEN_RW(table_hash, col_count, 1), HALT
+        %sk1 = i64.eq %stmt_kind, %c1
+        if %sk1 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %arg0
+          buf.store.u64 %vdbe_out, 120, %c1
+          buf.store.u64 %vdbe_out, 128, %c13
+          buf.store.u64 %vdbe_out, 136, %c0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          %num_ops = copy %c3
+        }
+
+        // Kind 2: INSERT -> INIT, OPEN_RW(table_hash, 0, 0), INSERT*ins_rows (already emitted), HALT
+        %sk2 = i64.eq %stmt_kind, %c2
+        if %sk2 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          %h_row_off = i64.shl %ins_rows, %c5
+          %halt_off = i64.add %h_row_off, 128
+          %halt_off1 = i64.add %halt_off, %c8
+          %halt_off2 = i64.add %halt_off, %c16
+          %halt_off3 = i64.add %halt_off, %c24
+          buf.store.u64 %vdbe_out, %halt_off, %c13
+          buf.store.u64 %vdbe_out, %halt_off1, %c0
+          buf.store.u64 %vdbe_out, %halt_off2, %c0
+          buf.store.u64 %vdbe_out, %halt_off3, %c0
+          %num_ops = i64.add %ins_rows, %c3
+        }
+
+        // Kind 3: SELECT_POINT -> INIT, OPEN_RW(table_hash, 0, 0), SEEK_ROWID(id, 0, 0), HALT
+        %sk3 = i64.eq %stmt_kind, %c3
+        if %sk3 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c3
+          buf.store.u64 %vdbe_out, 136, %arg0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          buf.store.u64 %vdbe_out, 160, %c13
+          buf.store.u64 %vdbe_out, 168, %c0
+          buf.store.u64 %vdbe_out, 176, %c0
+          buf.store.u64 %vdbe_out, 184, %c0
+          %num_ops = copy %c4
+        }
+
+        // Kind 4: SELECT_RANGE_AGG -> INIT, OPEN_RW(table_hash, 0, 0), SCAN_AGG(lo, hi, agg_mask), HALT
+        %sk4 = i64.eq %stmt_kind, %c4
+        if %sk4 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c7
+          buf.store.u64 %vdbe_out, 136, %arg0
+          buf.store.u64 %vdbe_out, 144, %arg1
+          buf.store.u64 %vdbe_out, 152, %arg2
+          buf.store.u64 %vdbe_out, 160, %c13
+          buf.store.u64 %vdbe_out, 168, %c0
+          buf.store.u64 %vdbe_out, 176, %c0
+          buf.store.u64 %vdbe_out, 184, %c0
+          %num_ops = copy %c4
+        }
+
+        // Kind 5: SELECT_SCAN -> INIT, OPEN_RW(table_hash, 0, 0), SCAN_ROWS(lo, hi, limit), HALT
+        %sk5 = i64.eq %stmt_kind, %c5
+        if %sk5 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c8
+          buf.store.u64 %vdbe_out, 136, %arg0
+          buf.store.u64 %vdbe_out, 144, %arg1
+          buf.store.u64 %vdbe_out, 152, %arg3
+          buf.store.u64 %vdbe_out, 160, %c13
+          buf.store.u64 %vdbe_out, 168, %c0
+          buf.store.u64 %vdbe_out, 176, %c0
+          buf.store.u64 %vdbe_out, 184, %c0
+          %num_ops = copy %c4
+        }
+
+        // Kind 6: UPDATE -> INIT, OPEN_RW(table_hash, 0, 0), SEEK_ROWID(id, 0, 0), UPDATE(id, val, 0), HALT
+        %sk6 = i64.eq %stmt_kind, %c6
+        if %sk6 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c3
+          buf.store.u64 %vdbe_out, 136, %arg0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          buf.store.u64 %vdbe_out, 160, %c5
+          buf.store.u64 %vdbe_out, 168, %arg0
+          buf.store.u64 %vdbe_out, 176, %arg1
+          buf.store.u64 %vdbe_out, 184, %c0
+          buf.store.u64 %vdbe_out, 192, %c13
+          buf.store.u64 %vdbe_out, 200, %c0
+          buf.store.u64 %vdbe_out, 208, %c0
+          buf.store.u64 %vdbe_out, 216, %c0
+          %num_ops = copy %c5
+        }
+
+        // Kind 7: DELETE -> INIT, OPEN_RW(table_hash, 0, 0), SEEK_ROWID(id, 0, 0), DELETE(id, 0, 0), HALT
+        %sk7 = i64.eq %stmt_kind, %c7
+        if %sk7 {
+          buf.store.u64 %vdbe_out, 96, %c2
+          buf.store.u64 %vdbe_out, 104, %table_hash
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c3
+          buf.store.u64 %vdbe_out, 136, %arg0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          buf.store.u64 %vdbe_out, 160, %c6
+          buf.store.u64 %vdbe_out, 168, %arg0
+          buf.store.u64 %vdbe_out, 176, %c0
+          buf.store.u64 %vdbe_out, 184, %c0
+          buf.store.u64 %vdbe_out, 192, %c13
+          buf.store.u64 %vdbe_out, 200, %c0
+          buf.store.u64 %vdbe_out, 208, %c0
+          buf.store.u64 %vdbe_out, 216, %c0
+          %num_ops = copy %c5
+        }
+
+        // Kind 8: BEGIN -> INIT, TX_BEGIN(0, 0, 0), HALT
+        %sk8 = i64.eq %stmt_kind, %c8
+        if %sk8 {
+          buf.store.u64 %vdbe_out, 96, %c9
+          buf.store.u64 %vdbe_out, 104, %c0
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c13
+          buf.store.u64 %vdbe_out, 136, %c0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          %num_ops = copy %c3
+        }
+
+        // Kind 9: COMMIT -> INIT, TX_COMMIT(0, 0, 0), HALT
+        %sk9 = i64.eq %stmt_kind, %c9
+        if %sk9 {
+          buf.store.u64 %vdbe_out, 96, %c10
+          buf.store.u64 %vdbe_out, 104, %c0
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c13
+          buf.store.u64 %vdbe_out, 136, %c0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          %num_ops = copy %c3
+        }
+
+        // Kind 10: ROLLBACK -> INIT, TX_ROLLBACK(0, 0, 0), HALT
+        %sk10 = i64.eq %stmt_kind, %c10
+        if %sk10 {
+          buf.store.u64 %vdbe_out, 96, %c11
+          buf.store.u64 %vdbe_out, 104, %c0
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c13
+          buf.store.u64 %vdbe_out, 136, %c0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          %num_ops = copy %c3
+        }
+
+        // Kind 11: PRAGMA_INTEGRITY_CHECK -> INIT, VALIDATE(0, 0, 0), HALT
+        %sk11 = i64.eq %stmt_kind, %c11
+        if %sk11 {
+          buf.store.u64 %vdbe_out, 96, %c12
+          buf.store.u64 %vdbe_out, 104, %c0
+          buf.store.u64 %vdbe_out, 112, %c0
+          buf.store.u64 %vdbe_out, 120, %c0
+          buf.store.u64 %vdbe_out, 128, %c13
+          buf.store.u64 %vdbe_out, 136, %c0
+          buf.store.u64 %vdbe_out, 144, %c0
+          buf.store.u64 %vdbe_out, 152, %c0
+          %num_ops = copy %c3
+        }
+
+        // Write canonical 64-byte VDBE header last (commit magic only after ops are written).
+        buf.store.u64 %vdbe_out, %c0, %vdbe_magic
+        buf.store.u64 %vdbe_out, %c8, %stmt_kind
+        buf.store.u64 %vdbe_out, %c16, %arg0
+        buf.store.u64 %vdbe_out, %c24, %arg1
+        buf.store.u64 %vdbe_out, %c32, %arg2
+        buf.store.u64 %vdbe_out, %c40, %arg3
+        buf.store.u64 %vdbe_out, %c48, %num_ops
+        buf.store.u64 %vdbe_out, %c56, %table_hash
+        %rc = copy %c0
+     
+  } else {
+        // Zero any partially streamed multi-row INSERT ops so no stale bytecode remains on error.
+        for %zi in 0..%ins_rows {
+          %z_row = i64.shl %zi, %c5
+          %z_off = i64.add %z_row, 128
+          %z_off1 = i64.add %z_off, %c8
+          %z_off2 = i64.add %z_off, %c16
+          %z_off3 = i64.add %z_off, %c24
+          buf.store.u64 %vdbe_out, %z_off, %c0
+          buf.store.u64 %vdbe_out, %z_off1, %c0
+          buf.store.u64 %vdbe_out, %z_off2, %c0
+          buf.store.u64 %vdbe_out, %z_off3, %c0
+        }
+        %has_err = i64.ne %err, %c0
+        if %has_err {
+          %rc = copy %err
+       
+    } else {
+          %rc = const -103
+        }
+      }
+    }
+ 
+} else {
+    %rc = const -100
+  }
+
+  ret %rc
+}
