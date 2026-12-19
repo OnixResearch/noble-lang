@@ -15,7 +15,13 @@ import {
 } from './site.mjs';
 import relayWorker, { MeshRoom, isAllowedOrigin } from './noble-mesh-relay/worker.mjs';
 import { readU32Leb as vmReadU32Leb, readWasmImportedMemoryMinPages } from './noble-wasm-unikernel/noble-vm.mjs';
-import { decodeWasmSections, parseNssaModule, readU32Leb as studioReadU32Leb } from './noble-wasm-unikernel/studio.mjs';
+import {
+  decodeWasmSections,
+  parseNssaModule,
+  readU32Leb as studioReadU32Leb,
+  verifyStoreEntry,
+} from './noble-wasm-unikernel/studio.mjs';
+import { blake3Bytes, blake3Domain, blake3Hex, bytesToHex } from './noble-wasm-unikernel/blake3.mjs';
 import { startDevServer } from './noble-wasm-unikernel/serve.mjs';
 import {
   MandelbrotWasmWorker,
@@ -139,6 +145,8 @@ describe('noble-lang.org WASM Studio static site build', () => {
       for (const ep of [
         '/',
         '/studio.html',
+        '/explorer/',
+        '/explorer/index.html',
         '/studio.mjs',
         '/blake3.mjs',
         '/noble-kernels.wasm',
@@ -459,6 +467,196 @@ fn bad_multi(%n: i64) -> i64 {
       expect(meshHtml).not.toContain('${item.note}');
     } finally {
       if (devServer) devServer.stop(true);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('CA Store Explorer (/explorer/index.html) passes live HTTP, store integrity, import closure, and zero-XSS gates', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noble-explorer-test-'));
+    let server = null;
+    try {
+      const outDir = path.join(tmpDir, 'site-dist');
+      buildSite({ root: ROOT, outDir, revision: 'explorer-test' });
+
+      // 1. sitemap.txt and index.html link cleanly to /explorer/
+      const sitemap = readFileSync(path.join(outDir, 'sitemap.txt'), 'utf8');
+      expect(sitemap).toContain(`${ORIGIN}/explorer/`);
+      const indexHtml = readFileSync(path.join(outDir, 'index.html'), 'utf8');
+      expect(indexHtml).toContain('./explorer/index.html');
+
+      // 2. explorer/index.html has zero XSS sinks, zero forbidden leaks, and valid static module imports
+      const explorerHtml = readFileSync(path.join(outDir, 'explorer/index.html'), 'utf8');
+      expect(explorerHtml).not.toContain('innerHTML');
+      expect(explorerHtml).not.toContain('outerHTML');
+      expect(explorerHtml).not.toContain('insertAdjacentHTML');
+      const nixStorePrefix = ['/nix', '/store/'].join('');
+      expect(explorerHtml).not.toContain(nixStorePrefix);
+      const forbiddenLeakNeedles = [
+        ['britton', 'r'].join(''),
+        ['aspen', '3'].join(''),
+        ['aspen', '1'].join(''),
+        ['spark', '-'].join(''),
+        ['britton', '-desktop'].join(''),
+        ['172.16', '.2.'].join(''),
+      ];
+      for (const forbidden of forbiddenLeakNeedles) {
+        expect(explorerHtml).not.toContain(forbidden);
+      }
+
+      // Extract inline <script type="module"> and verify valid JS syntax + strict import closure
+      const scriptMatch = explorerHtml.match(/<script\s+type="module">([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      const transpiler = new Bun.Transpiler({ loader: 'js' });
+      const scan = transpiler.scan(scriptMatch[1]);
+      const importedPaths = scan.imports.map((i) => i.path).sort();
+      expect(importedPaths).toEqual(['../blake3.mjs', '../studio.mjs']);
+
+      const specs = extractStaticModuleSpecifiers(explorerHtml);
+      expect(specs).toContain('../blake3.mjs');
+      expect(specs).toContain('../studio.mjs');
+      for (const spec of specs) {
+        expect(spec.startsWith('./') || spec.startsWith('../')).toBe(true);
+        const resolved = new URL(spec, `${ORIGIN}/explorer/index.html`);
+        expect(resolved.origin).toBe(ORIGIN);
+        const targetFull = path.join(outDir, resolved.pathname.replace(/^\/+/, ''));
+        expect(existsSync(targetFull)).toBe(true);
+      }
+
+      // Honest verification labels & container inspector markers
+      expect(explorerHtml).toContain('VERIFIED IN BROWSER (BLAKE3 MATCH)');
+      expect(explorerHtml).toContain('HASH MISMATCH');
+      expect(explorerHtml).toContain('INVALID CONTAINER');
+      expect(explorerHtml).toContain('admitted: false');
+      expect(explorerHtml).toContain('NoStdLeanKernel');
+      expect(explorerHtml).toContain('noble-npkg-v3-ext-hdr/v1');
+
+      // 3. Live static HTTP verification of /explorer/index.html, /store/index.json, and /store/<hash>
+      server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(req) {
+          let pathname = new URL(req.url).pathname;
+          if (pathname.endsWith('/')) pathname += 'index.html';
+          const filePath = path.join(outDir, pathname.replace(/^\/+/, ''));
+          if (!existsSync(filePath)) return new Response('Not Found', { status: 404 });
+          const isJson = pathname.endsWith('.json') || pathname.startsWith('/store/');
+          return new Response(readFileSync(filePath), {
+            status: 200,
+            headers: isJson ? { 'Content-Type': 'application/json; charset=utf-8' } : {},
+          });
+        },
+      });
+      const base = `http://127.0.0.1:${server.port}`;
+
+      const explorerRes = await fetch(`${base}/explorer/index.html`);
+      expect(explorerRes.status).toBe(200);
+      expect(await explorerRes.text()).toContain('Noble CA Store Explorer');
+
+      const indexRes = await fetch(`${base}/store/index.json`);
+      expect(indexRes.status).toBe(200);
+      const storeIdx = await indexRes.json();
+      expect(storeIdx.schema).toBe('noble-content-store/v1');
+      expect(storeIdx.count).toBeGreaterThanOrEqual(5);
+      expect(storeIdx.items.length).toBe(storeIdx.count);
+
+      for (const item of storeIdx.items) {
+        expect(item.canonicalBlake3).toMatch(/^[0-9a-f]{64}$/);
+        expect(item.rawSourceBlake3).toMatch(/^[0-9a-f]{64}$/);
+        expect(item.artifact_blake3).toMatch(/^[0-9a-f]{64}$/);
+        expect(item.verification_tier).toBe('T2_PORTABLE_BYTECODE');
+
+        // Verify /store/<canonicalBlake3> HTTP 200 JSON & client-side BLAKE3 recomputation
+        const entryRes = await fetch(`${base}/store/${item.canonicalBlake3}`);
+        expect(entryRes.status).toBe(200);
+        const entry = await entryRes.json();
+        expect(entry.schema).toBe('noble-content-store-entry/v1');
+        expect(entry.matchKind).toBe('canonical');
+        const verified = verifyStoreEntry(item.canonicalBlake3, entry);
+        expect(verified.verified).toBe(true);
+        expect(verified.identity.canonicalBlake3).toBe(item.canonicalBlake3);
+        expect(verified.identity.rawSourceBlake3).toBe(item.rawSourceBlake3);
+
+        // Verify /store/<artifact_blake3> HTTP 200 JSON & companion .wasm artifact bytes match BLAKE3
+        const artRes = await fetch(`${base}/store/${item.artifact_blake3}`);
+        expect(artRes.status).toBe(200);
+        const artEntry = await artRes.json();
+        expect(artEntry.artifact_blake3).toBe(item.artifact_blake3);
+
+        const wasmRes = await fetch(`${base}/${item.wasmFile}`);
+        expect(wasmRes.status).toBe(200);
+        const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
+        expect(wasmBytes.byteLength).toBe(item.artifact_len);
+        expect(blake3Hex(wasmBytes)).toBe(item.artifact_blake3);
+      }
+
+      // 4. Verify in-browser .npkg v3 / .unpkg / invalid container binary inspector directly
+      const inspectorStart = scriptMatch[1].indexOf('const NPKG_V1_MAGIC');
+      const inspectorEnd = scriptMatch[1].indexOf('const elDropZone');
+      expect(inspectorStart).toBeGreaterThan(0);
+      expect(inspectorEnd).toBeGreaterThan(inspectorStart);
+      const inspectContainerBytes = new Function(
+        'blake3Domain',
+        'blake3Hex',
+        'bytesToHex',
+        'formatBytes',
+        `${scriptMatch[1].slice(inspectorStart, inspectorEnd)}\nreturn inspectContainerBytes;`,
+      )(blake3Domain, blake3Hex, bytesToHex, (n) => `${n} B`);
+
+      // 4a. Valid .npkg v3 header (576 B) + NPTB proof-table section (32 B)
+      const ptOff = 576;
+      const ptLen = 32;
+      const validV3 = new Uint8Array(ptOff + ptLen);
+      const dv = new DataView(validV3.buffer);
+      validV3.set([0x4e, 0x50, 0x4b, 0x47, 3, 0, 0, 0], 0); // NPKG\x03\x00\x00\x00
+      dv.setUint32(8, 3, true); // version = 3
+      dv.setUint32(12, (1 << 0) | (1 << 4) | (1 << 6), true); // HAS_EXEC_TEXT | ELF_DYN | HAS_PROOF_TABLE
+      dv.setUint32(152, 1, true); // symtab_count = 1
+      dv.setUint32(156, 128, true); // symtab_entry_size = 128
+      dv.setUint32(240, validV3.length, true); // total_file_len lo
+      // v3 extension header [512..576)
+      dv.setUint32(512, ptOff, true); // proof_table_off
+      dv.setUint32(520, ptLen, true); // proof_table_len
+      dv.setUint32(528, 1, true); // proof_table_count
+      dv.setUint32(532, 256, true); // proof_table_entry_size
+      dv.setUint32(536, 3, true); // verification_depth = SPEC_VERIFIED (3)
+      // NPTB section at [576..608)
+      validV3.set([0x4e, 0x50, 0x54, 0x42, 1, 0, 0, 0], ptOff); // NPTB\x01\x00\x00\x00
+      dv.setUint32(ptOff + 8, 1, true); // nptb entry_count = 1
+      validV3.set(blake3Bytes(validV3.subarray(ptOff, ptOff + ptLen)), 544);
+      const extHdrHex = blake3Domain('noble-npkg-v3-ext-hdr/v1', validV3.subarray(512, 576));
+      for (let i = 0; i < 32; i++) validV3[448 + i] = parseInt(extHdrHex.slice(i * 2, i * 2 + 2), 16);
+      validV3.set(blake3Bytes(validV3.subarray(0, 480)), 480);
+
+      const v3Report = inspectContainerBytes('demo.npkg', validV3);
+      expect(v3Report.kind).toBe('npkg_v3');
+      expect(v3Report.verdictClass).toBe('ok');
+      expect(v3Report.fileBlake3).toBe(blake3Hex(validV3));
+
+      // 4b. 1-bit tamper inside .npkg v3 MUST fail closed
+      const tamperedV3 = new Uint8Array(validV3);
+      tamperedV3[ptOff + 16] ^= 0x01;
+      const tamperedReport = inspectContainerBytes('tampered.npkg', tamperedV3);
+      expect(tamperedReport.kind).toBe('npkg_v3');
+      expect(tamperedReport.verdictClass).toBe('err');
+
+      // 4c. .unpkg (`UNPK\x01\x00\x00\x00`) MUST surface amber unverified warning (`admitted: false`)
+      const unpkgBytes = new Uint8Array([0x55, 0x4e, 0x50, 0x4b, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+      const unpkgReport = inspectContainerBytes('dev.unpkg', unpkgBytes);
+      expect(unpkgReport.kind).toBe('unpkg');
+      expect(unpkgReport.verdictClass).toBe('warn');
+      expect(unpkgReport.badge).toContain('admitted: false');
+
+      // 4d. Unrecognized magic and truncated bytes MUST fail closed as INVALID CONTAINER
+      const badMagicReport = inspectContainerBytes('random.bin', new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3, 4]));
+      expect(badMagicReport.kind).toBe('invalid');
+      expect(badMagicReport.verdictClass).toBe('err');
+      expect(badMagicReport.badge).toBe('INVALID CONTAINER');
+
+      const truncReport = inspectContainerBytes('short.npkg', new Uint8Array([0x4e, 0x50, 0x4b]));
+      expect(truncReport.kind).toBe('invalid');
+      expect(truncReport.verdictClass).toBe('err');
+    } finally {
+      if (server) server.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

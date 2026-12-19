@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { blake3Hex } from './noble-wasm-unikernel/blake3.mjs';
 import { PROGRAMS, computeAlphaNormalizedBlake3 } from './noble-wasm-unikernel/studio.mjs';
 
 export const BUN_VERSION = '1.3.10'; // Same Bun as the reviewed nixpkgs input and Pages workflow.
@@ -25,6 +26,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const STUDIO_STATIC_FILES = [
   'index.html',
   'studio.html',
+  'explorer/index.html',
   'unikernel.html',
   'studio.mjs',
   'blake3.mjs',
@@ -186,26 +188,60 @@ function buildStaticStoreEntries(checkedFiles) {
     if (!rawBytes) {
       throw new Error(`missing allowlisted kernel source required by PROGRAMS: ${key}`);
     }
+    const wasmFile = `kernels/${prog.kernelFile.replace(/\.nssa$/, '.wasm')}`;
+    const wasmBytes = checkedFiles.get(wasmFile);
+    if (!wasmBytes) {
+      throw new Error(`missing allowlisted precompiled wasm required by PROGRAMS: ${wasmFile}`);
+    }
     const source = rawBytes.toString('utf8');
     const id = computeAlphaNormalizedBlake3(source);
+    const artifactBlake3 = blake3Hex(wasmBytes);
+    const x86 = prog.x86Counterpart
+      ? {
+          fnName: prog.x86Counterpart.fnName,
+          isa: prog.x86Counterpart.isa,
+          sizeBytes: prog.x86Counterpart.sizeBytes,
+          textBlake3: prog.x86Counterpart.textBlake3 || null,
+          theorem: prog.x86Counterpart.theorem,
+          proofFile: prog.x86Counterpart.proofFile,
+          sorryAx: prog.x86Counterpart.sorryAx,
+          nativeAxioms: prog.x86Counterpart.nativeAxioms,
+          verification_tier: 'T1_NATIVE_BYTES',
+        }
+      : null;
     const entry = {
       programId: prog.id,
       kernelFile: prog.kernelFile,
       exportName: prog.exportName,
+      shortTitle: prog.shortTitle,
+      signature: prog.signature,
+      wasmFile,
+      verification_tier: 'T2_PORTABLE_BYTECODE',
       canonicalBlake3: id.canonicalBlake3,
       rawSourceBlake3: id.rawSourceBlake3,
+      artifact_blake3: artifactBlake3,
+      artifact_len: wasmBytes.byteLength,
+      x86Counterpart: x86,
       source,
     };
     byHash.set(id.canonicalBlake3, { ...entry, matchKind: 'canonical' });
     if (!byHash.has(id.rawSourceBlake3)) {
       byHash.set(id.rawSourceBlake3, { ...entry, matchKind: 'raw' });
     }
+    if (!byHash.has(artifactBlake3)) {
+      byHash.set(artifactBlake3, { ...entry, matchKind: 'artifact' });
+    }
     items.push({
       programId: entry.programId,
       kernelFile: entry.kernelFile,
       exportName: entry.exportName,
+      shortTitle: entry.shortTitle,
+      wasmFile: entry.wasmFile,
+      verification_tier: entry.verification_tier,
       canonicalBlake3: entry.canonicalBlake3,
       rawSourceBlake3: entry.rawSourceBlake3,
+      artifact_blake3: entry.artifact_blake3,
+      artifact_len: entry.artifact_len,
     });
   }
 
@@ -284,8 +320,15 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
           programId: entry.programId,
           kernelFile: entry.kernelFile,
           exportName: entry.exportName,
+          shortTitle: entry.shortTitle,
+          signature: entry.signature,
+          wasmFile: entry.wasmFile,
+          verification_tier: entry.verification_tier,
           canonicalBlake3: entry.canonicalBlake3,
           rawSourceBlake3: entry.rawSourceBlake3,
+          artifact_blake3: entry.artifact_blake3,
+          artifact_len: entry.artifact_len,
+          x86Counterpart: entry.x86Counterpart,
           source: entry.source,
         },
         null,
@@ -302,6 +345,7 @@ export function buildSite({ root = ROOT, outDir, revision = 'main' } = {}) {
     [
       `${ORIGIN}/`,
       `${ORIGIN}/studio.html`,
+      `${ORIGIN}/explorer/`,
       `${ORIGIN}/pure-noble-mvp/index.html`,
       `${ORIGIN}/demos/index.html`,
       `${ORIGIN}/demos/dashboard/index.html`,
