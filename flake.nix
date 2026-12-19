@@ -3757,6 +3757,58 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-sqlite-behavioral-refine-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-sqlite-behavioral-refine-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSqliteBehavioralRefineProof";
+        receiptName = "lean-tk-sqlite-behavioral-refine-proof.log";
+        passBanner = "TRIPLE_KERNEL_SQLITE_BEHAVIORAL_REFINE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleSqliteBehavioralRefineProof";
+            minDecls = 3400;
+            theorems = [
+              "NobleSqliteBehavioralRefineProof.sqlBtreeBsearchX86_refines_spec"
+              "NobleSqliteBehavioralRefineProof.sqlWalChecksumX86_refines_spec"
+              "NobleSqliteBehavioralRefineProof.sqlVarintBatchSpec_congr"
+              "NobleSqliteBehavioralRefineProof.sqlVarintBatchX86_refines_spec"
+              "NobleSqliteBehavioralRefineProof.sqlVarintBatchX86_truncated_stops_cleanly_no_oob"
+              "NobleSqliteBehavioralRefineProof.neg_btree_mutated_byte_violates_spec"
+              "NobleSqliteBehavioralRefineProof.neg_wal_mutated_byte_violates_spec"
+              "NobleSqliteBehavioralRefineProof.neg_varint_mutated_byte_violates_spec"
+              "NobleSqliteBehavioralRefineProof.sqlWalChecksumX86_preserves_arbitrary_stackMem0"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-dogfood-self-scan-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-dogfood-self-scan-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleDogfoodSelfScanProof";
+        receiptName = "lean-tk-dogfood-self-scan-proof.log";
+        passBanner = "TRIPLE_KERNEL_DOGFOOD_SELF_SCAN_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleDogfoodSelfScanProof";
+            minDecls = 1400;
+            theorems = [
+              "NobleDogfoodSelfScanProof.hygieneScan_oob_fail_closed"
+              "NobleDogfoodSelfScanProof.hygieneScan_bad_mode_fail_closed"
+              "NobleDogfoodSelfScanProof.scan_detects_forbidden_token"
+              "NobleDogfoodSelfScanProof.scan_clean_returns_zero"
+              "NobleDogfoodSelfScanProof.alphaHashPrepChecked_oob_fail_closed"
+              "NobleDogfoodSelfScanProof.alphaHashPrep_length_le"
+              "NobleDogfoodSelfScanProof.alphaHashPrep_idempotent"
+              "NobleDogfoodSelfScanProof.nobleHygieneScanBytes_length"
+              "NobleDogfoodSelfScanProof.hygieneScan_all_branch_targets_are_exact_boundaries"
+              "NobleDogfoodSelfScanProof.nobleHygieneScan_bytes_verified"
+              "NobleDogfoodSelfScanProof.neg_dogfood_tampered_privileged_opcodes_rejected"
+              "NobleDogfoodSelfScanProof.neg_dogfood_mid_insn_branch_target_rejected"
+              "NobleDogfoodSelfScanProof.noble_dogfood_hygiene_scan_cert"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3869,6 +3921,8 @@ ${verifyModuleCalls}
           lean-tk-sqlite-core-byte-proof
           lean-tk-pure-sqlite-nssa-byte-proof
           lean-tk-sqlite-composed-npkg-v3-proof
+          lean-tk-sqlite-behavioral-refine-proof
+          lean-tk-dogfood-self-scan-proof
           ;
       };
 
