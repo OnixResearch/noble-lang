@@ -1012,3 +1012,242 @@ fn lsp_dash_dash_flag_with_checked_dialect_stdio_session() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn p1_1_mixed_unconditional_and_conditional_hoisting_no_false_trap() {
+    // Subcase A: unconditional `a[i]` (extent 8) + conditional `b[i]` (extent 2)
+    let src_two_bufs = r#"
+/// @pre readable_const 0 8
+/// @pre readable_const 1 2
+pub fn mixed_two_bufs(a: &[u8], b: &[u8], len: u64, flag: u64) -> i64 {
+    let mut acc: u64 = 0u64;
+    for i in 0..len {
+        acc = acc.wrapping_add(a[i] as u64);
+        if flag == 1u64 {
+            acc = acc.wrapping_add(b[i] as u64);
+        }
+    }
+    return acc as i64;
+}
+"#;
+    let out_a =
+        transpile_rust_to_nssa_with_dialect(src_two_bufs, LoweringDialect::CheckedScaffolding)
+            .expect("mixed_two_bufs transpiles");
+    let prog_a = parse_store_world_ssa(&out_a.nssa_source).expect("parse mixed_two_bufs");
+    let buf_a = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+    let buf_b = vec![10u8, 20];
+    // len=5 > extent(b)=2, but flag=0 so b[i] NEVER executes -> MUST NOT false-trap!
+    let (got_no_flag, _) = eval_nssa_program(
+        &prog_a,
+        &[
+            NssaArg::Buf(buf_a.clone()),
+            NssaArg::Buf(buf_b.clone()),
+            NssaArg::Scalar(5),
+            NssaArg::Scalar(0),
+        ],
+        10_000,
+    )
+    .expect("eval flag=0");
+    assert_eq!(got_no_flag, 1 + 2 + 3 + 4 + 5);
+    // len=2, flag=1 -> both in bounds (fast hoisted path!)
+    let (got_both_ok, _) = eval_nssa_program(
+        &prog_a,
+        &[
+            NssaArg::Buf(buf_a.clone()),
+            NssaArg::Buf(buf_b.clone()),
+            NssaArg::Scalar(2),
+            NssaArg::Scalar(1),
+        ],
+        10_000,
+    )
+    .expect("eval flag=1 ok");
+    assert_eq!(got_both_ok, (1 + 2) + (10 + 20));
+    // len=5, flag=1 -> b[2] executes OOB -> MUST trap CHECKED_ERR_INDEX_OOB
+    let (got_flag_oob, _) = eval_nssa_program(
+        &prog_a,
+        &[
+            NssaArg::Buf(buf_a),
+            NssaArg::Buf(buf_b),
+            NssaArg::Scalar(5),
+            NssaArg::Scalar(1),
+        ],
+        10_000,
+    )
+    .expect("eval flag=1 oob");
+    assert_eq!(got_flag_oob, CHECKED_ERR_INDEX_OOB);
+
+    // Subcase B: unconditional narrow `a[i]` (width 1) + conditional wide `read_u32_le(a, i)` (width 4)
+    let src_mixed_width = r#"
+/// @pre readable_const 0 4
+pub fn mixed_width(a: &[u8], len: u64) -> i64 {
+    let mut acc: u64 = 0u64;
+    for i in 0..len {
+        acc = acc.wrapping_add(a[i] as u64);
+        if i == 0u64 {
+            let w: u64 = read_u32_le(a, i) as u64;
+            acc = acc.wrapping_add(w & 0xffu64);
+        }
+    }
+    return acc as i64;
+}
+"#;
+    let out_b =
+        transpile_rust_to_nssa_with_dialect(src_mixed_width, LoweringDialect::CheckedScaffolding)
+            .expect("mixed_width transpiles");
+    let prog_b = parse_store_world_ssa(&out_b.nssa_source).expect("parse mixed_width");
+    // len=4: i=0 reads u32 [0..4) (in bounds), i=1..4 reads u8 (in bounds) -> MUST NOT false-trap!
+    let (got_w, _) = eval_nssa_program(
+        &prog_b,
+        &[NssaArg::Buf(vec![10, 20, 30, 40]), NssaArg::Scalar(4)],
+        10_000,
+    )
+    .expect("eval mixed_width len=4");
+    assert_eq!(got_w, 10 + 20 + 30 + 40 + 10);
+}
+
+#[test]
+fn p1_2_zero_iter_loop_with_slice_param_above_max_len_no_false_trap() {
+    let src_slice = r#"
+/// @pre readable_slice 0 1 8
+pub fn slice_zero_iter(buf: &[u8], len: u64, n: u64) -> i64 {
+    let mut acc: u64 = 7u64;
+    for i in 0..n {
+        acc = acc.wrapping_add(buf[i] as u64);
+    }
+    return acc as i64;
+}
+"#;
+    let out =
+        transpile_rust_to_nssa_with_dialect(src_slice, LoweringDialect::CheckedScaffolding)
+            .expect("slice_zero_iter transpiles");
+    let prog = parse_store_world_ssa(&out.nssa_source).expect("parse slice_zero_iter");
+    // n = 0 (0 iterations!) with len = 100 (> max_len=8): loop never runs -> MUST return 7, NOT trap!
+    let (got_zero, _) = eval_nssa_program(
+        &prog,
+        &[
+            NssaArg::Buf(vec![1, 2, 3, 4]),
+            NssaArg::Scalar(100),
+            NssaArg::Scalar(0),
+        ],
+        10_000,
+    )
+    .expect("eval n=0 len=100");
+    assert_eq!(got_zero, 7);
+    // n = 1 with len = 100 (> max_len=8): loop accesses memory -> MUST trap CHECKED_ERR_INDEX_OOB!
+    let (got_oob, _) = eval_nssa_program(
+        &prog,
+        &[
+            NssaArg::Buf(vec![1, 2, 3, 4]),
+            NssaArg::Scalar(100),
+            NssaArg::Scalar(1),
+        ],
+        10_000,
+    )
+    .expect("eval n=1 len=100");
+    assert_eq!(got_oob, CHECKED_ERR_INDEX_OOB);
+
+    // Also verify writable_table with cap > max_cap and n = 0 does not false-trap
+    let src_table = r#"
+/// @pre writable_table 0 1 4 8
+pub fn table_zero_iter(buf: &mut [u8], cap: u64, n: u64) -> i64 {
+    for i in 0..n {
+        buf[i] = 1u8;
+    }
+    return 11i64;
+}
+"#;
+    let out_t =
+        transpile_rust_to_nssa_with_dialect(src_table, LoweringDialect::CheckedScaffolding)
+            .expect("table_zero_iter transpiles");
+    let prog_t = parse_store_world_ssa(&out_t.nssa_source).expect("parse table_zero_iter");
+    let (got_t0, _) = eval_nssa_program(
+        &prog_t,
+        &[
+            NssaArg::Buf(vec![0; 16]),
+            NssaArg::Scalar(100),
+            NssaArg::Scalar(0),
+        ],
+        10_000,
+    )
+    .expect("eval table n=0 cap=100");
+    assert_eq!(got_t0, 11);
+}
+
+#[test]
+fn p1_3_lsp_utf8_multibyte_incremental_edit_completion_and_doc_cap() {
+    let mut engine = LspEngine::new(LoweringDialect::Strict);
+    let uri = "file:///utf8/kernel.rs";
+    // Contains 2-byte (`é`), 3-byte (`日`, `∀`), and 4-byte surrogate-pair (`🚀`) UTF-8 chars!
+    let utf8_doc = "// café 日本語 🚀 ∀i\npub fn utf8_ok(x: u64) -> i64 {\n    // 🚀 note\n    return x as i64;\n}\n";
+
+    let open_res = engine.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "rust",
+                "version": 1,
+                "text": utf8_doc
+            }
+        }
+    }));
+    assert!(open_res.outgoing[0]["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == json!("NSSA_READY")));
+
+    // Exercise completion at every UTF-16 offset on line 0 (including mid-surrogate pair of 🚀!)
+    for col in 0..=25u64 {
+        let comp = engine.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": col + 1,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": col }
+            }
+        }));
+        assert!(comp.outgoing[0]["result"]["items"].is_array());
+    }
+
+    // Incremental edit on line 0 replacing `∀i` after multi-byte UTF-8 chars (UTF-16 col 15..17)
+    // Line 0 UTF-16 units: "// café 日本語 🚀 " -> 2+1+4+1+3+1+2+1 = 15 UTF-16 units!
+    let edit_res = engine.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": 0, "character": 14 },
+                    "end": { "line": 0, "character": 17 }
+                },
+                "text": " ok"
+            }]
+        }
+    }));
+    assert!(edit_res.outgoing[0]["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == json!("NSSA_READY")));
+
+    // Enforce MAX_OPEN_DOCUMENTS cap on unseen URIs via didChange
+    for idx in 0..(noble_rust_to_nssa::MAX_OPEN_DOCUMENTS + 10) {
+        let u = format!("file:///cap/doc_{idx}.rs");
+        let _ = engine.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": u, "version": 1 },
+                "contentChanges": [{ "text": "pub fn f(x: u64) -> i64 { return x as i64; }\n" }]
+            }
+        }));
+    }
+    assert!(
+        engine.open_document_count() <= noble_rust_to_nssa::MAX_OPEN_DOCUMENTS,
+        "didChange must enforce MAX_OPEN_DOCUMENTS cap"
+    );
+}

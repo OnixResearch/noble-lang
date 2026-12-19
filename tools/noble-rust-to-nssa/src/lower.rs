@@ -686,21 +686,23 @@ impl Lowerer {
                 }
             }
             CheckedBufBound::SliceParam { len_ssa, max_len } => {
+                let z = self.emit_const(0);
+                let end_zero = self.fresh_tmp();
+                self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
                 let max_c = self.emit_const(*max_len);
                 let len_ok = self.fresh_tmp();
                 self.emit(format!("{len_ok} = i64.ule {len_ssa}, {max_c}"));
                 if width == 1 {
                     let end_ok = self.fresh_tmp();
                     self.emit(format!("{end_ok} = i64.ule {end_ssa}, {len_ssa}"));
+                    let nonempty_ok = self.fresh_tmp();
+                    self.emit(format!("{nonempty_ok} = i64.and {len_ok}, {end_ok}"));
                     let ok = self.fresh_tmp();
-                    self.emit(format!("{ok} = i64.and {len_ok}, {end_ok}"));
+                    self.emit(format!("{ok} = i64.or {end_zero}, {nonempty_ok}"));
                     ok
                 } else {
-                    let z = self.emit_const(0);
                     let one = self.emit_const(1);
                     let w_c = self.emit_const(width);
-                    let end_zero = self.fresh_tmp();
-                    self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
                     let has_room = self.fresh_tmp();
                     self.emit(format!("{has_room} = i64.uge {len_ssa}, {w_c}"));
                     let rem = self.fresh_tmp();
@@ -709,12 +711,12 @@ impl Lowerer {
                     self.emit(format!("{end_m1} = i64.sub {end_ssa}, {one}"));
                     let fits = self.fresh_tmp();
                     self.emit(format!("{fits} = i64.ule {end_m1}, {rem}"));
+                    let t1 = self.fresh_tmp();
+                    self.emit(format!("{t1} = i64.and {len_ok}, {has_room}"));
                     let nonempty_ok = self.fresh_tmp();
-                    self.emit(format!("{nonempty_ok} = i64.and {has_room}, {fits}"));
-                    let end_ok = self.fresh_tmp();
-                    self.emit(format!("{end_ok} = i64.or {end_zero}, {nonempty_ok}"));
+                    self.emit(format!("{nonempty_ok} = i64.and {t1}, {fits}"));
                     let ok = self.fresh_tmp();
-                    self.emit(format!("{ok} = i64.and {len_ok}, {end_ok}"));
+                    self.emit(format!("{ok} = i64.or {end_zero}, {nonempty_ok}"));
                     ok
                 }
             }
@@ -723,6 +725,9 @@ impl Lowerer {
                 stride,
                 max_cap,
             } => {
+                let z = self.emit_const(0);
+                let end_zero = self.fresh_tmp();
+                self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
                 let max_c = self.emit_const(*max_cap);
                 let cap_ok = self.fresh_tmp();
                 self.emit(format!("{cap_ok} = i64.ule {cap_ssa}, {max_c}"));
@@ -732,15 +737,14 @@ impl Lowerer {
                 if width == 1 {
                     let end_ok = self.fresh_tmp();
                     self.emit(format!("{end_ok} = i64.ule {end_ssa}, {ext}"));
+                    let nonempty_ok = self.fresh_tmp();
+                    self.emit(format!("{nonempty_ok} = i64.and {cap_ok}, {end_ok}"));
                     let ok = self.fresh_tmp();
-                    self.emit(format!("{ok} = i64.and {cap_ok}, {end_ok}"));
+                    self.emit(format!("{ok} = i64.or {end_zero}, {nonempty_ok}"));
                     ok
                 } else {
-                    let z = self.emit_const(0);
                     let one = self.emit_const(1);
                     let w_c = self.emit_const(width);
-                    let end_zero = self.fresh_tmp();
-                    self.emit(format!("{end_zero} = i64.eq {end_ssa}, {z}"));
                     let has_room = self.fresh_tmp();
                     self.emit(format!("{has_room} = i64.uge {ext}, {w_c}"));
                     let rem = self.fresh_tmp();
@@ -749,12 +753,12 @@ impl Lowerer {
                     self.emit(format!("{end_m1} = i64.sub {end_ssa}, {one}"));
                     let fits = self.fresh_tmp();
                     self.emit(format!("{fits} = i64.ule {end_m1}, {rem}"));
+                    let t1 = self.fresh_tmp();
+                    self.emit(format!("{t1} = i64.and {cap_ok}, {has_room}"));
                     let nonempty_ok = self.fresh_tmp();
-                    self.emit(format!("{nonempty_ok} = i64.and {has_room}, {fits}"));
-                    let end_ok = self.fresh_tmp();
-                    self.emit(format!("{end_ok} = i64.or {end_zero}, {nonempty_ok}"));
+                    self.emit(format!("{nonempty_ok} = i64.and {t1}, {fits}"));
                     let ok = self.fresh_tmp();
-                    self.emit(format!("{ok} = i64.and {cap_ok}, {end_ok}"));
+                    self.emit(format!("{ok} = i64.or {end_zero}, {nonempty_ok}"));
                     ok
                 }
             }
@@ -2458,12 +2462,19 @@ impl Lowerer {
                         self.emit("} else {");
                         self.indent = self.indent.saturating_add(1);
                         if plan.can_fast_trap_directly {
+                            let z = self.emit_const(0);
+                            let end_nz = self.fresh_tmp();
+                            self.emit(format!("{end_nz} = i64.ne {end_ssa}, {z}"));
+                            self.emit(format!("if {end_nz} {{"));
+                            self.indent = self.indent.saturating_add(1);
                             let err_ssa = self.emit_const(CHECKED_ERR_INDEX_OOB as u64);
                             let one = self.emit_const(1);
                             let rv = self.ret_val_ssa.clone();
                             let rf = self.ret_flag_ssa.clone();
                             self.emit(format!("{rv} = copy {err_ssa}"));
                             self.emit(format!("{rf} = copy {one}"));
+                            self.indent = self.indent.saturating_sub(1);
+                            self.emit("}");
                         } else {
                             let iter_ssa_fb = self.alloc_var_ssa(iter);
                             self.emit(format!("for {iter_ssa_fb} in 0..{end_ssa} {{"));

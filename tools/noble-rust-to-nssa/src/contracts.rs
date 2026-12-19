@@ -1009,8 +1009,16 @@ pub fn check_definite_assignment(func: &RustFn) -> Result<(), TranspileError> {
 pub struct HoistableSliceAccess {
     pub buf_name: String,
     pub width: u64,
+    /// Maximum byte width unconditionally executed on every iteration (`0` if only conditional).
+    pub unconditional_width: u64,
     pub is_write: bool,
     pub unconditional: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HoistWidthState {
+    max_width: u64,
+    unconditional_max_width: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1045,8 +1053,8 @@ struct HoistScanner<'a> {
     iter_name: &'a str,
     read_bounds: &'a BTreeSet<String>,
     write_bounds: &'a BTreeSet<String>,
-    /// Map `(buf_name, is_write)` -> `(max_width, unconditional)`
-    found: BTreeMap<(String, bool), (u64, bool)>,
+    /// Map `(buf_name, is_write)` -> tracked overall vs unconditional max widths.
+    found: BTreeMap<(String, bool), HoistWidthState>,
     has_early_exit: bool,
     has_buf_write: bool,
     has_checked_arith_trap: bool,
@@ -1064,12 +1072,20 @@ impl<'a> HoistScanner<'a> {
         }
         let key = (buf.to_string(), is_write);
         match self.found.get_mut(&key) {
-            Some((prev_w, prev_u)) => {
-                *prev_w = (*prev_w).max(width);
-                *prev_u = *prev_u || unconditional;
+            Some(state) => {
+                state.max_width = state.max_width.max(width);
+                if unconditional {
+                    state.unconditional_max_width = state.unconditional_max_width.max(width);
+                }
             }
             None => {
-                self.found.insert(key, (width, unconditional));
+                self.found.insert(
+                    key,
+                    HoistWidthState {
+                        max_width: width,
+                        unconditional_max_width: if unconditional { width } else { 0 },
+                    },
+                );
             }
         }
     }
@@ -1331,15 +1347,20 @@ pub fn analyze_for_loop_hoistable_accesses(
     let accesses: Vec<HoistableSliceAccess> = scanner
         .found
         .into_iter()
-        .map(|((buf_name, is_write), (width, unconditional))| HoistableSliceAccess {
+        .map(|((buf_name, is_write), state)| HoistableSliceAccess {
             buf_name,
-            width,
+            width: state.max_width,
+            unconditional_width: state.unconditional_max_width,
             is_write,
-            unconditional,
+            unconditional: state.unconditional_max_width == state.max_width
+                && state.max_width > 0,
         })
         .collect();
-    let has_unconditional_access = accesses.iter().any(|a| a.unconditional);
-    let can_fast_trap_directly = has_unconditional_access
+    let all_unconditional_exact = !accesses.is_empty()
+        && accesses
+            .iter()
+            .all(|a| a.unconditional && a.unconditional_width == a.width);
+    let can_fast_trap_directly = all_unconditional_exact
         && !scanner.has_early_exit
         && !scanner.has_buf_write
         && !scanner.has_checked_arith_trap;

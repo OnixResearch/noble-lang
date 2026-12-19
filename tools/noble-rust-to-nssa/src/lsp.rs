@@ -343,6 +343,12 @@ impl LspEngine {
             return Vec::new();
         };
 
+        if !self.documents.contains_key(uri) && self.documents.len() >= MAX_OPEN_DOCUMENTS {
+            if let Some(first_key) = self.documents.keys().next().cloned() {
+                self.documents.remove(&first_key);
+            }
+        }
+
         let mut text = self
             .documents
             .get(uri)
@@ -611,14 +617,11 @@ fn error_to_diagnostic(text: &str, err: &TranspileError) -> Value {
 fn span_to_lsp_range(text: &str, span: SourceSpan) -> Value {
     let zero_line = span.line.saturating_sub(1);
     let zero_col = span.column.saturating_sub(1);
-    let line_len = text
-        .lines()
-        .nth(zero_line)
-        .map(|l| l.len())
-        .unwrap_or(0);
-    let start_char = zero_col.min(line_len);
-    let end_char = if line_len > start_char {
-        line_len
+    let line_str = text.lines().nth(zero_line).unwrap_or("");
+    let line_utf16_len = line_str.encode_utf16().count();
+    let start_char = zero_col.min(line_utf16_len);
+    let end_char = if line_utf16_len > start_char {
+        line_utf16_len
     } else {
         start_char.saturating_add(1)
     };
@@ -851,7 +854,8 @@ fn build_code_actions(
                         .unwrap_or(err.line)
                         .saturating_sub(1);
                     if let Some(raw_line) = doc.text.lines().nth(decl_line) {
-                        if let Some(semi_col) = raw_line.rfind(';') {
+                        if let Some(semi_byte) = raw_line.rfind(';') {
+                            let semi_col = raw_line[..semi_byte].encode_utf16().count();
                             actions.push(json!({
                                 "title": "Initialize variable with default `= 0u64` at declaration",
                                 "kind": "quickfix",
@@ -973,7 +977,7 @@ fn build_completions(doc: Option<&OpenDocument>, line: usize, character: usize) 
     let prefix = doc
         .and_then(|d| d.text.lines().nth(line))
         .map(|l| {
-            let end = character.min(l.len());
+            let end = utf16_col_to_byte_offset(l, character);
             &l[..end]
         })
         .unwrap_or("");
@@ -1082,6 +1086,24 @@ fn build_completions(doc: Option<&OpenDocument>, line: usize, character: usize) 
  * Incremental Text Edit & JSON-RPC Helpers
  * ========================================================================= */
 
+/// Converts a 0-based LSP UTF-16 character column within a single line into a guaranteed-valid
+/// UTF-8 byte boundary inside `line` (never panics on multi-byte UTF-8 or surrogate pairs).
+fn utf16_col_to_byte_offset(line: &str, target_utf16_col: usize) -> usize {
+    let mut utf16_pos = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if utf16_pos >= target_utf16_col {
+            return byte_idx;
+        }
+        let next_utf16 = utf16_pos.saturating_add(ch.len_utf16());
+        if next_utf16 > target_utf16_col {
+            // Target lands mid-surrogate-pair: snap cleanly to the start of this char.
+            return byte_idx;
+        }
+        utf16_pos = next_utf16;
+    }
+    line.len()
+}
+
 fn line_col_to_byte_offset(text: &str, target_line: usize, target_col: usize) -> usize {
     let mut cur_line = 0usize;
     let mut line_start = 0usize;
@@ -1091,7 +1113,8 @@ fn line_col_to_byte_offset(text: &str, target_line: usize, target_col: usize) ->
                 .find('\n')
                 .map(|rel| line_start.saturating_add(rel))
                 .unwrap_or(text.len());
-            return line_start.saturating_add(target_col).min(line_end);
+            let line_slice = &text[line_start..line_end];
+            return line_start.saturating_add(utf16_col_to_byte_offset(line_slice, target_col));
         }
         if b == b'\n' {
             cur_line = cur_line.saturating_add(1);
@@ -1099,7 +1122,8 @@ fn line_col_to_byte_offset(text: &str, target_line: usize, target_col: usize) ->
         }
     }
     if cur_line == target_line {
-        line_start.saturating_add(target_col).min(text.len())
+        let line_slice = &text[line_start..];
+        line_start.saturating_add(utf16_col_to_byte_offset(line_slice, target_col))
     } else {
         text.len()
     }
