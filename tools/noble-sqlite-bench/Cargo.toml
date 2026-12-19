@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "noble-sqlite-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Fair, reproducible head-to-head benchmark harness comparing NobleSQLite triple-kernel-verified x86-64/AVX-512 kernels and full SQL engine against Clang -O3 -march=native and official libsqlite3."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_sqlite_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-sqlite-bench"
+path = "src/main.rs"
+
+[[test]]
+name = "vs_sqlite3_race_test"
+path = "tests/vs_sqlite3_race_test.rs"
+
+[dependencies]
+noble-sqlite-kernels = { path = "../noble-sqlite-kernels" }
+noble-sqlite = { path = "../noble-sqlite" }
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
