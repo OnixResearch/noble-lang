@@ -32,6 +32,7 @@ pub const TABLE_ORDERS: u64 = 1;
 pub const ORDER_BY_SUM_DESC_TIER_ASC: i64 = 0;
 pub const ORDER_BY_TIER_ASC: i64 = 1;
 pub const ORDER_BY_COUNT_DESC_TIER_ASC: i64 = 2;
+pub const SQL_V1_MAX_ROWS_PER_TABLE: usize = 256;
 
 static ORACLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -204,6 +205,11 @@ impl SqliteV1Client {
         }
         let match_cnt = usize::try_from(read_u64_le(&out, 0)?)
             .map_err(|_| ProdStackError::Protocol("match_cnt overflow".to_string()))?;
+        if match_cnt > SQL_V1_MAX_ROWS_PER_TABLE {
+            return Err(ProdStackError::Protocol(format!(
+                "match_cnt {match_cnt} exceeds bounded cap {SQL_V1_MAX_ROWS_PER_TABLE}"
+            )));
+        }
         let sum_amt = read_i64_le(&out, 8)?;
         let bsearch_steps = read_i64_le(&out, 16)?;
         let mut rows = Vec::with_capacity(match_cnt);
@@ -237,6 +243,11 @@ impl SqliteV1Client {
         }
         let group_cnt = usize::try_from(read_u64_le(&out, 0)?)
             .map_err(|_| ProdStackError::Protocol("group_cnt overflow".to_string()))?;
+        if group_cnt > SQL_V1_MAX_ROWS_PER_TABLE {
+            return Err(ProdStackError::Protocol(format!(
+                "group_cnt {group_cnt} exceeds bounded cap {SQL_V1_MAX_ROWS_PER_TABLE}"
+            )));
+        }
         let total_joined = read_i64_le(&out, 16)?;
         let mut groups = Vec::with_capacity(group_cnt);
         for i in 0..group_cnt {
@@ -270,6 +281,11 @@ impl SqliteV1Client {
         }
         let cnt = usize::try_from(read_u64_le(&out, 0)?)
             .map_err(|_| ProdStackError::Protocol("sorted row count overflow".to_string()))?;
+        if cnt > SQL_V1_MAX_ROWS_PER_TABLE {
+            return Err(ProdStackError::Protocol(format!(
+                "sorted row count {cnt} exceeds bounded cap {SQL_V1_MAX_ROWS_PER_TABLE}"
+            )));
+        }
         let mut rows = Vec::with_capacity(cnt);
         for i in 0..cnt {
             let base = 256 + i * 96;

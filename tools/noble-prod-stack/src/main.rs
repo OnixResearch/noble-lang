@@ -51,7 +51,7 @@ fn run() -> Result<(), ProdStackError> {
         }
         "verify-npkg" => {
             let bundle = export_prod_stack_proof_bundle_from_repo(&repo_root)?;
-            let signer = ProdStackLmsSigner::release_signer();
+            let signer = ProdStackLmsSigner::deterministic_harness_signer();
             let verified = build_and_verify_prod_stack_npkg_v3(&repo_root, &bundle, &signer)?;
             let summary = verified.summary();
             let json = serde_json::to_string_pretty(&summary)

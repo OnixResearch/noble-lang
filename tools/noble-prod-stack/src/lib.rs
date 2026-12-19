@@ -2,13 +2,23 @@
 //! Thin Dumb Host Loader, `.npkg` v3 Packager/Verifier & `PROT_NONE`-Flanked Zen 5 Runner for
 //! Pure Noble SSA (`.nssa`) Production Stack v1:
 //! 1. `kernels/sqlite/sql_v1_multitable_join.nssa` (`sql_v1_multitable_join_exec`)
-//! 2. `kernels/crypto/pq_tls13_record_handshake.nssa` (`pq_tls13_record_exec`)
+//! 2. `kernels/crypto/pq_tls13_record_handshake.nssa` (`pq_tls13_record_exec` — hybrid
+//!    `ML-KEM-1024 + X25519` key-schedule combiner over precomputed 32 B shared secrets +
+//!    RFC 8446/8439 ChaCha20-Poly1305 TLS 1.3 record layer; online KEM/DH lives outside this kernel)
 //!
 //! ZERO SQL execution/index/join/sort/group-by logic in Rust.
 //! ZERO TLS 1.3 framing/key-schedule/AEAD/nonce/tag-verification logic in Rust.
-//! All database & cryptographic protocol execution happens strictly inside the compiled `.nssa`
-//! binaries verified via `#![no_std]` `NoStdLeanKernel` + SP 800-208 LMS `.npkg` v3 and mapped
-//! onto `PROT_NONE`-flanked `RX` pages with `0xA5A5A5A5DEADBEEF` stack poisoning.
+//!
+//! ## Honest Proof-Scope Disclosure
+//! The embedded Lean 4.35 `NLD1` certificates (`SqlV1MultitableCert`, `PqTls13RecordCert`) prove
+//! abstract Lean specification/model theorems (arena partition, `textCmp` total order,
+//! `dropWhile`/`takeWhile` `indexSeek`, `Nat` join/group/sort, `bitsXor` nonce injectivity,
+//! abstract AEAD state machine, and abstract `applyFrameWrites` over arbitrary `stackMem0 : Mem`)
+//! conjoined with equality-pinned compiled binary constants (`textBytes`, `frameBytes`, top-64-bit
+//! `raw_text_blake3` prefix) — NOT `X86_64StoreWorldSem` machine-instruction-by-instruction
+//! behavioral refinement or Lean-level RFC 8439 ChaCha20-Poly1305 equivalence. All database and
+//! RFC 8439 cryptographic execution runs live inside the compiled `.nssa` binaries on
+//! `PROT_NONE`-flanked `RX` pages with `0xA5A5A5A5DEADBEEF` stack poisoning.
 
 pub mod pq_tls13;
 pub mod sqlite_v1;
@@ -65,7 +75,9 @@ pub const PQ_TLS13_WORLD_BYTES: usize = 4_096;
 pub const PQ_TLS13_IO_BYTES: usize = 4_096;
 pub const PROD_STACK_STACK_WINDOW_BYTES: u64 = 16_384;
 
-/// Pinned deterministic x86-64 compilation parameters (bound in `NobleProdStackV1Proof.lean`).
+/// Pinned deterministic x86-64 compilation parameters equality-bound in `NobleProdStackV1Proof.lean`
+/// (abstract Lean model certificates conjoined with compiled text length, frame size, and top-64-bit
+/// BLAKE3 prefix — NOT `X86_64StoreWorldSem` instruction-level x86 behavioral refinement).
 pub const PINNED_SQL_V1_TEXT_BYTES: usize = 6484;
 pub const PINNED_SQL_V1_FRAME_BYTES: usize = 1840;
 pub const PINNED_SQL_V1_RAW_BLAKE3: &str =
@@ -484,7 +496,10 @@ impl ProdStackLmsSigner {
         }
     }
 
-    pub fn release_signer() -> Self {
+    /// Deterministic in-source harness SP 800-208 `LMS_SHAKE_M32_H5` signer for offline `.npkg` v3
+    /// packaging and E2E verification (distinct from `DEV_CI_LMS_PUBKEY_BLAKE3`; NOT production
+    /// HSM/hardware key custody).
+    pub fn deterministic_harness_signer() -> Self {
         let tree_i: [u8; 16] = *b"NOBLE-PRODSTK-V1";
         let seed: [u8; 32] = *blake3::hash(b"noble-prod-stack-v1-npkg-lms-key/v1").as_bytes();
         Self::from_seed(tree_i, seed)
@@ -992,6 +1007,11 @@ pub fn build_and_verify_prod_stack_npkg_v3(
         "pq_tls13_x86_bytes": tls_k.x86_text_bytes.len(),
         "pq_tls13_wasm32_bytes": tls_k.wasm32_bytes.len(),
         "pq_tls13_wasm32_blake3": tls_k.wasm32_blake3,
+        "proof_honesty": {
+            "proved_scope": "Abstract Lean 4.35 specification/model theorems (arena disjointness, textCmp total order, dropWhile/takeWhile indexSeek, Nat join/group/sort, bitsXor nonce injectivity, abstract AEAD state machine, arbitrary stackMem0 frame preservation) conjoined with equality-pinned x86-64 textBytes, frameBytes, and top-64-bit raw_text_blake3 prefix.",
+            "not_yet_proved": "Does NOT prove X86_64StoreWorldSem machine-instruction-by-instruction behavioral refinement of the compiled 6,484 B / 14,151 B binaries or Lean-level RFC 8439 ChaCha20-Poly1305 equivalence; pq_tls13_record_handshake.nssa combines precomputed 32 B ML-KEM-1024 + X25519 shared secrets (not online KEM/DH).",
+            "signer_custody": "deterministic_harness_signer (in-source test/harness seed, not production HSM custody)"
+        }
     });
     let metadata_bytes = serde_json::to_vec(&metadata_json)
         .map_err(|e| ProdStackError::PackNpkg(format!("serialize metadata JSON: {e}")))?;

@@ -7,31 +7,47 @@ independently verified by `nanoda_bin` (strict 8 MiB stack), `con-ron --verified
 `leanchecker-paranoid --fresh`, AND replayed live inside `#![no_std]` `NoStdLeanKernel` from
 embedded `.npkg` v3 `NLD1` proof deltas.
 
-## Scope
+## Honest Proof-Scope Disclosure
+`SqlV1MultitableCert` and `PqTls13RecordCert` formally prove **abstract Lean specification/model
+theorems** conjoined with equality-pinned compiled artifact constants (`textBytes`, `frameBytes`,
+and top-64-bit `raw_text_blake3` prefix):
 1. **NobleSQLite v1 (`kernels/sqlite/sql_v1_multitable_join.nssa`, `6,484 B` x86-64):**
    - Pairwise disjoint 256 KiB `%world` sub-arena separation + 8-table x 256-row slot disjointness;
    - Variable-length `TEXT` unsigned-byte lexicographic comparator strict total order
      (`textCmp_refl`, `textCmp_antisymm`, `textCmp_trans`, `textCmp_total`);
-   - Secondary sorted index soundness & completeness (`indexSeek_complete_sound`);
-   - `INNER JOIN` + `GROUP BY` + `ORDER BY` relational soundness, count/sum conservation,
-     sortedness, and non-OOB bounds (`innerJoin_groupBy_orderBy_sound`);
+   - Abstract `dropWhile`/`takeWhile` secondary sorted index soundness & completeness
+     (`indexSeek_complete_sound`);
+   - `Nat`-valued `INNER JOIN` + `GROUP BY` + `ORDER BY` relational soundness, count/sum
+     conservation, sortedness, and non-OOB bounds (`innerJoin_groupBy_orderBy_sound`);
    - Concrete fail-closed negative counterexamples (table overflow `-15`, duplicate PK `-16`,
      text length overflow `-14`, stale index `-17`).
 2. **PQ-Hybrid TLS 1.3 (`kernels/crypto/pq_tls13_record_handshake.nssa`, `14,151 B` x86-64):**
-   - Hybrid `ML-KEM-1024 + X25519` key-schedule non-degeneracy (`-401`/`-402`) and distinct
-     client/server domain separators;
+   - Hybrid `ML-KEM-1024 + X25519` **key-schedule combiner** non-degeneracy (`-401`/`-402`,
+     consuming precomputed 32 B ML-KEM-1024 & 32 B X25519 shared secrets + 32 B transcript hash;
+     online KEM encaps/decaps & X25519 DH live outside this kernel) and distinct client/server
+     domain separators;
    - Strict monotonic `seq` -> **zero nonce reuse theorem** (`tls13_seq_monotonic_unique_nonce`)
-     over exact bitwise XOR (`bitsXor`);
+     over exact `List Bool` bitwise XOR (`bitsXor`);
    - Strict TLS 1.3 state-machine safety (`tls13_no_appdata_before_handshake_done`,
      `tls13_rejects_out_of_order_transitions`);
-   - AEAD round-trip (`tls13_record_roundtrip`) + concrete fail-closed 1-bit header, ciphertext,
-     tag, and replay tamper rejections (`neg_tls13_1bit_tamper_rejected`, returning `-403` with
-     all-zero plaintext buffer).
+   - Abstract AEAD state-machine round-trip (`tls13_record_roundtrip` over `genKeystreamBits` /
+     `foldTagBits`) + concrete fail-closed 1-bit header, ciphertext, tag, and replay tamper
+     rejections (`neg_tls13_1bit_tamper_rejected`, returning `.errBadMac` with all-zero buffer).
 3. **Arbitrary `(stackMem0 : Mem)` Preservation & `.npkg` v3 `NPTB` Certificate Roots:**
-   - Parameterized over arbitrary `(stackMem0 : Mem)` (NEVER zero-default `emptyMem`), proving
-     caller stack preservation outside `[rsp - frameBytes, rsp)` (`prodStack_arbitrary_stackMem0_preserved`);
+   - Abstract frame-write preservation (`applyFrameWrites`) parameterized over arbitrary
+     `(stackMem0 : Mem)` (NEVER zero-default `emptyMem`), proving caller stack preservation
+     outside `[rsp - frameBytes, rsp)` (`prodStack_arbitrary_stackMem0_preserved`);
    - Exported `NPTB` roots (`<= 63 B`): `noble_sqlite_v1_multitable_cert` and
      `noble_pq_tls13_record_cert`.
+
+**Not Yet Proved in Lean (Explicit Boundary):**
+- This module does **NOT** prove `X86_64StoreWorldSem` machine-instruction-by-instruction
+  behavioral refinement of the compiled `6,484 B` / `14,151 B` x86-64 binaries, nor Lean-level
+  algebraic equivalence between the abstract `genKeystreamBits`/`foldTagBits` model and RFC 8439
+  ChaCha20-Poly1305 (RFC 8439 ChaCha20-Poly1305 runs live on AMD Zen 5 silicon in
+  `pq_tls13_record_handshake.nssa`, and standalone RFC 8439 byte proofs live in
+  `NobleRfc8439FullAlgByteProof.lean`).
+- Host `mmap`/`mprotect` trampoline and `sqlite3` oracle harness sit outside the Lean TCB.
 -/
 
 set_option autoImplicit false

@@ -3,7 +3,8 @@
 //! 1. Dual-target (`x86-64` + `wasm32`) compilation + live `Bun` `WebAssembly.validate` +
 //!    `.npkg` v3 SP 800-208 LMS + `#![no_std]` `NoStdLeanKernel` CIC replay + 1-bit tamper control.
 //! 2. NobleSQLite v1 (`>= 5,000` live Zen 5 `PROT_NONE` + 16 KiB stack-poisoned ops) lockstep
-//!    differential oracle against official `sqlite3` 3.53.3 (`0` divergences!) + fail-closed controls.
+//!    differential oracle against official `sqlite3` (`3.x`, pinned `3.53.3` via `NOBLE_SQLITE3_BIN`,
+//!    `0` divergences!) + fail-closed controls.
 //! 3. PQ-Hybrid TLS 1.3 (`ML-KEM-1024 + X25519 + ChaCha20-Poly1305`) encrypted SQLite v1 E2E
 //!    (`>= 5,000` live Zen 5 encrypted TLS 1.3 wire records) + `100%` fail-closed 1-bit header,
 //!    ciphertext, tag, replay, cross-direction, and wrong-state attack rejection with full
@@ -44,7 +45,7 @@ fn shared_verified() -> &'static SharedVerifiedBundle {
         let root = default_repo_root().expect("resolve repo root");
         let proof_bundle =
             export_prod_stack_proof_bundle_from_repo(&root).expect("export Lean 4.35 NLD1 bundle");
-        let signer = ProdStackLmsSigner::release_signer();
+        let signer = ProdStackLmsSigner::deterministic_harness_signer();
         let verified_npkg = build_and_verify_prod_stack_npkg_v3(&root, &proof_bundle, &signer)
             .expect("build & verify .npkg v3 with NoStdLeanKernel + Bun WebAssembly.validate");
         SharedVerifiedBundle {
@@ -176,7 +177,7 @@ fn test_sqlite_v1_lockstep_oracle_5000_ops_zen5_prot_none() {
         -15
     );
 
-    // 2. Lockstep differential oracle vs official `sqlite3` 3.53.3 across >= 5,000 live Zen 5 ops!
+    // 2. Lockstep differential oracle vs official `sqlite3` (3.x, pinned 3.53.3 via NOBLE_SQLITE3_BIN) across >= 5,000 live Zen 5 ops!
     let oracle_probe = Sqlite3Oracle::new().expect("probe sqlite3");
     let sqlite3_ver = oracle_probe.version().expect("sqlite3 version");
     assert!(
