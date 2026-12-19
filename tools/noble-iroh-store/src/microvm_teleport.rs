@@ -780,36 +780,50 @@ impl LiveKernelHotSwapController {
         // 1. Snapshot current active slot (read lock released immediately).
         let current_snapshot = self.active_slot()?;
 
-        // 2. Check exact 3-layer identity BEFORE calling the verifier.
+        // 2. Enforce CAP_HOTSWAP_ACCEPT on incumbent before accepting any candidate.
+        if (current_snapshot.cap_rights().bits() & SipCapRights::CAP_HOTSWAP_ACCEPT) == 0 {
+            return Err(TeleportError::new(
+                ERR_HOTSWAP_ESCALATION,
+                "active kernel slot lacks CAP_HOTSWAP_ACCEPT right; hot-swap locked",
+            ));
+        }
+
+        // 3. Check exact 3-layer identity BEFORE calling the verifier.
         self.pinned_identity.check_matches(
             bundle.spec_id(),
             bundle.contract_id(),
             bundle.abi_id(),
         )?;
 
-        // 3. Check monotonic capability attenuation against snapshot ceiling.
+        // 4. Check monotonic capability attenuation against snapshot ceiling.
         SipCapRights::check_attenuation(requested_cap_rights, current_snapshot.cap_rights())?;
 
-        // 4. Verify proof via AdmissionVerifierPort + VerifiedImplSlot::admit + linked layout.
+        // 5. Verify proof via AdmissionVerifierPort + VerifiedImplSlot::admit + linked layout.
         let (verified_slot, layout_receipt) =
             verify_and_admit_bundle(&self.pinned_identity, bundle, verifier)?;
 
-        // 5. Check Pareto dominance / non-regressing version advance against snapshot.
+        // 6. Check Pareto dominance / non-regressing version advance against snapshot.
         check_hotswap_improvement(
             &current_snapshot,
             &verified_slot,
             candidate_version,
         )?;
 
-        // 6. Acquire write lock ONLY for the atomic compare-and-flip.
+        // 7. Acquire write lock ONLY for the atomic compare-and-flip.
         let mut guard = self
             .state
             .write()
             .map_err(|_| TeleportError::new(ERR_TRANSPORT, "hotswap lock poisoned"))?;
         let incumbent = Arc::clone(&guard.active);
 
-        // Re-verify monotonic capability & Pareto/version against live incumbent in case
-        // another swap committed concurrently while we verified off-lock.
+        // Re-verify CAP_HOTSWAP_ACCEPT, monotonic capability & Pareto/version against live
+        // incumbent in case another swap committed concurrently while we verified off-lock.
+        if (incumbent.cap_rights().bits() & SipCapRights::CAP_HOTSWAP_ACCEPT) == 0 {
+            return Err(TeleportError::new(
+                ERR_HOTSWAP_ESCALATION,
+                "active kernel slot lacks CAP_HOTSWAP_ACCEPT right; hot-swap locked",
+            ));
+        }
         SipCapRights::check_attenuation(requested_cap_rights, incumbent.cap_rights())?;
         check_hotswap_improvement(&incumbent, &verified_slot, candidate_version)?;
 
@@ -1849,24 +1863,54 @@ fn encode_sleb128_i64(mut v: i64, out: &mut Vec<u8>) {
     }
 }
 
+/// Strict WebAssembly 1.0 unsigned 32-bit LEB128 decoder (Invariant #14 exact-width parity).
+///
+/// Rejects truncated streams, >5-byte encodings, and non-canonical 5th bytes with any upper
+/// bit (`>= 0x10`) set (e.g. `[0x80, 0x80, 0x80, 0x80, 0x10]`).
+pub fn decode_wasm_uleb128_u32_strict(
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<u32, TeleportError> {
+    decode_uleb128_u32(bytes, cursor)
+}
+
+/// Strict WebAssembly 1.0 signed 64-bit LEB128 decoder (Invariant #14 exact-width parity).
+///
+/// Rejects truncated streams, >10-byte encodings, and non-canonical 10th bytes outside
+/// `{0x00, 0x7f}`.
+pub fn decode_wasm_sleb128_i64_strict(
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<u64, TeleportError> {
+    decode_sleb128_i64(bytes, cursor)
+}
+
 fn decode_uleb128_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, TeleportError> {
     let mut result = 0u32;
-    let mut shift = 0u32;
-    for _ in 0..5 {
+    for byte_idx in 0u32..5 {
         let b = *bytes
             .get(*cursor)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "truncated uleb128"))?;
         *cursor = cursor
             .checked_add(1)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "cursor overflow"))?;
-        let chunk = u32::from(b & 0x7f);
-        result |= chunk.checked_shl(shift).ok_or_else(|| {
-            TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "uleb128 shift overflow")
-        })?;
+        let shift = byte_idx.saturating_mul(7);
+        if byte_idx == 4 {
+            // Byte 4 holds only bits 28..31; continuation bit (0x80) and overflow bits (0x70)
+            // MUST all be zero per WebAssembly 1.0 u32 LEB128 specification.
+            if (b & 0xf0) != 0 {
+                return Err(TeleportError::new(
+                    ERR_CROSS_ISA_DIVERGENCE,
+                    format!("non-canonical or overflowing uleb128 u32 5th byte 0x{b:02x}"),
+                ));
+            }
+            result |= u32::from(b) << 28;
+            return Ok(result);
+        }
+        result |= u32::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
             return Ok(result);
         }
-        shift = shift.saturating_add(7);
     }
     Err(TeleportError::new(
         ERR_CROSS_ISA_DIVERGENCE,
@@ -1876,22 +1920,37 @@ fn decode_uleb128_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, TeleportE
 
 fn decode_sleb128_i64(bytes: &[u8], cursor: &mut usize) -> Result<u64, TeleportError> {
     let mut result = 0i64;
-    let mut shift = 0u32;
-    for _ in 0..10 {
+    for byte_idx in 0u32..10 {
         let b = *bytes
             .get(*cursor)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "truncated sleb128"))?;
         *cursor = cursor
             .checked_add(1)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "cursor overflow"))?;
-        let chunk = i64::from(b & 0x7f);
-        if shift < 64 {
-            result |= chunk << shift;
+        let shift = byte_idx.saturating_mul(7);
+        if byte_idx == 9 {
+            // Byte 9 carries only bit 63 (sign bit); canonical WebAssembly 1.0 i64 SLEB128
+            // permits ONLY 0x00 (non-negative) or 0x7f (negative sign-extended).
+            match b {
+                0x00 => return Ok(u64::from_le_bytes(result.to_le_bytes())),
+                0x7f => {
+                    result |= i64::MIN;
+                    return Ok(u64::from_le_bytes(result.to_le_bytes()));
+                }
+                other => {
+                    return Err(TeleportError::new(
+                        ERR_CROSS_ISA_DIVERGENCE,
+                        format!("non-canonical or overflowing sleb128 i64 10th byte 0x{other:02x}"),
+                    ));
+                }
+            }
         }
-        shift = shift.saturating_add(7);
+        let chunk = i64::from(b & 0x7f);
+        result |= chunk << shift;
         if (b & 0x80) == 0 {
-            if shift < 64 && (b & 0x40) != 0 {
-                result |= (!0i64) << shift;
+            let next_shift = shift.saturating_add(7);
+            if (b & 0x40) != 0 {
+                result |= (!0i64) << next_shift;
             }
             return Ok(u64::from_le_bytes(result.to_le_bytes()));
         }
@@ -2438,8 +2497,11 @@ impl MicroVmWorldRegistry {
             .state
             .write()
             .map_err(|_| TeleportError::new(ERR_TRANSPORT, "world registry lock poisoned"))?;
-        let (epoch, cap_rights, step_count, continuation_tag, arena_bytes) = {
-            let sip = guard.sips.get_mut(sip_id).ok_or_else(|| {
+
+        // Validate ALL fallible preconditions BEFORE mutating sip.state or taking arena_bytes
+        // so any error leaves the Frozen SIP and its arena completely intact (atomic error path).
+        let (epoch, cap_rights, step_count, continuation_tag) = {
+            let sip = guard.sips.get(sip_id).ok_or_else(|| {
                 TeleportError::new(ERR_SIP_UNKNOWN, format!("unknown SIP `{sip_id}`"))
             })?;
             match sip.state {
@@ -2466,18 +2528,41 @@ impl MicroVmWorldRegistry {
                     format!("SIP `{sip_id}` lacks CAP_TELEPORT_MIGRATE right"),
                 ));
             }
-            let taken_arena = std::mem::take(&mut sip.arena_bytes);
-            sip.state = SipLifecycleState::Transferred;
+            validate_sip_id(sip_id)?;
+            validate_world_arena(&sip.arena_bytes)?;
             (
                 sip.epoch,
                 sip.cap_rights,
                 sip.step_count,
                 sip.continuation_tag,
-                taken_arena,
             )
         };
 
-        record_epoch_bounded(&mut guard.highest_epoch_seen, sip_id, epoch)?;
+        // Check bounded replay-epoch table capacity BEFORE taking arena or marking Transferred.
+        if !guard.highest_epoch_seen.contains_key(sip_id)
+            && guard.highest_epoch_seen.len() >= MAX_REPLAY_EPOCHS
+        {
+            return Err(TeleportError::new(
+                ERR_CAPACITY_EXCEEDED,
+                format!("replay epoch table cap ({MAX_REPLAY_EPOCHS}) exceeded"),
+            ));
+        }
+
+        let arena_bytes = match guard.sips.get_mut(sip_id) {
+            Some(sip) => {
+                let taken_arena = std::mem::take(&mut sip.arena_bytes);
+                sip.state = SipLifecycleState::Transferred;
+                taken_arena
+            }
+            None => {
+                return Err(TeleportError::new(
+                    ERR_SIP_UNKNOWN,
+                    format!("unknown SIP `{sip_id}`"),
+                ));
+            }
+        };
+
+        let _prev = guard.highest_epoch_seen.insert(sip_id.to_string(), epoch);
         WorldTeleportEnvelope::seal(WorldEnvelopeSealParams {
             identity: self.pinned_identity.clone(),
             sip_id: sip_id.to_string(),
@@ -2541,7 +2626,9 @@ impl MicroVmWorldRegistry {
                 }
                 SipLifecycleState::Transferred => {
                     // Returning to a node after a higher epoch transfer is permitted because
-                    // snapshot.epoch() > prev_epoch was already verified above.
+                    // snapshot.epoch() > prev_epoch was already verified above, PROVIDED the
+                    // returning SIP never re-escalates capabilities above what it held here.
+                    SipCapRights::check_attenuation(snapshot.cap_rights(), existing.cap_rights)?;
                 }
             }
         } else if guard.sips.len() >= MAX_TRACKED_SIPS {
@@ -3129,4 +3216,57 @@ fn read_u32_be(raw: &[u8], offset: usize) -> Result<u32, TeleportError> {
 fn read_u64_be(raw: &[u8], offset: usize) -> Result<u64, TeleportError> {
     let mut c = offset;
     take_u64_be(raw, &mut c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_and_mark_transferred_preserves_frozen_arena_when_replay_table_full() -> Result<(), TeleportError> {
+        let id = PinnedKernelIdentity::new(
+            SpecId::from_digest(Blake3Hex32::of_bytes(b"spec:atomic-err")),
+            ContractId::from_digest(Blake3Hex32::of_bytes(b"contract:atomic-err")),
+            AbiId::from_digest(Blake3Hex32::of_bytes(b"abi:atomic-err")),
+        );
+        let caps = SipCapRights::from_bits(
+            SipCapRights::CAP_READ_ARENA
+                | SipCapRights::CAP_WRITE_ARENA
+                | SipCapRights::CAP_TELEPORT_MIGRATE,
+        )?;
+        let reg = MicroVmWorldRegistry::new(id, caps);
+        let arena = vec![0x5Au8; MIN_WORLD_ARENA_BYTES];
+        let expected_b3 = compute_world_blake3(&arena);
+        let _spawned = reg.spawn_sip("sip:victim", arena, caps, 7)?;
+        let _frozen = reg.freeze_sip("sip:victim")?;
+
+        // Fill highest_epoch_seen to MAX_REPLAY_EPOCHS with unrelated SIP tombstones.
+        {
+            let mut guard = reg
+                .state
+                .write()
+                .map_err(|_| TeleportError::new(ERR_TRANSPORT, "lock poisoned"))?;
+            for i in 0..MAX_REPLAY_EPOCHS {
+                let _prev = guard.highest_epoch_seen.insert(format!("sip:fill-{i}"), 1);
+            }
+        }
+
+        let err = match reg.seal_and_mark_transferred("sip:victim") {
+            Ok(_) => {
+                return Err(TeleportError::new(
+                    ERR_CAPACITY_EXCEEDED,
+                    "expected ERR_CAPACITY_EXCEEDED when replay table is full",
+                ));
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), ERR_CAPACITY_EXCEEDED);
+
+        // Verify atomic rollback invariant: SIP is STILL Frozen with its arena 100% intact!
+        assert_eq!(reg.sip_state("sip:victim")?, SipLifecycleState::Frozen);
+        let snap = reg.snapshot_sip("sip:victim")?;
+        assert_eq!(snap.arena_bytes().len(), MIN_WORLD_ARENA_BYTES);
+        assert_eq!(snap.world_blake3(), &expected_b3);
+        Ok(())
+    }
 }

@@ -21,14 +21,16 @@ use noble_iroh_store::core::{
     ImplBundleParams, IsaTarget, PeakStackBinding, SpecId,
 };
 use noble_iroh_store::microvm_teleport::{
-    compute_world_blake3, emit_portable_world_step_wasm_module, execute_world_step_native,
+    compute_world_blake3, decode_wasm_sleb128_i64_strict, decode_wasm_uleb128_u32_strict,
+    emit_portable_world_step_wasm_module, execute_world_step_native,
     verify_cross_isa_world_parity, HotSwapCandidate, LiveKernelHotSwapController,
     MicroVmTeleportNode, MicroVmWorldRegistry, PinnedKernelIdentity, SipCapRights,
     SipLifecycleState, VerifiedWorldSnapshot, WorldEnvelopeSealParams, WorldTeleportEnvelope,
-    ERR_ABI_MISMATCH, ERR_ADMISSION_REJECTED, ERR_CONTRACT_MISMATCH, ERR_ENVELOPE_SEAL_MISMATCH,
-    ERR_HOTSWAP_ESCALATION, ERR_HOTSWAP_REGRESSION, ERR_INVALID_STATE_TRANSITION, ERR_SIP_REPLAY,
-    ERR_SIP_TRANSFERRED, ERR_SPEC_MISMATCH, ERR_WORLD_ARENA_INVALID, ERR_WORLD_DIGEST_MISMATCH,
-    MAX_WORLD_ARENA_BYTES, MIN_WORLD_ARENA_BYTES,
+    ERR_ABI_MISMATCH, ERR_ADMISSION_REJECTED, ERR_CONTRACT_MISMATCH, ERR_CROSS_ISA_DIVERGENCE,
+    ERR_ENVELOPE_SEAL_MISMATCH, ERR_HOTSWAP_ESCALATION, ERR_HOTSWAP_REGRESSION,
+    ERR_INVALID_STATE_TRANSITION, ERR_SIP_REPLAY, ERR_SIP_TRANSFERRED, ERR_SPEC_MISMATCH,
+    ERR_WORLD_ARENA_INVALID, ERR_WORLD_DIGEST_MISMATCH, MAX_WORLD_ARENA_BYTES,
+    MIN_WORLD_ARENA_BYTES,
 };
 use noble_verify_core::evidence::{
     AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
@@ -376,10 +378,12 @@ async fn live_zero_downtime_verified_hotswap_over_iroh_quic() {
     }
 
     // Stream strictly faster, capability-attenuated verified kernel v2 over real Iroh QUIC!
+    // Attenuates away CAP_IPC_SEND and CAP_NET_TX while retaining CAP_HOTSWAP_ACCEPT.
     let attenuated_v2_caps = SipCapRights::from_bits(
         SipCapRights::CAP_READ_ARENA
             | SipCapRights::CAP_WRITE_ARENA
-            | SipCapRights::CAP_TELEPORT_MIGRATE,
+            | SipCapRights::CAP_TELEPORT_MIGRATE
+            | SipCapRights::CAP_HOTSWAP_ACCEPT,
     )
     .expect("v2 caps");
     let fast_v2 = make_bundle(&id, (72, 64), Some((72, 64)), ART_V2_FAST);
@@ -535,7 +539,8 @@ async fn live_zero_downtime_verified_hotswap_over_iroh_quic() {
     assert_eq!(still_v2.artifact_blake3(), fast_v2.artifact_blake3());
     assert_eq!(still_v2.cap_rights(), attenuated_v2_caps);
 
-    // 8. Positive control: non-regressing version advance with further capability attenuation.
+    // 8. Positive control: non-regressing version advance that ALSO revokes CAP_HOTSWAP_ACCEPT,
+    // permanently sealing the slot against any future hot-swaps.
     let v3_caps =
         SipCapRights::from_bits(SipCapRights::CAP_READ_ARENA | SipCapRights::CAP_WRITE_ARENA)
             .expect("v3 caps");
@@ -548,8 +553,20 @@ async fn live_zero_downtime_verified_hotswap_over_iroh_quic() {
     assert_eq!(ack3.new_version, 3);
     assert_eq!(ack3.new_cap_rights_bits, v3_caps.bits());
 
+    // 9. Negative control: after CAP_HOTSWAP_ACCEPT is revoked on v3, even a strictly faster
+    // verified v4 candidate with subset caps MUST fail closed with ERR_HOTSWAP_ESCALATION!
+    let v4_faster = make_bundle(&id, (32, 32), Some((32, 32)), ART_V2_FAST);
+    let err = link_a_to_b
+        .send_hotswap_candidate(&HotSwapCandidate::new(v4_faster, v3_caps, 4))
+        .await
+        .expect_err("hot-swap after revoking CAP_HOTSWAP_ACCEPT must fail closed");
+    assert_eq!(err.code(), ERR_HOTSWAP_ESCALATION);
+    let still_v3 = hotswap_b.active_slot().expect("v3 remains locked");
+    assert_eq!(still_v3.generation(), 3);
+    assert_eq!(still_v3.artifact_blake3(), v3_patch.artifact_blake3());
+
     eprintln!(
-        "[uvm-hotswap-e2e] live QUIC hot-swap v1->v2={swap_ms:.3} ms | served={total_served} dropped=0 | gen1={} gen2={} | 7/7 negative controls rejected fail-closed",
+        "[uvm-hotswap-e2e] live QUIC hot-swap v1->v2={swap_ms:.3} ms | served={total_served} dropped=0 | gen1={} gen2={} | 8/8 negative controls (incl. revoked CAP_HOTSWAP_ACCEPT) rejected fail-closed",
         seen_gen1.load(Ordering::Relaxed),
         seen_gen2.load(Ordering::Relaxed),
     );
@@ -807,7 +824,31 @@ async fn live_subms_pointer_free_world_teleport_over_iroh_quic() {
         .expect_err("wrong spec_id teleport must fail closed");
     assert_eq!(err.code(), ERR_SPEC_MISMATCH);
 
-    // 6. Multi-hop return teleport (Node B -> Node A at epoch 2): proves monotonic epoch advance.
+    // 6. Returning-SIP capability re-escalation control (P2 hardening):
+    // sip:kv-shard-01 left Node A with `sip_caps` (NO CAP_HOTSWAP_ACCEPT). A compromised
+    // remote peer trying to return it at epoch 2 with `node_ceiling_caps` (re-escalated
+    // CAP_HOTSWAP_ACCEPT) must be rejected fail-closed with ERR_HOTSWAP_ESCALATION!
+    let reescalated_return_env = WorldTeleportEnvelope::seal(WorldEnvelopeSealParams {
+        identity: id.clone(),
+        sip_id: sip_id.to_string(),
+        epoch: 2,
+        cap_rights: node_ceiling_caps,
+        step_count: 64,
+        continuation_tag: ref_cont,
+        arena_bytes: make_deterministic_arena(ARENA_SIZE, 99),
+    })
+    .expect("seal re-escalated return env");
+    let err = link_b_to_a
+        .send_world_envelope(&reescalated_return_env)
+        .await
+        .expect_err("returning SIP capability re-escalation must fail closed");
+    assert_eq!(err.code(), ERR_HOTSWAP_ESCALATION);
+    assert_eq!(
+        world_a.sip_state(sip_id).expect("still Transferred on A"),
+        SipLifecycleState::Transferred
+    );
+
+    // 7. Honest multi-hop return teleport (Node B -> Node A at epoch 2): proves monotonic epoch advance.
     let frozen_b = world_b.freeze_sip(sip_id).expect("freeze resumed SIP on B");
     assert_eq!(frozen_b.epoch, 2);
     let (_return_env, return_ack) = node_b
@@ -1107,6 +1148,68 @@ fn world_envelope_seal_exhaustively_covers_every_field() {
             .code(),
         ERR_ABI_MISMATCH
     );
+}
+
+#[test]
+fn wasm_leb128_exact_width_parity_rejects_noncanonical_overflow() {
+    // Valid 5-byte u32 ULEB128 boundary values.
+    let mut c = 0usize;
+    assert_eq!(
+        decode_wasm_uleb128_u32_strict(&[0x80, 0x80, 0x80, 0x80, 0x0f], &mut c)
+            .expect("valid 0xf000_0000"),
+        0xf000_0000
+    );
+    assert_eq!(c, 5);
+
+    let mut c = 0usize;
+    assert_eq!(
+        decode_wasm_uleb128_u32_strict(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut c)
+            .expect("valid u32::MAX"),
+        u32::MAX
+    );
+    assert_eq!(c, 5);
+
+    // Non-canonical / overflowing 5th byte (`>= 0x10`, incl. Vault §6.1 `80 80 80 80 10` vector).
+    for bad_5th in [0x10u8, 0x11, 0x7f, 0x80, 0xff] {
+        let mut c = 0usize;
+        let err = decode_wasm_uleb128_u32_strict(&[0x80, 0x80, 0x80, 0x80, bad_5th], &mut c)
+            .expect_err("overflowing 5th uleb128 byte must fail closed");
+        assert_eq!(err.code(), ERR_CROSS_ISA_DIVERGENCE);
+    }
+
+    // Valid 10-byte i64 SLEB128 boundary values (`i64::MAX` -> 10th byte 0x00, `i64::MIN` -> 0x7f).
+    let mut c = 0usize;
+    assert_eq!(
+        decode_wasm_sleb128_i64_strict(
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00],
+            &mut c
+        )
+        .expect("valid i64::MAX"),
+        i64::MAX as u64
+    );
+    assert_eq!(c, 10);
+
+    let mut c = 0usize;
+    assert_eq!(
+        decode_wasm_sleb128_i64_strict(
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7f],
+            &mut c
+        )
+        .expect("valid i64::MIN"),
+        i64::MIN as u64
+    );
+    assert_eq!(c, 10);
+
+    // Non-canonical / overflowing 10th SLEB128 byte (anything outside {0x00, 0x7f}).
+    for bad_10th in [0x01u8, 0x02, 0x40, 0x7e, 0x80, 0xff] {
+        let mut c = 0usize;
+        let err = decode_wasm_sleb128_i64_strict(
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, bad_10th],
+            &mut c,
+        )
+        .expect_err("non-canonical 10th sleb128 byte must fail closed");
+        assert_eq!(err.code(), ERR_CROSS_ISA_DIVERGENCE);
+    }
 }
 
 fn try_run_bun_wasm_parity(
