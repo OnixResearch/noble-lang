@@ -1,0 +1,37 @@
+[workspace]
+
+[package]
+name = "noble-nostd-to-nssa"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Strictly untrusted mechanical #![no_std] Rust-to-StoreWorld Noble SSA (.nssa) module converter and fail-closed waist filter."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_nostd_to_nssa"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-nostd-to-nssa"
+path = "src/main.rs"
+
+[dependencies]
+noble-ssa-ast = { path = "../../crates/noble-ssa-ast" }
+noble-ssa = { path = "../../crates/noble-ssa" }
+noble-lower = { path = "../../crates/noble-lower" }
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+noble-pcc-elf-core = { path = "../../crates/noble-pcc-elf-core" }
+blake3 = { version = "1.5", default-features = false, features = ["pure", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0" }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
