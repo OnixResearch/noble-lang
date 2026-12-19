@@ -1255,7 +1255,7 @@ impl ArenaCluster {
             0 => {
                 let row_id = 1_000 + (step_idx as i64);
                 let row_val = ((step_idx as i64) * 137) % 10_000;
-                let sql = format!("INSERT INTO kv VALUES ({row_id}, {row_val})");
+                let sql = format!("INSERT INTO items VALUES ({row_id}, {row_val})");
                 let _ = self.execute_sql(&sql).await?;
             }
             1 => {
@@ -1267,7 +1267,7 @@ impl ArenaCluster {
             }
             3 => {
                 let _ = self
-                    .execute_sql("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv")
+                    .execute_sql("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items")
                     .await?;
             }
             _ => {
@@ -1291,7 +1291,7 @@ impl ArenaCluster {
     pub async fn run_full_demo(&self) -> Result<ArenaDemoReceipt, ArenaError> {
         // 1. Live Pure `.nssa` SQL execution + negative unsupported SQL control.
         let r_agg = self
-            .execute_sql("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv")
+            .execute_sql("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items")
             .await?;
         if !r_agg.ok {
             return Err(ArenaError::Sql {
@@ -1300,7 +1300,7 @@ impl ArenaCluster {
                 message: "initial aggregate query failed".to_string(),
             });
         }
-        let r_ins = self.execute_sql("INSERT INTO kv VALUES (777, 4242)").await?;
+        let r_ins = self.execute_sql("INSERT INTO items VALUES (777, 4242)").await?;
         if !r_ins.ok {
             return Err(ArenaError::Sql {
                 nssa_rc: r_ins.nssa_rc,
@@ -1308,7 +1308,7 @@ impl ArenaCluster {
                 message: "demo INSERT failed".to_string(),
             });
         }
-        let r_pt = self.execute_sql("SELECT val FROM kv WHERE id = 777").await?;
+        let r_pt = self.execute_sql("SELECT val FROM items WHERE id = 777").await?;
         if !r_pt.ok || r_pt.rows != vec![vec![Some(4242)]] {
             return Err(ArenaError::Sql {
                 nssa_rc: r_pt.nssa_rc,
@@ -1316,7 +1316,7 @@ impl ArenaCluster {
                 message: format!("demo point SELECT mismatch: {:?}", r_pt.rows),
             });
         }
-        let r_neg = self.execute_sql("SELECT * FROM kv JOIN t2").await?;
+        let r_neg = self.execute_sql("SELECT * FROM items JOIN t2").await?;
         if r_neg.ok {
             return Err(ArenaError::Sql {
                 nssa_rc: None,
@@ -1370,7 +1370,7 @@ impl ArenaCluster {
                 message: "Node-A -> Node-B teleport verification failed".to_string(),
             });
         }
-        let r_b_write = self.execute_sql("INSERT INTO kv VALUES (888, 9001)").await?;
+        let r_b_write = self.execute_sql("INSERT INTO items VALUES (888, 9001)").await?;
         if !r_b_write.ok || r_b_write.node != "Node-B" {
             return Err(ArenaError::Sql {
                 nssa_rc: r_b_write.nssa_rc,
@@ -1389,7 +1389,7 @@ impl ArenaCluster {
                 message: "Node-B -> Node-A return teleport verification failed".to_string(),
             });
         }
-        let r_a_verify = self.execute_sql("SELECT val FROM kv WHERE id = 888").await?;
+        let r_a_verify = self.execute_sql("SELECT val FROM items WHERE id = 888").await?;
         if !r_a_verify.ok || r_a_verify.node != "Node-A" || r_a_verify.rows != vec![vec![Some(9001)]]
         {
             return Err(ArenaError::Sql {

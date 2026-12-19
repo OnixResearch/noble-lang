@@ -1532,7 +1532,7 @@
           </div>
 
           <form id="sqlForm" class="sql-form">
-            <input id="sqlInput" class="sql-input" type="text" value="SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv" aria-label="SQL query input" />
+            <input id="sqlInput" class="sql-input" type="text" value="SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items" aria-label="SQL query input" />
             <button id="btnRunSql" class="btn btn-cyan" type="submit">Run SQL</button>
           </form>
 
@@ -1713,11 +1713,11 @@
     ];
 
     const QUICK_SQL_CHIPS = [
-      { label: 'COUNT/SUM/MIN/MAX', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv', neg: false },
-      { label: 'BETWEEN 100..1000', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv WHERE val BETWEEN 100 AND 1000', neg: false },
-      { label: 'INSERT (99, 1337)', sql: 'INSERT INTO kv VALUES (99, 1337)', neg: false },
-      { label: 'POINT id = 10', sql: 'SELECT val FROM kv WHERE id = 10', neg: false },
-      { label: 'FAIL-CLOSED JOIN', sql: 'SELECT * FROM kv JOIN t2', neg: true },
+      { label: 'COUNT/SUM/MIN/MAX', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items', neg: false },
+      { label: 'BETWEEN 100..1000', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN 100 AND 1000', neg: false },
+      { label: 'INSERT (99, 1337)', sql: 'INSERT INTO items VALUES (99, 1337)', neg: false },
+      { label: 'POINT id = 10', sql: 'SELECT val FROM items WHERE id = 10', neg: false },
+      { label: 'FAIL-CLOSED JOIN', sql: 'SELECT * FROM items JOIN t2', neg: true },
     ];
 
     // =========================================================================
@@ -2485,7 +2485,7 @@
         rowCount = state.liveDbRowCount;
         sumVal = state.liveDbSumVal ?? sumVal;
       }
-      dom.sqlSummaryStats.textContent = `kv rows: ${rowCount} · sum(val): ${sumVal}`;
+      dom.sqlSummaryStats.textContent = `items rows: ${rowCount} · sum(val): ${sumVal}`;
       dom.sqlTotalQueries.textContent = `queries: ${state.totalQueries}`;
     }
 
@@ -2863,7 +2863,7 @@
         return;
       }
 
-      const insMatch = upper.match(/^INSERT\s+INTO\s+kv(?:\s*\(\s*id\s*,\s*val\s*\))?\s+VALUES\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$/i);
+      const insMatch = upper.match(/^INSERT\s+INTO\s+(?:items|kv)(?:\s*\(\s*id\s*,\s*val\s*\))?\s+VALUES\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$/i);
       if (insMatch) {
         const id = Number(insMatch[1]);
         const val = Number(insMatch[2]);
@@ -2884,7 +2884,7 @@
         return;
       }
 
-      const updMatch = upper.match(/^UPDATE\s+kv\s+SET\s+val\s*=\s*(-?\d+)\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      const updMatch = upper.match(/^UPDATE\s+(?:items|kv)\s+SET\s+val\s*=\s*(-?\d+)\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
       if (updMatch) {
         const val = Number(updMatch[1]);
         const id = Number(updMatch[2]);
@@ -2899,7 +2899,7 @@
         return;
       }
 
-      const delMatch = upper.match(/^DELETE\s+FROM\s+kv\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      const delMatch = upper.match(/^DELETE\s+FROM\s+(?:items|kv)\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
       if (delMatch) {
         const id = Number(delMatch[1]);
         const removed = state.staticKv.delete(id);
@@ -2923,7 +2923,7 @@
       }
 
       const aggMatch = upper.match(
-        /^SELECT\s+COUNT\(\*\)\s*,\s*SUM\(val\)(?:\s*,\s*MIN\(val\)\s*,\s*MAX\(val\))?\s+FROM\s+kv(?:\s+WHERE\s+val\s+BETWEEN\s+(-?\d+)\s+AND\s+(-?\d+))?$/i,
+        /^SELECT\s+COUNT\(\*\)\s*,\s*SUM\(val\)(?:\s*,\s*MIN\(val\)\s*,\s*MAX\(val\))?\s+FROM\s+(?:items|kv)(?:\s+WHERE\s+val\s+BETWEEN\s+(-?\d+)\s+AND\s+(-?\d+))?$/i,
       );
       if (aggMatch) {
         const lo = aggMatch[1] !== undefined ? Number(aggMatch[1]) : null;
@@ -2945,7 +2945,7 @@
         return;
       }
 
-      const selValEq = upper.match(/^SELECT\s+val\s+FROM\s+kv\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
+      const selValEq = upper.match(/^SELECT\s+val\s+FROM\s+(?:items|kv)\s+WHERE\s+id\s*=\s*(-?\d+)$/i);
       if (selValEq) {
         const id = Number(selValEq[1]);
         const found = state.staticKv.has(id);
@@ -2958,7 +2958,7 @@
         return;
       }
 
-      const selWhere = upper.match(/^SELECT\s+(?:\*|id\s*,\s*val)\s+FROM\s+kv(?:\s+WHERE\s+id\s*(>=|<=|=|>|<)\s*(-?\d+))?$/i);
+      const selWhere = upper.match(/^SELECT\s+(?:\*|id\s*,\s*val)\s+FROM\s+(?:items|kv)(?:\s+WHERE\s+id\s*(>=|<=|=|>|<)\s*(-?\d+))?$/i);
       if (selWhere) {
         const op = selWhere[1] || '';
         const bound = selWhere[2] !== undefined ? Number(selWhere[2]) : 0;

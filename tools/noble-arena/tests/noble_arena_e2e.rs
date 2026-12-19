@@ -307,7 +307,7 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
         "POST",
         "/api/sql",
         None,
-        Some(r#"{"sql":"INSERT INTO kv VALUES (555, 1337)"}"#),
+        Some(r#"{"sql":"INSERT INTO items VALUES (555, 1337)"}"#),
     )
     .await;
     assert!(ins_resp.status_line.contains("200 OK"));
@@ -320,7 +320,7 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
         "POST",
         "/api/sql",
         None,
-        Some(r#"{"sql":"SELECT * FROM kv JOIN t2"}"#),
+        Some(r#"{"sql":"SELECT * FROM items JOIN t2"}"#),
     )
     .await;
     assert!(neg_resp.status_line.contains("200 OK"));
