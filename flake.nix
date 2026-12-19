@@ -3626,6 +3626,39 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-pure-microvm-fastpath-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-pure-microvm-fastpath-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NoblePureMicroVmFastpathProof";
+        receiptName = "lean-tk-pure-microvm-fastpath-proof.log";
+        passBanner = "TRIPLE_KERNEL_PURE_MICROVM_FASTPATH_PROOF_PASS";
+        modules = [
+          {
+            name = "NoblePureMicroVmFastpathProof";
+            minDecls = 2500;
+            theorems = [
+              "NoblePureMicroVmFastpathProof.fastpath_zero_double_fetch"
+              "NoblePureMicroVmFastpathProof.fastpath_toctou_invariance"
+              "NoblePureMicroVmFastpathProof.fastpath_prewrap_bounds_sound"
+              "NoblePureMicroVmFastpathProof.fastpath_arena_bounds_isolation"
+              "NoblePureMicroVmFastpathProof.pos_fastpath_valid_resp_dispatched"
+              "NoblePureMicroVmFastpathProof.pos_fastpath_valid_sip_dispatched"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_uninit_ring_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_oob_ring_index_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_oversized_frame_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_unauth_cap_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_oob_payload_span_and_u64_wrap_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_malformed_frame_rejected"
+              "NoblePureMicroVmFastpathProof.osVirtioFastpathX86Bytes_length"
+              "NoblePureMicroVmFastpathProof.fastpath_all_branch_targets_are_exact_boundaries"
+              "NoblePureMicroVmFastpathProof.osVirtioFastpath_bytes_decode_exact"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_tampered_hlt_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_tampered_syscall_rejected"
+              "NoblePureMicroVmFastpathProof.neg_fastpath_tampered_cli_sti_out_in_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3734,6 +3767,7 @@ ${verifyModuleCalls}
           lean-tk-literal-find-avx512-byte-proof
           lean-tk-self-fixedpoint-pcc-proof
           lean-tk-self-tv-checkers-byte-proof
+          lean-tk-pure-microvm-fastpath-proof
           ;
       };
 
