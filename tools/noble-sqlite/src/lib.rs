@@ -25,6 +25,7 @@
 //!   export compatible with `https://noble-lang.org/explorer/`.
 
 pub mod ca_store_bridge;
+pub mod compat_report;
 pub mod npkg_builder;
 pub mod npkg_vfs_runner;
 
