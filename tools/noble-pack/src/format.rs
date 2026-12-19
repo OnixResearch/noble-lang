@@ -323,6 +323,46 @@ fn default_isa() -> String {
     "x86_64".to_string()
 }
 
+/// Closed wire-magic discriminator shared internally by `.npkg` v1 and `.unpkg` v1 structural
+/// container layout. Never exposed as a raw `[u8; 8]` parameter to external callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerWireMagic {
+    NpkgV1,
+    UnpkgV1,
+}
+
+impl ContainerWireMagic {
+    pub(crate) const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::NpkgV1 => NPKG_MAGIC,
+            Self::UnpkgV1 => crate::unpkg::UNPKG_MAGIC,
+        }
+    }
+
+    pub(crate) const fn version(self) -> u32 {
+        match self {
+            Self::NpkgV1 => NPKG_VERSION,
+            Self::UnpkgV1 => crate::unpkg::UNPKG_VERSION,
+        }
+    }
+}
+
+/// Crate-private verified container parts shared internally between [`VerifiedNpkg`] and
+/// [`crate::unpkg::VerifiedUnpkgIntegrity`]. Neither public type implements `From`/`Into` for
+/// the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedContainerParts {
+    pub(crate) header: NpkgHeader,
+    pub(crate) symbols: Vec<NpkgSymbolEntry>,
+    pub(crate) isa_slices: Vec<VerifiedIsaSlice>,
+    pub(crate) metadata: NpkgMetadata,
+    pub(crate) metadata_bytes: Vec<u8>,
+    pub(crate) exec_text: Vec<u8>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) witness: Vec<u8>,
+    pub(crate) approval: Vec<u8>,
+}
+
 /// Private-constructor proof of complete container BLAKE3 & structural integrity.
 /// Intentionally does NOT derive `Deserialize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +379,30 @@ pub struct VerifiedNpkg {
 }
 
 impl VerifiedNpkg {
+    fn from_parts(parts: ParsedContainerParts) -> Self {
+        let ParsedContainerParts {
+            header,
+            symbols,
+            isa_slices,
+            metadata,
+            metadata_bytes,
+            exec_text,
+            payload,
+            witness,
+            approval,
+        } = parts;
+        Self {
+            header,
+            symbols,
+            isa_slices,
+            metadata,
+            metadata_bytes,
+            exec_text,
+            payload,
+            witness,
+            approval,
+        }
+    }
     /// Evidence this parsed container actually carries. The packer's parser checks structural
     /// and BLAKE3 integrity only; it does not authenticate a key or a consumer pin.
     pub const fn evidence_depth(&self) -> &'static str {
@@ -438,6 +502,7 @@ pub enum NpkgError {
         len: usize,
     },
     BadMagic,
+    UnpkgNotNpkg,
     UnsupportedVersion(u32),
     UnknownFlags(u32),
     InconsistentFlags(&'static str),
@@ -514,6 +579,10 @@ impl fmt::Display for NpkgError {
                 write!(f, "E_NPKG_TOO_LARGE: {len} bytes > max {NPKG_MAX_FILE_BYTES}")
             }
             Self::BadMagic => write!(f, "E_NPKG_BAD_MAGIC: expected NPKG\\x01\\x00\\x00\\x00"),
+            Self::UnpkgNotNpkg => write!(
+                f,
+                "E_UNPKG_NOT_NPKG: input has unverified .unpkg magic UNPK\\x01\\x00\\x00\\x00; refusing to treat .unpkg as .npkg (use inspect-unpkg for .unpkg)"
+            ),
             Self::UnsupportedVersion(v) => {
                 write!(f, "E_NPKG_BAD_VERSION: expected {NPKG_VERSION}, got {v}")
             }
@@ -966,10 +1035,10 @@ fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
     match arch {
         TargetArch::X86_64 => gap.iter().all(|&b| b == X86_64_INT3 || b == X86_64_NOP),
         TargetArch::Aarch64 => {
-            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
+            gap.len().is_multiple_of(4) && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
         }
         TargetArch::Riscv64 => {
-            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == RV64_NOP_BYTES)
+            gap.len().is_multiple_of(4) && gap.chunks_exact(4).all(|c| c == RV64_NOP_BYTES)
         }
         TargetArch::Wasm32 => true,
     }
@@ -1135,6 +1204,14 @@ pub struct PackInputs<'a> {
 /// Packs an ELF64 shared library or static executable + metadata + optional witness/approval
 /// into a canonical, 4096-byte page-aligned `.npkg` container and immediately self-verifies it.
 pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), NpkgError> {
+    let (bytes, parts) = pack_container_raw(inputs, ContainerWireMagic::NpkgV1)?;
+    Ok((bytes, VerifiedNpkg::from_parts(parts)))
+}
+
+pub(crate) fn pack_container_raw(
+    inputs: PackInputs<'_>,
+    wire_magic: ContainerWireMagic,
+) -> Result<(Vec<u8>, ParsedContainerParts), NpkgError> {
     let PackInputs {
         elf_bytes,
         mut metadata,
@@ -1394,8 +1471,8 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     let approval_blake3 = *blake3::hash(approval_slice).as_bytes();
 
     let mut header = NpkgHeader {
-        magic: NPKG_MAGIC,
-        version: NPKG_VERSION,
+        magic: wire_magic.magic(),
+        version: wire_magic.version(),
         flags,
         spec_id,
         contract_id,
@@ -1431,7 +1508,7 @@ pub fn pack_npkg(inputs: PackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), Npkg
     let final_header_bytes = encode_header(&header);
     out[0..NPKG_HEADER_SIZE].copy_from_slice(&final_header_bytes);
 
-    let verified = parse_and_verify_npkg_integrity(&out)?;
+    let verified = parse_and_verify_container_raw(&out, wire_magic)?;
     Ok((out, verified))
 }
 
@@ -1464,10 +1541,12 @@ pub struct FatPackInputs<'a> {
     pub approval_bytes: Option<&'a [u8]>,
 }
 
+type ValidatedSliceArtifact = (Vec<u8>, Option<ElfKind>, Option<u64>);
+
 fn validate_slice_artifact(
     isa_profile: IsaProfile,
     artifact_bytes: &[u8],
-) -> Result<(Vec<u8>, Option<ElfKind>, Option<u64>), NpkgError> {
+) -> Result<ValidatedSliceArtifact, NpkgError> {
     match isa_profile.target_arch() {
         TargetArch::X86_64 | TargetArch::Aarch64 | TargetArch::Riscv64 => {
             let extracted = extract_elf64_exec(artifact_bytes)?;
@@ -1513,6 +1592,14 @@ fn validate_slice_artifact(
 /// `aarch64-neon`, `wasm32`) sharing ONE canonical `spec_id` and `contract_id` into a
 /// single page-aligned multi-ISA fat `.npkg` container and immediately self-verifies it.
 pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg), NpkgError> {
+    let (bytes, parts) = pack_fat_container_raw(inputs, ContainerWireMagic::NpkgV1)?;
+    Ok((bytes, VerifiedNpkg::from_parts(parts)))
+}
+
+pub(crate) fn pack_fat_container_raw(
+    inputs: FatPackInputs<'_>,
+    wire_magic: ContainerWireMagic,
+) -> Result<(Vec<u8>, ParsedContainerParts), NpkgError> {
     let FatPackInputs {
         package_name,
         git_commit,
@@ -1957,8 +2044,8 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
     let approval_blake3 = *blake3::hash(approval_slice).as_bytes();
 
     let mut header = NpkgHeader {
-        magic: NPKG_MAGIC,
-        version: NPKG_VERSION,
+        magic: wire_magic.magic(),
+        version: wire_magic.version(),
         flags,
         spec_id: bundle_spec_id,
         contract_id: bundle_contract_id,
@@ -1994,7 +2081,7 @@ pub fn pack_fat_npkg(inputs: FatPackInputs<'_>) -> Result<(Vec<u8>, VerifiedNpkg
     let final_header_bytes = encode_header(&header);
     out[0..NPKG_HEADER_SIZE].copy_from_slice(&final_header_bytes);
 
-    let verified = parse_and_verify_npkg_integrity(&out)?;
+    let verified = parse_and_verify_container_raw(&out, wire_magic)?;
     Ok((out, verified))
 }
 
@@ -3546,10 +3633,22 @@ pub fn validate_compact_witness_json_for_pack(bytes: &[u8]) -> Result<(), NpkgEr
 }
 
 /// Strict fail-closed parser & BLAKE3 integrity verifier for `.npkg` containers.
-/// Rejects bad magic, unknown flags, unaligned `payload`/`exec_text`, overlapping
-/// regions, truncated or trailing bytes, non-zero padding bytes, or any 1-bit tamper
-/// anywhere in header, symtab, metadata, exec_text, payload, witness, or approval.
+/// Rejects `.unpkg` magic (`E_UNPKG_NOT_NPKG`), bad magic, unknown flags, unaligned
+/// `payload`/`exec_text`, overlapping regions, truncated or trailing bytes, non-zero padding
+/// bytes, or any 1-bit tamper anywhere in header, symtab, metadata, exec_text, payload, witness,
+/// or approval.
 pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, NpkgError> {
+    let parts = parse_and_verify_container_raw(bytes, ContainerWireMagic::NpkgV1)?;
+    Ok(VerifiedNpkg::from_parts(parts))
+}
+
+pub(crate) fn parse_and_verify_container_raw(
+    bytes: &[u8],
+    expected_magic: ContainerWireMagic,
+) -> Result<ParsedContainerParts, NpkgError> {
+    if expected_magic == ContainerWireMagic::NpkgV1 && crate::unpkg::is_unpkg_magic(bytes) {
+        return Err(NpkgError::UnpkgNotNpkg);
+    }
     if bytes.len() < NPKG_HEADER_SIZE {
         return Err(NpkgError::TooShort { len: bytes.len() });
     }
@@ -3558,10 +3657,10 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
     }
 
     let header = decode_header(bytes)?;
-    if header.magic != NPKG_MAGIC {
+    if header.magic != expected_magic.magic() {
         return Err(NpkgError::BadMagic);
     }
-    if header.version != NPKG_VERSION {
+    if header.version != expected_magic.version() {
         return Err(NpkgError::UnsupportedVersion(header.version));
     }
     if (header.flags & !KNOWN_FLAGS_MASK) != 0 {
@@ -3869,7 +3968,7 @@ pub fn parse_and_verify_npkg_integrity(bytes: &[u8]) -> Result<VerifiedNpkg, Npk
         }]
     };
 
-    Ok(VerifiedNpkg {
+    Ok(ParsedContainerParts {
         header,
         symbols,
         isa_slices,

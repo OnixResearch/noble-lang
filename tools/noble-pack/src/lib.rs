@@ -7,6 +7,7 @@ pub mod elf;
 pub mod format;
 pub mod isa;
 pub mod ports;
+pub mod unpkg;
 pub mod v3;
 #[cfg(feature = "std")]
 pub mod sql;
@@ -228,7 +229,7 @@ mod nostd_tests {
         let x86_base = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xCCu8; 16]);
         let arm_neon = build_synthetic_elf64(
             ELF_MACHINE_AARCH64,
-            &[0xD6, 0x5F, 0x03, 0xC0].repeat(4).as_slice(),
+            [0xD6, 0x5F, 0x03, 0xC0].repeat(4).as_slice(),
         );
         let wasm_mod = build_synthetic_wasm(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
 
@@ -437,6 +438,120 @@ mod nostd_tests {
         assert_eq!(
             extract_elf64_exec(&elf),
             Err(ElfError::WritableAndExecutableSegment)
+        );
+    }
+
+    #[test]
+    fn nostd_unpkg_roundtrip_tamper_and_npkg_isolation() {
+        use crate::unpkg::{
+            pack_fat_unpkg, pack_unpkg, parse_and_verify_unpkg_integrity, E_UNPKG_CORRUPT,
+            E_UNPKG_NOT_NPKG, UNPKG_MAGIC, UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+        };
+
+        let code = [0xC3u8; 16];
+        let elf = build_synthetic_elf64(ELF_MACHINE_X86_64, &code);
+        let container = pack_unpkg(PackInputs {
+            elf_bytes: &elf,
+            metadata: sample_v1_metadata(),
+            witness_bytes: None,
+            approval_bytes: None,
+        })
+        .expect("pack_unpkg must succeed in no_std");
+
+        assert_eq!(&container.as_bytes()[0..8], &UNPKG_MAGIC);
+        assert!(!container.admitted());
+        assert!(!container.proof_present());
+        assert_eq!(
+            container.evidence_depth(),
+            UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE
+        );
+
+        let verified = parse_and_verify_unpkg_integrity(container.as_bytes())
+            .expect("reparse .unpkg must succeed");
+        assert_eq!(verified, *container.integrity());
+        assert!(!verified.admitted());
+        assert!(!verified.proof_present());
+        assert_eq!(
+            verified.evidence_depth(),
+            UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE
+        );
+
+        // .unpkg MUST fail closed in .npkg parser with E_UNPKG_NOT_NPKG!
+        let npkg_err = parse_and_verify_npkg_integrity(container.as_bytes())
+            .expect_err(".unpkg must be rejected by .npkg parser");
+        assert_eq!(npkg_err, NpkgError::UnpkgNotNpkg);
+        assert!(npkg_err.to_string().contains(E_UNPKG_NOT_NPKG));
+
+        // 1-bit tamper in .unpkg MUST fail closed with E_UNPKG_CORRUPT!
+        let mut tampered = container.as_bytes().to_vec();
+        let exec_off = usize::try_from(verified.header().exec_text_off).expect("exec_off");
+        tampered[exec_off] ^= 0x01;
+        let corrupt = parse_and_verify_unpkg_integrity(&tampered)
+            .expect_err("1-bit tamper in .unpkg must fail closed");
+        assert_eq!(corrupt.code(), E_UNPKG_CORRUPT);
+        assert!(corrupt.to_string().contains(E_UNPKG_CORRUPT));
+
+        // Fat multi-ISA .unpkg roundtrip in no_std!
+        let x86_base = build_synthetic_elf64(ELF_MACHINE_X86_64, &[0xCCu8; 16]);
+        let wasm_mod = build_synthetic_wasm(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        let spec_id = "12".repeat(32);
+        let contract_id = "34".repeat(32);
+        let make_sym = |isa: &str| NpkgMetadataSymbol {
+            name: "dispatch_fn".to_string(),
+            vaddr: None,
+            exec_offset: Some(0),
+            size_bytes: 16,
+            stack_bound_bytes: 32,
+            isa_required: isa.to_string(),
+            artifact_blake3: None,
+            nssa_source: None,
+            lean_proof: None,
+            lean_def: None,
+            verification_tier: None,
+            evidence_scope: None,
+            semantic_admission: None,
+        };
+        let fat = pack_fat_unpkg(FatPackInputs {
+            package_name: "fat_unpkg_nostd".to_string(),
+            git_commit: None,
+            evidence_scope: None,
+            semantic_admission: None,
+            spec_id: spec_id.clone(),
+            contract_id: contract_id.clone(),
+            slices: vec![
+                FatSliceInput {
+                    isa_profile: IsaProfile::X86_64Baseline,
+                    spec_id: spec_id.clone(),
+                    contract_id: contract_id.clone(),
+                    abi_id: "a1".repeat(32),
+                    artifact_bytes: &x86_base,
+                    stack_bound_bytes: 32,
+                    verification_tier: None,
+                    symbols: vec![make_sym("x86_64-baseline")],
+                },
+                FatSliceInput {
+                    isa_profile: IsaProfile::Wasm32,
+                    spec_id,
+                    contract_id,
+                    abi_id: "a5".repeat(32),
+                    artifact_bytes: &wasm_mod,
+                    stack_bound_bytes: 32,
+                    verification_tier: None,
+                    symbols: vec![make_sym("wasm32")],
+                },
+            ],
+            recipe_provenance: None,
+            witness_bytes: None,
+            approval_bytes: None,
+        })
+        .expect("fat .unpkg pack must succeed in no_std");
+        assert_eq!(&fat.as_bytes()[0..8], &UNPKG_MAGIC);
+        assert!(fat.integrity().is_fat_multi_isa());
+        assert!(!fat.admitted());
+        assert!(!fat.proof_present());
+        assert_eq!(
+            parse_and_verify_npkg_integrity(fat.as_bytes()),
+            Err(NpkgError::UnpkgNotNpkg)
         );
     }
 }

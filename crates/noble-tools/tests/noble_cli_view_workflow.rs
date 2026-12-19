@@ -18,12 +18,14 @@ use noble_tools::view::{
 };
 use noble_tools::workflow_cli::{
     derive_four_layer_identity, NobleCacheStore, VerificationDepth, E_NCLI_CACHE_TAMPERED,
-    E_NCLI_INVALID_NSSA, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+    E_NCLI_INVALID_NSSA, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN, E_NPKG_PROOF_REQUIRED, UNPKG_MAGIC,
 };
 use noble_verify_core::npkg_core::{
-    NPKG_FLAG_ELF_DYN, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
-    NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NPKG_FLAG_ELF_DYN,
+    NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC,
+    NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
 };
+use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::recipe::alpha_rename_nssa_ident;
 use serde_json::{json, Value};
@@ -140,6 +142,38 @@ fn build_npkg_with_metadata(spec_id: [u8; 32], metadata: &[u8], exec_text: &[u8]
     let hdr_b3 = *blake3::hash(&out[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
     out[480..512].copy_from_slice(&hdr_b3);
     out
+}
+
+fn build_npkg_v3_with_metadata(
+    spec_id: [u8; 32],
+    metadata: &[u8],
+    exec_text: &[u8],
+    target_root: &str,
+    nld1_bytes: &[u8],
+) -> Vec<u8> {
+    build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id: *blake3::hash(b"w3-t4-contract-id").as_bytes(),
+        abi_id: *blake3::hash(b"w3-t4-abi-id").as_bytes(),
+        metadata_bytes: metadata,
+        exec_text_bytes: exec_text,
+        payload_bytes: exec_text,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[NpkgV3BuildSymbol {
+            name: "resp_reply_format",
+            exec_offset: 0,
+            size_bytes: exec_text.len() as u32,
+            stack_bound_bytes: 64,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id,
+            target_root,
+            nld1_bytes,
+        }],
+    })
+    .expect("build v3 npkg fixture")
 }
 
 const SYNTHETIC_BASE_NDJSON: &str = concat!(
@@ -627,21 +661,47 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
         assert_eq!(ji["execution_admitted"], false);
     }
 
-    // 7. `noble pack` stages verified container without minting receipts.
+    // 7. `noble pack` refuses unproved `.npkg` fail-closed (`E_NPKG_PROOF_REQUIRED`), while
+    //    explicit `--out *.unpkg` writes canonical `UNPK\x01\x00\x00\x00` without minting receipts.
     let staged_pkg = dir.path().join("staged/out.npkg");
-    let pk = Command::new(noble_bin())
+    let pk_denied = Command::new(noble_bin())
         .args(["pack", "--in"])
         .arg(&pkg_path)
         .args(["--out"])
         .arg(&staged_pkg)
         .arg("--json")
         .output()
-        .expect("run noble pack");
-    assert!(pk.status.success());
+        .expect("run unproved noble pack");
+    assert!(
+        !pk_denied.status.success(),
+        "unproved noble pack -> .npkg must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&pk_denied.stderr).contains(E_NPKG_PROOF_REQUIRED),
+        "expected {E_NPKG_PROOF_REQUIRED}, got: {}",
+        String::from_utf8_lossy(&pk_denied.stderr)
+    );
+
+    let staged_unpkg = dir.path().join("staged/out.unpkg");
+    let pk = Command::new(noble_bin())
+        .args(["pack", "--in"])
+        .arg(&pkg_path)
+        .args(["--out"])
+        .arg(&staged_unpkg)
+        .arg("--json")
+        .output()
+        .expect("run noble pack -> .unpkg");
+    assert!(
+        pk.status.success(),
+        "noble pack -> .unpkg failed: {}",
+        String::from_utf8_lossy(&pk.stderr)
+    );
     let jp: Value = serde_json::from_slice(&pk.stdout).expect("parse pack json");
     assert_eq!(jp["receipt_minted"], false);
     assert_eq!(jp["admitted"], false);
-    assert_eq!(fs::read(&staged_pkg).expect("read staged"), pkg_bytes);
+    assert_eq!(jp["proof_present"], false);
+    assert_eq!(jp["container_kind"], "unpkg/v1-unverified");
+    assert_eq!(&fs::read(&staged_unpkg).expect("read staged unpkg")[0..8], &UNPKG_MAGIC);
 }
 
 #[test]
@@ -656,9 +716,6 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     let meta = format!(
         "{{\"verification_depth\":\"authenticated_unreplayed\",\"spec_id\":\"{spec_id_hex}\"}}"
     );
-    let pkg_bytes = build_npkg_with_metadata(spec_id_bytes, meta.as_bytes(), &exec_text);
-    let pkg_path = dir.path().join("verified.npkg");
-    fs::write(&pkg_path, &pkg_bytes).expect("write verified.npkg");
 
     // Generate a real statement-bound NLD1 proving `NobleSpecVerified <spec_id> <exec_text_blake3>`.
     let base_path = dir.path().join("base.ndjson");
@@ -681,6 +738,16 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         "delta encode failed: {}",
         String::from_utf8_lossy(&enc.stderr)
     );
+    let nld1_bytes = fs::read(&nld1_path).expect("read nld1");
+    let pkg_bytes = build_npkg_v3_with_metadata(
+        spec_id_bytes,
+        meta.as_bytes(),
+        &exec_text,
+        "DeltaBoundSpecThm",
+        &nld1_bytes,
+    );
+    let pkg_path = dir.path().join("verified.npkg");
+    fs::write(&pkg_path, &pkg_bytes).expect("write verified.npkg");
 
     let nssa_path = dir.path().join("verified.nssa");
     fs::write(
@@ -811,11 +878,52 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
     let dir = TempDirGuard::create("unverified-refused");
     let spec_id_bytes = *blake3::hash(b"comp-only-spec").as_bytes();
 
-    // 1. `compilation_verified`-only artifact (lacks behavioral `spec_id` proof).
-    let comp_pkg = build_npkg_with_metadata(
+    // Encode a structurally valid NLD1 delta so we can test unreplayed v3 containers in `noble run`
+    // as well as legacy unproved v1 rejection (`E_NPKG_PROOF_REQUIRED`).
+    let stub_base = dir.path().join("stub_base.ndjson");
+    let stub_full = dir.path().join("stub_full.ndjson");
+    let stub_nld1_path = dir.path().join("stub.nld1");
+    fs::write(&stub_base, SYNTHETIC_BASE_NDJSON).expect("write stub base");
+    fs::write(&stub_full, synthetic_full_valid_ndjson()).expect("write stub full");
+    let stub_enc = Command::new(noble_bin())
+        .args(["delta", "encode", "--base"])
+        .arg(&stub_base)
+        .args(["--full"])
+        .arg(&stub_full)
+        .args(["--out"])
+        .arg(&stub_nld1_path)
+        .output()
+        .expect("encode stub nld1");
+    assert!(stub_enc.status.success());
+    let stub_nld1 = fs::read(&stub_nld1_path).expect("read stub nld1");
+
+    // 0. Legacy unproved v1 `.npkg` MUST be rejected by `noble run` with `E_NPKG_PROOF_REQUIRED`!
+    let legacy_v1_pkg = build_npkg_with_metadata(
         spec_id_bytes,
         br#"{"verification_depth":"compilation_verified"}"#,
         &[0x48, 0x89, 0xf8, 0xc3],
+    );
+    let legacy_v1_path = dir.path().join("legacy_v1.npkg");
+    fs::write(&legacy_v1_path, &legacy_v1_pkg).expect("write legacy_v1.npkg");
+    let legacy_run = Command::new(noble_bin())
+        .args(["run"])
+        .arg(&legacy_v1_path)
+        .output()
+        .expect("run legacy v1");
+    assert!(!legacy_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&legacy_run.stderr).contains(E_NPKG_PROOF_REQUIRED),
+        "legacy v1 in noble run expected {E_NPKG_PROOF_REQUIRED}, got: {}",
+        String::from_utf8_lossy(&legacy_run.stderr)
+    );
+
+    // 1. `compilation_verified`-only v3 artifact (unreplayed / lacks behavioral `spec_id` replay).
+    let comp_pkg = build_npkg_v3_with_metadata(
+        spec_id_bytes,
+        br#"{"verification_depth":"compilation_verified"}"#,
+        &[0x48, 0x89, 0xf8, 0xc3],
+        "DeltaSpecThm",
+        &stub_nld1,
     );
     let comp_path = dir.path().join("compilation_only.npkg");
     fs::write(&comp_path, &comp_pkg).expect("write compilation_only.npkg");
@@ -877,11 +985,13 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
     assert_eq!(jdu["wx_rx_mapped"], false);
     assert_eq!(jdu["unsafe_diagnostic_exec"], true);
 
-    // 2. `authenticated_unreplayed` artifact refused by default and unadmitted under diagnostic flag.
-    let auth_pkg = build_npkg_with_metadata(
+    // 2. `authenticated_unreplayed` v3 artifact refused by default and unadmitted under diagnostic flag.
+    let auth_pkg = build_npkg_v3_with_metadata(
         spec_id_bytes,
         br#"{"verification_depth":"authenticated_unreplayed"}"#,
         &[0x48, 0x89, 0xf8, 0xc3],
+        "DeltaSpecThm",
+        &stub_nld1,
     );
     let auth_path = dir.path().join("auth_unreplayed.npkg");
     fs::write(&auth_path, &auth_pkg).expect("write auth_unreplayed.npkg");
@@ -949,14 +1059,34 @@ fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
     let spec_id_bytes = *blake3::hash(b"p0-2-exploit-spec").as_bytes();
     let spec_id_hex = encode_hex(&spec_id_bytes);
 
-    // Craft an `.npkg` claiming `"verification_depth":"spec_verified"` in unauthenticated metadata.
+    // Craft an `.npkg` v3 claiming `"verification_depth":"spec_verified"` in unauthenticated metadata
+    // with a trivial/unbound embedded NLD1 (`DeltaSpecThm : ∀ p, p -> p`).
+    let triv_base = dir.path().join("triv_base.ndjson");
+    let triv_full = dir.path().join("triv_full.ndjson");
+    let triv_nld1 = dir.path().join("triv.nld1");
+    fs::write(&triv_base, SYNTHETIC_BASE_NDJSON).expect("write triv base");
+    fs::write(&triv_full, synthetic_full_valid_ndjson()).expect("write triv full");
+    let enc = Command::new(noble_bin())
+        .args(["delta", "encode", "--base"])
+        .arg(&triv_base)
+        .args(["--full"])
+        .arg(&triv_full)
+        .args(["--out"])
+        .arg(&triv_nld1)
+        .output()
+        .expect("encode trivial NLD1");
+    assert!(enc.status.success(), "encode trivial NLD1");
+    let triv_nld1_bytes = fs::read(&triv_nld1).expect("read triv nld1");
+
     let meta = format!(
         "{{\"verification_depth\":\"spec_verified\",\"spec_id\":\"{spec_id_hex}\"}}"
     );
-    let pkg_bytes = build_npkg_with_metadata(
+    let pkg_bytes = build_npkg_v3_with_metadata(
         spec_id_bytes,
         meta.as_bytes(),
         &[0x90, 0x90, 0x48, 0x31, 0xc0, 0xc3],
+        "DeltaSpecThm",
+        &triv_nld1_bytes,
     );
     let pkg_path = dir.path().join("claimed_spec_verified.npkg");
     fs::write(&pkg_path, &pkg_bytes).expect("write claimed .npkg");
@@ -1015,21 +1145,6 @@ fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
 
     // Exploit 2: Valid but trivial/unbound NLD1 (`DeltaSpecThm : ∀ p, p -> p`, analogous to `True.intro`)
     // paired with the malicious `.npkg` MUST fail closed on consumer statement mismatch!
-    let triv_base = dir.path().join("triv_base.ndjson");
-    let triv_full = dir.path().join("triv_full.ndjson");
-    let triv_nld1 = dir.path().join("triv.nld1");
-    fs::write(&triv_base, SYNTHETIC_BASE_NDJSON).expect("write triv base");
-    fs::write(&triv_full, synthetic_full_valid_ndjson()).expect("write triv full");
-    let enc = Command::new(noble_bin())
-        .args(["delta", "encode", "--base"])
-        .arg(&triv_base)
-        .args(["--full"])
-        .arg(&triv_full)
-        .args(["--out"])
-        .arg(&triv_nld1)
-        .output()
-        .expect("encode trivial NLD1");
-    assert!(enc.status.success(), "encode trivial NLD1");
 
     for sub in ["verify", "run"] {
         let out = Command::new(noble_bin())

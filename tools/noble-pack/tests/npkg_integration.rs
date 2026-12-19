@@ -277,7 +277,7 @@ fn test_npkg_roundtrip_alignment_and_tamper_controls() {
 
 #[test]
 fn test_sql_projection_and_honest_verify() {
-    let elf = build_synthetic_elf64_so(&vec![0x90u8; 64]);
+    let elf = build_synthetic_elf64_so(&[0x90u8; 64]);
     let (pkg, verified) = pack_npkg(PackInputs {
         elf_bytes: &elf,
         metadata: sample_metadata(),
@@ -394,7 +394,7 @@ fn run_noble_crypto_so_build(repo_root: &Path, out_dir: &Path) -> std::process::
         return Command::new(&bin)
             .current_dir(repo_root)
             .env("NOBLE_PACK_BIN", env!("CARGO_BIN_EXE_noble-pack"))
-            .args(["crypto-so", "build", "--out-dir"])
+            .args(["crypto-so", "build", "--no-npkg", "--out-dir"])
             .arg(out_dir)
             .output()
             .expect("run noble-tools crypto-so build");
@@ -415,6 +415,7 @@ fn run_noble_crypto_so_build(repo_root: &Path, out_dir: &Path) -> std::process::
             "--",
             "crypto-so",
             "build",
+            "--no-npkg",
             "--out-dir",
         ])
         .arg(out_dir)
@@ -646,8 +647,10 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
     )
     .expect("write approval");
     let packed_path = tmp.join("libnoble_crypto_full.npkg");
+    let unpkg_path = tmp.join("libnoble_crypto_full.unpkg");
 
-    let pack_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+    // Unproved CLI `noble-pack pack` -> `.npkg` without `--nld1-dir` MUST fail closed!
+    let pack_denied = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
         .args(["pack", "--input"])
         .arg(tmp.join("libnoble_crypto.so"))
         .arg("--metadata")
@@ -659,25 +662,69 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
         .arg("--output")
         .arg(&packed_path)
         .output()
-        .expect("run noble-pack pack");
+        .expect("run unproved noble-pack pack");
+    assert!(
+        !pack_denied.status.success(),
+        "unproved noble-pack pack -> .npkg must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&pack_denied.stderr).contains("E_NPKG_PROOF_REQUIRED"),
+        "expected E_NPKG_PROOF_REQUIRED, got: {}",
+        String::from_utf8_lossy(&pack_denied.stderr)
+    );
+
+    // Pack unverified container via CLI `pack-unpkg` using --input / --output / --witness / --approval
+    let pack_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack-unpkg", "--input"])
+        .arg(tmp.join("libnoble_crypto.so"))
+        .arg("--metadata")
+        .arg(tmp.join("noble-crypto-manifest.json"))
+        .arg("--witness")
+        .arg(&witness_path)
+        .arg("--approval")
+        .arg(&approval_path)
+        .arg("--output")
+        .arg(&unpkg_path)
+        .output()
+        .expect("run noble-pack pack-unpkg");
     assert!(
         pack_out.status.success(),
-        "noble-pack pack failed: {}",
+        "noble-pack pack-unpkg failed: {}",
         String::from_utf8_lossy(&pack_out.stderr)
     );
     let pack_json: serde_json::Value =
-        serde_json::from_slice(&pack_out.stdout).expect("parse pack output JSON");
+        serde_json::from_slice(&pack_out.stdout).expect("parse pack-unpkg output JSON");
+    assert_eq!(pack_json["kind"], "unpkg_unverified");
+    assert_eq!(pack_json["admitted"], false);
+    assert_eq!(pack_json["proof_present"], false);
     assert_eq!(pack_json["symbol_count"], 14);
     assert!(pack_json["witness_len"].as_u64().unwrap_or(0) > 0);
     assert!(pack_json["approval_len"].as_u64().unwrap_or(0) > 0);
     assert_eq!(
-        pack_json["npkg_blake3"].as_str(),
+        pack_json["unpkg_blake3"].as_str(),
         Some(
-            blake3::hash(&fs::read(&packed_path).expect("read packed"))
+            blake3::hash(&fs::read(&unpkg_path).expect("read packed unpkg"))
                 .to_hex()
                 .as_str()
         )
     );
+
+    // Pack library v1 fixture for C99 `noble_npkg.h` header ABI smoke test.
+    let so_bytes = fs::read(tmp.join("libnoble_crypto.so")).expect("read so");
+    let meta: NpkgMetadata = serde_json::from_slice(
+        &fs::read(tmp.join("noble-crypto-manifest.json")).expect("read manifest"),
+    )
+    .expect("parse manifest");
+    let witness_bytes = fs::read(&witness_path).expect("read witness");
+    let approval_bytes = fs::read(&approval_path).expect("read approval");
+    let (v1_pkg_bytes, _) = pack_npkg(PackInputs {
+        elf_bytes: &so_bytes,
+        metadata: meta,
+        witness_bytes: Some(&witness_bytes),
+        approval_bytes: Some(&approval_bytes),
+    })
+    .expect("pack_npkg library fixture for C99 header smoke");
+    fs::write(&packed_path, &v1_pkg_bytes).expect("write v1 fixture for C99 smoke");
 
     // Compile noble_npkg_c_smoke.c as strict C99 with ZERO -ldl!
     let smoke_src = manifest_dir.join("tests/noble_npkg_c_smoke.c");
@@ -1117,22 +1164,112 @@ fn test_fat_multi_isa_pack_dispatch_and_negative_controls() {
     )
     .expect("write cfg");
     let out_fat = tmp.join("cli_fat_demo.npkg");
+    let out_fat_unpkg = tmp.join("cli_fat_demo.unpkg");
 
-    let fp_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+    // Unproved CLI `fat-pack` without `--nld1-dir` MUST fail closed with E_NPKG_PROOF_REQUIRED!
+    let fp_denied = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
         .args(["fat-pack", "--config"])
         .arg(&cfg_path)
         .arg("--output")
         .arg(&out_fat)
         .output()
-        .expect("run fat-pack");
+        .expect("run unproved fat-pack");
+    assert!(!fp_denied.status.success());
+    assert!(String::from_utf8_lossy(&fp_denied.stderr).contains("E_NPKG_PROOF_REQUIRED"));
+
+    let fp_out = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["fat-pack-unpkg", "--config"])
+        .arg(&cfg_path)
+        .arg("--output")
+        .arg(&out_fat_unpkg)
+        .output()
+        .expect("run fat-pack-unpkg");
     assert!(
         fp_out.status.success(),
-        "fat-pack failed: {}",
+        "fat-pack-unpkg failed: {}",
         String::from_utf8_lossy(&fp_out.stderr)
     );
-    let fp_val: serde_json::Value = serde_json::from_slice(&fp_out.stdout).expect("fat-pack json");
+    let fp_val: serde_json::Value =
+        serde_json::from_slice(&fp_out.stdout).expect("fat-pack-unpkg json");
+    assert_eq!(fp_val["kind"], "unpkg_unverified");
+    assert_eq!(fp_val["admitted"], false);
+    assert_eq!(fp_val["proof_present"], false);
     assert_eq!(fp_val["is_fat_multi_isa"], true);
     assert_eq!(fp_val["slice_count"], 2);
+
+    // `inspect-isa` on `.unpkg` MUST fail closed with E_UNPKG_NOT_NPKG!
+    let insp_unpkg_denied = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["inspect-isa"])
+        .arg(&out_fat_unpkg)
+        .output()
+        .expect("run inspect-isa on unpkg");
+    assert!(!insp_unpkg_denied.status.success());
+    assert!(String::from_utf8_lossy(&insp_unpkg_denied.stderr).contains("E_UNPKG_NOT_NPKG"));
+
+    // Pack 2-slice library fixture for `inspect-isa` CLI dispatch checks
+    let (two_slice_bytes, _) = pack_fat_npkg(FatPackInputs {
+        package_name: "cli_fat_demo.npkg".to_string(),
+        git_commit: None,
+        evidence_scope: None,
+        semantic_admission: None,
+        spec_id: spec_id.clone(),
+        contract_id: contract_id.clone(),
+        slices: vec![
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "22".repeat(32),
+                artifact_bytes: &elf_avx2,
+                stack_bound_bytes: 48,
+                verification_tier: None,
+                symbols: vec![NpkgMetadataSymbol {
+                    name: "noble_demo_tag".to_string(),
+                    vaddr: None,
+                    exec_offset: Some(0),
+                    size_bytes: 6,
+                    stack_bound_bytes: 24,
+                    isa_required: "x86_64-avx2".to_string(),
+                    artifact_blake3: None,
+                    nssa_source: None,
+                    lean_proof: None,
+                    lean_def: None,
+                    verification_tier: None,
+                    evidence_scope: None,
+                    semantic_admission: None,
+                }],
+            },
+            FatSliceInput {
+                isa_profile: IsaProfile::X86_64Baseline,
+                spec_id: spec_id.clone(),
+                contract_id: contract_id.clone(),
+                abi_id: "33".repeat(32),
+                artifact_bytes: &elf_base,
+                stack_bound_bytes: 64,
+                verification_tier: None,
+                symbols: vec![NpkgMetadataSymbol {
+                    name: "noble_demo_tag".to_string(),
+                    vaddr: None,
+                    exec_offset: Some(0),
+                    size_bytes: 6,
+                    stack_bound_bytes: 32,
+                    isa_required: "x86_64-baseline".to_string(),
+                    artifact_blake3: None,
+                    nssa_source: None,
+                    lean_proof: None,
+                    lean_def: None,
+                    verification_tier: None,
+                    evidence_scope: None,
+                    semantic_admission: None,
+                }],
+            },
+        ],
+        recipe_provenance: None,
+        witness_bytes: None,
+        approval_bytes: None,
+    })
+    .expect("pack 2-slice fat fixture");
+    fs::write(&out_fat, &two_slice_bytes).expect("write 2-slice fat fixture");
 
     // inspect-isa with --host-isa x86_64-avx512vl picks highest available (x86_64-avx2)
     let insp_ok = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
@@ -1462,17 +1599,30 @@ fn flip_one_hex_bit(hex: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn canonical_recipe_json_and_value(
-    parent_blake3: &str,
-    ssa_blake3: &str,
-    contract_id: &str,
-    abi_id: &str,
-    toolchain_blake3: &str,
-    transform: &str,
-    rule_hashes: &[String],
-    params_canonical_json: &str,
-    expected_output_blake3: &str,
-) -> (serde_json::Value, String) {
+struct CanonicalRecipeArgs<'a> {
+    parent_blake3: &'a str,
+    ssa_blake3: &'a str,
+    contract_id: &'a str,
+    abi_id: &'a str,
+    toolchain_blake3: &'a str,
+    transform: &'a str,
+    rule_hashes: &'a [String],
+    params_canonical_json: &'a str,
+    expected_output_blake3: &'a str,
+}
+
+fn canonical_recipe_json_and_value(args: CanonicalRecipeArgs<'_>) -> (serde_json::Value, String) {
+    let CanonicalRecipeArgs {
+        parent_blake3,
+        ssa_blake3,
+        contract_id,
+        abi_id,
+        toolchain_blake3,
+        transform,
+        rule_hashes,
+        params_canonical_json,
+        expected_output_blake3,
+    } = args;
     let mut h = blake3::Hasher::new();
     h.update(NOBLE_RECIPE_DIGEST_DOMAIN_V1.as_bytes());
     h.update(&[0u8]);
@@ -1548,28 +1698,30 @@ fn build_recipe_provenance_json(
     slice_recipe_expected_output: &str,
 ) -> serde_json::Value {
     let h = |tag: &[u8]| blake3::hash(tag).to_hex().to_string();
-    let (pkg_recipe_val, pkg_recipe_canon) = canonical_recipe_json_and_value(
-        &h(b"parent"),
-        &h(b"ssa"),
-        pkg_contract_id,
-        &h(b"abi"),
-        &h(b"tc"),
-        "pack_fat_npkg_v2",
-        &[],
-        "{\"profile\":\"release\"}",
-        &h(b"pkg-out"),
-    );
-    let (slice_recipe_val, slice_recipe_canon) = canonical_recipe_json_and_value(
-        &h(b"parent"),
-        &h(b"ssa"),
-        slice_contract_id,
-        &h(b"abi"),
-        &h(b"tc"),
-        "lower_x86_regalloc",
-        &[],
-        "{}",
-        slice_recipe_expected_output,
-    );
+    let (pkg_recipe_val, pkg_recipe_canon) =
+        canonical_recipe_json_and_value(CanonicalRecipeArgs {
+            parent_blake3: &h(b"parent"),
+            ssa_blake3: &h(b"ssa"),
+            contract_id: pkg_contract_id,
+            abi_id: &h(b"abi"),
+            toolchain_blake3: &h(b"tc"),
+            transform: "pack_fat_npkg_v2",
+            rule_hashes: &[],
+            params_canonical_json: "{\"profile\":\"release\"}",
+            expected_output_blake3: &h(b"pkg-out"),
+        });
+    let (slice_recipe_val, slice_recipe_canon) =
+        canonical_recipe_json_and_value(CanonicalRecipeArgs {
+            parent_blake3: &h(b"parent"),
+            ssa_blake3: &h(b"ssa"),
+            contract_id: slice_contract_id,
+            abi_id: &h(b"abi"),
+            toolchain_blake3: &h(b"tc"),
+            transform: "lower_x86_regalloc",
+            rule_hashes: &[],
+            params_canonical_json: "{}",
+            expected_output_blake3: slice_recipe_expected_output,
+        });
 
     let mut ph = blake3::Hasher::new();
     ph.update(NPKG_RECIPE_PROVENANCE_DIGEST_DOMAIN_V1.as_bytes());
@@ -1720,33 +1872,34 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     fs::write(&legacy_wit_path, br#"{"legacy":true}"#).expect("write legacy witness");
 
     // 1. Backward compatibility: packing without --embed-recipe produces byte-identical metadata
-    //    omitting `recipe_provenance` completely.
-    let legacy_out_path = tmp.join("legacy.npkg");
+    //    omitting `recipe_provenance` completely (using `pack-unpkg` for unverified containers).
+    let legacy_out_path = tmp.join("legacy.unpkg");
     let legacy_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--output")
         .arg(&legacy_out_path)
         .output()
-        .expect("run legacy pack");
+        .expect("run legacy pack-unpkg");
     assert!(
         legacy_cmd.status.success(),
-        "legacy pack failed: {}",
+        "legacy pack-unpkg failed: {}",
         String::from_utf8_lossy(&legacy_cmd.stderr)
     );
-    let legacy_pkg = fs::read(&legacy_out_path).expect("read legacy npkg");
-    let legacy_verified = parse_and_verify_npkg_integrity(&legacy_pkg).expect("verify legacy");
+    let legacy_pkg = fs::read(&legacy_out_path).expect("read legacy unpkg");
+    let legacy_verified =
+        noble_pack::unpkg::parse_and_verify_unpkg_integrity(&legacy_pkg).expect("verify legacy");
     assert!(legacy_verified.metadata().recipe_provenance.is_none());
     let legacy_meta_str =
         core::str::from_utf8(legacy_verified.metadata_bytes()).expect("utf8 meta");
     assert!(!legacy_meta_str.contains("recipe_provenance"));
 
-    // 2. Pack with --embed-recipe AND --compact-witness succeeds & roundtrips cleanly!
-    let prov_out_path = tmp.join("with_recipe_and_cw.npkg");
+    // 2. pack-unpkg with --embed-recipe AND --compact-witness succeeds & roundtrips cleanly!
+    let prov_out_path = tmp.join("with_recipe_and_cw.unpkg");
     let pack_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
@@ -1757,23 +1910,24 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         .arg("--output")
         .arg(&prov_out_path)
         .output()
-        .expect("run pack with --embed-recipe --compact-witness");
+        .expect("run pack-unpkg with --embed-recipe --compact-witness");
     assert!(
         pack_cmd.status.success(),
-        "pack with --embed-recipe --compact-witness failed: {}",
+        "pack-unpkg with --embed-recipe --compact-witness failed: {}",
         String::from_utf8_lossy(&pack_cmd.stderr)
     );
     let pack_json: serde_json::Value =
-        serde_json::from_slice(&pack_cmd.stdout).expect("parse pack stdout");
+        serde_json::from_slice(&pack_cmd.stdout).expect("parse pack-unpkg stdout");
     assert_eq!(pack_json["has_recipe_provenance"], true);
     assert_eq!(pack_json["witness_len"], cw_bytes.len() as u64);
 
-    let packed_bytes = fs::read(&prov_out_path).expect("read packed npkg");
-    let verified = parse_and_verify_npkg_integrity(&packed_bytes).expect("verify packed");
+    let packed_bytes = fs::read(&prov_out_path).expect("read packed unpkg");
+    let verified =
+        noble_pack::unpkg::parse_and_verify_unpkg_integrity(&packed_bytes).expect("verify packed");
     assert_eq!(verified.metadata().recipe_provenance.as_ref(), Some(&prov_val));
     assert_eq!(verified.witness(), cw_bytes.as_slice());
 
-    // 3. fat-pack with --embed-recipe AND --compact-witness (chunked manifest ref) succeeds!
+    // 3. fat-pack-unpkg with --embed-recipe AND --compact-witness (chunked manifest ref) succeeds!
     let code_base: [u8; 6] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
     let code_arm: [u8; 8] = [0x80, 0x08, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
     let elf_base = build_synthetic_elf64_so_for_machine(ELF_MACHINE_X86_64, &code_base);
@@ -1825,9 +1979,9 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let chunked_cw_path = tmp.join("chunked_cw.json");
     fs::write(&chunked_cw_path, &chunked_cw_bytes).expect("write chunked cw");
 
-    let fat_out_path = tmp.join("fat_provenanced.npkg");
+    let fat_out_path = tmp.join("fat_provenanced.unpkg");
     let fat_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["fat-pack", "--config"])
+        .args(["fat-pack-unpkg", "--config"])
         .arg(&fat_cfg_path)
         .arg("--embed-recipe")
         .arg(&prov_path)
@@ -1836,10 +1990,10 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         .arg("--output")
         .arg(&fat_out_path)
         .output()
-        .expect("run fat-pack with --embed-recipe --compact-witness");
+        .expect("run fat-pack-unpkg with --embed-recipe --compact-witness");
     assert!(
         fat_cmd.status.success(),
-        "fat-pack failed: {}",
+        "fat-pack-unpkg failed: {}",
         String::from_utf8_lossy(&fat_cmd.stderr)
     );
     let fat_json: serde_json::Value =
@@ -1847,7 +2001,7 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     assert_eq!(fat_json["has_recipe_provenance"], true);
     assert_eq!(fat_json["witness_len"], chunked_cw_bytes.len() as u64);
     let fat_verified =
-        parse_and_verify_npkg_integrity(&fs::read(&fat_out_path).expect("read fat"))
+        noble_pack::unpkg::parse_and_verify_unpkg_integrity(&fs::read(&fat_out_path).expect("read fat"))
             .expect("verify fat");
     assert_eq!(
         fat_verified.metadata().recipe_provenance.as_ref(),
@@ -1855,9 +2009,9 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     );
     assert_eq!(fat_verified.witness(), chunked_cw_bytes.as_slice());
 
-    // 4. Conflicting --witness + --compact-witness MUST fail closed on BOTH pack and fat-pack!
+    // 4. Conflicting --witness + --compact-witness MUST fail closed on BOTH pack-unpkg and fat-pack-unpkg!
     let conflict_pack = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
@@ -1866,9 +2020,9 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         .arg("--compact-witness")
         .arg(&cw_path)
         .arg("--output")
-        .arg(tmp.join("conflict.npkg"))
+        .arg(tmp.join("conflict.unpkg"))
         .output()
-        .expect("run conflicting pack");
+        .expect("run conflicting pack-unpkg");
     assert!(!conflict_pack.status.success());
     assert!(
         String::from_utf8_lossy(&conflict_pack.stderr)
@@ -1878,16 +2032,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     );
 
     let conflict_fat = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["fat-pack", "--config"])
+        .args(["fat-pack-unpkg", "--config"])
         .arg(&fat_cfg_path)
         .arg("--witness")
         .arg(&legacy_wit_path)
         .arg("--compact-witness")
         .arg(&chunked_cw_path)
         .arg("--output")
-        .arg(tmp.join("conflict_fat.npkg"))
+        .arg(tmp.join("conflict_fat.unpkg"))
         .output()
-        .expect("run conflicting fat-pack");
+        .expect("run conflicting fat-pack-unpkg");
     assert!(!conflict_fat.status.success());
     assert!(
         String::from_utf8_lossy(&conflict_fat.stderr)
@@ -1902,16 +2056,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         let prov_symlink = tmp.join("prov_symlink.json");
         std::os::unix::fs::symlink(&prov_path, &prov_symlink).expect("create prov symlink");
         let sym_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-            .args(["pack", "--input"])
+            .args(["pack-unpkg", "--input"])
             .arg(&elf_path)
             .arg("--metadata")
             .arg(&meta_path)
             .arg("--embed-recipe")
             .arg(&prov_symlink)
             .arg("--output")
-            .arg(tmp.join("sym_prov.npkg"))
+            .arg(tmp.join("sym_prov.unpkg"))
             .output()
-            .expect("run pack with symlink --embed-recipe");
+            .expect("run pack-unpkg with symlink --embed-recipe");
         assert!(
             !sym_prov_cmd.status.success(),
             "symlink --embed-recipe MUST be rejected via O_NOFOLLOW"
@@ -1925,16 +2079,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
         let cw_symlink = tmp.join("cw_symlink.json");
         std::os::unix::fs::symlink(&cw_path, &cw_symlink).expect("create cw symlink");
         let sym_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-            .args(["pack", "--input"])
+            .args(["pack-unpkg", "--input"])
             .arg(&elf_path)
             .arg("--metadata")
             .arg(&meta_path)
             .arg("--compact-witness")
             .arg(&cw_symlink)
             .arg("--output")
-            .arg(tmp.join("sym_cw.npkg"))
+            .arg(tmp.join("sym_cw.unpkg"))
             .output()
-            .expect("run pack with symlink --compact-witness");
+            .expect("run pack-unpkg with symlink --compact-witness");
         assert!(
             !sym_cw_cmd.status.success(),
             "symlink --compact-witness MUST be rejected via O_NOFOLLOW"
@@ -1991,16 +2145,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let flipped_prov_path = tmp.join("flipped_prov.json");
     fs::write(&flipped_prov_path, &flipped_prov_bytes).expect("write flipped prov");
     let flipped_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--embed-recipe")
         .arg(&flipped_prov_path)
         .arg("--output")
-        .arg(tmp.join("flipped_prov.npkg"))
+        .arg(tmp.join("flipped_prov.unpkg"))
         .output()
-        .expect("run pack with flipped provenance_blake3");
+        .expect("run pack-unpkg with flipped provenance_blake3");
     assert!(!flipped_prov_cmd.status.success());
     assert!(
         String::from_utf8_lossy(&flipped_prov_cmd.stderr)
@@ -2067,16 +2221,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let split_brain_path = tmp.join("split_brain_prov.json");
     fs::write(&split_brain_path, &split_brain_bytes).expect("write split brain prov");
     let split_brain_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--embed-recipe")
         .arg(&split_brain_path)
         .arg("--output")
-        .arg(tmp.join("split_brain.npkg"))
+        .arg(tmp.join("split_brain.unpkg"))
         .output()
-        .expect("run pack with split-brain provenance");
+        .expect("run pack-unpkg with split-brain provenance");
     assert!(!split_brain_cmd.status.success());
     assert!(
         String::from_utf8_lossy(&split_brain_cmd.stderr)
@@ -2146,16 +2300,16 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let flipped_cw_path = tmp.join("flipped_cw.json");
     fs::write(&flipped_cw_path, &flipped_cw_bytes).expect("write flipped cw");
     let flipped_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--compact-witness")
         .arg(&flipped_cw_path)
         .arg("--output")
-        .arg(tmp.join("flipped_cw.npkg"))
+        .arg(tmp.join("flipped_cw.unpkg"))
         .output()
-        .expect("run pack with flipped compact witness");
+        .expect("run pack-unpkg with flipped compact witness");
     assert!(!flipped_cw_cmd.status.success());
     assert!(
         String::from_utf8_lossy(&flipped_cw_cmd.stderr)
@@ -2183,14 +2337,14 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     let bad_prov_path = tmp.join("bad_prov.json");
     fs::write(&bad_prov_path, br#"{"schema":"wrong"}"#).expect("write bad prov");
     let bad_prov_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--embed-recipe")
         .arg(&bad_prov_path)
         .arg("--output")
-        .arg(tmp.join("bad_prov.npkg"))
+        .arg(tmp.join("bad_prov.unpkg"))
         .output()
         .expect("run bad prov");
     assert!(!bad_prov_cmd.status.success());
@@ -2199,14 +2353,14 @@ fn test_embed_recipe_and_compact_witness_cli_roundtrip_and_negative_controls() {
     fs::write(&bad_cw_path, br#"{"schema":"noble-npkg-compact-witness/v1","witness_blake3":"short"}"#)
         .expect("write bad cw");
     let bad_cw_cmd = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
-        .args(["pack", "--input"])
+        .args(["pack-unpkg", "--input"])
         .arg(&elf_path)
         .arg("--metadata")
         .arg(&meta_path)
         .arg("--compact-witness")
         .arg(&bad_cw_path)
         .arg("--output")
-        .arg(tmp.join("bad_cw.npkg"))
+        .arg(tmp.join("bad_cw.unpkg"))
         .output()
         .expect("run bad cw");
     assert!(!bad_cw_cmd.status.success());

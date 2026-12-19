@@ -17,7 +17,14 @@ use noble_pack::format::{
 };
 use noble_pack::isa::{HostIsaCaps, IsaProfile};
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
+use noble_pack::unpkg::{
+    is_unpkg_magic, pack_fat_unpkg, pack_unpkg, parse_and_verify_unpkg_integrity,
+    E_NPKG_PROOF_REQUIRED, E_UNPKG_CORRUPT, E_UNPKG_NOT_NPKG,
+    UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+};
+use noble_pack::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
+use noble_pcc_core::nld1_nfat_core::MAX_NLD1_WIRE_BYTES;
 
 #[derive(Serialize)]
 struct SectionInfo {
@@ -68,31 +75,6 @@ struct InspectOutput {
     has_recipe_provenance: bool,
     sections: Vec<SectionInfo>,
     symbols: Vec<InspectSymbol>,
-}
-
-#[derive(Serialize)]
-struct PackOutput {
-    out_path: String,
-    npkg_blake3: String,
-    package_name: String,
-    elf_kind: String,
-    total_file_len: u64,
-    exec_text_off: u64,
-    exec_text_len: u64,
-    payload_off: u64,
-    payload_len: u64,
-    witness_len: u64,
-    approval_len: u64,
-    has_recipe_provenance: bool,
-    symbol_count: usize,
-    distribution_evidence: &'static str,
-    declared_verification_tier: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    artifact_blake3: String,
-    exec_text_blake3: String,
-    header_blake3: String,
 }
 
 #[derive(Serialize)]
@@ -171,30 +153,6 @@ struct InspectIsaOutput {
     slices: Vec<InspectIsaSliceSummary>,
 }
 
-#[derive(Serialize)]
-struct FatPackOutput {
-    out_path: String,
-    npkg_blake3: String,
-    package_name: String,
-    is_fat_multi_isa: bool,
-    total_file_len: u64,
-    exec_text_off: u64,
-    exec_text_len: u64,
-    payload_off: u64,
-    payload_len: u64,
-    witness_len: u64,
-    approval_len: u64,
-    has_recipe_provenance: bool,
-    slice_count: usize,
-    isa_profiles: Vec<String>,
-    symbol_count: usize,
-    distribution_evidence: &'static str,
-    declared_verification_tier: String,
-    spec_id: String,
-    contract_id: String,
-    header_blake3: String,
-}
-
 fn summarize_verified_slice(
     slice: &VerifiedIsaSlice,
     metadata: &NpkgMetadata,
@@ -240,13 +198,98 @@ fn summarize_verified_slice(
     }
 }
 
+#[derive(Serialize)]
+struct PackV3Output {
+    out_path: String,
+    format: &'static str,
+    magic: &'static str,
+    version: u32,
+    proof_present: bool,
+    npkg_blake3: String,
+    package_name: String,
+    elf_kind: String,
+    is_fat_multi_isa: bool,
+    total_file_len: u64,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    proof_table_off: u64,
+    proof_table_len: u64,
+    proof_table_blake3: String,
+    symbol_count: u32,
+    header_blake3: String,
+}
+
+#[derive(Serialize)]
+struct UnpkgPackOutput {
+    kind: &'static str,
+    magic: &'static str,
+    version: u32,
+    admitted: bool,
+    proof_present: bool,
+    evidence_depth: &'static str,
+    out_path: String,
+    unpkg_blake3: String,
+    package_name: String,
+    elf_kind: String,
+    is_fat_multi_isa: bool,
+    total_file_len: u64,
+    exec_text_off: u64,
+    exec_text_len: u64,
+    payload_off: u64,
+    payload_len: u64,
+    witness_len: u64,
+    approval_len: u64,
+    has_recipe_provenance: bool,
+    slice_count: usize,
+    isa_profiles: Vec<String>,
+    symbol_count: usize,
+    declared_verification_tier: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_text_blake3: String,
+    header_blake3: String,
+}
+
+#[derive(Serialize)]
+struct InspectUnpkgOutput {
+    kind: &'static str,
+    magic: &'static str,
+    version: u32,
+    flags: u32,
+    elf_kind: String,
+    is_fat_multi_isa: bool,
+    package_name: String,
+    admitted: bool,
+    proof_present: bool,
+    evidence_depth: &'static str,
+    declared_verification_tier: String,
+    isa_required: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_text_blake3: String,
+    header_blake3: String,
+    total_file_len: u64,
+    container_integrity_verified: bool,
+    has_recipe_provenance: bool,
+    sections: Vec<SectionInfo>,
+    symbols: Vec<InspectSymbol>,
+    slices: Vec<InspectIsaSliceSummary>,
+}
+
 fn print_usage() {
     eprintln!(
-        "noble-pack 0.1.0 — Single-file page-aligned .npkg container tool (out-of-TCB)\n\
+        "noble-pack 0.1.0 — Single-file page-aligned .npkg (v3 proof-carrying) & .unpkg (unverified) container tool (out-of-TCB)\n\
          Subcommands:\n\
-         \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
-         \x20 fat-pack --config <FAT_CONFIG.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 pack --input|--elf <SO_OR_BIN> --metadata <META.json> --nld1-dir <DIR> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 fat-pack --config <FAT_CONFIG.json> --nld1-dir <DIR> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.npkg>\n\
+         \x20 pack-unpkg --input|--elf <SO_OR_BIN> --metadata <META.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.unpkg>\n\
+         \x20 fat-pack-unpkg --config <FAT_CONFIG.json> [--embed-recipe <PROVENANCE.json>] [--witness <FILE> | --compact-witness <FILE>] [--approval <FILE>] --output|--out <OUT.unpkg>\n\
          \x20 inspect <PKG.npkg>\n\
+         \x20 inspect-unpkg [--unpkg] <FILE.unpkg> [--json]\n\
          \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
          \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]"
@@ -317,9 +360,33 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn path_has_ext(path: &Path, expected: &str) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
+fn load_symbol_nld1(nld1_dir: &Path, isa: &str, sym_name: &str) -> Result<Vec<u8>, String> {
+    let isa_candidate = nld1_dir.join(isa).join(format!("{sym_name}.nld1"));
+    let flat_candidate = nld1_dir.join(format!("{sym_name}.nld1"));
+    let path = if isa_candidate.is_file() {
+        isa_candidate
+    } else if flat_candidate.is_file() {
+        flat_candidate
+    } else {
+        return Err(format!(
+            "{E_NPKG_PROOF_REQUIRED}: missing embedded NLD1 proof for symbol `{sym_name}@{isa}` in `{}` (expected `{}/{sym_name}.nld1` or `{sym_name}.nld1`; pass embedded NLD1 proofs for .npkg OR use `noble-pack pack-unpkg --out <file>.unpkg` for unverified containers)",
+            nld1_dir.display(),
+            isa
+        ));
+    };
+    read_bounded_regular_file(&path, MAX_NLD1_WIRE_BYTES, "symbol .nld1 proof")
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut elf_path: Option<PathBuf> = None;
     let mut meta_path: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
     let mut embed_recipe_path: Option<PathBuf> = None;
     let mut witness_path: Option<PathBuf> = None;
     let mut compact_witness_path: Option<PathBuf> = None;
@@ -334,6 +401,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 elf_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--metadata" => meta_path = Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?)),
+            "--nld1-dir" => nld1_dir = Some(PathBuf::from(next_arg(args, &mut i, "--nld1-dir")?)),
             "--embed-recipe" => {
                 embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
             }
@@ -364,6 +432,20 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let elf_p = elf_path.ok_or("pack requires --input/--elf <SO_OR_BIN>")?;
     let meta_p = meta_path.ok_or("pack requires --metadata <META.json>")?;
     let out_p = out_path.ok_or("pack requires --output/--out <OUT.npkg>")?;
+
+    if path_has_ext(&out_p, "unpkg") {
+        return Err(format!(
+            "{E_UNPKG_NOT_NPKG}: `noble-pack pack` emits proof-carrying .npkg v3 containers; use `noble-pack pack-unpkg --out {}` for unverified .unpkg containers",
+            out_p.display()
+        ));
+    }
+
+    let Some(proof_dir) = nld1_dir else {
+        return Err(format!(
+            "{E_NPKG_PROOF_REQUIRED}: packing an .npkg container (`{}`) ALWAYS requires embedded per-symbol NLD1 proofs (.npkg v3); pass `--nld1-dir <DIR>` for .npkg OR use `noble-pack pack-unpkg --out <file>.unpkg` for unverified containers",
+            out_p.display()
+        ));
+    };
 
     let elf_bytes =
         fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
@@ -415,7 +497,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    let (pkg_bytes, verified) = pack_npkg(PackInputs {
+    // Validate ELF W^X, symbol span coverage, metadata IDs, and section layout first.
+    let (_staging_bytes, verified) = pack_npkg(PackInputs {
         elf_bytes: &elf_bytes,
         metadata,
         witness_bytes: witness_vec.as_deref(),
@@ -423,16 +506,222 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    fs::write(&out_p, &pkg_bytes)
+    let mut loaded_nld1s: Vec<(IsaProfile, String, Vec<u8>)> =
+        Vec::with_capacity(verified.symbols().len());
+    for sym in verified.symbols() {
+        let profile = IsaProfile::parse_v1_compatible(&sym.isa).ok_or_else(|| {
+            format!(
+                "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported symbol ISA `{}` for `{}`",
+                sym.isa, sym.name
+            )
+        })?;
+        let nld1_bytes = load_symbol_nld1(&proof_dir, profile.as_str(), &sym.name)?;
+        let target_root = verified
+            .metadata()
+            .symbols
+            .iter()
+            .find(|ms| ms.name == sym.name)
+            .and_then(|ms| ms.lean_def.clone())
+            .filter(|s| !s.trim().is_empty() && s.len() < 64)
+            .unwrap_or_else(|| format!("Noble.Spec.{}", sym.name));
+        loaded_nld1s.push((profile, target_root, nld1_bytes));
+    }
+
+    let h = verified.header();
+    let v3_syms: Vec<PackV3SymbolInput<'_>> = verified
+        .symbols()
+        .iter()
+        .zip(loaded_nld1s.iter())
+        .map(|(sym, (profile, target_root, nld1))| PackV3SymbolInput {
+            name: sym.name.as_str(),
+            exec_offset: sym.offset,
+            size_bytes: sym.size,
+            stack_bound_bytes: sym.stack_bound,
+            isa_profile: *profile,
+            spec_id: h.spec_id,
+            target_root: target_root.as_str(),
+            nld1_bytes: nld1.as_slice(),
+        })
+        .collect();
+
+    let (v3_bytes, summary) = pack_npkg_v3(&PackV3Inputs {
+        is_fat_multi_isa: false,
+        elf_kind: verified.elf_kind(),
+        spec_id: h.spec_id,
+        contract_id: h.contract_id,
+        abi_id: h.abi_id,
+        metadata_bytes: verified.metadata_bytes(),
+        exec_text_bytes: verified.exec_text(),
+        payload_bytes: verified.payload(),
+        witness_bytes: verified.witness(),
+        approval_bytes: verified.approval(),
+        symbols: &v3_syms,
+    })
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    fs::write(&out_p, &v3_bytes)
         .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
 
-    let npkg_blake3 = hex_encode(blake3::hash(&pkg_bytes).as_bytes());
-    let h = verified.header();
-    let out = PackOutput {
+    let out = PackV3Output {
         out_path: out_p.to_string_lossy().into_owned(),
-        npkg_blake3,
+        format: "npkg/v3",
+        magic: "NPKG\\x03\\x00\\x00\\x00",
+        version: 3,
+        proof_present: true,
+        npkg_blake3: hex_encode(&summary.npkg_blake3),
         package_name: verified.metadata().package_name.clone(),
         elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa: false,
+        total_file_len: u64::try_from(v3_bytes.len()).unwrap_or(0),
+        exec_text_off: summary.exec_text_off,
+        exec_text_len: summary.exec_text_len,
+        proof_table_off: summary.proof_table_off,
+        proof_table_len: summary.proof_table_len,
+        proof_table_blake3: hex_encode(&summary.proof_table_blake3),
+        symbol_count: summary.symbol_count,
+        header_blake3: hex_encode(&summary.header_blake3),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+fn cmd_pack_unpkg(args: &[String]) -> Result<(), String> {
+    let mut elf_path: Option<PathBuf> = None;
+    let mut meta_path: Option<PathBuf> = None;
+    let mut embed_recipe_path: Option<PathBuf> = None;
+    let mut witness_path: Option<PathBuf> = None;
+    let mut compact_witness_path: Option<PathBuf> = None;
+    let mut approval_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--elf" | "--input" => {
+                let flag = args[i].as_str();
+                elf_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--metadata" => meta_path = Some(PathBuf::from(next_arg(args, &mut i, "--metadata")?)),
+            "--embed-recipe" => {
+                embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
+            }
+            "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
+            "--compact-witness" => {
+                compact_witness_path =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--compact-witness")?))
+            }
+            "--approval" => {
+                approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
+            }
+            "--out" | "--output" => {
+                let flag = args[i].as_str();
+                out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            other => return Err(format!("unknown argument to pack-unpkg: {other}")),
+        }
+        i += 1;
+    }
+
+    if witness_path.is_some() && compact_witness_path.is_some() {
+        return Err(
+            "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                .to_string(),
+        );
+    }
+
+    let elf_p = elf_path.ok_or("pack-unpkg requires --input/--elf <SO_OR_BIN>")?;
+    let meta_p = meta_path.ok_or("pack-unpkg requires --metadata <META.json>")?;
+    let out_p = out_path.ok_or("pack-unpkg requires --output/--out <OUT.unpkg>")?;
+
+    if path_has_ext(&out_p, "npkg") {
+        return Err(format!(
+            "{E_NPKG_PROOF_REQUIRED}: refusing to emit unverified .unpkg container to `.npkg` path `{}`; pass `--out <file>.unpkg` for unverified containers or use `noble-pack pack --nld1-dir <DIR>` for proved .npkg v3",
+            out_p.display()
+        ));
+    }
+    if !path_has_ext(&out_p, "unpkg") {
+        return Err(format!(
+            "{E_UNPKG_CORRUPT}: pack-unpkg requires an `.unpkg` output extension, got `{}`",
+            out_p.display()
+        ));
+    }
+
+    let elf_bytes =
+        fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
+    let meta_bytes =
+        fs::read(&meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
+    let mut metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| format!("failed parsing metadata JSON {}: {e}", meta_p.display()))?;
+
+    if let Some(recipe_p) = embed_recipe_path {
+        if metadata.recipe_provenance.is_some() {
+            return Err(
+                "E_NPKG_PACK_INVALID: metadata already contains recipe_provenance; do not also pass --embed-recipe"
+                    .to_string(),
+            );
+        }
+        let recipe_bytes = read_bounded_regular_file(
+            &recipe_p,
+            NPKG_MAX_RECIPE_PROVENANCE_BYTES,
+            "--embed-recipe",
+        )?;
+        let validated_prov =
+            validate_recipe_provenance_json_for_pack(&recipe_bytes).map_err(|e| e.to_string())?;
+        metadata.recipe_provenance = Some(validated_prov);
+    }
+
+    let witness_vec = match (witness_path, compact_witness_path) {
+        (Some(p), None) => {
+            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
+        }
+        (None, Some(p)) => {
+            let bytes = read_bounded_regular_file(
+                &p,
+                NPKG_MAX_COMPACT_WITNESS_BYTES,
+                "--compact-witness",
+            )?;
+            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                    .to_string(),
+            );
+        }
+    };
+    let approval_vec = match approval_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+        None => None,
+    };
+
+    let container = pack_unpkg(PackInputs {
+        elf_bytes: &elf_bytes,
+        metadata,
+        witness_bytes: witness_vec.as_deref(),
+        approval_bytes: approval_vec.as_deref(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    fs::write(&out_p, container.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let verified = container.integrity();
+    let h = verified.header();
+    let out = UnpkgPackOutput {
+        kind: "unpkg_unverified",
+        magic: "UNPK\\x01\\x00\\x00\\x00",
+        version: h.version,
+        admitted: container.admitted(),
+        proof_present: container.proof_present(),
+        evidence_depth: container.evidence_depth(),
+        out_path: out_p.to_string_lossy().into_owned(),
+        unpkg_blake3: container.blake3_hex(),
+        package_name: verified.metadata().package_name.clone(),
+        elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa: verified.is_fat_multi_isa(),
         total_file_len: h.total_file_len,
         exec_text_off: h.exec_text_off,
         exec_text_len: h.exec_text_len,
@@ -441,8 +730,13 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         witness_len: h.witness_len,
         approval_len: h.approval_len,
         has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
+        slice_count: verified.isa_slices().len(),
+        isa_profiles: verified
+            .isa_slices()
+            .iter()
+            .map(|s| s.isa_profile().as_str().to_string())
+            .collect(),
         symbol_count: verified.symbols().len(),
-        distribution_evidence: verified.evidence_depth(),
         declared_verification_tier: verified.declared_verification_tier().to_string(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
@@ -456,11 +750,175 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_inspect_unpkg(args: &[String]) -> Result<(), String> {
+    let mut unpkg_path: Option<PathBuf> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--unpkg" => unpkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--unpkg")?)),
+            "--json" => json_output = true,
+            other => {
+                if let Some(v) = other.strip_prefix("--unpkg=") {
+                    if v.is_empty() {
+                        return Err("inspect-unpkg: --unpkg= requires a non-empty path".to_string());
+                    }
+                    unpkg_path = Some(PathBuf::from(v));
+                } else if !other.starts_with("--") && unpkg_path.is_none() {
+                    unpkg_path = Some(PathBuf::from(other));
+                } else {
+                    return Err(format!("unknown argument to inspect-unpkg: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let path = unpkg_path.ok_or("inspect-unpkg requires --unpkg <FILE.unpkg>")?;
+    let bytes = fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let verified = parse_and_verify_unpkg_integrity(&bytes).map_err(|e| e.to_string())?;
+    let h = verified.header();
+    let m = verified.metadata();
+    let symtab_len = u64::from(h.symtab_count) * u64::from(h.symtab_entry_size);
+
+    let sections = vec![
+        SectionInfo {
+            name: "header",
+            offset: 0,
+            length: u64::try_from(NPKG_HEADER_SIZE).unwrap_or(512),
+            page_aligned: true,
+            blake3: hex_encode(&h.header_blake3),
+        },
+        SectionInfo {
+            name: "symtab",
+            offset: h.symtab_off,
+            length: symtab_len,
+            page_aligned: symtab_len > 0 && h.symtab_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.symtab_blake3),
+        },
+        SectionInfo {
+            name: "metadata",
+            offset: h.metadata_off,
+            length: h.metadata_len,
+            page_aligned: h.metadata_len > 0 && h.metadata_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.metadata_blake3),
+        },
+        SectionInfo {
+            name: "exec_text",
+            offset: h.exec_text_off,
+            length: h.exec_text_len,
+            page_aligned: h.exec_text_len > 0 && h.exec_text_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.exec_text_blake3),
+        },
+        SectionInfo {
+            name: "payload",
+            offset: h.payload_off,
+            length: h.payload_len,
+            page_aligned: h.payload_len > 0 && h.payload_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.payload_blake3),
+        },
+        SectionInfo {
+            name: "witness",
+            offset: h.witness_off,
+            length: h.witness_len,
+            page_aligned: h.witness_len > 0 && h.witness_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.witness_blake3),
+        },
+        SectionInfo {
+            name: "approval",
+            offset: h.approval_off,
+            length: h.approval_len,
+            page_aligned: h.approval_len > 0 && h.approval_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.approval_blake3),
+        },
+    ];
+
+    let symbols = verified
+        .symbols()
+        .iter()
+        .map(|s| {
+            let meta = m
+                .symbols
+                .iter()
+                .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
+            InspectSymbol {
+                name: s.name.clone(),
+                exec_offset: s.offset,
+                size_bytes: s.size,
+                stack_bound_bytes: s.stack_bound,
+                isa_required: s.isa.clone(),
+                text_blake3: s.text_blake3.clone(),
+                declared_artifact_blake3: meta.and_then(|ms| ms.artifact_blake3.clone()),
+                declared_nssa_source: meta.and_then(|ms| ms.nssa_source.clone()),
+                declared_lean_proof: meta.and_then(|ms| ms.lean_proof.clone()),
+                declared_lean_def: meta.and_then(|ms| ms.lean_def.clone()),
+            }
+        })
+        .collect();
+
+    let slices = verified
+        .isa_slices()
+        .iter()
+        .map(|s| summarize_verified_slice(s, m))
+        .collect();
+
+    let out = InspectUnpkgOutput {
+        kind: "unpkg_unverified",
+        magic: "UNPK\\x01\\x00\\x00\\x00",
+        version: h.version,
+        flags: h.flags,
+        elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa: verified.is_fat_multi_isa(),
+        package_name: m.package_name.clone(),
+        admitted: verified.admitted(),
+        proof_present: verified.proof_present(),
+        evidence_depth: UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+        declared_verification_tier: m.verification_tier.clone(),
+        isa_required: m.isa_required.clone(),
+        spec_id: hex_encode(&h.spec_id),
+        contract_id: hex_encode(&h.contract_id),
+        abi_id: hex_encode(&h.abi_id),
+        artifact_blake3: hex_encode(&h.artifact_blake3),
+        exec_text_blake3: hex_encode(&h.exec_text_blake3),
+        header_blake3: hex_encode(&h.header_blake3),
+        total_file_len: h.total_file_len,
+        container_integrity_verified: true,
+        has_recipe_provenance: m.recipe_provenance.is_some(),
+        sections,
+        symbols,
+        slices,
+    };
+
+    if json_output {
+        let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        println!("{json}");
+    } else {
+        println!("UNPKG Structural Integrity Inspection ({})", path.display());
+        println!("  kind           : unpkg_unverified (UNVERIFIED — NEVER EXECUTED BY noble run)");
+        println!("  admitted       : false");
+        println!("  proof_present  : false");
+        println!("  evidence_depth : {}", out.evidence_depth);
+        println!("  package_name   : {}", out.package_name);
+        println!("  elf_kind       : {} (fat={})", out.elf_kind, out.is_fat_multi_isa);
+        println!("  total_file_len : {} B", out.total_file_len);
+        println!("  header_blake3  : {}", out.header_blake3);
+        println!("  symbols        : {}", out.symbols.len());
+    }
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err("inspect requires exactly 1 positional argument <PKG.npkg>".to_string());
     }
     let bytes = fs::read(&args[0]).map_err(|e| format!("failed reading {}: {e}", args[0]))?;
+    if is_unpkg_magic(&bytes) {
+        return Err(format!(
+            "{E_UNPKG_NOT_NPKG}: `{}` has unverified .unpkg magic UNPK\\x01\\x00\\x00\\x00; use `noble-pack inspect-unpkg --unpkg {}`",
+            args[0], args[0]
+        ));
+    }
     let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
     let h = verified.header();
     let m = verified.metadata();
@@ -662,6 +1120,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 
 fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
     let mut embed_recipe_path: Option<PathBuf> = None;
     let mut witness_path: Option<PathBuf> = None;
     let mut compact_witness_path: Option<PathBuf> = None;
@@ -672,6 +1131,7 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--config" => config_path = Some(PathBuf::from(next_arg(args, &mut i, "--config")?)),
+            "--nld1-dir" => nld1_dir = Some(PathBuf::from(next_arg(args, &mut i, "--nld1-dir")?)),
             "--embed-recipe" => {
                 embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
             }
@@ -701,6 +1161,20 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
 
     let cfg_p = config_path.ok_or("fat-pack requires --config <FAT_CONFIG.json>")?;
     let out_p = out_path.ok_or("fat-pack requires --output/--out <OUT.npkg>")?;
+
+    if path_has_ext(&out_p, "unpkg") {
+        return Err(format!(
+            "{E_UNPKG_NOT_NPKG}: `noble-pack fat-pack` emits proof-carrying .npkg v3 containers; use `noble-pack fat-pack-unpkg --out {}` for unverified .unpkg containers",
+            out_p.display()
+        ));
+    }
+
+    let Some(proof_dir) = nld1_dir else {
+        return Err(format!(
+            "{E_NPKG_PROOF_REQUIRED}: packing a fat .npkg container (`{}`) ALWAYS requires embedded per-symbol NLD1 proofs (.npkg v3); pass `--nld1-dir <DIR>` for .npkg OR use `noble-pack fat-pack-unpkg --out <file>.unpkg` for unverified containers",
+            out_p.display()
+        ));
+    };
 
     let cfg_bytes =
         fs::read(&cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
@@ -777,7 +1251,7 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    let (pkg_bytes, verified) = pack_fat_npkg(FatPackInputs {
+    let (_staging_bytes, verified) = pack_fat_npkg(FatPackInputs {
         package_name: cfg.package_name,
         git_commit: cfg.git_commit,
         evidence_scope: cfg.evidence_scope,
@@ -791,15 +1265,246 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    fs::write(&out_p, &pkg_bytes)
+    let mut loaded_nld1s: Vec<(IsaProfile, String, Vec<u8>)> =
+        Vec::with_capacity(verified.symbols().len());
+    for sym in verified.symbols() {
+        let profile = IsaProfile::parse_strict(&sym.isa).ok_or_else(|| {
+            format!(
+                "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported symbol ISA `{}` for `{}`",
+                sym.isa, sym.name
+            )
+        })?;
+        let nld1_bytes = load_symbol_nld1(&proof_dir, profile.as_str(), &sym.name)?;
+        let target_root = verified
+            .metadata()
+            .symbols
+            .iter()
+            .find(|ms| ms.name == sym.name && ms.isa_required == sym.isa)
+            .and_then(|ms| ms.lean_def.clone())
+            .filter(|s| !s.trim().is_empty() && s.len() < 64)
+            .unwrap_or_else(|| format!("Noble.Spec.{}", sym.name));
+        loaded_nld1s.push((profile, target_root, nld1_bytes));
+    }
+
+    let h = verified.header();
+    let v3_syms: Vec<PackV3SymbolInput<'_>> = verified
+        .symbols()
+        .iter()
+        .zip(loaded_nld1s.iter())
+        .map(|(sym, (profile, target_root, nld1))| PackV3SymbolInput {
+            name: sym.name.as_str(),
+            exec_offset: sym.offset,
+            size_bytes: sym.size,
+            stack_bound_bytes: sym.stack_bound,
+            isa_profile: *profile,
+            spec_id: h.spec_id,
+            target_root: target_root.as_str(),
+            nld1_bytes: nld1.as_slice(),
+        })
+        .collect();
+
+    let (v3_bytes, summary) = pack_npkg_v3(&PackV3Inputs {
+        is_fat_multi_isa: true,
+        elf_kind: verified.elf_kind(),
+        spec_id: h.spec_id,
+        contract_id: h.contract_id,
+        abi_id: h.abi_id,
+        metadata_bytes: verified.metadata_bytes(),
+        exec_text_bytes: verified.exec_text(),
+        payload_bytes: verified.payload(),
+        witness_bytes: verified.witness(),
+        approval_bytes: verified.approval(),
+        symbols: &v3_syms,
+    })
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    fs::write(&out_p, &v3_bytes)
         .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
 
-    let npkg_blake3 = hex_encode(blake3::hash(&pkg_bytes).as_bytes());
-    let h = verified.header();
-    let out = FatPackOutput {
+    let out = PackV3Output {
         out_path: out_p.to_string_lossy().into_owned(),
-        npkg_blake3,
+        format: "npkg/v3",
+        magic: "NPKG\\x03\\x00\\x00\\x00",
+        version: 3,
+        proof_present: true,
+        npkg_blake3: hex_encode(&summary.npkg_blake3),
         package_name: verified.metadata().package_name.clone(),
+        elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa: true,
+        total_file_len: u64::try_from(v3_bytes.len()).unwrap_or(0),
+        exec_text_off: summary.exec_text_off,
+        exec_text_len: summary.exec_text_len,
+        proof_table_off: summary.proof_table_off,
+        proof_table_len: summary.proof_table_len,
+        proof_table_blake3: hex_encode(&summary.proof_table_blake3),
+        symbol_count: summary.symbol_count,
+        header_blake3: hex_encode(&summary.header_blake3),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+fn cmd_fat_pack_unpkg(args: &[String]) -> Result<(), String> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut embed_recipe_path: Option<PathBuf> = None;
+    let mut witness_path: Option<PathBuf> = None;
+    let mut compact_witness_path: Option<PathBuf> = None;
+    let mut approval_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => config_path = Some(PathBuf::from(next_arg(args, &mut i, "--config")?)),
+            "--embed-recipe" => {
+                embed_recipe_path = Some(PathBuf::from(next_arg(args, &mut i, "--embed-recipe")?))
+            }
+            "--witness" => witness_path = Some(PathBuf::from(next_arg(args, &mut i, "--witness")?)),
+            "--compact-witness" => {
+                compact_witness_path =
+                    Some(PathBuf::from(next_arg(args, &mut i, "--compact-witness")?))
+            }
+            "--approval" => {
+                approval_path = Some(PathBuf::from(next_arg(args, &mut i, "--approval")?))
+            }
+            "--out" | "--output" => {
+                let flag = args[i].as_str();
+                out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            other => return Err(format!("unknown argument to fat-pack-unpkg: {other}")),
+        }
+        i += 1;
+    }
+
+    if witness_path.is_some() && compact_witness_path.is_some() {
+        return Err(
+            "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                .to_string(),
+        );
+    }
+
+    let cfg_p = config_path.ok_or("fat-pack-unpkg requires --config <FAT_CONFIG.json>")?;
+    let out_p = out_path.ok_or("fat-pack-unpkg requires --output/--out <OUT.unpkg>")?;
+
+    if path_has_ext(&out_p, "npkg") {
+        return Err(format!(
+            "{E_NPKG_PROOF_REQUIRED}: refusing to emit unverified fat .unpkg container to `.npkg` path `{}`; pass `--out <file>.unpkg` for unverified containers or use `noble-pack fat-pack --nld1-dir <DIR>` for proved .npkg v3",
+            out_p.display()
+        ));
+    }
+    if !path_has_ext(&out_p, "unpkg") {
+        return Err(format!(
+            "{E_UNPKG_CORRUPT}: fat-pack-unpkg requires an `.unpkg` output extension, got `{}`",
+            out_p.display()
+        ));
+    }
+
+    let cfg_bytes =
+        fs::read(&cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
+    let cfg: FatPackConfig = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| format!("failed parsing fat-pack config {}: {e}", cfg_p.display()))?;
+    let cfg_dir = cfg_p.parent().unwrap_or_else(|| std::path::Path::new("."));
+
+    let mut loaded_artifacts: Vec<Vec<u8>> = Vec::with_capacity(cfg.slices.len());
+    for slice in &cfg.slices {
+        let art_path = if slice.artifact_path.is_absolute() {
+            slice.artifact_path.clone()
+        } else {
+            cfg_dir.join(&slice.artifact_path)
+        };
+        let bytes = fs::read(&art_path)
+            .map_err(|e| format!("failed reading slice artifact {}: {e}", art_path.display()))?;
+        loaded_artifacts.push(bytes);
+    }
+
+    let recipe_provenance = match embed_recipe_path {
+        Some(recipe_p) => {
+            let recipe_bytes = read_bounded_regular_file(
+                &recipe_p,
+                NPKG_MAX_RECIPE_PROVENANCE_BYTES,
+                "--embed-recipe",
+            )?;
+            Some(
+                validate_recipe_provenance_json_for_pack(&recipe_bytes)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        None => None,
+    };
+
+    let witness_vec = match (witness_path, compact_witness_path) {
+        (Some(p), None) => {
+            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
+        }
+        (None, Some(p)) => {
+            let bytes = read_bounded_regular_file(
+                &p,
+                NPKG_MAX_COMPACT_WITNESS_BYTES,
+                "--compact-witness",
+            )?;
+            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                    .to_string(),
+            );
+        }
+    };
+    let approval_vec = match approval_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+        None => None,
+    };
+
+    let slice_inputs: Vec<FatSliceInput<'_>> = cfg
+        .slices
+        .into_iter()
+        .zip(loaded_artifacts.iter())
+        .map(|(s, art)| FatSliceInput {
+            isa_profile: s.isa_profile,
+            spec_id: s.spec_id.unwrap_or_else(|| cfg.spec_id.clone()),
+            contract_id: s.contract_id.unwrap_or_else(|| cfg.contract_id.clone()),
+            abi_id: s.abi_id,
+            artifact_bytes: art.as_slice(),
+            stack_bound_bytes: s.stack_bound_bytes,
+            verification_tier: s.verification_tier,
+            symbols: s.symbols,
+        })
+        .collect();
+
+    let container = pack_fat_unpkg(FatPackInputs {
+        package_name: cfg.package_name,
+        git_commit: cfg.git_commit,
+        evidence_scope: cfg.evidence_scope,
+        semantic_admission: cfg.semantic_admission,
+        spec_id: cfg.spec_id,
+        contract_id: cfg.contract_id,
+        slices: slice_inputs,
+        recipe_provenance,
+        witness_bytes: witness_vec.as_deref(),
+        approval_bytes: approval_vec.as_deref(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    fs::write(&out_p, container.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let verified = container.integrity();
+    let h = verified.header();
+    let out = UnpkgPackOutput {
+        kind: "unpkg_unverified",
+        magic: "UNPK\\x01\\x00\\x00\\x00",
+        version: h.version,
+        admitted: container.admitted(),
+        proof_present: container.proof_present(),
+        evidence_depth: container.evidence_depth(),
+        out_path: out_p.to_string_lossy().into_owned(),
+        unpkg_blake3: container.blake3_hex(),
+        package_name: verified.metadata().package_name.clone(),
+        elf_kind: verified.elf_kind().as_str().to_string(),
         is_fat_multi_isa: verified.is_fat_multi_isa(),
         total_file_len: h.total_file_len,
         exec_text_off: h.exec_text_off,
@@ -816,10 +1521,12 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
             .map(|s| s.isa_profile().as_str().to_string())
             .collect(),
         symbol_count: verified.symbols().len(),
-        distribution_evidence: verified.evidence_depth(),
         declared_verification_tier: verified.declared_verification_tier().to_string(),
         spec_id: hex_encode(&h.spec_id),
         contract_id: hex_encode(&h.contract_id),
+        abi_id: hex_encode(&h.abi_id),
+        artifact_blake3: hex_encode(&h.artifact_blake3),
+        exec_text_blake3: hex_encode(&h.exec_text_blake3),
         header_blake3: hex_encode(&h.header_blake3),
     };
     let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
@@ -908,7 +1615,10 @@ fn main() -> ExitCode {
     let res = match cmd.as_str() {
         "pack" => cmd_pack(rest),
         "fat-pack" => cmd_fat_pack(rest),
+        "pack-unpkg" => cmd_pack_unpkg(rest),
+        "fat-pack-unpkg" => cmd_fat_pack_unpkg(rest),
         "inspect" => cmd_inspect(rest),
+        "inspect-unpkg" => cmd_inspect_unpkg(rest),
         "inspect-isa" => cmd_inspect_isa(rest),
         "sql-export" => cmd_sql_export(rest),
         "verify" => cmd_verify(rest),

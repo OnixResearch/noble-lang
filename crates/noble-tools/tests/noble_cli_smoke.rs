@@ -6,12 +6,18 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use noble_verify_core::npkg_core::{
-    NpkgCoreIsaProfile, NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
-    NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_FLAG_HAS_WITNESS,
-    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
-    NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_VERSION_V2,
+use noble_tools::workflow_cli::{
+    rewrap_as_unpkg_bytes, E_NPKG_PROOF_REQUIRED, E_UNPKG_NOT_NPKG, UNPKG_MAGIC,
+    UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
 };
+use noble_verify_core::npkg_core::{
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
+    NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA,
+    NPKG_FLAG_HAS_EXEC_TEXT, NPKG_FLAG_HAS_WITNESS, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
+    NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
+    NPKG_VERSION_V2,
+};
+use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::npkg_recipe::{
     NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry,
     MANTLE_CASTORE_ROOT_PREFIX,
@@ -217,11 +223,187 @@ fn noble_schemas_json_validates_all_six_frozen_golden_fixtures() {
     }
 }
 
+fn build_minimal_valid_nld1(dir: &std::path::Path) -> Vec<u8> {
+    const BASE_NDJSON: &str = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseTrue\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"BaseId\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":3,\"type\":0}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":3,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n",
+        "{\"ie\":7,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":2,\"type\":7,\"value\":6}}\n"
+    );
+    let full_ndjson = format!(
+        "{}\
+{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"DeltaSpecThm\"}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":5,\"type\":7,\"value\":6}}}}\n",
+        BASE_NDJSON
+    );
+    let base_p = dir.join("smoke_base.ndjson");
+    let full_p = dir.join("smoke_full.ndjson");
+    let out_p = dir.join("smoke.nld1");
+    fs::write(&base_p, BASE_NDJSON).expect("write smoke base");
+    fs::write(&full_p, full_ndjson).expect("write smoke full");
+    let enc = Command::new(noble_bin())
+        .args(["delta", "encode", "--base"])
+        .arg(&base_p)
+        .args(["--full"])
+        .arg(&full_p)
+        .args(["--out"])
+        .arg(&out_p)
+        .output()
+        .expect("encode smoke nld1");
+    assert!(
+        enc.status.success(),
+        "delta encode failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    fs::read(&out_p).expect("read smoke nld1")
+}
+
 #[test]
 fn noble_inspect_npkg_handles_v1_v2_and_rejects_tampered_bytes_fail_closed() {
     let dir = fresh_temp_dir("inspect-npkg");
+    let nld1 = build_minimal_valid_nld1(&dir);
 
-    // 1. Valid synthetic v1 single-ISA npkg
+    // 1. Valid synthetic v3 single-ISA npkg (with embedded NPTB + NLD1)
+    let spec_v3 = *blake3::hash(b"cli-smoke-spec-v3").as_bytes();
+    let v3_single_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: spec_v3,
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: br#"{"schema":"npkg-metadata/v1"}"#,
+        exec_text_bytes: &[0x90, 0x90, 0x90, 0xc3],
+        payload_bytes: b"non-elf-smoke-v3-payload",
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[NpkgV3BuildSymbol {
+            name: "noble_smoke_k",
+            exec_offset: 0,
+            size_bytes: 4,
+            stack_bound_bytes: 16,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id: spec_v3,
+            target_root: "Noble.Smoke.k",
+            nld1_bytes: &nld1,
+        }],
+    })
+    .expect("build v3 single npkg");
+    let v3_path = dir.join("valid_v3.npkg");
+    fs::write(&v3_path, &v3_single_bytes).expect("write v3 npkg");
+
+    let out_v3 = Command::new(noble_bin())
+        .args(["inspect-npkg", "--npkg"])
+        .arg(&v3_path)
+        .arg("--json")
+        .output()
+        .expect("inspect v3");
+    assert!(
+        out_v3.status.success(),
+        "inspect-npkg v3 failed: {}",
+        String::from_utf8_lossy(&out_v3.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&out_v3.stdout).expect("v3 inspect JSON");
+    assert_eq!(j1["format"], "single_isa_v3");
+    assert_eq!(j1["version"], 3);
+    assert_eq!(j1["proof_present"], true);
+    assert_eq!(j1["proof_table_entries"], 1);
+    assert_eq!(j1["admission_status"], "inspected_unauthenticated");
+    assert_eq!(j1["authenticated"], false);
+    assert_eq!(j1["admitted"], false);
+    assert_eq!(j1["symbols"][0]["name"], "noble_smoke_k");
+
+    // 2. Valid synthetic v3 fat multi-ISA npkg
+    let spec_v3_fat = *blake3::hash(b"cli-smoke-spec-v3-fat").as_bytes();
+    let nfat = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Avx512Vl, b"x86-slice-payload"),
+        (NpkgCoreIsaProfile::Aarch64Neon, b"arm-slice-payload"),
+    ]);
+    let mut exec_v3_fat = vec![0u8; 4096 + 8];
+    exec_v3_fat[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);
+    exec_v3_fat[4096..4104].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
+    let v3_fat_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::FatMultiIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: spec_v3_fat,
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: br#"{"schema":"npkg-fat-metadata/v1"}"#,
+        exec_text_bytes: &exec_v3_fat,
+        payload_bytes: &nfat,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &[
+            NpkgV3BuildSymbol {
+                name: "noble_b3",
+                exec_offset: 0,
+                size_bytes: 4,
+                stack_bound_bytes: 8,
+                isa_profile: NpkgCoreIsaProfile::X86_64Avx512Vl,
+                spec_id: spec_v3_fat,
+                target_root: "Noble.B3.x86",
+                nld1_bytes: &nld1,
+            },
+            NpkgV3BuildSymbol {
+                name: "noble_b3",
+                exec_offset: 4096,
+                size_bytes: 8,
+                stack_bound_bytes: 8,
+                isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
+                spec_id: spec_v3_fat,
+                target_root: "Noble.B3.arm",
+                nld1_bytes: &nld1,
+            },
+        ],
+    })
+    .expect("build v3 fat npkg");
+    let v3_fat_path = dir.join("valid_v3_fat.npkg");
+    fs::write(&v3_fat_path, &v3_fat_bytes).expect("write v3 fat npkg");
+
+    let out_v3_fat = Command::new(noble_bin())
+        .args(["inspect-npkg", "--npkg"])
+        .arg(&v3_fat_path)
+        .arg("--json")
+        .output()
+        .expect("inspect v3 fat");
+    assert!(
+        out_v3_fat.status.success(),
+        "inspect-npkg v3 fat failed: {}",
+        String::from_utf8_lossy(&out_v3_fat.stderr)
+    );
+    let j2: Value = serde_json::from_slice(&out_v3_fat.stdout).expect("v3 fat inspect JSON");
+    assert_eq!(j2["format"], "fat_multi_isa_v3");
+    assert_eq!(j2["version"], 3);
+    assert_eq!(j2["proof_present"], true);
+    assert_eq!(j2["proof_table_entries"], 2);
+    assert_eq!(j2["is_fat_multi_isa"], true);
+    assert_eq!(j2["fat_slices"].as_array().expect("slices").len(), 2);
+
+    // 3. Tampered exec_text byte in v3 -> fail-closed non-zero exit
+    let mut tampered = v3_single_bytes.clone();
+    let exec_off = j1["sections"]["exec_text"]["offset"].as_u64().expect("off") as usize;
+    tampered[exec_off] ^= 0x01;
+    let tampered_path = dir.join("tampered.npkg");
+    fs::write(&tampered_path, &tampered).expect("write tampered");
+
+    let out_bad = Command::new(noble_bin())
+        .args(["inspect-npkg", "--npkg"])
+        .arg(&tampered_path)
+        .output()
+        .expect("inspect tampered");
+    assert!(!out_bad.status.success(), "tampered npkg v3 must fail closed");
+
+    // 4. Legacy unproved v1/v2 `.npkg` MUST fail closed in `inspect-npkg` with E_NPKG_PROOF_REQUIRED!
     let spec_v1 = *blake3::hash(b"cli-smoke-spec-v1").as_bytes();
     let sym_v1 = make_symtab_entry("noble_smoke_k", 0, 4, 16, "x86_64-baseline");
     let v1_bytes = build_npkg_fixture(
@@ -235,88 +417,57 @@ fn noble_inspect_npkg_handles_v1_v2_and_rejects_tampered_bytes_fail_closed() {
         &[0x90, 0x90, 0x90, 0xc3],
         b"\x7fELF-smoke-v1-payload",
     );
-    let v1_path = dir.join("valid_v1.npkg");
-    fs::write(&v1_path, &v1_bytes).expect("write v1 npkg");
-
-    let out_v1 = Command::new(noble_bin())
+    let v1_path = dir.join("legacy_v1.npkg");
+    fs::write(&v1_path, &v1_bytes).expect("write legacy v1");
+    let out_legacy = Command::new(noble_bin())
         .args(["inspect-npkg", "--npkg"])
         .arg(&v1_path)
+        .output()
+        .expect("inspect legacy v1");
+    assert!(!out_legacy.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_legacy.stderr).contains(E_NPKG_PROOF_REQUIRED),
+        "legacy v1 must fail with {E_NPKG_PROOF_REQUIRED}"
+    );
+
+    // 5. `.unpkg` renamed to `.npkg` MUST fail closed in `inspect-npkg` with E_UNPKG_NOT_NPKG,
+    //    and MUST pass `inspect-unpkg` with `kind: "unpkg_unverified", proof_present: false, admitted: false`!
+    let (unpkg_bytes, _) = rewrap_as_unpkg_bytes(&v1_bytes).expect("rewrap as unpkg");
+    assert_eq!(&unpkg_bytes[0..8], &UNPKG_MAGIC);
+    let unpkg_path = dir.join("demo.unpkg");
+    let forged_npkg_path = dir.join("forged.npkg");
+    fs::write(&unpkg_path, &unpkg_bytes).expect("write unpkg");
+    fs::write(&forged_npkg_path, &unpkg_bytes).expect("write forged npkg");
+
+    let out_forged = Command::new(noble_bin())
+        .args(["inspect-npkg", "--npkg"])
+        .arg(&forged_npkg_path)
+        .output()
+        .expect("inspect forged npkg");
+    assert!(!out_forged.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_forged.stderr).contains(E_UNPKG_NOT_NPKG),
+        "forged .unpkg must fail with {E_UNPKG_NOT_NPKG}"
+    );
+
+    let out_unpkg = Command::new(noble_bin())
+        .args(["inspect-unpkg", "--unpkg"])
+        .arg(&unpkg_path)
         .arg("--json")
         .output()
-        .expect("inspect v1");
+        .expect("inspect-unpkg");
     assert!(
-        out_v1.status.success(),
-        "inspect-npkg v1 failed: {}",
-        String::from_utf8_lossy(&out_v1.stderr)
+        out_unpkg.status.success(),
+        "inspect-unpkg failed: {}",
+        String::from_utf8_lossy(&out_unpkg.stderr)
     );
-    let j1: Value = serde_json::from_slice(&out_v1.stdout).expect("v1 inspect JSON");
-    assert_eq!(j1["format"], "single_isa_v1");
-    assert_eq!(j1["version"], 1);
-    assert_eq!(j1["admission_status"], "inspected_unauthenticated");
-    assert_eq!(j1["authenticated"], false);
-    assert_eq!(j1["admitted"], false);
-    assert_eq!(j1["symbols"][0]["name"], "noble_smoke_k");
-
-    // 2. Valid synthetic v2 fat multi-ISA npkg
-    let spec_v2 = *blake3::hash(b"cli-smoke-spec-v2").as_bytes();
-    let nfat = build_nfat_payload(&[
-        (NpkgCoreIsaProfile::X86_64Avx512Vl, b"x86-slice-payload"),
-        (NpkgCoreIsaProfile::Aarch64Neon, b"arm-slice-payload"),
-    ]);
-    let mut exec_v2 = vec![0u8; 4096 + 8];
-    exec_v2[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);
-    exec_v2[4096..4104].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
-    let mut symtab_v2 = Vec::new();
-    symtab_v2.extend_from_slice(&make_symtab_entry("noble_b3", 0, 4, 8, "x86_64-avx512vl"));
-    symtab_v2.extend_from_slice(&make_symtab_entry("noble_b3", 4096, 8, 8, "aarch64-neon"));
-    let v2_bytes = build_npkg_fixture(
-        NPKG_MAGIC_V2,
-        NPKG_VERSION_V2,
-        NPKG_FLAG_FAT_MULTI_ISA,
-        spec_v2,
-        &symtab_v2,
-        2,
-        br#"{"schema":"npkg-fat-metadata/v1"}"#,
-        &exec_v2,
-        &nfat,
-    );
-    let v2_path = dir.join("valid_v2.npkg");
-    fs::write(&v2_path, &v2_bytes).expect("write v2 npkg");
-
-    let out_v2 = Command::new(noble_bin())
-        .args(["inspect-npkg", "--npkg"])
-        .arg(&v2_path)
-        .arg("--json")
-        .output()
-        .expect("inspect v2");
-    assert!(
-        out_v2.status.success(),
-        "inspect-npkg v2 failed: {}",
-        String::from_utf8_lossy(&out_v2.stderr)
-    );
-    let j2: Value = serde_json::from_slice(&out_v2.stdout).expect("v2 inspect JSON");
-    assert_eq!(j2["format"], "fat_multi_isa_v2");
-    assert_eq!(j2["version"], 2);
-    assert_eq!(j2["is_fat_multi_isa"], true);
-    assert_eq!(j2["fat_slices"].as_array().expect("slices").len(), 2);
-
-    // 3. Tampered exec_text byte -> fail-closed non-zero exit
-    let mut tampered = v1_bytes.clone();
-    let exec_off = j1["sections"]["exec_text"]["offset"].as_u64().expect("off") as usize;
-    tampered[exec_off] ^= 0x01;
-    let tampered_path = dir.join("tampered.npkg");
-    fs::write(&tampered_path, &tampered).expect("write tampered");
-
-    let out_bad = Command::new(noble_bin())
-        .args(["inspect-npkg", "--npkg"])
-        .arg(&tampered_path)
-        .output()
-        .expect("inspect tampered");
-    assert!(!out_bad.status.success(), "tampered npkg must fail closed");
-    let stderr = String::from_utf8_lossy(&out_bad.stderr);
-    assert!(
-        stderr.contains("E_NPKG_CORE_SECTION_HASH_MISMATCH"),
-        "expected section hash mismatch, got: {stderr}"
+    let ju: Value = serde_json::from_slice(&out_unpkg.stdout).expect("parse inspect-unpkg json");
+    assert_eq!(ju["kind"], "unpkg_unverified");
+    assert_eq!(ju["proof_present"], false);
+    assert_eq!(ju["admitted"], false);
+    assert_eq!(
+        ju["evidence_depth"],
+        UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE
     );
 
     let _ = fs::remove_dir_all(&dir);

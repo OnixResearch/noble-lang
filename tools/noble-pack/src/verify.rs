@@ -196,6 +196,12 @@ fn span_coverage_report(verified: &VerifiedNpkg) -> SpanCoverageReport {
 }
 
 pub fn verify_npkg_bytes(bytes: &[u8], opts: &VerifyOptions) -> Result<VerifyReport, String> {
+    if crate::unpkg::is_unpkg_magic(bytes) {
+        return Err(format!(
+            "{}: input has unverified .unpkg magic UNPK\\x01\\x00\\x00\\x00; refusing to verify .unpkg as .npkg (use inspect-unpkg for .unpkg)",
+            crate::unpkg::E_UNPKG_NOT_NPKG
+        ));
+    }
     if opts.auth_only {
         if opts.symbol_receipts_path.is_some() {
             return Err(

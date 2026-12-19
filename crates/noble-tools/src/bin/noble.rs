@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+use noble_tools::workflow_cli::{
+    is_unpkg_magic, verify_unpkg_structural_bytes, E_NPKG_PROOF_REQUIRED, E_UNPKG_NOT_NPKG,
+    UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+};
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export, encode_delta_from_dag, BinaryDeltaHeader, MAX_DELTA_WIRE_BYTES,
     NLD1_SCHEMA_ID,
@@ -152,8 +157,12 @@ fn print_usage() {
            schemas [--json]\n\
                Print the frozen wire/container schema table and validate embedded golden fixtures fail-closed.\n\
            inspect-npkg --npkg <PATH> [--json]\n\
-               Read-only structural inspection of an .npkg v1/v2 container via noble-verify-core\n\
-               (inspection is NOT authentication or execution admission).\n\
+               Read-only structural inspection of a proof-carrying .npkg v3 container via noble-verify-core\n\
+               (rejects .unpkg with E_UNPKG_NOT_NPKG and unproved legacy .npkg with E_NPKG_PROOF_REQUIRED;\n\
+               inspection is NOT authentication or execution admission).\n\
+           inspect-unpkg --unpkg <PATH> [--json]\n\
+               Read-only structural BLAKE3 integrity inspection of an unverified .unpkg container\n\
+               (`UNPK\\x01\\x00\\x00\\x00`; always reports kind=unpkg_unverified, proof_present=false, admitted=false).\n\
            verify-manifest --manifest <PATH> [--json]\n\
                Validate a strict-JSON noble-pinned-spec-manifest/v2 file (rejects v1 spec-only pins).\n\
            check <FILE.nssa> [--json]\n\
@@ -172,16 +181,17 @@ fn print_usage() {
                them via the embedded #![no_std] CIC kernel (execution_admitted=false).\n\
            view <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
                Strictly read-only, untrusted human syntax projection over canonical .nssa.\n\
-           inspect <PATH(.nssa | .npkg | .nsto | dossier.json | .noble-cache)> [--json]\n\
+           inspect <PATH(.nssa | .npkg | .unpkg | .nsto | dossier.json | .noble-cache)> [--json]\n\
                Read-only 4-layer identity and container/cache inspection (admitted=false).\n\
            run <ARTIFACT.npkg> [args...]\n\
-               Fail-closed spec_verified admission and zero-unsafe W^X RX sealing.\n\
+               Fail-closed spec_verified admission and zero-unsafe W^X RX sealing (refuses .unpkg with E_UNPKG_EXECUTION_FORBIDDEN).\n\
          \n\
          Unified workflow & sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
            build [args...]          -> unified 4-layer cached build (or noble-lower passthrough)\n\
            verify [pcc] [args...]   -> fail-closed spec_verified verifier (or noble-witness-check/noble-pcc)\n\
            prove [args...]          -> ergonomic alias to noble-pcc (or noble-witness-check for witness subcommands)\n\
-           pack [args...]           -> unified .npkg/.nsto packager (or noble-pack passthrough)\n\
+           pack [args...]           -> unified .npkg v3 (proof-required) / .nsto packager (or noble-pack passthrough)\n\
+           pack-unpkg [args...]     -> emit unverified .unpkg container (`UNPK\\x01\\x00\\x00\\x00`, admitted=false)\n\
            publish [args...]        -> ergonomic alias to noble-iroh-store [args...]\n\
            store [args...]          -> noble-iroh-store [args...]\n\
            tcb-footprint [args...]  -> noble-ci-gates tcb-footprint-report [args...]\n\
@@ -256,6 +266,11 @@ fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> 
     )
 }
 
+fn should_passthrough_pack_unpkg(rest: &[String]) -> bool {
+    rest.iter()
+        .any(|arg| matches!(arg.as_str(), "--elf" | "--input" | "--metadata" | "--config"))
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     match run_main(&raw_args) {
@@ -321,6 +336,10 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             cmd_inspect_npkg(rest)?;
             Ok(0)
         }
+        "inspect-unpkg" => {
+            cmd_inspect_unpkg(rest)?;
+            Ok(0)
+        }
         "verify-manifest" => {
             cmd_verify_manifest(rest)?;
             Ok(0)
@@ -377,6 +396,20 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
                 cmd_dispatch(SiblingBinary::NoblePack, &[], explicit_bin_dir.as_deref(), rest)
             } else {
                 noble_tools::workflow_cli::cmd_workflow_pack(rest, explicit_bin_dir.as_deref())
+                    .map_err(map_workflow_err)?;
+                Ok(0)
+            }
+        }
+        "pack-unpkg" => {
+            if should_passthrough_pack_unpkg(rest) {
+                let prefix = if rest.iter().any(|a| a == "--config") {
+                    &["fat-pack-unpkg"][..]
+                } else {
+                    &["pack-unpkg"][..]
+                };
+                cmd_dispatch(SiblingBinary::NoblePack, prefix, explicit_bin_dir.as_deref(), rest)
+            } else {
+                noble_tools::workflow_cli::cmd_workflow_pack_unpkg(rest, explicit_bin_dir.as_deref())
                     .map_err(map_workflow_err)?;
                 Ok(0)
             }
@@ -1501,19 +1534,40 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
     })?;
 
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "npkg container")?;
-    let view = verify_npkg_structural_bytes(&bytes)
-        .map_err(|e| CliError::fail(e.code, format!("npkg structural verification failed: {e}")))?;
+    if is_unpkg_magic(&bytes) {
+        return Err(CliError::fail(
+            E_UNPKG_NOT_NPKG,
+            format!(
+                "`{}` carries unverified .unpkg magic (`UNPK\\x01\\x00\\x00\\x00`), not .npkg; use `noble inspect-unpkg --unpkg {}`",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
+    if bytes.len() >= 8
+        && (bytes[0..8] == NPKG_MAGIC || bytes[0..8] == NPKG_MAGIC_V2)
+    {
+        return Err(CliError::fail(
+            E_NPKG_PROOF_REQUIRED,
+            format!(
+                "`{}` is an unproved legacy .npkg v1/v2 container lacking mandatory v3 `NPTB`+`NLD1` embedded proofs; repackage as .npkg v3 via `noble pack --in <ARTIFACT> --nld1-dir <DIR> --out <OUT.npkg>` or inspect unverified containers as `.unpkg`",
+                path.display()
+            ),
+        ));
+    }
+    let view = verify_npkg_v3_structural_bytes(&bytes)
+        .map_err(|e| CliError::fail(e.code, format!("npkg v3 structural verification failed: {e}")))?;
 
-    let format_str = match view.format() {
-        NpkgContainerFormat::SingleIsaV1 => "single_isa_v1",
-        NpkgContainerFormat::FatMultiIsaV1 => "fat_multi_isa_v1",
-        NpkgContainerFormat::FatMultiIsaV2 => "fat_multi_isa_v2",
+    let format_str = if view.is_fat_multi_isa() {
+        "fat_multi_isa_v3"
+    } else {
+        "single_isa_v3"
     };
     let elf_kind_str = match view.elf_kind() {
         NpkgElfKind::Exec => "ET_EXEC",
         NpkgElfKind::Dyn => "ET_DYN",
     };
-    const HONEST_NOTICE: &str = "Structural inspection ONLY — inspection is NOT authentication or execution admission. Run `noble verify verify-npkg --npkg <PATH> --pinned-spec-manifest <PINS>` or `--pubkey-json <PUBKEY>` before execution.";
+    const HONEST_NOTICE: &str = "Structural inspection ONLY — inspection is NOT authentication, replay, or execution admission. Run `noble verify` / `noble run` with a base checkpoint to replay embedded NLD1 proofs before execution.";
 
     let symbols_json: Vec<Value> = view
         .symbols()
@@ -1541,6 +1595,11 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             })
         })
         .collect();
+    let symtab_blake3_hex = encode_hex(blake3::hash(view.symtab_slice()).as_bytes());
+    let metadata_blake3_hex = encode_hex(blake3::hash(view.metadata_slice()).as_bytes());
+    let payload_blake3_hex = encode_hex(blake3::hash(view.payload_slice()).as_bytes());
+    let witness_blake3_hex = encode_hex(blake3::hash(view.witness_slice()).as_bytes());
+    let approval_blake3_hex = encode_hex(blake3::hash(view.approval_slice()).as_bytes());
 
     match format {
         OutputFormat::Json => {
@@ -1548,9 +1607,194 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
                 "admission_status": "inspected_unauthenticated",
                 "authenticated": false,
                 "admitted": false,
+                "proof_present": true,
+                "proof_table_entries": view.proof_entries().len(),
                 "notice": HONEST_NOTICE,
                 "format": format_str,
                 "version": view.version(),
+                "elf_kind": elf_kind_str,
+                "flags": view.flags(),
+                "is_fat_multi_isa": view.is_fat_multi_isa(),
+                "total_file_len": view.total_file_len(),
+                "identities": {
+                    "spec_id": encode_hex(view.spec_id()),
+                    "contract_id": encode_hex(view.contract_id()),
+                    "abi_id": encode_hex(view.abi_id()),
+                    "artifact_blake3": encode_hex(view.artifact_blake3()),
+                    "header_blake3": encode_hex(view.header_blake3()),
+                },
+                "sections": {
+                    "symtab": {
+                        "count": view.symbols().len(),
+                        "blake3": symtab_blake3_hex,
+                    },
+                    "metadata": {
+                        "len": view.metadata_slice().len(),
+                        "blake3": metadata_blake3_hex,
+                    },
+                    "exec_text": {
+                        "offset": view.exec_text_off(),
+                        "len": view.exec_text_len(),
+                        "blake3": encode_hex(view.exec_text_blake3()),
+                    },
+                    "payload": {
+                        "offset": view.payload_off(),
+                        "len": view.payload_len(),
+                        "blake3": payload_blake3_hex,
+                    },
+                    "witness": {
+                        "len": view.witness_slice().len(),
+                        "blake3": witness_blake3_hex,
+                    },
+                    "approval": {
+                        "len": view.approval_slice().len(),
+                        "blake3": approval_blake3_hex,
+                    },
+                    "proof_table": {
+                        "offset": view.proof_table_off(),
+                        "len": view.proof_table_len(),
+                        "entries": view.proof_entries().len(),
+                        "blake3": encode_hex(view.proof_table_blake3()),
+                    },
+                },
+                "symbols": symbols_json,
+                "fat_slices": fat_slices_json,
+            });
+            let rendered = serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!("NPKG v3 Structural Inspection ({})", path.display());
+            println!("  NOTICE         : {HONEST_NOTICE}");
+            println!("  format         : {format_str} (version={}, elf_kind={elf_kind_str}, flags=0x{:08x})", view.version(), view.flags());
+            println!("  proof_present  : true ({} embedded NLD1 entries, blake3={})", view.proof_entries().len(), encode_hex(view.proof_table_blake3()));
+            println!("  total_file_len : {} B", view.total_file_len());
+            println!("  spec_id        : {}", encode_hex(view.spec_id()));
+            println!("  contract_id    : {}", encode_hex(view.contract_id()));
+            println!("  abi_id         : {}", encode_hex(view.abi_id()));
+            println!("  artifact_b3    : {}", encode_hex(view.artifact_blake3()));
+            println!("  header_b3      : {}", encode_hex(view.header_blake3()));
+            println!("  exec_text      : off={} len={} B blake3={}", view.exec_text_off(), view.exec_text_len(), encode_hex(view.exec_text_blake3()));
+            println!("  payload        : off={} len={} B blake3={}", view.payload_off(), view.payload_len(), payload_blake3_hex);
+            println!("  symbols ({}):", view.symbols().len());
+            for s in view.symbols() {
+                println!(
+                    "    - {} @ exec_offset={} size={} B stack={} B isa={}",
+                    s.name(),
+                    s.exec_offset(),
+                    s.size_bytes(),
+                    s.stack_bound_bytes(),
+                    s.isa()
+                );
+            }
+            if !view.fat_slices().is_empty() {
+                println!("  fat_slices ({}):", view.fat_slices().len());
+                for sl in view.fat_slices() {
+                    println!(
+                        "    - {} (id={}) off={} len={} B blake3={}",
+                        sl.isa_profile().as_str(),
+                        sl.isa_profile().wire_id(),
+                        sl.payload_offset(),
+                        sl.payload_size_bytes(),
+                        encode_hex(sl.artifact_blake3())
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
+    let mut unpkg_path: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--unpkg" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--unpkg requires a file path"))?;
+                unpkg_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--unpkg=") {
+                    if val.is_empty() {
+                        return Err(CliError::usage("--unpkg= requires a non-empty file path"));
+                    }
+                    unpkg_path = Some(PathBuf::from(val));
+                    i += 1;
+                } else if !other.starts_with('-') && unpkg_path.is_none() {
+                    unpkg_path = Some(PathBuf::from(other));
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble inspect-unpkg`"
+                    )));
+                }
+            }
+        }
+    }
+    let path = unpkg_path.ok_or_else(|| {
+        CliError::usage("usage: noble inspect-unpkg --unpkg <PATH> [--json]")
+    })?;
+
+    let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "unpkg container")?;
+    let view = verify_unpkg_structural_bytes(&bytes).map_err(map_workflow_err)?;
+
+    let elf_kind_str = match view.elf_kind() {
+        NpkgElfKind::Exec => "ET_EXEC",
+        NpkgElfKind::Dyn => "ET_DYN",
+    };
+    const UNPKG_NOTICE: &str = "UNVERIFIED .unpkg structural BLAKE3 integrity inspection ONLY — carries zero proofs, admitted=false, and is NEVER executed by `noble run`.";
+
+    let symbols_json: Vec<Value> = view
+        .symbols()
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "exec_offset": s.exec_offset,
+                "size_bytes": s.size_bytes,
+                "stack_bound_bytes": s.stack_bound_bytes,
+                "isa": s.isa,
+            })
+        })
+        .collect();
+    let fat_slices_json: Vec<Value> = view
+        .fat_slices()
+        .iter()
+        .map(|sl| {
+            json!({
+                "isa_profile": sl.isa_profile.as_str(),
+                "wire_id": sl.isa_profile.wire_id(),
+                "payload_offset": sl.payload_offset,
+                "payload_size_bytes": sl.payload_size_bytes,
+                "artifact_blake3": encode_hex(&sl.artifact_blake3),
+            })
+        })
+        .collect();
+
+    match format {
+        OutputFormat::Json => {
+            let out = json!({
+                "ok": true,
+                "kind": "unpkg_unverified",
+                "magic": "UNPK\\x01\\x00\\x00\\x00",
+                "version": view.version(),
+                "proof_present": view.proof_present(),
+                "admitted": view.admitted(),
+                "authenticated": false,
+                "execution_admitted": false,
+                "evidence_depth": UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+                "container_integrity_verified": true,
+                "notice": UNPKG_NOTICE,
                 "elf_kind": elf_kind_str,
                 "flags": view.flags(),
                 "is_fat_multi_isa": view.is_fat_multi_isa(),
@@ -1602,40 +1846,21 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             println!("{rendered}");
         }
         OutputFormat::Text => {
-            println!("NPKG Structural Inspection ({})", path.display());
-            println!("  NOTICE         : {HONEST_NOTICE}");
-            println!("  format         : {format_str} (version={}, elf_kind={elf_kind_str}, flags=0x{:08x})", view.version(), view.flags());
+            println!("UNPKG Structural Integrity Inspection ({})", path.display());
+            println!("  NOTICE         : {UNPKG_NOTICE}");
+            println!("  kind           : unpkg_unverified");
+            println!("  proof_present  : false");
+            println!("  admitted       : false");
+            println!("  evidence_depth : {UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE}");
+            println!("  version        : {} (elf_kind={elf_kind_str}, fat={})", view.version(), view.is_fat_multi_isa());
             println!("  total_file_len : {} B", view.total_file_len());
-            println!("  spec_id        : {}", encode_hex(view.spec_id()));
-            println!("  contract_id    : {}", encode_hex(view.contract_id()));
-            println!("  abi_id         : {}", encode_hex(view.abi_id()));
-            println!("  artifact_b3    : {}", encode_hex(view.artifact_blake3()));
             println!("  header_b3      : {}", encode_hex(view.header_blake3()));
-            println!("  exec_text      : off={} len={} B blake3={}", view.exec_text_off(), view.exec_text_len(), encode_hex(view.exec_text_blake3()));
-            println!("  payload        : off={} len={} B blake3={}", view.payload_off(), view.payload_len(), encode_hex(view.payload_blake3()));
             println!("  symbols ({}):", view.symbols().len());
             for s in view.symbols() {
                 println!(
                     "    - {} @ exec_offset={} size={} B stack={} B isa={}",
-                    s.name(),
-                    s.exec_offset(),
-                    s.size_bytes(),
-                    s.stack_bound_bytes(),
-                    s.isa()
+                    s.name, s.exec_offset, s.size_bytes, s.stack_bound_bytes, s.isa
                 );
-            }
-            if !view.fat_slices().is_empty() {
-                println!("  fat_slices ({}):", view.fat_slices().len());
-                for sl in view.fat_slices() {
-                    println!(
-                        "    - {} (id={}) off={} len={} B blake3={}",
-                        sl.isa_profile().as_str(),
-                        sl.isa_profile().wire_id(),
-                        sl.payload_offset(),
-                        sl.payload_size_bytes(),
-                        encode_hex(sl.artifact_blake3())
-                    );
-                }
             }
         }
     }
@@ -2629,6 +2854,12 @@ fn open_verified_npkg_view<'a>(
     raw_npkg: &'a [u8],
     label: &str,
 ) -> Result<NpkgContainerView<'a>, CliError> {
+    if is_unpkg_magic(raw_npkg) {
+        return Err(CliError::fail(
+            E_UNPKG_NOT_NPKG,
+            format!("{label} carries unverified .unpkg magic (`UNPK\\x01\\x00\\x00\\x00`), not .npkg"),
+        ));
+    }
     let structural = verify_npkg_structural_bytes(raw_npkg)
         .map_err(|e| CliError::fail(e.code, format!("{label} structural verification failed: {e}")))?;
     verify_npkg_container_bytes(
