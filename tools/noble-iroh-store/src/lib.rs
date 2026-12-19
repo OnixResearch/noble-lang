@@ -23,6 +23,7 @@ pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod microvm_teleport;
 pub mod spec_resolver;
+pub mod sqlite_npkg_index;
 pub mod store_bridge;
 pub mod subtype_edge_store;
 pub mod superopt_market;

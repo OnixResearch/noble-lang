@@ -16,6 +16,7 @@ blake3 = "1.8.9"
 hex = "0.4.3"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+noble-sqlite = { path = "../noble-sqlite" }
 noble-store-core = { path = "../../crates/noble-store-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 serde = { version = "1.0.228", features = ["derive"] }
