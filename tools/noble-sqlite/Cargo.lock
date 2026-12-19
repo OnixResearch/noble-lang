@@ -80,12 +80,121 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "noble-sqlite"
+name = "noble-isa-lap"
+version = "0.1.0"
+dependencies = [
+ "noble-ssa",
+]
+
+[[package]]
+name = "noble-lower"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-isa-lap",
+ "noble-pcc",
+ "noble-pcc-core",
+ "noble-pcc-elf-core",
+ "noble-research",
+ "noble-ssa",
+ "noble-verify-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "noble-pack"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-pcc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-core",
+ "noble-pcc-elf-core",
+ "noble-ssa-ast",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-pcc-core"
+version = "0.1.0"
+dependencies = [
+ "noble-pcc-elf-core",
+]
+
+[[package]]
+name = "noble-pcc-elf-core"
+version = "0.1.0"
+
+[[package]]
+name = "noble-research"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-ssa",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-sqlite"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "noble-lower",
+ "noble-pack",
+ "noble-sqlite-kernels",
+ "noble-ssa",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-sqlite-kernels"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-lower",
+ "noble-ssa",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-ssa"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-ssa-ast",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "noble-ssa-ast"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-elf-core",
+]
+
+[[package]]
+name = "noble-verify-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-elf-core",
 ]
 
 [[package]]

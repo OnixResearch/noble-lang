@@ -103,6 +103,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-pack"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
@@ -138,9 +148,14 @@ dependencies = [
 
 [[package]]
 name = "noble-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
+ "noble-lower",
+ "noble-pack",
+ "noble-sqlite-kernels",
+ "noble-ssa",
+ "noble-verify-core",
  "serde",
  "serde_json",
 ]

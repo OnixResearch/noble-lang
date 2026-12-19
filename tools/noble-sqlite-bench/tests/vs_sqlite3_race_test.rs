@@ -2,10 +2,11 @@
 //! Integration & fail-closed negative-control test suite for `noble-sqlite-bench`.
 
 use noble_sqlite_bench::{
-    compute_receipt_digest, emit_and_verify_kernels, format_race_table, host_has_avx512f,
-    probe_toolchain, run_c_runner_with_kernel_files, run_head_to_head_race,
-    verify_kernel_bytes_digest, verify_race_outputs, BenchConfig, GroupByRow, RaceReceipt,
-    RawOutputsBundle, LEAN_PROOF_MODULE_PATH, RACE_RECEIPT_SCHEMA,
+    build_and_verify_sqlite_npkg, compute_receipt_digest, emit_and_verify_kernels,
+    format_race_table, host_has_avx512f, probe_toolchain, run_c_runner_with_all_symbols,
+    run_c_runner_with_kernel_files, run_head_to_head_race, verify_kernel_bytes_digest,
+    verify_race_outputs, BenchConfig, RaceReceipt, RawOutputsBundle, LEAN_PROOF_MODULE_PATH,
+    RACE_RECEIPT_SCHEMA,
 };
 use noble_sqlite_kernels::{
     SQL_BTREE_BSEARCH_X86_BLAKE3, SQL_BTREE_BSEARCH_X86_LEN, SQL_FILTER_SUM_AVX512_BLAKE3,
@@ -27,7 +28,7 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     // Print the human-readable comparison table for audit / `--nocapture` visibility.
     let table = format_race_table(receipt);
     println!("{table}");
-    assert!(table.contains("NobleSQLite vs Clang -O3 -march=native vs Official libsqlite3"));
+    assert!(table.contains("NobleSQLite (.nssa .npkg) vs Clang -O3 -march=native vs Official libsqlite3"));
     assert!(table.contains("Honest Scope Disclosure"));
 
     // Verify receipt metadata & schema.
@@ -100,31 +101,40 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     assert_eq!(receipt.bench4_wal_checksum.total_bytes, 4_096_000);
     assert!(receipt.bench4_wal_checksum.noble_wal_ms > 0.0);
 
-    assert!(receipt.bench5_full_sql_engine.bit_exact_equal);
-    assert_eq!(receipt.bench5_full_sql_engine.rows, 5_000);
-    assert_eq!(receipt.bench5_full_sql_engine.point_lookups, 500);
-    assert_eq!(receipt.bench5_full_sql_engine.point_found_count, 500);
-    assert_eq!(receipt.bench5_full_sql_engine.group_by_rows.len(), 16);
-    let total_grouped: i64 = receipt
-        .bench5_full_sql_engine
-        .group_by_rows
-        .iter()
-        .map(|g| g.cnt)
-        .sum();
-    assert_eq!(total_grouped, 5_000);
-    assert!(receipt.bench5_full_sql_engine.noble_wal_file_bytes > 0);
-    assert!(receipt.bench5_full_sql_engine.noble_wal_seal_bytes > 0);
-    assert_eq!(receipt.bench5_full_sql_engine.sqlite3_wal_mode, "wal");
+    // Bench 5: 100% Pure Noble `.nssa` `.npkg` SQLite vs official `libsqlite3`
+    let b5 = &receipt.bench5_full_sql_engine;
+    assert!(b5.bit_exact_equal);
+    assert!(b5.npkg_total_bytes > 100_000);
+    assert_eq!(b5.npkg_blake3.len(), 64);
+    assert!(b5.nssa_parser_bytes > 1_000);
+    assert!(b5.nssa_pager_bytes > 1_000);
+    assert!(b5.nssa_wal_bytes > 1_000);
+    assert_eq!(b5.rows, 5_000);
+    assert_eq!(b5.point_lookups, 500);
+    assert_eq!(b5.point_found_count, 500);
+    assert!(b5.range_count > 1_000);
+    assert!(b5.noble_db_pages >= 25);
+    assert!(b5.noble_db_file_bytes >= 102_400);
+    assert!(b5.noble_wal_frames >= 25);
+    assert!(b5.noble_wal_file_bytes > 100_000);
+    assert_eq!(b5.noble_sqlite3_interop_integrity_check, "ok");
+    assert_eq!(b5.sqlite3_wal_mode, "wal");
+    assert!(b5.noble_nssa_npkg.total_ms > 0.0);
+    assert!(b5.sqlite3.total_ms > 0.0);
 
-    // Verify honest scope disclosure distinguishes Lean-proved kernels vs Rust shell.
+    // Verify honest scope disclosure distinguishes Lean-proved superopt leaves vs `.nssa` `.npkg`.
     assert!(receipt
         .honest_scope_notes
         .lean_proved_scope
         .contains("NobleSqliteCoreByteProof.lean"));
     assert!(receipt
         .honest_scope_notes
-        .rust_engine_shell_scope
-        .contains("NOT Lean-proved"));
+        .nssa_npkg_engine_scope
+        .contains("ZERO Rust SQL/B-tree/WAL/varint logic"));
+    assert!(receipt
+        .honest_scope_notes
+        .nssa_npkg_engine_scope
+        .contains("admitted=false"));
 
     // Verify receipt digest determinism and JSON round-trip fidelity.
     assert_eq!(compute_receipt_digest(receipt), receipt.receipt_blake3);
@@ -137,8 +147,11 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     tampered.bench1_filter_sum.noble_avx512_ms += 0.001;
     assert_ne!(compute_receipt_digest(&tampered), receipt.receipt_blake3);
     let mut tampered_scope = decoded;
-    tampered_scope.honest_scope_notes.rust_engine_shell_scope.push('!');
-    assert_ne!(compute_receipt_digest(&tampered_scope), receipt.receipt_blake3);
+    tampered_scope.honest_scope_notes.nssa_npkg_engine_scope.push('!');
+    assert_ne!(
+        compute_receipt_digest(&tampered_scope),
+        receipt.receipt_blake3
+    );
 }
 
 #[test]
@@ -176,35 +189,21 @@ fn negative_control_mismatch_detection_fires_on_every_benchmark() {
         b5_sqlite3_point_checksum: 0x5555_AAAA_3333_CCCC,
         b5_sqlite3_range_count: 1_250,
         b5_sqlite3_range_sum: -77,
-        b5_sqlite3_group_by: vec![
-            GroupByRow {
-                cat: 0,
-                cnt: 2_500,
-                sum_val: 100,
-            },
-            GroupByRow {
-                cat: 1,
-                cnt: 2_500,
-                sum_val: -100,
-            },
-        ],
+        b5_sqlite3_range_min: -24_990,
+        b5_sqlite3_range_max: 24_995,
         b5_noble_point_found: 500,
         b5_noble_point_sum: 1_234,
         b5_noble_point_checksum: 0x5555_AAAA_3333_CCCC,
         b5_noble_range_count: 1_250,
         b5_noble_range_sum: -77,
-        b5_noble_group_by: vec![
-            GroupByRow {
-                cat: 0,
-                cnt: 2_500,
-                sum_val: 100,
-            },
-            GroupByRow {
-                cat: 1,
-                cnt: 2_500,
-                sum_val: -100,
-            },
-        ],
+        b5_noble_range_min: -24_990,
+        b5_noble_range_max: 24_995,
+        b5_interop_row_count: 5_000,
+        b5_interop_range_count: 1_250,
+        b5_interop_range_sum: -77,
+        b5_interop_range_min: -24_990,
+        b5_interop_range_max: 24_995,
+        b5_interop_integrity_check: "ok".to_string(),
     };
 
     assert!(verify_race_outputs(&valid).is_ok());
@@ -247,8 +246,13 @@ fn negative_control_mismatch_detection_fires_on_every_benchmark() {
     }
     {
         let mut m = valid.clone();
-        m.b5_noble_group_by[1].sum_val += 1;
-        cases.push(("bench5_group_by", m));
+        m.b5_interop_range_max -= 1;
+        cases.push(("bench5_interop_range_max", m));
+    }
+    {
+        let mut m = valid.clone();
+        m.b5_interop_integrity_check = "corrupt".to_string();
+        cases.push(("bench5_interop_integrity", m));
     }
 
     for (label, mutated) in cases {
@@ -263,7 +267,7 @@ fn negative_control_mismatch_detection_fires_on_every_benchmark() {
 }
 
 #[test]
-fn negative_control_kernel_tamper_rejected_before_prot_exec() {
+fn negative_control_kernel_and_nssa_tamper_rejected_before_prot_exec() {
     let kernels = emit_and_verify_kernels().expect("emit verified kernels");
 
     // 1. Flip 1 bit in sql_filter_sum_avx512 and assert Rust fails closed.
@@ -278,8 +282,7 @@ fn negative_control_kernel_tamper_rejected_before_prot_exec() {
     .expect_err("tampered kernel bytes must fail Rust BLAKE3 verification");
     assert_eq!(rust_err.code(), "E_BENCH_KERNEL_DIGEST");
 
-    // 2. Pass the 1-bit-tampered binary into the C11 runner with the real expected BLAKE3
-    // digest and assert the C11 runner refuses mprotect(PROT_READ|PROT_EXEC) with exit 42.
+    // 2. Pass the 1-bit-tampered superopt kernel into the C11 runner and assert pre-PROT_EXEC reject.
     let toolchain = probe_toolchain().expect("probe toolchain");
     let tiny_cfg = BenchConfig {
         bench1_rows: 100,
@@ -306,6 +309,40 @@ fn negative_control_kernel_tamper_rejected_before_prot_exec() {
             &kernels[3].text_blake3,
         ],
     )
-    .expect_err("C11 runner must reject tampered kernel before PROT_EXEC");
+    .expect_err("C11 runner must reject tampered leaf kernel before PROT_EXEC");
     assert_eq!(c_err.code(), "E_BENCH_KERNEL_DIGEST");
+
+    // 3. Flip 1 bit in the multi-chunk `.nssa` `sql_pager_btree_exec` binary extracted from `.npkg`
+    //    and assert the C11 multi-chunk BLAKE3 verifier refuses PROT_EXEC!
+    let (_built, handle) = build_and_verify_sqlite_npkg().expect("build valid .npkg");
+    let mut tampered_pager = handle.pager_x86().bytes().to_vec();
+    tampered_pager[4096] ^= 0x80;
+    let nssa_err = run_c_runner_with_all_symbols(
+        &toolchain,
+        tiny_cfg,
+        [
+            &kernels[0].text_bytes,
+            &kernels[1].text_bytes,
+            &kernels[2].text_bytes,
+            &kernels[3].text_bytes,
+        ],
+        [
+            &kernels[0].text_blake3,
+            &kernels[1].text_blake3,
+            &kernels[2].text_blake3,
+            &kernels[3].text_blake3,
+        ],
+        [
+            handle.parser_x86().bytes(),
+            &tampered_pager,
+            handle.wal_x86().bytes(),
+        ],
+        [
+            handle.parser_x86().text_blake3(),
+            handle.pager_x86().text_blake3(),
+            handle.wal_x86().text_blake3(),
+        ],
+    )
+    .expect_err("C11 runner must reject 1-bit tampered multi-chunk .nssa binary before PROT_EXEC");
+    assert_eq!(nssa_err.code(), "E_BENCH_KERNEL_DIGEST");
 }
