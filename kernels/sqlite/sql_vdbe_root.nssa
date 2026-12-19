@@ -1,0 +1,1106 @@
+// 100% Pure Noble SSA (`.nssa`) Unified SQLite VDBE Root Engine (`sql_vdbe_root_exec`).
+//
+// Eliminates the C11/Rust VDBE dispatch loop completely by composing ALL 3 Pure `.nssa`
+// SQLite subsystems via pinned `call_sw @fn#<raw_text_blake3>(...)` into ONE self-contained
+// linked x86-64 binary:
+//   - `sql_parse_to_vdbe`     (`kernels/sqlite/sql_parser_vdbe.nssa`)
+//   - `sql_pager_btree_exec`  (`kernels/sqlite/sql_pager_btree.nssa`)
+//   - `sql_wal_engine_exec`   (`kernels/sqlite/sql_wal_engine.nssa`)
+//
+// Flat Pointer-Free 1 MiB SQLite World Arena (`%world`, 1,048,576 B, disjoint sub-arenas):
+//   [      0 ..   524_288)  %db         (512 KiB: 128 x 4 KiB SQLite3 v3 `.db` pages)
+//   [524_288 ..   786_432)  %wal        (256 KiB: SQLite3 WAL header + up to 63 frames)
+//   [786_432 ..   790_528)  %sql_buf    (  4 KiB: raw ASCII SQL input or `;`-delimited batch)
+//   [790_528 ..   791_552)  %vdbe_buf   (  1 KiB: flat VDBE bytecode plan from parser)
+//   [791_552 ..   791_808)  %pager_io   (  256 B: sub-IO mailbox for `sql_pager_btree_exec`)
+//   [791_808 ..   792_064)  %tx_state   (  256 B: persistent transaction & WAL metadata)
+//   [792_064 .. 1_041_920)  %snap       (244 KiB: 61 x 4 KiB committed page snapshots)
+//   [1_044_480..1_048_576)  %stmt_buf   (  4 KiB: active single-statement parser staging)
+//
+// Persistent `%tx_state` Layout (u64 LE words at `%world + 791_808`):
+//   [0]  in_tx            : 0 = autocommit, 1 = inside explicit BEGIN transaction
+//   [8]  wal_initialized  : 0 = uninitialized, 1 = WAL header valid
+//   [16] db_initialized   : 0 = uninitialized, 1 = SQLite3 DB initialized
+//   [24] ckpt_seq         : monotonic WAL checkpoint sequence counter
+//   [32] wal_frames       : current committed/appended WAL frame count (0..=63)
+//   [40] commit_count     : total committed transactions
+//   [48] last_stmt_kind   : last executed VDBE `stmt_kind` (1..=11)
+//   [56] snap_pages       : number of 4 KiB pages stored in `%snap` (0..=61)
+//   [64] tx_dirty_lo      : 64-bit dirty page bitmap for pages 1..=64
+//   [72] tx_dirty_hi      : 64-bit dirty page bitmap for pages 65..=127
+//
+// Caller Result Buffer (`%io`, 256 B, u64/i64 LE words):
+//   [0]  stmt_kind        : 1..=11 (0 for non-SQL ops)
+//   [8]  rc_or_found      : rows affected / found (0|1) / integrity (0) / batch count / wal frames
+//   [16] count_or_val     : point-lookup `val` (SELECT_POINT) or `count` (SCAN_AGG/SCAN_ROWS)
+//   [24] sum              : aggregate SUM(val)
+//   [32] min              : aggregate MIN(val)
+//   [40] max              : aggregate MAX(val)
+//   [48] db_pages         : current SQLite3 page count (from DB header [28..32))
+//   [56] wal_frames       : current WAL frame count
+//   [64] in_tx            : 0 or 1
+//   [72] commit_count     : cumulative committed transaction count
+//   [80] agg_mask         : aggregate bitmask from `VDBE_OP_SCAN_AGG`
+//
+// Operations (`%op`):
+//   1 = ROOT_EXEC_SQL     : parse & execute single SQL statement in `%sql_buf[0..%arg)` (`%arg <= 4096`)
+//   2 = ROOT_RECOVER_WAL  : recover & checkpoint `%wal` into `%db` via `sql_wal_engine_exec(..., 3, 0)`
+//   3 = ROOT_VALIDATE_ALL : validate `%db` (`OP_VALIDATE_DB`) and `%wal` (`WAL_VERIFY`)
+//   4 = ROOT_BATCH_INSERT : split `;`-delimited multi-statement SQL in `%sql_buf[0..%arg)` and
+//                           execute all statements in ONE call into `.nssa`
+//
+// Fail-Closed Error Codes (`rax < 0`):
+//   -1..-18    : exact error from `sql_pager_btree_exec`
+//   -20..-29   : exact error from `sql_wal_engine_exec`
+//   -100..-109 : exact error from `sql_parse_to_vdbe`
+//   -200       : invalid VDBE magic / num_ops / unknown VDBE opcode
+//   -201       : unknown root operation (`%op` not in 1..=4)
+//   -203       : CREATE TABLE schema mismatch (must define 2 columns)
+//   -205       : nested BEGIN transaction forbidden
+//   -206       : ROLLBACK outside active transaction
+//   -207       : COMMIT outside active transaction
+@pre writable_const 0 1048576
+@pre writable_const 1 256
+fn sql_vdbe_root_exec(buf.u8 %world, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  // Core scalar constants.
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c11 = const 11
+  %c12 = const 12
+  %c13 = const 13
+  %c16 = const 16
+  %c24 = const 24
+  %c28 = const 28
+  %c30 = const 30
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c59 = const 59
+  %c61 = const 61
+  %c62 = const 62
+  %c63 = const 63
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c127 = const 127
+  %c512 = const 512
+  %c4096 = const 4096
+
+  %vdbe_magic = const 0x564442454E4F424C
+  %sqlite_magic_hi = const 0x53514C6974652066
+  %sqlite_magic_lo = const 0x6F726D6174203300
+  %wal_magic = const 0x377F0682
+  %i64_min_sym = const -9223372036854775807
+  %i64_max_val = const 9223372036854775807
+
+  // Disjoint sub-arena pointers inside 1 MiB `%world` (checked statically via `.ptrPlusConst`).
+  %p_wal = i64.add %world, 524288
+  %p_sql = i64.add %world, 786432
+  %p_vdbe = i64.add %world, 790528
+  %p_pager_io = i64.add %world, 791552
+  %p_tx_state = i64.add %world, 791808
+  %p_snap = i64.add %world, 792064
+  %p_stmt = i64.add %world, 1044480
+
+  // Zero caller result buffer `%io[0..88)` up front so error paths never expose stale data.
+  buf.store.u64 %io, %c0, %c0
+  buf.store.u64 %io, %c8, %c0
+  buf.store.u64 %io, %c16, %c0
+  buf.store.u64 %io, %c24, %c0
+  buf.store.u64 %io, %c32, %c0
+  buf.store.u64 %io, %c40, %c0
+  buf.store.u64 %io, %c48, %c0
+  buf.store.u64 %io, %c56, %c0
+  buf.store.u64 %io, %c64, %c0
+  buf.store.u64 %io, %c72, %c0
+  buf.store.u64 %io, %c80, %c0
+
+  // Load persistent transaction/WAL metadata.
+  let mut %in_tx = buf.load.u64 %p_tx_state, %c0
+  let mut %wal_init = buf.load.u64 %p_tx_state, %c8
+  let mut %db_init = buf.load.u64 %p_tx_state, %c16
+  let mut %ckpt_seq = buf.load.u64 %p_tx_state, %c24
+  let mut %wal_frames = buf.load.u64 %p_tx_state, %c32
+  let mut %commit_cnt = buf.load.u64 %p_tx_state, %c40
+  let mut %snap_pages = buf.load.u64 %p_tx_state, %c56
+
+  // Shared result accumulators.
+  let mut %ret = const -201
+  let mut %res_stmt_kind = copy %c0
+  let mut %res_rc = copy %c0
+  let mut %res_cnt_val = copy %c0
+  let mut %res_sum = copy %c0
+  let mut %res_min = copy %c0
+  let mut %res_max = copy %c0
+  let mut %res_agg_mask = copy %c0
+
+  // Scratch slots declared at top level for definite assignment.
+  let mut %rc = copy %c0
+  let mut %wrc = copy %c0
+  let mut %cur_pages = copy %c0
+  let mut %copy_pages = copy %c0
+  let mut %zero_pages = copy %c0
+  let mut %dirty_lo = copy %c0
+  let mut %dirty_hi = copy %c0
+  let mut %dirty_cnt = copy %c0
+  let mut %emitted = copy %c0
+  let mut %is_dirty = copy %c0
+  let mut %p_num = copy %c0
+  let mut %p_off = copy %c0
+  let mut %w_off = copy %c0
+  let mut %q_db = copy %c0
+  let mut %q_sn = copy %c0
+  let mut %q_diff = copy %c0
+  let mut %bit_idx = copy %c0
+  let mut %bit_mask = copy %c0
+  let mut %wal_arg = copy %c0
+  let mut %stmt_err = copy %c0
+  let mut %stmt_rows = copy %c0
+  let mut %did_mutate = copy %c0
+  let mut %do_wal_commit = copy %c0
+  let mut %pre_db_init = copy %c0
+  let mut %vdbe_halted = copy %c0
+  let mut %op_handled = copy %c0
+
+  // Detect operation class.
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+  %is_sql_op = i64.or %is_op1, %is_op4
+
+  // =========================================================================
+  // OP 1 (ROOT_EXEC_SQL) & OP 4 (ROOT_BATCH_INSERT / multi-statement script)
+  // =========================================================================
+  if %is_sql_op {
+    %len_ok = i64.ule %arg, %c4096
+    if %len_ok {
+      let mut %scan_pos = copy %c0
+      let mut %batch_done = copy %c0
+      let mut %batch_err = copy %c0
+      let mut %batch_count = copy %c0
+      let mut %cur_stmt_len = copy %c0
+
+      // Upper bound on statements in a single 4096 B script (1 for op=1, <= 2048 for op=4).
+      let mut %max_stmts = copy %c1
+      if %is_op4 {
+        %max_stmts = const 2048
+      } else {
+      }
+
+      for %stmt_iter in 0..%max_stmts {
+        %stop_batch = i64.or %batch_done, %batch_err
+        break_if %stop_batch
+
+        %cur_stmt_len = copy %c0
+
+        if %is_op1 {
+          // Single-statement mode: copy exact `%p_sql[0..%arg)` verbatim to `%p_stmt`
+          // so `sql_parse_to_vdbe` enforces whole-input exhaustion (Invariant #13).
+          for %ci in 0..%arg {
+            %cb = buf.load.u8 %p_sql, %ci
+            buf.store.u8 %p_stmt, %ci, %cb
+          }
+          %cur_stmt_len = copy %arg
+          %batch_done = copy %c1
+        } else {
+          // Multi-statement batch mode (op == 4): skip leading whitespace / semicolons.
+          %rem_ws = i64.sub %arg, %scan_pos
+          for %wi in 0..%rem_ws {
+            %wb = buf.load.u8 %p_sql, %scan_pos
+            %w_sp = i64.eq %wb, %c32
+            %w_tb = i64.eq %wb, %c9
+            %w_lf = i64.eq %wb, %c10
+            %w_cr = i64.eq %wb, %c13
+            %w_sm = i64.eq %wb, %c59
+            %w_a = i64.or %w_sp, %w_tb
+            %w_b = i64.or %w_lf, %w_cr
+            %w_ab = i64.or %w_a, %w_b
+            %is_skip = i64.or %w_ab, %w_sm
+            %not_skip = i64.eq %is_skip, %c0
+            break_if %not_skip
+            %scan_pos = i64.add %scan_pos, %c1
+          }
+
+          %at_end = i64.uge %scan_pos, %arg
+          if %at_end {
+            %batch_done = copy %c1
+          } else {
+            // Copy bytes until next `;` or end of buffer into `%p_stmt[0..cur_stmt_len)`.
+            %rem_st = i64.sub %arg, %scan_pos
+            for %si in 0..%rem_st {
+              %sb = buf.load.u8 %p_sql, %scan_pos
+              %scan_pos = i64.add %scan_pos, %c1
+              %is_semi = i64.eq %sb, %c59
+              break_if %is_semi
+              buf.store.u8 %p_stmt, %cur_stmt_len, %sb
+              %cur_stmt_len = i64.add %cur_stmt_len, %c1
+            }
+          }
+        }
+
+        // Execute statement if op==1 (even length 0 so parser returns -101) or op==4 with len > 0.
+        %has_stmt = i64.ugt %cur_stmt_len, %c0
+        %run_this = i64.or %is_op1, %has_stmt
+        if %run_this {
+          // 1. Parse SQL into flat VDBE bytecode plan via pinned `call_sw @sql_parse_to_vdbe`.
+          %rc = call_sw @sql_parse_to_vdbe#479d7216229ef48289cc31471c8ad647e4e11d6ca243bc97aea7b6bf2a23d585(%p_stmt, %p_vdbe, %cur_stmt_len, %c0)
+          %parse_bad = i64.slt %rc, %c0
+          if %parse_bad {
+            %batch_err = copy %rc
+          } else {
+            // Validate VDBE plan header (`magic` and `num_ops <= 30`).
+            %v_magic = buf.load.u64 %p_vdbe, %c0
+            %v_kind = buf.load.u64 %p_vdbe, %c8
+            %v_arg0 = buf.load.u64 %p_vdbe, %c16
+            %v_arg2 = buf.load.u64 %p_vdbe, %c32
+            %v_nops = buf.load.u64 %p_vdbe, %c48
+            %m_bad = i64.ne %v_magic, %vdbe_magic
+            %n_bad = i64.ugt %v_nops, %c30
+            %hdr_bad = i64.or %m_bad, %n_bad
+            if %hdr_bad {
+              %batch_err = const -200
+            } else {
+              // Reset per-statement execution accumulators.
+              %res_stmt_kind = copy %v_kind
+              %res_rc = copy %c0
+              %res_cnt_val = copy %c0
+              %res_sum = copy %c0
+              %res_min = copy %c0
+              %res_max = copy %c0
+              %res_agg_mask = copy %c0
+              %stmt_err = copy %c0
+              %stmt_rows = copy %c0
+              %did_mutate = copy %c0
+              %do_wal_commit = copy %c0
+              %pre_db_init = copy %db_init
+              %vdbe_halted = copy %c0
+
+              // 2. Execute VDBE opcode loop 100% inside Pure `.nssa`!
+              for %pc in 0..%v_nops {
+                %stop_vdbe = i64.or %stmt_err, %vdbe_halted
+                break_if %stop_vdbe
+
+                %pc_sh = i64.shl %pc, %c5
+                %inst_off = i64.add %c64, %pc_sh
+                %p1_off = i64.add %inst_off, %c8
+                %p2_off = i64.add %inst_off, %c16
+                %p3_off = i64.add %inst_off, %c24
+
+                %opcode = buf.load.u64 %p_vdbe, %inst_off
+                %p1 = buf.load.u64 %p_vdbe, %p1_off
+                %p2 = buf.load.u64 %p_vdbe, %p2_off
+                %p3 = buf.load.u64 %p_vdbe, %p3_off
+                %op_handled = copy %c0
+
+                // --- VDBE_OP_INIT (1) ---
+                %is_v1 = i64.eq %opcode, %c1
+                if %is_v1 {
+                  %op_handled = copy %c1
+                  // Probe DB magic so pre-loaded `.db` arenas are recognized without overwriting corruption.
+                  %h0 = buf.load_be.u64 %world, %c0
+                  %h1 = buf.load_be.u64 %world, %c8
+                  %m0_ok = i64.eq %h0, %sqlite_magic_hi
+                  %m1_ok = i64.eq %h1, %sqlite_magic_lo
+                  %db_has_magic = i64.and %m0_ok, %m1_ok
+                  if %db_has_magic {
+                    %was_uninit = i64.eq %db_init, %c0
+                    if %was_uninit {
+                      %db_init = copy %c1
+                      %pre_db_init = copy %c1
+                      buf.store.u64 %p_tx_state, %c16, %c1
+                      // Sync rollback snapshot with pre-loaded DB.
+                      %cur_pages = buf.load_be.u32 %world, %c28
+                      %copy_pages = copy %cur_pages
+                      %gt61_a = i64.ugt %copy_pages, %c61
+                      if %gt61_a {
+                        %copy_pages = copy %c61
+                      } else {
+                      }
+                      for %sp_i in 0..%copy_pages {
+                        %p_off = i64.shl %sp_i, %c12
+                        for %qw_i in 0..%c512 {
+                          %qw_sh = i64.shl %qw_i, %c3
+                          %w_off = i64.add %p_off, %qw_sh
+                          %q_db = buf.load.u64 %world, %w_off
+                          buf.store.u64 %p_snap, %w_off, %q_db
+                        }
+                      }
+                      %snap_pages = copy %copy_pages
+                      buf.store.u64 %p_tx_state, %c56, %snap_pages
+                    } else {
+                    }
+                  } else {
+                    // If brand-new zeroed arena on valid 2-col CREATE TABLE, initialize DB + WAL.
+                    %z0 = i64.eq %h0, %c0
+                    %z1 = i64.eq %h1, %c0
+                    %is_zero_db = i64.and %z0, %z1
+                    %is_create = i64.eq %v_kind, %c1
+                    %cols_ok = i64.eq %v_arg0, %c2
+                    %not_init = i64.eq %db_init, %c0
+                    %init_a = i64.and %is_zero_db, %is_create
+                    %init_b = i64.and %cols_ok, %not_init
+                    %do_init_db = i64.and %init_a, %init_b
+                    if %do_init_db {
+                      %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c1, %c0)
+                      %init_err = i64.slt %rc, %c0
+                      if %init_err {
+                        %stmt_err = copy %rc
+                      } else {
+                        %db_init = copy %c1
+                        buf.store.u64 %p_tx_state, %c16, %c1
+                        // Snapshot initial 2 pages into `%p_snap` only when outside explicit BEGIN.
+                        %not_tx_snap = i64.eq %in_tx, %c0
+                        if %not_tx_snap {
+                          for %sp_i in 0..%c2 {
+                            %p_off = i64.shl %sp_i, %c12
+                            for %qw_i in 0..%c512 {
+                              %qw_sh = i64.shl %qw_i, %c3
+                              %w_off = i64.add %p_off, %qw_sh
+                              %q_db = buf.load.u64 %world, %w_off
+                              buf.store.u64 %p_snap, %w_off, %q_db
+                            }
+                          }
+                          %snap_pages = copy %c2
+                          buf.store.u64 %p_tx_state, %c56, %snap_pages
+                        } else {
+                        }
+                        // Initialize WAL if uninitialized and commit baseline 2 pages when not in_tx.
+                        %wal_uninit = i64.eq %wal_init, %c0
+                        if %wal_uninit {
+                          %ckpt_seq = i64.add %ckpt_seq, %c1
+                          %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c1, %ckpt_seq)
+                          %wi_err = i64.slt %wrc, %c0
+                          if %wi_err {
+                            %stmt_err = copy %wrc
+                          } else {
+                            %wal_init = copy %c1
+                            %wal_frames = copy %c0
+                            buf.store.u64 %p_tx_state, %c8, %c1
+                            buf.store.u64 %p_tx_state, %c24, %ckpt_seq
+                            buf.store.u64 %p_tx_state, %c32, %c0
+                            %not_tx0 = i64.eq %in_tx, %c0
+                            if %not_tx0 {
+                              %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c2, %c1)
+                              %wf1_err = i64.slt %wrc, %c0
+                              if %wf1_err {
+                                %stmt_err = copy %wrc
+                              } else {
+                                %db2_sh = i64.shl %c2, %c32
+                                %wal_arg = i64.or %c2, %db2_sh
+                                %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c2, %wal_arg)
+                                %wf2_err = i64.slt %wrc, %c0
+                                if %wf2_err {
+                                  %stmt_err = copy %wrc
+                                } else {
+                                  %wal_frames = copy %wrc
+                                  buf.store.u64 %p_tx_state, %c32, %wal_frames
+                                }
+                              }
+                            } else {
+                            }
+                          }
+                        } else {
+                        }
+                      }
+                    } else {
+                    }
+                  }
+
+                  // Recognize pre-loaded WAL header if caller seeded `%wal`.
+                  %wal_chk = i64.eq %wal_init, %c0
+                  if %wal_chk {
+                    %wm = buf.load_be.u32 %p_wal, %c0
+                    %wm_ok = i64.eq %wm, %wal_magic
+                    if %wm_ok {
+                      %wal_init = copy %c1
+                      buf.store.u64 %p_tx_state, %c8, %c1
+                    } else {
+                    }
+                  } else {
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_OPEN_RW (2) ---
+                %is_v2 = i64.eq %opcode, %c2
+                if %is_v2 {
+                  %op_handled = copy %c1
+                  %is_create_open = i64.eq %p3, %c1
+                  if %is_create_open {
+                    %bad_cols = i64.ne %p2, %c2
+                    if %bad_cols {
+                      %stmt_err = const -203
+                    } else {
+                      // Fail closed if table already existed and IF NOT EXISTS was omitted.
+                      %no_ine = i64.eq %v_arg2, %c0
+                      %dup_tbl = i64.and %pre_db_init, %no_ine
+                      if %dup_tbl {
+                        %stmt_err = const -4
+                      } else {
+                        %still_uninit = i64.eq %db_init, %c0
+                        if %still_uninit {
+                          %stmt_err = const -10
+                        } else {
+                        }
+                      }
+                    }
+                  } else {
+                    %need_db = i64.eq %db_init, %c0
+                    if %need_db {
+                      %stmt_err = const -10
+                    } else {
+                    }
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_SEEK_ROWID (3) ---
+                %is_v3 = i64.eq %opcode, %c3
+                if %is_v3 {
+                  %op_handled = copy %c1
+                  buf.store.u64 %p_pager_io, %c0, %p1
+                  buf.store.u64 %p_pager_io, %c8, %c0
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c3, %c0)
+                  %seek_err = i64.slt %rc, %c0
+                  if %seek_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %is_sel_pt = i64.eq %v_kind, %c3
+                    if %is_sel_pt {
+                      %res_rc = copy %rc
+                      %res_cnt_val = buf.load.u64 %p_pager_io, %c8
+                    } else {
+                    }
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_INSERT (4) ---
+                %is_v4 = i64.eq %opcode, %c4
+                if %is_v4 {
+                  %op_handled = copy %c1
+                  buf.store.u64 %p_pager_io, %c0, %p1
+                  buf.store.u64 %p_pager_io, %c8, %p2
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c2, %c0)
+                  %ins_err = i64.slt %rc, %c0
+                  if %ins_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %stmt_rows = i64.add %stmt_rows, %rc
+                    %res_rc = copy %stmt_rows
+                    %did_mutate = copy %c1
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_UPDATE (5) ---
+                %is_v5 = i64.eq %opcode, %c5
+                if %is_v5 {
+                  %op_handled = copy %c1
+                  buf.store.u64 %p_pager_io, %c0, %p1
+                  buf.store.u64 %p_pager_io, %c8, %p2
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c5, %c0)
+                  %upd_err = i64.slt %rc, %c0
+                  if %upd_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %stmt_rows = i64.add %stmt_rows, %rc
+                    %res_rc = copy %stmt_rows
+                    %upd_hit = i64.ugt %rc, %c0
+                    if %upd_hit {
+                      %did_mutate = copy %c1
+                    } else {
+                    }
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_DELETE (6) ---
+                %is_v6 = i64.eq %opcode, %c6
+                if %is_v6 {
+                  %op_handled = copy %c1
+                  buf.store.u64 %p_pager_io, %c0, %p1
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c6, %c0)
+                  %del_err = i64.slt %rc, %c0
+                  if %del_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %stmt_rows = i64.add %stmt_rows, %rc
+                    %res_rc = copy %stmt_rows
+                    %del_hit = i64.ugt %rc, %c0
+                    if %del_hit {
+                      %did_mutate = copy %c1
+                    } else {
+                    }
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_SCAN_AGG (7) & VDBE_OP_SCAN_ROWS (8) ---
+                %is_v7 = i64.eq %opcode, %c7
+                %is_v8 = i64.eq %opcode, %c8
+                %is_scan = i64.or %is_v7, %is_v8
+                if %is_scan {
+                  %op_handled = copy %c1
+                  let mut %scan_lo = copy %p1
+                  let mut %scan_hi = copy %p2
+                  if %is_v8 {
+                    // For SELECT_SCAN without WHERE, expand bounds to full signed i64 range.
+                    %has_wh = i64.and %v_arg2, %c1
+                    %no_wh = i64.eq %has_wh, %c0
+                    if %no_wh {
+                      %scan_lo = copy %i64_min_sym
+                      %scan_hi = copy %i64_max_val
+                    } else {
+                    }
+                  } else {
+                    %res_agg_mask = copy %p3
+                  }
+                  buf.store.u64 %p_pager_io, %c0, %scan_lo
+                  buf.store.u64 %p_pager_io, %c8, %scan_hi
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c4, %c0)
+                  %agg_err = i64.slt %rc, %c0
+                  if %agg_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %res_rc = copy %rc
+                    %res_cnt_val = buf.load.u64 %p_pager_io, %c16
+                    %res_sum = buf.load.u64 %p_pager_io, %c24
+                    %res_min = buf.load.u64 %p_pager_io, %c32
+                    %res_max = buf.load.u64 %p_pager_io, %c40
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_TX_BEGIN (9) ---
+                %is_v9 = i64.eq %opcode, %c9
+                if %is_v9 {
+                  %op_handled = copy %c1
+                  %already_tx = i64.ne %in_tx, %c0
+                  if %already_tx {
+                    %stmt_err = const -205
+                  } else {
+                    %in_tx = copy %c1
+                    buf.store.u64 %p_tx_state, %c0, %c1
+                    buf.store.u64 %p_tx_state, %c64, %c0
+                    buf.store.u64 %p_tx_state, %c72, %c0
+                    if %db_init {
+                      %cur_pages = buf.load_be.u32 %world, %c28
+                      %copy_pages = copy %cur_pages
+                      %gt61_b = i64.ugt %copy_pages, %c61
+                      if %gt61_b {
+                        %copy_pages = copy %c61
+                      } else {
+                      }
+                      for %sp_i in 0..%copy_pages {
+                        %p_off = i64.shl %sp_i, %c12
+                        for %qw_i in 0..%c512 {
+                          %qw_sh = i64.shl %qw_i, %c3
+                          %w_off = i64.add %p_off, %qw_sh
+                          %q_db = buf.load.u64 %world, %w_off
+                          buf.store.u64 %p_snap, %w_off, %q_db
+                        }
+                      }
+                      %snap_pages = copy %copy_pages
+                      buf.store.u64 %p_tx_state, %c56, %snap_pages
+                    } else {
+                      %snap_pages = copy %c0
+                      buf.store.u64 %p_tx_state, %c56, %c0
+                    }
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_TX_COMMIT (10) ---
+                %is_v10 = i64.eq %opcode, %c10
+                if %is_v10 {
+                  %op_handled = copy %c1
+                  %no_tx_c = i64.eq %in_tx, %c0
+                  if %no_tx_c {
+                    %stmt_err = const -207
+                  } else {
+                    %in_tx = copy %c0
+                    buf.store.u64 %p_tx_state, %c0, %c0
+                    %do_wal_commit = copy %c1
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_TX_ROLLBACK (11) ---
+                %is_v11 = i64.eq %opcode, %c11
+                if %is_v11 {
+                  %op_handled = copy %c1
+                  %no_tx_r = i64.eq %in_tx, %c0
+                  if %no_tx_r {
+                    %stmt_err = const -206
+                  } else {
+                    %cur_pages = copy %c0
+                    if %db_init {
+                      %cur_pages = buf.load_be.u32 %world, %c28
+                      %gt127_r = i64.ugt %cur_pages, %c127
+                      if %gt127_r {
+                        %cur_pages = copy %c127
+                      } else {
+                      }
+                    } else {
+                    }
+                    %copy_pages = copy %snap_pages
+                    %gt61_r = i64.ugt %copy_pages, %c61
+                    if %gt61_r {
+                      %copy_pages = copy %c61
+                    } else {
+                    }
+                    // Restore every committed page from `%p_snap` back into `%db`.
+                    for %rp_i in 0..%copy_pages {
+                      %p_off = i64.shl %rp_i, %c12
+                      for %qw_i in 0..%c512 {
+                        %qw_sh = i64.shl %qw_i, %c3
+                        %w_off = i64.add %p_off, %qw_sh
+                        %q_sn = buf.load.u64 %p_snap, %w_off
+                        buf.store.u64 %world, %w_off, %q_sn
+                      }
+                    }
+                    // Zero any newly allocated pages beyond `%copy_pages`.
+                    %has_extra = i64.ugt %cur_pages, %copy_pages
+                    if %has_extra {
+                      %zero_pages = i64.sub %cur_pages, %copy_pages
+                      for %zp_i in 0..%zero_pages {
+                        %zp_idx = i64.add %copy_pages, %zp_i
+                        %p_off = i64.shl %zp_idx, %c12
+                        for %qw_i in 0..%c512 {
+                          %qw_sh = i64.shl %qw_i, %c3
+                          %w_off = i64.add %p_off, %qw_sh
+                          buf.store.u64 %world, %w_off, %c0
+                        }
+                      }
+                    } else {
+                    }
+                    %snap_zero = i64.eq %copy_pages, %c0
+                    if %snap_zero {
+                      %db_init = copy %c0
+                      buf.store.u64 %p_tx_state, %c16, %c0
+                    } else {
+                      // Replay committed WAL frames via `sql_wal_engine_exec(..., 3, 0)` to
+                      // verify WAL integrity and ensure exact committed state.
+                      if %wal_init {
+                        %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c3, %c0)
+                        %rb_werr = i64.slt %wrc, %c0
+                        if %rb_werr {
+                          %stmt_err = copy %wrc
+                        } else {
+                          %wal_frames = copy %wrc
+                          buf.store.u64 %p_tx_state, %c32, %wal_frames
+                        }
+                      } else {
+                      }
+                    }
+                    %in_tx = copy %c0
+                    buf.store.u64 %p_tx_state, %c0, %c0
+                    %did_mutate = copy %c0
+                    %do_wal_commit = copy %c0
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_VALIDATE (12) ---
+                %is_v12 = i64.eq %opcode, %c12
+                if %is_v12 {
+                  %op_handled = copy %c1
+                  %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c7, %c0)
+                  %val_err = i64.slt %rc, %c0
+                  if %val_err {
+                    %stmt_err = copy %rc
+                  } else {
+                    %res_rc = copy %c0
+                  }
+                } else {
+                }
+
+                // --- VDBE_OP_HALT (13) ---
+                %is_v13 = i64.eq %opcode, %c13
+                if %is_v13 {
+                  %op_handled = copy %c1
+                  %vdbe_halted = copy %c1
+                } else {
+                }
+
+                // Fail closed on any unknown VDBE opcode.
+                %unhandled = i64.eq %op_handled, %c0
+                if %unhandled {
+                  %stmt_err = const -200
+                } else {
+                }
+              }
+
+              // 3. Post-VDBE statement error handling or WAL commit flush.
+              %has_serr = i64.ne %stmt_err, %c0
+              if %has_serr {
+                // Statement-level atomicity when autocommit multi-row INSERT fails mid-statement:
+                // restore `%db` from committed `%p_snap`.
+                %auto_rb_a = i64.eq %in_tx, %c0
+                %auto_rb = i64.and %auto_rb_a, %did_mutate
+                if %auto_rb {
+                  %copy_pages = copy %snap_pages
+                  %gt61_ar = i64.ugt %copy_pages, %c61
+                  if %gt61_ar {
+                    %copy_pages = copy %c61
+                  } else {
+                  }
+                  for %rp_i in 0..%copy_pages {
+                    %p_off = i64.shl %rp_i, %c12
+                    for %qw_i in 0..%c512 {
+                      %qw_sh = i64.shl %qw_i, %c3
+                      %w_off = i64.add %p_off, %qw_sh
+                      %q_sn = buf.load.u64 %p_snap, %w_off
+                      buf.store.u64 %world, %w_off, %q_sn
+                    }
+                  }
+                } else {
+                }
+                %batch_err = copy %stmt_err
+              } else {
+                // Commit dirty pages to `%wal` via `sql_wal_engine_exec` on COMMIT or autocommit mutation.
+                %auto_mut = i64.eq %in_tx, %c0
+                %auto_flush = i64.and %did_mutate, %auto_mut
+                %need_wal_flush = i64.or %do_wal_commit, %auto_flush
+                %flush_ok = i64.and %need_wal_flush, %db_init
+                if %flush_ok {
+                  %cur_pages = buf.load_be.u32 %world, %c28
+                  %pg_lt2 = i64.ult %cur_pages, %c2
+                  %pg_gt127 = i64.ugt %cur_pages, %c127
+                  %pg_bad = i64.or %pg_lt2, %pg_gt127
+                  if %pg_bad {
+                    %batch_err = const -12
+                  } else {
+                    // Ensure WAL header is initialized.
+                    %need_winit = i64.eq %wal_init, %c0
+                    if %need_winit {
+                      %ckpt_seq = i64.add %ckpt_seq, %c1
+                      %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c1, %ckpt_seq)
+                      %wi2_err = i64.slt %wrc, %c0
+                      if %wi2_err {
+                        %batch_err = copy %wrc
+                      } else {
+                        %wal_init = copy %c1
+                        %wal_frames = copy %c0
+                        buf.store.u64 %p_tx_state, %c8, %c1
+                        buf.store.u64 %p_tx_state, %c24, %ckpt_seq
+                        buf.store.u64 %p_tx_state, %c32, %c0
+                      }
+                    } else {
+                    }
+
+                    %no_werr1 = i64.eq %batch_err, %c0
+                    if %no_werr1 {
+                      // Pass 1: Diff `%db` against `%p_snap` to build exact dirty-page bitmasks.
+                      %dirty_lo = copy %c0
+                      %dirty_hi = copy %c0
+                      %dirty_cnt = copy %c0
+                      for %dp_i in 0..%cur_pages {
+                        %p_num = i64.add %dp_i, %c1
+                        %is_dirty = copy %c0
+                        %is_p1 = i64.eq %dp_i, %c0
+                        %past_snap = i64.uge %dp_i, %snap_pages
+                        %past_61 = i64.uge %dp_i, %c61
+                        %force_a = i64.or %is_p1, %past_snap
+                        %force_d = i64.or %force_a, %past_61
+                        if %force_d {
+                          %is_dirty = copy %c1
+                        } else {
+                          %p_off = i64.shl %dp_i, %c12
+                          for %qw_i in 0..%c512 {
+                            %qw_sh = i64.shl %qw_i, %c3
+                            %w_off = i64.add %p_off, %qw_sh
+                            %q_db = buf.load.u64 %world, %w_off
+                            %q_sn = buf.load.u64 %p_snap, %w_off
+                            %q_diff = i64.ne %q_db, %q_sn
+                            if %q_diff {
+                              %is_dirty = copy %c1
+                            } else {
+                            }
+                            break_if %is_dirty
+                          }
+                        }
+                        if %is_dirty {
+                          %in_lo = i64.ult %dp_i, %c64
+                          if %in_lo {
+                            %bit_mask = i64.shl %c1, %dp_i
+                            %dirty_lo = i64.or %dirty_lo, %bit_mask
+                          } else {
+                            %bit_idx = i64.sub %dp_i, %c64
+                            %bit_mask = i64.shl %c1, %bit_idx
+                            %dirty_hi = i64.or %dirty_hi, %bit_mask
+                          }
+                          %dirty_cnt = i64.add %dirty_cnt, %c1
+                        } else {
+                        }
+                      }
+
+                      buf.store.u64 %p_tx_state, %c64, %dirty_lo
+                      buf.store.u64 %p_tx_state, %c72, %dirty_hi
+
+                      %has_dirty = i64.ugt %dirty_cnt, %c0
+                      if %has_dirty {
+                        // Rotate WAL cleanly if appending all dirty pages would exceed 63 frames.
+                        %need_tot = i64.add %wal_frames, %dirty_cnt
+                        %over_wal = i64.ugt %need_tot, %c63
+                        if %over_wal {
+                          %ckpt_seq = i64.add %ckpt_seq, %c1
+                          %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c1, %ckpt_seq)
+                          %wr_err = i64.slt %wrc, %c0
+                          if %wr_err {
+                            %batch_err = copy %wrc
+                          } else {
+                            %wal_frames = copy %c0
+                            buf.store.u64 %p_tx_state, %c24, %ckpt_seq
+                            buf.store.u64 %p_tx_state, %c32, %c0
+                          }
+                        } else {
+                        }
+
+                        // Pass 2: Append dirty frames to `%wal` (with commit `db_size` on final frame)
+                        // and sync modified pages into `%p_snap`.
+                        %no_werr2 = i64.eq %batch_err, %c0
+                        if %no_werr2 {
+                          %emitted = copy %c0
+                          for %fp_i in 0..%cur_pages {
+                            %stop_fp = i64.ne %batch_err, %c0
+                            break_if %stop_fp
+
+                            %in_lo2 = i64.ult %fp_i, %c64
+                            if %in_lo2 {
+                              %bit_mask = i64.shl %c1, %fp_i
+                              %bit_hit = i64.and %dirty_lo, %bit_mask
+                              %is_dirty = i64.ne %bit_hit, %c0
+                            } else {
+                              %bit_idx = i64.sub %fp_i, %c64
+                              %bit_mask = i64.shl %c1, %bit_idx
+                              %bit_hit = i64.and %dirty_hi, %bit_mask
+                              %is_dirty = i64.ne %bit_hit, %c0
+                            }
+
+                            if %is_dirty {
+                              // Handle >63 dirty pages in a single huge transaction by rotating mid-stream.
+                              %wal_full = i64.uge %wal_frames, %c63
+                              if %wal_full {
+                                %ckpt_seq = i64.add %ckpt_seq, %c1
+                                %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c1, %ckpt_seq)
+                                %wrot_err = i64.slt %wrc, %c0
+                                if %wrot_err {
+                                  %batch_err = copy %wrc
+                                } else {
+                                  %wal_frames = copy %c0
+                                  buf.store.u64 %p_tx_state, %c24, %ckpt_seq
+                                  buf.store.u64 %p_tx_state, %c32, %c0
+                                }
+                              } else {
+                              }
+
+                              %can_app = i64.eq %batch_err, %c0
+                              if %can_app {
+                                %p_num = i64.add %fp_i, %c1
+                                %emitted = i64.add %emitted, %c1
+                                %last_d = i64.eq %emitted, %dirty_cnt
+                                %last_slot = i64.eq %wal_frames, %c62
+                                %mark_commit = i64.or %last_d, %last_slot
+                                if %mark_commit {
+                                  %dbsz_sh = i64.shl %cur_pages, %c32
+                                  %wal_arg = i64.or %p_num, %dbsz_sh
+                                } else {
+                                  %wal_arg = copy %p_num
+                                }
+                                %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c2, %wal_arg)
+                                %wa_err = i64.slt %wrc, %c0
+                                if %wa_err {
+                                  %batch_err = copy %wrc
+                                } else {
+                                  %wal_frames = copy %wrc
+                                  buf.store.u64 %p_tx_state, %c32, %wal_frames
+                                  // Sync committed dirty page into `%p_snap` if within 61-page window.
+                                  %in_snap = i64.ult %fp_i, %c61
+                                  if %in_snap {
+                                    %p_off = i64.shl %fp_i, %c12
+                                    for %qw_i in 0..%c512 {
+                                      %qw_sh = i64.shl %qw_i, %c3
+                                      %w_off = i64.add %p_off, %qw_sh
+                                      %q_db = buf.load.u64 %world, %w_off
+                                      buf.store.u64 %p_snap, %w_off, %q_db
+                                    }
+                                  } else {
+                                  }
+                                }
+                              } else {
+                              }
+                            } else {
+                            }
+                          }
+
+                          %ok_commit = i64.eq %batch_err, %c0
+                          if %ok_commit {
+                            %copy_pages = copy %cur_pages
+                            %gt61_c = i64.ugt %copy_pages, %c61
+                            if %gt61_c {
+                              %copy_pages = copy %c61
+                            } else {
+                            }
+                            %snap_pages = copy %copy_pages
+                            buf.store.u64 %p_tx_state, %c56, %snap_pages
+                            %commit_cnt = i64.add %commit_cnt, %c1
+                            buf.store.u64 %p_tx_state, %c40, %commit_cnt
+                          } else {
+                          }
+                        } else {
+                        }
+                      } else {
+                      }
+                    } else {
+                    }
+                  }
+                } else {
+                }
+
+                %stmt_all_ok = i64.eq %batch_err, %c0
+                if %stmt_all_ok {
+                  buf.store.u64 %p_tx_state, %c48, %v_kind
+                  %batch_count = i64.add %batch_count, %c1
+                } else {
+                }
+              }
+            }
+          }
+        } else {
+        }
+      }
+
+      %has_berr = i64.ne %batch_err, %c0
+      if %has_berr {
+        %ret = copy %batch_err
+      } else {
+        if %is_op4 {
+          %no_stmts = i64.eq %batch_count, %c0
+          if %no_stmts {
+            %ret = const -101
+          } else {
+            %res_rc = copy %batch_count
+            %ret = copy %batch_count
+          }
+        } else {
+          %ret = copy %c0
+        }
+      }
+    } else {
+      %ret = const -100
+    }
+  } else {
+    // =========================================================================
+    // OP 2: ROOT_RECOVER_WAL (`sql_wal_engine_exec(..., 3, 0)`)
+    // =========================================================================
+    if %is_op2 {
+      %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c3, %c0)
+      %rec_err = i64.slt %wrc, %c0
+      if %rec_err {
+        %ret = copy %wrc
+      } else {
+        %wal_init = copy %c1
+        %wal_frames = copy %wrc
+        %in_tx = copy %c0
+        buf.store.u64 %p_tx_state, %c0, %c0
+        buf.store.u64 %p_tx_state, %c8, %c1
+        buf.store.u64 %p_tx_state, %c32, %wal_frames
+
+        // Refresh `%db_init` and `%p_snap` from recovered DB pages.
+        %rh0 = buf.load_be.u64 %world, %c0
+        %rh1 = buf.load_be.u64 %world, %c8
+        %rm0 = i64.eq %rh0, %sqlite_magic_hi
+        %rm1 = i64.eq %rh1, %sqlite_magic_lo
+        %rdb_ok = i64.and %rm0, %rm1
+        if %rdb_ok {
+          %db_init = copy %c1
+          buf.store.u64 %p_tx_state, %c16, %c1
+          %cur_pages = buf.load_be.u32 %world, %c28
+          %copy_pages = copy %cur_pages
+          %gt61_rec = i64.ugt %copy_pages, %c61
+          if %gt61_rec {
+            %copy_pages = copy %c61
+          } else {
+          }
+          for %sp_i in 0..%copy_pages {
+            %p_off = i64.shl %sp_i, %c12
+            for %qw_i in 0..%c512 {
+              %qw_sh = i64.shl %qw_i, %c3
+              %w_off = i64.add %p_off, %qw_sh
+              %q_db = buf.load.u64 %world, %w_off
+              buf.store.u64 %p_snap, %w_off, %q_db
+            }
+          }
+          %snap_pages = copy %copy_pages
+          buf.store.u64 %p_tx_state, %c56, %snap_pages
+        } else {
+        }
+        %res_rc = copy %wrc
+        %ret = copy %wrc
+      }
+    } else {
+      // =======================================================================
+      // OP 3: ROOT_VALIDATE_ALL (`OP_VALIDATE_DB` + `WAL_VERIFY`)
+      // =======================================================================
+      if %is_op3 {
+        %rc = call_sw @sql_pager_btree_exec#7a6a2b26f35a7f7bb167737ab152fd7238328aefde8e436fb8c58cc751b1bcf0(%world, %p_pager_io, %c7, %c0)
+        %vdb_err = i64.slt %rc, %c0
+        if %vdb_err {
+          %ret = copy %rc
+        } else {
+          %wrc = call_sw @sql_wal_engine_exec#ee4a0009e4188e8620d9225127e44c9c722049ce123927146882f35f9ef3b377(%world, %p_wal, %c4, %c0)
+          %vwal_err = i64.slt %wrc, %c0
+          if %vwal_err {
+            %ret = copy %wrc
+          } else {
+            %wal_frames = copy %wrc
+            buf.store.u64 %p_tx_state, %c32, %wal_frames
+            %res_rc = copy %c0
+            %ret = copy %c0
+          }
+        }
+      } else {
+        %ret = const -201
+      }
+    }
+  }
+
+  // Populate caller `%io` summary unconditionally before returning.
+  let mut %out_pages = copy %c0
+  %oh0 = buf.load_be.u64 %world, %c0
+  %oh1 = buf.load_be.u64 %world, %c8
+  %om0 = i64.eq %oh0, %sqlite_magic_hi
+  %om1 = i64.eq %oh1, %sqlite_magic_lo
+  %odb_ok = i64.and %om0, %om1
+  if %odb_ok {
+    %out_pages = buf.load_be.u32 %world, %c28
+  } else {
+  }
+
+  buf.store.u64 %io, %c0, %res_stmt_kind
+  buf.store.u64 %io, %c8, %res_rc
+  buf.store.u64 %io, %c16, %res_cnt_val
+  buf.store.u64 %io, %c24, %res_sum
+  buf.store.u64 %io, %c32, %res_min
+  buf.store.u64 %io, %c40, %res_max
+  buf.store.u64 %io, %c48, %out_pages
+  buf.store.u64 %io, %c56, %wal_frames
+  buf.store.u64 %io, %c64, %in_tx
+  buf.store.u64 %io, %c72, %commit_cnt
+  buf.store.u64 %io, %c80, %res_agg_mask
+
+  ret %ret
+}
