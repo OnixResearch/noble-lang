@@ -1,0 +1,41 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-sqlite"]
+cargo_check_args = ["--lib", "--bins", "--tests"]
+
+[package]
+name = "noble-sqlite"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Crash-safe, SQLite3-file-format-compatible embedded relational database engine in pure forbid(unsafe_code) Rust."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_sqlite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-sqlite"
+path = "src/main.rs"
+
+[[test]]
+name = "sqlite_engine_e2e"
+path = "tests/sqlite_engine_e2e.rs"
+
+[dependencies]
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
