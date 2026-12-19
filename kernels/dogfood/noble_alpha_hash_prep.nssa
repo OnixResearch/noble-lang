@@ -1,0 +1,118 @@
+// Pure Noble SSA (`.nssa`) Deterministic Source Normalizer (`noble_alpha_hash_prep`).
+//
+// Pre-normalizes `.nssa` source buffers (`%len <= 65536`, pre-wrap unsigned bounds checks,
+// zero raw pointers) before canonical BLAKE3 hashing:
+//   - Strips `// ...` line comments (when `%flags == 0`), treating each comment as a token
+//     separator so adjacent tokens never fuse.
+//   - Collapses runs of ASCII whitespace (`' '` 0x20, `'\t'` 0x09, `'\n'` 0x0A, `'\r'` 0x0D)
+//     into a single ASCII space (`0x20`), trimming leading and trailing whitespace.
+//   - Guarantees `0 <= norm_len <= %len` (so `%dst` writes are always strictly in-bounds)
+//     and unconditional idempotence `normalize(normalize(s)) == normalize(s)` for `%flags == 0`.
+//
+// Flags (`%flags`):
+//   - `0`: Strip `// ...` line comments + collapse/trim whitespace (canonical `.nssa` prep).
+//   - `1`: Collapse/trim whitespace only (preserve `//`).
+//   - Any other `%flags`: fail-closed returning `-2`.
+//   - Any `%len > 65536` (unsigned): fail-closed returning `-1`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %src   : u8* (read-only source buffer, up to 65536 B)
+//   rsi = %dst   : u8* (writable normalized output buffer, up to 65536 B)
+//   rdx = %len   : i64 (source byte length, must satisfy `%len <=u 65536`)
+//   rcx = %flags : i64 (`0` = strip comments + collapse ws, `1` = collapse ws only)
+//   rax          : i64 (exact normalized byte length `0..=%len`, `-1` if `%len >u 65536`, `-2` if `%flags >u 1`)
+@pre readable_const 0 65536
+@pre writable_const 1 65536
+fn noble_alpha_hash_prep(buf.u8 %src, buf.u8 %dst, %len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c9 = const 9
+  %c10 = const 10
+  %c13 = const 13
+  %c32 = const 32
+  %c47 = const 47
+  %c65536 = const 65536
+  %neg1 = const -1
+  %neg2 = const -2
+
+  let mut %rc = copy %neg1
+  %len_ok = i64.ule %len, %c65536
+  if %len_ok {
+    %flags_ok = i64.ule %flags, %c1
+    if %flags_ok {
+      let mut %out_len = 0
+      let mut %in_comment = 0
+      let mut %pending_space = 0
+      let mut %skip_next = 0
+      %strip_comments = i64.eq %flags, %c0
+
+      for %i in 0..%len {
+        %b = buf.load.u8 %src, %i
+        if %skip_next {
+          %skip_next = copy %c0
+        } else {
+          if %in_comment {
+            %is_nl = i64.eq %b, %c10
+            if %is_nl {
+              %in_comment = copy %c0
+            }
+          } else {
+            let mut %started_cmt = 0
+            if %strip_comments {
+              %is_sl = i64.eq %b, %c47
+              if %is_sl {
+                %i1 = i64.add %i, %c1
+                %has1 = i64.ult %i1, %len
+                if %has1 {
+                  %b1 = buf.load.u8 %src, %i1
+                  %is_sl2 = i64.eq %b1, %c47
+                  if %is_sl2 {
+                    %in_comment = copy %c1
+                    %skip_next = copy %c1
+                    %started_cmt = copy %c1
+                    %has_out = i64.ne %out_len, %c0
+                    if %has_out {
+                      %pending_space = copy %c1
+                    }
+                  }
+                }
+              }
+            }
+
+            %not_cmt = i64.eq %started_cmt, %c0
+            if %not_cmt {
+              %is_sp = i64.eq %b, %c32
+              %is_tab = i64.eq %b, %c9
+              %is_lf = i64.eq %b, %c10
+              %is_cr = i64.eq %b, %c13
+              %ws0 = i64.or %is_sp, %is_tab
+              %ws1 = i64.or %is_lf, %is_cr
+              %is_ws = i64.or %ws0, %ws1
+              if %is_ws {
+                %has_out2 = i64.ne %out_len, %c0
+                if %has_out2 {
+                  %pending_space = copy %c1
+                }
+              } else {
+                if %pending_space {
+                  buf.store.u8 %dst, %out_len, %c32
+                  %out_len = i64.add %out_len, %c1
+                  %pending_space = copy %c0
+                }
+                buf.store.u8 %dst, %out_len, %b
+                %out_len = i64.add %out_len, %c1
+              }
+            }
+          }
+        }
+      }
+
+      %rc = copy %out_len
+    } else {
+      %rc = copy %neg2
+    }
+  } else {
+  }
+
+  ret %rc
+}

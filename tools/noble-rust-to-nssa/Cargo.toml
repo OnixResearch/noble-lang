@@ -24,6 +24,13 @@ blake3 = { version = "1.5", default-features = false, features = ["pure", "std"]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0" }
 
+[dev-dependencies]
+noble-lower = { path = "../../crates/noble-lower" }
+noble-ssa = { path = "../../crates/noble-ssa" }
+noble-pack = { path = "../noble-pack" }
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+
 [profile.dev]
 panic = "unwind"
 overflow-checks = true
