@@ -737,6 +737,14 @@ fn bad_multi(%n: i64) -> i64 {
       expect(arenaHtml).toContain('/api/hotswap');
       expect(arenaHtml).toContain('/api/teleport');
       expect(arenaHtml).toContain('/api/autopilot');
+      // Regression guards for P1/P2 audit fixes (#249)
+      expect(arenaHtml).toContain('reportLiveApiError(');
+      expect(arenaHtml).toContain('hasLiveSqlResult');
+      expect(arenaHtml).toContain('lastSeenLiveAttackId');
+      expect(arenaHtml).toContain('liveBlockedAttacks');
+      expect(arenaHtml).toContain('chartScaleUnit');
+      expect(arenaHtml).toContain('WHERE val BETWEEN 100 AND 1000');
+      expect(arenaHtml).not.toContain('WHERE id >= 10');
 
       // 4. Bit-exact verbatim x86-64 bytes vs NobleSqliteBehavioralRefineProof.lean (86 / 150 / 163 B) + live BLAKE3
       const leanSource = readFileSync(

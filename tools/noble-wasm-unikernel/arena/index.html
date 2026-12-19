@@ -1532,7 +1532,7 @@
           </div>
 
           <form id="sqlForm" class="sql-form">
-            <input id="sqlInput" class="sql-input" type="text" value="SELECT COUNT(*), SUM(val) FROM kv" aria-label="SQL query input" />
+            <input id="sqlInput" class="sql-input" type="text" value="SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv" aria-label="SQL query input" />
             <button id="btnRunSql" class="btn btn-cyan" type="submit">Run SQL</button>
           </form>
 
@@ -1713,9 +1713,9 @@
     ];
 
     const QUICK_SQL_CHIPS = [
-      { label: 'COUNT & SUM', sql: 'SELECT COUNT(*), SUM(val) FROM kv', neg: false },
+      { label: 'COUNT/SUM/MIN/MAX', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv', neg: false },
+      { label: 'BETWEEN 100..1000', sql: 'SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM kv WHERE val BETWEEN 100 AND 1000', neg: false },
       { label: 'INSERT (99, 1337)', sql: 'INSERT INTO kv VALUES (99, 1337)', neg: false },
-      { label: 'WHERE id >= 10', sql: 'SELECT id, val FROM kv WHERE id >= 10', neg: false },
       { label: 'POINT id = 10', sql: 'SELECT val FROM kv WHERE id = 10', neg: false },
       { label: 'FAIL-CLOSED JOIN', sql: 'SELECT * FROM kv JOIN t2', neg: true },
     ];
@@ -1833,6 +1833,11 @@
       live: false,
       apiBase: apiCheck.ok ? apiCheck.base : '',
       apiWarning: apiCheck.warning,
+      liveApiError: '',
+      hasLiveSqlResult: false,
+      liveBlockedAttacks: null,
+      lastSeenLiveAttackId: null,
+      chartScaleUnit: 'k ops/s',
       eventSource: null,
       autopilot: false,
       autopilotTimer: null,
@@ -1912,8 +1917,8 @@
         [25, 880],
         [42, 1999],
       ]),
-      sqlColumns: ['count', 'sum_val'],
-      sqlRows: [[4, 3399]],
+      sqlColumns: ['COUNT(*)', 'SUM(val)', 'MIN(val)', 'MAX(val)'],
+      sqlRows: [[4, 3399, 100, 1999]],
       sqlStatusOk: true,
       sqlStatusMsg: 'PRAGMA integrity_check: ok (captured Zen 5 receipt + interactive static preview)',
       sqlElapsedMs: 0.08,
@@ -1942,6 +1947,7 @@
       btnRedWave: document.getElementById('btnRedWave'),
       btnAutopilot: document.getElementById('btnAutopilot'),
       activeTierMeta: document.getElementById('activeTierMeta'),
+      chartScaleLabel: document.getElementById('chartScaleLabel'),
       raceChartSvg: document.getElementById('raceChartSvg'),
       tierPills: document.getElementById('tierPills'),
       kpiVdbe: document.getElementById('kpiVdbe'),
@@ -1997,31 +2003,41 @@
     // =========================================================================
     // 6. RENDERING FUNCTIONS (100% SAFE DOM / SVG CONSTRUCTION)
     // =========================================================================
+    function reportLiveApiError(op, detail) {
+      state.liveApiError = `Live Ring-0 API error (${op}): ${detail} — no local static fallback fabricated.`;
+      renderModeAndRibbon();
+    }
+
     function renderModeAndRibbon() {
       dom.modePill.classList.toggle('live', state.live);
       dom.modePillText.textContent = state.live ? 'LIVE ZEN 5 RING-0' : 'BROWSER INTERACTIVE VERIFIER';
 
-      dom.modeBannerInner.classList.toggle('live', state.live);
-      dom.modeBannerInner.classList.toggle('warn', Boolean(state.apiWarning));
+      const hasBannerWarning = Boolean(state.apiWarning || state.liveApiError);
+      dom.modeBannerInner.classList.toggle('live', state.live && !state.liveApiError);
+      dom.modeBannerInner.classList.toggle('warn', hasBannerWarning);
 
       dom.modeBannerText.replaceChildren();
       const lead = el('strong', '', state.live ? 'Live Zen 5 Ring-0 Mode: ' : 'Browser Static Verifier Mode: ');
       dom.modeBannerText.appendChild(lead);
-      if (state.apiWarning) {
-        dom.modeBannerText.appendChild(document.createTextNode(state.apiWarning + ' '));
-      }
-      if (state.live) {
-        dom.modeBannerText.appendChild(
-          document.createTextNode(
-            'Connected to live noble-arena Ring-0 backend (real .npkg v3 NoStdLeanKernel CIC replay, real 2-node Iroh QUIC World teleports, real sqlite3 integrity checks).',
-          ),
-        );
+      if (state.liveApiError) {
+        dom.modeBannerText.appendChild(document.createTextNode(state.liveApiError));
       } else {
-        dom.modeBannerText.appendChild(
-          document.createTextNode(
-            'Zero-install static mode computing real live BLAKE3 digests over verbatim Lean-proved x86-64 bytes (86 B / 150 B / 163 B) + replaying captured Zen 5 hardware benchmarks.',
-          ),
-        );
+        if (state.apiWarning) {
+          dom.modeBannerText.appendChild(document.createTextNode(state.apiWarning + ' '));
+        }
+        if (state.live) {
+          dom.modeBannerText.appendChild(
+            document.createTextNode(
+              'Connected to live noble-arena Ring-0 backend (real .npkg v3 NoStdLeanKernel CIC replay, real 2-node Iroh QUIC World teleports, real sqlite3 integrity checks).',
+            ),
+          );
+        } else {
+          dom.modeBannerText.appendChild(
+            document.createTextNode(
+              'Zero-install static mode computing real live BLAKE3 digests over verbatim Lean-proved x86-64 bytes (86 B / 150 B / 163 B) + replaying captured Zen 5 hardware benchmarks.',
+            ),
+          );
+        }
       }
 
       const activeA = String(state.activeNode).toLowerCase().includes('a');
@@ -2047,6 +2063,7 @@
     }
 
     function renderRaceChart() {
+      dom.chartScaleLabel.textContent = state.chartScaleUnit;
       const svg = dom.raceChartSvg;
       svg.replaceChildren();
 
@@ -2377,7 +2394,11 @@
     }
 
     function renderAttackPresetsAndFeed() {
-      dom.blockedCountMeta.textContent = `${state.attacks.length} blocked · ${state.breaches} breaches`;
+      const blockedCount =
+        state.live && typeof state.liveBlockedAttacks === 'number'
+          ? state.liveBlockedAttacks
+          : state.attacks.length;
+      dom.blockedCountMeta.textContent = `${blockedCount} blocked · ${state.breaches} breaches`;
 
       if (dom.attackPresets.childElementCount === 0) {
         for (const vec of ATTACK_VECTORS) {
@@ -2560,7 +2581,6 @@
 
       const off = state.selectedOffset;
       const origByte = k.canonicalBytes[off];
-      k.workingBytes[off] = parsedByte;
 
       if (state.live) {
         try {
@@ -2569,16 +2589,22 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ kernel: k.id, offset: off, new_byte: parsedByte }),
           });
-          if (res.ok) {
-            const payload = await res.json();
-            ingestLivePayload(payload);
-            renderKernelTabsAndHexMatrix();
+          if (!res.ok) {
+            reportLiveApiError('POST /api/attack/flip-byte', `HTTP ${res.status}`);
             return;
           }
-        } catch {
-          // Fall back gracefully to local BLAKE3 verification below
+          const payload = await res.json();
+          k.workingBytes[off] = parsedByte;
+          state.liveApiError = '';
+          ingestLivePayload(payload);
+          renderKernelTabsAndHexMatrix();
+        } catch (err) {
+          reportLiveApiError('POST /api/attack/flip-byte', err instanceof Error ? err.message : String(err));
         }
+        return;
       }
+
+      k.workingBytes[off] = parsedByte;
 
       // Real in-browser BLAKE3 byte-binding verification
       const t0 = performance.now();
@@ -2625,14 +2651,17 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ vector_id: vectorId }),
           });
-          if (res.ok) {
-            const payload = await res.json();
-            ingestLivePayload(payload);
+          if (!res.ok) {
+            reportLiveApiError('POST /api/attack/preset', `HTTP ${res.status}`);
             return;
           }
-        } catch {
-          // Keep UI responsive on transient drop
+          const payload = await res.json();
+          state.liveApiError = '';
+          ingestLivePayload(payload);
+        } catch (err) {
+          reportLiveApiError('POST /api/attack/preset', err instanceof Error ? err.message : String(err));
         }
+        return;
       }
 
       const targets = vectorId === 'all' ? ATTACK_VECTORS : ATTACK_VECTORS.filter((v) => v.id === vectorId);
@@ -2695,14 +2724,17 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ tier_id: tierId }),
           });
-          if (res.ok) {
-            const payload = await res.json();
-            ingestLivePayload(payload);
+          if (!res.ok) {
+            reportLiveApiError('POST /api/hotswap', `HTTP ${res.status}`);
             return;
           }
-        } catch {
-          // Fall through to local update if disconnected
+          const payload = await res.json();
+          state.liveApiError = '';
+          ingestLivePayload(payload);
+        } catch (err) {
+          reportLiveApiError('POST /api/hotswap', err instanceof Error ? err.message : String(err));
         }
+        return;
       }
 
       let nextIdx = (state.tierIndex + 1) % CAPTURED_TIERS.length;
@@ -2749,14 +2781,17 @@
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
           });
-          if (res.ok) {
-            const payload = await res.json();
-            ingestLivePayload(payload);
+          if (!res.ok) {
+            reportLiveApiError('POST /api/teleport', `HTTP ${res.status}`);
             return;
           }
-        } catch {
-          // Fall through
+          const payload = await res.json();
+          state.liveApiError = '';
+          ingestLivePayload(payload);
+        } catch (err) {
+          reportLiveApiError('POST /api/teleport', err instanceof Error ? err.message : String(err));
         }
+        return;
       }
 
       const t0 = performance.now();
@@ -2887,17 +2922,24 @@
         return;
       }
 
-      if (/^SELECT\s+COUNT\(\*\)\s*,\s*SUM\(val\)(?:\s*,\s*MIN\(val\)\s*,\s*MAX\(val\))?\s+FROM\s+kv$/i.test(upper)) {
-        const vals = Array.from(state.staticKv.values());
+      const aggMatch = upper.match(
+        /^SELECT\s+COUNT\(\*\)\s*,\s*SUM\(val\)(?:\s*,\s*MIN\(val\)\s*,\s*MAX\(val\))?\s+FROM\s+kv(?:\s+WHERE\s+val\s+BETWEEN\s+(-?\d+)\s+AND\s+(-?\d+))?$/i,
+      );
+      if (aggMatch) {
+        const lo = aggMatch[1] !== undefined ? Number(aggMatch[1]) : null;
+        const hi = aggMatch[2] !== undefined ? Number(aggMatch[2]) : null;
+        const vals = Array.from(state.staticKv.values()).filter((v) =>
+          lo === null ? true : v >= lo && v <= hi,
+        );
         let sum = 0;
         for (const v of vals) sum += v;
         const hasMinMax = /MIN\(val\)/i.test(upper);
         const minVal = vals.length ? Math.min(...vals) : 0;
         const maxVal = vals.length ? Math.max(...vals) : 0;
         state.sqlStatusOk = true;
-        state.sqlStatusMsg = `SELECT aggregate OK (${state.staticKv.size} rows scanned) — Static KV Preview`;
+        state.sqlStatusMsg = `SELECT aggregate OK (${vals.length} matching rows) — Static KV Preview`;
         state.sqlColumns = hasMinMax ? ['COUNT(*)', 'SUM(val)', 'MIN(val)', 'MAX(val)'] : ['COUNT(*)', 'SUM(val)'];
-        state.sqlRows = [hasMinMax ? [state.staticKv.size, sum, minVal, maxVal] : [state.staticKv.size, sum]];
+        state.sqlRows = [hasMinMax ? [vals.length, sum, minVal, maxVal] : [vals.length, sum]];
         state.sqlElapsedMs = Math.max(0.03, performance.now() - t0);
         renderSqlConsole();
         return;
@@ -2957,14 +2999,17 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ enabled: next }),
           });
-          if (res.ok) {
-            const payload = await res.json();
-            ingestLivePayload(payload);
+          if (!res.ok) {
+            reportLiveApiError('POST /api/autopilot', `HTTP ${res.status}`);
             return;
           }
-        } catch {
-          // Fall back to local toggle
+          const payload = await res.json();
+          state.liveApiError = '';
+          ingestLivePayload(payload);
+        } catch (err) {
+          reportLiveApiError('POST /api/autopilot', err instanceof Error ? err.message : String(err));
         }
+        return;
       }
 
       state.autopilot = next;
@@ -3034,12 +3079,15 @@
     function ingestLiveSnapshot(snap) {
       if (!snap || typeof snap !== 'object') return;
       state.live = true;
+      state.liveApiError = '';
       if (typeof snap.autopilot_enabled === 'boolean') state.autopilot = snap.autopilot_enabled;
       if (snap.active_node) state.activeNode = String(snap.active_node);
       if (snap.standby_node) state.standbyNode = String(snap.standby_node);
 
       const pkg = snap.active_package || {};
-      if (pkg.generation !== undefined) state.generation = Number(pkg.generation) || state.generation;
+      if (typeof pkg.generation === 'number' && Number.isFinite(pkg.generation)) {
+        state.generation = pkg.generation;
+      }
       if (pkg.spec_id) state.specId = String(pkg.spec_id);
       if (pkg.tier_id) {
         const idx = CAPTURED_TIERS.findIndex((t) => t.tier_id === pkg.tier_id);
@@ -3047,8 +3095,11 @@
       }
 
       const m = snap.metrics || {};
-      if (m.breaches !== undefined) state.breaches = Number(m.breaches) || 0;
-      if (m.dropped_queries !== undefined) state.droppedQueries = Number(m.dropped_queries) || 0;
+      if (typeof m.breaches === 'number' && Number.isFinite(m.breaches)) state.breaches = m.breaches;
+      if (typeof m.dropped_queries === 'number' && Number.isFinite(m.dropped_queries)) state.droppedQueries = m.dropped_queries;
+      if (typeof m.blocked_attacks === 'number' && Number.isFinite(m.blocked_attacks)) {
+        state.liveBlockedAttacks = m.blocked_attacks;
+      }
       const integ = m.sqlite_integrity_check ?? m.integrity_check;
       if (integ) state.integrityCheck = String(integ);
 
@@ -3071,11 +3122,14 @@
       if (bsearchSpd !== undefined) {
         state.metrics.bsearchSpeedup = typeof bsearchSpd === 'number' ? `${bsearchSpd.toFixed(2)}x` : String(bsearchSpd);
       }
-      if (m.total_queries !== undefined) state.totalQueries = Number(m.total_queries) || state.totalQueries;
+      if (typeof m.total_queries === 'number' && Number.isFinite(m.total_queries)) {
+        state.totalQueries = m.total_queries;
+      }
 
       if (Array.isArray(snap.telemetry_series) && snap.telemetry_series.length > 0) {
         const useKops = snap.telemetry_series.some((p) => Number(p.noble_qps ?? 0) > 10000);
         const scale = useKops ? 1000 : 1;
+        state.chartScaleUnit = useKops ? 'k ops/s' : 'ops/s';
         state.telemetry = snap.telemetry_series.map((p, idx) => ({
           tick: p.tick ?? idx + 1,
           noble: Number(p.noble_qps ?? p.noble_kops ?? p.noble_ops_s ?? p.noble ?? 0) / scale,
@@ -3153,16 +3207,19 @@
         state.attacks = snap.attacks.map((a, idx) => normalizeLiveAttack(a, idx));
         if (state.attacks.length > 0) {
           const newest = state.attacks[0];
-          state.lastVerdict = {
-            admitted: newest.admitted,
-            instructionsExecuted: newest.instructionsExecuted,
-            cicMs: newest.cicMs,
-            errorCode: newest.errorCode,
-            diffSummary: newest.byteDiff || newest.detail,
-            theorem: newest.theorem,
-            origBlake3: newest.origBlake3 || getSelectedKernel().pinnedBlake3,
-            mutatedBlake3: newest.mutatedBlake3 || state.specId,
-          };
+          if (newest.id !== state.lastSeenLiveAttackId) {
+            state.lastSeenLiveAttackId = newest.id;
+            state.lastVerdict = {
+              admitted: newest.admitted,
+              instructionsExecuted: newest.instructionsExecuted,
+              cicMs: newest.cicMs,
+              errorCode: newest.errorCode,
+              diffSummary: newest.byteDiff || newest.detail,
+              theorem: newest.theorem,
+              origBlake3: newest.origBlake3 || getSelectedKernel().pinnedBlake3,
+              mutatedBlake3: newest.mutatedBlake3 || state.specId,
+            };
+          }
         }
       }
 
@@ -3185,12 +3242,17 @@
         const db = snap.db_preview;
         if (typeof db.row_count === 'number') state.liveDbRowCount = db.row_count;
         if (typeof db.sum_val === 'number') state.liveDbSumVal = db.sum_val;
-        if (Array.isArray(db.sample_rows) && state.sqlRows.length === 0) {
-          state.sqlColumns = ['id', 'val'];
-          state.sqlRows = db.sample_rows.map((r) => [r.id, r.val]);
-        } else {
-          if (Array.isArray(db.columns) && db.columns.length > 0) state.sqlColumns = db.columns;
-          if (Array.isArray(db.rows)) state.sqlRows = db.rows;
+        if (!state.hasLiveSqlResult) {
+          if (Array.isArray(db.sample_rows)) {
+            state.sqlColumns = ['id', 'val'];
+            state.sqlRows = db.sample_rows.map((r) => [r.id, r.val]);
+            state.sqlStatusOk = true;
+            state.sqlStatusMsg = `Live .npkg v3 preview (${db.row_count ?? db.sample_rows.length} rows) — PRAGMA integrity_check: ${db.integrity_check || 'ok'}`;
+            state.sqlElapsedMs = 0;
+          } else {
+            if (Array.isArray(db.columns) && db.columns.length > 0) state.sqlColumns = db.columns;
+            if (Array.isArray(db.rows)) state.sqlRows = db.rows;
+          }
         }
         if (db.integrity_check) state.integrityCheck = String(db.integrity_check);
       }
@@ -3208,6 +3270,7 @@
       const singleAtk = payload.result || payload.attack || (Array.isArray(payload.results) && payload.results[0]);
       if (singleAtk && typeof singleAtk === 'object' && ('admitted' in singleAtk || 'error_code' in singleAtk)) {
         const norm = normalizeLiveAttack(singleAtk, 0);
+        state.lastSeenLiveAttackId = norm.id;
         state.lastVerdict = {
           admitted: norm.admitted,
           instructionsExecuted: norm.instructionsExecuted,
@@ -3223,6 +3286,7 @@
     }
 
     function ingestLiveSqlResponse(payload, httpOk) {
+      state.hasLiveSqlResult = true;
       if (payload && payload.state) {
         ingestLiveSnapshot(payload.state);
       }
