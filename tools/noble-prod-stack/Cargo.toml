@@ -1,0 +1,46 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-prod-stack"]
+cargo_check_args = ["--lib", "--bins", "--tests"]
+
+[package]
+name = "noble-prod-stack"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Thin dumb host loader/harness for Pure Noble SSA (.nssa) NobleSQLite v1 (multi-table + TEXT + secondary index + JOIN/GROUP BY/ORDER BY) and PQ-Hybrid TLS 1.3 (ML-KEM-1024 + X25519 + ChaCha20-Poly1305) over .npkg v3 and PROT_NONE-flanked Zen 5 RX pages."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_prod_stack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-prod-stack"
+path = "src/main.rs"
+
+[[test]]
+name = "prod_stack_v1_e2e"
+path = "tests/prod_stack_v1_e2e.rs"
+
+[dependencies]
+noble-pack = { path = "../noble-pack" }
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+noble-lower = { path = "../../crates/noble-lower" }
+noble-ssa = { path = "../../crates/noble-ssa" }
+blake3 = "1.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true

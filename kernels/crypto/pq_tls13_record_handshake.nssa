@@ -1,0 +1,1084 @@
+// 100% Pure Noble SSA (`.nssa`) Post-Quantum Hybrid TLS 1.3 Handshake Key-Schedule &
+// RFC 8439 ChaCha20-Poly1305 Record Layer (`pq_tls13_record_exec`).
+//
+// ZERO TLS 1.3 framing / key-schedule / AEAD / nonce / tag-verification logic in Rust:
+//   - Hybrid PQ Key Schedule combining ML-KEM-1024 (32 B SS) + X25519 (32 B SS) +
+//     Handshake Transcript Hash (32 B) via domain-separated 20-round ChaCha20 PRF/sponge into
+//     distinct `client_write_key[32]`, `server_write_key[32]`, `client_iv[12]`, `server_iv[12]`.
+//   - Strict TLS 1.3 state machine: `INIT (0) -> HANDSHAKE_DONE (1) -> APP_DATA (2)`.
+//     Rejects out-of-order transitions and pre-handshake application records fail-closed (`-404`).
+//   - RFC 8446 §5.2/§5.3 + RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 TLS 1.3 Record Seal & Open:
+//     * Wire format: `0x17 0x03 0x03 be16(pt_len + 16) || ciphertext[pt_len] || tag[16]`
+//     * AAD: exact 5-byte TLS 1.3 record header (`[0x17, 0x03, 0x03, hi, lo]`)
+//     * Nonce: `static_iv[0..12] XOR (0x00000000 || seq_be64)` with strict monotonic `seq`
+//       increment & overflow guard (`< MAX_TLS13_SEQ`) -> zero nonce reuse!
+//     * Constant-time 128-bit Poly1305 tag verification: ANY 1-bit tamper in header/AAD,
+//       ciphertext, or tag (or replay of an earlier sequence number) zeroes `%io[0..1024)` and
+//       returns `-403` (`bad_record_mac`) without advancing `seq`.
+//
+// Flat Pointer-Free 4 KiB `%world` Session Arena (`[0 .. 4096)`):
+//   [  0..  8) magic (`0x5051544C53313356`)
+//   [  8.. 16) state (`0=INIT, 1=HANDSHAKE_DONE, 2=APP_DATA`)
+//   [ 16.. 24) role (`0=CLIENT, 1=SERVER`)
+//   [ 24.. 32) c2s_seq (monotonic client->server record sequence number)
+//   [ 32.. 40) s2c_seq (monotonic server->client record sequence number)
+//   [ 40.. 48) records_sealed
+//   [ 48.. 56) records_opened
+//   [ 64.. 96) client_write_key (32 B)
+//   [ 96..128) server_write_key (32 B)
+//   [128..140) client_iv (12 B)
+//   [140..152) server_iv (12 B)
+//   [152..184) handshake_secret (32 B)
+//   [184..216) transcript_hash (32 B)
+//   [224..256) active_key (32 B scratch)
+//   [256..268) active_nonce (12 B scratch)
+//   [272..336) chacha_st (64 B)
+//   [336..400) chacha_init (64 B)
+//   [400..464) chacha_ks (64 B)
+//   [464..496) poly_blk (32 B)
+//   [496..560) kdf_tmp (64 B)
+//
+// Caller Mailbox `%io` (`[0 .. 4096)`):
+//   OP 2 (HANDSHAKE_DERIVE): `[0..32)` mlkem1024_ss, `[32..64)` x25519_ss, `[64..96)` transcript
+//   OP 4 (SEAL_RECORD)     : in `[0..%arg)` plaintext (`<= 1024 B`), out `[1024..1024+5+%arg+16)` wire record
+//   OP 5 (OPEN_RECORD)     : in `[1024..1024+%arg)` wire record (`21..=1045 B`), out `[0..%arg-21)` plaintext
+//   Metadata out           : `[3072]` out_len, `[3080]` seq_used
+//
+// Operations (`%op`):
+//   1 = OP_INIT_SESSION     : `%arg` = role (0=CLIENT, 1=SERVER), state -> INIT (0)
+//   2 = OP_HANDSHAKE_DERIVE : INIT (0) -> HANDSHAKE_DONE (1), derives hybrid PQ+X25519 traffic keys
+//   3 = OP_FINISH_HANDSHAKE : HANDSHAKE_DONE (1) -> APP_DATA (2)
+//   4 = OP_SEAL_RECORD      : APP_DATA (2), seals `%arg` B plaintext -> returns wire_len (`5 + pt + 16`)
+//   5 = OP_OPEN_RECORD      : APP_DATA (2), opens `%arg` B wire record -> returns pt_len or `-403`
+//
+// Fail-Closed Error Codes (`rax < 0`):
+//   -400 = invalid role (`%arg > 1`)
+//   -401 = degenerate all-zero ML-KEM-1024 shared secret
+//   -402 = degenerate all-zero X25519 shared secret
+//   -403 = bad_record_mac (1-bit tamper or replay detected; plaintext buffer zeroed!)
+//   -404 = invalid TLS 1.3 state transition / wrong state (e.g. APP_DATA before HANDSHAKE_DONE)
+//   -405 = record length out of bounds (`pt > 1024` or `wire < 21` or `wire > 1045`)
+//   -406 = malformed TLS 1.3 record header (`0x17 0x03 0x03 len` mismatch)
+//   -407 = sequence number overflow (`seq >= MAX_TLS13_SEQ`, zero nonce reuse)
+//   -408 = session not initialized (magic mismatch)
+//   -409 = unknown `%op`
+@pre writable_const 0 4096
+@pre writable_const 1 4096
+fn pq_tls13_record_exec(buf.u8 %world, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c14 = const 14
+  %c15 = const 15
+  %c16 = const 16
+  %c20 = const 20
+  %c21 = const 21
+  %c23 = const 23
+  %c24 = const 24
+  %c25 = const 25
+  %c26 = const 26
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c63 = const 63
+  %c64 = const 64
+  %c96 = const 96
+  %c128 = const 128
+  %c140 = const 140
+  %c152 = const 152
+  %c184 = const 184
+  %c224 = const 224
+  %c256 = const 256
+  %c272 = const 272
+  %c336 = const 336
+  %c400 = const 400
+  %c464 = const 464
+  %c496 = const 496
+  %c512 = const 512
+  %c1024 = const 1024
+  %c1029 = const 1029
+  %c1045 = const 1045
+  %c3072 = const 3072
+  %c3080 = const 3080
+
+  %m32 = const 0xffffffff
+  %m26 = const 0x3ffffff
+  %all_ones = const 0xffffffffffffffff
+  %r_mask_lo = const 0x0ffffffc0fffffff
+  %r_mask_hi = const 0x0ffffffc0ffffffc
+  %tls_magic = const 0x5051544C53313356
+  %max_seq = const 0x3fffffffffffffff
+
+  // ChaCha20 "expand 32-byte k" constants.
+  %k_exp0 = const 0x61707865
+  %k_exp1 = const 0x3320646e
+  %k_exp2 = const 0x79622d32
+  %k_exp3 = const 0x6b206574
+
+  // Domain-separated 32-bit KDF counters ("PQH0", "PQH1", "CWK1", "SWK2", "CIV3", "SIV4").
+  %dom_pqh0 = const 0x50514830
+  %dom_pqh1 = const 0x50514831
+  %dom_cwk1 = const 0x43574B31
+  %dom_swk2 = const 0x53574B32
+  %dom_civ3 = const 0x43495633
+  %dom_siv4 = const 0x53495634
+
+  // Fixed disjoint sub-arena pointers inside `%world` and `%io`.
+  %p_cwk = i64.add %world, %c64
+  %p_swk = i64.add %world, %c96
+  %p_civ = i64.add %world, %c128
+  %p_siv = i64.add %world, %c140
+  %p_hs = i64.add %world, %c152
+  %p_tr = i64.add %world, %c184
+  %p_akey = i64.add %world, %c224
+  %p_anonce = i64.add %world, %c256
+  %p_st = i64.add %world, %c272
+  %p_init = i64.add %world, %c336
+  %p_ks = i64.add %world, %c400
+  %p_blk = i64.add %world, %c464
+  %p_kdf = i64.add %world, %c496
+
+  %p_rec = i64.add %io, %c1024
+  %p_ct = i64.add %io, %c1029
+
+  // Zero metadata outputs on entry.
+  buf.store.u64 %io, %c3072, %c0
+  buf.store.u64 %io, %c3080, %c0
+
+  let mut %rc = const -409
+  let mut %state = copy %c0
+  let mut %role = copy %c0
+  let mut %seq = copy %c0
+  let mut %pt_len = copy %c0
+  let mut %run_aead = copy %c0
+  let mut %is_seal = copy %c0
+  let mut %zero_pt = copy %c0
+  let mut %use_c2s = copy %c0
+
+  // Top-level KDF/AEAD scratch slots for definite assignment.
+  let mut %or_mlkem = copy %c0
+  let mut %or_x25519 = copy %c0
+  let mut %k_ctr = copy %c0
+  let mut %otk_r_raw_lo = copy %c0
+  let mut %otk_r_raw_hi = copy %c0
+  let mut %otk_s_lo = copy %c0
+  let mut %otk_s_hi = copy %c0
+  let mut %do_decrypt = copy %c0
+  let mut %phase0_blks = copy %c1
+  let mut %n_msg_blks = copy %c0
+  let mut %p_start_ctr = copy %c0
+  let mut %p_count = copy %c0
+
+  // ----------------------------------------------------------------------
+  // OP 1: OP_INIT_SESSION (`%arg` = 0 CLIENT | 1 SERVER)
+  // ----------------------------------------------------------------------
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    %role_ok = i64.ule %arg, %c1
+    if %role_ok {
+      // Zero entire 4 KiB session `%world` (512 x u64).
+      for %zi in 0..%c512 {
+        %zo = i64.shl %zi, %c3
+        buf.store.u64 %world, %zo, %c0
+      }
+      buf.store.u64 %world, %c0, %tls_magic
+      buf.store.u64 %world, %c8, %c0
+      buf.store.u64 %world, %c16, %arg
+      %rc = copy %c0
+    } else {
+      %rc = const -400
+    }
+  } else {
+    %cur_magic = buf.load.u64 %world, %c0
+    %magic_ok = i64.eq %cur_magic, %tls_magic
+    if %magic_ok {
+      %state = buf.load.u64 %world, %c8
+      %role = buf.load.u64 %world, %c16
+
+      // ------------------------------------------------------------------
+      // OP 2: OP_HANDSHAKE_DERIVE (INIT 0 -> HANDSHAKE_DONE 1)
+      // ------------------------------------------------------------------
+      %is_op2 = i64.eq %op, %c2
+      if %is_op2 {
+        %st_is_init = i64.eq %state, %c0
+        if %st_is_init {
+          // Verify non-zero ML-KEM-1024 SS [0..32) and non-zero X25519 SS [32..64).
+          %or_mlkem = copy %c0
+          %or_x25519 = copy %c0
+          for %qi in 0..%c4 {
+            %qo = i64.shl %qi, %c3
+            %qo2 = i64.add %qo, %c32
+            %qm = buf.load.u64 %io, %qo
+            %qx = buf.load.u64 %io, %qo2
+            %or_mlkem = i64.or %or_mlkem, %qm
+            %or_x25519 = i64.or %or_x25519, %qx
+          }
+          %mlkem_nz = i64.ne %or_mlkem, %c0
+          if %mlkem_nz {
+            %x25519_nz = i64.ne %or_x25519, %c0
+            if %x25519_nz {
+              // Persist transcript hash into `%world[184..216)`.
+              for %ti in 0..%c4 {
+                %to = i64.shl %ti, %c3
+                %tsrc = i64.add %c64, %to
+                %tw = buf.load.u64 %io, %tsrc
+                buf.store.u64 %p_tr, %to, %tw
+              }
+
+              // 6-stage domain-separated ChaCha20-20 PRF/sponge key schedule:
+              //   stage 0: ChaCha20(key=mlkem_ss, ctr="PQH0", nonce=x25519[0..12]) ^ x25519 ^ transcript -> kdf_tmp[0..32]
+              //   stage 1: ChaCha20(key=kdf_tmp,  ctr="PQH1", nonce=x25519[12..24]) ^ mlkem_ss ^ transcript -> handshake_secret
+              //   stage 2: ChaCha20(key=hs,       ctr="CWK1", nonce=transcript[0..12]) -> client_write_key[0..32]
+              //   stage 3: ChaCha20(key=hs,       ctr="SWK2", nonce=transcript[0..12]) -> server_write_key[0..32]
+              //   stage 4: ChaCha20(key=hs,       ctr="CIV3", nonce=transcript[0..12]) -> client_iv[0..12]
+              //   stage 5: ChaCha20(key=hs,       ctr="SIV4", nonce=transcript[0..12]) -> server_iv[0..12]
+              buf.store.u32 %p_init, %c0, %k_exp0
+              buf.store.u32 %p_init, %c4, %k_exp1
+              buf.store.u32 %p_init, %c8, %k_exp2
+              buf.store.u32 %p_init, %c12, %k_exp3
+
+              for %kstep in 0..%c6 {
+                %is_s0 = i64.eq %kstep, %c0
+                %is_s1 = i64.eq %kstep, %c1
+                %is_s2 = i64.eq %kstep, %c2
+                %is_s3 = i64.eq %kstep, %c3
+                %is_s4 = i64.eq %kstep, %c4
+
+                // Select key words [16..48) and nonce words [52..64) + domain counter [48..52).
+                if %is_s0 {
+                  %k_ctr = copy %dom_pqh0
+                  for %wi in 0..%c8 {
+                    %wo = i64.shl %wi, %c2
+                    %kw = buf.load.u32 %io, %wo
+                    %doff = i64.add %wo, %c16
+                    buf.store.u32 %p_init, %doff, %kw
+                  }
+                  %n0 = buf.load.u32 %io, %c32
+                  %n1 = buf.load.u32 %io, %c36
+                  %n2 = buf.load.u32 %io, %c40
+                  buf.store.u32 %p_init, %c52, %n0
+                  buf.store.u32 %p_init, %c56, %n1
+                  buf.store.u32 %p_init, %c60, %n2
+                } else {
+                  if %is_s1 {
+                    %k_ctr = copy %dom_pqh1
+                    for %wi in 0..%c8 {
+                      %wo = i64.shl %wi, %c2
+                      %kw = buf.load.u32 %p_kdf, %wo
+                      %doff = i64.add %wo, %c16
+                      buf.store.u32 %p_init, %doff, %kw
+                    }
+                    %n0 = buf.load.u32 %io, %c44
+                    %n1 = buf.load.u32 %io, %c48
+                    %n2 = buf.load.u32 %io, %c52
+                    buf.store.u32 %p_init, %c52, %n0
+                    buf.store.u32 %p_init, %c56, %n1
+                    buf.store.u32 %p_init, %c60, %n2
+                  } else {
+                    if %is_s2 {
+                      %k_ctr = copy %dom_cwk1
+                    } else {
+                      if %is_s3 {
+                        %k_ctr = copy %dom_swk2
+                      } else {
+                        if %is_s4 {
+                          %k_ctr = copy %dom_civ3
+                        } else {
+                          %k_ctr = copy %dom_siv4
+                        }
+                      }
+                    }
+                    for %wi in 0..%c8 {
+                      %wo = i64.shl %wi, %c2
+                      %kw = buf.load.u32 %p_hs, %wo
+                      %doff = i64.add %wo, %c16
+                      buf.store.u32 %p_init, %doff, %kw
+                    }
+                    %n0 = buf.load.u32 %p_tr, %c0
+                    %n1 = buf.load.u32 %p_tr, %c4
+                    %n2 = buf.load.u32 %p_tr, %c8
+                    buf.store.u32 %p_init, %c52, %n0
+                    buf.store.u32 %p_init, %c56, %n1
+                    buf.store.u32 %p_init, %c60, %n2
+                  }
+                }
+                buf.store.u32 %p_init, %c48, %k_ctr
+
+                // Copy init -> working state.
+                for %ci in 0..%c16 {
+                  %co = i64.shl %ci, %c2
+                  %cv = buf.load.u32 %p_init, %co
+                  buf.store.u32 %p_st, %co, %cv
+                }
+
+                // 20 ChaCha20 half-rounds (10 double-rounds).
+                for %half in 0..%c20 {
+                  %diag = i64.and %half, %c1
+                  %diag2 = i64.shl %diag, %c1
+                  %diag3 = i64.add %diag, %diag2
+                  for %col in 0..%c4 {
+                    %c1_idx = i64.add %col, %diag
+                    %c1_m = i64.and %c1_idx, %c3
+                    %r1 = i64.add %c4, %c1_m
+                    %c2_idx = i64.add %col, %diag2
+                    %c2_m = i64.and %c2_idx, %c3
+                    %r2 = i64.add %c8, %c2_m
+                    %c3_idx = i64.add %col, %diag3
+                    %c3_m = i64.and %c3_idx, %c3
+                    %r3 = i64.add %c12, %c3_m
+                    %o0 = i64.shl %col, %c2
+                    %o1 = i64.shl %r1, %c2
+                    %o2 = i64.shl %r2, %c2
+                    %o3 = i64.shl %r3, %c2
+                    let mut %a = buf.load.u32 %p_st, %o0
+                    let mut %b = buf.load.u32 %p_st, %o1
+                    let mut %c = buf.load.u32 %p_st, %o2
+                    let mut %d = buf.load.u32 %p_st, %o3
+
+                    %a1 = i64.add %a, %b
+                    %a = i64.and %a1, %m32
+                    %d1 = i64.xor %d, %a
+                    %dl1 = i64.shl %d1, %c16
+                    %dl1m = i64.and %dl1, %m32
+                    %dr1 = i64.shr %d1, %c16
+                    %d = i64.or %dl1m, %dr1
+
+                    %c_1 = i64.add %c, %d
+                    %c = i64.and %c_1, %m32
+                    %b1 = i64.xor %b, %c
+                    %bl1 = i64.shl %b1, %c12
+                    %bl1m = i64.and %bl1, %m32
+                    %br1 = i64.shr %b1, %c20
+                    %b = i64.or %bl1m, %br1
+
+                    %a2 = i64.add %a, %b
+                    %a = i64.and %a2, %m32
+                    %d2 = i64.xor %d, %a
+                    %dl2 = i64.shl %d2, %c8
+                    %dl2m = i64.and %dl2, %m32
+                    %dr2 = i64.shr %d2, %c24
+                    %d = i64.or %dl2m, %dr2
+
+                    %c_2 = i64.add %c, %d
+                    %c = i64.and %c_2, %m32
+                    %b2 = i64.xor %b, %c
+                    %bl2 = i64.shl %b2, %c7
+                    %bl2m = i64.and %bl2, %m32
+                    %br2 = i64.shr %b2, %c25
+                    %b = i64.or %bl2m, %br2
+
+                    buf.store.u32 %p_st, %o0, %a
+                    buf.store.u32 %p_st, %o1, %b
+                    buf.store.u32 %p_st, %o2, %c
+                    buf.store.u32 %p_st, %o3, %d
+                  }
+                }
+
+                // Feed-forward add -> `%p_ks[0..64)`.
+                for %fi in 0..%c16 {
+                  %fo = i64.shl %fi, %c2
+                  %sw = buf.load.u32 %p_st, %fo
+                  %iw = buf.load.u32 %p_init, %fo
+                  %sum = i64.add %sw, %iw
+                  %ow = i64.and %sum, %m32
+                  buf.store.u32 %p_ks, %fo, %ow
+                }
+
+                // Route derived material by stage.
+                if %is_s0 {
+                  for %oi in 0..%c4 {
+                    %oo = i64.shl %oi, %c3
+                    %xo = i64.add %oo, %c32
+                    %w0 = buf.load.u64 %p_ks, %oo
+                    %w1 = buf.load.u64 %io, %xo
+                    %w2 = buf.load.u64 %p_tr, %oo
+                    %m0 = i64.xor %w0, %w1
+                    %m1 = i64.xor %m0, %w2
+                    buf.store.u64 %p_kdf, %oo, %m1
+                  }
+                } else {
+                  if %is_s1 {
+                    for %oi in 0..%c4 {
+                      %oo = i64.shl %oi, %c3
+                      %w0 = buf.load.u64 %p_ks, %oo
+                      %w1 = buf.load.u64 %io, %oo
+                      %w2 = buf.load.u64 %p_tr, %oo
+                      %m0 = i64.xor %w0, %w1
+                      %m1 = i64.xor %m0, %w2
+                      buf.store.u64 %p_hs, %oo, %m1
+                    }
+                  } else {
+                    if %is_s2 {
+                      for %oi in 0..%c4 {
+                        %oo = i64.shl %oi, %c3
+                        %w0 = buf.load.u64 %p_ks, %oo
+                        buf.store.u64 %p_cwk, %oo, %w0
+                      }
+                    } else {
+                      if %is_s3 {
+                        for %oi in 0..%c4 {
+                          %oo = i64.shl %oi, %c3
+                          %w0 = buf.load.u64 %p_ks, %oo
+                          buf.store.u64 %p_swk, %oo, %w0
+                        }
+                      } else {
+                        if %is_s4 {
+                          for %oi in 0..%c3 {
+                            %oo = i64.shl %oi, %c2
+                            %w0 = buf.load.u32 %p_ks, %oo
+                            buf.store.u32 %p_civ, %oo, %w0
+                          }
+                        } else {
+                          for %oi in 0..%c3 {
+                            %oo = i64.shl %oi, %c2
+                            %w0 = buf.load.u32 %p_ks, %oo
+                            buf.store.u32 %p_siv, %oo, %w0
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Transition INIT (0) -> HANDSHAKE_DONE (1).
+              buf.store.u64 %world, %c8, %c1
+              %rc = copy %c1
+            } else {
+              %rc = const -402
+            }
+          } else {
+            %rc = const -401
+          }
+        } else {
+          %rc = const -404
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 3: OP_FINISH_HANDSHAKE (HANDSHAKE_DONE 1 -> APP_DATA 2)
+      // ------------------------------------------------------------------
+      %is_op3 = i64.eq %op, %c3
+      if %is_op3 {
+        %st_is_hs = i64.eq %state, %c1
+        if %st_is_hs {
+          buf.store.u64 %world, %c8, %c2
+          %rc = copy %c2
+        } else {
+          %rc = const -404
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 4: OP_SEAL_RECORD | OP 5: OP_OPEN_RECORD
+      // ------------------------------------------------------------------
+      %is_op4 = i64.eq %op, %c4
+      %is_op5 = i64.eq %op, %c5
+      %is_rec_op = i64.or %is_op4, %is_op5
+      if %is_rec_op {
+        %st_is_app = i64.eq %state, %c2
+        if %st_is_app {
+          if %is_op4 {
+            // SEAL_RECORD: plaintext in %io[0..%arg), %arg <= 1024.
+            %len_ok = i64.ule %arg, %c1024
+            if %len_ok {
+              // Direction: CLIENT seals with c2s (use_c2s=1), SERVER seals with s2c (use_c2s=0).
+              %use_c2s = i64.eq %role, %c0
+              if %use_c2s {
+                %seq = buf.load.u64 %world, %c24
+              } else {
+                %seq = buf.load.u64 %world, %c32
+              }
+              %seq_ok = i64.ult %seq, %max_seq
+              if %seq_ok {
+                %pt_len = copy %arg
+                %is_seal = copy %c1
+                // Write 5-byte TLS 1.3 record header (`0x17 0x03 0x03 be16(pt_len + 16)`).
+                buf.store.u8 %p_rec, %c0, %c23
+                buf.store.u8 %p_rec, %c1, %c3
+                buf.store.u8 %p_rec, %c2, %c3
+                %rec_body_len = i64.add %pt_len, %c16
+                buf.store_be.u16 %p_rec, %c3, %rec_body_len
+                %run_aead = copy %c1
+              } else {
+                %rc = const -407
+              }
+            } else {
+              %rc = const -405
+            }
+          } else {
+            // OPEN_RECORD: wire record in %io[1024..1024+%arg), 21 <= %arg <= 1045.
+            %min_ok = i64.ule %c21, %arg
+            %max_ok = i64.ule %arg, %c1045
+            %wlen_ok = i64.and %min_ok, %max_ok
+            if %wlen_ok {
+              %h0 = buf.load.u8 %p_rec, %c0
+              %h1 = buf.load.u8 %p_rec, %c1
+              %h2 = buf.load.u8 %p_rec, %c2
+              %h_len = buf.load_be.u16 %p_rec, %c3
+              %exp_body = i64.sub %arg, %c5
+              %h0_ok = i64.eq %h0, %c23
+              %h1_ok = i64.eq %h1, %c3
+              %h2_ok = i64.eq %h2, %c3
+              %hl_ok = i64.eq %h_len, %exp_body
+              %ha = i64.and %h0_ok, %h1_ok
+              %hb = i64.and %h2_ok, %hl_ok
+              %hdr_ok = i64.and %ha, %hb
+              if %hdr_ok {
+                // Direction: SERVER opens c2s (use_c2s=1), CLIENT opens s2c (use_c2s=0).
+                %use_c2s = i64.eq %role, %c1
+                if %use_c2s {
+                  %seq = buf.load.u64 %world, %c24
+                } else {
+                  %seq = buf.load.u64 %world, %c32
+                }
+                %seq_ok = i64.ult %seq, %max_seq
+                if %seq_ok {
+                  %pt_len = i64.sub %arg, %c21
+                  %is_seal = copy %c0
+                  %run_aead = copy %c1
+                } else {
+                  %zero_pt = copy %c1
+                  %rc = const -407
+                }
+              } else {
+                %zero_pt = copy %c1
+                %rc = const -406
+              }
+            } else {
+              %zero_pt = copy %c1
+              %rc = const -405
+            }
+          }
+        } else {
+          if %is_op5 {
+            %zero_pt = copy %c1
+          } else {
+          }
+          %rc = const -404
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // Shared RFC 8439 ChaCha20-Poly1305 AEAD Engine (SEAL & OPEN)
+      // ------------------------------------------------------------------
+      if %run_aead {
+        // Load active key & static IV according to direction (`use_c2s`).
+        if %use_c2s {
+          for %ki in 0..%c4 {
+            %ko = i64.shl %ki, %c3
+            %kw = buf.load.u64 %p_cwk, %ko
+            buf.store.u64 %p_akey, %ko, %kw
+          }
+          for %ii in 0..%c3 {
+            %ioff = i64.shl %ii, %c2
+            %iw = buf.load.u32 %p_civ, %ioff
+            buf.store.u32 %p_anonce, %ioff, %iw
+          }
+        } else {
+          for %ki in 0..%c4 {
+            %ko = i64.shl %ki, %c3
+            %kw = buf.load.u64 %p_swk, %ko
+            buf.store.u64 %p_akey, %ko, %kw
+          }
+          for %ii in 0..%c3 {
+            %ioff = i64.shl %ii, %c2
+            %iw = buf.load.u32 %p_siv, %ioff
+            buf.store.u32 %p_anonce, %ioff, %iw
+          }
+        }
+
+        // RFC 8446 §5.3 per-record nonce = static_iv[0..12] XOR (0x00000000 || seq_be64).
+        buf.store_be.u64 %p_kdf, %c0, %seq
+        for %ni in 0..%c8 {
+          %n_off = i64.add %c4, %ni
+          %iv_b = buf.load.u8 %p_anonce, %n_off
+          %sq_b = buf.load.u8 %p_kdf, %ni
+          %nx = i64.xor %iv_b, %sq_b
+          buf.store.u8 %p_anonce, %n_off, %nx
+        }
+
+        // Initialize ChaCha20 state template `%p_init[0..64)`.
+        buf.store.u32 %p_init, %c0, %k_exp0
+        buf.store.u32 %p_init, %c4, %k_exp1
+        buf.store.u32 %p_init, %c8, %k_exp2
+        buf.store.u32 %p_init, %c12, %k_exp3
+        for %ki in 0..%c8 {
+          %ko = i64.shl %ki, %c2
+          %kw = buf.load.u32 %p_akey, %ko
+          %dst_k = i64.add %ko, %c16
+          buf.store.u32 %p_init, %dst_k, %kw
+        }
+        %an0 = buf.load.u32 %p_anonce, %c0
+        %an1 = buf.load.u32 %p_anonce, %c4
+        %an2 = buf.load.u32 %p_anonce, %c8
+        buf.store.u32 %p_init, %c52, %an0
+        buf.store.u32 %p_init, %c56, %an1
+        buf.store.u32 %p_init, %c60, %an2
+
+        %mp63 = i64.add %pt_len, %c63
+        %n_msg_blks = i64.shr %mp63, %c6
+        %phase0_blks = copy %c1
+        if %is_seal {
+          %phase0_blks = i64.add %c1, %n_msg_blks
+        } else {
+        }
+
+        %otk_r_raw_lo = copy %c0
+        %otk_r_raw_hi = copy %c0
+        %otk_s_lo = copy %c0
+        %otk_s_hi = copy %c0
+        %do_decrypt = copy %c0
+
+        // Phase 0: OTK (+ encrypt on SEAL) -> Poly1305 MAC (+ tag check on OPEN).
+        // Phase 1: decrypt ciphertext -> plaintext ONLY if OPEN tag verified!
+        for %phase in 0..%c2 {
+          %p_start_ctr = copy %c0
+          %p_count = copy %c0
+          if %phase {
+            if %do_decrypt {
+              %p_start_ctr = copy %c1
+              %p_count = copy %n_msg_blks
+            } else {
+            }
+          } else {
+            %p_start_ctr = copy %c0
+            %p_count = copy %phase0_blks
+          }
+
+          for %bi in 0..%p_count {
+            %ctr = i64.add %p_start_ctr, %bi
+            %ctr32 = i64.and %ctr, %m32
+            buf.store.u32 %p_init, %c48, %ctr32
+
+            for %wi in 0..%c16 {
+              %wo = i64.shl %wi, %c2
+              %wv = buf.load.u32 %p_init, %wo
+              buf.store.u32 %p_st, %wo, %wv
+            }
+
+            for %half in 0..%c20 {
+              %diag = i64.and %half, %c1
+              %diag2 = i64.shl %diag, %c1
+              %diag3 = i64.add %diag, %diag2
+              for %col in 0..%c4 {
+                %c1_idx = i64.add %col, %diag
+                %c1_m = i64.and %c1_idx, %c3
+                %r1 = i64.add %c4, %c1_m
+                %c2_idx = i64.add %col, %diag2
+                %c2_m = i64.and %c2_idx, %c3
+                %r2 = i64.add %c8, %c2_m
+                %c3_idx = i64.add %col, %diag3
+                %c3_m = i64.and %c3_idx, %c3
+                %r3 = i64.add %c12, %c3_m
+                %o0 = i64.shl %col, %c2
+                %o1 = i64.shl %r1, %c2
+                %o2 = i64.shl %r2, %c2
+                %o3 = i64.shl %r3, %c2
+                let mut %a = buf.load.u32 %p_st, %o0
+                let mut %b = buf.load.u32 %p_st, %o1
+                let mut %c = buf.load.u32 %p_st, %o2
+                let mut %d = buf.load.u32 %p_st, %o3
+
+                %a1 = i64.add %a, %b
+                %a = i64.and %a1, %m32
+                %d1 = i64.xor %d, %a
+                %dl1 = i64.shl %d1, %c16
+                %dl1m = i64.and %dl1, %m32
+                %dr1 = i64.shr %d1, %c16
+                %d = i64.or %dl1m, %dr1
+
+                %c_1 = i64.add %c, %d
+                %c = i64.and %c_1, %m32
+                %b1 = i64.xor %b, %c
+                %bl1 = i64.shl %b1, %c12
+                %bl1m = i64.and %bl1, %m32
+                %br1 = i64.shr %b1, %c20
+                %b = i64.or %bl1m, %br1
+
+                %a2 = i64.add %a, %b
+                %a = i64.and %a2, %m32
+                %d2 = i64.xor %d, %a
+                %dl2 = i64.shl %d2, %c8
+                %dl2m = i64.and %dl2, %m32
+                %dr2 = i64.shr %d2, %c24
+                %d = i64.or %dl2m, %dr2
+
+                %c_2 = i64.add %c, %d
+                %c = i64.and %c_2, %m32
+                %b2 = i64.xor %b, %c
+                %bl2 = i64.shl %b2, %c7
+                %bl2m = i64.and %bl2, %m32
+                %br2 = i64.shr %b2, %c25
+                %b = i64.or %bl2m, %br2
+
+                buf.store.u32 %p_st, %o0, %a
+                buf.store.u32 %p_st, %o1, %b
+                buf.store.u32 %p_st, %o2, %c
+                buf.store.u32 %p_st, %o3, %d
+              }
+            }
+
+            for %fi in 0..%c16 {
+              %fo = i64.shl %fi, %c2
+              %sw = buf.load.u32 %p_st, %fo
+              %iw = buf.load.u32 %p_init, %fo
+              %sum = i64.add %sw, %iw
+              %ow = i64.and %sum, %m32
+              buf.store.u32 %p_ks, %fo, %ow
+            }
+
+            %is_otk = i64.eq %ctr, %c0
+            if %is_otk {
+              %otk_r_raw_lo = buf.load.u64 %p_ks, %c0
+              %otk_r_raw_hi = buf.load.u64 %p_ks, %c8
+              %otk_s_lo = buf.load.u64 %p_ks, %c16
+              %otk_s_hi = buf.load.u64 %p_ks, %c24
+            } else {
+              %m_blk = i64.sub %ctr, %c1
+              %m_base = i64.shl %m_blk, %c6
+              for %j in 0..%c64 {
+                %pos = i64.add %m_base, %j
+                %in_b = i64.ult %pos, %pt_len
+                if %in_b {
+                  %kb = buf.load.u8 %p_ks, %j
+                  if %is_seal {
+                    %ib = buf.load.u8 %io, %pos
+                    %ob = i64.xor %ib, %kb
+                    buf.store.u8 %p_ct, %pos, %ob
+                  } else {
+                    %ib = buf.load.u8 %p_ct, %pos
+                    %ob = i64.xor %ib, %kb
+                    buf.store.u8 %io, %pos, %ob
+                  }
+                } else {
+                }
+              }
+            }
+          }
+
+          // After Phase 0: RFC 8439 §2.8 Poly1305 MAC over AAD(5B) || pad16 || CT || pad16 || le64(5) || le64(pt_len).
+          if %phase {
+          } else {
+            %r_lo = i64.and %otk_r_raw_lo, %r_mask_lo
+            %r_hi = i64.and %otk_r_raw_hi, %r_mask_hi
+
+            %r0 = i64.and %r_lo, %m26
+            %r1_s = i64.shr %r_lo, %c26
+            %r1 = i64.and %r1_s, %m26
+            %r2_a = i64.shr %r_lo, %c52
+            %r2_b = i64.shl %r_hi, %c12
+            %r2_c = i64.or %r2_a, %r2_b
+            %r2 = i64.and %r2_c, %m26
+            %r3_s = i64.shr %r_hi, %c14
+            %r3 = i64.and %r3_s, %m26
+            %r4 = i64.shr %r_hi, %c40
+
+            %s1 = i64.mul %r1, %c5
+            %s2 = i64.mul %r2, %c5
+            %s3 = i64.mul %r3, %c5
+            %s4 = i64.mul %r4, %c5
+
+            let mut %h0 = 0
+            let mut %h1 = 0
+            let mut %h2 = 0
+            let mut %h3 = 0
+            let mut %h4 = 0
+
+            // 1 AAD block (5-byte TLS header + 11 zero pad bytes) + ceil(pt_len/16) CT blocks + 1 len block.
+            %mp15 = i64.add %pt_len, %c15
+            %n_ct_blks = i64.shr %mp15, %c4
+            %n_aad_ct = i64.add %c1, %n_ct_blks
+            %n_mac_blks = i64.add %n_aad_ct, %c1
+
+            for %mi in 0..%n_mac_blks {
+              buf.store.u64 %p_blk, %c0, %c0
+              buf.store.u64 %p_blk, %c8, %c0
+
+              %is_aad_b = i64.eq %mi, %c0
+              if %is_aad_b {
+                for %aj in 0..%c5 {
+                  %abv = buf.load.u8 %p_rec, %aj
+                  buf.store.u8 %p_blk, %aj, %abv
+                }
+              } else {
+                %is_ct_b = i64.ult %mi, %n_aad_ct
+                if %is_ct_b {
+                  %ci = i64.sub %mi, %c1
+                  %cb = i64.shl %ci, %c4
+                  for %cj in 0..%c16 {
+                    %cpos = i64.add %cb, %cj
+                    %cin = i64.ult %cpos, %pt_len
+                    if %cin {
+                      %cbv = buf.load.u8 %p_ct, %cpos
+                      buf.store.u8 %p_blk, %cj, %cbv
+                    } else {
+                    }
+                  }
+                } else {
+                  buf.store.u64 %p_blk, %c0, %c5
+                  buf.store.u64 %p_blk, %c8, %pt_len
+                }
+              }
+
+              %b_lo = buf.load.u64 %p_blk, %c0
+              %b_hi = buf.load.u64 %p_blk, %c8
+
+              %b0 = i64.and %b_lo, %m26
+              %b1_s = i64.shr %b_lo, %c26
+              %b1 = i64.and %b1_s, %m26
+              %b2_a = i64.shr %b_lo, %c52
+              %b2_b = i64.shl %b_hi, %c12
+              %b2_c = i64.or %b2_a, %b2_b
+              %b2 = i64.and %b2_c, %m26
+              %b3_s = i64.shr %b_hi, %c14
+              %b3 = i64.and %b3_s, %m26
+              %b4_a = i64.shr %b_hi, %c40
+              %hibit = i64.shl %c1, %c24
+              %b4 = i64.or %b4_a, %hibit
+
+              %h0 = i64.add %h0, %b0
+              %h1 = i64.add %h1, %b1
+              %h2 = i64.add %h2, %b2
+              %h3 = i64.add %h3, %b3
+              %h4 = i64.add %h4, %b4
+
+              %p00 = i64.mul %h0, %r0
+              %p01 = i64.mul %h1, %s4
+              %p02 = i64.mul %h2, %s3
+              %p03 = i64.mul %h3, %s2
+              %p04 = i64.mul %h4, %s1
+              %d0_a = i64.add %p00, %p01
+              %d0_b = i64.add %p02, %p03
+              %d0_c = i64.add %d0_a, %d0_b
+              %d0 = i64.add %d0_c, %p04
+
+              %p10 = i64.mul %h0, %r1
+              %p11 = i64.mul %h1, %r0
+              %p12 = i64.mul %h2, %s4
+              %p13 = i64.mul %h3, %s3
+              %p14 = i64.mul %h4, %s2
+              %d1_a = i64.add %p10, %p11
+              %d1_b = i64.add %p12, %p13
+              %d1_c = i64.add %d1_a, %d1_b
+              %d1_0 = i64.add %d1_c, %p14
+
+              %p20 = i64.mul %h0, %r2
+              %p21 = i64.mul %h1, %r1
+              %p22 = i64.mul %h2, %r0
+              %p23 = i64.mul %h3, %s4
+              %p24 = i64.mul %h4, %s3
+              %d2_a = i64.add %p20, %p21
+              %d2_b = i64.add %p22, %p23
+              %d2_c = i64.add %d2_a, %d2_b
+              %d2_0 = i64.add %d2_c, %p24
+
+              %p30 = i64.mul %h0, %r3
+              %p31 = i64.mul %h1, %r2
+              %p32 = i64.mul %h2, %r1
+              %p33 = i64.mul %h3, %r0
+              %p34 = i64.mul %h4, %s4
+              %d3_a = i64.add %p30, %p31
+              %d3_b = i64.add %p32, %p33
+              %d3_c = i64.add %d3_a, %d3_b
+              %d3_0 = i64.add %d3_c, %p34
+
+              %p40 = i64.mul %h0, %r4
+              %p41 = i64.mul %h1, %r3
+              %p42 = i64.mul %h2, %r2
+              %p43 = i64.mul %h3, %r1
+              %p44 = i64.mul %h4, %r0
+              %d4_a = i64.add %p40, %p41
+              %d4_b = i64.add %p42, %p43
+              %d4_c = i64.add %d4_a, %d4_b
+              %d4_0 = i64.add %d4_c, %p44
+
+              %c_0 = i64.shr %d0, %c26
+              %h0 = i64.and %d0, %m26
+              %d1 = i64.add %d1_0, %c_0
+              %c_1 = i64.shr %d1, %c26
+              %h1 = i64.and %d1, %m26
+              %d2 = i64.add %d2_0, %c_1
+              %c_2 = i64.shr %d2, %c26
+              %h2 = i64.and %d2, %m26
+              %d3 = i64.add %d3_0, %c_2
+              %c_3 = i64.shr %d3, %c26
+              %h3 = i64.and %d3, %m26
+              %d4 = i64.add %d4_0, %c_3
+              %c_4 = i64.shr %d4, %c26
+              %h4 = i64.and %d4, %m26
+              %c4_5 = i64.mul %c_4, %c5
+              %h0_2 = i64.add %h0, %c4_5
+              %c_0b = i64.shr %h0_2, %c26
+              %h0 = i64.and %h0_2, %m26
+              %h1 = i64.add %h1, %c_0b
+            }
+
+            // Final full reduction mod (2^130 - 5).
+            %fc1 = i64.shr %h1, %c26
+            %h1 = i64.and %h1, %m26
+            %h2 = i64.add %h2, %fc1
+            %fc2 = i64.shr %h2, %c26
+            %h2 = i64.and %h2, %m26
+            %h3 = i64.add %h3, %fc2
+            %fc3 = i64.shr %h3, %c26
+            %h3 = i64.and %h3, %m26
+            %h4 = i64.add %h4, %fc3
+            %fc4 = i64.shr %h4, %c26
+            %h4 = i64.and %h4, %m26
+            %fc4_5 = i64.mul %fc4, %c5
+            %h0 = i64.add %h0, %fc4_5
+            %fc0 = i64.shr %h0, %c26
+            %h0 = i64.and %h0, %m26
+            %h1 = i64.add %h1, %fc0
+
+            %g0_r = i64.add %h0, %c5
+            %gc0 = i64.shr %g0_r, %c26
+            %g0 = i64.and %g0_r, %m26
+            %g1_r = i64.add %h1, %gc0
+            %gc1 = i64.shr %g1_r, %c26
+            %g1 = i64.and %g1_r, %m26
+            %g2_r = i64.add %h2, %gc1
+            %gc2 = i64.shr %g2_r, %c26
+            %g2 = i64.and %g2_r, %m26
+            %g3_r = i64.add %h3, %gc2
+            %gc3 = i64.shr %g3_r, %c26
+            %g3 = i64.and %g3_r, %m26
+            %g4_r = i64.add %h4, %gc3
+            %use_g = i64.shr %g4_r, %c26
+            %g4 = i64.and %g4_r, %m26
+
+            %mask = i64.sub %c0, %use_g
+            %nmask = i64.xor %mask, %all_ones
+
+            %fh0_a = i64.and %h0, %nmask
+            %fh0_b = i64.and %g0, %mask
+            %fh0 = i64.or %fh0_a, %fh0_b
+
+            %fh1_a = i64.and %h1, %nmask
+            %fh1_b = i64.and %g1, %mask
+            %fh1 = i64.or %fh1_a, %fh1_b
+
+            %fh2_a = i64.and %h2, %nmask
+            %fh2_b = i64.and %g2, %mask
+            %fh2 = i64.or %fh2_a, %fh2_b
+
+            %fh3_a = i64.and %h3, %nmask
+            %fh3_b = i64.and %g3, %mask
+            %fh3 = i64.or %fh3_a, %fh3_b
+
+            %fh4_a = i64.and %h4, %nmask
+            %fh4_b = i64.and %g4, %mask
+            %fh4 = i64.or %fh4_a, %fh4_b
+
+            %t_lo_a = i64.shl %fh1, %c26
+            %t_lo_b = i64.shl %fh2, %c52
+            %t_lo_c = i64.or %fh0, %t_lo_a
+            %t_lo = i64.or %t_lo_c, %t_lo_b
+
+            %t_hi_a = i64.shr %fh2, %c12
+            %t_hi_b = i64.shl %fh3, %c14
+            %t_hi_c = i64.shl %fh4, %c40
+            %t_hi_d = i64.or %t_hi_a, %t_hi_b
+            %t_hi = i64.or %t_hi_d, %t_hi_c
+
+            %out_lo = i64.add %t_lo, %otk_s_lo
+            %carry_lo = i64.ult %out_lo, %t_lo
+            %out_hi_a = i64.add %t_hi, %otk_s_hi
+            %out_hi = i64.add %out_hi_a, %carry_lo
+
+            %tag_off_lo = copy %pt_len
+            %tag_off_hi = i64.add %pt_len, %c8
+
+            if %is_seal {
+              buf.store.u64 %p_ct, %tag_off_lo, %out_lo
+              buf.store.u64 %p_ct, %tag_off_hi, %out_hi
+              // Strictly advance monotonic sequence number -> zero nonce reuse!
+              %seq1 = i64.add %seq, %c1
+              if %use_c2s {
+                buf.store.u64 %world, %c24, %seq1
+              } else {
+                buf.store.u64 %world, %c32, %seq1
+              }
+              %rs0 = buf.load.u64 %world, %c40
+              %rs1 = i64.add %rs0, %c1
+              buf.store.u64 %world, %c40, %rs1
+              %wire_len = i64.add %pt_len, %c21
+              buf.store.u64 %io, %c3072, %wire_len
+              buf.store.u64 %io, %c3080, %seq
+              %rc = copy %wire_len
+            } else {
+              // Constant-time 128-bit Poly1305 tag verification.
+              %exp_lo = buf.load.u64 %p_ct, %tag_off_lo
+              %exp_hi = buf.load.u64 %p_ct, %tag_off_hi
+              %x_lo = i64.xor %out_lo, %exp_lo
+              %x_hi = i64.xor %out_hi, %exp_hi
+              %diff = i64.or %x_lo, %x_hi
+              if %diff {
+                // Fail-closed: zero plaintext buffer completely, do NOT advance seq, return -403!
+                %zero_pt = copy %c1
+                %rc = const -403
+              } else {
+                %do_decrypt = copy %c1
+                %seq1 = i64.add %seq, %c1
+                if %use_c2s {
+                  buf.store.u64 %world, %c24, %seq1
+                } else {
+                  buf.store.u64 %world, %c32, %seq1
+                }
+                %ro0 = buf.load.u64 %world, %c48
+                %ro1 = i64.add %ro0, %c1
+                buf.store.u64 %world, %c48, %ro1
+                buf.store.u64 %io, %c3072, %pt_len
+                buf.store.u64 %io, %c3080, %seq
+                %rc = copy %pt_len
+              }
+            }
+          }
+        }
+
+        // On successful OPEN, zero trailing plaintext buffer bytes `[pt_len..1024)`.
+        if %do_decrypt {
+          for %ti in 0..%c1024 {
+            %is_tail = i64.ule %pt_len, %ti
+            if %is_tail {
+              buf.store.u8 %io, %ti, %c0
+            } else {
+            }
+          }
+        } else {
+        }
+      } else {
+      }
+
+      // Fail-closed plaintext buffer wipe on ANY OPEN rejection (`-403`, `-404`, `-405`, `-406`, `-407`).
+      if %zero_pt {
+        for %zpi in 0..%c128 {
+          %zpo = i64.shl %zpi, %c3
+          buf.store.u64 %io, %zpo, %c0
+        }
+      } else {
+      }
+    } else {
+      %rc = const -408
+    }
+  }
+
+  ret %rc
+}

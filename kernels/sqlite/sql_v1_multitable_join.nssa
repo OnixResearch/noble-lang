@@ -1,0 +1,986 @@
+// 100% Pure Noble SSA (`.nssa`) Multi-Table Relational SQLite v1 Engine (`sql_v1_multitable_join_exec`).
+//
+// ZERO SQL/index/join/sort/group-by logic in Rust: ALL catalog management, variable-length TEXT
+// storage & BINARY-collation lexicographic comparison, secondary sorted index build & O(log n)
+// binary-search seek, INNER JOIN + GROUP BY + ORDER BY, and ORDER BY TEXT live inside this
+// self-contained flat pointer-free StoreWorld `.nssa` kernel (compiles to both x86-64 & wasm32).
+//
+// Flat Pointer-Free 256 KiB `%world` Arena Layout (`[0 .. 262_144)`):
+//   [      0 ..      64)  Catalog header (magic, num_tables, index_valid, index_count, total_ops, index_table_id)
+//   [     64 ..     512)  8 table catalog descriptors x 56 B (`exists`, `table_id`, `row_count`, `schema_kind`, `name_len`, `name[16]`)
+//   [    512 .. 197_120)  Multi-table row storage: 8 tables x 256 rows x 96 B (`pk_id`, `col1`, `col2`, `text_len`, `text[64]`)
+//   [197_120 .. 205_312)  Secondary sorted index: 256 entries x 32 B (`key_col1`, `pk_id`, `row_idx`, `col2`)
+//   [205_312 .. 213_504)  GROUP BY accumulator table: 256 entries x 32 B (`tier`, `order_count`, `sum_amount`, `min_user_id`)
+//   [213_504 .. 217_600)  TEXT ORDER BY scratch array: 256 entries x 16 B (`row_idx`, `pk_id`)
+//   [217_600 .. 262_144)  Reserved tail (zero)
+//
+// Caller Mailbox `%io` (`[0 .. 32_768)`, 32 KiB):
+//   Input  [  0 ..   256):
+//     [0]    table_id (u64, 0..7)
+//     [8]    pk_id (i64)
+//     [16]   col1 (i64: users.tier | orders.user_id | schema_kind | seek_target)
+//     [24]   col2 (i64: 0 | orders.amount)
+//     [32]   text_len (u64, <= 64)
+//     [40..104)  text_bytes[64]
+//     [104]  text2_len (u64, <= 64)
+//     [112..176) text2_bytes[64]
+//   Output summary [256 ..   512):
+//     [256]  out_count (found 0|1 | cmp -1|0|1 | match_count | group_count | sorted_rows)
+//     [264]  out_val0 (pk_id | sum_amount)
+//     [272]  out_val1 (col1 | bsearch_steps | total_joined_rows)
+//     [280]  out_val2 (col2)
+//     [288]  out_text_len
+//     [296..360) out_text_bytes[64]
+//   Output rows [512 .. 32_768):
+//     - OP_INDEX_SEEK (7): 32 B/row `(order_pk_id, user_id, amount, order_row_idx)`
+//     - OP_INNER_JOIN_GROUP_ORDER (8): 32 B/group `(tier, count, sum_amount, min_user_id)`
+//     - OP_SELECT_ORDER_BY_TEXT (9): 96 B/row `(pk_id, col1, col2, text_len, text[64])`
+//
+// Operations (`%op`):
+//   1 = OP_INIT_WORLD            : initialize empty 8-table catalog (returns 0)
+//   2 = OP_CREATE_TABLE          : create table `table_id` (`0..7`) with schema & name (returns table_id)
+//   3 = OP_INSERT_ROW            : insert `(pk_id, col1, col2, text)` enforcing unique PK & bounds (returns row_count)
+//   4 = OP_SELECT_BY_PK          : lookup row in `table_id` by `pk_id` (returns found 0|1)
+//   5 = OP_TEXT_CMP              : lexicographic unsigned-byte TEXT compare (`-1`, `0`, `1` in `io[256]`, returns 0)
+//   6 = OP_INDEX_BUILD           : build deterministic sorted secondary index on `(col1 ASC, pk_id ASC)` (returns index_count)
+//   7 = OP_INDEX_SEEK            : O(log n) binary-search seek on secondary index for `col1` (returns match_count)
+//   8 = OP_INNER_JOIN_GROUP_ORDER: `users(0) INNER JOIN orders(1) ON users.id = orders.user_id GROUP BY users.tier ORDER BY`
+//                                  `%arg=0`: SUM(amount) DESC, tier ASC
+//                                  `%arg=1`: tier ASC
+//                                  `%arg=2`: COUNT(*) DESC, tier ASC
+//                                  (returns num_groups)
+//   9 = OP_SELECT_ORDER_BY_TEXT  : deterministic `ORDER BY text ASC, pk_id ASC` over `table_id` (returns row_count)
+//
+// Fail-Closed Error Codes (`rax < 0`):
+//   -10 = invalid table_id (>= 8)
+//   -11 = duplicate table_id on CREATE TABLE
+//   -12 = invalid table name length (0 or > 16)
+//   -13 = unknown / non-existent table
+//   -14 = TEXT length overflow (> 64 bytes)
+//   -15 = table row capacity overflow (>= 256 rows)
+//   -16 = duplicate primary key (`pk_id` already exists in table)
+//   -17 = secondary index not built or stale (must run OP_INDEX_BUILD)
+//   -18 = invalid ORDER BY mode (`%arg > 2`)
+//   -19 = unknown `%op`
+//   -20 = world catalog not initialized (magic mismatch)
+@pre writable_const 0 262144
+@pre writable_const 1 32768
+fn sql_v1_multitable_join_exec(buf.u8 %world, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c12 = const 12
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c56 = const 56
+  %c64 = const 64
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c256 = const 256
+  %c264 = const 264
+  %c272 = const 272
+  %c280 = const 280
+  %c288 = const 288
+  %c296 = const 296
+  %c512 = const 512
+  %c24576 = const 24576
+  %c197120 = const 197120
+  %c205312 = const 205312
+  %c213504 = const 213504
+  %c_neg1 = const -1
+  %magic_val = const 0x53514C5631505244
+
+  // Fixed sub-arena base pointers inside 256 KiB `%world` and 32 KiB `%io`.
+  %p_cat = i64.add %world, %c64
+  %p_rows = i64.add %world, %c512
+  %p_idx = i64.add %world, %c197120
+  %p_grp = i64.add %world, %c205312
+  %p_sort = i64.add %world, %c213504
+  %p_io_out = i64.add %io, %c512
+
+  // Zero output summary header `%io[256..360)` on every call so errors never leak stale fields.
+  buf.store.u64 %io, %c256, %c0
+  buf.store.u64 %io, %c264, %c0
+  buf.store.u64 %io, %c272, %c0
+  buf.store.u64 %io, %c280, %c0
+  buf.store.u64 %io, %c288, %c0
+  for %zt in 0..%c8 {
+    %zto = i64.shl %zt, %c3
+    %zt_addr = i64.add %c296, %zto
+    buf.store.u64 %io, %zt_addr, %c0
+  }
+
+  let mut %rc = const -19
+
+  // Top-level mutable scratch slots for definite assignment across all ops.
+  let mut %tid = copy %c0
+  let mut %pk = copy %c0
+  let mut %col1 = copy %c0
+  let mut %col2 = copy %c0
+  let mut %tlen = copy %c0
+  let mut %t2len = copy %c0
+  let mut %cat_off = copy %c0
+  let mut %exists = copy %c0
+  let mut %rcnt = copy %c0
+  let mut %tbl_base = copy %c0
+  let mut %row_off = copy %c0
+  let mut %dup = copy %c0
+  let mut %found = copy %c0
+  let mut %found_idx = copy %c0
+  let mut %cmp_res = copy %c0
+  let mut %min_len = copy %c0
+  let mut %decided = copy %c0
+  let mut %idx_valid = copy %c0
+  let mut %idx_cnt = copy %c0
+  let mut %lo = copy %c0
+  let mut %hi = copy %c0
+  let mut %steps = copy %c0
+  let mut %match_cnt = copy %c0
+  let mut %sum_amt = copy %c0
+  let mut %num_groups = copy %c0
+  let mut %total_joined = copy %c0
+  let mut %grp_found = copy %c0
+  let mut %grp_pos = copy %c0
+  let mut %swap_flag = copy %c0
+  let mut %cur_k = copy %c0
+  let mut %cur_pk = copy %c0
+  let mut %cur_r = copy %c0
+  let mut %cur_c2 = copy %c0
+  let mut %prv_k = copy %c0
+  let mut %prv_pk = copy %c0
+  let mut %prv_r = copy %c0
+  let mut %prv_c2 = copy %c0
+  let mut %u_cnt = copy %c0
+  let mut %o_cnt = copy %c0
+  let mut %u_id = copy %c0
+  let mut %u_tier = copy %c0
+  let mut %j_lo = copy %c0
+  let mut %j_hi = copy %c0
+  let mut %o_amt = copy %c0
+  let mut %o_uid = copy %c0
+  let mut %min_u = copy %c0
+  let mut %g_cnt = copy %c0
+  let mut %g_sum = copy %c0
+  let mut %g_tier = copy %c0
+  let mut %p_tier = copy %c0
+  let mut %p_cnt = copy %c0
+  let mut %p_sum = copy %c0
+  let mut %p_minu = copy %c0
+  let mut %c_tier = copy %c0
+  let mut %c_cnt = copy %c0
+  let mut %c_sum = copy %c0
+  let mut %c_minu = copy %c0
+  let mut %t_cmp = copy %c0
+  let mut %a_len = copy %c0
+  let mut %b_len = copy %c0
+  let mut %a_row = copy %c0
+  let mut %b_row = copy %c0
+  let mut %a_pk = copy %c0
+  let mut %b_pk = copy %c0
+
+  %is_op1 = i64.eq %op, %c1
+  if %is_op1 {
+    // OP_INIT_WORLD: zero catalog header + 8 table descriptors ([0..512), 64 x u64).
+    for %zi in 0..%c64 {
+      %zoff = i64.shl %zi, %c3
+      buf.store.u64 %world, %zoff, %c0
+    }
+    buf.store.u64 %world, %c0, %magic_val
+    %rc = copy %c0
+  } else {
+    // All ops 2..=9 require an initialized catalog magic (except OP_TEXT_CMP which is stateless).
+    %cur_magic = buf.load.u64 %world, %c0
+    %is_op5 = i64.eq %op, %c5
+    %magic_ok = i64.eq %cur_magic, %magic_val
+    %allow_exec = i64.or %magic_ok, %is_op5
+
+    if %allow_exec {
+      // Bump monotonic op counter when initialized.
+      if %magic_ok {
+        %ops0 = buf.load.u64 %world, %c32
+        %ops1 = i64.add %ops0, %c1
+        buf.store.u64 %world, %c32, %ops1
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 2: OP_CREATE_TABLE
+      // ------------------------------------------------------------------
+      %is_op2 = i64.eq %op, %c2
+      if %is_op2 {
+        %tid = buf.load.u64 %io, %c0
+        %col1 = buf.load.u64 %io, %c16
+        %tlen = buf.load.u64 %io, %c32
+        %tid_ok = i64.ult %tid, %c8
+        if %tid_ok {
+          %tlen_gt0 = i64.ult %c0, %tlen
+          %tlen_le16 = i64.ule %tlen, %c16
+          %tlen_ok = i64.and %tlen_gt0, %tlen_le16
+          if %tlen_ok {
+            %cat_off = i64.mul %tid, %c56
+            %exists = buf.load.u64 %p_cat, %cat_off
+            if %exists {
+              %rc = const -11
+            } else {
+              buf.store.u64 %p_cat, %cat_off, %c1
+              %o_tid = i64.add %cat_off, %c8
+              %o_rcnt = i64.add %cat_off, %c16
+              %o_sk = i64.add %cat_off, %c24
+              %o_nlen = i64.add %cat_off, %c32
+              %o_nbytes = i64.add %cat_off, %c40
+              buf.store.u64 %p_cat, %o_tid, %tid
+              buf.store.u64 %p_cat, %o_rcnt, %c0
+              buf.store.u64 %p_cat, %o_sk, %col1
+              buf.store.u64 %p_cat, %o_nlen, %tlen
+              for %nb in 0..%c16 {
+                %dst_nb = i64.add %o_nbytes, %nb
+                %in_nb = i64.ult %nb, %tlen
+                if %in_nb {
+                  %src_nb = i64.add %c40, %nb
+                  %bv = buf.load.u8 %io, %src_nb
+                  buf.store.u8 %p_cat, %dst_nb, %bv
+                } else {
+                  buf.store.u8 %p_cat, %dst_nb, %c0
+                }
+              }
+              %nt0 = buf.load.u64 %world, %c8
+              %nt1 = i64.add %nt0, %c1
+              buf.store.u64 %world, %c8, %nt1
+              buf.store.u64 %io, %c256, %c1
+              buf.store.u64 %io, %c264, %tid
+              %rc = copy %tid
+            }
+          } else {
+            %rc = const -12
+          }
+        } else {
+          %rc = const -10
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 3: OP_INSERT_ROW
+      // ------------------------------------------------------------------
+      %is_op3 = i64.eq %op, %c3
+      if %is_op3 {
+        %tid = buf.load.u64 %io, %c0
+        %pk = buf.load.u64 %io, %c8
+        %col1 = buf.load.u64 %io, %c16
+        %col2 = buf.load.u64 %io, %c24
+        %tlen = buf.load.u64 %io, %c32
+        %tid_ok = i64.ult %tid, %c8
+        if %tid_ok {
+          %cat_off = i64.mul %tid, %c56
+          %exists = buf.load.u64 %p_cat, %cat_off
+          if %exists {
+            %tlen_ok = i64.ule %tlen, %c64
+            if %tlen_ok {
+              %o_rcnt = i64.add %cat_off, %c16
+              %rcnt = buf.load.u64 %p_cat, %o_rcnt
+              %cap_ok = i64.ult %rcnt, %c256
+              if %cap_ok {
+                %tbl_base = i64.mul %tid, %c24576
+                // Check duplicate PK across existing rows 0..rcnt.
+                %dup = copy %c0
+                for %ri in 0..%rcnt {
+                  %r_off_i = i64.mul %ri, %c96
+                  %r_addr_i = i64.add %tbl_base, %r_off_i
+                  %r_pk = buf.load.u64 %p_rows, %r_addr_i
+                  %eq_pk = i64.eq %r_pk, %pk
+                  if %eq_pk {
+                    %dup = copy %c1
+                  } else {
+                  }
+                  break_if %dup
+                }
+                if %dup {
+                  %rc = const -16
+                } else {
+                  %r_off_new = i64.mul %rcnt, %c96
+                  %row_off = i64.add %tbl_base, %r_off_new
+                  %o_c1 = i64.add %row_off, %c8
+                  %o_c2 = i64.add %row_off, %c16
+                  %o_tl = i64.add %row_off, %c24
+                  %o_tb = i64.add %row_off, %c32
+                  buf.store.u64 %p_rows, %row_off, %pk
+                  buf.store.u64 %p_rows, %o_c1, %col1
+                  buf.store.u64 %p_rows, %o_c2, %col2
+                  buf.store.u64 %p_rows, %o_tl, %tlen
+                  for %tb in 0..%c64 {
+                    %dst_tb = i64.add %o_tb, %tb
+                    %in_tb = i64.ult %tb, %tlen
+                    if %in_tb {
+                      %src_tb = i64.add %c40, %tb
+                      %tv = buf.load.u8 %io, %src_tb
+                      buf.store.u8 %p_rows, %dst_tb, %tv
+                    } else {
+                      buf.store.u8 %p_rows, %dst_tb, %c0
+                    }
+                  }
+                  %rcnt1 = i64.add %rcnt, %c1
+                  buf.store.u64 %p_cat, %o_rcnt, %rcnt1
+                  // Any insert into the indexed table invalidates the secondary index fail-closed.
+                  %idx_tid = buf.load.u64 %world, %c40
+                  %same_idx_t = i64.eq %tid, %idx_tid
+                  %is_orders_t = i64.eq %tid, %c1
+                  %inv_idx = i64.or %same_idx_t, %is_orders_t
+                  if %inv_idx {
+                    buf.store.u64 %world, %c16, %c0
+                  } else {
+                  }
+                  buf.store.u64 %io, %c256, %rcnt1
+                  buf.store.u64 %io, %c264, %pk
+                  %rc = copy %rcnt1
+                }
+              } else {
+                %rc = const -15
+              }
+            } else {
+              %rc = const -14
+            }
+          } else {
+            %rc = const -13
+          }
+        } else {
+          %rc = const -10
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 4: OP_SELECT_BY_PK
+      // ------------------------------------------------------------------
+      %is_op4 = i64.eq %op, %c4
+      if %is_op4 {
+        %tid = buf.load.u64 %io, %c0
+        %pk = buf.load.u64 %io, %c8
+        %tid_ok = i64.ult %tid, %c8
+        if %tid_ok {
+          %cat_off = i64.mul %tid, %c56
+          %exists = buf.load.u64 %p_cat, %cat_off
+          if %exists {
+            %o_rcnt = i64.add %cat_off, %c16
+            %rcnt = buf.load.u64 %p_cat, %o_rcnt
+            %tbl_base = i64.mul %tid, %c24576
+            %found = copy %c0
+            %found_idx = copy %c0
+            for %si in 0..%rcnt {
+              %s_off = i64.mul %si, %c96
+              %s_addr = i64.add %tbl_base, %s_off
+              %s_pk = buf.load.u64 %p_rows, %s_addr
+              %eq_s = i64.eq %s_pk, %pk
+              if %eq_s {
+                %found = copy %c1
+                %found_idx = copy %si
+              } else {
+              }
+              break_if %found
+            }
+            if %found {
+              %f_off = i64.mul %found_idx, %c96
+              %row_off = i64.add %tbl_base, %f_off
+              %o_c1 = i64.add %row_off, %c8
+              %o_c2 = i64.add %row_off, %c16
+              %o_tl = i64.add %row_off, %c24
+              %o_tb = i64.add %row_off, %c32
+              %f_pk = buf.load.u64 %p_rows, %row_off
+              %f_c1 = buf.load.u64 %p_rows, %o_c1
+              %f_c2 = buf.load.u64 %p_rows, %o_c2
+              %f_tl = buf.load.u64 %p_rows, %o_tl
+              buf.store.u64 %io, %c256, %c1
+              buf.store.u64 %io, %c264, %f_pk
+              buf.store.u64 %io, %c272, %f_c1
+              buf.store.u64 %io, %c280, %f_c2
+              buf.store.u64 %io, %c288, %f_tl
+              for %fb in 0..%c64 {
+                %in_fb = i64.ult %fb, %f_tl
+                %dst_fb = i64.add %c296, %fb
+                if %in_fb {
+                  %src_fb = i64.add %o_tb, %fb
+                  %fbv = buf.load.u8 %p_rows, %src_fb
+                  buf.store.u8 %io, %dst_fb, %fbv
+                } else {
+                  buf.store.u8 %io, %dst_fb, %c0
+                }
+              }
+              %rc = copy %c1
+            } else {
+              buf.store.u64 %io, %c256, %c0
+              %rc = copy %c0
+            }
+          } else {
+            %rc = const -13
+          }
+        } else {
+          %rc = const -10
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 5: OP_TEXT_CMP (lexicographic unsigned-byte BINARY collation)
+      // ------------------------------------------------------------------
+      if %is_op5 {
+        %tlen = buf.load.u64 %io, %c32
+        %t2len = buf.load.u64 %io, %c104
+        %l1_ok = i64.ule %tlen, %c64
+        %l2_ok = i64.ule %t2len, %c64
+        %lens_ok = i64.and %l1_ok, %l2_ok
+        if %lens_ok {
+          %l1_lt_l2 = i64.ult %tlen, %t2len
+          if %l1_lt_l2 {
+            %min_len = copy %tlen
+          } else {
+            %min_len = copy %t2len
+          }
+          %cmp_res = copy %c0
+          %decided = copy %c0
+          for %ci in 0..%min_len {
+            %o1 = i64.add %c40, %ci
+            %o2 = i64.add %c112, %ci
+            %b1 = buf.load.u8 %io, %o1
+            %b2 = buf.load.u8 %io, %o2
+            %b_lt = i64.ult %b1, %b2
+            if %b_lt {
+              %cmp_res = copy %c_neg1
+              %decided = copy %c1
+            } else {
+              %b_gt = i64.ult %b2, %b1
+              if %b_gt {
+                %cmp_res = copy %c1
+                %decided = copy %c1
+              } else {
+              }
+            }
+            break_if %decided
+          }
+          if %decided {
+          } else {
+            if %l1_lt_l2 {
+              %cmp_res = copy %c_neg1
+            } else {
+              %l2_lt_l1 = i64.ult %t2len, %tlen
+              if %l2_lt_l1 {
+                %cmp_res = copy %c1
+              } else {
+                %cmp_res = copy %c0
+              }
+            }
+          }
+          buf.store.u64 %io, %c256, %cmp_res
+          %rc = copy %c0
+        } else {
+          %rc = const -14
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 6: OP_INDEX_BUILD (deterministic sorted index on col1 ASC, pk_id ASC)
+      // ------------------------------------------------------------------
+      %is_op6 = i64.eq %op, %c6
+      if %is_op6 {
+        %tid = buf.load.u64 %io, %c0
+        %tid_ok = i64.ult %tid, %c8
+        if %tid_ok {
+          %cat_off = i64.mul %tid, %c56
+          %exists = buf.load.u64 %p_cat, %cat_off
+          if %exists {
+            %o_rcnt = i64.add %cat_off, %c16
+            %rcnt = buf.load.u64 %p_cat, %o_rcnt
+            %tbl_base = i64.mul %tid, %c24576
+            // Populate unsorted index entries from table rows.
+            for %ii in 0..%rcnt {
+              %r_off = i64.mul %ii, %c96
+              %r_addr = i64.add %tbl_base, %r_off
+              %r_c1_a = i64.add %r_addr, %c8
+              %r_c2_a = i64.add %r_addr, %c16
+              %ipk = buf.load.u64 %p_rows, %r_addr
+              %ik = buf.load.u64 %p_rows, %r_c1_a
+              %ic2 = buf.load.u64 %p_rows, %r_c2_a
+              %ioff = i64.shl %ii, %c5
+              %ioff8 = i64.add %ioff, %c8
+              %ioff16 = i64.add %ioff, %c16
+              %ioff24 = i64.add %ioff, %c24
+              buf.store.u64 %p_idx, %ioff, %ik
+              buf.store.u64 %p_idx, %ioff8, %ipk
+              buf.store.u64 %p_idx, %ioff16, %ii
+              buf.store.u64 %p_idx, %ioff24, %ic2
+            }
+            // Deterministic insertion sort by (key_col1 ASC, pk_id ASC) signed i64.
+            for %si in 0..%rcnt {
+              for %st in 0..%si {
+                %j = i64.sub %si, %st
+                %jm1 = i64.sub %j, %c1
+                %jo = i64.shl %j, %c5
+                %po = i64.shl %jm1, %c5
+                %jo8 = i64.add %jo, %c8
+                %jo16 = i64.add %jo, %c16
+                %jo24 = i64.add %jo, %c24
+                %po8 = i64.add %po, %c8
+                %po16 = i64.add %po, %c16
+                %po24 = i64.add %po, %c24
+                %cur_k = buf.load.u64 %p_idx, %jo
+                %cur_pk = buf.load.u64 %p_idx, %jo8
+                %prv_k = buf.load.u64 %p_idx, %po
+                %prv_pk = buf.load.u64 %p_idx, %po8
+                %k_gt = i64.slt %cur_k, %prv_k
+                %k_eq = i64.eq %cur_k, %prv_k
+                %pk_gt = i64.slt %cur_pk, %prv_pk
+                %tie_gt = i64.and %k_eq, %pk_gt
+                %swap_flag = i64.or %k_gt, %tie_gt
+                if %swap_flag {
+                  %cur_r = buf.load.u64 %p_idx, %jo16
+                  %cur_c2 = buf.load.u64 %p_idx, %jo24
+                  %prv_r = buf.load.u64 %p_idx, %po16
+                  %prv_c2 = buf.load.u64 %p_idx, %po24
+                  buf.store.u64 %p_idx, %po, %cur_k
+                  buf.store.u64 %p_idx, %po8, %cur_pk
+                  buf.store.u64 %p_idx, %po16, %cur_r
+                  buf.store.u64 %p_idx, %po24, %cur_c2
+                  buf.store.u64 %p_idx, %jo, %prv_k
+                  buf.store.u64 %p_idx, %jo8, %prv_pk
+                  buf.store.u64 %p_idx, %jo16, %prv_r
+                  buf.store.u64 %p_idx, %jo24, %prv_c2
+                } else {
+                }
+                %no_swap = i64.eq %swap_flag, %c0
+                break_if %no_swap
+              }
+            }
+            buf.store.u64 %world, %c16, %c1
+            buf.store.u64 %world, %c24, %rcnt
+            buf.store.u64 %world, %c40, %tid
+            buf.store.u64 %io, %c256, %rcnt
+            %rc = copy %rcnt
+          } else {
+            %rc = const -13
+          }
+        } else {
+          %rc = const -10
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 7: OP_INDEX_SEEK (O(log n) binary search on secondary index)
+      // ------------------------------------------------------------------
+      %is_op7 = i64.eq %op, %c7
+      if %is_op7 {
+        %idx_valid = buf.load.u64 %world, %c16
+        if %idx_valid {
+          %idx_cnt = buf.load.u64 %world, %c24
+          %col1 = buf.load.u64 %io, %c16
+          %lo = copy %c0
+          %hi = copy %idx_cnt
+          %steps = copy %c0
+          for %bs in 0..%c10 {
+            %done_bs = i64.ule %hi, %lo
+            break_if %done_bs
+            %steps = i64.add %steps, %c1
+            %diff_lh = i64.sub %hi, %lo
+            %half_lh = i64.shr %diff_lh, %c1
+            %mid = i64.add %lo, %half_lh
+            %mid_o = i64.shl %mid, %c5
+            %mid_k = buf.load.u64 %p_idx, %mid_o
+            %mid_lt = i64.slt %mid_k, %col1
+            if %mid_lt {
+              %lo = i64.add %mid, %c1
+            } else {
+              %hi = copy %mid
+            }
+          }
+          %match_cnt = copy %c0
+          %sum_amt = copy %c0
+          for %wi in 0..%idx_cnt {
+            %cur_pos = i64.add %lo, %wi
+            %oob = i64.ule %idx_cnt, %cur_pos
+            break_if %oob
+            %co = i64.shl %cur_pos, %c5
+            %ck = buf.load.u64 %p_idx, %co
+            %neq_k = i64.ne %ck, %col1
+            break_if %neq_k
+            %co8 = i64.add %co, %c8
+            %co16 = i64.add %co, %c16
+            %co24 = i64.add %co, %c24
+            %cpk = buf.load.u64 %p_idx, %co8
+            %cri = buf.load.u64 %p_idx, %co16
+            %camt = buf.load.u64 %p_idx, %co24
+            %out_o = i64.shl %match_cnt, %c5
+            %out_o8 = i64.add %out_o, %c8
+            %out_o16 = i64.add %out_o, %c16
+            %out_o24 = i64.add %out_o, %c24
+            buf.store.u64 %p_io_out, %out_o, %cpk
+            buf.store.u64 %p_io_out, %out_o8, %ck
+            buf.store.u64 %p_io_out, %out_o16, %camt
+            buf.store.u64 %p_io_out, %out_o24, %cri
+            %sum_amt = i64.add %sum_amt, %camt
+            %match_cnt = i64.add %match_cnt, %c1
+          }
+          buf.store.u64 %io, %c256, %match_cnt
+          buf.store.u64 %io, %c264, %sum_amt
+          buf.store.u64 %io, %c272, %steps
+          %rc = copy %match_cnt
+        } else {
+          %rc = const -17
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 8: OP_INNER_JOIN_GROUP_ORDER
+      //   users(0) INNER JOIN orders(1) ON users.id = orders.user_id
+      //   GROUP BY users.tier (COUNT(*), SUM(orders.amount), MIN(users.id))
+      //   ORDER BY (%arg: 0 = SUM DESC/tier ASC, 1 = tier ASC, 2 = COUNT DESC/tier ASC)
+      // ------------------------------------------------------------------
+      %is_op8 = i64.eq %op, %c8
+      if %is_op8 {
+        %arg_ok = i64.ule %arg, %c2
+        if %arg_ok {
+          %u_exists = buf.load.u64 %p_cat, %c0
+          %o_exists = buf.load.u64 %p_cat, %c56
+          %both_tbl = i64.and %u_exists, %o_exists
+          if %both_tbl {
+            %idx_valid = buf.load.u64 %world, %c16
+            %idx_tid = buf.load.u64 %world, %c40
+            %idx_on_orders = i64.eq %idx_tid, %c1
+            %idx_ready = i64.and %idx_valid, %idx_on_orders
+            if %idx_ready {
+              %u_cnt = buf.load.u64 %p_cat, %c16
+              %o_cnt = buf.load.u64 %world, %c24
+              %num_groups = copy %c0
+              %total_joined = copy %c0
+
+              // Nested index-join: for each user row in table 0, binary-search orders index.
+              for %ui in 0..%u_cnt {
+                %u_off = i64.mul %ui, %c96
+                %u_c1_off = i64.add %u_off, %c8
+                %u_id = buf.load.u64 %p_rows, %u_off
+                %u_tier = buf.load.u64 %p_rows, %u_c1_off
+
+                // Binary search secondary index on orders.user_id for %u_id.
+                %j_lo = copy %c0
+                %j_hi = copy %o_cnt
+                for %jbs in 0..%c10 {
+                  %j_done = i64.ule %j_hi, %j_lo
+                  break_if %j_done
+                  %jd = i64.sub %j_hi, %j_lo
+                  %jh = i64.shr %jd, %c1
+                  %jm = i64.add %j_lo, %jh
+                  %jmo = i64.shl %jm, %c5
+                  %jmk = buf.load.u64 %p_idx, %jmo
+                  %jmlt = i64.slt %jmk, %u_id
+                  if %jmlt {
+                    %j_lo = i64.add %jm, %c1
+                  } else {
+                    %j_hi = copy %jm
+                  }
+                }
+
+                // Walk matching orders for this user and fold into GROUP BY users.tier.
+                for %owi in 0..%o_cnt {
+                  %opos = i64.add %j_lo, %owi
+                  %o_oob = i64.ule %o_cnt, %opos
+                  break_if %o_oob
+                  %oo = i64.shl %opos, %c5
+                  %o_uid = buf.load.u64 %p_idx, %oo
+                  %o_neq = i64.ne %o_uid, %u_id
+                  break_if %o_neq
+                  %oo24 = i64.add %oo, %c24
+                  %o_amt = buf.load.u64 %p_idx, %oo24
+                  %total_joined = i64.add %total_joined, %c1
+
+                  // Lookup tier in GROUP BY table.
+                  %grp_found = copy %c0
+                  %grp_pos = copy %c0
+                  for %gi in 0..%num_groups {
+                    %go = i64.shl %gi, %c5
+                    %g_tier = buf.load.u64 %p_grp, %go
+                    %geq = i64.eq %g_tier, %u_tier
+                    if %geq {
+                      %grp_found = copy %c1
+                      %grp_pos = copy %gi
+                    } else {
+                    }
+                    break_if %grp_found
+                  }
+
+                  if %grp_found {
+                    %go = i64.shl %grp_pos, %c5
+                    %go8 = i64.add %go, %c8
+                    %go16 = i64.add %go, %c16
+                    %go24 = i64.add %go, %c24
+                    %g_cnt = buf.load.u64 %p_grp, %go8
+                    %g_sum = buf.load.u64 %p_grp, %go16
+                    %min_u = buf.load.u64 %p_grp, %go24
+                    %g_cnt1 = i64.add %g_cnt, %c1
+                    %g_sum1 = i64.add %g_sum, %o_amt
+                    buf.store.u64 %p_grp, %go8, %g_cnt1
+                    buf.store.u64 %p_grp, %go16, %g_sum1
+                    %u_lt_min = i64.slt %u_id, %min_u
+                    if %u_lt_min {
+                      buf.store.u64 %p_grp, %go24, %u_id
+                    } else {
+                    }
+                  } else {
+                    %go = i64.shl %num_groups, %c5
+                    %go8 = i64.add %go, %c8
+                    %go16 = i64.add %go, %c16
+                    %go24 = i64.add %go, %c24
+                    buf.store.u64 %p_grp, %go, %u_tier
+                    buf.store.u64 %p_grp, %go8, %c1
+                    buf.store.u64 %p_grp, %go16, %o_amt
+                    buf.store.u64 %p_grp, %go24, %u_id
+                    %num_groups = i64.add %num_groups, %c1
+                  }
+                }
+              }
+
+              // Deterministic insertion sort over GROUP BY result rows according to `%arg`.
+              for %gsi in 0..%num_groups {
+                for %gst in 0..%gsi {
+                  %gj = i64.sub %gsi, %gst
+                  %gjm1 = i64.sub %gj, %c1
+                  %gjo = i64.shl %gj, %c5
+                  %gpo = i64.shl %gjm1, %c5
+                  %gjo8 = i64.add %gjo, %c8
+                  %gjo16 = i64.add %gjo, %c16
+                  %gjo24 = i64.add %gjo, %c24
+                  %gpo8 = i64.add %gpo, %c8
+                  %gpo16 = i64.add %gpo, %c16
+                  %gpo24 = i64.add %gpo, %c24
+                  %c_tier = buf.load.u64 %p_grp, %gjo
+                  %c_cnt = buf.load.u64 %p_grp, %gjo8
+                  %c_sum = buf.load.u64 %p_grp, %gjo16
+                  %p_tier = buf.load.u64 %p_grp, %gpo
+                  %p_cnt = buf.load.u64 %p_grp, %gpo8
+                  %p_sum = buf.load.u64 %p_grp, %gpo16
+
+                  %swap_flag = copy %c0
+                  %m0 = i64.eq %arg, %c0
+                  if %m0 {
+                    // ORDER BY sum_amount DESC, tier ASC
+                    %s_lt = i64.slt %p_sum, %c_sum
+                    %s_eq = i64.eq %p_sum, %c_sum
+                    %t_gt = i64.slt %c_tier, %p_tier
+                    %st_gt = i64.and %s_eq, %t_gt
+                    %swap_flag = i64.or %s_lt, %st_gt
+                  } else {
+                    %m1 = i64.eq %arg, %c1
+                    if %m1 {
+                      // ORDER BY tier ASC
+                      %swap_flag = i64.slt %c_tier, %p_tier
+                    } else {
+                      // ORDER BY count DESC, tier ASC
+                      %cn_lt = i64.slt %p_cnt, %c_cnt
+                      %cn_eq = i64.eq %p_cnt, %c_cnt
+                      %t_gt2 = i64.slt %c_tier, %p_tier
+                      %ct_gt = i64.and %cn_eq, %t_gt2
+                      %swap_flag = i64.or %cn_lt, %ct_gt
+                    }
+                  }
+
+                  if %swap_flag {
+                    %c_minu = buf.load.u64 %p_grp, %gjo24
+                    %p_minu = buf.load.u64 %p_grp, %gpo24
+                    buf.store.u64 %p_grp, %gpo, %c_tier
+                    buf.store.u64 %p_grp, %gpo8, %c_cnt
+                    buf.store.u64 %p_grp, %gpo16, %c_sum
+                    buf.store.u64 %p_grp, %gpo24, %c_minu
+                    buf.store.u64 %p_grp, %gjo, %p_tier
+                    buf.store.u64 %p_grp, %gjo8, %p_cnt
+                    buf.store.u64 %p_grp, %gjo16, %p_sum
+                    buf.store.u64 %p_grp, %gjo24, %p_minu
+                  } else {
+                  }
+                  %g_noswap = i64.eq %swap_flag, %c0
+                  break_if %g_noswap
+                }
+              }
+
+              // Emit sorted groups into `%io[512..]`.
+              for %ge in 0..%num_groups {
+                %geo = i64.shl %ge, %c5
+                %geo8 = i64.add %geo, %c8
+                %geo16 = i64.add %geo, %c16
+                %geo24 = i64.add %geo, %c24
+                %vt = buf.load.u64 %p_grp, %geo
+                %vc = buf.load.u64 %p_grp, %geo8
+                %vs = buf.load.u64 %p_grp, %geo16
+                %vm = buf.load.u64 %p_grp, %geo24
+                buf.store.u64 %p_io_out, %geo, %vt
+                buf.store.u64 %p_io_out, %geo8, %vc
+                buf.store.u64 %p_io_out, %geo16, %vs
+                buf.store.u64 %p_io_out, %geo24, %vm
+              }
+
+              buf.store.u64 %io, %c256, %num_groups
+              buf.store.u64 %io, %c272, %total_joined
+              %rc = copy %num_groups
+            } else {
+              %rc = const -17
+            }
+          } else {
+            %rc = const -13
+          }
+        } else {
+          %rc = const -18
+        }
+      } else {
+      }
+
+      // ------------------------------------------------------------------
+      // OP 9: OP_SELECT_ORDER_BY_TEXT (ORDER BY text_col ASC, pk_id ASC)
+      // ------------------------------------------------------------------
+      %is_op9 = i64.eq %op, %c9
+      if %is_op9 {
+        %tid = buf.load.u64 %io, %c0
+        %tid_ok = i64.ult %tid, %c8
+        if %tid_ok {
+          %cat_off = i64.mul %tid, %c56
+          %exists = buf.load.u64 %p_cat, %cat_off
+          if %exists {
+            %o_rcnt = i64.add %cat_off, %c16
+            %rcnt = buf.load.u64 %p_cat, %o_rcnt
+            %tbl_base = i64.mul %tid, %c24576
+
+            // Seed sort scratch with (row_idx, pk_id).
+            for %ti in 0..%rcnt {
+              %tr_o = i64.mul %ti, %c96
+              %tr_a = i64.add %tbl_base, %tr_o
+              %tpk = buf.load.u64 %p_rows, %tr_a
+              %so = i64.shl %ti, %c4
+              %so8 = i64.add %so, %c8
+              buf.store.u64 %p_sort, %so, %ti
+              buf.store.u64 %p_sort, %so8, %tpk
+            }
+
+            // Deterministic insertion sort by lexicographic unsigned TEXT ASC, pk_id ASC.
+            for %tsi in 0..%rcnt {
+              for %tst in 0..%tsi {
+                %tj = i64.sub %tsi, %tst
+                %tjm1 = i64.sub %tj, %c1
+                %tjo = i64.shl %tj, %c4
+                %tpo = i64.shl %tjm1, %c4
+                %tjo8 = i64.add %tjo, %c8
+                %tpo8 = i64.add %tpo, %c8
+                %b_row = buf.load.u64 %p_sort, %tjo
+                %b_pk = buf.load.u64 %p_sort, %tjo8
+                %a_row = buf.load.u64 %p_sort, %tpo
+                %a_pk = buf.load.u64 %p_sort, %tpo8
+
+                %ao_base0 = i64.mul %a_row, %c96
+                %ao_base = i64.add %tbl_base, %ao_base0
+                %ao_tl = i64.add %ao_base, %c24
+                %ao_tb = i64.add %ao_base, %c32
+                %a_len = buf.load.u64 %p_rows, %ao_tl
+
+                %bo_base0 = i64.mul %b_row, %c96
+                %bo_base = i64.add %tbl_base, %bo_base0
+                %bo_tl = i64.add %bo_base, %c24
+                %bo_tb = i64.add %bo_base, %c32
+                %b_len = buf.load.u64 %p_rows, %bo_tl
+
+                %ab_lt = i64.ult %a_len, %b_len
+                if %ab_lt {
+                  %min_len = copy %a_len
+                } else {
+                  %min_len = copy %b_len
+                }
+                %t_cmp = copy %c0
+                %decided = copy %c0
+                for %tci in 0..%min_len {
+                  %ab_o = i64.add %ao_tb, %tci
+                  %bb_o = i64.add %bo_tb, %tci
+                  %av = buf.load.u8 %p_rows, %ab_o
+                  %bv = buf.load.u8 %p_rows, %bb_o
+                  %av_lt = i64.ult %av, %bv
+                  if %av_lt {
+                    %t_cmp = copy %c_neg1
+                    %decided = copy %c1
+                  } else {
+                    %bv_lt = i64.ult %bv, %av
+                    if %bv_lt {
+                      %t_cmp = copy %c1
+                      %decided = copy %c1
+                    } else {
+                    }
+                  }
+                  break_if %decided
+                }
+                if %decided {
+                } else {
+                  if %ab_lt {
+                    %t_cmp = copy %c_neg1
+                  } else {
+                    %ba_lt = i64.ult %b_len, %a_len
+                    if %ba_lt {
+                      %t_cmp = copy %c1
+                    } else {
+                      %t_cmp = copy %c0
+                    }
+                  }
+                }
+
+                // Swap iff prev > cur (t_cmp == 1 OR (t_cmp == 0 && b_pk < a_pk)).
+                %txt_gt = i64.eq %t_cmp, %c1
+                %txt_eq = i64.eq %t_cmp, %c0
+                %pk_swap = i64.slt %b_pk, %a_pk
+                %tie_swap = i64.and %txt_eq, %pk_swap
+                %swap_flag = i64.or %txt_gt, %tie_swap
+                if %swap_flag {
+                  buf.store.u64 %p_sort, %tpo, %b_row
+                  buf.store.u64 %p_sort, %tpo8, %b_pk
+                  buf.store.u64 %p_sort, %tjo, %a_row
+                  buf.store.u64 %p_sort, %tjo8, %a_pk
+                } else {
+                }
+                %t_noswap = i64.eq %swap_flag, %c0
+                break_if %t_noswap
+              }
+            }
+
+            // Copy sorted 96-byte rows into `%io[512..]`.
+            for %te in 0..%rcnt {
+              %teo = i64.shl %te, %c4
+              %s_ridx = buf.load.u64 %p_sort, %teo
+              %sr_o = i64.mul %s_ridx, %c96
+              %sr_a = i64.add %tbl_base, %sr_o
+              %dr_o = i64.mul %te, %c96
+              for %qw in 0..%c12 {
+                %qwo = i64.shl %qw, %c3
+                %sq = i64.add %sr_a, %qwo
+                %dq = i64.add %dr_o, %qwo
+                %qv = buf.load.u64 %p_rows, %sq
+                buf.store.u64 %p_io_out, %dq, %qv
+              }
+            }
+            buf.store.u64 %io, %c256, %rcnt
+            %rc = copy %rcnt
+          } else {
+            %rc = const -13
+          }
+        } else {
+          %rc = const -10
+        }
+      } else {
+      }
+    } else {
+      %rc = const -20
+    }
+  }
+
+  ret %rc
+}
