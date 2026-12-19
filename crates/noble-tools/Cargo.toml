@@ -24,5 +24,6 @@ path = "src/bin/noble.rs"
 blake3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+noble-lower = { path = "../noble-lower" }
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-verify-core = { path = "../noble-verify-core" }

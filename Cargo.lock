@@ -209,6 +209,7 @@ name = "noble-tools"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-lower",
  "noble-spec-dossier",
  "noble-verify-core",
  "serde",
