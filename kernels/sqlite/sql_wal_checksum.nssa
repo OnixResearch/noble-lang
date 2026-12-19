@@ -1,0 +1,76 @@
+// SQLite3 WAL Cumulative Checksum (`sql_wal_checksum`) in Pure Noble SSA (`.nssa`).
+//
+// Exact SQLite3 Write-Ahead Log cumulative checksum over pairs of 32-bit words:
+//   s0 = (s0 + w0 + s1) mod 2^32
+//   s1 = (s1 + w1 + s0) mod 2^32
+// Supports both SQLite WAL endianness modes:
+//   - `%flags == 0`: little-endian `u32` words (SQLite WAL magic `0x377f0682`)
+//   - `%flags == 1`: big-endian `u32` words (SQLite WAL magic `0x377f0683`)
+//   - any other `%flags` or `%num_pairs > 8192`: fail-closed returning `-1`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %frame     : u8* (read-only WAL payload, up to 8192 u32 pairs = 65536 B)
+//   rsi = %state     : u8* (16-byte writable checksum state: `[0..4)` s0, `[4..8)` s1)
+//   rdx = %num_pairs : i64 (number of `(w0, w1)` u32 pairs, must be `<= 8192` unsigned)
+//   rcx = %flags     : i64 (`0` = little-endian `0x377f0682`, `1` = big-endian `0x377f0683`)
+//   rax              : i64 (packed `(s1 << 32) | s0` on success, `-1` on invalid bounds/flags)
+@pre readable_const 0 65536
+@pre writable_const 1 16
+fn sql_wal_checksum(buf.u8 %frame, buf.u8 %state, %num_pairs: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c4 = const 4
+  %c32 = const 32
+  %c8192 = const 8192
+  %mask32 = const 0xFFFFFFFF
+
+  let mut %rc = -1
+  %n_ok = i64.ule %num_pairs, %c8192
+  %f_ok = i64.ule %flags, %c1
+  %pre_ok = i64.and %n_ok, %f_ok
+
+  if %pre_ok {
+    %s0_init = buf.load.u32 %state, %c0
+    %s1_init = buf.load.u32 %state, %c4
+    let mut %s0 = copy %s0_init
+    let mut %s1 = copy %s1_init
+
+    %is_be = i64.eq %flags, %c1
+    if %is_be {
+      for %i in 0..%num_pairs {
+        %off0 = i64.shl %i, %c3
+        %off1 = i64.add %off0, %c4
+        %w0 = buf.load_be.u32 %frame, %off0
+        %w1 = buf.load_be.u32 %frame, %off1
+        %t0 = i64.add %s0, %w0
+        %t1 = i64.add %t0, %s1
+        %s0 = i64.and %t1, %mask32
+        %u0 = i64.add %s1, %w1
+        %u1 = i64.add %u0, %s0
+        %s1 = i64.and %u1, %mask32
+      }
+    } else {
+      for %i in 0..%num_pairs {
+        %off0 = i64.shl %i, %c3
+        %off1 = i64.add %off0, %c4
+        %w0 = buf.load.u32 %frame, %off0
+        %w1 = buf.load.u32 %frame, %off1
+        %t0 = i64.add %s0, %w0
+        %t1 = i64.add %t0, %s1
+        %s0 = i64.and %t1, %mask32
+        %u0 = i64.add %s1, %w1
+        %u1 = i64.add %u0, %s0
+        %s1 = i64.and %u1, %mask32
+      }
+    }
+
+    buf.store.u32 %state, %c0, %s0
+    buf.store.u32 %state, %c4, %s1
+    %hi = i64.shl %s1, %c32
+    %rc = i64.or %hi, %s0
+  } else {
+  }
+
+  ret %rc
+}

@@ -1,0 +1,62 @@
+// SQLite Columnar Range Filter + Aggregate (`sql_filter_agg`) in Pure Noble SSA (`.nssa`).
+//
+// Computes `SELECT COUNT(*), SUM(x) FROM col WHERE lo <= x AND x <= hi` over a contiguous
+// `i64` column slice using signed 64-bit comparisons and wrapping 64-bit accumulation.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %col        : u8* (read-only contiguous `i64` column, up to 8192 rows = 65536 B)
+//   rsi = %params_out : u8* (32-byte buffer:
+//                            in  `[0..8)`  = `lo : i64`, `[8..16)`  = `hi : i64`
+//                            out `[16..24)` = `count : i64`, `[24..32)` = `sum : i64`)
+//   rdx = %num_rows   : i64 (row count, must be `<= 8192` unsigned)
+//   rcx = %flags      : i64 (must be `0`; reserved bits fail closed)
+//   rax               : i64 (`count` on success, `-1` on invalid bounds/flags)
+@pre readable_const 0 65536
+@pre writable_const 1 32
+fn sql_filter_agg(buf.u8 %col, buf.u8 %params_out, %num_rows: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c8192 = const 8192
+
+  let mut %rc = -1
+  %n_ok = i64.ule %num_rows, %c8192
+  %f_ok = i64.eq %flags, %c0
+  %pre_ok = i64.and %n_ok, %f_ok
+
+  if %pre_ok {
+    %lo = buf.load.u64 %params_out, %c0
+    %hi = buf.load.u64 %params_out, %c8
+    let mut %count = 0
+    let mut %sum = 0
+
+    %range_nonempty = i64.le %lo, %hi
+    if %range_nonempty {
+      for %i in 0..%num_rows {
+        %off = i64.shl %i, %c3
+        %x = buf.load.u64 %col, %off
+        %ge_lo = i64.le %lo, %x
+        %le_hi = i64.le %x, %hi
+        %in_range = i64.and %ge_lo, %le_hi
+        if %in_range {
+          %count = i64.add %count, %c1
+          %sum = i64.add %sum, %x
+        } else {
+        }
+      }
+    } else {
+    }
+
+    buf.store.u64 %params_out, %c16, %count
+    buf.store.u64 %params_out, %c24, %sum
+    %rc = copy %count
+  } else {
+    buf.store.u64 %params_out, %c16, %c0
+    buf.store.u64 %params_out, %c24, %c0
+  }
+
+  ret %rc
+}

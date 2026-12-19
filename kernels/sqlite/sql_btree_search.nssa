@@ -1,0 +1,76 @@
+// SQLite Sorted `u64` B-Tree Key Array Binary Search (`sql_btree_search`) in Pure Noble SSA (`.nssa`).
+//
+// Computes the exact lower-bound index `lo` in `[0, num_keys]` for a sorted array of `u64` keys
+// using pre-wrap bounds checks (`num_keys <= 8192`, `mid = lo + ((hi - lo) >> 1)`) and zero raw
+// pointers stored in memory.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %keys     : u8* (read-only sorted little-endian `u64` key array, up to 8192 keys / 65536 B)
+//   rsi = %out      : u8* (16-byte writable output: `[0..8)` lower-bound index, `[8..16)` found flag 0/1)
+//   rdx = %num_keys : i64 (key count, must be `<= 8192` unsigned)
+//   rcx = %target   : i64 (target `u64` key to locate)
+//   rax             : i64 (index `lo` if found, `-(lo + 1)` if absent, `-9999` on invalid `num_keys`)
+@pre readable_const 0 65536
+@pre writable_const 1 16
+fn sql_btree_search(buf.u8 %keys, buf.u8 %out, %num_keys: i64, %target: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c8 = const 8
+  %c14 = const 14
+  %c8192 = const 8192
+
+  let mut %rc = -9999
+  %n_ok = i64.ule %num_keys, %c8192
+
+  if %n_ok {
+    let mut %lo = 0
+    let mut %hi = copy %num_keys
+
+    // 2^14 = 16384 > 8192 guarantees convergence for every valid `num_keys <= 8192`.
+    for %step in 0..%c14 {
+      %done = i64.uge %lo, %hi
+      break_if %done
+
+      %diff = i64.sub %hi, %lo
+      %half = i64.shr %diff, %c1
+      %mid = i64.add %lo, %half
+      %off = i64.shl %mid, %c3
+      %k = buf.load.u64 %keys, %off
+      %lt = i64.ult %k, %target
+      if %lt {
+        %lo = i64.add %mid, %c1
+      } else {
+        %hi = copy %mid
+      }
+    }
+
+    let mut %found = 0
+    %in_range = i64.ult %lo, %num_keys
+    if %in_range {
+      %foff = i64.shl %lo, %c3
+      %fk = buf.load.u64 %keys, %foff
+      %eq = i64.eq %fk, %target
+      if %eq {
+        %found = copy %c1
+      } else {
+      }
+    } else {
+    }
+
+    buf.store.u64 %out, %c0, %lo
+    buf.store.u64 %out, %c8, %found
+
+    if %found {
+      %rc = copy %lo
+    } else {
+      %lp1 = i64.add %lo, %c1
+      %rc = i64.sub %c0, %lp1
+    }
+  } else {
+    buf.store.u64 %out, %c0, %c0
+    buf.store.u64 %out, %c8, %c0
+  }
+
+  ret %rc
+}

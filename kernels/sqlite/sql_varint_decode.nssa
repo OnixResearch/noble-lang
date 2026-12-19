@@ -1,0 +1,86 @@
+// SQLite3 9-Byte Big-Endian Varint Decoder (`sql_varint_decode`) in Pure Noble SSA (`.nssa`).
+//
+// Exact SQLite3 file-format varint specification (1..=9 bytes):
+//   - Bytes 0..=7: bit 7 is the continuation flag; low 7 bits shift into `val`:
+//       val = (val << 7) | (b & 0x7F)
+//     Decoding stops immediately when `(b & 0x80) == 0`.
+//   - Byte 8 (9th byte, reached iff bytes 0..=7 all had bit 7 set): all 8 bits are payload:
+//       val = (val << 8) | b
+//   - Fail-closed on truncated input or out-of-range length/offset: writes `(0, 0)` to `%out`
+//     and returns `-1` without any out-of-bounds memory access.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %in  : u8* (read-only input buffer, length `%len <= 65536`)
+//   rsi = %out : u8* (16-byte writable output: `[0..8)` decoded u64, `[8..16)` bytes consumed)
+//   rdx = %len : i64 (input byte length, must be `<= 65536` unsigned)
+//   rcx = %off : i64 (starting byte offset in `%in`, must be `< %len` unsigned)
+//   rax        : i64 (bytes consumed `1..=9` on success, `-1` on invalid bounds or truncation)
+@pre readable_slice 0 2 65536
+@pre writable_const 1 16
+fn sql_varint_decode(buf.u8 %in, buf.u8 %out, %len: i64, %off: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c127 = const 127
+  %c128 = const 128
+  %c65536 = const 65536
+
+  let mut %rc = -1
+  let mut %val = 0
+  let mut %consumed = 0
+
+  %len_ok = i64.ule %len, %c65536
+  %off_ok = i64.ult %off, %len
+  %pre_ok = i64.and %len_ok, %off_ok
+
+  if %pre_ok {
+    let mut %done = 0
+    let mut %trunc = 0
+    for %k in 0..%c9 {
+      %stop = i64.or %done, %trunc
+      break_if %stop
+
+      %pos = i64.add %off, %k
+      %in_bounds = i64.ult %pos, %len
+      if %in_bounds {
+        %b = buf.load.u8 %in, %pos
+        %is_last = i64.eq %k, %c8
+        if %is_last {
+          %s8 = i64.shl %val, %c8
+          %val = i64.or %s8, %b
+          %consumed = i64.add %k, %c1
+          %done = copy %c1
+        } else {
+          %lo7 = i64.and %b, %c127
+          %s7 = i64.shl %val, %c7
+          %val = i64.or %s7, %lo7
+          %cont = i64.and %b, %c128
+          %term = i64.eq %cont, %c0
+          if %term {
+            %consumed = i64.add %k, %c1
+            %done = copy %c1
+          } else {
+          }
+        }
+      } else {
+        %trunc = copy %c1
+      }
+    }
+
+    if %done {
+      buf.store.u64 %out, %c0, %val
+      buf.store.u64 %out, %c8, %consumed
+      %rc = copy %consumed
+    } else {
+      buf.store.u64 %out, %c0, %c0
+      buf.store.u64 %out, %c8, %c0
+    }
+  } else {
+    buf.store.u64 %out, %c0, %c0
+    buf.store.u64 %out, %c8, %c0
+  }
+
+  ret %rc
+}
