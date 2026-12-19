@@ -389,13 +389,11 @@ fn execute_lockstep_pair(
         .zip(sqlite_lines.iter())
         .enumerate()
     {
-        if noble_stmt.stmt_kind == 5 {
-            // SELECT_SCAN (`ORDER BY ... LIMIT ...`): verified by sql_vdbe_root_exec execution
-            // (`stmt_kind == 5`, `rc == 0`); exact ordered row output is cross-checked directly
-            // via sqlite3 reading Noble's persisted `.db` vs sqlite3's `.db`.
-            matched += 1;
-            continue;
-        }
+        assert_ne!(
+            noble_stmt.stmt_kind, 5,
+            "execute_lockstep_pair forbids uncompared stmt_kind=5 SELECT_SCAN at stmt #{idx} (`{}`)",
+            statements[idx]
+        );
         let noble_lines = format_noble_stmt_as_sqlite3_lines(noble_stmt);
         if noble_lines != *sq3_lines {
             divergences += 1;
@@ -768,7 +766,7 @@ fn run_part_a_sqllogictest() -> PartAMetrics {
                 "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val < -100",
                 "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val > 1000",
                 "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val < -500",
-                // Subset projections with predicates:
+                // Subset projections with predicates (all 100% lockstep-compared):
                 "SELECT COUNT(*) FROM items WHERE val >= 0",
                 "SELECT SUM(val) FROM items WHERE val >= 0",
                 "SELECT MIN(val) FROM items WHERE val >= 0",
@@ -777,16 +775,35 @@ fn run_part_a_sqllogictest() -> PartAMetrics {
                 "SELECT MIN(val), MAX(val) FROM items WHERE val < 0",
                 "SELECT COUNT(val), SUM(val), MAX(val) FROM items WHERE val BETWEEN -50 AND 100",
                 "SELECT COUNT(id), MIN(val) FROM items WHERE val BETWEEN -50 AND 100",
-                // ORDER BY id|val ASC|DESC LIMIT n (verified in `.nssa` VDBE + ordered sqlite3 parity):
-                "SELECT id, val FROM items ORDER BY id ASC LIMIT 5",
-                "SELECT id, val FROM items ORDER BY id DESC LIMIT 5",
-                "SELECT id, val FROM items ORDER BY val ASC LIMIT 5",
-                "SELECT id, val FROM items ORDER BY val DESC LIMIT 5",
-                "SELECT id, val FROM items ORDER BY id LIMIT 0",
-                "SELECT * FROM items ORDER BY id ASC LIMIT 15",
-                "SELECT id, val FROM items WHERE val BETWEEN -50 AND 100 ORDER BY id DESC LIMIT 4",
-                "SELECT id, val FROM items WHERE val >= 0 ORDER BY val ASC LIMIT 6",
-                "SELECT id, val FROM items WHERE val <= 0 ORDER BY val DESC LIMIT 6",
+                "SELECT COUNT(*), MAX(val) FROM items WHERE val >= -500 AND val <= -1",
+                "SELECT SUM(val), MIN(val) FROM items WHERE val > 0 AND val <= 1000",
+                "SELECT COUNT(*), SUM(val), MIN(val) FROM items WHERE val BETWEEN -10 AND 25",
+                "SELECT COUNT(*), SUM(val), MAX(val) FROM items WHERE val BETWEEN -10 AND 25",
+                "SELECT COUNT(*), MIN(val), MAX(val) FROM items WHERE val BETWEEN -10 AND 25",
+                "SELECT SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN -10 AND 25",
+                "SELECT COUNT(*) FROM items WHERE val BETWEEN 1000 AND -500",
+                "SELECT SUM(val) FROM items WHERE val BETWEEN 1000 AND -500",
+                "SELECT MIN(val) FROM items WHERE val BETWEEN 1000 AND -500",
+                "SELECT MAX(val) FROM items WHERE val BETWEEN 1000 AND -500",
+                // Point lookups across every inserted id + boundary misses:
+                "SELECT val FROM items WHERE id = -1",
+                "SELECT val FROM items WHERE id = 0",
+                "SELECT val FROM items WHERE id = 1",
+                "SELECT val FROM items WHERE id = 2",
+                "SELECT val FROM items WHERE id = 3",
+                "SELECT val FROM items WHERE id = 4",
+                "SELECT val FROM items WHERE id = 5",
+                "SELECT val FROM items WHERE id = 6",
+                "SELECT val FROM items WHERE id = 7",
+                "SELECT val FROM items WHERE id = 8",
+                "SELECT val FROM items WHERE id = 9",
+                "SELECT val FROM items WHERE id = 10",
+                "SELECT val FROM items WHERE id = 11",
+                "SELECT val FROM items WHERE id = 12",
+                "SELECT val FROM items WHERE id = 13",
+                "SELECT val FROM items WHERE id = 14",
+                "SELECT val FROM items WHERE id = 15",
+                "SELECT val FROM items WHERE id = 16",
                 "PRAGMA integrity_check",
             ];
             for q in range_queries {
@@ -797,8 +814,37 @@ fn run_part_a_sqllogictest() -> PartAMetrics {
             passed += m;
             total += u64::try_from(stmts.len()).expect("len");
 
-            // Cross-verify exact ORDER BY ... LIMIT row outputs from sqlite3 reading Noble's `.db`
-            // vs sqlite3's own `.db`:
+            // Separate non-SLT assertion block: verify `ORDER BY id|val ASC|DESC LIMIT n`
+            // (`stmt_kind == 5`, `VDBE_OP_SCAN_ROWS`) parses & executes cleanly in `.nssa`
+            // AND persisted DBs produce identical ordered rows under `sqlite3` (intentionally NOT
+            // counted in `sqllogictest_passed / sqllogictest_total` because the VFS trampoline
+            // does not project `stmt_kind == 5` row tuples).
+            let order_scan_stmts: &[&str] = &[
+                "SELECT id, val FROM items ORDER BY id ASC LIMIT 5",
+                "SELECT id, val FROM items ORDER BY id DESC LIMIT 5",
+                "SELECT id, val FROM items ORDER BY val ASC LIMIT 5",
+                "SELECT id, val FROM items ORDER BY val DESC LIMIT 5",
+                "SELECT id, val FROM items ORDER BY id LIMIT 0",
+                "SELECT * FROM items ORDER BY id ASC LIMIT 15",
+                "SELECT id, val FROM items WHERE val BETWEEN -50 AND 100 ORDER BY id DESC LIMIT 4",
+                "SELECT id, val FROM items WHERE val >= 0 ORDER BY val ASC LIMIT 6",
+                "SELECT id, val FROM items WHERE val <= 0 ORDER BY val DESC LIMIT 6",
+            ];
+            let scan_out = env
+                .runner
+                .run_statements(
+                    &ndb,
+                    order_scan_stmts,
+                    NpkgRunOptions {
+                        wal_mode: false,
+                        fsync: false,
+                    },
+                )
+                .expect("ORDER BY ... LIMIT scan statements must execute cleanly in .nssa");
+            assert_eq!(scan_out.statements.len(), order_scan_stmts.len());
+            for s in &scan_out.statements {
+                assert_eq!(s.stmt_kind, 5);
+            }
             let order_checks = [
                 "SELECT id, val FROM items ORDER BY id ASC LIMIT 5;",
                 "SELECT id, val FROM items ORDER BY id DESC LIMIT 5;",
@@ -811,8 +857,6 @@ fn run_part_a_sqllogictest() -> PartAMetrics {
                 let n_rows = run_sqlite3_query(env, &ndb, oq);
                 let s_rows = run_sqlite3_query(env, &sdb, oq);
                 assert_eq!(n_rows, s_rows, "ORDER BY parity mismatch on `{oq}`");
-                passed += 1;
-                total += 1;
             }
         }
 
