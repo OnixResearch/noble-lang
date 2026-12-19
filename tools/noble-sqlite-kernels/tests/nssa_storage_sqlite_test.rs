@@ -491,6 +491,76 @@ int main(int argc, char **argv) {
         g_db2.payload[8192 + 11] = t1;
         rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 7, 0);
         if (rc != -18) { fprintf(stderr, "expected -18 on unsorted rowids, got %" PRId64 "\n", rc); return 32; }
+
+        /* Adversarial PROT_NONE OOB negative controls on Page 127 (offset 516096, right before guard page): */
+        /* A. OP_RANGE_SCAN_AGG with corrupted Page 127: ccstart=0xFFFF, ccnt=5000 -> -17, 0 SIGSEGV! */
+        memcpy(g_db2.payload, g_db.payload, DB_ARENA_BYTES);
+        g_db2.payload[28] = 0; g_db2.payload[29] = 0; g_db2.payload[30] = 0; g_db2.payload[31] = 127;
+        g_db2.payload[4104] = 0; g_db2.payload[4105] = 0; g_db2.payload[4106] = 0; g_db2.payload[4107] = 127; /* rightmost = 127 */
+        {
+            size_t p127 = 126U * PAGE_SIZE;
+            g_db2.payload[p127 + 0] = 0x0D;
+            g_db2.payload[p127 + 3] = 0x13; g_db2.payload[p127 + 4] = 0x88; /* ccnt = 5000 */
+            g_db2.payload[p127 + 5] = 0xFF; g_db2.payload[p127 + 6] = 0xFF; /* ccstart = 65535 */
+            put_i64_le(g_io.payload + 0, -1000000LL);
+            put_i64_le(g_io.payload + 8, 1000000LL);
+            rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 4, 0);
+            if (rc != -17) { fprintf(stderr, "OOB agg Page127 ccstart=0xFFFF expected -17, got %" PRId64 "\n", rc); return 33; }
+
+            /* B. OP_RANGE_SCAN_AGG with Page 127 ccnt=1, ccstart=4080, c_rel=0xFFFF -> -17, 0 SIGSEGV! */
+            g_db2.payload[p127 + 3] = 0x00; g_db2.payload[p127 + 4] = 0x01; /* ccnt = 1 */
+            g_db2.payload[p127 + 5] = 0x0F; g_db2.payload[p127 + 6] = 0xF0; /* ccstart = 4080 */
+            g_db2.payload[p127 + 8] = 0xFF; g_db2.payload[p127 + 9] = 0xFF; /* c_rel = 65535 -> would be OOB! */
+            rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 4, 0);
+            if (rc != -17) { fprintf(stderr, "OOB agg Page127 c_rel=0xFFFF expected -17, got %" PRId64 "\n", rc); return 34; }
+        }
+
+        /* C. OP_POINT_LOOKUP & OP_RANGE_SCAN_AGG with Page 2 interior cell ptr = 0xFFFF -> -15, 0 SIGSEGV! */
+        memcpy(g_db2.payload, g_db.payload, DB_ARENA_BYTES);
+        g_db2.payload[4096 + 12] = 0xFF; g_db2.payload[4096 + 13] = 0xFF;
+        put_i64_le(g_io.payload + 0, -500);
+        rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 3, 0);
+        if (rc != -15) { fprintf(stderr, "OOB lookup interior ptr=0xFFFF expected -15, got %" PRId64 "\n", rc); return 35; }
+        rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 4, 0);
+        if (rc != -15) { fprintf(stderr, "OOB agg interior ptr=0xFFFF expected -15, got %" PRId64 "\n", rc); return 36; }
+
+        /* D. OP_DELETE_ROW with corrupted sibling cell payload varint (0x7FFF > 4096) -> -17, 0 OOB! */
+        memcpy(g_db2.payload, g_db.payload, DB_ARENA_BYTES);
+        if (invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 1, 0) != 0) return 37;
+        put_i64_le(g_io.payload + 0, 1); put_i64_le(g_io.payload + 8, 10);
+        if (invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 2, 0) != 1) return 37;
+        put_i64_le(g_io.payload + 0, 2); put_i64_le(g_io.payload + 8, 20);
+        if (invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 2, 0) != 1) return 37;
+        {
+            uint16_t ptr1 = ((uint16_t)g_db2.payload[4096 + 10] << 8) | (uint16_t)g_db2.payload[4096 + 11];
+            /* Overwrite cell 1 payload_size varint with 0xFF 0x7F (16383 > 4096). */
+            g_db2.payload[4096 + ptr1] = 0xFF;
+            g_db2.payload[4096 + ptr1 + 1] = 0x7F;
+            put_i64_le(g_io.payload + 0, 1);
+            rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 6, 0);
+            if (rc != -17) { fprintf(stderr, "OOB delete corrupt sibling varint expected -17, got %" PRId64 "\n", rc); return 38; }
+        }
+
+        /* E. OP_DELETE_ROW emptying a child leaf with corrupted freelist trunk = 200 (>127) -> -17, 0 OOB! */
+        memcpy(g_db2.payload, g_db.payload, DB_ARENA_BYTES);
+        if (invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 1, 0) != 0) return 39;
+        for (int64_t k = 1; k <= 300; k++) {
+            put_i64_le(g_io.payload + 0, k);
+            put_i64_le(g_io.payload + 8, k * 10);
+            if (invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 2, 0) != 1) return 39;
+        }
+        /* Poison hdr[32..36) freelist_trunk = 200 (would be OOB past 524288 if unchecked!). */
+        g_db2.payload[32] = 0; g_db2.payload[33] = 0; g_db2.payload[34] = 0; g_db2.payload[35] = 200;
+        {
+            int caught_fl_err = 0;
+            for (int64_t k = 1; k <= 200; k++) {
+                put_i64_le(g_io.payload + 0, k);
+                rc = invoke_nssa(fn_pager, g_db2.payload, g_io.payload, 6, 0);
+                if (rc == -17) { caught_fl_err = 1; break; }
+                if (rc != 1) { fprintf(stderr, "unexpected rc=%" PRId64 " in freelist tamper test\n", rc); return 39; }
+            }
+            if (!caught_fl_err) { fprintf(stderr, "expected -17 on corrupted freelist_trunk=200\n"); return 39; }
+        }
     }
 
     /* =========================================================================

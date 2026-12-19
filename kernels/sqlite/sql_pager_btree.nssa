@@ -86,6 +86,7 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %c128 = const 128
   %c255 = const 255
   %c512 = const 512
+  %c1022 = const 1022
   %c1024 = const 1024
   %c4017 = const 4017
   %c4096 = const 4096
@@ -280,11 +281,17 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %desc_err = const -15
                 break_if %c1
               }
-              // Decode interior cell key varint at 4096 + ic_rel + 4.
-              %kv_base = i64.add %c4096, %ic_rel
-              %kv_off = i64.add %kv_base, %c4
+              // Decode interior cell key varint at 4096 + ic_rel + 4 (bounded within page).
+              %kv_rel = i64.add %ic_rel, %c4
+              %kv_off = i64.add %c4096, %kv_rel
               let mut %kv_val = 0
               for %vk in 0..%c9 {
+                %vr = i64.add %kv_rel, %vk
+                %vr_oob = i64.uge %vr, %c4096
+                if %vr_oob {
+                  %desc_err = const -15
+                  break_if %c1
+                }
                 %va = i64.add %kv_off, %vk
                 %vb = buf.load.u8 %db, %va
                 %is9 = i64.eq %vk, %c8
@@ -301,6 +308,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   break_if %vdn
                 }
               }
+              %desc_vbad = i64.ne %desc_err, %c0
+              break_if %desc_vbad
               // If kv_val <_s target_rowid then ilo = imid + 1 else ihi = imid.
               %k_lt = i64.slt %kv_val, %target_rowid
               if %k_lt {
@@ -317,16 +326,27 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %cp_sh = i64.shl %child_idx, %c1
                 %cp_off = i64.add %o4108, %cp_sh
                 %cc_rel = buf.load_be.u16 %db, %cp_off
-                %cc_abs = i64.add %c4096, %cc_rel
-                %leaf_pg = buf.load_be.u32 %db, %cc_abs
+                %cc_oob1 = i64.ult %cc_rel, %r_cstart
+                %cc_e4 = i64.add %cc_rel, %c4
+                %cc_oob2 = i64.ugt %cc_e4, %c4096
+                %cc_oob = i64.or %cc_oob1, %cc_oob2
+                if %cc_oob {
+                  %desc_err = const -15
+                } else {
+                  %cc_abs = i64.add %c4096, %cc_rel
+                  %leaf_pg = buf.load_be.u32 %db, %cc_abs
+                }
               } else {
                 %leaf_pg = buf.load_be.u32 %db, %o4104
               }
-              %lp_lt3 = i64.ult %leaf_pg, %c3
-              %lp_gt = i64.ugt %leaf_pg, %page_count
-              %lp_bad = i64.or %lp_lt3, %lp_gt
-              if %lp_bad {
-                %desc_err = const -15
+              %desc_ok2 = i64.eq %desc_err, %c0
+              if %desc_ok2 {
+                %lp_lt3 = i64.ult %leaf_pg, %c3
+                %lp_gt = i64.ugt %leaf_pg, %page_count
+                %lp_bad = i64.or %lp_lt3, %lp_gt
+                if %lp_bad {
+                  %desc_err = const -15
+                }
               }
             }
           }
@@ -376,9 +396,15 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   break_if %c1
                 }
                 %c_abs = i64.add %leaf_off, %c_rel
-                // Decode payload_size varint to skip it.
+                // Decode payload_size varint to skip it (strictly within 4096 B page).
                 let mut %pl_len = 0
                 for %pk in 0..%c9 {
+                  %pr = i64.add %c_rel, %pk
+                  %pr_oob = i64.uge %pr, %c4096
+                  if %pr_oob {
+                    %l_err = const -17
+                    break_if %c1
+                  }
                   %pa = i64.add %c_abs, %pk
                   %pb = buf.load.u8 %db, %pa
                   %pl_len = i64.add %pk, %c1
@@ -388,9 +414,18 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   %pdn = i64.eq %phi, %c0
                   break_if %pdn
                 }
+                %le1 = i64.ne %l_err, %c0
+                break_if %le1
+                %rv_rel = i64.add %c_rel, %pl_len
                 %rv_abs = i64.add %c_abs, %pl_len
                 let mut %c_rowid = 0
                 for %rk in 0..%c9 {
+                  %rr = i64.add %rv_rel, %rk
+                  %rr_oob = i64.uge %rr, %c4096
+                  if %rr_oob {
+                    %l_err = const -17
+                    break_if %c1
+                  }
                   %ra = i64.add %rv_abs, %rk
                   %rb = buf.load.u8 %db, %ra
                   %ris9 = i64.eq %rk, %c8
@@ -407,6 +442,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                     break_if %rdn
                   }
                 }
+                %le2 = i64.ne %l_err, %c0
+                break_if %le2
                 %r_lt = i64.slt %c_rowid, %target_rowid
                 if %r_lt {
                   %llo = i64.add %lmid, %c1
@@ -419,6 +456,7 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               if %l_ok {
                 // Probe cell at %llo to check exact match and record offset.
                 let mut %found = 0
+                let mut %found_rec_rel = 0
                 let mut %found_rec_off = 0
                 let mut %found_pl_val = 0
                 %llo_in = i64.ult %llo, %l_cnt
@@ -436,6 +474,12 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                     let mut %fpl_val = 0
                     let mut %fpl_len = 0
                     for %pk in 0..%c9 {
+                      %pr = i64.add %fc_rel, %pk
+                      %pr_oob = i64.uge %pr, %c4096
+                      if %pr_oob {
+                        %l_err = const -17
+                        break_if %c1
+                      }
                       %pa = i64.add %fc_abs, %pk
                       %pb = buf.load.u8 %db, %pa
                       %pis9 = i64.eq %pk, %c8
@@ -454,33 +498,61 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                         break_if %pdn
                       }
                     }
-                    %frv_abs = i64.add %fc_abs, %fpl_len
-                    let mut %fc_rowid = 0
-                    let mut %frv_len = 0
-                    for %rk in 0..%c9 {
-                      %ra = i64.add %frv_abs, %rk
-                      %rb = buf.load.u8 %db, %ra
-                      %ris9 = i64.eq %rk, %c8
-                      if %ris9 {
-                        %rsh = i64.shl %fc_rowid, %c8
-                        %fc_rowid = i64.or %rsh, %rb
-                        %frv_len = copy %c9
-                        break_if %c1
-                      } else {
-                        %rsh = i64.shl %fc_rowid, %c7
-                        %rl7 = i64.and %rb, %c127
-                        %fc_rowid = i64.or %rsh, %rl7
-                        %frv_len = i64.add %rk, %c1
-                        %rhi = i64.and %rb, %c128
-                        %rdn = i64.eq %rhi, %c0
-                        break_if %rdn
+                    %fe_ok1 = i64.eq %l_err, %c0
+                    if %fe_ok1 {
+                      %frv_rel = i64.add %fc_rel, %fpl_len
+                      %frv_abs = i64.add %fc_abs, %fpl_len
+                      let mut %fc_rowid = 0
+                      let mut %frv_len = 0
+                      for %rk in 0..%c9 {
+                        %rr = i64.add %frv_rel, %rk
+                        %rr_oob = i64.uge %rr, %c4096
+                        if %rr_oob {
+                          %l_err = const -17
+                          break_if %c1
+                        }
+                        %ra = i64.add %frv_abs, %rk
+                        %rb = buf.load.u8 %db, %ra
+                        %ris9 = i64.eq %rk, %c8
+                        if %ris9 {
+                          %rsh = i64.shl %fc_rowid, %c8
+                          %fc_rowid = i64.or %rsh, %rb
+                          %frv_len = copy %c9
+                          break_if %c1
+                        } else {
+                          %rsh = i64.shl %fc_rowid, %c7
+                          %rl7 = i64.and %rb, %c127
+                          %fc_rowid = i64.or %rsh, %rl7
+                          %frv_len = i64.add %rk, %c1
+                          %rhi = i64.and %rb, %c128
+                          %rdn = i64.eq %rhi, %c0
+                          break_if %rdn
+                        }
                       }
-                    }
-                    %eq_id = i64.eq %fc_rowid, %target_rowid
-                    if %eq_id {
-                      %found = copy %c1
-                      %found_rec_off = i64.add %frv_abs, %frv_len
-                      %found_pl_val = copy %fpl_val
+                      %fe_ok2 = i64.eq %l_err, %c0
+                      if %fe_ok2 {
+                        %eq_id = i64.eq %fc_rowid, %target_rowid
+                        if %eq_id {
+                          %rec_rel = i64.add %frv_rel, %frv_len
+                          %rec_end3 = i64.add %rec_rel, %c3
+                          %pl_lt3 = i64.ult %fpl_val, %c3
+                          %pl_gt4k = i64.ugt %fpl_val, %c4096
+                          %rec_endp = i64.add %rec_rel, %fpl_val
+                          %re1 = i64.ugt %rec_end3, %c4096
+                          %re2 = i64.ugt %rec_endp, %c4096
+                          %re_a = i64.or %pl_lt3, %pl_gt4k
+                          %re_b = i64.or %re1, %re2
+                          %re_bad = i64.or %re_a, %re_b
+                          if %re_bad {
+                            %l_err = const -17
+                          } else {
+                            %found = copy %c1
+                            %found_rec_rel = copy %rec_rel
+                            %found_rec_off = i64.add %frv_abs, %frv_len
+                            %found_pl_val = copy %fpl_val
+                          }
+                        }
+                      }
                     }
                   }
                 }
@@ -492,12 +564,56 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   // OP_DELETE_ROW (6), or OP_INSERT_ROW (2)
                   // -----------------------------------------------------------
                   if %is_op3 {
-                    // OP_POINT_LOOKUP
+                    // OP_POINT_LOOKUP (bounds-checked against 4096 B page)
                     if %found {
                       %rhdr_len = buf.load.u8 %db, %found_rec_off
                       %st1_off = i64.add %found_rec_off, %c2
                       %st1 = buf.load.u8 %db, %st1_off
+                      %b_rel = i64.add %found_rec_rel, %rhdr_len
                       %b_off = i64.add %found_rec_off, %rhdr_len
+                      let mut %need_b = 0
+                      let mut %rec_err = 0
+                      %rh_bad = i64.ult %rhdr_len, %c3
+                      if %rh_bad {
+                        %rec_err = const -17
+                      } else {
+                        %is_st6 = i64.eq %st1, %c6
+                        if %is_st6 {
+                          %need_b = copy %c8
+                        } else {
+                          %is_st5 = i64.eq %st1, %c5
+                          if %is_st5 {
+                            %need_b = copy %c6
+                          } else {
+                            %is_st4 = i64.eq %st1, %c4
+                            if %is_st4 {
+                              %need_b = copy %c4
+                            } else {
+                              %is_st3 = i64.eq %st1, %c3
+                              if %is_st3 {
+                                %need_b = copy %c3
+                              } else {
+                                %is_st2 = i64.eq %st1, %c2
+                                if %is_st2 {
+                                  %need_b = copy %c2
+                                } else {
+                                  %is_st1 = i64.eq %st1, %c1
+                                  if %is_st1 {
+                                    %need_b = copy %c1
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                        %b_end = i64.add %b_rel, %need_b
+                        %b_oob = i64.ugt %b_end, %c4096
+                        if %b_oob {
+                          %rec_err = const -17
+                        }
+                      }
+                      %rec_ok = i64.eq %rec_err, %c0
+                      if %rec_ok {
                       let mut %dec_v = 0
                       %is_st6 = i64.eq %st1, %c6
                       if %is_st6 {
@@ -596,6 +712,9 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                       }
                       buf.store.u64 %io, %c8, %dec_v
                       %rc = copy %c1
+                      } else {
+                        %rc = copy %rec_err
+                      }
                     } else {
                       buf.store.u64 %io, %c8, %c0
                       %rc = copy %c0
@@ -608,7 +727,10 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                       %st1 = buf.load.u8 %db, %st1_off
                       %ok_hdr = i64.eq %rhdr_len, %c3
                       %ok_st6 = i64.eq %st1, %c6
-                      %ok_upd = i64.and %ok_hdr, %ok_st6
+                      %upd_end = i64.add %found_rec_rel, %c11
+                      %ok_fit = i64.ule %upd_end, %c4096
+                      %ok_u1 = i64.and %ok_hdr, %ok_st6
+                      %ok_upd = i64.and %ok_u1, %ok_fit
                       if %ok_upd {
                         %val_off = i64.add %found_rec_off, %c3
                         buf.store_be.u64 %db, %val_off, %io_val
@@ -626,8 +748,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                       %rc = copy %c0
                     }
                   } else if %is_op6 {
-                    // OP_DELETE_ROW: compact leaf into SCRATCH_OFF skipping %llo, copy back,
-                    // and if a non-root leaf becomes empty unlink it onto SQLite3 freelist.
+                    // OP_DELETE_ROW: compact leaf into SCRATCH_OFF skipping %llo (strictly bounds-checked),
+                    // copy back, and if a non-root leaf becomes empty unlink it onto SQLite3 freelist.
                     if %found {
                       // Zero SCRATCH_OFF (4096 B = 512 x u64).
                       for %zi in 0..%c512 {
@@ -638,6 +760,7 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                       buf.store.u8 %db, %scratch_off, %c13
                       let mut %dst_cstart = 4096
                       let mut %dst_cnt = 0
+                      let mut %del_err = 0
                       for %ci in 0..%l_cnt {
                         %skip = i64.eq %ci, %llo
                         if %skip {
@@ -645,11 +768,24 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                           %sp_sh = i64.shl %ci, %c1
                           %sp_addr = i64.add %lo8, %sp_sh
                           %sc_rel = buf.load_be.u16 %db, %sp_addr
+                          %sc_o1 = i64.ult %sc_rel, %l_cstart
+                          %sc_o2 = i64.uge %sc_rel, %c4096
+                          %sc_oob = i64.or %sc_o1, %sc_o2
+                          if %sc_oob {
+                            %del_err = const -17
+                            break_if %c1
+                          }
                           %sc_abs = i64.add %leaf_off, %sc_rel
-                          // Compute cell byte length = pl_len + rv_len + pl_val.
+                          // Compute cell byte length = pl_len + rv_len + pl_val (strictly within 4096 B).
                           let mut %spl_v = 0
                           let mut %spl_l = 0
                           for %pk in 0..%c9 {
+                            %pr = i64.add %sc_rel, %pk
+                            %pr_oob = i64.uge %pr, %c4096
+                            if %pr_oob {
+                              %del_err = const -17
+                              break_if %c1
+                            }
                             %pa = i64.add %sc_abs, %pk
                             %pb = buf.load.u8 %db, %pa
                             %pis9 = i64.eq %pk, %c8
@@ -668,9 +804,18 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                               break_if %pdn
                             }
                           }
+                          %de1 = i64.ne %del_err, %c0
+                          break_if %de1
+                          %srv_rel = i64.add %sc_rel, %spl_l
                           %srv_abs = i64.add %sc_abs, %spl_l
                           let mut %srv_l = 0
                           for %rk in 0..%c9 {
+                            %rr = i64.add %srv_rel, %rk
+                            %rr_oob = i64.uge %rr, %c4096
+                            if %rr_oob {
+                              %del_err = const -17
+                              break_if %c1
+                            }
                             %ra = i64.add %srv_abs, %rk
                             %rb = buf.load.u8 %db, %ra
                             %srv_l = i64.add %rk, %c1
@@ -680,8 +825,28 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                             %rdn = i64.eq %rhi, %c0
                             break_if %rdn
                           }
+                          %de2 = i64.ne %del_err, %c0
+                          break_if %de2
+                          // Guard against varint overflow / out-of-page copy / dst underflow!
+                          %pl_gt4k = i64.ugt %spl_v, %c4096
+                          if %pl_gt4k {
+                            %del_err = const -17
+                            break_if %c1
+                          }
                           %clen1 = i64.add %spl_l, %srv_l
                           %clen = i64.add %clen1, %spl_v
+                          %sc_end = i64.add %sc_rel, %clen
+                          %sc_ov = i64.ugt %sc_end, %c4096
+                          %dc_p1 = i64.add %dst_cnt, %c1
+                          %dp_sh_chk = i64.shl %dc_p1, %c1
+                          %dp_end_chk = i64.add %c8, %dp_sh_chk
+                          %dp_need = i64.add %dp_end_chk, %clen
+                          %dc_ov = i64.ugt %dp_need, %dst_cstart
+                          %copy_bad = i64.or %sc_ov, %dc_ov
+                          if %copy_bad {
+                            %del_err = const -17
+                            break_if %c1
+                          }
                           %dst_cstart = i64.sub %dst_cstart, %clen
                           %dst_abs = i64.add %scratch_off, %dst_cstart
                           for %bi in 0..%clen {
@@ -697,160 +862,260 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                           %dst_cnt = i64.add %dst_cnt, %c1
                         }
                       }
-                      %so3 = i64.add %scratch_off, %c3
-                      %so5 = i64.add %scratch_off, %c5
-                      buf.store_be.u16 %db, %so3, %dst_cnt
-                      buf.store_be.u16 %db, %so5, %dst_cstart
 
-                      // Copy SCRATCH_OFF back to leaf_off and zero SCRATCH_OFF.
-                      for %wi in 0..%c512 {
-                        %woff = i64.shl %wi, %c3
-                        %sa = i64.add %scratch_off, %woff
-                        %da = i64.add %leaf_off, %woff
-                        %qv = buf.load.u64 %db, %sa
-                        buf.store.u64 %db, %da, %qv
-                        buf.store.u64 %db, %sa, %c0
-                      }
+                      %del_ok1 = i64.eq %del_err, %c0
+                      if %del_ok1 {
+                        %so3 = i64.add %scratch_off, %c3
+                        %so5 = i64.add %scratch_off, %c5
+                        buf.store_be.u16 %db, %so3, %dst_cnt
+                        buf.store_be.u16 %db, %so5, %dst_cstart
 
-                      // If non-root leaf became empty, unlink it from interior Page 2 & push to freelist.
-                      %became_empty = i64.eq %dst_cnt, %c0
-                      %need_unlink = i64.and %became_empty, %is_root_int
-                      if %need_unlink {
-                        %o4099 = const 4099
-                        %o4101 = const 4101
-                        %o4104 = const 4104
-                        %o4108 = const 4108
-                        %rm_idx = i64.sub %root_k, %c1
-                        let mut %drop_idx = copy %child_idx
-                        let mut %new_rm = buf.load_be.u32 %db, %o4104
-                        %is_rm = i64.eq %child_idx, %root_k
-                        if %is_rm {
-                          // Dropping rightmost child: promote cell[root_k - 1].left_child to rightmost, drop cell[root_k - 1].
-                          %drop_idx = copy %rm_idx
-                          %lp_sh = i64.shl %rm_idx, %c1
-                          %lp_off = i64.add %o4108, %lp_sh
-                          %lc_rel = buf.load_be.u16 %db, %lp_off
-                          %lc_abs = i64.add %c4096, %lc_rel
-                          %new_rm = buf.load_be.u32 %db, %lc_abs
-                        }
-                        // Rebuild interior Page 2 in SCRATCH_OFF without cell %drop_idx.
-                        buf.store.u8 %db, %scratch_off, %c5
-                        %srm_off = i64.add %scratch_off, %c8
-                        buf.store_be.u32 %db, %srm_off, %new_rm
-                        let mut %ic_start = 4096
-                        let mut %ic_cnt = 0
-                        for %ri in 0..%root_k {
-                          %rskip = i64.eq %ri, %drop_idx
-                          if %rskip {
-                          } else {
-                            %rp_sh = i64.shl %ri, %c1
-                            %rp_off = i64.add %o4108, %rp_sh
-                            %rc_rel = buf.load_be.u16 %db, %rp_off
-                            %rc_abs = i64.add %c4096, %rc_rel
-                            %rk_abs = i64.add %rc_abs, %c4
-                            let mut %rk_len = 0
-                            for %kk in 0..%c9 {
-                              %ka = i64.add %rk_abs, %kk
-                              %kb = buf.load.u8 %db, %ka
-                              %rk_len = i64.add %kk, %c1
-                              %kis9 = i64.eq %kk, %c8
-                              break_if %kis9
-                              %khi = i64.and %kb, %c128
-                              %kdn = i64.eq %khi, %c0
-                              break_if %kdn
-                            }
-                            %ic_len = i64.add %c4, %rk_len
-                            %ic_start = i64.sub %ic_start, %ic_len
-                            %id_abs = i64.add %scratch_off, %ic_start
-                            for %bi in 0..%ic_len {
-                              %sa = i64.add %rc_abs, %bi
-                              %da = i64.add %id_abs, %bi
-                              %bv = buf.load.u8 %db, %sa
-                              buf.store.u8 %db, %da, %bv
-                            }
-                            %idp_sh = i64.shl %ic_cnt, %c1
-                            %idp_base = i64.add %scratch_off, %c12
-                            %idp_addr = i64.add %idp_base, %idp_sh
-                            buf.store_be.u16 %db, %idp_addr, %ic_start
-                            %ic_cnt = i64.add %ic_cnt, %c1
-                          }
-                        }
-                        buf.store_be.u16 %db, %so3, %ic_cnt
-                        buf.store_be.u16 %db, %so5, %ic_start
+                        // Copy SCRATCH_OFF back to leaf_off and zero SCRATCH_OFF.
                         for %wi in 0..%c512 {
                           %woff = i64.shl %wi, %c3
                           %sa = i64.add %scratch_off, %woff
-                          %da = i64.add %c4096, %woff
+                          %da = i64.add %leaf_off, %woff
                           %qv = buf.load.u64 %db, %sa
                           buf.store.u64 %db, %da, %qv
                           buf.store.u64 %db, %sa, %c0
                         }
 
-                        // Push freed %leaf_pg onto SQLite3 freelist trunk (hdr[32..36), hdr[36..40)).
-                        %fl_trunk = buf.load_be.u32 %db, %c32
-                        %fl_total = buf.load_be.u32 %db, %c36
-                        %fl_empty = i64.eq %fl_trunk, %c0
-                        if %fl_empty {
-                          // Make %leaf_pg the freelist trunk (next=0, leaf_count=0).
-                          for %wi in 0..%c512 {
-                            %woff = i64.shl %wi, %c3
-                            %da = i64.add %leaf_off, %woff
-                            buf.store.u64 %db, %da, %c0
+                        // If non-root leaf became empty, unlink it from interior Page 2 & push to freelist.
+                        %became_empty = i64.eq %dst_cnt, %c0
+                        %need_unlink = i64.and %became_empty, %is_root_int
+                        if %need_unlink {
+                          %o4099 = const 4099
+                          %o4101 = const 4101
+                          %o4104 = const 4104
+                          %o4108 = const 4108
+                          %ur_cstart = buf.load_be.u16 %db, %o4101
+                          %rm_idx = i64.sub %root_k, %c1
+                          let mut %drop_idx = copy %child_idx
+                          let mut %new_rm = buf.load_be.u32 %db, %o4104
+                          %is_rm = i64.eq %child_idx, %root_k
+                          if %is_rm {
+                            %drop_idx = copy %rm_idx
+                            %lp_sh = i64.shl %rm_idx, %c1
+                            %lp_off = i64.add %o4108, %lp_sh
+                            %lc_rel = buf.load_be.u16 %db, %lp_off
+                            %lc_o1 = i64.ult %lc_rel, %ur_cstart
+                            %lc_e4 = i64.add %lc_rel, %c4
+                            %lc_o2 = i64.ugt %lc_e4, %c4096
+                            %lc_bad = i64.or %lc_o1, %lc_o2
+                            if %lc_bad {
+                              %del_err = const -15
+                            } else {
+                              %lc_abs = i64.add %c4096, %lc_rel
+                              %new_rm = buf.load_be.u32 %db, %lc_abs
+                            }
                           }
-                          buf.store_be.u32 %db, %c32, %leaf_pg
-                          buf.store_be.u32 %db, %c36, %c1
+                          %nrm_lt3 = i64.ult %new_rm, %c3
+                          %nrm_gt = i64.ugt %new_rm, %page_count
+                          %nrm_bad = i64.or %nrm_lt3, %nrm_gt
+                          if %nrm_bad {
+                            %del_err = const -15
+                          }
+
+                          %del_ok_u = i64.eq %del_err, %c0
+                          if %del_ok_u {
+                            // Rebuild interior Page 2 in SCRATCH_OFF without cell %drop_idx.
+                            buf.store.u8 %db, %scratch_off, %c5
+                            %srm_off = i64.add %scratch_off, %c8
+                            buf.store_be.u32 %db, %srm_off, %new_rm
+                            let mut %ic_start = 4096
+                            let mut %ic_cnt = 0
+                            for %ri in 0..%root_k {
+                              %rskip = i64.eq %ri, %drop_idx
+                              if %rskip {
+                              } else {
+                                %rp_sh = i64.shl %ri, %c1
+                                %rp_off = i64.add %o4108, %rp_sh
+                                %rc_rel = buf.load_be.u16 %db, %rp_off
+                                %rc_o1 = i64.ult %rc_rel, %ur_cstart
+                                %rc_e5 = i64.add %rc_rel, %c5
+                                %rc_o2 = i64.ugt %rc_e5, %c4096
+                                %rc_bad = i64.or %rc_o1, %rc_o2
+                                if %rc_bad {
+                                  %del_err = const -15
+                                  break_if %c1
+                                }
+                                %rc_abs = i64.add %c4096, %rc_rel
+                                %rk_rel = i64.add %rc_rel, %c4
+                                %rk_abs = i64.add %rc_abs, %c4
+                                let mut %rk_len = 0
+                                for %kk in 0..%c9 {
+                                  %kr = i64.add %rk_rel, %kk
+                                  %kr_oob = i64.uge %kr, %c4096
+                                  if %kr_oob {
+                                    %del_err = const -15
+                                    break_if %c1
+                                  }
+                                  %ka = i64.add %rk_abs, %kk
+                                  %kb = buf.load.u8 %db, %ka
+                                  %rk_len = i64.add %kk, %c1
+                                  %kis9 = i64.eq %kk, %c8
+                                  break_if %kis9
+                                  %khi = i64.and %kb, %c128
+                                  %kdn = i64.eq %khi, %c0
+                                  break_if %kdn
+                                }
+                                %du1 = i64.ne %del_err, %c0
+                                break_if %du1
+                                %ic_len = i64.add %c4, %rk_len
+                                %ic_p1 = i64.add %ic_cnt, %c1
+                                %ip_sh_c = i64.shl %ic_p1, %c1
+                                %ip_e_c = i64.add %c12, %ip_sh_c
+                                %ip_need = i64.add %ip_e_c, %ic_len
+                                %ic_ov = i64.ugt %ip_need, %ic_start
+                                if %ic_ov {
+                                  %del_err = const -15
+                                  break_if %c1
+                                }
+                                %ic_start = i64.sub %ic_start, %ic_len
+                                %id_abs = i64.add %scratch_off, %ic_start
+                                for %bi in 0..%ic_len {
+                                  %sa = i64.add %rc_abs, %bi
+                                  %da = i64.add %id_abs, %bi
+                                  %bv = buf.load.u8 %db, %sa
+                                  buf.store.u8 %db, %da, %bv
+                                }
+                                %idp_sh = i64.shl %ic_cnt, %c1
+                                %idp_base = i64.add %scratch_off, %c12
+                                %idp_addr = i64.add %idp_base, %idp_sh
+                                buf.store_be.u16 %db, %idp_addr, %ic_start
+                                %ic_cnt = i64.add %ic_cnt, %c1
+                              }
+                            }
+
+                            %del_ok_u2 = i64.eq %del_err, %c0
+                            if %del_ok_u2 {
+                              // Validate freelist trunk bounds BEFORE mutating Page 2 or freelist!
+                              %fl_trunk = buf.load_be.u32 %db, %c32
+                              %fl_total = buf.load_be.u32 %db, %c36
+                              %fl_empty = i64.eq %fl_trunk, %c0
+                              let mut %fl_valid = 1
+                              if %fl_empty {
+                              } else {
+                                %ft_lt1 = i64.ult %fl_trunk, %c1
+                                %ft_gt = i64.ugt %fl_trunk, %page_count
+                                %ft_oob = i64.or %ft_lt1, %ft_gt
+                                if %ft_oob {
+                                  %fl_valid = copy %c0
+                                } else {
+                                  %ft_m1_c = i64.sub %fl_trunk, %c1
+                                  %ft_off_c = i64.shl %ft_m1_c, %c12
+                                  %ft_co_c = i64.add %ft_off_c, %c4
+                                  %ft_cnt_c = buf.load_be.u32 %db, %ft_co_c
+                                  // Need space for up to 2 entries (leaf_pg + possible collapsed new_rm), max 1022.
+                                  %ft_c2 = i64.add %ft_cnt_c, %c2
+                                  %ft_full = i64.ugt %ft_c2, %c1022
+                                  if %ft_full {
+                                    %fl_valid = copy %c0
+                                  }
+                                }
+                              }
+
+                              if %fl_valid {
+                                buf.store_be.u16 %db, %so3, %ic_cnt
+                                buf.store_be.u16 %db, %so5, %ic_start
+                                for %wi in 0..%c512 {
+                                  %woff = i64.shl %wi, %c3
+                                  %sa = i64.add %scratch_off, %woff
+                                  %da = i64.add %c4096, %woff
+                                  %qv = buf.load.u64 %db, %sa
+                                  buf.store.u64 %db, %da, %qv
+                                  buf.store.u64 %db, %sa, %c0
+                                }
+
+                                // Push freed %leaf_pg onto SQLite3 freelist trunk.
+                                if %fl_empty {
+                                  for %wi in 0..%c512 {
+                                    %woff = i64.shl %wi, %c3
+                                    %da = i64.add %leaf_off, %woff
+                                    buf.store.u64 %db, %da, %c0
+                                  }
+                                  buf.store_be.u32 %db, %c32, %leaf_pg
+                                  buf.store_be.u32 %db, %c36, %c1
+                                } else {
+                                  %ft_m1 = i64.sub %fl_trunk, %c1
+                                  %ft_off = i64.shl %ft_m1, %c12
+                                  %ft_cnt_off = i64.add %ft_off, %c4
+                                  %ft_cnt = buf.load_be.u32 %db, %ft_cnt_off
+                                  %ft_slot_sh = i64.shl %ft_cnt, %c2
+                                  %ft_base8 = i64.add %ft_off, %c8
+                                  %ft_slot = i64.add %ft_base8, %ft_slot_sh
+                                  buf.store_be.u32 %db, %ft_slot, %leaf_pg
+                                  %ft_cnt1 = i64.add %ft_cnt, %c1
+                                  buf.store_be.u32 %db, %ft_cnt_off, %ft_cnt1
+                                  %fl_tot1 = i64.add %fl_total, %c1
+                                  buf.store_be.u32 %db, %c36, %fl_tot1
+                                }
+
+                                // If Page 2 now has 0 interior cells, collapse rightmost child back into Page 2!
+                                %root_empty = i64.eq %ic_cnt, %c0
+                                if %root_empty {
+                                  %rm_m1 = i64.sub %new_rm, %c1
+                                  %rm_off = i64.shl %rm_m1, %c12
+                                  for %wi in 0..%c512 {
+                                    %woff = i64.shl %wi, %c3
+                                    %sa = i64.add %rm_off, %woff
+                                    %da = i64.add %c4096, %woff
+                                    %qv = buf.load.u64 %db, %sa
+                                    buf.store.u64 %db, %da, %qv
+                                  }
+                                  %ft2 = buf.load_be.u32 %db, %c32
+                                  %ft2_tot = buf.load_be.u32 %db, %c36
+                                  %ft2_m1 = i64.sub %ft2, %c1
+                                  %ft2_off = i64.shl %ft2_m1, %c12
+                                  %ft2_cnt_off = i64.add %ft2_off, %c4
+                                  %ft2_cnt = buf.load_be.u32 %db, %ft2_cnt_off
+                                  %ft2_sh = i64.shl %ft2_cnt, %c2
+                                  %ft2_b8 = i64.add %ft2_off, %c8
+                                  %ft2_slot = i64.add %ft2_b8, %ft2_sh
+                                  buf.store_be.u32 %db, %ft2_slot, %new_rm
+                                  %ft2_cnt1 = i64.add %ft2_cnt, %c1
+                                  buf.store_be.u32 %db, %ft2_cnt_off, %ft2_cnt1
+                                  %ft2_tot1 = i64.add %ft2_tot, %c1
+                                  buf.store_be.u32 %db, %c36, %ft2_tot1
+                                }
+                              } else {
+                                %del_err = const -17
+                                for %wi in 0..%c512 {
+                                  %woff = i64.shl %wi, %c3
+                                  %sa = i64.add %scratch_off, %woff
+                                  buf.store.u64 %db, %sa, %c0
+                                }
+                              }
+                            } else {
+                              for %wi in 0..%c512 {
+                                %woff = i64.shl %wi, %c3
+                                %sa = i64.add %scratch_off, %woff
+                                buf.store.u64 %db, %sa, %c0
+                              }
+                            }
+                          }
+                        }
+
+                        %del_ok_fin = i64.eq %del_err, %c0
+                        if %del_ok_fin {
+                          // Bump file_change_counter & version_valid_for.
+                          %fcc = buf.load_be.u32 %db, %c24
+                          %fcc1 = i64.add %fcc, %c1
+                          %fcc_m = i64.and %fcc1, %mask32
+                          buf.store_be.u32 %db, %c24, %fcc_m
+                          buf.store_be.u32 %db, %c92, %fcc_m
+                          %rc = copy %c1
                         } else {
-                          %ft_m1 = i64.sub %fl_trunk, %c1
-                          %ft_off = i64.shl %ft_m1, %c12
-                          %ft_cnt_off = i64.add %ft_off, %c4
-                          %ft_cnt = buf.load_be.u32 %db, %ft_cnt_off
-                          %ft_slot_sh = i64.shl %ft_cnt, %c2
-                          %ft_base8 = i64.add %ft_off, %c8
-                          %ft_slot = i64.add %ft_base8, %ft_slot_sh
-                          buf.store_be.u32 %db, %ft_slot, %leaf_pg
-                          %ft_cnt1 = i64.add %ft_cnt, %c1
-                          buf.store_be.u32 %db, %ft_cnt_off, %ft_cnt1
-                          %fl_tot1 = i64.add %fl_total, %c1
-                          buf.store_be.u32 %db, %c36, %fl_tot1
+                          %rc = copy %del_err
                         }
-
-                        // If Page 2 now has 0 interior cells, collapse rightmost child back into Page 2!
-                        %root_empty = i64.eq %ic_cnt, %c0
-                        if %root_empty {
-                          %rm_m1 = i64.sub %new_rm, %c1
-                          %rm_off = i64.shl %rm_m1, %c12
-                          for %wi in 0..%c512 {
-                            %woff = i64.shl %wi, %c3
-                            %sa = i64.add %rm_off, %woff
-                            %da = i64.add %c4096, %woff
-                            %qv = buf.load.u64 %db, %sa
-                            buf.store.u64 %db, %da, %qv
-                          }
-                          // Push %new_rm onto freelist trunk too (trunk guaranteed non-zero now).
-                          %ft2 = buf.load_be.u32 %db, %c32
-                          %ft2_tot = buf.load_be.u32 %db, %c36
-                          %ft2_m1 = i64.sub %ft2, %c1
-                          %ft2_off = i64.shl %ft2_m1, %c12
-                          %ft2_cnt_off = i64.add %ft2_off, %c4
-                          %ft2_cnt = buf.load_be.u32 %db, %ft2_cnt_off
-                          %ft2_sh = i64.shl %ft2_cnt, %c2
-                          %ft2_b8 = i64.add %ft2_off, %c8
-                          %ft2_slot = i64.add %ft2_b8, %ft2_sh
-                          buf.store_be.u32 %db, %ft2_slot, %new_rm
-                          %ft2_cnt1 = i64.add %ft2_cnt, %c1
-                          buf.store_be.u32 %db, %ft2_cnt_off, %ft2_cnt1
-                          %ft2_tot1 = i64.add %ft2_tot, %c1
-                          buf.store_be.u32 %db, %c36, %ft2_tot1
+                      } else {
+                        for %wi in 0..%c512 {
+                          %woff = i64.shl %wi, %c3
+                          %sa = i64.add %scratch_off, %woff
+                          buf.store.u64 %db, %sa, %c0
                         }
+                        %rc = copy %del_err
                       }
-
-                      // Bump file_change_counter & version_valid_for.
-                      %fcc = buf.load_be.u32 %db, %c24
-                      %fcc1 = i64.add %fcc, %c1
-                      %fcc_m = i64.and %fcc1, %mask32
-                      buf.store_be.u32 %db, %c24, %fcc_m
-                      buf.store_be.u32 %db, %c92, %fcc_m
-                      %rc = copy %c1
                     } else {
                       %rc = copy %c0
                     }
@@ -945,10 +1210,23 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                 %sp_sh = i64.shl %ci, %c1
                                 %sp_addr = i64.add %lo8, %sp_sh
                                 %sc_rel = buf.load_be.u16 %db, %sp_addr
+                                %sc_o1 = i64.ult %sc_rel, %l_cstart
+                                %sc_o2 = i64.uge %sc_rel, %c4096
+                                %sc_oob = i64.or %sc_o1, %sc_o2
+                                if %sc_oob {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
                                 %sc_abs = i64.add %leaf_off, %sc_rel
                                 let mut %spl_v = 0
                                 let mut %spl_l = 0
                                 for %pk in 0..%c9 {
+                                  %pr = i64.add %sc_rel, %pk
+                                  %pr_oob = i64.uge %pr, %c4096
+                                  if %pr_oob {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %pa = i64.add %sc_abs, %pk
                                   %pb = buf.load.u8 %db, %pa
                                   %pis9 = i64.eq %pk, %c8
@@ -967,10 +1245,19 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                     break_if %pdn
                                   }
                                 }
+                                %se1 = i64.ne %split_err, %c0
+                                break_if %se1
+                                %srv_rel = i64.add %sc_rel, %spl_l
                                 %srv_abs = i64.add %sc_abs, %spl_l
                                 let mut %srv_v = 0
                                 let mut %srv_l = 0
                                 for %rk in 0..%c9 {
+                                  %rr = i64.add %srv_rel, %rk
+                                  %rr_oob = i64.uge %rr, %c4096
+                                  if %rr_oob {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %ra = i64.add %srv_abs, %rk
                                   %rb = buf.load.u8 %db, %ra
                                   %ris9 = i64.eq %rk, %c8
@@ -989,11 +1276,33 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                     break_if %rdn
                                   }
                                 }
+                                %se2 = i64.ne %split_err, %c0
+                                break_if %se2
+                                %pl_gt4k = i64.ugt %spl_v, %c4096
+                                if %pl_gt4k {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
                                 %clen1 = i64.add %spl_l, %srv_l
                                 %clen = i64.add %clen1, %spl_v
+                                %sc_end = i64.add %sc_rel, %clen
+                                %sc_ov = i64.ugt %sc_end, %c4096
+                                if %sc_ov {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
 
                                 %in_left = i64.ult %ci, %mid
                                 if %in_left {
+                                  %lhc_p1 = i64.add %lh_cnt, %c1
+                                  %lhp_sh = i64.shl %lhc_p1, %c1
+                                  %lhp_e = i64.add %c8, %lhp_sh
+                                  %lh_need = i64.add %lhp_e, %clen
+                                  %lh_ov = i64.ugt %lh_need, %lh_cstart
+                                  if %lh_ov {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %lh_cstart = i64.sub %lh_cstart, %clen
                                   %da_base = i64.add %scratch_off, %lh_cstart
                                   for %bi in 0..%clen {
@@ -1009,6 +1318,15 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                   %lh_cnt = i64.add %lh_cnt, %c1
                                   %sep_key = copy %srv_v
                                 } else {
+                                  %rhc_p1 = i64.add %rh_cnt, %c1
+                                  %rhp_sh = i64.shl %rhc_p1, %c1
+                                  %rhp_e = i64.add %c8, %rhp_sh
+                                  %rh_need = i64.add %rhp_e, %clen
+                                  %rh_ov = i64.ugt %rh_need, %rh_cstart
+                                  if %rh_ov {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %rh_cstart = i64.sub %rh_cstart, %clen
                                   %da_base = i64.add %nr_off, %rh_cstart
                                   for %bi in 0..%clen {
@@ -1025,6 +1343,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                 }
                               }
 
+                              %sp2_ok = i64.eq %split_err, %c0
+                              if %sp2_ok {
                               %so3 = i64.add %scratch_off, %c3
                               %so5 = i64.add %scratch_off, %c5
                               buf.store_be.u16 %db, %so3, %lh_cnt
@@ -1134,6 +1454,13 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                               } else {
                                 %ins_leaf_off = copy %nr_off
                               }
+                              } else {
+                                for %wi in 0..%c512 {
+                                  %woff = i64.shl %wi, %c3
+                                  %sa = i64.add %scratch_off, %woff
+                                  buf.store.u64 %db, %sa, %c0
+                                }
+                              }
                             }
                           } else {
                             // Case 1: Page 2 is currently a 0x0D leaf (FIRST SPLIT!).
@@ -1172,10 +1499,23 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                 %sp_sh = i64.shl %ci, %c1
                                 %sp_addr = i64.add %lo8, %sp_sh
                                 %sc_rel = buf.load_be.u16 %db, %sp_addr
+                                %sc_o1 = i64.ult %sc_rel, %l_cstart
+                                %sc_o2 = i64.uge %sc_rel, %c4096
+                                %sc_oob = i64.or %sc_o1, %sc_o2
+                                if %sc_oob {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
                                 %sc_abs = i64.add %leaf_off, %sc_rel
                                 let mut %spl_v = 0
                                 let mut %spl_l = 0
                                 for %pk in 0..%c9 {
+                                  %pr = i64.add %sc_rel, %pk
+                                  %pr_oob = i64.uge %pr, %c4096
+                                  if %pr_oob {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %pa = i64.add %sc_abs, %pk
                                   %pb = buf.load.u8 %db, %pa
                                   %pis9 = i64.eq %pk, %c8
@@ -1194,10 +1534,19 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                     break_if %pdn
                                   }
                                 }
+                                %se1 = i64.ne %split_err, %c0
+                                break_if %se1
+                                %srv_rel = i64.add %sc_rel, %spl_l
                                 %srv_abs = i64.add %sc_abs, %spl_l
                                 let mut %srv_v = 0
                                 let mut %srv_l = 0
                                 for %rk in 0..%c9 {
+                                  %rr = i64.add %srv_rel, %rk
+                                  %rr_oob = i64.uge %rr, %c4096
+                                  if %rr_oob {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %ra = i64.add %srv_abs, %rk
                                   %rb = buf.load.u8 %db, %ra
                                   %ris9 = i64.eq %rk, %c8
@@ -1216,11 +1565,33 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                     break_if %rdn
                                   }
                                 }
+                                %se2 = i64.ne %split_err, %c0
+                                break_if %se2
+                                %pl_gt4k = i64.ugt %spl_v, %c4096
+                                if %pl_gt4k {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
                                 %clen1 = i64.add %spl_l, %srv_l
                                 %clen = i64.add %clen1, %spl_v
+                                %sc_end = i64.add %sc_rel, %clen
+                                %sc_ov = i64.ugt %sc_end, %c4096
+                                if %sc_ov {
+                                  %split_err = const -17
+                                  break_if %c1
+                                }
 
                                 %in_left = i64.ult %ci, %mid
                                 if %in_left {
+                                  %lhc_p1 = i64.add %lh_cnt, %c1
+                                  %lhp_sh = i64.shl %lhc_p1, %c1
+                                  %lhp_e = i64.add %c8, %lhp_sh
+                                  %lh_need = i64.add %lhp_e, %clen
+                                  %lh_ov = i64.ugt %lh_need, %lh_cstart
+                                  if %lh_ov {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %lh_cstart = i64.sub %lh_cstart, %clen
                                   %da_base = i64.add %lp_off, %lh_cstart
                                   for %bi in 0..%clen {
@@ -1236,6 +1607,15 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                   %lh_cnt = i64.add %lh_cnt, %c1
                                   %sep_key = copy %srv_v
                                 } else {
+                                  %rhc_p1 = i64.add %rh_cnt, %c1
+                                  %rhp_sh = i64.shl %rhc_p1, %c1
+                                  %rhp_e = i64.add %c8, %rhp_sh
+                                  %rh_need = i64.add %rhp_e, %clen
+                                  %rh_ov = i64.ugt %rh_need, %rh_cstart
+                                  if %rh_ov {
+                                    %split_err = const -17
+                                    break_if %c1
+                                  }
                                   %rh_cstart = i64.sub %rh_cstart, %clen
                                   %da_base = i64.add %rp_off, %rh_cstart
                                   for %bi in 0..%clen {
@@ -1252,6 +1632,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                 }
                               }
 
+                              %sp1_ok = i64.eq %split_err, %c0
+                              if %sp1_ok {
                               %lpo3 = i64.add %lp_off, %c3
                               %lpo5 = i64.add %lp_off, %c5
                               buf.store_be.u16 %db, %lpo3, %lh_cnt
@@ -1328,6 +1710,7 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                                 %ins_leaf_off = copy %lp_off
                               } else {
                                 %ins_leaf_off = copy %rp_off
+                              }
                               }
                             }
                           }
@@ -1494,28 +1877,48 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       }
     } else if %is_op4 {
       // =======================================================================
-      // OP_RANGE_SCAN_AGG: Walk all leaves in B-tree order, filter lo <=_s val <=_s hi
+      // OP_RANGE_SCAN_AGG: Walk all leaves in B-tree order (100% bounds-checked),
+      // filter lo <=_s val <=_s hi
       // =======================================================================
       %lo_val = buf.load.u64 %io, %c0
       %hi_val = buf.load.u64 %io, %c8
+      %hm0 = buf.load_be.u64 %db, %c0
+      %hm1 = buf.load_be.u64 %db, %c8
+      %h_pgsz = buf.load_be.u16 %db, %c16
       %page_count = buf.load_be.u32 %db, %c28
       %p2_type = buf.load.u8 %db, %c4096
 
-      %pc_lt2 = i64.ult %page_count, %c2
-      %pc_gt = i64.ugt %page_count, %c127
-      %pc_bad = i64.or %pc_lt2, %pc_gt
-      if %pc_bad {
-        %rc = const -12
+      let mut %agg_err = 0
+      %m0_bad = i64.ne %hm0, %magic_hi
+      %m1_bad = i64.ne %hm1, %magic_lo
+      %m_bad = i64.or %m0_bad, %m1_bad
+      if %m_bad {
+        %agg_err = const -10
       } else {
-        let mut %agg_err = 0
-        let mut %agg_cnt = 0
-        let mut %agg_sum = 0
-        let mut %agg_min = 0
-        let mut %agg_max = 0
+        %ps_bad = i64.ne %h_pgsz, %c4096
+        if %ps_bad {
+          %agg_err = const -11
+        } else {
+          %pc_lt2 = i64.ult %page_count, %c2
+          %pc_gt = i64.ugt %page_count, %c127
+          %pc_bad = i64.or %pc_lt2, %pc_gt
+          if %pc_bad {
+            %agg_err = const -12
+          }
+        }
+      }
 
+      let mut %agg_cnt = 0
+      let mut %agg_sum = 0
+      let mut %agg_min = 0
+      let mut %agg_max = 0
+
+      %a_ok0 = i64.eq %agg_err, %c0
+      if %a_ok0 {
         let mut %num_leaves = 0
         let mut %is_int = 0
         let mut %root_k = 0
+        let mut %r_cstart_a = 4096
         %p2_leaf = i64.eq %p2_type, %c13
         %p2_int = i64.eq %p2_type, %c5
         if %p2_leaf {
@@ -1523,10 +1926,20 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         } else if %p2_int {
           %is_int = copy %c1
           %o4099 = const 4099
+          %o4101 = const 4101
           %root_k = buf.load_be.u16 %db, %o4099
+          %r_cstart_a = buf.load_be.u16 %db, %o4101
           %num_leaves = i64.add %root_k, %c1
+          %rk_z = i64.eq %root_k, %c0
           %nl_gt = i64.ugt %num_leaves, %c127
-          if %nl_gt {
+          %r_pe = i64.add %c12, %root_k
+          %r_pe2 = i64.add %r_pe, %root_k
+          %r_pe_ov = i64.ugt %r_pe2, %r_cstart_a
+          %r_cs_ov = i64.ugt %r_cstart_a, %c4096
+          %ra1 = i64.or %rk_z, %nl_gt
+          %ra2 = i64.or %r_pe_ov, %r_cs_ov
+          %ra_bad = i64.or %ra1, %ra2
+          if %ra_bad {
             %agg_err = const -15
           }
         } else {
@@ -1545,6 +1958,14 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %lp_sh = i64.shl %li, %c1
                 %lp_off = i64.add %o4108, %lp_sh
                 %lc_rel = buf.load_be.u16 %db, %lp_off
+                %lc_o1 = i64.ult %lc_rel, %r_cstart_a
+                %lc_e4 = i64.add %lc_rel, %c4
+                %lc_o2 = i64.ugt %lc_e4, %c4096
+                %lc_oob = i64.or %lc_o1, %lc_o2
+                if %lc_oob {
+                  %agg_err = const -15
+                  break_if %c1
+                }
                 %lc_abs = i64.add %c4096, %lc_rel
                 %cur_pg = buf.load_be.u32 %db, %lc_abs
               } else {
@@ -1573,7 +1994,9 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             %ccstart = buf.load_be.u16 %db, %co5
             %cptrend = i64.add %c8, %ccnt
             %cptrend2 = i64.add %cptrend, %ccnt
-            %cb_ov = i64.ugt %cptrend2, %ccstart
+            %cb_ov1 = i64.ugt %cptrend2, %ccstart
+            %cb_ov2 = i64.ugt %ccstart, %c4096
+            %cb_ov = i64.or %cb_ov1, %cb_ov2
             if %cb_ov {
               %agg_err = const -17
               break_if %c1
@@ -1583,10 +2006,23 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               %cp_sh = i64.shl %ci, %c1
               %cp_addr = i64.add %co8, %cp_sh
               %c_rel = buf.load_be.u16 %db, %cp_addr
+              %c_oob1 = i64.ult %c_rel, %ccstart
+              %c_oob2 = i64.uge %c_rel, %c4096
+              %c_oob = i64.or %c_oob1, %c_oob2
+              if %c_oob {
+                %agg_err = const -17
+                break_if %c1
+              }
               %c_abs = i64.add %cp_off, %c_rel
-              // Skip payload_size and rowid varints.
+              // Skip payload_size and rowid varints (bounded within 4096 B page).
               let mut %pl_l = 0
               for %pk in 0..%c9 {
+                %pr = i64.add %c_rel, %pk
+                %pr_oob = i64.uge %pr, %c4096
+                if %pr_oob {
+                  %agg_err = const -17
+                  break_if %c1
+                }
                 %pa = i64.add %c_abs, %pk
                 %pb = buf.load.u8 %db, %pa
                 %pl_l = i64.add %pk, %c1
@@ -1596,9 +2032,18 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %pdn = i64.eq %phi, %c0
                 break_if %pdn
               }
+              %ae1 = i64.ne %agg_err, %c0
+              break_if %ae1
+              %rv_rel = i64.add %c_rel, %pl_l
               %rv_abs = i64.add %c_abs, %pl_l
               let mut %rv_l = 0
               for %rk in 0..%c9 {
+                %rr = i64.add %rv_rel, %rk
+                %rr_oob = i64.uge %rr, %c4096
+                if %rr_oob {
+                  %agg_err = const -17
+                  break_if %c1
+                }
                 %ra = i64.add %rv_abs, %rk
                 %rb = buf.load.u8 %db, %ra
                 %rv_l = i64.add %rk, %c1
@@ -1608,10 +2053,61 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %rdn = i64.eq %rhi, %c0
                 break_if %rdn
               }
+              %ae2 = i64.ne %agg_err, %c0
+              break_if %ae2
+              %rec_rel = i64.add %rv_rel, %rv_l
+              %rec_end3 = i64.add %rec_rel, %c3
+              %rec_oob = i64.ugt %rec_end3, %c4096
+              if %rec_oob {
+                %agg_err = const -17
+                break_if %c1
+              }
               %rec_off = i64.add %rv_abs, %rv_l
               %rhdr_len = buf.load.u8 %db, %rec_off
               %st1_off = i64.add %rec_off, %c2
               %st1 = buf.load.u8 %db, %st1_off
+              %rh_lt3 = i64.ult %rhdr_len, %c3
+              if %rh_lt3 {
+                %agg_err = const -17
+                break_if %c1
+              }
+              %b_rel = i64.add %rec_rel, %rhdr_len
+              let mut %need_b = 0
+              %is_st6_c = i64.eq %st1, %c6
+              if %is_st6_c {
+                %need_b = copy %c8
+              } else {
+                %is_st5_c = i64.eq %st1, %c5
+                if %is_st5_c {
+                  %need_b = copy %c6
+                } else {
+                  %is_st4_c = i64.eq %st1, %c4
+                  if %is_st4_c {
+                    %need_b = copy %c4
+                  } else {
+                    %is_st3_c = i64.eq %st1, %c3
+                    if %is_st3_c {
+                      %need_b = copy %c3
+                    } else {
+                      %is_st2_c = i64.eq %st1, %c2
+                      if %is_st2_c {
+                        %need_b = copy %c2
+                      } else {
+                        %is_st1_c = i64.eq %st1, %c1
+                        if %is_st1_c {
+                          %need_b = copy %c1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              %b_end = i64.add %b_rel, %need_b
+              %b_oob = i64.ugt %b_end, %c4096
+              if %b_oob {
+                %agg_err = const -17
+                break_if %c1
+              }
               %b_off = i64.add %rec_off, %rhdr_len
               let mut %dec_v = 0
               %is_st6 = i64.eq %st1, %c6
@@ -1733,19 +2229,21 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %agg_sum = i64.add %agg_sum, %dec_v
               }
             }
+            %a_brk = i64.ne %agg_err, %c0
+            break_if %a_brk
           }
         }
+      }
 
-        %a_ok = i64.eq %agg_err, %c0
-        if %a_ok {
-          buf.store.u64 %io, %c16, %agg_cnt
-          buf.store.u64 %io, %c24, %agg_sum
-          buf.store.u64 %io, %c32, %agg_min
-          buf.store.u64 %io, %c40, %agg_max
-          %rc = copy %agg_cnt
-        } else {
-          %rc = copy %agg_err
-        }
+      %a_ok = i64.eq %agg_err, %c0
+      if %a_ok {
+        buf.store.u64 %io, %c16, %agg_cnt
+        buf.store.u64 %io, %c24, %agg_sum
+        buf.store.u64 %io, %c32, %agg_min
+        buf.store.u64 %io, %c40, %agg_max
+        %rc = copy %agg_cnt
+      } else {
+        %rc = copy %agg_err
       }
     } else if %is_op7 {
       // =======================================================================
@@ -1904,10 +2402,17 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                 %verr = const -15
                 break_if %c1
               }
+              %kv_rel = i64.add %kc_rel, %c4
               %kv_off = i64.add %kc_abs, %c4
               let mut %kv_val = 0
               let mut %kv_len = 0
               for %vk in 0..%c9 {
+                %vr = i64.add %kv_rel, %vk
+                %vr_oob = i64.uge %vr, %c4096
+                if %vr_oob {
+                  %verr = const -16
+                  break_if %c1
+                }
                 %va = i64.add %kv_off, %vk
                 %vb = buf.load.u8 %db, %va
                 %is9 = i64.eq %vk, %c8
@@ -1926,6 +2431,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   break_if %vdn
                 }
               }
+              %vk_bad = i64.ne %verr, %c0
+              break_if %vk_bad
               %kc_end1 = i64.add %kc_rel, %c4
               %kc_end = i64.add %kc_end1, %kv_len
               %ke_ov = i64.ugt %kc_end, %c4096
@@ -2039,6 +2546,12 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               let mut %pl_v = 0
               let mut %pl_l = 0
               for %pk in 0..%c9 {
+                %pr = i64.add %c_rel, %pk
+                %pr_oob = i64.uge %pr, %c4096
+                if %pr_oob {
+                  %verr = const -17
+                  break_if %c1
+                }
                 %pa = i64.add %c_abs, %pk
                 %pb = buf.load.u8 %db, %pa
                 %pis9 = i64.eq %pk, %c8
@@ -2057,6 +2570,8 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   break_if %pdn
                 }
               }
+              %vp1_bad = i64.ne %verr, %c0
+              break_if %vp1_bad
               %rv_rel = i64.add %c_rel, %pl_l
               %rv_oob = i64.uge %rv_rel, %c4096
               if %rv_oob {
@@ -2067,6 +2582,12 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               let mut %rw_v = 0
               let mut %rw_l = 0
               for %rk in 0..%c9 {
+                %rr = i64.add %rv_rel, %rk
+                %rr_oob = i64.uge %rr, %c4096
+                if %rr_oob {
+                  %verr = const -17
+                  break_if %c1
+                }
                 %ra = i64.add %rv_abs, %rk
                 %rb = buf.load.u8 %db, %ra
                 %ris9 = i64.eq %rk, %c8
@@ -2084,6 +2605,13 @@ fn sql_pager_btree_exec(buf.u8 %db, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
                   %rdn = i64.eq %rhi, %c0
                   break_if %rdn
                 }
+              }
+              %vp2_bad = i64.ne %verr, %c0
+              break_if %vp2_bad
+              %pl_gt4k = i64.ugt %pl_v, %c4096
+              if %pl_gt4k {
+                %verr = const -17
+                break_if %c1
               }
               %ce1 = i64.add %rv_rel, %rw_l
               %ce_end = i64.add %ce1, %pl_v
