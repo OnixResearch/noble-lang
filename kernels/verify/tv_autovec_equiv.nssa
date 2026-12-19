@@ -1,0 +1,408 @@
+// Self-Hosted Native Auto-Vectorization Translation Validator (`tv_autovec_equiv`)
+// Pure Noble SSA (`.nssa`) checker for untrusted `nssa_fast_codegen` AVX2 auto-vectorization
+// witness batches, mirroring the witness-table architecture of `tv_cfg_regalloc.nssa` and
+// `tv_peephole_equiv.nssa`.
+//
+// Validates batches of up to 255 auto-vectorization witness records per call across:
+//   - Kind 1 (`BYTE_SCAN`): AVX2 32-byte `vpcmpeqb` + `vpmovmskb` single/pair byte scan
+//     (including SWAR-widened 8-byte step scans with byte element stride == 1).
+//   - Kind 2 (`VEC_REDUCE`): AVX2 associative monoid vector reduction (`vpsadbw`+`vpaddq`
+//     4x64-bit, `vpsadbw`+`vpaddd` 8x32-bit, `vpxor`/`vpand`/`vpor` 4x64-bit).
+//
+// Guarantees enforced fail-closed:
+//   1. Witness length bounds (`64 <= witness_len <= 32768`), `flags == 0`, `1 <= num_records <= 255`,
+//      and exact non-truncation (`64 + num_records * 128 <= witness_len`) -> `-1`.
+//   2. Witness magic (`0x4156454354563031` = "AVECTV01"), version (`1`), and zero reserved
+//      header/record words -> `-2`.
+//   3. Contiguous element stride (`stride == 1`) and legal SWAR widening step (`swar_step == 1`
+//      for reductions; `1` or `8` for byte-scan) -> `-3`.
+//   4. Exact vector lane width (`lane_width == 32` for `BYTE_SCAN`; `lane_width == 4` or `8` for
+//      `VEC_REDUCE`) and legal plan kind (`1` or `2`) -> `-4`.
+//   5. Opcode legality, stream-count parity, and monoid associativity + exact identity match
+//      (`0` for ADD64/ADD32/XOR64/OR64, `0xFFFFFFFFFFFFFFFF` for AND64) -> `-5`.
+//   6. Zero loop-carried dependency violations (`loop_carried_dep_flags == 0`) and reduction
+//      accumulator non-aliasing (`acc_slot != cursor_slot && acc_slot != in_buf_id`) -> `-6`.
+//   7. Zero unsafe pre-break / control-flow flags (`unsafe_cf_flags == 0`), bounded invariant
+//      pre-breaks (`<= 4` for scan, `0` for reduction) -> `-7`.
+//   8. Scalar-tail coverage (`has_scalar_tail == 1`, `tail_bound == lane_width`,
+//      `vec_chunk_bytes == 32`, `trip_min_vec >= 32`) -> `-8`.
+//   9. Input/output buffer disjointness (`disjoint_flag == 1`, `store_count == 0`,
+//      `in_buf_id != out_buf_id`) -> `-9`.
+//  10. Host ISA feature subset & AVX2 requirement (`(record_isa & host_isa) == record_isa`,
+//      AVX2 bit 2 set) -> `-10`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %witness     : u8* (32,768 B, read-only)
+//   rsi = %work        : u8* ( 4,096 B, writable, disjoint from %witness)
+//   rdx = %witness_len : i64 (must be in [64 + num_records * 128, 32768])
+//   rcx = %flags       : i64 (must be 0; reserved bits fail closed)
+//   rax = decision     : i64 (1 = VALID, distinct negative -1..-10 = fail-closed reject code)
+//
+// Reject codes (all non-zero and != 1):
+//   -1  = E_AVEC_TRUNCATED_OR_FLAGS
+//   -2  = E_AVEC_MAGIC_OR_VERSION
+//   -3  = E_AVEC_BAD_STRIDE
+//   -4  = E_AVEC_BAD_LANE_WIDTH
+//   -5  = E_AVEC_BAD_OPCODE_OR_MONOID
+//   -6  = E_AVEC_LOOP_CARRIED_DEP
+//   -7  = E_AVEC_UNSAFE_PRE_BREAK_OR_CF
+//   -8  = E_AVEC_BAD_SCALAR_TAIL
+//   -9  = E_AVEC_BUF_ALIAS_OR_STORE
+//   -10 = E_AVEC_ISA_MISSING
+@pre readable_const 0 32768
+@pre writable_const 1 4096
+fn tv_autovec_equiv_check(buf.u8 %witness, buf.u8 %work, %witness_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c255 = const 255
+  %c32768 = const 32768
+  %mask8 = const 255
+  %mask32 = const 0xFFFFFFFF
+  %all_ones = const -1
+  %magic_exp = const 0x4156454354563031
+
+  let mut %err = 0
+  let mut %failed_rec = 0xFFFFFFFF
+  let mut %checked_recs = 0
+  let mut %cnt_scan = 0
+  let mut %cnt_reduce = 0
+  let mut %last_lane = 0
+  let mut %last_tail = 0
+
+  // Step 1: Validate outer buffer length and flags.
+  %len_ge64 = i64.uge %witness_len, %c64
+  %len_lemax = i64.ule %witness_len, %c32768
+  %flags_ok = i64.eq %flags, %c0
+  %pre0 = i64.and %len_ge64, %len_lemax
+  %pre_ok = i64.and %pre0, %flags_ok
+
+  if %pre_ok {
+    // Load 64-byte header.
+    %magic = buf.load.u64 %witness, %c0
+    %version = buf.load.u64 %witness, %c8
+    %num_recs = buf.load.u64 %witness, %c16
+    %host_isa = buf.load.u64 %witness, %c24
+    %hres0 = buf.load.u64 %witness, %c32
+    %hres1 = buf.load.u64 %witness, %c40
+    %hres2 = buf.load.u64 %witness, %c48
+    %hres3 = buf.load.u64 %witness, %c56
+
+    // Step 2: Check record count and non-truncation (`64 + num_recs * 128 <= witness_len`).
+    %nr_ge1 = i64.uge %num_recs, %c1
+    %nr_le255 = i64.ule %num_recs, %c255
+    %nr_ok = i64.and %nr_ge1, %nr_le255
+    if %nr_ok {
+      %recs_bytes = i64.shl %num_recs, %c7
+      %need_len = i64.add %c64, %recs_bytes
+      %not_trunc = i64.uge %witness_len, %need_len
+      if %not_trunc {
+        // Step 3: Check magic, version == 1, and zero reserved header words.
+        %m_ok = i64.eq %magic, %magic_exp
+        %v_ok = i64.eq %version, %c1
+        %hr01 = i64.or %hres0, %hres1
+        %hr23 = i64.or %hres2, %hres3
+        %hr_all = i64.or %hr01, %hr23
+        %hr_ok = i64.eq %hr_all, %c0
+        %mv_ok = i64.and %m_ok, %v_ok
+        %hdr_ok = i64.and %mv_ok, %hr_ok
+
+        if %hdr_ok {
+          // Step 4: Validate every record `0..num_recs`.
+          for %r in 0..%num_recs {
+            %still_ok = i64.eq %err, %c0
+            if %still_ok {
+              %r_off = i64.shl %r, %c7
+              %rb = i64.add %c64, %r_off
+
+              %kind = buf.load.u64 %witness, %rb
+              %p8 = i64.add %rb, %c8
+              %stride = buf.load.u64 %witness, %p8
+              %p16 = i64.add %rb, %c16
+              %lane_w = buf.load.u64 %witness, %p16
+              %p24 = i64.add %rb, %c24
+              %opcode = buf.load.u64 %witness, %p24
+              %p32 = i64.add %rb, %c32
+              %mon_op = buf.load.u64 %witness, %p32
+              %p40 = i64.add %rb, %c40
+              %mon_id = buf.load.u64 %witness, %p40
+              %p48 = i64.add %rb, %c48
+              %mon_assoc = buf.load.u64 %witness, %p48
+              %p56 = i64.add %rb, %c56
+              %dep_flags = buf.load.u64 %witness, %p56
+              %p64 = i64.add %rb, %c64
+              %cf_flags = buf.load.u64 %witness, %p64
+              %p72 = i64.add %rb, 72
+              %tail_b = buf.load.u64 %witness, %p72
+              %p80 = i64.add %rb, 80
+              %in_buf = buf.load.u64 %witness, %p80
+              %p88 = i64.add %rb, 88
+              %out_buf = buf.load.u64 %witness, %p88
+              %p96 = i64.add %rb, 96
+              %meta = buf.load.u64 %witness, %p96
+              %p104 = i64.add %rb, 104
+              %rec_isa = buf.load.u64 %witness, %p104
+              %p112 = i64.add %rb, 112
+              %slots_pk = buf.load.u64 %witness, %p112
+              %p120 = i64.add %rb, 120
+              %rec_res = buf.load.u64 %witness, %p120
+
+              // Unpack 8 x u8 metadata bytes from `%meta`.
+              %stream_cnt = i64.and %meta, %mask8
+              %sh8 = i64.shr %meta, %c8
+              %swar_step = i64.and %sh8, %mask8
+              %sh16 = i64.shr %meta, %c16
+              %has_tail = i64.and %sh16, %mask8
+              %sh24 = i64.shr %meta, %c24
+              %chunk_b = i64.and %sh24, %mask8
+              %sh32 = i64.shr %meta, %c32
+              %trip_min = i64.and %sh32, %mask8
+              %sh40 = i64.shr %meta, %c40
+              %disjoint_f = i64.and %sh40, %mask8
+              %sh48 = i64.shr %meta, %c48
+              %store_cnt = i64.and %sh48, %mask8
+              %pre_br_cnt = i64.shr %meta, %c56
+
+              // Unpack cursor_slot and acc_slot from `%slots_pk`.
+              %cursor_s = i64.and %slots_pk, %mask32
+              %acc_s = i64.shr %slots_pk, %c32
+
+              // Check 4.1: Record reserved word == 0 -> -2
+              %rres_ok = i64.eq %rec_res, %c0
+              if %rres_ok {
+                // Check 4.2: Plan kind in {1, 2} & lane width -> -4
+                %is_scan = i64.eq %kind, %c1
+                %is_red = i64.eq %kind, %c2
+                %kind_ok = i64.or %is_scan, %is_red
+
+                %lw_32 = i64.eq %lane_w, %c32
+                %lw_4 = i64.eq %lane_w, %c4
+                %lw_8 = i64.eq %lane_w, %c8
+                %lw_red = i64.or %lw_4, %lw_8
+                %scan_lw_ok = i64.and %is_scan, %lw_32
+                %red_lw_ok = i64.and %is_red, %lw_red
+                %lane_ok = i64.or %scan_lw_ok, %red_lw_ok
+                %kl_ok = i64.and %kind_ok, %lane_ok
+
+                if %kl_ok {
+                  // Check 4.3: Stride alignment (`stride == 1`, valid swar_step) -> -3
+                  %str_ok = i64.eq %stride, %c1
+                  %sw1 = i64.eq %swar_step, %c1
+                  %sw8 = i64.eq %swar_step, %c8
+                  %sw_scan_ok = i64.or %sw1, %sw8
+                  %sw_a = i64.and %is_scan, %sw_scan_ok
+                  %sw_b = i64.and %is_red, %sw1
+                  %sw_ok = i64.or %sw_a, %sw_b
+                  %stride_all_ok = i64.and %str_ok, %sw_ok
+
+                  if %stride_all_ok {
+                    // Check 4.4: Opcode legality + monoid associativity/identity match -> -5
+                    let mut %op_ok = 0
+                    if %is_scan {
+                      // Scan opcodes: 1 (single stream) or 2 (pair stream), stream_cnt == opcode,
+                      // monoid fields must all be 0.
+                      %op_is1 = i64.eq %opcode, %c1
+                      %op_is2 = i64.eq %opcode, %c2
+                      %op_sc = i64.or %op_is1, %op_is2
+                      %st_eq = i64.eq %stream_cnt, %opcode
+                      %m0 = i64.eq %mon_op, %c0
+                      %m1 = i64.eq %mon_id, %c0
+                      %m2 = i64.eq %mon_assoc, %c0
+                      %ma = i64.and %op_sc, %st_eq
+                      %mb = i64.and %m0, %m1
+                      %mc = i64.and %ma, %mb
+                      %op_ok = i64.and %mc, %m2
+                    } else {
+                      // Reduction opcodes:
+                      //   op=3: ADD64 -> lane_w=4, mon_op=1, mon_id=0, assoc=1, stream=1
+                      //   op=4: ADD32 -> lane_w=8, mon_op=2, mon_id=0, assoc=1, stream=1
+                      //   op=5: XOR64 -> lane_w=4, mon_op=3, mon_id=0, assoc=1, stream=1
+                      //   op=6: AND64 -> lane_w=4, mon_op=4, mon_id=-1, assoc=1, stream=1
+                      //   op=7: OR64  -> lane_w=4, mon_op=5, mon_id=0, assoc=1, stream=1
+                      %st1 = i64.eq %stream_cnt, %c1
+                      %as1 = i64.eq %mon_assoc, %c1
+                      %rbase = i64.and %st1, %as1
+
+                      %c_op3 = i64.eq %opcode, %c3
+                      %c_mo1 = i64.eq %mon_op, %c1
+                      %c_id0 = i64.eq %mon_id, %c0
+                      %r3a = i64.and %c_op3, %lw_4
+                      %r3b = i64.and %c_mo1, %c_id0
+                      %r3 = i64.and %r3a, %r3b
+
+                      %c_op4 = i64.eq %opcode, %c4
+                      %c_mo2 = i64.eq %mon_op, %c2
+                      %r4a = i64.and %c_op4, %lw_8
+                      %r4b = i64.and %c_mo2, %c_id0
+                      %r4 = i64.and %r4a, %r4b
+
+                      %c_op5 = i64.eq %opcode, %c5
+                      %c_mo3 = i64.eq %mon_op, %c3
+                      %r5a = i64.and %c_op5, %lw_4
+                      %r5b = i64.and %c_mo3, %c_id0
+                      %r5 = i64.and %r5a, %r5b
+
+                      %c_op6 = i64.eq %opcode, %c6
+                      %c_mo4 = i64.eq %mon_op, %c4
+                      %c_id1 = i64.eq %mon_id, %all_ones
+                      %r6a = i64.and %c_op6, %lw_4
+                      %r6b = i64.and %c_mo4, %c_id1
+                      %r6 = i64.and %r6a, %r6b
+
+                      %c_op7 = i64.eq %opcode, %c7
+                      %c_mo5 = i64.eq %mon_op, %c5
+                      %r7a = i64.and %c_op7, %lw_4
+                      %r7b = i64.and %c_mo5, %c_id0
+                      %r7 = i64.and %r7a, %r7b
+
+                      %ra = i64.or %r3, %r4
+                      %rb_or = i64.or %r5, %r6
+                      %rc_or = i64.or %ra, %rb_or
+                      %rd_or = i64.or %rc_or, %r7
+                      %op_ok = i64.and %rbase, %rd_or
+                    }
+
+                    if %op_ok {
+                      // Check 4.5: Zero loop-carried dependencies -> -6
+                      %dep0 = i64.eq %dep_flags, %c0
+                      let mut %acc_ok = 1
+                      if %is_red {
+                        %a_ne_c = i64.ne %acc_s, %cursor_s
+                        %a_ne_b = i64.ne %acc_s, %in_buf
+                        %acc_ok = i64.and %a_ne_c, %a_ne_b
+                      } else {
+                      }
+                      %dep_ok = i64.and %dep0, %acc_ok
+
+                      if %dep_ok {
+                        // Check 4.6: Zero unsafe pre-break / control-flow flags -> -7
+                        %cf0 = i64.eq %cf_flags, %c0
+                        %pb_le4 = i64.ule %pre_br_cnt, %c4
+                        %pb_eq0 = i64.eq %pre_br_cnt, %c0
+                        %pb_scan = i64.and %is_scan, %pb_le4
+                        %pb_red = i64.and %is_red, %pb_eq0
+                        %pb_ok = i64.or %pb_scan, %pb_red
+                        %cf_ok = i64.and %cf0, %pb_ok
+
+                        if %cf_ok {
+                          // Check 4.7: Scalar-tail coverage (`tail_bound == lane_width`,
+                          // `has_scalar_tail == 1`, `vec_chunk_bytes == 32`, `trip_min >= 32`) -> -8
+                          %ht_ok = i64.eq %has_tail, %c1
+                          %tb_ok = i64.eq %tail_b, %lane_w
+                          %ck_ok = i64.eq %chunk_b, %c32
+                          %tm_ok = i64.uge %trip_min, %c32
+                          %t0 = i64.and %ht_ok, %tb_ok
+                          %t1 = i64.and %ck_ok, %tm_ok
+                          %tail_ok = i64.and %t0, %t1
+
+                          if %tail_ok {
+                            // Check 4.8: Input/output buffer disjointness & store-free -> -9
+                            %dj_ok = i64.eq %disjoint_f, %c1
+                            %st_zero = i64.eq %store_cnt, %c0
+                            %io_ne = i64.ne %in_buf, %out_buf
+                            %d0 = i64.and %dj_ok, %st_zero
+                            %buf_ok = i64.and %d0, %io_ne
+
+                            if %buf_ok {
+                              // Check 4.9: Host ISA subset & AVX2 bit (bit 2 = 4) -> -10
+                              %isa_m = i64.and %rec_isa, %host_isa
+                              %isa_sub = i64.eq %isa_m, %rec_isa
+                              %has_avx2 = i64.and %rec_isa, %c4
+                              %avx2_ok = i64.ne %has_avx2, %c0
+                              %isa_ok = i64.and %isa_sub, %avx2_ok
+
+                              if %isa_ok {
+                                %checked_recs = i64.add %checked_recs, %c1
+                                %last_lane = copy %lane_w
+                                %last_tail = copy %tail_b
+                                if %is_scan {
+                                  %cnt_scan = i64.add %cnt_scan, %c1
+                                } else {
+                                  %cnt_reduce = i64.add %cnt_reduce, %c1
+                                }
+                              } else {
+                                %err = const -10
+                                %failed_rec = copy %r
+                              }
+                            } else {
+                              %err = const -9
+                              %failed_rec = copy %r
+                            }
+                          } else {
+                            %err = const -8
+                            %failed_rec = copy %r
+                          }
+                        } else {
+                          %err = const -7
+                          %failed_rec = copy %r
+                        }
+                      } else {
+                        %err = const -6
+                        %failed_rec = copy %r
+                      }
+                    } else {
+                      %err = const -5
+                      %failed_rec = copy %r
+                    }
+                  } else {
+                    %err = const -3
+                    %failed_rec = copy %r
+                  }
+                } else {
+                  %err = const -4
+                  %failed_rec = copy %r
+                }
+              } else {
+                %err = const -2
+                %failed_rec = copy %r
+              }
+            } else {
+            }
+          }
+        } else {
+          %err = const -2
+        }
+      } else {
+        %err = const -1
+      }
+    } else {
+      %err = const -1
+    }
+  } else {
+    %err = const -1
+  }
+
+  // Return 1 iff valid (%err == 0), else the exact negative reject code (-1..-10).
+  let mut %ret_code = 1
+  %is_valid = i64.eq %err, %c0
+  if %is_valid {
+    %ret_code = const 1
+  } else {
+    %ret_code = copy %err
+  }
+
+  // Write 64-byte audit telemetry record to %work[0..64).
+  buf.store.u64 %work, %c0, %ret_code
+  buf.store.u64 %work, %c8, %failed_rec
+  buf.store.u64 %work, %c16, %checked_recs
+  buf.store.u64 %work, %c24, %cnt_scan
+  buf.store.u64 %work, %c32, %cnt_reduce
+  buf.store.u64 %work, %c40, %last_lane
+  buf.store.u64 %work, %c48, %last_tail
+  buf.store.u64 %work, %c56, %c0
+
+  ret %ret_code
+}

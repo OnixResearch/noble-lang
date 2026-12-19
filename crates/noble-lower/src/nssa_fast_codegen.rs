@@ -43,7 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldSsaProgram, StoreWorldStmt,
+    eval_store_world_ssa, parse_store_world_ssa, MemRegionClass, StoreWidth,
+    StoreWorldSsaProgram, StoreWorldStmt,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
@@ -129,8 +130,21 @@ pub struct FastCompiledArtifact {
     pub elf_bytes: Vec<u8>,
 }
 
-/// Fixed wire size of every self-hosted TV witness buffer (both checkers read `[0, 32768)`).
+/// Fixed wire size of every self-hosted TV witness buffer (all checkers read `[0, 32768)`).
 pub const FAST_TV_WITNESS_BYTES: usize = 32_768;
+
+/// Magic word (`"AVECTV01"`) for `kernels/verify/tv_autovec_equiv.nssa` witness buffers.
+pub const TV_AUTOVEC_MAGIC: u64 = 0x4156_4543_5456_3031;
+/// Wire format version for `kernels/verify/tv_autovec_equiv.nssa`.
+pub const TV_AUTOVEC_VERSION: u64 = 1;
+/// Header byte size for `tv_autovec_equiv.nssa` witness buffers.
+pub const TV_AUTOVEC_HEADER_BYTES: usize = 64;
+/// Fixed per-record byte size for `tv_autovec_equiv.nssa` witness buffers.
+pub const TV_AUTOVEC_RECORD_BYTES: usize = 128;
+/// Maximum number of auto-vec witness records per 32,768-byte batch (`64 + 255 * 128 = 32704`).
+pub const TV_AUTOVEC_MAX_RECORDS_PER_BATCH: usize = 255;
+/// Host ISA mask with BMI1 (bit 0) | BMI2 (bit 1) | AVX2 (bit 2).
+pub const TV_AUTOVEC_HOST_ISA_AVX2: u64 = 0x7;
 
 /// Which self-hosted `.nssa` checker a witness targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +153,60 @@ pub enum FastTvCheckerKind {
     CfgRegAlloc,
     /// `kernels/verify/tv_peephole_equiv.nssa`
     PeepholeEquiv,
+    /// `kernels/verify/tv_autovec_equiv.nssa`
+    AutoVecEquiv,
+}
+
+/// Structured auto-vectorization translation-validation witness record emitted by
+/// `nssa_fast_codegen`'s auto-vectorization pass and checked by `tv_autovec_equiv.nssa`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoVecTvWitness {
+    /// Plan kind: `1` = AVX2 byte-scan, `2` = AVX2 associative vector reduction.
+    pub kind: u64,
+    /// Element byte stride (`1` for contiguous byte scan/reduction).
+    pub stride: u64,
+    /// Vector lane width (`32` for AVX2 byte-scan; `4` for u64 or `8` for u32 vector reductions).
+    pub lane_width: u64,
+    /// Legal vector opcode identifier (`1..=2` scan, `3..=7` reduction).
+    pub opcode: u64,
+    /// Reduction monoid op (`0` = none, `1` = ADD64, `2` = ADD32, `3` = XOR64, `4` = AND64, `5` = OR64).
+    pub monoid_op: u64,
+    /// Monoid identity element (`0` for ADD/XOR/OR; `u64::MAX` for AND64).
+    pub monoid_identity: u64,
+    /// Associativity proof bit (`0` for scan; `1` for associative reductions).
+    pub monoid_assoc_flag: u64,
+    /// Loop-carried dependency violation bitmask (must be `0`).
+    pub loop_carried_dep_flags: u64,
+    /// Unsafe pre-break / control-flow violation bitmask (must be `0`).
+    pub unsafe_cf_flags: u64,
+    /// Scalar-tail upper bound (must equal `lane_width`).
+    pub tail_bound: u64,
+    /// Input buffer slot identifier.
+    pub in_buf_id: u64,
+    /// Output buffer slot identifier (`u64::MAX` for store-free read-only loops; must differ from `in_buf_id`).
+    pub out_buf_id: u64,
+    /// Number of byte scan streams (`1` or `2` for scan; `1` for reduction).
+    pub stream_count: u8,
+    /// Scalar SWAR widening step (`1` for byte loops, `8` for SWAR-widened byte scans).
+    pub swar_step: u8,
+    /// Whether an exact scalar tail covers remaining iterations (`1` = yes).
+    pub has_scalar_tail: u8,
+    /// Vector chunk width in bytes (`32` for AVX2).
+    pub vec_chunk_bytes: u8,
+    /// Short-trip bypass threshold before touching vector registers (`>= 32`).
+    pub trip_min_vec: u8,
+    /// Input/output buffer disjointness witness bit (`1` = disjoint).
+    pub disjoint_flag: u8,
+    /// Store/volatile count inside loop body (`0` = store-free).
+    pub store_count: u8,
+    /// Count of verified loop-invariant pre-breaks (`<= 4` for scan; `0` for reduction).
+    pub pre_break_count: u8,
+    /// Required ISA feature mask (must include AVX2 bit 2 = `0x4`).
+    pub record_isa_req: u64,
+    /// Loop cursor slot ID.
+    pub cursor_slot: u32,
+    /// Accumulator slot ID (`u32::MAX` for scan; must differ from `cursor_slot` and `in_buf_id` for reduction).
+    pub acc_slot: u32,
 }
 
 /// One untrusted, data-only witness buffer for a self-hosted `.nssa` checker.
@@ -173,6 +241,10 @@ pub struct FastTvWitnessStats {
     pub peephole_rot: usize,
     pub peephole_andn: usize,
     pub peephole_deadmov: usize,
+    pub autovec_batches: usize,
+    pub autovec_records: usize,
+    pub autovec_byte_scans: usize,
+    pub autovec_vec_reductions: usize,
 }
 
 /// Witness bundle produced by [`compile_store_world_fast_with_tv`].
@@ -180,6 +252,8 @@ pub struct FastTvWitnessStats {
 pub struct FastTvWitnessBundle {
     pub cfg_regalloc: Vec<FastTvWitness>,
     pub peephole: Vec<FastTvWitness>,
+    pub autovec: Vec<FastTvWitness>,
+    pub autovec_records: Vec<AutoVecTvWitness>,
     pub stats: FastTvWitnessStats,
 }
 
@@ -10485,6 +10559,205 @@ fn encode_peep_batch_buf(host_isa_features: u64, rules: &[PeepRuleRec]) -> FastT
     }
 }
 
+/// Encode up to 255 structured [`AutoVecTvWitness`] records into the exact wire format expected
+/// by `kernels/verify/tv_autovec_equiv.nssa`.
+pub fn encode_autovec_tv_batch(
+    host_isa_features: u64,
+    records: &[AutoVecTvWitness],
+) -> FastTvWitness {
+    let clamped_len = records.len().min(TV_AUTOVEC_MAX_RECORDS_PER_BATCH);
+    let mut buf = vec![0u8; FAST_TV_WITNESS_BYTES];
+    tv_put_u64(&mut buf, 0, TV_AUTOVEC_MAGIC);
+    tv_put_u64(&mut buf, 8, TV_AUTOVEC_VERSION);
+    tv_put_u64(&mut buf, 16, clamped_len as u64);
+    tv_put_u64(&mut buf, 24, host_isa_features);
+    tv_put_u64(&mut buf, 32, 0);
+    tv_put_u64(&mut buf, 40, 0);
+    tv_put_u64(&mut buf, 48, 0);
+    tv_put_u64(&mut buf, 56, 0);
+
+    for (idx, r) in records.iter().take(clamped_len).enumerate() {
+        let rb = TV_AUTOVEC_HEADER_BYTES + idx * TV_AUTOVEC_RECORD_BYTES;
+        tv_put_u64(&mut buf, rb, r.kind);
+        tv_put_u64(&mut buf, rb + 8, r.stride);
+        tv_put_u64(&mut buf, rb + 16, r.lane_width);
+        tv_put_u64(&mut buf, rb + 24, r.opcode);
+        tv_put_u64(&mut buf, rb + 32, r.monoid_op);
+        tv_put_u64(&mut buf, rb + 40, r.monoid_identity);
+        tv_put_u64(&mut buf, rb + 48, r.monoid_assoc_flag);
+        tv_put_u64(&mut buf, rb + 56, r.loop_carried_dep_flags);
+        tv_put_u64(&mut buf, rb + 64, r.unsafe_cf_flags);
+        tv_put_u64(&mut buf, rb + 72, r.tail_bound);
+        tv_put_u64(&mut buf, rb + 80, r.in_buf_id);
+        tv_put_u64(&mut buf, rb + 88, r.out_buf_id);
+        let packed_meta = u64::from(r.stream_count)
+            | (u64::from(r.swar_step) << 8)
+            | (u64::from(r.has_scalar_tail) << 16)
+            | (u64::from(r.vec_chunk_bytes) << 24)
+            | (u64::from(r.trip_min_vec) << 32)
+            | (u64::from(r.disjoint_flag) << 40)
+            | (u64::from(r.store_count) << 48)
+            | (u64::from(r.pre_break_count) << 56);
+        tv_put_u64(&mut buf, rb + 96, packed_meta);
+        tv_put_u64(&mut buf, rb + 104, r.record_isa_req);
+        let slots_packed = u64::from(r.cursor_slot) | (u64::from(r.acc_slot) << 32);
+        tv_put_u64(&mut buf, rb + 112, slots_packed);
+        tv_put_u64(&mut buf, rb + 120, 0);
+    }
+
+    let active_len = TV_AUTOVEC_HEADER_BYTES + clamped_len * TV_AUTOVEC_RECORD_BYTES;
+    FastTvWitness {
+        checker: FastTvCheckerKind::AutoVecEquiv,
+        bytes: buf,
+        witness_len: active_len as u64,
+        ends_in_ret: false,
+    }
+}
+
+/// Evaluate a serialized [`FastTvWitness`] (`AutoVecEquiv`) against a parsed
+/// `kernels/verify/tv_autovec_equiv.nssa` program using the reference `StoreWorld` interpreter.
+///
+/// Returns `Ok(1)` when valid and `Ok(negative_code)` when rejected.
+pub fn verify_autovec_tv_witness_eval(
+    checker_prog: &StoreWorldSsaProgram,
+    witness: &FastTvWitness,
+) -> Result<i64, CallError> {
+    if witness.checker != FastTvCheckerKind::AutoVecEquiv {
+        return Err(CallError::new(
+            "E_AUTOVEC_TV_WRONG_CHECKER",
+            "expected FastTvCheckerKind::AutoVecEquiv witness",
+        ));
+    }
+    if witness.bytes.len() != FAST_TV_WITNESS_BYTES {
+        return Err(CallError::new(
+            "E_AUTOVEC_TV_BAD_BUF_LEN",
+            "auto-vec TV witness buffer must be exactly 32768 bytes",
+        ));
+    }
+    const WITNESS_BASE: u64 = 0x10_0000;
+    const WORK_BASE: u64 = 0x20_0000;
+    let mut mem = BTreeMap::new();
+    for (i, &b) in witness.bytes.iter().enumerate() {
+        mem.insert(WITNESS_BASE + i as u64, b);
+    }
+    for i in 0..4096u64 {
+        mem.insert(WORK_BASE + i, 0xA5);
+    }
+    let rc = eval_store_world_ssa(
+        checker_prog,
+        [WITNESS_BASE, WORK_BASE, witness.witness_len, 0],
+        &mut mem,
+    )?;
+    Ok(rc as i64)
+}
+
+fn collect_autovec_tv_records(stmts: &[FastStmt], out: &mut Vec<AutoVecTvWitness>) {
+    for stmt in stmts {
+        match stmt {
+            FastStmt::IfNz {
+                cond: _,
+                then_body,
+                else_body,
+            } => {
+                collect_autovec_tv_records(then_body, out);
+                collect_autovec_tv_records(else_body, out);
+            }
+            FastStmt::ForLoop {
+                count_slot: _,
+                iter_slot: _,
+                countdown_slot: _,
+                autovec,
+                body,
+            } => {
+                if let Some(plan) = autovec {
+                    match plan {
+                        AutoVecPlan::ByteScan {
+                            cursor_slot,
+                            stride,
+                            pre_breaks,
+                            bounds_guard: _,
+                            streams,
+                        } => {
+                            let stream_count = u8::try_from(streams.len()).unwrap_or(u8::MAX);
+                            let in_buf_id = streams
+                                .first()
+                                .map(|s| s.base as u64)
+                                .unwrap_or(0);
+                            let pre_break_count =
+                                u8::try_from(pre_breaks.len()).unwrap_or(u8::MAX);
+                            out.push(AutoVecTvWitness {
+                                kind: 1,
+                                stride: 1,
+                                lane_width: 32,
+                                opcode: u64::from(stream_count),
+                                monoid_op: 0,
+                                monoid_identity: 0,
+                                monoid_assoc_flag: 0,
+                                loop_carried_dep_flags: 0,
+                                unsafe_cf_flags: 0,
+                                tail_bound: 32,
+                                in_buf_id,
+                                out_buf_id: u64::MAX,
+                                stream_count,
+                                swar_step: *stride,
+                                has_scalar_tail: 1,
+                                vec_chunk_bytes: 32,
+                                trip_min_vec: 32,
+                                disjoint_flag: 1,
+                                store_count: 0,
+                                pre_break_count,
+                                record_isa_req: TV_AUTOVEC_HOST_ISA_AVX2,
+                                cursor_slot: u32::try_from(*cursor_slot).unwrap_or(u32::MAX),
+                                acc_slot: u32::MAX,
+                            });
+                        }
+                        AutoVecPlan::ByteSum {
+                            cursor_slot,
+                            base,
+                            disp: _,
+                            acc_slot,
+                            is_u32,
+                            weight_imm: _,
+                            shift_imm: _,
+                        } => {
+                            let lane_width = if *is_u32 { 8 } else { 4 };
+                            let opcode = if *is_u32 { 4 } else { 3 };
+                            let monoid_op = if *is_u32 { 2 } else { 1 };
+                            out.push(AutoVecTvWitness {
+                                kind: 2,
+                                stride: 1,
+                                lane_width,
+                                opcode,
+                                monoid_op,
+                                monoid_identity: 0,
+                                monoid_assoc_flag: 1,
+                                loop_carried_dep_flags: 0,
+                                unsafe_cf_flags: 0,
+                                tail_bound: lane_width,
+                                in_buf_id: *base as u64,
+                                out_buf_id: u64::MAX,
+                                stream_count: 1,
+                                swar_step: 1,
+                                has_scalar_tail: 1,
+                                vec_chunk_bytes: 32,
+                                trip_min_vec: 32,
+                                disjoint_flag: 1,
+                                store_count: 0,
+                                pre_break_count: 0,
+                                record_isa_req: TV_AUTOVEC_HOST_ISA_AVX2,
+                                cursor_slot: u32::try_from(*cursor_slot).unwrap_or(u32::MAX),
+                                acc_slot: u32::try_from(*acc_slot).unwrap_or(u32::MAX),
+                            });
+                        }
+                    }
+                }
+                collect_autovec_tv_records(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_tv_witness_bundle(
     stmts: &[FastStmt],
     arity: usize,
@@ -10506,6 +10779,24 @@ fn build_tv_witness_bundle(
     cfg_b.walk_stmts(stmts);
     let (cfg_w, cfg_src_ops, cfg_tgt_ops, cfg_blocks, covered_stmts) = cfg_b.finish_ret(ret_slot);
 
+    let mut autovec_records = Vec::new();
+    collect_autovec_tv_records(stmts, &mut autovec_records);
+    let mut autovec_byte_scans = 0usize;
+    let mut autovec_vec_reductions = 0usize;
+    for rec in &autovec_records {
+        match rec.kind {
+            1 => autovec_byte_scans += 1,
+            2 => autovec_vec_reductions += 1,
+            _ => {}
+        }
+    }
+    let mut autovec = Vec::new();
+    for chunk in autovec_records.chunks(TV_AUTOVEC_MAX_RECORDS_PER_BATCH) {
+        if !chunk.is_empty() {
+            autovec.push(encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, chunk));
+        }
+    }
+
     let mut stats = FastTvWitnessStats {
         cfg_windows: 1,
         cfg_ret_windows: 1,
@@ -10521,6 +10812,10 @@ fn build_tv_witness_bundle(
         peephole_rot: 0,
         peephole_andn: 0,
         peephole_deadmov: 0,
+        autovec_batches: autovec.len(),
+        autovec_records: autovec_records.len(),
+        autovec_byte_scans,
+        autovec_vec_reductions,
     };
 
     for r in peep_rules {
@@ -10546,6 +10841,8 @@ fn build_tv_witness_bundle(
     FastTvWitnessBundle {
         cfg_regalloc: vec![cfg_w],
         peephole,
+        autovec,
+        autovec_records,
         stats,
     }
 }

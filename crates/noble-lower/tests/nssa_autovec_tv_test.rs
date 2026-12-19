@@ -32,10 +32,13 @@ use std::process::Command;
 
 use noble_lower::nssa_fast_codegen::{
     compile_store_world_fast_opts, compile_store_world_ssa_fast,
-    compile_store_world_ssa_fast_with_tv, FastCodegenOptions, FastTvCheckerKind, FastTvWitness,
-    FAST_TV_WITNESS_BYTES,
+    compile_store_world_ssa_fast_with_tv, encode_autovec_tv_batch,
+    verify_autovec_tv_witness_eval, AutoVecTvWitness, FastCodegenOptions, FastTvCheckerKind,
+    FastTvWitness, FAST_TV_WITNESS_BYTES, TV_AUTOVEC_HEADER_BYTES, TV_AUTOVEC_HOST_ISA_AVX2,
+    TV_AUTOVEC_RECORD_BYTES,
 };
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_lower::wasm_emit::{lower_store_world_to_wasm, WasmEmitOptions};
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 
@@ -90,6 +93,147 @@ fn taskset_available() -> bool {
         .args(["-c", "2", "true"])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+fn find_bun_binary() -> Option<String> {
+    for env_key in ["NOBLE_BUN_BIN", "BUN_BIN"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && (Path::new(trimmed).is_file()
+                    || Command::new(trimmed)
+                        .arg("--version")
+                        .output()
+                        .is_ok_and(|o| o.status.success()))
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some("bun".to_string());
+    }
+    None
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Build targeted tampered variants of a valid `tv_autovec_equiv` witness covering every
+/// failure class (truncated, bad magic/version, bad stride, bad lane width, bad op/monoid,
+/// loop-carried dep, bad pre-break, missing tail, buffer aliasing/store, missing AVX2 ISA).
+fn tamper_autovec_witness(w: &FastTvWitness) -> Vec<(&'static str, Vec<u8>, u64, i64)> {
+    let buf = &w.bytes;
+    let wlen = w.witness_len;
+    let rb = TV_AUTOVEC_HEADER_BYTES;
+    let kind = get_u64(buf, rb);
+    let in_buf = get_u64(buf, rb + 80);
+    let meta = get_u64(buf, rb + 96);
+    let mut out = Vec::new();
+
+    // 1. Truncated witness (`wlen - 1` < header + num_records * 128) -> -1
+    out.push(("autovec_truncated_len", buf.clone(), wlen.saturating_sub(1), -1));
+
+    // 2. Bad magic -> -2
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, 0, 0xDEAD_BEEF_CAFE_BABE);
+        out.push(("autovec_bad_magic", m, wlen, -2));
+    }
+
+    // 3. Bad version -> -2
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, 8, 2);
+        out.push(("autovec_bad_version", m, wlen, -2));
+    }
+
+    // 4. Bad stride (`stride = 2 != 1`) -> -3
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 8, 2);
+        out.push(("autovec_bad_stride", m, wlen, -3));
+    }
+
+    // 5. Bad lane width (`16` is illegal for both scan=32 and reduce=4|8) -> -4
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 16, 16);
+        out.push(("autovec_bad_lane_width", m, wlen, -4));
+    }
+
+    // 6. Bad opcode / monoid -> -5
+    {
+        let mut m = buf.clone();
+        if kind == 2 {
+            // Non-associative reduction (`monoid_assoc_flag = 0`)
+            put_u64(&mut m, rb + 48, 0);
+            out.push(("autovec_bad_monoid_nonassoc", m, wlen, -5));
+
+            // Wrong monoid identity (`1` instead of `0` for ADD)
+            let mut m2 = buf.clone();
+            put_u64(&mut m2, rb + 40, 1);
+            out.push(("autovec_bad_monoid_identity", m2, wlen, -5));
+        } else {
+            // Illegal opcode `99`
+            put_u64(&mut m, rb + 24, 99);
+            out.push(("autovec_bad_opcode", m, wlen, -5));
+        }
+    }
+
+    // 7. Loop-carried dependency violation (`loop_carried_dep_flags = 1`) -> -6
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 56, 1);
+        out.push(("autovec_loop_carried_dep", m, wlen, -6));
+    }
+
+    // 8. Bad pre-break / unsafe control-flow flag (`unsafe_cf_flags = 1`) -> -7
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 64, 1);
+        out.push(("autovec_bad_pre_break_flag", m, wlen, -7));
+    }
+
+    // 9. Missing scalar tail (`has_scalar_tail = 0` in meta byte 2) -> -8
+    {
+        let mut m = buf.clone();
+        let bad_meta = meta & !(0xFFu64 << 16);
+        put_u64(&mut m, rb + 96, bad_meta);
+        out.push(("autovec_missing_scalar_tail", m, wlen, -8));
+    }
+
+    // 10. Tail bound mismatch (`tail_bound != lane_width`) -> -8
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 72, 16);
+        out.push(("autovec_bad_tail_bound", m, wlen, -8));
+    }
+
+    // 11. Input/output buffer aliasing (`out_buf_id == in_buf_id`) -> -9
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, rb + 88, in_buf);
+        out.push(("autovec_buf_aliasing", m, wlen, -9));
+    }
+
+    // 12. Missing AVX2 host ISA feature (`host_isa = 0x3`) -> -10
+    {
+        let mut m = buf.clone();
+        put_u64(&mut m, 24, 0x3);
+        out.push(("autovec_missing_avx2_isa", m, wlen, -10));
+    }
+
+    out
 }
 
 // ============================================================================
@@ -795,26 +939,27 @@ static double bench_witness_ns(
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: tv_harness cfg_checker.bin peep_checker.bin tv_cases.bin\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: tv_harness cfg_checker.bin peep_checker.bin autovec_checker.bin tv_cases.bin\n");
         return 2;
     }
-    GuardedMem chk[2];
+    GuardedMem chk[3];
     chk[0] = load_guarded_rx(argv[1]);
     chk[1] = load_guarded_rx(argv[2]);
+    chk[2] = load_guarded_rx(argv[3]);
 
-    FILE *cf = fopen(argv[3], "rb");
-    if (!cf) { perror(argv[3]); return 2; }
+    FILE *cf = fopen(argv[4], "rb");
+    if (!cf) { perror(argv[4]); return 2; }
     uint32_t num_cases = 0;
     if (fread(&num_cases, 4, 1, cf) != 1) { perror("read num_cases"); return 2; }
 
     GuardedMem wbuf = alloc_guarded_rw(32768);
     GuardedMem work = alloc_guarded_rw(4096);
 
-    uint8_t *bench_w[2] = { NULL, NULL };
-    uint64_t bench_wlen[2] = { 0, 0 };
-    uint64_t pos_ok[2] = { 0, 0 };
-    uint64_t neg_ok[2] = { 0, 0 };
+    uint8_t *bench_w[3] = { NULL, NULL, NULL };
+    uint64_t bench_wlen[3] = { 0, 0, 0 };
+    uint64_t pos_ok[3] = { 0, 0, 0 };
+    uint64_t neg_ok[3] = { 0, 0, 0 };
     uint64_t mismatches = 0;
     uint64_t clobbers = 0;
 
@@ -827,7 +972,7 @@ int main(int argc, char **argv) {
             perror("read case header");
             return 2;
         }
-        if (cid >= 2) { fprintf(stderr, "bad cid %u\n", cid); return 2; }
+        if (cid >= 3) { fprintf(stderr, "bad cid %u\n", cid); return 2; }
         if (mprotect(wbuf.data, 32768, PROT_READ | PROT_WRITE) != 0) { perror("mprotect rw"); return 2; }
         if (fread(wbuf.data, 1, 32768, cf) != 32768) { perror("read witness"); return 2; }
         if (is_pos && bench_w[cid] == NULL) {
@@ -849,7 +994,8 @@ int main(int argc, char **argv) {
             &clob
         );
         if (clob != 0) clobbers++;
-        int ok = (rc == eval_rc) && (is_pos ? (rc == 0) : (rc < 0));
+        int64_t expected_pos_rc = (cid == 2) ? 1 : 0;
+        int ok = (rc == eval_rc) && (is_pos ? (rc == expected_pos_rc) : (rc != expected_pos_rc && rc < 0));
         if (!ok) {
             fprintf(stderr, "TV_MISMATCH idx=%u cid=%u is_pos=%u native_rc=%" PRId64 " eval_rc=%" PRId64 "\n",
                     i, cid, is_pos, rc, eval_rc);
@@ -861,7 +1007,7 @@ int main(int argc, char **argv) {
     fclose(cf);
 
     volatile int64_t sink = 0;
-    double cfg_ns = 0.0, peep_ns = 0.0;
+    double cfg_ns = 0.0, peep_ns = 0.0, avec_ns = 0.0;
     if (bench_w[0] != NULL) {
         cfg_ns = bench_witness_ns((checker_fn_t)(uintptr_t)chk[0].data, bench_w[0], bench_wlen[0], 5000, &sink);
         free(bench_w[0]);
@@ -870,14 +1016,19 @@ int main(int argc, char **argv) {
         peep_ns = bench_witness_ns((checker_fn_t)(uintptr_t)chk[1].data, bench_w[1], bench_wlen[1], 5000, &sink);
         free(bench_w[1]);
     }
+    if (bench_w[2] != NULL) {
+        avec_ns = bench_witness_ns((checker_fn_t)(uintptr_t)chk[2].data, bench_w[2], bench_wlen[2], 5000, &sink);
+        free(bench_w[2]);
+    }
 
-    printf("TV_STATS cfg_pos=%" PRIu64 " cfg_neg=%" PRIu64 " cfg_ns=%.2f peep_pos=%" PRIu64 " peep_neg=%" PRIu64 " peep_ns=%.2f mismatches=%" PRIu64 " clobbers=%" PRIu64 "\n",
-           pos_ok[0], neg_ok[0], cfg_ns, pos_ok[1], neg_ok[1], peep_ns, mismatches, clobbers);
+    printf("TV_STATS cfg_pos=%" PRIu64 " cfg_neg=%" PRIu64 " cfg_ns=%.2f peep_pos=%" PRIu64 " peep_neg=%" PRIu64 " peep_ns=%.2f autovec_pos=%" PRIu64 " autovec_neg=%" PRIu64 " autovec_ns=%.2f mismatches=%" PRIu64 " clobbers=%" PRIu64 "\n",
+           pos_ok[0], neg_ok[0], cfg_ns, pos_ok[1], neg_ok[1], peep_ns, pos_ok[2], neg_ok[2], avec_ns, mismatches, clobbers);
 
     free_guarded(wbuf);
     free_guarded(work);
     free_guarded(chk[0]);
     free_guarded(chk[1]);
+    free_guarded(chk[2]);
     return (mismatches == 0 && clobbers == 0) ? 0 : 1;
 }
 "#;
@@ -1399,16 +1550,27 @@ fn fast_codegen_self_tv_witness_verification() {
         .expect("read tv_cfg_regalloc.nssa");
     let peep_checker_src = fs::read_to_string(root.join("kernels/verify/tv_peephole_equiv.nssa"))
         .expect("read tv_peephole_equiv.nssa");
+    let autovec_checker_src =
+        fs::read_to_string(root.join("kernels/verify/tv_autovec_equiv.nssa"))
+            .expect("read tv_autovec_equiv.nssa");
 
     let cfg_checker_prog =
         parse_store_world_ssa(&cfg_checker_src, &reg).expect("parse tv_cfg_regalloc");
     let peep_checker_prog =
         parse_store_world_ssa(&peep_checker_src, &reg).expect("parse tv_peephole_equiv");
+    let autovec_checker_prog =
+        parse_store_world_ssa(&autovec_checker_src, &reg).expect("parse tv_autovec_equiv");
 
     let cfg_checker_art = compile_store_world_ssa_fast(&cfg_checker_src, &reg)
         .expect("compile tv_cfg_regalloc with nssa_fast_codegen");
     let peep_checker_art = compile_store_world_ssa_fast(&peep_checker_src, &reg)
         .expect("compile tv_peephole_equiv with nssa_fast_codegen");
+    let autovec_checker_art = compile_store_world_ssa_fast(&autovec_checker_src, &reg)
+        .expect("compile tv_autovec_equiv with nssa_fast_codegen");
+    eprintln!(
+        "Compiled TV checkers: cfg={}B, peep={}B, autovec={}B",
+        cfg_checker_art.text_len, peep_checker_art.text_len, autovec_checker_art.text_len
+    );
 
     let adler_src = fs::read_to_string(root.join("kernels/crypto/adler32_swar.nssa"))
         .expect("read adler32_swar.nssa");
@@ -1448,6 +1610,7 @@ fn fast_codegen_self_tv_witness_verification() {
         let prog = match checker_kind {
             FastTvCheckerKind::CfgRegAlloc => &cfg_checker_prog,
             FastTvCheckerKind::PeepholeEquiv => &peep_checker_prog,
+            FastTvCheckerKind::AutoVecEquiv => &autovec_checker_prog,
         };
         let rc = eval_store_world_ssa(prog, [WITNESS_BASE, WORK_BASE, wlen, 0], &mut mem)
             .expect("eval TV checker") as i64;
@@ -1462,7 +1625,7 @@ fn fast_codegen_self_tv_witness_verification() {
     };
 
     struct TvCaseRecord {
-        cid: u32, // 0 = cfg, 1 = peep
+        cid: u32, // 0 = cfg, 1 = peep, 2 = autovec
         is_pos: bool,
         wlen: u64,
         eval_rc: i64,
@@ -1474,6 +1637,8 @@ fn fast_codegen_self_tv_witness_verification() {
     let mut total_cfg_neg = 0usize;
     let mut total_peep_pos = 0usize;
     let mut total_peep_neg = 0usize;
+    let mut total_autovec_pos = 0usize;
+    let mut total_autovec_neg = 0usize;
 
     eprintln!();
     eprintln!("=== Self-Hosted TV Witness Emission Summary ===");
@@ -1598,16 +1763,70 @@ fn fast_codegen_self_tv_witness_verification() {
                 }
             }
         }
+
+        if art.stats.autovec_loops_vectorized > 0 {
+            assert!(
+                !bundle.autovec.is_empty(),
+                "{name}: vectorized loops={} requires >= 1 autovec witness",
+                art.stats.autovec_loops_vectorized
+            );
+            assert_eq!(
+                bundle.autovec_records.len(),
+                art.stats.autovec_loops_vectorized,
+                "{name}: autovec witness record count must match vectorized loops"
+            );
+        }
+        for (idx, w) in bundle.autovec.iter().enumerate() {
+            assert_eq!(w.checker, FastTvCheckerKind::AutoVecEquiv);
+            assert_eq!(w.bytes.len(), FAST_TV_WITNESS_BYTES);
+            let rc = verify_autovec_tv_witness_eval(&autovec_checker_prog, w)
+                .expect("verify_autovec_tv_witness_eval");
+            assert_eq!(
+                rc, 1,
+                "{name}: emitted autovec witness #{idx} MUST pass with rc == 1, got {rc}"
+            );
+            total_autovec_pos += 1;
+            cases.push(TvCaseRecord {
+                cid: 2,
+                is_pos: true,
+                wlen: w.witness_len,
+                eval_rc: rc,
+                bytes: w.bytes.clone(),
+            });
+
+            for (t_label, bad_bytes, bad_wlen, exp_neg) in tamper_autovec_witness(w) {
+                let bad_rc = eval_checker(FastTvCheckerKind::AutoVecEquiv, &bad_bytes, bad_wlen);
+                assert_ne!(
+                    bad_rc, 1,
+                    "{name}: tampered autovec witness #{idx} ({t_label}) MUST NOT return 1"
+                );
+                assert_eq!(
+                    bad_rc, exp_neg,
+                    "{name}: tampered autovec witness #{idx} ({t_label}) expected {exp_neg}, got {bad_rc}"
+                );
+                total_autovec_neg += 1;
+                cases.push(TvCaseRecord {
+                    cid: 2,
+                    is_pos: false,
+                    wlen: bad_wlen,
+                    eval_rc: bad_rc,
+                    bytes: bad_bytes,
+                });
+            }
+        }
     }
 
     assert!(total_cfg_pos >= targets.len(), "expected >= 1 cfg witness per target");
     assert!(total_cfg_neg >= targets.len(), "expected tampered cfg witnesses");
     assert!(total_peep_pos >= 1, "expected >= 1 peephole witness across corpus");
     assert!(total_peep_neg >= 2, "expected >= 2 tampered peephole witnesses");
+    assert!(total_autovec_pos >= 5, "expected >= 5 autovec witnesses across corpus");
+    assert!(total_autovec_neg >= 50, "expected >= 50 tampered autovec witnesses");
 
     let dir = work_dir("tv");
     let cfg_bin = dir.join("tv_cfg_checker.bin");
     let peep_bin = dir.join("tv_peep_checker.bin");
+    let autovec_bin = dir.join("tv_autovec_checker.bin");
     let cases_bin = dir.join("tv_cases.bin");
     let tramp_s = dir.join("tramp.S");
     let harness_c = dir.join("tv_harness.c");
@@ -1615,6 +1834,7 @@ fn fast_codegen_self_tv_witness_verification() {
 
     fs::write(&cfg_bin, &cfg_checker_art.text_bytes).expect("write cfg checker");
     fs::write(&peep_bin, &peep_checker_art.text_bytes).expect("write peep checker");
+    fs::write(&autovec_bin, &autovec_checker_art.text_bytes).expect("write autovec checker");
     fs::write(&tramp_s, ABI_TRAMPOLINE_ASM).expect("write tramp.S");
     fs::write(&harness_c, TV_HARNESS_C).expect("write tv_harness.c");
 
@@ -1646,6 +1866,7 @@ fn fast_codegen_self_tv_witness_verification() {
     let run = Command::new(&harness_exe)
         .arg(&cfg_bin)
         .arg(&peep_bin)
+        .arg(&autovec_bin)
         .arg(&cases_bin)
         .output()
         .expect("run tv_harness");
@@ -1664,7 +1885,248 @@ fn fast_codegen_self_tv_witness_verification() {
         "expected 0 mismatches & 0 clobbers, got: {stdout}"
     );
     eprintln!(
-        "TV_VERIFIED: cfg_regalloc pos={total_cfg_pos} neg={total_cfg_neg}, peephole_equiv pos={total_peep_pos} neg={total_peep_neg} (100% native == eval, 0 clobbers)"
+        "TV_VERIFIED: cfg_regalloc pos={total_cfg_pos} neg={total_cfg_neg}, peephole_equiv pos={total_peep_pos} neg={total_peep_neg}, autovec_equiv pos={total_autovec_pos} neg={total_autovec_neg} (100% native == eval, 0 clobbers)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autovec_tv_checker_wasm32_and_monoid_matrix_parity() {
+    let root = repo_root();
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let src = fs::read_to_string(root.join("kernels/verify/tv_autovec_equiv.nssa"))
+        .expect("read tv_autovec_equiv.nssa");
+    let prog = parse_store_world_ssa(&src, &reg).expect("parse tv_autovec_equiv.nssa");
+
+    // Lower `tv_autovec_equiv.nssa` to wasm32 with 1 page (64 KiB) linear memory
+    // holding [0..32768) witness + [32768..36864) work buffer.
+    let wasm_opts = WasmEmitOptions::defined_memory(1, Some(2)).expect("wasm opts");
+    let wasm_art = lower_store_world_to_wasm(&prog, &wasm_opts).expect("lower tv_autovec to wasm");
+
+    // Construct positive witnesses covering every valid kind/lane/opcode/monoid combination:
+    //  1) BYTE_SCAN 1-stream (lane=32, op=1)
+    //  2) BYTE_SCAN 2-stream SWAR (lane=32, op=2, swar_step=8)
+    //  3) VEC_REDUCE ADD64 (lane=4, op=3, monoid=1, id=0)
+    //  4) VEC_REDUCE ADD32 (lane=8, op=4, monoid=2, id=0)
+    //  5) VEC_REDUCE XOR64 (lane=4, op=5, monoid=3, id=0)
+    //  6) VEC_REDUCE AND64 (lane=4, op=6, monoid=4, id=u64::MAX)
+    //  7) VEC_REDUCE OR64  (lane=4, op=7, monoid=5, id=0)
+    let base_scan = AutoVecTvWitness {
+        kind: 1,
+        stride: 1,
+        lane_width: 32,
+        opcode: 1,
+        monoid_op: 0,
+        monoid_identity: 0,
+        monoid_assoc_flag: 0,
+        loop_carried_dep_flags: 0,
+        unsafe_cf_flags: 0,
+        tail_bound: 32,
+        in_buf_id: 1,
+        out_buf_id: u64::MAX,
+        stream_count: 1,
+        swar_step: 1,
+        has_scalar_tail: 1,
+        vec_chunk_bytes: 32,
+        trip_min_vec: 32,
+        disjoint_flag: 1,
+        store_count: 0,
+        pre_break_count: 0,
+        record_isa_req: TV_AUTOVEC_HOST_ISA_AVX2,
+        cursor_slot: 4,
+        acc_slot: u32::MAX,
+    };
+    let mut scan2 = base_scan.clone();
+    scan2.opcode = 2;
+    scan2.stream_count = 2;
+    scan2.swar_step = 8;
+    scan2.pre_break_count = 1;
+
+    let mk_red = |lane: u64, op: u64, mon_op: u64, mon_id: u64| AutoVecTvWitness {
+        kind: 2,
+        stride: 1,
+        lane_width: lane,
+        opcode: op,
+        monoid_op: mon_op,
+        monoid_identity: mon_id,
+        monoid_assoc_flag: 1,
+        loop_carried_dep_flags: 0,
+        unsafe_cf_flags: 0,
+        tail_bound: lane,
+        in_buf_id: 1,
+        out_buf_id: u64::MAX,
+        stream_count: 1,
+        swar_step: 1,
+        has_scalar_tail: 1,
+        vec_chunk_bytes: 32,
+        trip_min_vec: 32,
+        disjoint_flag: 1,
+        store_count: 0,
+        pre_break_count: 0,
+        record_isa_req: TV_AUTOVEC_HOST_ISA_AVX2,
+        cursor_slot: 4,
+        acc_slot: 5,
+    };
+
+    let all_pos_recs = vec![
+        base_scan.clone(),
+        scan2,
+        mk_red(4, 3, 1, 0),
+        mk_red(8, 4, 2, 0),
+        mk_red(4, 5, 3, 0),
+        mk_red(4, 6, 4, u64::MAX),
+        mk_red(4, 7, 5, 0),
+    ];
+    let pos_batch = encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, &all_pos_recs);
+    assert_eq!(
+        pos_batch.witness_len,
+        (TV_AUTOVEC_HEADER_BYTES + all_pos_recs.len() * TV_AUTOVEC_RECORD_BYTES) as u64
+    );
+    let pos_rc = verify_autovec_tv_witness_eval(&prog, &pos_batch).expect("eval pos batch");
+    assert_eq!(pos_rc, 1, "all 7 positive monoid/scan records must pass with rc == 1");
+
+    // Collect cases (positive + every negative failure class including AND64 wrong identity,
+    // reduction with pre_break_count=1, acc_slot == cursor_slot, flags != 0, num_records = 0).
+    let mut parity_cases: Vec<(&'static str, Vec<u8>, u64, u64, i64)> = Vec::new();
+    parity_cases.push(("pos_all_7_records", pos_batch.bytes.clone(), pos_batch.witness_len, 0, 1));
+
+    // Flags != 0 -> -1
+    parity_cases.push(("neg_nonzero_flags", pos_batch.bytes.clone(), pos_batch.witness_len, 1, -1));
+
+    // Zero records -> -1
+    {
+        let mut m = pos_batch.bytes.clone();
+        put_u64(&mut m, 16, 0);
+        parity_cases.push(("neg_zero_records", m, pos_batch.witness_len, 0, -1));
+    }
+
+    // AND64 with wrong identity `0` instead of `u64::MAX` -> -5
+    {
+        let bad_and = encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, &[mk_red(4, 6, 4, 0)]);
+        parity_cases.push(("neg_and64_wrong_identity", bad_and.bytes, bad_and.witness_len, 0, -5));
+    }
+
+    // Reduction with acc_slot == cursor_slot -> -6
+    {
+        let mut rec = mk_red(4, 3, 1, 0);
+        rec.acc_slot = rec.cursor_slot;
+        let w = encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, &[rec]);
+        parity_cases.push(("neg_red_acc_aliases_cursor", w.bytes, w.witness_len, 0, -6));
+    }
+
+    // Reduction with pre_break_count = 1 -> -7
+    {
+        let mut rec = mk_red(4, 3, 1, 0);
+        rec.pre_break_count = 1;
+        let w = encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, &[rec]);
+        parity_cases.push(("neg_red_has_pre_break", w.bytes, w.witness_len, 0, -7));
+    }
+
+    // All 12 tamper mutations on a reduction witness
+    let red_batch = encode_autovec_tv_batch(TV_AUTOVEC_HOST_ISA_AVX2, &[mk_red(4, 3, 1, 0)]);
+    for (label, bad_bytes, bad_wlen, exp_rc) in tamper_autovec_witness(&red_batch) {
+        parity_cases.push((label, bad_bytes, bad_wlen, 0, exp_rc));
+    }
+
+    // Check every case via eval_store_world_ssa first.
+    for (label, bytes, wlen, flags, exp_rc) in &parity_cases {
+        const W_BASE: u64 = 0x10_0000;
+        const K_BASE: u64 = 0x20_0000;
+        let mut mem = BTreeMap::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            mem.insert(W_BASE + i as u64, b);
+        }
+        for i in 0..4096u64 {
+            mem.insert(K_BASE + i, 0xA5);
+        }
+        let got = eval_store_world_ssa(&prog, [W_BASE, K_BASE, *wlen, *flags], &mut mem)
+            .expect("eval parity case") as i64;
+        assert_eq!(got, *exp_rc, "eval mismatch on {label}");
+    }
+
+    // Execute all parity cases in live Bun wasm32 (`WebAssembly.validate` + execution parity).
+    let bun = find_bun_binary()
+        .expect("bun must be available via NOBLE_BUN_BIN, BUN_BIN, or PATH for wasm32 TV parity");
+    let cases_json: Vec<serde_json::Value> = parity_cases
+        .iter()
+        .map(|(label, bytes, wlen, flags, exp_rc)| {
+            // Only transmit active prefix (up to max(wlen, 1024)) to keep payload compact;
+            // remainder of the 32768-byte buffer is zeroed inside JS.
+            let active = ((*wlen as usize).max(TV_AUTOVEC_HEADER_BYTES + 8 * TV_AUTOVEC_RECORD_BYTES))
+                .min(FAST_TV_WITNESS_BYTES);
+            serde_json::json!({
+                "label": label,
+                "hex": hex_encode_bytes(&bytes[..active]),
+                "wlen": wlen.to_string(),
+                "flags": flags.to_string(),
+                "exp_rc": exp_rc.to_string(),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "wasm_hex": hex_encode_bytes(&wasm_art.wasm_bytes),
+        "cases": cases_json,
+    })
+    .to_string();
+
+    let dir = work_dir("wasm_parity");
+    let payload_path = dir.join("payload.json");
+    fs::write(&payload_path, &payload).expect("write wasm payload");
+
+    let script = r#"
+const fs = require("fs");
+const req = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const wasmHex = req.wasm_hex;
+const wasmBytes = new Uint8Array(wasmHex.length / 2);
+for (let i = 0; i < wasmBytes.length; i++) {
+  wasmBytes[i] = parseInt(wasmHex.slice(i * 2, i * 2 + 2), 16);
+}
+if (!WebAssembly.validate(wasmBytes)) {
+  throw new Error("WebAssembly.validate returned false for tv_autovec_equiv");
+}
+const mod = new WebAssembly.Module(wasmBytes);
+const inst = new WebAssembly.Instance(mod, {});
+const mem = inst.exports.memory;
+const u8 = new Uint8Array(mem.buffer);
+const fn = inst.exports.tv_autovec_equiv_check;
+if (typeof fn !== "function") {
+  throw new Error("missing exported tv_autovec_equiv_check");
+}
+let checked = 0;
+for (const c of req.cases) {
+  u8.fill(0, 0, 32768);
+  u8.fill(0xA5, 32768, 36864);
+  const h = c.hex;
+  for (let i = 0; i < h.length / 2; i++) {
+    u8[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+  }
+  const got = BigInt.asIntN(64, BigInt(fn(0n, 32768n, BigInt(c.wlen), BigInt(c.flags))));
+  const exp = BigInt(c.exp_rc);
+  if (got !== exp) {
+    throw new Error(`WASM_MISMATCH ${c.label}: got=${got} exp=${exp}`);
+  }
+  checked++;
+}
+console.log(`WASM_PARITY_OK checked=${checked} wasm_bytes=${wasmBytes.length}`);
+"#;
+
+    let out = Command::new(&bun)
+        .arg("-e")
+        .arg(script)
+        .arg(&payload_path)
+        .output()
+        .expect("run bun wasm32 parity");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!("wasm32 parity stdout: {stdout}");
+    assert!(
+        out.status.success(),
+        "bun wasm32 parity failed: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("WASM_PARITY_OK"),
+        "expected WASM_PARITY_OK, got: {stdout}"
     );
 
     let _ = fs::remove_dir_all(&dir);
