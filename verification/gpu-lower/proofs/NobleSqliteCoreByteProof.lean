@@ -1264,55 +1264,82 @@ def decodeSqlX86At (getB : Nat → Option UInt8) (pc : Nat) : Option SqlDecodedI
                   else none
             else none
 
-def sqlInsnOk (getB : Nat → Option UInt8) (totalLen : Nat) : SqlX86Class → Bool
+/-- Exact-boundary branch-target predicate: every relative branch target `tgt` must be non-negative
+and an exact member of `allPcs` (the complete list of decoded instruction-start PCs from `pc = 0`).
+Mid-instruction targets are rejected even if raw bytes at `tgt` look locally decodable! -/
+def sqlInsnBoundaryOk (allPcs : List Nat) : SqlX86Class → Bool
   | .safeAluOrSimd => true
   | .retInsn => true
-  | .relBranch tgt =>
-      if 0 ≤ tgt && tgt < (totalLen : Int) then
-        (decodeSqlX86At getB tgt.toNat).isSome
-      else false
+  | .relBranch tgt => decide (0 ≤ tgt) && allPcs.contains tgt.toNat
 
-/-- Verify `count` consecutive caller-saved-only non-privileged instructions starting at `pc`,
-checking that every relative branch lands on a valid instruction boundary inside `[0, totalLen)`. -/
-def verifySqlChunk (getB : Nat → Option UInt8) (totalLen : Nat) : Nat → Nat → Option Nat
-  | pc, 0 => some pc
-  | pc, n + 1 =>
-      match decodeSqlX86At getB pc with
-      | none => none
-      | some d =>
-          if sqlInsnOk getB totalLen d.cls then
-            verifySqlChunk getB totalLen (pc + d.len) n
-          else none
+/-- Tail-recursive exact instruction-boundary & branch-target verifier:
+walks `expectedPcs` sequentially from `pc`, eagerly asserting `pc == expectedPc` at EVERY step
+(preventing lazy thunk chains in 8 MiB `nanoda_bin`), decoding a non-privileged caller-saved-only
+instruction, and checking `sqlInsnBoundaryOk allPcs d.cls`.
+When called with `pc = 0` and `expectedPcs = allPcs`, returning `some totalLen` proves BOTH:
+1. `allPcs` is the exact, unique sequence of instruction-start PCs tiling `[0, totalLen)` from `0`, AND
+2. EVERY relative branch target in the program is an exact member of `allPcs` (zero mid-instruction jumps). -/
+def verifySqlPcsAndTargets (getB : Nat → Option UInt8) (allPcs : List Nat) :
+    Nat → List Nat → Option Nat
+  | pc, [] => some pc
+  | pc, expectedPc :: rest =>
+      if pc != expectedPc then
+        none
+      else
+        match decodeSqlX86At getB pc with
+        | none => none
+        | some d =>
+            if sqlInsnBoundaryOk allPcs d.cls then
+              verifySqlPcsAndTargets getB allPcs (pc + d.len) rest
+            else none
 
-private theorem verifySqlChunk_add (getB : Nat → Option UInt8) (totalLen pc a b mid : Nat)
-    (ha : verifySqlChunk getB totalLen pc a = some mid) :
-    verifySqlChunk getB totalLen pc (a + b) = verifySqlChunk getB totalLen mid b := by
-  induction a generalizing pc with
-  | zero =>
-      simp only [verifySqlChunk, Option.some.injEq] at ha
-      subst ha
-      simp
-  | succ k ih =>
-      have hEq : k + 1 + b = (k + b) + 1 := by omega
-      rw [hEq]
-      unfold verifySqlChunk at ha
-      rw [verifySqlChunk]
-      cases hDec : decodeSqlX86At getB pc with
-      | none => rw [hDec] at ha; cases ha
-      | some d =>
-          rw [hDec] at ha
-          cases hOk : sqlInsnOk getB totalLen d.cls
-          · simp [hOk] at ha
-          · simp only [hOk, ↓reduceIte] at ha ⊢
-            exact ih (pc + d.len) ha
+private theorem verifySqlPcsAndTargets_append (getB : Nat → Option UInt8)
+    (allPcs : List Nat) (pc mid : Nat) (chunk1 chunk2 : List Nat)
+    (h1 : verifySqlPcsAndTargets getB allPcs pc chunk1 = some mid) :
+    verifySqlPcsAndTargets getB allPcs pc (chunk1 ++ chunk2) =
+      verifySqlPcsAndTargets getB allPcs mid chunk2 := by
+  induction chunk1 generalizing pc with
+  | nil =>
+      simp only [verifySqlPcsAndTargets, Option.some.injEq] at h1
+      subst h1
+      rfl
+  | cons p rest ih =>
+      simp only [List.cons_append]
+      unfold verifySqlPcsAndTargets at h1
+      rw [verifySqlPcsAndTargets]
+      cases hNe : (pc != p)
+      · simp only [hNe, Bool.false_eq_true, ↓reduceIte] at h1 ⊢
+        cases hDec : decodeSqlX86At getB pc with
+        | none => rw [hDec] at h1; cases h1
+        | some d =>
+            rw [hDec] at h1
+            cases hOk : sqlInsnBoundaryOk allPcs d.cls
+            · simp [hOk] at h1
+            · simp only [hOk, ↓reduceIte] at h1 ⊢
+              exact ih (pc + d.len) h1
+      · simp [hNe] at h1
 
--- Factored `<= 25`-instruction decode chunks for all 4 kernels (shallow for 8 MiB `nanoda_bin`!).
+-- Exact instruction-boundary PC lists (from `pc = 0`) & factored `<= 25`-instruction proofs
+-- for all 4 native kernels (shallow for strict 8 MiB `nanoda_bin`!).
 
 -- Kernel 1 (`sql_filter_sum_avx512`, 498 bytes, 92 instructions)
-private theorem filt_dec0 : verifySqlChunk sqlFilterByte 498 0 24 = some 130 := rfl
-private theorem filt_dec1 : verifySqlChunk sqlFilterByte 498 130 24 = some 280 := rfl
-private theorem filt_dec2 : verifySqlChunk sqlFilterByte 498 280 24 = some 415 := rfl
-private theorem filt_dec3 : verifySqlChunk sqlFilterByte 498 415 20 = some 498 := rfl
+private def filtPcs0 : List Nat :=
+  [0, 2, 5, 8, 14, 17, 23, 27, 33, 39, 45, 52, 58, 64, 70, 76, 82, 88, 94, 100, 104, 110, 116, 123]
+private def filtPcs1 : List Nat :=
+  [130, 137, 144, 151, 158, 165, 172, 179, 186, 193, 199, 205, 211, 217, 223, 229, 235, 241, 248, 252, 256, 262, 268, 274]
+private def filtPcs2 : List Nat :=
+  [280, 286, 292, 298, 302, 308, 314, 321, 328, 334, 340, 344, 348, 352, 358, 365, 370, 376, 381, 387, 392, 397, 404, 409]
+private def filtPcs3 : List Nat :=
+  [415, 420, 426, 431, 436, 439, 442, 448, 451, 454, 460, 463, 469, 473, 476, 480, 484, 490, 493, 497]
+
+def sqlFilterInsnPcs : List Nat :=
+  filtPcs0 ++ filtPcs1 ++ filtPcs2 ++ filtPcs3
+
+private theorem filt_dec0 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 0 filtPcs0 = some 130 := rfl
+private theorem filt_dec1 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 130 filtPcs1 = some 280 := rfl
+private theorem filt_dec2 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 280 filtPcs2 = some 415 := rfl
+private theorem filt_dec3 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 415 filtPcs3 = some 498 := rfl
+private theorem filt_pcs_len : sqlFilterInsnPcs.length = 92 := rfl
 private theorem filt_end_ret : decodeSqlX86At sqlFilterByte 497 = some { cls := .retInsn, len := 1 } := rfl
 private theorem filt_len : sqlFilterSumAvx512Bytes.length = 498 := by
   unfold sqlFilterSumAvx512Bytes
@@ -1327,26 +1354,33 @@ private theorem filt_len : sqlFilterSumAvx512Bytes.length = 498 := by
   have h7 : sqlFilterSumAvx512Bytes_seg7.length = 50 := rfl
   rw [h0, h1, h2, h3, h4, h5, h6, h7]
 
-/-- Master byte-level decode & ABI-integrity theorem for `sql_filter_sum_avx512` (`498` bytes):
+/-- Master byte-level decode & exact-boundary ABI-integrity theorem for `sql_filter_sum_avx512` (`498` bytes):
 every single byte decodes contiguously into 92 non-privileged, caller-saved-only x86-64/AVX-512F
-instructions (zero callee-saved clobbers, zero stack writes), all jump targets land on decoded
-instruction boundaries in `[0, 498)`, and the final byte is `ret` (`0xC3`). -/
+instructions (zero callee-saved clobbers, zero stack writes) whose exact instruction-start PCs from
+`pc = 0` are `sqlFilterInsnPcs`, EVERY relative branch target is an exact member of `sqlFilterInsnPcs`
+(zero mid-instruction jumps), and the final byte is `ret` (`0xC3`). -/
 theorem sqlFilterSumAvx512_bytes_verified :
     sqlFilterSumAvx512Bytes.length = 498 ∧
-    verifySqlChunk (fun i => sqlFilterSumAvx512Bytes[i]?) 498 0 92 = some 498 ∧
+    sqlFilterInsnPcs.length = 92 ∧
+    verifySqlPcsAndTargets (fun i => sqlFilterSumAvx512Bytes[i]?) sqlFilterInsnPcs 0 sqlFilterInsnPcs = some 498 ∧
     decodeSqlX86At (fun i => sqlFilterSumAvx512Bytes[i]?) 497 = some { cls := .retInsn, len := 1 } := by
   have hFun : (fun i => sqlFilterSumAvx512Bytes[i]?) = sqlFilterByte := funext sqlFilterByte_eq
   rw [hFun]
-  refine ⟨filt_len, ?_, filt_end_ret⟩
-  have c01 : verifySqlChunk sqlFilterByte 498 0 48 = some 280 := by
-    rw [show (48 : Nat) = 24 + 24 by rfl, verifySqlChunk_add _ _ _ _ _ _ filt_dec0]; exact filt_dec1
-  have c02 : verifySqlChunk sqlFilterByte 498 0 72 = some 415 := by
-    rw [show (72 : Nat) = 48 + 24 by rfl, verifySqlChunk_add _ _ _ _ _ _ c01]; exact filt_dec2
-  rw [show (92 : Nat) = 72 + 20 by rfl, verifySqlChunk_add _ _ _ _ _ _ c02]
-  exact filt_dec3
+  refine ⟨filt_len, filt_pcs_len, ?_, filt_end_ret⟩
+  have c01 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 0 (filtPcs0 ++ filtPcs1) = some 280 := by
+    rw [verifySqlPcsAndTargets_append _ _ _ _ _ _ filt_dec0]; exact filt_dec1
+  have c02 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 0 ((filtPcs0 ++ filtPcs1) ++ filtPcs2) = some 415 := by
+    rw [verifySqlPcsAndTargets_append _ _ _ _ _ _ c01]; exact filt_dec2
+  have c03 : verifySqlPcsAndTargets sqlFilterByte sqlFilterInsnPcs 0 (((filtPcs0 ++ filtPcs1) ++ filtPcs2) ++ filtPcs3) = some 498 := by
+    rw [verifySqlPcsAndTargets_append _ _ _ _ _ _ c02]; exact filt_dec3
+  exact c03
 
 -- Kernel 2 (`sql_btree_bsearch_x86`, 86 bytes, 25 instructions)
-private theorem btree_dec0 : verifySqlChunk sqlBtreeByte 86 0 25 = some 86 := rfl
+def sqlBtreeInsnPcs : List Nat :=
+  [0, 2, 5, 8, 14, 17, 20, 24, 27, 31, 35, 38, 42, 46, 49, 55, 58, 64, 68, 71, 74, 77, 81, 82, 85]
+
+private theorem btree_dec0 : verifySqlPcsAndTargets sqlBtreeByte sqlBtreeInsnPcs 0 sqlBtreeInsnPcs = some 86 := rfl
+private theorem btree_pcs_len : sqlBtreeInsnPcs.length = 25 := rfl
 private theorem btree_end_ret : decodeSqlX86At sqlBtreeByte 85 = some { cls := .retInsn, len := 1 } := rfl
 private theorem btree_len : sqlBtreeBsearchX86Bytes.length = 86 := by
   unfold sqlBtreeBsearchX86Bytes
@@ -1355,18 +1389,28 @@ private theorem btree_len : sqlBtreeBsearchX86Bytes.length = 86 := by
   have h1 : sqlBtreeBsearchX86Bytes_seg1.length = 22 := rfl
   rw [h0, h1]
 
-/-- Master byte-level decode & ABI-integrity theorem for `sql_btree_bsearch_x86` (`86` bytes). -/
+/-- Master byte-level decode & exact-boundary ABI-integrity theorem for `sql_btree_bsearch_x86` (`86` bytes). -/
 theorem sqlBtreeBsearchX86_bytes_verified :
     sqlBtreeBsearchX86Bytes.length = 86 ∧
-    verifySqlChunk (fun i => sqlBtreeBsearchX86Bytes[i]?) 86 0 25 = some 86 ∧
+    sqlBtreeInsnPcs.length = 25 ∧
+    verifySqlPcsAndTargets (fun i => sqlBtreeBsearchX86Bytes[i]?) sqlBtreeInsnPcs 0 sqlBtreeInsnPcs = some 86 ∧
     decodeSqlX86At (fun i => sqlBtreeBsearchX86Bytes[i]?) 85 = some { cls := .retInsn, len := 1 } := by
   have hFun : (fun i => sqlBtreeBsearchX86Bytes[i]?) = sqlBtreeByte := funext sqlBtreeByte_eq
   rw [hFun]
-  exact ⟨btree_len, btree_dec0, btree_end_ret⟩
+  exact ⟨btree_len, btree_pcs_len, btree_dec0, btree_end_ret⟩
 
 -- Kernel 3 (`sql_varint_batch_x86`, 163 bytes, 37 instructions)
-private theorem varint_dec0 : verifySqlChunk sqlVarintByte 163 0 24 = some 111 := rfl
-private theorem varint_dec1 : verifySqlChunk sqlVarintByte 163 111 13 = some 163 := rfl
+private def varintPcs0 : List Nat :=
+  [0, 2, 5, 8, 14, 17, 23, 28, 35, 41, 45, 49, 53, 58, 62, 66, 72, 75, 81, 86, 90, 94, 101, 107]
+private def varintPcs1 : List Nat :=
+  [111, 114, 118, 124, 127, 133, 138, 142, 146, 149, 153, 157, 162]
+
+def sqlVarintInsnPcs : List Nat :=
+  varintPcs0 ++ varintPcs1
+
+private theorem varint_dec0 : verifySqlPcsAndTargets sqlVarintByte sqlVarintInsnPcs 0 varintPcs0 = some 111 := rfl
+private theorem varint_dec1 : verifySqlPcsAndTargets sqlVarintByte sqlVarintInsnPcs 111 varintPcs1 = some 163 := rfl
+private theorem varint_pcs_len : sqlVarintInsnPcs.length = 37 := rfl
 private theorem varint_end_ret : decodeSqlX86At sqlVarintByte 162 = some { cls := .retInsn, len := 1 } := rfl
 private theorem varint_len : sqlVarintBatchX86Bytes.length = 163 := by
   unfold sqlVarintBatchX86Bytes
@@ -1376,20 +1420,31 @@ private theorem varint_len : sqlVarintBatchX86Bytes.length = 163 := by
   have h2 : sqlVarintBatchX86Bytes_seg2.length = 35 := rfl
   rw [h0, h1, h2]
 
-/-- Master byte-level decode & ABI-integrity theorem for `sql_varint_batch_x86` (`163` bytes). -/
+/-- Master byte-level decode & exact-boundary ABI-integrity theorem for `sql_varint_batch_x86` (`163` bytes). -/
 theorem sqlVarintBatchX86_bytes_verified :
     sqlVarintBatchX86Bytes.length = 163 ∧
-    verifySqlChunk (fun i => sqlVarintBatchX86Bytes[i]?) 163 0 37 = some 163 ∧
+    sqlVarintInsnPcs.length = 37 ∧
+    verifySqlPcsAndTargets (fun i => sqlVarintBatchX86Bytes[i]?) sqlVarintInsnPcs 0 sqlVarintInsnPcs = some 163 ∧
     decodeSqlX86At (fun i => sqlVarintBatchX86Bytes[i]?) 162 = some { cls := .retInsn, len := 1 } := by
   have hFun : (fun i => sqlVarintBatchX86Bytes[i]?) = sqlVarintByte := funext sqlVarintByte_eq
   rw [hFun]
-  refine ⟨varint_len, ?_, varint_end_ret⟩
-  rw [show (37 : Nat) = 24 + 13 by rfl, verifySqlChunk_add _ _ _ _ _ _ varint_dec0]
-  exact varint_dec1
+  refine ⟨varint_len, varint_pcs_len, ?_, varint_end_ret⟩
+  have c01 : verifySqlPcsAndTargets sqlVarintByte sqlVarintInsnPcs 0 (varintPcs0 ++ varintPcs1) = some 163 := by
+    rw [verifySqlPcsAndTargets_append _ _ _ _ _ _ varint_dec0]; exact varint_dec1
+  exact c01
 
 -- Kernel 4 (`sql_wal_checksum_x86`, 150 bytes, 44 instructions)
-private theorem wal_dec0 : verifySqlChunk sqlWalByte 150 0 24 = some 77 := rfl
-private theorem wal_dec1 : verifySqlChunk sqlWalByte 150 77 20 = some 150 := rfl
+private def walPcs0 : List Nat :=
+  [0, 2, 4, 8, 14, 16, 20, 23, 25, 29, 32, 36, 39, 41, 45, 48, 52, 55, 57, 61, 64, 68, 71, 73]
+private def walPcs1 : List Nat :=
+  [77, 81, 85, 89, 95, 98, 104, 106, 110, 113, 115, 119, 123, 127, 133, 136, 140, 142, 146, 149]
+
+def sqlWalInsnPcs : List Nat :=
+  walPcs0 ++ walPcs1
+
+private theorem wal_dec0 : verifySqlPcsAndTargets sqlWalByte sqlWalInsnPcs 0 walPcs0 = some 77 := rfl
+private theorem wal_dec1 : verifySqlPcsAndTargets sqlWalByte sqlWalInsnPcs 77 walPcs1 = some 150 := rfl
+private theorem wal_pcs_len : sqlWalInsnPcs.length = 44 := rfl
 private theorem wal_end_ret : decodeSqlX86At sqlWalByte 149 = some { cls := .retInsn, len := 1 } := rfl
 private theorem wal_len : sqlWalChecksumX86Bytes.length = 150 := by
   unfold sqlWalChecksumX86Bytes
@@ -1399,16 +1454,18 @@ private theorem wal_len : sqlWalChecksumX86Bytes.length = 150 := by
   have h2 : sqlWalChecksumX86Bytes_seg2.length = 22 := rfl
   rw [h0, h1, h2]
 
-/-- Master byte-level decode & ABI-integrity theorem for `sql_wal_checksum_x86` (`150` bytes). -/
+/-- Master byte-level decode & exact-boundary ABI-integrity theorem for `sql_wal_checksum_x86` (`150` bytes). -/
 theorem sqlWalChecksumX86_bytes_verified :
     sqlWalChecksumX86Bytes.length = 150 ∧
-    verifySqlChunk (fun i => sqlWalChecksumX86Bytes[i]?) 150 0 44 = some 150 ∧
+    sqlWalInsnPcs.length = 44 ∧
+    verifySqlPcsAndTargets (fun i => sqlWalChecksumX86Bytes[i]?) sqlWalInsnPcs 0 sqlWalInsnPcs = some 150 ∧
     decodeSqlX86At (fun i => sqlWalChecksumX86Bytes[i]?) 149 = some { cls := .retInsn, len := 1 } := by
   have hFun : (fun i => sqlWalChecksumX86Bytes[i]?) = sqlWalByte := funext sqlWalByte_eq
   rw [hFun]
-  refine ⟨wal_len, ?_, wal_end_ret⟩
-  rw [show (44 : Nat) = 24 + 20 by rfl, verifySqlChunk_add _ _ _ _ _ _ wal_dec0]
-  exact wal_dec1
+  refine ⟨wal_len, wal_pcs_len, ?_, wal_end_ret⟩
+  have c01 : verifySqlPcsAndTargets sqlWalByte sqlWalInsnPcs 0 (walPcs0 ++ walPcs1) = some 150 := by
+    rw [verifySqlPcsAndTargets_append _ _ _ _ _ _ wal_dec0]; exact wal_dec1
+  exact c01
 
 /-- Concrete tampered-bytecode refutations: injecting `syscall` (`0x0F 0x05`), `hlt` (`0xF4`),
 a callee-saved `%rbx` write (`xor ebx, ebx` = `0x31 0xDB`), or a stack-pointer `%rsp` write
@@ -1419,5 +1476,62 @@ theorem neg_sql_tampered_opcodes_rejected :
     decodeSqlX86At (fun i => ([0x31, 0xDB] : List UInt8)[i]?) 0 = none ∧
     decodeSqlX86At (fun i => ([0x48, 0x83, 0xEC, 0x08] : List UInt8)[i]?) 0 = none :=
   ⟨rfl, rfl, rfl, rfl⟩
+
+private def badMidJumpProg : List UInt8 :=
+  [0xE9, 0x01, 0x00, 0x00, 0x00, 0xB8, 0xC3, 0x00, 0x00, 0x00]
+
+private theorem badMidJump_dec0 :
+    decodeSqlX86At (fun i => badMidJumpProg[i]?) 0 = some { cls := .relBranch 6, len := 5 } := by
+  simp [decodeSqlX86At, badMidJumpProg, sqlReadLe32, sqlSignExt32]
+private theorem badMidJump_dec5 :
+    decodeSqlX86At (fun i => badMidJumpProg[i]?) 5 = some { cls := .safeAluOrSimd, len := 5 } := rfl
+private theorem badMidJump_dec10 :
+    decodeSqlX86At (fun i => badMidJumpProg[i]?) 10 = none := rfl
+
+/-- Universal mid-instruction jump-target negative control:
+`jmp +1; mov eax, 0x000000C3` (`E9 01 00 00 00  B8 C3 00 00 00`) jumps to `pc = 6`, whose raw
+byte `0xC3` (`ret`) decodes locally via `decodeSqlX86At`, YET for EVERY candidate PC list `pcs`,
+`verifySqlPcsAndTargets` rejects it fail-closed (`≠ some 10`) because the only valid instruction
+boundaries from `pc = 0` are `[0, 5]` and `6 ∉ [0, 5]`! -/
+theorem neg_sql_mid_insn_branch_target_rejected :
+    (decodeSqlX86At (fun i => badMidJumpProg[i]?) 6).isSome = true ∧
+    verifySqlPcsAndTargets (fun i => badMidJumpProg[i]?) [0, 5] 0 [0, 5] = none ∧
+    (∀ pcs : List Nat, verifySqlPcsAndTargets (fun i => badMidJumpProg[i]?) pcs 0 pcs ≠ some 10) := by
+  refine ⟨rfl, rfl, ?_⟩
+  intro pcs hOk
+  cases pcs with
+  | nil => simp [verifySqlPcsAndTargets] at hOk
+  | cons p0 rest0 =>
+      unfold verifySqlPcsAndTargets at hOk
+      by_cases hp0 : p0 = 0
+      · subst hp0
+        simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, badMidJump_dec0] at hOk
+        cases hOk0 : sqlInsnBoundaryOk (0 :: rest0) (.relBranch 6)
+        · simp [hOk0] at hOk
+        · simp only [hOk0, ↓reduceIte, Nat.zero_add] at hOk
+          cases rest0 with
+          | nil => simp [verifySqlPcsAndTargets] at hOk
+          | cons p1 rest1 =>
+              unfold verifySqlPcsAndTargets at hOk
+              by_cases hp1 : p1 = 5
+              · subst hp1
+                simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, badMidJump_dec5, sqlInsnBoundaryOk] at hOk
+                cases rest1 with
+                | nil => simp [sqlInsnBoundaryOk] at hOk0
+                | cons p2 rest2 =>
+                    unfold verifySqlPcsAndTargets at hOk
+                    by_cases hp2 : p2 = 10
+                    · subst hp2
+                      simp only [show (5 + 5 : Nat) = 10 by rfl, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, badMidJump_dec10] at hOk
+                      cases hOk
+                    · have hNe2 : (10 != p2) = true := bne_iff_ne.mpr (Ne.symm hp2)
+                      simp only [show (5 + 5 : Nat) = 10 by rfl, hNe2, ↓reduceIte] at hOk
+                      cases hOk
+              · have hNe1 : (5 != p1) = true := bne_iff_ne.mpr (Ne.symm hp1)
+                simp only [hNe1, ↓reduceIte] at hOk
+                cases hOk
+      · have hNe0 : (0 != p0) = true := bne_iff_ne.mpr (Ne.symm hp0)
+        simp only [hNe0, ↓reduceIte] at hOk
+        cases hOk
 
 end NobleSqliteCoreByteProof
