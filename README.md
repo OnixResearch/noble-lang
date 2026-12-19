@@ -193,7 +193,7 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 | Check | Result | Reproduce |
 |---|---|---|
 | Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; 699/699 pinned obligations, 654 `spec_fns`, 394 `pub const`s | `cargo xtask verify-verus` |
-| Lean 4.35 proofs | 243 `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
+| Lean 4.35 proofs | 244 `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 16/16 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |

@@ -3593,6 +3593,39 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-self-tv-checkers-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-self-tv-checkers-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSelfTvCheckersByteProof";
+        receiptName = "lean-tk-self-tv-checkers-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_SELF_TV_CHECKERS_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NobleSelfTvCheckersByteProof";
+            minDecls = 3500;
+            theorems = [
+              "NobleSelfTvCheckersByteProof.tv_cfg_regalloc_accept_preserves_semantics"
+              "NobleSelfTvCheckersByteProof.tv_cfg_parcopy_noninterference_sound"
+              "NobleSelfTvCheckersByteProof.neg_tv_cfg_parcopy_interference_refuted"
+              "NobleSelfTvCheckersByteProof.tv_cfg_regalloc_negative_controls"
+              "NobleSelfTvCheckersByteProof.tv_peephole_equiv_sound"
+              "NobleSelfTvCheckersByteProof.tv_autovec_byte_scan_chunked_equiv"
+              "NobleSelfTvCheckersByteProof.tv_autovec_monoid_reduce_chunked_equiv"
+              "NobleSelfTvCheckersByteProof.tv_autovec_equiv_accept_sound"
+              "NobleSelfTvCheckersByteProof.pos_tv_autovec_scan_valid"
+              "NobleSelfTvCheckersByteProof.pos_tv_autovec_reduce_valid"
+              "NobleSelfTvCheckersByteProof.neg_tv_autovec_bad_stride"
+              "NobleSelfTvCheckersByteProof.neg_tv_autovec_loop_carried_dep"
+              "NobleSelfTvCheckersByteProof.neg_tv_autovec_missing_scalar_tail"
+              "NobleSelfTvCheckersByteProof.tvAutovecEquivX86Bytes_length"
+              "NobleSelfTvCheckersByteProof.tvAutovecEquiv_bytes_decode_exact"
+              "NobleSelfTvCheckersByteProof.tvSiblingCheckers_abi_frame_balanced"
+              "NobleSelfTvCheckersByteProof.neg_tv_autovec_tampered_syscall_rejected"
+              "NobleSelfTvCheckersByteProof.neg_tv_autovec_tampered_hlt_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3700,6 +3733,7 @@ ${verifyModuleCalls}
           lean-tk-levenshtein-superopt-byte-proof
           lean-tk-literal-find-avx512-byte-proof
           lean-tk-self-fixedpoint-pcc-proof
+          lean-tk-self-tv-checkers-byte-proof
           ;
       };
 

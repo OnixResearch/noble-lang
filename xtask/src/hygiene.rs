@@ -229,6 +229,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleLevenshteinSuperoptByteProof.lean",
     "verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean",
     "verification/gpu-lower/proofs/NobleSelfFixedpointPccProof.lean",
+    "verification/gpu-lower/proofs/NobleSelfTvCheckersByteProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
