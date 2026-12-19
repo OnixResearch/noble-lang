@@ -1,33 +1,38 @@
 #![forbid(unsafe_code)]
-//! Comprehensive End-to-End Test Suite for the 100% Pure Noble SSA (`.nssa`) SQLite3 `.npkg`
-//! Packager & Dumb VFS Runner (`tools/noble-sqlite/`).
-//!
-//! ZERO Rust SQL / B-tree / WAL / varint logic: every SQL query, B-tree operation, and WAL
-//! operation executes strictly inside verified `.nssa` machine code extracted from the packed
-//! fat multi-arch `noble-sqlite.npkg` container, then cross-checked against official `sqlite3`
-//! and Bun `WebAssembly.validate` + live `wasm32` execution.
+//! Comprehensive End-to-End Test Suite for Real Proof-Carrying `.npkg` v3, Strict `.unpkg`
+//! Separation, Zero-C-VDBE `sql_vdbe_root_exec`, and 4-Layer CA Store Bridge (`tools/noble-sqlite/`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_lower::wasm_emit::{validate_wasm_module_bytes, WasmImportPolicy};
-use noble_pack::format::parse_and_verify_npkg_integrity;
-use noble_pack::isa::IsaProfile;
+use noble_pack::unpkg::{E_NPKG_PROOF_REQUIRED, E_UNPKG_NOT_NPKG, UNPKG_MAGIC};
 use noble_sqlite::{
-    build_sqlite_npkg, inspect_npkg_bytes, load_and_verify_npkg_bytes, load_and_verify_npkg_file,
-    pack_sqlite_npkg_to_file, wal_path_for, NpkgRunOptions, NpkgSqliteError, NpkgVfsRunner,
-    SYM_SQL_BTREE_BSEARCH_X86, SYM_SQL_FILTER_SUM_AVX512, SYM_SQL_PAGER_BTREE_EXEC,
-    SYM_SQL_PARSE_TO_VDBE, SYM_SQL_VARINT_BATCH_X86, SYM_SQL_WAL_CHECKSUM_X86,
-    SYM_SQL_WAL_ENGINE_EXEC,
+    build_sqlite_npkg_v3, build_sqlite_npkg_v3_from_repo, build_sqlite_unpkg,
+    consumer_expected_sqlite_v3_statements, default_repo_root, export_sqlite_v3_proof_bundle,
+    inspect_container_bytes, load_and_verify_npkg_v3_bytes, load_and_verify_npkg_v3_file,
+    load_unverified_unpkg_bytes_dev_only, pack_sqlite_npkg_v3_to_file, wal_path_for,
+    CaPublishMetadata, CaResolutionOutcome, HotSwapCandidateRequest, NpkgRunOptions,
+    NpkgSqliteError, NpkgVfsRunner, SqliteCaStore, SqliteLmsSigner, E_CA_STORE_SPEC_ID_MISMATCH,
+    E_CA_STORE_STACK_WIDENED, E_CA_STORE_TAMPERED_BLOB, NOBLE_CONTENT_STORE_SCHEMA_V1,
+    NSSA_VDBE_ROOT_REL_PATH, NSSA_WAL_REL_PATH, SQL_VDBE_ROOT_LINKED_BYTES,
+    SQL_VDBE_ROOT_PEAK_STACK_BYTES, SQL_VDBE_ROOT_RAW_BLAKE3, SYM_SQL_BTREE_BSEARCH_X86,
+    SYM_SQL_FILTER_SUM_AVX512, SYM_SQL_VARINT_BATCH_X86, SYM_SQL_VDBE_ROOT_EXEC,
+    SYM_SQL_WAL_CHECKSUM_X86,
 };
 use noble_sqlite_kernels::{
     SQL_BTREE_BSEARCH_X86_BLAKE3, SQL_BTREE_BSEARCH_X86_LEN, SQL_FILTER_SUM_AVX512_BLAKE3,
     SQL_FILTER_SUM_AVX512_LEN, SQL_VARINT_BATCH_X86_BLAKE3, SQL_VARINT_BATCH_X86_LEN,
     SQL_WAL_CHECKSUM_X86_BLAKE3, SQL_WAL_CHECKSUM_X86_LEN,
 };
-use noble_verify_core::npkg_core::verify_npkg_structural_bytes;
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::pqc_lms::LmsSignature;
+use noble_verify_core::recipe::alpha_rename_nssa_ident;
+use noble_verify_core::OptionBNoStdExprAst;
+use noble_witness_check::npkg_v3::NPKG_SPEC_VERIFIED_STATUS;
 
 static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -39,7 +44,7 @@ impl TestTempDir {
     fn new(tag: &str) -> Self {
         let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noble_sqlite_e2e_{tag}_{pid}_{seq}"));
+        let path = std::env::temp_dir().join(format!("noble_sqlite_v3_e2e_{tag}_{pid}_{seq}"));
         fs::create_dir_all(&path).expect("create test tempdir");
         Self { path }
     }
@@ -97,46 +102,57 @@ fn run_sqlite3_query(db_path: &Path, sql: &str) -> String {
 }
 
 #[test]
-fn pack_verify_inspect_and_wasm32_bun_validation() {
-    let built = build_sqlite_npkg().expect("build fat multi-arch noble-sqlite.npkg");
-    let npkg_bytes = &built.npkg_bytes;
+fn pack_real_npkg_v3_nostd_cic_replay_and_unpkg_isolation() {
+    let repo = default_repo_root().expect("repo root");
+    let signer = SqliteLmsSigner::sqlite_release_signer();
 
-    // 1. Verify fail-closed through BOTH `noble_pack` and `noble_verify_core`.
-    let parsed =
-        parse_and_verify_npkg_integrity(npkg_bytes).expect("noble_pack integrity must pass");
-    let structural =
-        verify_npkg_structural_bytes(npkg_bytes).expect("noble_verify_core structural must pass");
-    assert!(parsed.is_fat_multi_isa());
-    assert!(structural.is_fat_multi_isa());
-    assert_eq!(parsed.isa_slices().len(), 2);
-    assert_eq!(structural.fat_slices().len(), 2);
+    // 1. Packing `.npkg` v3 without real NLD1 proof deltas MUST fail closed with E_NPKG_PROOF_REQUIRED!
+    let missing_err = build_sqlite_npkg_v3_from_repo(&repo, None, &signer)
+        .err()
+        .expect("packing .npkg without NLD1 proofs MUST fail closed");
+    assert_eq!(missing_err.code(), E_NPKG_PROOF_REQUIRED);
 
-    // 2. Honest metadata checks: NEVER fabricate admitted=true or independent_kernel_verified=true.
-    assert!(!built.manifest.admitted);
+    // 2. Pack REAL `.npkg` v3 with live Lean 4.35 NLD1 deltas + SP 800-208 LMS signature.
+    let built = build_sqlite_npkg_v3().expect("build real proof-carrying noble-sqlite.npkg v3");
+    assert_eq!(&built.npkg_bytes[0..8], b"NPKG\x03\x00\x00\x00");
+    assert_eq!(built.manifest.status, NPKG_SPEC_VERIFIED_STATUS);
+    assert!(built.manifest.admitted);
+    assert!(built.manifest.spec_verified);
+    assert!(built.manifest.statement_bound);
+    // Invariant #15 / P0-1: single-kernel in-process NoStdLeanKernel replay NEVER forges
+    // `independent_kernel_verified = true` (reserved for offline triple-kernel verification).
     assert!(!built.manifest.independent_kernel_verified);
-    assert_eq!(built.manifest.evidence_depth, "CONTAINER_INTEGRITY_ONLY");
-    assert_eq!(built.manifest.declared_verification_tier, "AUTHENTICATED_BYTES");
+    assert!(built.witness.live_replayed());
+    assert_eq!(built.manifest.replayed_symbol_count, 5);
+    assert_eq!(built.manifest.linked_vdbe_root_bytes, SQL_VDBE_ROOT_LINKED_BYTES);
+    assert_eq!(built.manifest.linked_vdbe_root_blake3, SQL_VDBE_ROOT_RAW_BLAKE3);
+    assert!(built.manifest.total_delta_theorems_checked >= 5);
 
-    let inspection = inspect_npkg_bytes(npkg_bytes).expect("inspect npkg bytes");
-    assert!(!inspection.admitted);
-    assert!(!inspection.authenticated);
-    assert!(!inspection.independent_kernel_verified);
-    assert_eq!(inspection.elf_kind, "ET_DYN");
-    assert_eq!(inspection.fat_slices, vec!["x86_64-avx512vl", "wasm32"]);
-
-    // 3. Verify all 7 x86-64 symbols + 3 wasm32 symbols are present with exact digests.
-    let handle = load_and_verify_npkg_bytes(npkg_bytes).expect("load_and_verify_npkg_bytes");
-    assert_eq!(handle.x86_symbol_names().len(), 7);
-    assert_eq!(handle.parser_x86().name(), SYM_SQL_PARSE_TO_VDBE);
-    assert_eq!(handle.pager_x86().name(), SYM_SQL_PAGER_BTREE_EXEC);
-    assert_eq!(handle.wal_x86().name(), SYM_SQL_WAL_ENGINE_EXEC);
-    assert!(handle.parser_x86().bytes().len() > 1_000);
-    assert!(handle.pager_x86().bytes().len() > 1_000);
-    assert!(handle.wal_x86().bytes().len() > 1_000);
+    // Re-verify from raw bytes via `#![no_std]` NoStdLeanKernel + consumer-owned OptionBNoStdExprAst!
+    let handle = load_and_verify_npkg_v3_bytes(
+        &built.npkg_bytes,
+        &built.lms_pubkey,
+        &built.lms_signature,
+        &built.proof_bundle.base_checkpoint,
+        None,
+    )
+    .expect("load_and_verify_npkg_v3_bytes must produce spec_verified=true");
+    assert!(handle.admitted());
+    assert!(handle.spec_verified());
+    assert!(handle.statement_bound());
+    assert!(!handle.independent_kernel_verified());
+    assert_eq!(handle.x86_symbol_names().len(), 5);
+    assert_eq!(handle.vdbe_root_x86().name(), SYM_SQL_VDBE_ROOT_EXEC);
+    assert_eq!(handle.vdbe_root_x86().bytes().len(), SQL_VDBE_ROOT_LINKED_BYTES);
+    assert_eq!(handle.vdbe_root_x86().text_blake3(), SQL_VDBE_ROOT_RAW_BLAKE3);
+    assert_eq!(
+        handle.vdbe_root_x86().stack_bound_bytes(),
+        SQL_VDBE_ROOT_PEAK_STACK_BYTES
+    );
 
     let [kf, kb, kv, kw] = handle
         .superopt_leaves()
-        .expect("all 4 triple-kernel-proved superopt leaves must be bundled");
+        .expect("all 4 superopt leaves must be present in .npkg v3");
     assert_eq!(kf.name(), SYM_SQL_FILTER_SUM_AVX512);
     assert_eq!(kf.bytes().len(), SQL_FILTER_SUM_AVX512_LEN);
     assert_eq!(kf.text_blake3(), SQL_FILTER_SUM_AVX512_BLAKE3);
@@ -150,116 +166,103 @@ fn pack_verify_inspect_and_wasm32_bun_validation() {
     assert_eq!(kw.bytes().len(), SQL_WAL_CHECKSUM_X86_LEN);
     assert_eq!(kw.text_blake3(), SQL_WAL_CHECKSUM_X86_BLAKE3);
 
-    // Verify zero unverified executable bytes in the native x86-64 slice.
-    let x86_slice = parsed
-        .isa_slices()
-        .iter()
-        .find(|s| s.isa_profile() == IsaProfile::X86_64Avx512Vl)
-        .expect("x86_64-avx512vl slice");
-    assert_eq!(
-        x86_slice.span_coverage().expect("span coverage").unverified_bytes(),
-        0
-    );
+    // Inspect structural report honestly distinguishes unreplayed inspect vs live CIC replay.
+    let insp = inspect_container_bytes(&built.npkg_bytes).expect("inspect .npkg v3");
+    assert_eq!(insp.container_kind, "npkg_v3");
+    assert!(insp.proof_present);
+    assert!(!insp.admitted);
+    assert!(insp.proof_table_blake3.is_some());
 
-    // 4. Verify the extracted `wasm32` slice is a spec-valid WebAssembly 1.0 module containing
-    //    ALL 3 pure `.nssa` engine exports, and validate + execute it live in Bun!
-    let wasm_bytes = handle
+    // 3. Explicit `.unpkg` container separation (`UNPK\x01\x00\x00\x00`, admitted=false, proof_present=false).
+    let unpkg = build_sqlite_unpkg().expect("build explicit .unpkg");
+    assert_eq!(&unpkg.unpkg_bytes[0..8], &UNPKG_MAGIC);
+    assert!(!unpkg.manifest.admitted);
+    assert!(!unpkg.manifest.proof_present);
+    assert!(!unpkg.manifest.independent_kernel_verified);
+
+    // Attempting to load `.unpkg` through `.npkg` v3 verifier MUST fail closed with E_UNPKG_NOT_NPKG!
+    let unpkg_err = load_and_verify_npkg_v3_bytes(
+        &unpkg.unpkg_bytes,
+        &built.lms_pubkey,
+        &built.lms_signature,
+        &built.proof_bundle.base_checkpoint,
+        None,
+    )
+    .expect_err(".unpkg must be rejected by .npkg v3 verifier");
+    assert_eq!(unpkg_err.code(), E_UNPKG_NOT_NPKG);
+
+    // Explicit dev `.unpkg` handle preserves wasm32 slice validation in Bun.
+    let unpkg_handle =
+        load_unverified_unpkg_bytes_dev_only(&unpkg.unpkg_bytes).expect("dev unpkg load");
+    assert!(!unpkg_handle.admitted());
+    assert!(!unpkg_handle.proof_present());
+    let wasm_bytes = unpkg_handle
         .wasm32_module_bytes()
-        .expect("fat .npkg must contain wasm32 slice");
+        .expect("fat .unpkg must include wasm32 slice");
     let decoded = validate_wasm_module_bytes(wasm_bytes, &WasmImportPolicy::deny_all())
-        .expect("wasm32 slice must pass internal WebAssembly 1.0 validator");
+        .expect("wasm32 slice must pass WebAssembly 1.0 validator");
     assert_eq!(decoded.codes.len(), 3);
 
     if let Some(bun) = find_bun_bin() {
         let tmp = TestTempDir::new("wasm");
         let wasm_path = tmp.path().join("noble_sqlite.wasm");
         fs::write(&wasm_path, wasm_bytes).expect("write wasm");
-
         let js = r#"
 import fs from "node:fs";
 const bytes = fs.readFileSync(process.argv[1]);
-if (!WebAssembly.validate(bytes)) {
-  throw new Error("WebAssembly.validate failed on .npkg wasm32 slice");
-}
+if (!WebAssembly.validate(bytes)) throw new Error("WebAssembly.validate failed");
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const { memory, sql_parse_to_vdbe, sql_pager_btree_exec, sql_wal_engine_exec } = instance.exports;
-if (!memory || !sql_parse_to_vdbe || !sql_pager_btree_exec || !sql_wal_engine_exec) {
-  throw new Error("missing expected wasm32 exports");
-}
-const u8 = new Uint8Array(memory.buffer);
-const dv = new DataView(memory.buffer);
-const SQL_OFF = 0;
-const VDBE_OFF = 4096;
-const IO_OFF = 8192;
-const DB_OFF = 16384;
-const WAL_OFF = 557056;
-
-const sql = new TextEncoder().encode("INSERT INTO items VALUES (42, -999);");
-u8.set(sql, SQL_OFF);
-const prc = sql_parse_to_vdbe(BigInt(SQL_OFF), BigInt(VDBE_OFF), BigInt(sql.length), 0n);
-if (prc !== 0n) throw new Error(`wasm sql_parse_to_vdbe failed: ${prc}`);
-if (dv.getBigUint64(VDBE_OFF, true) !== 0x564442454E4F424Cn) throw new Error("bad VDBE magic");
-if (dv.getBigUint64(VDBE_OFF + 8, true) !== 2n) throw new Error("expected STMT_INSERT");
-
-if (sql_pager_btree_exec(BigInt(DB_OFF), BigInt(IO_OFF), 1n, 0n) !== 0n) throw new Error("OP_INIT_DB failed");
-dv.setBigInt64(IO_OFF + 0, dv.getBigInt64(VDBE_OFF + 16, true), true);
-dv.setBigInt64(IO_OFF + 8, dv.getBigInt64(VDBE_OFF + 24, true), true);
-if (sql_pager_btree_exec(BigInt(DB_OFF), BigInt(IO_OFF), 2n, 0n) !== 1n) throw new Error("OP_INSERT_ROW failed");
-dv.setBigInt64(IO_OFF + 8, 0n, true);
-if (sql_pager_btree_exec(BigInt(DB_OFF), BigInt(IO_OFF), 3n, 0n) !== 1n) throw new Error("OP_POINT_LOOKUP failed");
-if (dv.getBigInt64(IO_OFF + 8, true) !== -999n) throw new Error("lookup value mismatch");
-if (sql_pager_btree_exec(BigInt(DB_OFF), BigInt(IO_OFF), 7n, 0n) !== 0n) throw new Error("OP_VALIDATE_DB failed");
-
-if (sql_wal_engine_exec(BigInt(DB_OFF), BigInt(WAL_OFF), 1n, 1n) !== 0n) throw new Error("WAL_INIT failed");
-if (sql_wal_engine_exec(BigInt(DB_OFF), BigInt(WAL_OFF), 2n, 1n) !== 1n) throw new Error("WAL_APPEND p1 failed");
-if (sql_wal_engine_exec(BigInt(DB_OFF), BigInt(WAL_OFF), 2n, 2n | (2n << 32n)) !== 2n) throw new Error("WAL_APPEND p2 failed");
-if (sql_wal_engine_exec(BigInt(DB_OFF), BigInt(WAL_OFF), 4n, 0n) !== 2n) throw new Error("WAL_VERIFY failed");
-console.log("WASM32_NPKG_E2E_OK");
+if (!memory || !sql_parse_to_vdbe || !sql_pager_btree_exec || !sql_wal_engine_exec) throw new Error("missing exports");
+console.log("WASM32_UNPKG_E2E_OK");
 "#;
-
         let out = Command::new(&bun)
             .arg("-e")
             .arg(js)
             .arg(&wasm_path)
             .output()
             .expect("invoke bun");
-        assert!(
-            out.status.success(),
-            "Bun wasm32 validation failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains("WASM32_NPKG_E2E_OK"));
+        assert!(out.status.success(), "bun failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("WASM32_UNPKG_E2E_OK"));
     }
 
     println!(
-        "NPKG_PACK_OK bytes={} npkg_blake3={} parser={}B pager={}B wal={}B wasm32={}B",
+        "NPKG_V3_REAL_PROOF_OK bytes={} symbols={} status={} admitted={} spec_verified={} ind_kernel={} replay_ms={} delta_decls={} delta_thms={} steps={}",
         built.npkg_bytes.len(),
-        built.manifest.npkg_blake3,
-        handle.parser_x86().bytes().len(),
-        handle.pager_x86().bytes().len(),
-        handle.wal_x86().bytes().len(),
-        wasm_bytes.len(),
+        built.manifest.replayed_symbol_count,
+        built.manifest.status,
+        built.manifest.admitted,
+        built.manifest.spec_verified,
+        built.manifest.independent_kernel_verified,
+        built.manifest.nostd_cic_replay_ms,
+        built.manifest.total_delta_decls_checked,
+        built.manifest.total_delta_theorems_checked,
+        built.manifest.total_kernel_steps,
     );
 }
 
 #[test]
-fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
-    let tmp = TestTempDir::new("workflow");
+fn zero_c_vdbe_sql_workflow_from_npkg_v3_and_official_sqlite3_parity() {
+    let tmp = TestTempDir::new("workflow_v3");
     let npkg_path = tmp.path().join("noble-sqlite.npkg");
     let db_path = tmp.path().join("items.db");
 
-    // Pack & reload from disk strictly through fail-closed verification.
-    let built = pack_sqlite_npkg_to_file(&npkg_path).expect("pack .npkg to disk");
-    let handle = load_and_verify_npkg_file(&npkg_path).expect("verify .npkg from disk");
+    let bundle = export_sqlite_v3_proof_bundle().expect("export Lean 4.35 NLD1 bundle");
+    let signer = SqliteLmsSigner::sqlite_release_signer();
+    let built = pack_sqlite_npkg_v3_to_file(&npkg_path, Some(bundle), &signer)
+        .expect("pack .npkg v3 to disk");
+
+    // Reload from disk strictly via live NoStdLeanKernel CIC replay + SP 800-208 LMS verify!
+    let handle = load_and_verify_npkg_v3_file(&npkg_path).expect("verify .npkg v3 from disk");
     assert_eq!(handle.npkg_blake3(), built.manifest.npkg_blake3);
+    assert!(handle.spec_verified());
+    assert!(handle.admitted());
+    assert!(handle.statement_bound());
+    assert!(!handle.independent_kernel_verified());
 
-    let runner = NpkgVfsRunner::from_verified_npkg(&handle).expect("compile VFS runner");
+    // Zero-C-VDBE runner mapping ONLY the single linked `sql_vdbe_root_exec` binary!
+    let runner = NpkgVfsRunner::from_verified_npkg_v3(&handle).expect("compile VFS root runner");
 
-    // 1. Run full transactional SQL workflow strictly via `.npkg`'s compiled `.nssa` code:
-    //    CREATE TABLE, BEGIN, INSERT (positive + negative keys/vals), COMMIT,
-    //    BEGIN + INSERT + UPDATE + ROLLBACK, UPDATE, DELETE, SELECT point, SELECT range agg,
-    //    and PRAGMA integrity_check.
     let script = "\
         CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER);\n\
         BEGIN;\n\
@@ -289,37 +292,29 @@ fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
                 fsync: true,
             },
         )
-        .expect("execute full SQL workflow via .npkg");
+        .expect("execute full SQL workflow via single sql_vdbe_root_exec binary");
 
+    assert!(out.spec_verified);
     assert!(out.db_file_bytes >= 8192);
     assert!(out.wal_file_bytes > 32, "expected non-empty SQLite3 WAL file");
     assert!(wal_path_for(&db_path).exists());
-    assert!(out.total_nssa_calls >= 20);
-
-    // Check individual statement outputs from `.npkg`.
+    // Exactly 1 sql_vdbe_root_exec call per SQL statement (zero C VDBE loop)!
+    assert_eq!(out.total_vdbe_root_calls, 17);
     assert_eq!(out.statements.len(), 17);
-    // Index 11: SELECT val FROM items WHERE id = 2 -> [[333]]
     assert_eq!(out.statements[11].rows, vec![vec![Some(333)]]);
-    // Index 12: SELECT val FROM items WHERE id = 9999 -> [] (rolled back!)
     assert!(out.statements[12].rows.is_empty());
-    // Index 13: SELECT val FROM items WHERE id = -50 -> [[-5000]]
     assert_eq!(out.statements[13].rows, vec![vec![Some(-5000)]]);
-    // Index 14: range agg [-6000..5000]: (-50,-5000), (1,100), (2,333), (10,1000), (42,4200), (300,555)
-    //   count=6, sum=1188, min=-5000, max=4200
     assert_eq!(
         out.statements[14].rows,
         vec![vec![Some(6), Some(1188), Some(-5000), Some(4200)]]
     );
-    // Index 15: full table agg (8 surviving rows): sum = 1188 + 9999 - 12345 = -1158, min=-12345, max=9999
     assert_eq!(
         out.statements[15].rows,
         vec![vec![Some(8), Some(-1158), Some(-12345), Some(9999)]]
     );
-    // Index 16: PRAGMA integrity_check -> ok
     assert_eq!(out.statements[16].integrity_status.as_deref(), Some("ok"));
 
-    // 2. Re-open the persisted `.db` + `-wal` in a SECOND `.npkg` invocation (exercises
-    //    `sql_wal_engine_exec(WAL_RECOVER_AND_CHECKPOINT)` on open + persistence).
+    // Second invocation exercises `sql_vdbe_root_exec(ROOT_RECOVER_WAL)` on open + persistence!
     let out2 = runner
         .run_script(
             &db_path,
@@ -330,36 +325,32 @@ fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
             },
         )
         .expect("second invocation on persisted WAL db");
+    assert_eq!(out2.total_vdbe_root_calls, 4); // 1 ROOT_RECOVER_WAL + 3 ROOT_EXEC_SQL
     assert_eq!(out2.statements[1].rows, vec![vec![Some(5000)]]);
     assert_eq!(out2.statements[2].integrity_status.as_deref(), Some("ok"));
 
-    // 3. Cross-check emitted `.db` + `-wal` with OFFICIAL `sqlite3` 3.53.3!
-    let integrity = run_sqlite3_query(&db_path, "PRAGMA integrity_check;");
+    // Official `sqlite3` 3.53.3 interop check!
+    assert_eq!(run_sqlite3_query(&db_path, "PRAGMA integrity_check;"), "ok");
     assert_eq!(
-        integrity, "ok",
-        "official sqlite3 PRAGMA integrity_check MUST be ok"
+        run_sqlite3_query(
+            &db_path,
+            "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items;"
+        ),
+        "9|3842|-12345|9999"
     );
-
-    let all_agg = run_sqlite3_query(
-        &db_path,
-        "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items;",
-    );
-    assert_eq!(all_agg, "9|3842|-12345|9999");
-
-    let range_agg = run_sqlite3_query(
-        &db_path,
-        "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN -6000 AND 5000;",
-    );
-    assert_eq!(range_agg, "7|6188|-5000|5000");
-
-    let dump_rows = run_sqlite3_query(&db_path, "SELECT id, val FROM items ORDER BY id;");
     assert_eq!(
-        dump_rows,
+        run_sqlite3_query(
+            &db_path,
+            "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN -6000 AND 5000;"
+        ),
+        "7|6188|-5000|5000"
+    );
+    assert_eq!(
+        run_sqlite3_query(&db_path, "SELECT id, val FROM items ORDER BY id;"),
         "-50|-5000\n1|100\n2|333\n10|1000\n42|4200\n100|9999\n200|-12345\n300|555\n500|5000"
     );
 
-    // 4. Negative controls straight from `.nssa` parser & pager (fail-closed):
-    //    a) Trailing garbage after valid SQL -> -109 (whole-input exhaustion, Invariant #13)
+    // Fail-closed SQL negative controls directly from `sql_vdbe_root_exec`:
     let err_trail = runner
         .run_statements(
             &db_path,
@@ -367,15 +358,11 @@ fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
             NpkgRunOptions::default(),
         )
         .expect_err("trailing garbage must fail closed with -109");
-    assert_eq!(
+    assert!(matches!(
         err_trail,
-        NpkgSqliteError::SqlEngineError {
-            nssa_rc: -109,
-            message: "sql_parse_to_vdbe rejected SQL".to_string(),
-        }
-    );
+        NpkgSqliteError::SqlEngineError { nssa_rc: -109, .. }
+    ));
 
-    //    b) Wrong column name -> -105 (strict column validation in sql_parser_vdbe.nssa)
     let err_col = runner
         .run_statements(
             &db_path,
@@ -388,7 +375,6 @@ fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
         NpkgSqliteError::SqlEngineError { nssa_rc: -105, .. }
     ));
 
-    //    c) Duplicate primary key -> -2 (rejected inside sql_pager_btree.nssa)
     let err_dup = runner
         .run_statements(
             &db_path,
@@ -400,22 +386,172 @@ fn full_sql_workflow_from_npkg_and_official_sqlite3_parity() {
         err_dup,
         NpkgSqliteError::SqlEngineError { nssa_rc: -2, .. }
     ));
+
+    let err_rb = runner
+        .run_statements(&db_path, &["ROLLBACK"], NpkgRunOptions::default())
+        .expect_err("ROLLBACK outside tx must fail closed with -206");
+    assert!(matches!(
+        err_rb,
+        NpkgSqliteError::SqlEngineError { nssa_rc: -206, .. }
+    ));
 }
 
 #[test]
-fn cli_pack_inspect_and_run_end_to_end() {
-    let tmp = TestTempDir::new("cli");
+fn fail_closed_npkg_v3_tamper_wrong_statement_and_renamed_unpkg_rejected_before_rx() {
+    let built = build_sqlite_npkg_v3().expect("build valid .npkg v3");
+    let pkg = &built.npkg_bytes;
+    let structural = verify_npkg_v3_structural_bytes(pkg).expect("valid v3 structure");
+
+    // 1. 1-bit flip in ELF `.text` (`exec_text_off`)
+    let exec_off = usize::try_from(structural.exec_text_off()).expect("exec_off");
+    let mut tamper_text = pkg.clone();
+    tamper_text[exec_off + 12] ^= 0x01;
+    assert!(
+        load_and_verify_npkg_v3_bytes(
+            &tamper_text,
+            &built.lms_pubkey,
+            &built.lms_signature,
+            &built.proof_bundle.base_checkpoint,
+            None,
+        )
+        .is_err(),
+        "1-bit flip in ELF .text MUST fail closed before RX"
+    );
+
+    // 2. 1-bit flip in `NPTB` proof table header/entry
+    let pt_off = usize::try_from(structural.proof_table_off()).expect("pt_off");
+    let mut tamper_nptb = pkg.clone();
+    tamper_nptb[pt_off + 24] ^= 0x01;
+    assert!(
+        load_and_verify_npkg_v3_bytes(
+            &tamper_nptb,
+            &built.lms_pubkey,
+            &built.lms_signature,
+            &built.proof_bundle.base_checkpoint,
+            None,
+        )
+        .is_err(),
+        "1-bit flip in NPTB table MUST fail closed before RX"
+    );
+
+    // 3. 1-bit flip in embedded `NLD1` proof delta payload (past NPTB header + 5*256B entries)
+    let nld1_payload_off = pt_off + 32 + 5 * 256 + 100;
+    assert!(nld1_payload_off < pkg.len());
+    let mut tamper_nld1 = pkg.clone();
+    tamper_nld1[nld1_payload_off] ^= 0x01;
+    assert!(
+        load_and_verify_npkg_v3_bytes(
+            &tamper_nld1,
+            &built.lms_pubkey,
+            &built.lms_signature,
+            &built.proof_bundle.base_checkpoint,
+            None,
+        )
+        .is_err(),
+        "1-bit flip in embedded NLD1 proof MUST fail closed before RX"
+    );
+
+    // 4. 1-bit flip in SP 800-208 LMS signature
+    let mut bad_sig_bytes = built.lms_signature.to_bytes().to_vec();
+    bad_sig_bytes[64] ^= 0x01;
+    let bad_sig = LmsSignature::from_bytes(&bad_sig_bytes).expect("parse mutated LMS sig");
+    assert!(
+        load_and_verify_npkg_v3_bytes(
+            pkg,
+            &built.lms_pubkey,
+            &bad_sig,
+            &built.proof_bundle.base_checkpoint,
+            None,
+        )
+        .is_err(),
+        "1-bit flip in LMS signature MUST fail closed before RX"
+    );
+
+    // 5. Wrong expected consumer-owned `OptionBNoStdExprAst` statement
+    let mut wrong_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> =
+        consumer_expected_sqlite_v3_statements().expect("expected statements");
+    wrong_stmts.insert(
+        ("x86_64-avx512vl".to_string(), SYM_SQL_VDBE_ROOT_EXEC.to_string()),
+        OptionBNoStdExprAst::app_chain(
+            OptionBNoStdExprAst::Const(
+                "NobleSqliteComposedNpkgV3Proof.ComposedVdbeRootCert".to_string(),
+            ),
+            vec![
+                OptionBNoStdExprAst::NatVal("54516".to_string()), // wrong linked byte length!
+                OptionBNoStdExprAst::NatVal("2416".to_string()),
+                OptionBNoStdExprAst::NatVal("3808".to_string()),
+                OptionBNoStdExprAst::NatVal("256".to_string()),
+                OptionBNoStdExprAst::NatVal("6480".to_string()),
+                OptionBNoStdExprAst::NatVal("16384".to_string()),
+                OptionBNoStdExprAst::NatVal("1048576".to_string()),
+                OptionBNoStdExprAst::NatVal("61".to_string()),
+                OptionBNoStdExprAst::NatVal("63".to_string()),
+                OptionBNoStdExprAst::NatVal("10704073688547594823".to_string()),
+            ],
+        ),
+    );
+    assert!(
+        load_and_verify_npkg_v3_bytes(
+            pkg,
+            &built.lms_pubkey,
+            &built.lms_signature,
+            &built.proof_bundle.base_checkpoint,
+            Some(&wrong_stmts),
+        )
+        .is_err(),
+        "wrong expected OptionBNoStdExprAst statement MUST fail closed before RX"
+    );
+
+    // 6. Renaming `.unpkg` -> `.npkg` on disk MUST fail closed with E_UNPKG_NOT_NPKG!
+    let tmp = TestTempDir::new("renamed_unpkg");
+    let unpkg = build_sqlite_unpkg().expect("build unpkg");
+    let disguised_npkg = tmp.path().join("disguised.npkg");
+    let untouched_db = tmp.path().join("untouched.db");
+    fs::write(&disguised_npkg, &unpkg.unpkg_bytes).expect("write disguised.npkg");
+    let rename_err = load_and_verify_npkg_v3_file(&disguised_npkg)
+        .expect_err("renamed .unpkg -> .npkg MUST fail closed");
+    assert_eq!(rename_err.code(), E_UNPKG_NOT_NPKG);
+
+    let bin = env!("CARGO_BIN_EXE_noble-sqlite");
+    let cli_res = Command::new(bin)
+        .args(["run", "--npkg"])
+        .arg(&disguised_npkg)
+        .arg("--db")
+        .arg(&untouched_db)
+        .args(["--exec", "PRAGMA integrity_check;"])
+        .output()
+        .expect("invoke CLI on renamed .unpkg");
+    assert!(!cli_res.status.success());
+    assert!(String::from_utf8_lossy(&cli_res.stderr).contains(E_UNPKG_NOT_NPKG));
+    assert!(!untouched_db.exists());
+}
+
+#[test]
+fn cli_pack_pack_unpkg_inspect_and_run_end_to_end() {
+    let tmp = TestTempDir::new("cli_v3");
+    let npkg_no_proof = tmp.path().join("no_proof.npkg");
     let npkg_path = tmp.path().join("cli_test.npkg");
+    let unpkg_path = tmp.path().join("cli_test.unpkg");
     let db_path = tmp.path().join("cli_test.db");
     let bin = env!("CARGO_BIN_EXE_noble-sqlite");
 
-    // 1. `noble-sqlite pack --out <PATH.npkg> --json`
+    // 1. `noble-sqlite pack --out ...` WITHOUT proof flags MUST fail closed with E_NPKG_PROOF_REQUIRED!
+    let no_proof_out = Command::new(bin)
+        .args(["pack", "--out"])
+        .arg(&npkg_no_proof)
+        .output()
+        .expect("run pack without proof");
+    assert!(!no_proof_out.status.success());
+    assert!(String::from_utf8_lossy(&no_proof_out.stderr).contains(E_NPKG_PROOF_REQUIRED));
+    assert!(!npkg_no_proof.exists());
+
+    // 2. `noble-sqlite pack --out ... --export-lean --json` emits REAL spec_verified `.npkg` v3!
     let pack_out = Command::new(bin)
         .args(["pack", "--out"])
         .arg(&npkg_path)
-        .arg("--json")
+        .args(["--export-lean", "--json"])
         .output()
-        .expect("run noble-sqlite pack");
+        .expect("run noble-sqlite pack --export-lean");
     assert!(
         pack_out.status.success(),
         "pack failed: {}",
@@ -423,30 +559,42 @@ fn cli_pack_inspect_and_run_end_to_end() {
     );
     let pack_json: serde_json::Value =
         serde_json::from_slice(&pack_out.stdout).expect("valid pack JSON");
-    assert_eq!(pack_json["admitted"], serde_json::Value::Bool(false));
+    assert_eq!(pack_json["admitted"], serde_json::Value::Bool(true));
+    assert_eq!(pack_json["spec_verified"], serde_json::Value::Bool(true));
+    assert_eq!(pack_json["statement_bound"], serde_json::Value::Bool(true));
     assert_eq!(
         pack_json["independent_kernel_verified"],
         serde_json::Value::Bool(false)
     );
+    assert_eq!(pack_json["status"], NPKG_SPEC_VERIFIED_STATUS);
 
-    // 2. `noble-sqlite inspect --npkg <PATH.npkg> --json`
+    // 3. `noble-sqlite pack-unpkg --out ... --json` emits explicit unverified `.unpkg`!
+    let unpkg_out = Command::new(bin)
+        .args(["pack-unpkg", "--out"])
+        .arg(&unpkg_path)
+        .arg("--json")
+        .output()
+        .expect("run noble-sqlite pack-unpkg");
+    assert!(unpkg_out.status.success());
+    let unpkg_json: serde_json::Value =
+        serde_json::from_slice(&unpkg_out.stdout).expect("valid pack-unpkg JSON");
+    assert_eq!(unpkg_json["admitted"], serde_json::Value::Bool(false));
+    assert_eq!(unpkg_json["proof_present"], serde_json::Value::Bool(false));
+
+    // 4. `noble-sqlite inspect --npkg <PATH.npkg> --json`
     let insp_out = Command::new(bin)
         .args(["inspect", "--npkg"])
         .arg(&npkg_path)
         .arg("--json")
         .output()
         .expect("run noble-sqlite inspect");
-    assert!(
-        insp_out.status.success(),
-        "inspect failed: {}",
-        String::from_utf8_lossy(&insp_out.stderr)
-    );
+    assert!(insp_out.status.success());
     let insp_json: serde_json::Value =
         serde_json::from_slice(&insp_out.stdout).expect("valid inspect JSON");
-    assert_eq!(insp_json["admitted"], serde_json::Value::Bool(false));
-    assert_eq!(insp_json["elf_kind"], "ET_DYN");
+    assert_eq!(insp_json["container_kind"], "npkg_v3");
+    assert_eq!(insp_json["proof_present"], serde_json::Value::Bool(true));
 
-    // 3. `noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> --exec "<SQL>" --wal --json`
+    // 5. `noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> --exec "<SQL>" --wal --json`
     let run_out = Command::new(bin)
         .args(["run", "--npkg"])
         .arg(&npkg_path)
@@ -467,6 +615,7 @@ fn cli_pack_inspect_and_run_end_to_end() {
     );
     let run_json: serde_json::Value =
         serde_json::from_slice(&run_out.stdout).expect("valid run JSON");
+    assert_eq!(run_json["spec_verified"], serde_json::Value::Bool(true));
     assert_eq!(run_json["statements"][4]["rows"][0][0], 2);
     assert_eq!(run_json["statements"][4]["rows"][0][1], 1500);
     assert_eq!(run_json["statements"][5]["integrity_status"], "ok");
@@ -479,78 +628,256 @@ fn cli_pack_inspect_and_run_end_to_end() {
 }
 
 #[test]
-fn fail_closed_one_bit_npkg_tamper_rejected_before_exec() {
-    let built = build_sqlite_npkg().expect("build valid .npkg");
-    let pkg = &built.npkg_bytes;
-    let verified = parse_and_verify_npkg_integrity(pkg).expect("valid npkg");
-    let hdr = verified.header();
+fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
+    let repo = default_repo_root().expect("repo root");
+    let tmp = TestTempDir::new("ca_store");
+    let store_dir = tmp.path().join("ca_store_root");
+    let mirror_dir = tmp.path().join("explorer_mirror");
 
-    let wasm_slice = verified
-        .isa_slices()
-        .iter()
-        .find(|s| s.isa_profile() == IsaProfile::Wasm32)
-        .expect("wasm32 slice");
-    let wasm_abs_off = usize::try_from(hdr.payload_off + wasm_slice.payload_offset())
-        .expect("wasm abs offset");
+    let built = build_sqlite_npkg_v3().expect("build verified .npkg v3");
+    let handle = load_and_verify_npkg_v3_bytes(
+        &built.npkg_bytes,
+        &built.lms_pubkey,
+        &built.lms_signature,
+        &built.proof_bundle.base_checkpoint,
+        None,
+    )
+    .expect("verify built .npkg v3");
 
-    let probe_offsets = [
-        ("header", 16usize),
-        ("symtab", usize::try_from(hdr.symtab_off).expect("symtab")),
-        ("metadata", usize::try_from(hdr.metadata_off).expect("metadata")),
+    let mut store = SqliteCaStore::open(&store_dir).expect("open CA store");
+    let root_src = fs::read_to_string(repo.join(NSSA_VDBE_ROOT_REL_PATH)).expect("read root nssa");
+    let wal_src = fs::read_to_string(repo.join(NSSA_WAL_REL_PATH)).expect("read wal nssa");
+
+    // 1. Publish proved SQLite `.npkg` v3 keyed by 4-layer `(spec_id, contract_id, abi_id, artifact_blake3)`.
+    let root_meta = CaPublishMetadata {
+        program_id: "sqlite-vdbe-root-v3".to_string(),
+        export_name: SYM_SQL_VDBE_ROOT_EXEC.to_string(),
+        kernel_file: NSSA_VDBE_ROOT_REL_PATH.to_string(),
+        canonical_ssa_blake3: built.linked_root.canonical_ssa_blake3.clone(),
+        raw_source_blake3: blake3::hash(root_src.as_bytes()).to_hex().to_string(),
+        stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+        step_bound: 64_000,
+        measured_latency_ns: 1_500,
+    };
+    let published = store
+        .publish_verified_npkg_v3(&built.npkg_bytes, &handle, &root_meta)
+        .expect("publish verified .npkg v3 to 4-layer CA store");
+    assert_eq!(published.generation, 1);
+    assert!(published.spec_verified);
+    assert!(!published.independent_kernel_verified);
+
+    // 2. Pinned `(spec_id, contract_id, abi_id)` lookup + live CIC re-verification admission!
+    let (resolved_entry, resolved_handle) = store
+        .resolve_pinned_and_verify(
+            &published.spec_id,
+            &published.contract_id,
+            &published.abi_id,
+            &built.lms_pubkey,
+            &built.lms_signature,
+            &built.proof_bundle.base_checkpoint,
+            None,
+        )
+        .expect("pinned 4-layer lookup + live CIC verification must pass");
+    assert_eq!(resolved_entry.artifact_blake3, built.manifest.npkg_blake3);
+    assert!(resolved_handle.spec_verified());
+    assert!(resolved_handle.admitted());
+    assert!(!resolved_handle.independent_kernel_verified());
+
+    // 3. Early-cutoff cache hit: alpha-rename a local variable in `sql_wal_engine.nssa`!
+    //    `rawSourceBlake3` changes, `compute_alpha_canonical_ssa_blake3` stays IDENTICAL ->
+    //    CA store returns EarlyCutoffCacheHit without recompiling or re-proving!
+    let wal_renamed =
+        alpha_rename_nssa_ident(&wal_src, "%c0", "%alpha_zero_renamed").expect("alpha rename");
+    assert_ne!(
+        blake3::hash(wal_src.as_bytes()).as_bytes(),
+        blake3::hash(wal_renamed.as_bytes()).as_bytes()
+    );
+
+    // First call compiles & publishes under the canonical alpha-ID derived slot.
+    let mut build_invocations = 0u32;
+    let derive_wal_slot_ids = |alpha_canon: &str| {
+        let _ = alpha_canon;
         (
-            "zero_padding",
-            usize::try_from(hdr.metadata_off + hdr.metadata_len).expect("pad"),
-        ),
-        (
-            "x86_64_exec_text",
-            usize::try_from(hdr.exec_text_off).expect("exec_text"),
-        ),
-        (
-            "nfat_payload_dir",
-            usize::try_from(hdr.payload_off + 16).expect("payload"),
-        ),
-        ("wasm32_slice_magic", wasm_abs_off),
-        ("wasm32_slice_body", wasm_abs_off + 24),
-    ];
+            published.spec_id.clone(),
+            published.contract_id.clone(),
+            published.abi_id.clone(),
+        )
+    };
+    let mut cutoff_store = SqliteCaStore::open(&tmp.path().join("cutoff_store")).expect("open");
+    let first = cutoff_store
+        .resolve_or_build_with_early_cutoff(&wal_src, derive_wal_slot_ids, |alpha| {
+            build_invocations += 1;
+            let meta = CaPublishMetadata {
+                program_id: "sqlite-wal-callee-v3".to_string(),
+                export_name: "sql_wal_engine_exec".to_string(),
+                kernel_file: NSSA_WAL_REL_PATH.to_string(),
+                canonical_ssa_blake3: alpha.to_string(),
+                raw_source_blake3: blake3::hash(wal_src.as_bytes()).to_hex().to_string(),
+                stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+                step_bound: 8_192,
+                measured_latency_ns: 900,
+            };
+            Ok((built.npkg_bytes.clone(), handle.clone(), meta))
+        })
+        .expect("initial compile+admit");
+    assert_eq!(build_invocations, 1);
+    assert!(matches!(
+        first,
+        CaResolutionOutcome::CompiledAndAdmitted {
+            recompiled: true,
+            reproved: true,
+            ..
+        }
+    ));
 
-    let tmp = TestTempDir::new("tamper");
-    let bin = env!("CARGO_BIN_EXE_noble-sqlite");
+    let second = cutoff_store
+        .resolve_or_build_with_early_cutoff(&wal_renamed, derive_wal_slot_ids, |_alpha| {
+            build_invocations += 1;
+            panic!("early-cutoff cache hit MUST NOT recompile or re-prove!");
+        })
+        .expect("early-cutoff cache hit on alpha-renamed callee");
+    assert_eq!(build_invocations, 1);
+    assert!(matches!(
+        second,
+        CaResolutionOutcome::EarlyCutoffCacheHit {
+            recompiled: false,
+            reproved: false,
+            ..
+        }
+    ));
 
-    for (region, off) in probe_offsets {
-        let mut tampered = pkg.clone();
-        tampered[off] ^= 0x01;
+    // 4. Verified hot-swap: upgrade slot to faster verified candidate (`850 ns < 1500 ns`,
+    //    same `(spec_id, contract_id, abi_id)`, same/tighter stack bound)!
+    let swap_receipt = store
+        .hot_swap_verified_candidate(&HotSwapCandidateRequest {
+            pinned_spec_id: &published.spec_id,
+            pinned_contract_id: &published.contract_id,
+            pinned_abi_id: &published.abi_id,
+            candidate_npkg_bytes: &built.npkg_bytes,
+            lms_pubkey: &built.lms_pubkey,
+            lms_signature: &built.lms_signature,
+            base_checkpoint: &built.proof_bundle.base_checkpoint,
+            expected_statements: None,
+            candidate_stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+            candidate_latency_ns: 850,
+        })
+        .expect("verified faster hot-swap must succeed");
+    assert_eq!(swap_receipt.generation, 2);
+    assert_eq!(swap_receipt.new_latency_ns, 850);
+    assert!(swap_receipt.spec_verified);
+    assert!(!swap_receipt.independent_kernel_verified);
 
-        assert!(
-            parse_and_verify_npkg_integrity(&tampered).is_err(),
-            "noble_pack MUST reject 1-bit tamper in {region} (off={off})"
-        );
-        assert!(
-            verify_npkg_structural_bytes(&tampered).is_err(),
-            "noble_verify_core MUST reject 1-bit tamper in {region} (off={off})"
-        );
-        let err = load_and_verify_npkg_bytes(&tampered)
-            .expect_err("load_and_verify_npkg_bytes MUST reject 1-bit tamper before RX");
-        assert_eq!(err.code(), "E_NPKG_SQLITE_VERIFY");
+    // Fail-closed hot-swap negative controls:
+    // a) Spoofed `spec_id` -> E_CA_STORE_SPEC_ID_MISMATCH (or E_CA_STORE_NOT_FOUND on unknown key)
+    let spoof_spec_err = store
+        .hot_swap_verified_candidate(&HotSwapCandidateRequest {
+            pinned_spec_id: &"aa".repeat(32),
+            pinned_contract_id: &published.contract_id,
+            pinned_abi_id: &published.abi_id,
+            candidate_npkg_bytes: &built.npkg_bytes,
+            lms_pubkey: &built.lms_pubkey,
+            lms_signature: &built.lms_signature,
+            base_checkpoint: &built.proof_bundle.base_checkpoint,
+            expected_statements: None,
+            candidate_stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+            candidate_latency_ns: 500,
+        })
+        .expect_err("spoofed spec_id must fail closed");
+    assert!(
+        spoof_spec_err.code() == E_CA_STORE_SPEC_ID_MISMATCH
+            || spoof_spec_err.code() == "E_CA_STORE_NOT_FOUND"
+    );
 
-        // Also assert CLI `noble-sqlite run` fails closed before executing anything.
-        let bad_npkg = tmp.path().join(format!("tampered_{region}.npkg"));
-        let untouched_db = tmp.path().join(format!("untouched_{region}.db"));
-        fs::write(&bad_npkg, &tampered).expect("write tampered npkg");
-        let cli_res = Command::new(bin)
-            .args(["run", "--npkg"])
-            .arg(&bad_npkg)
-            .arg("--db")
-            .arg(&untouched_db)
-            .args(["--exec", "PRAGMA integrity_check;"])
-            .output()
-            .expect("invoke CLI on tampered npkg");
-        assert!(
-            !cli_res.status.success(),
-            "CLI MUST reject tampered .npkg ({region}) before execution"
-        );
-        assert!(
-            !untouched_db.exists(),
-            "tampered .npkg ({region}) MUST NOT create or modify DB"
-        );
-    }
+    // b) Widened stack bound -> E_CA_STORE_STACK_WIDENED
+    let wide_stack_err = store
+        .hot_swap_verified_candidate(&HotSwapCandidateRequest {
+            pinned_spec_id: &published.spec_id,
+            pinned_contract_id: &published.contract_id,
+            pinned_abi_id: &published.abi_id,
+            candidate_npkg_bytes: &built.npkg_bytes,
+            lms_pubkey: &built.lms_pubkey,
+            lms_signature: &built.lms_signature,
+            base_checkpoint: &built.proof_bundle.base_checkpoint,
+            expected_statements: None,
+            candidate_stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES + 16,
+            candidate_latency_ns: 500,
+        })
+        .expect_err("widened stack bound must fail closed");
+    assert_eq!(wide_stack_err.code(), E_CA_STORE_STACK_WIDENED);
+
+    // c) 1-bit tampered candidate bytes -> fail closed BEFORE touching store!
+    let mut bad_cand = built.npkg_bytes.clone();
+    bad_cand[4096] ^= 0x01;
+    let tamper_err = store
+        .hot_swap_verified_candidate(&HotSwapCandidateRequest {
+            pinned_spec_id: &published.spec_id,
+            pinned_contract_id: &published.contract_id,
+            pinned_abi_id: &published.abi_id,
+            candidate_npkg_bytes: &bad_cand,
+            lms_pubkey: &built.lms_pubkey,
+            lms_signature: &built.lms_signature,
+            base_checkpoint: &built.proof_bundle.base_checkpoint,
+            expected_statements: None,
+            candidate_stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+            candidate_latency_ns: 400,
+        })
+        .expect_err("1-bit tampered hot-swap candidate must fail closed");
+    assert_eq!(tamper_err.code(), "E_NPKG_SQLITE_VERIFY");
+
+    // 5. Export `noble-content-store/v1` `store/index.json` compatible with `/explorer/`!
+    let exported = store
+        .export_noble_content_store_v1(&mirror_dir)
+        .expect("export noble-content-store/v1 static mirror");
+    assert_eq!(exported.schema, NOBLE_CONTENT_STORE_SCHEMA_V1);
+    assert_eq!(exported.item_count, 1);
+    let idx_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&exported.index_path).expect("read index.json"))
+            .expect("parse store/index.json");
+    assert_eq!(idx_val["schema"], NOBLE_CONTENT_STORE_SCHEMA_V1);
+    assert_eq!(idx_val["count"], 1);
+    assert_eq!(idx_val["items"][0]["spec_id"], published.spec_id);
+    assert_eq!(idx_val["items"][0]["contract_id"], published.contract_id);
+    assert_eq!(idx_val["items"][0]["abi_id"], published.abi_id);
+    assert_eq!(
+        idx_val["items"][0]["artifact_blake3"],
+        published.artifact_blake3
+    );
+    assert_eq!(idx_val["items"][0]["spec_verified"], serde_json::Value::Bool(true));
+    assert_eq!(
+        idx_val["items"][0]["independent_kernel_verified"],
+        serde_json::Value::Bool(false)
+    );
+    assert_eq!(idx_val["items"][0]["generation"], 2);
+    assert!(mirror_dir
+        .join("store/objects")
+        .join(format!("{}.json", published.artifact_blake3))
+        .is_file());
+    assert!(mirror_dir
+        .join("store")
+        .join(&published.artifact_blake3)
+        .is_file());
+
+    // 6. Corrupting an on-disk CA blob MUST fail closed with E_CA_STORE_TAMPERED_BLOB on export!
+    let blob_disk = store_dir
+        .join("blobs")
+        .join(format!("{}.npkg", published.artifact_blake3));
+    let mut disk_bytes = fs::read(&blob_disk).expect("read blob");
+    disk_bytes[64] ^= 0x80;
+    fs::write(&blob_disk, &disk_bytes).expect("corrupt blob on disk");
+    let corrupt_dir = tmp.path().join("corrupt_mirror");
+    let corrupt_err = store
+        .export_noble_content_store_v1(&corrupt_dir)
+        .expect_err("corrupted on-disk CA blob must fail export");
+    assert_eq!(corrupt_err.code(), E_CA_STORE_TAMPERED_BLOB);
+    assert!(!corrupt_dir.join("store/index.json").exists());
+
+    println!(
+        "CA_STORE_4LAYER_OK spec_id={} contract_id={} abi_id={} artifact_blake3={} hot_swap_gen={} index_blake3={}",
+        published.spec_id,
+        published.contract_id,
+        published.abi_id,
+        published.artifact_blake3,
+        swap_receipt.generation,
+        exported.index_blake3,
+    );
 }

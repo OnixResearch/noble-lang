@@ -10,12 +10,13 @@
 //! - Probes the compiler via `NOBLE_CLANG` / `CC` / `clang` / `cc` / `gcc`, SQLite headers
 //!   via `NOBLE_SQLITE3_INCLUDE`, and `libsqlite3` via `NOBLE_SQLITE3_LIB`, always setting
 //!   `NIX_ENFORCE_NO_NATIVE=0` when compiling with `-O3 -march=native`.
-//! - Packs a real fat multi-arch `noble-sqlite.npkg` via `noble_sqlite::build_sqlite_npkg`,
-//!   verifies it fail-closed (`parse_and_verify_npkg_integrity` + `verify_npkg_structural_bytes`),
-//!   extracts all 7 x86-64 symbols (4 triple-kernel-proved superopt leaves + 3 pure `.nssa`
-//!   SQLite engine modules: `sql_parse_to_vdbe`, `sql_pager_btree_exec`, `sql_wal_engine_exec`),
-//!   and verifies every symbol's BLAKE3-256 digest in BOTH Rust and C BEFORE marking
-//!   `PROT_NONE`-flanked pages `PROT_READ | PROT_EXEC`.
+//! - Packs a real proof-carrying `noble-sqlite.npkg` v3 via `noble_sqlite::build_sqlite_npkg_v3`,
+//!   verifies it fail-closed via `#![no_std]` `NoStdLeanKernel` CIC replay + SP 800-208 LMS
+//!   authentication (`verify_npkg_v3_with_lms_bound`, `spec_verified = true`, `admitted = true`),
+//!   extracts all 5 x86-64 symbols (4 triple-kernel-proved superopt leaves + 1 linked pure `.nssa`
+//!   root binary `sql_vdbe_root_exec`, `54,515 B`, ZERO C VDBE `switch` loop!), and verifies every
+//!   symbol's BLAKE3-256 digest in BOTH Rust and C BEFORE marking `PROT_NONE`-flanked pages
+//!   `PROT_READ | PROT_EXEC`.
 //! - Runs official `libsqlite3` with prepared statements (`sqlite3_prepare_v2` /
 //!   `sqlite3_step` / `sqlite3_reset`, zero SQL re-parsing in hot loops) on the exact same
 //!   datasets in the same process, asserts 100% bit-exact output equality on every benchmark,
@@ -30,7 +31,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_sqlite::{
-    build_sqlite_npkg, load_and_verify_npkg_bytes, BuiltSqliteNpkg, VerifiedSqliteNpkgHandle,
+    build_sqlite_npkg_v3, load_and_verify_npkg_v3_bytes, BuiltSqliteNpkgV3,
+    VerifiedSqliteNpkgV3Handle, COMPOSED_VDBE_ROOT_LEAN_PROOF, SQL_VDBE_ROOT_LINKED_BYTES,
+    SQL_VDBE_ROOT_PEAK_STACK_BYTES, SQL_VDBE_ROOT_RAW_BLAKE3,
 };
 use noble_sqlite_kernels::{
     emit_all_sql_kernels, EmittedSqlKernel, SQL_BTREE_BSEARCH_X86_BLAKE3,
@@ -41,10 +44,13 @@ use noble_sqlite_kernels::{
 use serde::{Deserialize, Serialize};
 
 /// Schema identifier for the content-addressed benchmark receipt.
-pub const RACE_RECEIPT_SCHEMA: &str = "noble-sqlite-bench-receipt/v2";
+pub const RACE_RECEIPT_SCHEMA: &str = "noble-sqlite-bench-receipt/v3";
 
 /// Lean 4.35 triple-kernel byte-proof module covering the 4 verified native SQLite kernels.
 pub const LEAN_PROOF_MODULE_PATH: &str = "verification/gpu-lower/proofs/NobleSqliteCoreByteProof.lean";
+
+/// Lean 4.35 triple-kernel composed `call_sw` proof module embedded as real `NLD1` deltas in `.npkg` v3.
+pub const COMPOSED_VDBE_ROOT_PROOF_MODULE_PATH: &str = COMPOSED_VDBE_ROOT_LEAN_PROOF;
 
 /// Deterministic seed shared between `noble-sqlite.npkg` and `libsqlite3` for Bench 5.
 pub const BENCH5_PRNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -276,14 +282,20 @@ pub struct Bench5EngineMetrics {
     pub total_ms: f64,
 }
 
-/// Bench 5: End-to-end full SQL engine comparison (100% Pure `.nssa` `.npkg` SQLite vs `libsqlite3`).
+/// Bench 5: End-to-end full SQL engine comparison (single linked pure `.nssa` `sql_vdbe_root_exec`
+/// extracted from real proof-carrying `.npkg` v3 with ZERO C VDBE `switch` loop vs `libsqlite3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bench5Result {
     pub npkg_total_bytes: usize,
     pub npkg_blake3: String,
-    pub nssa_parser_bytes: usize,
-    pub nssa_pager_bytes: usize,
-    pub nssa_wal_bytes: usize,
+    pub npkg_spec_verified: bool,
+    pub npkg_admitted: bool,
+    pub npkg_live_replayed: bool,
+    pub npkg_independent_kernel_verified: bool,
+    pub nostd_cic_replay_ms: u64,
+    pub vdbe_root_linked_bytes: usize,
+    pub vdbe_root_blake3: String,
+    pub vdbe_root_peak_stack_bytes: u32,
     pub rows: u64,
     pub point_lookups: u64,
     pub point_found_count: u64,
@@ -589,13 +601,20 @@ pub fn emit_and_verify_kernels() -> Result<[EmittedSqlKernel; 4], BenchError> {
     Ok(kernels)
 }
 
-/// Build and fail-closed double-verify the real fat multi-arch `noble-sqlite.npkg`.
-pub fn build_and_verify_sqlite_npkg() -> Result<(BuiltSqliteNpkg, VerifiedSqliteNpkgHandle), BenchError>
-{
-    let built = build_sqlite_npkg()
-        .map_err(|e| BenchError::EngineError(format!("build_sqlite_npkg failed: {e}")))?;
-    let handle = load_and_verify_npkg_bytes(&built.npkg_bytes)
-        .map_err(|e| BenchError::EngineError(format!("verify_sqlite_npkg failed: {e}")))?;
+/// Build and fail-closed live-verify the real proof-carrying `noble-sqlite.npkg` v3
+/// (`verify_npkg_v3_with_lms_bound`, `spec_verified = true`, `admitted = true`).
+pub fn build_and_verify_sqlite_npkg_v3(
+) -> Result<(BuiltSqliteNpkgV3, VerifiedSqliteNpkgV3Handle), BenchError> {
+    let built = build_sqlite_npkg_v3()
+        .map_err(|e| BenchError::EngineError(format!("build_sqlite_npkg_v3 failed: {e}")))?;
+    let handle = load_and_verify_npkg_v3_bytes(
+        &built.npkg_bytes,
+        &built.lms_pubkey,
+        &built.lms_signature,
+        &built.proof_bundle.base_checkpoint,
+        None,
+    )
+    .map_err(|e| BenchError::EngineError(format!("verify_sqlite_npkg_v3 failed: {e}")))?;
     Ok((built, handle))
 }
 
@@ -837,7 +856,7 @@ pub fn compute_receipt_digest(receipt: &RaceReceipt) -> String {
     let _previous_digest_ignored_by_design = receipt_blake3;
 
     let mut h = blake3::Hasher::new();
-    h.update(b"noble-sqlite-bench-receipt-digest/v2\0");
+    h.update(b"noble-sqlite-bench-receipt-digest/v3\0");
     hash_str(&mut h, schema_version);
     hash_str(&mut h, git_commit);
     hash_str(&mut h, cpu_model);
@@ -1010,9 +1029,14 @@ pub fn compute_receipt_digest(receipt: &RaceReceipt) -> String {
     let Bench5Result {
         npkg_total_bytes,
         npkg_blake3,
-        nssa_parser_bytes,
-        nssa_pager_bytes,
-        nssa_wal_bytes,
+        npkg_spec_verified,
+        npkg_admitted,
+        npkg_live_replayed,
+        npkg_independent_kernel_verified,
+        nostd_cic_replay_ms,
+        vdbe_root_linked_bytes,
+        vdbe_root_blake3,
+        vdbe_root_peak_stack_bytes,
         rows,
         point_lookups,
         point_found_count,
@@ -1038,9 +1062,14 @@ pub fn compute_receipt_digest(receipt: &RaceReceipt) -> String {
     } = bench5_full_sql_engine;
     h.update(&(*npkg_total_bytes as u64).to_le_bytes());
     hash_str(&mut h, npkg_blake3);
-    h.update(&(*nssa_parser_bytes as u64).to_le_bytes());
-    h.update(&(*nssa_pager_bytes as u64).to_le_bytes());
-    h.update(&(*nssa_wal_bytes as u64).to_le_bytes());
+    h.update(&[u8::from(*npkg_spec_verified)]);
+    h.update(&[u8::from(*npkg_admitted)]);
+    h.update(&[u8::from(*npkg_live_replayed)]);
+    h.update(&[u8::from(*npkg_independent_kernel_verified)]);
+    h.update(&nostd_cic_replay_ms.to_le_bytes());
+    h.update(&(*vdbe_root_linked_bytes as u64).to_le_bytes());
+    hash_str(&mut h, vdbe_root_blake3);
+    h.update(&vdbe_root_peak_stack_bytes.to_le_bytes());
     h.update(&rows.to_le_bytes());
     h.update(&point_lookups.to_le_bytes());
     h.update(&point_found_count.to_le_bytes());
@@ -1202,15 +1231,15 @@ fn compile_c_runner(work_dir: &Path, toolchain: &ToolchainConfig) -> Result<Path
     Ok(bin_path)
 }
 
-/// Execute the C11 runner against all 7 verified x86-64 binaries extracted from `noble-sqlite.npkg`:
-/// 4 superopt leaves (`k0..k3`) + 3 pure `.nssa` SQLite engine modules (`parser`, `pager`, `wal`).
+/// Execute the C11 runner against all 5 verified x86-64 binaries extracted from real `.npkg` v3:
+/// 4 superopt leaves (`k0..k3`) + 1 linked pure `.nssa` root engine (`sql_vdbe_root_exec`, `54,515 B`).
 pub fn run_c_runner_with_all_symbols(
     toolchain: &ToolchainConfig,
     config: BenchConfig,
     leaf_bytes: [&[u8]; 4],
     leaf_digests: [&str; 4],
-    nssa_bytes: [&[u8]; 3],
-    nssa_digests: [&str; 3],
+    vdbe_root_bytes: &[u8],
+    vdbe_root_digest: &str,
 ) -> Result<(String, PathBuf, PathBuf), BenchError> {
     let tmp = TempDirGuard::new("c-runner")?;
     let bin_path = compile_c_runner(tmp.path(), toolchain)?;
@@ -1226,15 +1255,9 @@ pub fn run_c_runner_with_all_symbols(
             .map_err(|e| BenchError::Io(format!("write leaf bin `{}`: {e}", p.display())))?;
     }
 
-    let n_paths = [
-        tmp.path().join("sql_parse_to_vdbe.bin"),
-        tmp.path().join("sql_pager_btree_exec.bin"),
-        tmp.path().join("sql_wal_engine_exec.bin"),
-    ];
-    for (p, bytes) in n_paths.iter().zip(nssa_bytes.iter()) {
-        fs::write(p, bytes)
-            .map_err(|e| BenchError::Io(format!("write nssa bin `{}`: {e}", p.display())))?;
-    }
+    let root_path = tmp.path().join("sql_vdbe_root_exec.bin");
+    fs::write(&root_path, vdbe_root_bytes)
+        .map_err(|e| BenchError::Io(format!("write vdbe root bin `{}`: {e}", root_path.display())))?;
 
     let sqlite3_bench5_db = tmp.path().join("sqlite3_bench5.db");
     let noble_bench5_db = tmp.path().join("noble_npkg_bench5.db");
@@ -1248,12 +1271,8 @@ pub fn run_c_runner_with_all_symbols(
         .arg(leaf_digests[2])
         .arg(&k_paths[3])
         .arg(leaf_digests[3])
-        .arg(&n_paths[0])
-        .arg(nssa_digests[0])
-        .arg(&n_paths[1])
-        .arg(nssa_digests[1])
-        .arg(&n_paths[2])
-        .arg(nssa_digests[2])
+        .arg(&root_path)
+        .arg(vdbe_root_digest)
         .arg(&sqlite3_bench5_db)
         .arg(&noble_bench5_db)
         .arg(config.bench1_rows.to_string())
@@ -1288,36 +1307,28 @@ pub fn run_c_runner_with_all_symbols(
 }
 
 /// Convenience wrapper for exercising the in-C pre-`mprotect(PROT_READ|PROT_EXEC)` tamper rejection
-/// negative control on the 4 superopt leaves while supplying valid `.nssa` engine symbols.
+/// negative control on the 4 superopt leaves while supplying a valid `sql_vdbe_root_exec` binary.
 pub fn run_c_runner_with_kernel_files(
     toolchain: &ToolchainConfig,
     config: BenchConfig,
     kernel_bytes: [&[u8]; 4],
     expected_digests: [&str; 4],
 ) -> Result<(String, PathBuf), BenchError> {
-    let (_built, handle) = build_and_verify_sqlite_npkg()?;
+    let (_built, handle) = build_and_verify_sqlite_npkg_v3()?;
     let (stdout, sqlite_db, _noble_db) = run_c_runner_with_all_symbols(
         toolchain,
         config,
         kernel_bytes,
         expected_digests,
-        [
-            handle.parser_x86().bytes(),
-            handle.pager_x86().bytes(),
-            handle.wal_x86().bytes(),
-        ],
-        [
-            handle.parser_x86().text_blake3(),
-            handle.pager_x86().text_blake3(),
-            handle.wal_x86().text_blake3(),
-        ],
+        handle.vdbe_root_x86().bytes(),
+        handle.vdbe_root_x86().text_blake3(),
     )?;
     Ok((stdout, sqlite_db))
 }
 
-/// Run all 5 head-to-head benchmarks using the real verified `noble-sqlite.npkg`, verify 100%
-/// bit-exact output equality across every competitor + official `libsqlite3` `PRAGMA integrity_check = ok`,
-/// and return the content-addressed `RaceReceipt` + `RawOutputsBundle`.
+/// Run all 5 head-to-head benchmarks using the real proof-carrying `noble-sqlite.npkg` v3,
+/// verify 100% bit-exact output equality across every competitor + official `libsqlite3`
+/// `PRAGMA integrity_check = ok`, and return the content-addressed `RaceReceipt` + `RawOutputsBundle`.
 pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchError> {
     if !host_has_avx512f() {
         return Err(BenchError::MissingCpuFeature(
@@ -1328,13 +1339,28 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
     let toolchain = probe_toolchain()?;
     let kernels = emit_and_verify_kernels()?;
 
-    // Build and double-verify the real fat multi-arch `noble-sqlite.npkg`!
-    let (built_npkg, npkg_handle) = build_and_verify_sqlite_npkg()?;
+    // Build and live-verify the real proof-carrying `noble-sqlite.npkg` v3 (`spec_verified = true`)!
+    let (built_npkg, npkg_handle) = build_and_verify_sqlite_npkg_v3()?;
+    if !npkg_handle.spec_verified() || !npkg_handle.admitted() || !npkg_handle.statement_bound() {
+        return Err(BenchError::EngineError(
+            "noble-sqlite.npkg v3 did not reach spec_verified=true admitted=true".to_string(),
+        ));
+    }
 
-    // Cross-check that the 4 superopt leaves extracted from `noble-sqlite.npkg` match
+    // Cross-check the linked `sql_vdbe_root_exec` symbol extracted from `.npkg` v3 against the
+    // Lean-pinned byte length (`54,515 B`) and BLAKE3 digest.
+    let vdbe_root = npkg_handle.vdbe_root_x86();
+    verify_kernel_bytes_digest(
+        vdbe_root.name(),
+        vdbe_root.bytes(),
+        SQL_VDBE_ROOT_LINKED_BYTES,
+        SQL_VDBE_ROOT_RAW_BLAKE3,
+    )?;
+
+    // Cross-check that the 4 superopt leaves extracted from `noble-sqlite.npkg` v3 match
     // the triple-kernel-proved Lean constants bit-for-bit.
     let leaves = npkg_handle.superopt_leaves().ok_or_else(|| {
-        BenchError::EngineError("noble-sqlite.npkg missing bundled superopt leaves".to_string())
+        BenchError::EngineError("noble-sqlite.npkg v3 missing bundled superopt leaves".to_string())
     })?;
     for (leaf_npkg, k) in leaves.iter().zip(kernels.iter()) {
         verify_kernel_bytes_digest(
@@ -1360,16 +1386,8 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
             leaves[2].text_blake3(),
             leaves[3].text_blake3(),
         ],
-        [
-            npkg_handle.parser_x86().bytes(),
-            npkg_handle.pager_x86().bytes(),
-            npkg_handle.wal_x86().bytes(),
-        ],
-        [
-            npkg_handle.parser_x86().text_blake3(),
-            npkg_handle.pager_x86().text_blake3(),
-            npkg_handle.wal_x86().text_blake3(),
-        ],
+        vdbe_root.bytes(),
+        vdbe_root.text_blake3(),
     )?;
 
     let c_res: CRunnerJson = serde_json::from_str(&c_stdout).map_err(|e| {
@@ -1555,9 +1573,14 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
     let bench5_full_sql_engine = Bench5Result {
         npkg_total_bytes: built_npkg.npkg_bytes.len(),
         npkg_blake3: built_npkg.manifest.npkg_blake3,
-        nssa_parser_bytes: npkg_handle.parser_x86().bytes().len(),
-        nssa_pager_bytes: npkg_handle.pager_x86().bytes().len(),
-        nssa_wal_bytes: npkg_handle.wal_x86().bytes().len(),
+        npkg_spec_verified: npkg_handle.spec_verified(),
+        npkg_admitted: npkg_handle.admitted(),
+        npkg_live_replayed: built_npkg.witness.live_replayed(),
+        npkg_independent_kernel_verified: npkg_handle.independent_kernel_verified(),
+        nostd_cic_replay_ms: npkg_handle.nostd_cic_replay_ms(),
+        vdbe_root_linked_bytes: vdbe_root.bytes().len(),
+        vdbe_root_blake3: vdbe_root.text_blake3().to_string(),
+        vdbe_root_peak_stack_bytes: SQL_VDBE_ROOT_PEAK_STACK_BYTES,
         rows: config.bench5_rows,
         point_lookups: config.bench5_point_lookups,
         point_found_count: c_res.b5_noble_point_found,
@@ -1597,14 +1620,14 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
 
     let honest_scope_notes = HonestScopeNotes {
         lean_proved_scope: format!(
-            "Triple-kernel Lean 4.35 proof ({LEAN_PROOF_MODULE_PATH}, checked by nanoda_bin 8 MiB stack + con-ron + leanchecker-paranoid, standard axioms only) covers the exact machine-code bytes of all 4 hot-path x86-64/AVX-512 superopt leaves bundled inside noble-sqlite.npkg: sql_filter_sum_avx512 (498 B), sql_btree_bsearch_x86 (86 B), sql_varint_batch_x86 (163 B), and sql_wal_checksum_x86 (150 B)."
+            "Triple-kernel Lean 4.35 proofs (checked offline by nanoda_bin 8 MiB stack + con-ron + leanchecker-paranoid, standard axioms only): (1) {LEAN_PROOF_MODULE_PATH} proves verbatim machine-code decode & algebraic equivalence for all 4 superopt leaves (sql_filter_sum_avx512 498 B, sql_btree_bsearch_x86 86 B, sql_varint_batch_x86 163 B, sql_wal_checksum_x86 150 B); (2) {COMPOSED_VDBE_ROOT_PROOF_MODULE_PATH} proves the composed call_sw architecture of sql_vdbe_root_exec (54,515 B): pairwise disjoint 1 MiB %world sub-arenas, inclusive nested stack bound 6,480 B < 16,384 B, pinned callee hashes, fail-closed -208/-28/negative-callee-abort invariants, and verbatim SysV prologue/epilogue frame integrity (NOT full machine-instruction-by-instruction behavioral refinement of the 54,515 B linked body yet!)."
         ),
-        nssa_npkg_engine_scope: "Bench 5 executes 100% pure Noble SSA (.nssa) x86-64 machine code (sql_parse_to_vdbe, sql_pager_btree_exec, sql_wal_engine_exec) extracted directly from a real fat multi-arch noble-sqlite.npkg (x86_64-avx512vl + wasm32) with ZERO Rust SQL/B-tree/WAL/varint logic. The .npkg container itself carries CONTAINER_INTEGRITY_ONLY (admitted=false, independent_kernel_verified=false) until paired with consumer-pinned Lean receipts; every extracted symbol is BLAKE3-verified in BOTH Rust and C prior to mprotect(PROT_READ|PROT_EXEC).".to_string(),
-        fairness_methodology: "All 5 benchmarks run inside a single C11 binary compiled with -O3 -march=native (NIX_ENFORCE_NO_NATIVE=0) on identical deterministic datasets. Official libsqlite3 uses prepared statements (zero SQL re-parsing in hot loops) and WAL mode with PRAGMA synchronous=FULL. Bench 5's 100% pure .nssa .npkg SQLite engine lexes and parses real ASCII SQL through sql_parse_to_vdbe (24-row batched INSERTs + per-query unparameterized SELECT point lookups + range aggregate + PRAGMA integrity_check), executes all B-tree/WAL operations in .nssa machine code, fsyncs both .db and -wal files to disk, and is cross-checked by opening its emitted .db directly in official libsqlite3 for PRAGMA integrity_check = ok and bit-exact query parity.".to_string(),
+        nssa_npkg_engine_scope: "Bench 5 executes ONE single linked pure Noble SSA (.nssa) x86-64 binary (sql_vdbe_root_exec, 54,515 B, linking sql_parse_to_vdbe + sql_pager_btree_exec + sql_wal_engine_exec via call_sw) extracted from a real proof-carrying noble-sqlite.npkg v3 (NPKG\\x03, NPTB 1-to-1 bijection, ZERO unverified RX gaps, per-symbol real Lean 4.35 NLD1 deltas + SP 800-208 LMS signature). Live #![no_std] NoStdLeanKernel CIC replay with consumer-owned OptionBNoStdExprAst statement binding produces spec_verified=true, admitted=true, live_replayed=true (keeping independent_kernel_verified=false per P0-1 single-kernel honesty). ZERO Rust SQL/B-tree/WAL logic and ZERO C VDBE opcode switch loop; every symbol is BLAKE3-verified in BOTH Rust and C prior to mprotect(PROT_READ|PROT_EXEC).".to_string(),
+        fairness_methodology: "All 5 benchmarks run inside a single C11 binary compiled with -O3 -march=native (NIX_ENFORCE_NO_NATIVE=0) on identical deterministic datasets. Official libsqlite3 uses prepared statements (zero SQL re-parsing in hot loops) and WAL mode with PRAGMA synchronous=FULL. Bench 5 invokes the single linked sql_vdbe_root_exec(world, io, ROOT_EXEC_SQL, sql_len) binary ONCE per ASCII SQL statement (24-row batched INSERTs inside BEGIN..COMMIT + per-query unparameterized SELECT point lookups + range aggregate + PRAGMA integrity_check), executes all lexing/parsing/VDBE/B-tree/WAL operations strictly inside .nssa machine code, fsyncs raw .db and -wal slices to disk, and is cross-checked by opening its emitted .db directly in official libsqlite3 for PRAGMA integrity_check = ok and bit-exact query parity.".to_string(),
         residual_assumptions: vec![
             "Microarchitectural timing (OoO execution, caches, branch predictor, turbo frequency) is empirically measured on live silicon and is NOT formally proved (no fake x86 cycle-WCET claims).".to_string(),
-            "Linux mmap/mprotect loader, libc, VFS file flush, and the flat VDBE opcode switch trampoline sit outside the Lean kernel proof TCB; every symbol binary extracted from noble-sqlite.npkg is BLAKE3-verified in both Rust and C prior to mprotect(PROT_READ|PROT_EXEC) on PROT_NONE-flanked pages.".to_string(),
-            "Bench 5 compares noble-sqlite.npkg's fixed-arena SQLite3 v3 engine (CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER), up to 127 x 4 KiB pages) against full general-purpose libsqlite3 on the exact same 2-column schema, dataset, and WAL fsync durability.".to_string(),
+            "Linux mmap/mprotect loader, libc, and dumb VFS read/write/fsync sit outside the Lean kernel proof TCB; ZERO C VDBE opcode switch remains, and every symbol extracted from noble-sqlite.npkg v3 is live-replayed via NoStdLeanKernel and BLAKE3-verified in both Rust and C prior to mprotect(PROT_READ|PROT_EXEC) on PROT_NONE-flanked pages.".to_string(),
+            "Bench 5 compares noble-sqlite.npkg v3's fixed-arena SQLite3 v3 engine (CREATE TABLE items(id INTEGER PRIMARY KEY, val INTEGER), 1 MiB %world arena, up to 61-page snapshot / 63-dirty-page atomic WAL commit) against full general-purpose libsqlite3 on the exact same 2-column schema, dataset, and WAL fsync durability.".to_string(),
         ],
     };
 
@@ -1828,12 +1851,13 @@ pub fn format_race_table(r: &RaceReceipt) -> String {
     );
     let _ = writeln!(
         &mut s,
-        "   Fat .npkg : {} B | blake3={} | parser={} B, pager={} B, wal={} B",
+        "   .npkg v3  : {} B | spec_verified={} admitted={} replay={} ms | sql_vdbe_root_exec={} B (stack<={} B, ZERO C VDBE)",
         b5.npkg_total_bytes,
-        b5.npkg_blake3,
-        b5.nssa_parser_bytes,
-        b5.nssa_pager_bytes,
-        b5.nssa_wal_bytes
+        b5.npkg_spec_verified,
+        b5.npkg_admitted,
+        b5.nostd_cic_replay_ms,
+        b5.vdbe_root_linked_bytes,
+        b5.vdbe_root_peak_stack_bytes
     );
     let _ = writeln!(
         &mut s,
@@ -1875,7 +1899,7 @@ pub fn format_race_table(r: &RaceReceipt) -> String {
     let _ = writeln!(
         &mut s,
         "   {:<30} | {:>11.3} | {:>11.3} | {:>10.3} | {:>10.3} | {:>10.3}",
-        "Noble .nssa .npkg (ZERO Rust)",
+        "Noble .npkg v3 (0 C/Rust VDBE)",
         b5.noble_nssa_npkg.bulk_insert_wal_commit_ms,
         b5.noble_nssa_npkg.point_lookups_ms,
         b5.noble_nssa_npkg.range_agg_ms,
@@ -2197,10 +2221,6 @@ static inline int64_t get_i64_le(const uint8_t *p) {
     return v;
 }
 
-static inline void put_i64_le(uint8_t *p, int64_t v) {
-    memcpy(p, &v, 8);
-}
-
 static inline uint32_t get_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
@@ -2351,169 +2371,79 @@ static void *aligned_alloc_checked(size_t align, size_t sz) {
     return p;
 }
 
-/* Execute one ASCII SQL statement through the `.npkg`'s compiled `.nssa` x86-64 engine. */
-static void exec_nssa_sql_stmt(
-    noble_nssa4_fn fn_parser,
-    noble_nssa4_fn fn_pager,
-    noble_nssa4_fn fn_wal,
-    uint8_t *db,
-    uint8_t *wal,
+/* Execute one ASCII SQL statement via ONE single call into the linked pure `.nssa` root binary
+ * `sql_vdbe_root_exec` (`54,515 B`) — ZERO C VDBE `switch` loop! */
+static void exec_vdbe_root_sql(
+    noble_nssa4_fn fn_vdbe_root,
+    uint8_t *world,
     uint8_t *io,
-    uint8_t *sql_buf,
-    uint8_t *vdbe_out,
     const char *sql,
     size_t sql_len,
-    uint64_t *ckpt_seq,
     int64_t *out_val,
     int *out_found,
     int64_t out_agg[4],
     uint64_t *out_wal_frames,
     size_t *out_wal_bytes
 ) {
-    memcpy(sql_buf, sql, sql_len);
-    int64_t prc = fn_parser(sql_buf, vdbe_out, (int64_t)sql_len, 0);
-    if (prc != 0) {
-        fprintf(stderr, "nssa sql_parse_to_vdbe failed rc=%" PRId64 " on `%.*s`\n", prc, (int)sql_len, sql);
+    if (sql_len > 4096U) {
+        fprintf(stderr, "nssa SQL exceeds 4096 B (%zu)\n", sql_len);
+        exit(10);
+    }
+    memcpy(world + 786432U, sql, sql_len);
+    memset(io, 0, 256U);
+    int64_t rc = fn_vdbe_root(world, io, 1LL /* ROOT_EXEC_SQL */, (int64_t)sql_len);
+    if (rc < 0) {
+        fprintf(stderr, "nssa sql_vdbe_root_exec failed rc=%" PRId64 " on `%.*s`\n", rc, (int)sql_len, sql);
         exit(11);
     }
-    uint64_t magic = get_u64_le(vdbe_out + 0);
-    if (magic != 0x564442454E4F424CULL) {
-        fprintf(stderr, "nssa bad VDBE magic\n");
-        exit(12);
+    uint64_t stmt_kind = get_u64_le(io + 0);
+    int64_t  res_rc    = get_i64_le(io + 8);
+    if (stmt_kind == 3ULL && out_found && out_val) {
+        *out_found = (res_rc == 1) ? 1 : 0;
+        *out_val   = (res_rc == 1) ? get_i64_le(io + 16) : 0;
     }
-    uint64_t stmt_kind = get_u64_le(vdbe_out + 8);
-    uint64_t num_ops = get_u64_le(vdbe_out + 48);
-
-    for (uint64_t oi = 0; oi < num_ops; ++oi) {
-        size_t off = 64U + (size_t)oi * 32U;
-        uint64_t opcode = get_u64_le(vdbe_out + off + 0);
-        int64_t p1 = get_i64_le(vdbe_out + off + 8);
-        int64_t p2 = get_i64_le(vdbe_out + off + 16);
-        int64_t p3 = get_i64_le(vdbe_out + off + 24);
-
-        switch (opcode) {
-            case 1: /* VDBE_OP_INIT */
-                break;
-            case 2: /* VDBE_OP_OPEN_RW */
-                if (p3 == 1) {
-                    int64_t rc = fn_pager(db, io, 1 /* OP_INIT_DB */, 0);
-                    if (rc != 0) { fprintf(stderr, "nssa OP_INIT_DB failed %" PRId64 "\n", rc); exit(13); }
-                    db[18] = 2; /* SQLite3 WAL journal mode */
-                    db[19] = 2;
-                }
-                break;
-            case 3: /* VDBE_OP_SEEK_ROWID */
-                put_i64_le(io + 0, p1);
-                put_i64_le(io + 8, 0);
-                {
-                    int64_t rc = fn_pager(db, io, 3 /* OP_POINT_LOOKUP */, 0);
-                    if (rc < 0) { fprintf(stderr, "nssa OP_POINT_LOOKUP failed %" PRId64 "\n", rc); exit(14); }
-                    if (stmt_kind == 3 && out_found && out_val) {
-                        *out_found = (rc == 1) ? 1 : 0;
-                        *out_val = (rc == 1) ? get_i64_le(io + 8) : 0;
-                    }
-                }
-                break;
-            case 4: /* VDBE_OP_INSERT */
-                put_i64_le(io + 0, p1);
-                put_i64_le(io + 8, p2);
-                {
-                    int64_t rc = fn_pager(db, io, 2 /* OP_INSERT_ROW */, 0);
-                    if (rc != 1) { fprintf(stderr, "nssa OP_INSERT_ROW failed %" PRId64 "\n", rc); exit(15); }
-                }
-                break;
-            case 7: /* VDBE_OP_SCAN_AGG */
-                put_i64_le(io + 0, p1);
-                put_i64_le(io + 8, p2);
-                {
-                    int64_t rc = fn_pager(db, io, 4 /* OP_RANGE_SCAN_AGG */, 0);
-                    if (rc < 0) { fprintf(stderr, "nssa OP_RANGE_SCAN_AGG failed %" PRId64 "\n", rc); exit(16); }
-                    if (out_agg) {
-                        out_agg[0] = get_i64_le(io + 16);
-                        out_agg[1] = get_i64_le(io + 24);
-                        out_agg[2] = get_i64_le(io + 32);
-                        out_agg[3] = get_i64_le(io + 40);
-                    }
-                }
-                break;
-            case 9: /* VDBE_OP_TX_BEGIN */
-                break;
-            case 10: /* VDBE_OP_TX_COMMIT */
-                {
-                    uint32_t pc = get_u32_be(db + 28);
-                    uint32_t p = 1U;
-                    uint64_t total_frames = 0;
-                    size_t last_wal_bytes = 0;
-                    while (p <= pc) {
-                        uint32_t chunk = pc - p + 1U;
-                        if (chunk > 63U) chunk = 63U;
-                        (*ckpt_seq)++;
-                        int64_t wrc = fn_wal(db, wal, 1 /* WAL_INIT */, (int64_t)(*ckpt_seq));
-                        if (wrc != 0) { fprintf(stderr, "nssa WAL_INIT failed %" PRId64 "\n", wrc); exit(17); }
-                        for (uint32_t j = 0; j < chunk; ++j) {
-                            uint32_t pg = p + j;
-                            int64_t commit_sz = (j + 1U == chunk) ? (int64_t)pc : 0LL;
-                            int64_t arg = (int64_t)pg | (commit_sz << 32);
-                            wrc = fn_wal(db, wal, 2 /* WAL_APPEND_FRAME */, arg);
-                            if (wrc != (int64_t)(j + 1U)) { fprintf(stderr, "nssa WAL_APPEND failed %" PRId64 "\n", wrc); exit(18); }
-                        }
-                        wrc = fn_wal(db, wal, 4 /* WAL_VERIFY */, 0);
-                        if (wrc != (int64_t)chunk) { fprintf(stderr, "nssa WAL_VERIFY failed %" PRId64 "\n", wrc); exit(19); }
-                        total_frames += (uint64_t)chunk;
-                        last_wal_bytes = 32U + (size_t)chunk * 4120U;
-                        p += chunk;
-                    }
-                    if (out_wal_frames) *out_wal_frames = total_frames;
-                    if (out_wal_bytes) *out_wal_bytes = last_wal_bytes;
-                }
-                break;
-            case 12: /* VDBE_OP_VALIDATE */
-                {
-                    int64_t rc = fn_pager(db, io, 7 /* OP_VALIDATE_DB */, 0);
-                    if (rc != 0) { fprintf(stderr, "nssa OP_VALIDATE_DB failed %" PRId64 "\n", rc); exit(20); }
-                }
-                break;
-            case 13: /* VDBE_OP_HALT */
-                oi = num_ops;
-                break;
-            default:
-                fprintf(stderr, "nssa unexpected opcode %" PRIu64 "\n", opcode);
-                exit(21);
-        }
+    if (stmt_kind == 4ULL && out_agg) {
+        out_agg[0] = get_i64_le(io + 16);
+        out_agg[1] = get_i64_le(io + 24);
+        out_agg[2] = get_i64_le(io + 32);
+        out_agg[3] = get_i64_le(io + 40);
+    }
+    uint64_t wf = get_u64_le(io + 56);
+    if (out_wal_frames && wf > 0ULL) {
+        *out_wal_frames = wf;
+    }
+    if (out_wal_bytes && wf > 0ULL) {
+        *out_wal_bytes = 32U + (size_t)wf * 4120U;
     }
 }
 
 int main(int argc, char **argv) {
-    if (argc != 24) {
-        fprintf(stderr, "usage: %s <k0..k3 path+hex (8)> <nssa0..2 path+hex (6)> <sqlite_b5_db> <noble_b5_db> <7 sizes>\n", argv[0]);
+    if (argc != 20) {
+        fprintf(stderr, "usage: %s <k0..k3 path+hex (8)> <vdbe_root path+hex (2)> <sqlite_b5_db> <noble_b5_db> <7 sizes>\n", argv[0]);
         return 2;
     }
 
-    GuardedKernel gk_filter  = load_verified_kernel(argv[1],  argv[2],  4096U);
-    GuardedKernel gk_bsearch = load_verified_kernel(argv[3],  argv[4],  4096U);
-    GuardedKernel gk_varint  = load_verified_kernel(argv[5],  argv[6],  4096U);
-    GuardedKernel gk_wal     = load_verified_kernel(argv[7],  argv[8],  4096U);
-    GuardedKernel gk_parser  = load_verified_kernel(argv[9],  argv[10], 262144U);
-    GuardedKernel gk_pager   = load_verified_kernel(argv[11], argv[12], 262144U);
-    GuardedKernel gk_wal_eng = load_verified_kernel(argv[13], argv[14], 262144U);
+    GuardedKernel gk_filter    = load_verified_kernel(argv[1], argv[2],  4096U);
+    GuardedKernel gk_bsearch   = load_verified_kernel(argv[3], argv[4],  4096U);
+    GuardedKernel gk_varint    = load_verified_kernel(argv[5], argv[6],  4096U);
+    GuardedKernel gk_wal       = load_verified_kernel(argv[7], argv[8],  4096U);
+    GuardedKernel gk_vdbe_root = load_verified_kernel(argv[9], argv[10], 262144U);
 
-    const char *b5_sqlite_db_path = argv[15];
-    const char *b5_noble_db_path  = argv[16];
-    size_t b1_rows    = (size_t)strtoull(argv[17], NULL, 10);
-    size_t b2_keys    = (size_t)strtoull(argv[18], NULL, 10);
-    size_t b2_lookups = (size_t)strtoull(argv[19], NULL, 10);
-    size_t b3_varints = (size_t)strtoull(argv[20], NULL, 10);
-    size_t b4_frames  = (size_t)strtoull(argv[21], NULL, 10);
-    size_t b5_rows    = (size_t)strtoull(argv[22], NULL, 10);
-    size_t b5_lookups = (size_t)strtoull(argv[23], NULL, 10);
+    const char *b5_sqlite_db_path = argv[11];
+    const char *b5_noble_db_path  = argv[12];
+    size_t b1_rows    = (size_t)strtoull(argv[13], NULL, 10);
+    size_t b2_keys    = (size_t)strtoull(argv[14], NULL, 10);
+    size_t b2_lookups = (size_t)strtoull(argv[15], NULL, 10);
+    size_t b3_varints = (size_t)strtoull(argv[16], NULL, 10);
+    size_t b4_frames  = (size_t)strtoull(argv[17], NULL, 10);
+    size_t b5_rows    = (size_t)strtoull(argv[18], NULL, 10);
+    size_t b5_lookups = (size_t)strtoull(argv[19], NULL, 10);
 
-    noble_filter_fn  fn_filter  = (noble_filter_fn)gk_filter.code;
-    noble_bsearch_fn fn_bsearch = (noble_bsearch_fn)gk_bsearch.code;
-    noble_varint_fn  fn_varint  = (noble_varint_fn)gk_varint.code;
-    noble_wal_fn     fn_wal     = (noble_wal_fn)gk_wal.code;
-    noble_nssa4_fn   fn_parser  = (noble_nssa4_fn)gk_parser.code;
-    noble_nssa4_fn   fn_pager   = (noble_nssa4_fn)gk_pager.code;
-    noble_nssa4_fn   fn_wal_eng = (noble_nssa4_fn)gk_wal_eng.code;
+    noble_filter_fn  fn_filter    = (noble_filter_fn)gk_filter.code;
+    noble_bsearch_fn fn_bsearch   = (noble_bsearch_fn)gk_bsearch.code;
+    noble_varint_fn  fn_varint    = (noble_varint_fn)gk_varint.code;
+    noble_wal_fn     fn_wal       = (noble_wal_fn)gk_wal.code;
+    noble_nssa4_fn   fn_vdbe_root = (noble_nssa4_fn)gk_vdbe_root.code;
 
     volatile uint64_t sink = 0;
 
@@ -2911,12 +2841,9 @@ int main(int argc, char **argv) {
     sqlite3_finalize(b5_ic);
     sqlite3_close(db5);
 
-    /* --- 5B. 100% Pure Noble .nssa .npkg SQLite (ZERO Rust SQL logic!) --- */
-    GuardBuf g_ndb   = guard_alloc_rw(524288U);
-    GuardBuf g_nwal  = guard_alloc_rw(262144U);
+    /* --- 5B. 100% Pure Noble .nssa .npkg v3 SQLite (SINGLE linked sql_vdbe_root_exec, ZERO C VDBE!) --- */
+    GuardBuf g_world = guard_alloc_rw(1048576U);
     GuardBuf g_nio   = guard_alloc_rw(4096U);
-    GuardBuf g_nsql  = guard_alloc_rw(4096U);
-    GuardBuf g_nvdbe = guard_alloc_rw(4096U);
 
     /* Pre-format ASCII SQL batch strings (24 rows per INSERT, matching sql_parser_vdbe.nssa)
        so formatting overhead is NOT charged to SQL lexing/parsing, just like SQLite3 query strings. */
@@ -2954,35 +2881,31 @@ int main(int argc, char **argv) {
     const char *sql_range  = "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN -25000 AND 25000;";
     const char *sql_ic     = "PRAGMA integrity_check;";
 
-    uint64_t n_ckpt_seq = 0;
     uint64_t n_wal_frames = 0;
     size_t   n_wal_bytes = 0;
     char noble_wal_path[1024];
     snprintf(noble_wal_path, sizeof(noble_wal_path), "%s-wal", b5_noble_db_path);
 
-    /* Phase 1: CREATE TABLE + BEGIN + 5,000-row bulk INSERT + WAL COMMIT + fsync! */
+    /* Phase 1: CREATE TABLE + BEGIN + 5,000-row bulk INSERT + atomic WAL COMMIT + fsync! */
     uint64_t t5_nb_ins = now_ns();
-    exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                       g_nsql.payload, g_nvdbe.payload, sql_create, strlen(sql_create),
-                       &n_ckpt_seq, NULL, NULL, NULL, NULL, NULL);
-    exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                       g_nsql.payload, g_nvdbe.payload, sql_begin, strlen(sql_begin),
-                       &n_ckpt_seq, NULL, NULL, NULL, NULL, NULL);
+    exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                       sql_create, strlen(sql_create), NULL, NULL, NULL, NULL, NULL);
+    exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                       sql_begin, strlen(sql_begin), NULL, NULL, NULL, NULL, NULL);
     for (size_t b = 0; b < num_batches; ++b) {
-        exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                           g_nsql.payload, g_nvdbe.payload, ins_sqls[b], ins_lens[b],
-                           &n_ckpt_seq, NULL, NULL, NULL, NULL, NULL);
+        exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                           ins_sqls[b], ins_lens[b], NULL, NULL, NULL, NULL, NULL);
     }
-    exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                       g_nsql.payload, g_nvdbe.payload, sql_commit, strlen(sql_commit),
-                       &n_ckpt_seq, NULL, NULL, NULL, &n_wal_frames, &n_wal_bytes);
-    uint32_t n_db_pages = get_u32_be(g_ndb.payload + 28);
+    exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                       sql_commit, strlen(sql_commit), NULL, NULL, NULL,
+                       &n_wal_frames, &n_wal_bytes);
+    uint32_t n_db_pages = get_u32_be(g_world.payload + 28);
     size_t n_db_bytes = (size_t)n_db_pages * 4096U;
-    write_and_fsync_file(b5_noble_db_path, g_ndb.payload, n_db_bytes);
-    write_and_fsync_file(noble_wal_path, g_nwal.payload, n_wal_bytes);
+    write_and_fsync_file(b5_noble_db_path, g_world.payload, n_db_bytes);
+    write_and_fsync_file(noble_wal_path, g_world.payload + 524288U, n_wal_bytes);
     double b5_noble_insert_ms = (double)(now_ns() - t5_nb_ins) / 1e6;
 
-    /* Phase 2: 500 PK Point Lookups (full ASCII SQL parse + B-tree seek in .nssa!) */
+    /* Phase 2: 500 PK Point Lookups (full ASCII SQL parse + B-tree seek inside sql_vdbe_root_exec!) */
     uint64_t b5_nb_pt_found = 0;
     int64_t  b5_nb_pt_sum = 0;
     uint64_t b5_nb_pt_ck = 0x123456789ABCDEF0ULL;
@@ -2990,9 +2913,8 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < b5_lookups; ++i) {
         int found = 0;
         int64_t val = 0;
-        exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                           g_nsql.payload, g_nvdbe.payload, pt_sqls[i], pt_lens[i],
-                           &n_ckpt_seq, &val, &found, NULL, NULL, NULL);
+        exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                           pt_sqls[i], pt_lens[i], &val, &found, NULL, NULL, NULL);
         if (found) {
             b5_nb_pt_found++;
             b5_nb_pt_sum += val;
@@ -3003,19 +2925,17 @@ int main(int argc, char **argv) {
     }
     double b5_noble_lookup_ms = (double)(now_ns() - t5_nb_pt) / 1e6;
 
-    /* Phase 3: Analytical Range Aggregate (full ASCII SQL parse + B-tree scan in .nssa!) */
+    /* Phase 3: Analytical Range Aggregate (full ASCII SQL parse + B-tree scan inside sql_vdbe_root_exec!) */
     int64_t nb_agg[4] = {0, 0, 0, 0};
     uint64_t t5_nb_rng = now_ns();
-    exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                       g_nsql.payload, g_nvdbe.payload, sql_range, strlen(sql_range),
-                       &n_ckpt_seq, NULL, NULL, nb_agg, NULL, NULL);
+    exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                       sql_range, strlen(sql_range), NULL, NULL, nb_agg, NULL, NULL);
     double b5_noble_range_ms = (double)(now_ns() - t5_nb_rng) / 1e6;
 
-    /* Phase 4: Structural Integrity Audit (`PRAGMA integrity_check` in .nssa!) */
+    /* Phase 4: Structural Integrity Audit (`PRAGMA integrity_check` inside sql_vdbe_root_exec!) */
     uint64_t t5_nb_ic = now_ns();
-    exec_nssa_sql_stmt(fn_parser, fn_pager, fn_wal_eng, g_ndb.payload, g_nwal.payload, g_nio.payload,
-                       g_nsql.payload, g_nvdbe.payload, sql_ic, strlen(sql_ic),
-                       &n_ckpt_seq, NULL, NULL, NULL, NULL, NULL);
+    exec_vdbe_root_sql(fn_vdbe_root, g_world.payload, g_nio.payload,
+                       sql_ic, strlen(sql_ic), NULL, NULL, NULL, NULL, NULL);
     double b5_noble_integrity_ms = (double)(now_ns() - t5_nb_ic) / 1e6;
 
     /* --- 5C. Official libsqlite3 3.53.3 Interop Verification on `.npkg`-emitted `.db` + `-wal` --- */
@@ -3060,11 +2980,8 @@ int main(int argc, char **argv) {
     free(pt_lens);
     free(b5_vals);
     free(b5_qkeys);
-    guard_free_rw(g_nvdbe);
-    guard_free_rw(g_nsql);
     guard_free_rw(g_nio);
-    guard_free_rw(g_nwal);
-    guard_free_rw(g_ndb);
+    guard_free_rw(g_world);
 
     printf("{\n");
     printf("  \"sqlite3_version\": \"%s\",\n", sqlite3_libversion());
@@ -3145,9 +3062,7 @@ int main(int argc, char **argv) {
     printf("}\n");
 
     (void)sink;
-    free_guarded_kernel(gk_wal_eng);
-    free_guarded_kernel(gk_pager);
-    free_guarded_kernel(gk_parser);
+    free_guarded_kernel(gk_vdbe_root);
     free_guarded_kernel(gk_wal);
     free_guarded_kernel(gk_varint);
     free_guarded_kernel(gk_bsearch);

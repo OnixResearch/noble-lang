@@ -1,42 +1,63 @@
 #![forbid(unsafe_code)]
-//! Dumb VFS `.npkg` Runner for the 100% Pure Noble SSA (`.nssa`) SQLite3 Engine.
+//! Zero-C-VDBE Dumb VFS `.npkg` v3 Runner for the 100% Pure Noble SSA (`.nssa`) SQLite3 Engine.
 //!
-//! Strictly ZERO SQL parsing, ZERO B-tree logic, ZERO WAL logic, and ZERO varint logic in Rust:
-//! 1. Reads & verifies the `.npkg` container fail-closed via BOTH
-//!    `noble_pack::format::parse_and_verify_npkg_integrity` AND
-//!    `noble_verify_core::npkg_core::verify_npkg_structural_bytes`, plus per-symbol BLAKE3 checks.
-//! 2. Extracts the verified `.nssa` x86-64 symbol bytes (`sql_parse_to_vdbe`,
-//!    `sql_pager_btree_exec`, `sql_wal_engine_exec`, plus optional 4 superopt leaves) and the
-//!    `wasm32` slice bytes.
-//! 3. Executes the extracted x86-64 code via a tiny compiled-in-tempdir C11 `PROT_NONE`-flanked
-//!    `RX` + `0xA5A5A5A5DEADBEEF` stack-poisoned ABI-checked trampoline (probing
-//!    `NOBLE_CLANG`/`CC`/`clang`/`cc`/`gcc` — ZERO hardcoded Nix store paths!).
-//! 4. Feeds raw `.db` bytes + raw `-wal` bytes + raw ASCII SQL bytes straight into the `.npkg`'s
-//!    compiled `.nssa` x86-64 machine code and flushes raw `.db` / `-wal` arena bytes back to disk
-//!    via dumb `std::fs::write`.
+//! Strictly ZERO SQL parsing, ZERO B-tree logic, ZERO WAL logic, ZERO varint logic, and
+//! **ZERO VDBE opcode `switch` loop** in Rust or C:
+//! 1. Verifies `.npkg` v3 fail-closed through `noble_witness_check::npkg_v3::verify_npkg_v3_with_lms_bound`
+//!    with consumer-owned `OptionBNoStdExprAst` statements + SP 800-208 LMS authentication +
+//!    unconditional `#![no_std]` `NoStdLeanKernel` CIC replay (`spec_verified = true`,
+//!    `spec_verified = true`, `admitted = true`, `live_replayed = true`; `independent_kernel_verified`
+//!    stays `false` per `P0-1`/Invariant #15 for single-kernel in-process replay). Rejects `.unpkg` (`E_UNPKG_NOT_NPKG`) and any
+//!    1-bit tamper BEFORE `mprotect(PROT_READ | PROT_EXEC)`.
+//! 2. Extracts the SINGLE linked pure `.nssa` root binary `sql_vdbe_root_exec` (`54,515 B`,
+//!    which internally links `sql_parse_to_vdbe`, `sql_pager_btree_exec`, and
+//!    `sql_wal_engine_exec` via pinned `call_sw`).
+//! 3. Maps that ONE binary onto `PROT_NONE`-flanked `RX` pages, copies raw `.db` / `-wal` /
+//!    SQL ASCII bytes into the `PROT_NONE`-flanked `1 MiB` `%world` arena, calls
+//!    `sql_vdbe_root_exec(world, io, op, arg)` ONCE per operation through the `0xA5A5A5A5DEADBEEF`
+//!    16 KiB stack-poisoned ABI-checked trampoline, and flushes raw `.db` / `-wal` bytes back to
+//!    disk via dumb `std::fs::write` + `sync_data`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
-use noble_pack::format::{hex_encode, parse_and_verify_npkg_integrity, VerifiedNpkg};
+use noble_pack::format::hex_encode;
 use noble_pack::isa::{HostIsaCaps, IsaProfile};
-use noble_verify_core::npkg_core::{
-    verify_npkg_structural_bytes, NpkgContainerFormat, NpkgElfKind,
+use noble_pack::unpkg::{
+    is_unpkg_magic, parse_and_verify_unpkg_integrity, UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
+};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, ReleaseKeyCustodyProfile,
+};
+use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
+use noble_verify_core::{
+    checkpoint_base_env, BaseCheckpointRoots, BaseEnvCheckpoint, KernelCheckLimits,
+    OptionBNoStdExprAst,
+};
+use noble_witness_check::npkg_v3::{
+    is_npkg_v3_bytes, verify_npkg_v3_with_lms_bound, VerifiedNpkgV3Witness,
+    NPKG_SPEC_VERIFIED_STATUS,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::npkg_builder::{
+    consumer_expected_sqlite_v3_statements, SqliteNpkgV3AuthSidecar,
+};
 use crate::{
     wal_path_for, NpkgSqliteError, DB_ARENA_BYTES, SQL_INPUT_MAX_BYTES, SYM_SQL_BTREE_BSEARCH_X86,
-    SYM_SQL_FILTER_SUM_AVX512, SYM_SQL_PAGER_BTREE_EXEC, SYM_SQL_PARSE_TO_VDBE,
-    SYM_SQL_VARINT_BATCH_X86, SYM_SQL_WAL_CHECKSUM_X86, SYM_SQL_WAL_ENGINE_EXEC, WAL_ARENA_BYTES,
+    SYM_SQL_FILTER_SUM_AVX512, SYM_SQL_VARINT_BATCH_X86, SYM_SQL_VDBE_ROOT_EXEC,
+    SYM_SQL_WAL_CHECKSUM_X86, WAL_ARENA_BYTES,
 };
 
 static RUNNER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_SIDE_BASE_NDJSON_BYTES: usize = 16 * 1024 * 1024;
 
-/// Private-constructor verified symbol blob extracted strictly from a verified `.npkg`.
+/// Private-constructor verified symbol blob extracted strictly from a verified `.npkg` v3
+/// or explicitly unverified dev `.unpkg` container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSymbolBytes {
     name: String,
@@ -73,35 +94,42 @@ impl VerifiedSymbolBytes {
     }
 }
 
-/// Private-constructor handle to a fail-closed double-verified `noble-sqlite.npkg` container.
+/// Private-constructor handle to a live `#![no_std]` `NoStdLeanKernel` CIC-replayed &
+/// SP 800-208 LMS-authenticated `noble-sqlite.npkg` v3 container (`spec_verified = true`,
+/// `admitted = true`, `live_replayed = true`).
 ///
-/// Intentionally does NOT implement `Deserialize`. Can only be constructed via
-/// [`load_and_verify_npkg_bytes`] or [`load_and_verify_npkg_file`].
+/// Intentionally does NOT implement `Deserialize` and has ZERO conversion from `.unpkg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedSqliteNpkgHandle {
-    package_name: String,
+pub struct VerifiedSqliteNpkgV3Handle {
     npkg_blake3: String,
     header_blake3: String,
+    proof_table_blake3: String,
+    base_closure_blake3: String,
     spec_id: String,
     contract_id: String,
-    evidence_depth: String,
-    declared_verification_tier: String,
+    abi_id: String,
+    artifact_blake3: String,
+    exec_text_blake3: String,
+    nostd_cic_replay_ms: u64,
+    witness: VerifiedNpkgV3Witness,
     x86_symbols: BTreeMap<String, VerifiedSymbolBytes>,
-    wasm32_module_bytes: Option<Vec<u8>>,
-    wasm32_artifact_blake3: Option<String>,
 }
 
-impl VerifiedSqliteNpkgHandle {
-    pub fn package_name(&self) -> &str {
-        &self.package_name
-    }
-
+impl VerifiedSqliteNpkgV3Handle {
     pub fn npkg_blake3(&self) -> &str {
         &self.npkg_blake3
     }
 
     pub fn header_blake3(&self) -> &str {
         &self.header_blake3
+    }
+
+    pub fn proof_table_blake3(&self) -> &str {
+        &self.proof_table_blake3
+    }
+
+    pub fn base_closure_blake3(&self) -> &str {
+        &self.base_closure_blake3
     }
 
     pub fn spec_id(&self) -> &str {
@@ -112,30 +140,46 @@ impl VerifiedSqliteNpkgHandle {
         &self.contract_id
     }
 
-    pub fn evidence_depth(&self) -> &str {
-        &self.evidence_depth
+    pub fn abi_id(&self) -> &str {
+        &self.abi_id
     }
 
-    pub fn declared_verification_tier(&self) -> &str {
-        &self.declared_verification_tier
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
     }
 
-    pub fn parser_x86(&self) -> &VerifiedSymbolBytes {
+    pub fn exec_text_blake3(&self) -> &str {
+        &self.exec_text_blake3
+    }
+
+    pub const fn nostd_cic_replay_ms(&self) -> u64 {
+        self.nostd_cic_replay_ms
+    }
+
+    pub const fn admitted(&self) -> bool {
+        self.witness.admitted()
+    }
+
+    pub const fn spec_verified(&self) -> bool {
+        self.witness.spec_verified()
+    }
+
+    pub const fn statement_bound(&self) -> bool {
+        self.witness.statement_bound()
+    }
+
+    pub const fn independent_kernel_verified(&self) -> bool {
+        self.witness.independent_kernel_verified()
+    }
+
+    pub fn witness(&self) -> &VerifiedNpkgV3Witness {
+        &self.witness
+    }
+
+    pub fn vdbe_root_x86(&self) -> &VerifiedSymbolBytes {
         self.x86_symbols
-            .get(SYM_SQL_PARSE_TO_VDBE)
-            .expect("verified handle guarantees sql_parse_to_vdbe")
-    }
-
-    pub fn pager_x86(&self) -> &VerifiedSymbolBytes {
-        self.x86_symbols
-            .get(SYM_SQL_PAGER_BTREE_EXEC)
-            .expect("verified handle guarantees sql_pager_btree_exec")
-    }
-
-    pub fn wal_x86(&self) -> &VerifiedSymbolBytes {
-        self.x86_symbols
-            .get(SYM_SQL_WAL_ENGINE_EXEC)
-            .expect("verified handle guarantees sql_wal_engine_exec")
+            .get(SYM_SQL_VDBE_ROOT_EXEC)
+            .expect("verified .npkg v3 handle guarantees sql_vdbe_root_exec")
     }
 
     pub fn x86_symbol(&self, name: &str) -> Option<&VerifiedSymbolBytes> {
@@ -154,6 +198,55 @@ impl VerifiedSqliteNpkgHandle {
             self.x86_symbols.get(SYM_SQL_WAL_CHECKSUM_X86)?,
         ])
     }
+}
+
+/// Distinct unverified `.unpkg` dev handle (`admitted == false`, `proof_present == false`).
+/// Intentionally implements ZERO `From`/`Into` conversion into [`VerifiedSqliteNpkgV3Handle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedSqliteUnpkgDevHandle {
+    unpkg_blake3: String,
+    header_blake3: String,
+    spec_id: String,
+    contract_id: String,
+    x86_symbols: BTreeMap<String, VerifiedSymbolBytes>,
+    wasm32_module_bytes: Option<Vec<u8>>,
+    wasm32_artifact_blake3: Option<String>,
+}
+
+impl UnverifiedSqliteUnpkgDevHandle {
+    pub const fn admitted(&self) -> bool {
+        false
+    }
+
+    pub const fn proof_present(&self) -> bool {
+        false
+    }
+
+    pub fn unpkg_blake3(&self) -> &str {
+        &self.unpkg_blake3
+    }
+
+    pub fn header_blake3(&self) -> &str {
+        &self.header_blake3
+    }
+
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &str {
+        &self.contract_id
+    }
+
+    pub fn vdbe_root_x86(&self) -> &VerifiedSymbolBytes {
+        self.x86_symbols
+            .get(SYM_SQL_VDBE_ROOT_EXEC)
+            .expect("unpkg handle guarantees sql_vdbe_root_exec")
+    }
+
+    pub fn x86_symbol(&self, name: &str) -> Option<&VerifiedSymbolBytes> {
+        self.x86_symbols.get(name)
+    }
 
     pub fn wasm32_module_bytes(&self) -> Option<&[u8]> {
         self.wasm32_module_bytes.as_deref()
@@ -164,101 +257,299 @@ impl VerifiedSqliteNpkgHandle {
     }
 }
 
-/// Structural inspection report matching `noble inspect-npkg --json` honesty invariants.
+/// Structural inspection report for `.npkg` v3 or `.unpkg` containers (honest labels!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NpkgInspectionReport {
+pub struct ContainerInspectionReport {
+    pub container_kind: String,
     pub admission_status: String,
-    pub authenticated: bool,
+    pub proof_present: bool,
     pub admitted: bool,
+    pub spec_verified: bool,
     pub independent_kernel_verified: bool,
-    pub format: String,
-    pub elf_kind: String,
-    pub total_file_len: u64,
-    pub npkg_blake3: String,
+    pub total_file_len: usize,
+    pub container_blake3: String,
     pub header_blake3: String,
+    pub proof_table_blake3: Option<String>,
     pub spec_id: String,
     pub contract_id: String,
     pub abi_id: String,
     pub evidence_depth: String,
-    pub declared_verification_tier: String,
-    pub fat_slices: Vec<String>,
+    pub slices: Vec<String>,
     pub symbols: Vec<String>,
 }
 
-/// Structural inspection helper backed by BOTH `noble_pack` and `noble_verify_core`.
-pub fn inspect_npkg_bytes(npkg_bytes: &[u8]) -> Result<NpkgInspectionReport, NpkgSqliteError> {
-    let verified = parse_and_verify_npkg_integrity(npkg_bytes)
-        .map_err(|e| NpkgSqliteError::VerifyNpkg(format!("noble_pack integrity failed: {e}")))?;
-    let structural = verify_npkg_structural_bytes(npkg_bytes).map_err(|e| {
-        NpkgSqliteError::VerifyNpkg(format!("noble_verify_core structural failed: {e}"))
+/// Inspect raw `.npkg` v3 or `.unpkg` bytes structurally (does NOT claim admission without
+/// live CIC replay; explicitly distinguishes `.npkg` v3 vs `.unpkg`!).
+pub fn inspect_container_bytes(bytes: &[u8]) -> Result<ContainerInspectionReport, NpkgSqliteError> {
+    let container_blake3 = hex_encode(blake3::hash(bytes).as_bytes());
+    if is_unpkg_magic(bytes) {
+        let verified = parse_and_verify_unpkg_integrity(bytes).map_err(|e| {
+            NpkgSqliteError::VerifyNpkg(format!("unpkg integrity check failed: {e}"))
+        })?;
+        return Ok(ContainerInspectionReport {
+            container_kind: "unpkg_v1".to_string(),
+            admission_status: "unverified_unpkg_rejected_for_admission".to_string(),
+            proof_present: false,
+            admitted: false,
+            spec_verified: false,
+            independent_kernel_verified: false,
+            total_file_len: bytes.len(),
+            container_blake3,
+            header_blake3: hex_encode(&verified.header().header_blake3),
+            proof_table_blake3: None,
+            spec_id: hex_encode(&verified.header().spec_id),
+            contract_id: hex_encode(&verified.header().contract_id),
+            abi_id: hex_encode(&verified.header().abi_id),
+            evidence_depth: UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE.to_string(),
+            slices: verified
+                .isa_slices()
+                .iter()
+                .map(|s| s.isa_profile().as_str().to_string())
+                .collect(),
+            symbols: verified
+                .symbols()
+                .iter()
+                .map(|s| format!("{}@{}", s.name, s.isa))
+                .collect(),
+        });
+    }
+
+    if is_npkg_v3_bytes(bytes) {
+        let s = verify_npkg_v3_structural_bytes(bytes).map_err(|e| {
+            NpkgSqliteError::VerifyNpkg(format!("npkg v3 structural check failed: {e}"))
+        })?;
+        let mut isa_set: Vec<String> = Vec::new();
+        let mut syms: Vec<String> = Vec::with_capacity(s.symbols().len());
+        for sym in s.symbols() {
+            if !isa_set.iter().any(|x| x == sym.isa()) {
+                isa_set.push(sym.isa().to_string());
+            }
+            syms.push(format!("{}@{}", sym.name(), sym.isa()));
+        }
+        return Ok(ContainerInspectionReport {
+            container_kind: "npkg_v3".to_string(),
+            admission_status: "structural_only_requires_nostd_cic_replay".to_string(),
+            proof_present: !s.proof_entries().is_empty(),
+            admitted: false,
+            spec_verified: false,
+            independent_kernel_verified: false,
+            total_file_len: bytes.len(),
+            container_blake3,
+            header_blake3: hex_encode(s.header_blake3()),
+            proof_table_blake3: Some(hex_encode(s.proof_table_blake3())),
+            spec_id: hex_encode(s.spec_id()),
+            contract_id: hex_encode(s.contract_id()),
+            abi_id: hex_encode(s.abi_id()),
+            evidence_depth: "NPKG_V3_UNREPLAYED_STRUCTURAL_INSPECT".to_string(),
+            slices: isa_set,
+            symbols: syms,
+        });
+    }
+
+    Err(NpkgSqliteError::VerifyNpkg(
+        "unrecognized container magic (expected `.npkg` v3 `NPKG\\x03\\x00\\x00\\x00` or `.unpkg` `UNPK\\x01\\x00\\x00\\x00`)".to_string(),
+    ))
+}
+
+/// Fail-closed `.npkg` v3 admission & symbol extraction via `#![no_std]` `NoStdLeanKernel`
+/// CIC replay (`verify_npkg_v3_with_lms_bound`) + SP 800-208 LMS verification.
+///
+/// Rejects `.unpkg` (`E_UNPKG_NOT_NPKG`), legacy v1/v2 containers, wrong statements, wrong
+/// LMS keys/signatures, and any 1-bit tamper in ELF `.text`, `NLD1`, `NPTB`, or LMS signature
+/// BEFORE any code is mapped `PROT_READ | PROT_EXEC`!
+pub fn load_and_verify_npkg_v3_bytes(
+    npkg_bytes: &[u8],
+    lms_pubkey: &LmsPublicKey,
+    lms_signature: &LmsSignature,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: Option<&BTreeMap<(String, String), OptionBNoStdExprAst>>,
+) -> Result<VerifiedSqliteNpkgV3Handle, NpkgSqliteError> {
+    if is_unpkg_magic(npkg_bytes) {
+        return Err(NpkgSqliteError::UnpkgNotNpkg(
+            "refused to admit `.unpkg` container (`UNPK\\x01\\x00\\x00\\x00`) as verified `.npkg` v3"
+                .to_string(),
+        ));
+    }
+    if !is_npkg_v3_bytes(npkg_bytes) {
+        return Err(NpkgSqliteError::VerifyNpkg(
+            "container is not a canonical `.npkg` v3 (`NPKG\\x03\\x00\\x00\\x00`)".to_string(),
+        ));
+    }
+
+    let owned_default_stmts;
+    let stmts = match expected_statements {
+        Some(custom) => custom,
+        None => {
+            owned_default_stmts = consumer_expected_sqlite_v3_statements()?;
+            &owned_default_stmts
+        }
+    };
+
+    let t0 = Instant::now();
+    let witness = verify_npkg_v3_with_lms_bound(
+        npkg_bytes,
+        lms_pubkey,
+        lms_signature,
+        ReleaseKeyCustodyProfile::ProductionRelease,
+        base_checkpoint,
+        stmts,
+    )
+    .map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("verify_npkg_v3_with_lms_bound rejected: {e}"))
     })?;
+    let nostd_cic_replay_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let format = match structural.format() {
-        NpkgContainerFormat::SingleIsaV1 => "single_isa_v1",
-        NpkgContainerFormat::FatMultiIsaV1 => "fat_multi_isa_v1",
-        NpkgContainerFormat::FatMultiIsaV2 => "fat_multi_isa_v2",
-    };
-    let elf_kind = match structural.elf_kind() {
-        NpkgElfKind::Exec => "ET_EXEC",
-        NpkgElfKind::Dyn => "ET_DYN",
-    };
+    if witness.status() != NPKG_SPEC_VERIFIED_STATUS
+        || !witness.admitted()
+        || !witness.spec_verified()
+        || !witness.statement_bound()
+        || !witness.live_replayed()
+    {
+        return Err(NpkgSqliteError::VerifyNpkg(format!(
+            "unadmitted .npkg v3 verdict: status={} admitted={} spec_verified={} live_replayed={}",
+            witness.status(),
+            witness.admitted(),
+            witness.spec_verified(),
+            witness.live_replayed()
+        )));
+    }
 
-    Ok(NpkgInspectionReport {
-        admission_status: "inspected_unauthenticated".to_string(),
-        authenticated: false,
-        admitted: false,
-        independent_kernel_verified: false,
-        format: format.to_string(),
-        elf_kind: elf_kind.to_string(),
-        total_file_len: structural.total_file_len(),
-        npkg_blake3: hex_encode(blake3::hash(npkg_bytes).as_bytes()),
-        header_blake3: hex_encode(structural.header_blake3()),
-        spec_id: hex_encode(structural.spec_id()),
-        contract_id: hex_encode(structural.contract_id()),
-        abi_id: hex_encode(structural.abi_id()),
-        evidence_depth: verified.evidence_depth().to_string(),
-        declared_verification_tier: verified.declared_verification_tier().to_string(),
-        fat_slices: structural
-            .fat_slices()
-            .iter()
-            .map(|s| s.isa_profile().as_str().to_string())
-            .collect(),
-        symbols: verified
-            .symbols()
-            .iter()
-            .map(|s| format!("{}@{}", s.name, s.isa))
-            .collect(),
+    let structural = verify_npkg_v3_structural_bytes(npkg_bytes).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("verify_npkg_v3_structural_bytes failed: {e}"))
+    })?;
+    let exec_text = structural.exec_text_slice();
+
+    let mut x86_symbols = BTreeMap::new();
+    for (sym, proof_entry) in structural
+        .symbols()
+        .iter()
+        .zip(structural.proof_entries().iter())
+    {
+        let start = usize::try_from(sym.exec_offset()).map_err(|_| {
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` offset overflow", sym.name()))
+        })?;
+        let len = usize::try_from(sym.size_bytes()).map_err(|_| {
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` size overflow", sym.name()))
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` end overflow", sym.name()))
+        })?;
+        let raw = exec_text.get(start..end).ok_or_else(|| {
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` span outside exec_text", sym.name()))
+        })?;
+        let actual_b3 = *blake3::hash(raw).as_bytes();
+        if actual_b3 != *proof_entry.artifact_blake3() {
+            return Err(NpkgSqliteError::SymbolDigestMismatch {
+                symbol: sym.name().to_string(),
+                expected: hex_encode(proof_entry.artifact_blake3()),
+                actual: hex_encode(&actual_b3),
+            });
+        }
+        x86_symbols.insert(
+            sym.name().to_string(),
+            VerifiedSymbolBytes {
+                name: sym.name().to_string(),
+                isa: sym.isa().to_string(),
+                exec_offset: sym.exec_offset(),
+                stack_bound_bytes: sym.stack_bound_bytes(),
+                text_blake3: hex_encode(&actual_b3),
+                bytes: raw.to_vec(),
+            },
+        );
+    }
+
+    if !x86_symbols.contains_key(SYM_SQL_VDBE_ROOT_EXEC) {
+        return Err(NpkgSqliteError::SymbolMissing(
+            SYM_SQL_VDBE_ROOT_EXEC.to_string(),
+        ));
+    }
+
+    Ok(VerifiedSqliteNpkgV3Handle {
+        npkg_blake3: witness.npkg_blake3().to_string(),
+        header_blake3: witness.header_blake3().to_string(),
+        proof_table_blake3: witness.proof_table_blake3().to_string(),
+        base_closure_blake3: witness.base_closure_blake3().to_string(),
+        spec_id: witness.spec_id().to_string(),
+        contract_id: witness.contract_id().to_string(),
+        abi_id: witness.abi_id().to_string(),
+        artifact_blake3: witness.artifact_blake3().to_string(),
+        exec_text_blake3: witness.exec_text_blake3().to_string(),
+        nostd_cic_replay_ms,
+        witness,
+        x86_symbols,
     })
 }
 
-fn extract_verified_x86_symbols(
-    verified: &VerifiedNpkg,
-) -> Result<BTreeMap<String, VerifiedSymbolBytes>, NpkgSqliteError> {
+/// Read an `.npkg` v3 file + its `<path>.auth.json` + `<path>.base.ndjson` sidecars from disk
+/// (single read per file — Invariant #12!) and run full `#![no_std]` `NoStdLeanKernel` CIC replay
+/// + SP 800-208 LMS verification before returning [`VerifiedSqliteNpkgV3Handle`].
+pub fn load_and_verify_npkg_v3_file(
+    npkg_path: &Path,
+) -> Result<VerifiedSqliteNpkgV3Handle, NpkgSqliteError> {
+    let bytes = fs::read(npkg_path).map_err(|e| {
+        NpkgSqliteError::Io(format!("read `{}`: {e}", npkg_path.display()))
+    })?;
+    if is_unpkg_magic(&bytes) {
+        return Err(NpkgSqliteError::UnpkgNotNpkg(format!(
+            "`{}` carries `.unpkg` magic (`UNPK\\x01\\x00\\x00\\x00`); pass `--allow-unverified-unpkg` for explicit dev mode",
+            npkg_path.display()
+        )));
+    }
+    let auth_path = PathBuf::from(format!("{}.auth.json", npkg_path.display()));
+    let auth_raw = fs::read_to_string(&auth_path).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!(
+            "missing `.npkg` v3 auth sidecar `{}`: {e}",
+            auth_path.display()
+        ))
+    })?;
+    let sidecar: SqliteNpkgV3AuthSidecar = serde_json::from_str(&auth_raw).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("invalid auth sidecar JSON: {e}"))
+    })?;
+    let base_path = npkg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&sidecar.base_ndjson_file);
+    let base_raw = fs::read(&base_path).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!(
+            "read base checkpoint `{}`: {e}",
+            base_path.display()
+        ))
+    })?;
+    let base_checkpoint = checkpoint_base_env(
+        &base_raw,
+        BaseCheckpointRoots::AllDeclsInDag,
+        MAX_SIDE_BASE_NDJSON_BYTES,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("invalid base checkpoint NDJSON: {e}"))
+    })?;
+    let lms_pubkey = LmsPublicKey::from_hex(&sidecar.lms_pubkey_hex).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("invalid LMS pubkey in sidecar: {e}"))
+    })?;
+    let lms_signature = LmsSignature::from_hex(&sidecar.lms_signature_hex).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("invalid LMS signature in sidecar: {e}"))
+    })?;
+
+    load_and_verify_npkg_v3_bytes(&bytes, &lms_pubkey, &lms_signature, &base_checkpoint, None)
+}
+
+/// Explicit unverified `.unpkg` dev loader (`admitted = false`, `proof_present = false`).
+pub fn load_unverified_unpkg_bytes_dev_only(
+    unpkg_bytes: &[u8],
+) -> Result<UnverifiedSqliteUnpkgDevHandle, NpkgSqliteError> {
+    let verified = parse_and_verify_unpkg_integrity(unpkg_bytes).map_err(|e| {
+        NpkgSqliteError::VerifyNpkg(format!("parse_and_verify_unpkg_integrity failed: {e}"))
+    })?;
     let x86_slice = verified
         .select_best_isa_slice(HostIsaCaps::x86_64_avx512vl())
         .or_else(|_| verified.select_best_isa_slice(HostIsaCaps::x86_64_avx2()))
         .or_else(|_| verified.select_best_isa_slice(HostIsaCaps::x86_64_baseline()))
         .map_err(|e| {
-            NpkgSqliteError::VerifyNpkg(format!("no compatible x86_64 slice in .npkg: {e}"))
+            NpkgSqliteError::VerifyNpkg(format!("no compatible x86_64 slice in .unpkg: {e}"))
         })?;
-
-    if let Some(cov) = x86_slice.span_coverage() {
-        if !cov.complete() || cov.unverified_bytes() != 0 {
-            return Err(NpkgSqliteError::VerifyNpkg(format!(
-                "x86_64 slice has {} unverified executable bytes",
-                cov.unverified_bytes()
-            )));
-        }
-    }
-
     let exec_text = verified.exec_text();
-    let meta_slice = verified
-        .metadata()
-        .isa_slices
-        .iter()
-        .find(|s| s.isa_profile == x86_slice.isa_profile());
-
-    let mut out = BTreeMap::new();
+    let mut x86_symbols = BTreeMap::new();
     for sym in x86_slice.symbols() {
         let start = usize::try_from(sym.offset).map_err(|_| {
             NpkgSqliteError::VerifyNpkg(format!("symbol `{}` offset overflow", sym.name))
@@ -267,10 +558,10 @@ fn extract_verified_x86_symbols(
             NpkgSqliteError::VerifyNpkg(format!("symbol `{}` size overflow", sym.name))
         })?;
         let end = start.checked_add(len).ok_or_else(|| {
-            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` span overflow", sym.name))
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` end overflow", sym.name))
         })?;
         let raw = exec_text.get(start..end).ok_or_else(|| {
-            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` span outside exec_text", sym.name))
+            NpkgSqliteError::VerifyNpkg(format!("symbol `{}` outside exec_text", sym.name))
         })?;
         let actual_hex = hex_encode(blake3::hash(raw).as_bytes());
         if actual_hex != sym.text_blake3 {
@@ -280,20 +571,7 @@ fn extract_verified_x86_symbols(
                 actual: actual_hex,
             });
         }
-        if let Some(ms) = meta_slice {
-            if let Some(meta_sym) = ms.symbols.iter().find(|m| m.name == sym.name) {
-                if let Some(declared) = &meta_sym.artifact_blake3 {
-                    if *declared != actual_hex {
-                        return Err(NpkgSqliteError::SymbolDigestMismatch {
-                            symbol: sym.name.clone(),
-                            expected: declared.clone(),
-                            actual: actual_hex,
-                        });
-                    }
-                }
-            }
-        }
-        out.insert(
+        x86_symbols.insert(
             sym.name.clone(),
             VerifiedSymbolBytes {
                 name: sym.name.clone(),
@@ -305,43 +583,12 @@ fn extract_verified_x86_symbols(
             },
         );
     }
-
-    for required in [
-        SYM_SQL_PARSE_TO_VDBE,
-        SYM_SQL_PAGER_BTREE_EXEC,
-        SYM_SQL_WAL_ENGINE_EXEC,
-    ] {
-        if !out.contains_key(required) {
-            return Err(NpkgSqliteError::SymbolMissing(required.to_string()));
-        }
-    }
-
-    Ok(out)
-}
-
-/// Fail-closed verification & symbol extraction from raw `.npkg` container bytes.
-pub fn load_and_verify_npkg_bytes(
-    npkg_bytes: &[u8],
-) -> Result<VerifiedSqliteNpkgHandle, NpkgSqliteError> {
-    // 1. Verify full container integrity via `noble_pack`.
-    let verified = parse_and_verify_npkg_integrity(npkg_bytes).map_err(|e| {
-        NpkgSqliteError::VerifyNpkg(format!("parse_and_verify_npkg_integrity failed: {e}"))
-    })?;
-
-    // 2. Independently verify `#![no_std]` structural integrity via `noble_verify_core`.
-    let structural = verify_npkg_structural_bytes(npkg_bytes).map_err(|e| {
-        NpkgSqliteError::VerifyNpkg(format!("verify_npkg_structural_bytes failed: {e}"))
-    })?;
-    if structural.header_blake3() != &verified.header().header_blake3 {
-        return Err(NpkgSqliteError::VerifyNpkg(
-            "header_blake3 disagreement between noble_pack and noble_verify_core".to_string(),
+    if !x86_symbols.contains_key(SYM_SQL_VDBE_ROOT_EXEC) {
+        return Err(NpkgSqliteError::SymbolMissing(
+            SYM_SQL_VDBE_ROOT_EXEC.to_string(),
         ));
     }
 
-    // 3. Extract and re-hash all verified x86-64 symbols.
-    let x86_symbols = extract_verified_x86_symbols(&verified)?;
-
-    // 4. Extract optional verified `wasm32` slice payload bytes.
     let mut wasm32_module_bytes = None;
     let mut wasm32_artifact_blake3 = None;
     if let Some(wasm_slice) = verified
@@ -371,38 +618,35 @@ pub fn load_and_verify_npkg_bytes(
         wasm32_artifact_blake3 = Some(hex_encode(&actual));
     }
 
-    Ok(VerifiedSqliteNpkgHandle {
-        package_name: verified.metadata().package_name.clone(),
-        npkg_blake3: hex_encode(blake3::hash(npkg_bytes).as_bytes()),
+    Ok(UnverifiedSqliteUnpkgDevHandle {
+        unpkg_blake3: hex_encode(blake3::hash(unpkg_bytes).as_bytes()),
         header_blake3: hex_encode(&verified.header().header_blake3),
         spec_id: hex_encode(&verified.header().spec_id),
         contract_id: hex_encode(&verified.header().contract_id),
-        evidence_depth: verified.evidence_depth().to_string(),
-        declared_verification_tier: verified.declared_verification_tier().to_string(),
         x86_symbols,
         wasm32_module_bytes,
         wasm32_artifact_blake3,
     })
 }
 
-/// Read an `.npkg` file from disk and run fail-closed double verification + symbol extraction.
-pub fn load_and_verify_npkg_file(
-    npkg_path: &Path,
-) -> Result<VerifiedSqliteNpkgHandle, NpkgSqliteError> {
-    let bytes = fs::read(npkg_path).map_err(|e| {
-        NpkgSqliteError::Io(format!("failed to read `{}`: {e}", npkg_path.display()))
+/// Read and structurally check an explicit `.unpkg` file in unverified dev mode.
+pub fn load_unverified_unpkg_file_dev_only(
+    unpkg_path: &Path,
+) -> Result<UnverifiedSqliteUnpkgDevHandle, NpkgSqliteError> {
+    let bytes = fs::read(unpkg_path).map_err(|e| {
+        NpkgSqliteError::Io(format!("read `{}`: {e}", unpkg_path.display()))
     })?;
-    load_and_verify_npkg_bytes(&bytes)
+    load_unverified_unpkg_bytes_dev_only(&bytes)
 }
 
-/// Options for executing SQL through the dumb VFS `.npkg` runner.
+/// Options for executing SQL through the dumb VFS runner.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NpkgRunOptions {
     pub wal_mode: bool,
     pub fsync: bool,
 }
 
-/// Result emitted for one SQL statement executed strictly by the `.npkg`'s `.nssa` code.
+/// Result emitted for one SQL statement executed strictly by `sql_vdbe_root_exec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NpkgStatementResult {
     pub stmt_kind: u64,
@@ -416,12 +660,13 @@ pub struct NpkgStatementResult {
 /// Aggregate result of running one or more SQL statements against a `.db` / `-wal` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NpkgRunOutput {
-    pub npkg_blake3: String,
+    pub container_blake3: String,
+    pub spec_verified: bool,
     pub db_pages: u32,
     pub db_file_bytes: usize,
     pub wal_mode: bool,
     pub wal_file_bytes: usize,
-    pub total_nssa_calls: u64,
+    pub total_vdbe_root_calls: u64,
     pub statements: Vec<NpkgStatementResult>,
 }
 
@@ -463,7 +708,7 @@ impl EphemeralDir {
     fn new(prefix: &str) -> Result<Self, NpkgSqliteError> {
         let seq = RUNNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("noble_sqlite_npkg_{prefix}_{pid}_{seq}"));
+        let path = std::env::temp_dir().join(format!("noble_sqlite_npkg_v3_{prefix}_{pid}_{seq}"));
         fs::create_dir_all(&path)
             .map_err(|e| NpkgSqliteError::Io(format!("create tempdir `{}`: {e}", path.display())))?;
         Ok(Self { path })
@@ -480,50 +725,44 @@ impl Drop for EphemeralDir {
     }
 }
 
-/// Compiled dumb VFS `.npkg` runner holding a `PROT_NONE`-flanked `RX` trampoline binary and
-/// staged verified `.nssa` symbol blobs extracted from a [`VerifiedSqliteNpkgHandle`].
+/// Dumb VFS runner holding a `PROT_NONE`-flanked `RX` trampoline and the SINGLE linked pure
+/// `.nssa` root binary `sql_vdbe_root_exec` (`54,515 B`) extracted from a verified `.npkg` v3
+/// (or explicit unverified dev `.unpkg`).
+///
+/// ZERO C11 VDBE `switch` loop: invokes ONLY `sql_vdbe_root_exec(world, io, op, arg)`.
 pub struct NpkgVfsRunner {
     _work_dir: EphemeralDir,
     trampoline_bin: PathBuf,
-    parser_bin: PathBuf,
-    pager_bin: PathBuf,
-    wal_bin: PathBuf,
-    parser_len: usize,
-    pager_len: usize,
-    wal_len: usize,
-    npkg_blake3: String,
+    vdbe_root_bin: PathBuf,
+    vdbe_root_len: usize,
+    container_blake3: String,
+    spec_verified: bool,
     call_seq: AtomicU64,
 }
 
 impl NpkgVfsRunner {
-    /// Compile the tiny `PROT_NONE`-flanked `RX` C11 trampoline and stage verified `.nssa`
-    /// machine code extracted exclusively from `handle`.
-    pub fn from_verified_npkg(
-        handle: &VerifiedSqliteNpkgHandle,
+    fn build_from_root_symbol(
+        root_sym: &VerifiedSymbolBytes,
+        container_blake3: &str,
+        spec_verified: bool,
     ) -> Result<Self, NpkgSqliteError> {
         let compiler = probe_c_compiler()?;
         let work_dir = EphemeralDir::new("runner")?;
 
         let asm_path = work_dir.path().join("nssa_abi.S");
-        let c_path = work_dir.path().join("npkg_vfs_trampoline.c");
-        let bin_path = work_dir.path().join("npkg_vfs_trampoline");
-        let parser_bin = work_dir.path().join("sql_parse_to_vdbe.bin");
-        let pager_bin = work_dir.path().join("sql_pager_btree_exec.bin");
-        let wal_bin = work_dir.path().join("sql_wal_engine_exec.bin");
+        let c_path = work_dir.path().join("npkg_vfs_root_trampoline.c");
+        let bin_path = work_dir.path().join("npkg_vfs_root_trampoline");
+        let vdbe_root_bin = work_dir.path().join("sql_vdbe_root_exec.bin");
 
         fs::write(&asm_path, TRAMPOLINE_ASM)
             .map_err(|e| NpkgSqliteError::Io(format!("write trampoline asm: {e}")))?;
-        fs::write(&c_path, VFS_TRAMPOLINE_C)
+        fs::write(&c_path, VFS_ROOT_TRAMPOLINE_C)
             .map_err(|e| NpkgSqliteError::Io(format!("write trampoline C: {e}")))?;
-        fs::write(&parser_bin, handle.parser_x86().bytes())
-            .map_err(|e| NpkgSqliteError::Io(format!("write parser.bin: {e}")))?;
-        fs::write(&pager_bin, handle.pager_x86().bytes())
-            .map_err(|e| NpkgSqliteError::Io(format!("write pager.bin: {e}")))?;
-        fs::write(&wal_bin, handle.wal_x86().bytes())
-            .map_err(|e| NpkgSqliteError::Io(format!("write wal.bin: {e}")))?;
+        fs::write(&vdbe_root_bin, root_sym.bytes())
+            .map_err(|e| NpkgSqliteError::Io(format!("write sql_vdbe_root_exec.bin: {e}")))?;
 
         let status = Command::new(&compiler)
-            .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-o"])
+            .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o"])
             .arg(&bin_path)
             .arg(&c_path)
             .arg(&asm_path)
@@ -533,7 +772,7 @@ impl NpkgVfsRunner {
             })?;
         if !status.status.success() {
             return Err(NpkgSqliteError::Toolchain(format!(
-                "failed to compile VFS trampoline:\nstdout: {}\nstderr: {}",
+                "failed to compile VFS root trampoline:\nstdout: {}\nstderr: {}",
                 String::from_utf8_lossy(&status.stdout),
                 String::from_utf8_lossy(&status.stderr)
             )));
@@ -542,19 +781,36 @@ impl NpkgVfsRunner {
         Ok(Self {
             _work_dir: work_dir,
             trampoline_bin: bin_path,
-            parser_bin,
-            pager_bin,
-            wal_bin,
-            parser_len: handle.parser_x86().bytes().len(),
-            pager_len: handle.pager_x86().bytes().len(),
-            wal_len: handle.wal_x86().bytes().len(),
-            npkg_blake3: handle.npkg_blake3().to_string(),
+            vdbe_root_bin,
+            vdbe_root_len: root_sym.bytes().len(),
+            container_blake3: container_blake3.to_string(),
+            spec_verified,
             call_seq: AtomicU64::new(0),
         })
     }
 
-    /// Execute a list of raw ASCII SQL statements verbatim through the verified `.npkg`'s
-    /// `.nssa` x86-64 machine code against `<db_path>` (and `<db_path>-wal` when `opts.wal_mode`).
+    /// Construct the dumb VFS runner from a live `NoStdLeanKernel`-verified `.npkg` v3 handle.
+    pub fn from_verified_npkg_v3(
+        handle: &VerifiedSqliteNpkgV3Handle,
+    ) -> Result<Self, NpkgSqliteError> {
+        if !handle.spec_verified() || !handle.admitted() || !handle.statement_bound() {
+            return Err(NpkgSqliteError::VerifyNpkg(
+                "refusing to map non-spec_verified .npkg v3 handle".to_string(),
+            ));
+        }
+        Self::build_from_root_symbol(handle.vdbe_root_x86(), handle.npkg_blake3(), true)
+    }
+
+    /// Construct the dumb VFS runner from an explicit unverified `.unpkg` dev handle
+    /// (`spec_verified = false`).
+    pub fn from_unverified_unpkg_dev_only(
+        handle: &UnverifiedSqliteUnpkgDevHandle,
+    ) -> Result<Self, NpkgSqliteError> {
+        Self::build_from_root_symbol(handle.vdbe_root_x86(), handle.unpkg_blake3(), false)
+    }
+
+    /// Execute a list of raw ASCII SQL statements strictly through the ONE linked pure `.nssa`
+    /// binary `sql_vdbe_root_exec(world, io, op, arg)` against `<db_path>` (and `<db_path>-wal`).
     pub fn run_statements(
         &self,
         db_path: &Path,
@@ -593,7 +849,6 @@ impl NpkgVfsRunner {
         let out_wal_path = run_dir.join("out.wal");
         let stmts_path = run_dir.join("stmts.bin");
 
-        // Dumb VFS read: copy raw `.db` and `-wal` bytes unmodified into scratch files.
         let existing_db = if db_path.exists() {
             let b = fs::read(db_path).map_err(|e| {
                 NpkgSqliteError::Io(format!("read db `{}`: {e}", db_path.display()))
@@ -634,12 +889,8 @@ impl NpkgVfsRunner {
             .map_err(|e| NpkgSqliteError::Io(format!("stage stmts.bin: {e}")))?;
 
         let output = Command::new(&self.trampoline_bin)
-            .arg(&self.parser_bin)
-            .arg(self.parser_len.to_string())
-            .arg(&self.pager_bin)
-            .arg(self.pager_len.to_string())
-            .arg(&self.wal_bin)
-            .arg(self.wal_len.to_string())
+            .arg(&self.vdbe_root_bin)
+            .arg(self.vdbe_root_len.to_string())
             .arg(&in_db_path)
             .arg(&in_wal_path)
             .arg(&stmts_path)
@@ -649,7 +900,7 @@ impl NpkgVfsRunner {
             .output()
             .map_err(|e| NpkgSqliteError::RunnerExec {
                 code: "E_NPKG_SQLITE_SPAWN",
-                message: format!("failed to spawn VFS trampoline: {e}"),
+                message: format!("failed to spawn VFS root trampoline: {e}"),
             })?;
 
         let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
@@ -666,7 +917,7 @@ impl NpkgVfsRunner {
             return Err(NpkgSqliteError::RunnerExec {
                 code: "E_NPKG_SQLITE_TRAMPOLINE",
                 message: format!(
-                    "VFS trampoline exited with {:?}\nstdout: {stdout_str}\nstderr: {stderr_str}",
+                    "VFS root trampoline exited with {:?}\nstdout: {stdout_str}\nstderr: {stderr_str}",
                     output.status.code()
                 ),
             });
@@ -678,7 +929,6 @@ impl NpkgVfsRunner {
                 message: format!("invalid trampoline JSON: {e}\nraw: {stdout_str}"),
             })?;
 
-        // Dumb VFS write-back: flush raw `.db` and `-wal` arena bytes straight to disk.
         let out_db_bytes = if out_db_path.exists() {
             fs::read(&out_db_path)
                 .map_err(|e| NpkgSqliteError::Io(format!("read out.db: {e}")))?
@@ -702,17 +952,18 @@ impl NpkgVfsRunner {
         let _ = fs::remove_dir_all(&run_dir);
 
         Ok(NpkgRunOutput {
-            npkg_blake3: self.npkg_blake3.clone(),
+            container_blake3: self.container_blake3.clone(),
+            spec_verified: self.spec_verified,
             db_pages: wire.db_pages,
             db_file_bytes: out_db_bytes.len(),
             wal_mode: opts.wal_mode,
             wal_file_bytes: out_wal_bytes.len(),
-            total_nssa_calls: wire.total_nssa_calls,
+            total_vdbe_root_calls: wire.total_vdbe_root_calls,
             statements: wire.statements,
         })
     }
 
-    /// Execute a `;`-delimited SQL script against `<db_path>` using the verified `.npkg`.
+    /// Execute a `;`-delimited SQL script against `<db_path>`.
     pub fn run_script(
         &self,
         db_path: &Path,
@@ -721,7 +972,6 @@ impl NpkgVfsRunner {
     ) -> Result<NpkgRunOutput, NpkgSqliteError> {
         let stmts = split_sql_batch(script);
         if stmts.is_empty() {
-            // Feed raw empty input straight to `sql_parse_to_vdbe` so `.nssa` returns `-101`.
             return self.run_statements(db_path, &[""], opts);
         }
         self.run_statements(db_path, &stmts, opts)
@@ -758,12 +1008,12 @@ struct TrampolineErrorJson {
 #[derive(Debug, Deserialize)]
 struct TrampolineSuccessJson {
     db_pages: u32,
-    total_nssa_calls: u64,
+    total_vdbe_root_calls: u64,
     statements: Vec<NpkgStatementResult>,
 }
 
 /// System V AMD64 ABI trampoline with 16 KiB `0xA5A5A5A5DEADBEEF` stack poisoning and
-/// 6-callee-saved GPR + `%rsp` canary verification before & after every `.nssa` call.
+/// 6-callee-saved GPR + `%rsp` canary verification before & after every `sql_vdbe_root_exec` call.
 const TRAMPOLINE_ASM: &str = r#"
 .text
 .p2align 4
@@ -847,10 +1097,13 @@ call_nssa4_abi_checked:
 .section .note.GNU-stack,"",@progbits
 "#;
 
-/// Tiny dumb VFS `.npkg` trampoline: ZERO SQL parsing, ZERO B-tree logic, ZERO WAL logic.
-/// Simply switches on the flat VDBE opcodes emitted by `.npkg`'s `sql_parse_to_vdbe` and
-/// invokes `.npkg`'s `sql_pager_btree_exec` and `sql_wal_engine_exec` on `PROT_NONE`-flanked arenas.
-const VFS_TRAMPOLINE_C: &str = r#"
+/// Ultra-thin Zero-C-VDBE Dumb VFS Trampoline:
+/// - ZERO VDBE opcode `switch` loop!
+/// - ZERO SQL parsing, ZERO B-tree logic, ZERO WAL commit logic, ZERO transaction snapshots!
+/// - Maps ONE linked pure `.nssa` root binary (`sql_vdbe_root_exec`) onto `PROT_NONE`-flanked
+///   `RX` pages, copies raw `.db` / `-wal` / ASCII SQL bytes into the 1 MiB `%world` arena,
+///   invokes `sql_vdbe_root_exec(world, io, op, arg)` directly, and writes back raw `.db` / `-wal`.
+const VFS_ROOT_TRAMPOLINE_C: &str = r#"
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <stdint.h>
@@ -860,16 +1113,20 @@ const VFS_TRAMPOLINE_C: &str = r#"
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define DB_ARENA_BYTES    524288U
-#define WAL_ARENA_BYTES   262144U
-#define SQL_ARENA_BYTES   4096U
-#define VDBE_ARENA_BYTES  4096U
-#define IO_ARENA_BYTES    4096U
+#define WORLD_BYTES       1048576U
+#define IO_BYTES          256U
+#define DB_OFF            0U
+#define DB_MAX_BYTES      524288U
+#define WAL_OFF           524288U
+#define WAL_MAX_BYTES     262144U
+#define SQL_OFF           786432U
+#define SQL_MAX_BYTES     4096U
 #define PAGE_SIZE         4096U
 #define WAL_HEADER_BYTES  32U
 #define WAL_FRAME_BYTES   4120U
-#define WAL_MAX_FRAMES    63U
-#define VDBE_MAGIC        0x564442454E4F424CULL
+
+#define ROOT_EXEC_SQL     1LL
+#define ROOT_RECOVER_WAL  2LL
 
 typedef struct {
     void *fn;
@@ -925,18 +1182,18 @@ static GuardBuf load_exec_checked(const char *path, size_t expected_len) {
     return g;
 }
 
-static uint64_t g_total_calls = 0;
+static uint64_t g_total_root_calls = 0;
 
-static int64_t invoke_nssa(void *fn, uint8_t *b0, uint8_t *b1, int64_t a2, int64_t a3) {
+static int64_t invoke_root(void *fn_root, uint8_t *world, uint8_t *io, int64_t op, int64_t arg) {
     NssaCallArgs args;
-    args.fn = fn;
-    args.a0 = (uint64_t)(uintptr_t)b0;
-    args.a1 = (uint64_t)(uintptr_t)b1;
-    args.a2 = (uint64_t)a2;
-    args.a3 = (uint64_t)a3;
+    args.fn = fn_root;
+    args.a0 = (uint64_t)(uintptr_t)world;
+    args.a1 = (uint64_t)(uintptr_t)io;
+    args.a2 = (uint64_t)op;
+    args.a3 = (uint64_t)arg;
     args.clobber = 0;
     int64_t rc = call_nssa4_abi_checked(&args);
-    g_total_calls++;
+    g_total_root_calls++;
     if (args.clobber != 0) {
         fprintf(stderr, "ABI CLOBBER detected: mask=0x%" PRIx64 "\n", args.clobber);
         exit(3);
@@ -954,14 +1211,6 @@ static int64_t get_i64_le(const uint8_t *p) {
     int64_t v = 0;
     memcpy(&v, p, 8);
     return v;
-}
-
-static void put_i64_le(uint8_t *p, int64_t v) {
-    memcpy(p, &v, 8);
-}
-
-static uint32_t get_u32_be(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
 static uint32_t read_u32_le_file(FILE *f) {
@@ -996,59 +1245,6 @@ static void fail_json(int64_t rc, const char *msg) {
     exit(10);
 }
 
-static int db_is_initialized(const uint8_t *db) {
-    static const uint8_t magic[16] = "SQLite format 3";
-    return memcmp(db, magic, 16) == 0;
-}
-
-/* Flush committed pages into `.nssa` WAL engine (`sql_wal_engine_exec`). */
-static uint64_t commit_to_wal_nssa(
-    void *fn_wal,
-    uint8_t *db,
-    const uint8_t *tx_snap,
-    uint8_t *wal,
-    uint32_t page_count,
-    uint64_t *ckpt_seq,
-    size_t *out_wal_bytes
-) {
-    uint32_t dirty_pages[128];
-    uint32_t dirty_n = 0;
-    int snap_was_init = db_is_initialized(tx_snap);
-    for (uint32_t p = 1; p <= page_count && p <= 127U; p++) {
-        size_t off = (size_t)(p - 1U) * PAGE_SIZE;
-        if (!snap_was_init || p == 1U || memcmp(db + off, tx_snap + off, PAGE_SIZE) != 0) {
-            dirty_pages[dirty_n++] = p;
-        }
-    }
-    if (dirty_n == 0) {
-        return 0;
-    }
-
-    uint64_t committed_last_batch = 0;
-    uint32_t idx = 0;
-    while (idx < dirty_n) {
-        uint32_t chunk = dirty_n - idx;
-        if (chunk > WAL_MAX_FRAMES) chunk = WAL_MAX_FRAMES;
-        (*ckpt_seq)++;
-        int64_t rc = invoke_nssa(fn_wal, db, wal, 1 /* WAL_INIT */, (int64_t)(*ckpt_seq));
-        if (rc != 0) fail_json(rc, "WAL_INIT failed in sql_wal_engine_exec");
-
-        for (uint32_t j = 0; j < chunk; j++) {
-            uint32_t pg = dirty_pages[idx + j];
-            int64_t commit_db_pages = (j + 1U == chunk) ? (int64_t)page_count : 0LL;
-            int64_t arg = (int64_t)pg | (commit_db_pages << 32);
-            rc = invoke_nssa(fn_wal, db, wal, 2 /* WAL_APPEND_FRAME */, arg);
-            if (rc <= 0) fail_json(rc, "WAL_APPEND_FRAME failed in sql_wal_engine_exec");
-        }
-        rc = invoke_nssa(fn_wal, db, wal, 4 /* WAL_VERIFY */, 0);
-        if (rc != (int64_t)chunk) fail_json(rc, "WAL_VERIFY failed in sql_wal_engine_exec");
-        committed_last_batch = (uint64_t)rc;
-        *out_wal_bytes = WAL_HEADER_BYTES + (size_t)rc * WAL_FRAME_BYTES;
-        idx += chunk;
-    }
-    return committed_last_batch;
-}
-
 typedef struct {
     uint64_t stmt_kind;
     int64_t rows_affected;
@@ -1066,43 +1262,36 @@ typedef struct {
 } StmtOut;
 
 int main(int argc, char **argv) {
-    if (argc != 13) {
+    if (argc != 9) {
         fprintf(stderr, "invalid args (%d)\n", argc);
         return 2;
     }
 
-    size_t parser_len = (size_t)strtoull(argv[2], NULL, 10);
-    size_t pager_len  = (size_t)strtoull(argv[4], NULL, 10);
-    size_t wal_len    = (size_t)strtoull(argv[6], NULL, 10);
-    const char *in_db_path   = argv[7];
-    const char *in_wal_path  = argv[8];
-    const char *stmts_path   = argv[9];
-    const char *out_db_path  = argv[10];
-    const char *out_wal_path = argv[11];
-    int wal_mode = atoi(argv[12]) != 0;
+    size_t root_len          = (size_t)strtoull(argv[2], NULL, 10);
+    const char *in_db_path   = argv[3];
+    const char *in_wal_path  = argv[4];
+    const char *stmts_path   = argv[5];
+    const char *out_db_path  = argv[6];
+    const char *out_wal_path = argv[7];
+    int wal_mode             = atoi(argv[8]) != 0;
 
-    GuardBuf g_parser = load_exec_checked(argv[1], parser_len);
-    GuardBuf g_pager  = load_exec_checked(argv[3], pager_len);
-    GuardBuf g_wal_fn = load_exec_checked(argv[5], wal_len);
+    GuardBuf g_root  = load_exec_checked(argv[1], root_len);
+    GuardBuf g_world = guard_alloc(WORLD_BYTES);
+    GuardBuf g_io    = guard_alloc(IO_BYTES);
+    void *fn_root    = g_root.payload;
+    uint8_t *world   = g_world.payload;
+    uint8_t *io      = g_io.payload;
 
-    GuardBuf g_db      = guard_alloc(DB_ARENA_BYTES);
-    GuardBuf g_tx_snap = guard_alloc(DB_ARENA_BYTES);
-    GuardBuf g_wal     = guard_alloc(WAL_ARENA_BYTES);
-    GuardBuf g_io      = guard_alloc(IO_ARENA_BYTES);
-    GuardBuf g_sql     = guard_alloc(SQL_ARENA_BYTES);
-    GuardBuf g_vdbe    = guard_alloc(VDBE_ARENA_BYTES);
-
-    (void)load_raw_arena(in_db_path, g_db.payload, DB_ARENA_BYTES);
-    size_t wal_bytes_on_disk = 0;
+    (void)load_raw_arena(in_db_path, world + DB_OFF, DB_MAX_BYTES);
+    uint64_t last_wal_frames = 0;
     if (wal_mode) {
-        size_t in_wal_sz = load_raw_arena(in_wal_path, g_wal.payload, WAL_ARENA_BYTES);
+        size_t in_wal_sz = load_raw_arena(in_wal_path, world + WAL_OFF, WAL_MAX_BYTES);
         if (in_wal_sz >= WAL_HEADER_BYTES) {
-            int64_t rec = invoke_nssa(g_wal_fn.payload, g_db.payload, g_wal.payload, 3 /* WAL_RECOVER_AND_CHECKPOINT */, 0);
-            if (rec < 0) fail_json(rec, "WAL_RECOVER_AND_CHECKPOINT failed on open");
-            wal_bytes_on_disk = in_wal_sz;
+            int64_t rec = invoke_root(fn_root, world, io, ROOT_RECOVER_WAL, 0);
+            if (rec < 0) fail_json(rec, "sql_vdbe_root_exec(ROOT_RECOVER_WAL) failed");
+            last_wal_frames = get_u64_le(io + 56);
         }
     }
-    memcpy(g_tx_snap.payload, g_db.payload, DB_ARENA_BYTES);
 
     FILE *sf = fopen(stmts_path, "rb");
     if (!sf) { perror(stmts_path); return 2; }
@@ -1111,197 +1300,83 @@ int main(int argc, char **argv) {
     StmtOut *outs = calloc(num_stmts > 0 ? num_stmts : 1U, sizeof(StmtOut));
     if (!outs) { perror("calloc"); fclose(sf); return 2; }
 
-    int in_tx = 0;
-    uint64_t ckpt_seq = 0;
-
+    uint32_t final_pages = 0;
     for (uint32_t si = 0; si < num_stmts; si++) {
         uint32_t slen = read_u32_le_file(sf);
-        if (slen > SQL_ARENA_BYTES) {
+        if (slen > SQL_MAX_BYTES) {
             fclose(sf);
             fail_json(-100, "SQL statement exceeds 4096 B");
         }
-        memset(g_sql.payload, 0, SQL_ARENA_BYTES);
-        if (slen > 0 && fread(g_sql.payload, 1, slen, sf) != slen) {
+        memset(world + SQL_OFF, 0, SQL_MAX_BYTES);
+        if (slen > 0 && fread(world + SQL_OFF, 1, slen, sf) != slen) {
             fclose(sf);
             fprintf(stderr, "truncated SQL body\n");
             return 2;
         }
-        memset(g_vdbe.payload, 0, VDBE_ARENA_BYTES);
 
-        int64_t prc = invoke_nssa(g_parser.payload, g_sql.payload, g_vdbe.payload, (int64_t)slen, 0);
-        if (prc < 0) {
+        /* ONE single call into the linked pure .nssa root binary! */
+        int64_t rc = invoke_root(fn_root, world, io, ROOT_EXEC_SQL, (int64_t)slen);
+        if (rc < 0) {
             fclose(sf);
-            fail_json(prc, "sql_parse_to_vdbe rejected SQL");
+            fail_json(rc, "sql_vdbe_root_exec rejected SQL");
         }
 
-        uint64_t magic = get_u64_le(g_vdbe.payload + 0);
-        if (magic != VDBE_MAGIC) {
-            fclose(sf);
-            fail_json(-200, "VDBE magic mismatch from sql_parse_to_vdbe");
-        }
-        uint64_t stmt_kind = get_u64_le(g_vdbe.payload + 8);
-        int64_t arg2 = get_i64_le(g_vdbe.payload + 32);
-        uint64_t num_ops = get_u64_le(g_vdbe.payload + 48);
-        if (num_ops > 30U) {
-            fclose(sf);
-            fail_json(-201, "VDBE num_ops out of bounds");
-        }
+        uint64_t stmt_kind = get_u64_le(io + 0);
+        int64_t  res_rc    = get_i64_le(io + 8);
+        int64_t  cnt_val   = get_i64_le(io + 16);
+        int64_t  agg_sum   = get_i64_le(io + 24);
+        int64_t  agg_min   = get_i64_le(io + 32);
+        int64_t  agg_max   = get_i64_le(io + 40);
+        uint64_t db_pages  = get_u64_le(io + 48);
+        uint64_t wf        = get_u64_le(io + 56);
+        uint64_t agg_mask  = get_u64_le(io + 80);
+
+        final_pages = (uint32_t)db_pages;
+        last_wal_frames = wf;
 
         StmtOut *so = &outs[si];
         so->stmt_kind = stmt_kind;
+        so->wal_committed_frames = wf;
 
-        for (uint64_t oi = 0; oi < num_ops; oi++) {
-            size_t off = 64U + (size_t)oi * 32U;
-            uint64_t opcode = get_u64_le(g_vdbe.payload + off + 0);
-            int64_t p1 = get_i64_le(g_vdbe.payload + off + 8);
-            int64_t p2 = get_i64_le(g_vdbe.payload + off + 16);
-            int64_t p3 = get_i64_le(g_vdbe.payload + off + 24);
-
-            switch (opcode) {
-                case 1: /* VDBE_OP_INIT */
-                    break;
-                case 2: /* VDBE_OP_OPEN_RW */
-                    if (p3 == 1) {
-                        if (!db_is_initialized(g_db.payload)) {
-                            int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 1 /* OP_INIT_DB */, 0);
-                            if (rc != 0) { fclose(sf); fail_json(rc, "OP_INIT_DB failed"); }
-                            if (wal_mode) {
-                                g_db.payload[18] = 2;
-                                g_db.payload[19] = 2;
-                            }
-                            if (!in_tx) {
-                                memcpy(g_tx_snap.payload, g_db.payload, DB_ARENA_BYTES);
-                            }
-                        } else if (arg2 == 0) {
-                            fclose(sf);
-                            fail_json(-4, "table already exists");
-                        }
-                    } else if (!db_is_initialized(g_db.payload)) {
-                        fclose(sf);
-                        fail_json(-10, "database not initialized (run CREATE TABLE first)");
-                    }
-                    break;
-                case 3: /* VDBE_OP_SEEK_ROWID */
-                    put_i64_le(g_io.payload + 0, p1);
-                    put_i64_le(g_io.payload + 8, 0);
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 3 /* OP_POINT_LOOKUP */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_POINT_LOOKUP failed"); }
-                        if (stmt_kind == 3 && rc == 1) {
-                            so->has_point_row = 1;
-                            so->point_val = get_i64_le(g_io.payload + 8);
-                        }
-                    }
-                    break;
-                case 4: /* VDBE_OP_INSERT */
-                    put_i64_le(g_io.payload + 0, p1);
-                    put_i64_le(g_io.payload + 8, p2);
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 2 /* OP_INSERT_ROW */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_INSERT_ROW failed"); }
-                        so->rows_affected += rc;
-                    }
-                    break;
-                case 5: /* VDBE_OP_UPDATE */
-                    put_i64_le(g_io.payload + 0, p1);
-                    put_i64_le(g_io.payload + 8, p2);
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 5 /* OP_UPDATE_ROW */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_UPDATE_ROW failed"); }
-                        so->rows_affected += rc;
-                    }
-                    break;
-                case 6: /* VDBE_OP_DELETE */
-                    put_i64_le(g_io.payload + 0, p1);
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 6 /* OP_DELETE_ROW */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_DELETE_ROW failed"); }
-                        so->rows_affected += rc;
-                    }
-                    break;
-                case 7: /* VDBE_OP_SCAN_AGG */
-                    put_i64_le(g_io.payload + 0, p1);
-                    put_i64_le(g_io.payload + 8, p2);
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 4 /* OP_RANGE_SCAN_AGG */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_RANGE_SCAN_AGG failed"); }
-                        so->has_agg_row = 1;
-                        so->agg_mask = (uint64_t)p3;
-                        so->agg_cnt = get_i64_le(g_io.payload + 16);
-                        so->agg_sum = get_i64_le(g_io.payload + 24);
-                        so->agg_min = get_i64_le(g_io.payload + 32);
-                        so->agg_max = get_i64_le(g_io.payload + 40);
-                    }
-                    break;
-                case 9: /* VDBE_OP_TX_BEGIN */
-                    memcpy(g_tx_snap.payload, g_db.payload, DB_ARENA_BYTES);
-                    in_tx = 1;
-                    break;
-                case 10: /* VDBE_OP_TX_COMMIT */
-                    if (wal_mode && db_is_initialized(g_db.payload)) {
-                        uint32_t pc = get_u32_be(g_db.payload + 28);
-                        so->wal_committed_frames = commit_to_wal_nssa(
-                            g_wal_fn.payload, g_db.payload, g_tx_snap.payload, g_wal.payload,
-                            pc, &ckpt_seq, &wal_bytes_on_disk
-                        );
-                    }
-                    memcpy(g_tx_snap.payload, g_db.payload, DB_ARENA_BYTES);
-                    in_tx = 0;
-                    break;
-                case 11: /* VDBE_OP_TX_ROLLBACK */
-                    if (in_tx) {
-                        memcpy(g_db.payload, g_tx_snap.payload, DB_ARENA_BYTES);
-                        in_tx = 0;
-                    }
-                    break;
-                case 12: /* VDBE_OP_VALIDATE */
-                    {
-                        int64_t rc = invoke_nssa(g_pager.payload, g_db.payload, g_io.payload, 7 /* OP_VALIDATE_DB */, 0);
-                        if (rc < 0) { fclose(sf); fail_json(rc, "OP_VALIDATE_DB integrity check failed"); }
-                        so->has_integrity = 1;
-                        so->integrity_ok = 1;
-                    }
-                    break;
-                case 13: /* VDBE_OP_HALT */
-                    oi = num_ops;
-                    break;
-                default:
-                    fclose(sf);
-                    fail_json(-202, "unsupported VDBE opcode");
+        if (stmt_kind == 2ULL || stmt_kind == 6ULL || stmt_kind == 7ULL) {
+            so->rows_affected = res_rc;
+        } else if (stmt_kind == 3ULL) {
+            if (res_rc == 1) {
+                so->has_point_row = 1;
+                so->point_val = cnt_val;
             }
-        }
-
-        /* Autocommit WAL flush when a mutating statement runs outside explicit BEGIN..COMMIT. */
-        if (wal_mode && !in_tx && db_is_initialized(g_db.payload) &&
-            (stmt_kind == 2 || stmt_kind == 6 || stmt_kind == 7)) {
-            uint32_t pc = get_u32_be(g_db.payload + 28);
-            so->wal_committed_frames = commit_to_wal_nssa(
-                g_wal_fn.payload, g_db.payload, g_tx_snap.payload, g_wal.payload,
-                pc, &ckpt_seq, &wal_bytes_on_disk
-            );
-            memcpy(g_tx_snap.payload, g_db.payload, DB_ARENA_BYTES);
+        } else if (stmt_kind == 4ULL) {
+            so->has_agg_row = 1;
+            so->agg_mask = agg_mask;
+            so->agg_cnt = cnt_val;
+            so->agg_sum = agg_sum;
+            so->agg_min = agg_min;
+            so->agg_max = agg_max;
+        } else if (stmt_kind == 11ULL) {
+            so->has_integrity = 1;
+            so->integrity_ok = (res_rc == 0) ? 1 : 0;
         }
     }
     fclose(sf);
 
-    uint32_t final_pages = 0;
-    if (db_is_initialized(g_db.payload)) {
-        final_pages = get_u32_be(g_db.payload + 28);
-        if (final_pages >= 2U && final_pages <= 127U) {
-            write_raw_file(out_db_path, g_db.payload, (size_t)final_pages * PAGE_SIZE);
+    if (final_pages >= 2U && final_pages <= 127U) {
+        write_raw_file(out_db_path, world + DB_OFF, (size_t)final_pages * PAGE_SIZE);
+    }
+    if (wal_mode && last_wal_frames > 0ULL && last_wal_frames <= 63ULL) {
+        size_t wal_bytes = WAL_HEADER_BYTES + (size_t)last_wal_frames * WAL_FRAME_BYTES;
+        if (wal_bytes <= WAL_MAX_BYTES) {
+            write_raw_file(out_wal_path, world + WAL_OFF, wal_bytes);
         }
     }
-    if (wal_mode && wal_bytes_on_disk >= WAL_HEADER_BYTES && wal_bytes_on_disk <= WAL_ARENA_BYTES) {
-        write_raw_file(out_wal_path, g_wal.payload, wal_bytes_on_disk);
-    }
 
-    printf("{\"db_pages\":%u,\"total_nssa_calls\":%" PRIu64 ",\"statements\":[", final_pages, g_total_calls);
+    printf("{\"db_pages\":%u,\"total_vdbe_root_calls\":%" PRIu64 ",\"statements\":[",
+           final_pages, g_total_root_calls);
     for (uint32_t si = 0; si < num_stmts; si++) {
         const StmtOut *so = &outs[si];
         if (si > 0) printf(",");
         printf("{\"stmt_kind\":%" PRIu64 ",\"rows_affected\":%" PRId64 ",\"columns\":[",
                so->stmt_kind, so->rows_affected);
-        if (so->stmt_kind == 3) {
+        if (so->stmt_kind == 3ULL) {
             printf("\"val\"");
         } else if (so->has_agg_row) {
             int first = 1;
@@ -1351,15 +1426,9 @@ int main(int argc, char **argv) {
     printf("]}\n");
 
     free(outs);
-    guard_free(g_vdbe);
-    guard_free(g_sql);
     guard_free(g_io);
-    guard_free(g_wal);
-    guard_free(g_tx_snap);
-    guard_free(g_db);
-    guard_free(g_wal_fn);
-    guard_free(g_pager);
-    guard_free(g_parser);
+    guard_free(g_world);
+    guard_free(g_root);
     return 0;
 }
 "#;

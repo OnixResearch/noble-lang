@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! CLI entrypoint for `noble-sqlite`:
-//! - `noble-sqlite pack --out <PATH.npkg> [--json]`
-//! - `noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> --exec "<SQL>" [--wal] [--fsync] [--json]`
-//! - `noble-sqlite inspect --npkg <PATH.npkg> [--json]`
+//! - `noble-sqlite pack --out <PATH.npkg> (--export-lean | --base-ndjson <FILE> --nld1-dir <DIR>) [--json]`
+//! - `noble-sqlite pack-unpkg --out <PATH.unpkg> [--json]`
+//! - `noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> [--exec "<SQL>"] [--wal] [--fsync] [--allow-unverified-unpkg] [--json]`
+//! - `noble-sqlite inspect --npkg <PATH> [--json]`
 
 use std::env;
 use std::fs;
@@ -11,16 +12,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use noble_sqlite::{
-    inspect_npkg_bytes, load_and_verify_npkg_file, pack_sqlite_npkg_to_file, NpkgRunOptions,
-    NpkgVfsRunner,
+    export_sqlite_v3_proof_bundle, inspect_container_bytes, load_and_verify_npkg_v3_file,
+    load_unverified_unpkg_file_dev_only, pack_sqlite_npkg_v3_to_file, pack_sqlite_unpkg_to_file,
+    NpkgRunOptions, NpkgSqliteError, NpkgVfsRunner, SqliteLmsSigner, SqliteV3ProofBundle,
 };
 
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
-         noble-sqlite pack --out <PATH.npkg> [--json]\n  \
-         noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> [--exec <SQL>] [--wal] [--fsync] [--json]\n  \
-         noble-sqlite inspect --npkg <PATH.npkg> [--json]"
+         noble-sqlite pack --out <PATH.npkg> (--export-lean | --base-ndjson <FILE> --nld1-dir <DIR>) [--json]\n  \
+         noble-sqlite pack-unpkg --out <PATH.unpkg> [--json]\n  \
+         noble-sqlite run --npkg <PATH.npkg> --db <PATH.db> [--exec <SQL>] [--wal] [--fsync] [--allow-unverified-unpkg] [--json]\n  \
+         noble-sqlite inspect --npkg <PATH> [--json]"
     );
 }
 
@@ -38,7 +41,9 @@ fn run_cli() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(subcmd) = args.first().map(String::as_str) else {
         print_usage();
-        return Err("missing subcommand (expected `pack`, `run`, or `inspect`)".to_string());
+        return Err(
+            "missing subcommand (expected `pack`, `pack-unpkg`, `run`, or `inspect`)".to_string(),
+        );
     };
     if subcmd == "-h" || subcmd == "--help" {
         print_usage();
@@ -48,6 +53,7 @@ fn run_cli() -> Result<(), String> {
     let rest = &args[1..];
     match subcmd {
         "pack" => cmd_pack(rest),
+        "pack-unpkg" => cmd_pack_unpkg(rest),
         "run" => cmd_run(rest),
         "inspect" => cmd_inspect(rest),
         other => {
@@ -58,6 +64,81 @@ fn run_cli() -> Result<(), String> {
 }
 
 fn cmd_pack(args: &[String]) -> Result<(), String> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut export_lean = false;
+    let mut base_ndjson: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "missing file path after --out".to_string())?;
+                out_path = Some(PathBuf::from(p));
+            }
+            "--export-lean" => export_lean = true,
+            "--base-ndjson" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "missing file path after --base-ndjson".to_string())?;
+                base_ndjson = Some(PathBuf::from(p));
+            }
+            "--nld1-dir" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "missing dir path after --nld1-dir".to_string())?;
+                nld1_dir = Some(PathBuf::from(p));
+            }
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag `{other}` for `pack`")),
+        }
+        i += 1;
+    }
+
+    let out = out_path.ok_or_else(|| "missing required `--out <PATH.npkg>`".to_string())?;
+    let proof_bundle = if export_lean {
+        Some(export_sqlite_v3_proof_bundle().map_err(|e| e.to_string())?)
+    } else if let (Some(base), Some(dir)) = (base_ndjson, nld1_dir) {
+        Some(SqliteV3ProofBundle::load_from_paths(&base, &dir).map_err(|e| e.to_string())?)
+    } else {
+        // Fail closed with E_NPKG_PROOF_REQUIRED!
+        None
+    };
+
+    let signer = SqliteLmsSigner::sqlite_release_signer();
+    let built =
+        pack_sqlite_npkg_v3_to_file(&out, proof_bundle, &signer).map_err(|e| e.to_string())?;
+
+    if json_mode {
+        let json =
+            serde_json::to_string_pretty(&built.manifest).map_err(|e| format!("json error: {e}"))?;
+        println!("{json}");
+    } else {
+        println!(
+            "packed .npkg v3 {} ({} B, blake3={}, symbols={}, status={}, admitted={}, spec_verified={}, replay_ms={})",
+            out.display(),
+            built.manifest.total_npkg_bytes,
+            built.manifest.npkg_blake3,
+            built.manifest.symbols.len(),
+            built.manifest.status,
+            built.manifest.admitted,
+            built.manifest.spec_verified,
+            built.manifest.nostd_cic_replay_ms,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_pack_unpkg(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut json_mode = false;
     let mut i = 0usize;
@@ -75,13 +156,13 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 print_usage();
                 return Ok(());
             }
-            other => return Err(format!("unknown flag `{other}` for `pack`")),
+            other => return Err(format!("unknown flag `{other}` for `pack-unpkg`")),
         }
         i += 1;
     }
 
-    let out = out_path.ok_or_else(|| "missing required `--out <PATH.npkg>`".to_string())?;
-    let built = pack_sqlite_npkg_to_file(&out).map_err(|e| e.to_string())?;
+    let out = out_path.ok_or_else(|| "missing required `--out <PATH.unpkg>`".to_string())?;
+    let built = pack_sqlite_unpkg_to_file(&out).map_err(|e| e.to_string())?;
 
     if json_mode {
         let json =
@@ -89,13 +170,12 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         println!("{json}");
     } else {
         println!(
-            "packed {} ({} B, blake3={}, slices={}, symbols={}, admitted={})",
+            "packed UNVERIFIED .unpkg {} ({} B, blake3={}, admitted={}, proof_present={})",
             out.display(),
-            built.manifest.total_npkg_bytes,
-            built.manifest.npkg_blake3,
-            built.manifest.slices.len(),
-            built.manifest.symbols.len(),
-            built.manifest.admitted
+            built.manifest.total_unpkg_bytes,
+            built.manifest.unpkg_blake3,
+            built.manifest.admitted,
+            built.manifest.proof_present,
         );
     }
     Ok(())
@@ -107,6 +187,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut exec_sql: Option<String> = None;
     let mut wal_mode = false;
     let mut fsync = false;
+    let mut allow_unverified_unpkg = false;
     let mut json_mode = false;
 
     let mut i = 0usize;
@@ -135,6 +216,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--wal" => wal_mode = true,
             "--fsync" => fsync = true,
+            "--allow-unverified-unpkg" => allow_unverified_unpkg = true,
             "--json" => json_mode = true,
             "-h" | "--help" => {
                 print_usage();
@@ -158,8 +240,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let handle = load_and_verify_npkg_file(&npkg).map_err(|e| e.to_string())?;
-    let runner = NpkgVfsRunner::from_verified_npkg(&handle).map_err(|e| e.to_string())?;
+    let runner = if allow_unverified_unpkg {
+        let unpkg_handle =
+            load_unverified_unpkg_file_dev_only(&npkg).map_err(|e| e.to_string())?;
+        NpkgVfsRunner::from_unverified_unpkg_dev_only(&unpkg_handle).map_err(|e| e.to_string())?
+    } else {
+        let handle = load_and_verify_npkg_v3_file(&npkg).map_err(|e: NpkgSqliteError| e.to_string())?;
+        NpkgVfsRunner::from_verified_npkg_v3(&handle).map_err(|e| e.to_string())?
+    };
+
     let out = runner
         .run_script(&db, &sql, NpkgRunOptions { wal_mode, fsync })
         .map_err(|e| e.to_string())?;
@@ -210,23 +299,23 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let npkg = npkg_path.ok_or_else(|| "missing required `--npkg <PATH.npkg>`".to_string())?;
+    let npkg = npkg_path.ok_or_else(|| "missing required `--npkg <PATH>`".to_string())?;
     let bytes = fs::read(&npkg).map_err(|e| format!("read `{}`: {e}", npkg.display()))?;
-    let report = inspect_npkg_bytes(&bytes).map_err(|e| e.to_string())?;
+    let report = inspect_container_bytes(&bytes).map_err(|e| e.to_string())?;
 
     if json_mode {
         let json = serde_json::to_string_pretty(&report).map_err(|e| format!("json error: {e}"))?;
         println!("{json}");
     } else {
         println!(
-            "format={} elf_kind={} size={} B blake3={} slices={:?} symbols={} admitted={}",
-            report.format,
-            report.elf_kind,
+            "kind={} size={} B blake3={} proof_present={} admitted={} spec_verified={} symbols={}",
+            report.container_kind,
             report.total_file_len,
-            report.npkg_blake3,
-            report.fat_slices,
+            report.container_blake3,
+            report.proof_present,
+            report.admitted,
+            report.spec_verified,
             report.symbols.len(),
-            report.admitted
         );
     }
     Ok(())

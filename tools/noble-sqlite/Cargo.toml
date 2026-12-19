@@ -30,6 +30,8 @@ path = "tests/npkg_sqlite_e2e.rs"
 [dependencies]
 noble-pack = { path = "../noble-pack" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+noble-store-core = { path = "../../crates/noble-store-core" }
 noble-lower = { path = "../../crates/noble-lower" }
 noble-ssa = { path = "../../crates/noble-ssa" }
 noble-sqlite-kernels = { path = "../noble-sqlite-kernels" }

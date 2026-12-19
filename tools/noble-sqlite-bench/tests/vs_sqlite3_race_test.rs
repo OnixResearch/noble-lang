@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 //! Integration & fail-closed negative-control test suite for `noble-sqlite-bench`.
 
+use noble_sqlite::{
+    SQL_VDBE_ROOT_LINKED_BYTES, SQL_VDBE_ROOT_PEAK_STACK_BYTES, SQL_VDBE_ROOT_RAW_BLAKE3,
+};
 use noble_sqlite_bench::{
-    build_and_verify_sqlite_npkg, compute_receipt_digest, emit_and_verify_kernels,
+    build_and_verify_sqlite_npkg_v3, compute_receipt_digest, emit_and_verify_kernels,
     format_race_table, host_has_avx512f, probe_toolchain, run_c_runner_with_all_symbols,
     run_c_runner_with_kernel_files, run_head_to_head_race, verify_kernel_bytes_digest,
-    verify_race_outputs, BenchConfig, RaceReceipt, RawOutputsBundle, LEAN_PROOF_MODULE_PATH,
-    RACE_RECEIPT_SCHEMA,
+    verify_race_outputs, BenchConfig, RaceReceipt, RawOutputsBundle,
+    COMPOSED_VDBE_ROOT_PROOF_MODULE_PATH, LEAN_PROOF_MODULE_PATH, RACE_RECEIPT_SCHEMA,
 };
 use noble_sqlite_kernels::{
     SQL_BTREE_BSEARCH_X86_BLAKE3, SQL_BTREE_BSEARCH_X86_LEN, SQL_FILTER_SUM_AVX512_BLAKE3,
@@ -101,14 +104,18 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     assert_eq!(receipt.bench4_wal_checksum.total_bytes, 4_096_000);
     assert!(receipt.bench4_wal_checksum.noble_wal_ms > 0.0);
 
-    // Bench 5: 100% Pure Noble `.nssa` `.npkg` SQLite vs official `libsqlite3`
+    // Bench 5: Real proof-carrying `.npkg` v3 + single linked `sql_vdbe_root_exec` vs official `libsqlite3`
     let b5 = &receipt.bench5_full_sql_engine;
     assert!(b5.bit_exact_equal);
     assert!(b5.npkg_total_bytes > 100_000);
     assert_eq!(b5.npkg_blake3.len(), 64);
-    assert!(b5.nssa_parser_bytes > 1_000);
-    assert!(b5.nssa_pager_bytes > 1_000);
-    assert!(b5.nssa_wal_bytes > 1_000);
+    assert!(b5.npkg_spec_verified);
+    assert!(b5.npkg_admitted);
+    assert!(b5.npkg_live_replayed);
+    assert!(!b5.npkg_independent_kernel_verified);
+    assert_eq!(b5.vdbe_root_linked_bytes, SQL_VDBE_ROOT_LINKED_BYTES);
+    assert_eq!(b5.vdbe_root_blake3, SQL_VDBE_ROOT_RAW_BLAKE3);
+    assert_eq!(b5.vdbe_root_peak_stack_bytes, SQL_VDBE_ROOT_PEAK_STACK_BYTES);
     assert_eq!(b5.rows, 5_000);
     assert_eq!(b5.point_lookups, 500);
     assert_eq!(b5.point_found_count, 500);
@@ -122,19 +129,27 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     assert!(b5.noble_nssa_npkg.total_ms > 0.0);
     assert!(b5.sqlite3.total_ms > 0.0);
 
-    // Verify honest scope disclosure distinguishes Lean-proved superopt leaves vs `.nssa` `.npkg`.
+    // Verify honest scope disclosure distinguishes Lean-proved superopt leaves vs composed call_sw proof.
     assert!(receipt
         .honest_scope_notes
         .lean_proved_scope
         .contains("NobleSqliteCoreByteProof.lean"));
     assert!(receipt
         .honest_scope_notes
-        .nssa_npkg_engine_scope
-        .contains("ZERO Rust SQL/B-tree/WAL/varint logic"));
+        .lean_proved_scope
+        .contains(COMPOSED_VDBE_ROOT_PROOF_MODULE_PATH));
+    assert!(receipt
+        .honest_scope_notes
+        .lean_proved_scope
+        .contains("NOT full machine-instruction-by-instruction behavioral refinement"));
     assert!(receipt
         .honest_scope_notes
         .nssa_npkg_engine_scope
-        .contains("admitted=false"));
+        .contains("ZERO C VDBE opcode switch loop"));
+    assert!(receipt
+        .honest_scope_notes
+        .nssa_npkg_engine_scope
+        .contains("spec_verified=true"));
 
     // Verify receipt digest determinism and JSON round-trip fidelity.
     assert_eq!(compute_receipt_digest(receipt), receipt.receipt_blake3);
@@ -312,11 +327,11 @@ fn negative_control_kernel_and_nssa_tamper_rejected_before_prot_exec() {
     .expect_err("C11 runner must reject tampered leaf kernel before PROT_EXEC");
     assert_eq!(c_err.code(), "E_BENCH_KERNEL_DIGEST");
 
-    // 3. Flip 1 bit in the multi-chunk `.nssa` `sql_pager_btree_exec` binary extracted from `.npkg`
-    //    and assert the C11 multi-chunk BLAKE3 verifier refuses PROT_EXEC!
-    let (_built, handle) = build_and_verify_sqlite_npkg().expect("build valid .npkg");
-    let mut tampered_pager = handle.pager_x86().bytes().to_vec();
-    tampered_pager[4096] ^= 0x80;
+    // 3. Flip 1 bit in the single linked `.nssa` `sql_vdbe_root_exec` binary (`54,515 B`) extracted
+    //    from real `.npkg` v3 and assert the C11 multi-chunk BLAKE3 verifier refuses PROT_EXEC!
+    let (_built, handle) = build_and_verify_sqlite_npkg_v3().expect("build valid .npkg v3");
+    let mut tampered_root = handle.vdbe_root_x86().bytes().to_vec();
+    tampered_root[4096] ^= 0x80;
     let nssa_err = run_c_runner_with_all_symbols(
         &toolchain,
         tiny_cfg,
@@ -332,17 +347,9 @@ fn negative_control_kernel_and_nssa_tamper_rejected_before_prot_exec() {
             &kernels[2].text_blake3,
             &kernels[3].text_blake3,
         ],
-        [
-            handle.parser_x86().bytes(),
-            &tampered_pager,
-            handle.wal_x86().bytes(),
-        ],
-        [
-            handle.parser_x86().text_blake3(),
-            handle.pager_x86().text_blake3(),
-            handle.wal_x86().text_blake3(),
-        ],
+        &tampered_root,
+        handle.vdbe_root_x86().text_blake3(),
     )
-    .expect_err("C11 runner must reject 1-bit tampered multi-chunk .nssa binary before PROT_EXEC");
+    .expect_err("C11 runner must reject 1-bit tampered linked sql_vdbe_root_exec binary before PROT_EXEC");
     assert_eq!(nssa_err.code(), "E_BENCH_KERNEL_DIGEST");
 }

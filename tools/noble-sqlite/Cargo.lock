@@ -155,7 +155,9 @@ dependencies = [
  "noble-pack",
  "noble-sqlite-kernels",
  "noble-ssa",
+ "noble-store-core",
  "noble-verify-core",
+ "noble-witness-check",
  "serde",
  "serde_json",
 ]
@@ -190,11 +192,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-store-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-verify-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+]
+
+[[package]]
+name = "noble-witness-check"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc",
+ "noble-pcc-elf-core",
+ "noble-ssa-ast",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
