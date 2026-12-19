@@ -396,19 +396,10 @@ pub fn load_and_verify_npkg_file(
 }
 
 /// Options for executing SQL through the dumb VFS `.npkg` runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NpkgRunOptions {
     pub wal_mode: bool,
     pub fsync: bool,
-}
-
-impl Default for NpkgRunOptions {
-    fn default() -> Self {
-        Self {
-            wal_mode: false,
-            fsync: false,
-        }
-    }
 }
 
 /// Result emitted for one SQL statement executed strictly by the `.npkg`'s `.nssa` code.
