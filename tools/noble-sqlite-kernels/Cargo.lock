@@ -143,6 +143,7 @@ dependencies = [
  "blake3",
  "noble-lower",
  "noble-ssa",
+ "noble-verify-core",
  "serde",
  "serde_json",
 ]

@@ -26,6 +26,9 @@ blake3 = "1.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
+[dev-dependencies]
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+
 [profile.dev]
 panic = "unwind"
 overflow-checks = true
