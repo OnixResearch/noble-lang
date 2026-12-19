@@ -15,13 +15,14 @@ use noble_sqlite::{
     consumer_expected_sqlite_v3_statements, default_repo_root, export_sqlite_v3_proof_bundle,
     inspect_container_bytes, load_and_verify_npkg_v3_bytes, load_and_verify_npkg_v3_file,
     load_unverified_unpkg_bytes_dev_only, pack_sqlite_npkg_v3_to_file, wal_path_for,
-    CaPublishMetadata, CaResolutionOutcome, HotSwapCandidateRequest, NpkgRunOptions,
-    NpkgSqliteError, NpkgVfsRunner, SqliteCaStore, SqliteLmsSigner, E_CA_STORE_SPEC_ID_MISMATCH,
-    E_CA_STORE_STACK_WIDENED, E_CA_STORE_TAMPERED_BLOB, NOBLE_CONTENT_STORE_SCHEMA_V1,
-    NSSA_VDBE_ROOT_REL_PATH, NSSA_WAL_REL_PATH, SQL_VDBE_ROOT_LINKED_BYTES,
-    SQL_VDBE_ROOT_PEAK_STACK_BYTES, SQL_VDBE_ROOT_RAW_BLAKE3, SYM_SQL_BTREE_BSEARCH_X86,
-    SYM_SQL_FILTER_SUM_AVX512, SYM_SQL_VARINT_BATCH_X86, SYM_SQL_VDBE_ROOT_EXEC,
-    SYM_SQL_WAL_CHECKSUM_X86,
+    CaPublishMetadata, CaResolutionOutcome, FourLayerSlotKey, HotSwapCandidateRequest,
+    NpkgRunOptions, NpkgSqliteError, NpkgVfsRunner, SqliteCaStore, SqliteLmsSigner,
+    COMPOSED_VDBE_ROOT_LEAN_PROOF, E_CA_STORE_SPEC_ID_MISMATCH, E_CA_STORE_STACK_WIDENED,
+    E_CA_STORE_TAMPERED_BLOB, NOBLE_CONTENT_STORE_SCHEMA_V1, NSSA_VDBE_ROOT_REL_PATH,
+    NSSA_WAL_REL_PATH, SQL_VDBE_ROOT_LINKED_BYTES, SQL_VDBE_ROOT_PEAK_STACK_BYTES,
+    SQL_VDBE_ROOT_RAW_BLAKE3, SYM_SQL_BTREE_BSEARCH_X86, SYM_SQL_FILTER_SUM_AVX512,
+    SYM_SQL_PAGER_BTREE_EXEC, SYM_SQL_PARSE_TO_VDBE, SYM_SQL_VARINT_BATCH_X86,
+    SYM_SQL_VDBE_ROOT_EXEC, SYM_SQL_WAL_CHECKSUM_X86, SYM_SQL_WAL_ENGINE_EXEC,
 };
 use noble_sqlite_kernels::{
     SQL_BTREE_BSEARCH_X86_BLAKE3, SQL_BTREE_BSEARCH_X86_LEN, SQL_FILTER_SUM_AVX512_BLAKE3,
@@ -101,6 +102,90 @@ fn run_sqlite3_query(db_path: &Path, sql: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn parse_lean_nat_def(src: &str, name: &str) -> u64 {
+    let needle = format!("def {name} : Nat :=");
+    let line = src
+        .lines()
+        .find(|l| l.trim_start().starts_with(&needle))
+        .unwrap_or_else(|| panic!("missing Lean def `{name}`"));
+    let rhs = line
+        .split_once(":=")
+        .expect("Lean def `:=`")
+        .1
+        .trim();
+    if let Some(hex) = rhs.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("bad hex `{rhs}` for `{name}`: {e}"))
+    } else {
+        rhs.parse::<u64>()
+            .unwrap_or_else(|e| panic!("bad dec `{rhs}` for `{name}`: {e}"))
+    }
+}
+
+fn parse_lean_u8_list_def(src: &str, name: &str) -> Vec<u8> {
+    let needle = format!("def {name} : List UInt8 :=");
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing Lean byte list `{name}`"));
+    let after = &src[start + needle.len()..];
+    let lb = after.find('[').expect("opening `[`");
+    let rb = after[lb + 1..].find(']').expect("closing `]`");
+    let inner = &after[lb + 1..lb + 1 + rb];
+    inner
+        .split(',')
+        .map(|tok| tok.trim())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| {
+            let hex = tok
+                .strip_prefix("0x")
+                .unwrap_or_else(|| panic!("expected 0x byte literal, got `{tok}`"));
+            u8::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid byte literal `{tok}`: {e}"))
+        })
+        .collect()
+}
+
+fn parse_lean_callee_spec(src: &str, def_name: &str) -> (usize, usize, usize, u64) {
+    let needle = format!("def {def_name} : SqlComposedCalleeSpec :=");
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing Lean callee spec `{def_name}`"));
+    let after = &src[start + needle.len()..];
+    let lb = after.find('{').expect("opening `{`");
+    let rb = after[lb + 1..].find('}').expect("closing `}`");
+    let body = &after[lb + 1..lb + 1 + rb];
+
+    let mut target_offset = None;
+    let mut byte_len = None;
+    let mut frame_bytes = None;
+    let mut raw_blake3_hi64 = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once(":=") else {
+            continue;
+        };
+        let field = lhs.trim();
+        let val_str = rhs.trim();
+        let val = if let Some(hex) = val_str.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).expect("valid hex")
+        } else {
+            val_str.parse::<u64>().expect("valid decimal")
+        };
+        match field {
+            "targetOffset" => target_offset = Some(usize::try_from(val).expect("usize")),
+            "byteLen" => byte_len = Some(usize::try_from(val).expect("usize")),
+            "frameBytes" => frame_bytes = Some(usize::try_from(val).expect("usize")),
+            "rawBlake3Hi64" => raw_blake3_hi64 = Some(val),
+            _ => {}
+        }
+    }
+    (
+        target_offset.expect("targetOffset"),
+        byte_len.expect("byteLen"),
+        frame_bytes.expect("frameBytes"),
+        raw_blake3_hi64.expect("rawBlake3Hi64"),
+    )
+}
+
 #[test]
 fn pack_real_npkg_v3_nostd_cic_replay_and_unpkg_isolation() {
     let repo = default_repo_root().expect("repo root");
@@ -149,6 +234,78 @@ fn pack_real_npkg_v3_nostd_cic_replay_and_unpkg_isolation() {
         handle.vdbe_root_x86().stack_bound_bytes(),
         SQL_VDBE_ROOT_PEAK_STACK_BYTES
     );
+
+    // Verbatim Rust-to-Lean byte-binding check: prove zero drift between the `.npkg` v3
+    // `sql_vdbe_root_exec` binary and `NobleSqliteComposedNpkgV3Proof.lean`!
+    let lean_src = fs::read_to_string(
+        default_repo_root()
+            .expect("repo root")
+            .join(COMPOSED_VDBE_ROOT_LEAN_PROOF),
+    )
+    .expect("read NobleSqliteComposedNpkgV3Proof.lean");
+    let lean_linked_len = usize::try_from(parse_lean_nat_def(&lean_src, "SQL_VDBE_ROOT_LINKED_BYTES"))
+        .expect("linked len");
+    let lean_caller_len = usize::try_from(parse_lean_nat_def(&lean_src, "SQL_VDBE_ROOT_CALLER_BYTES"))
+        .expect("caller len");
+    let lean_root_frame = usize::try_from(parse_lean_nat_def(&lean_src, "SQL_VDBE_ROOT_FRAME_BYTES"))
+        .expect("root frame");
+    let lean_root_b3_hi64 = parse_lean_nat_def(&lean_src, "SQL_VDBE_ROOT_RAW_BLAKE3_HI64");
+    let lean_epilogue_off =
+        usize::try_from(parse_lean_nat_def(&lean_src, "sqlVdbeRootEpilogueOffset"))
+            .expect("epilogue off");
+    let lean_prologue = parse_lean_u8_list_def(&lean_src, "sqlVdbeRootPrologueBytes");
+    let lean_epilogue = parse_lean_u8_list_def(&lean_src, "sqlVdbeRootEpilogueBytes");
+
+    let root_bytes = handle.vdbe_root_x86().bytes();
+    assert_eq!(root_bytes.len(), lean_linked_len);
+    assert_eq!(built.linked_root.caller_len, lean_caller_len);
+    assert_eq!(built.linked_root.frame_bytes, lean_root_frame);
+    assert_eq!(lean_prologue.len(), 40);
+    assert_eq!(lean_epilogue.len(), 17);
+    assert_eq!(lean_epilogue_off + lean_epilogue.len(), lean_caller_len);
+    assert_eq!(
+        &root_bytes[0..lean_prologue.len()],
+        lean_prologue.as_slice(),
+        "verbatim 40 B SysV prologue in .npkg v3 sql_vdbe_root_exec MUST match NobleSqliteComposedNpkgV3Proof.lean"
+    );
+    assert_eq!(
+        &root_bytes[lean_epilogue_off..lean_epilogue_off + lean_epilogue.len()],
+        lean_epilogue.as_slice(),
+        "verbatim 17 B SysV epilogue in .npkg v3 sql_vdbe_root_exec MUST match NobleSqliteComposedNpkgV3Proof.lean"
+    );
+    let actual_root_hi64 = u64::from_str_radix(&handle.vdbe_root_x86().text_blake3()[0..16], 16)
+        .expect("root hi64");
+    assert_eq!(actual_root_hi64, lean_root_b3_hi64);
+
+    let expected_callees = [
+        (SYM_SQL_PARSE_TO_VDBE, "calleeSqlParseToVdbe"),
+        (SYM_SQL_PAGER_BTREE_EXEC, "calleeSqlPagerBtree"),
+        (SYM_SQL_WAL_ENGINE_EXEC, "calleeSqlWalEngine"),
+    ];
+    assert_eq!(built.linked_root.callees.len(), expected_callees.len());
+    for (callee_sym, lean_def) in expected_callees {
+        let (lean_off, lean_len, lean_frame, lean_b3_hi64) =
+            parse_lean_callee_spec(&lean_src, lean_def);
+        let actual = built
+            .linked_root
+            .callees
+            .iter()
+            .find(|c| c.name == callee_sym)
+            .unwrap_or_else(|| panic!("missing linked callee `{callee_sym}`"));
+        assert_eq!(actual.target_offset, lean_off);
+        assert_eq!(actual.byte_len, lean_len);
+        assert_eq!(actual.frame_bytes, lean_frame);
+        let actual_hi64 =
+            u64::from_str_radix(&actual.raw_text_blake3[0..16], 16).expect("callee hi64");
+        assert_eq!(actual_hi64, lean_b3_hi64);
+        let slice_b3 = blake3::hash(&root_bytes[lean_off..lean_off + lean_len])
+            .to_hex()
+            .to_string();
+        assert_eq!(
+            slice_b3, actual.raw_text_blake3,
+            "linked callee `{callee_sym}` bytes in .npkg v3 MUST match pinned raw_text_blake3"
+        );
+    }
 
     let [kf, kb, kv, kw] = handle
         .superopt_leaves()
@@ -667,11 +824,15 @@ fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
     assert!(!published.independent_kernel_verified);
 
     // 2. Pinned `(spec_id, contract_id, abi_id)` lookup + live CIC re-verification admission!
+    let pinned_key = FourLayerSlotKey::parse_hex(
+        &published.spec_id,
+        &published.contract_id,
+        &published.abi_id,
+    )
+    .expect("parse pinned 4-layer key");
     let (resolved_entry, resolved_handle) = store
         .resolve_pinned_and_verify(
-            &published.spec_id,
-            &published.contract_id,
-            &published.abi_id,
+            &pinned_key,
             &built.lms_pubkey,
             &built.lms_signature,
             &built.proof_bundle.base_checkpoint,

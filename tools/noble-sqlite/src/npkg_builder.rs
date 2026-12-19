@@ -1123,9 +1123,14 @@ struct X86SymbolSpec {
     declared_tier: String,
 }
 
-fn assemble_sqlite_x86_symbols(
-    repo_root: &Path,
-) -> Result<(LinkedVdbeRootArtifact, Vec<X86SymbolSpec>, Vec<u8>, Vec<(u32, u32)>), NpkgSqliteError> {
+struct AssembledX86Symbols {
+    linked_root: LinkedVdbeRootArtifact,
+    specs: Vec<X86SymbolSpec>,
+    x86_text: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+}
+
+fn assemble_sqlite_x86_symbols(repo_root: &Path) -> Result<AssembledX86Symbols, NpkgSqliteError> {
     let linked_root = compile_linked_vdbe_root(repo_root)?;
     let superopt_leaves = emit_all_sql_kernels()
         .map_err(|e| NpkgSqliteError::CompileNssa(format!("emit superopt SQL kernels: {e}")))?;
@@ -1197,7 +1202,12 @@ fn assemble_sqlite_x86_symbols(
         spans.push((rel_off, size_u32));
     }
 
-    Ok((linked_root, specs, x86_text, spans))
+    Ok(AssembledX86Symbols {
+        linked_root,
+        specs,
+        x86_text,
+        spans,
+    })
 }
 
 /// Build, sign (SP 800-208 LMS), and live-verify via `#![no_std]` `NoStdLeanKernel` CIC replay
@@ -1217,7 +1227,12 @@ pub fn build_sqlite_npkg_v3_from_repo(
         ));
     };
 
-    let (linked_root, specs, x86_text, spans) = assemble_sqlite_x86_symbols(repo_root)?;
+    let AssembledX86Symbols {
+        linked_root,
+        specs,
+        x86_text,
+        spans,
+    } = assemble_sqlite_x86_symbols(repo_root)?;
     let x86_elf = build_wx_clean_elf64_dyn(ELF_MACHINE_X86_64, &x86_text)?;
 
     // Ensure 100% 1-to-1 symbol -> non-empty NLD1 delta coverage before packing!
@@ -1506,7 +1521,12 @@ pub fn pack_sqlite_npkg_v3_to_file(
 /// Bundles both the `x86_64-avx512vl` linked root + 4 superopt leaves AND the `wasm32` combined
 /// 3-export engine module.
 pub fn build_sqlite_unpkg_from_repo(repo_root: &Path) -> Result<BuiltSqliteUnpkg, NpkgSqliteError> {
-    let (linked_root, specs, x86_text, spans) = assemble_sqlite_x86_symbols(repo_root)?;
+    let AssembledX86Symbols {
+        linked_root,
+        specs,
+        x86_text,
+        spans,
+    } = assemble_sqlite_x86_symbols(repo_root)?;
     let x86_elf = build_wx_clean_elf64_dyn(ELF_MACHINE_X86_64, &x86_text)?;
 
     let parser_src = fs::read_to_string(repo_root.join(NSSA_PARSER_REL_PATH))

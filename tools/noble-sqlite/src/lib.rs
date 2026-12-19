@@ -199,9 +199,9 @@ pub fn wal_path_for(db_path: &Path) -> PathBuf {
 
 pub use ca_store_bridge::{
     CaPublishMetadata, CaResolutionOutcome, CaStoreSlotEntry, ExportedContentStoreSummary,
-    HotSwapCandidateRequest, HotSwapReceipt, SqliteCaStore, E_CA_STORE_CONTRACT_OR_ABI_MISMATCH,
-    E_CA_STORE_SPEC_ID_MISMATCH, E_CA_STORE_STACK_WIDENED, E_CA_STORE_TAMPERED_BLOB,
-    NOBLE_CONTENT_STORE_SCHEMA_V1,
+    FourLayerSlotKey, HotSwapCandidateRequest, HotSwapReceipt, SqliteCaStore,
+    E_CA_STORE_CONTRACT_OR_ABI_MISMATCH, E_CA_STORE_SPEC_ID_MISMATCH, E_CA_STORE_STACK_WIDENED,
+    E_CA_STORE_TAMPERED_BLOB, NOBLE_CONTENT_STORE_SCHEMA_V1,
 };
 pub use npkg_builder::{
     build_sqlite_npkg_v3, build_sqlite_npkg_v3_from_repo, build_sqlite_unpkg,

@@ -341,15 +341,12 @@ impl SqliteCaStore {
     /// `verify_npkg_v3_with_lms_bound` (`NoStdLeanKernel` CIC replay)!
     pub fn resolve_pinned_and_verify(
         &self,
-        spec_id_hex: &str,
-        contract_id_hex: &str,
-        abi_id_hex: &str,
+        key: &FourLayerSlotKey,
         lms_pubkey: &LmsPublicKey,
         lms_signature: &LmsSignature,
         base_checkpoint: &BaseEnvCheckpoint,
         expected_statements: Option<&BTreeMap<(String, String), OptionBNoStdExprAst>>,
     ) -> Result<(CaStoreSlotEntry, VerifiedSqliteNpkgV3Handle), NpkgSqliteError> {
-        let key = FourLayerSlotKey::parse_hex(spec_id_hex, contract_id_hex, abi_id_hex)?;
         let Some(entry) = self.index.slots.get(&key.map_key()) else {
             return Err(ca_err(
                 E_CA_STORE_NOT_FOUND,
