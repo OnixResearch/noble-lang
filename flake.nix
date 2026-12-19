@@ -3691,6 +3691,40 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-pure-sqlite-nssa-byte-proof = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-pure-sqlite-nssa-byte-proof";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NoblePureSqliteNssaByteProof";
+        receiptName = "lean-tk-pure-sqlite-nssa-byte-proof.log";
+        passBanner = "TRIPLE_KERNEL_PURE_SQLITE_NSSA_BYTE_PROOF_PASS";
+        modules = [
+          {
+            name = "NoblePureSqliteNssaByteProof";
+            minDecls = 2500;
+            theorems = [
+              "NoblePureSqliteNssaByteProof.pureSqlWalRecover_committed_prefix_sound"
+              "NoblePureSqliteNssaByteProof.pureSqlWalRecover_discards_trailing_uncommitted"
+              "NoblePureSqliteNssaByteProof.pureSqlWalRecover_rejects_salt_mismatch"
+              "NoblePureSqliteNssaByteProof.pureSqlWalRecover_rejects_frame_word_flip"
+              "NoblePureSqliteNssaByteProof.pureSqlWalRecover_rejects_header_word_flip"
+              "NoblePureSqliteNssaByteProof.pureSqlBtreeLeafSplit_preserves_order_and_keys"
+              "NoblePureSqliteNssaByteProof.pureSqlBtreePageCellBounds_isolation"
+              "NoblePureSqliteNssaByteProof.pureSqlParse_exhausts_whole_input"
+              "NoblePureSqliteNssaByteProof.pureSqlParse_rejects_trailing_tokens"
+              "NoblePureSqliteNssaByteProof.pureSqlParse_column_fidelity"
+              "NoblePureSqliteNssaByteProof.neg_pureSqlParse_wrong_cols_and_trailing_rejected"
+              "NoblePureSqliteNssaByteProof.sqlWalEngineBytes_length"
+              "NoblePureSqliteNssaByteProof.sqlWalEngine_all_branch_targets_are_exact_boundaries"
+              "NoblePureSqliteNssaByteProof.sqlWalEngine_bytes_verified"
+              "NoblePureSqliteNssaByteProof.neg_pureSql_tampered_privileged_opcodes_rejected"
+              "NoblePureSqliteNssaByteProof.neg_pureSql_mid_insn_branch_target_rejected"
+              "NoblePureSqliteNssaByteProof.sqlPagerBtree_abi_frame_verified"
+              "NoblePureSqliteNssaByteProof.sqlParserVdbe_abi_frame_verified"
+              "NoblePureSqliteNssaByteProof.neg_sibling_abi_frame_mismatch_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3801,6 +3835,7 @@ ${verifyModuleCalls}
           lean-tk-self-tv-checkers-byte-proof
           lean-tk-pure-microvm-fastpath-proof
           lean-tk-sqlite-core-byte-proof
+          lean-tk-pure-sqlite-nssa-byte-proof
           ;
       };
 
