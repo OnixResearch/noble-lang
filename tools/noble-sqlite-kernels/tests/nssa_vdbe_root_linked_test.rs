@@ -628,6 +628,47 @@ int main(int argc, char **argv) {
     if (invoke_root(fn_root, world, io, 99, 0) != -201) return 60;
     if (invoke_root(fn_root, world, io, ROOT_EXEC_SQL, 4097) != -100) return 61;
 
+    /* Fail-closed > 61-page snapshot guard (zero silent truncation / page zeroing!):
+       Temporarily bump DB header page_count to 65 with canary on page 62, verify:
+       - BEGIN returns -208, keeps in_tx == 0, and leaves page 62 canary intact;
+       - Multi-row autocommit INSERT returns -208 without mutating DB;
+       - Single-row autocommit mutation with > 63 dirty pages (snap_valid == 0, 65 pages)
+         fails closed with -28 (WAL arena full) rather than splitting across two WAL epochs. */
+    {
+        uint8_t saved_pg_hdr[4];
+        memcpy(saved_pg_hdr, world + DB_OFF + 28, 4);
+        world[DB_OFF + 28] = 0;
+        world[DB_OFF + 29] = 0;
+        world[DB_OFF + 30] = 0;
+        world[DB_OFF + 31] = 65;
+        world[DB_OFF + 61U * PAGE_SIZE + 17U] = 0x5A;
+
+        rc = exec_sql(fn_root, world, io, "BEGIN");
+        if (rc != -208 || get_u64_le(io + 64) != 0ULL || world[DB_OFF + 61U * PAGE_SIZE + 17U] != 0x5A) {
+            fprintf(stderr, "expected -208 on >61-page BEGIN, got rc=%" PRId64 " in_tx=%" PRIu64 " canary=0x%02x\n",
+                    rc, get_u64_le(io + 64), (unsigned)world[DB_OFF + 61U * PAGE_SIZE + 17U]);
+            return 61;
+        }
+        rc = exec_sql(fn_root, world, io, "INSERT INTO items VALUES (95001, 1), (95002, 2)");
+        if (rc != -208 || world[DB_OFF + 61U * PAGE_SIZE + 17U] != 0x5A) {
+            fprintf(stderr, "expected -208 on >61-page multi-row INSERT, got rc=%" PRId64 "\n", rc);
+            return 61;
+        }
+
+        /* Also verify WAL flush fails closed (-28) when > 63 pages are dirty on a single commit. */
+        uint8_t saved_snap_valid[8];
+        memcpy(saved_snap_valid, world + 791808U + 80U, 8);
+        memset(world + 791808U + 80U, 0, 8);
+        rc = exec_sql(fn_root, world, io, "UPDATE items SET val = 789 WHERE id = 92001");
+        if (rc != -28) {
+            fprintf(stderr, "expected -28 on >63 dirty-page WAL commit, got rc=%" PRId64 "\n", rc);
+            return 61;
+        }
+        memcpy(world + 791808U + 80U, saved_snap_valid, 8);
+        world[DB_OFF + 61U * PAGE_SIZE + 17U] = 0x00;
+        memcpy(world + DB_OFF + 28, saved_pg_hdr, 4);
+    }
+
     /* 1-bit tamper in WAL frame 0 payload -> ROOT_VALIDATE_ALL & ROOT_RECOVER_WAL MUST fail closed (-25)! */
     world[WAL_OFF + 32 + 24 + 7] ^= 0x01;
     rc = invoke_root(fn_root, world, io, ROOT_VALIDATE_ALL, 0);
