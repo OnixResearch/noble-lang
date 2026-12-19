@@ -1,0 +1,48 @@
+[workspace]
+
+[package]
+name = "noble-ca-fabric"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "100x Content-Addressed Store Fabric — All 5 CA Superpowers E2E over Live Iroh QUIC, NoStdLeanKernel .npkg v3 CIC Replay, Bao Streaming, 1000-Tenant Zen 5 RX Dedup, and SP 800-208 LMS Revocation Failover."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_ca_fabric"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noble-ca-fabric"
+path = "src/main.rs"
+
+[[test]]
+name = "ca_fabric_100x_e2e"
+path = "tests/ca_fabric_100x_e2e.rs"
+
+[dependencies]
+blake3 = "1.8.9"
+hex = "0.4.3"
+iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
+noble-iroh-store = { path = "../noble-iroh-store" }
+noble-pack = { path = "../noble-pack" }
+noble-sqlite = { path = "../noble-sqlite" }
+noble-sqlite-kernels = { path = "../noble-sqlite-kernels" }
+noble-ssa = { path = "../../crates/noble-ssa" }
+noble-store-core = { path = "../../crates/noble-store-core" }
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-witness-check = { path = "../../crates/noble-witness-check" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
