@@ -138,6 +138,7 @@ struct ParsedHttpRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, ArenaError> {
+    let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -149,9 +150,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
                 "HTTP request headers exceed 16 KiB limit".to_string(),
             ));
         }
-        let n = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
             .await
-            .map_err(|_| ArenaError::Http("HTTP header read timeout".to_string()))?
+            .map_err(|_| ArenaError::Http("HTTP request deadline exceeded".to_string()))?
             .map_err(|e| ArenaError::Http(format!("HTTP read error: {e}")))?;
         if n == 0 {
             return Err(ArenaError::Http("client closed connection before headers".to_string()));
@@ -202,9 +203,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let to_read = remaining.min(tmp.len());
-        let n = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut tmp[..to_read]))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..to_read]))
             .await
-            .map_err(|_| ArenaError::Http("HTTP body read timeout".to_string()))?
+            .map_err(|_| ArenaError::Http("HTTP request body deadline exceeded".to_string()))?
             .map_err(|e| ArenaError::Http(format!("HTTP body read error: {e}")))?;
         if n == 0 {
             return Err(ArenaError::Http("truncated HTTP request body".to_string()));
@@ -238,8 +239,9 @@ fn is_valid_loopback_origin_with_port(origin: &str, prefix: &str) -> bool {
     matches!(port_str.parse::<u16>(), Ok(p) if p >= 1)
 }
 
-/// Strictly allow CORS ONLY for `http://localhost[:1..=65535]`, `http://127.0.0.1[:1..=65535]`,
-/// or exact same-origin matching the `Host` header.
+/// Strictly allow CORS ONLY for explicit loopback origins (`http://localhost[:1..=65535]` and
+/// `http://127.0.0.1[:1..=65535]`). Never reflects untrusted `Host` headers (prevents DNS-rebinding
+/// CORS reflection; true same-origin requests do not require CORS headers).
 fn allowed_cors_origin<'a>(headers: &'a BTreeMap<String, String>) -> Option<&'a str> {
     let origin = headers.get("origin")?.as_str();
     if origin.contains('\r') || origin.contains('\n') {
@@ -251,13 +253,6 @@ fn allowed_cors_origin<'a>(headers: &'a BTreeMap<String, String>) -> Option<&'a 
         || is_valid_loopback_origin_with_port(origin, "http://127.0.0.1:")
     {
         return Some(origin);
-    }
-    if let Some(host) = headers.get("host") {
-        let same_http = format!("http://{host}");
-        let same_https = format!("https://{host}");
-        if origin == same_http || origin == same_https {
-            return Some(origin);
-        }
     }
     None
 }
@@ -430,6 +425,7 @@ async fn handle_sse_stream(
 async fn serve_static_file(
     stream: &mut TcpStream,
     file_path: &Path,
+    asset_label: &str,
     content_type: &str,
     cors_origin: Option<&str>,
 ) -> Result<(), ArenaError> {
@@ -453,7 +449,7 @@ async fn serve_static_file(
                 "Not Found",
                 cors_origin,
                 "E_ARENA_STATIC_NOT_FOUND",
-                &format!("static asset `{}` not found", file_path.display()),
+                &format!("static asset `{asset_label}` not found"),
             )
             .await
         }
@@ -502,6 +498,7 @@ async fn handle_connection(
             serve_static_file(
                 &mut stream,
                 &static_dir.join("arena/index.html"),
+                "arena/index.html",
                 "text/html; charset=utf-8",
                 cors,
             )
@@ -511,6 +508,7 @@ async fn handle_connection(
             serve_static_file(
                 &mut stream,
                 &static_dir.join("blake3.mjs"),
+                "blake3.mjs",
                 "text/javascript; charset=utf-8",
                 cors,
             )

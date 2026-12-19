@@ -722,8 +722,8 @@ impl ArenaCluster {
             telemetry_series: st.telemetry_series.iter().cloned().collect(),
             leaderboard: self.engine.leaderboard_snapshots(&st.active_tier_id),
             kernels: self.engine.kernel_snapshots(),
-            attacks: st.attacks.iter().cloned().collect(),
-            teleports: st.teleports.iter().cloned().collect(),
+            attacks: st.attacks.iter().rev().cloned().collect(),
+            teleports: st.teleports.iter().rev().cloned().collect(),
             db_preview: st.db_preview.clone(),
         }
     }

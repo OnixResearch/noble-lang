@@ -42,17 +42,21 @@ struct HttpRawResponse {
     body: Vec<u8>,
 }
 
-async fn http_request(
+async fn http_request_with_host(
     addr: SocketAddr,
     method: &str,
     path: &str,
+    host_override: Option<&str>,
     origin: Option<&str>,
     body: Option<&str>,
 ) -> HttpRawResponse {
     let mut stream = TcpStream::connect(addr).await.expect("connect HTTP server");
     let body_bytes = body.map(|s| s.as_bytes()).unwrap_or(&[]);
+    let host_val = host_override
+        .map(str::to_string)
+        .unwrap_or_else(|| addr.to_string());
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_val}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body_bytes.len()
     );
     if !body_bytes.is_empty() {
@@ -82,6 +86,16 @@ async fn http_request(
         headers: head,
         body,
     }
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    body: Option<&str>,
+) -> HttpRawResponse {
+    http_request_with_host(addr, method, path, None, origin, body).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -182,6 +196,15 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
             a.vector_id
         );
     }
+    // Verify newest-first ordering (descending id) for both `attacks` and `teleports` feeds!
+    assert!(
+        receipt.attacks.windows(2).all(|w| w[0].id > w[1].id),
+        "attacks must be ordered newest-first (descending id)"
+    );
+    assert!(
+        receipt.teleports.windows(2).all(|w| w[0].id > w[1].id),
+        "teleports must be ordered newest-first (descending id)"
+    );
     demo_cluster.shutdown().await;
 
     // (e) Live HTTP/1.1 + SSE server test hitting EVERY endpoint!
@@ -219,17 +242,20 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
     assert_eq!(snap.kernels.len(), 5);
     assert_eq!(snap.db_preview.integrity_check, "ok");
 
-    // Verify untrusted origins (including prefix-spoofed localhost) NEVER receive CORS allow header.
-    for untrusted in [
-        "https://evil.example",
-        "http://localhost:80.evil.com",
-        "http://127.0.0.1:0",
+    // Verify untrusted origins (including prefix-spoofed localhost & DNS-rebinding Host reflection)
+    // NEVER receive Access-Control-Allow-Origin!
+    for (host_ovr, untrusted) in [
+        (None, "https://evil.example"),
+        (None, "http://localhost:80.evil.com"),
+        (None, "http://127.0.0.1:0"),
+        (Some("evil.example:8787"), "http://evil.example:8787"),
     ] {
-        let bad_cors = http_request(addr, "GET", "/api/state", Some(untrusted), None).await;
+        let bad_cors =
+            http_request_with_host(addr, "GET", "/api/state", host_ovr, Some(untrusted), None).await;
         assert!(bad_cors.status_line.contains("200 OK"));
         assert!(
             !bad_cors.headers.contains("Access-Control-Allow-Origin"),
-            "untrusted Origin `{untrusted}` must NEVER receive CORS allow header"
+            "untrusted Origin `{untrusted}` (host={host_ovr:?}) must NEVER receive CORS allow header"
         );
     }
 
@@ -337,6 +363,11 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
     assert!(!flip_json.result.admitted);
     assert_eq!(flip_json.result.instructions_executed, 0);
     assert_eq!(flip_json.state.metrics.breaches, 0);
+    assert_eq!(
+        flip_json.state.attacks[0].id, flip_json.result.id,
+        "newest attack must appear at index 0 for live HUD verdict rendering"
+    );
+    assert!(flip_json.state.attacks.windows(2).all(|w| w[0].id > w[1].id));
 
     // 6. POST /api/hotswap (`btree-bsearch-opt` then `avx512-superopt`)
     for tier in [TIER_BTREE_BSEARCH_OPT, TIER_AVX512_SUPEROPT] {
@@ -382,6 +413,11 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
     assert_eq!(tp2_json.teleport.from_node, "Node-B");
     assert_eq!(tp2_json.teleport.to_node, "Node-A");
     assert_eq!(tp2_json.state.active_node, "Node-A");
+    assert_eq!(
+        tp2_json.state.teleports[0].id, tp2_json.teleport.id,
+        "newest teleport must appear at index 0"
+    );
+    assert!(tp2_json.state.teleports.windows(2).all(|w| w[0].id > w[1].id));
 
     // 8. POST /api/autopilot toggle
     let ap_resp = http_request(
