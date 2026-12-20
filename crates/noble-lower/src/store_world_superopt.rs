@@ -56,7 +56,14 @@ const SUPEROPT_POOL: [Gpr; 11] = [
     Gpr::R15,
 ];
 
-const ENTRY_ARG_REGS: [Gpr; 4] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
+const ENTRY_ARG_REGS: [Gpr; 6] = [
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::Rdx,
+    Gpr::Rcx,
+    Gpr::R8,
+    Gpr::R9,
+];
 
 /// AVX2 SIMD vectorization pattern recognized by the superoptimizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -6762,6 +6769,17 @@ fn optimize_superopt_asm(
 pub fn compile_store_world_superopt(
     prog: &StoreWorldSsaProgram,
 ) -> Result<SuperoptStoreWorldArtifact, CallError> {
+    if prog.arity() > ENTRY_ARG_REGS.len() {
+        return Err(CallError::new(
+            "E_SUPEROPT_ARITY_EXCEEDED",
+            format!(
+                "function `{}` has arity {}, exceeding System V AMD64 register arg cap ({})",
+                prog.fn_name(),
+                prog.arity(),
+                ENTRY_ARG_REGS.len()
+            ),
+        ));
+    }
     if prog.body().call_count() > 0 {
         return Err(CallError::new(
             "E_SUPEROPT_NON_LEAF",
@@ -6788,9 +6806,9 @@ pub fn compile_store_world_superopt(
     }
 
     // Move live entry args into allocated slots (cycle-safe parallel move via `rax`!).
-    // 1. Store any spilled args first while `rdi, rsi, rdx, rcx` are completely unmodified.
+    // 1. Store any spilled args first while `rdi, rsi, rdx, rcx, r8, r9` are completely unmodified.
     let mut reg_moves: Vec<(Gpr, Gpr)> = Vec::new();
-    for (slot_idx, &arg_reg) in ENTRY_ARG_REGS.iter().enumerate().take(prog.arity().min(4)) {
+    for (slot_idx, &arg_reg) in ENTRY_ARG_REGS.iter().enumerate().take(prog.arity()) {
         match plan.slot_locs[slot_idx] {
             SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
             SlotLoc::Reg(dr) if dr != arg_reg => reg_moves.push((arg_reg, dr)),

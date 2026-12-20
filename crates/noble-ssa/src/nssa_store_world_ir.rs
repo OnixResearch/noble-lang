@@ -5684,7 +5684,7 @@ fn eval_store_world_ssa_depth(
         ));
     }
     let mut slots = vec![0u64; prog.num_slots];
-    let copy_len = args.len().min(prog.num_slots);
+    let copy_len = args.len().min(prog.arity);
     slots[0..copy_len].copy_from_slice(&args[0..copy_len]);
     let flow = eval_sw_stmt(
         &prog.body,
@@ -7215,5 +7215,34 @@ fn sum6(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64) -> i64 {
         let src7 = "fn too_many(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64) -> i64 {\n  ret %a0\n}\n";
         let err7 = parse_store_world_ssa(src7, &reg).expect_err("7 params must fail closed");
         assert_eq!(err7.code, "E_SW_PARSE");
+    }
+
+    #[test]
+    fn eval_store_world_ssa_does_not_seed_slots_past_program_arity() {
+        // Construct a 1-arg program whose body reads slot 2 (a non-argument slot).
+        // Passing 4 values to `eval_store_world_ssa` must zero slots `arity..num_slots`
+        // rather than leaking `args[2]` / `args[3]` into non-argument slots.
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src1 = r#"
+fn one_arg(%a0: i64) -> i64 {
+  let mut %x = 0
+  %x = i64.add %a0, %x
+  ret %x
+}
+"#;
+        let mut prog = parse_store_world_ssa(src1, &reg).expect("parse 1-arg program");
+        assert_eq!(prog.arity(), 1);
+        assert!(prog.num_slots() >= 4);
+        // Point ret_slot directly to slot 2 (an uninitialized non-arg slot, >= arity=1)
+        // and replace body with Nop so we directly observe initial slot 2 value.
+        prog.body = StoreWorldStmt::Nop;
+        prog.ret_slot = 2;
+        let mut mem = BTreeMap::new();
+        let got = eval_store_world_ssa(&prog, [0x11, 0x22, 0xDEAD_BEEF, 0xCAFE_BABE], &mut mem)
+            .expect("eval 1-arg program with 4-arg wrapper");
+        assert_eq!(
+            got, 0,
+            "non-argument slot 2 must be zero-initialized even when extra args are passed"
+        );
     }
 }

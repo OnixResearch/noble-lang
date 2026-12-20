@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use noble_ssa::nssa_call_ir::{CallError, CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
-    eval_store_world_ssa, parse_store_world_ssa, MemRegionClass, StoreWidth,
+    eval_store_world_ssa, parse_store_world_ssa, MemRegionClass, StoreWidth, StoreWorldEntryPre,
     StoreWorldSsaProgram, StoreWorldStmt,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
@@ -255,6 +255,42 @@ pub struct FastTvWitnessBundle {
     pub autovec: Vec<FastTvWitness>,
     pub autovec_records: Vec<AutoVecTvWitness>,
     pub stats: FastTvWitnessStats,
+    /// Exact byte length of the emitted `.text` section bound to this witness bundle.
+    pub text_bytes_len: usize,
+    /// Raw BLAKE3 digest of the emitted `.text` machine code bytes bound to this bundle.
+    pub text_bytes_blake3: String,
+    /// Domain-separated PCC BLAKE3 digest (`hash_pcc_text_bytes`) of the emitted `.text` bytes.
+    pub pcc_text_blake3: String,
+}
+
+impl FastTvWitnessBundle {
+    /// Fail-closed check verifying this witness bundle is cryptographically bound to `text_bytes`.
+    pub fn verify_bound_to_text_bytes(&self, text_bytes: &[u8]) -> Result<(), CallError> {
+        if text_bytes.is_empty() {
+            return Err(CallError::new(
+                "E_FAST_TV_EMPTY_TEXT",
+                "TV witness bundle cannot bind to empty machine code bytes",
+            ));
+        }
+        let raw_hash = blake3::hash(text_bytes).to_hex().to_string();
+        let pcc_hash = hash_pcc_text_bytes(text_bytes);
+        if self.text_bytes_len != text_bytes.len()
+            || self.text_bytes_blake3 != raw_hash
+            || self.pcc_text_blake3 != pcc_hash
+        {
+            return Err(CallError::new(
+                "E_FAST_TV_TEXT_BINDING_MISMATCH",
+                format!(
+                    "TV witness bundle text binding mismatch (bundle len={} blake3={}, actual len={} blake3={})",
+                    self.text_bytes_len,
+                    self.text_bytes_blake3,
+                    text_bytes.len(),
+                    raw_hash,
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -726,6 +762,45 @@ fn collect_modified_slots(stmts: &[FastStmt], out: &mut BTreeSet<usize>) {
     }
 }
 
+fn collect_autovec_uses(plan: &AutoVecPlan, out: &mut Vec<usize>) {
+    match plan {
+        AutoVecPlan::ByteScan {
+            cursor_slot,
+            pre_breaks,
+            bounds_guard,
+            streams,
+            ..
+        } => {
+            out.push(*cursor_slot);
+            for cond in pre_breaks {
+                cond.uses(out);
+            }
+            if let Some(g) = bounds_guard {
+                out.push(g.len_slot);
+                if let Some(add_s) = g.add_slot {
+                    out.push(add_s);
+                }
+            }
+            for st in streams {
+                out.push(st.base);
+                if let AutoVecTarget::SlotByte(s) = st.target {
+                    out.push(s);
+                }
+            }
+        }
+        AutoVecPlan::ByteSum {
+            cursor_slot,
+            base,
+            acc_slot,
+            ..
+        } => {
+            out.push(*cursor_slot);
+            out.push(*base);
+            out.push(*acc_slot);
+        }
+    }
+}
+
 fn collect_stmt_uses(stmt: &FastStmt, out: &mut Vec<usize>) {
     match stmt {
         FastStmt::SetConst { .. } => {}
@@ -777,7 +852,16 @@ fn collect_stmt_uses(stmt: &FastStmt, out: &mut Vec<usize>) {
             out.push(*val);
         }
         FastStmt::IfNz { cond, .. } | FastStmt::BreakIf { cond } => cond.uses(out),
-        FastStmt::ForLoop { count_slot, .. } => out.push(*count_slot),
+        FastStmt::ForLoop {
+            count_slot,
+            autovec,
+            ..
+        } => {
+            out.push(*count_slot);
+            if let Some(plan) = autovec {
+                collect_autovec_uses(plan, out);
+            }
+        }
     }
 }
 
@@ -4310,6 +4394,36 @@ fn recognize_byte_sum(
     })
 }
 
+/// Synthesize a sound `AutoVecGuard` from function `@pre readable_slice` preconditions ONLY
+/// when every stream reads at a non-negative displacement from the SAME unmodified entry-argument
+/// buffer slot whose paired length argument slot is also unmodified across the entire function.
+fn synthesize_entry_pre_guard(
+    streams: &[AutoVecScanStream],
+    entry_pre: &StoreWorldEntryPre,
+    fn_mods: &BTreeSet<usize>,
+) -> Option<AutoVecGuard> {
+    let first_base = streams.first()?.base;
+    if fn_mods.contains(&first_base) {
+        return None;
+    }
+    if streams
+        .iter()
+        .any(|s| s.base != first_base || s.disp < 0)
+    {
+        return None;
+    }
+    for &(buf_slot, len_slot, _cap) in &entry_pre.readable_slices {
+        if buf_slot == first_base && !fn_mods.contains(&len_slot) {
+            return Some(AutoVecGuard {
+                len_slot,
+                add_slot: None,
+                add_imm: 0,
+            });
+        }
+    }
+    None
+}
+
 fn recognize_swar_scan(
     count_slot: usize,
     iter_slot: usize,
@@ -4319,6 +4433,8 @@ fn recognize_swar_scan(
     loop_head_live: &BTreeSet<usize>,
     after_loop_live: &BTreeSet<usize>,
     loop_facts: &AutoVecFacts,
+    entry_pre: &StoreWorldEntryPre,
+    fn_mods: &BTreeSet<usize>,
 ) -> Option<AutoVecPlan> {
     if body.len() < 4 || has_store_or_volatile(body) {
         return None;
@@ -4422,7 +4538,11 @@ fn recognize_swar_scan(
                 base,
                 idx: Some((ix, 1)),
                 disp,
-            } if *ix == p_slot && !body_mods.contains(base) && disp.checked_add(32).is_some() => {
+            } if *ix == p_slot
+                && !body_mods.contains(base)
+                && *disp >= 0
+                && disp.checked_add(32).is_some() =>
+            {
                 u64_loads.insert(*dst, (*base, *disp));
             }
             FastStmt::BinOp {
@@ -4566,9 +4686,14 @@ fn recognize_swar_scan(
     }
 
     let streams = zero_mask.get(&z_slot)?.clone();
-    if streams.is_empty() || streams.len() > 2 {
+    if streams.is_empty() || streams.len() > 2 || streams.iter().any(|s| s.disp < 0) {
         return None;
     }
+    if bounds_guard.is_none() {
+        bounds_guard = synthesize_entry_pre_guard(&streams, entry_pre, fn_mods);
+    }
+    // Fail closed: refuse speculative 32B/64B AVX2 over-reads without a proven buffer-length guard!
+    bounds_guard.as_ref()?;
     Some(AutoVecPlan::ByteScan {
         cursor_slot: p_slot,
         stride: 8,
@@ -4645,6 +4770,8 @@ fn recognize_byte_scan(
     loop_head_live: &BTreeSet<usize>,
     after_loop_live: &BTreeSet<usize>,
     loop_facts: &AutoVecFacts,
+    entry_pre: &StoreWorldEntryPre,
+    fn_mods: &BTreeSet<usize>,
 ) -> Option<AutoVecPlan> {
     if body.len() < 2 || has_store_or_volatile(body) {
         return None;
@@ -4707,6 +4834,7 @@ fn recognize_byte_scan(
             } if matched_streams.is_none()
                 && *ix == cursor_slot
                 && !body_mods.contains(base)
+                && *disp >= 0
                 && disp.checked_add(32).is_some() =>
             {
                 nomatch_defs.insert(*dst);
@@ -4852,9 +4980,14 @@ fn recognize_byte_scan(
         }
     }
     let streams = matched_streams?;
-    if streams.is_empty() || streams.len() > 2 {
+    if streams.is_empty() || streams.len() > 2 || streams.iter().any(|s| s.disp < 0) {
         return None;
     }
+    if bounds_guard.is_none() {
+        bounds_guard = synthesize_entry_pre_guard(&streams, entry_pre, fn_mods);
+    }
+    // Fail closed: refuse speculative 32B/64B AVX2 over-reads without a proven buffer-length guard!
+    bounds_guard.as_ref()?;
     Some(AutoVecPlan::ByteScan {
         cursor_slot,
         stride: 1,
@@ -4869,6 +5002,8 @@ fn analyze_autovec_loops(
     live_out: &BTreeSet<usize>,
     break_live: Option<&BTreeSet<usize>>,
     facts: &mut AutoVecFacts,
+    entry_pre: &StoreWorldEntryPre,
+    fn_mods: &BTreeSet<usize>,
     ctx: &mut OptCtx,
 ) -> Vec<FastStmt> {
     let live_after = compute_live_after_vec(&stmts, live_out, break_live);
@@ -4883,8 +5018,24 @@ fn analyze_autovec_loops(
             } => {
                 let mut tf = facts.clone();
                 let mut ef = facts.clone();
-                let nb_then = analyze_autovec_loops(then_body, after_i, break_live, &mut tf, ctx);
-                let nb_else = analyze_autovec_loops(else_body, after_i, break_live, &mut ef, ctx);
+                let nb_then = analyze_autovec_loops(
+                    then_body,
+                    after_i,
+                    break_live,
+                    &mut tf,
+                    entry_pre,
+                    fn_mods,
+                    ctx,
+                );
+                let nb_else = analyze_autovec_loops(
+                    else_body,
+                    after_i,
+                    break_live,
+                    &mut ef,
+                    entry_pre,
+                    fn_mods,
+                    ctx,
+                );
                 let mut mods = BTreeSet::new();
                 collect_modified_slots(&nb_then, &mut mods);
                 collect_modified_slots(&nb_else, &mut mods);
@@ -4953,6 +5104,8 @@ fn analyze_autovec_loops(
                     &head_live,
                     after_i,
                     &loop_facts,
+                    entry_pre,
+                    fn_mods,
                 ) {
                     ctx.stats.autovec_loops_vectorized =
                         ctx.stats.autovec_loops_vectorized.saturating_add(1);
@@ -4966,6 +5119,8 @@ fn analyze_autovec_loops(
                     &head_live,
                     after_i,
                     &loop_facts,
+                    entry_pre,
+                    fn_mods,
                 ) {
                     ctx.stats.autovec_loops_vectorized =
                         ctx.stats.autovec_loops_vectorized.saturating_add(1);
@@ -4987,6 +5142,8 @@ fn analyze_autovec_loops(
                     &body_live_out,
                     Some(after_i),
                     &mut inner_facts,
+                    entry_pre,
+                    fn_mods,
                     ctx,
                 );
                 facts.invalidate(iter_slot);
@@ -5040,11 +5197,18 @@ fn compute_live_in(
                 count_slot,
                 iter_slot,
                 countdown_slot,
-                autovec: _,
+                autovec,
                 body,
             } => {
+                let mut av_uses = Vec::new();
+                if let Some(plan) = autovec {
+                    collect_autovec_uses(plan, &mut av_uses);
+                }
                 let exit_live = live.clone();
                 let mut head_live = exit_live.clone();
+                for &u in &av_uses {
+                    head_live.insert(u);
+                }
                 for _ in 0..32 {
                     let mut back = head_live.clone();
                     if let Some(cs) = countdown_slot {
@@ -5055,6 +5219,9 @@ fn compute_live_in(
                     }
                     let body_in = compute_live_in(body, &back, Some(&exit_live));
                     let mut next = exit_live.clone();
+                    for &u in &av_uses {
+                        next.insert(u);
+                    }
                     next.extend(body_in);
                     if next == head_live {
                         break;
@@ -5127,11 +5294,18 @@ fn compute_live_after_vec(
                 count_slot,
                 iter_slot,
                 countdown_slot,
-                autovec: _,
+                autovec,
                 body,
             } => {
+                let mut av_uses = Vec::new();
+                if let Some(plan) = autovec {
+                    collect_autovec_uses(plan, &mut av_uses);
+                }
                 let exit_live = live.clone();
                 let mut head_live = exit_live.clone();
+                for &u in &av_uses {
+                    head_live.insert(u);
+                }
                 for _ in 0..32 {
                     let mut back = head_live.clone();
                     if let Some(cs) = countdown_slot {
@@ -5142,6 +5316,9 @@ fn compute_live_after_vec(
                     }
                     let body_in = compute_live_in(body, &back, Some(&exit_live));
                     let mut next = exit_live.clone();
+                    for &u in &av_uses {
+                        next.insert(u);
+                    }
                     next.extend(body_in);
                     if next == head_live {
                         break;
@@ -5270,7 +5447,26 @@ const ALLOC_POOL: [Reg; 14] = [
     Reg::R15,
 ];
 
-const ENTRY_REGS: [Reg; 4] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx];
+/// 13 allocatable GPRs strictly matching `kernels/verify/tv_cfg_regalloc.nssa`'s 14-register model
+/// (`rax..r15` minus `rsp` and `rbp`, with `r11` reserved as scratch). Used whenever
+/// `opts.emit_tv_witnesses` is enabled so `Reg::Rbp` is never lied about as a fake stack slot.
+const TV_ALLOC_POOL: [Reg; 13] = [
+    Reg::Rdi,
+    Reg::Rsi,
+    Reg::Rdx,
+    Reg::Rcx,
+    Reg::Rax,
+    Reg::R8,
+    Reg::R9,
+    Reg::R10,
+    Reg::Rbx,
+    Reg::R12,
+    Reg::R13,
+    Reg::R14,
+    Reg::R15,
+];
+
+const ENTRY_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
 const SCRATCH: Reg = Reg::R11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5285,6 +5481,17 @@ struct RegAllocPlan {
     belady_spill_slots: BTreeMap<usize, u32>,
     used_callee_regs: Vec<Reg>,
     frame_bytes: u32,
+    allow_rbp: bool,
+}
+
+impl RegAllocPlan {
+    fn alloc_pool(&self) -> &'static [Reg] {
+        if self.allow_rbp {
+            &ALLOC_POOL
+        } else {
+            &TV_ALLOC_POOL
+        }
+    }
 }
 
 struct InterferenceBuilder {
@@ -5457,7 +5664,7 @@ impl InterferenceBuilder {
                     count_slot,
                     iter_slot,
                     countdown_slot,
-                    autovec: _,
+                    autovec,
                     body,
                 } => {
                     let inner_w = if cold {
@@ -5465,8 +5672,15 @@ impl InterferenceBuilder {
                     } else {
                         10u64.saturating_pow(depth.saturating_add(1).min(6))
                     };
+                    let mut av_uses = Vec::new();
+                    if let Some(plan) = autovec {
+                        collect_autovec_uses(plan, &mut av_uses);
+                    }
                     let exit_live = la.clone();
                     let mut head_live = exit_live.clone();
+                    for &u in &av_uses {
+                        head_live.insert(u);
+                    }
                     for _ in 0..32 {
                         let mut back = head_live.clone();
                         if let Some(cs) = countdown_slot {
@@ -5477,6 +5691,9 @@ impl InterferenceBuilder {
                         }
                         let body_in = compute_live_in(body, &back, Some(&exit_live));
                         let mut next = exit_live.clone();
+                        for &u in &av_uses {
+                            next.insert(u);
+                        }
                         next.extend(body_in);
                         if next == head_live {
                             break;
@@ -5492,6 +5709,9 @@ impl InterferenceBuilder {
                         loop_back.insert(*count_slot);
                         self.add_weight(*iter_slot, inner_w.saturating_mul(2));
                         self.add_weight(*count_slot, inner_w);
+                    }
+                    for &u in &av_uses {
+                        self.add_weight(u, inner_w);
                     }
                     // Everything live across the loop backedge interferes with each other!
                     self.add_clique(&loop_back);
@@ -5565,10 +5785,17 @@ fn collect_belady_backup_slots(
                     count_slot,
                     iter_slot,
                     countdown_slot,
-                    autovec: _,
+                    autovec,
                     body,
                 } => {
+                    let mut av_uses = Vec::new();
+                    if let Some(plan) = autovec {
+                        collect_autovec_uses(plan, &mut av_uses);
+                    }
                     let mut head_live = la.clone();
+                    for &u in &av_uses {
+                        head_live.insert(u);
+                    }
                     for _ in 0..32 {
                         let mut back = head_live.clone();
                         if let Some(cs) = countdown_slot {
@@ -5579,6 +5806,9 @@ fn collect_belady_backup_slots(
                         }
                         let bin = compute_live_in(body, &back, Some(la));
                         let mut next = la.clone();
+                        for &u in &av_uses {
+                            next.insert(u);
+                        }
                         next.extend(bin);
                         if next == head_live {
                             break;
@@ -5635,8 +5865,14 @@ fn build_regalloc_plan(
     stmts: &[FastStmt],
     arity: usize,
     ret_slot: usize,
+    allow_rbp: bool,
     stats: &mut FastCodegenStats,
 ) -> RegAllocPlan {
+    let pool: &[Reg] = if allow_rbp {
+        &ALLOC_POOL
+    } else {
+        &TV_ALLOC_POOL
+    };
     let mut exit_live = BTreeSet::new();
     exit_live.insert(ret_slot);
 
@@ -5644,10 +5880,10 @@ fn build_regalloc_plan(
 
     let mut ib = InterferenceBuilder::new();
     ib.add_clique(&entry_live);
-    for a in 0..arity.min(4) {
+    for (a, &entry_reg) in ENTRY_REGS.iter().enumerate().take(arity) {
         if entry_live.contains(&a) {
             ib.ensure(a);
-            ib.reg_pref.insert(a, (ENTRY_REGS[a], 50));
+            ib.reg_pref.insert(a, (entry_reg, 50));
         }
     }
     ib.ensure(ret_slot);
@@ -5663,22 +5899,27 @@ fn build_regalloc_plan(
     });
 
     let mut color: BTreeMap<usize, Reg> = BTreeMap::new();
+    let mut stack_color: BTreeMap<usize, u32> = BTreeMap::new();
     let mut homes: BTreeMap<usize, Home> = BTreeMap::new();
     let mut next_stack_off: u32 = 0;
 
     for slot in order {
         let mut forbidden = [false; 16];
+        let mut forbidden_stack = BTreeSet::new();
         if let Some(neighbors) = ib.adj.get(&slot) {
             for &n in neighbors {
                 if let Some(&r) = color.get(&n) {
                     forbidden[r.enc() as usize] = true;
+                }
+                if let Some(&off) = stack_color.get(&n) {
+                    forbidden_stack.insert(off);
                 }
             }
         }
 
         // Compute preference scores for each available GPR
         let mut scores = [0i64; 16];
-        for (idx, &r) in ALLOC_POOL.iter().enumerate() {
+        for (idx, &r) in pool.iter().enumerate() {
             // Slight bias toward caller-saved regs when scores tie
             scores[r.enc() as usize] = -(idx as i64);
         }
@@ -5698,10 +5939,15 @@ fn build_regalloc_plan(
                 if let Some(&r) = color.get(&o) {
                     scores[r.enc() as usize] += (sc as i64).min(1_000_000);
                 }
+                // Conservatively avoid sharing stack slots across copy-affinity pairs
+                // where `Copy` elided an interference edge while `src` remained live.
+                if let Some(&off) = stack_color.get(&o) {
+                    forbidden_stack.insert(off);
+                }
             }
         }
 
-        let best = ALLOC_POOL
+        let best = pool
             .iter()
             .copied()
             .filter(|r| !forbidden[r.enc() as usize])
@@ -5711,6 +5957,19 @@ fn build_regalloc_plan(
             color.insert(slot, r);
             homes.insert(slot, Home::Reg(r));
             stats.reg_allocated_slots = stats.reg_allocated_slots.saturating_add(1);
+        } else if !allow_rbp {
+            // In TV witness mode (`tv_cfg_regalloc` 32-slot stack budget), apply interference-graph
+            // stack-slot coloring to reuse non-interfering 8-byte stack offsets cleanly.
+            let mut chosen_off = 0u32;
+            while chosen_off < next_stack_off && forbidden_stack.contains(&chosen_off) {
+                chosen_off = chosen_off.saturating_add(8);
+            }
+            if chosen_off == next_stack_off {
+                next_stack_off = next_stack_off.saturating_add(8);
+            }
+            stack_color.insert(slot, chosen_off);
+            homes.insert(slot, Home::Stack(chosen_off));
+            stats.spilled_slots = stats.spilled_slots.saturating_add(1);
         } else {
             homes.insert(slot, Home::Stack(next_stack_off));
             next_stack_off = next_stack_off.saturating_add(8);
@@ -5738,10 +5997,10 @@ fn build_regalloc_plan(
             used_callee_set.insert(r);
         }
     }
-    // If Belady local cache may use all 14 GPRs in spilled functions, ensure all callee-saved regs
-    // in ALLOC_POOL are saved if any slot spilled!
+    // If Belady local cache may use all pool GPRs in spilled functions, ensure all callee-saved regs
+    // in the active pool are saved if any slot spilled!
     if stats.spilled_slots > 0 {
-        for &r in &ALLOC_POOL {
+        for &r in pool {
             if r.is_callee_saved() {
                 used_callee_set.insert(r);
             }
@@ -5761,6 +6020,7 @@ fn build_regalloc_plan(
         belady_spill_slots,
         used_callee_regs,
         frame_bytes,
+        allow_rbp,
     }
 }
 
@@ -7159,29 +7419,42 @@ impl BeladyCache {
         }
     }
 
-    fn stack_off_of(&self, slot: usize, plan: &RegAllocPlan) -> u32 {
+    fn stack_off_of(&self, slot: usize, plan: &RegAllocPlan) -> Result<u32, CallError> {
         match plan.homes.get(&slot).copied() {
-            Some(Home::Stack(off)) => off,
-            Some(Home::Reg(_)) => plan.belady_spill_slots.get(&slot).copied().unwrap_or(0),
-            None => 0,
+            Some(Home::Stack(off)) => Ok(off),
+            Some(Home::Reg(_)) => plan.belady_spill_slots.get(&slot).copied().ok_or_else(|| {
+                CallError::new(
+                    "E_FAST_MISSING_BELADY_SPILL_SLOT",
+                    format!(
+                        "Belady cache eviction/reload for register-homed slot {slot} has no reserved spill offset (refusing to alias [rsp+0])"
+                    ),
+                )
+            }),
+            None => Err(CallError::new(
+                "E_FAST_MISSING_BELADY_SPILL_SLOT",
+                format!(
+                    "Belady cache accessed unallocated slot {slot} with no home (refusing to alias [rsp+0])"
+                ),
+            )),
         }
     }
 
-    /// Evict the slot in `ALLOC_POOL` (not in `pinned`) whose next use is furthest away!
+    /// Evict the slot in the active register pool (not in `pinned`) whose next use is furthest away!
     fn pick_victim(
         &self,
         pinned: &[Reg],
         next_use: &BTreeMap<usize, usize>,
         live_after: &BTreeSet<usize>,
+        pool: &[Reg],
     ) -> Reg {
         // 1. Free register first
-        for &r in &ALLOC_POOL {
+        for &r in pool {
             if !pinned.contains(&r) && self.reg_slot[r.enc() as usize].is_none() {
                 return r;
             }
         }
         // 2. Register holding a slot that is NO LONGER LIVE!
-        for &r in &ALLOC_POOL {
+        for &r in pool {
             if pinned.contains(&r) {
                 continue;
             }
@@ -7192,10 +7465,10 @@ impl BeladyCache {
             }
         }
         // 3. Furthest next use (Belady's optimal MIN!)
-        let mut best_r = ALLOC_POOL[0];
+        let mut best_r = pool[0];
         let mut best_dist = 0usize;
         let mut found = false;
-        for &r in &ALLOC_POOL {
+        for &r in pool {
             if pinned.contains(&r) {
                 continue;
             }
@@ -7213,15 +7486,23 @@ impl BeladyCache {
         best_r
     }
 
-    fn evict_reg(&mut self, r: Reg, plan: &RegAllocPlan, asm: &mut X64Asm, stats: &mut FastCodegenStats, live_now: &BTreeSet<usize>) {
+    fn evict_reg(
+        &mut self,
+        r: Reg,
+        plan: &RegAllocPlan,
+        asm: &mut X64Asm,
+        stats: &mut FastCodegenStats,
+        live_now: &BTreeSet<usize>,
+    ) -> Result<(), CallError> {
         if let Some(old_s) = self.reg_slot[r.enc() as usize].take() {
             self.slot_reg.remove(&old_s);
             if self.dirty.remove(&old_s) && live_now.contains(&old_s) {
-                let off = self.stack_off_of(old_s, plan);
+                let off = self.stack_off_of(old_s, plan)?;
                 asm.store_stack(off, r);
                 stats.belady_evictions = stats.belady_evictions.saturating_add(1);
             }
         }
+        Ok(())
     }
 
     fn ensure_read(
@@ -7233,21 +7514,21 @@ impl BeladyCache {
         plan: &RegAllocPlan,
         asm: &mut X64Asm,
         stats: &mut FastCodegenStats,
-    ) -> Reg {
+    ) -> Result<Reg, CallError> {
         if let Some(&r) = self.slot_reg.get(&slot) {
             if matches!(plan.homes.get(&slot), Some(Home::Stack(_))) {
                 stats.belady_cache_hits = stats.belady_cache_hits.saturating_add(1);
             }
-            return r;
+            return Ok(r);
         }
-        let r = self.pick_victim(pinned, next_use, live_now);
-        self.evict_reg(r, plan, asm, stats, live_now);
-        let off = self.stack_off_of(slot, plan);
+        let r = self.pick_victim(pinned, next_use, live_now, plan.alloc_pool());
+        self.evict_reg(r, plan, asm, stats, live_now)?;
+        let off = self.stack_off_of(slot, plan)?;
         asm.load_stack(r, off);
         self.slot_reg.insert(slot, r);
         self.reg_slot[r.enc() as usize] = Some(slot);
         self.dirty.remove(&slot);
-        r
+        Ok(r)
     }
 
     fn alloc_write(
@@ -7260,12 +7541,12 @@ impl BeladyCache {
         plan: &RegAllocPlan,
         asm: &mut X64Asm,
         stats: &mut FastCodegenStats,
-    ) -> Reg {
+    ) -> Result<Reg, CallError> {
         // If `dst` already has a reg and it's not pinned, reuse it!
         if let Some(&r) = self.slot_reg.get(&dst) {
             if !pinned.contains(&r) {
                 self.dirty.insert(dst);
-                return r;
+                return Ok(r);
             }
         }
         // If `prefer` is free or holds a dead value (and not pinned), grab it!
@@ -7286,7 +7567,7 @@ impl BeladyCache {
                     self.slot_reg.insert(dst, pr);
                     self.reg_slot[pr.enc() as usize] = Some(dst);
                     self.dirty.insert(dst);
-                    return pr;
+                    return Ok(pr);
                 }
             }
         }
@@ -7294,16 +7575,21 @@ impl BeladyCache {
         if let Some(old_r) = self.slot_reg.remove(&dst) {
             self.reg_slot[old_r.enc() as usize] = None;
         }
-        let r = self.pick_victim(pinned, next_use, live_after);
-        self.evict_reg(r, plan, asm, stats, live_after);
+        let r = self.pick_victim(pinned, next_use, live_after, plan.alloc_pool());
+        self.evict_reg(r, plan, asm, stats, live_after)?;
         self.slot_reg.insert(dst, r);
         self.reg_slot[r.enc() as usize] = Some(dst);
         self.dirty.insert(dst);
-        r
+        Ok(r)
     }
 
     /// Synchronize all `live_out` slots back to their canonical `Home::Reg` / `Home::Stack`!
-    fn sync_to_homes(&mut self, live_out: &BTreeSet<usize>, plan: &RegAllocPlan, asm: &mut X64Asm) {
+    fn sync_to_homes(
+        &mut self,
+        live_out: &BTreeSet<usize>,
+        plan: &RegAllocPlan,
+        asm: &mut X64Asm,
+    ) -> Result<(), CallError> {
         // 1. Flush any dirty `Home::Stack` slots that are live_out
         for &s in live_out {
             if let Some(&Home::Stack(off)) = plan.homes.get(&s) {
@@ -7324,7 +7610,7 @@ impl BeladyCache {
                         reg_moves.push((target_r, cur_r));
                     }
                 } else {
-                    let off = self.stack_off_of(s, plan);
+                    let off = self.stack_off_of(s, plan)?;
                     reloads.push((target_r, off));
                 }
             }
@@ -7333,6 +7619,7 @@ impl BeladyCache {
         for (target_r, off) in reloads {
             asm.load_stack(target_r, off);
         }
+        Ok(())
     }
 }
 
@@ -7363,46 +7650,51 @@ impl<'a> Codegen<'a> {
         cache: Option<&mut BeladyCache>,
         next_use: &BTreeMap<usize, usize>,
         live_now: &BTreeSet<usize>,
-    ) {
-        let get_r = |slot: usize, pinned: &[Reg], cache: &mut Option<&mut BeladyCache>, asm: &mut X64Asm, stats: &mut FastCodegenStats| -> Reg {
+    ) -> Result<(), CallError> {
+        let get_r = |slot: usize,
+                     pinned: &[Reg],
+                     cache: &mut Option<&mut BeladyCache>,
+                     asm: &mut X64Asm,
+                     stats: &mut FastCodegenStats|
+         -> Result<Reg, CallError> {
             if let Some(c) = cache.as_deref_mut() {
                 c.ensure_read(slot, pinned, next_use, live_now, self.plan, asm, stats)
             } else {
-                match self.plan.homes.get(&slot).copied() {
+                Ok(match self.plan.homes.get(&slot).copied() {
                     Some(Home::Reg(r)) => r,
                     Some(Home::Stack(off)) => {
                         asm.load_stack(SCRATCH, off);
                         SCRATCH
                     }
                     None => SCRATCH,
-                }
+                })
             }
         };
         let mut cache_opt = cache;
         match cond {
             CondExpr::NonZero(s) => {
-                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 self.asm.test_r64_r64(r, r);
                 self.asm.jcc(if jump_if_true { Jcc::Ne } else { Jcc::E }, target);
             }
             CondExpr::SignNonNeg(s) => {
-                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 self.asm.test_r64_r64(r, r);
                 self.asm.jcc(if jump_if_true { Jcc::Ns } else { Jcc::S }, target);
             }
             CondExpr::SignNeg(s) => {
-                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let r = get_r(s, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 self.asm.test_r64_r64(r, r);
                 self.asm.jcc(if jump_if_true { Jcc::S } else { Jcc::Ns }, target);
             }
             CondExpr::TestImm { lhs, imm, nonzero } => {
-                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 self.asm.test_r32_imm32(r, imm);
                 let want_nz = if jump_if_true { nonzero } else { !nonzero };
                 self.asm.jcc(if want_nz { Jcc::Ne } else { Jcc::E }, target);
             }
             CondExpr::CmpImm { op, lhs, imm } => {
-                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let r = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 if imm == 0 && matches!(op, CmpOp::Eq | CmpOp::Ne) {
                     self.asm.test_r64_r64(r, r);
                 } else {
@@ -7421,9 +7713,9 @@ impl<'a> Codegen<'a> {
                 } else {
                     op.invert().jcc_code()
                 };
-                let rl = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats);
+                let rl = get_r(lhs, &[], &mut cache_opt, &mut self.asm, self.stats)?;
                 if cache_opt.is_some() {
-                    let rr = get_r(rhs, &[rl], &mut cache_opt, &mut self.asm, self.stats);
+                    let rr = get_r(rhs, &[rl], &mut cache_opt, &mut self.asm, self.stats)?;
                     self.asm.cmp_r64_r64(rl, rr);
                 } else {
                     match self.plan.homes.get(&rhs).copied() {
@@ -7441,6 +7733,7 @@ impl<'a> Codegen<'a> {
                 self.asm.jcc(cc, target);
             }
         }
+        Ok(())
     }
 
     fn emit_block(
@@ -7450,7 +7743,7 @@ impl<'a> Codegen<'a> {
         break_label: Option<usize>,
         break_live: Option<&BTreeSet<usize>>,
         loop_depth: usize,
-    ) {
+    ) -> Result<(), CallError> {
         let live_after = compute_live_after_vec(stmts, live_out, break_live);
         let use_belady = self.plan.frame_bytes > 0;
 
@@ -7466,7 +7759,7 @@ impl<'a> Codegen<'a> {
                 match &stmts[i] {
                     FastStmt::BreakIf { cond } => {
                         if let Some(blab) = break_label {
-                            self.emit_cond_jump(*cond, true, blab, None, &empty_nu, la);
+                            self.emit_cond_jump(*cond, true, blab, None, &empty_nu, la)?;
                         }
                     }
                     FastStmt::IfNz {
@@ -7480,7 +7773,7 @@ impl<'a> Codegen<'a> {
                         if loop_depth > 0 && else_body.is_empty() && has_any_loop(then_body) {
                             let cold_entry = self.asm.new_label();
                             let resume = self.asm.new_label();
-                            self.emit_cond_jump(*cond, true, cold_entry, None, &empty_nu, la);
+                            self.emit_cond_jump(*cond, true, cold_entry, None, &empty_nu, la)?;
                             self.asm.bind(resume);
                             self.cold_blocks.push(ColdBlock {
                                 entry_label: cold_entry,
@@ -7495,22 +7788,22 @@ impl<'a> Codegen<'a> {
                                 self.stats.cold_branches_outlined.saturating_add(1);
                         } else if else_body.is_empty() {
                             let skip = self.asm.new_label();
-                            self.emit_cond_jump(*cond, false, skip, None, &empty_nu, la);
-                            self.emit_block(then_body, la, break_label, break_live, loop_depth);
+                            self.emit_cond_jump(*cond, false, skip, None, &empty_nu, la)?;
+                            self.emit_block(then_body, la, break_label, break_live, loop_depth)?;
                             self.asm.bind(skip);
                         } else if then_body.is_empty() {
                             let skip = self.asm.new_label();
-                            self.emit_cond_jump(*cond, true, skip, None, &empty_nu, la);
-                            self.emit_block(else_body, la, break_label, break_live, loop_depth);
+                            self.emit_cond_jump(*cond, true, skip, None, &empty_nu, la)?;
+                            self.emit_block(else_body, la, break_label, break_live, loop_depth)?;
                             self.asm.bind(skip);
                         } else {
                             let else_l = self.asm.new_label();
                             let end_l = self.asm.new_label();
-                            self.emit_cond_jump(*cond, false, else_l, None, &empty_nu, la);
-                            self.emit_block(then_body, la, break_label, break_live, loop_depth);
+                            self.emit_cond_jump(*cond, false, else_l, None, &empty_nu, la)?;
+                            self.emit_block(then_body, la, break_label, break_live, loop_depth)?;
                             self.asm.jmp(end_l);
                             self.asm.bind(else_l);
-                            self.emit_block(else_body, la, break_label, break_live, loop_depth);
+                            self.emit_block(else_body, la, break_label, break_live, loop_depth)?;
                             self.asm.bind(end_l);
                         }
                     }
@@ -7526,7 +7819,14 @@ impl<'a> Codegen<'a> {
                         let cold_start = self.cold_blocks.len();
 
                         // Compute backedge live set for loop body
+                        let mut av_uses = Vec::new();
+                        if let Some(plan) = autovec {
+                            collect_autovec_uses(plan, &mut av_uses);
+                        }
                         let mut head_live = la.clone();
+                        for &u in &av_uses {
+                            head_live.insert(u);
+                        }
                         for _ in 0..32 {
                             let mut back = head_live.clone();
                             if let Some(cs) = countdown_slot {
@@ -7537,6 +7837,9 @@ impl<'a> Codegen<'a> {
                             }
                             let bin = compute_live_in(body, &back, Some(la));
                             let mut next = la.clone();
+                            for &u in &av_uses {
+                                next.insert(u);
+                            }
                             next.extend(bin);
                             if next == head_live {
                                 break;
@@ -7552,13 +7855,16 @@ impl<'a> Codegen<'a> {
                         }
 
                         // General Loop Spill Promotion: if this ForLoop touches any
-                        // `Home::Stack` slots and free GPRs exist in `ALLOC_POOL` unused anywhere
+                        // `Home::Stack` slots and free GPRs exist in the active pool unused anywhere
                         // inside the loop (including nested blocks), hoist those stack slots into
                         // free GPRs across the entire loop!
                         let mut promoted: Vec<(usize, u32, Reg, bool)> = Vec::new();
                         if self.plan.frame_bytes > 0 {
                             let mut used_in_loop = BTreeSet::new();
                             collect_all_uses_recursive(body, &mut used_in_loop);
+                            for &u in &av_uses {
+                                used_in_loop.insert(u);
+                            }
                             let mut mods_in_loop = BTreeSet::new();
                             collect_modified_slots(body, &mut mods_in_loop);
                             used_in_loop.insert(*count_slot);
@@ -7580,7 +7886,9 @@ impl<'a> Codegen<'a> {
                                     busy_regs[r.enc() as usize] = true;
                                 }
                             }
-                            let free_regs: Vec<Reg> = ALLOC_POOL
+                            let free_regs: Vec<Reg> = self
+                                .plan
+                                .alloc_pool()
                                 .iter()
                                 .copied()
                                 .filter(|r| !busy_regs[r.enc() as usize])
@@ -7608,6 +7916,10 @@ impl<'a> Codegen<'a> {
                                         if need_load {
                                             self.asm.load_stack(reg, off);
                                         }
+                                        // Record the slot's true stack offset so any Belady eviction
+                                        // inside this loop (or an outlined cold block from it) spills
+                                        // back to `off` instead of failing or aliasing `[rsp+0]`.
+                                        self.plan.belady_spill_slots.entry(slot).or_insert(off);
                                         self.plan.homes.insert(slot, Home::Reg(reg));
                                         promoted.push((slot, off, reg, need_store));
                                     }
@@ -7654,7 +7966,7 @@ impl<'a> Codegen<'a> {
                                     plan,
                                     la,
                                     exit_l,
-                                );
+                                )?;
                             }
                             self.emit_block(
                                 body,
@@ -7662,7 +7974,7 @@ impl<'a> Codegen<'a> {
                                 Some(exit_l),
                                 Some(la),
                                 loop_depth.saturating_add(1),
-                            );
+                            )?;
                             match self.plan.homes.get(&cs).copied() {
                                 Some(Home::Reg(r)) => {
                                     self.asm.dec_r64(r);
@@ -7711,7 +8023,7 @@ impl<'a> Codegen<'a> {
                                     plan,
                                     la,
                                     exit_l,
-                                );
+                                )?;
                             }
                             self.emit_block(
                                 body,
@@ -7719,7 +8031,7 @@ impl<'a> Codegen<'a> {
                                 Some(exit_l),
                                 Some(la),
                                 loop_depth.saturating_add(1),
-                            );
+                            )?;
                             match (
                                 self.plan.homes.get(iter_slot).copied(),
                                 self.plan.homes.get(count_slot).copied(),
@@ -7792,12 +8104,13 @@ impl<'a> Codegen<'a> {
                 let run_in = compute_live_in(run, run_out, break_live);
                 let run_has_spill = use_belady && run_touches_stack(run, &self.plan.homes);
                 if run_has_spill {
-                    self.emit_straight_line_belady(run, run_la, &run_in, run_out);
+                    self.emit_straight_line_belady(run, run_la, &run_in, run_out)?;
                 } else {
                     self.emit_straight_line_direct(run, run_la);
                 }
             }
         }
+        Ok(())
     }
 
     fn load_home_to_reg(&mut self, slot: usize, fallback: Reg) -> Reg {
@@ -7861,7 +8174,7 @@ impl<'a> Codegen<'a> {
         plan: &AutoVecPlan,
         la: &BTreeSet<usize>,
         exit_l: usize,
-    ) {
+    ) -> Result<(), CallError> {
         let AutoVecPlan::ByteScan {
             cursor_slot,
             stride,
@@ -7870,15 +8183,28 @@ impl<'a> Codegen<'a> {
             streams,
         } = plan
         else {
-            return;
+            return Ok(());
+        };
+        let Some(g) = bounds_guard.as_ref() else {
+            // Fail closed: never emit speculative 32B/64B vector loads without a bounds guard.
+            return Ok(());
+        };
+        let mut max_disp: u64 = 0;
+        for st in streams {
+            let Ok(d) = u64::try_from(st.disp) else {
+                return Ok(());
+            };
+            max_disp = max_disp.max(d);
+        }
+        let Some(guard_tail_imm) = g.add_imm.checked_add(max_disp) else {
+            return Ok(());
         };
         let cursor_slot = *cursor_slot;
         let stride = *stride;
-        let bounds_guard = bounds_guard.as_ref();
         let scalar_l = self.asm.new_label();
         let empty_nu = BTreeMap::new();
         for &cond in pre_breaks {
-            self.emit_cond_jump(cond, true, scalar_l, None, &empty_nu, la);
+            self.emit_cond_jump(cond, true, scalar_l, None, &empty_nu, la)?;
         }
 
         let iters_per_32: i32 = if stride == 8 { 4 } else { 32 };
@@ -7911,7 +8237,7 @@ impl<'a> Codegen<'a> {
         let borrowed = self.pick_borrowed_caller_regs(&excl, need_borrowed);
         if borrowed.len() < need_borrowed {
             self.asm.bind(scalar_l);
-            return;
+            return Ok(());
         }
         let r_chunks = borrowed[0];
         let r_p_start = borrowed[1];
@@ -7952,11 +8278,9 @@ impl<'a> Codegen<'a> {
         if two_streams {
             self.load_home_to_xmm(7, streams[1].base);
         }
-        if let Some(g) = bounds_guard {
-            self.load_home_to_xmm(8, g.len_slot);
-            if let Some(add_s) = g.add_slot {
-                self.load_home_to_xmm(9, add_s);
-            }
+        self.load_home_to_xmm(8, g.len_slot);
+        if let Some(add_s) = g.add_slot {
+            self.load_home_to_xmm(9, add_s);
         }
         if let Some(cs) = countdown_slot {
             self.load_home_to_xmm(10, cs);
@@ -7993,31 +8317,37 @@ impl<'a> Codegen<'a> {
         }
         self.asm.shr_r64_imm(r_chunks, shift_per_32);
 
-        // Apply bounds guard (using `r_b1` as temporary before loading stream 0 base!)
-        if let Some(g) = bounds_guard {
-            self.asm.vmovq_r64_xmm(SCRATCH, 8); // len
-            if g.add_slot.is_some() {
-                self.asm.vmovq_r64_xmm(r_b1, 9);
-                if g.add_imm != 0 {
-                    self.asm.add_r64_imm(r_b1, g.add_imm as i32);
+        // Apply bounds guard, subtracting both `guard_add` and `max_disp` so every 32B/64B
+        // vector load `[base + p + disp .. base + p + disp + 32)` stays strictly `< len`!
+        self.asm.vmovq_r64_xmm(SCRATCH, 8); // len
+        if g.add_slot.is_some() {
+            self.asm.vmovq_r64_xmm(r_b1, 9);
+            if guard_tail_imm != 0 {
+                if let Ok(imm32) = i32::try_from(guard_tail_imm) {
+                    self.asm.add_r64_imm(r_b1, imm32);
                     self.asm.jcc(Jcc::B, avx_restore);
+                } else {
+                    self.asm.mov_r64_imm64(SCRATCH, guard_tail_imm);
+                    self.asm.add_r64_r64(r_b1, SCRATCH);
+                    self.asm.jcc(Jcc::B, avx_restore);
+                    self.asm.vmovq_r64_xmm(SCRATCH, 8); // reload len
                 }
-            } else {
-                self.asm.mov_r64_imm64(r_b1, g.add_imm);
             }
-            self.asm.cmp_r64_r64(SCRATCH, r_b1);
-            self.asm.jcc(Jcc::B, avx_restore);
-            self.asm.sub_r64_r64(SCRATCH, r_b1); // limit = len - guard_add
-            self.asm.cmp_r64_r64(SCRATCH, r_p);
-            self.asm.jcc(Jcc::B, avx_restore);
-            self.asm.sub_r64_r64(SCRATCH, r_p); // avail = limit - p
-            self.asm.shr_r64_imm(SCRATCH, 5); // k_guard = avail / 32
-            let keep_iter = self.asm.new_label();
-            self.asm.cmp_r64_r64(r_chunks, SCRATCH);
-            self.asm.jcc(Jcc::Be, keep_iter);
-            self.asm.mov_r64_r64(r_chunks, SCRATCH);
-            self.asm.bind(keep_iter);
+        } else {
+            self.asm.mov_r64_imm64(r_b1, guard_tail_imm);
         }
+        self.asm.cmp_r64_r64(SCRATCH, r_b1);
+        self.asm.jcc(Jcc::B, avx_restore);
+        self.asm.sub_r64_r64(SCRATCH, r_b1); // limit = len - (guard_add + max_disp)
+        self.asm.cmp_r64_r64(SCRATCH, r_p);
+        self.asm.jcc(Jcc::B, avx_restore);
+        self.asm.sub_r64_r64(SCRATCH, r_p); // avail = limit - p
+        self.asm.shr_r64_imm(SCRATCH, 5); // k_guard = avail / 32
+        let keep_iter = self.asm.new_label();
+        self.asm.cmp_r64_r64(r_chunks, SCRATCH);
+        self.asm.jcc(Jcc::Be, keep_iter);
+        self.asm.mov_r64_r64(r_chunks, SCRATCH);
+        self.asm.bind(keep_iter);
 
         self.asm.test_r64_r64(r_chunks, r_chunks);
         self.asm.jcc(Jcc::E, avx_restore);
@@ -8215,6 +8545,7 @@ impl<'a> Codegen<'a> {
         }
 
         self.asm.bind(scalar_l);
+        Ok(())
     }
 
     fn emit_autovec_byte_sum(
@@ -8580,7 +8911,7 @@ impl<'a> Codegen<'a> {
         run_la: &[BTreeSet<usize>],
         run_in: &BTreeSet<usize>,
         run_out: &BTreeSet<usize>,
-    ) {
+    ) -> Result<(), CallError> {
         // Precompute next-use table backwards for every index in `run`!
         let mut next_uses: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); run.len() + 1];
         let mut uses = Vec::new();
@@ -8630,7 +8961,7 @@ impl<'a> Codegen<'a> {
                     self.plan,
                     &mut self.asm,
                     self.stats,
-                );
+                )?;
                 pinned.push(r);
                 op_regs.insert(u, r);
             }
@@ -8663,7 +8994,7 @@ impl<'a> Codegen<'a> {
                         self.plan,
                         &mut self.asm,
                         self.stats,
-                    );
+                    )?;
                     self.asm.mov_r64_r64(dr, sr);
                 }
                 FastStmt::AddCarry {
@@ -8698,7 +9029,7 @@ impl<'a> Codegen<'a> {
                         self.plan,
                         &mut self.asm,
                         self.stats,
-                    );
+                    )?;
                     let mut c_pin = sum_pin;
                     c_pin.push(sr);
                     let cr = cache.alloc_write(
@@ -8710,7 +9041,7 @@ impl<'a> Codegen<'a> {
                         self.plan,
                         &mut self.asm,
                         self.stats,
-                    );
+                    )?;
                     if cr != lr && cr != rr && cr != sr {
                         self.asm.mov_r64_imm64(cr, 0);
                         if sr == lr {
@@ -8767,7 +9098,7 @@ impl<'a> Codegen<'a> {
                         self.plan,
                         &mut self.asm,
                         self.stats,
-                    );
+                    )?;
                     let mut c_pin = sum_pin;
                     c_pin.push(sr);
                     let cr = cache.alloc_write(
@@ -8779,7 +9110,7 @@ impl<'a> Codegen<'a> {
                         self.plan,
                         &mut self.asm,
                         self.stats,
-                    );
+                    )?;
                     let c_acc = if cr != lr && cr != rr && cr != cin && cr != sr {
                         cr
                     } else {
@@ -8884,7 +9215,7 @@ impl<'a> Codegen<'a> {
                             self.plan,
                             &mut self.asm,
                             self.stats,
-                        );
+                        )?;
                         dst_reg_opt = Some((d, dr));
                     }
 
@@ -8905,7 +9236,8 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        cache.sync_to_homes(run_out, self.plan, &mut self.asm);
+        cache.sync_to_homes(run_out, self.plan, &mut self.asm)?;
+        Ok(())
     }
 
     /// Emit any leaf `FastStmt` with explicit destination register `dst_r` and read map `op_regs`!
@@ -9399,6 +9731,17 @@ pub fn compile_store_world_fast_opts(
     prog: &StoreWorldSsaProgram,
     opts: FastCodegenOptions,
 ) -> Result<(FastCompiledArtifact, Option<FastTvWitnessBundle>), CallError> {
+    if prog.arity() > ENTRY_REGS.len() {
+        return Err(CallError::new(
+            "E_FAST_ARITY_EXCEEDED",
+            format!(
+                "function `{}` has arity {}, exceeding System V AMD64 register arg cap ({})",
+                prog.fn_name(),
+                prog.arity(),
+                ENTRY_REGS.len()
+            ),
+        ));
+    }
     if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
     {
         return Err(CallError::new(
@@ -9449,25 +9792,45 @@ pub fn compile_store_world_fast_opts(
     stmts = fuse_branches(stmts, &BTreeMap::new(), &mut ctx);
     let (pruned, _) = dce_block(stmts, &exit_live, None, &mut ctx);
     stmts = normalize_loops(pruned, &exit_live, None, &mut ctx);
-    let (pruned2, entry_live) = dce_block(stmts, &exit_live, None, &mut ctx);
+    let (pruned2, mut entry_live) = dce_block(stmts, &exit_live, None, &mut ctx);
     stmts = pruned2;
 
     if opts.autovec {
+        let mut fn_mods = BTreeSet::new();
+        collect_modified_slots(&stmts, &mut fn_mods);
         let mut facts = AutoVecFacts::default();
-        stmts = analyze_autovec_loops(stmts, &exit_live, None, &mut facts, &mut ctx);
+        stmts = analyze_autovec_loops(
+            stmts,
+            &exit_live,
+            None,
+            &mut facts,
+            prog.entry_pre(),
+            &fn_mods,
+            &mut ctx,
+        );
+        // Recompute entry liveness AFTER autovec so entry arg moves and zero-inits
+        // reflect any slot referenced by an attached `AutoVecPlan`.
+        entry_live = compute_live_in(&stmts, &exit_live, None);
     }
 
-    // 14-GPR loop-weighted interference graph coloring
-    let mut plan = build_regalloc_plan(&stmts, prog.arity(), prog.ret_slot(), &mut ctx.stats);
+    // 14-GPR (or 13-GPR TV-modeled) loop-weighted interference graph coloring
+    let allow_rbp = !opts.emit_tv_witnesses;
+    let mut plan = build_regalloc_plan(
+        &stmts,
+        prog.arity(),
+        prog.ret_slot(),
+        allow_rbp,
+        &mut ctx.stats,
+    );
 
-    // Move live entry arguments `0..arity` from `[Rdi, Rsi, Rdx, Rcx]` into their assigned homes!
+    // Move live entry arguments `0..arity` from `[Rdi, Rsi, Rdx, Rcx, R8, R9]` into their assigned homes!
     let mut arg_reg_moves = Vec::new();
     let mut arg_stack_stores = Vec::new();
-    for a in 0..prog.arity().min(4) {
+    for (a, &entry_reg) in ENTRY_REGS.iter().enumerate().take(prog.arity()) {
         if entry_live.contains(&a) {
             match plan.homes.get(&a).copied() {
-                Some(Home::Reg(target)) => arg_reg_moves.push((target, ENTRY_REGS[a])),
-                Some(Home::Stack(off)) => arg_stack_stores.push((off, ENTRY_REGS[a])),
+                Some(Home::Reg(target)) => arg_reg_moves.push((target, entry_reg)),
+                Some(Home::Stack(off)) => arg_stack_stores.push((off, entry_reg)),
                 None => {}
             }
         }
@@ -9475,7 +9838,7 @@ pub fn compile_store_world_fast_opts(
     let entry_zero_inits: Vec<(usize, Home)> = entry_live
         .iter()
         .copied()
-        .filter(|&s| s >= prog.arity().min(4))
+        .filter(|&s| s >= prog.arity())
         .filter_map(|s| plan.homes.get(&s).copied().map(|h| (s, h)))
         .collect();
     let ret_home = plan.homes.get(&prog.ret_slot()).copied();
@@ -9515,7 +9878,7 @@ pub fn compile_store_world_fast_opts(
     }
 
     // Emit body
-    cg.emit_block(&stmts, &exit_live, None, None, 0);
+    cg.emit_block(&stmts, &exit_live, None, None, 0)?;
 
     // Return value -> Rax
     match ret_home {
@@ -9547,7 +9910,7 @@ pub fn compile_store_world_fast_opts(
             cb.break_label,
             cb.break_live.as_ref(),
             1,
-        );
+        )?;
         cg.asm.jmp(cb.resume_label);
         cg.plan.homes = saved_homes;
     }
@@ -9557,12 +9920,13 @@ pub fn compile_store_world_fast_opts(
     let tv_bundle: Option<FastTvWitnessBundle> = if opts.emit_tv_witnesses {
         Some(build_tv_witness_bundle(
             &stmts,
-            prog.arity().min(6),
+            prog.arity(),
             prog.ret_slot(),
             &entry_live,
             &plan,
             &recorded_peep_rules,
-        ))
+            &text_bytes,
+        )?)
     } else {
         None
     };
@@ -9769,7 +10133,16 @@ struct TvCfgBuilder {
 }
 
 impl TvCfgBuilder {
-    fn new(arity: usize, plan: &RegAllocPlan, max_existing_slot: usize) -> Self {
+    fn new(arity: usize, plan: &RegAllocPlan, max_existing_slot: usize) -> Result<Self, CallError> {
+        if arity > TV_CFG_ABI_ARGS.len() {
+            return Err(CallError::new(
+                "E_FAST_TV_ARITY_EXCEEDED",
+                format!(
+                    "TV CFG witness arity {arity} exceeds System V AMD64 limit ({})",
+                    TV_CFG_ABI_ARGS.len()
+                ),
+            ));
+        }
         let mut abs_env = [(0u32, 0u64); 46];
         for (a, &reg_id) in TV_CFG_ABI_ARGS.iter().take(arity).enumerate() {
             abs_env[usize::from(reg_id)] = (1, a as u64);
@@ -9785,19 +10158,33 @@ impl TvCfgBuilder {
 
         let mut used_cs_ids = BTreeSet::new();
         for &r in &plan.used_callee_regs {
-            if let Some(cid) = tv_cfg_reg_id(r) {
-                if TV_CFG_CALLEE_SAVED.contains(&cid) {
-                    used_cs_ids.insert(cid);
-                }
+            let cid = tv_cfg_reg_id(r).ok_or_else(|| {
+                CallError::new(
+                    "E_FAST_TV_UNMODELED_REG",
+                    format!(
+                        "TV CFG witness cannot model callee-saved register {} (not in tv_cfg_regalloc 14-reg model; refusing fake stack-slot lie)",
+                        r.name()
+                    ),
+                )
+            })?;
+            if TV_CFG_CALLEE_SAVED.contains(&cid) {
+                used_cs_ids.insert(cid);
             }
         }
         // Also ensure any callee-saved reg appearing in `plan.homes` is saved!
         for &h in plan.homes.values() {
             if let Home::Reg(r) = h {
-                if let Some(cid) = tv_cfg_reg_id(r) {
-                    if TV_CFG_CALLEE_SAVED.contains(&cid) {
-                        used_cs_ids.insert(cid);
-                    }
+                let cid = tv_cfg_reg_id(r).ok_or_else(|| {
+                    CallError::new(
+                        "E_FAST_TV_UNMODELED_REG",
+                        format!(
+                            "TV CFG witness cannot model allocated register {} (not in tv_cfg_regalloc 14-reg model; refusing fake stack-slot lie)",
+                            r.name()
+                        ),
+                    )
+                })?;
+                if TV_CFG_CALLEE_SAVED.contains(&cid) {
+                    used_cs_ids.insert(cid);
                 }
             }
         }
@@ -9805,6 +10192,12 @@ impl TvCfgBuilder {
         let mut cs_saved = Vec::new();
         let mut next_stack_slot = 0u16;
         for cid in used_cs_ids {
+            if next_stack_slot >= 32 {
+                return Err(CallError::new(
+                    "E_FAST_TV_SPILL_BUDGET_EXCEEDED",
+                    "TV CFG witness exceeded 32-slot stack budget while reserving callee-saved slots",
+                ));
+            }
             cs_saved.push((cid, next_stack_slot));
             protected_cs[usize::from(cid)] = false;
             next_stack_slot += 1;
@@ -9812,29 +10205,19 @@ impl TvCfgBuilder {
 
         let mut stack_off_to_slot: BTreeMap<u32, u16> = BTreeMap::new();
         let mut slot_loc = BTreeMap::new();
-        let mut rbp_slot: Option<u16> = None;
         for (&s, &h) in &plan.homes {
             match h {
                 Home::Reg(r) => {
-                    if let Some(cid) = tv_cfg_reg_id(r) {
-                        slot_loc.insert(s, TvCfgLoc::Reg(cid));
-                    } else {
-                        // Map `Reg::Rbp` to a dedicated stack slot inside the 32-slot witness budget.
-                        let sl = match rbp_slot {
-                            Some(existing) => existing,
-                            None if next_stack_slot < 32 => {
-                                let alloc = next_stack_slot;
-                                next_stack_slot += 1;
-                                rbp_slot = Some(alloc);
-                                alloc
-                            }
-                            None => {
-                                slot_loc.insert(s, TvCfgLoc::Reg(TV_CFG_SCRATCH));
-                                continue;
-                            }
-                        };
-                        slot_loc.insert(s, TvCfgLoc::Slot(sl));
-                    }
+                    let cid = tv_cfg_reg_id(r).ok_or_else(|| {
+                        CallError::new(
+                            "E_FAST_TV_UNMODELED_REG",
+                            format!(
+                                "TV CFG witness cannot model register {} for slot {s}",
+                                r.name()
+                            ),
+                        )
+                    })?;
+                    slot_loc.insert(s, TvCfgLoc::Reg(cid));
                 }
                 Home::Stack(off) => {
                     if let Some(&sl) = stack_off_to_slot.get(&off) {
@@ -9845,13 +10228,18 @@ impl TvCfgBuilder {
                         stack_off_to_slot.insert(off, sl);
                         slot_loc.insert(s, TvCfgLoc::Slot(sl));
                     } else {
-                        slot_loc.insert(s, TvCfgLoc::Reg(TV_CFG_SCRATCH));
+                        return Err(CallError::new(
+                            "E_FAST_TV_SPILL_BUDGET_EXCEEDED",
+                            format!(
+                                "TV CFG witness requires > 32 stack spill slots (slot {s}, offset {off}); refusing to silently alias onto scratch r11"
+                            ),
+                        ));
                     }
                 }
             }
         }
 
-        Self {
+        Ok(Self {
             arity,
             abs_env,
             slot_loc,
@@ -9869,7 +10257,7 @@ impl TvCfgBuilder {
             cur_tgt_start: 0,
             covered_stmts: 0,
             budget_hit: false,
-        }
+        })
     }
 
     fn kill_src_var(&mut self, var: u32) {
@@ -10120,11 +10508,10 @@ impl TvCfgBuilder {
 
         // 2. Move live entry arguments into their allocated homes
         let mut reg_moves: Vec<(u16, u16)> = Vec::new();
-        for a in 0..self.arity.min(4) {
+        for (a, &src_r) in TV_CFG_ABI_ARGS.iter().enumerate().take(self.arity) {
             if !entry_live.contains(&a) {
                 continue;
             }
-            let src_r = TV_CFG_ABI_ARGS[a];
             match self.slot_loc.get(&a).copied() {
                 Some(TvCfgLoc::Slot(sl)) => self.emit_spill(sl, src_r),
                 Some(TvCfgLoc::Reg(dst_r)) if dst_r != src_r => reg_moves.push((dst_r, src_r)),
@@ -10765,7 +11152,18 @@ fn build_tv_witness_bundle(
     entry_live: &BTreeSet<usize>,
     plan: &RegAllocPlan,
     peep_rules: &[PeepRuleRec],
-) -> FastTvWitnessBundle {
+    text_bytes: &[u8],
+) -> Result<FastTvWitnessBundle, CallError> {
+    if text_bytes.is_empty() {
+        return Err(CallError::new(
+            "E_FAST_TV_EMPTY_TEXT",
+            "cannot build TV witness bundle for empty machine code bytes",
+        ));
+    }
+    let text_bytes_len = text_bytes.len();
+    let text_bytes_blake3 = blake3::hash(text_bytes).to_hex().to_string();
+    let pcc_text_blake3 = hash_pcc_text_bytes(text_bytes);
+
     let max_slot = plan
         .homes
         .keys()
@@ -10774,7 +11172,7 @@ fn build_tv_witness_bundle(
         .unwrap_or(0)
         .max(ret_slot)
         .max(arity);
-    let mut cfg_b = TvCfgBuilder::new(arity, plan, max_slot);
+    let mut cfg_b = TvCfgBuilder::new(arity, plan, max_slot)?;
     cfg_b.emit_prologue(entry_live);
     cfg_b.walk_stmts(stmts);
     let (cfg_w, cfg_src_ops, cfg_tgt_ops, cfg_blocks, covered_stmts) = cfg_b.finish_ret(ret_slot);
@@ -10838,13 +11236,16 @@ fn build_tv_witness_bundle(
     }
     stats.peephole_batches = peephole.len();
 
-    FastTvWitnessBundle {
+    Ok(FastTvWitnessBundle {
         cfg_regalloc: vec![cfg_w],
         peephole,
         autovec,
         autovec_records,
         stats,
-    }
+        text_bytes_len,
+        text_bytes_blake3,
+        pcc_text_blake3,
+    })
 }
 
 /// Parse `.nssa` source and compile via [`compile_store_world_fast`].
@@ -10854,4 +11255,70 @@ pub fn compile_store_world_ssa_fast(
 ) -> Result<FastCompiledArtifact, CallError> {
     let prog = parse_store_world_ssa(src, registry)?;
     compile_store_world_fast(&prog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn belady_stack_off_of_fails_closed_when_spill_slot_missing() {
+        let mut homes = BTreeMap::new();
+        homes.insert(0, Home::Stack(0));
+        homes.insert(1, Home::Reg(Reg::Rax));
+        let plan = RegAllocPlan {
+            homes,
+            belady_spill_slots: BTreeMap::new(),
+            used_callee_regs: Vec::new(),
+            frame_bytes: 16,
+            allow_rbp: true,
+        };
+        let cache = BeladyCache::from_live_in(&BTreeSet::new(), &plan);
+        assert_eq!(cache.stack_off_of(0, &plan).expect("stack home"), 0);
+        let err_reg = cache
+            .stack_off_of(1, &plan)
+            .expect_err("Home::Reg without belady_spill_slots must fail closed, never alias [rsp+0]");
+        assert_eq!(err_reg.code, "E_FAST_MISSING_BELADY_SPILL_SLOT");
+        let err_none = cache
+            .stack_off_of(99, &plan)
+            .expect_err("unallocated slot must fail closed, never alias [rsp+0]");
+        assert_eq!(err_none.code, "E_FAST_MISSING_BELADY_SPILL_SLOT");
+    }
+
+    #[test]
+    fn tv_cfg_builder_rejects_unmodeled_rbp_and_over32_stack_slots_fail_closed() {
+        // 1. Reg::Rbp in plan.homes must fail closed (never lied about as fake stack slot)
+        let mut homes_rbp = BTreeMap::new();
+        homes_rbp.insert(0, Home::Reg(Reg::Rbp));
+        let plan_rbp = RegAllocPlan {
+            homes: homes_rbp,
+            belady_spill_slots: BTreeMap::new(),
+            used_callee_regs: vec![Reg::Rbp],
+            frame_bytes: 0,
+            allow_rbp: true,
+        };
+        let err_rbp = match TvCfgBuilder::new(1, &plan_rbp, 1) {
+            Ok(_) => panic!("Reg::Rbp must fail closed in TvCfgBuilder"),
+            Err(e) => e,
+        };
+        assert_eq!(err_rbp.code, "E_FAST_TV_UNMODELED_REG");
+
+        // 2. >32 unique stack offsets must fail closed (never silently aliased onto r11)
+        let mut homes_33 = BTreeMap::new();
+        for s in 0..33usize {
+            homes_33.insert(s, Home::Stack((s as u32) * 8));
+        }
+        let plan_33 = RegAllocPlan {
+            homes: homes_33,
+            belady_spill_slots: BTreeMap::new(),
+            used_callee_regs: Vec::new(),
+            frame_bytes: 33 * 8,
+            allow_rbp: false,
+        };
+        let err_33 = match TvCfgBuilder::new(1, &plan_33, 33) {
+            Ok(_) => panic!(">32 stack slots must fail closed in TvCfgBuilder"),
+            Err(e) => e,
+        };
+        assert_eq!(err_33.code, "E_FAST_TV_SPILL_BUDGET_EXCEEDED");
+    }
 }

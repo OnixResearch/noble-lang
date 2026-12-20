@@ -3085,11 +3085,11 @@ pub fn compile_store_world_ssa_with_link_inputs(
     }
 
     let _ = parsed.entry_pre;
-    let _ = parsed.arity;
     emit_linked_store_world_artifact(EmitLinkedStoreWorldInput {
         program: &format!("ssa:{}", parsed.fn_name),
         fn_name: &fn_name,
         ssa_blake3: Some(parsed.ssa_blake3),
+        arity: parsed.arity,
         num_slots: parsed.num_slots,
         frame_bytes: parsed.frame_bytes,
         ret_slot: parsed.ret_slot,
@@ -3209,6 +3209,7 @@ pub fn compile_parsed_store_world_with_link_inputs(
         program: &format!("ssa:{}", parsed.fn_name()),
         fn_name: &fn_name,
         ssa_blake3: Some(parsed.ssa_blake3().to_string()),
+        arity: parsed.arity(),
         num_slots: parsed.num_slots(),
         frame_bytes: parsed.frame_bytes(),
         ret_slot: parsed.ret_slot(),
@@ -3321,6 +3322,7 @@ pub fn compile_and_link_store_world(
         program: &prog.program,
         fn_name: &prog.fn_name,
         ssa_blake3: prog.ssa_blake3.clone(),
+        arity: 4,
         num_slots: prog.num_slots,
         frame_bytes: prog.frame_bytes,
         ret_slot: prog.ret_slot,
@@ -3337,6 +3339,7 @@ struct EmitLinkedStoreWorldInput<'a> {
     program: &'a str,
     fn_name: &'a str,
     ssa_blake3: Option<String>,
+    arity: usize,
     num_slots: usize,
     frame_bytes: usize,
     ret_slot: usize,
@@ -3355,6 +3358,7 @@ fn emit_linked_store_world_artifact(
         program,
         fn_name,
         ssa_blake3,
+        arity,
         num_slots,
         frame_bytes,
         ret_slot,
@@ -3365,6 +3369,14 @@ fn emit_linked_store_world_artifact(
         expected_call_hashes,
         callee_text_blobs,
     } = input;
+    if arity > 4 {
+        return Err(CallError::new(
+            "E_STORE_WORLD_ARITY_EXCEEDED",
+            format!(
+                "function `{fn_name}` has arity {arity}, exceeding canonical 4-arg StoreWorld stack-slot emitter limit (use SysV6 regalloc/fast/superopt backend)"
+            ),
+        ));
+    }
     if num_slots < 4 {
         return Err(CallError::new(
             "E_STORE_WORLD_EMIT",
