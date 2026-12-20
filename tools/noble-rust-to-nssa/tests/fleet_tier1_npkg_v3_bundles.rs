@@ -46,7 +46,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 
 // Minimal self-contained SP 800-208 H5 (`LMS_SHAKE_M32_H5` / `LMOTS_SHAKE_N32_W8`) test signer
@@ -750,16 +750,19 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
         let sym_entries = packed.compiled_kernels.len() * 2;
         let per_sym_ms = total_ms / (sym_entries as f64);
 
-        assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+        // Statement-bound replay only: these theorems are not bound to the shipped
+        // bytes (audit C2/L1), so the witness is honestly not admitted.
+        assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+        assert!(!witness.code_bound());
         assert!(witness.statement_bound());
-        assert!(witness.admitted());
-        assert!(witness.verified());
-        assert!(witness.spec_verified());
+        assert!(!witness.admitted());
+        assert!(!witness.verified());
+        assert!(!witness.spec_verified());
         assert!(witness.live_replayed());
         assert!(!witness.independent_kernel_verified());
         assert_eq!(witness.exported_symbol_count(), sym_entries);
         assert_eq!(witness.replayed_symbol_count(), sym_entries);
-        assert_eq!(witness.verified_symbol_count(), sym_entries);
+        assert_eq!(witness.verified_symbol_count(), 0);
 
         let pins = admission_verdict.pins();
         println!(
@@ -953,6 +956,7 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         },
         &NpkgV3ReplayPolicy {
+            symbol_bindings: None,
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,

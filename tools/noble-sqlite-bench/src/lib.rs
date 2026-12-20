@@ -12,7 +12,8 @@
 //!   `NIX_ENFORCE_NO_NATIVE=0` when compiling with `-O3 -march=native`.
 //! - Packs a real proof-carrying `noble-sqlite.npkg` v3 via `noble_sqlite::build_sqlite_npkg_v3`,
 //!   verifies it fail-closed via `#![no_std]` `NoStdLeanKernel` CIC replay + SP 800-208 LMS
-//!   authentication (`verify_npkg_v3_with_lms_bound`, `spec_verified = true`, `admitted = true`),
+//!   authentication (`verify_npkg_v3_with_lms_bound`, statement-bound live replay; honestly
+//!   `spec_verified = false`, `admitted = false` because the theorems are not code-bound),
 //!   extracts all 5 x86-64 symbols (4 triple-kernel-proved superopt leaves + 1 linked pure `.nssa`
 //!   root binary `sql_vdbe_root_exec`, `54,515 B`, ZERO C VDBE `switch` loop!), and verifies every
 //!   symbol's BLAKE3-256 digest in BOTH Rust and C BEFORE marking `PROT_NONE`-flanked pages
@@ -602,7 +603,7 @@ pub fn emit_and_verify_kernels() -> Result<[EmittedSqlKernel; 4], BenchError> {
 }
 
 /// Build and fail-closed live-verify the real proof-carrying `noble-sqlite.npkg` v3
-/// (`verify_npkg_v3_with_lms_bound`, `spec_verified = true`, `admitted = true`).
+/// (`verify_npkg_v3_with_lms_bound`; statement-bound, honestly not `spec_verified`).
 pub fn build_and_verify_sqlite_npkg_v3(
 ) -> Result<(BuiltSqliteNpkgV3, VerifiedSqliteNpkgV3Handle), BenchError> {
     let built = build_sqlite_npkg_v3()
@@ -1339,11 +1340,13 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
     let toolchain = probe_toolchain()?;
     let kernels = emit_and_verify_kernels()?;
 
-    // Build and live-verify the real proof-carrying `noble-sqlite.npkg` v3 (`spec_verified = true`)!
+    // Build and replay the real proof-carrying `noble-sqlite.npkg` v3. Its theorems are
+    // statement-bound but not bound to the symbols' bytes (audit C1/C2), so it is honestly
+    // `spec_verified = false`, `admitted = false`.
     let (built_npkg, npkg_handle) = build_and_verify_sqlite_npkg_v3()?;
-    if !npkg_handle.spec_verified() || !npkg_handle.admitted() || !npkg_handle.statement_bound() {
+    if !npkg_handle.statement_bound() || !npkg_handle.witness().live_replayed() {
         return Err(BenchError::EngineError(
-            "noble-sqlite.npkg v3 did not reach spec_verified=true admitted=true".to_string(),
+            "noble-sqlite.npkg v3 did not reach statement-bound live replay".to_string(),
         ));
     }
 
@@ -1622,7 +1625,7 @@ pub fn run_head_to_head_race(config: BenchConfig) -> Result<RaceOutcome, BenchEr
         lean_proved_scope: format!(
             "Triple-kernel Lean 4.35 proofs (checked offline by nanoda_bin 8 MiB stack + con-ron + leanchecker-paranoid, standard axioms only): (1) {LEAN_PROOF_MODULE_PATH} proves verbatim machine-code decode & algebraic equivalence for all 4 superopt leaves (sql_filter_sum_avx512 498 B, sql_btree_bsearch_x86 86 B, sql_varint_batch_x86 163 B, sql_wal_checksum_x86 150 B); (2) {COMPOSED_VDBE_ROOT_PROOF_MODULE_PATH} proves the composed call_sw architecture of sql_vdbe_root_exec (54,515 B): pairwise disjoint 1 MiB %world sub-arenas, inclusive nested stack bound 6,480 B < 16,384 B, pinned callee hashes, fail-closed -208/-28/negative-callee-abort invariants, and verbatim SysV prologue/epilogue frame integrity (NOT full machine-instruction-by-instruction behavioral refinement of the 54,515 B linked body yet!)."
         ),
-        nssa_npkg_engine_scope: "Bench 5 executes ONE single linked pure Noble SSA (.nssa) x86-64 binary (sql_vdbe_root_exec, 54,515 B, linking sql_parse_to_vdbe + sql_pager_btree_exec + sql_wal_engine_exec via call_sw) extracted from a real proof-carrying noble-sqlite.npkg v3 (NPKG\\x03, NPTB 1-to-1 bijection, ZERO unverified RX gaps, per-symbol real Lean 4.35 NLD1 deltas + SP 800-208 LMS signature). Live #![no_std] NoStdLeanKernel CIC replay with consumer-owned OptionBNoStdExprAst statement binding produces spec_verified=true, admitted=true, live_replayed=true (keeping independent_kernel_verified=false per P0-1 single-kernel honesty). ZERO Rust SQL/B-tree/WAL logic and ZERO C VDBE opcode switch loop; every symbol is BLAKE3-verified in BOTH Rust and C prior to mprotect(PROT_READ|PROT_EXEC).".to_string(),
+        nssa_npkg_engine_scope: "Bench 5 executes ONE single linked pure Noble SSA (.nssa) x86-64 binary (sql_vdbe_root_exec, 54,515 B, linking sql_parse_to_vdbe + sql_pager_btree_exec + sql_wal_engine_exec via call_sw) extracted from a real proof-carrying noble-sqlite.npkg v3 (NPKG\\x03, NPTB 1-to-1 bijection, ZERO unverified RX gaps, per-symbol real Lean 4.35 NLD1 deltas + SP 800-208 LMS signature). Live #![no_std] NoStdLeanKernel CIC replay with consumer-owned OptionBNoStdExprAst statement binding produces statement_bound=true, live_replayed=true, and honestly spec_verified=false, admitted=false: the theorems are not bound to the symbols' bytes (audit C1/C2); independent_kernel_verified=false per P0-1 single-kernel honesty. ZERO Rust SQL/B-tree/WAL logic and ZERO C VDBE opcode switch loop; every symbol is BLAKE3-verified in BOTH Rust and C prior to mprotect(PROT_READ|PROT_EXEC).".to_string(),
         fairness_methodology: "All 5 benchmarks run inside a single C11 binary compiled with -O3 -march=native (NIX_ENFORCE_NO_NATIVE=0) on identical deterministic datasets. Official libsqlite3 uses prepared statements (zero SQL re-parsing in hot loops) and WAL mode with PRAGMA synchronous=FULL. Bench 5 invokes the single linked sql_vdbe_root_exec(world, io, ROOT_EXEC_SQL, sql_len) binary ONCE per ASCII SQL statement (24-row batched INSERTs inside BEGIN..COMMIT + per-query unparameterized SELECT point lookups + range aggregate + PRAGMA integrity_check), executes all lexing/parsing/VDBE/B-tree/WAL operations strictly inside .nssa machine code, fsyncs raw .db and -wal slices to disk, and is cross-checked by opening its emitted .db directly in official libsqlite3 for PRAGMA integrity_check = ok and bit-exact query parity.".to_string(),
         residual_assumptions: vec![
             "Microarchitectural timing (OoO execution, caches, branch predictor, turbo frequency) is empirically measured on live silicon and is NOT formally proved (no fake x86 cycle-WCET claims).".to_string(),

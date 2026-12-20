@@ -1684,12 +1684,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-code-bind-fixture"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-iroh-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "hex",
  "iroh",
+ "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-core",
  "noble-sqlite",

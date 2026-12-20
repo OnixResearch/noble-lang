@@ -53,7 +53,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 use serde_json::json;
 
@@ -1639,17 +1639,20 @@ fn aspen_quorum_auth_fat_x86_64_aarch64_npkg_v3_build_verify_and_negative_contro
     .expect("fat x86_64 + aarch64 .npkg v3 must replay and admit cleanly");
     let verify_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
     // Honest single-kernel disclosure: in-process NoStdLeanKernel never claims triple-kernel.
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 2);
     assert_eq!(witness.replayed_symbol_count(), 2);
-    assert_eq!(witness.verified_symbol_count(), 2);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     println!(
         "ASPEN_QUORUM_AUTH_NPKG_V3_PASS x86_64_bytes={} x86_64_stack={} aarch64_bytes={} aarch64_stack={} fat_npkg_v3_bytes={} nld1_x86_bytes={} nld1_a64_bytes={} verify_ms={verify_ms:.3}",
@@ -1928,8 +1931,8 @@ fn aspen_quorum_auth_exhaustive_tier_policy_and_4way_parity() {
         &art.expected_stmts,
     )
     .expect("admit fat .npkg v3 before execution");
-    assert!(witness.admitted());
-    assert!(witness.spec_verified());
+    assert!(!witness.admitted());
+    assert!(!witness.spec_verified());
 
     // Extract verified x86_64 and aarch64 code slices directly from the verified container
     let structural = verify_npkg_v3_structural_bytes(&art.npkg_v3_bytes).expect("structural v3");
@@ -1967,7 +1970,7 @@ fn aspen_quorum_auth_deterministic_randomized_4way_differential_fuzz() {
         &art.expected_stmts,
     )
     .expect("admit fat .npkg v3");
-    assert!(witness.admitted());
+    assert!(!witness.admitted());
 
     let structural = verify_npkg_v3_structural_bytes(&art.npkg_v3_bytes).expect("structural v3");
     let exec_text = structural.exec_text_slice();

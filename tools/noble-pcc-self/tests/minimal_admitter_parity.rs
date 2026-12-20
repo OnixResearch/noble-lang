@@ -661,6 +661,18 @@ fn minimal_tcb_loc_and_zero_dep_gate() {
     );
 }
 
+/// Every structural, auth and replay check passed, and the admitter still refused: it cannot
+/// bind a theorem to the symbol's bytes or to the consumer's definitions (audit C1/C2).
+fn assert_replayed_but_code_unbound(decision: AdmitDecision) {
+    match decision {
+        AdmitDecision::UnboundRejected(rej) => {
+            assert_eq!(rej.code, "E_NPKG_V3_BINDING_REQUIRED", "{}", rej.reason);
+            assert!(!rej.is_independent_kernel_verified);
+        }
+        other => panic!("expected replayed-but-unadmitted refusal, got {other:?}"),
+    }
+}
+
 #[test]
 fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
     let base = test_base_checkpoint();
@@ -690,7 +702,8 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         exp_stmt,
     );
 
-    // 1. Keyless pinned spec + bound statement -> Admitted (with honest is_independent_kernel_verified == false)
+    // 1. Keyless pinned spec + bound statement -> replayed, then refused: the theorem is not bound
+    //    to the symbol's bytes (audit C1/C2), so the minimal admitter never admits.
     let policy_bound = AdmitPolicy {
         base_checkpoint: &base,
         expected_statements: Some(&stmts),
@@ -703,15 +716,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         expected_exec_text_blake3: None,
         expected_artifact_blake3: None,
     };
-    match admit_npkg_v3(&npkg, &auth_keyless, &policy_bound) {
-        AdmitDecision::Admitted(rcpt) => {
-            assert!(!rcpt.is_independent_kernel_verified());
-            assert!(rcpt.live_replayed());
-            assert!(rcpt.statement_bound());
-            assert_eq!(rcpt.replayed_symbols().len(), 1);
-        }
-        other => panic!("expected Admitted, got {other:?}"),
-    }
+    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_keyless, &policy_bound));
 
     // 2. Unbound replay (expected_statements: None) MUST return UnboundRejected — NEVER Admitted!
     let policy_unbound = AdmitPolicy {
@@ -757,10 +762,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         pubkey_bytes: &l0_pk,
         sig_bytes: &lms_sig,
     };
-    assert!(matches!(
-        admit_npkg_v3(&npkg, &auth_lms, &policy_bound),
-        AdmitDecision::Admitted(_)
-    ));
+    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_lms, &policy_bound));
 
     // 2-level HSS
     let (l1_nodes, l1_pk) = build_h5_lms_tree([0x55u8; 16], [0x66u8; 32], 7);
@@ -778,10 +780,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         pubkey_bytes: &hss_pk,
         sig_bytes: &hss_sig,
     };
-    assert!(matches!(
-        admit_npkg_v3(&npkg, &auth_hss, &policy_bound),
-        AdmitDecision::Admitted(_)
-    ));
+    assert_replayed_but_code_unbound(admit_npkg_v3(&npkg, &auth_hss, &policy_bound));
 
     // 5. Unconditional exact DEV_CI_LMS_PUBKEY_BLAKE3 firewall test using deterministic dev_ci_default() tree
     {
@@ -859,10 +858,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
             limits: default_limits(),
             fuel: 64,
         };
-        assert!(matches!(
-            admit_npkg_v3(&pkg_t, &auth_keyless, &pol),
-            AdmitDecision::Admitted(_)
-        ));
+        assert_replayed_but_code_unbound(admit_npkg_v3(&pkg_t, &auth_keyless, &pol));
     }
 }
 

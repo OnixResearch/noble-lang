@@ -64,3 +64,6 @@ overflow-checks = true
 [profile.release]
 panic = "unwind"
 overflow-checks = true
+
+[dev-dependencies]
+noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }

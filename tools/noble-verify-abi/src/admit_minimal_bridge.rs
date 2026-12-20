@@ -11,6 +11,9 @@
 //! - Panic-safe (`run_abi_boundary` -> `catch_unwind` under `std`).
 //! - Mandatory consumer-owned `expected_statements` (`(NULL, 0)` -> `NpkgV3UnboundStatement`,
 //!   missing symbol -> `NpkgV3UnboundStatement`, digest mismatch -> denied).
+//! - Never admits today: after a full replay `noble_pcc_self::admit_npkg_v3` refuses with
+//!   `E_NPKG_V3_BINDING_REQUIRED` (`NpkgV3BindingRequired`, -135) because it cannot bind a
+//!   theorem to the symbol's bytes (audit C1/C2).
 //! - Unconditional `DEV_CI_LMS_PUBKEY_BLAKE3` firewall (`ReleaseDevKeyForbidden`).
 //! - Honest single-kernel receipt: `is_independent_kernel_verified` is ALWAYS `0`.
 //! - Zero `..` struct wildcards and zero `#[allow(...)]`.
@@ -856,7 +859,14 @@ pub unsafe extern "C" fn noble_verify_abi_admit_npkg_v3_minimal(
                 unsafe { write_optional_out(out, summary) }?;
                 Ok(())
             }
-            AdmitDecision::UnboundRejected(_rej) => Err(AbiStatus::NpkgV3UnboundStatement),
+            AdmitDecision::UnboundRejected(rej) => {
+                if rej.code == noble_pcc_self::types::E_NPKG_V3_BINDING_REQUIRED {
+                    // Replayed, but the minimal admitter cannot bind theorems to bytes (C1/C2).
+                    Err(AbiStatus::NpkgV3BindingRequired)
+                } else {
+                    Err(AbiStatus::NpkgV3UnboundStatement)
+                }
+            }
             AdmitDecision::Denied(err) => Err(map_minimal_admit_error_kind(err.kind)),
         }
     })
@@ -1248,15 +1258,11 @@ mod tests {
                 &mut out,
             )
         };
-        assert_eq!(rc, AbiStatus::Ok.as_i32());
-        assert_eq!(out.admitted, 1);
+        // The minimal admitter replays every theorem but cannot bind it to the symbol's bytes
+        // (audit C1/C2), so it never admits: -135 NpkgV3BindingRequired, zeroed receipt.
+        assert_eq!(rc, AbiStatus::NpkgV3BindingRequired.as_i32());
+        assert_eq!(out.admitted, 0);
         assert_eq!(out.is_independent_kernel_verified, 0);
-        assert_eq!(out.live_replayed, 1);
-        assert_eq!(out.statement_bound, 1);
-        assert_eq!(out.auth_kind, NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC);
-        assert_eq!(out.replayed_symbol_count, 1);
-        assert_eq!(out.delta_checked_theorems, 1);
-        assert_eq!(out.spec_id, spec_id);
 
         // 2. Unaligned input/output byte buffers (offset +1!) -> alignment-safe OK!
         let mut unaligned_in = alloc::vec![0u8; 1 + size_of::<NobleMinimalExpectedStmtDesc>()];
@@ -1283,7 +1289,7 @@ mod tests {
                 unaligned_out.as_mut_ptr().add(1) as *mut NobleMinimalAdmitOut,
             )
         };
-        assert_eq!(rc_ua, AbiStatus::Ok.as_i32());
+        assert_eq!(rc_ua, AbiStatus::NpkgV3BindingRequired.as_i32());
         let out_ua: NobleMinimalAdmitOut = unsafe {
             (unaligned_out.as_ptr().add(1) as *const NobleMinimalAdmitOut).read_unaligned()
         };
@@ -1421,10 +1427,9 @@ mod tests {
                 &stmt_desc, 1, &mut out_lms,
             )
         };
-        assert_eq!(rc_lms, AbiStatus::Ok.as_i32());
-        assert_eq!(out_lms.admitted, 1);
+        assert_eq!(rc_lms, AbiStatus::NpkgV3BindingRequired.as_i32());
+        assert_eq!(out_lms.admitted, 0);
         assert_eq!(out_lms.is_independent_kernel_verified, 0);
-        assert_eq!(out_lms.auth_kind, NOBLE_MINIMAL_AUTH_LMS_V3);
 
         // 2-level HSS
         let (l1_nodes, l1_pk) = build_h5_tree([0x55u8; 16], [0x66u8; 32], 7);
@@ -1447,10 +1452,9 @@ mod tests {
                 &stmt_desc, 1, &mut out_hss,
             )
         };
-        assert_eq!(rc_hss, AbiStatus::Ok.as_i32());
-        assert_eq!(out_hss.admitted, 1);
+        assert_eq!(rc_hss, AbiStatus::NpkgV3BindingRequired.as_i32());
+        assert_eq!(out_hss.admitted, 0);
         assert_eq!(out_hss.is_independent_kernel_verified, 0);
-        assert_eq!(out_hss.auth_kind, NOBLE_MINIMAL_AUTH_HSS_L2_V3);
 
         // Unconditional DEV_CI_LMS_PUBKEY_BLAKE3 firewall test using exact deterministic dev_ci_default() tree
         // (even a cryptographically VALID signature from the dev CI key MUST be rejected with ReleaseDevKeyForbidden!)
@@ -1564,7 +1568,8 @@ mod tests {
             },
             AbiStatus::NpkgDuplicateSymbol.as_i32()
         );
-        // LMS valid signature + wrong extra expected_spec_id_32 pin -> NpkgSpecIdMismatch
+        // LMS valid signature + wrong extra expected_spec_id_32 pin -> still refused: the minimal
+        // admitter refuses every package before the receipt-level pin check (audit C1/C2).
         let wrong_spec = [0xeeu8; 32];
         assert_eq!(
             unsafe {
@@ -1575,7 +1580,7 @@ mod tests {
                     &stmt_desc, 1, ptr::null_mut(),
                 )
             },
-            AbiStatus::NpkgSpecIdMismatch.as_i32()
+            AbiStatus::NpkgV3BindingRequired.as_i32()
         );
         // Trailing byte in NBCP v1 base checkpoint -> Nld1TrailingBytes
         let mut bad_cp = cp_wire.clone();

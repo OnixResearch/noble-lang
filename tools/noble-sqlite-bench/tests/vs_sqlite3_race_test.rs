@@ -109,8 +109,8 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     assert!(b5.bit_exact_equal);
     assert!(b5.npkg_total_bytes > 100_000);
     assert_eq!(b5.npkg_blake3.len(), 64);
-    assert!(b5.npkg_spec_verified);
-    assert!(b5.npkg_admitted);
+    assert!(!b5.npkg_spec_verified);
+    assert!(!b5.npkg_admitted);
     assert!(b5.npkg_live_replayed);
     assert!(!b5.npkg_independent_kernel_verified);
     assert_eq!(b5.vdbe_root_linked_bytes, SQL_VDBE_ROOT_LINKED_BYTES);
@@ -149,7 +149,7 @@ fn head_to_head_race_vs_sqlite3_full_suite_and_receipt() {
     assert!(receipt
         .honest_scope_notes
         .nssa_npkg_engine_scope
-        .contains("spec_verified=true"));
+        .contains("spec_verified=false"));
 
     // Verify receipt digest determinism and JSON round-trip fidelity.
     assert_eq!(compute_receipt_digest(receipt), receipt.receipt_blake3);

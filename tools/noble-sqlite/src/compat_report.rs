@@ -178,7 +178,7 @@ impl HonestScopeDisclosure {
                     .to_string(),
             ],
             proof_and_runner_boundary:
-                "Executed strictly via live #![no_std] NoStdLeanKernel CIC-replayed & SP 800-208 LMS-authenticated noble-sqlite.npkg v3 (admitted=true, spec_verified=true, statement_bound=true, independent_kernel_verified=false for in-process single-kernel replay) mapping ONLY the single linked sql_vdbe_root_exec binary onto PROT_NONE-flanked RX pages with zero Rust or C SQL/VDBE logic."
+                "Executed strictly via live #![no_std] NoStdLeanKernel CIC-replayed & SP 800-208 LMS-authenticated noble-sqlite.npkg v3 (statement_bound=true; admitted=false and spec_verified=false because the theorems are not bound to the symbols' bytes, audit C1/C2; independent_kernel_verified=false for in-process single-kernel replay) mapping ONLY the single linked sql_vdbe_root_exec binary onto PROT_NONE-flanked RX pages with zero Rust or C SQL/VDBE logic."
                     .to_string(),
         }
     }
@@ -512,11 +512,13 @@ impl SqliteCompatReport {
             });
         }
 
-        if !(*npkg_admitted && *npkg_spec_verified && *npkg_statement_bound) {
+        // The SQLite theorems are not bound to the symbols' bytes (audit C1/C2), so the gate
+        // requires statement-bound replay and records `admitted`/`spec_verified` as reported.
+        if !*npkg_statement_bound || (*npkg_spec_verified && !*npkg_admitted) {
             return Err(SqliteCompatReportError::GateViolation {
                 code: "E_SQLITE_COMPAT_NPKG_NOT_VERIFIED",
                 message: format!(
-                    "npkg v3 must be admitted & spec_verified & statement_bound (got admitted={npkg_admitted} spec_verified={npkg_spec_verified} statement_bound={npkg_statement_bound})"
+                    "npkg v3 must be statement_bound, and spec_verified only when admitted (got admitted={npkg_admitted} spec_verified={npkg_spec_verified} statement_bound={npkg_statement_bound})"
                 ),
             });
         }
@@ -670,8 +672,8 @@ mod tests {
             git_commit: "a7c68924".to_string(),
             npkg_v3_blake3: "0".repeat(64),
             sqlite3_version: "3.53.3".to_string(),
-            npkg_admitted: true,
-            npkg_spec_verified: true,
+            npkg_admitted: false,
+            npkg_spec_verified: false,
             npkg_statement_bound: true,
             npkg_independent_kernel_verified: false,
             sqllogictest_passed: 240,
@@ -749,7 +751,7 @@ mod tests {
         );
 
         let mut m_unver = sample_metrics();
-        m_unver.npkg_spec_verified = false;
+        m_unver.npkg_statement_bound = false;
         let r_unver = SqliteCompatReport::build(m_unver).expect("build");
         assert_eq!(
             r_unver

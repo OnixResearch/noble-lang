@@ -4,7 +4,8 @@
 //! Strictly outside Noble's TCB (`noble-pcc`, `noble-pcc-core`, `noble-witness-check`, `noble-ssa`),
 //! yet enforces fail-closed `.npkg` v3 admission BEFORE mapping executable pages:
 //! - Opens ONLY from a live `#![no_std]` `NoStdLeanKernel` CIC-replayed & SP 800-208
-//!   LMS-authenticated `noble-sqlite.npkg` v3 (`admitted == true`, `spec_verified == true`,
+//!   LMS-authenticated `noble-sqlite.npkg` v3 (statement-bound live replay; `admitted` and
+//!   `spec_verified` are honestly `false` because the theorems are not bound to the bytes,
 //!   `statement_bound == true`, `live_replayed == true`) via `noble_sqlite`.
 //! - Refuses `.unpkg` (`UNPK\x01\x00\x00\x00`) and any 1-bit-tampered `.npkg` v3 fail-closed
 //!   BEFORE `mprotect(PROT_READ | PROT_EXEC)`.
@@ -401,11 +402,10 @@ impl DogfoodIndexProvenance {
         handle: &VerifiedSqliteNpkgV3Handle,
     ) -> Result<Self, DogfoodSqliteIndexError> {
         let witness = handle.witness();
-        if !handle.admitted()
-            || !handle.spec_verified()
-            || !handle.statement_bound()
-            || !witness.live_replayed()
-        {
+        // Statement-bound live replay is the gate. The SQLite theorems are not bound to the
+        // symbols' bytes (audit C1/C2), so `admitted`/`spec_verified` are recorded as reported
+        // (`false`) rather than required.
+        if !handle.statement_bound() || !witness.live_replayed() {
             return Err(DogfoodSqliteIndexError::NotAdmitted {
                 status: witness.status().to_string(),
                 admitted: handle.admitted(),

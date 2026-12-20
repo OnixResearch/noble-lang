@@ -108,8 +108,8 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
     );
 
     // (a) Verify real `.npkg` v3 CIC replay flags and verbatim kernel sizes.
-    assert!(engine.verified_handle.admitted());
-    assert!(engine.verified_handle.spec_verified());
+    assert!(!engine.verified_handle.admitted());
+    assert!(!engine.verified_handle.spec_verified());
     assert!(engine.verified_handle.statement_bound());
     assert!(engine.verified_handle.witness().live_replayed());
     assert!(
@@ -161,8 +161,8 @@ async fn noble_arena_full_real_e2e_npkg_hotswap_attacks_teleport_and_http_sse() 
         .run_full_demo()
         .await
         .expect("run_full_demo must succeed 100%");
-    assert!(receipt.admitted);
-    assert!(receipt.spec_verified);
+    assert!(!receipt.admitted);
+    assert!(!receipt.spec_verified);
     assert!(receipt.statement_bound);
     assert!(receipt.live_replayed);
     assert!(!receipt.independent_kernel_verified);

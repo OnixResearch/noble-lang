@@ -65,7 +65,8 @@ use noble_verify_core::{
     KernelCheckLimits, OptionBNoStdExprAst,
 };
 use noble_witness_check::npkg_v3::{
-    verify_npkg_v3_with_lms_bound, VerifiedNpkgV3Witness, NPKG_SPEC_VERIFIED_STATUS,
+    verify_npkg_v3_with_lms_bound, VerifiedNpkgV3Witness, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_SPEC_VERIFIED_STATUS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1356,9 +1357,11 @@ pub fn build_sqlite_npkg_v3_from_repo(
     })?;
     let nostd_cic_replay_ms = u64::try_from(replay_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    if witness.status() != NPKG_SPEC_VERIFIED_STATUS
-        || !witness.admitted()
-        || !witness.spec_verified()
+    // The SQLite theorems replay against the consumer statements, but the statements do not
+    // mention the symbols' bytes and their definitions come from the package (audit C1/C2),
+    // so the witness is honestly `replayed_statement_bound_unadmitted`, not `spec_verified`.
+    if !(witness.status() == NPKG_SPEC_VERIFIED_STATUS
+        || witness.status() == NPKG_REPLAYED_STATEMENT_ONLY_STATUS)
         || !witness.statement_bound()
         || !witness.live_replayed()
     {

@@ -13,7 +13,7 @@ Drop-in alignment-safe (`read_unaligned` / `write_unaligned`), panic-safe, fail-
 | `noble_stdlib_dns_label_validate` | Zero-alloc RFC 1035 / RFC 1123 validator | Rejects empty/long labels, leading/trailing hyphens, injection bytes |
 | `noble_stdlib_asn1_der_header` | Zero-alloc X.690 canonical DER parser | Rejects indefinite/non-minimal lengths, leading-zero length octets, truncation |
 | `noble_stdlib_mcp_policy_eval` | Verus `strict_json_core` + MCP gatekeeper | Strict ASCII egress, `\uXXXX` traversal (`..`) & shell metachar blocking, MCP allowlist |
-| `noble_stdlib_admit_npkg_v3` | `verify_npkg_v3_and_admit` + `NoStdLeanKernel` | Consumer-pinned `expected_statements`, unconditional CIC replay, dev-key firewall |
+| `noble_stdlib_admit_npkg_v3` | `verify_npkg_v3_and_admit` + `NoStdLeanKernel` | Consumer-pinned `expected_statements` plus a code binding per symbol (theorem about the exact bytes, pinned meaning digest), LMS/HSS signature required (keyless `-139`), unconditional CIC replay, dev-key firewall |
 | `noble_adler32` *(optional `.nssa` `.so`)* | `kernels/crypto/adler32_swar.nssa` (**UNPROVED IN LEAN** — 8/8 RFC 1950 KATs) | 32-byte SWAR scalar x86-64 (1,288 B superopt), alignment-safe, `len > 1 GiB -> -1` fail-closed |
 
 ## Build & Run Examples

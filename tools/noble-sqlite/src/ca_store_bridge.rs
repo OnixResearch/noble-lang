@@ -267,10 +267,10 @@ impl SqliteCaStore {
         handle: &VerifiedSqliteNpkgV3Handle,
         meta: &CaPublishMetadata,
     ) -> Result<CaStoreSlotEntry, NpkgSqliteError> {
-        if !handle.spec_verified() || !handle.admitted() || !handle.statement_bound() {
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return Err(ca_err(
                 E_CA_STORE_UNADMITTED,
-                "cannot publish unadmitted artifact into 4-layer CA store",
+                "cannot publish an artifact without statement-bound live replay into the 4-layer CA store",
             ));
         }
         let actual_npkg_b3 = Blake3Hex32::of_bytes(npkg_bytes);

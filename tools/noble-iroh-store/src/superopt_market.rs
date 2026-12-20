@@ -8,7 +8,8 @@
 //!    buffering the rest of the stream or touching the proof kernel;
 //! 2. Unconditional `#![no_std]` `NoStdLeanKernel` `.npkg` v3 embedded `NLD1` replay
 //!    (`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1`) with mandatory
-//!    consumer-owned `expected_statements` (ZERO self-reported booleans!);
+//!    consumer-owned `expected_statements` AND per-symbol code bindings, so every admitted
+//!    theorem is about the candidate's exact bytes under the consumer's pinned definitions;
 //! 3. Zero-trust bounded-capacity `SpecMarketIndex` (`noble_store_core::spec_market`) with
 //!    non-dev SP 800-208 LMS/HSS key custody (`DEV_CI_LMS_PUBKEY_BLAKE3` rejected fail-closed),
 //!    monotonic non-widening refinement subtyping (`nsto_subtype_edges`), deterministic
@@ -29,7 +30,7 @@ use noble_store_core::spec_market::{
 };
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
-    E_NPKG_V3_UNBOUND_STATEMENT,
+    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
 };
 use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
@@ -249,7 +250,8 @@ impl SuperoptMarketStore {
     /// Execution order (strictly fail-closed at every boundary):
     /// 1. Incremental 4 KiB `BaoStreamVerifier` — rejects 1-bit chunk-0 tamper on packet #1
     ///    with `E_BAO_ROOT_MISMATCH` before buffering remaining packets or calling the kernel;
-    /// 2. Mandatory consumer-owned `expected_statements` guard (`E_NPKG_V3_UNBOUND_STATEMENT`);
+    /// 2. Mandatory consumer-owned `expected_statements` guard (`E_NPKG_V3_UNBOUND_STATEMENT`)
+    ///    and code-binding guard (`E_NPKG_V3_BINDING_REQUIRED`);
     /// 3. Unconditional `#![no_std]` `NoStdLeanKernel` CIC replay via
     ///    `verify_npkg_v3_and_replay_nld1` (plus Verus `.npkg` v3 layout & dev-key firewall);
     /// 4. Sealed [`VerifiedReplayEvidence::from_npkg_v3_view`] admission into [`SpecMarketIndex`]
@@ -326,6 +328,17 @@ impl SuperoptMarketStore {
                 ),
                 code: E_NPKG_V3_UNBOUND_STATEMENT,
                 message: "superopt market refuses unbound .npkg v3 submission without consumer expected_statements".to_string(),
+                packets_processed_before_reject: packets_processed,
+            });
+        }
+        if replay_policy.symbol_bindings.is_none() {
+            self.rejected_submissions = self.rejected_submissions.saturating_add(1);
+            return Err(SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::NpkgV3(
+                    noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::BindingRequired,
+                ),
+                code: E_NPKG_V3_BINDING_REQUIRED,
+                message: "superopt market refuses statement-only .npkg v3 submission without consumer code bindings".to_string(),
                 packets_processed_before_reject: packets_processed,
             });
         }
@@ -521,7 +534,8 @@ impl SuperoptMarketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+
+    use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
 
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_store_core::spec_market::{
@@ -531,7 +545,8 @@ mod tests {
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
-        E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_SPEC_ID_MISMATCH, E_RELEASE_DEV_KEY_FORBIDDEN,
+        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_SPEC_ID_MISMATCH,
+        E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::pqc_lms::{
@@ -539,10 +554,7 @@ mod tests {
         LMS_TREE_HEIGHT,
     };
     use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
-    use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-        KernelCheckLimits,
-    };
+    use noble_verify_core::{BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits};
 
     use crate::bao_stream_verify::E_BAO_ROOT_MISMATCH;
 
@@ -699,61 +711,26 @@ mod tests {
         }
     }
 
+    /// Real Lean 4.35 code-bound fixture: every candidate's symbol is a fixture code variant with
+    /// a theorem about exactly those bytes under the consumer's pinned definitions.
     struct MarketFixture {
-        checkpoint: BaseEnvCheckpoint,
-        nld1: Vec<u8>,
+        code: &'static CodeBindFixture,
+        checkpoint: &'static BaseEnvCheckpoint,
         expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        bindings: BTreeMap<(String, String), DeltaCodeBinding>,
     }
 
     fn build_fixture() -> MarketFixture {
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"SuperoptThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
-            .expect("nld1");
-        let expected_stmt_ast = OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-            body: Box::new(OptionBNoStdExprAst::ForallE {
-                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-                body: Box::new(OptionBNoStdExprAst::BVar(1)),
-            }),
-        };
-        let mut expected_stmts = BTreeMap::new();
-        expected_stmts.insert(
-            (
-                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
-                "noble_superopt_fn".to_string(),
-            ),
-            expected_stmt_ast,
-        );
+        let code = CodeBindFixture::get();
+        let (expected_stmts, bindings) = code.x86_policy_maps(&[(
+            NpkgCoreIsaProfile::X86_64Avx2.as_str(),
+            "noble_superopt_fn",
+        )]);
         MarketFixture {
-            checkpoint,
-            nld1,
+            code,
+            checkpoint: &code.checkpoint,
             expected_stmts,
+            bindings,
         }
     }
 
@@ -763,6 +740,32 @@ mod tests {
         contract_id: [u8; 32],
         abi_id: [u8; 32],
         exec_text: &[u8],
+        stack_bound: u32,
+        target_root: &str,
+        payload_tag: u8,
+    ) -> (Vec<u8>, [u8; 32]) {
+        build_npkg_v3_candidate_with_proof(
+            fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            exec_text,
+            exec_text,
+            stack_bound,
+            target_root,
+            payload_tag,
+        )
+    }
+
+    /// Like [`build_npkg_v3_candidate`], but carries the proof built for `proof_code`, so a test
+    /// can pair bytes with a theorem about other bytes.
+    fn build_npkg_v3_candidate_with_proof(
+        fx: &MarketFixture,
+        spec_id: FrozenSpecId,
+        contract_id: [u8; 32],
+        abi_id: [u8; 32],
+        exec_text: &[u8],
+        proof_code: &[u8],
         stack_bound: u32,
         target_root: &str,
         payload_tag: u8,
@@ -780,7 +783,7 @@ mod tests {
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
             spec_id: *spec_id.as_bytes(),
             target_root,
-            nld1_bytes: &fx.nld1,
+            nld1_bytes: &fx.code.proof_for(proof_code).nld1,
         }];
         let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
@@ -828,9 +831,9 @@ mod tests {
             spec_id,
             contract_id,
             abi_id,
-            &[0x90; 64],
+            &x86_nop_padded(64),
             128,
-            "SuperoptThm",
+            X86_ROOT,
             0x01,
         );
         let v1_stream = encode_bao_stream(&v1_bytes).expect("encode v1 bao");
@@ -857,6 +860,7 @@ mod tests {
                     expected_artifact_blake3: Some(v1_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -877,9 +881,9 @@ mod tests {
             spec_id,
             contract_id,
             abi_id,
-            &[0xc3; 32],
+            &x86_nop_padded(32),
             64,
-            "SuperoptThm",
+            X86_ROOT,
             0x02,
         );
         let v2_stream = encode_bao_stream(&v2_bytes).expect("encode v2 bao");
@@ -906,6 +910,7 @@ mod tests {
                     expected_artifact_blake3: Some(v2_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -942,6 +947,7 @@ mod tests {
                     expected_artifact_blake3: Some(v2_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: None,
@@ -955,13 +961,101 @@ mod tests {
             .expect_err("unbound candidate must be rejected");
         assert_eq!(err_unbound.code, E_NPKG_V3_UNBOUND_STATEMENT);
 
+        // 3b. Reject statement-only candidate (no code binding): the theorem need not mention
+        // the candidate's bytes (audit C1).
+        let err_statement_only = store
+            .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                objective: SelectionObjective::ParetoDominates,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
+                    peak_stack_bytes: 64,
+                },
+                fuel_bound: 150,
+                callee_contract: make_contract("self <= 200", "self <= 40", 64, 150),
+                expected_bao_root: v2_stream.root_hash,
+                stream: &v2_stream,
+                v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: Some(*spec_id.as_bytes()),
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: Some(v2_artifact),
+                },
+                replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: None,
+                    base_checkpoint: &fx.checkpoint,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: Some(&fx.expected_stmts),
+                    limits: KernelCheckLimits::default_nostd(),
+                },
+                market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                    expected_spec_id: spec_id,
+                    expected_artifact_blake3: v2_artifact,
+                },
+            })
+            .expect_err("statement-only candidate must be rejected");
+        assert_eq!(err_statement_only.code, E_NPKG_V3_BINDING_REQUIRED);
+
+        // 3c. Reject a candidate whose bytes differ from the bytes its proof is about.
+        let honest_32 = x86_nop_padded(32);
+        let mut swapped_32 = honest_32.clone();
+        swapped_32[0] = 0xcc;
+        let (swapped_bytes, swapped_artifact) = build_npkg_v3_candidate_with_proof(
+            &fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            &swapped_32,
+            &honest_32,
+            64,
+            X86_ROOT,
+            0x0a,
+        );
+        let swapped_stream = encode_bao_stream(&swapped_bytes).expect("encode swapped");
+        let err_swapped = store
+            .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                objective: SelectionObjective::ParetoDominates,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
+                    peak_stack_bytes: 64,
+                },
+                fuel_bound: 150,
+                callee_contract: make_contract("self <= 200", "self <= 40", 64, 150),
+                expected_bao_root: swapped_stream.root_hash,
+                stream: &swapped_stream,
+                v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: Some(*spec_id.as_bytes()),
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: Some(swapped_artifact),
+                },
+                replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
+                    base_checkpoint: &fx.checkpoint,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: Some(&fx.expected_stmts),
+                    limits: KernelCheckLimits::default_nostd(),
+                },
+                market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                    expected_spec_id: spec_id,
+                    expected_artifact_blake3: swapped_artifact,
+                },
+            })
+            .expect_err("candidate with bytes other than the proved bytes must be rejected");
+        assert_eq!(err_swapped.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
+
         // 4. Reject forged NLD1 theorem root
         let (forged_bytes, forged_artifact) = build_npkg_v3_candidate(
             &fx,
             spec_id,
             contract_id,
             abi_id,
-            &[0xc3; 32],
+            &x86_nop_padded(32),
             64,
             "ForgedRootThm",
             0x03,
@@ -988,6 +1082,7 @@ mod tests {
                     expected_artifact_blake3: Some(forged_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1026,6 +1121,7 @@ mod tests {
                     custody: ReleaseKeyCustodyProfile::ProductionRelease,
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1047,9 +1143,9 @@ mod tests {
             wrong_spec,
             contract_id,
             abi_id,
-            &[0xc3; 32],
+            &x86_nop_padded(32),
             64,
-            "SuperoptThm",
+            X86_ROOT,
             0x04,
         );
         let wrong_stream = encode_bao_stream(&wrong_bytes).expect("encode wrong spec");
@@ -1074,6 +1170,7 @@ mod tests {
                     expected_artifact_blake3: Some(wrong_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1112,6 +1209,7 @@ mod tests {
                     expected_artifact_blake3: Some(v2_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1131,9 +1229,9 @@ mod tests {
             spec_id,
             contract_id,
             abi_id,
-            &[0xc3; 32],
+            &x86_nop_padded(32),
             256,
-            "SuperoptThm",
+            X86_ROOT,
             0x05,
         );
         let wide_stream = encode_bao_stream(&wide_bytes).expect("encode wide");
@@ -1158,6 +1256,7 @@ mod tests {
                     expected_artifact_blake3: Some(wide_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1196,6 +1295,7 @@ mod tests {
                     expected_artifact_blake3: Some(v2_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1231,6 +1331,7 @@ mod tests {
                     expected_artifact_blake3: Some(v2_artifact),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1244,7 +1345,7 @@ mod tests {
             .expect("v2 promotion");
         assert_eq!(r2.generation, 2);
         assert_eq!(store.slot_generation(spec_id, TargetIsa::X86_64), Some(2));
-        assert_eq!(store.rejected_submissions(), 8);
+        assert_eq!(store.rejected_submissions(), 10);
         assert_eq!(store.accepted_submissions(), 2);
 
         // Serve winner over verified 4 KiB Bao stream
@@ -1299,9 +1400,9 @@ mod tests {
             spec_a,
             contract_id,
             abi_id,
-            &[0x90; 64],
+            &x86_nop_padded(64),
             128,
-            "SuperoptThm",
+            X86_ROOT,
             0x10,
         );
         let s1 = encode_bao_stream(&b1).unwrap();
@@ -1326,6 +1427,7 @@ mod tests {
                     expected_artifact_blake3: Some(a1),
                 },
                 replay_policy: NpkgV3ReplayPolicy {
+                    symbol_bindings: Some(&fx.bindings),
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
                     expected_statements: Some(&fx.expected_stmts),
@@ -1350,9 +1452,9 @@ mod tests {
                 spec_a,
                 contract_id,
                 abi_id,
-                &[0x90; 64],
+                &x86_nop_padded(64),
                 128,
-                "SuperoptThm",
+                X86_ROOT,
                 tag,
             );
             let stream = encode_bao_stream(&bytes).unwrap();
@@ -1377,6 +1479,7 @@ mod tests {
                         expected_artifact_blake3: Some(art),
                     },
                     replay_policy: NpkgV3ReplayPolicy {
+                        symbol_bindings: Some(&fx.bindings),
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
                         expected_statements: Some(&fx.expected_stmts),
@@ -1409,9 +1512,9 @@ mod tests {
             spec_a,
             contract_id,
             abi_id,
-            &[0x90; 64],
+            &x86_nop_padded(64),
             128,
-            "SuperoptThm",
+            X86_ROOT,
             0x77,
         );
         let (sb_v1_bytes, sb_art) = build_npkg_v3_candidate(
@@ -1419,9 +1522,9 @@ mod tests {
             spec_b,
             contract_id,
             abi_id,
-            &[0x90; 64],
+            &x86_nop_padded(64),
             128,
-            "SuperoptThm",
+            X86_ROOT,
             0x77,
         );
         assert_eq!(shared_art, sb_art);
@@ -1453,6 +1556,7 @@ mod tests {
                         expected_artifact_blake3: Some(art),
                     },
                     replay_policy: NpkgV3ReplayPolicy {
+                        symbol_bindings: Some(&fx.bindings),
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
                         expected_statements: Some(&fx.expected_stmts),
@@ -1473,9 +1577,9 @@ mod tests {
                 spec_a,
                 contract_id,
                 abi_id,
-                &[0x90; 64],
+                &x86_nop_padded(64),
                 128,
-                "SuperoptThm",
+                X86_ROOT,
                 tag,
             );
             let stream = encode_bao_stream(&bytes).unwrap();
@@ -1500,6 +1604,7 @@ mod tests {
                         expected_artifact_blake3: Some(art),
                     },
                     replay_policy: NpkgV3ReplayPolicy {
+                        symbol_bindings: Some(&fx.bindings),
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
                         expected_statements: Some(&fx.expected_stmts),

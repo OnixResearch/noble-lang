@@ -154,8 +154,14 @@ pub struct NpkgReleaseCliOptions {
     pub strict_v3: bool,
     pub allow_unreplayed_auth_only: bool,
     pub base_ndjson_path: Option<String>,
+    /// Consumer pin for the base checkpoint's closure digest (audit N3). A base shipped next to
+    /// the code only guards against corruption; this pin must come from a trusted source.
+    pub base_closure_blake3: Option<[u8; 32]>,
     pub nld1_dir_path: Option<String>,
 }
+
+/// The `--base-ndjson` checkpoint's closure digest differs from `--base-closure-blake3`.
+pub const E_NPKG_V3_BASE_CLOSURE_MISMATCH: &str = "E_NPKG_V3_BASE_CLOSURE_MISMATCH";
 
 pub fn map_v3_err(err: NpkgV3Error) -> WitnessCheckError {
     werr(err.code, err.message)
@@ -439,15 +445,32 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8
     Ok(buf)
 }
 
-fn load_base_checkpoint(path: &str) -> Result<BaseEnvCheckpoint, WitnessCheckError> {
+fn load_base_checkpoint(
+    path: &str,
+    expected_closure_blake3: Option<&[u8; 32]>,
+) -> Result<BaseEnvCheckpoint, WitnessCheckError> {
     let raw = read_bounded_bytes(Path::new(path), MAX_BASE_NDJSON_BYTES, "base-ndjson")?;
-    checkpoint_base_env(
+    let checkpoint = checkpoint_base_env(
         &raw,
         BaseCheckpointRoots::AllDeclsInDag,
         MAX_BASE_NDJSON_BYTES as usize,
         &KernelCheckLimits::default_nostd(),
     )
-    .map_err(|e| werr(E_NPKG_V3_REPLAY_FAILED, format!("invalid base-ndjson checkpoint: {e}")))
+    .map_err(|e| werr(E_NPKG_V3_REPLAY_FAILED, format!("invalid base-ndjson checkpoint: {e}")))?;
+    if let Some(expected) = expected_closure_blake3 {
+        let actual = checkpoint.closure_blake3();
+        if actual != *expected {
+            return Err(werr(
+                E_NPKG_V3_BASE_CLOSURE_MISMATCH,
+                format!(
+                    "base-ndjson closure {} != pinned --base-closure-blake3 {}",
+                    encode_hex(&actual),
+                    encode_hex(expected)
+                ),
+            ));
+        }
+    }
+    Ok(checkpoint)
 }
 
 /// Strictly validates a single filesystem path component derived from untrusted container
@@ -620,7 +643,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 ".npkg v3 requires --base-ndjson <BASE_EXPORT.ndjson> for unconditional NoStdLeanKernel NLD1 replay",
             )
         })?;
-        let base_checkpoint = load_base_checkpoint(base_path)?;
+        let base_checkpoint = load_base_checkpoint(base_path, opts.base_closure_blake3.as_ref())?;
         let s = verify_npkg_v3_structural_bytes(req.npkg_bytes).map_err(map_v3_err)?;
         let custody = if opts.release_mode {
             ReleaseKeyCustodyProfile::ProductionRelease
@@ -752,6 +775,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         return Ok(mint_v3_replayed_witness(V3ReplayedWitnessArgs {
             auth_mode,
             statement_bound: view.statement_bound(),
+            code_bound: view.code_bound(),
             independent_kernel_verified: view.independent_kernel_verified(),
             npkg_blake3,
             header_blake3: encode_hex(s.header_blake3()),
@@ -788,7 +812,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             let nld1_dir = opts.nld1_dir_path.as_deref().ok_or_else(|| {
                 werr(E_NPKG_V3_MISSING_EMBEDDED_NLD1, "missing --nld1-dir")
             })?;
-            let ckpt = load_base_checkpoint(base_path)?;
+            let ckpt = load_base_checkpoint(base_path, opts.base_closure_blake3.as_ref())?;
             let replayed_count = replay_sidecar_nld1_dir(&base_witness, Path::new(nld1_dir), &ckpt)?;
             if replayed_count != base_witness.exported_symbol_count() {
                 return Err(werr(
@@ -801,6 +825,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             return Ok(mint_v3_replayed_witness(V3ReplayedWitnessArgs {
                 auth_mode: base_witness.auth_mode(),
                 statement_bound: false,
+                code_bound: false,
                 independent_kernel_verified: false,
                 npkg_blake3: base_witness.npkg_blake3().to_owned(),
                 header_blake3: base_witness.header_blake3().to_owned(),

@@ -24,6 +24,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
 
 [dev-dependencies]
+noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }
 noble-pcc = { path = "../../crates/noble-pcc", default-features = false }
 noble-ssa-ast = { path = "../../crates/noble-ssa-ast" }
 

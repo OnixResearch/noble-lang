@@ -67,6 +67,8 @@ pub(crate) fn verify_v3_pinned_spec_policy(
 pub(crate) struct V3ReplayedWitnessArgs {
     pub(crate) auth_mode: &'static str,
     pub(crate) statement_bound: bool,
+    /// Every replayed theorem is bound to its symbol's exact bytes (audit C1/C2).
+    pub(crate) code_bound: bool,
     pub(crate) independent_kernel_verified: bool,
     pub(crate) npkg_blake3: String,
     pub(crate) header_blake3: String,
@@ -86,6 +88,7 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
     let V3ReplayedWitnessArgs {
         auth_mode,
         statement_bound,
+        code_bound,
         independent_kernel_verified,
         npkg_blake3,
         header_blake3,
@@ -101,18 +104,21 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
         target_isa,
     } = args;
     let n = symbols.len();
-    let status = if statement_bound {
-        crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS
-    } else {
-        crate::npkg_v3::NPKG_REPLAYED_UNBOUND_STATUS
+    // A statement match alone never makes a package `spec_verified`: the theorem must also be
+    // about the symbol's exact bytes under the consumer's definitions (audit C1/C2).
+    let spec_verified = statement_bound && code_bound;
+    let status = match (spec_verified, statement_bound) {
+        (true, _) => crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS,
+        (false, true) => crate::npkg_v3::NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+        (false, false) => crate::npkg_v3::NPKG_REPLAYED_UNBOUND_STATUS,
     };
     VerifiedNpkgWitness {
         schema: NPKG_WITNESS_SCHEMA,
         status,
         auth_mode,
         authenticated: true,
-        admitted: statement_bound,
-        verified: statement_bound,
+        admitted: spec_verified,
+        verified: spec_verified,
         live_replayed: true,
         independent_kernel_verified,
         unverified_text_bytes: 0,
@@ -130,7 +136,7 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
         exported_symbol_count: n,
         authenticated_symbol_count: n,
         replayed_symbol_count: n,
-        verified_symbol_count: if statement_bound { n } else { 0 },
+        verified_symbol_count: if spec_verified { n } else { 0 },
         symbols,
         execution_model: None,
         exec_fn: None,

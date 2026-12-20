@@ -2,7 +2,8 @@
 //! Exhaustive SQLite3 Compatibility & Differential Oracle E2E Suite for NobleSQLite.
 //!
 //! Runs the live `#![no_std]` `NoStdLeanKernel` CIC-replayed & SP 800-208 LMS-authenticated
-//! `noble-sqlite.npkg` v3 (`admitted = true`, `spec_verified = true`, `statement_bound = true`,
+//! `noble-sqlite.npkg` v3 (`statement_bound = true`; honestly `admitted = false` and
+//! `spec_verified = false` because the theorems are not bound to the bytes, audit C1/C2;
 //! mapping ONLY the single linked `sql_vdbe_root_exec` binary — ZERO Rust/C SQL or VDBE logic!)
 //! in lockstep against official `sqlite3`:
 //!
@@ -145,8 +146,8 @@ fn oracle_env() -> &'static LiveOracleEnv {
         )
         .expect("live #![no_std] NoStdLeanKernel CIC replay must admit noble-sqlite.npkg v3");
 
-        assert!(handle.admitted(), "npkg v3 handle must be admitted");
-        assert!(handle.spec_verified(), "npkg v3 handle must be spec_verified");
+        assert!(handle.statement_bound(), "npkg v3 handle must be statement-bound");
+        assert!(!handle.spec_verified(), "SQLite theorems are not bound to the symbols' bytes");
         assert!(
             handle.statement_bound(),
             "npkg v3 handle must be statement_bound"
@@ -373,7 +374,7 @@ fn execute_lockstep_pair(
             },
         )
         .expect("noble-sqlite.npkg v3 lockstep execution failed");
-    assert!(noble_out.spec_verified);
+    assert!(!noble_out.spec_verified);
     assert_eq!(noble_out.statements.len(), statements.len());
 
     let sqlite_lines = run_sqlite3_lockstep_batch(env, sqlite_db, &stmt_refs);

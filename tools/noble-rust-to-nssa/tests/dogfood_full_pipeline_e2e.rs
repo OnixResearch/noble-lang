@@ -45,7 +45,7 @@ use noble_verify_core::{
     checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
     OptionBNoStdExprAst,
 };
-use noble_witness_check::npkg_v3::{verify_npkg_v3_with_lms_bound, NPKG_SPEC_VERIFIED_STATUS};
+use noble_witness_check::npkg_v3::{verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS};
 use serde_json::{json, Value};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1818,9 +1818,12 @@ fn stage_c_real_npkg_v3_nostd_cic_replay_and_unpkg_refusal() {
         &expected_stmts,
     )
     .expect("verify_npkg_v3_with_lms_bound must admit noble_hygiene_scan");
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
-    assert!(witness.admitted());
-    assert!(witness.spec_verified());
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
     // Invariant #15 / P0-1 honesty: single-kernel in-process replay never sets independent_kernel_verified!

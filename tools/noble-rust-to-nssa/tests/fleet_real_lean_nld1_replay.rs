@@ -72,7 +72,7 @@ use noble_verify_core::pqc_lms::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 
 const ELF_TEXT_OFFSET: usize = 4096;
@@ -1459,14 +1459,17 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     .expect("verify_npkg_v3_with_lms_bound MUST replay and admit all 10 real Lean NLD1 proofs");
     let v3_replay_ms = t_v3.elapsed().as_secs_f64() * 1000.0;
 
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
-    assert!(witness.admitted());
-    assert!(witness.spec_verified());
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
     assert_eq!(witness.exported_symbol_count(), expected_dual_isa_entries);
     assert_eq!(witness.replayed_symbol_count(), expected_dual_isa_entries);
-    assert_eq!(witness.verified_symbol_count(), expected_dual_isa_entries);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     for sp in witness.symbol_proofs() {
         assert!(

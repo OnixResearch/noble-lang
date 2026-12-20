@@ -2,9 +2,12 @@
 //! Live Production `noble-eval-mcp` JSON-RPC 2.0 MCP Server (`tools/noble-execd`).
 //!
 //! Exposes 4 proof-carrying MCP tools directly over [`crate::agent_eval::AgentEvalRuntime`]:
-//! 1. `noble_eval_admit_run` — unconditional `#![no_std]` `NoStdLeanKernel` CIC replay +
-//!    consumer-pinned `expected_statements` + explicit SP 800-208 LMS/HSS/keyless-pin auth +
-//!    bounded auth-keyed LRU cache (`EvalCacheKey` with full `auth_blake3`) + hard `EvalCapGrant`.
+//! 1. `noble_eval_admit_digest` — unconditional `#![no_std]` `NoStdLeanKernel` CIC replay
+//!    against the SERVER-OWNED [`McpEvalPolicy`] (expected statements, code bindings and the
+//!    trusted SP 800-208 LMS/HSS publisher key; a caller supplies only the package, its
+//!    signature, the input and a capability grant) + bounded auth-keyed LRU cache + hard
+//!    `EvalCapGrant`. It returns a deterministic BLAKE3 digest of the verified code slice and
+//!    input (`code_executed: false`); it does not run the symbol (audit finding H2).
 //! 2. `noble_eval_inspect` — structural `.npkg` v3 header/ISA/symbols/NPTB/ELF W^X inspection
 //!    WITHOUT executing (`admitted: false`, `is_independent_kernel_verified: false`).
 //! 3. `noble_eval_stats` — bounded cache occupancy, hit/miss counters, active handle count,
@@ -38,11 +41,11 @@ use noble_pcc_core::tcb_parsers::strict_json_core::{
     parse_strict_u64_decimal, validate_strict_json_document, StrictJsonCoreError,
     STRICT_JSON_MAX_DEPTH,
 };
-use noble_verify_core::lean_kernel_nostd::BaseEnvCheckpoint;
+use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding};
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
     reject_legacy_v1_v2_container, verify_npkg_v3_structural_bytes, NpkgV3Auth,
-    ReleaseKeyCustodyProfile,
+    ReleaseKeyCustodyProfile, E_NPKG_V3_UNAUTHENTICATED,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::pqc_lms::{
@@ -51,7 +54,8 @@ use noble_verify_core::pqc_lms::{
 };
 
 use crate::agent_eval::{
-    compute_auth_blake3, AgentEvalRuntime, EvalCapGrant, EvalReceipt, DEFAULT_EVAL_CACHE_CAPACITY,
+    compute_auth_blake3, AgentEvalRuntime, EvalAdmissionPolicy, EvalCapGrant, EvalReceipt,
+    DEFAULT_EVAL_CACHE_CAPACITY,
     E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_INVALID_CONFIG, E_EVAL_ISA_FORBIDDEN, E_EVAL_LMS_INVALID,
     E_EVAL_PAYLOAD_TAMPERED, E_EVAL_UNBOUND_STATEMENT, E_EVAL_WX_VIOLATION,
     MAX_EVAL_CACHE_CAPACITY,
@@ -90,6 +94,109 @@ pub const E_MCP_INVALID_JSONRPC: &str = "E_MCP_INVALID_JSONRPC";
 pub const E_MCP_UNKNOWN_METHOD: &str = "E_MCP_UNKNOWN_METHOD";
 pub const E_MCP_UNKNOWN_TOOL: &str = "E_MCP_UNKNOWN_TOOL";
 pub const E_MCP_INVALID_PARAMS: &str = "E_MCP_INVALID_PARAMS";
+/// A tool call tried to supply part of the admission policy (statements, code bindings or the
+/// trusted key), which only the server operator configures (audit finding H2).
+pub const E_MCP_POLICY_FROM_CALLER_FORBIDDEN: &str = "E_MCP_POLICY_FROM_CALLER_FORBIDDEN";
+/// Maximum size of the operator's `--policy-json` file (`16 MiB`).
+pub const MAX_MCP_POLICY_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Trusted publisher key the server admits packages from; set by the operator, never by a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpTrustedPublisher {
+    Lms(CoreLmsPk),
+    Hss(CoreHssPk),
+}
+
+/// Server-owned admission policy (audit finding H2). Expected statements, code bindings and the
+/// trusted publisher all come from operator configuration; tool arguments can neither supply
+/// nor widen any of them.
+#[derive(Clone, Debug)]
+pub struct McpEvalPolicy {
+    pub expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    pub trusted_publisher: McpTrustedPublisher,
+}
+
+impl McpEvalPolicy {
+    fn admission(&self) -> EvalAdmissionPolicy<'_> {
+        EvalAdmissionPolicy {
+            expected_statements: &self.expected_statements,
+            symbol_bindings: &self.symbol_bindings,
+        }
+    }
+
+    /// Parse the operator policy file:
+    /// `{"expected_statements": [{"isa","symbol","ast"}...],
+    ///   "symbol_bindings": [{"isa","symbol","code_def","code_layout","meaning_closure_blake3"}...],
+    ///   "trusted_publisher": {"lms_pubkey_hex": "..."} | {"hss_pubkey_hex": "..."}}`.
+    /// Every statement key must have a binding and vice versa.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, crate::error::Failure> {
+        validate_strict_json_document(raw, STRICT_JSON_MAX_DEPTH).map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("policy JSON failed Verus strict_json_core validation: {e:?}"),
+            )
+        })?;
+        let val: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
+            crate::error::Failure::new(E_EVAL_INVALID_CONFIG, format!("policy JSON: {e}"))
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            crate::error::Failure::new(E_EVAL_INVALID_CONFIG, "policy JSON must be an object")
+        })?;
+        const POLICY_KEYS: [&str; 3] = ["expected_statements", "symbol_bindings", "trusted_publisher"];
+        if obj.len() != POLICY_KEYS.len() || POLICY_KEYS.iter().any(|k| !obj.contains_key(*k)) {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "policy JSON must hold exactly `expected_statements`, `symbol_bindings` and `trusted_publisher`",
+            ));
+        }
+        let expected_statements = parse_expected_statements_json(
+            obj.get("expected_statements").unwrap_or(&serde_json::Value::Null),
+        )?;
+        let symbol_bindings = parse_symbol_bindings_json(
+            obj.get("symbol_bindings").unwrap_or(&serde_json::Value::Null),
+        )?;
+        if expected_statements.keys().ne(symbol_bindings.keys()) {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "policy `expected_statements` and `symbol_bindings` must cover exactly the same (isa, symbol) keys",
+            ));
+        }
+        let publisher = obj
+            .get("trusted_publisher")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                crate::error::Failure::new(
+                    E_EVAL_INVALID_CONFIG,
+                    "policy `trusted_publisher` must be an object",
+                )
+            })?;
+        let trusted_publisher = match (publisher.get("lms_pubkey_hex"), publisher.get("hss_pubkey_hex")) {
+            (Some(serde_json::Value::String(hex)), None) if publisher.len() == 1 => {
+                McpTrustedPublisher::Lms(CoreLmsPk::from_hex(hex).map_err(|e| {
+                    crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}"))
+                })?)
+            }
+            (None, Some(serde_json::Value::String(hex))) if publisher.len() == 1 => {
+                let bytes = decode_hex_strict(hex, "trusted_publisher.hss_pubkey_hex")?;
+                McpTrustedPublisher::Hss(CoreHssPk::from_bytes(&bytes).map_err(|e| {
+                    crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}"))
+                })?)
+            }
+            _ => {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_INVALID_CONFIG,
+                    "policy `trusted_publisher` must hold exactly one of `lms_pubkey_hex` or `hss_pubkey_hex`",
+                ))
+            }
+        };
+        Ok(Self {
+            expected_statements,
+            symbol_bindings,
+            trusted_publisher,
+        })
+    }
+}
 
 /// Closed stdio framing enum supporting BOTH newline-delimited JSON-RPC AND `Content-Length:` LSP framing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +240,7 @@ pub enum McpEvalTool {
 impl McpEvalTool {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "noble_eval_admit_run" => Some(Self::AdmitRun),
+            "noble_eval_admit_digest" => Some(Self::AdmitRun),
             "noble_eval_inspect" => Some(Self::Inspect),
             "noble_eval_stats" => Some(Self::Stats),
             "noble_eval_revoke" => Some(Self::Revoke),
@@ -143,7 +250,7 @@ impl McpEvalTool {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::AdmitRun => "noble_eval_admit_run",
+            Self::AdmitRun => "noble_eval_admit_digest",
             Self::Inspect => "noble_eval_inspect",
             Self::Stats => "noble_eval_stats",
             Self::Revoke => "noble_eval_revoke",
@@ -169,11 +276,6 @@ pub enum McpFrameReadError {
 
 /// Owned, parsed authentication policy for `noble_eval_admit_run` (NEVER defaults to dev keys).
 enum ParsedAuthPolicy {
-    ProofReplayWithOptionalPins {
-        expected_spec_id: Option<[u8; 32]>,
-        expected_exec_text_blake3: Option<[u8; 32]>,
-        expected_artifact_blake3: Option<[u8; 32]>,
-    },
     PinnedLms {
         pubkey: CoreLmsPk,
         signature: CoreLmsSig,
@@ -191,15 +293,6 @@ enum ParsedAuthPolicy {
 impl ParsedAuthPolicy {
     fn as_v3_auth(&self) -> NpkgV3Auth<'_> {
         match self {
-            Self::ProofReplayWithOptionalPins {
-                expected_spec_id,
-                expected_exec_text_blake3,
-                expected_artifact_blake3,
-            } => NpkgV3Auth::ProofReplayWithOptionalPins {
-                expected_spec_id: *expected_spec_id,
-                expected_exec_text_blake3: *expected_exec_text_blake3,
-                expected_artifact_blake3: *expected_artifact_blake3,
-            },
             Self::PinnedLms { pubkey, signature } => NpkgV3Auth::PinnedLmsSignatureV3 {
                 pubkey,
                 signature,
@@ -237,7 +330,7 @@ pub struct McpEvalStatsReport {
     pub base_closure_blake3: String,
 }
 
-/// Structured admission & execution receipt returned by `noble_eval_admit_run`.
+/// Structured admission & digest receipt returned by `noble_eval_admit_digest`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct McpAdmitRunReport {
     pub npkg_blake3: String,
@@ -258,6 +351,8 @@ pub struct McpAdmitRunReport {
     pub eval_steps_used: u64,
     pub output_hex: String,
     pub output_bytes: usize,
+    /// Always `false` here: the output is a digest, the symbol is never run (audit H2).
+    pub code_executed: bool,
     pub admitted: bool,
     pub is_independent_kernel_verified: bool,
     pub independent_kernel_verified: bool,
@@ -356,7 +451,7 @@ impl BoundedRuntimePool {
         npkg_blake3: [u8; 32],
         npkg_bytes: &[u8],
         checkpoint: &BaseEnvCheckpoint,
-        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        policy: EvalAdmissionPolicy<'_>,
         auth: &NpkgV3Auth<'_>,
         symbol: &str,
         input: &[u8],
@@ -366,7 +461,7 @@ impl BoundedRuntimePool {
             let receipt = existing_rt.eval(
                 npkg_bytes,
                 checkpoint,
-                expected_statements,
+                policy,
                 auth,
                 symbol,
                 input,
@@ -382,7 +477,7 @@ impl BoundedRuntimePool {
         let receipt = fresh_rt.eval(
             npkg_bytes,
             checkpoint,
-            expected_statements,
+            policy,
             auth,
             symbol,
             input,
@@ -416,6 +511,7 @@ impl BoundedRuntimePool {
 /// Live Production `noble-eval-mcp` JSON-RPC 2.0 MCP Server.
 pub struct McpEvalServer {
     checkpoint: BaseEnvCheckpoint,
+    policy: McpEvalPolicy,
     pool: BoundedRuntimePool,
     initialized: bool,
     cold_admissions: u64,
@@ -425,9 +521,10 @@ pub struct McpEvalServer {
 }
 
 impl McpEvalServer {
-    pub fn new(checkpoint: BaseEnvCheckpoint) -> Self {
+    pub fn new(checkpoint: BaseEnvCheckpoint, policy: McpEvalPolicy) -> Self {
         Self {
             checkpoint,
+            policy,
             pool: BoundedRuntimePool {
                 capacity: DEFAULT_EVAL_CACHE_CAPACITY,
                 entries: BTreeMap::new(),
@@ -443,10 +540,12 @@ impl McpEvalServer {
 
     pub fn with_capacity(
         checkpoint: BaseEnvCheckpoint,
+        policy: McpEvalPolicy,
         cache_capacity: usize,
     ) -> Result<Self, crate::error::Failure> {
         Ok(Self {
             checkpoint,
+            policy,
             pool: BoundedRuntimePool::new(cache_capacity)?,
             initialized: false,
             cold_admissions: 0,
@@ -769,21 +868,29 @@ impl McpEvalServer {
         args: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<serde_json::Value, (i64, crate::error::Failure)> {
         for key in args.keys() {
+            if matches!(
+                key.as_str(),
+                "expected_statements" | "symbol_bindings" | "trusted_publisher"
+            ) {
+                return Err((
+                    JSONRPC_ADMISSION_DENIED,
+                    crate::error::Failure::new(
+                        E_MCP_POLICY_FROM_CALLER_FORBIDDEN,
+                        format!(
+                            "`{key}` is server-owned admission policy; tool callers cannot supply it"
+                        ),
+                    ),
+                ));
+            }
             if !matches!(
                 key.as_str(),
-                "npkg_hex"
-                    | "symbol"
-                    | "expected_statements"
-                    | "auth"
-                    | "cap_grant"
-                    | "input_hex"
-                    | "input_utf8"
+                "npkg_hex" | "symbol" | "auth" | "cap_grant" | "input_hex" | "input_utf8"
             ) {
                 return Err((
                     JSONRPC_INVALID_PARAMS,
                     crate::error::Failure::new(
                         E_MCP_INVALID_PARAMS,
-                        format!("unexpected `noble_eval_admit_run` argument `{key}`"),
+                        format!("unexpected `noble_eval_admit_digest` argument `{key}`"),
                     ),
                 ));
             }
@@ -818,28 +925,16 @@ impl McpEvalServer {
                 )
             })?;
 
-        let expected_stmts_val = args.get("expected_statements").ok_or_else(|| {
-            (
-                JSONRPC_ADMISSION_DENIED,
-                crate::error::Failure::new(
-                    E_EVAL_UNBOUND_STATEMENT,
-                    "`expected_statements` is required; unbound NLD1 replay is forbidden",
-                ),
-            )
-        })?;
-        let expected_statements = parse_expected_statements_json(expected_stmts_val)
-            .map_err(|e| (JSONRPC_ADMISSION_DENIED, e))?;
-
         let auth_val = args.get("auth").ok_or_else(|| {
             (
                 JSONRPC_ADMISSION_DENIED,
                 crate::error::Failure::new(
                     E_EVAL_LMS_INVALID,
-                    "`auth` explicit policy is required (never defaults to dev keys)",
+                    "`auth` with the publisher signature is required",
                 ),
             )
         })?;
-        let parsed_auth = parse_auth_policy_json(auth_val)
+        let parsed_auth = parse_auth_policy_json(auth_val, &self.policy.trusted_publisher)
             .map_err(|e| (JSONRPC_ADMISSION_DENIED, e))?;
 
         let cap_grant_val = args.get("cap_grant").ok_or_else(|| {
@@ -872,7 +967,7 @@ impl McpEvalServer {
                 npkg_blake3,
                 &npkg_bytes,
                 &self.checkpoint,
-                &expected_statements,
+                self.policy.admission(),
                 &v3_auth,
                 symbol,
                 &input_bytes,
@@ -903,6 +998,7 @@ impl McpEvalServer {
             eval_steps_used,
             output_hex,
             output_bytes,
+            code_executed,
             admitted,
             independent_kernel_verified,
         } = receipt;
@@ -926,6 +1022,7 @@ impl McpEvalServer {
             eval_steps_used,
             output_hex,
             output_bytes,
+            code_executed,
             admitted,
             is_independent_kernel_verified: independent_kernel_verified,
             independent_kernel_verified,
@@ -1186,15 +1283,14 @@ fn build_tools_list_result() -> serde_json::Value {
         "tools": [
             {
                 "name": McpEvalTool::AdmitRun.as_str(),
-                "description": "Admit and execute a proof-carrying .npkg v3 bundle via unconditional NoStdLeanKernel CIC replay, consumer-pinned expected_statements, explicit auth policy, and hard EvalCapGrant.",
+                "description": "Admit a proof-carrying .npkg v3 bundle via unconditional NoStdLeanKernel CIC replay against the server-owned statements, code bindings and trusted publisher key, then return a BLAKE3 digest of the verified symbol code and input. The symbol is never executed (code_executed: false).",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["npkg_hex", "symbol", "expected_statements", "auth", "cap_grant"],
+                    "required": ["npkg_hex", "symbol", "auth", "cap_grant"],
                     "additionalProperties": false,
                     "properties": {
                         "npkg_hex": { "type": "string" },
                         "symbol": { "type": "string" },
-                        "expected_statements": { "type": "array" },
                         "auth": { "type": "object" },
                         "cap_grant": { "type": "object" },
                         "input_hex": { "type": "string" },
@@ -1354,148 +1450,149 @@ fn parse_cap_grant_json(val: &serde_json::Value) -> Result<EvalCapGrant, crate::
     Ok(grant)
 }
 
-fn parse_auth_policy_json(val: &serde_json::Value) -> Result<ParsedAuthPolicy, crate::error::Failure> {
+/// Parse the caller's `auth` object: `{"mode": "lms" | "embedded_lms" | "hss", "signature_hex"}`.
+/// The public key always comes from the server's [`McpTrustedPublisher`]; keyless mode cannot
+/// authenticate caller-submitted code and is refused (audit findings H1/H2).
+fn parse_auth_policy_json(
+    val: &serde_json::Value,
+    publisher: &McpTrustedPublisher,
+) -> Result<ParsedAuthPolicy, crate::error::Failure> {
     let obj = val.as_object().ok_or_else(|| {
         crate::error::Failure::new(E_EVAL_LMS_INVALID, "`auth` must be a JSON object")
     })?;
+    if obj.contains_key("pubkey_hex") {
+        return Err(crate::error::Failure::new(
+            E_MCP_POLICY_FROM_CALLER_FORBIDDEN,
+            "`auth.pubkey_hex` is server-owned (trusted_publisher); callers send only the signature",
+        ));
+    }
     let mode = obj
         .get("mode")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
             crate::error::Failure::new(
                 E_EVAL_LMS_INVALID,
-                "`auth.mode` string is required (`proof_replay_pins`, `lms`, `embedded_lms`, or `hss`)",
+                "`auth.mode` string is required (`lms`, `embedded_lms`, or `hss`)",
             )
         })?;
-    match mode {
-        "proof_replay_pins" => {
-            for key in obj.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "mode"
-                        | "expected_spec_id_hex"
-                        | "expected_exec_text_blake3_hex"
-                        | "expected_artifact_blake3_hex"
-                ) {
-                    return Err(crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        format!("unexpected key `{key}` for auth mode `proof_replay_pins`"),
-                    ));
-                }
-            }
-            let expected_spec_id =
-                parse_optional_hex32(obj.get("expected_spec_id_hex"), "expected_spec_id_hex")?;
-            let expected_exec_text_blake3 = parse_optional_hex32(
-                obj.get("expected_exec_text_blake3_hex"),
-                "expected_exec_text_blake3_hex",
-            )?;
-            let expected_artifact_blake3 = parse_optional_hex32(
-                obj.get("expected_artifact_blake3_hex"),
-                "expected_artifact_blake3_hex",
-            )?;
-            Ok(ParsedAuthPolicy::ProofReplayWithOptionalPins {
-                expected_spec_id,
-                expected_exec_text_blake3,
-                expected_artifact_blake3,
-            })
+    if mode == "proof_replay_pins" {
+        return Err(crate::error::Failure::new(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "keyless `proof_replay_pins` cannot authenticate caller-submitted code; sign the package with the server's trusted publisher key",
+        ));
+    }
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "mode" | "signature_hex") {
+            return Err(crate::error::Failure::new(
+                E_EVAL_LMS_INVALID,
+                format!("unexpected key `{key}` in `auth`"),
+            ));
         }
-        "lms" | "embedded_lms" => {
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "mode" | "pubkey_hex" | "signature_hex") {
-                    return Err(crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        format!("unexpected key `{key}` for auth mode `{mode}`"),
-                    ));
-                }
-            }
-            let pk_hex = obj
-                .get("pubkey_hex")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        "`auth.pubkey_hex` is required for LMS auth",
-                    )
-                })?;
-            let sig_hex = obj
-                .get("signature_hex")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        "`auth.signature_hex` is required for LMS auth",
-                    )
-                })?;
-            let pubkey = CoreLmsPk::from_hex(pk_hex)
-                .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}")))?;
+    }
+    let sig_hex = obj
+        .get("signature_hex")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            crate::error::Failure::new(E_EVAL_LMS_INVALID, "`auth.signature_hex` is required")
+        })?;
+    match (mode, publisher) {
+        ("lms" | "embedded_lms", McpTrustedPublisher::Lms(pubkey)) => {
             let signature = CoreLmsSig::from_hex(sig_hex)
                 .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}")))?;
+            let pubkey = pubkey.clone();
             if mode == "lms" {
                 Ok(ParsedAuthPolicy::PinnedLms { pubkey, signature })
             } else {
                 Ok(ParsedAuthPolicy::PinnedEmbeddedLms { pubkey, signature })
             }
         }
-        "hss" => {
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "mode" | "pubkey_hex" | "signature_hex") {
-                    return Err(crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        format!("unexpected key `{key}` for auth mode `hss`"),
-                    ));
-                }
-            }
-            let pk_hex = obj
-                .get("pubkey_hex")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        "`auth.pubkey_hex` is required for HSS auth",
-                    )
-                })?;
-            let sig_hex = obj
-                .get("signature_hex")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    crate::error::Failure::new(
-                        E_EVAL_LMS_INVALID,
-                        "`auth.signature_hex` is required for HSS auth",
-                    )
-                })?;
-            let pk_bytes = decode_hex_strict(pk_hex, "auth.pubkey_hex")
-                .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, e.message()))?;
+        ("hss", McpTrustedPublisher::Hss(pubkey)) => {
             let sig_bytes = decode_hex_strict(sig_hex, "auth.signature_hex")
                 .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, e.message()))?;
-            let pubkey = CoreHssPk::from_bytes(&pk_bytes)
-                .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}")))?;
             let signature = CoreHssSig::from_bytes(&sig_bytes)
                 .map_err(|e| crate::error::Failure::new(E_EVAL_LMS_INVALID, format!("{e}")))?;
-            Ok(ParsedAuthPolicy::PinnedHss { pubkey, signature })
+            Ok(ParsedAuthPolicy::PinnedHss {
+                pubkey: pubkey.clone(),
+                signature,
+            })
         }
-        other => Err(crate::error::Failure::new(
+        (other, _) => Err(crate::error::Failure::new(
             E_EVAL_LMS_INVALID,
-            format!("unsupported `auth.mode` `{other}`"),
+            format!("`auth.mode` `{other}` does not match the server's trusted publisher key type"),
         )),
     }
 }
 
-fn parse_optional_hex32(
-    val: Option<&serde_json::Value>,
-    label: &str,
-) -> Result<Option<[u8; 32]>, crate::error::Failure> {
-    match val {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => {
-            let s = v.as_str().ok_or_else(|| {
-                crate::error::Failure::new(
-                    E_EVAL_LMS_INVALID,
-                    format!("`{label}` must be a 64-char lowercase hex string or null"),
-                )
-            })?;
-            Ok(Some(decode_hex32_lowercase(s, label)?))
+/// Parse operator `symbol_bindings`:
+/// `[{"isa","symbol","code_def","code_layout":"flat_u8"|"chunked_list_u8","meaning_closure_blake3"}]`.
+fn parse_symbol_bindings_json(
+    val: &serde_json::Value,
+) -> Result<BTreeMap<(String, String), DeltaCodeBinding>, crate::error::Failure> {
+    let items = val.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_MCP_EXPECTED_STATEMENTS).ok_or_else(|| {
+        crate::error::Failure::new(
+            E_EVAL_UNBOUND_STATEMENT,
+            format!("`symbol_bindings` must be an array of 1..={MAX_MCP_EXPECTED_STATEMENTS} entries"),
+        )
+    })?;
+    let mut map = BTreeMap::new();
+    for item in items {
+        let obj = item.as_object().ok_or_else(|| {
+            crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                "each `symbol_bindings` entry must be a JSON object",
+            )
+        })?;
+        ensure_exact_keys(
+            obj,
+            "symbol_binding",
+            &["isa", "symbol", "code_def", "code_layout", "meaning_closure_blake3"],
+        )?;
+        let field = |name: &str| {
+            obj.get(name)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    crate::error::Failure::new(
+                        E_EVAL_UNBOUND_STATEMENT,
+                        format!("symbol binding missing non-empty string `{name}`"),
+                    )
+                })
+        };
+        let isa_raw = field("isa")?;
+        let isa = NpkgCoreIsaProfile::parse_strict(isa_raw).ok_or_else(|| {
+            crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                format!("invalid ISA `{isa_raw}` in symbol_bindings"),
+            )
+        })?;
+        let symbol = field("symbol")?;
+        let code_layout = match field("code_layout")? {
+            "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
+            "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
+            other => {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_UNBOUND_STATEMENT,
+                    format!("unknown code_layout `{other}` (expected `flat_u8` or `chunked_list_u8`)"),
+                ))
+            }
+        };
+        let binding = DeltaCodeBinding {
+            code_def: field("code_def")?.to_string(),
+            code_layout,
+            meaning_closure_blake3: decode_hex32_lowercase(
+                field("meaning_closure_blake3")?,
+                "meaning_closure_blake3",
+            )?,
+        };
+        let key = (isa.as_str().to_string(), symbol.to_string());
+        if map.insert(key, binding).is_some() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                format!("duplicate symbol_bindings entry for (`{}`, `{symbol}`)", isa.as_str()),
+            ));
         }
     }
+    Ok(map)
 }
 
 fn parse_expected_statements_json(
@@ -1756,6 +1853,49 @@ pub fn parse_expr_ast_json(
             E_EVAL_UNBOUND_STATEMENT,
             format!("unsupported expected statement AST kind `{other}`"),
         )),
+    }
+}
+
+/// Render an [`OptionBNoStdExprAst`] in the JSON form [`parse_expr_ast_json`] accepts, so an
+/// operator can write `--policy-json` statements from a trusted statement builder.
+pub fn expr_ast_to_json(ast: &OptionBNoStdExprAst) -> serde_json::Value {
+    match ast {
+        OptionBNoStdExprAst::BVar(idx) => serde_json::json!({ "kind": "bvar", "idx": idx }),
+        OptionBNoStdExprAst::Sort(level) => serde_json::json!({ "kind": "sort", "level": level }),
+        OptionBNoStdExprAst::Const(name) => serde_json::json!({ "kind": "const", "name": name }),
+        OptionBNoStdExprAst::App(f, a) => serde_json::json!({
+            "kind": "app",
+            "fn": expr_ast_to_json(f),
+            "arg": expr_ast_to_json(a),
+        }),
+        OptionBNoStdExprAst::Lam { ty, body } => serde_json::json!({
+            "kind": "lam",
+            "ty": expr_ast_to_json(ty),
+            "body": expr_ast_to_json(body),
+        }),
+        OptionBNoStdExprAst::ForallE { ty, body } => serde_json::json!({
+            "kind": "forall",
+            "ty": expr_ast_to_json(ty),
+            "body": expr_ast_to_json(body),
+        }),
+        OptionBNoStdExprAst::LetE { ty, val, body } => serde_json::json!({
+            "kind": "let",
+            "ty": expr_ast_to_json(ty),
+            "val": expr_ast_to_json(val),
+            "body": expr_ast_to_json(body),
+        }),
+        OptionBNoStdExprAst::Proj {
+            type_name,
+            idx,
+            struct_expr,
+        } => serde_json::json!({
+            "kind": "proj",
+            "type_name": type_name,
+            "idx": idx,
+            "struct_expr": expr_ast_to_json(struct_expr),
+        }),
+        OptionBNoStdExprAst::NatVal(value) => serde_json::json!({ "kind": "nat", "value": value }),
+        OptionBNoStdExprAst::StrVal(value) => serde_json::json!({ "kind": "str", "value": value }),
     }
 }
 
@@ -2215,8 +2355,9 @@ pub fn write_mcp_frame<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
     use std::io::Cursor;
+
+    use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, SABOTAGED_X86_CODE, X86_ROOT};
 
     use noble_pcc::pqc_lms::{
         shake256_32, LmsPublicKey as PccLmsPk, LmsSignature as PccLmsSig, LMOTS_P,
@@ -2229,9 +2370,10 @@ mod tests {
         checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
     };
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol, E_NPKG_V3_CODE_BINDING_MISMATCH,
+        E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
     };
-    use noble_verify_core::{encode_delta_from_text_export, encode_hex};
+    use noble_verify_core::encode_hex;
 
     const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
     const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -2401,87 +2543,68 @@ mod tests {
         encode_hex(&raw)
     }
 
+    const MCP_ISA: &str = "x86_64-avx2";
+    const MCP_SYMBOL: &str = "ai_eval_kernel";
+
+    /// Real Lean 4.35 code-bound packages (from `noble-code-bind-fixture`) plus attack variants.
     struct McpFixture {
-        base_ndjson: String,
-        checkpoint: BaseEnvCheckpoint,
+        code: &'static CodeBindFixture,
         npkg_clean: Vec<u8>,
         npkg_wx: Vec<u8>,
-        prod_pk_hex: String,
+        npkg_swapped: Vec<u8>,
+        npkg_sabotaged: Vec<u8>,
+        prod_pk: CoreLmsPk,
+        dev_pk: CoreLmsPk,
         prod_sig_hex: String,
-        dev_pk_hex: String,
+        swapped_sig_hex: String,
+        sabotaged_sig_hex: String,
         dev_sig_hex: String,
-        expected_stmt_json: serde_json::Value,
+    }
+
+    fn mcp_build_pkg(salt: u8, code: &[u8], nld1: &[u8]) -> Vec<u8> {
+        let mut exec_text = code.to_vec();
+        exec_text.resize(code.len().max(32), 0x90u8);
+        let payload = build_minimal_elf_carrier(false);
+        let syms = [NpkgV3BuildSymbol {
+            name: MCP_SYMBOL,
+            exec_offset: 0,
+            size_bytes: u32::try_from(code.len()).expect("symbol size fits u32"),
+            stack_bound_bytes: 0,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [salt; 32],
+            target_root: X86_ROOT,
+            nld1_bytes: nld1,
+        }];
+        build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [salt; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: &payload,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build v3 npkg")
+    }
+
+    fn mcp_sign_hex(signer: &TestSigner, q: u32, salt: u8, npkg: &[u8]) -> String {
+        let msg = verify_npkg_v3_structural_bytes(npkg)
+            .expect("structural verify")
+            .canonical_lms_signing_message_v3();
+        encode_hex(&signer.sign_core(q, [salt; 32], &msg).to_bytes())
     }
 
     fn build_mcp_fixture() -> McpFixture {
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        )
-        .to_string();
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full_ndjson = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"McpEvalThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(
-            &full_ndjson,
-            &base_decls,
-            checkpoint.closure_blake3(),
-        )
-        .expect("nld1");
+        let code = CodeBindFixture::get();
+        let honest = x86_nop_padded(16);
+        let honest_nld1 = &code.proof_for(&honest).nld1;
+        let npkg_clean = mcp_build_pkg(0x42, &honest, honest_nld1);
 
-        let build_pkg = |wx: bool, salt: u8| -> Vec<u8> {
-            let mut exec_text = [0x90u8; 32];
-            exec_text[..16].fill(0xc3u8);
-            exec_text[0] = salt;
-            let payload = build_minimal_elf_carrier(wx);
-            let syms = [NpkgV3BuildSymbol {
-                name: "ai_eval_kernel",
-                exec_offset: 0,
-                size_bytes: 16,
-                stack_bound_bytes: 0,
-                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
-                spec_id: [salt; 32],
-                target_root: "McpEvalThm",
-                nld1_bytes: &nld1,
-            }];
-            build_npkg_v3_bytes(&NpkgV3BuildInputs {
-                layout: NpkgFatLayoutMode::SingleIsa,
-                elf_kind: NpkgElfKind::Dyn,
-                spec_id: [salt; 32],
-                contract_id: [0x22; 32],
-                abi_id: [0x33; 32],
-                metadata_bytes: b"{}",
-                exec_text_bytes: &exec_text,
-                payload_bytes: &payload,
-                witness_bytes: &[],
-                approval_bytes: &[],
-                symbols: &syms,
-            })
-            .expect("build v3 npkg")
-        };
-
-        let npkg_clean = build_pkg(false, 0x42);
-        let mut npkg_wx = build_pkg(false, 0x43);
+        let mut npkg_wx = mcp_build_pkg(0x43, &honest, honest_nld1);
         let pay_off = usize::try_from(u64::from_le_bytes(
             npkg_wx[176..184].try_into().expect("pay_off"),
         ))
@@ -2499,50 +2622,138 @@ mod tests {
         let new_hdr_b3 = *blake3::hash(&npkg_wx[0..480]).as_bytes();
         npkg_wx[480..512].copy_from_slice(&new_hdr_b3);
 
-        let clean_msg = verify_npkg_v3_structural_bytes(&npkg_clean)
-            .expect("structural clean")
-            .canonical_lms_signing_message_v3();
+        // Signed package whose bytes are not the bytes its proof is about.
+        let mut swapped = honest.clone();
+        swapped[0] = 0xcc;
+        let npkg_swapped = mcp_build_pkg(0x44, &swapped, honest_nld1);
+        // Signed package proved against redefined semantics (`int3; ret` "returns 0").
+        let npkg_sabotaged = mcp_build_pkg(0x45, &SABOTAGED_X86_CODE, &code.sabotaged_nld1);
+
         let prod_signer = TestSigner::from_seed([0x77; 16], [0x88; 32]);
-        let prod_pk = prod_signer.public_key_core();
-        let prod_sig = prod_signer.sign_core(0, [0x42; 32], &clean_msg);
-
         let dev_signer = TestSigner::dev_ci_default();
-        let dev_pk = dev_signer.public_key_core();
-        let dev_sig = dev_signer.sign_core(0, [0x42; 32], &clean_msg);
-
-        let expected_stmt_json = serde_json::json!([
-            {
-                "isa": "x86_64-avx2",
-                "symbol": "ai_eval_kernel",
-                "ast": {
-                    "kind": "forall",
-                    "ty": { "kind": "sort", "level": 0 },
-                    "body": {
-                        "kind": "forall",
-                        "ty": { "kind": "bvar", "idx": 0 },
-                        "body": { "kind": "bvar", "idx": 1 }
-                    }
-                }
-            }
-        ]);
-
         McpFixture {
-            base_ndjson,
-            checkpoint,
+            code,
+            prod_sig_hex: mcp_sign_hex(&prod_signer, 0, 0x42, &npkg_clean),
+            swapped_sig_hex: mcp_sign_hex(&prod_signer, 1, 0x44, &npkg_swapped),
+            sabotaged_sig_hex: mcp_sign_hex(&prod_signer, 2, 0x45, &npkg_sabotaged),
+            dev_sig_hex: mcp_sign_hex(&dev_signer, 0, 0x42, &npkg_clean),
+            prod_pk: prod_signer.public_key_core(),
+            dev_pk: dev_signer.public_key_core(),
             npkg_clean,
             npkg_wx,
-            prod_pk_hex: encode_hex(&prod_pk.to_bytes()),
-            prod_sig_hex: encode_hex(&prod_sig.to_bytes()),
-            dev_pk_hex: encode_hex(&dev_pk.to_bytes()),
-            dev_sig_hex: encode_hex(&dev_sig.to_bytes()),
-            expected_stmt_json,
+            npkg_swapped,
+            npkg_sabotaged,
         }
+    }
+
+    fn mcp_checkpoint(fx: &McpFixture) -> BaseEnvCheckpoint {
+        checkpoint_base_env(
+            fx.code.base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint real Lean base")
+    }
+
+    fn mcp_policy_json(fx: &McpFixture, publisher_pk: &CoreLmsPk) -> serde_json::Value {
+        let binding = fx.code.x86_binding();
+        serde_json::json!({
+            "expected_statements": [{
+                "isa": MCP_ISA,
+                "symbol": MCP_SYMBOL,
+                "ast": expr_ast_to_json(&CodeBindFixture::x86_statement()),
+            }],
+            "symbol_bindings": [{
+                "isa": MCP_ISA,
+                "symbol": MCP_SYMBOL,
+                "code_def": binding.code_def,
+                "code_layout": "flat_u8",
+                "meaning_closure_blake3": encode_hex(&binding.meaning_closure_blake3),
+            }],
+            "trusted_publisher": { "lms_pubkey_hex": encode_hex(&publisher_pk.to_bytes()) },
+        })
+    }
+
+    fn mcp_server(fx: &McpFixture, publisher_pk: &CoreLmsPk) -> McpEvalServer {
+        let raw = serde_json::to_vec(&mcp_policy_json(fx, publisher_pk)).expect("policy json");
+        let policy = McpEvalPolicy::from_json_bytes(&raw).expect("operator policy parses");
+        McpEvalServer::with_capacity(mcp_checkpoint(fx), policy, 8).expect("server")
+    }
+
+    fn admit_req(id: u64, npkg: &[u8], auth: serde_json::Value, input_utf8: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "noble_eval_admit_digest",
+                "arguments": {
+                    "npkg_hex": encode_hex(npkg),
+                    "symbol": MCP_SYMBOL,
+                    "auth": auth,
+                    "cap_grant": {
+                        "max_input_bytes": 1024,
+                        "max_output_bytes": 256,
+                        "max_steps": 2_000_000,
+                        "allowed_isa": [MCP_ISA]
+                    },
+                    "input_utf8": input_utf8
+                }
+            }
+        }))
+        .expect("request json")
+    }
+
+    fn call(server: &mut McpEvalServer, raw: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(&server.handle_raw_frame(raw)).expect("JSON-RPC response")
+    }
+
+    fn lms_auth(sig_hex: &str) -> serde_json::Value {
+        serde_json::json!({ "mode": "lms", "signature_hex": sig_hex })
+    }
+
+    #[test]
+    fn mcp_eval_policy_json_is_strict_and_round_trips_statements() {
+        let fx = build_mcp_fixture();
+        let stmt = CodeBindFixture::x86_statement();
+        assert_eq!(
+            parse_expr_ast_json(&expr_ast_to_json(&stmt), 0).expect("round trip"),
+            stmt
+        );
+        let good = mcp_policy_json(&fx, &fx.prod_pk);
+        let policy = McpEvalPolicy::from_json_bytes(&serde_json::to_vec(&good).expect("vec"))
+            .expect("policy");
+        assert_eq!(policy.trusted_publisher, McpTrustedPublisher::Lms(fx.prod_pk.clone()));
+        let key = (MCP_ISA.to_string(), MCP_SYMBOL.to_string());
+        assert_eq!(policy.expected_statements.get(&key), Some(&stmt));
+        assert_eq!(policy.symbol_bindings.get(&key), Some(&fx.code.x86_binding()));
+
+        let reject = |v: serde_json::Value| {
+            McpEvalPolicy::from_json_bytes(&serde_json::to_vec(&v).expect("vec"))
+                .expect_err("malformed policy must be refused")
+        };
+        let mut no_bindings = good.clone();
+        no_bindings["symbol_bindings"] = serde_json::json!([]);
+        assert_eq!(reject(no_bindings).code(), E_EVAL_UNBOUND_STATEMENT);
+        let mut other_key = good.clone();
+        other_key["symbol_bindings"][0]["symbol"] = serde_json::json!("other_symbol");
+        assert_eq!(reject(other_key).code(), E_EVAL_INVALID_CONFIG);
+        let mut two_keys = good.clone();
+        two_keys["trusted_publisher"]["hss_pubkey_hex"] = serde_json::json!("00");
+        assert_eq!(reject(two_keys).code(), E_EVAL_INVALID_CONFIG);
+        let mut extra = good.clone();
+        extra["allow_keyless"] = serde_json::json!(true);
+        assert_eq!(reject(extra).code(), E_EVAL_INVALID_CONFIG);
+        let mut bad_layout = good;
+        bad_layout["symbol_bindings"][0]["code_layout"] = serde_json::json!("utf8");
+        assert_eq!(reject(bad_layout).code(), E_EVAL_UNBOUND_STATEMENT);
     }
 
     #[test]
     fn mcp_eval_server_both_framings_handshake_inspect_admit_warm_revoke_and_adversarial_suite() {
         let fx = build_mcp_fixture();
-        let mut server = McpEvalServer::with_capacity(fx.checkpoint, 8).expect("server");
+        let mut server = mcp_server(&fx, &fx.prod_pk);
         let npkg_hex = encode_hex(&fx.npkg_clean);
         let npkg_b3 = blake3::hash(&fx.npkg_clean).to_hex().to_string();
 
@@ -2575,7 +2786,15 @@ mod tests {
         let (fmt3, r3) = read_next_mcp_frame(&mut out_reader).expect("r3").expect("some");
         assert_eq!(fmt3, McpFrameFormat::ContentLength);
         let j3: serde_json::Value = serde_json::from_slice(&r3).expect("j3");
-        assert_eq!(j3["result"]["tools"].as_array().expect("tools").len(), 4);
+        let tools = j3["result"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 4);
+        let admit_tool = tools
+            .iter()
+            .find(|t| t["name"] == "noble_eval_admit_digest")
+            .expect("admit tool is advertised under its honest name");
+        let props = admit_tool["inputSchema"]["properties"].as_object().expect("props");
+        assert!(!props.contains_key("expected_statements"), "statements are server-owned");
+        assert!(tools.iter().all(|t| t["name"] != "noble_eval_admit_run"));
 
         // Inspect does NOT execute and returns admitted: false.
         let inspect_req = serde_json::json!({
@@ -2587,212 +2806,137 @@ mod tests {
                 "arguments": { "npkg_hex": npkg_hex }
             }
         });
-        let inspect_resp: serde_json::Value =
-            serde_json::from_slice(&server.handle_raw_frame(&serde_json::to_vec(&inspect_req).expect("vec")))
-                .expect("resp");
+        let inspect_resp = call(&mut server, &serde_json::to_vec(&inspect_req).expect("vec"));
         assert_eq!(inspect_resp["result"]["structuredContent"]["admitted"], false);
         assert_eq!(inspect_resp["result"]["structuredContent"]["elf_wx_clean"], true);
         assert_eq!(inspect_resp["result"]["structuredContent"]["npkg_blake3"], npkg_b3);
 
-        // Keyless cold admit -> warm hit (< 2 ms).
-        let keyless_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": fx.expected_stmt_json,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 1024,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "hello-mcp"
-                }
-            }
-        });
-        let cold_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&keyless_req).expect("vec")),
-        )
-        .expect("cold");
-        let cold_sc = &cold_resp["result"]["structuredContent"];
-        assert_eq!(cold_sc["cache_hit"], false);
-        assert_eq!(cold_sc["admitted"], true);
-        assert_eq!(cold_sc["is_independent_kernel_verified"], false);
+        // H2: keyless admission is refused; the caller cannot supply the statement, the code
+        // binding or the trusted key.
+        let keyless = call(
+            &mut server,
+            &admit_req(5, &fx.npkg_clean, serde_json::json!({ "mode": "proof_replay_pins" }), "x"),
+        );
+        assert_eq!(keyless["error"]["data"]["error_code"], E_NPKG_V3_UNAUTHENTICATED);
+        for (field, value) in [
+            ("expected_statements", serde_json::json!([])),
+            ("symbol_bindings", serde_json::json!([])),
+            ("trusted_publisher", serde_json::json!({})),
+        ] {
+            let mut req: serde_json::Value = serde_json::from_slice(&admit_req(
+                6,
+                &fx.npkg_clean,
+                lms_auth(&fx.prod_sig_hex),
+                "x",
+            ))
+            .expect("req");
+            req["params"]["arguments"][field] = value;
+            let resp = call(&mut server, &serde_json::to_vec(&req).expect("vec"));
+            assert_eq!(
+                resp["error"]["data"]["error_code"], E_MCP_POLICY_FROM_CALLER_FORBIDDEN,
+                "caller-supplied `{field}` must be refused"
+            );
+        }
+        let caller_key = call(
+            &mut server,
+            &admit_req(
+                7,
+                &fx.npkg_clean,
+                serde_json::json!({
+                    "mode": "lms",
+                    "pubkey_hex": encode_hex(&fx.dev_pk.to_bytes()),
+                    "signature_hex": fx.dev_sig_hex
+                }),
+                "x",
+            ),
+        );
+        assert_eq!(
+            caller_key["error"]["data"]["error_code"],
+            E_MCP_POLICY_FROM_CALLER_FORBIDDEN
+        );
 
-        let warm_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&keyless_req).expect("vec")),
-        )
-        .expect("warm");
+        // A signature by any key other than the server's trusted publisher fails closed.
+        let forged = call(
+            &mut server,
+            &admit_req(8, &fx.npkg_clean, lms_auth(&build_forged_zero_lms_sig_hex()), "forged"),
+        );
+        assert_eq!(forged["error"]["data"]["error_code"], E_EVAL_LMS_INVALID);
+        let dev_signed = call(
+            &mut server,
+            &admit_req(9, &fx.npkg_clean, lms_auth(&fx.dev_sig_hex), "dev"),
+        );
+        assert_eq!(dev_signed["error"]["data"]["error_code"], E_EVAL_LMS_INVALID);
+
+        // W+X ELF payload fails closed before authentication.
+        let wx = call(&mut server, &admit_req(10, &fx.npkg_wx, lms_auth(&fx.prod_sig_hex), "wx"));
+        assert_eq!(wx["error"]["data"]["error_code"], E_EVAL_WX_VIOLATION);
+
+        // C1/C2: correctly signed packages whose proof is about other bytes, or about redefined
+        // semantics, fail closed.
+        let swapped = call(
+            &mut server,
+            &admit_req(11, &fx.npkg_swapped, lms_auth(&fx.swapped_sig_hex), "swapped"),
+        );
+        assert_eq!(swapped["error"]["data"]["error_code"], E_NPKG_V3_CODE_BINDING_MISMATCH);
+        let sabotaged = call(
+            &mut server,
+            &admit_req(12, &fx.npkg_sabotaged, lms_auth(&fx.sabotaged_sig_hex), "sabotaged"),
+        );
+        assert_eq!(
+            sabotaged["error"]["data"]["error_code"],
+            E_NPKG_V3_MEANING_CLOSURE_MISMATCH
+        );
+
+        // Valid production LMS auth: cold admit, then a warm hit (< 2 ms). The output is a
+        // digest; nothing executed.
+        let valid = admit_req(13, &fx.npkg_clean, lms_auth(&fx.prod_sig_hex), "prod-lms");
+        let cold_resp = call(&mut server, &valid);
+        let cold_sc = &cold_resp["result"]["structuredContent"];
+        assert_eq!(cold_sc["cache_hit"], false, "{cold_resp}");
+        assert_eq!(cold_sc["admitted"], true);
+        assert_eq!(cold_sc["code_executed"], false);
+        assert_eq!(cold_sc["is_independent_kernel_verified"], false);
+        let warm_resp = call(&mut server, &valid);
         let warm_sc = &warm_resp["result"]["structuredContent"];
         assert_eq!(warm_sc["cache_hit"], true);
         assert_eq!(warm_sc["output_hex"], cold_sc["output_hex"]);
         assert!(warm_sc["warm_total_us"].as_u64().expect("u64") < 2_000);
 
-        // Adversarial attack: forged all-zero LMS signature AFTER keyless warm hit MUST fail closed!
-        let forged_lms_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": fx.expected_stmt_json,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": fx.prod_pk_hex,
-                        "signature_hex": build_forged_zero_lms_sig_hex()
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 1024,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "forged"
-                }
-            }
-        });
-        let forged_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&forged_lms_req).expect("vec")),
-        )
-        .expect("forged");
-        assert_eq!(forged_resp["error"]["data"]["error_code"], E_EVAL_LMS_INVALID);
-
-        // Adversarial attack: DEV_CI_LMS_PUBKEY_BLAKE3 MUST fail closed!
-        let dev_lms_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": fx.expected_stmt_json,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": fx.dev_pk_hex,
-                        "signature_hex": fx.dev_sig_hex
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 1024,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        });
-        let dev_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&dev_lms_req).expect("vec")),
-        )
-        .expect("dev");
-        assert_eq!(dev_resp["error"]["data"]["error_code"], E_EVAL_DEV_KEY_FORBIDDEN);
-
-        // Adversarial attack: W+X ELF payload MUST fail closed!
-        let wx_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": encode_hex(&fx.npkg_wx),
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": fx.expected_stmt_json,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 1024,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        });
-        let wx_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&wx_req).expect("vec")),
-        )
-        .expect("wx");
-        assert_eq!(wx_resp["error"]["data"]["error_code"], E_EVAL_WX_VIOLATION);
-
-        // Valid production LMS auth succeeds on cold, then hits warm!
-        let valid_lms_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": fx.expected_stmt_json,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": fx.prod_pk_hex,
-                        "signature_hex": fx.prod_sig_hex
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 1024,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "prod-lms"
-                }
-            }
-        });
-        let lms_cold: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&valid_lms_req).expect("vec")),
-        )
-        .expect("lms cold");
-        assert_eq!(lms_cold["result"]["structuredContent"]["cache_hit"], false);
-        assert_eq!(lms_cold["result"]["structuredContent"]["admitted"], true);
-
-        // Revoke evicts BOTH keyless and LMS handles for this npkg_blake3 -> next call is cold!
+        // Revoke evicts the admitted handle for this npkg_blake3 -> next call is cold.
         let revoke_req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 10,
+            "id": 14,
             "method": "tools/call",
             "params": {
                 "name": "noble_eval_revoke",
                 "arguments": { "npkg_blake3": npkg_b3 }
             }
         });
-        let rev_resp: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&revoke_req).expect("vec")),
-        )
-        .expect("rev");
+        let rev_resp = call(&mut server, &serde_json::to_vec(&revoke_req).expect("vec"));
         assert_eq!(rev_resp["result"]["structuredContent"]["revoked"], true);
-        assert_eq!(rev_resp["result"]["structuredContent"]["evicted_handles"], 2);
-
-        let post_revoke: serde_json::Value = serde_json::from_slice(
-            &server.handle_raw_frame(&serde_json::to_vec(&keyless_req).expect("vec")),
-        )
-        .expect("post revoke");
+        assert_eq!(rev_resp["result"]["structuredContent"]["evicted_handles"], 1);
+        let post_revoke = call(&mut server, &valid);
         assert_eq!(post_revoke["result"]["structuredContent"]["cache_hit"], false);
 
+        // An operator who configures the DEV CI key as trusted publisher is still refused.
+        let mut dev_server = mcp_server(&fx, &fx.dev_pk);
+        let dev_resp = call(
+            &mut dev_server,
+            &admit_req(15, &fx.npkg_clean, lms_auth(&fx.dev_sig_hex), "dev"),
+        );
+        assert_eq!(dev_resp["error"]["data"]["error_code"], E_EVAL_DEV_KEY_FORBIDDEN);
+
         // Duplicate JSON keys, excess nesting, invalid escapes all fail closed with -32600 / -32700!
-        let dup_raw = br#"{"jsonrpc":"2.0","id":11,"method":"ping","method":"tools/list"}"#;
-        let dup_resp: serde_json::Value =
-            serde_json::from_slice(&server.handle_raw_frame(dup_raw)).expect("dup");
+        let dup_raw = br#"{"jsonrpc":"2.0","id":16,"method":"ping","method":"tools/list"}"#;
+        let dup_resp = call(&mut server, dup_raw);
         assert_eq!(dup_resp["error"]["code"], JSONRPC_INVALID_REQUEST);
         assert_eq!(dup_resp["error"]["data"]["error_code"], E_MCP_DUPLICATE_JSON_KEY);
 
-        let bad_esc = br#"{"jsonrpc":"2.0","id":12,"method":"ping","params":{"x":"\q"}}"#;
-        let esc_resp: serde_json::Value =
-            serde_json::from_slice(&server.handle_raw_frame(bad_esc)).expect("esc");
+        let bad_esc = br#"{"jsonrpc":"2.0","id":17,"method":"ping","params":{"x":"\q"}}"#;
+        let esc_resp = call(&mut server, bad_esc);
         assert_eq!(esc_resp["error"]["code"], JSONRPC_PARSE_ERROR);
 
-        let mut deep = String::from(r#"{"jsonrpc":"2.0","id":13,"method":"ping","params":"#);
+        let mut deep = String::from(r#"{"jsonrpc":"2.0","id":18,"method":"ping","params":"#);
         for _ in 0..40 {
             deep.push('[');
         }
@@ -2801,11 +2945,8 @@ mod tests {
             deep.push(']');
         }
         deep.push('}');
-        let deep_resp: serde_json::Value =
-            serde_json::from_slice(&server.handle_raw_frame(deep.as_bytes())).expect("deep");
+        let deep_resp = call(&mut server, deep.as_bytes());
         assert_eq!(deep_resp["error"]["code"], JSONRPC_INVALID_REQUEST);
-
-        // Verify base_ndjson fixture stays non-empty (used by live subprocess test too).
-        assert!(!fx.base_ndjson.is_empty());
     }
+
 }

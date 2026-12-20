@@ -52,7 +52,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 use serde_json::json;
 
@@ -1305,16 +1305,19 @@ fn fleet_mantle_seal_fat_npkg_v3_compile_verify_and_security_controls() {
         npkg_v3.len()
     );
 
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 2);
     assert_eq!(witness.replayed_symbol_count(), 2);
-    assert_eq!(witness.verified_symbol_count(), 2);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     // Negative control C: 1-bit tamper in x86_64 executable code -> E_NPKG_V3_PROOF_TAMPERED
     let mut tampered_x86 = npkg_v3.clone();

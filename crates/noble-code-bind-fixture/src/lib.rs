@@ -108,6 +108,9 @@ pub fn x86_code_variants() -> Vec<Vec<u8>> {
 
 /// Real Lean 4.35 code-bound fixture (see the crate docs).
 pub struct CodeBindFixture {
+    /// Lean 4.35 `leanexport` NDJSON of the base environment (`CodeBindBase` closure), for
+    /// consumers that checkpoint the base themselves (for example `--base-ndjson`).
+    pub base_ndjson: String,
     pub checkpoint: BaseEnvCheckpoint,
     pub limits: KernelCheckLimits,
     /// Consumer specification build: semantics and placeholder (empty) code defs, no proofs.
@@ -393,6 +396,7 @@ fn build() -> CodeBindFixture {
     let a64_pin = derive(&CodeBindFixture::a64_statement(), A64_CODE_DEF);
 
     CodeBindFixture {
+        base_ndjson,
         checkpoint,
         limits,
         spec_nld1,

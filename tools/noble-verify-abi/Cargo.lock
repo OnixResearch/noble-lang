@@ -68,6 +68,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "noble-code-bind-fixture"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-pcc-elf-core"
 version = "0.1.0"
 
@@ -83,6 +91,7 @@ name = "noble-verify-abi"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-code-bind-fixture",
  "noble-pcc-elf-core",
  "noble-pcc-self",
  "noble-verify-core",

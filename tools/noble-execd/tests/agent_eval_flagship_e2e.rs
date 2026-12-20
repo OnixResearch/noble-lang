@@ -1,27 +1,28 @@
 #![forbid(unsafe_code)]
-//! Flagship Drop-In Proof-Carrying `AgentEvalRuntime` End-to-End Proof (`Leap #6`).
+//! Flagship proof-carrying `AgentEvalRuntime` end-to-end test (`Leap #6`).
 //!
-//! Exercises the full `.npkg` v3 proof-carrying admission & execution path:
-//! 1. Packages a real `.npkg` v3 container with embedded `NLD1` proof delta,
-//!    W^X-clean ELF64 carrier (`PF_R | PF_X` + non-exec `PT_GNU_STACK`), and
-//!    production SP 800-208 `LMS_SHAKE_M32_H5` signature.
-//! 2. Runs a real cold proof-carrying `eval()` (full `#![no_std]` `NoStdLeanKernel`
-//!    CIC replay + consumer-owned statement binding + W^X / zero-RX-gap check +
-//!    LMS verification + execution) and measures exact cold replay latency (`ms`).
-//! 3. Runs 100 warm cached `eval()` calls and measures exact warm median latency (`us`).
-//! 4. Executes 3 live adversarial tamper attacks through a zero-`unsafe` counting
-//!    executor (`AtomicU64`), proving 100% fail-closed rejection with ZERO executed
-//!    instructions before `PROT_EXEC`:
-//!    - Attack 1: 1-bit flip inside `.text` (`exec_text`) bytes;
-//!    - Attack 2: mismatched (and empty) consumer-pinned `expected_statements`;
-//!    - Attack 3: `DEV_CI_LMS_PUBKEY_BLAKE3` dev-key rejection under strict grant.
+//! Exercises the full `.npkg` v3 admission path with a real Lean 4.35 code-bound proof:
+//! 1. Packages a real `.npkg` v3 container whose symbol carries an `NLD1` theorem about its
+//!    exact bytes (from `noble-code-bind-fixture`), a W^X-clean ELF64 carrier
+//!    (`PF_R | PF_X` + non-exec `PT_GNU_STACK`), and a production SP 800-208 LMS signature.
+//! 2. Runs a cold `eval()` (full `#![no_std]` `NoStdLeanKernel` CIC replay, consumer statement,
+//!    code binding and meaning-closure pin, W^X / zero-RX-gap check, LMS verification) and
+//!    measures cold replay latency. `DeterministicKernelExecutor` returns a digest; it does not
+//!    run the symbol (`code_executed == false`).
+//! 3. Runs 100 warm cached `eval()` calls and measures the warm median latency.
+//! 4. Runs live adversarial attacks through a counting executor, proving fail-closed rejection
+//!    with zero executor calls: a 1-bit `.text` flip; mismatched, empty and statement-only
+//!    policies; a signed package whose bytes differ from the proved bytes; a signed package
+//!    proved against redefined semantics; and the `DEV_CI_LMS_PUBKEY_BLAKE3` dev key.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, SABOTAGED_X86_CODE, X86_ROOT};
 use noble_execd::agent_eval::{
-    AgentEvalRuntime, DeterministicKernelExecutor, EvalCapGrant, EvalExecutionOutput,
+    AgentEvalRuntime, DeterministicKernelExecutor, EvalAdmissionPolicy, EvalCapGrant,
+    EvalExecutionOutput,
     EvalSandboxExecutor, VerifiedEvalHandle, VerifiedEvalSymbol, E_EVAL_DEV_KEY_FORBIDDEN,
     E_EVAL_PAYLOAD_TAMPERED, E_EVAL_UNBOUND_STATEMENT,
 };
@@ -33,15 +34,16 @@ use noble_pcc_core::elf64_loader::{
     ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN,
     EV_CURRENT, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_LOAD,
 };
-use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, KernelCheckLimits};
+use noble_verify_core::lean_kernel_nostd::BaseEnvCheckpoint;
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, is_dev_ci_lms_pubkey, verify_npkg_v3_structural_bytes, NpkgV3Auth,
+    E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
     NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::pqc_lms::{LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig};
-use noble_verify_core::{checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots};
+use noble_verify_core::DeltaCodeBinding;
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
 const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -201,6 +203,8 @@ impl CountingEvalExecutor {
 }
 
 impl EvalSandboxExecutor for CountingEvalExecutor {
+    const EXECUTES_CODE: bool = false;
+
     fn execute(
         &self,
         handle: &VerifiedEvalHandle,
@@ -245,62 +249,34 @@ fn build_clean_wx_elf64_carrier() -> Vec<u8> {
     elf
 }
 
+/// Real Lean 4.35 code-bound fixture: the flagship symbol carries a theorem about its exact
+/// bytes against the consumer's pinned specification (audit C1/C2).
 struct FlagshipFixture {
-    checkpoint: BaseEnvCheckpoint,
-    nld1_delta: Vec<u8>,
+    checkpoint: &'static BaseEnvCheckpoint,
+    code: &'static CodeBindFixture,
     expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    bindings: BTreeMap<(String, String), DeltaCodeBinding>,
     prod_signer: FlagshipLmsSigner,
     prod_pk: CoreLmsPk,
     dev_signer: FlagshipLmsSigner,
     dev_pk: CoreLmsPk,
 }
 
+impl FlagshipFixture {
+    fn policy(&self) -> EvalAdmissionPolicy<'_> {
+        EvalAdmissionPolicy {
+            expected_statements: &self.expected_stmts,
+            symbol_bindings: &self.bindings,
+        }
+    }
+}
+
 fn build_flagship_fixture() -> FlagshipFixture {
-    let base_ndjson = concat!(
-        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleFlagshipBaseId\"}}\n",
-        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-        "{\"ie\":0,\"sort\":0}\n",
-        "{\"ie\":1,\"bvar\":0}\n",
-        "{\"ie\":2,\"bvar\":1}\n",
-        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-    );
-    let checkpoint = checkpoint_base_env(
-        base_ndjson.as_bytes(),
-        BaseCheckpointRoots::AllDeclsInDag,
-        1024 * 1024,
-        &KernelCheckLimits::default_nostd(),
-    )
-    .expect("checkpoint flagship base env");
-    let base_decls: BTreeSet<String> = ["NobleFlagshipBaseId".to_string()].into_iter().collect();
-    let full_ndjson = format!(
-        "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"FlagshipAdlerEvalThm\"}}}}\n\
-         {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-         {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-    );
-    let nld1_delta =
-        encode_delta_from_text_export(&full_ndjson, &base_decls, checkpoint.closure_blake3())
-            .expect("encode flagship NLD1 delta");
-    let expected_stmt = OptionBNoStdExprAst::ForallE {
-        ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-        body: Box::new(OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-            body: Box::new(OptionBNoStdExprAst::BVar(1)),
-        }),
-    };
-    let mut expected_stmts = BTreeMap::new();
-    expected_stmts.insert(
-        (
-            NpkgCoreIsaProfile::X86_64Baseline.as_str().to_string(),
-            FLAGSHIP_SYMBOL.to_string(),
-        ),
-        expected_stmt,
-    );
+    let code = CodeBindFixture::get();
+    let (expected_stmts, bindings) = code.x86_policy_maps(&[(
+        NpkgCoreIsaProfile::X86_64Baseline.as_str(),
+        FLAGSHIP_SYMBOL,
+    )]);
     let prod_signer = FlagshipLmsSigner::from_seed([0x61; 16], [0x92; 32]);
     let prod_pk = prod_signer.public_key_core();
     assert!(
@@ -314,9 +290,10 @@ fn build_flagship_fixture() -> FlagshipFixture {
         "dev fixture signer must match DEV_CI_LMS_PUBKEY_BLAKE3"
     );
     FlagshipFixture {
-        checkpoint,
-        nld1_delta,
+        checkpoint: &code.checkpoint,
+        code,
         expected_stmts,
+        bindings,
         prod_signer,
         prod_pk,
         dev_signer,
@@ -329,31 +306,33 @@ fn build_flagship_npkg_v3(
     spec_salt: u8,
     signer: &FlagshipLmsSigner,
 ) -> (Vec<u8>, CoreLmsSig, usize) {
-    // 64-byte executable section: 48-byte verified x86-64 symbol span + 16-byte 0x90 NOP pad.
+    // The symbol is the fixture's 48-byte `nop`-padded `xor eax, eax ; ret`, proved about its bytes.
+    let stub = x86_nop_padded(48);
+    build_flagship_npkg_v3_with(fx, spec_salt, signer, &stub, &fx.code.proof_for(&stub).nld1)
+}
+
+/// Build and sign a package whose symbol is `code` (at offset 0 of a 64-byte NOP-padded
+/// section) carrying `nld1`, so attacks can pair bytes with a proof about other bytes.
+fn build_flagship_npkg_v3_with(
+    _fx: &FlagshipFixture,
+    spec_salt: u8,
+    signer: &FlagshipLmsSigner,
+    code: &[u8],
+    nld1: &[u8],
+) -> (Vec<u8>, CoreLmsSig, usize) {
+    assert!(code.len() <= 64, "flagship symbol must fit the 64-byte section");
     let mut exec_text = [0x90u8; 64];
-    // Deterministic scalar x86-64 prologue/body/ret bytes (covered 100% by symbol span).
-    let stub: [u8; 48] = [
-        0x48, 0x89, 0xd0, // mov rax, rdx
-        0x48, 0x81, 0xe0, 0xff, 0xff, 0x00, 0x00, // and rax, 0xffff
-        0x48, 0x89, 0xd1, // mov rcx, rdx
-        0x48, 0xc1, 0xe9, 0x10, // shr rcx, 16
-        0x48, 0x81, 0xe1, 0xff, 0xff, 0x00, 0x00, // and rcx, 0xffff
-        0x48, 0xc1, 0xe1, 0x10, // shl rcx, 16
-        0x48, 0x09, 0xc8, // or rax, rcx
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-        0x90, 0x90, 0xc3, // ret
-    ];
-    exec_text[..48].copy_from_slice(&stub);
+    exec_text[..code.len()].copy_from_slice(code);
     let payload = build_clean_wx_elf64_carrier();
     let syms = [NpkgV3BuildSymbol {
         name: FLAGSHIP_SYMBOL,
         exec_offset: 0,
-        size_bytes: 48,
+        size_bytes: u32::try_from(code.len()).expect("symbol size fits u32"),
         stack_bound_bytes: 80,
         isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
         spec_id: [spec_salt; 32],
-        target_root: "FlagshipAdlerEvalThm",
-        nld1_bytes: &fx.nld1_delta,
+        target_root: X86_ROOT,
+        nld1_bytes: nld1,
     }];
     let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
         layout: NpkgFatLayoutMode::SingleIsa,
@@ -361,7 +340,7 @@ fn build_flagship_npkg_v3(
         spec_id: [spec_salt; 32],
         contract_id: [0x2a; 32],
         abi_id: [0x3b; 32],
-        metadata_bytes: b"{\"kernel\":\"adler32_swar\",\"tier\":\"T1_NATIVE_BYTES\"}",
+        metadata_bytes: b"{\"kernel\":\"code_bind_fixture_zero_ret\",\"tier\":\"T1_NATIVE_BYTES\"}",
         exec_text_bytes: &exec_text,
         payload_bytes: &payload,
         witness_bytes: &[],
@@ -378,13 +357,13 @@ fn build_flagship_npkg_v3(
 }
 
 #[test]
-fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_proof() {
+fn flagship_agent_eval_cold_replay_100x_warm_digest_bench_and_code_bound_tamper_proof() {
     let fx = build_flagship_fixture();
     let (npkg, prod_sig, exec_text_off) = build_flagship_npkg_v3(&fx, 0x41, &fx.prod_signer);
     let grant = EvalCapGrant::strict(
         4096,
         256,
-        100_000,
+        2_000_000,
         vec![NpkgCoreIsaProfile::X86_64Baseline],
     );
     let prod_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -403,7 +382,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval(
             &npkg,
             &fx.checkpoint,
-            &fx.expected_stmts,
+            fx.policy(),
             &prod_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -435,7 +414,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &prod_auth,
                 FLAGSHIP_SYMBOL,
                 sample_input,
@@ -464,7 +443,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
     );
 
     // =========================================================================
-    // 3. Three Live Adversarial Tamper Attacks — 100% Fail-Closed, 0 Execs
+    // 3. Live Adversarial Attacks (tamper, unbound, swapped code, redefined semantics, dev key)
     // =========================================================================
     let counting_exec = CountingEvalExecutor::new();
     let mut fresh_rt = AgentEvalRuntime::new();
@@ -476,7 +455,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval_with_executor(
             &tampered_text_npkg,
             &fx.checkpoint,
-            &fx.expected_stmts,
+            fx.policy(),
             &prod_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -489,7 +468,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval_with_executor(
             &tampered_text_npkg,
             &fx.checkpoint,
-            &fx.expected_stmts,
+            fx.policy(),
             &prod_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -517,7 +496,10 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval_with_executor(
             &npkg,
             &fx.checkpoint,
-            &wrong_stmts,
+            EvalAdmissionPolicy {
+                expected_statements: &wrong_stmts,
+                symbol_bindings: &fx.bindings,
+            },
             &prod_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -532,7 +514,10 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval_with_executor(
             &npkg,
             &fx.checkpoint,
-            &empty_stmts,
+            EvalAdmissionPolicy {
+                expected_statements: &empty_stmts,
+                symbol_bindings: &fx.bindings,
+            },
             &prod_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -541,10 +526,91 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         )
         .expect_err("empty expected_statements MUST fail closed");
     assert_eq!(err_stmt_empty.code(), E_EVAL_UNBOUND_STATEMENT);
+
+    // Statement-only policy (no code binding): the theorem would not have to mention the bytes.
+    let no_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+    let err_statement_only = fresh_rt
+        .eval_with_executor(
+            &npkg,
+            &fx.checkpoint,
+            EvalAdmissionPolicy {
+                expected_statements: &fx.expected_stmts,
+                symbol_bindings: &no_bindings,
+            },
+            &prod_auth,
+            FLAGSHIP_SYMBOL,
+            sample_input,
+            &grant,
+            &counting_exec,
+        )
+        .expect_err("statement-only policy MUST fail closed");
+    assert_eq!(err_statement_only.code(), E_EVAL_UNBOUND_STATEMENT);
     assert_eq!(
         counting_exec.executions(),
         0,
         "ZERO instructions may execute on mismatched/empty expected_statement"
+    );
+
+    // Attack 2b: signed package whose symbol bytes differ from the bytes its proof is about.
+    let honest = x86_nop_padded(48);
+    let mut swapped = honest.clone();
+    swapped[0] = 0xcc; // int3 where the proof's code has a `nop`
+    let (swapped_npkg, swapped_sig, _) = build_flagship_npkg_v3_with(
+        &fx,
+        0x43,
+        &fx.prod_signer,
+        &swapped,
+        &fx.code.proof_for(&honest).nld1,
+    );
+    let swapped_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+        pubkey: &fx.prod_pk,
+        signature: &swapped_sig,
+        custody: ReleaseKeyCustodyProfile::ProductionRelease,
+    };
+    let err_swapped = fresh_rt
+        .eval_with_executor(
+            &swapped_npkg,
+            &fx.checkpoint,
+            fx.policy(),
+            &swapped_auth,
+            FLAGSHIP_SYMBOL,
+            sample_input,
+            &grant,
+            &counting_exec,
+        )
+        .expect_err("proof about other bytes MUST fail closed");
+    assert_eq!(err_swapped.code(), E_NPKG_V3_CODE_BINDING_MISMATCH);
+
+    // Attack 2c: signed package proved against weakened semantics (`int3; ret` "returns 0").
+    let (sabotaged_npkg, sabotaged_sig, _) = build_flagship_npkg_v3_with(
+        &fx,
+        0x44,
+        &fx.prod_signer,
+        &SABOTAGED_X86_CODE,
+        &fx.code.sabotaged_nld1,
+    );
+    let sabotaged_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+        pubkey: &fx.prod_pk,
+        signature: &sabotaged_sig,
+        custody: ReleaseKeyCustodyProfile::ProductionRelease,
+    };
+    let err_sabotaged = fresh_rt
+        .eval_with_executor(
+            &sabotaged_npkg,
+            &fx.checkpoint,
+            fx.policy(),
+            &sabotaged_auth,
+            FLAGSHIP_SYMBOL,
+            sample_input,
+            &grant,
+            &counting_exec,
+        )
+        .expect_err("proof against redefined semantics MUST fail closed");
+    assert_eq!(err_sabotaged.code(), E_NPKG_V3_MEANING_CLOSURE_MISMATCH);
+    assert_eq!(
+        counting_exec.executions(),
+        0,
+        "ZERO instructions may execute for unbound, swapped-code or sabotaged-semantics packages"
     );
 
     // Attack 3: `DEV_CI_LMS_PUBKEY_BLAKE3` rejection under strict EvalCapGrant
@@ -558,7 +624,7 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
         .eval_with_executor(
             &dev_npkg,
             &fx.checkpoint,
-            &fx.expected_stmts,
+            fx.policy(),
             &dev_auth,
             FLAGSHIP_SYMBOL,
             sample_input,
@@ -574,9 +640,9 @@ fn flagship_agent_eval_cold_replay_100x_warm_bench_and_3x_adversarial_tamper_pro
     );
 
     eprintln!(
-        "[FLAGSHIP_AGENT_EVAL_E2E] npkg_bytes={} nld1_bytes={} cold_replay_ms={:.3} cold_wall_ms={:.3} kernel_steps={} warm_iters={} warm_p10_us={:.3} warm_median_us={:.3} warm_p90_us={:.3} warm_max_us={:.3} tamper_rejections=3/3 zero_exec_on_tamper=true",
+        "[FLAGSHIP_AGENT_EVAL_E2E] npkg_bytes={} nld1_bytes={} cold_replay_ms={:.3} cold_wall_ms={:.3} kernel_steps={} warm_iters={} warm_p10_us={:.3} warm_median_us={:.3} warm_p90_us={:.3} warm_max_us={:.3} tamper_rejections=8/8 zero_exec_on_tamper=true",
         npkg.len(),
-        fx.nld1_delta.len(),
+        fx.code.proof_for(&honest).nld1.len(),
         cold_replay_ms,
         cold_wall_ms,
         cold.kernel_steps_used,

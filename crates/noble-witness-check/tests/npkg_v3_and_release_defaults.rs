@@ -22,7 +22,8 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
+    checkpoint_base_env, encode_delta_from_text_export, encode_hex, BaseCheckpointRoots,
+    BaseEnvCheckpoint,
     KernelCheckLimits, LmsPublicKey, LmsSignature, NpkgCoreIsaProfile, NpkgElfKind,
     NpkgFatLayoutMode, OptionBNoStdExprAst,
 };
@@ -831,6 +832,54 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
     let cli_v3_stdout = String::from_utf8_lossy(&cli_v3_ok.stdout);
     assert!(cli_v3_stdout.contains("\"admitted\": false"));
     assert!(cli_v3_stdout.contains("\"auth_mode\": \"lms_pubkey\""));
+
+    // N3: a consumer-pinned base closure must match the `--base-ndjson` checkpoint.
+    let base_closure = checkpoint_base_env(
+        minimal_base_ndjson().as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint minimal base")
+    .closure_blake3();
+    let run_with_pin = |pin_hex: &str| {
+        Command::new(bin)
+            .args([
+                "verify-npkg",
+                "--release",
+                "--npkg",
+                v3_signed_path.to_str().unwrap(),
+                "--pubkey-json",
+                prod_pk_json.to_str().unwrap(),
+                "--base-ndjson",
+                base_ndjson_file.to_str().unwrap(),
+                "--base-closure-blake3",
+                pin_hex,
+                "--target-isa",
+                "x86_64-avx2",
+            ])
+            .output()
+            .expect("run verify-npkg with a base closure pin")
+    };
+    let pinned_ok = run_with_pin(&encode_hex(&base_closure));
+    assert!(
+        pinned_ok.status.success(),
+        "matching base closure pin must pass: {}",
+        String::from_utf8_lossy(&pinned_ok.stderr)
+    );
+    let mut wrong_closure = base_closure;
+    wrong_closure[0] ^= 0x01;
+    let pinned_bad = run_with_pin(&encode_hex(&wrong_closure));
+    assert!(!pinned_bad.status.success());
+    let pinned_bad_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pinned_bad.stdout),
+        String::from_utf8_lossy(&pinned_bad.stderr)
+    );
+    assert!(
+        pinned_bad_out.contains(noble_witness_check::npkg_v3::E_NPKG_V3_BASE_CLOSURE_MISMATCH),
+        "expected base closure mismatch, got: {pinned_bad_out}"
+    );
 
     // P1-2 path-traversal component sanitizer MUST reject every traversal & control payload.
     for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "foo..bar", "sym\0x", "bad name"] {

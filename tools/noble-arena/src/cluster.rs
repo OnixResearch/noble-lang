@@ -129,10 +129,12 @@ impl AdmissionVerifierPort for NpkgV3AdmissionVerifier {
                 };
             }
         };
-        if !handle.admitted() || !handle.spec_verified() || !handle.statement_bound() {
+        // Statement-bound live replay is the gate; the SQLite theorems are not bound to the
+        // symbols' bytes (audit C1/C2), so the handle is honestly not `spec_verified`.
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return AdmissionVerdict::Rejected {
                 code: "E_ARENA_CIC_UNADMITTED".to_string(),
-                reason: "npkg v3 did not achieve spec_verified admission".to_string(),
+                reason: "npkg v3 did not achieve statement-bound live replay".to_string(),
             };
         }
 

@@ -48,7 +48,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 use serde_json::json;
 
@@ -1339,16 +1339,19 @@ fn onixos_rescue_guard_fat_x86_64_aarch64_npkg_v3_and_security_controls() {
     .expect("fat x86_64+aarch64 .npkg v3 must replay & admit cleanly");
     let verify_ms = verify_started.elapsed().as_secs_f64() * 1000.0;
 
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
     assert!(witness.statement_bound());
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.live_replayed());
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 2);
     assert_eq!(witness.replayed_symbol_count(), 2);
-    assert_eq!(witness.verified_symbol_count(), 2);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     println!(
         "RESCUE_GUARD_NPKG_V3: x86_64_bytes={} (regalloc={}) aarch64_bytes={} npkg_v3_bytes={} x86_nld1_bytes={} a64_nld1_bytes={} cold_verify_ms={verify_ms:.3}",
