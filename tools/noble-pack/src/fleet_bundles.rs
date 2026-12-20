@@ -1,0 +1,1994 @@
+#![forbid(unsafe_code)]
+//! Canonical Fleet Security TCB `.npkg` v3 Bundle Catalog & Admission Policy
+//! (`r[FLTTCB-WIRE-01]`, `r[FLTTCB-CRYPTO-01]`, `r[FLTTCB-GATE-01]`,
+//! `r[FLTTCB-STORE-01]`, `r[FLTTCB-DECISION-01]`).
+//!
+//! Pure `#![no_std]` + `alloc` module with zero OS/network/compiler dependencies.
+//! Enforces the production fleet admission contract over Verus-verified
+//! `noble-pcc-core` primitives:
+//! - Exclusive fat multi-arch (`x86_64` + `aarch64`) `.npkg` v3 (`NPKG\x03\x00\x00\x00`,
+//!   `FLAG_FAT_MULTI_ISA`, 576 B header, `SPEC_VERIFIED` depth).
+//! - Fail-closed rejection of unverified `.unpkg` (`UNPK\x01\x00\x00\x00`), legacy v1/v2
+//!   unreplayed containers, single-ISA bundles, and `DEV_CI_LMS_PUBKEY_BLAKE3`.
+//! - Verus-verified 1-to-1 `(isa_slice, exported_symbol) -> NLD1` proof-table bijection
+//!   (`NPTB`) with non-empty valid `NLD1` wire envelopes and zero-gap checks.
+//! - Deterministic 4-level BLAKE3 pins (`spec_id`, `contract_id`, `abi_id`, `impl_cert`).
+//!
+//! Note on trust boundaries: structural policy checks here are complementary to —
+//! and NEVER a substitute for — unconditional `#![no_std]` `NoStdLeanKernel` CIC replay
+//! against consumer-owned `expected_statements` before `mmap`/`mprotect(RX)`.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use noble_pcc_core::elf64_loader::{
+    parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_isa_code_slice, TargetIsa,
+    ELF_MAGIC,
+};
+use noble_pcc_core::nld1_nfat_core::{
+    parse_nfat_header, parse_nfat_slice_record, parse_nld1_header_envelope,
+    verify_nfat_slice_table_and_zero_gaps, NfatSliceEntry, MAX_NLD1_WIRE_BYTES, NFAT_HEADER_BYTES,
+    NFAT_MAGIC, NFAT_RECORD_BYTES, NFAT_SLICE_ALIGN_8, NLD1_HEADER_BYTES, NLD1_HEADER_PREFIX_BYTES,
+};
+use noble_pcc_core::npkg_header_core::{
+    parse_npkg_v3_proof_table_header, validate_npkg_header_geometry,
+    validate_npkg_v3_proof_bijection, validate_npkg_v3_proof_table_zero_gaps,
+    validate_npkg_v3_section_layout, NpkgV3ProofEntryGeom, NPKG_FLAG_HAS_PROOF_TABLE,
+    NPKG_MAGIC_V3, NPKG_MAX_V3_PROOF_ENTRIES, NPKG_PROOF_ENTRY_BYTES,
+    NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_V3_DEPTH_SPEC_VERIFIED, NPKG_V3_HEADER_SIZE,
+    NPKG_VERSION_V3,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::format::{
+    hex_encode, FLAG_ELF_DYN, FLAG_ELF_EXEC, FLAG_FAT_MULTI_ISA, FLAG_HAS_APPROVAL,
+    FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC,
+    NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_SYM_ISA_MAX, NPKG_SYM_NAME_MAX, NPKG_VERSION,
+};
+use crate::isa::{IsaProfile, TargetArch};
+use crate::unpkg::{is_unpkg_magic, E_UNPKG_NOT_NPKG};
+use crate::v3::{
+    PackV3Error, E_NPKG_V3_INVALID, E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+    NPKG_V3_EXT_HEADER_DIGEST_DOMAIN,
+};
+
+const NPKG_MAGIC_V2: [u8; 8] = *b"NPKG\x02\x00\x00\x00";
+const NPKG_VERSION_V2: u32 = 2;
+
+/// Canonical dual-architecture requirement for every Fleet Security TCB `.npkg` v3 bundle.
+pub const FLEET_REQUIRED_ISAS: [TargetArch; 2] = [TargetArch::X86_64, TargetArch::Aarch64];
+
+/// Exact BLAKE3-256 of the deterministic CI dev `LMS_SHAKE_M32_H5` 56-byte public key.
+/// Rejected fail-closed by [`validate_fleet_bundle_admission`] (`E_FLEET_DEV_KEY_FORBIDDEN`).
+pub const DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [
+    0x68, 0xb0, 0x37, 0xbd, 0x70, 0xad, 0xb2, 0xf7, 0x5b, 0x65, 0x67, 0x68, 0x00, 0xf5, 0xb6, 0xb3,
+    0x62, 0x38, 0x52, 0xfc, 0x83, 0x98, 0x41, 0x52, 0x76, 0x36, 0x8c, 0xce, 0x70, 0xf5, 0x4a, 0xd8,
+];
+
+pub const FLEET_SPEC_ID_DOMAIN: &str = "noble-fleet-tcb-spec-id/v1";
+pub const FLEET_CONTRACT_ID_DOMAIN: &str = "noble-fleet-tcb-contract-id/v1";
+pub const FLEET_ABI_ID_DOMAIN: &str = "noble-fleet-tcb-abi-id/v1";
+pub const FLEET_IMPL_CERT_DOMAIN: &str = "noble-fleet-tcb-impl-cert/v1";
+pub const FLEET_SYMBOL_SPEC_DOMAIN: &str = "noble-fleet-tcb-symbol-spec/v1";
+
+pub const E_FLEET_UNPKG_REJECTED: &str = E_UNPKG_NOT_NPKG;
+pub const E_FLEET_LEGACY_VERSION_REJECTED: &str = "E_NPKG_LEGACY_UNREPLAYED_RETIRED";
+pub const E_FLEET_DEV_KEY_FORBIDDEN: &str = "E_FLEET_DEV_KEY_FORBIDDEN";
+pub const E_FLEET_LMS_PUBKEY_REQUIRED: &str = "E_FLEET_LMS_PUBKEY_REQUIRED";
+pub const E_FLEET_NOT_FAT_MULTI_ISA: &str = "E_FLEET_NOT_FAT_MULTI_ISA";
+pub const E_FLEET_MISSING_REQUIRED_ISA: &str = "E_FLEET_MISSING_REQUIRED_ISA";
+pub const E_FLEET_MISSING_EMBEDDED_NLD1: &str = E_NPKG_V3_MISSING_EMBEDDED_NLD1;
+pub const E_FLEET_PROOF_TAMPERED: &str = "E_NPKG_V3_PROOF_TAMPERED";
+pub const E_FLEET_INVALID_CONTAINER: &str = E_NPKG_V3_INVALID;
+pub const E_FLEET_SYMBOL_COVERAGE_INCOMPLETE: &str = "E_FLEET_SYMBOL_COVERAGE_INCOMPLETE";
+
+/// Closed tier classification for Fleet Security TCB bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FleetBundleTier {
+    /// Existing verified pure-`.nssa` kernels under `kernels/{crypto,gatekeeper,os}/`.
+    Tier1ExistingKernels,
+    /// Lowered `#![no_std]` fleet decision & Lean 4.35 Anti-Lockout kernels under `kernels/fleet/`.
+    Tier2LoweredDecisionKernels,
+}
+
+/// Closed identifier for the four orthogonal Fleet Security TCB `.npkg` v3 bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FleetBundleId {
+    /// Bundle 1 (`fleet-crypto-tcb.npkg` v3): PQ & constant-time crypto primitives.
+    CryptoPqcTcb,
+    /// Bundle 2 (`fleet-gatekeeper-compositor-tcb.npkg` v3): Agent/MCP egress & compositor auth.
+    GatekeeperCompositorTcb,
+    /// Bundle 3 (`fleet-storage-sqlite-tcb.npkg` v3): Bao/Merkle CAFS & storage auth.
+    StorageCafsTcb,
+    /// Bundle 4 (`fleet-decision-antilockout-tcb.npkg` v3): Fleet policy & Anti-Lockout kernels.
+    DecisionAntiLockoutTcb,
+}
+
+impl FleetBundleId {
+    pub const ALL: [Self; 4] = [
+        Self::CryptoPqcTcb,
+        Self::GatekeeperCompositorTcb,
+        Self::StorageCafsTcb,
+        Self::DecisionAntiLockoutTcb,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CryptoPqcTcb => "fleet-crypto-tcb",
+            Self::GatekeeperCompositorTcb => "fleet-gatekeeper-compositor-tcb",
+            Self::StorageCafsTcb => "fleet-storage-sqlite-tcb",
+            Self::DecisionAntiLockoutTcb => "fleet-decision-antilockout-tcb",
+        }
+    }
+
+    pub const fn filename(self) -> &'static str {
+        match self {
+            Self::CryptoPqcTcb => "fleet-crypto-tcb.npkg",
+            Self::GatekeeperCompositorTcb => "fleet-gatekeeper-compositor-tcb.npkg",
+            Self::StorageCafsTcb => "fleet-storage-sqlite-tcb.npkg",
+            Self::DecisionAntiLockoutTcb => "fleet-decision-antilockout-tcb.npkg",
+        }
+    }
+
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::CryptoPqcTcb => "FLTTCB-CRYPTO-01",
+            Self::GatekeeperCompositorTcb => "FLTTCB-GATE-01",
+            Self::StorageCafsTcb => "FLTTCB-STORE-01",
+            Self::DecisionAntiLockoutTcb => "FLTTCB-DECISION-01",
+        }
+    }
+
+    pub const fn tier(self) -> FleetBundleTier {
+        match self {
+            Self::CryptoPqcTcb | Self::GatekeeperCompositorTcb | Self::StorageCafsTcb => {
+                FleetBundleTier::Tier1ExistingKernels
+            }
+            Self::DecisionAntiLockoutTcb => FleetBundleTier::Tier2LoweredDecisionKernels,
+        }
+    }
+
+    pub const fn consumer_repos(self) -> &'static [&'static str] {
+        match self {
+            Self::CryptoPqcTcb => &["brittonr/aspen", "OnixResearch/mantle"],
+            Self::GatekeeperCompositorTcb => &["brittonr/tile", "OnixResearch/noble-lang"],
+            Self::StorageCafsTcb => &[
+                "OnixResearch/mantle",
+                "OnixResearch/onix-mesh",
+                "brittonr/tile",
+            ],
+            Self::DecisionAntiLockoutTcb => &[
+                "OnixResearch/onix-core",
+                "brittonr/aspen",
+                "OnixResearch/mantle",
+                "OnixResearch/onix-mesh",
+            ],
+        }
+    }
+}
+
+impl fmt::Display for FleetBundleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical specification for one kernel belonging to a Fleet Security TCB `.npkg` v3 bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FleetKernelSpec {
+    pub symbol: &'static str,
+    pub nssa_rel_path: &'static str,
+    pub bundle: FleetBundleId,
+    pub required_isas: [TargetArch; 2],
+    pub consumer_repos: &'static [&'static str],
+}
+
+impl FleetKernelSpec {
+    /// Deterministic Lean theorem target root name (`< 64` ASCII bytes for `NPTB` wire header).
+    pub fn lean_target_root(&self, isa: IsaProfile) -> String {
+        let isa_tag = match isa.target_arch() {
+            TargetArch::X86_64 => "x64",
+            TargetArch::Aarch64 => "a64",
+            TargetArch::Riscv64 => "rv64",
+            TargetArch::Wasm32 => "w32",
+        };
+        format!("FleetTcb.{isa_tag}.{}", self.symbol)
+    }
+
+    /// Deterministic per-symbol `spec_id` bound to bundle ID, symbol, relative `.nssa` path,
+    /// and canonical `.nssa` source bytes.
+    pub fn compute_symbol_spec_id(&self, nssa_source: &[u8]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(FLEET_SYMBOL_SPEC_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(self.bundle.as_str().as_bytes());
+        h.update(&[0u8]);
+        h.update(self.symbol.as_bytes());
+        h.update(&[0u8]);
+        h.update(self.nssa_rel_path.as_bytes());
+        h.update(&[0u8]);
+        h.update(nssa_source);
+        *h.finalize().as_bytes()
+    }
+}
+
+const CRYPTO_CONSUMERS: &[&str] = &["brittonr/aspen", "OnixResearch/mantle"];
+const GATEKEEPER_CONSUMERS: &[&str] = &["brittonr/tile", "OnixResearch/noble-lang"];
+const STORAGE_CONSUMERS: &[&str] = &[
+    "OnixResearch/mantle",
+    "OnixResearch/onix-mesh",
+    "brittonr/tile",
+];
+const DECISION_CONSUMERS: &[&str] = &[
+    "OnixResearch/onix-core",
+    "brittonr/aspen",
+    "OnixResearch/mantle",
+    "OnixResearch/onix-mesh",
+];
+
+/// Canonical Fleet Security TCB kernel catalog covering all Tier 1 existing kernels
+/// (`kernels/crypto/*`, `kernels/gatekeeper/*`, and the 5 `kernels/os/` TCB kernels)
+/// plus all 4 Tier 2 fleet anti-lockout decision kernels (`kernels/fleet/*`).
+pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
+    // --- Bundle 1: CryptoPqcTcb (`r[FLTTCB-CRYPTO-01]`) ---
+    FleetKernelSpec {
+        symbol: "ml_dsa87_verify_gate_exec",
+        nssa_rel_path: "kernels/crypto/ml_dsa87_verify_gate.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mlkem1024_ct_select_exec",
+        nssa_rel_path: "kernels/crypto/mlkem1024_ct_select.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mlkem1024_ntt_fast_exec",
+        nssa_rel_path: "kernels/crypto/mlkem1024_ntt_fast.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "lms_verify_exec",
+        nssa_rel_path: "kernels/crypto/lms_verify.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "lms_ct_root_eq_exec",
+        nssa_rel_path: "kernels/crypto/lms_ct_root_eq.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "rfc8439_aead_exec",
+        nssa_rel_path: "kernels/crypto/chacha20_poly1305_aead.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "rfc8439_ct_verify_exec",
+        nssa_rel_path: "kernels/crypto/rfc8439_ct_verify.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "blake3_streaming_tree_exec",
+        nssa_rel_path: "kernels/crypto/blake3_streaming_tree.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "noble_blake3_compress",
+        nssa_rel_path: "kernels/crypto/blake3_compress.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "rfc8439_chacha20_exec",
+        nssa_rel_path: "kernels/crypto/chacha20_block.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "rfc8439_poly1305_exec",
+        nssa_rel_path: "kernels/crypto/poly1305_mac.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "keccak_f1600_exec",
+        nssa_rel_path: "kernels/crypto/keccak_f1600.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "noble_adler32",
+        nssa_rel_path: "kernels/crypto/adler32_swar.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "ml_dsa87_ntt_exec",
+        nssa_rel_path: "kernels/crypto/ml_dsa87_ntt.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "ml_dsa87_ntt_fast_exec",
+        nssa_rel_path: "kernels/crypto/ml_dsa87_ntt_fast.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "ml_dsa87_poly_exec",
+        nssa_rel_path: "kernels/crypto/ml_dsa87_poly.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mldsa87_acvp_codec_exec",
+        nssa_rel_path: "kernels/crypto/mldsa87_acvp_codec.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mlkem1024_ntt_exec",
+        nssa_rel_path: "kernels/crypto/mlkem1024_ntt.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mlkem1024_poly_exec",
+        nssa_rel_path: "kernels/crypto/mlkem1024_poly.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mlkem1024_acvp_codec_exec",
+        nssa_rel_path: "kernels/crypto/mlkem1024_acvp_codec.nssa",
+        bundle: FleetBundleId::CryptoPqcTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: CRYPTO_CONSUMERS,
+    },
+    // --- Bundle 2: GatekeeperCompositorTcb (`r[FLTTCB-GATE-01]`) ---
+    FleetKernelSpec {
+        symbol: "agent_eval_admit",
+        nssa_rel_path: "kernels/gatekeeper/agent_eval_admit.nssa",
+        bundle: FleetBundleId::GatekeeperCompositorTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: GATEKEEPER_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mcp_egress_filter",
+        nssa_rel_path: "kernels/gatekeeper/mcp_egress_filter.nssa",
+        bundle: FleetBundleId::GatekeeperCompositorTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: GATEKEEPER_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mcp_json_egress_gatekeeper",
+        nssa_rel_path: "kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa",
+        bundle: FleetBundleId::GatekeeperCompositorTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: GATEKEEPER_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "os_gpu_compositor_auth_exec",
+        nssa_rel_path: "kernels/os/os_gpu_compositor_auth.nssa",
+        bundle: FleetBundleId::GatekeeperCompositorTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: GATEKEEPER_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "os_cap_arena_exec",
+        nssa_rel_path: "kernels/os/os_cap_arena.nssa",
+        bundle: FleetBundleId::GatekeeperCompositorTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: GATEKEEPER_CONSUMERS,
+    },
+    // --- Bundle 3: StorageCafsTcb (`r[FLTTCB-STORE-01]`) ---
+    FleetKernelSpec {
+        symbol: "os_bao_stream_exec",
+        nssa_rel_path: "kernels/os/os_bao_stream.nssa",
+        bundle: FleetBundleId::StorageCafsTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: STORAGE_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "os_merkle_cafs_exec",
+        nssa_rel_path: "kernels/os/os_merkle_cafs.nssa",
+        bundle: FleetBundleId::StorageCafsTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: STORAGE_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "os_blake3_auth_exec",
+        nssa_rel_path: "kernels/os/os_blake3_auth.nssa",
+        bundle: FleetBundleId::StorageCafsTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: STORAGE_CONSUMERS,
+    },
+    // --- Bundle 4: DecisionAntiLockoutTcb (`r[FLTTCB-DECISION-01]`) ---
+    FleetKernelSpec {
+        symbol: "onixos_rescue_guard",
+        nssa_rel_path: "kernels/fleet/onixos_rescue_guard.nssa",
+        bundle: FleetBundleId::DecisionAntiLockoutTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: DECISION_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "aspen_quorum_auth",
+        nssa_rel_path: "kernels/fleet/aspen_quorum_auth.nssa",
+        bundle: FleetBundleId::DecisionAntiLockoutTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: DECISION_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "mantle_seal_verify",
+        nssa_rel_path: "kernels/fleet/mantle_seal_verify.nssa",
+        bundle: FleetBundleId::DecisionAntiLockoutTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: DECISION_CONSUMERS,
+    },
+    FleetKernelSpec {
+        symbol: "onix_mesh_drop_fsm",
+        nssa_rel_path: "kernels/fleet/onix_mesh_drop_fsm.nssa",
+        bundle: FleetBundleId::DecisionAntiLockoutTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: DECISION_CONSUMERS,
+    },
+];
+
+/// Returns all canonical [`FleetKernelSpec`] entries assigned to `bundle`.
+pub fn fleet_kernels_for_bundle(bundle: FleetBundleId) -> Vec<&'static FleetKernelSpec> {
+    FLEET_TCB_KERNELS
+        .iter()
+        .filter(|k| k.bundle == bundle)
+        .collect()
+}
+
+/// Looks up a canonical kernel spec by exported symbol name.
+pub fn find_fleet_kernel_by_symbol(symbol: &str) -> Option<&'static FleetKernelSpec> {
+    FLEET_TCB_KERNELS.iter().find(|k| k.symbol == symbol)
+}
+
+/// Looks up a canonical kernel spec by repository-relative `.nssa` path.
+pub fn find_fleet_kernel_by_path(nssa_rel_path: &str) -> Option<&'static FleetKernelSpec> {
+    FLEET_TCB_KERNELS
+        .iter()
+        .find(|k| k.nssa_rel_path == nssa_rel_path)
+}
+
+/// Deterministic 4-level BLAKE3 identity pin schema (`r[FLTTCB-WIRE-01]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FleetFourLevelPins {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub impl_cert: [u8; 32],
+}
+
+impl FleetFourLevelPins {
+    pub fn spec_id_hex(&self) -> String {
+        hex_encode(&self.spec_id)
+    }
+
+    pub fn contract_id_hex(&self) -> String {
+        hex_encode(&self.contract_id)
+    }
+
+    pub fn abi_id_hex(&self) -> String {
+        hex_encode(&self.abi_id)
+    }
+
+    pub fn impl_cert_hex(&self) -> String {
+        hex_encode(&self.impl_cert)
+    }
+}
+
+/// Computes deterministic bundle-level `spec_id` from `(bundle, sorted (symbol, spec_id))`.
+pub fn compute_fleet_bundle_spec_id(
+    bundle: FleetBundleId,
+    symbol_spec_ids: &[(&str, [u8; 32])],
+) -> [u8; 32] {
+    let mut ordered: Vec<(&str, [u8; 32])> = symbol_spec_ids.to_vec();
+    ordered.sort_by_key(|(sym, _)| *sym);
+    let mut h = blake3::Hasher::new();
+    h.update(FLEET_SPEC_ID_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(bundle.as_str().as_bytes());
+    h.update(&[0u8]);
+    for (sym, sid) in ordered {
+        h.update(sym.as_bytes());
+        h.update(&[0u8]);
+        h.update(&sid);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Computes deterministic bundle-level `contract_id` bound to bundle ID, rule ID, and consumer set.
+pub fn compute_fleet_bundle_contract_id(bundle: FleetBundleId) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(FLEET_CONTRACT_ID_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(bundle.as_str().as_bytes());
+    h.update(&[0u8]);
+    h.update(bundle.rule_id().as_bytes());
+    h.update(&[0u8]);
+    for repo in bundle.consumer_repos() {
+        h.update(repo.as_bytes());
+        h.update(&[0u8]);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Computes deterministic bundle-level `abi_id` bound to the canonical fat `x86_64`+`aarch64`
+/// 4-argument StoreWorld ABI `(buf.u8, buf.u8, i64, i64) -> i64`.
+pub fn compute_fleet_bundle_abi_id(bundle: FleetBundleId) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(bundle.as_str().as_bytes());
+    h.update(&[0u8]);
+    h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64");
+    h.update(&[0u8]);
+    for arch in FLEET_REQUIRED_ISAS {
+        h.update(arch.as_str().as_bytes());
+        h.update(&[0u8]);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Computes deterministic 4th-level `impl_cert` binding container identity and proof-table roots.
+pub fn compute_fleet_impl_cert(
+    spec_id: &[u8; 32],
+    contract_id: &[u8; 32],
+    abi_id: &[u8; 32],
+    artifact_blake3: &[u8; 32],
+    exec_text_blake3: &[u8; 32],
+    proof_table_blake3: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(FLEET_IMPL_CERT_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(spec_id);
+    h.update(contract_id);
+    h.update(abi_id);
+    h.update(artifact_blake3);
+    h.update(exec_text_blake3);
+    h.update(proof_table_blake3);
+    *h.finalize().as_bytes()
+}
+
+/// Constant-time 32-byte digest comparison.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Returns `true` iff `pubkey_bytes` (56-byte LMS public key or 60-byte HSS root public key)
+/// matches [`DEV_CI_LMS_PUBKEY_BLAKE3`] in constant time.
+pub fn is_dev_ci_lms_pubkey(pubkey_bytes: &[u8]) -> bool {
+    let top_pk = match pubkey_bytes.len() {
+        56 => pubkey_bytes,
+        60 => &pubkey_bytes[4..60],
+        _ => return false,
+    };
+    let digest = *blake3::hash(top_pk).as_bytes();
+    ct_eq_32(&digest, &DEV_CI_LMS_PUBKEY_BLAKE3)
+}
+
+/// Builds a Verus-verified `NFAT\x01\x00\x00\x00` multi-ISA payload directory for fat `.npkg` v3.
+///
+/// Validates all slice alignments, ordering, unique ISA wire IDs, and zero-padding gaps via
+/// `noble_pcc_core::nld1_nfat_core` before returning.
+pub fn build_fat_nfat_payload(slices: &[(IsaProfile, &[u8])]) -> Result<Vec<u8>, PackV3Error> {
+    if slices.is_empty() {
+        return Err(PackV3Error::new(
+            E_NPKG_V3_INVALID,
+            "NFAT payload requires at least one ISA slice",
+        ));
+    }
+    let slice_count = u32::try_from(slices.len())
+        .map_err(|_| PackV3Error::new(E_NPKG_V3_INVALID, "NFAT slice count exceeds u32"))?;
+    let dir_end = NFAT_HEADER_BYTES
+        .checked_add(slices.len().saturating_mul(NFAT_RECORD_BYTES))
+        .ok_or_else(|| PackV3Error::new(E_NPKG_V3_INVALID, "NFAT directory size overflow"))?;
+
+    let mut out = vec![0u8; dir_end];
+    out[0..8].copy_from_slice(&NFAT_MAGIC);
+    out[8..12].copy_from_slice(&slice_count.to_le_bytes());
+
+    let mut seen_isa = BTreeSet::new();
+    let mut entries = Vec::with_capacity(slices.len());
+    for (idx, &(isa, blob)) in slices.iter().enumerate() {
+        if blob.is_empty() {
+            return Err(PackV3Error::new(
+                E_NPKG_V3_INVALID,
+                format!("NFAT slice `{}` is empty", isa.as_str()),
+            ));
+        }
+        if !seen_isa.insert(isa.wire_id()) {
+            return Err(PackV3Error::new(
+                E_NPKG_V3_INVALID,
+                format!("duplicate NFAT ISA slice `{}`", isa.as_str()),
+            ));
+        }
+        let align = NFAT_SLICE_ALIGN_8 as usize;
+        let rem = out.len() % align;
+        if rem != 0 {
+            out.resize(out.len().saturating_add(align - rem), 0);
+        }
+        let off = out.len() as u64;
+        let len = blob.len() as u64;
+        let digest = *blake3::hash(blob).as_bytes();
+        out.extend_from_slice(blob);
+
+        let rec_off = NFAT_HEADER_BYTES.saturating_add(idx.saturating_mul(NFAT_RECORD_BYTES));
+        out[rec_off..rec_off + 4].copy_from_slice(&isa.wire_id().to_le_bytes());
+        out[rec_off + 8..rec_off + 16].copy_from_slice(&off.to_le_bytes());
+        out[rec_off + 16..rec_off + 24].copy_from_slice(&len.to_le_bytes());
+        out[rec_off + 32..rec_off + 64].copy_from_slice(&digest);
+        entries.push(NfatSliceEntry {
+            isa_wire_id: isa.wire_id(),
+            offset: off,
+            len,
+        });
+    }
+
+    let hdr = parse_nfat_header(&out)
+        .map_err(|e| PackV3Error::new(E_NPKG_V3_INVALID, format!("verus nfat header: {e:?}")))?;
+    verify_nfat_slice_table_and_zero_gaps(
+        &out,
+        hdr.dir_end,
+        &entries,
+        NFAT_SLICE_ALIGN_8,
+        out.len() as u64,
+    )
+    .map_err(|e| PackV3Error::new(E_NPKG_V3_INVALID, format!("verus nfat table: {e:?}")))?;
+    Ok(out)
+}
+
+/// Closed classification for Fleet Security TCB admission policy rejections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetAdmissionErrorKind {
+    UnpkgRejected,
+    LegacyVersionRejected,
+    DevKeyForbidden,
+    LmsPubkeyRequired,
+    NotFatMultiIsa,
+    MissingRequiredIsa,
+    MissingEmbeddedNld1,
+    ProofTampered,
+    InvalidContainer,
+    SymbolCoverageIncomplete,
+}
+
+impl FleetAdmissionErrorKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::UnpkgRejected => E_FLEET_UNPKG_REJECTED,
+            Self::LegacyVersionRejected => E_FLEET_LEGACY_VERSION_REJECTED,
+            Self::DevKeyForbidden => E_FLEET_DEV_KEY_FORBIDDEN,
+            Self::LmsPubkeyRequired => E_FLEET_LMS_PUBKEY_REQUIRED,
+            Self::NotFatMultiIsa => E_FLEET_NOT_FAT_MULTI_ISA,
+            Self::MissingRequiredIsa => E_FLEET_MISSING_REQUIRED_ISA,
+            Self::MissingEmbeddedNld1 => E_FLEET_MISSING_EMBEDDED_NLD1,
+            Self::ProofTampered => E_FLEET_PROOF_TAMPERED,
+            Self::InvalidContainer => E_FLEET_INVALID_CONTAINER,
+            Self::SymbolCoverageIncomplete => E_FLEET_SYMBOL_COVERAGE_INCOMPLETE,
+        }
+    }
+}
+
+/// Fail-closed error returned by [`validate_fleet_bundle_admission`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetAdmissionError {
+    pub kind: FleetAdmissionErrorKind,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl FleetAdmissionError {
+    pub fn new(kind: FleetAdmissionErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code: kind.code(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for FleetAdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl core::error::Error for FleetAdmissionError {}
+
+/// Pure admission policy for verifying Fleet Security TCB `.npkg` v3 bundles (`r[FLTTCB-WIRE-01]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetAdmissionPolicy {
+    pub bundle: FleetBundleId,
+    /// Require `FLAG_FAT_MULTI_ISA` with both `x86_64` and `aarch64` slices + 1-to-1 symbol parity.
+    pub require_fat_x86_64_and_aarch64: bool,
+    /// Reject [`DEV_CI_LMS_PUBKEY_BLAKE3`] fail-closed.
+    pub reject_dev_ci_lms_key: bool,
+    /// Require a caller-supplied 56-byte LMS or 60-byte HSS production public key.
+    pub require_production_lms_pubkey: bool,
+    /// Optional exact set of required exported symbols (each must have both `x86_64` + `aarch64`
+    /// slices and embedded `NLD1` proof deltas).
+    pub required_symbols: Vec<String>,
+}
+
+impl FleetAdmissionPolicy {
+    /// Strict production default: fat `x86_64` + `aarch64` `.npkg` v3 only, production LMS/HSS
+    /// public key required, `DEV_CI_LMS_PUBKEY_BLAKE3` forbidden.
+    pub fn production(bundle: FleetBundleId) -> Self {
+        Self {
+            bundle,
+            require_fat_x86_64_and_aarch64: true,
+            reject_dev_ci_lms_key: true,
+            require_production_lms_pubkey: true,
+            required_symbols: Vec::new(),
+        }
+    }
+
+    pub fn with_required_symbols<I, S>(mut self, symbols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.required_symbols = symbols.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// Sealed structural & policy admission verdict returned by [`validate_fleet_bundle_admission`].
+///
+/// Intentionally `Serialize`-only (zero `Deserialize`) and explicitly stamps
+/// `live_cic_replay_required = true` so structural policy verification is never confused
+/// with `NoStdLeanKernel` CIC proof replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FleetBundleAdmissionVerdict {
+    bundle: FleetBundleId,
+    pins: FleetFourLevelPins,
+    npkg_blake3: [u8; 32],
+    header_blake3: [u8; 32],
+    artifact_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    proof_table_blake3: [u8; 32],
+    present_isas: Vec<IsaProfile>,
+    symbol_count: usize,
+    unique_symbol_names: Vec<String>,
+    nld1_entry_count: usize,
+    structural_policy_passed: bool,
+    live_cic_replay_required: bool,
+}
+
+impl FleetBundleAdmissionVerdict {
+    pub const fn bundle(&self) -> FleetBundleId {
+        self.bundle
+    }
+    pub const fn pins(&self) -> &FleetFourLevelPins {
+        &self.pins
+    }
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        &self.npkg_blake3
+    }
+    pub const fn header_blake3(&self) -> &[u8; 32] {
+        &self.header_blake3
+    }
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+    pub const fn proof_table_blake3(&self) -> &[u8; 32] {
+        &self.proof_table_blake3
+    }
+    pub fn present_isas(&self) -> &[IsaProfile] {
+        &self.present_isas
+    }
+    pub const fn symbol_count(&self) -> usize {
+        self.symbol_count
+    }
+    pub fn unique_symbol_names(&self) -> &[String] {
+        &self.unique_symbol_names
+    }
+    pub const fn nld1_entry_count(&self) -> usize {
+        self.nld1_entry_count
+    }
+    pub const fn structural_policy_passed(&self) -> bool {
+        self.structural_policy_passed
+    }
+    pub const fn live_cic_replay_required(&self) -> bool {
+        self.live_cic_replay_required
+    }
+}
+
+fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], FleetAdmissionError> {
+    let end = off.checked_add(32).ok_or_else(|| {
+        FleetAdmissionError::new(FleetAdmissionErrorKind::InvalidContainer, "offset overflow")
+    })?;
+    let s = bytes.get(off..end).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "truncated 32-byte digest",
+        )
+    })?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(s);
+    Ok(out)
+}
+
+fn read_arr_64(bytes: &[u8], off: usize) -> Result<[u8; 64], FleetAdmissionError> {
+    let end = off.checked_add(64).ok_or_else(|| {
+        FleetAdmissionError::new(FleetAdmissionErrorKind::InvalidContainer, "offset overflow")
+    })?;
+    let s = bytes.get(off..end).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "truncated 64-byte extension header",
+        )
+    })?;
+    let mut out = [0u8; 64];
+    out.copy_from_slice(s);
+    Ok(out)
+}
+
+fn hdr_u32(bytes: &[u8], off: usize) -> Result<u32, FleetAdmissionError> {
+    read_u32_le(bytes, off).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "truncated header u32",
+        )
+    })
+}
+
+fn hdr_u64(bytes: &[u8], off: usize) -> Result<u64, FleetAdmissionError> {
+    read_u64_le(bytes, off).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "truncated header u64",
+        )
+    })
+}
+
+fn decode_nul_padded(slice: &[u8], field: &'static str) -> Result<String, FleetAdmissionError> {
+    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{field} missing NUL terminator"),
+        )
+    })?;
+    if first_nul == 0 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{field} is empty"),
+        ));
+    }
+    if slice[first_nul..].iter().any(|&b| b != 0) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{field} has non-zero trailing bytes after NUL"),
+        ));
+    }
+    core::str::from_utf8(&slice[..first_nul])
+        .map(ToString::to_string)
+        .map_err(|_| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("{field} invalid UTF-8"),
+            )
+        })
+}
+
+fn checked_slice<'a>(
+    bytes: &'a [u8],
+    off: u64,
+    len: u64,
+    name: &'static str,
+) -> Result<&'a [u8], FleetAdmissionError> {
+    if len == 0 {
+        if off != 0 {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("empty section `{name}` has non-zero offset {off}"),
+            ));
+        }
+        return Ok(&[]);
+    }
+    let start = usize::try_from(off).map_err(|_| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{name} offset overflow"),
+        )
+    })?;
+    let sz = usize::try_from(len).map_err(|_| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{name} len overflow"),
+        )
+    })?;
+    let end = start.checked_add(sz).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{name} span overflow"),
+        )
+    })?;
+    bytes.get(start..end).ok_or_else(|| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("{name} out of bounds"),
+        )
+    })
+}
+
+fn verify_zero_gaps(
+    buf: &[u8],
+    regions: &mut [(usize, usize, &'static str)],
+) -> Result<(), FleetAdmissionError> {
+    regions.sort_by_key(|&(start, end, _)| (start, end));
+    let mut cursor = 0usize;
+    for &(start, end, name) in regions.iter() {
+        if start < cursor {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("overlapping container section `{name}`"),
+            ));
+        }
+        if buf[cursor..start].iter().any(|&b| b != 0) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::ProofTampered,
+                format!("non-zero padding byte before `{name}`"),
+            ));
+        }
+        cursor = end;
+    }
+    if buf[cursor..].iter().any(|&b| b != 0) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            "non-zero trailing padding byte at end of container",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_embedded_nld1(sym_name: &str, nld1_bytes: &[u8]) -> Result<(), FleetAdmissionError> {
+    let hdr = parse_nld1_header_envelope(nld1_bytes, MAX_NLD1_WIRE_BYTES).map_err(|e| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            format!("symbol `{sym_name}` embedded NLD1 header invalid: {e:?}"),
+        )
+    })?;
+    if hdr.delta_decl_count == 0 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::MissingEmbeddedNld1,
+            format!("symbol `{sym_name}` embedded NLD1 declares zero delta declarations"),
+        ));
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-lean-delta-export/v1\0");
+    h.update(&nld1_bytes[0..NLD1_HEADER_PREFIX_BYTES]);
+    h.update(&nld1_bytes[NLD1_HEADER_BYTES..]);
+    let computed = *h.finalize().as_bytes();
+    let mut claimed = [0u8; 32];
+    claimed.copy_from_slice(&nld1_bytes[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES]);
+    if !ct_eq_32(&computed, &claimed) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            format!("symbol `{sym_name}` embedded NLD1 payload BLAKE3 mismatch"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Fleet Security TCB `.npkg` v3 container against [`FleetAdmissionPolicy`]
+/// (`r[FLTTCB-WIRE-01]`) and returns deterministic 4-level BLAKE3 pins.
+///
+/// Enforces fail-closed:
+/// 1. Rejects `.unpkg` (`UNPK\x01\x00\x00\x00`) with [`E_FLEET_UNPKG_REJECTED`].
+/// 2. Rejects legacy `.npkg` v1/v2 with [`E_FLEET_LEGACY_VERSION_REJECTED`].
+/// 3. Rejects [`DEV_CI_LMS_PUBKEY_BLAKE3`] with [`E_FLEET_DEV_KEY_FORBIDDEN`].
+/// 4. Enforces `.npkg` v3 (`NPKG\x03\x00\x00\x00`), Verus-verified header/section/proof-table
+///    geometry, zero-padding gaps, `FLAG_FAT_MULTI_ISA` (`x86_64` + `aarch64`), ELF64 `e_machine`
+///    parity per fat slice, and 1-to-1 non-empty embedded `NLD1` proof deltas per `(isa, symbol)`.
+/// 5. Computes deterministic 4-level BLAKE3 pins (`spec_id`, `contract_id`, `abi_id`, `impl_cert`).
+pub fn validate_fleet_bundle_admission(
+    npkg_bytes: &[u8],
+    lms_pubkey_bytes: Option<&[u8]>,
+    policy: &FleetAdmissionPolicy,
+) -> Result<FleetBundleAdmissionVerdict, FleetAdmissionError> {
+    // 1. Reject `.unpkg` fail-closed.
+    if is_unpkg_magic(npkg_bytes) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::UnpkgRejected,
+            "unverified .unpkg container (UNPK\\x01\\x00\\x00\\x00) is forbidden in Fleet Security TCB admission",
+        ));
+    }
+
+    // 2. Reject legacy `.npkg` v1 / v2 containers fail-closed.
+    if npkg_bytes.len() >= 12 {
+        let magic = &npkg_bytes[0..8];
+        let version = hdr_u32(npkg_bytes, 8)?;
+        if (magic == NPKG_MAGIC && version == NPKG_VERSION)
+            || (magic == NPKG_MAGIC_V2 && version == NPKG_VERSION_V2)
+        {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::LegacyVersionRejected,
+                format!(
+                    "legacy .npkg v{version} container is retired for Fleet Security TCB; fat .npkg v3 with embedded NLD1 is required"
+                ),
+            ));
+        }
+    }
+
+    // 3. Enforce production SP 800-208 LMS/HSS key custody firewall.
+    match lms_pubkey_bytes {
+        Some(pk_bytes) => {
+            if pk_bytes.len() != 56 && pk_bytes.len() != 60 {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::LmsPubkeyRequired,
+                    format!(
+                        "expected 56-byte LMS or 60-byte HSS root public key, got {} bytes",
+                        pk_bytes.len()
+                    ),
+                ));
+            }
+            if policy.reject_dev_ci_lms_key && is_dev_ci_lms_pubkey(pk_bytes) {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::DevKeyForbidden,
+                    "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden for Fleet Security TCB admission",
+                ));
+            }
+        }
+        None if policy.require_production_lms_pubkey => {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::LmsPubkeyRequired,
+                "production SP 800-208 LMS/HSS public key is required by FleetAdmissionPolicy",
+            ));
+        }
+        None => {}
+    }
+
+    // 4. Parse & authenticate `.npkg` v3 576-byte header + extension digest.
+    let v3_hdr_usize = NPKG_V3_HEADER_SIZE as usize;
+    if npkg_bytes.len() < v3_hdr_usize {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!(
+                "container length {} B < {v3_hdr_usize} B .npkg v3 header",
+                npkg_bytes.len()
+            ),
+        ));
+    }
+    let version = hdr_u32(npkg_bytes, 8)?;
+    if npkg_bytes[0..8] != NPKG_MAGIC_V3 || version != NPKG_VERSION_V3 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("expected .npkg v3 magic/version, got version={version}"),
+        ));
+    }
+
+    let flags = hdr_u32(npkg_bytes, 12)?;
+    let has_elf_exec = (flags & FLAG_ELF_EXEC) != 0;
+    let has_elf_dyn = (flags & FLAG_ELF_DYN) != 0;
+    if has_elf_exec == has_elf_dyn {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "exactly one of FLAG_ELF_EXEC or FLAG_ELF_DYN must be set",
+        ));
+    }
+    let is_fat = (flags & FLAG_FAT_MULTI_ISA) != 0;
+    if policy.require_fat_x86_64_and_aarch64 && !is_fat {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::NotFatMultiIsa,
+            format!(
+                "bundle `{}` must be a fat multi-ISA (x86_64 + aarch64) .npkg v3 container (FLAG_FAT_MULTI_ISA unset)",
+                policy.bundle
+            ),
+        ));
+    }
+    if (flags & NPKG_FLAG_HAS_PROOF_TABLE) == 0 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::MissingEmbeddedNld1,
+            "missing NPKG_FLAG_HAS_PROOF_TABLE on .npkg v3 container",
+        ));
+    }
+
+    let spec_id = read_arr_32(npkg_bytes, 16)?;
+    let contract_id = read_arr_32(npkg_bytes, 48)?;
+    let abi_id = read_arr_32(npkg_bytes, 80)?;
+    let artifact_blake3 = read_arr_32(npkg_bytes, 112)?;
+    let symtab_off = hdr_u64(npkg_bytes, 144)?;
+    let symtab_count = hdr_u32(npkg_bytes, 152)?;
+    let symtab_entry_size = hdr_u32(npkg_bytes, 156)?;
+    let metadata_off = hdr_u64(npkg_bytes, 160)?;
+    let metadata_len = hdr_u64(npkg_bytes, 168)?;
+    let payload_off = hdr_u64(npkg_bytes, 176)?;
+    let payload_len = hdr_u64(npkg_bytes, 184)?;
+    let exec_text_off = hdr_u64(npkg_bytes, 192)?;
+    let exec_text_len = hdr_u64(npkg_bytes, 200)?;
+    let witness_off = hdr_u64(npkg_bytes, 208)?;
+    let witness_len = hdr_u64(npkg_bytes, 216)?;
+    let approval_off = hdr_u64(npkg_bytes, 224)?;
+    let approval_len = hdr_u64(npkg_bytes, 232)?;
+    let total_file_len = hdr_u64(npkg_bytes, 240)?;
+    let reserved_zero = hdr_u64(npkg_bytes, 248)?;
+    let symtab_blake3 = read_arr_32(npkg_bytes, 256)?;
+    let metadata_blake3 = read_arr_32(npkg_bytes, 288)?;
+    let payload_blake3 = read_arr_32(npkg_bytes, 320)?;
+    let exec_text_blake3 = read_arr_32(npkg_bytes, 352)?;
+    let witness_blake3 = read_arr_32(npkg_bytes, 384)?;
+    let approval_blake3 = read_arr_32(npkg_bytes, 416)?;
+    let ext_hdr_blake3 = read_arr_32(npkg_bytes, 448)?;
+    let header_blake3 = read_arr_32(npkg_bytes, 480)?;
+
+    let ext_hdr = read_arr_64(npkg_bytes, NPKG_HEADER_SIZE)?;
+    let proof_table_off = hdr_u64(npkg_bytes, 512)?;
+    let proof_table_len = hdr_u64(npkg_bytes, 520)?;
+    let proof_table_count = hdr_u32(npkg_bytes, 528)?;
+    let proof_table_entry_size = hdr_u32(npkg_bytes, 532)?;
+    let verification_depth = hdr_u32(npkg_bytes, 536)?;
+    let v3_reserved_zero = hdr_u32(npkg_bytes, 540)?;
+    let proof_table_blake3 = read_arr_32(npkg_bytes, 544)?;
+
+    if verification_depth != NPKG_V3_DEPTH_SPEC_VERIFIED {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!(
+                "expected SPEC_VERIFIED depth ({NPKG_V3_DEPTH_SPEC_VERIFIED}), got {verification_depth}"
+            ),
+        ));
+    }
+
+    let file_len_u64 = u64::try_from(npkg_bytes.len()).map_err(|_| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "file len overflow",
+        )
+    })?;
+    if reserved_zero != 0 || v3_reserved_zero != 0 || total_file_len != file_len_u64 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "invalid reserved fields or total_file_len mismatch",
+        ));
+    }
+    if ((flags & FLAG_HAS_EXEC_TEXT) != 0) != (exec_text_len > 0)
+        || ((flags & FLAG_HAS_WITNESS) != 0) != (witness_len > 0)
+        || ((flags & FLAG_HAS_APPROVAL) != 0) != (approval_len > 0)
+    {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "section flags disagree with section lengths",
+        ));
+    }
+
+    let mut ext_h = blake3::Hasher::new();
+    ext_h.update(NPKG_V3_EXT_HEADER_DIGEST_DOMAIN.as_bytes());
+    ext_h.update(&[0u8]);
+    ext_h.update(&ext_hdr);
+    if !ct_eq_32(ext_h.finalize().as_bytes(), &ext_hdr_blake3) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            ".npkg v3 extension header BLAKE3 mismatch",
+        ));
+    }
+    if !ct_eq_32(
+        blake3::hash(&npkg_bytes[0..NPKG_HEADER_HASH_COVERED]).as_bytes(),
+        &header_blake3,
+    ) {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            ".npkg v3 header BLAKE3 mismatch",
+        ));
+    }
+
+    if symtab_entry_size as usize != NPKG_SYMTAB_ENTRY_SIZE
+        || symtab_count == 0
+        || symtab_count > NPKG_MAX_V3_PROOF_ENTRIES
+        || payload_off % NPKG_PAGE_SIZE != 0
+        || exec_text_off % NPKG_PAGE_SIZE != 0
+    {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "invalid symtab geometry or unaligned payload/exec_text section",
+        ));
+    }
+
+    // 5. Verus-verified `.npkg` v3 outer section layout.
+    validate_npkg_v3_section_layout(
+        version,
+        flags,
+        verification_depth,
+        file_len_u64,
+        symtab_count,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+        proof_table_off,
+        proof_table_len,
+        proof_table_count,
+        proof_table_entry_size,
+    )
+    .map_err(|e| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            format!("verus validate_npkg_v3_section_layout failed: {e:?}"),
+        )
+    })?;
+
+    let symtab_len = u64::from(symtab_count).saturating_mul(u64::from(symtab_entry_size));
+    let symtab_slice = checked_slice(npkg_bytes, symtab_off, symtab_len, "symtab")?;
+    let metadata_slice = checked_slice(npkg_bytes, metadata_off, metadata_len, "metadata")?;
+    let exec_text_slice = checked_slice(npkg_bytes, exec_text_off, exec_text_len, "exec_text")?;
+    let payload_slice = checked_slice(npkg_bytes, payload_off, payload_len, "payload")?;
+    let witness_slice = checked_slice(npkg_bytes, witness_off, witness_len, "witness")?;
+    let approval_slice = checked_slice(npkg_bytes, approval_off, approval_len, "approval")?;
+    let proof_table_slice =
+        checked_slice(npkg_bytes, proof_table_off, proof_table_len, "proof_table")?;
+
+    let mut regions = vec![(0usize, v3_hdr_usize, "header_v3")];
+    for (off, len, name) in [
+        (symtab_off, symtab_len, "symtab"),
+        (metadata_off, metadata_len, "metadata"),
+        (exec_text_off, exec_text_len, "exec_text"),
+        (payload_off, payload_len, "payload"),
+        (witness_off, witness_len, "witness"),
+        (approval_off, approval_len, "approval"),
+        (proof_table_off, proof_table_len, "proof_table"),
+    ] {
+        if len > 0 {
+            let s = usize::try_from(off).map_err(|_| {
+                FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::InvalidContainer,
+                    format!("{name} offset overflow"),
+                )
+            })?;
+            let e = s
+                .checked_add(usize::try_from(len).map_err(|_| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("{name} len overflow"),
+                    )
+                })?)
+                .ok_or_else(|| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("{name} end overflow"),
+                    )
+                })?;
+            regions.push((s, e, name));
+        }
+    }
+    verify_zero_gaps(npkg_bytes, &mut regions)?;
+
+    if !ct_eq_32(blake3::hash(symtab_slice).as_bytes(), &symtab_blake3)
+        || !ct_eq_32(blake3::hash(metadata_slice).as_bytes(), &metadata_blake3)
+        || !ct_eq_32(blake3::hash(exec_text_slice).as_bytes(), &exec_text_blake3)
+        || !ct_eq_32(blake3::hash(payload_slice).as_bytes(), &payload_blake3)
+        || !ct_eq_32(&artifact_blake3, &payload_blake3)
+        || !ct_eq_32(blake3::hash(witness_slice).as_bytes(), &witness_blake3)
+        || !ct_eq_32(blake3::hash(approval_slice).as_bytes(), &approval_blake3)
+        || !ct_eq_32(
+            blake3::hash(proof_table_slice).as_bytes(),
+            &proof_table_blake3,
+        )
+    {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::ProofTampered,
+            ".npkg v3 section BLAKE3 integrity mismatch",
+        ));
+    }
+
+    // 6. Verify NFAT directory & ELF64 headers when fat multi-ISA.
+    let mut nfat_arches: BTreeSet<TargetArch> = BTreeSet::new();
+    let mut present_isas: BTreeSet<IsaProfile> = BTreeSet::new();
+    if is_fat {
+        let nfat_hdr = parse_nfat_header(payload_slice).map_err(|e| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("NFAT header invalid: {e:?}"),
+            )
+        })?;
+        let slice_cnt = usize::try_from(nfat_hdr.slice_count).map_err(|_| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                "NFAT slice_count overflow",
+            )
+        })?;
+        let mut nfat_entries = Vec::with_capacity(slice_cnt);
+        let mut nfat_digests = Vec::with_capacity(slice_cnt);
+        for idx in 0..slice_cnt {
+            let rec =
+                parse_nfat_slice_record(payload_slice, idx, nfat_hdr.slice_count).map_err(|e| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("NFAT record[{idx}] invalid: {e:?}"),
+                    )
+                })?;
+            let isa = IsaProfile::from_wire_id(rec.isa_wire_id).ok_or_else(|| {
+                FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::InvalidContainer,
+                    format!("unknown NFAT ISA wire_id {}", rec.isa_wire_id),
+                )
+            })?;
+            let rec_off = NFAT_HEADER_BYTES.saturating_add(idx.saturating_mul(NFAT_RECORD_BYTES));
+            let rec_b3 = read_arr_32(payload_slice, rec_off.saturating_add(32))?;
+            nfat_entries.push(rec);
+            nfat_digests.push((isa, rec_b3));
+        }
+        verify_nfat_slice_table_and_zero_gaps(
+            payload_slice,
+            nfat_hdr.dir_end,
+            &nfat_entries,
+            NFAT_SLICE_ALIGN_8,
+            payload_len,
+        )
+        .map_err(|e| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("verus NFAT slice table check failed: {e:?}"),
+            )
+        })?;
+        for (rec, (isa, rec_b3)) in nfat_entries.iter().zip(nfat_digests.iter()) {
+            let blob = checked_slice(payload_slice, rec.offset, rec.len, "nfat_slice")?;
+            if !ct_eq_32(blake3::hash(blob).as_bytes(), rec_b3) {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::ProofTampered,
+                    format!("NFAT slice `{}` BLAKE3 mismatch", isa.as_str()),
+                ));
+            }
+            if blob.starts_with(&ELF_MAGIC) {
+                let target = match isa.target_arch() {
+                    TargetArch::X86_64 => TargetIsa::X86_64,
+                    TargetArch::Aarch64 => TargetIsa::Aarch64,
+                    TargetArch::Riscv64 => TargetIsa::Riscv64,
+                    TargetArch::Wasm32 => {
+                        return Err(FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            "wasm32 NFAT slice must not carry an ELF64 payload",
+                        ));
+                    }
+                };
+                parse_elf64_header_for_isa(blob, target).map_err(|e| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("NFAT ELF64 slice `{}` invalid: {e:?}", isa.as_str()),
+                    )
+                })?;
+            }
+            nfat_arches.insert(isa.target_arch());
+            present_isas.insert(*isa);
+        }
+    }
+
+    // 7. Parse symtab and verify Verus-checked 1-to-1 `(isa, symbol) -> NLD1` bijection.
+    let sym_cnt = usize::try_from(symtab_count).map_err(|_| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::InvalidContainer,
+            "symtab_count overflow",
+        )
+    })?;
+    let mut sym_names: Vec<String> = Vec::with_capacity(sym_cnt);
+    let mut sym_offsets: Vec<u32> = Vec::with_capacity(sym_cnt);
+    let mut sym_sizes: Vec<u32> = Vec::with_capacity(sym_cnt);
+    let mut sym_stacks: Vec<u32> = Vec::with_capacity(sym_cnt);
+    let mut sym_isa_ids: Vec<u32> = Vec::with_capacity(sym_cnt);
+    let mut sym_profiles: Vec<IsaProfile> = Vec::with_capacity(sym_cnt);
+    let mut seen_pairs: BTreeSet<(String, IsaProfile)> = BTreeSet::new();
+    let mut arches_per_symbol: BTreeMap<String, BTreeSet<TargetArch>> = BTreeMap::new();
+
+    for idx in 0..sym_cnt {
+        let base = idx.saturating_mul(NPKG_SYMTAB_ENTRY_SIZE);
+        let entry = &symtab_slice[base..base.saturating_add(NPKG_SYMTAB_ENTRY_SIZE)];
+        let name = decode_nul_padded(&entry[0..NPKG_SYM_NAME_MAX], "sym.name")?;
+        let offset = u32::from_le_bytes([entry[64], entry[65], entry[66], entry[67]]);
+        let size = u32::from_le_bytes([entry[68], entry[69], entry[70], entry[71]]);
+        let stack_bound = u32::from_le_bytes([entry[72], entry[73], entry[74], entry[75]]);
+        let reserved = u32::from_le_bytes([entry[76], entry[77], entry[78], entry[79]]);
+        if reserved != 0 || size == 0 {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("symtab[{idx}] `{name}` invalid reserved/size"),
+            ));
+        }
+        validate_npkg_header_geometry(
+            file_len_u64,
+            NPKG_V3_HEADER_SIZE,
+            exec_text_off,
+            exec_text_len,
+            u64::from(offset),
+            u64::from(size),
+        )
+        .map_err(|_| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("symtab[{idx}] `{name}` exceeds exec_text"),
+            )
+        })?;
+        let isa_raw = decode_nul_padded(&entry[80..80 + NPKG_SYM_ISA_MAX], "sym.isa")?;
+        let profile = IsaProfile::parse_strict(&isa_raw).ok_or_else(|| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("symtab[{idx}] `{name}` non-canonical ISA `{isa_raw}`"),
+            )
+        })?;
+        match profile {
+            IsaProfile::Aarch64Neon => {
+                validate_isa_code_slice(
+                    TargetIsa::Aarch64,
+                    u64::from(offset),
+                    u64::from(size),
+                    exec_text_len,
+                )
+                .map_err(|e| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("aarch64 symbol `{name}` misaligned: {e:?}"),
+                    )
+                })?;
+            }
+            IsaProfile::Riscv64 => {
+                validate_isa_code_slice(
+                    TargetIsa::Riscv64,
+                    u64::from(offset),
+                    u64::from(size),
+                    exec_text_len,
+                )
+                .map_err(|e| {
+                    FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::InvalidContainer,
+                        format!("riscv64 symbol `{name}` misaligned: {e:?}"),
+                    )
+                })?;
+            }
+            IsaProfile::X86_64Avx512Vl
+            | IsaProfile::X86_64Avx2
+            | IsaProfile::X86_64Baseline
+            | IsaProfile::Wasm32 => {}
+        }
+        if !seen_pairs.insert((name.clone(), profile)) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("duplicate (symbol, isa) pair `{}@{}`", name, profile),
+            ));
+        }
+        present_isas.insert(profile);
+        arches_per_symbol
+            .entry(name.clone())
+            .or_default()
+            .insert(profile.target_arch());
+
+        sym_names.push(name);
+        sym_offsets.push(offset);
+        sym_sizes.push(size);
+        sym_stacks.push(stack_bound);
+        sym_isa_ids.push(profile.wire_id());
+        sym_profiles.push(profile);
+    }
+
+    let pt_hdr =
+        parse_npkg_v3_proof_table_header(proof_table_slice, symtab_count).map_err(|e| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::MissingEmbeddedNld1,
+                format!("verus parse_npkg_v3_proof_table_header failed: {e:?}"),
+            )
+        })?;
+    let mut geoms = Vec::with_capacity(sym_cnt);
+    let mut raw_proofs = Vec::with_capacity(sym_cnt);
+    let hdr_bytes = NPKG_PROOF_TABLE_HEADER_BYTES as usize;
+    let ent_bytes = NPKG_PROOF_ENTRY_BYTES as usize;
+    for idx in 0..sym_cnt {
+        let off = hdr_bytes.saturating_add(idx.saturating_mul(ent_bytes));
+        let rec = &proof_table_slice[off..off.saturating_add(ent_bytes)];
+        let entry_contract_id = read_arr_32(rec, 32)?;
+        let entry_abi_id = read_arr_32(rec, 64)?;
+        let entry_artifact_b3 = read_arr_32(rec, 96)?;
+        let entry_nld1_b3 = read_arr_32(rec, 128)?;
+        let nld1_off = hdr_u64(rec, 160)?;
+        let nld1_len = hdr_u64(rec, 168)?;
+        let stack_bound_bytes = hdr_u32(rec, 176)?;
+        let isa_wire_id = hdr_u32(rec, 180)?;
+        let entry_depth = hdr_u32(rec, 184)?;
+        let entry_reserved = hdr_u32(rec, 188)?;
+        if entry_reserved != 0 {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::InvalidContainer,
+                format!("proof_table[{idx}] non-zero reserved field"),
+            ));
+        }
+        let target_root = decode_nul_padded(&rec[192..256], "proof_entry.target_root")?;
+        if target_root.trim().is_empty() {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::MissingEmbeddedNld1,
+                format!("proof_table[{idx}] empty target_root"),
+            ));
+        }
+        geoms.push(NpkgV3ProofEntryGeom {
+            nld1_off,
+            nld1_len,
+            stack_bound_bytes,
+            isa_wire_id,
+            verification_depth: entry_depth,
+        });
+        raw_proofs.push((
+            entry_contract_id,
+            entry_abi_id,
+            entry_artifact_b3,
+            entry_nld1_b3,
+        ));
+    }
+
+    validate_npkg_v3_proof_bijection(
+        proof_table_len,
+        pt_hdr.dir_end,
+        &geoms,
+        &sym_stacks,
+        &sym_isa_ids,
+    )
+    .map_err(|e| {
+        FleetAdmissionError::new(
+            FleetAdmissionErrorKind::MissingEmbeddedNld1,
+            format!("verus validate_npkg_v3_proof_bijection failed: {e:?}"),
+        )
+    })?;
+    validate_npkg_v3_proof_table_zero_gaps(proof_table_slice, pt_hdr.dir_end, &geoms).map_err(
+        |e| {
+            FleetAdmissionError::new(
+                FleetAdmissionErrorKind::ProofTampered,
+                format!("verus validate_npkg_v3_proof_table_zero_gaps failed: {e:?}"),
+            )
+        },
+    )?;
+
+    for idx in 0..sym_cnt {
+        let (entry_contract_id, entry_abi_id, entry_artifact_b3, entry_nld1_b3) = raw_proofs[idx];
+        if !ct_eq_32(&entry_contract_id, &contract_id) || !ct_eq_32(&entry_abi_id, &abi_id) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::ProofTampered,
+                format!("proof_table[{idx}] contract_id/abi_id disagrees with container header"),
+            ));
+        }
+        let s_start = sym_offsets[idx] as usize;
+        let s_end = s_start.saturating_add(sym_sizes[idx] as usize);
+        let sym_rx = &exec_text_slice[s_start..s_end];
+        if !ct_eq_32(blake3::hash(sym_rx).as_bytes(), &entry_artifact_b3) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::ProofTampered,
+                format!(
+                    "proof_table[{idx}] `{}@{}` artifact_blake3 disagrees with RX bytes",
+                    sym_names[idx], sym_profiles[idx]
+                ),
+            ));
+        }
+        let nld1_slice = checked_slice(
+            proof_table_slice,
+            geoms[idx].nld1_off,
+            geoms[idx].nld1_len,
+            "nld1_blob",
+        )?;
+        if !ct_eq_32(blake3::hash(nld1_slice).as_bytes(), &entry_nld1_b3) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::ProofTampered,
+                format!(
+                    "proof_table[{idx}] `{}@{}` nld1_blake3 mismatch",
+                    sym_names[idx], sym_profiles[idx]
+                ),
+            ));
+        }
+        validate_embedded_nld1(&sym_names[idx], nld1_slice)?;
+    }
+
+    // 8. Enforce fat `x86_64` + `aarch64` arch symmetry & required symbol coverage.
+    if policy.require_fat_x86_64_and_aarch64 {
+        for req_arch in FLEET_REQUIRED_ISAS {
+            if !nfat_arches.contains(&req_arch) {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::MissingRequiredIsa,
+                    format!(
+                        "bundle `{}` missing required NFAT slice for `{req_arch}`",
+                        policy.bundle
+                    ),
+                ));
+            }
+        }
+        for (sym_name, arches) in &arches_per_symbol {
+            for req_arch in FLEET_REQUIRED_ISAS {
+                if !arches.contains(&req_arch) {
+                    return Err(FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::MissingRequiredIsa,
+                        format!(
+                            "symbol `{sym_name}` missing required `{req_arch}` slice/proof (zero cross-ISA credit transfer)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    for req_sym in &policy.required_symbols {
+        let Some(arches) = arches_per_symbol.get(req_sym) else {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::SymbolCoverageIncomplete,
+                format!(
+                    "required symbol `{req_sym}` absent from bundle `{}`",
+                    policy.bundle
+                ),
+            ));
+        };
+        if policy.require_fat_x86_64_and_aarch64 {
+            for req_arch in FLEET_REQUIRED_ISAS {
+                if !arches.contains(&req_arch) {
+                    return Err(FleetAdmissionError::new(
+                        FleetAdmissionErrorKind::MissingRequiredIsa,
+                        format!(
+                            "required symbol `{req_sym}` missing `{req_arch}` slice in bundle `{}`",
+                            policy.bundle
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 9. Compute deterministic 4-level BLAKE3 pins (`spec_id`, `contract_id`, `abi_id`, `impl_cert`).
+    let impl_cert = compute_fleet_impl_cert(
+        &spec_id,
+        &contract_id,
+        &abi_id,
+        &artifact_blake3,
+        &exec_text_blake3,
+        &proof_table_blake3,
+    );
+    let pins = FleetFourLevelPins {
+        spec_id,
+        contract_id,
+        abi_id,
+        impl_cert,
+    };
+
+    Ok(FleetBundleAdmissionVerdict {
+        bundle: policy.bundle,
+        pins,
+        npkg_blake3: *blake3::hash(npkg_bytes).as_bytes(),
+        header_blake3,
+        artifact_blake3,
+        exec_text_blake3,
+        proof_table_blake3,
+        present_isas: present_isas.into_iter().collect(),
+        symbol_count: sym_cnt,
+        unique_symbol_names: arches_per_symbol.into_keys().collect(),
+        nld1_entry_count: sym_cnt,
+        structural_policy_passed: true,
+        live_cic_replay_required: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::ElfKind;
+    use crate::format::{pack_npkg, NpkgMetadata, NpkgMetadataSymbol, PackInputs};
+    use crate::isa::{ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64};
+    use crate::unpkg::pack_unpkg;
+    use crate::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
+
+    fn minimal_elf64(e_machine: u16, code: &[u8]) -> Vec<u8> {
+        let text_off = 4096usize;
+        let mut elf = vec![0u8; text_off + code.len()];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&4096u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+        let p0 = 64usize;
+        elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+        elf[p0 + 32..p0 + 40].copy_from_slice(&176u64.to_le_bytes());
+        elf[p0 + 40..p0 + 48].copy_from_slice(&176u64.to_le_bytes());
+        elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        let p1 = 120usize;
+        let clen = code.len() as u64;
+        elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[p1 + 8..p1 + 16].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 16..p1 + 24].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 24..p1 + 32].copy_from_slice(&4096u64.to_le_bytes());
+        elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        elf[text_off..text_off + code.len()].copy_from_slice(code);
+        elf
+    }
+
+    fn minimal_valid_nld1(seed: u8) -> Vec<u8> {
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES + 4];
+        wire[0..4].copy_from_slice(b"NLD1");
+        wire[4..6].copy_from_slice(&1u16.to_le_bytes());
+        wire[8..40].copy_from_slice(&[seed; 32]);
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes());
+        wire[44..48].copy_from_slice(&1u32.to_le_bytes());
+        wire[96..100].copy_from_slice(&[seed, 0x02, 0x03, 0x04]);
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-lean-delta-export/v1\0");
+        h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&wire[NLD1_HEADER_BYTES..]);
+        wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        wire
+    }
+
+    fn build_sample_fat_v3() -> Vec<u8> {
+        let x86_code = [0x90u8, 0x90, 0x90, 0xC3];
+        let a64_code = [0xC0u8, 0x03, 0x5F, 0xD6]; // ret
+        let x86_elf = minimal_elf64(ELF_MACHINE_X86_64, &x86_code);
+        let a64_elf = minimal_elf64(ELF_MACHINE_AARCH64, &a64_code);
+        let nfat = build_fat_nfat_payload(&[
+            (IsaProfile::X86_64Avx2, &x86_elf),
+            (IsaProfile::Aarch64Neon, &a64_elf),
+        ])
+        .expect("build nfat");
+
+        let mut exec_text = Vec::new();
+        exec_text.extend_from_slice(&x86_code);
+        exec_text.extend_from_slice(&a64_code);
+        let nld1_x = minimal_valid_nld1(0x11);
+        let nld1_a = minimal_valid_nld1(0x22);
+        let spec_id = compute_fleet_bundle_spec_id(
+            FleetBundleId::StorageCafsTcb,
+            &[("os_bao_stream_exec", [0xAA; 32])],
+        );
+        let contract_id = compute_fleet_bundle_contract_id(FleetBundleId::StorageCafsTcb);
+        let abi_id = compute_fleet_bundle_abi_id(FleetBundleId::StorageCafsTcb);
+        let syms = [
+            PackV3SymbolInput {
+                name: "os_bao_stream_exec",
+                exec_offset: 0,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: [0xAA; 32],
+                target_root: "FleetTcb.x64.os_bao_stream_exec",
+                nld1_bytes: &nld1_x,
+            },
+            PackV3SymbolInput {
+                name: "os_bao_stream_exec",
+                exec_offset: 4,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::Aarch64Neon,
+                spec_id: [0xAA; 32],
+                target_root: "FleetTcb.a64.os_bao_stream_exec",
+                nld1_bytes: &nld1_a,
+            },
+        ];
+        let (bytes, _) = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: true,
+            elf_kind: ElfKind::Dyn,
+            spec_id,
+            contract_id,
+            abi_id,
+            metadata_bytes: b"{\"bundle\":\"fleet-storage-sqlite-tcb\"}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: &nfat,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("pack fat v3");
+        bytes
+    }
+
+    #[test]
+    fn fleet_catalog_covers_all_four_bundles_and_fits_nptb_target_roots() {
+        assert_eq!(FleetBundleId::ALL.len(), 4);
+        assert_eq!(FLEET_TCB_KERNELS.len(), 32);
+        let mut seen_syms = BTreeSet::new();
+        let mut seen_paths = BTreeSet::new();
+        for k in FLEET_TCB_KERNELS {
+            assert!(seen_syms.insert(k.symbol), "duplicate symbol {}", k.symbol);
+            assert!(
+                seen_paths.insert(k.nssa_rel_path),
+                "duplicate path {}",
+                k.nssa_rel_path
+            );
+            assert_eq!(k.required_isas, [TargetArch::X86_64, TargetArch::Aarch64]);
+            assert!(!k.consumer_repos.is_empty());
+            for isa in [IsaProfile::X86_64Avx2, IsaProfile::Aarch64Neon] {
+                let root = k.lean_target_root(isa);
+                assert!(
+                    root.len() < 64,
+                    "target_root `{root}` exceeds 63-byte NPTB limit"
+                );
+            }
+        }
+        assert_eq!(
+            fleet_kernels_for_bundle(FleetBundleId::CryptoPqcTcb).len(),
+            20
+        );
+        assert_eq!(
+            fleet_kernels_for_bundle(FleetBundleId::GatekeeperCompositorTcb).len(),
+            5
+        );
+        assert_eq!(
+            fleet_kernels_for_bundle(FleetBundleId::StorageCafsTcb).len(),
+            3
+        );
+        assert_eq!(
+            fleet_kernels_for_bundle(FleetBundleId::DecisionAntiLockoutTcb).len(),
+            4
+        );
+    }
+
+    #[test]
+    fn fleet_admission_policy_accepts_fat_v3_and_rejects_all_negative_controls() {
+        let prod_pk = [0x42u8; 56];
+        let fat_v3 = build_sample_fat_v3();
+        let policy = FleetAdmissionPolicy::production(FleetBundleId::StorageCafsTcb)
+            .with_required_symbols(["os_bao_stream_exec"]);
+
+        // 1. Valid fat x86_64 + aarch64 v3 passes & computes deterministic 4-level pins.
+        let v1 = validate_fleet_bundle_admission(&fat_v3, Some(&prod_pk), &policy)
+            .expect("valid fat v3 must pass fleet policy");
+        let v2 = validate_fleet_bundle_admission(&fat_v3, Some(&prod_pk), &policy)
+            .expect("deterministic replay");
+        assert_eq!(v1, v2);
+        assert!(v1.structural_policy_passed());
+        assert!(v1.live_cic_replay_required());
+        assert_eq!(v1.symbol_count(), 2);
+        assert_eq!(v1.nld1_entry_count(), 2);
+        assert_eq!(
+            v1.unique_symbol_names(),
+            &["os_bao_stream_exec".to_string()]
+        );
+
+        // 2. `.unpkg` rejected fail-closed.
+        let x86_elf = minimal_elf64(ELF_MACHINE_X86_64, &[0xC3; 16]);
+        let meta = NpkgMetadata {
+            schema: "npkg-metadata/v1".to_string(),
+            package_name: "demo.so".to_string(),
+            git_commit: None,
+            verification_tier: "AUTHENTICATED_BYTES".to_string(),
+            evidence_scope: None,
+            semantic_admission: Some(false),
+            isa_required: "x86_64-baseline".to_string(),
+            spec_id: "aa".repeat(32),
+            contract_id: "bb".repeat(32),
+            abi_id: "cc".repeat(32),
+            text_vaddr: Some(4096),
+            max_stack_bound_bytes: Some(32),
+            symbols: vec![NpkgMetadataSymbol {
+                name: "os_bao_stream_exec".to_string(),
+                vaddr: Some(4096),
+                exec_offset: None,
+                size_bytes: 16,
+                stack_bound_bytes: 32,
+                isa_required: "x86_64-baseline".to_string(),
+                artifact_blake3: None,
+                nssa_source: None,
+                lean_proof: None,
+                lean_def: None,
+                verification_tier: None,
+                evidence_scope: None,
+                semantic_admission: Some(false),
+            }],
+            isa_slices: Vec::new(),
+            recipe_provenance: None,
+        };
+        let unpkg = pack_unpkg(PackInputs {
+            elf_bytes: &x86_elf,
+            metadata: meta.clone(),
+            witness_bytes: None,
+            approval_bytes: None,
+        })
+        .expect("pack unpkg");
+        let unpkg_err = validate_fleet_bundle_admission(unpkg.as_bytes(), Some(&prod_pk), &policy)
+            .expect_err(".unpkg must be rejected");
+        assert_eq!(unpkg_err.code, E_FLEET_UNPKG_REJECTED);
+
+        // 3. Legacy v1 rejected fail-closed.
+        let (v1_pkg, _) = pack_npkg(PackInputs {
+            elf_bytes: &x86_elf,
+            metadata: meta,
+            witness_bytes: None,
+            approval_bytes: None,
+        })
+        .expect("pack v1");
+        let v1_err = validate_fleet_bundle_admission(&v1_pkg, Some(&prod_pk), &policy)
+            .expect_err("legacy v1 must be rejected");
+        assert_eq!(v1_err.code, E_FLEET_LEGACY_VERSION_REJECTED);
+
+        // 4. Single-ISA (non-fat) `.npkg` v3 rejected fail-closed.
+        let nld1 = minimal_valid_nld1(0x33);
+        let single_syms = [PackV3SymbolInput {
+            name: "os_bao_stream_exec",
+            exec_offset: 0,
+            size_bytes: 16,
+            stack_bound_bytes: 32,
+            isa_profile: IsaProfile::X86_64Avx2,
+            spec_id: [0xAA; 32],
+            target_root: "FleetTcb.x64.os_bao_stream_exec",
+            nld1_bytes: &nld1,
+        }];
+        let (single_v3, _) = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: false,
+            elf_kind: ElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &[0xC3; 16],
+            payload_bytes: &x86_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &single_syms,
+        })
+        .expect("pack single v3");
+        let single_err = validate_fleet_bundle_admission(&single_v3, Some(&prod_pk), &policy)
+            .expect_err("single-ISA bundle must be rejected by FleetAdmissionPolicy");
+        assert_eq!(single_err.code, E_FLEET_NOT_FAT_MULTI_ISA);
+
+        // 5. Missing production LMS pubkey rejected fail-closed.
+        let nokey_err = validate_fleet_bundle_admission(&fat_v3, None, &policy)
+            .expect_err("missing LMS pubkey must be rejected");
+        assert_eq!(nokey_err.code, E_FLEET_LMS_PUBKEY_REQUIRED);
+
+        // 6. 1-byte code tamper rejected fail-closed.
+        let exec_off = hdr_u64(&fat_v3, 192).expect("exec_off") as usize;
+        let mut tampered_code = fat_v3.clone();
+        tampered_code[exec_off] ^= 0x01;
+        let code_err = validate_fleet_bundle_admission(&tampered_code, Some(&prod_pk), &policy)
+            .expect_err("1-byte code tamper must be rejected");
+        assert_eq!(code_err.code, E_FLEET_PROOF_TAMPERED);
+
+        // 7. 1-byte NLD1 proof tamper rejected fail-closed.
+        let mut tampered_nld1 = fat_v3.clone();
+        let last = tampered_nld1.len() - 1;
+        tampered_nld1[last] ^= 0x01;
+        let nld1_err = validate_fleet_bundle_admission(&tampered_nld1, Some(&prod_pk), &policy)
+            .expect_err("1-byte NLD1 tamper must be rejected");
+        assert_eq!(nld1_err.code, E_FLEET_PROOF_TAMPERED);
+    }
+}

@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod elf;
+pub mod fleet_bundles;
 pub mod format;
 pub mod isa;
 pub mod ports;
