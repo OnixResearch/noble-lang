@@ -3809,6 +3809,75 @@ ${verifyModuleCalls}
         ];
       };
 
+      # Fleet Security TCB models (audit L1): these theorems are about the Lean `eval…` models
+      # of the `kernels/fleet/*.nssa` kernels, not about the `.nssa` programs or either ISA's
+      # bytes. The model/kernel correspondence is differential-test evidence only.
+      lean-tk-fleet-security-tcb = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-fleet-security-tcb";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of the four Fleet Security TCB model proofs";
+        receiptName = "lean-tk-fleet-security-tcb.log";
+        passBanner = "TRIPLE_KERNEL_FLEET_SECURITY_TCB_PASS";
+        modules = [
+          {
+            name = "FleetAntiLockoutProof";
+            minDecls = 80;
+            theorems = [
+              "FleetAntiLockoutProof.rescue_guard_admitted_preserves_allowlist"
+              "FleetAntiLockoutProof.rescue_guard_admitted_preserves_two_channels"
+              "FleetAntiLockoutProof.rescue_guard_admitted_forbids_gc_blessed"
+              "FleetAntiLockoutProof.rescue_guard_deploy_requires_watchdog"
+              "FleetAntiLockoutProof.rescue_guard_preserves_iphone_se_quorum"
+              "FleetAntiLockoutProof.rescue_guard_admitted_framing"
+              "FleetAntiLockoutProof.rescue_guard_non_vacuous"
+            ];
+          }
+          {
+            name = "FleetMantleSealProof";
+            minDecls = 170;
+            theorems = [
+              "FleetMantleSealProof.ctDigestDiff_eq_zero_iff"
+              "FleetMantleSealProof.mantle_seal_zero_nix_enforced"
+              "FleetMantleSealProof.mantle_seal_double_build_distinct_and_equal"
+              "FleetMantleSealProof.mantle_seal_symlink_confined_to_store_or_dev_null"
+              "FleetMantleSealProof.mantle_seal_rejects_dev_null2"
+              "FleetMantleSealProof.mantle_seal_eval_rejects_dev_null2"
+              "FleetMantleSealProof.mantle_seal_rejects_store_root_aliases"
+              "FleetMantleSealProof.mantle_seal_eval_rejects_store_root"
+              "FleetMantleSealProof.mantle_seal_symlink_confined"
+              "FleetMantleSealProof.mantle_seal_symlink_no_control_bytes"
+              "FleetMantleSealProof.mantle_seal_eval_rejects_del"
+              "FleetMantleSealProof.mantle_seal_non_vacuous"
+              "FleetMantleSealProof.mantle_seal_store_entry_non_vacuous"
+            ];
+          }
+          {
+            name = "FleetOnixMeshFsmProof";
+            minDecls = 12;
+            theorems = [
+              "FleetOnixMeshFsmProof.drop_transition_exact_legal_set"
+              "FleetOnixMeshFsmProof.drop_transition_terminal_states_absorbing"
+              "FleetOnixMeshFsmProof.drop_transition_out_of_range_fail_closed"
+              "FleetOnixMeshFsmProof.drop_transition_strictly_increasing"
+              "FleetOnixMeshFsmProof.drop_transition_range_binary"
+            ];
+          }
+          {
+            name = "FleetQuorumAuthProof";
+            minDecls = 125;
+            theorems = [
+              "FleetQuorumAuthProof.quorum_admitted_no_ttl_escalation"
+              "FleetQuorumAuthProof.quorum_admitted_not_expired_and_fresh_nonce"
+              "FleetQuorumAuthProof.quorum_tier0_requires_iphone_se"
+              "FleetQuorumAuthProof.quorum_tier2_requires_two_distinct_shards"
+              "FleetQuorumAuthProof.quorum_duplicate_iphone_shard_rejected"
+              "FleetQuorumAuthProof.quorum_duplicate_iphone_shard_never_admitted"
+              "FleetQuorumAuthProof.quorum_tier1_requires_iphone_or_yubikey"
+              "FleetQuorumAuthProof.quorum_non_vacuous"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3923,6 +3992,7 @@ ${verifyModuleCalls}
           lean-tk-sqlite-composed-npkg-v3-proof
           lean-tk-sqlite-behavioral-refine-proof
           lean-tk-dogfood-self-scan-proof
+          lean-tk-fleet-security-tcb
           ;
       };
 

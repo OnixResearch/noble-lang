@@ -236,6 +236,10 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleSqliteComposedNpkgV3Proof.lean",
     "verification/gpu-lower/proofs/NobleSqliteBehavioralRefineProof.lean",
     "verification/gpu-lower/proofs/NobleDogfoodSelfScanProof.lean",
+    "verification/gpu-lower/proofs/FleetAntiLockoutProof.lean",
+    "verification/gpu-lower/proofs/FleetMantleSealProof.lean",
+    "verification/gpu-lower/proofs/FleetOnixMeshFsmProof.lean",
+    "verification/gpu-lower/proofs/FleetQuorumAuthProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

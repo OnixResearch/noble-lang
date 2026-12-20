@@ -4,7 +4,7 @@ Noble is a research toolchain for proof-carrying machine code.
 
 Kernels are written in Noble SSA (`.nssa`), a first-order IR with no raw pointers and no undefined behaviour. A compiler lowers them to native code, Lean 4 proofs about the exact emitted bytes are packaged with that code in a relocation-free container (`.npkg`), and a checker replays the proofs before any byte is mapped executable.
 
-Only the checker is trusted. The compiler, the optimizer and whatever wrote the implementation sit outside the trusted computing base (TCB): a bug there can fail a build or produce a proof that is rejected, but it cannot get code admitted.
+Only the checker is trusted, together with the statements and pinned definitions the consumer supplies. The compiler, the optimizer and whatever wrote the implementation sit outside the trusted computing base (TCB): a bug there can fail a build or produce a proof that is rejected, but it cannot get code admitted.
 
 [Website](https://noble-lang.org/) · [Quick start](docs/QUICKSTART.md) · [Scope card](docs/SCOPE_CARD.md) · [Proof-claims audit](docs/vault/37-proof-claims-and-release-evidence.adoc)
 
@@ -20,15 +20,15 @@ kernel.nssa ──▶ noble-lower ──▶ machine code ──▶ .npkg ──�
 
 1. **Source.** A kernel is a set of functions in Noble SSA: first-order, monomorphic and total. Buffers are passed explicitly and preconditions are declared inline.
 2. **Compilation.** [`noble-lower`](crates/noble-lower/) emits x86-64 (including AVX2 and AVX-512), AArch64 and RV64 machine code, and WebAssembly. It is not trusted.
-3. **Proof.** Semantics and proofs are plain Lean 4.35 in [`verification/gpu-lower/proofs/`](verification/gpu-lower/proofs/). Exported proofs are re-checked by three independent kernels: `nanoda_bin` (under an 8 MiB stack limit), `con-ron --verified --jobs=1` and `leanchecker-paranoid --fresh`.
+3. **Proof.** Semantics and proofs are plain Lean 4.35 in [`verification/gpu-lower/proofs/`](verification/gpu-lower/proofs/). Proof modules wired into the `flake.nix` checks are re-checked by three independent kernels: `nanoda_bin` (under an 8 MiB stack limit), `con-ron --verified --jobs=1` and `leanchecker-paranoid --fresh`.
 4. **Packaging.** An `.npkg` is a single file with no relocations, no dynamic dependencies and no ELF interpreter, so a consumer maps it directly instead of calling `dlopen`. Version 3 embeds a proof for each symbol and can carry `x86_64`, `aarch64` and `riscv64` code side by side.
-5. **Admission.** The consumer checks the container's BLAKE3 hashes, authenticates it against per-symbol pins or an LMS/HSS signature (NIST SP 800-208), and replays the embedded proofs in an in-process `#![no_std]` Lean kernel against statements the consumer supplies. Only then is the code mapped read-and-execute. For the 14-symbol crypto bundle the replay takes about 1.5 ms.
+5. **Admission.** The consumer checks the container's BLAKE3 hashes, authenticates it against an LMS/HSS signature (NIST SP 800-208) or a pin on the code bytes, and replays the embedded proofs in an in-process `#![no_std]` Lean kernel against statements the consumer supplies. Each statement must reach a definition whose value is the symbol's exact bytes for that ISA, and the definitions it depends on must match a digest the consumer derived from its own specification build (a `DeltaCodeBinding`). Only then is the code mapped read-and-execute. Replay time grows with the proof: the Fleet deltas need 58k to 449k kernel steps each, and the often-quoted 1.5 ms is a 14-symbol microbenchmark of 16-byte stubs with trivial proofs.
 
 This split is what lets optimizers and AI agents write the implementation. A specification is frozen and reviewed before implementation starts, and whatever produced the code, the checker decides whether it is admitted.
 
 ### Identity
 
-Every artifact is content-addressed with BLAKE3-256 at four levels, so a proof is always about one specification, one ABI and one exact sequence of bytes.
+Every artifact is content-addressed with BLAKE3-256 at four levels. The identifiers name the specification, contract and ABI an artifact claims; on the `.npkg` v3 admission path, the code binding ties each proof to one exact sequence of bytes per ISA.
 
 | Layer | Identifies |
 |---|---|
@@ -128,16 +128,19 @@ Authenticating a package, replaying a theorem and proving what a shipped symbol 
 | `authenticated_unreplayed` | The bytes match a pin or a signature. Nothing about behaviour. |
 | `statement_checked_unadmitted` | The submitted proof exports also replay, but not against a statement the consumer bound. Not admission. |
 | `compilation_verified` | The machine code is a correct translation of the `.nssa` program, for a statement the consumer built from the parsed source and the exact artifact bytes. |
-| `spec_verified` | In addition, the program's result equals the independently pinned specification. |
+| `spec_verified` | In addition, the program's result equals the independently pinned specification. For `.npkg` v3 this means the consumer's statement replayed and is about the symbol's exact bytes under definitions that match the consumer's pinned digest; `admitted` also needs a signature or a byte pin. Replay without a code binding reports `replayed_statement_bound_unadmitted`. |
 
 Limits to keep in mind:
 
 - **Coverage is per symbol and per target.** The number of symbols in a package is not a count of machine-code proofs, and evidence never transfers between symbols or between ISA slices.
-- **Admission needs the consumer's statement.** `.npkg` v3 reports `admitted: true, spec_verified: true` only for a monomorphic theorem root with consumer-owned statement binding that covers every symbol. To certify each symbol's contract, supply trusted profiles, programs and exports to `noble_witness_check::option_b::certify_npkg_store_world`, or use `noble-witness-check certify-native-refine`. A missing receipt, an unmatched symbol or a digest mismatch stops certification.
+- **Admission needs the consumer's statement and code binding.** `.npkg` v3 reports `admitted: true, spec_verified: true` only when consumer-owned statements and code bindings cover every symbol and the package is authenticated. The Fleet, SQLite and release-script flows bind statements only, so they report `replayed_statement_bound_unadmitted`. To certify each symbol's contract, supply trusted profiles, programs and exports to `noble_witness_check::option_b::certify_npkg_store_world`, or use `noble-witness-check certify-native-refine`. A missing receipt, an unmatched symbol or a digest mismatch stops certification.
 - **One kernel is not three.** In-process replay by the embedded kernel reports `independent_kernel_verified: false`. Only the three-kernel replay sets it.
 - **Preview keys are test keys.** The consumer bundle ships a CI development key for testing, which production loaders and verifiers reject. For real key custody, run the air-gapped ceremony in [`docs/KEY_CEREMONY.md`](docs/KEY_CEREMONY.md) or use pins.
 - **Bounds are counts, not time.** Resource bounds are modelled instructions or steps and static stack bytes. They are not cycle-accurate worst-case execution times.
 - **Constant time has preconditions.** The [composition theorem](verification/gpu-lower/proofs/NobleCtComposition.lean) covers terminating runs and requires private frames, the ABI and the callees' leakage contracts. A passing control-flow check on the caller does not discharge them.
+- **The Fleet theorems are about models.** The four Fleet proof modules prove properties of Lean `eval…` functions written to mirror the `kernels/fleet/` sources. Nothing in Lean connects those functions to the `.nssa` programs or their bytes; the correspondence rests on differential tests. Their security laws check fields the caller supplies (signature flags, nonces, digests), so quorum, attestation and anti-lockout claims still need a proof about whatever produces those fields.
+- **The parser theorems fix the harness registers.** `dns_universal` and `http_universal` quantify over the input bytes and stack memory, but the entry harness fixes every other register and flag. They do not rule out reads of an uninitialized register, and ABI restoration is shown for those constants only.
+- **The SQLite refinement proofs use their own x86 model.** `NobleSqliteBehavioralRefineProof.lean` defines a 30-opcode decoder in which shifts clear CF and `ret` halts. Every carry-flag reader in the three proved images follows a `cmp`, so the results stand, but the model is extra trusted semantics.
 - **Some kernels are unproved.** [`kernels/crypto/adler32_swar.nssa`](kernels/crypto/adler32_swar.nssa) has known-answer tests and no Lean proof, and the [Levenshtein kernels](#byte-levenshtein-benchmark) are not release-certified.
 
 Every result also assumes things outside the Lean and Verus proofs:
@@ -167,21 +170,21 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 |---|---|---:|
 | [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->47,295<!-- /gen --> |
 | [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->6,766<!-- /gen --> |
-| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->49,983<!-- /gen --> |
-| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->15,789<!-- /gen --> |
+| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->52,082<!-- /gen --> |
+| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->15,922<!-- /gen --> |
 | [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->16,396<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->16,394<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->136,227<!-- /gen -->** |
+| **Total** | | **<!-- gen:loc.tcb-total -->138,459<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->104,044<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,307<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,656<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->106,143<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,307<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,656<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
-- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,497<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
+- [`tools/noble-pcc-self/`](tools/noble-pcc-self/) is a `#![no_std]` `.npkg` v3 admitter facade of <!-- gen:loc.noble-pcc-self-code -->1,492<!-- /gen --> lines of code, not counting comments or blank lines, that depends only on `noble-pcc-elf-core`.
 - [`tools/noble-stage0-check/`](tools/noble-stage0-check/) is a freestanding ISO C89 checker for `.npkg` containers and their proofs, with no libc dependency.
 
 Outside the TCB:
 
-- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,614<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
+- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,743<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
 - Offline tooling such as [`tools/noble-nld1-export/`](tools/noble-nld1-export/) and [`tools/x86-oracle-ci/`](tools/x86-oracle-ci/).
 - [`crates/noble-research/`](crates/noble-research/), which holds exploratory prototypes. No TCB crate depends on it.
 - [`noble-pcc-core`](crates/noble-pcc-core/) (<!-- gen:loc.noble-pcc-core -->20,334<!-- /gen --> lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.
@@ -193,13 +196,13 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 | Check | Result | Reproduce |
 |---|---|---|
 | Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; <!-- gen:verus.obligations-verified -->699/699<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->654<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->394<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
-| Lean 4.35 proofs | <!-- gen:lean.files -->250<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
+| Lean 4.35 proofs | <!-- gen:lean.files -->254<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 16/16 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |
 | Frozen wire and container schemas | 9/9 golden fixtures | `noble schemas --json` |
 
-Two adversarial review passes ("Pass-3" and "Pass-4") each ended with no open P0 or P1 findings. Findings and fixes are recorded in [Vault 64](docs/vault/64-v1-production-readiness-audit-and-release-gate.adoc) and [Vault 65](docs/vault/65-noble-v2-100x-swarm-and-adversarial-audit.adoc).
+Two adversarial review passes ("Pass-3" and "Pass-4") each ended with no open P0 or P1 findings. Findings and fixes are recorded in [Vault 64](docs/vault/64-v1-production-readiness-audit-and-release-gate.adoc) and [Vault 65](docs/vault/65-noble-v2-100x-swarm-and-adversarial-audit.adoc). A later audit found that `.npkg` v3 admission did not bind theorems to the shipped bytes; the fix and the one open item are in [Vault 67](docs/vault/67-npkg-v3-code-binding-audit-fixes.adoc).
 
 The line counts in the previous section and the Verus pin and Lean file counts in this table are generated. In this file's source they sit between `gen:` comment markers; `cargo xtask readme` rewrites them from the tree, and CI fails on `cargo xtask readme --check` when one is stale. The other results in the table are entered by hand from the runs that produce them.
 

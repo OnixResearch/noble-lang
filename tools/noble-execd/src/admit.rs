@@ -305,7 +305,9 @@ pub fn verify_npkg_bytes<'a>(
 ///
 /// Rejects legacy unreplayed v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`),
 /// dev CI keys in production custody (`E_RELEASE_DEV_KEY_FORBIDDEN`), and compromised-key
-/// forgeries fail-closed before minting [`VerifiedAdmission`].
+/// forgeries fail-closed before minting [`VerifiedAdmission`]. A validly signed forgery is
+/// caught because `replay_policy` must carry `symbol_bindings`: each theorem must be about the
+/// symbol's exact bytes under the consumer-pinned meaning closure (audit C1/C2).
 pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     npkg_bytes: &'a [u8],
     auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,

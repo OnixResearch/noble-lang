@@ -4,7 +4,10 @@
 //!
 //! Enforces:
 //! 1. Unconditional `#![no_std]` `NoStdLeanKernel` CIC replay of every embedded `NLD1` proof
-//!    delta in `.npkg` v3 containers (even a validly signed compromised-key forgery fails closed!).
+//!    delta in `.npkg` v3 containers. A validly signed forgery whose proof fails replay fails
+//!    closed; a forgery that keeps a valid proof but swaps the code is caught only by the
+//!    `*_code_bound` entry points, which require theorems about the exact bytes (audit C1/C2).
+//!    Statement-only replay reports `replayed_statement_bound_unadmitted`.
 //! 2. Default `spec_verified` admission in `--release` mode (`E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`),
 //!    gating unreplayed authentication behind explicit `--allow-unreplayed-auth-only` (`admitted: false`).
 //! 3. Production dev-key firewall rejecting `DEV_CI_LMS_PUBKEY_BLAKE3` (`E_RELEASE_DEV_KEY_FORBIDDEN`).

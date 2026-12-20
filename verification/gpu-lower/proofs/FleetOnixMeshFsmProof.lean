@@ -14,11 +14,20 @@ State encoding:
 - `4` : `Declined`  -> terminal (absorbing, zero outgoing transitions)
 - `5` : `Failed`    -> terminal (absorbing, zero outgoing transitions)
 - any other integer -> out of range (fail-closed `0`)
+
+## Scope (audit L1/L2, 2026-12-20)
+
+The `eval…` function below is a hand-written Lean model of the `.nssa` kernel. Nothing in
+Lean connects it to the `.nssa` program, the StoreWorld semantics or either ISA's bytes; the
+model/kernel correspondence is differential-test evidence only. The laws are input validation
+over request fields the caller supplies (signature flags, shard IDs, clocks, nonces, digests,
+channel counts); a security claim about what those fields measure needs a composition theorem
+with whatever produces them.
 -/
 
 namespace FleetOnixMeshFsmProof
 
-/-- Exact functional semantics of `onix_mesh_drop_transition` in
+/-- Hand-written model (not linked to its bytes) of `onix_mesh_drop_transition` in
 `kernels/fleet/onix_mesh_drop_fsm.nssa`. Returns `1` iff `(from_s, to_s)` is a legal
 FSM edge, and `0` otherwise.
 Uses propositional `=` / `∨` so the kernel term avoids `Int.instLinearOrderPackage` /

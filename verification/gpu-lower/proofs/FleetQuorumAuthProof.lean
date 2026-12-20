@@ -11,6 +11,15 @@ and 4 fixed verified-signature slots, and proves:
 5. Duplicate `[shard 0, shard 0]` with `sig_count = 2` is ALWAYS rejected with `-10` (never `0`)
 
 Zero `sorry`, zero `axiom`, zero `native_decide`, zero `bv_decide`.
+
+## Scope (audit L1/L2, 2026-12-20)
+
+The `eval…` function below is a hand-written Lean model of the `.nssa` kernel. Nothing in
+Lean connects it to the `.nssa` program, the StoreWorld semantics or either ISA's bytes; the
+model/kernel correspondence is differential-test evidence only. The laws are input validation
+over request fields the caller supplies (signature flags, shard IDs, clocks, nonces, digests,
+channel counts); a security claim about what those fields measure needs a composition theorem
+with whatever produces them.
 -/
 
 namespace FleetQuorumAuthProof
@@ -83,7 +92,7 @@ def popcount4 (mask : UInt64) : Nat :=
   ((mask >>> 2) &&& 1).toNat +
   ((mask >>> 3) &&& 1).toNat
 
-/-- Exact functional semantics of `kernels/fleet/aspen_quorum_auth.nssa`. -/
+/-- Hand-written model of `kernels/fleet/aspen_quorum_auth.nssa` (not linked to its bytes). -/
 def evalQuorumAuth (inp : QuorumInput) : Int :=
   if inp.req_len = 128 then
     if inp.action_tier ≤ 2 then

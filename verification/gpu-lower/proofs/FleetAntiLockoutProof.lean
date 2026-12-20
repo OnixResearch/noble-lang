@@ -15,6 +15,15 @@ Decision codes (exact match to `kernels/fleet/onixos_rescue_guard.nssa`):
 - `-6` : `E_NO_ROLLBACK_WATCHDOG` (`mutation_kind = 1 ∧ has_boot_bless_watchdog ≠ 1`)
 - `-7` : `E_QUORUM_LOCKOUT` (`iphone_se_quorum_preserved ≠ 1`)
 - `-8` : `E_NONZERO_RESERVED` (`reserved_zero ≠ 0`)
+
+## Scope (audit L1/L2, 2026-12-20)
+
+The `eval…` function below is a hand-written Lean model of the `.nssa` kernel. Nothing in
+Lean connects it to the `.nssa` program, the StoreWorld semantics or either ISA's bytes; the
+model/kernel correspondence is differential-test evidence only. The laws are input validation
+over request fields the caller supplies (signature flags, shard IDs, clocks, nonces, digests,
+channel counts); a security claim about what those fields measure needs a composition theorem
+with whatever produces them.
 -/
 
 namespace FleetAntiLockoutProof
@@ -32,7 +41,7 @@ structure RescueGuardInput where
   reserved_zero : UInt64
   deriving DecidableEq, Repr
 
-/-- Exact functional semantics of `kernels/fleet/onixos_rescue_guard.nssa`.
+/-- Hand-written model of `kernels/fleet/onixos_rescue_guard.nssa` (not linked to its bytes).
 Note: `%flags` is ignored by the kernel and can never weaken any anti-lockout invariant.
 Uses propositional `=` / `≠` / `∧` (matching `FleetQuorumAuthProof`) so the compiled kernel
 term avoids `Std.Packages.LinearPreorderOfLEArgs` / `Lean.Syntax` auto-params and replays

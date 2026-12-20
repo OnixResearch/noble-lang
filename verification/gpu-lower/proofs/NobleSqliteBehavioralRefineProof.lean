@@ -56,6 +56,15 @@ directly over the **exact verbatim compiled machine-code bytes** emitted by `nob
      and produces the WRONG SQLite3 WAL checksum on a concrete witness.
    - 1-byte mutation of `sql_varint_batch_x86` (`shl 7 -> shl 8`) executes cleanly to `ret`
      and decodes `[0x81, 0x00]` to `256 ≠ 128`.
+
+## Model Scope (audit L5, 2026-12-20)
+
+`decodeX86Sql` / `stepX86Sql` form a private 30-opcode x86-64 model, separate from the shared
+`X86_64*` modules and from `NobleBaseDefs.lean`, so it is additional trusted semantics. Two
+deviations from hardware: shifts use `logicFlags*`, which set `CF := false` where hardware sets
+CF to the last bit shifted out, and `ret` is a halting no-op. Every carry-flag reader in the
+three proved images follows a `cmp`, so these results do not depend on the deviations; they
+would for other code, so do not reuse this model for new images without closing them.
 -/
 
 set_option autoImplicit false
