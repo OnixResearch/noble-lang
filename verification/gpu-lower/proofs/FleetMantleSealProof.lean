@@ -1,0 +1,441 @@
+/-!
+# FleetMantleSealProof — Machine-Checked Lean 4 Proof for `mantle_seal_verify.nssa`
+
+Formalizes the Mantle Generation Seal, `/dev/null` Mask Rule & Double-Build Store
+Admission Kernel (`kernels/fleet/mantle_seal_verify.nssa`) over its exact 512-byte
+request layout, including constant-time XOR/OR BLAKE3 digest equality and symlink
+confinement, and proves:
+1. `mantle_seal_zero_nix_enforced`: `ZERO_NIX_REQUIRED` (flag bit 0) forces
+   `closure_has_nix_binary = 0`
+2. `mantle_seal_double_build_distinct_and_equal`: `DOUBLE_BUILD_REQUIRED` (flag bit 1)
+   forces two distinct non-zero builders with bit-identical 256-bit NAR digests
+3. `mantle_seal_symlink_confined_to_store_or_dev_null`: any non-empty symlink target is
+   strictly `/dev/null` or `/nix/store/<non-empty>` and contains zero `..` traversal
+4. `mantle_seal_rejects_dev_null2`: `/dev/null2` is neither `/dev/null` nor a
+   `/nix/store/` path (and is rejected by `evalMantleSeal`)
+
+Zero `sorry`, zero `axiom`, zero `native_decide`, zero `bv_decide`.
+-/
+
+namespace FleetMantleSealProof
+
+/-- 32-byte (256-bit) BLAKE3 NAR digest represented as 4 little-endian `u64` words,
+matching `%req[16..48)` and `%req[48..80)` in `mantle_seal_verify.nssa`. -/
+structure NarDigest where
+  w0 : UInt64
+  w1 : UInt64
+  w2 : UInt64
+  w3 : UInt64
+  deriving DecidableEq, Repr
+
+/-- Exact 512-byte request descriptor + length/flags arguments for `mantle_seal_verify`. -/
+structure MantleSealInput where
+  req_len : Int
+  builder_a : UInt64
+  builder_b : UInt64
+  nar_a : NarDigest
+  nar_b : NarDigest
+  uki_pcr_verified : UInt64
+  closure_has_nix_binary : UInt64
+  sig_verified : UInt64
+  reserved0 : UInt64
+  reserved1 : UInt64
+  symlink_bytes : List UInt8
+  flags : UInt64
+  deriving DecidableEq, Repr
+
+/-- Exact byte encoding of `"/dev/null"` (9 bytes). -/
+def devNullBytes : List UInt8 :=
+  [47, 100, 101, 118, 47, 110, 117, 108, 108]
+
+/-- Exact byte encoding of `"/dev/null2"` (10 bytes, adversarial prefix bypass test). -/
+def devNull2Bytes : List UInt8 :=
+  [47, 100, 101, 118, 47, 110, 117, 108, 108, 50]
+
+/-- Exact byte encoding of `"/nix/store/"` (11 bytes). -/
+def nixStorePrefixBytes : List UInt8 :=
+  [47, 110, 105, 120, 47, 115, 116, 111, 114, 101, 47]
+
+/-- Predicate: `bs` has length `≥ 12` (non-empty store entry) and starts with `"/nix/store/"`. -/
+def isNixStorePrefix (bs : List UInt8) : Prop :=
+  bs.length ≥ 12 ∧ bs.take 11 = nixStorePrefixBytes
+
+/-- Predicate: `bs` contains two consecutive ASCII `.` (`0x2E = 46`) bytes (`".."`). -/
+def hasDotDot : List UInt8 → Prop
+  | [] => False
+  | [_] => False
+  | a :: b :: rest => (a = 46 ∧ b = 46) ∨ hasDotDot (b :: rest)
+
+/-- Constant-time XOR/OR accumulation across all 4 `u64` words of `nar_a` vs `nar_b`
+(lines 123-129 of `mantle_seal_verify.nssa`). -/
+def ctDigestDiff (a b : NarDigest) : UInt64 :=
+  ((a.w0 ^^^ b.w0) ||| (a.w1 ^^^ b.w1)) ||| ((a.w2 ^^^ b.w2) ||| (a.w3 ^^^ b.w3))
+
+/-- Constant-time XOR/OR byte-list comparison over matching lengths. -/
+def ctBytesDiff : List UInt8 → List UInt8 → UInt8
+  | [], [] => 0
+  | a :: as, b :: bs => (a ^^^ b) ||| ctBytesDiff as bs
+  | _, _ => 1
+
+/-- Byte-by-byte symlink scanner matching lines 168-199 of `mantle_seal_verify.nssa`:
+- Rejects any NUL (`0x00`) or ASCII control byte (`< 0x20 = 32`) with `-9`
+- Rejects any `..` traversal (consecutive `0x2E = 46` bytes) with `-10` -/
+def scanSymlinkLoop : List UInt8 → UInt8 → Int
+  | [], _ => 0
+  | ch :: rest, prev =>
+    if ch < 32 then
+      -9
+    else if prev = 46 ∧ ch = 46 then
+      -10
+    else
+      scanSymlinkLoop rest ch
+
+def scanSymlink (bs : List UInt8) : Int :=
+  scanSymlinkLoop bs 0
+
+/-- Exact functional semantics of `kernels/fleet/mantle_seal_verify.nssa`. -/
+def evalMantleSeal (inp : MantleSealInput) : Int :=
+  if inp.req_len = 512 then
+    if inp.builder_a ≠ 0 ∧
+       ((inp.flags &&& 2) = 0 ∨ (inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b)) then
+      if (inp.flags &&& 2) = 0 ∨ ctDigestDiff inp.nar_a inp.nar_b = 0 then
+        if inp.uki_pcr_verified = 1 then
+          if (inp.flags &&& 1) = 0 ∨ inp.closure_has_nix_binary = 0 then
+            if inp.symlink_bytes.length ≤ 384 then
+              if inp.sig_verified = 1 then
+                if (inp.reserved0 ||| inp.reserved1) = 0 then
+                  if inp.symlink_bytes.length = 0 then
+                    0
+                  else if scanSymlink inp.symlink_bytes = 0 then
+                    if inp.symlink_bytes.length = 9 then
+                      if ctBytesDiff inp.symlink_bytes devNullBytes = 0 then 0 else -11
+                    else if inp.symlink_bytes.length ≥ 12 then
+                      if ctBytesDiff (inp.symlink_bytes.take 11) nixStorePrefixBytes = 0 then 0 else -11
+                    else
+                      -11
+                  else
+                    scanSymlink inp.symlink_bytes
+                else -8
+              else -7
+            else -6
+          else -5
+        else -4
+      else -3
+    else -2
+  else -1
+
+/-! ### Bit-level soundness lemmas for constant-time XOR/OR equality checks -/
+
+private theorem uint64_eq_of_toBitVec {x y : UInt64} (h : x.toBitVec = y.toBitVec) : x = y := by
+  cases x
+  cases y
+  simp only at h
+  subst h
+  rfl
+
+private theorem uint8_eq_of_toBitVec {x y : UInt8} (h : x.toBitVec = y.toBitVec) : x = y := by
+  cases x
+  cases y
+  simp only at h
+  subst h
+  rfl
+
+private theorem uint64_or_eq_zero {x y : UInt64} (h : (x ||| y) = 0) :
+    x = 0 ∧ y = 0 := by
+  have hbv : (x.toBitVec ||| y.toBitVec) = 0#64 := congrArg UInt64.toBitVec h
+  constructor
+  · apply uint64_eq_of_toBitVec
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
+    simp [hi'.1]
+  · apply uint64_eq_of_toBitVec
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
+    simp [hi'.2]
+
+private theorem uint64_xor_eq_zero {x y : UInt64} (h : (x ^^^ y) = 0) :
+    x = y := by
+  have hbv : (x.toBitVec ^^^ y.toBitVec) = 0#64 := congrArg UInt64.toBitVec h
+  apply uint64_eq_of_toBitVec
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at hi'
+  cases h1 : x.toBitVec.getLsbD i <;> cases h2 : y.toBitVec.getLsbD i <;> simp [h1, h2] at hi' ⊢
+
+private theorem uint8_or_eq_zero {x y : UInt8} (h : (x ||| y) = 0) :
+    x = 0 ∧ y = 0 := by
+  have hbv : (x.toBitVec ||| y.toBitVec) = 0#8 := congrArg UInt8.toBitVec h
+  constructor
+  · apply uint8_eq_of_toBitVec
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
+    simp [hi'.1]
+  · apply uint8_eq_of_toBitVec
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
+    simp [hi'.2]
+
+private theorem uint8_xor_eq_zero {x y : UInt8} (h : (x ^^^ y) = 0) :
+    x = y := by
+  have hbv : (x.toBitVec ^^^ y.toBitVec) = 0#8 := congrArg UInt8.toBitVec h
+  apply uint8_eq_of_toBitVec
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hi' := congrArg (fun bv => bv.getLsbD i) hbv
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at hi'
+  cases h1 : x.toBitVec.getLsbD i <;> cases h2 : y.toBitVec.getLsbD i <;> simp [h1, h2] at hi' ⊢
+
+/-- Constant-time 4-word XOR/OR digest diff is `0` iff the two 256-bit digests are equal. -/
+theorem ctDigestDiff_eq_zero_iff (a b : NarDigest) :
+    ctDigestDiff a b = 0 ↔ a = b := by
+  constructor
+  · intro h
+    unfold ctDigestDiff at h
+    have ⟨h01, h23⟩ := uint64_or_eq_zero h
+    have ⟨h0, h1⟩ := uint64_or_eq_zero h01
+    have ⟨h2, h3⟩ := uint64_or_eq_zero h23
+    have hw0 := uint64_xor_eq_zero h0
+    have hw1 := uint64_xor_eq_zero h1
+    have hw2 := uint64_xor_eq_zero h2
+    have hw3 := uint64_xor_eq_zero h3
+    cases a; cases b
+    simp only at hw0 hw1 hw2 hw3
+    subst hw0 hw1 hw2 hw3
+    rfl
+  · intro h
+    subst h
+    unfold ctDigestDiff
+    have hSelf : ∀ w : UInt64, (w ^^^ w) = 0 := by
+      intro w
+      apply uint64_eq_of_toBitVec
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      simp
+    simp [hSelf]
+
+/-- Constant-time byte-list XOR/OR diff is `0` only if the two byte lists are identical. -/
+private theorem ctBytesDiff_eq_zero_imp :
+    ∀ (xs ys : List UInt8), ctBytesDiff xs ys = 0 → xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [ctBytesDiff] at h
+  | _ :: _, [], h => by simp [ctBytesDiff] at h
+  | x :: xs, y :: ys, h => by
+    unfold ctBytesDiff at h
+    have ⟨hHead, hTail⟩ := uint8_or_eq_zero h
+    have hEq := uint8_xor_eq_zero hHead
+    have hRest := ctBytesDiff_eq_zero_imp xs ys hTail
+    rw [hEq, hRest]
+
+/-- Inductive invariant for `scanSymlinkLoop`: returning `0` guarantees no `..` traversal
+and no control/NUL byte (`< 0x20`). -/
+private theorem scanSymlinkLoop_clean :
+    ∀ (bs : List UInt8) (prev : UInt8),
+      scanSymlinkLoop bs prev = 0 →
+      (∀ h t, bs = h :: t → ¬ (prev = 46 ∧ h = 46)) ∧
+      ¬ hasDotDot bs ∧
+      (∀ b ∈ bs, 32 ≤ b)
+  | [], _, _ =>
+    ⟨fun _ _ h => (nomatch h), fun h => h, fun _ h => (nomatch h)⟩
+  | ch :: rest, prev, h => by
+    unfold scanSymlinkLoop at h
+    split at h
+    · contradiction
+    · rename_i hNotCtrl
+      split at h
+      · contradiction
+      · rename_i hNotPair
+        have ih := scanSymlinkLoop_clean rest ch h
+        have hChGe : 32 ≤ ch := by
+          rw [UInt8.le_iff_toNat_le]
+          rw [UInt8.lt_iff_toNat_lt] at hNotCtrl
+          omega
+        refine ⟨?_, ?_, ?_⟩
+        · intro h' t' hEq
+          cases hEq
+          exact hNotPair
+        · intro hDD
+          cases rest with
+          | nil => exact hDD
+          | cons ch2 rest2 =>
+            rcases hDD with hFirst | hLater
+            · exact ih.1 ch2 rest2 rfl hFirst
+            · exact ih.2.1 hLater
+        · intro b hb
+          cases hb with
+          | head => exact hChGe
+          | tail _ hMem => exact ih.2.2 b hMem
+
+private theorem ite_pos {p : Prop} [d : Decidable p] {a b : α} (hp : p) :
+    (if p then a else b) = a := by
+  cases d with
+  | isTrue _ => rfl
+  | isFalse hnp => exact absurd hp hnp
+
+private theorem ite_neg {p : Prop} [d : Decidable p] {a b : α} (hnp : ¬ p) :
+    (if p then a else b) = b := by
+  cases d with
+  | isTrue hp => exact absurd hp hnp
+  | isFalse _ => rfl
+
+private theorem ite_eq_zero_of_ne {p : Prop} [d : Decidable p] {a k : Int}
+    (hk : k ≠ 0) (h : (if p then a else k) = 0) : p ∧ a = 0 := by
+  cases d with
+  | isTrue hp => exact ⟨hp, h⟩
+  | isFalse _ => exact absurd h hk
+
+/-! ### Main Fleet Security Theorems -/
+
+/-- Theorem 1 (Zero-Nix Closure Invariant): Whenever `ZERO_NIX_REQUIRED` (flag bit 0)
+is set, any admitted seal guarantees `closure_has_nix_binary = 0`. -/
+theorem mantle_seal_zero_nix_enforced (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 1) ≠ 0) :
+    inp.closure_has_nix_binary = 0 := by
+  unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨hZeroNix, _⟩ := ite_eq_zero_of_ne (by decide) h
+  rcases hZeroNix with hFlagZero | hZero
+  · exact absurd hFlagZero hFlag
+  · exact hZero
+
+/-- Theorem 2 (Double-Build Reproducibility & Builder Separation): Whenever
+`DOUBLE_BUILD_REQUIRED` (flag bit 1) is set, any admitted seal guarantees two distinct
+non-zero builders (`builder_a ≠ 0`, `builder_b ≠ 0`, `builder_a ≠ builder_b`) and
+bit-identical 256-bit NAR digests (`nar_a = nar_b`). -/
+theorem mantle_seal_double_build_distinct_and_equal (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 2) ≠ 0) :
+    inp.builder_a ≠ 0 ∧ inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b ∧
+    inp.nar_a = inp.nar_b := by
+  unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨hBuilders, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨hDigest, _⟩ := ite_eq_zero_of_ne (by decide) h
+  have hB : inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b := by
+    rcases hBuilders.2 with hFlagZero | hOk
+    · exact absurd hFlagZero hFlag
+    · exact hOk
+  have hDiffZero : ctDigestDiff inp.nar_a inp.nar_b = 0 := by
+    rcases hDigest with hFlagZero | hEq
+    · exact absurd hFlagZero hFlag
+    · exact hEq
+  have hNarEq : inp.nar_a = inp.nar_b := (ctDigestDiff_eq_zero_iff inp.nar_a inp.nar_b).mp hDiffZero
+  exact ⟨hBuilders.1, hB.1, hB.2, hNarEq⟩
+
+/-- Theorem 3 (Symlink Confinement & Anti-Traversal): Any admitted seal with a non-empty
+symlink target confines it strictly to `/dev/null` or `/nix/store/<non-empty>` and
+forbids any `..` traversal sequence. -/
+theorem mantle_seal_symlink_confined_to_store_or_dev_null (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) (hNonEmpty : inp.symlink_bytes.length > 0) :
+    (inp.symlink_bytes = devNullBytes ∨ isNixStorePrefix inp.symlink_bytes) ∧
+    ¬ hasDotDot inp.symlink_bytes := by
+  unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have hNeZero : inp.symlink_bytes.length ≠ 0 := by omega
+  rw [ite_neg hNeZero] at h
+  by_cases hScan : scanSymlink inp.symlink_bytes = 0
+  · rw [ite_pos hScan] at h
+    have hNoDD : ¬ hasDotDot inp.symlink_bytes :=
+      (scanSymlinkLoop_clean inp.symlink_bytes 0 hScan).2.1
+    by_cases hLen9 : inp.symlink_bytes.length = 9
+    · rw [ite_pos hLen9] at h
+      have ⟨hDiff, _⟩ := ite_eq_zero_of_ne (by decide) h
+      exact ⟨Or.inl (ctBytesDiff_eq_zero_imp inp.symlink_bytes devNullBytes hDiff), hNoDD⟩
+    · rw [ite_neg hLen9] at h
+      have ⟨hGe12, h⟩ := ite_eq_zero_of_ne (by decide) h
+      have ⟨hDiff, _⟩ := ite_eq_zero_of_ne (by decide) h
+      exact ⟨Or.inr ⟨hGe12, ctBytesDiff_eq_zero_imp (inp.symlink_bytes.take 11) nixStorePrefixBytes hDiff⟩, hNoDD⟩
+  · rw [ite_neg hScan] at h
+    exact absurd h hScan
+
+/-- Theorem 4a (Negative Control — `/dev/null2` Escape Rejected):
+`"/dev/null2"` is strictly distinct from `"/dev/null"` and does NOT satisfy `isNixStorePrefix`. -/
+theorem mantle_seal_rejects_dev_null2 :
+    devNull2Bytes ≠ devNullBytes ∧ ¬ isNixStorePrefix devNull2Bytes := by
+  constructor
+  · decide
+  · intro ⟨hLen, _⟩
+    simp [devNull2Bytes] at hLen
+
+/-- Theorem 4b (End-to-End `/dev/null2` Rejection): No input targeting `/dev/null2`
+can ever be admitted by `evalMantleSeal`. -/
+theorem mantle_seal_eval_rejects_dev_null2 (inp : MantleSealInput)
+    (hSym : inp.symlink_bytes = devNull2Bytes) :
+    evalMantleSeal inp ≠ 0 := by
+  intro h
+  have hPos : inp.symlink_bytes.length > 0 := by rw [hSym]; decide
+  have ⟨hConf, _⟩ := mantle_seal_symlink_confined_to_store_or_dev_null inp h hPos
+  rw [hSym] at hConf
+  have ⟨hNe, hNotNix⟩ := mantle_seal_rejects_dev_null2
+  rcases hConf with hEq | hNix
+  · exact hNe hEq
+  · exact hNotNix hNix
+
+/-- Bonus: Every admitted seal contains zero NUL or ASCII control characters (`< 0x20`)
+in its symlink target bytes. -/
+theorem mantle_seal_symlink_no_control_bytes (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) :
+    ∀ b ∈ inp.symlink_bytes, 32 ≤ b := by
+  unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  by_cases hZeroLen : inp.symlink_bytes.length = 0
+  · rw [List.length_eq_zero_iff] at hZeroLen
+    rw [hZeroLen]
+    intro _ hm
+    cases hm
+  · rw [ite_neg hZeroLen] at h
+    by_cases hScan : scanSymlink inp.symlink_bytes = 0
+    · exact (scanSymlinkLoop_clean inp.symlink_bytes 0 hScan).2.2
+    · rw [ite_neg hScan] at h
+      exact absurd h hScan
+
+/-- Non-vacuity witness: a valid double-built Zero-Nix seal with `/dev/null` mask symlink
+is admitted (`= 0`). -/
+theorem mantle_seal_non_vacuous :
+    ∃ inp : MantleSealInput, evalMantleSeal inp = 0 :=
+  ⟨{ req_len := 512
+     builder_a := 1
+     builder_b := 2
+     nar_a := { w0 := 0x11, w1 := 0x22, w2 := 0x33, w3 := 0x44 }
+     nar_b := { w0 := 0x11, w1 := 0x22, w2 := 0x33, w3 := 0x44 }
+     uki_pcr_verified := 1
+     closure_has_nix_binary := 0
+     sig_verified := 1
+     reserved0 := 0
+     reserved1 := 0
+     symlink_bytes := devNullBytes
+     flags := 3 }, rfl⟩
+
+#print axioms mantle_seal_zero_nix_enforced
+#print axioms mantle_seal_double_build_distinct_and_equal
+#print axioms mantle_seal_symlink_confined_to_store_or_dev_null
+#print axioms mantle_seal_rejects_dev_null2
+#print axioms mantle_seal_eval_rejects_dev_null2
+#print axioms mantle_seal_symlink_no_control_bytes
+#print axioms mantle_seal_non_vacuous
+
+end FleetMantleSealProof
