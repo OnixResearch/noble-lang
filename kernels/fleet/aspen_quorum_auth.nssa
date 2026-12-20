@@ -1,0 +1,276 @@
+// Pure Noble SSA Onix Fleet Hardware-Rooted Quorum & Lease Non-Escalation Kernel (`aspen_quorum_auth`)
+// Fleet Security TCB `.npkg` v3 — iPhone Secure Enclave + 2-of-4 Threshold Quorum Authority.
+//
+// Single canonical source language: Noble SSA (`.nssa`) — zero Clang/LLVM, zero runtime GC.
+// Compiled directly to standalone PIC x86-64 + AArch64 slices by `noble-lower` and packaged into
+// a fat multi-ISA `.npkg` v3 container with mandatory embedded `NLD1` proof deltas and
+// NIST SP 800-208 `LMS/HSS-SHAKE256` signatures.
+//
+// ABI (StoreWorld 4-arg; System V AMD64 rdi/rsi/rdx/rcx -> rax; AAPCS64 x0/x1/x2/x3 -> x0):
+//   arg0 = %req     : u8* (128 B, strictly read-only; zero reads performed unless %req_len == 128)
+//   arg1 = %audit   : u8* (32 B, always written with deterministic 4x u64 audit record)
+//   arg2 = %req_len : i64 (must equal 128, else fail-closed -1 = E_BAD_LEN)
+//   arg3 = %flags   : i64 (reserved for future policy extensions)
+//   ret  = decision : i64 (0 = ALLOW, negative error code -1..-14 = DENY)
+//
+// Request attestation bundle layout (`%req`, 128 bytes, little-endian):
+//   [0..8)    u64 action_tier        (0=CONTINUITY, 1=LEASE_APPROVAL, 2=ROOT_CRITICAL)
+//   [8..16)   u64 now_epoch_secs
+//   [16..24)  u64 expires_at_secs    (must satisfy expires_at_secs > now_epoch_secs
+//                                     && expires_at_secs - now_epoch_secs <= max_ttl_secs)
+//   [24..32)  u64 requested_ttl_secs
+//   [32..40)  u64 approved_ttl_secs
+//   [40..48)  u64 max_ttl_secs       (must satisfy 1 <= approved <= requested <= max <= 86400)
+//   [48..56)  u64 nonce_seq
+//   [56..64)  u64 last_seen_nonce    (must satisfy nonce_seq > last_seen_nonce)
+//   [64..72)  u64 expected_host_tag
+//   [72..80)  u64 signed_host_tag    (must equal expected_host_tag && != 0)
+//   [80..88)  u64 sig_count          (1..=4)
+//   [88..120) 4 fixed 8-byte verified-signature slots (0..sig_count inspected):
+//               low  32 bits = shard_id in {0=iPhone_SE, 1=MacPro_SE, 2=YubiKey_FIDO2, 3=Offline_Metal}
+//               high 32 bits = sig_verified_flag (must equal 1 from P-256 SE / ML-DSA-87 / Ed25519 kernel)
+//   [120..128) u64 reserved_zero     (must equal 0)
+//
+// Structured audit output layout (`%audit`, 32 bytes, little-endian):
+//   [0..8)   i64 decision_code       (0=ALLOW,
+//                                     -1=E_BAD_LEN, -2=E_BAD_TIER, -3=E_EXPIRED_OR_TTL_OVERFLOW,
+//                                     -4=E_TTL_ESCALATION, -5=E_REPLAY_NONCE, -6=E_HOST_MISMATCH,
+//                                     -7=E_BAD_SIG_COUNT, -8=E_UNVERIFIED_SIG, -9=E_UNKNOWN_SHARD,
+//                                     -10=E_DUPLICATE_SHARD, -11=E_IPHONE_SE_REQUIRED,
+//                                     -12=E_APPROVER_NOT_AUTHORIZED, -13=E_QUORUM_NOT_MET,
+//                                     -14=E_NONZERO_RESERVED)
+//   [8..16)  u64 distinct_shard_mask (4-bit mask of unique verified shards observed before halt)
+//   [16..24) u64 distinct_count      (exact popcount of 4-bit distinct_shard_mask)
+//   [24..32) u64 approved_ttl_secs   (approved_ttl_secs on ALLOW; fail-closed 0 on DENY)
+@pre readable_const 0 128
+@pre writable_const 1 32
+fn aspen_quorum_auth(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c120 = const 120
+  %c127 = const 127
+  %c128 = const 128
+  %c86400 = const 86400
+
+  let mut %decision = 0
+  let mut %mask = 0
+  let mut %distinct_count = 0
+  let mut %audit_approved_ttl = 0
+
+  // Step 1: Exact 128-byte request length gate (zero reads from %req unless len == 128)
+  %len_ok = i64.eq %req_len, %c128
+  if %len_ok {
+    %action_tier = buf.load.u64 %req, %c0
+    %now_epoch = buf.load.u64 %req, %c8
+    %expires_at = buf.load.u64 %req, %c16
+    %requested_ttl = buf.load.u64 %req, %c24
+    %approved_ttl = buf.load.u64 %req, %c32
+    %max_ttl = buf.load.u64 %req, %c40
+    %nonce_seq = buf.load.u64 %req, %c48
+    %last_seen_nonce = buf.load.u64 %req, %c56
+    %expected_host_tag = buf.load.u64 %req, %c64
+    %signed_host_tag = buf.load.u64 %req, %c72
+    %sig_count = buf.load.u64 %req, %c80
+    %reserved_zero = buf.load.u64 %req, %c120
+
+    // Step 2: Action tier in {0=CONTINUITY, 1=LEASE_APPROVAL, 2=ROOT_CRITICAL}
+    %tier_ok = i64.ule %action_tier, %c2
+    if %tier_ok {
+    } else {
+      %decision = const -2
+    }
+
+    // Step 3: Expiry and TTL window (expires_at > now_epoch && expires_at - now_epoch <= max_ttl)
+    %s3_run = i64.eq %decision, %c0
+    if %s3_run {
+      %not_expired = i64.ult %now_epoch, %expires_at
+      if %not_expired {
+        %rem_ttl = i64.sub %expires_at, %now_epoch
+        %rem_le_max = i64.ule %rem_ttl, %max_ttl
+        if %rem_le_max {
+        } else {
+          %decision = const -3
+        }
+      } else {
+        %decision = const -3
+      }
+    } else {
+    }
+
+    // Step 4: Strict TTL non-escalation (1 <= approved <= requested <= max <= 86400)
+    %s4_run = i64.eq %decision, %c0
+    if %s4_run {
+      %app_ge1 = i64.ule %c1, %approved_ttl
+      %app_le_req = i64.ule %approved_ttl, %requested_ttl
+      %req_le_max = i64.ule %requested_ttl, %max_ttl
+      %max_le_day = i64.ule %max_ttl, %c86400
+      %t1 = i64.and %app_ge1, %app_le_req
+      %t2 = i64.and %t1, %req_le_max
+      %ttl_ok = i64.and %t2, %max_le_day
+      if %ttl_ok {
+      } else {
+        %decision = const -4
+      }
+    } else {
+    }
+
+    // Step 5: Monotonic anti-replay nonce (nonce_seq > last_seen_nonce)
+    %s5_run = i64.eq %decision, %c0
+    if %s5_run {
+      %nonce_ok = i64.ult %last_seen_nonce, %nonce_seq
+      if %nonce_ok {
+      } else {
+        %decision = const -5
+      }
+    } else {
+    }
+
+    // Step 6: Host tag binding (signed_host_tag == expected_host_tag && expected_host_tag != 0)
+    %s6_run = i64.eq %decision, %c0
+    if %s6_run {
+      %host_eq = i64.eq %signed_host_tag, %expected_host_tag
+      %host_nz = i64.ne %expected_host_tag, %c0
+      %host_ok = i64.and %host_eq, %host_nz
+      if %host_ok {
+      } else {
+        %decision = const -6
+      }
+    } else {
+    }
+
+    // Step 7: Signature slot count bounds (1 <= sig_count <= 4)
+    %s7_run = i64.eq %decision, %c0
+    if %s7_run {
+      %sc_ge1 = i64.ule %c1, %sig_count
+      %sc_le4 = i64.ule %sig_count, %c4
+      %sc_ok = i64.and %sc_ge1, %sc_le4
+      if %sc_ok {
+      } else {
+        %decision = const -7
+      }
+    } else {
+    }
+
+    // Step 8: Bounded signature slot validation & distinct 4-bit shard mask accumulation
+    %s8_run = i64.eq %decision, %c0
+    if %s8_run {
+      for %i in 0..%sig_count {
+        %loop_ok = i64.eq %decision, %c0
+        if %loop_ok {
+          %i_off = i64.shl %i, %c3
+          %slot_off_raw = i64.add %c88, %i_off
+          %slot_off = i64.and %slot_off_raw, %c127
+          %flag_off_raw = i64.add %slot_off, %c4
+          %flag_off = i64.and %flag_off_raw, %c127
+
+          %shard_id = buf.load.u32 %req, %slot_off
+          %sig_verified = buf.load.u32 %req, %flag_off
+
+          %ver_ok = i64.eq %sig_verified, %c1
+          if %ver_ok {
+            %shard_ok = i64.ule %shard_id, %c3
+            if %shard_ok {
+              %shard_bit = i64.shl %c1, %shard_id
+              %seen_already = i64.and %mask, %shard_bit
+              %is_fresh = i64.eq %seen_already, %c0
+              if %is_fresh {
+                %mask_next = i64.or %mask, %shard_bit
+                %mask = copy %mask_next
+              } else {
+                %decision = const -10
+              }
+            } else {
+              %decision = const -9
+            }
+          } else {
+            %decision = const -8
+          }
+        } else {
+        }
+      }
+
+      // Exact 4-bit popcount of distinct_shard_mask
+      %b0 = i64.and %mask, %c1
+      %m1 = i64.shr %mask, %c1
+      %b1 = i64.and %m1, %c1
+      %m2 = i64.shr %mask, %c2
+      %b2 = i64.and %m2, %c1
+      %m3 = i64.shr %mask, %c3
+      %b3 = i64.and %m3, %c1
+      %p01 = i64.add %b0, %b1
+      %p23 = i64.add %b2, %b3
+      %dc_sum = i64.add %p01, %p23
+      %distinct_count = copy %dc_sum
+    } else {
+    }
+
+    // Step 9: Action-tier hardware quorum enforcement
+    %s9_run = i64.eq %decision, %c0
+    if %s9_run {
+      %is_t0 = i64.eq %action_tier, %c0
+      if %is_t0 {
+        // Tier 0 (CONTINUITY): requires iPhone SE primary (shard 0 -> bit 0)
+        %has_iphone = i64.and %mask, %c1
+        %t0_ok = i64.ne %has_iphone, %c0
+        if %t0_ok {
+        } else {
+          %decision = const -11
+        }
+      } else {
+        %is_t1 = i64.eq %action_tier, %c1
+        if %is_t1 {
+          // Tier 1 (LEASE_APPROVAL): requires iPhone SE (shard 0) OR YubiKey FIDO2 (shard 2) -> mask 0x5
+          %has_approver = i64.and %mask, %c5
+          %t1_ok = i64.ne %has_approver, %c0
+          if %t1_ok {
+          } else {
+            %decision = const -12
+          }
+        } else {
+          // Tier 2 (ROOT_CRITICAL): requires >= 2 distinct verified shards (2-of-4 quorum)
+          %t2_ok = i64.ule %c2, %distinct_count
+          if %t2_ok {
+          } else {
+            %decision = const -13
+          }
+        }
+      }
+    } else {
+    }
+
+    // Step 10: Trailing reserved word must be zero -> else -14 (E_NONZERO_RESERVED)
+    %s10_run = i64.eq %decision, %c0
+    if %s10_run {
+      %res_ok = i64.eq %reserved_zero, %c0
+      if %res_ok {
+        %audit_approved_ttl = copy %approved_ttl
+      } else {
+        %decision = const -14
+      }
+    } else {
+    }
+  } else {
+    %decision = const -1
+  }
+
+  buf.store.u64 %audit, %c0, %decision
+  buf.store.u64 %audit, %c8, %mask
+  buf.store.u64 %audit, %c16, %distinct_count
+  buf.store.u64 %audit, %c24, %audit_approved_ttl
+  ret %decision
+}
