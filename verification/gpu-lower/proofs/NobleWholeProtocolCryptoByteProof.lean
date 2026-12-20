@@ -2885,7 +2885,7 @@ theorem ctStepInst_leak_eq (inst : LinkedX86Inst) (t post : CtTaint)
 
 /-- **Whole-Protocol Composed RFC 8439 AEAD Theorem (`wholeProtocolAead_unbounded_refines_rfc8439`)**:
 Composes:
-  - arbitrary-length streaming AEAD refinement (`NobleStreamingLoopSem.streamAeadSeal_refines_rfc8439` / `streamAeadOpen_refines_rfc8439`, `∀ aadLen ptLen < 2^61`),
+  - arbitrary-length streaming AEAD refinement (`NobleStreamingLoopSem.streamAeadSeal_refines_rfc8439` / `streamAeadOpen_refines_rfc8439`, `∀ aadLen < 2^61, ptLen ≤ (2^32 - 1) * 64`),
   - exact radix-2^26 Poly1305 multiply-reduce & branchless finalization soundness (`radix26PolyMulReduce_sound`, `radix26PolyFinalize_sound`),
   - exact machine-byte decode & non-empty `List LinkedCallee` call-target binding (`aeadSeal_linked_calls_verified`, `aeadOpen_linked_calls_verified`),
   - instruction-derived `NobleCtLeakageByteSem` CT validation (`aeadSeal_ct_cfg_validates`, `aeadOpen_ct_cfg_validates_with_verdict`). -/
@@ -2893,7 +2893,7 @@ theorem wholeProtocolAead_unbounded_refines_rfc8439
     (blockFn : List Nat → Nat → List Nat → List Nat) (hcc : ChaChaBlockOracle blockFn)
     (stepFn  : Nat → Nat → List Nat → Nat) (hpoly : Poly1305StepOracle stepFn)
     (key nonce aad pt tag : List Nat) (aadLen ptLen : BitVec 64)
-    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat < 2 ^ 61)
+    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat ≤ NobleRfc8439Sem.maxAeadPtLen)
     (haadEq : aad.length = aadLen.toNat) (hptEq : pt.length = ptLen.toNat) :
     streamAeadSeal blockFn stepFn key nonce aad pt = aeadSeal key nonce aad pt ∧
     streamAeadOpen blockFn stepFn key nonce aad pt tag = aeadOpen key nonce aad pt tag ∧

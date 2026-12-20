@@ -27,7 +27,7 @@ independence across 9 real ARMv8-A AArch64 machine-word kernels (176 32-bit mach
 3. **AArch64 ML-DSA-87 NTT / Constant-Time Verify Gate**:
    - `a64_mldsa87_ntt_butterfly_modq` (18 words = 72 B): exact FIPS 204 `q = 8380417` branchless
      modular butterfly `(w + q - t) mod q` & `(w + t) mod q` for ALL `w, t < 8380417`.
-   - `a64_mldsa87_verify_gate` (30 words = 120 B): exact FIPS 204 constant-time norm/hint/32B-hash
+   - `a64_mldsa87_verify_gate` (46 words = 184 B): exact FIPS 204 Category 5 constant-time norm/hint/64B-c_tilde
      verify gate (`zNorm < 524168 ∧ hintWeight ≤ 75 ∧ mem[x0..+32) = mem[x1..+32) → 0 | -55`).
 4. **AArch64 Relocatable UTF-8 / HTTP/1.1 / DNS Parsers**:
    - `a64_utf8_reloc_8b` (10 words = 40 B): relocatable SWAR 8-byte ASCII validator on arbitrary `[x0..+8)`.
@@ -1604,25 +1604,37 @@ theorem a64_mldsa87_ntt_butterfly_modq_sound_auth_ct (auth : MemAuth) (init : A6
     rw [wZ_ne (by decide) _ regX1 (by decide)]
     exact wZ_eq (n := 1) (by decide) _
 
-/-- Pure FIPS 204 ML-DSA-87 constant-time verification gate specification (`0` accept, `-55` reject). -/
+private theorem bv64_zext4_shl3 : BitVec.zeroExtend 64 4#12 <<< 3 = 32#64 := rfl
+private theorem bv64_zext5_shl3 : BitVec.zeroExtend 64 5#12 <<< 3 = 40#64 := rfl
+private theorem bv64_zext6_shl3 : BitVec.zeroExtend 64 6#12 <<< 3 = 48#64 := rfl
+private theorem bv64_zext7_shl3 : BitVec.zeroExtend 64 7#12 <<< 3 = 56#64 := rfl
+
+/-- Pure FIPS 204 ML-DSA-87 Category 5 constant-time verification gate specification
+    (`0` accept, `-55` reject) comparing ALL 64 bytes (`8 × u64`) of `c_tilde`. -/
 def mldsa87VerifyGateSpec (zNorm hintWeight : BitVec 64)
-    (a0 a1 a2 a3 b0 b1 b2 b3 : BitVec 64) : BitVec 64 :=
-  if zNorm.toNat < 524168 ∧ hintWeight.toNat ≤ 75 ∧ a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3
+    (a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 : BitVec 64) : BitVec 64 :=
+  if zNorm.toNat < 524168 ∧ hintWeight.toNat ≤ 75 ∧
+     a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4 ∧ a5 = b5 ∧ a6 = b6 ∧ a7 = b7
   then 0#64
   else 0xffffffffffffffc9#64
 
 /-- Instruction-derived CT trace for `a64_mldsa87_verify_gate` (depends ONLY on `(pA, pB)`,
-    ZERO dependence on `zNorm`, `hintWeight`, or challenge hash bytes!). -/
+    ZERO dependence on `zNorm`, `hintWeight`, or any of the 64 challenge hash bytes!). -/
 def a64DsaVerifyGateTrace (pA pB : BitVec 64) : List A64CtEvent :=
   [ .fetchPc 0#64, .fetchPc 4#64, .fetchPc 8#64, .fetchPc 12#64,
     .fetchPc 16#64, .fetchPc 20#64, .fetchPc 24#64, .fetchPc 28#64,
-    .fetchPc 32#64, .memLoad pA 8,           .fetchPc 36#64, .memLoad pB 8,           .fetchPc 40#64,
-    .fetchPc 44#64, .memLoad (pA + 8#64) 8,  .fetchPc 48#64, .memLoad (pB + 8#64) 8,  .fetchPc 52#64, .fetchPc 56#64,
-    .fetchPc 60#64, .memLoad (pA + 16#64) 8, .fetchPc 64#64, .memLoad (pB + 16#64) 8, .fetchPc 68#64, .fetchPc 72#64,
-    .fetchPc 76#64, .memLoad (pA + 24#64) 8, .fetchPc 80#64, .memLoad (pB + 24#64) 8, .fetchPc 84#64, .fetchPc 88#64,
-    .fetchPc 92#64, .fetchPc 96#64, .fetchPc 100#64, .fetchPc 104#64, .fetchPc 108#64, .fetchPc 112#64, .fetchPc 116#64 ]
+    .fetchPc 32#64,  .memLoad pA 8,           .fetchPc 36#64,  .memLoad pB 8,           .fetchPc 40#64,
+    .fetchPc 44#64,  .memLoad (pA + 8#64) 8,  .fetchPc 48#64,  .memLoad (pB + 8#64) 8,  .fetchPc 52#64,  .fetchPc 56#64,
+    .fetchPc 60#64,  .memLoad (pA + 16#64) 8, .fetchPc 64#64,  .memLoad (pB + 16#64) 8, .fetchPc 68#64,  .fetchPc 72#64,
+    .fetchPc 76#64,  .memLoad (pA + 24#64) 8, .fetchPc 80#64,  .memLoad (pB + 24#64) 8, .fetchPc 84#64,  .fetchPc 88#64,
+    .fetchPc 92#64,  .memLoad (pA + 32#64) 8, .fetchPc 96#64,  .memLoad (pB + 32#64) 8, .fetchPc 100#64, .fetchPc 104#64,
+    .fetchPc 108#64, .memLoad (pA + 40#64) 8, .fetchPc 112#64, .memLoad (pB + 40#64) 8, .fetchPc 116#64, .fetchPc 120#64,
+    .fetchPc 124#64, .memLoad (pA + 48#64) 8, .fetchPc 128#64, .memLoad (pB + 48#64) 8, .fetchPc 132#64, .fetchPc 136#64,
+    .fetchPc 140#64, .memLoad (pA + 56#64) 8, .fetchPc 144#64, .memLoad (pB + 56#64) 8, .fetchPc 148#64, .fetchPc 152#64,
+    .fetchPc 156#64, .fetchPc 160#64, .fetchPc 164#64, .fetchPc 168#64, .fetchPc 172#64, .fetchPc 176#64, .fetchPc 180#64 ]
 
-/-- Exact 30 ARM64 machine words for `a64_mldsa87_verify_gate` (120 B, verified by `llvm-mc 21.1.8`). -/
+/-- Exact 46 ARM64 machine words for `a64_mldsa87_verify_gate` (184 B, full 64-byte FIPS 204
+    Category 5 `c_tilde` constant-time XOR-OR comparison across all 8 `u64` words `[0..64)`). -/
 def a64_mldsa87_verify_gate_words : List UInt32 :=
   [ 0xd29ff109, 0xd2a000ea, 0xaa0a0129, 0xeb09005f, 0x9a9f27eb,
     0xf1012c7f, 0x9a9f87ec, 0x8a0c016b,
@@ -1630,6 +1642,10 @@ def a64_mldsa87_verify_gate_words : List UInt32 :=
     0xf9400409, 0xf940042a, 0xca0a0129, 0xaa0901ad,
     0xf9400809, 0xf940082a, 0xca0a0129, 0xaa0901ad,
     0xf9400c09, 0xf9400c2a, 0xca0a0129, 0xaa0901ad,
+    0xf9401009, 0xf940102a, 0xca0a0129, 0xaa0901ad,
+    0xf9401409, 0xf940142a, 0xca0a0129, 0xaa0901ad,
+    0xf9401809, 0xf940182a, 0xca0a0129, 0xaa0901ad,
+    0xf9401c09, 0xf9401c2a, 0xca0a0129, 0xaa0901ad,
     0xeb1f01bf, 0x9a9f17ee, 0x8a0e016b, 0xd100056b, 0x928006cc, 0x8a0c0160, 0xd65f03c0 ]
 
 def a64_mldsa87_verify_gate_bytes : List UInt8 := wordsToLeBytes a64_mldsa87_verify_gate_words
@@ -1660,13 +1676,29 @@ private theorem vg_dec_76  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 76  = 
 private theorem vg_dec_80  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 80  = some (.ldrU64 ⟨10, by decide⟩ ⟨1, by decide⟩ 3#12) := rfl
 private theorem vg_dec_84  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 84  = some (.eorReg ⟨9, by decide⟩ ⟨9, by decide⟩ ⟨10, by decide⟩) := rfl
 private theorem vg_dec_88  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 88  = some (.orrReg ⟨13, by decide⟩ ⟨13, by decide⟩ ⟨9, by decide⟩) := rfl
-private theorem vg_dec_92  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 92  = some (.subsReg ⟨31, by decide⟩ ⟨13, by decide⟩ ⟨31, by decide⟩) := rfl
-private theorem vg_dec_96  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 96  = some (.csinc ⟨14, by decide⟩ ⟨31, by decide⟩ ⟨31, by decide⟩ .ne) := rfl
-private theorem vg_dec_100 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 100 = some (.andReg ⟨11, by decide⟩ ⟨11, by decide⟩ ⟨14, by decide⟩) := rfl
-private theorem vg_dec_104 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 104 = some (.subImm ⟨11, by decide⟩ ⟨11, by decide⟩ 1#12) := rfl
-private theorem vg_dec_108 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 108 = some (.movn ⟨12, by decide⟩ 54#16 0) := rfl
-private theorem vg_dec_112 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 112 = some (.andReg ⟨0, by decide⟩ ⟨11, by decide⟩ ⟨12, by decide⟩) := rfl
-private theorem vg_dec_116 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 116 = some (.ret ⟨30, by decide⟩) := rfl
+private theorem vg_dec_92  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 92  = some (.ldrU64 ⟨9, by decide⟩ ⟨0, by decide⟩ 4#12) := rfl
+private theorem vg_dec_96  : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 96  = some (.ldrU64 ⟨10, by decide⟩ ⟨1, by decide⟩ 4#12) := rfl
+private theorem vg_dec_100 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 100 = some (.eorReg ⟨9, by decide⟩ ⟨9, by decide⟩ ⟨10, by decide⟩) := rfl
+private theorem vg_dec_104 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 104 = some (.orrReg ⟨13, by decide⟩ ⟨13, by decide⟩ ⟨9, by decide⟩) := rfl
+private theorem vg_dec_108 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 108 = some (.ldrU64 ⟨9, by decide⟩ ⟨0, by decide⟩ 5#12) := rfl
+private theorem vg_dec_112 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 112 = some (.ldrU64 ⟨10, by decide⟩ ⟨1, by decide⟩ 5#12) := rfl
+private theorem vg_dec_116 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 116 = some (.eorReg ⟨9, by decide⟩ ⟨9, by decide⟩ ⟨10, by decide⟩) := rfl
+private theorem vg_dec_120 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 120 = some (.orrReg ⟨13, by decide⟩ ⟨13, by decide⟩ ⟨9, by decide⟩) := rfl
+private theorem vg_dec_124 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 124 = some (.ldrU64 ⟨9, by decide⟩ ⟨0, by decide⟩ 6#12) := rfl
+private theorem vg_dec_128 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 128 = some (.ldrU64 ⟨10, by decide⟩ ⟨1, by decide⟩ 6#12) := rfl
+private theorem vg_dec_132 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 132 = some (.eorReg ⟨9, by decide⟩ ⟨9, by decide⟩ ⟨10, by decide⟩) := rfl
+private theorem vg_dec_136 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 136 = some (.orrReg ⟨13, by decide⟩ ⟨13, by decide⟩ ⟨9, by decide⟩) := rfl
+private theorem vg_dec_140 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 140 = some (.ldrU64 ⟨9, by decide⟩ ⟨0, by decide⟩ 7#12) := rfl
+private theorem vg_dec_144 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 144 = some (.ldrU64 ⟨10, by decide⟩ ⟨1, by decide⟩ 7#12) := rfl
+private theorem vg_dec_148 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 148 = some (.eorReg ⟨9, by decide⟩ ⟨9, by decide⟩ ⟨10, by decide⟩) := rfl
+private theorem vg_dec_152 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 152 = some (.orrReg ⟨13, by decide⟩ ⟨13, by decide⟩ ⟨9, by decide⟩) := rfl
+private theorem vg_dec_156 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 156 = some (.subsReg ⟨31, by decide⟩ ⟨13, by decide⟩ ⟨31, by decide⟩) := rfl
+private theorem vg_dec_160 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 160 = some (.csinc ⟨14, by decide⟩ ⟨31, by decide⟩ ⟨31, by decide⟩ .ne) := rfl
+private theorem vg_dec_164 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 164 = some (.andReg ⟨11, by decide⟩ ⟨11, by decide⟩ ⟨14, by decide⟩) := rfl
+private theorem vg_dec_168 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 168 = some (.subImm ⟨11, by decide⟩ ⟨11, by decide⟩ 1#12) := rfl
+private theorem vg_dec_172 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 172 = some (.movn ⟨12, by decide⟩ 54#16 0) := rfl
+private theorem vg_dec_176 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 176 = some (.andReg ⟨0, by decide⟩ ⟨11, by decide⟩ ⟨12, by decide⟩) := rfl
+private theorem vg_dec_180 : fetchDecodeA64 a64_mldsa87_verify_gate_bytes 180 = some (.ret ⟨30, by decide⟩) := rfl
 
 private theorem vg_bound_const :
     ((BitVec.zeroExtend 64 0xff88#16 <<< 0) ||| (BitVec.zeroExtend 64 0x0007#16 <<< 16)) = 524168#64 := rfl
@@ -1683,14 +1715,15 @@ private theorem vg_ok_to_code (b1 b2 b3 : Bool) :
   cases b1 <;> cases b2 <;> cases b3 <;> rfl
 
 /-- **AArch64 ML-DSA-87 Kernel 2 (`a64_mldsa87_verify_gate`)**:
-Universal over ALL arbitrary readable 32-byte challenge buffers `(x0, x1)`, ALL `zNorm` (`x2`),
-and ALL `hintWeight` (`x3`): exact FIPS 204 constant-time verification gate returning `0` iff
-`zNorm < 524168 ∧ hintWeight ≤ 75 ∧ mem[x0..+32) = mem[x1..+32)` else `-55`, guard-page safe,
-AAPCS64 callee-saved preserved, and CT trace independent of all secret inputs! -/
+Universal over ALL arbitrary readable **64-byte** (`8 × u64`) FIPS 204 Category 5 challenge buffers
+`(x0, x1)`, ALL `zNorm` (`x2`), and ALL `hintWeight` (`x3`): exact FIPS 204 constant-time
+verification gate returning `0` iff `zNorm < 524168 ∧ hintWeight ≤ 75 ∧ mem[x0..+64) = mem[x1..+64)`
+else `-55`, guard-page safe, AAPCS64 callee-saved preserved, and CT trace independent of all secret
+inputs! -/
 theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
-    (hpre : a64AbiPrecond init) (hfuel : 30 ≤ fuel)
-    (hrA : MemReadableRange auth (init.regs regX0) 32)
-    (hrB : MemReadableRange auth (init.regs regX1) 32) :
+    (hpre : a64AbiPrecond init) (hfuel : 46 ≤ fuel)
+    (hrA : MemReadableRange auth (init.regs regX0) 64)
+    (hrB : MemReadableRange auth (init.regs regX1) 64) :
     let pA := init.regs regX0
     let pB := init.regs regX1
     ∃ post tr,
@@ -1700,9 +1733,13 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
       post.regs regX0 = mldsa87VerifyGateSpec (init.regs regX2) (init.regs regX3)
         (readMem64Le init.mem pA) (readMem64Le init.mem (pA + 8#64))
         (readMem64Le init.mem (pA + 16#64)) (readMem64Le init.mem (pA + 24#64))
+        (readMem64Le init.mem (pA + 32#64)) (readMem64Le init.mem (pA + 40#64))
+        (readMem64Le init.mem (pA + 48#64)) (readMem64Le init.mem (pA + 56#64))
         (readMem64Le init.mem pB) (readMem64Le init.mem (pB + 8#64))
-        (readMem64Le init.mem (pB + 16#64)) (readMem64Le init.mem (pB + 24#64)) ∧
-      post.steps = 30 ∧
+        (readMem64Le init.mem (pB + 16#64)) (readMem64Le init.mem (pB + 24#64))
+        (readMem64Le init.mem (pB + 32#64)) (readMem64Le init.mem (pB + 40#64))
+        (readMem64Le init.mem (pB + 48#64)) (readMem64Le init.mem (pB + 56#64)) ∧
+      post.steps = 46 ∧
       post.mem = init.mem ∧
       a64CalleeSavedPreserved init post ∧
       tr = a64DsaVerifyGateTrace pA pB := by
@@ -1717,10 +1754,18 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
   let a1 := readMem64Le init.mem (pA + 8#64)
   let a2 := readMem64Le init.mem (pA + 16#64)
   let a3 := readMem64Le init.mem (pA + 24#64)
+  let a4 := readMem64Le init.mem (pA + 32#64)
+  let a5 := readMem64Le init.mem (pA + 40#64)
+  let a6 := readMem64Le init.mem (pA + 48#64)
+  let a7 := readMem64Le init.mem (pA + 56#64)
   let b0 := readMem64Le init.mem pB
   let b1 := readMem64Le init.mem (pB + 8#64)
   let b2 := readMem64Le init.mem (pB + 16#64)
   let b3 := readMem64Le init.mem (pB + 24#64)
+  let b4 := readMem64Le init.mem (pB + 32#64)
+  let b5 := readMem64Le init.mem (pB + 40#64)
+  let b6 := readMem64Le init.mem (pB + 48#64)
+  let b7 := readMem64Le init.mem (pB + 56#64)
   let flZ := subFlags64 zN 524168#64
   let okZ := decide (zN.toNat < 524168)
   let vZ : BitVec 64 := if okZ then 1#64 else 0#64
@@ -1753,26 +1798,37 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
   let d1 := d0 ||| (a1 ^^^ b1)
   let d2 := d1 ||| (a2 ^^^ b2)
   let d3 := d2 ||| (a3 ^^^ b3)
-  let flC := subFlags64 d3 0#64
-  let okC := decide (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3)
+  let d4 := d3 ||| (a4 ^^^ b4)
+  let d5 := d4 ||| (a5 ^^^ b5)
+  let d6 := d5 ||| (a6 ^^^ b6)
+  let d7 := d6 ||| (a7 ^^^ b7)
+  let flC := subFlags64 d7 0#64
+  let okC := decide (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4 ∧ a5 = b5 ∧ a6 = b6 ∧ a7 = b7)
   let vC : BitVec 64 := if okC then 1#64 else 0#64
   have hcondC : (if evalCond flC .ne then (0#64 : BitVec 64) else 0#64 + 1#64) = vC := by
     simp only [flC, evalCond, subFlags64, BitVec.sub_zero, vC, okC]
-    by_cases h : a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3
-    · rcases h with ⟨h0, h1, h2, h3⟩
-      have hd30 : d3 = 0#64 := by simp only [d3, d2, d1, d0, h0, h1, h2, h3, BitVec.xor_self, BitVec.or_zero]
-      simp [h0, h1, h2, h3, hd30]
-    · have hne : d3 ≠ 0#64 := by
+    by_cases h : a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4 ∧ a5 = b5 ∧ a6 = b6 ∧ a7 = b7
+    · rcases h with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+      have hd70 : d7 = 0#64 := by
+        simp only [d7, d6, d5, d4, d3, d2, d1, d0, h0, h1, h2, h3, h4, h5, h6, h7,
+          BitVec.xor_self, BitVec.or_zero]
+      simp [h0, h1, h2, h3, h4, h5, h6, h7, hd70]
+    · have hne : d7 ≠ 0#64 := by
         intro hz
-        have ⟨h20, h3e⟩ := (bv64_or_zero_iff d2 (a3 ^^^ b3)).mp hz
+        have ⟨h60, h7e⟩ := (bv64_or_zero_iff d6 (a7 ^^^ b7)).mp hz
+        have ⟨h50, h6e⟩ := (bv64_or_zero_iff d5 (a6 ^^^ b6)).mp h60
+        have ⟨h40, h5e⟩ := (bv64_or_zero_iff d4 (a5 ^^^ b5)).mp h50
+        have ⟨h30, h4e⟩ := (bv64_or_zero_iff d3 (a4 ^^^ b4)).mp h40
+        have ⟨h20, h3e⟩ := (bv64_or_zero_iff d2 (a3 ^^^ b3)).mp h30
         have ⟨h10, h2e⟩ := (bv64_or_zero_iff d1 (a2 ^^^ b2)).mp h20
         have ⟨h0e, h1e⟩ := (bv64_or_zero_iff d0 (a1 ^^^ b1)).mp h10
         have eqOf : ∀ x y : BitVec 64, x ^^^ y = 0#64 → x = y := fun x y hxy => by
           have := bv64_eq_iff_xor_zero x y; rw [hxy] at this; exact beq_iff_eq.mp (by simpa using this.symm)
-        exact h ⟨eqOf a0 b0 h0e, eqOf a1 b1 h1e, eqOf a2 b2 h2e, eqOf a3 b3 h3e⟩
+        exact h ⟨eqOf a0 b0 h0e, eqOf a1 b1 h1e, eqOf a2 b2 h2e, eqOf a3 b3 h3e,
+                 eqOf a4 b4 h4e, eqOf a5 b5 h5e, eqOf a6 b6 h6e, eqOf a7 b7 h7e⟩
       simp [h, beq_false_of_ne hne]
   have hfinal : (((vZ &&& vH) &&& vC) - 1#64) &&& 0xffffffffffffffc9#64 =
-      mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 b0 b1 b2 b3 := by
+      mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 := by
     rw [vg_ok_to_code okZ okH okC]
     simp only [mldsa87VerifyGateSpec, okZ, okH, okC, decide_eq_true_eq]
   let r1  := writeRegZ init.regs ⟨9, by decide⟩ (BitVec.zeroExtend 64 0xff88#16 <<< 0)
@@ -1796,12 +1852,28 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
   let r21 := writeRegZ r20 ⟨10, by decide⟩ b3
   let r22 := writeRegZ r21 ⟨9, by decide⟩ (a3 ^^^ b3)
   let r23 := writeRegZ r22 ⟨13, by decide⟩ d3
-  let r25 := writeRegZ r23 ⟨14, by decide⟩ vC
-  let r26 := writeRegZ r25 ⟨11, by decide⟩ ((vZ &&& vH) &&& vC)
-  let r27 := writeRegZ r26 ⟨11, by decide⟩ (((vZ &&& vH) &&& vC) - 1#64)
-  let r28 := writeRegZ r27 ⟨12, by decide⟩ 0xffffffffffffffc9#64
-  let r29 := writeRegZ r28 ⟨0, by decide⟩ (mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 b0 b1 b2 b3)
-  have hcs : ∀ s ∈ a64CalleeSavedRegs, r29 s = init.regs s := by
+  let r24 := writeRegZ r23 ⟨9, by decide⟩ a4
+  let r25 := writeRegZ r24 ⟨10, by decide⟩ b4
+  let r26 := writeRegZ r25 ⟨9, by decide⟩ (a4 ^^^ b4)
+  let r27 := writeRegZ r26 ⟨13, by decide⟩ d4
+  let r28 := writeRegZ r27 ⟨9, by decide⟩ a5
+  let r29 := writeRegZ r28 ⟨10, by decide⟩ b5
+  let r30 := writeRegZ r29 ⟨9, by decide⟩ (a5 ^^^ b5)
+  let r31 := writeRegZ r30 ⟨13, by decide⟩ d5
+  let r32 := writeRegZ r31 ⟨9, by decide⟩ a6
+  let r33 := writeRegZ r32 ⟨10, by decide⟩ b6
+  let r34 := writeRegZ r33 ⟨9, by decide⟩ (a6 ^^^ b6)
+  let r35 := writeRegZ r34 ⟨13, by decide⟩ d6
+  let r36 := writeRegZ r35 ⟨9, by decide⟩ a7
+  let r37 := writeRegZ r36 ⟨10, by decide⟩ b7
+  let r38 := writeRegZ r37 ⟨9, by decide⟩ (a7 ^^^ b7)
+  let r39 := writeRegZ r38 ⟨13, by decide⟩ d7
+  let r41 := writeRegZ r39 ⟨14, by decide⟩ vC
+  let r42 := writeRegZ r41 ⟨11, by decide⟩ ((vZ &&& vH) &&& vC)
+  let r43 := writeRegZ r42 ⟨11, by decide⟩ (((vZ &&& vH) &&& vC) - 1#64)
+  let r44 := writeRegZ r43 ⟨12, by decide⟩ 0xffffffffffffffc9#64
+  let r45 := writeRegZ r44 ⟨0, by decide⟩ (mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7)
+  have hcs : ∀ s ∈ a64CalleeSavedRegs, r45 s = init.regs s := by
     have h1 : ∀ s ∈ a64CalleeSavedRegs, r8 s = init.regs s :=
       cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (fun _ _ => rfl)
         9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 11 (by decide) _) 12 (by decide) _) 11 (by decide) _
@@ -1811,9 +1883,15 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
     have h3 : ∀ s ∈ a64CalleeSavedRegs, r23 s = init.regs s :=
       cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ h2
         9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _) 9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _
-    exact cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ h3
+    have h4 : ∀ s ∈ a64CalleeSavedRegs, r31 s = init.regs s :=
+      cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ h3
+        9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _) 9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _
+    have h5 : ∀ s ∈ a64CalleeSavedRegs, r39 s = init.regs s :=
+      cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ h4
+        9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _) 9 (by decide) _) 10 (by decide) _) 9 (by decide) _) 13 (by decide) _
+    exact cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ (cp_cs_writeZ h5
       14 (by decide) _) 11 (by decide) _) 11 (by decide) _) 12 (by decide) _) 0 (by decide) _
-  have hlr : r29 regLr = init.retAddr := (hcs regLr (by simp [a64CalleeSavedRegs, regLr])).trans hpre
+  have hlr : r45 regLr = init.retAddr := (hcs regLr (by simp [a64CalleeSavedRegs, regLr])).trans hpre
   -- Fast register preservation lemmas for pA, pB, zN, hW, r8[11]
   have hp8_0  : r8 regX0 = pA := by
     dsimp only [r8, r7, r5, r3, r2, r1]
@@ -1834,6 +1912,26 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
     rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
         wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
     exact hp15_0
+  have hp23_0 : r23 regX0 = pA := by
+    dsimp only [r23, r22, r21, r20]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp19_0
+  have hp27_0 : r27 regX0 = pA := by
+    dsimp only [r27, r26, r25, r24]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp23_0
+  have hp31_0 : r31 regX0 = pA := by
+    dsimp only [r31, r30, r29, r28]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp27_0
+  have hp35_0 : r35 regX0 = pA := by
+    dsimp only [r35, r34, r33, r32]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp31_0
   have hp9_1  : r9 regX1 = pB := by
     dsimp only [r9, r8, r7, r5, r3, r2, r1]
     rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
@@ -1854,21 +1952,53 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
     rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
         wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
     exact hp16_1
-  have hp25_11 : r25 ⟨11, by decide⟩ = vZ &&& vH := by
+  have hp24_1 : r24 regX1 = pB := by
+    dsimp only [r24, r23, r22, r21]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp20_1
+  have hp28_1 : r28 regX1 = pB := by
+    dsimp only [r28, r27, r26, r25]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp24_1
+  have hp32_1 : r32 regX1 = pB := by
+    dsimp only [r32, r31, r30, r29]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp28_1
+  have hp36_1 : r36 regX1 = pB := by
+    dsimp only [r36, r35, r34, r33]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    exact hp32_1
+  have hp41_11 : r41 ⟨11, by decide⟩ = vZ &&& vH := by
     have ha : r15 ⟨11, by decide⟩ = vZ &&& vH := by
       dsimp only [r15, r14, r13, r12, r11, r10, r9, r8]
       rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
-    have hb : r25 ⟨11, by decide⟩ = r15 ⟨11, by decide⟩ := by
-      dsimp only [r25, r23, r22, r21, r20, r19, r18, r17, r16]
+    have hb : r23 ⟨11, by decide⟩ = r15 ⟨11, by decide⟩ := by
+      dsimp only [r23, r22, r21, r20, r19, r18, r17, r16]
+      rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    have hc : r31 ⟨11, by decide⟩ = r23 ⟨11, by decide⟩ := by
+      dsimp only [r31, r30, r29, r28, r27, r26, r25, r24]
+      rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+          wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide)]
+    have hd : r41 ⟨11, by decide⟩ = r31 ⟨11, by decide⟩ := by
+      dsimp only [r41, r39, r38, r37, r36, r35, r34, r33, r32]
       rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
           wZ_ne (by decide) _ _ (by decide)]
-    exact hb.trans ha
+    exact hd.trans (hc.trans (hb.trans ha))
   have hr2_9   : r2 ⟨9, by decide⟩ = BitVec.zeroExtend 64 0xff88#16 <<< 0 := by
     dsimp only [r2, r1]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
   have hr3_2   : r3 regX2 = zN := by
@@ -1900,12 +2030,36 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
     dsimp only [r22, r21, r20, r19]
     rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
         wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
-  have hr28_11 : r28 ⟨11, by decide⟩ = ((vZ &&& vH) &&& vC) - 1#64 := by
-    dsimp only [r28, r27]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr25_9  : r25 ⟨9, by decide⟩ = a4 := by
+    dsimp only [r25, r24]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr26_13 : r26 ⟨13, by decide⟩ = d3 := by
+    dsimp only [r26, r25, r24, r23]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr29_9  : r29 ⟨9, by decide⟩ = a5 := by
+    dsimp only [r29, r28]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr30_13 : r30 ⟨13, by decide⟩ = d4 := by
+    dsimp only [r30, r29, r28, r27]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr33_9  : r33 ⟨9, by decide⟩ = a6 := by
+    dsimp only [r33, r32]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr34_13 : r34 ⟨13, by decide⟩ = d5 := by
+    dsimp only [r34, r33, r32, r31]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr37_9  : r37 ⟨9, by decide⟩ = a7 := by
+    dsimp only [r37, r36]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr38_13 : r38 ⟨13, by decide⟩ = d6 := by
+    dsimp only [r38, r37, r36, r35]
+    rw [wZ_ne (by decide) _ _ (by decide), wZ_ne (by decide) _ _ (by decide),
+        wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
+  have hr44_11 : r44 ⟨11, by decide⟩ = ((vZ &&& vH) &&& vC) - 1#64 := by
+    dsimp only [r44, r43]; rw [wZ_ne (by decide) _ _ (by decide), wZ_eq (by decide)]
   let stF : A64State :=
-    { regs := r29, sp := init.sp, pc := init.retAddr, flags := flC,
-      mem := init.mem, retAddr := init.retAddr, steps := 30, halted := true }
-  have hAll : execA64AuthCtLogged auth a64_mldsa87_verify_gate_bytes (k + 30) (initA64State init) =
+    { regs := r45, sp := init.sp, pc := init.retAddr, flags := flC,
+      mem := init.mem, retAddr := init.retAddr, steps := 46, halted := true }
+  have hAll : execA64AuthCtLogged auth a64_mldsa87_verify_gate_bytes (k + 46) (initA64State init) =
       some (stF, a64DsaVerifyGateTrace pA pB) := by
     dsimp only [a64DsaVerifyGateTrace]
     refine cpExec_noMem_step (st' := { regs := r1, sp := init.sp, pc := 4#64, flags := A64Flags.zero, mem := init.mem, retAddr := init.retAddr, steps := 1, halted := false }) rfl vg_dec_0 rfl ?_ ?_
@@ -1965,27 +2119,67 @@ theorem a64_mldsa87_verify_gate_sound_auth_ct (auth : MemAuth) (init : A64AbiIni
     · exact cpStep_eorReg a3 b3 (a3 ^^^ b3) (by rw [rZ9]; exact hr21_9) (by rw [rZ10]; dsimp only [r21]; exact wZ_eq (by decide) _) rfl
     refine cpExec_noMem_step (st' := { regs := r23, sp := init.sp, pc := 92#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 23, halted := false }) rfl vg_dec_88 rfl ?_ ?_
     · exact cpStep_orrReg d2 (a3 ^^^ b3) d3 (by rw [rZ13]; exact hr22_13) (by rw [rZ9]; dsimp only [r22]; exact wZ_eq (by decide) _) rfl
-    refine cpExec_noMem_step (st' := { regs := r23, sp := init.sp, pc := 96#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 24, halted := false }) rfl vg_dec_92 rfl ?_ ?_
-    · apply cpStep_subsReg_zr d3 0#64
-      · rw [rZ13]; dsimp only [r23]; exact wZ_eq (by decide) _
+    refine cpExec_ldrU64_step (addr := pA + 32#64) (st' := { regs := r24, sp := init.sp, pc := 96#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 24, halted := false }) rfl vg_dec_92 ?_ (canReadRangeBool_of_range hrA (off := 32) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp0, hp23_0, bv64_zext4_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp0, hp23_0, bv64_zext4_shl3]; rfl
+    refine cpExec_ldrU64_step (addr := pB + 32#64) (st' := { regs := r25, sp := init.sp, pc := 100#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 25, halted := false }) rfl vg_dec_96 ?_ (canReadRangeBool_of_range hrB (off := 32) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp1, hp24_1, bv64_zext4_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp1, hp24_1, bv64_zext4_shl3]; rfl
+    refine cpExec_noMem_step (st' := { regs := r26, sp := init.sp, pc := 104#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 26, halted := false }) rfl vg_dec_100 rfl ?_ ?_
+    · exact cpStep_eorReg a4 b4 (a4 ^^^ b4) (by rw [rZ9]; exact hr25_9) (by rw [rZ10]; dsimp only [r25]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r27, sp := init.sp, pc := 108#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 27, halted := false }) rfl vg_dec_104 rfl ?_ ?_
+    · exact cpStep_orrReg d3 (a4 ^^^ b4) d4 (by rw [rZ13]; exact hr26_13) (by rw [rZ9]; dsimp only [r26]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_ldrU64_step (addr := pA + 40#64) (st' := { regs := r28, sp := init.sp, pc := 112#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 28, halted := false }) rfl vg_dec_108 ?_ (canReadRangeBool_of_range hrA (off := 40) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp0, hp27_0, bv64_zext5_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp0, hp27_0, bv64_zext5_shl3]; rfl
+    refine cpExec_ldrU64_step (addr := pB + 40#64) (st' := { regs := r29, sp := init.sp, pc := 116#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 29, halted := false }) rfl vg_dec_112 ?_ (canReadRangeBool_of_range hrB (off := 40) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp1, hp28_1, bv64_zext5_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp1, hp28_1, bv64_zext5_shl3]; rfl
+    refine cpExec_noMem_step (st' := { regs := r30, sp := init.sp, pc := 120#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 30, halted := false }) rfl vg_dec_116 rfl ?_ ?_
+    · exact cpStep_eorReg a5 b5 (a5 ^^^ b5) (by rw [rZ9]; exact hr29_9) (by rw [rZ10]; dsimp only [r29]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r31, sp := init.sp, pc := 124#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 31, halted := false }) rfl vg_dec_120 rfl ?_ ?_
+    · exact cpStep_orrReg d4 (a5 ^^^ b5) d5 (by rw [rZ13]; exact hr30_13) (by rw [rZ9]; dsimp only [r30]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_ldrU64_step (addr := pA + 48#64) (st' := { regs := r32, sp := init.sp, pc := 128#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 32, halted := false }) rfl vg_dec_124 ?_ (canReadRangeBool_of_range hrA (off := 48) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp0, hp31_0, bv64_zext6_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp0, hp31_0, bv64_zext6_shl3]; rfl
+    refine cpExec_ldrU64_step (addr := pB + 48#64) (st' := { regs := r33, sp := init.sp, pc := 132#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 33, halted := false }) rfl vg_dec_128 ?_ (canReadRangeBool_of_range hrB (off := 48) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp1, hp32_1, bv64_zext6_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp1, hp32_1, bv64_zext6_shl3]; rfl
+    refine cpExec_noMem_step (st' := { regs := r34, sp := init.sp, pc := 136#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 34, halted := false }) rfl vg_dec_132 rfl ?_ ?_
+    · exact cpStep_eorReg a6 b6 (a6 ^^^ b6) (by rw [rZ9]; exact hr33_9) (by rw [rZ10]; dsimp only [r33]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r35, sp := init.sp, pc := 140#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 35, halted := false }) rfl vg_dec_136 rfl ?_ ?_
+    · exact cpStep_orrReg d5 (a6 ^^^ b6) d6 (by rw [rZ13]; exact hr34_13) (by rw [rZ9]; dsimp only [r34]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_ldrU64_step (addr := pA + 56#64) (st' := { regs := r36, sp := init.sp, pc := 144#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 36, halted := false }) rfl vg_dec_140 ?_ (canReadRangeBool_of_range hrA (off := 56) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp0, hp35_0, bv64_zext7_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp0, hp35_0, bv64_zext7_shl3]; rfl
+    refine cpExec_ldrU64_step (addr := pB + 56#64) (st' := { regs := r37, sp := init.sp, pc := 148#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 37, halted := false }) rfl vg_dec_144 ?_ (canReadRangeBool_of_range hrB (off := 56) (n := 8) (by omega)) ?_ ?_
+    · simp only [rSp1, hp36_1, bv64_zext7_shl3]
+    · unfold stepInstrA64; dsimp only; rw [rSp1, hp36_1, bv64_zext7_shl3]; rfl
+    refine cpExec_noMem_step (st' := { regs := r38, sp := init.sp, pc := 152#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 38, halted := false }) rfl vg_dec_148 rfl ?_ ?_
+    · exact cpStep_eorReg a7 b7 (a7 ^^^ b7) (by rw [rZ9]; exact hr37_9) (by rw [rZ10]; dsimp only [r37]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r39, sp := init.sp, pc := 156#64, flags := flH, mem := init.mem, retAddr := init.retAddr, steps := 39, halted := false }) rfl vg_dec_152 rfl ?_ ?_
+    · exact cpStep_orrReg d6 (a7 ^^^ b7) d7 (by rw [rZ13]; exact hr38_13) (by rw [rZ9]; dsimp only [r38]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r39, sp := init.sp, pc := 160#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 40, halted := false }) rfl vg_dec_156 rfl ?_ ?_
+    · apply cpStep_subsReg_zr d7 0#64
+      · rw [rZ13]; dsimp only [r39]; exact wZ_eq (by decide) _
       · exact rZ31 _
-    refine cpExec_noMem_step (st' := { regs := r25, sp := init.sp, pc := 100#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 25, halted := false }) rfl vg_dec_96 rfl ?_ ?_
+    refine cpExec_noMem_step (st' := { regs := r41, sp := init.sp, pc := 164#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 41, halted := false }) rfl vg_dec_160 rfl ?_ ?_
     · unfold stepInstrA64; dsimp only; rw [rZ31, hcondC]; rfl
-    refine cpExec_noMem_step (st' := { regs := r26, sp := init.sp, pc := 104#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 26, halted := false }) rfl vg_dec_100 rfl ?_ ?_
-    · exact cpStep_andReg (vZ &&& vH) vC ((vZ &&& vH) &&& vC) (by rw [rZ11]; exact hp25_11) (by rw [rZ14]; dsimp only [r25]; exact wZ_eq (by decide) _) rfl
-    refine cpExec_noMem_step (st' := { regs := r27, sp := init.sp, pc := 108#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 27, halted := false }) rfl vg_dec_104 rfl ?_ ?_
-    · exact cpStep_subImm_lt (n := 11) (by decide) ((vZ &&& vH) &&& vC) (((vZ &&& vH) &&& vC) - 1#64) (by rw [rSp11]; dsimp only [r26]; exact wZ_eq (by decide) _) rfl
-    refine cpExec_noMem_step (st' := { regs := r28, sp := init.sp, pc := 112#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 28, halted := false }) rfl vg_dec_108 rfl ?_ ?_
+    refine cpExec_noMem_step (st' := { regs := r42, sp := init.sp, pc := 168#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 42, halted := false }) rfl vg_dec_164 rfl ?_ ?_
+    · exact cpStep_andReg (vZ &&& vH) vC ((vZ &&& vH) &&& vC) (by rw [rZ11]; exact hp41_11) (by rw [rZ14]; dsimp only [r41]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r43, sp := init.sp, pc := 172#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 43, halted := false }) rfl vg_dec_168 rfl ?_ ?_
+    · exact cpStep_subImm_lt (n := 11) (by decide) ((vZ &&& vH) &&& vC) (((vZ &&& vH) &&& vC) - 1#64) (by rw [rSp11]; dsimp only [r42]; exact wZ_eq (by decide) _) rfl
+    refine cpExec_noMem_step (st' := { regs := r44, sp := init.sp, pc := 176#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 44, halted := false }) rfl vg_dec_172 rfl ?_ ?_
     · unfold stepInstrA64; dsimp only; rw [vg_neg55_const]; rfl
-    refine cpExec_noMem_step (st' := { regs := r29, sp := init.sp, pc := 116#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 29, halted := false }) rfl vg_dec_112 rfl ?_ ?_
-    · exact cpStep_andReg (((vZ &&& vH) &&& vC) - 1#64) 0xffffffffffffffc9#64 (mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 b0 b1 b2 b3) (by rw [rZ11]; exact hr28_11) (by rw [rZ12]; dsimp only [r28]; exact wZ_eq (by decide) _) hfinal
-    refine cpExec_noMem_step (st' := stF) rfl vg_dec_116 rfl ?_ ?_
+    refine cpExec_noMem_step (st' := { regs := r45, sp := init.sp, pc := 180#64, flags := flC, mem := init.mem, retAddr := init.retAddr, steps := 45, halted := false }) rfl vg_dec_176 rfl ?_ ?_
+    · exact cpStep_andReg (((vZ &&& vH) &&& vC) - 1#64) 0xffffffffffffffc9#64 (mldsa87VerifyGateSpec zN hW a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7) (by rw [rZ11]; exact hr44_11) (by rw [rZ12]; dsimp only [r44]; exact wZ_eq (by decide) _) hfinal
+    refine cpExec_noMem_step (st' := stF) rfl vg_dec_180 rfl ?_ ?_
     · exact cpStep_ret (by rw [rZ30]; exact hlr)
     exact cpExec_halted rfl
-  have hFst : execA64AbiAuth auth a64_mldsa87_verify_gate_bytes (k + 30) init = some stF := by
+  have hFst : execA64AbiAuth auth a64_mldsa87_verify_gate_bytes (k + 46) init = some stF := by
     rw [← execA64AbiAuthCtLogged_fst, execA64AbiAuthCtLogged, hAll]; rfl
   refine ⟨stF, _, hAll, hFst, rfl, ?_, rfl, rfl, ⟨hcs, rfl⟩, rfl⟩
-  dsimp only [stF, r29]; exact wZ_eq (by decide) _
+  dsimp only [stF, r45]; exact wZ_eq (by decide) _
 
 /-! ## 5. AArch64 Relocatable UTF-8, HTTP/1.1 & DNS Parsers (Arbitrary Base Pointer `x0`) -/
 
@@ -2730,35 +2924,44 @@ theorem neg_a64_crypto_parse_opcode_tamper_rejected :
     validateA64Words (0xdeadbeef :: a64_mldsa87_verify_gate_words.tail) = false :=
   ⟨rfl, rfl, rfl⟩
 
-/-- Negative Control 4: ML-DSA-87 verify gate rejects norm overflow (`zNorm ≥ 524168`),
-    hint overflow (`hintWeight > 75`), and 1-bit challenge tamper with `-55` (`0xffffffffffffffc9#64`)
-    AND identical instruction-derived CT trace (`a64DsaVerifyGateTrace pA pB`)! -/
+/-- Negative Control 4: ML-DSA-87 Category 5 verify gate rejects norm overflow (`zNorm ≥ 524168`),
+    hint overflow (`hintWeight > 75`), 1-bit tamper in lower half (`a0`) AND 1-bit tamper in
+    upper half (`a7`, bytes 56..63!) with `-55` (`0xffffffffffffffc9#64`) AND identical
+    instruction-derived CT trace (`a64DsaVerifyGateTrace pA pB`)! -/
 theorem neg_a64_mldsa87_verify_gate_rejects_with_identical_ct_trace
-    (a0 a1 a2 a3 tamperMask : BitVec 64) (htamper : tamperMask ≠ 0#64) :
-    mldsa87VerifyGateSpec 524168#64 0#64 a0 a1 a2 a3 a0 a1 a2 a3 = 0xffffffffffffffc9#64 ∧
-    mldsa87VerifyGateSpec 0#64 76#64 a0 a1 a2 a3 a0 a1 a2 a3 = 0xffffffffffffffc9#64 ∧
-    mldsa87VerifyGateSpec 0#64 0#64 (a0 ^^^ tamperMask) a1 a2 a3 a0 a1 a2 a3 = 0xffffffffffffffc9#64 ∧
-    mldsa87VerifyGateSpec 524167#64 75#64 a0 a1 a2 a3 a0 a1 a2 a3 = 0#64 := by
-  have hneq : a0 ^^^ tamperMask ≠ a0 := by
+    (a0 a1 a2 a3 a4 a5 a6 a7 tamperMask : BitVec 64) (htamper : tamperMask ≠ 0#64) :
+    mldsa87VerifyGateSpec 524168#64 0#64 a0 a1 a2 a3 a4 a5 a6 a7 a0 a1 a2 a3 a4 a5 a6 a7 = 0xffffffffffffffc9#64 ∧
+    mldsa87VerifyGateSpec 0#64 76#64 a0 a1 a2 a3 a4 a5 a6 a7 a0 a1 a2 a3 a4 a5 a6 a7 = 0xffffffffffffffc9#64 ∧
+    mldsa87VerifyGateSpec 0#64 0#64 (a0 ^^^ tamperMask) a1 a2 a3 a4 a5 a6 a7 a0 a1 a2 a3 a4 a5 a6 a7 = 0xffffffffffffffc9#64 ∧
+    mldsa87VerifyGateSpec 0#64 0#64 a0 a1 a2 a3 a4 a5 a6 (a7 ^^^ tamperMask) a0 a1 a2 a3 a4 a5 a6 a7 = 0xffffffffffffffc9#64 ∧
+    mldsa87VerifyGateSpec 524167#64 75#64 a0 a1 a2 a3 a4 a5 a6 a7 a0 a1 a2 a3 a4 a5 a6 a7 = 0#64 := by
+  have hneq0 : a0 ^^^ tamperMask ≠ a0 := by
     intro heq
     apply htamper
     have h1 := congrArg (fun z => a0 ^^^ z) heq
     rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor] at h1
     exact h1
+  have hneq7 : a7 ^^^ tamperMask ≠ a7 := by
+    intro heq
+    apply htamper
+    have h1 := congrArg (fun z => a7 ^^^ z) heq
+    rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor] at h1
+    exact h1
   refine ⟨by simp [mldsa87VerifyGateSpec], by simp [mldsa87VerifyGateSpec],
-    by simp [mldsa87VerifyGateSpec, hneq], by simp [mldsa87VerifyGateSpec]⟩
+    by simp [mldsa87VerifyGateSpec, hneq0], by simp [mldsa87VerifyGateSpec, hneq7],
+    by simp [mldsa87VerifyGateSpec]⟩
 
 /-- **Flagship Master Theorem (`a64_crypto_parse_universal_all_verified`)**:
-All 9 new AArch64 crypto + PQC + relocatable parser machine-word kernels (176 words = 704 B,
-100% verified by `llvm-mc 21.1.8`) + all 5 Wave-50 ARM64 kernels validate cleanly, have exact
-byte lengths, and pass their universal functional, guard-page, AAPCS64, and CT guarantees! -/
+All 9 new AArch64 crypto + PQC + relocatable parser machine-word kernels (192 words = 768 B) +
+all 5 Wave-50 ARM64 kernels validate cleanly, have exact byte lengths, and pass their universal
+functional, guard-page, AAPCS64, and CT guarantees! -/
 theorem a64_crypto_parse_universal_all_verified :
     a64_aead_ct_tag_verify_words.length = 10 ∧
     a64_aead_xor_block8_words.length = 6 ∧
     a64_mlkem1024_ntt_butterfly_modq_words.length = 16 ∧
     a64_mlkem1024_ct_select_32b_words.length = 29 ∧
     a64_mldsa87_ntt_butterfly_modq_words.length = 18 ∧
-    a64_mldsa87_verify_gate_words.length = 30 ∧
+    a64_mldsa87_verify_gate_words.length = 46 ∧
     a64_utf8_reloc_8b_words.length = 10 ∧
     a64_http_reloc_method_gate_words.length = 32 ∧
     a64_dns_reloc_hdr_gate_words.length = 25 ∧

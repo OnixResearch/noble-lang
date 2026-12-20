@@ -42,9 +42,13 @@ fn mcp_egress_filter(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) ->
   %c24 = const 24
   %c32 = const 32
   %c36 = const 36
+  %c38 = const 38
   %c40 = const 40
+  %c41 = const 41
   %c46 = const 46
   %c59 = const 59
+  %c60 = const 60
+  %c62 = const 62
   %c92 = const 92
   %c96 = const 96
   %c104 = const 104
@@ -102,21 +106,25 @@ fn mcp_egress_filter(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) ->
             %ip1 = i64.add %i, %c1
             %scanned = copy %ip1
 
-            // Control bytes < 0x20 outside \t (9), \n (10), \r (13) — includes NUL (0x00)
+            // Control bytes < 0x20 outside \t (9) and \r (13) — rejects NUL (0x00) AND \n (0x0A)!
             %lt_sp = i64.ult %ch, %c32
             %is_tab = i64.eq %ch, %c9
-            %is_lf = i64.eq %ch, %c10
             %is_cr = i64.eq %ch, %c13
-            %ws1 = i64.or %is_tab, %is_lf
-            %is_ok_ws = i64.or %ws1, %is_cr
+            %is_ok_ws = i64.or %is_tab, %is_cr
             %not_ok_ws = i64.eq %is_ok_ws, %c0
             %bad_ctrl = i64.and %lt_sp, %not_ok_ws
 
-            // DEL (0x7F) and shell metacharacters: backtick (0x60), pipe (0x7C), semicolon (0x3B)
+            // DEL (0x7F) and shell metacharacters: backtick (0x60), pipe (0x7C), semicolon (0x3B),
+            // ampersand (0x26), single-quote (0x27), parens (0x28..0x29), redirects < (0x3C), > (0x3E)
             %is_del = i64.eq %ch, %c127
             %is_bt = i64.eq %ch, %c96
             %is_pipe = i64.eq %ch, %c124
             %is_semi = i64.eq %ch, %c59
+            %ge_amp = i64.ule %c38, %ch
+            %le_rp = i64.ule %ch, %c41
+            %is_shell_26_29 = i64.and %ge_amp, %le_rp
+            %is_lt = i64.eq %ch, %c60
+            %is_gt = i64.eq %ch, %c62
             %is_bs_ch = i64.eq %ch, %c92
             %bad_bs = i64.and %strict_bs, %is_bs_ch
 
@@ -124,7 +132,10 @@ fn mcp_egress_filter(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags: i64) ->
             %f2 = i64.or %f1, %is_bt
             %f3 = i64.or %f2, %is_pipe
             %f4 = i64.or %f3, %is_semi
-            %is_forbid = i64.or %f4, %bad_bs
+            %f5 = i64.or %f4, %is_shell_26_29
+            %f6 = i64.or %f5, %is_lt
+            %f7 = i64.or %f6, %is_gt
+            %is_forbid = i64.or %f7, %bad_bs
 
             if %is_forbid {
               %scan_err = const -3

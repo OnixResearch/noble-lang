@@ -115,37 +115,41 @@ def scanSymlinkLoop : List UInt8 → UInt8 → Int
 def scanSymlink (bs : List UInt8) : Int :=
   scanSymlinkLoop bs 0
 
-/-- Hand-written model of `kernels/fleet/mantle_seal_verify.nssa` (not linked to its bytes). -/
+/-- Hand-written model of `kernels/fleet/mantle_seal_verify.nssa` (not linked to its bytes).
+FAIL-CLOSED DEFAULT: `flags = 0` enforces BOTH Zero-Nix (`(flags &&& 1) = 0`) AND
+Double-Build (`(flags &&& 2) = 0`). Unknown upper flag bits (`flags > 3`) fail closed `-12`. -/
 def evalMantleSeal (inp : MantleSealInput) : Int :=
   if inp.req_len = 512 then
-    if inp.builder_a ≠ 0 ∧
-       ((inp.flags &&& 2) = 0 ∨ (inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b)) then
-      if (inp.flags &&& 2) = 0 ∨ ctDigestDiff inp.nar_a inp.nar_b = 0 then
-        if inp.uki_pcr_verified = 1 then
-          if (inp.flags &&& 1) = 0 ∨ inp.closure_has_nix_binary = 0 then
-            if inp.symlink_bytes.length ≤ 384 then
-              if inp.sig_verified = 1 then
-                if (inp.reserved0 ||| inp.reserved1) = 0 then
-                  if inp.symlink_bytes.length = 0 then
-                    0
-                  else if scanSymlink inp.symlink_bytes = 0 then
-                    if inp.symlink_bytes.length = 9 then
-                      if ctBytesDiff inp.symlink_bytes devNullBytes = 0 then 0 else -11
-                    else if inp.symlink_bytes.length ≥ 12 then
-                      if ctBytesDiff (inp.symlink_bytes.take 11) nixStorePrefixBytes = 0 then
-                        if storeEntryStartOk inp.symlink_bytes = true then 0 else -11
-                      else -11
+    if inp.flags ≤ 3 then
+      if inp.builder_a ≠ 0 ∧
+         ((inp.flags &&& 2) ≠ 0 ∨ (inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b)) then
+        if (inp.flags &&& 2) ≠ 0 ∨ ctDigestDiff inp.nar_a inp.nar_b = 0 then
+          if inp.uki_pcr_verified = 1 then
+            if (inp.flags &&& 1) ≠ 0 ∨ inp.closure_has_nix_binary = 0 then
+              if inp.symlink_bytes.length ≤ 384 then
+                if inp.sig_verified = 1 then
+                  if (inp.reserved0 ||| inp.reserved1) = 0 then
+                    if inp.symlink_bytes.length = 0 then
+                      0
+                    else if scanSymlink inp.symlink_bytes = 0 then
+                      if inp.symlink_bytes.length = 9 then
+                        if ctBytesDiff inp.symlink_bytes devNullBytes = 0 then 0 else -11
+                      else if inp.symlink_bytes.length ≥ 12 then
+                        if ctBytesDiff (inp.symlink_bytes.take 11) nixStorePrefixBytes = 0 then
+                          if storeEntryStartOk inp.symlink_bytes = true then 0 else -11
+                        else -11
+                      else
+                        -11
                     else
-                      -11
-                  else
-                    scanSymlink inp.symlink_bytes
-                else -8
-              else -7
-            else -6
-          else -5
-        else -4
-      else -3
-    else -2
+                      scanSymlink inp.symlink_bytes
+                  else -8
+                else -7
+              else -6
+            else -5
+          else -4
+        else -3
+      else -2
+    else -12
   else -1
 
 /-! ### Bit-level soundness lemmas for constant-time XOR/OR equality checks -/
@@ -345,43 +349,68 @@ private theorem ite_eq_zero_of_ne {p : Prop} [d : Decidable p] {a k : Int}
 
 /-! ### Main Fleet Security Theorems -/
 
-/-- Theorem 1 (Zero-Nix Closure Invariant): Whenever `ZERO_NIX_REQUIRED` (flag bit 0)
-is set, any admitted seal guarantees `closure_has_nix_binary = 0`. -/
+/-- Theorem 1 (Zero-Nix Closure Invariant — Enforced by Default when `flags = 0`):
+Whenever `ALLOW_NIX_BINARY` (flag bit 0) is NOT set (`(inp.flags &&& 1) = 0`), any admitted
+seal guarantees `closure_has_nix_binary = 0`. -/
 theorem mantle_seal_zero_nix_enforced (inp : MantleSealInput)
-    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 1) ≠ 0) :
+    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 1) = 0) :
     inp.closure_has_nix_binary = 0 := by
   unfold evalMantleSeal at h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨hZeroNix, _⟩ := ite_eq_zero_of_ne (by decide) h
-  rcases hZeroNix with hFlagZero | hZero
-  · exact absurd hFlagZero hFlag
+  rcases hZeroNix with hFlagNe | hZero
+  · exact absurd hFlag hFlagNe
   · exact hZero
 
-/-- Theorem 2 (Double-Build Reproducibility & Builder Separation): Whenever
-`DOUBLE_BUILD_REQUIRED` (flag bit 1) is set, any admitted seal guarantees two distinct
-non-zero builders (`builder_a ≠ 0`, `builder_b ≠ 0`, `builder_a ≠ builder_b`) and
-bit-identical 256-bit NAR digests (`nar_a = nar_b`). -/
+/-- Theorem 2 (Double-Build Reproducibility & Builder Separation — Enforced by Default when `flags = 0`):
+Whenever `ALLOW_SINGLE_BUILD` (flag bit 1) is NOT set (`(inp.flags &&& 2) = 0`), any admitted
+seal guarantees two distinct non-zero builders (`builder_a ≠ 0`, `builder_b ≠ 0`,
+`builder_a ≠ builder_b`) and bit-identical 256-bit NAR digests (`nar_a = nar_b`). -/
 theorem mantle_seal_double_build_distinct_and_equal (inp : MantleSealInput)
-    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 2) ≠ 0) :
+    (h : evalMantleSeal inp = 0) (hFlag : (inp.flags &&& 2) = 0) :
     inp.builder_a ≠ 0 ∧ inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b ∧
     inp.nar_a = inp.nar_b := by
   unfold evalMantleSeal at h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨hBuilders, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨hDigest, _⟩ := ite_eq_zero_of_ne (by decide) h
   have hB : inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b := by
-    rcases hBuilders.2 with hFlagZero | hOk
-    · exact absurd hFlagZero hFlag
+    rcases hBuilders.2 with hFlagNe | hOk
+    · exact absurd hFlag hFlagNe
     · exact hOk
   have hDiffZero : ctDigestDiff inp.nar_a inp.nar_b = 0 := by
-    rcases hDigest with hFlagZero | hEq
-    · exact absurd hFlagZero hFlag
+    rcases hDigest with hFlagNe | hEq
+    · exact absurd hFlag hFlagNe
     · exact hEq
   have hNarEq : inp.nar_a = inp.nar_b := (ctDigestDiff_eq_zero_iff inp.nar_a inp.nar_b).mp hDiffZero
   exact ⟨hBuilders.1, hB.1, hB.2, hNarEq⟩
+
+/-- Theorem 2b (Fail-Closed Default `flags = 0`): Default `flags = 0` enforces BOTH
+Zero-Nix AND Double-Build with distinct builders and bit-identical NAR digests. -/
+theorem mantle_seal_default_flags_enforces_both (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) (hDef : inp.flags = 0) :
+    inp.closure_has_nix_binary = 0 ∧
+    inp.builder_a ≠ 0 ∧ inp.builder_b ≠ 0 ∧ inp.builder_a ≠ inp.builder_b ∧
+    inp.nar_a = inp.nar_b := by
+  have h1 : (inp.flags &&& 1) = 0 := by rw [hDef]; decide
+  have h2 : (inp.flags &&& 2) = 0 := by rw [hDef]; decide
+  exact ⟨mantle_seal_zero_nix_enforced inp h h1,
+         mantle_seal_double_build_distinct_and_equal inp h h2⟩
+
+/-- Theorem 2c (Unknown Flag Bits Fail Closed): Any `flags > 3` is never admitted. -/
+theorem mantle_seal_unknown_flags_rejected (inp : MantleSealInput)
+    (hBad : ¬ (inp.flags ≤ 3)) :
+    evalMantleSeal inp ≠ 0 := by
+  intro h
+  unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨hLe, _⟩ := ite_eq_zero_of_ne (by decide) h
+  exact hBad hLe
 
 /-- Theorem 3 (Symlink Confinement & Anti-Traversal): Any admitted seal with a non-empty
 symlink target confines it strictly to `/dev/null` or `/nix/store/<non-empty>` and
@@ -391,6 +420,7 @@ theorem mantle_seal_symlink_confined_to_store_or_dev_null (inp : MantleSealInput
     (inp.symlink_bytes = devNullBytes ∨ isNixStorePrefix inp.symlink_bytes) ∧
     ¬ hasDotDot inp.symlink_bytes := by
   unfold evalMantleSeal at h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
@@ -495,6 +525,7 @@ theorem mantle_seal_symlink_no_control_bytes (inp : MantleSealInput)
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
+  have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   by_cases hZeroLen : inp.symlink_bytes.length = 0
   · rw [List.length_eq_zero_iff] at hZeroLen
     rw [hZeroLen]
@@ -513,8 +544,8 @@ theorem mantle_seal_eval_rejects_del (inp : MantleSealInput)
   intro h
   exact (mantle_seal_symlink_no_control_bytes inp h 127 hDel).2 rfl
 
-/-- Non-vacuity witness: a valid double-built Zero-Nix seal with `/dev/null` mask symlink
-is admitted (`= 0`). -/
+/-- Non-vacuity witness: a valid double-built Zero-Nix seal with default `flags := 0`
+and `/dev/null` mask symlink is admitted (`= 0`). -/
 theorem mantle_seal_non_vacuous :
     ∃ inp : MantleSealInput, evalMantleSeal inp = 0 :=
   ⟨{ req_len := 512
@@ -528,9 +559,10 @@ theorem mantle_seal_non_vacuous :
      reserved0 := 0
      reserved1 := 0
      symlink_bytes := devNullBytes
-     flags := 3 }, rfl⟩
+     flags := 0 }, rfl⟩
 
-/-- Non-vacuity witness for the store rule: `/nix/store/a` (a real entry byte) is admitted. -/
+/-- Non-vacuity witness for the store rule: `/nix/store/a` (a real entry byte) is admitted
+with fail-closed default `flags := 0`. -/
 theorem mantle_seal_store_entry_non_vacuous :
     ∃ inp : MantleSealInput, inp.symlink_bytes = nixStorePrefixBytes ++ [97] ∧
       evalMantleSeal inp = 0 :=
@@ -545,10 +577,12 @@ theorem mantle_seal_store_entry_non_vacuous :
      reserved0 := 0
      reserved1 := 0
      symlink_bytes := nixStorePrefixBytes ++ [97]
-     flags := 3 }, rfl, by decide⟩
+     flags := 0 }, rfl, by decide⟩
 
 #print axioms mantle_seal_zero_nix_enforced
 #print axioms mantle_seal_double_build_distinct_and_equal
+#print axioms mantle_seal_default_flags_enforces_both
+#print axioms mantle_seal_unknown_flags_rejected
 #print axioms mantle_seal_symlink_confined_to_store_or_dev_null
 #print axioms mantle_seal_symlink_confined
 #print axioms mantle_seal_rejects_dev_null2

@@ -85,6 +85,7 @@ pub const E_FLEET_NOT_FAT_MULTI_ISA: &str = "E_FLEET_NOT_FAT_MULTI_ISA";
 pub const E_FLEET_MISSING_REQUIRED_ISA: &str = "E_FLEET_MISSING_REQUIRED_ISA";
 pub const E_FLEET_MISSING_EMBEDDED_NLD1: &str = E_NPKG_V3_MISSING_EMBEDDED_NLD1;
 pub const E_FLEET_PROOF_TAMPERED: &str = "E_NPKG_V3_PROOF_TAMPERED";
+pub const E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN: &str = "E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN";
 pub const E_FLEET_INVALID_CONTAINER: &str = E_NPKG_V3_INVALID;
 pub const E_FLEET_SYMBOL_COVERAGE_INCOMPLETE: &str = "E_FLEET_SYMBOL_COVERAGE_INCOMPLETE";
 
@@ -98,10 +99,25 @@ pub const KNOWN_V3_FLAGS_MASK: u32 = FLAG_HAS_EXEC_TEXT
     | FLAG_FAT_MULTI_ISA
     | NPKG_FLAG_HAS_PROOF_TABLE;
 
+/// Honest verification provenance tier for every kernel in [`FLEET_TCB_KERNELS`].
+///
+/// Prevents proof-theater conflation between machine-code-bound Lean proofs, unlinked
+/// hand-written Lean models, and unproved/resource-skipped prototypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProofProvenanceTier {
+    /// Exact loader-view machine code bytes are formally proved in Lean to refine the spec.
+    MachineByteCodeBound,
+    /// Hand-written Lean 4.35 model proof exists and replays as real `NLD1`, but is NOT
+    /// formally linked in Lean to `.nssa` or machine bytes (differential-test evidence only).
+    ModelOnlyUnlinked,
+    /// No functional Lean proof exists (unproved prototype, resource-skipped, or rejected).
+    Unproved,
+}
+
 /// Closed tier classification for Fleet Security TCB bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FleetBundleTier {
-    /// Existing verified pure-`.nssa` kernels under `kernels/{crypto,gatekeeper,os}/`.
+    /// Existing pure-`.nssa` kernels under `kernels/{crypto,gatekeeper,os}/`.
     Tier1ExistingKernels,
     /// Lowered `#![no_std]` fleet decision & Lean 4.35 Anti-Lockout kernels under `kernels/fleet/`.
     Tier2LoweredDecisionKernels,
@@ -114,7 +130,11 @@ pub enum FleetBundleId {
     CryptoPqcTcb,
     /// Bundle 2 (`fleet-gatekeeper-compositor-tcb.npkg` v3): Agent/MCP egress & compositor auth.
     GatekeeperCompositorTcb,
-    /// Bundle 3 (`fleet-storage-sqlite-tcb.npkg` v3): Bao/Merkle CAFS & storage auth.
+    /// Bundle 3 (`fleet-storage-sqlite-tcb.npkg` v3 — legacy wire name): storage/CAFS prototype
+    /// kernels (`os_bao_stream`, `os_merkle_cafs`, `os_blake3_auth`).
+    /// EXPLICIT NON-CLAIM: Contains ZERO SQLite kernels, `os_bao_stream` is a prototype (NOT
+    /// cryptographic Bao), `os_blake3_auth` is an ARX MAC prototype (NOT standard BLAKE3), and
+    /// all 3 kernels are currently [`ProofProvenanceTier::Unproved`].
     StorageCafsTcb,
     /// Bundle 4 (`fleet-decision-antilockout-tcb.npkg` v3): Fleet policy & Anti-Lockout kernels.
     DecisionAntiLockoutTcb,
@@ -198,6 +218,7 @@ pub struct FleetKernelSpec {
     pub bundle: FleetBundleId,
     pub required_isas: [TargetArch; 2],
     pub consumer_repos: &'static [&'static str],
+    pub provenance_tier: ProofProvenanceTier,
 }
 
 impl FleetKernelSpec {
@@ -255,6 +276,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ct_select_exec",
@@ -262,6 +284,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ntt_fast_exec",
@@ -269,6 +292,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "lms_verify_exec",
@@ -276,6 +300,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "lms_ct_root_eq_exec",
@@ -283,6 +309,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "rfc8439_aead_exec",
@@ -290,6 +317,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "rfc8439_ct_verify_exec",
@@ -297,6 +325,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "blake3_streaming_tree_exec",
@@ -304,6 +333,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "noble_blake3_compress",
@@ -311,6 +341,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "rfc8439_chacha20_exec",
@@ -318,6 +349,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "rfc8439_poly1305_exec",
@@ -325,6 +357,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "keccak_f1600_exec",
@@ -332,6 +365,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "noble_adler32",
@@ -339,6 +374,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        // Unproved non-cryptographic checksum kernel.
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_ntt_exec",
@@ -346,6 +383,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_ntt_fast_exec",
@@ -353,6 +391,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_poly_exec",
@@ -360,6 +399,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mldsa87_acvp_codec_exec",
@@ -367,6 +407,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ntt_exec",
@@ -374,6 +415,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_poly_exec",
@@ -381,6 +423,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_acvp_codec_exec",
@@ -388,6 +431,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
     },
     // --- Bundle 2: GatekeeperCompositorTcb (`r[FLTTCB-GATE-01]`) ---
     FleetKernelSpec {
@@ -396,6 +440,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "mcp_egress_filter",
@@ -403,6 +448,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "mcp_json_egress_gatekeeper",
@@ -410,6 +456,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
+        // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_gpu_compositor_auth_exec",
@@ -417,6 +465,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_cap_arena_exec",
@@ -424,14 +473,18 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     // --- Bundle 3: StorageCafsTcb (`r[FLTTCB-STORE-01]`) ---
+    // Note: Contains NO SQLite kernel; `os_bao_stream` is a prototype (NOT cryptographic Bao);
+    // `os_blake3_auth` is an ARX MAC prototype (NOT standard BLAKE3). All 3 are Unproved.
     FleetKernelSpec {
         symbol: "os_bao_stream_exec",
         nssa_rel_path: "kernels/os/os_bao_stream.nssa",
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_merkle_cafs_exec",
@@ -439,6 +492,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_blake3_auth_exec",
@@ -446,14 +500,17 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::Unproved,
     },
     // --- Bundle 4: DecisionAntiLockoutTcb (`r[FLTTCB-DECISION-01]`) ---
+    // Hand-written Lean 4.35 models (replayed via real `NLD1`), NOT machine-byte-linked in Lean.
     FleetKernelSpec {
         symbol: "onixos_rescue_guard",
         nssa_rel_path: "kernels/fleet/onixos_rescue_guard.nssa",
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "aspen_quorum_auth",
@@ -461,6 +518,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mantle_seal_verify",
@@ -468,6 +526,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "onix_mesh_drop_transition",
@@ -475,6 +534,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rising_tide_promotion_gate",
@@ -482,6 +542,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
 ];
 
@@ -745,6 +806,7 @@ pub enum FleetAdmissionErrorKind {
     MissingRequiredIsa,
     MissingEmbeddedNld1,
     ProofTampered,
+    TautologyProofForbidden,
     InvalidContainer,
     SymbolCoverageIncomplete,
 }
@@ -762,6 +824,7 @@ impl FleetAdmissionErrorKind {
             Self::MissingRequiredIsa => E_FLEET_MISSING_REQUIRED_ISA,
             Self::MissingEmbeddedNld1 => E_FLEET_MISSING_EMBEDDED_NLD1,
             Self::ProofTampered => E_FLEET_PROOF_TAMPERED,
+            Self::TautologyProofForbidden => E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN,
             Self::InvalidContainer => E_FLEET_INVALID_CONTAINER,
             Self::SymbolCoverageIncomplete => E_FLEET_SYMBOL_COVERAGE_INCOMPLETE,
         }
@@ -804,6 +867,9 @@ pub struct FleetAdmissionPolicy {
     pub reject_dev_ci_lms_key: bool,
     /// Require a caller-supplied 56-byte LMS or 60-byte HSS production public key.
     pub require_production_lms_pubkey: bool,
+    /// Reject synthetic tautology proofs (`∀ P : Prop, P → P`, `NobleBaseId`,
+    /// `RisingTideGateStructuralBase`) fail-closed (`E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN`).
+    pub forbid_tautology_proofs: bool,
     /// Optional exact set of required exported symbols (each must have both `x86_64` + `aarch64`
     /// slices and embedded `NLD1` proof deltas).
     pub required_symbols: Vec<String>,
@@ -811,13 +877,28 @@ pub struct FleetAdmissionPolicy {
 
 impl FleetAdmissionPolicy {
     /// Strict production default: fat `x86_64` + `aarch64` `.npkg` v3 only, production LMS/HSS
-    /// public key required, `DEV_CI_LMS_PUBKEY_BLAKE3` forbidden.
+    /// public key required, `DEV_CI_LMS_PUBKEY_BLAKE3` forbidden, and synthetic `∀ P, P → P`
+    /// tautology proofs forbidden.
     pub fn production(bundle: FleetBundleId) -> Self {
         Self {
             bundle,
             require_fat_x86_64_and_aarch64: true,
             reject_dev_ci_lms_key: true,
             require_production_lms_pubkey: true,
+            forbid_tautology_proofs: true,
+            required_symbols: Vec::new(),
+        }
+    }
+
+    /// Explicit wire-container test policy allowing synthetic structural harness `NLD1` blobs
+    /// ONLY in container-framing tests (NEVER production admission or `MachineByteCodeBound`).
+    pub fn structural_wire_test_only(bundle: FleetBundleId) -> Self {
+        Self {
+            bundle,
+            require_fat_x86_64_and_aarch64: true,
+            reject_dev_ci_lms_key: true,
+            require_production_lms_pubkey: true,
+            forbid_tautology_proofs: false,
             required_symbols: Vec::new(),
         }
     }
@@ -830,6 +911,247 @@ impl FleetAdmissionPolicy {
         self.required_symbols = symbols.into_iter().map(Into::into).collect();
         self
     }
+}
+
+/// Banned tautology placeholder base identifiers that must NEVER appear in any verified or
+/// `MachineByteCodeBound` `NLD1` proof delta.
+pub const BANNED_TAUTOLOGY_BASE_NAMES: &[&str] = &[
+    "NobleBaseId",
+    "RisingTideGateStructuralBase",
+    "StructuralBaseId",
+    "TautologyBase",
+];
+
+fn read_leb_u32(buf: &[u8], cur: &mut usize) -> Option<u32> {
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let b = *buf.get(*cur)?;
+        *cur = cur.saturating_add(1);
+        out |= u32::from(b & 0x7F).checked_shl(shift)?;
+        if (b & 0x80) == 0 {
+            return Some(out);
+        }
+        shift = shift.saturating_add(7);
+    }
+    None
+}
+
+fn read_leb_u64(buf: &[u8], cur: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(*cur)?;
+        *cur = cur.saturating_add(1);
+        out |= u64::from(b & 0x7F).checked_shl(shift)?;
+        if (b & 0x80) == 0 {
+            return Some(out);
+        }
+        shift = shift.saturating_add(7);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum MiniExpr {
+    BVar(u64),
+    Sort(u32),
+    Forall { ty: u32, body: u32 },
+    Other,
+}
+
+fn is_prop_identity_tautology(exprs: &[MiniExpr], type_expr: u32) -> bool {
+    let Some(MiniExpr::Forall {
+        ty: outer_ty,
+        body: outer_body,
+    }) = exprs.get(type_expr as usize).copied()
+    else {
+        return false;
+    };
+    if !matches!(exprs.get(outer_ty as usize), Some(MiniExpr::Sort(0))) {
+        return false;
+    }
+    let Some(MiniExpr::Forall {
+        ty: inner_ty,
+        body: inner_body,
+    }) = exprs.get(outer_body as usize).copied()
+    else {
+        return false;
+    };
+    matches!(exprs.get(inner_ty as usize), Some(MiniExpr::BVar(0)))
+        && matches!(exprs.get(inner_body as usize), Some(MiniExpr::BVar(1)))
+}
+
+/// Inspects an `NLD1` binary Merkle-delta blob and returns `Some(reason)` if it contains
+/// either a banned tautology placeholder identifier (`NobleBaseId`,
+/// `RisingTideGateStructuralBase`, ...) OR a theorem declaration whose type is structurally
+/// the vacuous tautology `∀ P : Prop, P → P`.
+pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
+    if nld1_bytes.len() < NLD1_HEADER_BYTES || &nld1_bytes[0..4] != b"NLD1" {
+        return None;
+    }
+    let delta_decl_count = read_u32_le(nld1_bytes, 44)? as usize;
+    let string_table_len = read_u32_le(nld1_bytes, 48)? as usize;
+    let name_table_len = read_u32_le(nld1_bytes, 52)? as usize;
+    let level_table_len = read_u32_le(nld1_bytes, 56)? as usize;
+    let expr_table_len = read_u32_le(nld1_bytes, 60)? as usize;
+
+    let mut cur = NLD1_HEADER_BYTES;
+    // 1. string_table — check banned tautology base identifiers directly.
+    for _ in 0..string_table_len {
+        let slen = read_leb_u32(nld1_bytes, &mut cur)? as usize;
+        let end = cur.checked_add(slen)?;
+        let sbytes = nld1_bytes.get(cur..end)?;
+        cur = end;
+        if let Ok(s) = core::str::from_utf8(sbytes) {
+            if BANNED_TAUTOLOGY_BASE_NAMES.contains(&s) {
+                return Some("banned tautology placeholder base name in NLD1 string_table");
+            }
+        }
+    }
+    // 2. name_table
+    for _ in 0..name_table_len {
+        let tag = *nld1_bytes.get(cur)?;
+        cur = cur.saturating_add(1);
+        match tag {
+            1 => {
+                let _parent = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _str_idx = read_leb_u32(nld1_bytes, &mut cur)?;
+            }
+            2 => {
+                let _parent = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _val = read_leb_u64(nld1_bytes, &mut cur)?;
+            }
+            _ => return None,
+        }
+    }
+    // 3. level_table
+    for _ in 0..level_table_len {
+        let tag = *nld1_bytes.get(cur)?;
+        cur = cur.saturating_add(1);
+        match tag {
+            1 | 4 => {
+                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
+            }
+            2 | 3 => {
+                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _b = read_leb_u32(nld1_bytes, &mut cur)?;
+            }
+            _ => return None,
+        }
+    }
+    // 4. expr_table — retain structure needed to detect `∀ P : Prop, P → P`.
+    let mut exprs = Vec::with_capacity(expr_table_len.min(4096));
+    for _ in 0..expr_table_len {
+        let tag = *nld1_bytes.get(cur)?;
+        cur = cur.saturating_add(1);
+        let me = match tag {
+            0 => MiniExpr::BVar(read_leb_u64(nld1_bytes, &mut cur)?),
+            1 => MiniExpr::Sort(read_leb_u32(nld1_bytes, &mut cur)?),
+            2 => {
+                let _nm = read_leb_u32(nld1_bytes, &mut cur)?;
+                let ucnt = read_leb_u32(nld1_bytes, &mut cur)? as usize;
+                for _ in 0..ucnt {
+                    let _u = read_leb_u32(nld1_bytes, &mut cur)?;
+                }
+                MiniExpr::Other
+            }
+            3 => {
+                let _f = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Other
+            }
+            4 => {
+                let _bn = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _bi = *nld1_bytes.get(cur)?;
+                cur = cur.saturating_add(1);
+                let _ty = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _body = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Other
+            }
+            5 => {
+                let _bn = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _bi = *nld1_bytes.get(cur)?;
+                cur = cur.saturating_add(1);
+                let ty = read_leb_u32(nld1_bytes, &mut cur)?;
+                let body = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Forall { ty, body }
+            }
+            6 => {
+                let _dn = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _nd = *nld1_bytes.get(cur)?;
+                cur = cur.saturating_add(1);
+                let _ty = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _val = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _body = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Other
+            }
+            7 | 8 => {
+                let _si = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Other
+            }
+            9 => {
+                let _tn = read_leb_u32(nld1_bytes, &mut cur)?;
+                let _idx = read_leb_u64(nld1_bytes, &mut cur)?;
+                let _se = read_leb_u32(nld1_bytes, &mut cur)?;
+                MiniExpr::Other
+            }
+            _ => return None,
+        };
+        exprs.push(me);
+    }
+    // 5. delta_decls — inspect theorem declarations (only the first decl if multi-decl
+    //    delta starts with a theorem, or any theorem when delta_decl_count == 1).
+    if delta_decl_count == 1 {
+        let kind = *nld1_bytes.get(cur)?;
+        cur = cur.saturating_add(1);
+        let _name = read_leb_u32(nld1_bytes, &mut cur)?;
+        let lp_cnt = read_leb_u32(nld1_bytes, &mut cur)? as usize;
+        for _ in 0..lp_cnt {
+            let _lp = read_leb_u32(nld1_bytes, &mut cur)?;
+        }
+        let type_expr = read_leb_u32(nld1_bytes, &mut cur)?;
+        if kind == 2 && is_prop_identity_tautology(&exprs, type_expr) {
+            return Some("vacuous `∀ P : Prop, P → P` tautology theorem in NLD1 delta");
+        }
+    }
+    None
+}
+
+/// Shift-left anti-tautology & provenance-tier assertion for packing and verification:
+/// - Rejects any `NLD1` proof delta containing `∀ P : Prop, P → P` or banned tautology
+///   placeholder names (`NobleBaseId`, `RisingTideGateStructuralBase`) from ever being
+///   tagged as [`ProofProvenanceTier::MachineByteCodeBound`] or `verified`.
+/// - Rejects claiming [`ProofProvenanceTier::MachineByteCodeBound`] for any catalog kernel
+///   whose honest provenance tier is [`ProofProvenanceTier::Unproved`] or
+///   [`ProofProvenanceTier::ModelOnlyUnlinked`].
+pub fn assert_non_tautology_for_tier(
+    symbol: &str,
+    nld1_bytes: &[u8],
+    claimed_tier: ProofProvenanceTier,
+) -> Result<(), FleetAdmissionError> {
+    if claimed_tier != ProofProvenanceTier::Unproved {
+        if let Some(reason) = detect_tautology_nld1_reason(nld1_bytes) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::TautologyProofForbidden,
+                format!("symbol `{symbol}` cannot be tagged `{claimed_tier:?}`: {reason}"),
+            ));
+        }
+    }
+    if claimed_tier == ProofProvenanceTier::MachineByteCodeBound {
+        if let Some(spec) = find_fleet_kernel_by_symbol(symbol) {
+            if spec.provenance_tier != ProofProvenanceTier::MachineByteCodeBound {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::TautologyProofForbidden,
+                    format!(
+                        "symbol `{symbol}` catalog provenance is `{:?}`, cannot promote to MachineByteCodeBound",
+                        spec.provenance_tier
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Sealed structural & policy admission verdict returned by [`validate_fleet_bundle_admission`].
@@ -1725,6 +2047,17 @@ pub fn validate_fleet_bundle_admission(
             ));
         }
         validate_embedded_nld1(&sym_names[idx], nld1_slice)?;
+        if policy.forbid_tautology_proofs {
+            if let Some(reason) = detect_tautology_nld1_reason(nld1_slice) {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::TautologyProofForbidden,
+                    format!(
+                        "proof_table[{idx}] `{}@{}` rejected by anti-tautology guard: {reason}",
+                        sym_names[idx], sym_profiles[idx]
+                    ),
+                ));
+            }
+        }
     }
 
     // 8. Enforce fat `x86_64` + `aarch64` arch symmetry & required symbol coverage.
@@ -2285,5 +2618,125 @@ mod tests {
             .map(|&b| compute_fleet_bundle_abi_id(b))
             .collect();
         assert_eq!(all_ids.len(), FleetBundleId::ALL.len());
+    }
+
+    fn build_tautology_nld1_wire(base_name: &str, thm_name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        // 4 strings: base_name, "P", "h", thm_name
+        for s in [base_name, "P", "h", thm_name] {
+            payload.push(s.len() as u8);
+            payload.extend_from_slice(s.as_bytes());
+        }
+        // 4 names (1-based): 1=base_name, 2="P", 3="h", 4=thm_name
+        for str_idx in 0u8..4u8 {
+            payload.push(1); // NAME_TAG_STR
+            payload.push(0); // parent=0
+            payload.push(str_idx);
+        }
+        // 0 levels
+        // 6 exprs:
+        //   0: Sort(0)
+        //   1: BVar(0)
+        //   2: BVar(1)
+        //   3: ForallE(name=3, bi=0, ty=1, body=2)
+        //   4: ForallE(name=2, bi=0, ty=0, body=3)   <-- ∀ P : Prop, P → P
+        //   5: Const(name=1, us=[])
+        payload.extend_from_slice(&[1, 0]); // Sort(0)
+        payload.extend_from_slice(&[0, 0]); // BVar(0)
+        payload.extend_from_slice(&[0, 1]); // BVar(1)
+        payload.extend_from_slice(&[5, 3, 0, 1, 2]); // ForallE(h : P -> P)
+        payload.extend_from_slice(&[5, 2, 0, 0, 3]); // ForallE(P : Prop, P -> P)
+        payload.extend_from_slice(&[2, 1, 0]); // Const(base_name, [])
+                                               // 1 decl: Thm(name=4, lps=[], type_expr=4, value_expr=5)
+        payload.extend_from_slice(&[2, 4, 0, 4, 5]);
+
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES];
+        wire[0..4].copy_from_slice(b"NLD1");
+        wire[4..6].copy_from_slice(&1u16.to_le_bytes());
+        wire[8..40].copy_from_slice(&[0x55; 32]);
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes()); // base_decl_count
+        wire[44..48].copy_from_slice(&1u32.to_le_bytes()); // delta_decl_count
+        wire[48..52].copy_from_slice(&4u32.to_le_bytes()); // string_table_len
+        wire[52..56].copy_from_slice(&4u32.to_le_bytes()); // name_table_len
+        wire[56..60].copy_from_slice(&0u32.to_le_bytes()); // level_table_len
+        wire[60..64].copy_from_slice(&6u32.to_le_bytes()); // expr_table_len
+        wire.extend_from_slice(&payload);
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-lean-delta-export/v1\0");
+        h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&wire[NLD1_HEADER_BYTES..]);
+        wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        wire
+    }
+
+    #[test]
+    fn honest_provenance_tiers_and_anti_tautology_guard() {
+        for sym in [
+            "noble_adler32",
+            "os_bao_stream_exec",
+            "os_merkle_cafs_exec",
+            "os_blake3_auth_exec",
+            "agent_eval_admit",
+            "mcp_egress_filter",
+        ] {
+            let spec = find_fleet_kernel_by_symbol(sym).expect("catalog entry");
+            assert_eq!(
+                spec.provenance_tier,
+                ProofProvenanceTier::Unproved,
+                "unproved kernel `{sym}` must be tagged ProofProvenanceTier::Unproved"
+            );
+        }
+        for sym in [
+            "onixos_rescue_guard",
+            "aspen_quorum_auth",
+            "mantle_seal_verify",
+            "onix_mesh_drop_transition",
+            "rising_tide_promotion_gate",
+        ] {
+            let spec = find_fleet_kernel_by_symbol(sym).expect("catalog entry");
+            assert_eq!(
+                spec.provenance_tier,
+                ProofProvenanceTier::ModelOnlyUnlinked,
+                "fleet model kernel `{sym}` must be tagged ProofProvenanceTier::ModelOnlyUnlinked"
+            );
+        }
+
+        // Banned placeholder names AND renamed structural `∀ P : Prop, P → P` tautologies rejected!
+        for (base_name, thm_name) in [
+            ("NobleBaseId", "FakeVerified"),
+            (
+                "RisingTideGateStructuralBase",
+                "promotion_gate_admitted_sound",
+            ),
+            ("RenamedSneakyBase", "SomeDisguisedTheorem"),
+        ] {
+            let nld1 = build_tautology_nld1_wire(base_name, thm_name);
+            assert!(
+                detect_tautology_nld1_reason(&nld1).is_some(),
+                "tautology with base `{base_name}` must be detected"
+            );
+            let err = assert_non_tautology_for_tier(
+                "rfc8439_ct_verify_exec",
+                &nld1,
+                ProofProvenanceTier::MachineByteCodeBound,
+            )
+            .expect_err("tautology cannot be tagged MachineByteCodeBound");
+            assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);
+            assert_eq!(err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
+        }
+
+        // Unproved catalog kernel cannot be promoted to MachineByteCodeBound even with non-tautology bytes.
+        let non_taut = minimal_valid_nld1(0x77);
+        let promote_err = assert_non_tautology_for_tier(
+            "os_bao_stream_exec",
+            &non_taut,
+            ProofProvenanceTier::MachineByteCodeBound,
+        )
+        .expect_err("unproved kernel cannot be tagged MachineByteCodeBound");
+        assert_eq!(
+            promote_err.kind,
+            FleetAdmissionErrorKind::TautologyProofForbidden
+        );
     }
 }

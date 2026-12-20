@@ -9,16 +9,18 @@
 //   arg 0 (%req)     : buf.u8 (512 B, strictly read-only — `@pre readable_const 0 512`)
 //   arg 1 (%audit)   : buf.u8 (32 B, writable structured audit record — `@pre writable_const 1 32`)
 //   arg 2 (%req_len) : i64 (must equal 512, fail-closed -1 = E_BAD_LEN otherwise)
-//   arg 3 (%flags)   : i64 (bit 0 = ZERO_NIX_REQUIRED, bit 1 = DOUBLE_BUILD_REQUIRED)
+//   arg 3 (%flags)   : i64 (FAIL-CLOSED DEFAULT: 0 enforces BOTH Zero-Nix AND Double-Build!
+//                           bit 0 = ALLOW_NIX_BINARY opt-out, bit 1 = ALLOW_SINGLE_BUILD opt-out;
+//                           any unknown upper flag bits >= 4 rejected fail-closed -12 = E_BAD_FLAGS)
 //   ret              : i64 (0 = ADMIT, negative = REJECT)
 //
 // Request buffer layout (`%req`, 512 bytes):
 //   [0..8)     u64 builder_a_id            (must be non-zero, else -2 = E_SINGLE_BUILDER)
-//   [8..16)    u64 builder_b_id            (when DOUBLE_BUILD_REQUIRED: non-zero AND != builder_a_id, else -2)
+//   [8..16)    u64 builder_b_id            (unless ALLOW_SINGLE_BUILD: non-zero AND != builder_a_id, else -2)
 //   [16..48)   [u8; 32] nar_blake3_a       (4x u64 LE words)
-//   [48..80)   [u8; 32] nar_blake3_b       (when DOUBLE_BUILD_REQUIRED: CT XOR eq nar_blake3_a, else -3)
+//   [48..80)   [u8; 32] nar_blake3_b       (unless ALLOW_SINGLE_BUILD: CT XOR eq nar_blake3_a, else -3)
 //   [80..88)   u64 uki_pcr_verified        (1 = verified, else -4 = E_UKI_ATTEST_MISSING)
-//   [88..96)   u64 closure_has_nix_binary  (when ZERO_NIX_REQUIRED and != 0 -> -5 = E_ZERO_NIX_VIOLATION)
+//   [88..96)   u64 closure_has_nix_binary  (unless ALLOW_NIX_BINARY: must be 0, else -5 = E_ZERO_NIX_VIOLATION)
 //   [96..104)  u64 symlink_target_len      (0..=384; 0 = no symlink check; > 384 -> -6 = E_BAD_SYMLINK_LEN)
 //   [104..112) u64 sig_verified            (1 = builder attestation signatures verified, else -7 = E_UNSIGNED_ARTIFACT)
 //   [112..128) [u64; 2] reserved_zero      (must both be 0, else -8 = E_NONZERO_RESERVED)
@@ -35,7 +37,7 @@
 //   [0..8)   i64 decision_code
 //   [8..16)  u64 diff_acc_or_offset
 //   [16..24) u64 symlink_class (0 = none, 1 = dev_null_mask, 2 = nix_store)
-//   [24..32) u64 flags_checked (flags & 0x3)
+//   [24..32) u64 flags_checked (effective enforced policy bitmask: 3 ^ (flags & 3); 0 on E_BAD_FLAGS)
 @pre readable_const 0 512
 @pre writable_const 1 32
 fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> i64 {
@@ -90,10 +92,17 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
   %c511 = const 511
   %c512 = const 512
 
-  %zero_nix_req = i64.and %flags, %c1
-  %dbl_raw = i64.and %flags, %c2
-  %dbl_req = i64.ne %dbl_raw, %c0
-  %flags_checked = i64.and %flags, %c3
+  // Fail-closed default: flags == 0 enforces BOTH Zero-Nix and Double-Build!
+  // Explicit opt-out bits: bit 0 = ALLOW_NIX_BINARY, bit 1 = ALLOW_SINGLE_BUILD.
+  // Any unknown upper flag bit (flags > 3 unsigned) fails closed with -12 = E_BAD_FLAGS.
+  %flags_valid = i64.ule %flags, %c3
+  %optout_nix = i64.and %flags, %c1
+  %optout_dbl_raw = i64.and %flags, %c2
+  %zero_nix_req = i64.eq %optout_nix, %c0
+  %dbl_req = i64.eq %optout_dbl_raw, %c0
+  %flags_low = i64.and %flags, %c3
+  %flags_eff = i64.xor %c3, %flags_low
+  let mut %flags_checked = copy %flags_eff
 
   let mut %decision = -1
   let mut %diff_out = 0
@@ -102,7 +111,9 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
   // Step 1: Exact 512-byte request length check
   %len_ok = i64.eq %req_len, %c512
   if %len_ok {
-    // Load fixed 128-byte header fields
+    // Step 1b: Reject unknown upper flag bits (>= 4) fail-closed (-12 = E_BAD_FLAGS)
+    if %flags_valid {
+      // Load fixed 128-byte header fields
     %builder_a = buf.load.u64 %req, %c0
     %builder_b = buf.load.u64 %req, %c8
 
@@ -350,6 +361,11 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
     } else {
       %decision = const -2
       %diff_out = copy %c0
+    }
+    } else {
+      %decision = const -12
+      %diff_out = copy %flags
+      %flags_checked = copy %c0
     }
   } else {
     %decision = const -1

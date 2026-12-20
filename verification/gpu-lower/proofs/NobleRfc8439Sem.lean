@@ -357,6 +357,47 @@ theorem ctTagEq_iff_eq (a b : List Nat) : ctTagEq a b = true ↔ a = b := by
     SECTION 3: Exact RFC 8439 AEAD_CHACHA20_POLY1305 (§2.8) & Security Theorems
     ============================================================================ -/
 
+/-- Exact RFC 8439 §2.4 / §2.8 32-bit ChaCha20 data-block counter ceiling:
+`(2^32 - 1) * 64 = 2^38 - 64 = 274,877,906,880` bytes.
+Any plaintext exceeding this ceiling wraps the 32-bit ChaCha20 block counter from
+`2^32 - 1` back to `0`, reusing Block 0 (the Poly1305 one-time key `aeadPoly1305Otk`)
+as a keystream block and catastrophically breaking confidentiality + authenticity. -/
+def maxAeadPtLen : Nat := (2 ^ 32 - 1) * 64
+
+/-- Exact RFC 8439 §2.8 64-bit AAD length-field ceiling (`2^64`, matching `writeLe64`). -/
+def maxAeadAadLen : Nat := 2 ^ 64
+
+/-- RFC 8439 §2.4 / §2.8 length safety invariant preventing 32-bit ChaCha20 block-counter
+wraparound into Block 0 (Poly1305 OTK) and 64-bit AAD length-field truncation. -/
+def Rfc8439AeadLenOk (aad pt : List Nat) : Prop :=
+  aad.length < maxAeadAadLen ∧ pt.length ≤ maxAeadPtLen
+
+/-- **Theorem (`chacha20_counter_no_wrap_rfc8439`)**:
+Under `ptLen ≤ maxAeadPtLen = (2^32 - 1) * 64`, EVERY data block index `i < (ptLen + 63) / 64`
+has 32-bit ChaCha20 block counter `ctr = 1 + i` strictly in `[1, 2^32 - 1]`, so
+`(1 + i) % mask32 ≠ 0` (Block 0 Poly1305 OTK is NEVER reused as a data keystream block). -/
+theorem chacha20_counter_no_wrap_rfc8439 (ptLen : Nat) (hLen : ptLen ≤ maxAeadPtLen) :
+    ∀ i : Nat, i < (ptLen + 63) / 64 →
+      1 ≤ 1 + i ∧ 1 + i < mask32 ∧ (1 + i) % mask32 = 1 + i ∧ (1 + i) % mask32 ≠ 0 := by
+  intro i hi
+  have hmax : maxAeadPtLen = (2 ^ 32 - 1) * 64 := rfl
+  have hm32 : mask32 = 2 ^ 32 := rfl
+  have hlt : 1 + i < mask32 := by omega
+  have hmod : (1 + i) % mask32 = 1 + i := Nat.mod_eq_of_lt hlt
+  exact ⟨by omega, hlt, hmod, by omega⟩
+
+/-- **Tight Negative Control (`neg_chacha20_counter_wraps_to_otk_at_max_plus_1`)**:
+At `ptLen = maxAeadPtLen + 1`, the final data block index `i = 2^32 - 1` satisfies
+`i < (ptLen + 63) / 64` yet its 32-bit counter `(1 + i) % mask32 = 0`, colliding directly
+with Block 0 (the Poly1305 OTK)! -/
+theorem neg_chacha20_counter_wraps_to_otk_at_max_plus_1 :
+    let ptLen := maxAeadPtLen + 1
+    let i := 2 ^ 32 - 1
+    i < (ptLen + 63) / 64 ∧ (1 + i) % mask32 = 0 := by
+  refine ⟨?_, ?_⟩
+  · unfold maxAeadPtLen; omega
+  · unfold mask32; decide
+
 def pad16 (xs : List Nat) : List Nat :=
   List.replicate ((16 - (xs.length % 16)) % 16) 0
 
@@ -369,11 +410,21 @@ def aeadPoly1305Otk (key nonce : List Nat) : List Nat :=
 def aeadTag (key nonce aad ct : List Nat) : List Nat :=
   poly1305Mac (aeadPoly1305Otk key nonce) (aeadMacData aad ct)
 
-/-- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 Seal -> `(ciphertext, tag)`. -/
+/-- Low-level RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 Seal -> `(ciphertext, tag)`.
+Callers MUST enforce `Rfc8439AeadLenOk aad pt` (`pt.length ≤ maxAeadPtLen`, `aad.length < 2^64`)
+or use `aeadSealChecked` so the 32-bit ChaCha20 block counter never wraps to Block 0 (OTK reuse). -/
 def aeadSeal (key nonce aad pt : List Nat) : List Nat × List Nat :=
   let ct := chacha20Xor key 1 nonce pt
   let tag := aeadTag key nonce aad ct
   (ct, tag)
+
+/-- Fail-closed RFC 8439 §2.4/§2.8 AEAD Seal rejecting any input exceeding `maxAeadPtLen`
+(`(2^32 - 1) * 64`) or `maxAeadAadLen` (`2^64`). -/
+def aeadSealChecked (key nonce aad pt : List Nat) : Option (List Nat × List Nat) :=
+  if decide (aad.length < maxAeadAadLen) && decide (pt.length ≤ maxAeadPtLen) then
+    some (aeadSeal key nonce aad pt)
+  else
+    none
 
 /-- AEAD Open result: `.ok plaintext` or fail-closed `.err zeroedOut`. -/
 inductive AeadOpenResult where
@@ -381,11 +432,20 @@ inductive AeadOpenResult where
   | err (zeroedOut : List Nat)
   deriving DecidableEq, Repr
 
-/-- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 Open (verify-then-decrypt; zero output on reject). -/
+/-- Low-level RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 Open (verify-then-decrypt; zero output on reject).
+Callers MUST enforce `Rfc8439AeadLenOk aad ct` or use `aeadOpenChecked`. -/
 def aeadOpen (key nonce aad ct tag : List Nat) : AeadOpenResult :=
   let expected := aeadTag key nonce aad ct
   if ctTagEq expected tag then
     .ok (chacha20Xor key 1 nonce ct)
+  else
+    .err (List.replicate ct.length 0)
+
+/-- Fail-closed RFC 8439 §2.4/§2.8 AEAD Open rejecting any input exceeding `maxAeadPtLen`
+(`(2^32 - 1) * 64`) or `maxAeadAadLen` (`2^64`) with a zeroed output buffer. -/
+def aeadOpenChecked (key nonce aad ct tag : List Nat) : AeadOpenResult :=
+  if decide (aad.length < maxAeadAadLen) && decide (ct.length ≤ maxAeadPtLen) then
+    aeadOpen key nonce aad ct tag
   else
     .err (List.replicate ct.length 0)
 
@@ -402,6 +462,44 @@ theorem aead_roundtrip (key nonce aad pt : List Nat) (hbytes : ∀ b ∈ pt, b <
   rw [heq]
   simp only [↓reduceIte, AeadOpenResult.ok.injEq]
   exact chacha20Xor_involution key 1 nonce pt hbytes
+
+/-- **Theorem (`aead_checked_roundtrip`)**:
+Under `Rfc8439AeadLenOk aad pt` (`aad.length < 2^64 ∧ pt.length ≤ (2^32 - 1) * 64`),
+`aeadSealChecked` succeeds and `aeadOpenChecked` recovers `pt` verbatim with zero counter wrap. -/
+theorem aead_checked_roundtrip (key nonce aad pt : List Nat)
+    (hlen : Rfc8439AeadLenOk aad pt) (hbytes : ∀ b ∈ pt, b < 256) :
+    ∃ ct tag,
+      aeadSealChecked key nonce aad pt = some (ct, tag) ∧
+      aeadOpenChecked key nonce aad ct tag = .ok pt := by
+  rcases hlen with ⟨haad, hpt⟩
+  refine ⟨(aeadSeal key nonce aad pt).1, (aeadSeal key nonce aad pt).2, ?_, ?_⟩
+  · unfold aeadSealChecked
+    simp [haad, hpt]
+  · unfold aeadOpenChecked
+    have hctLen : (aeadSeal key nonce aad pt).1.length ≤ maxAeadPtLen := by
+      unfold aeadSeal; dsimp only; rw [chacha20Xor_len]; exact hpt
+    simp only [haad, hctLen, decide_true, Bool.and_self, ↓reduceIte]
+    exact aead_roundtrip key nonce aad pt hbytes
+
+/-- **Theorem (`aead_checked_rejects_oversize_pt`)**:
+Any plaintext strictly exceeding `maxAeadPtLen = (2^32 - 1) * 64` is rejected fail-closed
+by `aeadSealChecked` (`= none`), making Block-0 OTK counter wrap unrepresentable. -/
+theorem aead_checked_rejects_oversize_pt (key nonce aad pt : List Nat)
+    (hover : maxAeadPtLen < pt.length) :
+    aeadSealChecked key nonce aad pt = none := by
+  unfold aeadSealChecked
+  have hnot : ¬ (pt.length ≤ maxAeadPtLen) := by omega
+  simp [hnot]
+
+/-- **Theorem (`aead_checked_open_rejects_oversize_ct`)**:
+Any ciphertext strictly exceeding `maxAeadPtLen = (2^32 - 1) * 64` is rejected fail-closed
+by `aeadOpenChecked` with an all-zero output buffer. -/
+theorem aead_checked_open_rejects_oversize_ct (key nonce aad ct tag : List Nat)
+    (hover : maxAeadPtLen < ct.length) :
+    aeadOpenChecked key nonce aad ct tag = .err (List.replicate ct.length 0) := by
+  unfold aeadOpenChecked
+  have hnot : ¬ (ct.length ≤ maxAeadPtLen) := by omega
+  simp [hnot]
 
 /-- **Theorem (`aead_tag_tamper_fails_closed`)**:
 Any modification to the authentication tag is rejected with a zeroed output buffer. -/

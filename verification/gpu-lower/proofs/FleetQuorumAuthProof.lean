@@ -92,12 +92,30 @@ def popcount4 (mask : UInt64) : Nat :=
   ((mask >>> 2) &&& 1).toNat +
   ((mask >>> 3) &&& 1).toNat
 
+/-- True iff every trailing unused signature slot `[sig_count..4)` is all-zero
+(matching Step 10 of `aspen_quorum_auth.nssa`). -/
+def slotIsZero (s : SigSlot) : Prop :=
+  s.shard_id = 0 ∧ s.sig_verified = 0
+
+instance (s : SigSlot) : Decidable (slotIsZero s) := by
+  unfold slotIsZero; infer_instance
+
+def unusedSlotsZero (inp : QuorumInput) : Prop :=
+  (inp.sig_count ≤ 0 → slotIsZero inp.slot0) ∧
+  (inp.sig_count ≤ 1 → slotIsZero inp.slot1) ∧
+  (inp.sig_count ≤ 2 → slotIsZero inp.slot2) ∧
+  (inp.sig_count ≤ 3 → slotIsZero inp.slot3)
+
+instance (inp : QuorumInput) : Decidable (unusedSlotsZero inp) := by
+  unfold unusedSlotsZero; infer_instance
+
 /-- Hand-written model of `kernels/fleet/aspen_quorum_auth.nssa` (not linked to its bytes). -/
 def evalQuorumAuth (inp : QuorumInput) : Int :=
   if inp.req_len = 128 then
     if inp.action_tier ≤ 2 then
       if inp.now < inp.expires_at ∧ inp.expires_at - inp.now ≤ inp.max_ttl then
         if 1 ≤ inp.approved_ttl ∧ inp.approved_ttl ≤ inp.requested_ttl ∧
+           inp.approved_ttl ≤ inp.expires_at - inp.now ∧
            inp.requested_ttl ≤ inp.max_ttl ∧ inp.max_ttl ≤ 86400 then
           if inp.last_seen_nonce < inp.nonce_seq then
             if inp.signed_host = inp.expected_host ∧ inp.expected_host ≠ 0 then
@@ -113,7 +131,7 @@ def evalQuorumAuth (inp : QuorumInput) : Int :=
                     else
                       if 2 ≤ popcount4 mask then 0 else -13
                   if tierDec = 0 then
-                    if inp.reserved_zero = 0 then 0 else -14
+                    if inp.reserved_zero = 0 ∧ unusedSlotsZero inp then 0 else -14
                   else
                     tierDec
                 else
@@ -134,6 +152,7 @@ def HeaderValid (inp : QuorumInput) : Prop :=
   inp.expires_at - inp.now ≤ inp.max_ttl ∧
   1 ≤ inp.approved_ttl ∧
   inp.approved_ttl ≤ inp.requested_ttl ∧
+  inp.approved_ttl ≤ inp.expires_at - inp.now ∧
   inp.requested_ttl ≤ inp.max_ttl ∧
   inp.max_ttl ≤ 86400 ∧
   inp.last_seen_nonce < inp.nonce_seq ∧
@@ -159,10 +178,11 @@ private theorem ite_eq_zero_of_ne {p : Prop} [d : Decidable p] {a k : Int}
   | isFalse _ => exact absurd h hk
 
 /-- Theorem 1 (No TTL Escalation): Any admitted attestation satisfies
-`1 ≤ approved_ttl ≤ requested_ttl ≤ max_ttl ≤ 86400`. -/
+`1 ≤ approved_ttl ≤ requested_ttl ≤ max_ttl ≤ 86400` AND `approved_ttl ≤ expires_at - now`. -/
 theorem quorum_admitted_no_ttl_escalation (inp : QuorumInput)
     (h : evalQuorumAuth inp = 0) :
     1 ≤ inp.approved_ttl ∧ inp.approved_ttl ≤ inp.requested_ttl ∧
+    inp.approved_ttl ≤ inp.expires_at - inp.now ∧
     inp.requested_ttl ≤ inp.max_ttl ∧ inp.max_ttl ≤ 86400 := by
   unfold evalQuorumAuth at h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
@@ -246,7 +266,7 @@ theorem quorum_duplicate_iphone_shard_rejected (inp : QuorumInput)
     (hSlot0 : inp.slot0 = { shard_id := 0, sig_verified := 1 })
     (hSlot1 : inp.slot1 = { shard_id := 0, sig_verified := 1 }) :
     evalQuorumAuth inp = -10 ∧ evalQuorumAuth inp ≠ 0 := by
-  rcases hHdr with ⟨hLen, hTier, hExp1, hExp2, hTtl1, hTtl2, hTtl3, hTtl4, hNonce, hHost1, hHost2⟩
+  rcases hHdr with ⟨hLen, hTier, hExp1, hExp2, hTtl1, hTtl2, hTtlRem, hTtl3, hTtl4, hNonce, hHost1, hHost2⟩
   have hSlots : evalSigSlots inp = (-10, 1) := by
     unfold evalSigSlots
     rw [hCount, hSlot0, hSlot1]
@@ -256,7 +276,7 @@ theorem quorum_duplicate_iphone_shard_rejected (inp : QuorumInput)
   have hEval : evalQuorumAuth inp = -10 := by
     unfold evalQuorumAuth
     rw [ite_pos hLen, ite_pos hTier, ite_pos ⟨hExp1, hExp2⟩,
-        ite_pos ⟨hTtl1, hTtl2, hTtl3, hTtl4⟩, ite_pos hNonce,
+        ite_pos ⟨hTtl1, hTtl2, hTtlRem, hTtl3, hTtl4⟩, ite_pos hNonce,
         ite_pos ⟨hHost1, hHost2⟩, ite_pos hCountBounds]
     dsimp only
     rw [hSlots]

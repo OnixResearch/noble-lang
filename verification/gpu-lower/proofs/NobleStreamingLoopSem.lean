@@ -30,6 +30,7 @@ namespace NobleStreamingLoopSem
 
 open NobleMemSem (Mem MemRange noWrapB)
 open NobleRfc8439Sem (
+  maxAeadPtLen maxAeadAadLen Rfc8439AeadLenOk chacha20_counter_no_wrap_rfc8439
   chacha20Block chacha20KeystreamAux chacha20Keystream chacha20Xor xorByteLists
   chacha20Keystream_len chacha20Xor_len chacha20Xor_involution
   poly1305Prime clampR leBytesToNat natToLeBytes poly1305Blocks poly1305Loop poly1305Mac
@@ -56,11 +57,13 @@ def maxStreamingLen : Nat := 2 ^ 62
 def StreamingLenPre (base : BitVec 64) (len : BitVec 64) : Prop :=
   len.toNat < maxStreamingLen ∧ noWrapB (base, len) = true
 
-/-- Symbolic pre-wrap AEAD streaming lengths precondition (`aad_len < 2^61 ∧ pt_len < 2^61`,
-guaranteeing `aad_len + pt_len < 2^62` without unsigned 64-bit wrap). -/
+/-- Symbolic RFC 8439 §2.4/§2.8 pre-wrap AEAD streaming lengths precondition:
+`aad_len < 2^61 ∧ pt_len ≤ maxAeadPtLen` (`(2^32 - 1) * 64 = 2^38 - 64`),
+strictly preventing 32-bit ChaCha20 block-counter wrap from `2^32 - 1` back to Block `0`
+(Poly1305 OTK reuse!) and unsigned 64-bit buffer address wrap. -/
 def StreamingAeadLenPre (ioBase aadLen ptLen : BitVec 64) : Prop :=
   aadLen.toNat < 2 ^ 61 ∧
-  ptLen.toNat < 2 ^ 61 ∧
+  ptLen.toNat ≤ maxAeadPtLen ∧
   noWrapB (ioBase, aadLen + ptLen) = true
 
 theorem streamingLenPre_of_concrete (base : BitVec 64) (len : BitVec 64)
@@ -753,7 +756,8 @@ theorem streamShake256_refines_fips202
 
 /-! ============================================================================
     SECTION 5: Pillar 4 — Arbitrary-Length Streaming AEAD Composition
-               (`∀ aadLen ptLen < 2^61`, Zero-Copy 3-Phase Poly1305 + Multi-Block ChaCha20)
+               (`∀ aadLen < 2^61`, `∀ ptLen ≤ (2^32 - 1) * 64 = 2^38 - 64`,
+                Zero-Copy 3-Phase Poly1305 + Multi-Block ChaCha20)
     ============================================================================ -/
 
 /-- Arbitrary-length streaming RFC 8439 AEAD Seal composing block-level ChaCha20 (`op = 1`)
@@ -782,34 +786,36 @@ def streamAeadOpen
 
 /-- **Theorem (`streamAeadSeal_refines_rfc8439`)**:
 Arbitrary-length streaming AEAD Seal refines exact RFC 8439 §2.8 `aeadSeal` for ALL
-`aadLen < 2^61`, `ptLen < 2^61` (ZERO `1024 B` cap!). -/
+`aadLen < 2^61`, `ptLen ≤ maxAeadPtLen` (`(2^32 - 1) * 64 = 2^38 - 64`, preventing
+32-bit ChaCha20 counter wrap into Block 0 Poly1305 OTK!). -/
 theorem streamAeadSeal_refines_rfc8439
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
     (hcc : ChaChaBlockOracle blockFn)
     (hpoly : Poly1305StepOracle stepFn)
     (key nonce aad pt : List Nat) (aadLen ptLen : BitVec 64)
-    (_haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat < 2 ^ 61)
+    (_haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat ≤ maxAeadPtLen)
     (_haadEq : aad.length = aadLen.toNat) (hptEq : pt.length = ptLen.toNat) :
     streamAeadSeal blockFn stepFn key nonce aad pt = aeadSeal key nonce aad pt := by
   unfold streamAeadSeal aeadSeal
   dsimp only
   have hxor := streamChaCha20Xor_refines_rfc8439 blockFn hcc key nonce pt 1 ptLen
-    (by unfold maxStreamingLen; omega) hptEq
+    (by unfold maxStreamingLen maxAeadPtLen at *; omega) hptEq
   have hotk : (blockFn key 0 nonce).take 32 = aeadPoly1305Otk key nonce := by
     unfold aeadPoly1305Otk; rw [hcc]
   rw [hxor, hotk, streamAeadPoly1305Tag_refines_rfc8439 stepFn hpoly]
 
 /-- **Theorem (`streamAeadOpen_refines_rfc8439`)**:
 Arbitrary-length streaming AEAD Open refines exact RFC 8439 §2.8 `aeadOpen` (verify-then-decrypt
-+ full-length zero-wipe on reject) for ALL `aadLen < 2^61`, `ctLen < 2^61`! -/
++ full-length zero-wipe on reject) for ALL `aadLen < 2^61`, `ctLen ≤ maxAeadPtLen`
+(`(2^32 - 1) * 64`, preventing 32-bit ChaCha20 counter wrap)! -/
 theorem streamAeadOpen_refines_rfc8439
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
     (hcc : ChaChaBlockOracle blockFn)
     (hpoly : Poly1305StepOracle stepFn)
     (key nonce aad ct tag : List Nat) (aadLen ctLen : BitVec 64)
-    (_haadBound : aadLen.toNat < 2 ^ 61) (hctBound : ctLen.toNat < 2 ^ 61)
+    (_haadBound : aadLen.toNat < 2 ^ 61) (hctBound : ctLen.toNat ≤ maxAeadPtLen)
     (_haadEq : aad.length = aadLen.toNat) (hctEq : ct.length = ctLen.toNat) :
     streamAeadOpen blockFn stepFn key nonce aad ct tag = aeadOpen key nonce aad ct tag := by
   unfold streamAeadOpen aeadOpen
@@ -817,19 +823,20 @@ theorem streamAeadOpen_refines_rfc8439
   have hotk : (blockFn key 0 nonce).take 32 = aeadPoly1305Otk key nonce := by
     unfold aeadPoly1305Otk; rw [hcc]
   have hxor := streamChaCha20Xor_refines_rfc8439 blockFn hcc key nonce ct 1 ctLen
-    (by unfold maxStreamingLen; omega) hctEq
+    (by unfold maxStreamingLen maxAeadPtLen at *; omega) hctEq
   rw [hotk, streamAeadPoly1305Tag_refines_rfc8439 stepFn hpoly, hxor]
 
 /-- **Theorem (`streamAead_roundtrip_unbounded`)**:
 Arbitrary-length streaming AEAD seal -> open round-trips identically for ALL valid byte
-plaintexts of length `< 2^61` (explicitly covering `0 B`, `114 B`, `4 KiB`, `16 KiB`, `64 KiB`, `1 MiB`!). -/
+plaintexts of length `≤ maxAeadPtLen` (`(2^32 - 1) * 64 = 2^38 - 64`, explicitly covering
+`0 B`, `114 B`, `4 KiB`, `16 KiB`, `64 KiB`, `1 MiB`, up to `256 GiB - 64 B` without counter wrap!). -/
 theorem streamAead_roundtrip_unbounded
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
     (hcc : ChaChaBlockOracle blockFn)
     (hpoly : Poly1305StepOracle stepFn)
     (key nonce aad pt : List Nat) (aadLen ptLen : BitVec 64)
-    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat < 2 ^ 61)
+    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat ≤ maxAeadPtLen)
     (haadEq : aad.length = aadLen.toNat) (hptEq : pt.length = ptLen.toNat)
     (hbytes : ∀ b ∈ pt, b < 256) :
     let sealed := streamAeadSeal blockFn stepFn key nonce aad pt
@@ -844,15 +851,16 @@ theorem streamAead_roundtrip_unbounded
   exact aead_roundtrip key nonce aad pt hbytes
 
 /-- **Theorem (`streamAead_tamper_zero_wipe_unbounded`)**:
-Any 1-bit modification to the tag on ANY arbitrary-length streaming ciphertext (`< 2^61`)
-is rejected fail-closed with an all-zero output buffer of exact length `pt.length`. -/
+Any 1-bit modification to the tag on ANY RFC-8439-bounded streaming ciphertext
+(`≤ (2^32 - 1) * 64`) is rejected fail-closed with an all-zero output buffer of exact
+length `pt.length`. -/
 theorem streamAead_tamper_zero_wipe_unbounded
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
     (hcc : ChaChaBlockOracle blockFn)
     (hpoly : Poly1305StepOracle stepFn)
     (key nonce aad pt tag' : List Nat) (aadLen ptLen : BitVec 64)
-    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat < 2 ^ 61)
+    (haadBound : aadLen.toNat < 2 ^ 61) (hptBound : ptLen.toNat ≤ maxAeadPtLen)
     (haadEq : aad.length = aadLen.toNat) (hptEq : pt.length = ptLen.toNat)
     (htamper : tag' ≠ (streamAeadSeal blockFn stepFn key nonce aad pt).2) :
     streamAeadOpen blockFn stepFn key nonce aad

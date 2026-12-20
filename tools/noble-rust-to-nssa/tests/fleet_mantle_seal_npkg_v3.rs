@@ -51,8 +51,8 @@ use noble_verify_core::{
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_witness_check::npkg_v3::{
-    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_REPLAYED_UNBOUND_STATUS,
 };
 use serde_json::json;
 
@@ -61,8 +61,11 @@ const KERNEL_SYM_NAME: &str = "mantle_seal_verify";
 const REQ_LEN: usize = 512;
 const AUDIT_LEN: usize = 32;
 
-const FLAG_ZERO_NIX_REQUIRED: u64 = 1 << 0;
-const FLAG_DOUBLE_BUILD_REQUIRED: u64 = 1 << 1;
+// S3 fail-closed flags: flags == 0 enforces BOTH Zero-Nix and Double-Build.
+// Explicit opt-out bits: bit 0 = ALLOW_NIX_BINARY, bit 1 = ALLOW_SINGLE_BUILD.
+// Unknown upper bits (flags >= 4) fail closed with E_BAD_FLAGS (-12).
+const FLAG_ALLOW_NIX_BINARY: u64 = 1 << 0;
+const FLAG_ALLOW_SINGLE_BUILD: u64 = 1 << 1;
 
 const ADMIT: i64 = 0;
 const E_BAD_LEN: i64 = -1;
@@ -76,6 +79,7 @@ const E_NONZERO_RESERVED: i64 = -8;
 const E_FORBIDDEN_PATH_BYTE: i64 = -9;
 const E_PATH_TRAVERSAL: i64 = -10;
 const E_SYMLINK_ESCAPE: i64 = -11;
+const E_BAD_FLAGS: i64 = -12;
 
 const SYMLINK_CLASS_NONE: u64 = 0;
 const SYMLINK_CLASS_DEV_NULL_MASK: u64 = 1;
@@ -433,9 +437,11 @@ fn store_u64_le(buf: &mut [u8], off: usize, val: u64) {
 }
 
 fn oracle_mantle_seal_verify(req: &[u8; REQ_LEN], req_len: u64, flags: u64) -> SealAudit {
-    let zero_nix_req = (flags & FLAG_ZERO_NIX_REQUIRED) != 0;
-    let dbl_req = (flags & FLAG_DOUBLE_BUILD_REQUIRED) != 0;
-    let flags_checked = flags & 3;
+    // S3 fail-closed default: flags == 0 enforces BOTH Zero-Nix and Double-Build.
+    // Bit 0 opts out of Zero-Nix; bit 1 opts out of Double-Build; flags > 3 -> E_BAD_FLAGS (-12).
+    let zero_nix_req = (flags & FLAG_ALLOW_NIX_BINARY) == 0;
+    let dbl_req = (flags & FLAG_ALLOW_SINGLE_BUILD) == 0;
+    let flags_checked = 3 ^ (flags & 3);
 
     if req_len != REQ_LEN as u64 {
         return SealAudit {
@@ -443,6 +449,15 @@ fn oracle_mantle_seal_verify(req: &[u8; REQ_LEN], req_len: u64, flags: u64) -> S
             diff_acc_or_offset: req_len,
             symlink_class: SYMLINK_CLASS_NONE,
             flags_checked,
+        };
+    }
+
+    if flags > 3 {
+        return SealAudit {
+            decision: E_BAD_FLAGS,
+            diff_acc_or_offset: flags,
+            symlink_class: SYMLINK_CLASS_NONE,
+            flags_checked: 0,
         };
     }
 
@@ -605,7 +620,8 @@ struct TestVector {
 }
 
 fn build_exhaustive_test_vectors() -> Vec<TestVector> {
-    let both_flags = FLAG_ZERO_NIX_REQUIRED | FLAG_DOUBLE_BUILD_REQUIRED;
+    // Fail-closed default: flags == 0 enforces BOTH Zero-Nix and Double-Build!
+    let both_flags = 0u64;
     let mut cases: Vec<TestVector> = Vec::new();
     let mut push = |label: String, req: [u8; REQ_LEN], req_len: u64, flags: u64| -> SealAudit {
         let expected = oracle_mantle_seal_verify(&req, req_len, flags);
@@ -624,6 +640,7 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
     let exp = push("valid_nix_store".into(), req_nix, 512, both_flags);
     assert_eq!(exp.decision, ADMIT);
     assert_eq!(exp.symlink_class, SYMLINK_CLASS_NIX_STORE);
+    assert_eq!(exp.flags_checked, 3);
 
     let req_nix_min = make_valid_req(b"/nix/store/a");
     let exp = push("valid_nix_store_min12".into(), req_nix_min, 512, both_flags);
@@ -652,38 +669,43 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
     assert_eq!(exp.decision, ADMIT);
     assert_eq!(exp.symlink_class, SYMLINK_CLASS_NONE);
 
-    // Relaxed flag modes: single builder allowed when DOUBLE_BUILD_REQUIRED is clear
+    // Explicit opt-out modes: single builder allowed ONLY when FLAG_ALLOW_SINGLE_BUILD is set
     let mut req_single_ok = make_valid_req(b"/dev/null");
     store_u64_le(&mut req_single_ok, 8, 0);
     req_single_ok[48] ^= 0xff;
     let exp = push(
-        "valid_single_builder_when_dbl_flag_off".into(),
+        "valid_single_builder_when_explicit_optout".into(),
         req_single_ok,
         512,
-        FLAG_ZERO_NIX_REQUIRED,
+        FLAG_ALLOW_SINGLE_BUILD,
     );
     assert_eq!(exp.decision, ADMIT);
+    assert_eq!(exp.flags_checked, 1); // Zero-Nix still enforced
 
-    // Relaxed flag mode: nix binary allowed when ZERO_NIX_REQUIRED is clear
+    // Explicit opt-out mode: nix binary allowed ONLY when FLAG_ALLOW_NIX_BINARY is set
     let mut req_has_nix_ok = make_valid_req(b"/nix/store/abc-molten/bin/molten");
     store_u64_le(&mut req_has_nix_ok, 88, 1);
     let exp = push(
-        "valid_has_nix_when_zero_nix_flag_off".into(),
+        "valid_has_nix_when_explicit_optout".into(),
         req_has_nix_ok,
         512,
-        FLAG_DOUBLE_BUILD_REQUIRED,
+        FLAG_ALLOW_NIX_BINARY,
     );
     assert_eq!(exp.decision, ADMIT);
+    assert_eq!(exp.flags_checked, 2); // Double-Build still enforced
 
-    // Extra unknown high flag bits masked cleanly in flags_checked
-    let exp = push(
-        "valid_high_flag_bits_masked".into(),
-        req_dev_null,
-        512,
-        0xDEAD_BEEF_0000_0003,
-    );
-    assert_eq!(exp.decision, ADMIT);
-    assert_eq!(exp.flags_checked, 3);
+    // S3 hardening: unknown upper flag bits (>= 4) MUST fail closed with E_BAD_FLAGS (-12)!
+    for bad_flags in [4u64, 7, 0x8000_0000, 0xDEAD_BEEF_0000_0003, u64::MAX] {
+        let exp = push(
+            format!("deny_unknown_high_flags_{bad_flags:#x}"),
+            req_dev_null,
+            512,
+            bad_flags,
+        );
+        assert_eq!(exp.decision, E_BAD_FLAGS);
+        assert_eq!(exp.diff_acc_or_offset, bad_flags);
+        assert_eq!(exp.flags_checked, 0);
+    }
 
     // 2. Bad length -> -1
     for bad_len in [0u64, 1, 128, 511, 513, 4096, u64::MAX] {
@@ -1489,7 +1511,7 @@ fn fleet_mantle_seal_four_way_semantic_parity_oracle_ssa_aarch64_and_x86_64_sili
     for v in &vectors {
         covered_codes.insert(v.expected.decision);
     }
-    for code in -11i64..=0i64 {
+    for code in -12i64..=0i64 {
         assert!(
             covered_codes.contains(&code),
             "decision code {code} missing from test vector suite"

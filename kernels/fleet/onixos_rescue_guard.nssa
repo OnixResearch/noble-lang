@@ -7,22 +7,23 @@
 // Enforces the 4 OnixOS Anti-Lockout Safety Laws on a bounded 64-byte structured mutation
 // descriptor `%req` (`%req_len == 64`, fail-closed otherwise before reading any `%req` bytes):
 //   Law 1 (Protected Rescue Allowlist Integrity & Non-Targeting):
-//     - `protected_allowlist_mask` must retain at least bits 0..=4 (`0x1F`: `sshd`,
-//       `onixos-rescue-iroh`, `local-tty`, `fallback-grub`, `last-blessed-gen`; bit 5 =
+//     - `protected_allowlist_mask` must retain at least bits 0..=5 (`0x3F`: `sshd`,
+//       `onixos-rescue-iroh`, `local-tty`, `fallback-grub`, `last-blessed-gen`,
 //       `offline-fido2-slot`), else `-2` (`E_ALLOWLIST_WEAKENED`).
 //     - `(target_disable_mask & protected_allowlist_mask) == 0`, else `-3`
 //       (`E_PROTECTED_RESCUE_TARGETED`).
 //   Law 2 (Minimum Reachable Rescue Channel Floor):
-//     - `remaining_rescue_channels >= 2` ALWAYS (unsigned; `%flags` can never weaken this),
+//     - `remaining_rescue_channels >= 2` ALWAYS (unsigned; `%flags` must be 0),
 //       else `-4` (`E_INSUFFICIENT_RESCUE_CHANNELS`).
 //   Law 3 (Generation & Boot-Bless Rollback Safety):
 //     - `gc_targets_blessed_or_current == 0` for all mutations, else `-5` (`E_GC_PROTECTED_GEN`).
-//     - For `DEPLOY_SWITCH` (`mutation_kind == 1`), `has_boot_bless_watchdog == 1` (auto-rollback
+//     - For `DEPLOY_SWITCH` (`kind == 1`), `CONTAINMENT_ACTION` (`kind == 2`), and
+//       `FIREWALL_REWRITE` (`kind == 4`), `has_boot_bless_watchdog == 1` (auto-rollback
 //       armed), else `-6` (`E_NO_ROLLBACK_WATCHDOG`).
-//   Law 4 (Quorum Preservation & Zero Reserved Fields):
+//   Law 4 (Quorum Preservation & Zero Reserved/Flags Fields):
 //     - `iphone_se_quorum_preserved == 1` (iPhone Secure Enclave approval path or offline FIDO2
 //       fallback preserved), else `-7` (`E_QUORUM_LOCKOUT`).
-//     - `reserved_zero == 0`, else `-8` (`E_NONZERO_RESERVED`).
+//     - `reserved_zero == 0` AND `%flags == 0`, else `-8` (`E_NONZERO_RESERVED`).
 //
 // ABI (System V AMD64 / AAPCS64, StoreWorld 4-arg):
 //   arg0 (`rdi` / `x0`): %req     : u8* (64 B, read-only; untouched when %req_len != 64)
@@ -53,15 +54,16 @@ fn onixos_rescue_guard(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -
   %c0 = const 0
   %c1 = const 1
   %c2 = const 2
+  %c3 = const 3
   %c4 = const 4
   %c8 = const 8
   %c16 = const 16
   %c24 = const 24
-  %c31 = const 31
   %c32 = const 32
   %c40 = const 40
   %c48 = const 48
   %c56 = const 56
+  %c63 = const 63
   %c64 = const 64
 
   let mut %decision = -1
@@ -88,9 +90,10 @@ fn onixos_rescue_guard(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -
     %kind_le4 = i64.ule %kind, %c4
     %kind_ok = i64.and %kind_ge1, %kind_le4
     if %kind_ok {
-      // Step 2: protected_allowlist_mask must retain at least bits 0..=4 (0x1F = 31)
-      %allow_low5 = i64.and %allow_mask, %c31
-      %allow_ok = i64.eq %allow_low5, %c31
+      // Step 2: protected_allowlist_mask must retain at least bits 0..=5 (0x3F = 63,
+      // including bit 5 = offline-fido2-slot)
+      %allow_low6 = i64.and %allow_mask, %c63
+      %allow_ok = i64.eq %allow_low6, %c63
       if %allow_ok {
         // Step 3: target_disable_mask must NOT intersect protected_allowlist_mask
         %overlap = i64.and %disable_mask, %allow_mask
@@ -102,17 +105,18 @@ fn onixos_rescue_guard(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -
             // Step 5: gc_targets_blessed_or_current == 0
             %gc_ok = i64.eq %gc_prot, %c0
             if %gc_ok {
-              // Step 6: DEPLOY_SWITCH (kind == 1) requires has_boot_bless_watchdog == 1
-              %is_deploy = i64.eq %kind, %c1
-              %not_deploy = i64.eq %is_deploy, %c0
+              // Step 6: DEPLOY_SWITCH (1), CONTAINMENT_ACTION (2), and FIREWALL_REWRITE (4)
+              // all require has_boot_bless_watchdog == 1 (only GC_PLAN (3) may omit it)
+              %is_gc_plan = i64.eq %kind, %c3
               %wd_is_one = i64.eq %watchdog, %c1
-              %wd_ok = i64.or %not_deploy, %wd_is_one
+              %wd_ok = i64.or %is_gc_plan, %wd_is_one
               if %wd_ok {
                 // Step 7: iphone_se_quorum_preserved == 1
                 %quorum_ok = i64.eq %quorum, %c1
                 if %quorum_ok {
-                  // Step 8: reserved_zero == 0
-                  %rsv_ok = i64.eq %rsv, %c0
+                  // Step 8: reserved_zero == 0 AND %flags == 0 (reject nonzero flags fail-closed)
+                  %rsv_flags = i64.or %rsv, %flags
+                  %rsv_ok = i64.eq %rsv_flags, %c0
                   if %rsv_ok {
                     %decision = copy %c0
                     %violated_mask = copy %c0
@@ -142,7 +146,7 @@ fn onixos_rescue_guard(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -
         }
       } else {
         %decision = const -2
-        %missing_allow = i64.xor %allow_low5, %c31
+        %missing_allow = i64.xor %allow_low6, %c63
         %violated_mask = copy %missing_allow
       }
     } else {
