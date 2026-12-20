@@ -21,7 +21,9 @@
 //!   identity (`spec_id`, `contract_id`, `abi_id`, `impl_cert`) on EVERY read.
 //! - Storage in the CA store NEVER grants execution admission by itself — execution admission
 //!   still requires unconditional `#![no_std]` `NoStdLeanKernel` replay with consumer-owned
-//!   `expected_statements` (`verify_npkg_v3_and_admit`).
+//!   `expected_statements` AND `symbol_bindings` (theorems about the exact symbol bytes with
+//!   consumer-pinned definitions) plus an authenticated publisher or byte pin
+//!   (`verify_npkg_v3_and_admit`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -302,9 +304,11 @@ fn verify_fat_fleet_npkg_v3<'a>(
         )));
     }
 
-    // Enforce strict per-symbol dual-ISA parity: EVERY exported symbol MUST have BOTH an
+    // Structural per-symbol dual-ISA presence check: EVERY exported symbol MUST have BOTH an
     // `x86_64` AND an `aarch64` embedded NLD1 proof entry (rejects asymmetric bundles such as
-    // `sym_a@x86_64` + `sym_b@aarch64` fail-closed with zero cross-ISA credit transfer).
+    // `sym_a@x86_64` + `sym_b@aarch64`). This is presence only (audit M2): the same delta may
+    // sit under both entries. Per-ISA byte assurance comes from admission, where each
+    // `(isa, symbol)` `DeltaCodeBinding` is checked against that ISA's own slice bytes.
     let mut symbol_isas: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
     for entry in view.proof_entries() {
         let coverage = symbol_isas

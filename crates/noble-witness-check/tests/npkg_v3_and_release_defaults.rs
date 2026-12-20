@@ -22,14 +22,17 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
+    checkpoint_base_env, encode_delta_from_text_export, encode_hex, BaseCheckpointRoots,
+    BaseEnvCheckpoint,
     KernelCheckLimits, LmsPublicKey, LmsSignature, NpkgCoreIsaProfile, NpkgElfKind,
     NpkgFatLayoutMode, OptionBNoStdExprAst,
 };
+use noble_code_bind_fixture::{CodeBindFixture, A64_ZERO_RET, A64_ROOT, X86_ROOT, X86_ZERO_RET_FORMS};
 use noble_witness_check::npkg_v3::{
     check_pcc_lms_key_for_release, validate_safe_nld1_path_component, verify_npkg_v3_with_lms,
-    verify_npkg_v3_with_lms_bound, verify_npkg_v3_with_nostd_replay, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    verify_npkg_v3_with_lms_bound, verify_npkg_v3_with_lms_code_bound,
+    verify_npkg_v3_with_nostd_replay, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_REPLAYED_UNBOUND_STATUS, NPKG_SPEC_VERIFIED_STATUS,
 };
 
 // Minimal self-contained SP 800-208 H5 (`LMS_SHAKE_M32_H5` / `LMOTS_SHAKE_N32_W8`) test signer
@@ -445,7 +448,9 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
     assert_eq!(unbound_witness.verified_symbol_count(), 0);
     assert_eq!(unbound_witness.replayed_symbol_count(), 14);
 
-    // 1. Cold-load + full 14-symbol statement-bound `#![no_std]` NoStdLeanKernel CIC replay
+    // 1. Cold-load + full 14-symbol statement-bound `#![no_std]` NoStdLeanKernel CIC replay.
+    //    `∀ P, P → P` matches the statement but says nothing about the symbols' bytes, so the
+    //    witness is replayed and statement-bound but never spec_verified or admitted (audit C2).
     let mut expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     let id_stmt = minimal_id_prop_stmt();
     for &name in &sym_names {
@@ -463,24 +468,26 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
         &checkpoint,
         &expected_stmts,
     )
-    .expect("14-symbol statement-bound .npkg v3 must replay & admit cleanly");
+    .expect("14-symbol statement-bound .npkg v3 must replay cleanly");
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let per_sym_ms = total_ms / 14.0;
     println!(
         "BENCHMARK_NPKG_V3_14_SYMBOLS: total_ms={total_ms:.3} mean_per_symbol_ms={per_sym_ms:.3} wire_bytes={}",
         npkg_v3.len()
     );
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
     assert!(witness.statement_bound());
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    assert!(witness.authenticated());
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.live_replayed());
     // Single-kernel NoStdLeanKernel replay is NOT triple-kernel verified (P1-4).
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 14);
     assert_eq!(witness.replayed_symbol_count(), 14);
-    assert_eq!(witness.verified_symbol_count(), 14);
+    assert_eq!(witness.verified_symbol_count(), 0);
     if !cfg!(debug_assertions) {
         assert!(
             total_ms < 25.0,
@@ -826,6 +833,54 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
     assert!(cli_v3_stdout.contains("\"admitted\": false"));
     assert!(cli_v3_stdout.contains("\"auth_mode\": \"lms_pubkey\""));
 
+    // N3: a consumer-pinned base closure must match the `--base-ndjson` checkpoint.
+    let base_closure = checkpoint_base_env(
+        minimal_base_ndjson().as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint minimal base")
+    .closure_blake3();
+    let run_with_pin = |pin_hex: &str| {
+        Command::new(bin)
+            .args([
+                "verify-npkg",
+                "--release",
+                "--npkg",
+                v3_signed_path.to_str().unwrap(),
+                "--pubkey-json",
+                prod_pk_json.to_str().unwrap(),
+                "--base-ndjson",
+                base_ndjson_file.to_str().unwrap(),
+                "--base-closure-blake3",
+                pin_hex,
+                "--target-isa",
+                "x86_64-avx2",
+            ])
+            .output()
+            .expect("run verify-npkg with a base closure pin")
+    };
+    let pinned_ok = run_with_pin(&encode_hex(&base_closure));
+    assert!(
+        pinned_ok.status.success(),
+        "matching base closure pin must pass: {}",
+        String::from_utf8_lossy(&pinned_ok.stderr)
+    );
+    let mut wrong_closure = base_closure;
+    wrong_closure[0] ^= 0x01;
+    let pinned_bad = run_with_pin(&encode_hex(&wrong_closure));
+    assert!(!pinned_bad.status.success());
+    let pinned_bad_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pinned_bad.stdout),
+        String::from_utf8_lossy(&pinned_bad.stderr)
+    );
+    assert!(
+        pinned_bad_out.contains(noble_witness_check::npkg_v3::E_NPKG_V3_BASE_CLOSURE_MISMATCH),
+        "expected base closure mismatch, got: {pinned_bad_out}"
+    );
+
     // P1-2 path-traversal component sanitizer MUST reject every traversal & control payload.
     for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "foo..bar", "sym\0x", "bad name"] {
         let err = validate_safe_nld1_path_component(bad, "symbol name")
@@ -901,6 +956,7 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
             expected_artifact_blake3: None,
         },
         &NpkgV3ReplayPolicy {
+            symbol_bindings: None,
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(&rv_stmts),
@@ -908,8 +964,12 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
         },
     )
     .expect("replay valid statement-bound riscv64 .npkg v3");
-    assert!(witness.admitted());
+    // Keyless with no byte pin and a theorem that never mentions the bytes: replayed only.
     assert!(witness.statement_bound());
+    assert!(!witness.authenticated());
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
     assert_eq!(witness.symbol_proofs()[0].isa_profile(), "riscv64");
 
     // 3. Cross-ISA mismatch (`EM_X86_64` ELF inside `riscv64` `.npkg` v3) MUST fail closed!
@@ -1053,12 +1113,157 @@ fn live_lean_435_export_to_nld1_npkg_v3_end_to_end_replay() {
         &checkpoint,
         &live_stmts,
     )
-    .expect("live Lean 4.35 .npkg v3 must replay & admit");
-    assert!(witness.admitted());
-    assert!(witness.spec_verified());
+    .expect("live Lean 4.35 .npkg v3 must replay");
+    // `(P : Prop) → P → P` is real Lean output but says nothing about the 4 symbol bytes.
     assert!(witness.statement_bound());
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.spec_verified());
     assert_eq!(witness.symbol_proofs()[0].target_root(), "nobleLiveV3Spec");
     assert!(witness.symbol_proofs()[0].axioms_used().is_empty());
+    assert!(witness.symbol_proofs()[0].target_axioms_used().is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn code_bound_fat_npkg_v3_is_the_only_spec_verified_witness() {
+    // Real Lean 4.35 theorems about the exact x86-64 and AArch64 symbol bytes, with the
+    // consumer's meaning pins derived from its own specification build.
+    let fx = CodeBindFixture::get();
+    let x86_code: &[u8] = X86_ZERO_RET_FORMS[0];
+    let a64_off = 8usize;
+    let mut exec_text = vec![0u8; a64_off + A64_ZERO_RET.len()];
+    exec_text[..x86_code.len()].copy_from_slice(x86_code);
+    exec_text[a64_off..].copy_from_slice(&A64_ZERO_RET);
+    let nld1 = &fx.proof_for(x86_code).nld1;
+    let syms = [
+        NpkgV3BuildSymbol {
+            name: "noble_zero_ret",
+            exec_offset: 0,
+            size_bytes: x86_code.len() as u32,
+            stack_bound_bytes: 0,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id: *blake3::hash(b"code-bound-x86").as_bytes(),
+            target_root: X86_ROOT,
+            nld1_bytes: nld1,
+        },
+        NpkgV3BuildSymbol {
+            name: "noble_zero_ret",
+            exec_offset: a64_off as u32,
+            size_bytes: A64_ZERO_RET.len() as u32,
+            stack_bound_bytes: 0,
+            isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
+            spec_id: *blake3::hash(b"code-bound-a64").as_bytes(),
+            target_root: A64_ROOT,
+            nld1_bytes: nld1,
+        },
+    ];
+    let x86_elf = make_mock_elf64(EM_X86_64, 0x1000);
+    let a64_elf = make_mock_elf64(noble_pcc_elf_core::elf64_loader::EM_AARCH64, 0x1000);
+    let payload = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
+        (NpkgCoreIsaProfile::Aarch64Neon, &a64_elf),
+    ]);
+    let npkg_v3 = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::FatMultiIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *blake3::hash(b"code-bound-spec").as_bytes(),
+        contract_id: *blake3::hash(b"code-bound-contract").as_bytes(),
+        abi_id: *blake3::hash(b"code-bound-abi").as_bytes(),
+        metadata_bytes: br#"{"schema":"npkg-v3-code-bound-witness-test/v1"}"#,
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("pack code-bound fat .npkg v3");
+
+    let signer = TestLmsH5::from_seed([0x5c; 16], [0x6d; 32]);
+    let msg = verify_npkg_v3_structural_bytes(&npkg_v3)
+        .expect("structural")
+        .canonical_lms_signing_message_v3();
+    let sig = signer.sign_core(0, [0x3e; 32], &msg);
+    let x86_key = (
+        NpkgCoreIsaProfile::X86_64Baseline.as_str().to_owned(),
+        "noble_zero_ret".to_owned(),
+    );
+    let a64_key = (
+        NpkgCoreIsaProfile::Aarch64Neon.as_str().to_owned(),
+        "noble_zero_ret".to_owned(),
+    );
+    let stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = [
+        (x86_key.clone(), CodeBindFixture::x86_statement()),
+        (a64_key.clone(), CodeBindFixture::a64_statement()),
+    ]
+    .into_iter()
+    .collect();
+    let bindings = [
+        (x86_key, fx.x86_binding()),
+        (a64_key, fx.a64_binding()),
+    ]
+    .into_iter()
+    .collect();
+
+    let witness = verify_npkg_v3_with_lms_code_bound(
+        &npkg_v3,
+        &signer.core_public_key(),
+        &sig,
+        ReleaseKeyCustodyProfile::ProductionRelease,
+        &fx.checkpoint,
+        &stmts,
+        &bindings,
+    )
+    .expect("code-bound fat .npkg v3 must be spec_verified");
+    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+    assert!(witness.statement_bound() && witness.code_bound() && witness.authenticated());
+    assert!(witness.spec_verified() && witness.admitted() && witness.verified());
+    assert_eq!(witness.verified_symbol_count(), 2);
+    for proof in witness.symbol_proofs() {
+        let pin = proof
+            .meaning_closure_blake3()
+            .expect("code-bound symbol carries its meaning pin");
+        let want = if proof.isa_profile() == "aarch64-neon" {
+            fx.a64_pin
+        } else {
+            fx.x86_pin
+        };
+        assert_eq!(pin, blake3::Hash::from_bytes(want).to_hex().as_str());
+        assert!(proof.target_axioms_used().is_empty());
+    }
+
+    // The same package through the statement-only entry point is never spec_verified.
+    let stmt_only = verify_npkg_v3_with_lms_bound(
+        &npkg_v3,
+        &signer.core_public_key(),
+        &sig,
+        ReleaseKeyCustodyProfile::ProductionRelease,
+        &fx.checkpoint,
+        &stmts,
+    )
+    .expect("statement-only replay");
+    assert_eq!(stmt_only.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!stmt_only.admitted());
+}
+
+fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
+    use noble_verify_core::npkg_core::{
+        NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+    };
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE + slices.len() * NFAT_SLICE_RECORD_SIZE;
+    let mut out = vec![0u8; dir_end];
+    out[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+    out[8..12].copy_from_slice(&(slices.len() as u32).to_le_bytes());
+    for (idx, &(profile, bytes)) in slices.iter().enumerate() {
+        let off = out.len().div_ceil(16) * 16;
+        out.resize(off, 0);
+        out.extend_from_slice(bytes);
+        let rec = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
+        out[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
+        out[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[rec + 32..rec + 64].copy_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    out
 }

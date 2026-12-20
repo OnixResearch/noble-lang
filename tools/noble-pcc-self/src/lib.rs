@@ -11,6 +11,10 @@
 //! - Requires mandatory monomorphic `Thm` replay via `noble_pcc_elf_core::lean_kernel_ind_core::driver`
 //!   AND mandatory consumer-owned `expected_statements` binding for 100% of symbols
 //!   (unbound replay ALWAYS returns `AdmitDecision::UnboundRejected`, never `Admitted`).
+//! - NEVER admits: a statement match does not tie the theorem to the symbol's bytes or to the
+//!   consumer's definitions (audit C1/C2). After a full replay it returns
+//!   `UnboundRejected` with `E_NPKG_V3_BINDING_REQUIRED`; admission goes through
+//!   `noble-verify-core`'s code-bound path until this admitter implements code binding.
 //! - Honest single-kernel receipt: `is_independent_kernel_verified() == false`.
 
 extern crate alloc;
@@ -29,8 +33,8 @@ use crate::auth::verify_v3_auth;
 use crate::nld1_cic::replay_nld1_with_driver;
 use crate::npkg_v3::verify_npkg_v3_structure;
 use crate::types::{
-    AdmitAuth, AdmitDecision, AdmitError, AdmitErrorKind, AdmitPolicy, AdmittedNpkgV3Receipt,
-    ReplayedSymbolReceipt, UnboundRejection, E_NPKG_V3_UNBOUND_STATEMENT,
+    AdmitAuth, AdmitDecision, AdmitError, AdmitErrorKind, AdmitPolicy, ReplayedSymbolReceipt,
+    UnboundRejection, E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
 };
 
 /// Fail-closed `.npkg` v3 admission entry point.
@@ -42,6 +46,9 @@ use crate::types::{
 /// 3. Mandatory consumer-owned `expected_statements` coverage for 100% of symbols (missing
 ///    statements immediately return `AdmitDecision::UnboundRejected` — never `Admitted`).
 /// 4. Unconditional Verus-verified `lean_kernel_driver_core` CIC replay + statement binding.
+/// 5. Refusal: with every theorem replayed, returns `UnboundRejected`
+///    (`E_NPKG_V3_BINDING_REQUIRED`), because nothing here binds a theorem to the symbol's
+///    bytes or to the consumer's pinned definitions (audit C1/C2).
 pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPolicy<'_>) -> AdmitDecision {
     let structure = match verify_npkg_v3_structure(npkg_bytes) {
         Ok(s) => s, Err(e) => return AdmitDecision::Denied(e),
@@ -90,9 +97,13 @@ pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPoli
     if replayed.is_empty() || replayed.len() != structure.proof_entries.len() {
         return AdmitDecision::Denied(AdmitError::new(AdmitErrorKind::MissingEmbeddedNld1, "incomplete symbol replay coverage"));
     }
-    let si = &structure.signing_inputs;
-    AdmitDecision::Admitted(AdmittedNpkgV3Receipt::mint(
-        si.spec_id, si.contract_id, si.abi_id, si.artifact_blake3, si.exec_text_blake3,
-        si.proof_table_blake3, auth_verdict, replayed,
-    ))
+    let _ = auth_verdict;
+    AdmitDecision::UnboundRejected(UnboundRejection {
+        code: E_NPKG_V3_BINDING_REQUIRED,
+        reason: format!(
+            "{} theorem(s) replayed against the consumer statements, but this minimal admitter cannot bind them to the symbols' bytes or pinned definitions; admit through noble-verify-core's code-bound path",
+            replayed.len()
+        ),
+        is_independent_kernel_verified: false,
+    })
 }

@@ -130,6 +130,16 @@ pub enum AbiStatus {
     NpkgV3ProofTampered = -132,
     NpkgV3ArtifactBindingMismatch = -133,
     NpkgV3UnboundStatement = -134,
+    /// Consumer statements were supplied without per-symbol code bindings (audit C1/C2).
+    NpkgV3BindingRequired = -135,
+    /// A symbol's exact bytes differ from the code definition its theorem is about.
+    NpkgV3CodeBindingMismatch = -136,
+    /// The theorem's statement does not reach the bound code definition.
+    NpkgV3CodeNotReferenced = -137,
+    /// The definitions behind the statement differ from the consumer's pinned meaning digest.
+    NpkgV3MeaningClosureMismatch = -138,
+    /// Keyless replay with no exec-text or artifact pin authenticates nothing (audit H1).
+    NpkgV3Unauthenticated = -139,
 
     // `.npkg` hosted manifest, metadata, witness & ELF64 binding errors
     NpkgPinnedSpecV1Rejected = -150,
@@ -456,6 +466,11 @@ impl AbiStatus {
             -132 => b"E_NPKG_V3_PROOF_TAMPERED\0",
             -133 => b"E_NPKG_V3_ARTIFACT_BINDING_MISMATCH\0",
             -134 => b"E_NPKG_V3_UNBOUND_STATEMENT\0",
+            -135 => b"E_NPKG_V3_BINDING_REQUIRED\0",
+            -136 => b"E_NPKG_V3_CODE_BINDING_MISMATCH\0",
+            -137 => b"E_NPKG_V3_CODE_NOT_REFERENCED\0",
+            -138 => b"E_NPKG_V3_MEANING_CLOSURE_MISMATCH\0",
+            -139 => b"E_NPKG_V3_UNAUTHENTICATED\0",
             -150 => b"E_NPKG_PINNED_SPEC_V1_REJECTED\0",
             -151 => b"E_NPKG_PINNED_SPEC_INVALID\0",
             -152 => b"E_NPKG_PINNED_SPEC_MISSING\0",
@@ -1442,9 +1457,14 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
         NpkgV3ErrorKind::ProofTampered => AbiStatus::NpkgV3ProofTampered,
         NpkgV3ErrorKind::ArtifactBindingMismatch => AbiStatus::NpkgV3ArtifactBindingMismatch,
         NpkgV3ErrorKind::UnboundStatement => AbiStatus::NpkgV3UnboundStatement,
+        NpkgV3ErrorKind::BindingRequired => AbiStatus::NpkgV3BindingRequired,
+        NpkgV3ErrorKind::CodeBindingMismatch => AbiStatus::NpkgV3CodeBindingMismatch,
+        NpkgV3ErrorKind::CodeNotReferenced => AbiStatus::NpkgV3CodeNotReferenced,
+        NpkgV3ErrorKind::MeaningClosureMismatch => AbiStatus::NpkgV3MeaningClosureMismatch,
         NpkgV3ErrorKind::SpecIdMismatch => AbiStatus::NpkgSpecIdMismatch,
         NpkgV3ErrorKind::ReplayFailed => AbiStatus::Nld1KernelRejected,
         NpkgV3ErrorKind::LmsSignatureInvalid => AbiStatus::NpkgLmsSignatureInvalid,
+        NpkgV3ErrorKind::Unauthenticated => AbiStatus::NpkgV3Unauthenticated,
         NpkgV3ErrorKind::DevKeyForbidden => AbiStatus::ReleaseDevKeyForbidden,
         NpkgV3ErrorKind::UnreplayedForbiddenByDefault => {
             AbiStatus::ReleaseUnreplayedForbiddenByDefault
@@ -1569,6 +1589,7 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
             },
         };
         let replay_policy = noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
+            symbol_bindings: None,
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,

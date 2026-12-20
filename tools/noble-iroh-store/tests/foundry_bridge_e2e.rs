@@ -18,7 +18,10 @@ use noble_iroh_store::core::{
     BlobStorePort, BundleHash, CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
     ContractId, ImplBundle, ImplBundleParams, IsaTarget, PeakStackBinding, SpecId,
 };
-use noble_iroh_store::foundry_daemon::run_live_autonomous_foundry_cycle;
+use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT};
+use noble_iroh_store::foundry_daemon::{
+    run_live_autonomous_foundry_cycle, FoundryCandidateProof, FoundryProofKit,
+};
 use noble_iroh_store::gossip_mesh::{
     send_gossip_message, GossipMeshConfig, GossipMeshNode, GossipWireMessage, PeerExchangePolicy,
     SubscribedSpecBinding, E_GOSSIP_SPEC_BINDING_MISMATCH, MAX_GOSSIP_HOPS,
@@ -216,11 +219,30 @@ async fn live_two_peer_quic_foundry_gossip_to_store_bridge_and_negative_controls
 
     // 1. Run a live autonomous foundry tournament on the canonical `blake3` standard
     //    to source the real frozen 3-layer caller identity `(spec_id, contract_id, abi_id)`.
+    //    Candidates carry real Lean 4.35 code-bound proofs (toy semantics from the fixture).
+    let fixture = CodeBindFixture::get();
+    let mut proofs: Vec<_> = fixture.proofs.iter().collect();
+    proofs.sort_by_key(|p| std::cmp::Reverse(p.x86_code.len()));
+    let kit = FoundryProofKit {
+        checkpoint: &fixture.checkpoint,
+        limits: fixture.limits,
+        target_root: X86_ROOT,
+        statement: CodeBindFixture::x86_statement(),
+        binding: fixture.x86_binding(),
+        candidates: proofs
+            .into_iter()
+            .map(|p| FoundryCandidateProof {
+                code: &p.x86_code,
+                nld1: &p.nld1,
+            })
+            .collect(),
+    };
     let foundry_log = run_live_autonomous_foundry_cycle(
         &repo_root,
         "blake3",
         2,
         "foundry-bridge-e2e".to_string(),
+        &kit,
     )
     .expect("live autonomous foundry cycle must pass");
     foundry_log
@@ -229,7 +251,7 @@ async fn live_two_peer_quic_foundry_gossip_to_store_bridge_and_negative_controls
     assert_eq!(foundry_log.mutation_kill_rate_bps, 10_000);
     assert_eq!(foundry_log.active_rx_region_count, 1);
     assert!(foundry_log.admitted_count >= 1);
-    assert_eq!(foundry_log.rejected_count, 6);
+    assert_eq!(foundry_log.rejected_count, 7);
 
     let spec_id = SpecId::parse_hex(&foundry_log.spec_id_hex).expect("parse foundry spec_id");
     let contract_id =

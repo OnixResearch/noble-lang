@@ -33,7 +33,7 @@ use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::LmsSignature;
 use noble_verify_core::recipe::alpha_rename_nssa_ident;
 use noble_verify_core::OptionBNoStdExprAst;
-use noble_witness_check::npkg_v3::NPKG_SPEC_VERIFIED_STATUS;
+use noble_witness_check::npkg_v3::NPKG_REPLAYED_STATEMENT_ONLY_STATUS;
 
 static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -200,9 +200,12 @@ fn pack_real_npkg_v3_nostd_cic_replay_and_unpkg_isolation() {
     // 2. Pack REAL `.npkg` v3 with live Lean 4.35 NLD1 deltas + SP 800-208 LMS signature.
     let built = build_sqlite_npkg_v3().expect("build real proof-carrying noble-sqlite.npkg v3");
     assert_eq!(&built.npkg_bytes[0..8], b"NPKG\x03\x00\x00\x00");
-    assert_eq!(built.manifest.status, NPKG_SPEC_VERIFIED_STATUS);
-    assert!(built.manifest.admitted);
-    assert!(built.manifest.spec_verified);
+    assert_eq!(built.manifest.status, NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    // Statement-bound replay, honestly not `admitted`/`spec_verified`: the SQLite theorems are
+    // not bound to the symbols' bytes (audit C1/C2).
+    assert!(!built.manifest.admitted);
+    assert!(!built.manifest.spec_verified);
+    assert!(built.manifest.statement_bound);
     assert!(built.manifest.statement_bound);
     // Invariant #15 / P0-1: single-kernel in-process NoStdLeanKernel replay NEVER forges
     // `independent_kernel_verified = true` (reserved for offline triple-kernel verification).
@@ -221,9 +224,11 @@ fn pack_real_npkg_v3_nostd_cic_replay_and_unpkg_isolation() {
         &built.proof_bundle.base_checkpoint,
         None,
     )
-    .expect("load_and_verify_npkg_v3_bytes must produce spec_verified=true");
-    assert!(handle.admitted());
-    assert!(handle.spec_verified());
+    .expect("load_and_verify_npkg_v3_bytes must replay the statement-bound proofs");
+    assert!(!handle.admitted());
+    assert!(!handle.spec_verified());
+    assert!(!handle.code_bound());
+    assert!(handle.statement_bound());
     assert!(handle.statement_bound());
     assert!(!handle.independent_kernel_verified());
     assert_eq!(handle.x86_symbol_names().len(), 5);
@@ -410,10 +415,11 @@ fn zero_c_vdbe_sql_workflow_from_npkg_v3_and_official_sqlite3_parity() {
         .expect("pack .npkg v3 to disk");
 
     // Reload from disk strictly via live NoStdLeanKernel CIC replay + SP 800-208 LMS verify!
-    let handle = load_and_verify_npkg_v3_file(&npkg_path).expect("verify .npkg v3 from disk");
+    let handle = load_and_verify_npkg_v3_file(&npkg_path).expect("replay .npkg v3 from disk");
     assert_eq!(handle.npkg_blake3(), built.manifest.npkg_blake3);
-    assert!(handle.spec_verified());
-    assert!(handle.admitted());
+    assert!(!handle.spec_verified());
+    assert!(!handle.admitted());
+    assert!(handle.statement_bound());
     assert!(handle.statement_bound());
     assert!(!handle.independent_kernel_verified());
 
@@ -451,7 +457,7 @@ fn zero_c_vdbe_sql_workflow_from_npkg_v3_and_official_sqlite3_parity() {
         )
         .expect("execute full SQL workflow via single sql_vdbe_root_exec binary");
 
-    assert!(out.spec_verified);
+    assert!(!out.spec_verified);
     assert!(out.db_file_bytes >= 8192);
     assert!(out.wal_file_bytes > 32, "expected non-empty SQLite3 WAL file");
     assert!(wal_path_for(&db_path).exists());
@@ -702,7 +708,8 @@ fn cli_pack_pack_unpkg_inspect_and_run_end_to_end() {
     assert!(String::from_utf8_lossy(&no_proof_out.stderr).contains(E_NPKG_PROOF_REQUIRED));
     assert!(!npkg_no_proof.exists());
 
-    // 2. `noble-sqlite pack --out ... --export-lean --json` emits REAL spec_verified `.npkg` v3!
+    // 2. `noble-sqlite pack --out ... --export-lean --json` emits a REAL statement-replayed
+    //    `.npkg` v3 (not `spec_verified`: the theorems are not bound to the bytes).
     let pack_out = Command::new(bin)
         .args(["pack", "--out"])
         .arg(&npkg_path)
@@ -716,14 +723,15 @@ fn cli_pack_pack_unpkg_inspect_and_run_end_to_end() {
     );
     let pack_json: serde_json::Value =
         serde_json::from_slice(&pack_out.stdout).expect("valid pack JSON");
-    assert_eq!(pack_json["admitted"], serde_json::Value::Bool(true));
-    assert_eq!(pack_json["spec_verified"], serde_json::Value::Bool(true));
+    assert_eq!(pack_json["admitted"], serde_json::Value::Bool(false));
+    assert_eq!(pack_json["spec_verified"], serde_json::Value::Bool(false));
+    assert_eq!(pack_json["statement_bound"], serde_json::Value::Bool(true));
     assert_eq!(pack_json["statement_bound"], serde_json::Value::Bool(true));
     assert_eq!(
         pack_json["independent_kernel_verified"],
         serde_json::Value::Bool(false)
     );
-    assert_eq!(pack_json["status"], NPKG_SPEC_VERIFIED_STATUS);
+    assert_eq!(pack_json["status"], NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
 
     // 3. `noble-sqlite pack-unpkg --out ... --json` emits explicit unverified `.unpkg`!
     let unpkg_out = Command::new(bin)
@@ -772,7 +780,7 @@ fn cli_pack_pack_unpkg_inspect_and_run_end_to_end() {
     );
     let run_json: serde_json::Value =
         serde_json::from_slice(&run_out.stdout).expect("valid run JSON");
-    assert_eq!(run_json["spec_verified"], serde_json::Value::Bool(true));
+    assert_eq!(run_json["spec_verified"], serde_json::Value::Bool(false));
     assert_eq!(run_json["statements"][4]["rows"][0][0], 2);
     assert_eq!(run_json["statements"][4]["rows"][0][1], 1500);
     assert_eq!(run_json["statements"][5]["integrity_status"], "ok");
@@ -820,7 +828,7 @@ fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
         .publish_verified_npkg_v3(&built.npkg_bytes, &handle, &root_meta)
         .expect("publish verified .npkg v3 to 4-layer CA store");
     assert_eq!(published.generation, 1);
-    assert!(published.spec_verified);
+    assert!(!published.spec_verified);
     assert!(!published.independent_kernel_verified);
 
     // 2. Pinned `(spec_id, contract_id, abi_id)` lookup + live CIC re-verification admission!
@@ -840,8 +848,9 @@ fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
         )
         .expect("pinned 4-layer lookup + live CIC verification must pass");
     assert_eq!(resolved_entry.artifact_blake3, built.manifest.npkg_blake3);
-    assert!(resolved_handle.spec_verified());
-    assert!(resolved_handle.admitted());
+    assert!(!resolved_handle.spec_verified());
+    assert!(!resolved_handle.admitted());
+    assert!(resolved_handle.statement_bound());
     assert!(!resolved_handle.independent_kernel_verified());
 
     // 3. Early-cutoff cache hit: alpha-rename a local variable in `sql_wal_engine.nssa`!
@@ -925,7 +934,7 @@ fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
         .expect("verified faster hot-swap must succeed");
     assert_eq!(swap_receipt.generation, 2);
     assert_eq!(swap_receipt.new_latency_ns, 850);
-    assert!(swap_receipt.spec_verified);
+    assert!(!swap_receipt.spec_verified);
     assert!(!swap_receipt.independent_kernel_verified);
 
     // Fail-closed hot-swap negative controls:
@@ -1003,7 +1012,7 @@ fn ca_store_4layer_pinned_lookup_early_cutoff_hotswap_and_explorer_export() {
         idx_val["items"][0]["artifact_blake3"],
         published.artifact_blake3
     );
-    assert_eq!(idx_val["items"][0]["spec_verified"], serde_json::Value::Bool(true));
+    assert_eq!(idx_val["items"][0]["spec_verified"], serde_json::Value::Bool(false));
     assert_eq!(
         idx_val["items"][0]["independent_kernel_verified"],
         serde_json::Value::Bool(false)

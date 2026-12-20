@@ -5,13 +5,14 @@
 //! 1. Ingests a sealed [`FrozenFoundrySpec`] verified from a canonical RFC/FIPS/SP-800
 //!    Dual-Spec Dossier (`tools/noble-spec-dossier/standards/*.standard.json`) +
 //!    `verification/gpu-lower/proofs/NobleStandardsSpecLib.lean` with Verus-verified
-//!    100% mutation-kill gate (`mutation_kill_rate_bps == 10_000`) and non-empty
-//!    consumer-owned `expected_statements`.
+//!    100% mutation-kill gate (`mutation_kill_rate_bps == 10_000`), non-empty
+//!    consumer-owned `expected_statements`, and a consumer code binding per statement (the
+//!    definition that must hold the symbol's exact bytes plus the pinned meaning digest).
 //! 2. Streams untrusted `.npkg` v3 candidates over 4 KiB `bao-tree`
 //!    (`crate::bao_stream_verify::BaoStreamVerifier`), rejecting chunk-#0 tamper on
 //!    packet #1 (`E_BAO_ROOT_MISMATCH`) BEFORE touching the proof kernel.
-//! 3. Enforces unconditional consumer-statement-bound `#![no_std]` `NoStdLeanKernel` CIC
-//!    replay (`verify_npkg_v3_and_replay_nld1`) + non-dev SP 800-208 LMS/HSS canonical
+//! 3. Enforces unconditional consumer-statement- and code-bound `#![no_std]` `NoStdLeanKernel`
+//!    CIC replay (`verify_npkg_v3_and_replay_nld1`) + non-dev SP 800-208 LMS/HSS canonical
 //!    `noble-spec-market-candidate-sig/v1` signature checks (rejecting
 //!    `DEV_CI_LMS_PUBKEY_BLAKE3` and signature replay fail-closed).
 //! 4. Runs bounded-capacity [`SpecMarketIndex`] Pareto tournament + monotonic subtype
@@ -45,7 +46,8 @@ use noble_store_core::spec_market::{
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3BuildInputs,
-    NpkgV3BuildSymbol, NpkgV3ReplayPolicy, E_NPKG_V3_UNBOUND_STATEMENT,
+    NpkgV3BuildSymbol, NpkgV3ReplayPolicy, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_UNBOUND_STATEMENT,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{
@@ -59,10 +61,7 @@ use noble_verify_core::pqc_lms::{
 use noble_verify_core::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract,
 };
-use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-    KernelCheckLimits,
-};
+use noble_verify_core::{BaseEnvCheckpoint, ByteListLayout, DeltaCodeBinding, KernelCheckLimits};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -70,6 +69,10 @@ use crate::bao_stream_verify::{encode_bao_stream, BaoEncodedStream};
 use crate::superopt_market::{
     SuperoptCandidateSubmission, SuperoptMarketStore, SuperoptSubmissionReceipt,
 };
+
+/// `foundry-run` has no code-bound proofs for the canonical standard kernels: the foundry admits
+/// only theorems about a candidate's exact bytes (audit C1/C2), and none exist for them yet.
+pub const E_FOUNDRY_NO_CODE_BOUND_PROOFS: &str = "E_FOUNDRY_NO_CODE_BOUND_PROOFS";
 
 /// Hard upper bound on queued untrusted candidates per foundry cycle (zero unbounded growth).
 pub const MAX_FOUNDRY_QUEUE_CANDIDATES: usize = 128;
@@ -412,6 +415,7 @@ pub struct FrozenFoundrySpec {
     target_isa: TargetIsa,
     objective: SelectionObjective,
     expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
     frozen_spec_digest: [u8; 32],
     _sealed: (),
 }
@@ -431,6 +435,8 @@ pub struct FrozenFoundrySpecParams {
     pub target_isa: TargetIsa,
     pub objective: SelectionObjective,
     pub expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    /// Consumer code binding per `expected_statements` key (audit C1/C2).
+    pub symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
 }
 
 fn parse_nonzero_hex32(raw: &str, label: &str) -> Result<[u8; 32], FoundryDaemonError> {
@@ -583,6 +589,7 @@ impl FrozenFoundrySpec {
             target_isa,
             objective,
             expected_statements,
+            symbol_bindings,
         } = params;
 
         if mutation_kill_rate_bps != REQUIRED_FOUNDRY_MUTATION_KILL_RATE_BPS {
@@ -625,6 +632,12 @@ impl FrozenFoundrySpec {
                 "consumer-owned expected_statements map must be non-empty",
             ));
         }
+        if expected_statements.keys().ne(symbol_bindings.keys()) {
+            return Err(FoundryDaemonError::new(
+                FoundryDaemonErrorKind::SpecInvalid,
+                "consumer symbol_bindings must cover exactly the expected_statements keys",
+            ));
+        }
 
         let mut h = blake3::Hasher::new();
         h.update(DOMAIN_FOUNDRY_FROZEN_SPEC.as_bytes());
@@ -644,6 +657,24 @@ impl FrozenFoundrySpec {
         h.update(&max_stack_bytes.to_le_bytes());
         h.update(&[target_isa.wire_byte()]);
         h.update(objective.as_str().as_bytes());
+        for ((isa, symbol), binding) in &symbol_bindings {
+            let DeltaCodeBinding {
+                code_def,
+                code_layout,
+                meaning_closure_blake3,
+            } = binding;
+            h.update(&[0u8]);
+            h.update(isa.as_bytes());
+            h.update(&[0u8]);
+            h.update(symbol.as_bytes());
+            h.update(&[0u8]);
+            h.update(code_def.as_bytes());
+            h.update(&[match code_layout {
+                ByteListLayout::FlatU8 => 0u8,
+                ByteListLayout::ChunkedListU8 => 1u8,
+            }]);
+            h.update(meaning_closure_blake3);
+        }
         let frozen_spec_digest = *h.finalize().as_bytes();
 
         Ok(Self {
@@ -660,6 +691,7 @@ impl FrozenFoundrySpec {
             target_isa,
             objective,
             expected_statements,
+            symbol_bindings,
             frozen_spec_digest,
             _sealed: (),
         })
@@ -675,6 +707,7 @@ impl FrozenFoundrySpec {
         target_isa: TargetIsa,
         objective: SelectionObjective,
         expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
     ) -> Result<Self, FoundryDaemonError> {
         let raw = read_regular_text_bounded(dossier_path, MAX_FOUNDRY_DOSSIER_BYTES)?;
         let root: Value = serde_json::from_str(&raw).map_err(|e| {
@@ -939,6 +972,7 @@ impl FrozenFoundrySpec {
             target_isa,
             objective,
             expected_statements,
+            symbol_bindings,
         })
     }
 
@@ -992,6 +1026,10 @@ impl FrozenFoundrySpec {
 
     pub fn expected_statements(&self) -> &BTreeMap<(String, String), OptionBNoStdExprAst> {
         &self.expected_statements
+    }
+
+    pub fn symbol_bindings(&self) -> &BTreeMap<(String, String), DeltaCodeBinding> {
+        &self.symbol_bindings
     }
 
     pub const fn frozen_spec_digest(&self) -> &[u8; 32] {
@@ -1734,8 +1772,8 @@ pub struct FoundryCandidatePacket<'a> {
     pub expected_bao_root: [u8; 32],
     pub stream: &'a BaoEncodedStream,
     pub v3_auth: NpkgV3Auth<'a>,
-    /// Set `true` to enforce consumer-owned `expected_statements`; `false` tests the fail-closed
-    /// unbound-statement negative control (`E_NPKG_V3_UNBOUND_STATEMENT`).
+    /// Set `true` to enforce consumer-owned `expected_statements` and code bindings; `false`
+    /// tests the fail-closed unbound-statement negative control (`E_NPKG_V3_UNBOUND_STATEMENT`).
     pub bind_consumer_statements: bool,
     pub market_auth: CandidateAuthProof<'a>,
 }
@@ -1897,7 +1935,7 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
     /// Evaluate a single untrusted `.npkg` v3 candidate through:
     /// 1. LMS/HSS signature replay defense (`E_FOUNDRY_SIGNATURE_REPLAY`),
     /// 2. 4 KiB `BaoStreamVerifier` (packet-#1 tamper rejection),
-    /// 3. Unconditional consumer-statement-bound `#![no_std]` `NoStdLeanKernel` CIC replay,
+    /// 3. Unconditional consumer-statement- and code-bound `#![no_std]` `NoStdLeanKernel` CIC replay,
     /// 4. `SpecMarketIndex` Pareto tournament + non-widening subtype check + dev-key firewall,
     /// 5. Live [`FoundrySpecHandle`] W^X hot-swap via [`RevocableExecMemoryPort`],
     /// 6. BLAKE3 hash-chained audit logging.
@@ -1949,6 +1987,11 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
         }
 
         let replay_policy = NpkgV3ReplayPolicy {
+            symbol_bindings: if bind_consumer_statements {
+                Some(self.spec.symbol_bindings())
+            } else {
+                None
+            },
             base_checkpoint: checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: if bind_consumer_statements {
@@ -2375,72 +2418,61 @@ impl FoundryH5Signer {
     }
 }
 
-struct LiveProofFixture {
-    checkpoint: BaseEnvCheckpoint,
-    nld1: Vec<u8>,
-    expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+/// One candidate implementation and its code-bound `NLD1` proof for [`FoundryProofKit`].
+#[derive(Clone, Copy, Debug)]
+pub struct FoundryCandidateProof<'a> {
+    /// The symbol's exact machine code (x86-64).
+    pub code: &'a [u8],
+    /// `NLD1` delta proving the consumer statement about exactly `code`.
+    pub nld1: &'a [u8],
 }
 
-fn build_live_proof_fixture(symbol_name: &str) -> Result<LiveProofFixture, FoundryDaemonError> {
-    let base_ndjson = concat!(
-        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleFoundryBase\"}}\n",
-        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-        "{\"ie\":0,\"sort\":0}\n",
-        "{\"ie\":1,\"bvar\":0}\n",
-        "{\"ie\":2,\"bvar\":1}\n",
-        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-    );
-    let checkpoint = checkpoint_base_env(
-        base_ndjson.as_bytes(),
-        BaseCheckpointRoots::AllDeclsInDag,
-        1024 * 1024,
-        &KernelCheckLimits::default_nostd(),
-    )
-    .map_err(|e| {
-        FoundryDaemonError::new(
-            FoundryDaemonErrorKind::SpecInvalid,
-            format!("checkpoint_base_env failed: {e}"),
-        )
-    })?;
-    let base_decls: BTreeSet<String> = ["NobleFoundryBase".to_string()].into_iter().collect();
-    let full = format!(
-        "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"FoundryRefinementThm\"}}}}\n\
-         {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-         {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-    );
-    let nld1 = encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
-        .map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::SpecInvalid,
-                format!("encode_delta_from_text_export failed: {e}"),
-            )
-        })?;
-    let expected_stmt_ast = OptionBNoStdExprAst::ForallE {
-        ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-        body: Box::new(OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-            body: Box::new(OptionBNoStdExprAst::BVar(1)),
-        }),
-    };
-    let mut expected_statements = BTreeMap::new();
-    expected_statements.insert(
-        (
+/// Code-bound proof material for [`run_live_autonomous_foundry_cycle`].
+///
+/// The foundry admits a candidate only when its theorem is about the candidate's exact bytes
+/// under the consumer's pinned definitions (audit C1/C2), so a run needs real proofs: the base
+/// checkpoint, the theorem name every candidate proves, the consumer statement and code binding
+/// for the foundry symbol, and candidates ordered from the baseline (longest) to the most
+/// optimized (shortest). A run of `rounds` rounds needs `rounds + 1` candidates.
+pub struct FoundryProofKit<'a> {
+    pub checkpoint: &'a BaseEnvCheckpoint,
+    pub limits: KernelCheckLimits,
+    pub target_root: &'a str,
+    pub statement: OptionBNoStdExprAst,
+    pub binding: DeltaCodeBinding,
+    pub candidates: Vec<FoundryCandidateProof<'a>>,
+}
+
+impl FoundryProofKit<'_> {
+    fn policy_maps(
+        &self,
+        symbol_name: &str,
+    ) -> (
+        BTreeMap<(String, String), OptionBNoStdExprAst>,
+        BTreeMap<(String, String), DeltaCodeBinding>,
+    ) {
+        let key = (
             NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
             symbol_name.to_string(),
-        ),
-        expected_stmt_ast,
-    );
-    Ok(LiveProofFixture {
-        checkpoint,
-        nld1,
-        expected_statements,
-    })
+        );
+        let mut statements = BTreeMap::new();
+        statements.insert(key.clone(), self.statement.clone());
+        let mut bindings = BTreeMap::new();
+        bindings.insert(key, self.binding.clone());
+        (statements, bindings)
+    }
+
+    fn candidate(&self, idx: usize) -> Result<FoundryCandidateProof<'_>, FoundryDaemonError> {
+        self.candidates.get(idx).copied().ok_or_else(|| {
+            FoundryDaemonError::new(
+                FoundryDaemonErrorKind::SpecInvalid,
+                format!(
+                    "proof kit holds {} candidate proofs; candidate #{idx} is required",
+                    self.candidates.len()
+                ),
+            )
+        })
+    }
 }
 
 fn build_demo_callee_contract(
@@ -2468,13 +2500,14 @@ fn build_demo_callee_contract(
 }
 
 fn build_npkg_v3_and_stream(
-    fx: &LiveProofFixture,
+    kit: &FoundryProofKit<'_>,
     spec: &FrozenFoundrySpec,
     symbol_name: &str,
-    exec_text: &[u8],
+    candidate: FoundryCandidateProof<'_>,
     stack_bound: u32,
     payload_tag: u8,
 ) -> Result<(Vec<u8>, BaoEncodedStream, VerifiedReplayEvidence), FoundryDaemonError> {
+    let exec_text = candidate.code;
     // > 8 KiB payload so 4 KiB Bao tree spans >= 3 chunks
     let mut payload = vec![payload_tag; 9216];
     let exec_hash = *blake3::hash(exec_text).as_bytes();
@@ -2486,8 +2519,8 @@ fn build_npkg_v3_and_stream(
         stack_bound_bytes: stack_bound,
         isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
         spec_id: *spec.spec_id().as_bytes(),
-        target_root: "FoundryRefinementThm",
-        nld1_bytes: &fx.nld1,
+        target_root: kit.target_root,
+        nld1_bytes: candidate.nld1,
     }];
     let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
         layout: NpkgFatLayoutMode::SingleIsa,
@@ -2515,10 +2548,11 @@ fn build_npkg_v3_and_stream(
         )
     })?;
     let policy = NpkgV3ReplayPolicy {
-        base_checkpoint: &fx.checkpoint,
+        symbol_bindings: Some(spec.symbol_bindings()),
+        base_checkpoint: kit.checkpoint,
         expected_symbol_spec_ids: None,
         expected_statements: Some(spec.expected_statements()),
-        limits: KernelCheckLimits::default_nostd(),
+        limits: kit.limits,
     };
     let view = verify_npkg_v3_and_replay_nld1(
         &npkg,
@@ -2537,6 +2571,51 @@ fn build_npkg_v3_and_stream(
     })?;
     let evidence = VerifiedReplayEvidence::from_npkg_v3_view(&view);
     Ok((npkg, stream, evidence))
+}
+
+/// Build a `.npkg` v3 whose symbol is `code` but whose proof is `nld1` (about other bytes), for
+/// the swapped-code negative control.
+fn build_swapped_npkg_v3(
+    kit: &FoundryProofKit<'_>,
+    spec: &FrozenFoundrySpec,
+    symbol_name: &str,
+    code: &[u8],
+    nld1: &[u8],
+    stack_bound: u32,
+) -> Result<Vec<u8>, FoundryDaemonError> {
+    let mut payload = vec![0x77u8; 9216];
+    payload[0..32].copy_from_slice(blake3::hash(code).as_bytes());
+    let syms = [NpkgV3BuildSymbol {
+        name: symbol_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(code.len()).map_err(|_| {
+            FoundryDaemonError::new(FoundryDaemonErrorKind::SpecInvalid, "symbol too large")
+        })?,
+        stack_bound_bytes: stack_bound,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: *spec.spec_id().as_bytes(),
+        target_root: kit.target_root,
+        nld1_bytes: nld1,
+    }];
+    build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec.spec_id().as_bytes(),
+        contract_id: *spec.contract_id(),
+        abi_id: *spec.abi_id(),
+        metadata_bytes: b"{}",
+        exec_text_bytes: code,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .map_err(|e| {
+        FoundryDaemonError::new(
+            FoundryDaemonErrorKind::SpecInvalid,
+            format!("build_npkg_v3_bytes failed: {e}"),
+        )
+    })
 }
 
 /// Canonical standard dossier filename lookup for the `foundry-run` CLI.
@@ -2576,22 +2655,37 @@ pub const ALL_CANONICAL_STANDARD_IDS: &[&str] = &[
 /// a real frozen standard dossier on disk (`tools/noble-spec-dossier/standards/*.standard.json`),
 /// exercising:
 /// - Baseline admission (`logical_generation = 1`, `active_rx_region_count = 1`),
-/// - 6 fail-closed adversarial attacks (chunk-#0 1-bit Bao tamper rejected on packet #1,
+/// - 7 fail-closed adversarial attacks (chunk-#0 1-bit Bao tamper rejected on packet #1,
 ///   `DEV_CI_LMS_PUBKEY_BLAKE3` rejected, unbound statement rejected, stack-widening rejected,
-///   regressing non-improving candidate rejected, exact LMS signature replay rejected),
+///   regressing non-improving candidate rejected, exact LMS signature replay rejected, and a
+///   signed candidate whose bytes differ from the proved bytes rejected),
 /// - `rounds` progressive Pareto-dominating superoptimized W^X hot-swaps (`1 -> 2 -> ...`),
 /// - Atomic rollback verification (`active_rx_region_count == 1`, strictly monotonic generation),
 /// - Full BLAKE3 hash-chain verification of the emitted [`FoundryCycleAuditLog`].
+///
+/// Every candidate comes from `kit` (see [`FoundryProofKit`]): the foundry admits only theorems
+/// about a candidate's exact bytes under the consumer's pinned definitions.
 pub fn run_live_autonomous_foundry_cycle(
     repo_root: &Path,
     standard_id: &str,
     rounds: usize,
     git_commit: impl Into<String>,
+    kit: &FoundryProofKit<'_>,
 ) -> Result<FoundryCycleAuditLog, FoundryDaemonError> {
     if rounds == 0 || rounds > MAX_FOUNDRY_ROUNDS {
         return Err(FoundryDaemonError::new(
             FoundryDaemonErrorKind::RoundCapExceeded,
             format!("rounds ({rounds}) must be in 1..={MAX_FOUNDRY_ROUNDS}"),
+        ));
+    }
+    if rounds >= kit.candidates.len() {
+        return Err(FoundryDaemonError::new(
+            FoundryDaemonErrorKind::RoundCapExceeded,
+            format!(
+                "proof kit holds {} candidate proofs; {rounds} rounds need {}",
+                kit.candidates.len(),
+                rounds + 1
+            ),
         ));
     }
     let filename = standard_dossier_filename(standard_id).ok_or_else(|| {
@@ -2602,13 +2696,14 @@ pub fn run_live_autonomous_foundry_cycle(
     })?;
     let dossier_path = repo_root.join(FOUNDRY_STANDARDS_DIR_REL).join(filename);
     let symbol_name = format!("noble_{standard_id}_kernel");
-    let fx = build_live_proof_fixture(&symbol_name)?;
+    let (statements, bindings) = kit.policy_maps(&symbol_name);
     let spec = FrozenFoundrySpec::load_from_standard_dossier_file(
         &dossier_path,
         repo_root,
         TargetIsa::X86_64,
         SelectionObjective::ParetoDominates,
-        fx.expected_statements.clone(),
+        statements,
+        bindings,
     )?;
 
     let prod_signer = FoundryH5Signer::production_ephemeral_key();
@@ -2618,7 +2713,7 @@ pub fn run_live_autonomous_foundry_cycle(
 
     let mem = RevocableInMemoryExecPort::new(DEFAULT_FOUNDRY_WX_MEMORY_CAP);
     let mut daemon = FoundryDaemon::new(spec.clone(), mem, git_commit);
-    let limits = KernelCheckLimits::default_nostd();
+    let limits = kit.limits;
     let v3_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: Some(*spec.spec_id().as_bytes()),
         expected_exec_text_blake3: None,
@@ -2632,9 +2727,8 @@ pub fn run_live_autonomous_foundry_cycle(
         consumer_measured_latency_ns: 1_000,
         peak_stack_bytes: base_stack,
     };
-    let base_code = vec![0x90u8; 192];
     let (_base_npkg, base_stream, base_ev) =
-        build_npkg_v3_and_stream(&fx, &spec, &symbol_name, &base_code, base_stack, 0x11)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(0)?, base_stack, 0x11)?;
     let base_contract = build_demo_callee_contract(u64::from(base_stack), base_fuel)?;
     let base_msg = canonical_candidate_signing_message(
         &base_ev,
@@ -2652,7 +2746,7 @@ pub fn run_live_autonomous_foundry_cycle(
     let base_sig = prod_signer.sign(0, [0x01u8; 32], &base_msg)?;
 
     let res_base = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2690,7 +2784,7 @@ pub fn run_live_autonomous_foundry_cycle(
     tampered_stream.packets[0].data[0] ^= 0x01;
     let sig_atk1 = prod_signer.sign(1, [0x02u8; 32], &base_msg)?;
     let atk1 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2727,9 +2821,8 @@ pub fn run_live_autonomous_foundry_cycle(
         consumer_measured_latency_ns: 600,
         peak_stack_bytes: base_stack,
     };
-    let dev_code = vec![0x90u8; 160];
     let (_dev_npkg, dev_stream, dev_ev) =
-        build_npkg_v3_and_stream(&fx, &spec, &symbol_name, &dev_code, base_stack, 0x22)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(1)?, base_stack, 0x22)?;
     let dev_contract = build_demo_callee_contract(u64::from(base_stack), 8_000)?;
     let dev_msg = canonical_candidate_signing_message(
         &dev_ev,
@@ -2741,7 +2834,7 @@ pub fn run_live_autonomous_foundry_cycle(
     .map_err(|e| FoundryDaemonError::new(FoundryDaemonErrorKind::SpecInvalid, e.to_string()))?;
     let dev_sig = dev_signer.sign(0, [0x03u8; 32], &dev_msg)?;
     let atk2 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2775,7 +2868,7 @@ pub fn run_live_autonomous_foundry_cycle(
 
     // Attack 3: Unbound statement replay (`bind_consumer_statements: false`) -> rejected!
     let atk3 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2813,9 +2906,8 @@ pub fn run_live_autonomous_foundry_cycle(
         consumer_measured_latency_ns: 400,
         peak_stack_bytes: wide_stack,
     };
-    let wide_code = vec![0x90u8; 144];
     let (_w_npkg, wide_stream, wide_ev) =
-        build_npkg_v3_and_stream(&fx, &spec, &symbol_name, &wide_code, wide_stack, 0x33)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(1)?, wide_stack, 0x33)?;
     let wide_contract = build_demo_callee_contract(u64::from(wide_stack), 7_000)?;
     let wide_msg = canonical_candidate_signing_message(
         &wide_ev,
@@ -2827,7 +2919,7 @@ pub fn run_live_autonomous_foundry_cycle(
     .map_err(|e| FoundryDaemonError::new(FoundryDaemonErrorKind::SpecInvalid, e.to_string()))?;
     let wide_sig = prod_signer.sign(2, [0x04u8; 32], &wide_msg)?;
     let atk4 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2864,9 +2956,8 @@ pub fn run_live_autonomous_foundry_cycle(
         consumer_measured_latency_ns: 1_500,
         peak_stack_bytes: base_stack,
     };
-    let slow_code = vec![0x90u8; 192];
     let (_s_npkg, slow_stream, slow_ev) =
-        build_npkg_v3_and_stream(&fx, &spec, &symbol_name, &slow_code, base_stack, 0x44)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(0)?, base_stack, 0x44)?;
     let slow_contract = build_demo_callee_contract(u64::from(base_stack), base_fuel)?;
     let slow_msg = canonical_candidate_signing_message(
         &slow_ev,
@@ -2878,7 +2969,7 @@ pub fn run_live_autonomous_foundry_cycle(
     .map_err(|e| FoundryDaemonError::new(FoundryDaemonErrorKind::SpecInvalid, e.to_string()))?;
     let slow_sig = prod_signer.sign(3, [0x05u8; 32], &slow_msg)?;
     let atk5 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2912,7 +3003,7 @@ pub fn run_live_autonomous_foundry_cycle(
 
     // Attack 6: Exact LMS signature replay (re-submitting `base_sig`) -> rejected!
     let atk6 = daemon.evaluate_candidate(
-        &fx.checkpoint,
+        kit.checkpoint,
         &limits,
         FoundryCandidatePacket {
             round: 1,
@@ -2944,6 +3035,53 @@ pub fn run_live_autonomous_foundry_cycle(
         }
     }
 
+    // Attack 7: signed candidate whose bytes differ from the bytes its proof is about -> rejected!
+    let honest = kit.candidate(1)?;
+    let mut swapped_code = honest.code.to_vec();
+    if let Some(first) = swapped_code.first_mut() {
+        *first ^= 0x01;
+    }
+    let swapped_npkg = build_swapped_npkg_v3(kit, &spec, &symbol_name, &swapped_code, honest.nld1, base_stack)?;
+    let swapped_stream = encode_bao_stream(&swapped_npkg).map_err(|e| {
+        FoundryDaemonError::new(
+            FoundryDaemonErrorKind::SpecInvalid,
+            format!("encode_bao_stream failed: {e}"),
+        )
+    })?;
+    let swapped_sig = prod_signer.sign(4, [0x06u8; 32], &base_msg)?;
+    let atk7 = daemon.evaluate_candidate(
+        kit.checkpoint,
+        &limits,
+        FoundryCandidatePacket {
+            round: 1,
+            candidate_label: "attack_swapped_code_bytes".to_string(),
+            consumer_perf: dev_perf,
+            fuel_bound: 8_000,
+            callee_contract: build_demo_callee_contract(u64::from(base_stack), 8_000)?,
+            expected_bao_root: swapped_stream.root_hash,
+            stream: &swapped_stream,
+            v3_auth: v3_auth.clone(),
+            bind_consumer_statements: true,
+            market_auth: CandidateAuthProof::PinnedLmsSignature {
+                pubkey: &prod_pk,
+                signature: &swapped_sig,
+            },
+        },
+    )?;
+    match atk7 {
+        FoundryEvalResult::Rejected {
+            ref code,
+            packets_processed: _,
+            reason: _,
+        } if code == E_NPKG_V3_CODE_BINDING_MISMATCH => {}
+        other => {
+            return Err(FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                format!("attack #7 (swapped code bytes) did not fail closed: {other:?}"),
+            ));
+        }
+    }
+
     // --- Progressive Pareto-dominating superoptimization rounds (live W^X hot-swaps) ---
     for r in 1..=rounds {
         let leaf_q = (4 + r) as u32;
@@ -2953,17 +3091,16 @@ pub fn run_live_autonomous_foundry_cycle(
         let lat_ns = 900u64.saturating_sub((r as u64) * 20).max(100);
         let stack_b = base_stack.saturating_sub((r as u32) * 4).max(64);
         let fuel_b = base_fuel.saturating_sub((r as u64) * 200).max(500);
-        let code_len = 180usize.saturating_sub(r * 4).max(32);
-        let opt_code = vec![0xC3u8; code_len];
+        let opt_candidate = kit.candidate(r)?;
         let opt_perf = ConsumerMeasuredPerf {
             consumer_measured_latency_ns: lat_ns,
             peak_stack_bytes: stack_b,
         };
         let (_opt_npkg, opt_stream, opt_ev) = build_npkg_v3_and_stream(
-            &fx,
+            kit,
             &spec,
             &symbol_name,
-            &opt_code,
+            opt_candidate,
             stack_b,
             0x60u8.wrapping_add(r as u8),
         )?;
@@ -2979,7 +3116,7 @@ pub fn run_live_autonomous_foundry_cycle(
         let opt_sig = prod_signer.sign(leaf_q, [0x40u8.wrapping_add(r as u8); 32], &opt_msg)?;
 
         let promoted = daemon.evaluate_candidate(
-            &fx.checkpoint,
+            kit.checkpoint,
             &limits,
             FoundryCandidatePacket {
                 round: r as u32,
@@ -3049,6 +3186,30 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT};
+
+    /// Real Lean 4.35 code-bound proofs (toy "returns 0" semantics from
+    /// `noble-code-bind-fixture`), longest candidate first.
+    fn fixture_kit() -> FoundryProofKit<'static> {
+        let code = CodeBindFixture::get();
+        let mut proofs: Vec<_> = code.proofs.iter().collect();
+        proofs.sort_by_key(|p| std::cmp::Reverse(p.x86_code.len()));
+        FoundryProofKit {
+            checkpoint: &code.checkpoint,
+            limits: code.limits,
+            target_root: X86_ROOT,
+            statement: CodeBindFixture::x86_statement(),
+            binding: code.x86_binding(),
+            candidates: proofs
+                .into_iter()
+                .map(|p| FoundryCandidateProof {
+                    code: &p.x86_code,
+                    nld1: &p.nld1,
+                })
+                .collect(),
+        }
+    }
+
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -3058,9 +3219,10 @@ mod tests {
     }
 
     #[test]
-    fn live_autonomous_foundry_closed_loop_blake3_multi_round_and_6_attacks() {
+    fn live_autonomous_foundry_closed_loop_blake3_multi_round_and_7_attacks() {
         let root = repo_root();
-        let audit = run_live_autonomous_foundry_cycle(&root, "blake3", 3, "test-commit")
+        let kit = fixture_kit();
+        let audit = run_live_autonomous_foundry_cycle(&root, "blake3", 3, "test-commit", &kit)
             .expect("live autonomous foundry cycle for blake3 must pass");
 
         assert_eq!(audit.schema, FOUNDRY_AUDIT_LOG_SCHEMA);
@@ -3068,11 +3230,11 @@ mod tests {
         assert_eq!(audit.mutation_kill_rate_bps, 10_000);
         assert_eq!(audit.admitted_count, 4); // 1 baseline + 3 Pareto superopt rounds
         assert_eq!(audit.swapped_count, 3);
-        assert_eq!(audit.rejected_count, 6); // all 6 attacks rejected fail-closed
+        assert_eq!(audit.rejected_count, 7); // all 7 attacks rejected fail-closed
         assert_eq!(audit.active_logical_generation, 4); // 1 -> 2 -> 3 -> 4
         assert_eq!(audit.active_rx_region_count, 1);
         assert_eq!(audit.revoked_rx_region_count, 3);
-        assert_eq!(audit.entries.len(), 10);
+        assert_eq!(audit.entries.len(), 11);
         audit.verify_hash_chain().expect("hash chain valid");
 
         // Verify JSON serialization contains ZERO synthetic `independent_kernel_verified`
@@ -3096,14 +3258,15 @@ mod tests {
     fn live_autonomous_foundry_all_11_canonical_rfc_fips_sp800_standards() {
         let root = repo_root();
         assert_eq!(ALL_CANONICAL_STANDARD_IDS.len(), 11);
+        let kit = fixture_kit();
         for &std_id in ALL_CANONICAL_STANDARD_IDS {
-            let audit = run_live_autonomous_foundry_cycle(&root, std_id, 1, "test-all-11")
+            let audit = run_live_autonomous_foundry_cycle(&root, std_id, 1, "test-all-11", &kit)
                 .unwrap_or_else(|e| panic!("foundry cycle failed for `{std_id}`: {e}"));
             assert_eq!(audit.standard_id, std_id);
             assert_eq!(audit.mutation_kill_rate_bps, 10_000);
             assert_eq!(audit.admitted_count, 2);
             assert_eq!(audit.swapped_count, 1);
-            assert_eq!(audit.rejected_count, 6);
+            assert_eq!(audit.rejected_count, 7);
             assert_eq!(audit.active_logical_generation, 2);
             assert_eq!(audit.active_rx_region_count, 1);
             assert_eq!(audit.revoked_rx_region_count, 1);
@@ -3118,13 +3281,15 @@ mod tests {
             .join(FOUNDRY_STANDARDS_DIR_REL)
             .join(standard_dossier_filename("rfc8439_chacha20_poly1305").expect("filename"));
         let symbol_name = "noble_chacha20_kernel";
-        let fx = build_live_proof_fixture(symbol_name).expect("fixture");
+        let kit = fixture_kit();
+        let (statements, bindings) = kit.policy_maps(symbol_name);
         let spec = FrozenFoundrySpec::load_from_standard_dossier_file(
             &dossier_path,
             &root,
             TargetIsa::X86_64,
             SelectionObjective::ParetoDominates,
-            fx.expected_statements.clone(),
+            statements,
+            bindings,
         )
         .expect("load spec");
 
@@ -3132,7 +3297,7 @@ mod tests {
         let prod_pk = prod_signer.public_key().expect("pk");
         let mem = RevocableInMemoryExecPort::new(DEFAULT_FOUNDRY_WX_MEMORY_CAP);
         let mut daemon = FoundryDaemon::new(spec.clone(), mem, "rollback-test");
-        let limits = KernelCheckLimits::default_nostd();
+        let limits = kit.limits;
         let v3_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some(*spec.spec_id().as_bytes()),
             expected_exec_text_blake3: None,
@@ -3144,14 +3309,14 @@ mod tests {
             consumer_measured_latency_ns: 1_000,
             peak_stack_bytes: 256,
         };
-        let c1 = vec![0x90u8; 160];
-        let (_, s1, ev1) = build_npkg_v3_and_stream(&fx, &spec, symbol_name, &c1, 256, 0x01).unwrap();
+        let c1 = kit.candidate(0).unwrap();
+        let (_, s1, ev1) = build_npkg_v3_and_stream(&kit, &spec, symbol_name, c1, 256, 0x01).unwrap();
         let ctr1 = build_demo_callee_contract(256, 8_000).unwrap();
         let m1 = canonical_candidate_signing_message(&ev1, TargetIsa::X86_64, p1, 8_000, &ctr1).unwrap();
         let sig1 = prod_signer.sign(0, [0x11u8; 32], &m1).unwrap();
         let r1 = daemon
             .evaluate_candidate(
-                &fx.checkpoint,
+                kit.checkpoint,
                 &limits,
                 FoundryCandidatePacket {
                     round: 1,
@@ -3185,14 +3350,14 @@ mod tests {
             consumer_measured_latency_ns: 500,
             peak_stack_bytes: 192,
         };
-        let c2 = vec![0xC3u8; 128];
-        let (_, s2, ev2) = build_npkg_v3_and_stream(&fx, &spec, symbol_name, &c2, 192, 0x02).unwrap();
+        let c2 = kit.candidate(1).unwrap();
+        let (_, s2, ev2) = build_npkg_v3_and_stream(&kit, &spec, symbol_name, c2, 192, 0x02).unwrap();
         let ctr2 = build_demo_callee_contract(192, 6_000).unwrap();
         let m2 = canonical_candidate_signing_message(&ev2, TargetIsa::X86_64, p2, 6_000, &ctr2).unwrap();
         let sig2 = prod_signer.sign(1, [0x22u8; 32], &m2).unwrap();
         let r2 = daemon
             .evaluate_candidate(
-                &fx.checkpoint,
+                kit.checkpoint,
                 &limits,
                 FoundryCandidatePacket {
                     round: 2,
@@ -3236,15 +3401,41 @@ mod tests {
     #[test]
     fn rejects_invalid_rounds_and_unmutated_kill_rate_less_than_100_percent() {
         let root = repo_root();
-        let err0 = run_live_autonomous_foundry_cycle(&root, "blake3", 0, "t")
+        let kit = fixture_kit();
+        let err0 = run_live_autonomous_foundry_cycle(&root, "blake3", 0, "t", &kit)
             .expect_err("0 rounds must fail");
         assert_eq!(err0.kind, FoundryDaemonErrorKind::RoundCapExceeded);
 
-        let err_big = run_live_autonomous_foundry_cycle(&root, "blake3", MAX_FOUNDRY_ROUNDS + 1, "t")
-            .expect_err("rounds > cap must fail");
+        let err_big =
+            run_live_autonomous_foundry_cycle(&root, "blake3", MAX_FOUNDRY_ROUNDS + 1, "t", &kit)
+                .expect_err("rounds > cap must fail");
         assert_eq!(err_big.kind, FoundryDaemonErrorKind::RoundCapExceeded);
 
-        let fx = build_live_proof_fixture("test_sym").expect("fx");
+        let err_kit = run_live_autonomous_foundry_cycle(&root, "blake3", kit.candidates.len(), "t", &kit)
+            .expect_err("rounds beyond the kit's candidates must fail");
+        assert_eq!(err_kit.kind, FoundryDaemonErrorKind::RoundCapExceeded);
+
+        let (statements, bindings) = kit.policy_maps("test_sym");
+        let mismatched: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+        let err_bind = FrozenFoundrySpec::from_verified_parts(FrozenFoundrySpecParams {
+            spec_id: FrozenSpecId::from_bytes([0x11u8; 32]),
+            contract_id: [0x22u8; 32],
+            abi_id: [0x33u8; 32],
+            standard_id: "blake3".to_string(),
+            lean_module: FOUNDRY_STANDARDS_LIB_REL.to_string(),
+            lean_theorem_name: "NobleStandardsSpecLib.std_blake3_correspondence".to_string(),
+            standard_spec_theorem_blake3: [0x44u8; 32],
+            standards_lib_blake3: [0x55u8; 32],
+            mutation_kill_rate_bps: 10_000,
+            max_stack_bytes: 512,
+            target_isa: TargetIsa::X86_64,
+            objective: SelectionObjective::ParetoDominates,
+            expected_statements: statements.clone(),
+            symbol_bindings: mismatched,
+        })
+        .expect_err("statements without code bindings must fail closed");
+        assert_eq!(err_bind.kind, FoundryDaemonErrorKind::SpecInvalid);
+
         let err_mut = FrozenFoundrySpec::from_verified_parts(FrozenFoundrySpecParams {
             spec_id: FrozenSpecId::from_bytes([0x11u8; 32]),
             contract_id: [0x22u8; 32],
@@ -3258,7 +3449,8 @@ mod tests {
             max_stack_bytes: 512,
             target_isa: TargetIsa::X86_64,
             objective: SelectionObjective::ParetoDominates,
-            expected_statements: fx.expected_statements,
+            expected_statements: statements,
+            symbol_bindings: bindings,
         })
         .expect_err("mutation_kill_rate_bps < 10_000 must fail closed");
         assert_eq!(err_mut.kind, FoundryDaemonErrorKind::MutantSurvived);

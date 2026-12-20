@@ -132,15 +132,14 @@ pub fn run_sqlite_ca_bench_suite(
     let cold_replay_open_ms = (t_open.elapsed().as_nanos().max(1) as f64) / 1e6;
 
     let prov = index.provenance().clone();
-    if !prov.admitted()
-        || !prov.spec_verified()
-        || !prov.statement_bound()
+    // Statement-bound live replay is required; `admitted`/`spec_verified` are reported as-is
+    // (`false`: the SQLite theorems are not bound to the symbols' bytes, audit C1/C2).
+    if !prov.statement_bound()
         || !prov.live_replayed()
         || prov.vdbe_root_symbol() != SYM_SQL_VDBE_ROOT_EXEC
     {
         return Err(BenchSuiteError::Parity(
-            "DogfoodSqliteArtifactIndex provenance missing required live CIC admission flags"
-                .to_string(),
+            "DogfoodSqliteArtifactIndex provenance missing statement-bound live replay".to_string(),
         ));
     }
 

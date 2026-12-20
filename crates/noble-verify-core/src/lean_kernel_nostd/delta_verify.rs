@@ -33,18 +33,25 @@ use crate::binary_delta_export::{
     E_DELTA_UNPINNED_NESTED_INDUCTIVE,
 };
 use crate::option_b_dag::{
-    BinderInfo, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
+    BinderInfo, ByteListLayout, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
     ExportRecRule, OptionBNoStdExprAst, E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH,
     NOSTD_PERMITTED_AXIOMS,
 };
 
+use super::code_binding::{
+    derive_meaning_closure, target_axiom_closure, verify_code_binding, DeltaCodeBinding,
+    E_DELTA_CODE_BINDING_MISMATCH,
+};
 use super::{
     validate_limits, BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaEnvOverlay,
     DeltaVerifyPolicy, KernelCheckLimits, KernelChecker, KernelEnvSource, KernelEvalMode,
     NoOpUnfoldObserver, NoStdKernelError, UnfoldObserver, VisitState, DELTA_ID_BIT, DELTA_NAME_BIT,
     E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED,
-    E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_CTOR, E_KERNEL_INVALID_IND, E_KERNEL_INVALID_REC,
-    E_KERNEL_UNKNOWN_CONST,
+    E_KERNEL_DEPTH_EXCEEDED, E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_ILLEGAL_PROP_ELIM,
+    E_KERNEL_INVALID_CTOR, E_KERNEL_INVALID_IND, E_KERNEL_INVALID_NAT_LIT, E_KERNEL_INVALID_PROJ,
+    E_KERNEL_INVALID_QUOT, E_KERNEL_INVALID_REC, E_KERNEL_NOT_A_FUNCTION, E_KERNEL_NOT_A_TYPE,
+    E_KERNEL_THEOREM_NOT_PROP, E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNBOUND_BVAR,
+    E_KERNEL_UNBOUND_LEVEL_PARAM, E_KERNEL_UNIVERSE_ARITY_MISMATCH, E_KERNEL_UNKNOWN_CONST,
 };
 
 pub(super) fn decode_binder_info_byte(b: u8) -> BinderInfo {
@@ -1188,6 +1195,108 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
     eval_mode: KernelEvalMode,
     observer: &mut O,
 ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+    verify_delta_inner(
+        base_checkpoint,
+        delta_bytes,
+        policy,
+        eval_mode,
+        observer,
+        TargetBindingRequest::None,
+    )
+}
+
+/// Replay an `NLD1` delta AND bind its target theorem to the symbol's exact code bytes and the
+/// consumer's pinned meaning closure ([`DeltaCodeBinding`], audit findings C1/C2).
+///
+/// `policy` must name `target_root` and carry the consumer's `expected_statement`. The report's
+/// [`BinaryDeltaKernelReport::meaning_closure_blake3`] is `Some` only on this path.
+pub fn verify_binary_delta_export_with_code_binding(
+    base_checkpoint: &BaseEnvCheckpoint,
+    delta_bytes: &[u8],
+    policy: &DeltaVerifyPolicy,
+    eval_mode: KernelEvalMode,
+    binding: &DeltaCodeBinding,
+    exact_code: &[u8],
+) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+    let mut noop = NoOpUnfoldObserver;
+    verify_delta_inner(
+        base_checkpoint,
+        delta_bytes,
+        policy,
+        eval_mode,
+        &mut noop,
+        TargetBindingRequest::Verify {
+            binding,
+            exact_code,
+        },
+    )
+}
+
+/// Kernel-check a TRUSTED build of the consumer's specification and compute the
+/// [`DeltaCodeBinding::meaning_closure_blake3`] for `expected_statement`, with `code_def` as
+/// the hole.
+///
+/// The spec build defines the semantics the statement mentions and a placeholder code def (any
+/// value of the right type); it needs no theorem. Run this only on the consumer's own spec
+/// build: deriving a pin from the package being admitted would pin whatever that package says
+/// and bind nothing.
+pub fn derive_delta_meaning_closure_blake3(
+    base_checkpoint: &BaseEnvCheckpoint,
+    spec_delta_bytes: &[u8],
+    expected_statement: &OptionBNoStdExprAst,
+    code_def: &str,
+    code_layout: ByteListLayout,
+    limits: KernelCheckLimits,
+) -> Result<[u8; 32], NoStdKernelError> {
+    let policy = DeltaVerifyPolicy {
+        target_root: None,
+        expected_statement: None,
+        max_wire_bytes: crate::binary_delta_export::MAX_DELTA_WIRE_BYTES,
+        limits,
+    };
+    let mut noop = NoOpUnfoldObserver;
+    let report = verify_delta_inner(
+        base_checkpoint,
+        spec_delta_bytes,
+        &policy,
+        KernelEvalMode::Standard,
+        &mut noop,
+        TargetBindingRequest::Derive {
+            expected_statement,
+            code_def,
+            code_layout,
+        },
+    )?;
+    report.meaning_closure_blake3().ok_or_else(|| {
+        NoStdKernelError::new(
+            E_DELTA_CODE_BINDING_MISMATCH,
+            "meaning closure derivation produced no digest",
+        )
+    })
+}
+
+/// Extra target-theorem binding requested from [`verify_delta_inner`].
+enum TargetBindingRequest<'b> {
+    None,
+    Verify {
+        binding: &'b DeltaCodeBinding,
+        exact_code: &'b [u8],
+    },
+    Derive {
+        expected_statement: &'b OptionBNoStdExprAst,
+        code_def: &'b str,
+        code_layout: ByteListLayout,
+    },
+}
+
+fn verify_delta_inner<O: UnfoldObserver>(
+    base_checkpoint: &BaseEnvCheckpoint,
+    delta_bytes: &[u8],
+    policy: &DeltaVerifyPolicy,
+    eval_mode: KernelEvalMode,
+    observer: &mut O,
+    request: TargetBindingRequest<'_>,
+) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
     let DeltaVerifyPolicy {
         ref target_root,
         ref expected_statement,
@@ -1265,6 +1374,7 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
         overlay: &overlay,
     };
 
+    let mut target_decl: Option<(u32, &ExportDecl)> = None;
     let driver_target_policy = if let Some(ref root_str) = *target_root {
         let root_id = env.names().lookup_dotted(root_str).ok_or_else(|| {
             NoStdKernelError::new(
@@ -1290,6 +1400,7 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
                 ),
             ));
         }
+        target_decl = Some((root_id, root_decl));
         if let Some(ref exp_ast) = *expected_statement {
             verify_env_exact_ast(env, root_decl.type_expr, exp_ast, 0)?;
             TargetRootPolicy::TargetWithStmt {
@@ -1340,72 +1451,7 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
         checker.exprs.base_len(),
         checker.exprs.delta_len(),
     )
-    .map_err(|err| match err {
-        DriverCoreError::DeltaBaseHashMismatch | DriverCoreError::DeltaBaseCountMismatch => {
-            NoStdKernelError::new(
-                E_DELTA_BASE_CLOSURE_MISMATCH,
-                format!("delta driver rejected base commitment: {err:?}"),
-            )
-        }
-        DriverCoreError::DeltaDuplicateDecl => NoStdKernelError::new(
-            E_DELTA_DUPLICATE_DECL,
-            "delta driver rejected duplicate delta declaration",
-        ),
-        DriverCoreError::DeltaShadowsBaseDecl => NoStdKernelError::new(
-            E_DELTA_SHADOWS_BASE_DECL,
-            "delta driver rejected base-shadowing declaration",
-        ),
-        DriverCoreError::ForbiddenAxiom | DriverCoreError::ForgedAxiomDigest => {
-            NoStdKernelError::new(
-                E_DELTA_FORBIDDEN_AXIOM,
-                format!("delta driver rejected axiom closure: {err:?}"),
-            )
-        }
-        DriverCoreError::DeclLimitExceeded => NoStdKernelError::new(
-            E_KERNEL_DECL_LIMIT_EXCEEDED,
-            "delta driver rejected declaration limit overflow",
-        ),
-        DriverCoreError::ArenaCapacityExceeded => NoStdKernelError::new(
-            E_KERNEL_ALLOC_EXCEEDED,
-            "delta driver rejected arena capacity overflow",
-        ),
-        DriverCoreError::UnknownConst => NoStdKernelError::new(
-            E_KERNEL_UNKNOWN_CONST,
-            "delta driver rejected missing target root",
-        ),
-        DriverCoreError::StatementBindingInvalid => NoStdKernelError::new(
-            E_NOSTD_OPTB_STMT_MISMATCH,
-            "delta driver rejected statement binding mismatch",
-        ),
-        DriverCoreError::DeltaDagCycle => NoStdKernelError::new(
-            E_KERNEL_CYCLIC_DECL,
-            "delta driver rejected cyclic delta declaration DAG",
-        ),
-        DriverCoreError::InvalidLimits
-        | DriverCoreError::FuelExhausted
-        | DriverCoreError::DepthExceeded
-        | DriverCoreError::UnboundBVar
-        | DriverCoreError::UniverseArityMismatch
-        | DriverCoreError::NotAType
-        | DriverCoreError::NotAFunction
-        | DriverCoreError::TypeMismatch
-        | DriverCoreError::InvalidNatLit
-        | DriverCoreError::UnpinnedLiteralType
-        | DriverCoreError::InvalidProj
-        | DriverCoreError::IllegalPropElim
-        | DriverCoreError::TheoremNotProp
-        | DriverCoreError::DuplicateLevelParam
-        | DriverCoreError::UnpinnedNestedInductive
-        | DriverCoreError::NonStrictlyPositive
-        | DriverCoreError::InvalidInd
-        | DriverCoreError::InvalidCtor
-        | DriverCoreError::InvalidRec
-        | DriverCoreError::InvalidQuot
-        | DriverCoreError::InvalidDecl => NoStdKernelError::new(
-            E_KERNEL_FUEL_EXHAUSTED,
-            format!("delta driver rejected overlay: {err:?}"),
-        ),
-    })?;
+    .map_err(delta_driver_error)?;
 
     let VerifiedDeltaReceipt {
         base_decl_count,
@@ -1418,6 +1464,45 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
         total_expr_nodes,
     } = receipt;
 
+    let meaning_closure_blake3 = match request {
+        TargetBindingRequest::None => None,
+        TargetBindingRequest::Verify {
+            binding,
+            exact_code,
+        } => {
+            let (Some((_, root_decl)), Some(_)) = (target_decl, expected_statement.as_ref()) else {
+                return Err(NoStdKernelError::new(
+                    E_DELTA_CODE_BINDING_MISMATCH,
+                    "code binding requires target_root and a consumer-owned expected_statement",
+                ));
+            };
+            Some(verify_code_binding(
+                env,
+                &overlay,
+                root_decl.type_expr,
+                binding,
+                exact_code,
+            )?)
+        }
+        TargetBindingRequest::Derive {
+            expected_statement: spec_statement,
+            code_def,
+            code_layout,
+        } => Some(derive_meaning_closure(
+            env,
+            &overlay,
+            spec_statement,
+            code_def,
+            code_layout,
+        )?),
+    };
+    let target_axioms_used = match target_decl {
+        Some((root_id, _)) => Some(target_axiom_closure(env, base_checkpoint, &overlay, root_id)?),
+        None => None,
+    };
+
+    // Environment-wide: permitted axioms present anywhere in base or delta. This is NOT the set
+    // the target theorem depends on; see `target_axioms_used` for that.
     let axioms_used: Vec<String> = NOSTD_PERMITTED_AXIOMS
         .iter()
         .filter(|&&a| match a {
@@ -1438,11 +1523,70 @@ pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
         delta_checked_theorems,
         delta_checked_defs,
         axioms_used,
+        target_axioms_used,
+        meaning_closure_blake3,
         steps_used,
         delta_expr_nodes_allocated: delta_expr_nodes,
         total_expr_nodes_in_env: total_expr_nodes,
         delta_wire_bytes: delta.wire_bytes_len(),
     })
+}
+
+/// Map a delta-driver rejection to the kernel denial code that names what actually failed
+/// (audit finding N1: these used to collapse into `E_KERNEL_FUEL_EXHAUSTED`).
+fn delta_driver_error(err: DriverCoreError) -> NoStdKernelError {
+    let (code, what): (&'static str, &str) = match err {
+        DriverCoreError::DeltaBaseHashMismatch | DriverCoreError::DeltaBaseCountMismatch => {
+            (E_DELTA_BASE_CLOSURE_MISMATCH, "base commitment")
+        }
+        DriverCoreError::DeltaDuplicateDecl => (E_DELTA_DUPLICATE_DECL, "duplicate delta declaration"),
+        DriverCoreError::DeltaShadowsBaseDecl => {
+            (E_DELTA_SHADOWS_BASE_DECL, "base-shadowing declaration")
+        }
+        DriverCoreError::ForbiddenAxiom | DriverCoreError::ForgedAxiomDigest => {
+            (E_DELTA_FORBIDDEN_AXIOM, "axiom closure")
+        }
+        DriverCoreError::DeclLimitExceeded => {
+            (E_KERNEL_DECL_LIMIT_EXCEEDED, "declaration limit overflow")
+        }
+        DriverCoreError::ArenaCapacityExceeded => (E_KERNEL_ALLOC_EXCEEDED, "arena capacity overflow"),
+        DriverCoreError::UnknownConst => (E_KERNEL_UNKNOWN_CONST, "missing target root"),
+        DriverCoreError::StatementBindingInvalid => {
+            (E_NOSTD_OPTB_STMT_MISMATCH, "statement binding mismatch")
+        }
+        DriverCoreError::DeltaDagCycle => (E_KERNEL_CYCLIC_DECL, "cyclic delta declaration DAG"),
+        DriverCoreError::InvalidLimits | DriverCoreError::FuelExhausted => {
+            (E_KERNEL_FUEL_EXHAUSTED, "step fuel or limits")
+        }
+        DriverCoreError::DepthExceeded => (E_KERNEL_DEPTH_EXCEEDED, "logical depth"),
+        DriverCoreError::UnboundBVar => (E_KERNEL_UNBOUND_BVAR, "unbound de Bruijn variable"),
+        DriverCoreError::UniverseArityMismatch => {
+            (E_KERNEL_UNIVERSE_ARITY_MISMATCH, "universe parameter arity")
+        }
+        DriverCoreError::NotAType => (E_KERNEL_NOT_A_TYPE, "non-type in type position"),
+        DriverCoreError::NotAFunction => (E_KERNEL_NOT_A_FUNCTION, "application of a non-function"),
+        DriverCoreError::TypeMismatch => (E_KERNEL_TYPE_MISMATCH, "type mismatch"),
+        DriverCoreError::InvalidNatLit | DriverCoreError::UnpinnedLiteralType => {
+            (E_KERNEL_INVALID_NAT_LIT, "literal or literal type")
+        }
+        DriverCoreError::InvalidProj => (E_KERNEL_INVALID_PROJ, "structure projection"),
+        DriverCoreError::IllegalPropElim => (E_KERNEL_ILLEGAL_PROP_ELIM, "Prop elimination"),
+        DriverCoreError::TheoremNotProp => (E_KERNEL_THEOREM_NOT_PROP, "theorem type outside Prop"),
+        DriverCoreError::DuplicateLevelParam => {
+            (E_KERNEL_UNBOUND_LEVEL_PARAM, "duplicate universe parameter")
+        }
+        DriverCoreError::UnpinnedNestedInductive => {
+            (E_DELTA_UNPINNED_NESTED_INDUCTIVE, "unpinned nested inductive")
+        }
+        DriverCoreError::NonStrictlyPositive | DriverCoreError::InvalidCtor => {
+            (E_KERNEL_INVALID_CTOR, "constructor")
+        }
+        DriverCoreError::InvalidInd => (E_KERNEL_INVALID_IND, "inductive declaration"),
+        DriverCoreError::InvalidRec => (E_KERNEL_INVALID_REC, "recursor declaration"),
+        DriverCoreError::InvalidQuot => (E_KERNEL_INVALID_QUOT, "quotient declaration"),
+        DriverCoreError::InvalidDecl => (E_KERNEL_TYPE_MISMATCH, "malformed declaration"),
+    };
+    NoStdKernelError::new(code, format!("delta driver rejected {what}: {err:?}"))
 }
 
 /// Alias for [`verify_binary_delta_export`] for ergonomic call-site readability.

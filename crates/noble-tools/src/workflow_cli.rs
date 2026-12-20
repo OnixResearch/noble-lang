@@ -2091,6 +2091,10 @@ struct Nld1ReplaySummary {
     axioms_used: Vec<String>,
     replayed_by_nostd_kernel: bool,
     statement_bound: bool,
+    /// Every replayed theorem was bound to its symbol's exact bytes and to consumer-pinned
+    /// definitions ([`noble_verify_core::DeltaCodeBinding`]). The workflow has no consumer
+    /// specification to pin against, so this is never `true` today (audit C1/C2).
+    code_bound: bool,
 }
 
 fn verify_nld1_payload(
@@ -2147,9 +2151,12 @@ fn verify_nld1_payload(
             delta_blake3,
             base_closure_blake3: encode_hex(&report.base_closure_blake3()),
             delta_checked_decls: report.delta_checked_decls(),
-            axioms_used: report.axioms_used().to_vec(),
+            axioms_used: report.target_axioms_used().unwrap_or(&[]).to_vec(),
             replayed_by_nostd_kernel: true,
             statement_bound: true,
+            // `NobleSpecVerified`, `NobleSpecId.*` and `NobleExecText.*` are defined by the
+            // package itself and match by name only: nothing here ties the theorem to the bytes.
+            code_bound: false,
         })
     } else {
         Ok(Nld1ReplaySummary {
@@ -2159,6 +2166,7 @@ fn verify_nld1_payload(
             axioms_used: Vec::new(),
             replayed_by_nostd_kernel: false,
             statement_bound: false,
+            code_bound: false,
         })
     }
 }
@@ -2203,6 +2211,7 @@ fn replay_npkg_v3_embedded_proofs(
             base_checkpoint: &ckpt,
             expected_symbol_spec_ids: None,
             expected_statements: Some(&expected_statements),
+            symbol_bindings: None,
             limits: WORKFLOW_KERNEL_LIMITS,
         },
     )
@@ -2213,7 +2222,7 @@ fn replay_npkg_v3_embedded_proofs(
     let mut base_closure_hex = String::new();
     for rec in replayed.replayed_symbols() {
         total_decls = total_decls.saturating_add(rec.kernel_report().delta_checked_decls());
-        for ax in rec.kernel_report().axioms_used() {
+        for ax in rec.kernel_report().target_axioms_used().unwrap_or(&[]) {
             axioms_set.insert(ax.clone());
         }
         if base_closure_hex.is_empty() {
@@ -2227,6 +2236,7 @@ fn replay_npkg_v3_embedded_proofs(
         axioms_used: axioms_set.into_iter().collect(),
         replayed_by_nostd_kernel: true,
         statement_bound: replayed.statement_bound(),
+        code_bound: replayed.code_bound(),
     })
 }
 
@@ -3964,9 +3974,11 @@ fn resolve_verification_posture(
     // - Untrusted `--evidence` JSON files, cached JSON booleans, and unauthenticated `.npkg`
     //   metadata MUST NEVER escalate `verification_depth` to `SpecVerified` or set
     //   `proof_replayed = true`!
-    // - ONLY live consumer-bound `NoStdLeanKernel` replay against the consumer-derived
-    //   `expected_statement` (`NobleSpecVerified <spec_id> <exec_text_blake3>`) may establish
-    //   `(VerificationDepth::SpecVerified, true)`.
+    // - ONLY live `NoStdLeanKernel` replay that is BOTH statement-bound AND code-bound (theorem
+    //   about the exact bytes, every constant it mentions pinned by the consumer) may establish
+    //   `(VerificationDepth::SpecVerified, true)`. The name-only `NobleSpecVerified <spec_id>
+    //   <exec_text_blake3>` statement alone does not: the package defines those constants
+    //   (audit C1) and the theorem never mentions the bytes (audit C2).
     let mut depth = clamp_unauthenticated_depth(embedded_depth);
     let mut spec_id = embedded_spec_id.or_else(|| Some(header_spec_id.to_string()));
 
@@ -3999,7 +4011,7 @@ fn resolve_verification_posture(
     }
 
     if let Some(nld1) = nld1_summary {
-        if nld1.replayed_by_nostd_kernel && nld1.statement_bound {
+        if nld1.replayed_by_nostd_kernel && nld1.statement_bound && nld1.code_bound {
             return Ok((
                 VerificationDepth::SpecVerified,
                 true,

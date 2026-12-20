@@ -11,6 +11,9 @@ use noble_pcc_elf_core::pqc_lms_core::{CoreHssL2Verified, CoreLmsSigHeader};
 pub const PRODUCTION_FACADE_MAX_LOC: usize = 1_500;
 pub const SELF_HOSTED_ADMITTER_SCHEMA: &str = "noble-pcc-self-admitter/v1";
 pub const E_NPKG_V3_UNBOUND_STATEMENT: &str = "E_NPKG_V3_UNBOUND_STATEMENT";
+/// The theorem replayed, but this minimal admitter cannot bind it to the symbol's exact bytes or
+/// to the consumer's pinned definitions (audit C1/C2), so it never admits.
+pub const E_NPKG_V3_BINDING_REQUIRED: &str = "E_NPKG_V3_BINDING_REQUIRED";
 pub const E_RELEASE_DEV_KEY_FORBIDDEN: &str = "E_RELEASE_DEV_KEY_FORBIDDEN";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +186,9 @@ impl ReplayedSymbolReceipt {
 }
 
 /// Private-constructor admission receipt (`is_independent_kernel_verified` is ALWAYS `false`).
+///
+/// Not produced today: [`crate::admit_npkg_v3`] cannot bind a replayed theorem to the symbol's
+/// bytes (audit C1/C2) and therefore never admits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedNpkgV3Receipt {
     spec_id: [u8; 32], contract_id: [u8; 32], abi_id: [u8; 32],
@@ -191,16 +197,6 @@ pub struct AdmittedNpkgV3Receipt {
     is_independent_kernel_verified: bool,
 }
 impl AdmittedNpkgV3Receipt {
-    pub(crate) fn mint(
-        spec_id: [u8; 32], contract_id: [u8; 32], abi_id: [u8; 32], artifact_blake3: [u8; 32],
-        exec_text_blake3: [u8; 32], proof_table_blake3: [u8; 32],
-        auth_verdict: MinimalAuthVerdict, replayed_symbols: Vec<ReplayedSymbolReceipt>,
-    ) -> Self {
-        Self {
-            spec_id, contract_id, abi_id, artifact_blake3, exec_text_blake3, proof_table_blake3,
-            auth_verdict, replayed_symbols, is_independent_kernel_verified: false,
-        }
-    }
     pub const fn spec_id(&self) -> &[u8; 32] { &self.spec_id }
     pub const fn contract_id(&self) -> &[u8; 32] { &self.contract_id }
     pub const fn abi_id(&self) -> &[u8; 32] { &self.abi_id }
@@ -221,6 +217,7 @@ pub struct UnboundRejection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmitDecision {
+    /// Never produced today (see [`AdmittedNpkgV3Receipt`]).
     Admitted(AdmittedNpkgV3Receipt),
     UnboundRejected(UnboundRejection),
     Denied(AdmitError),

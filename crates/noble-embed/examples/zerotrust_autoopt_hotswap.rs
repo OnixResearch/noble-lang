@@ -946,6 +946,7 @@ impl ZeroTrustConsumer {
         let lms_leaf_q = match npkg_view.auth_verdict() {
             noble_verify_core::npkg_core::NpkgAuthVerdict::LmsVerified(v) => v.leaf_index_q(),
             noble_verify_core::npkg_core::NpkgAuthVerdict::KeylessBlake3Pin
+            | noble_verify_core::npkg_core::NpkgAuthVerdict::Unauthenticated
             | noble_verify_core::npkg_core::NpkgAuthVerdict::HssVerified(_) => {
                 return Err(ConsumerDenial::new(
                     "E_NPKG_AUTH_MODE_UNEXPECTED",

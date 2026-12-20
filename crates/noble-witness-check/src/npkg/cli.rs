@@ -76,6 +76,7 @@ pub fn run_verify_npkg_cli_with_env(
         "--leanchecker-paranoid-bin",
         "--timeout-ms",
         "--base-ndjson",
+        "--base-closure-blake3",
         "--nld1-dir",
     ];
     let bool_flags = ["--require-replayed", "--release", "--strict-v3", "--allow-unreplayed-auth-only"];
@@ -214,6 +215,12 @@ pub fn run_verify_npkg_cli_with_env(
         strict_v3: cli_has_flag(rest, "--strict-v3"),
         allow_unreplayed_auth_only: cli_has_flag(rest, "--allow-unreplayed-auth-only"),
         base_ndjson_path: opt("--base-ndjson")?,
+        base_closure_blake3: match opt("--base-closure-blake3")? {
+            Some(hex) => Some(noble_verify_core::decode_hex32_strict(&hex).map_err(|e| {
+                werr("E_USAGE", format!("verify-npkg: invalid --base-closure-blake3: {e:?}"))
+            })?),
+            None => None,
+        },
         nld1_dir_path: opt("--nld1-dir")?,
     };
     crate::npkg_v3::run_verify_npkg_cli_dispatch(

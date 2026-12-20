@@ -792,6 +792,12 @@ fn authenticate_policy_bundle_core_bytes(
     check_required_symbol(&policy, &verified_symbols)?;
 
     let auth_label = match view.auth_verdict() {
+        NpkgAuthVerdict::Unauthenticated => {
+            return Err(FirewallError::new(
+                E_NPKG_ADMISSION_FAILED,
+                "gatekeeper .npkg bundle was not authenticated (no signature and no byte pin)",
+            ))
+        }
         NpkgAuthVerdict::KeylessBlake3Pin => "keyless_blake3_pin",
         NpkgAuthVerdict::LmsVerified(_) => "pinned_lms_signature",
         NpkgAuthVerdict::HssVerified(_) => "pinned_hss_signature",

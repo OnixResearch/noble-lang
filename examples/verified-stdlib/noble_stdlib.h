@@ -26,6 +26,11 @@ extern "C" {
 #define NOBLE_ABI_ERR_NPKG_LEGACY_RETIRED         -127
 #define NOBLE_ABI_ERR_RELEASE_DEV_KEY_FORBIDDEN   -130
 #define NOBLE_ABI_ERR_NPKG_V3_UNBOUND_STATEMENT   -134
+#define NOBLE_ABI_ERR_NPKG_V3_BINDING_REQUIRED    -135
+#define NOBLE_ABI_ERR_NPKG_V3_CODE_BINDING_MISMATCH -136
+#define NOBLE_ABI_ERR_NPKG_V3_CODE_NOT_REFERENCED -137
+#define NOBLE_ABI_ERR_NPKG_V3_MEANING_CLOSURE     -138
+#define NOBLE_ABI_ERR_NPKG_V3_UNAUTHENTICATED     -139
 
 #define NOBLE_ABI_ERR_STDLIB_JSON_SYNTAX          -401
 #define NOBLE_ABI_ERR_STDLIB_JSON_DUPLICATE_KEY   -402
@@ -105,6 +110,11 @@ typedef struct NobleStdlibMcpPolicyOut {
     uint64_t scanned_bytes;
 } NobleStdlibMcpPolicyOut;
 
+/* Consumer policy for one (isa, symbol): the expected theorem statement AND the code binding.
+ * code_def names the NLD1 definition that must hold the symbol's exact bytes
+ * (code_layout 0 = List UInt8, 1 = List (List UInt8)); meaning_closure_blake3_32 points at the
+ * consumer's 32-byte pin over every definition behind the statement. reserved0 must be 0.
+ * A descriptor without code_def/meaning pin fails with -135 (E_NPKG_V3_BINDING_REQUIRED). */
 typedef struct NobleStdlibExpectedStmtDesc {
     const uint8_t *isa_ptr;
     size_t isa_len;
@@ -112,6 +122,11 @@ typedef struct NobleStdlibExpectedStmtDesc {
     size_t symbol_len;
     const uint8_t *stmt_json_ptr;
     size_t stmt_json_len;
+    const uint8_t *code_def_ptr;
+    size_t code_def_len;
+    uint32_t code_layout;
+    uint32_t reserved0;
+    const uint8_t *meaning_closure_blake3_32;
 } NobleStdlibExpectedStmtDesc;
 
 typedef struct NobleNpkgNld1VerifyOut {
@@ -195,6 +210,9 @@ int32_t noble_stdlib_mcp_policy_eval(
     NobleStdlibMcpPolicyOut *out
 );
 
+/* Admits only signed (LMS/HSS) packages whose theorems are about each symbol's exact bytes
+ * under the consumer's pinned definitions. Keyless calls (both key pairs NULL, 0) fail with
+ * -139 (E_NPKG_V3_UNAUTHENTICATED); code-binding failures return -135..-138. */
 int32_t noble_stdlib_admit_npkg_v3(
     const uint8_t *npkg_ptr,
     size_t npkg_len,

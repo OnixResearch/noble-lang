@@ -188,6 +188,10 @@ impl NobleStdlibMcpPolicyOut {
     }
 }
 
+/// Consumer policy for one `(isa, symbol)`: the expected theorem statement AND the code binding
+/// (audit C1/C2). `code_def` names the `NLD1` definition that must hold the symbol's exact bytes
+/// (`code_layout` 0 = `List UInt8`, 1 = `List (List UInt8)`), and `meaning_closure_blake3_32`
+/// points at the consumer's 32-byte pin over every definition behind the statement.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NobleStdlibExpectedStmtDesc {
@@ -197,10 +201,20 @@ pub struct NobleStdlibExpectedStmtDesc {
     pub symbol_len: usize,
     pub stmt_json_ptr: *const u8,
     pub stmt_json_len: usize,
+    pub code_def_ptr: *const u8,
+    pub code_def_len: usize,
+    pub code_layout: u32,
+    /// Must be zero.
+    pub reserved0: u32,
+    pub meaning_closure_blake3_32: *const u8,
 }
+
+/// Maximum `code_def` name length accepted by [`NobleStdlibExpectedStmtDesc`].
+const STDLIB_MAX_CODE_DEF_BYTES: usize = 1024;
 
 // Compile-time ABI layout assertions for 64-bit C/Python/Rust consumers.
 const _: () = assert!(size_of::<NobleStdlibLmsOut>() == 16 + 64);
+const _: () = assert!(size_of::<NobleStdlibExpectedStmtDesc>() == 80);
 const _: () = assert!(size_of::<NobleStdlibJsonOut>() == 16 + 32);
 const _: () = assert!(size_of::<NobleStdlibUtf8Out>() == 24);
 const _: () = assert!(size_of::<NobleStdlibDnsOut>() == 16);
@@ -1312,8 +1326,11 @@ mod stmt_json_parser {
 /// - `DEV_CI_LMS_PUBKEY_BLAKE3` production custody firewall (never bypassed),
 /// - Legacy v1/v2 retirement,
 /// - Consumer-owned `expected_statements` (rejects empty or mismatched ASTs),
+/// - A consumer code binding per statement: the theorem must be about the symbol's exact bytes
+///   under the consumer's pinned definitions (`-135`..`-138` otherwise, audit C1/C2),
+/// - Authentication: an LMS/HSS signature; keyless calls fail with `-139` (audit H1),
 /// - Unconditional `#![no_std]` `NoStdLeanKernel` CIC replay of 100% of embedded `NLD1` proofs.
-/// Writes `out.admitted == 1` ONLY after full statement-bound verification succeeds.
+/// Writes `out.admitted == 1` ONLY after full statement- and code-bound verification succeeds.
 #[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
@@ -1366,6 +1383,7 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
         check_ptr_range(expected_stmts_ptr as usize, descs_bytes)?;
 
         let mut expected_statements = std::collections::BTreeMap::new();
+        let mut symbol_bindings = std::collections::BTreeMap::new();
         for idx in 0..expected_stmts_count {
             let desc = unsafe { expected_stmts_ptr.add(idx).read_unaligned() };
             let isa_raw = unsafe {
@@ -1395,12 +1413,46 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             let isa_str = core::str::from_utf8(isa_raw).map_err(|_| AbiStatus::InvalidArg)?;
             let sym_str = core::str::from_utf8(sym_raw).map_err(|_| AbiStatus::InvalidArg)?;
             let ast = stmt_json_parser::parse_expected_stmt_json(stmt_raw)?;
-            if expected_statements
-                .insert((isa_str.to_string(), sym_str.to_string()), ast)
-                .is_some()
+            if desc.code_def_ptr.is_null()
+                && desc.code_def_len == 0
+                && desc.meaning_closure_blake3_32.is_null()
             {
+                return Err(AbiStatus::NpkgV3BindingRequired);
+            }
+            if desc.reserved0 != 0 || desc.code_def_len == 0 {
+                return Err(AbiStatus::InvalidArg);
+            }
+            let code_def_raw = unsafe {
+                borrow_required_bytes(
+                    desc.code_def_ptr,
+                    desc.code_def_len,
+                    STDLIB_MAX_CODE_DEF_BYTES,
+                    AbiStatus::LenOverflow,
+                )
+            }?;
+            let code_def = core::str::from_utf8(code_def_raw).map_err(|_| AbiStatus::InvalidArg)?;
+            let code_layout = match desc.code_layout {
+                0 => noble_verify_core::ByteListLayout::FlatU8,
+                1 => noble_verify_core::ByteListLayout::ChunkedListU8,
+                _ => return Err(AbiStatus::InvalidArg),
+            };
+            let pin_raw = unsafe {
+                borrow_required_bytes(desc.meaning_closure_blake3_32, 32, 32, AbiStatus::InvalidArg)
+            }?;
+            let mut meaning_closure_blake3 = [0u8; 32];
+            meaning_closure_blake3.copy_from_slice(pin_raw);
+            let key = (isa_str.to_string(), sym_str.to_string());
+            if expected_statements.insert(key.clone(), ast).is_some() {
                 return Err(AbiStatus::NpkgDuplicateSymbol);
             }
+            symbol_bindings.insert(
+                key,
+                noble_verify_core::DeltaCodeBinding {
+                    code_def: code_def.to_string(),
+                    code_layout,
+                    meaning_closure_blake3,
+                },
+            );
         }
 
         // Keyless mode ONLY when BOTH (pubkey_ptr, pubkey_len) and (sig_ptr, sig_len) are (NULL, 0).
@@ -1466,6 +1518,7 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
         };
 
         let replay_policy = noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
+            symbol_bindings: Some(&symbol_bindings),
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(&expected_statements),
@@ -1550,17 +1603,14 @@ enum ParsedStdlibPqc {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
+    use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_CODE_DEF, X86_ROOT};
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
     };
     use noble_verify_core::pqc_lms::{
         shake256_32, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
-    };
-    use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
     };
 
     const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
@@ -1865,133 +1915,129 @@ mod tests {
         );
         assert_eq!(lout.verified, 0);
 
-        // Consumer-statement-bound .npkg v3 admission
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full_ndjson = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"StdlibV3Thm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(
-            &full_ndjson,
-            &base_decls,
-            checkpoint.closure_blake3(),
-        )
-        .expect("nld1");
-
-        let mut exec_text = [0x90u8; 32];
-        exec_text[..16].fill(0xc3u8);
-        let payload = [0u8; 64];
-        let syms = [NpkgV3BuildSymbol {
-            name: "stdlib_v3_sym",
-            exec_offset: 0,
-            size_bytes: 16,
-            stack_bound_bytes: 0,
-            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
-            spec_id: [0x33; 32],
-            target_root: "StdlibV3Thm",
-            nld1_bytes: &nld1,
-        }];
-        let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
-            layout: NpkgFatLayoutMode::SingleIsa,
-            elf_kind: NpkgElfKind::Dyn,
-            spec_id: [0x33; 32],
-            contract_id: [0x44; 32],
-            abi_id: [0x55; 32],
-            metadata_bytes: b"{}",
-            exec_text_bytes: &exec_text,
-            payload_bytes: &payload,
-            witness_bytes: &[],
-            approval_bytes: &[],
-            symbols: &syms,
-        })
-        .expect("npkg v3");
-        let v3_msg = verify_npkg_v3_structural_bytes(&npkg)
-            .expect("v3 struct")
-            .canonical_lms_signing_message_v3();
-        let v3_sig = prod_signer.sign_bytes(1, [0x44; 32], &v3_msg);
+        // Consumer-statement- and code-bound .npkg v3 admission over a real Lean 4.35 proof
+        // about the symbol's exact bytes (noble-code-bind-fixture).
+        let fixture = CodeBindFixture::get();
+        let base_ndjson = fixture.base_ndjson.as_str();
+        let honest = x86_nop_padded(16);
+        let build_pkg = |code: &[u8], nld1: &[u8]| {
+            let mut exec_text = code.to_vec();
+            exec_text.resize(32, 0x90u8);
+            let payload = [0u8; 64];
+            let syms = [NpkgV3BuildSymbol {
+                name: "stdlib_v3_sym",
+                exec_offset: 0,
+                size_bytes: code.len() as u32,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                spec_id: [0x33; 32],
+                target_root: X86_ROOT,
+                nld1_bytes: nld1,
+            }];
+            build_npkg_v3_bytes(&NpkgV3BuildInputs {
+                layout: NpkgFatLayoutMode::SingleIsa,
+                elf_kind: NpkgElfKind::Dyn,
+                spec_id: [0x33; 32],
+                contract_id: [0x44; 32],
+                abi_id: [0x55; 32],
+                metadata_bytes: b"{}",
+                exec_text_bytes: &exec_text,
+                payload_bytes: &payload,
+                witness_bytes: &[],
+                approval_bytes: &[],
+                symbols: &syms,
+            })
+            .expect("npkg v3")
+        };
+        let npkg = build_pkg(&honest, &fixture.proof_for(&honest).nld1);
+        let sign_pkg = |npkg: &[u8], q: u32| {
+            let msg = verify_npkg_v3_structural_bytes(npkg)
+                .expect("v3 struct")
+                .canonical_lms_signing_message_v3();
+            prod_signer.sign_bytes(q, [0x44; 32], &msg)
+        };
+        let v3_sig = sign_pkg(&npkg, 1);
 
         let isa = b"x86_64-avx2";
         let sym = b"stdlib_v3_sym";
-        let stmt_json = br#"{"kind":"forall","ty":{"kind":"sort","level":0},"body":{"kind":"forall","ty":{"kind":"bvar","idx":0},"body":{"kind":"bvar","idx":1}}}"#;
-        let desc = NobleStdlibExpectedStmtDesc {
+        let stmt_json = stmt_to_json(&CodeBindFixture::x86_statement()).into_bytes();
+        let code_def = X86_CODE_DEF.as_bytes();
+        let pin = fixture.x86_pin;
+        let desc_with = |stmt: &[u8], pin: &[u8; 32]| NobleStdlibExpectedStmtDesc {
             isa_ptr: isa.as_ptr(),
             isa_len: isa.len(),
             symbol_ptr: sym.as_ptr(),
             symbol_len: sym.len(),
-            stmt_json_ptr: stmt_json.as_ptr(),
-            stmt_json_len: stmt_json.len(),
+            stmt_json_ptr: stmt.as_ptr(),
+            stmt_json_len: stmt.len(),
+            code_def_ptr: code_def.as_ptr(),
+            code_def_len: code_def.len(),
+            code_layout: 0,
+            reserved0: 0,
+            meaning_closure_blake3_32: pin.as_ptr(),
         };
-
-        let mut vout = NobleNpkgNld1VerifyOut::zeroed();
-        assert_eq!(
+        let desc = desc_with(&stmt_json, &pin);
+        let admit = |npkg: &[u8], desc: &NobleStdlibExpectedStmtDesc, sig: Option<&[u8]>, out: &mut NobleNpkgNld1VerifyOut| {
+            let (pk_ptr, pk_len, sig_ptr, sig_len) = match sig {
+                Some(sig) => (prod_pk.as_ptr(), prod_pk.len(), sig.as_ptr(), sig.len()),
+                None => (core::ptr::null(), 0, core::ptr::null(), 0),
+            };
             unsafe {
                 noble_stdlib_admit_npkg_v3(
                     npkg.as_ptr(),
                     npkg.len(),
                     base_ndjson.as_bytes().as_ptr(),
                     base_ndjson.len(),
-                    &desc,
+                    desc,
                     1,
-                    prod_pk.as_ptr(),
-                    prod_pk.len(),
-                    v3_sig.as_ptr(),
-                    v3_sig.len(),
-                    &mut vout,
+                    pk_ptr,
+                    pk_len,
+                    sig_ptr,
+                    sig_len,
+                    out,
                 )
-            },
-            0
-        );
+            }
+        };
+
+        let mut vout = NobleNpkgNld1VerifyOut::zeroed();
+        assert_eq!(admit(&npkg, &desc, Some(&v3_sig), &mut vout), 0);
         assert_eq!(vout.admitted, 1);
 
         // Wrong expected statement MUST fail closed with NpkgV3UnboundStatement!
         let bad_stmt = br#"{"kind":"sort","level":0}"#;
-        let bad_desc = NobleStdlibExpectedStmtDesc {
-            isa_ptr: isa.as_ptr(),
-            isa_len: isa.len(),
-            symbol_ptr: sym.as_ptr(),
-            symbol_len: sym.len(),
-            stmt_json_ptr: bad_stmt.as_ptr(),
-            stmt_json_len: bad_stmt.len(),
-        };
         assert_eq!(
-            unsafe {
-                noble_stdlib_admit_npkg_v3(
-                    npkg.as_ptr(),
-                    npkg.len(),
-                    base_ndjson.as_bytes().as_ptr(),
-                    base_ndjson.len(),
-                    &bad_desc,
-                    1,
-                    prod_pk.as_ptr(),
-                    prod_pk.len(),
-                    v3_sig.as_ptr(),
-                    v3_sig.len(),
-                    &mut vout,
-                )
-            },
+            admit(&npkg, &desc_with(bad_stmt, &pin), Some(&v3_sig), &mut vout),
             AbiStatus::NpkgV3UnboundStatement.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // A statement without a code binding MUST fail closed (audit C1/C2).
+        let mut no_binding = desc;
+        no_binding.code_def_ptr = core::ptr::null();
+        no_binding.code_def_len = 0;
+        no_binding.meaning_closure_blake3_32 = core::ptr::null();
+        assert_eq!(
+            admit(&npkg, &no_binding, Some(&v3_sig), &mut vout),
+            AbiStatus::NpkgV3BindingRequired.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // A different meaning pin (redefined semantics) MUST fail closed.
+        let wrong_pin = [0xa5u8; 32];
+        assert_eq!(
+            admit(&npkg, &desc_with(&stmt_json, &wrong_pin), Some(&v3_sig), &mut vout),
+            AbiStatus::NpkgV3MeaningClosureMismatch.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // Signed bytes that differ from the proved bytes MUST fail closed.
+        let mut swapped = honest.clone();
+        swapped[0] = 0xcc;
+        let swapped_npkg = build_pkg(&swapped, &fixture.proof_for(&honest).nld1);
+        let swapped_sig = sign_pkg(&swapped_npkg, 2);
+        assert_eq!(
+            admit(&swapped_npkg, &desc, Some(&swapped_sig), &mut vout),
+            AbiStatus::NpkgV3CodeBindingMismatch.as_i32()
         );
         assert_eq!(vout.admitted, 0);
 
@@ -2058,26 +2104,49 @@ mod tests {
         );
         assert_eq!(vout.admitted, 0);
 
-        // Explicit keyless mode (BOTH ptrs NULL AND BOTH lens == 0) succeeds.
+        // Keyless mode (BOTH ptrs NULL AND BOTH lens == 0) authenticates nothing (audit H1).
         assert_eq!(
-            unsafe {
-                noble_stdlib_admit_npkg_v3(
-                    npkg.as_ptr(),
-                    npkg.len(),
-                    base_ndjson.as_bytes().as_ptr(),
-                    base_ndjson.len(),
-                    &desc,
-                    1,
-                    core::ptr::null(),
-                    0,
-                    core::ptr::null(),
-                    0,
-                    &mut vout,
-                )
-            },
-            0
+            admit(&npkg, &desc, None, &mut vout),
+            AbiStatus::NpkgV3Unauthenticated.as_i32()
         );
-        assert_eq!(vout.admitted, 1);
+        assert_eq!(vout.admitted, 0);
+    }
+
+    /// Render a statement AST in the `stmt_json_parser` format.
+    fn stmt_to_json(ast: &noble_verify_core::option_b_dag::OptionBNoStdExprAst) -> String {
+        use noble_verify_core::option_b_dag::OptionBNoStdExprAst as A;
+        match ast {
+            A::BVar(i) => format!(r#"{{"kind":"bvar","idx":{i}}}"#),
+            A::Sort(l) => format!(r#"{{"kind":"sort","level":{l}}}"#),
+            A::Const(n) => format!(r#"{{"kind":"const","name":"{n}"}}"#),
+            A::App(f, a) => format!(
+                r#"{{"kind":"app","fn":{},"arg":{}}}"#,
+                stmt_to_json(f),
+                stmt_to_json(a)
+            ),
+            A::Lam { ty, body } => format!(
+                r#"{{"kind":"lam","ty":{},"body":{}}}"#,
+                stmt_to_json(ty),
+                stmt_to_json(body)
+            ),
+            A::ForallE { ty, body } => format!(
+                r#"{{"kind":"forall","ty":{},"body":{}}}"#,
+                stmt_to_json(ty),
+                stmt_to_json(body)
+            ),
+            A::LetE { ty, val, body } => format!(
+                r#"{{"kind":"let","ty":{},"val":{},"body":{}}}"#,
+                stmt_to_json(ty),
+                stmt_to_json(val),
+                stmt_to_json(body)
+            ),
+            A::Proj { type_name, idx, struct_expr } => format!(
+                r#"{{"kind":"proj","type_name":"{type_name}","idx":{idx},"struct_expr":{}}}"#,
+                stmt_to_json(struct_expr)
+            ),
+            A::NatVal(v) => format!(r#"{{"kind":"nat","value":"{v}"}}"#),
+            A::StrVal(v) => format!(r#"{{"kind":"str","value":"{v}"}}"#),
+        }
     }
 
     #[test]

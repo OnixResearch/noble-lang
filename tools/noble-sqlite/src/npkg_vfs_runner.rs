@@ -40,7 +40,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     is_npkg_v3_bytes, verify_npkg_v3_with_lms_bound, VerifiedNpkgV3Witness,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS, NPKG_SPEC_VERIFIED_STATUS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +166,11 @@ impl VerifiedSqliteNpkgV3Handle {
 
     pub const fn statement_bound(&self) -> bool {
         self.witness.statement_bound()
+    }
+
+    /// `true` only when every theorem is bound to its symbol's exact bytes (audit C1/C2).
+    pub const fn code_bound(&self) -> bool {
+        self.witness.code_bound()
     }
 
     pub const fn independent_kernel_verified(&self) -> bool {
@@ -399,14 +404,16 @@ pub fn load_and_verify_npkg_v3_bytes(
     })?;
     let nostd_cic_replay_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    if witness.status() != NPKG_SPEC_VERIFIED_STATUS
-        || !witness.admitted()
-        || !witness.spec_verified()
+    // Statement-bound replay is what this loader has always required. It is no longer called
+    // `spec_verified`: the SQLite theorems are not bound to the symbols' bytes (audit C1/C2),
+    // so the handle reports `admitted() == false` and `spec_verified() == false`.
+    if !(witness.status() == NPKG_SPEC_VERIFIED_STATUS
+        || witness.status() == NPKG_REPLAYED_STATEMENT_ONLY_STATUS)
         || !witness.statement_bound()
         || !witness.live_replayed()
     {
         return Err(NpkgSqliteError::VerifyNpkg(format!(
-            "unadmitted .npkg v3 verdict: status={} admitted={} spec_verified={} live_replayed={}",
+            "unreplayed .npkg v3 verdict: status={} admitted={} spec_verified={} live_replayed={}",
             witness.status(),
             witness.admitted(),
             witness.spec_verified(),
@@ -793,12 +800,16 @@ impl NpkgVfsRunner {
     pub fn from_verified_npkg_v3(
         handle: &VerifiedSqliteNpkgV3Handle,
     ) -> Result<Self, NpkgSqliteError> {
-        if !handle.spec_verified() || !handle.admitted() || !handle.statement_bound() {
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return Err(NpkgSqliteError::VerifyNpkg(
-                "refusing to map non-spec_verified .npkg v3 handle".to_string(),
+                "refusing to map a .npkg v3 handle without statement-bound live replay".to_string(),
             ));
         }
-        Self::build_from_root_symbol(handle.vdbe_root_x86(), handle.npkg_blake3(), true)
+        Self::build_from_root_symbol(
+            handle.vdbe_root_x86(),
+            handle.npkg_blake3(),
+            handle.spec_verified(),
+        )
     }
 
     /// Construct the dumb VFS runner from an explicit unverified `.unpkg` dev handle

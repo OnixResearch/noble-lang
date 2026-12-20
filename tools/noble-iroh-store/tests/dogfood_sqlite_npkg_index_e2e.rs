@@ -2,8 +2,9 @@
 //! Live Multi-Peer Iroh QUIC + Dogfood Proof-Carrying NobleSQLite `.npkg` v3 E2E Test Suite.
 //!
 //! Proves real Noble-inside-Noble dogfooding:
-//! 1. Builds & replays the real Pure `.nssa` `noble-sqlite.npkg` v3 (`admitted = true`,
-//!    `spec_verified = true`, `statement_bound = true`, `live_replayed = true`, ZERO Rust SQL).
+//! 1. Builds & replays the real Pure `.nssa` `noble-sqlite.npkg` v3 (`statement_bound = true`,
+//!    `live_replayed = true`, ZERO Rust SQL; honestly `admitted = false` and
+//!    `spec_verified = false`: the theorems are not bound to the bytes, audit C1/C2).
 //! 2. Spins up 2 real Iroh QUIC `GossipMeshNode` peers on fresh tempdirs, gossips verified
 //!    `ImplBundle`s from Peer A -> Peer B, indexes admitted bundles into Peer B's persistent
 //!    `<data_dir>/ca-metrics.db` (+ `-wal`) strictly through `sql_vdbe_root_exec`.
@@ -85,7 +86,8 @@ fn shared_built_npkg_v3() -> &'static BuiltSqliteNpkgV3 {
         let built = build_sqlite_npkg_v3()
             .expect("build real proof-carrying noble-sqlite.npkg v3 via Lean 4.35 export");
         assert!(built.manifest.admitted);
-        assert!(built.manifest.spec_verified);
+        assert!(built.manifest.statement_bound);
+        assert!(!built.manifest.spec_verified);
         assert!(built.manifest.statement_bound);
         assert!(built.witness.live_replayed());
         assert!(!built.manifest.independent_kernel_verified);
@@ -106,7 +108,8 @@ fn write_npkg_v3_with_sidecars(dir: &Path, built: &BuiltSqliteNpkgV3) -> PathBuf
     let packed = pack_sqlite_npkg_v3_to_file(&npkg_path, Some(reloaded_bundle), &signer)
         .expect("pack verified noble-sqlite.npkg v3 + sidecars to disk");
     assert!(packed.manifest.admitted);
-    assert!(packed.manifest.spec_verified);
+    assert!(packed.manifest.statement_bound);
+    assert!(!packed.manifest.spec_verified);
     assert!(packed.manifest.statement_bound);
     assert!(packed.witness.live_replayed());
     npkg_path
@@ -365,8 +368,8 @@ async fn live_two_peer_iroh_quic_gossip_dogfood_sqlite_npkg_v3_index_e2e() {
         .expect("open DogfoodSqliteArtifactIndex from proved noble-sqlite.npkg v3");
 
     let prov = index.provenance();
-    assert!(prov.admitted());
-    assert!(prov.spec_verified());
+    assert!(!prov.admitted());
+    assert!(!prov.spec_verified());
     assert!(prov.statement_bound());
     assert!(prov.live_replayed());
     assert!(!prov.independent_kernel_verified());
@@ -649,7 +652,7 @@ async fn live_two_peer_iroh_quic_gossip_dogfood_sqlite_npkg_v3_index_e2e() {
         .integrity_check()
         .expect("PRAGMA integrity_check via sql_vdbe_root_exec");
     assert_eq!(integrity.integrity_status, "ok");
-    assert!(integrity.spec_verified);
+    assert!(!integrity.spec_verified);
     assert!(integrity.wal_committed_frames >= 1);
 
     // 6. Official `sqlite3` 3.53.3 Interop & 100% Exact SELECT Parity!

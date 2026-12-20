@@ -36,7 +36,7 @@ use noble_verify_core::{
     checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
     KernelCheckLimits, LmsPublicKey, LmsSignature, OptionBNoStdExprAst,
 };
-use noble_witness_check::npkg_v3::{verify_npkg_v3_with_lms_bound, NPKG_SPEC_VERIFIED_STATUS};
+use noble_witness_check::npkg_v3::{verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS};
 
 // Minimal self-contained SP 800-208 H5 (`LMS_SHAKE_M32_H5` / `LMOTS_SHAKE_N32_W8`) test signer.
 const LMS_SHAKE_M32_H5: u32 = 0x0000_000f;
@@ -704,16 +704,19 @@ fn noble_sqlite_fat_x86_64_aarch64_npkg_v3_compile_pack_replay_parity_and_negati
     let replay_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let sym_entries = compiled.len() * 2;
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
     assert!(witness.statement_bound());
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.live_replayed());
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), sym_entries);
     assert_eq!(witness.replayed_symbol_count(), sym_entries);
-    assert_eq!(witness.verified_symbol_count(), sym_entries);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     println!(
         "  SQLITE_BUNDLE_VERIFIED: noble-sqlite-tcb.npkg wire_bytes={} x86_code_bytes={} a64_code_bytes={} dual_isa_kernels={}/{} nptb_entries={} cold_load_ms={:.3}",

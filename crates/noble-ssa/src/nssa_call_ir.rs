@@ -2536,6 +2536,47 @@ pub enum ScalarCallStmt {
 }
 
 impl ScalarCallStmt {
+    /// `true` when this statement (including nested loops and branches) writes `slot`.
+    ///
+    /// A nested loop writes its own iterator. Used to reject `for` bodies that write the
+    /// enclosing loop's count or iterator, which every backend refuses (audit N5).
+    pub fn writes_slot(&self, slot: usize) -> bool {
+        match self {
+            Self::Nop => false,
+            Self::SetConst { dst, imm: _ }
+            | Self::Copy { dst, src: _ }
+            | Self::BinOp {
+                op: _,
+                dst,
+                lhs: _,
+                rhs: _,
+            }
+            | Self::Load {
+                width: _,
+                dst,
+                base: _,
+                idx: _,
+            }
+            | Self::Call {
+                dst,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            } => *dst == slot,
+            Self::IfNz {
+                cond: _,
+                then_body,
+                else_body,
+            } => then_body.writes_slot(slot) || else_body.writes_slot(slot),
+            Self::ForLoop {
+                count_slot: _,
+                iter_slot,
+                body,
+            } => *iter_slot == slot || body.writes_slot(slot),
+            Self::Pair(a, b) => a.writes_slot(slot) || b.writes_slot(slot),
+        }
+    }
+
     /// Build a balanced binary `Pair` tree (`O(log N)` AST depth for `nanoda_bin` 8 MB stack!).
     pub fn seq_balanced(stmts: Vec<ScalarCallStmt>) -> ScalarCallStmt {
         let non_nop: Vec<ScalarCallStmt> = stmts
@@ -4028,10 +4069,19 @@ impl<'a> Parser<'a> {
             ));
         }
         self.defined = before_loop;
+        let body = ScalarCallStmt::seq_balanced(body_stmts);
+        if body.writes_slot(count_slot) || body.writes_slot(iter_slot) {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!(
+                    "line {line_no}: `for` body must not write the loop count or iterator (no backend compiles such loops)"
+                ),
+            ));
+        }
         Ok(ScalarCallStmt::ForLoop {
             count_slot,
             iter_slot,
-            body: Box::new(ScalarCallStmt::seq_balanced(body_stmts)),
+            body: Box::new(body),
         })
     }
 
@@ -5386,6 +5436,39 @@ fn branch_uninit(%c: i64) -> i64 {
                 .expect_err("branch-only var must fail")
                 .code,
             "E_CALL_UNINITIALIZED_VAR"
+        );
+
+        // 1b. Audit N5: a `for` body writing the loop count or iterator is rejected at parse
+        //     time, matching every backend.
+        let writes_count = r#"
+fn writes_count(%n: i64) -> i64 {
+  %acc = i64.add %n, 0
+  for %i in 0..%n {
+    %n = i64.add %n, 1
+  }
+  ret %acc
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(writes_count, &reg)
+                .expect_err("loop body writing the count must fail")
+                .code,
+            "E_CALL_PARSE"
+        );
+        let writes_iter = r#"
+fn writes_iter(%n: i64) -> i64 {
+  %acc = i64.add %n, 0
+  for %i in 0..%n {
+    %i = i64.add %i, 1
+  }
+  ret %acc
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(writes_iter, &reg)
+                .expect_err("loop body writing the iterator must fail")
+                .code,
+            "E_CALL_PARSE"
         );
 
         // 2. Variable defined only inside `for` loop (0-trip) read after loop -> E_CALL_UNINITIALIZED_VAR

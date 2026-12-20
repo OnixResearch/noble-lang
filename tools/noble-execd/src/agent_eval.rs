@@ -29,7 +29,7 @@ use noble_pcc_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
     NfatSliceEntry, NFAT_MAGIC, NFAT_SLICE_ALIGN_8,
 };
-use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, KernelCheckLimits};
+use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits};
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
     is_dev_ci_hss_pubkey, is_dev_ci_lms_pubkey, reject_legacy_v1_v2_container,
@@ -38,7 +38,8 @@ use noble_verify_core::npkg_v3_core::{
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 
-pub const AGENT_EVAL_STMT_PIN_DOMAIN: &str = "noble-agent-eval-stmt-pin/v1";
+/// Domain of the admission-policy digest (statements AND code bindings), keyed into the cache.
+pub const AGENT_EVAL_STMT_PIN_DOMAIN: &str = "noble-agent-eval-stmt-pin/v2";
 pub const AGENT_EVAL_AUTH_PIN_DOMAIN: &str = "noble-agent-eval-auth-pin/v1";
 pub const DEFAULT_EVAL_CACHE_CAPACITY: usize = 64;
 pub const MAX_EVAL_CACHE_CAPACITY: usize = 4_096;
@@ -60,6 +61,15 @@ pub const E_EVAL_LEGACY_UNREPLAYED: &str = "E_EVAL_LEGACY_UNREPLAYED";
 pub const E_EVAL_SYMBOL_NOT_FOUND: &str = "E_EVAL_SYMBOL_NOT_FOUND";
 pub const E_EVAL_REPLAY_FAILED: &str = "E_EVAL_REPLAY_FAILED";
 pub const E_EVAL_LMS_INVALID: &str = "E_EVAL_LMS_INVALID";
+
+/// Consumer-owned admission policy for `eval()`: the expected theorem statement AND the code
+/// binding (exact bytes + pinned meaning) for every exported symbol (audit C1/C2). Both maps
+/// come from the consumer's own specification; never from the caller submitting the package.
+#[derive(Clone, Copy, Debug)]
+pub struct EvalAdmissionPolicy<'a> {
+    pub expected_statements: &'a BTreeMap<(String, String), OptionBNoStdExprAst>,
+    pub symbol_bindings: &'a BTreeMap<(String, String), DeltaCodeBinding>,
+}
 
 /// Hard capability grant governing AI `eval()` admission and execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,6 +322,10 @@ pub struct EvalExecutionOutput {
 
 /// Safe `#![forbid(unsafe_code)]` execution port for verified `.npkg` v3 handles.
 pub trait EvalSandboxExecutor {
+    /// `true` only when `execute` actually runs the symbol's machine code (in a sandbox). The
+    /// receipt reports it as `code_executed` so a digest is never presented as an execution.
+    const EXECUTES_CODE: bool;
+
     fn execute(
         &self,
         handle: &VerifiedEvalHandle,
@@ -321,15 +335,18 @@ pub trait EvalSandboxExecutor {
     ) -> Result<EvalExecutionOutput, crate::error::Failure>;
 }
 
-/// Deterministic zero-`unsafe` bounded step-metered executor over verified symbol slices.
+/// Deterministic zero-`unsafe` bounded step-metered digest over verified symbol slices.
 ///
-/// Computes an authenticated deterministic keyed BLAKE3-256 transform bound to
-/// `(symbol.spec_id, symbol.artifact_blake3, verified_code_slice, input)` while metering
-/// every 32-byte block against `grant.max_steps` and enforcing `grant.max_output_bytes`.
+/// It does NOT run the symbol (audit finding H2). It computes a domain-separated BLAKE3-256
+/// digest of `(symbol.spec_id, symbol.artifact_blake3, verified_code_slice, input)` while
+/// metering every 32-byte block against `grant.max_steps` and enforcing
+/// `grant.max_output_bytes`; receipts carry `code_executed: false`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeterministicKernelExecutor;
 
 impl EvalSandboxExecutor for DeterministicKernelExecutor {
+    const EXECUTES_CODE: bool = false;
+
     fn execute(
         &self,
         handle: &VerifiedEvalHandle,
@@ -397,6 +414,8 @@ pub struct EvalReceipt {
     pub eval_steps_used: u64,
     pub output_hex: String,
     pub output_bytes: usize,
+    /// `false` when the output is a digest rather than the result of running the symbol.
+    pub code_executed: bool,
     pub admitted: bool,
     pub independent_kernel_verified: bool,
 }
@@ -496,25 +515,49 @@ fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
     }
 }
 
-/// Computes canonical domain-separated BLAKE3-256 over the consumer-pinned
-/// `expected_statements` map AND the pinned `base_closure_blake3`.
+fn hash_symbol_key(hasher: &mut blake3::Hasher, isa: &str, sym: &str) {
+    hasher.update(&(isa.len() as u64).to_le_bytes());
+    hasher.update(isa.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(&(sym.len() as u64).to_le_bytes());
+    hasher.update(sym.as_bytes());
+    hasher.update(&[0u8]);
+}
+
+/// Computes canonical domain-separated BLAKE3-256 over the consumer admission policy (every
+/// expected statement AND every code binding) and the pinned `base_closure_blake3`.
 pub fn compute_expected_statements_blake3(
-    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    policy: EvalAdmissionPolicy<'_>,
     base_closure_blake3: &[u8; 32],
 ) -> [u8; 32] {
+    let EvalAdmissionPolicy {
+        expected_statements,
+        symbol_bindings,
+    } = policy;
     let mut hasher = blake3::Hasher::new();
     hasher.update(AGENT_EVAL_STMT_PIN_DOMAIN.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(base_closure_blake3);
     hasher.update(&(expected_statements.len() as u64).to_le_bytes());
     for ((isa, sym), ast) in expected_statements {
-        hasher.update(&(isa.len() as u64).to_le_bytes());
-        hasher.update(isa.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&(sym.len() as u64).to_le_bytes());
-        hasher.update(sym.as_bytes());
-        hasher.update(&[0u8]);
+        hash_symbol_key(&mut hasher, isa, sym);
         hash_expr_ast(&mut hasher, ast);
+    }
+    hasher.update(&(symbol_bindings.len() as u64).to_le_bytes());
+    for ((isa, sym), binding) in symbol_bindings {
+        let DeltaCodeBinding {
+            code_def,
+            code_layout,
+            meaning_closure_blake3,
+        } = binding;
+        hash_symbol_key(&mut hasher, isa, sym);
+        hasher.update(&(code_def.len() as u64).to_le_bytes());
+        hasher.update(code_def.as_bytes());
+        hasher.update(&[match code_layout {
+            noble_verify_core::option_b_dag::ByteListLayout::FlatU8 => 0u8,
+            noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8 => 1u8,
+        }]);
+        hasher.update(meaning_closure_blake3);
     }
     *hasher.finalize().as_bytes()
 }
@@ -937,6 +980,12 @@ fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> cra
         NpkgV3ErrorKind::LegacyUnreplayedRetired => E_EVAL_LEGACY_UNREPLAYED,
         NpkgV3ErrorKind::DevKeyForbidden => E_EVAL_DEV_KEY_FORBIDDEN,
         NpkgV3ErrorKind::UnboundStatement => E_EVAL_UNBOUND_STATEMENT,
+        // Code-binding and authentication refusals keep their precise `.npkg` v3 code.
+        NpkgV3ErrorKind::BindingRequired
+        | NpkgV3ErrorKind::CodeBindingMismatch
+        | NpkgV3ErrorKind::CodeNotReferenced
+        | NpkgV3ErrorKind::MeaningClosureMismatch
+        | NpkgV3ErrorKind::Unauthenticated => err.code,
         NpkgV3ErrorKind::LmsSignatureInvalid => E_EVAL_LMS_INVALID,
         NpkgV3ErrorKind::ReplayFailed => {
             if err.message.contains("STMT_MISMATCH")
@@ -1085,20 +1134,31 @@ impl AgentEvalRuntime {
     }
 
     /// Admit a `.npkg` v3 payload via unconditional `NoStdLeanKernel` CIC replay + consumer
-    /// statement binding, returning `(VerifiedEvalHandle, cache_hit)`.
+    /// statement AND code binding + authenticated publisher, returning
+    /// `(VerifiedEvalHandle, cache_hit)`.
     pub fn admit_npkg_v3(
         &mut self,
         npkg_bytes: &[u8],
         base_checkpoint: &BaseEnvCheckpoint,
-        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        policy: EvalAdmissionPolicy<'_>,
         auth: &NpkgV3Auth<'_>,
         grant: &EvalCapGrant,
     ) -> Result<(VerifiedEvalHandle, bool), crate::error::Failure> {
         grant.validate()?;
+        let EvalAdmissionPolicy {
+            expected_statements,
+            symbol_bindings,
+        } = policy;
         if expected_statements.is_empty() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNBOUND_STATEMENT,
                 "consumer-pinned expected_statements cannot be empty; unbound NLD1 replay is forbidden",
+            ));
+        }
+        if symbol_bindings.is_empty() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                "consumer-pinned symbol_bindings cannot be empty; theorems must be bound to the exact symbol bytes",
             ));
         }
         check_auth_dev_key_firewall(auth, grant)?;
@@ -1106,7 +1166,7 @@ impl AgentEvalRuntime {
 
         let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
         let stmt_blake3 =
-            compute_expected_statements_blake3(expected_statements, &base_checkpoint.closure_blake3());
+            compute_expected_statements_blake3(policy, &base_checkpoint.closure_blake3());
         let auth_blake3 = compute_auth_blake3(auth);
         let cache_key = EvalCacheKey::new(npkg_blake3, stmt_blake3, auth_blake3);
 
@@ -1150,6 +1210,7 @@ impl AgentEvalRuntime {
         let mut limits = KernelCheckLimits::default_nostd();
         limits.max_steps = limits.max_steps.min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
         let replay_policy = NpkgV3ReplayPolicy {
+            symbol_bindings: Some(symbol_bindings),
             base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(expected_statements),
@@ -1158,10 +1219,10 @@ impl AgentEvalRuntime {
 
         let view = verify_npkg_v3_and_admit(npkg_bytes, auth, &replay_policy)
             .map_err(|e| map_v3_err_to_eval(&e))?;
-        if !view.admitted() || !view.statement_bound() {
+        if !view.admitted() || !view.statement_bound() || !view.code_bound() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNBOUND_STATEMENT,
-                "verify_npkg_v3_and_admit did not produce statement-bound admission",
+                "verify_npkg_v3_and_admit did not produce statement- and code-bound admission",
             ));
         }
 
@@ -1253,7 +1314,7 @@ impl AgentEvalRuntime {
         &mut self,
         npkg_bytes: &[u8],
         base_checkpoint: &BaseEnvCheckpoint,
-        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        policy: EvalAdmissionPolicy<'_>,
         auth: &NpkgV3Auth<'_>,
         symbol_name: &str,
         input: &[u8],
@@ -1274,7 +1335,7 @@ impl AgentEvalRuntime {
         }
 
         let (handle, cache_hit) =
-            self.admit_npkg_v3(npkg_bytes, base_checkpoint, expected_statements, auth, grant)?;
+            self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
         let sym = handle.symbol(symbol_name).ok_or_else(|| {
             crate::error::Failure::new(
                 E_EVAL_SYMBOL_NOT_FOUND,
@@ -1324,17 +1385,19 @@ impl AgentEvalRuntime {
             eval_steps_used: exec_out.steps_used,
             output_hex: noble_verify_core::encode_hex(&exec_out.output),
             output_bytes: exec_out.output.len(),
+            code_executed: E::EXECUTES_CODE,
             admitted: handle.admitted(),
             independent_kernel_verified: handle.independent_kernel_verified(),
         })
     }
 
-    /// Convenience `eval()` entry point using [`DeterministicKernelExecutor`].
+    /// Convenience `eval()` entry point using [`DeterministicKernelExecutor`], which returns a
+    /// digest and never runs the symbol (`EvalReceipt::code_executed == false`).
     pub fn eval(
         &mut self,
         npkg_bytes: &[u8],
         base_checkpoint: &BaseEnvCheckpoint,
-        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        policy: EvalAdmissionPolicy<'_>,
         auth: &NpkgV3Auth<'_>,
         symbol_name: &str,
         input: &[u8],
@@ -1343,7 +1406,7 @@ impl AgentEvalRuntime {
         self.eval_with_executor(
             npkg_bytes,
             base_checkpoint,
-            expected_statements,
+            policy,
             auth,
             symbol_name,
             input,
@@ -1389,7 +1452,7 @@ pub fn parse_allowed_isa_csv(raw: &str) -> Result<Vec<NpkgCoreIsaProfile>, crate
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use noble_code_bind_fixture::{x86_code_variants, CodeBindFixture, X86_ROOT};
 
     use noble_pcc::pqc_lms::{
         shake256_32, LmsPublicKey as PccLmsPk, LmsSignature as PccLmsSig, LMOTS_P,
@@ -1403,9 +1466,6 @@ mod tests {
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
     };
     use noble_verify_core::pqc_lms::{LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig};
-    use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots,
-    };
 
     const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
     const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -1560,78 +1620,52 @@ mod tests {
         elf
     }
 
+    /// Real Lean 4.35 code-bound fixture (audit C1/C2): every package's symbol is a fixture
+    /// code variant with a theorem about exactly those bytes.
     struct EvalFixture {
-        checkpoint: BaseEnvCheckpoint,
-        valid_nld1: Vec<u8>,
+        checkpoint: &'static BaseEnvCheckpoint,
+        code: &'static CodeBindFixture,
         expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        bindings: BTreeMap<(String, String), DeltaCodeBinding>,
         prod_signer: TestSigner,
         prod_pk: CoreLmsPk,
         dev_signer: TestSigner,
         dev_pk: CoreLmsPk,
     }
 
+    impl EvalFixture {
+        fn policy(&self) -> EvalAdmissionPolicy<'_> {
+            EvalAdmissionPolicy {
+                expected_statements: &self.expected_stmts,
+                symbol_bindings: &self.bindings,
+            }
+        }
+    }
+
     fn build_eval_fixture() -> EvalFixture {
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full_ndjson = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"AgentEvalThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let valid_nld1 = encode_delta_from_text_export(
-            &full_ndjson,
-            &base_decls,
-            checkpoint.closure_blake3(),
-        )
-        .expect("nld1");
-        let expected_stmt = OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-            body: Box::new(OptionBNoStdExprAst::ForallE {
-                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-                body: Box::new(OptionBNoStdExprAst::BVar(1)),
-            }),
-        };
-        let mut expected_stmts = BTreeMap::new();
-        expected_stmts.insert(
-            (
-                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
-                "ai_eval_kernel".to_string(),
-            ),
-            expected_stmt,
-        );
+        let code = CodeBindFixture::get();
+        let (expected_stmts, bindings) = code
+            .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "ai_eval_kernel")]);
         let prod_signer = TestSigner::from_seed([0x77; 16], [0x88; 32]);
         let prod_pk = prod_signer.public_key_core();
         let dev_signer = TestSigner::dev_ci_default();
         let dev_pk = dev_signer.public_key_core();
         EvalFixture {
-            checkpoint,
-            valid_nld1,
+            checkpoint: &code.checkpoint,
+            code,
             expected_stmts,
+            bindings,
             prod_signer,
             prod_pk,
             dev_signer,
             dev_pk,
         }
+    }
+
+    /// Fixture code variant for a package salt, so distinct salts give distinct artifacts.
+    fn eval_code_for_salt(spec_salt: u8) -> Vec<u8> {
+        let variants = x86_code_variants();
+        variants[usize::from(spec_salt) % variants.len()].clone()
     }
 
     fn build_signed_v3_pkg(
@@ -1641,18 +1675,18 @@ mod tests {
         payload: &[u8],
         signer: &TestSigner,
     ) -> (Vec<u8>, CoreLmsSig) {
-        let mut exec_text = [0x90u8; 32];
-        exec_text[..16].fill(0xc3u8);
-        exec_text[0] = spec_salt;
+        let code = eval_code_for_salt(spec_salt);
+        let mut exec_text = code.clone();
+        exec_text.resize(code.len().max(32), 0x90u8);
         let syms = [NpkgV3BuildSymbol {
             name: "ai_eval_kernel",
             exec_offset: 0,
-            size_bytes: 16,
+            size_bytes: code.len() as u32,
             stack_bound_bytes: 0,
             isa_profile: isa,
             spec_id: [spec_salt; 32],
-            target_root: "AgentEvalThm",
-            nld1_bytes: &fx.valid_nld1,
+            target_root: X86_ROOT,
+            nld1_bytes: &fx.code.proof_for(&code).nld1,
         }];
         let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
@@ -1676,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_eval_cold_replay_and_sub_2ms_warm_execution() {
+    fn agent_eval_cold_replay_and_sub_2ms_warm_digest() {
         let fx = build_eval_fixture();
         let clean_elf = build_minimal_elf_carrier(false);
         let (npkg, sig) = build_signed_v3_pkg(
@@ -1689,7 +1723,7 @@ mod tests {
         let grant = EvalCapGrant::strict(
             4096,
             256,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::X86_64Avx2],
         );
         let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -1703,7 +1737,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"hello-verified-ai-agent",
@@ -1721,7 +1755,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"hello-verified-ai-agent",
@@ -1756,7 +1790,7 @@ mod tests {
         let grant = EvalCapGrant::strict(
             64,
             64,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::X86_64Avx2],
         );
         let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -1774,7 +1808,7 @@ mod tests {
             .eval(
                 &tampered,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1789,7 +1823,10 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &empty_stmts,
+                EvalAdmissionPolicy {
+                    expected_statements: &empty_stmts,
+                    symbol_bindings: &fx.bindings,
+                },
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1810,7 +1847,10 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &wrong_stmts,
+                EvalAdmissionPolicy {
+                    expected_statements: &wrong_stmts,
+                    symbol_bindings: &fx.bindings,
+                },
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1836,7 +1876,7 @@ mod tests {
             .eval(
                 &dev_npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &dev_auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1851,7 +1891,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 &oversized,
@@ -1864,14 +1904,14 @@ mod tests {
         let tiny_out_grant = EvalCapGrant::strict(
             64,
             16,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::X86_64Avx2],
         );
         let err_out = rt
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1884,14 +1924,14 @@ mod tests {
         let arm_only_grant = EvalCapGrant::strict(
             64,
             64,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::Aarch64Neon],
         );
         let err_isa = rt
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1935,7 +1975,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth,
                 "ai_eval_kernel",
                 b"ok",
@@ -1952,7 +1992,7 @@ mod tests {
         let grant = EvalCapGrant::strict(
             128,
             64,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::X86_64Avx2],
         );
         let mut rt = AgentEvalRuntime::with_capacity(3).expect("cap=3");
@@ -1979,7 +2019,7 @@ mod tests {
                 .eval(
                     npkg,
                     &fx.checkpoint,
-                    &fx.expected_stmts,
+                    fx.policy(),
                     &auth,
                     "ai_eval_kernel",
                     b"lru",
@@ -2001,7 +2041,7 @@ mod tests {
             .eval(
                 &pkgs[5].0,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth_newest,
                 "ai_eval_kernel",
                 b"lru",
@@ -2019,7 +2059,7 @@ mod tests {
             .eval(
                 &pkgs[0].0,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &auth_oldest,
                 "ai_eval_kernel",
                 b"lru",
@@ -2114,22 +2154,67 @@ mod tests {
         let grant = EvalCapGrant::strict(
             4096,
             256,
-            100_000,
+            2_000_000,
             vec![NpkgCoreIsaProfile::X86_64Avx2],
         );
         let mut rt = AgentEvalRuntime::new();
 
-        // 1. Warm the cache with a valid keyless ProofReplayWithOptionalPins call.
-        let keyless_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        // 0. H1: keyless replay without an exec-text or artifact pin authenticates nothing.
+        let unpinned_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
             expected_exec_text_blake3: None,
+            expected_artifact_blake3: None,
+        };
+        let unpinned_err = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                fx.policy(),
+                &unpinned_auth,
+                "ai_eval_kernel",
+                b"unpinned",
+                &grant,
+            )
+            .expect_err("unpinned keyless replay MUST fail closed");
+        assert_eq!(
+            unpinned_err.code(),
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_UNAUTHENTICATED
+        );
+        let spec_only_err = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                fx.policy(),
+                &NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: Some([0x71; 32]),
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: None,
+                },
+                "ai_eval_kernel",
+                b"spec-only",
+                &grant,
+            )
+            .expect_err("a spec_id pin alone does not authenticate bytes");
+        assert_eq!(
+            spec_only_err.code(),
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_UNAUTHENTICATED
+        );
+        assert_eq!(rt.cold_admissions(), 0);
+
+        // 1. Warm the cache with a valid keyless call pinned to the exact exec-text bytes.
+        let exec_text_pin = *verify_npkg_v3_structural_bytes(&npkg)
+            .expect("structural")
+            .exec_text_blake3();
+        let keyless_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: Some(exec_text_pin),
             expected_artifact_blake3: None,
         };
         let cold = rt
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &keyless_auth,
                 "ai_eval_kernel",
                 b"warm-keyless",
@@ -2144,7 +2229,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &keyless_auth,
                 "ai_eval_kernel",
                 b"warm-keyless",
@@ -2165,7 +2250,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &forged_auth,
                 "ai_eval_kernel",
                 b"exploit-forged-lms",
@@ -2178,14 +2263,14 @@ mod tests {
         // 3. EXPLOIT 2: ProofReplayWithOptionalPins with mismatched expected_spec_id MUST fail closed!
         let wrong_spec_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some([0xee; 32]),
-            expected_exec_text_blake3: None,
+            expected_exec_text_blake3: Some(exec_text_pin),
             expected_artifact_blake3: None,
         };
         let pin_err = rt
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &wrong_spec_auth,
                 "ai_eval_kernel",
                 b"exploit-wrong-spec-pin",
@@ -2203,7 +2288,7 @@ mod tests {
             rt.eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &wrong_exec_auth,
                 "ai_eval_kernel",
                 b"exploit-wrong-exec-pin",
@@ -2223,7 +2308,7 @@ mod tests {
             rt.eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &wrong_art_auth,
                 "ai_eval_kernel",
                 b"exploit-wrong-artifact-pin",
@@ -2244,7 +2329,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &valid_lms_auth,
                 "ai_eval_kernel",
                 b"valid-lms",
@@ -2258,7 +2343,7 @@ mod tests {
             .eval(
                 &npkg,
                 &fx.checkpoint,
-                &fx.expected_stmts,
+                fx.policy(),
                 &valid_lms_auth,
                 "ai_eval_kernel",
                 b"valid-lms",

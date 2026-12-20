@@ -1156,56 +1156,30 @@ fn e2e_daemon_rejects_relative_traversal_outside_root_and_over_budget_npkg() {
 
 #[test]
 fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_legacy() {
+    use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
         NpkgV3BuildSymbol, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
-        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
+        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
         E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
-        LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig, NpkgCoreIsaProfile, NpkgElfKind,
-        NpkgFatLayoutMode, OptionBNoStdExprAst,
+        KernelCheckLimits, LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig,
+        NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode,
     };
-    use std::collections::{BTreeMap, BTreeSet};
 
-    let base_ndjson = concat!(
-        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-        "{\"ie\":0,\"sort\":0}\n",
-        "{\"ie\":1,\"bvar\":0}\n",
-        "{\"ie\":2,\"bvar\":1}\n",
-        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-    );
-    let checkpoint = checkpoint_base_env(
-        base_ndjson.as_bytes(),
-        BaseCheckpointRoots::AllDeclsInDag,
-        1024 * 1024,
-        &KernelCheckLimits::default_nostd(),
-    )
-    .expect("checkpoint");
-    let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-    let full_ndjson = format!(
-        "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"ExecdV3Thm\"}}}}\n\
-         {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-         {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-    );
-    let valid_nld1 = encode_delta_from_text_export(
-        &full_ndjson,
-        &base_decls,
-        checkpoint.closure_blake3(),
-    )
-    .expect("nld1");
+    // Real Lean 4.35 theorem about the symbol's exact bytes (noble-code-bind-fixture).
+    let fixture = CodeBindFixture::get();
+    let checkpoint = &fixture.checkpoint;
+    let honest = x86_nop_padded(16);
+    let valid_nld1 = fixture.proof_for(&honest).nld1.clone();
+    let (expected_stmts, bindings) = fixture
+        .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "execd_v3_sym")]);
 
     // 16B verified symbol body + 16B x86_64 NOP (0x90) padding (zero unverified gap bytes).
     let mut exec_text = [0x90u8; 32];
-    exec_text[..16].fill(0xc3u8);
+    exec_text[..16].copy_from_slice(&honest);
     let payload = [0u8; 64];
     let syms = [NpkgV3BuildSymbol {
         name: "execd_v3_sym",
@@ -1214,7 +1188,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         stack_bound_bytes: 0,
         isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
         spec_id: [0x11; 32],
-        target_root: "ExecdV3Thm",
+        target_root: X86_ROOT,
         nld1_bytes: &valid_nld1,
     }];
     let prod_signer = TestLmsSigner::from_seed([0x77; 16], [0x88; 32]);
@@ -1241,7 +1215,8 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
 
     // Unbound replay (`expected_statements: None`) MUST fail closed for daemon admission!
     let unbound_policy = NpkgV3ReplayPolicy {
-        base_checkpoint: &checkpoint,
+        symbol_bindings: None,
+        base_checkpoint: checkpoint,
         expected_symbol_spec_ids: None,
         expected_statements: None,
         limits: KernelCheckLimits::default_nostd(),
@@ -1258,23 +1233,30 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     .expect_err("unbound v3 replay MUST NOT be admitted by daemon");
     assert_eq!(unbound_err.code(), E_NPKG_V3_UNBOUND_STATEMENT);
 
-    let expected_stmt = OptionBNoStdExprAst::ForallE {
-        ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-        body: Box::new(OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-            body: Box::new(OptionBNoStdExprAst::BVar(1)),
-        }),
+    // Statement-only replay (no code binding) MUST fail closed too: the theorem need not
+    // mention the symbol's bytes (audit C1).
+    let statement_only_policy = NpkgV3ReplayPolicy {
+        symbol_bindings: None,
+        base_checkpoint: checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: Some(&expected_stmts),
+        limits: KernelCheckLimits::default_nostd(),
     };
-    let mut expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
-    expected_stmts.insert(
-        (
-            NpkgCoreIsaProfile::X86_64Avx2.as_str().to_owned(),
-            "execd_v3_sym".to_owned(),
-        ),
-        expected_stmt,
-    );
+    let statement_only_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &statement_only_policy,
+    )
+    .expect_err("statement-only v3 replay MUST NOT be admitted by daemon");
+    assert_eq!(statement_only_err.code(), E_NPKG_V3_BINDING_REQUIRED);
+
     let policy = NpkgV3ReplayPolicy {
-        base_checkpoint: &checkpoint,
+        symbol_bindings: Some(&bindings),
+        base_checkpoint: checkpoint,
         expected_symbol_spec_ids: None,
         expected_statements: Some(&expected_stmts),
         limits: KernelCheckLimits::default_nostd(),
@@ -1288,7 +1270,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         },
         &policy,
     )
-    .expect("valid statement-bound v3 daemon admission");
+    .expect("valid code-bound v3 daemon admission");
     assert!(admitted.is_live_replayed());
     // Single-kernel in-process NoStdLeanKernel replay is NOT triple-kernel verified (P1-4).
     assert!(!admitted.is_independent_kernel_verified());
@@ -1348,6 +1330,41 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     .expect_err("compromised-key forgery must fail");
     assert_eq!(forged_err.code(), E_NPKG_V3_REPLAY_FAILED);
 
+    // Compromised key signing different bytes under an honest proof MUST fail the code binding.
+    let mut swapped_text = exec_text;
+    swapped_text[0] = 0xcc;
+    let swapped_signed = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x11; 32],
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &swapped_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("swapped signed");
+    let swapped_msg = verify_npkg_v3_structural_bytes(&swapped_signed)
+        .unwrap()
+        .canonical_lms_signing_message_v3();
+    let swapped_sig =
+        CoreLmsSig::from_bytes(&prod_signer.sign(2, [0x44; 32], &swapped_msg).to_bytes())
+            .expect("core swapped sig");
+    let swapped_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &swapped_signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &swapped_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &policy,
+    )
+    .expect_err("signed bytes that differ from the proved bytes must fail");
+    assert_eq!(swapped_err.code(), E_NPKG_V3_CODE_BINDING_MISMATCH);
+
     // Dev CI key must be rejected in BOTH v3 admission AND live daemon State::new (`E_RELEASE_DEV_KEY_FORBIDDEN`).
     let dev_tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
     let dev_seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
@@ -1406,7 +1423,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     .expect("prod daemon state");
     let wire = state
         .admit_v3_bytes(&signed, noble_execd::admit::AdmissionKind::Library, &sig, &policy)
-        .expect("State::admit_v3_bytes must admit statement-bound v3");
+        .expect("State::admit_v3_bytes must admit code-bound v3");
     assert!(wire.is_live_replayed);
     assert!(!wire.is_independent_kernel_verified);
     let _ = std::fs::remove_dir_all(&v3_dir);

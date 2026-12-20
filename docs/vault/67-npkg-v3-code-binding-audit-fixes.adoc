@@ -1,0 +1,93 @@
+= `.npkg` v3 Code-Binding Admission & Proof-Claims Audit Fixes (`2026-12-20`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, npkg-v3, admission, code-binding, nld1, lean, fleet, mcp, audit
+:updated: 2026-12-20
+
+== 1. Summary
+
+An adversarial audit of the `dd31a35` tree found that `.npkg` v3 admission replayed a theorem that only had to mention a code definition by name. A package could redefine the definitions the statement depends on (C1), or keep a valid proof and swap the symbol's bytes (C2), and still be admitted; with keyless `ProofReplayWithOptionalPins` and no pin, it was admitted with no authentication at all (H1). This note records the fixes, the API changes they force, and what stays open.
+
+Upstream Friction: none
+
+== 2. Findings and fixes
+
+[cols="1,3,3"]
+|===
+| ID | Finding | Fix
+
+| C1 (Critical)
+| The replayed statement could name definitions that the package itself redefined, so a valid proof could be about different semantics.
+| `DeltaCodeBinding { code_def, code_layout, meaning_closure_blake3 }`. The consumer derives the meaning digest from its own spec build (`derive_delta_meaning_closure_blake3`); it covers every delta definition the statement reaches, excluding theorem values and the code value. A mismatch is `E_NPKG_V3_MEANING_CLOSURE_MISMATCH`.
+
+| C2 (Critical)
+| Nothing tied the theorem to the symbol's bytes; arbitrary code was admitted with a valid delta.
+| The code definition must be a delta definition of type `List UInt8` (flat or chunked layout, let-bound tails allowed) whose value equals the symbol's bytes for that ISA, and the statement must reach it. Errors: `E_NPKG_V3_CODE_BINDING_MISMATCH`, `E_NPKG_V3_CODE_NOT_REFERENCED`, `E_NPKG_V3_BINDING_REQUIRED`. `spec_verified = statement_bound && code_bound`; `admitted = spec_verified && authenticated`.
+
+| H1 (High)
+| Keyless replay with no pin counted as admission.
+| `NpkgAuthVerdict::Unauthenticated` (`E_NPKG_V3_UNAUTHENTICATED`) unless an exec-text or artifact pin is set.
+
+| H2 (High)
+| The MCP eval server took statements and the publisher key from the caller, and its "execute" path never ran the symbol.
+| Server-owned `McpEvalPolicy` (statements, bindings, trusted LMS/HSS publisher) loaded from `--policy-json`; caller-supplied policy is `E_MCP_POLICY_FROM_CALLER_FORBIDDEN`; keyless replay is refused. The tool is renamed `noble_eval_admit_digest` and reports `code_executed`.
+
+| L1 (High)
+| The Fleet theorems are about hand-written Lean models, not the `.nssa` kernels or their bytes.
+| **Open.** The four audited Fleet modules, and `FleetRisingTideProof` (added on main the same day, same pattern), are now in `flake.nix` (`lean-tk-fleet-security-tcb`) and `REQUIRED_LEAN_FILES`, and their docstrings, the README and the scope card say what they prove. The model/kernel link is still differential-test evidence only.
+
+| L2 (High)
+| The Fleet security laws restate input validation over caller-supplied fields.
+| Documented in each Fleet module header, the README and the scope card.
+
+| M1 (Medium)
+| The compromised-key control renamed the theorem root instead of keeping a valid proof and swapping bytes.
+| A dev-only fixture crate (`noble-code-bind-fixture`) builds real Lean 4.35 deltas; every admission API now has swapped-code and redefined-semantics negative controls signed with a valid key.
+
+| M2 (Medium)
+| Dual-ISA "proof parity" only checked that a proof entry exists twice.
+| Documented as a presence check; per-ISA assurance comes from each `(isa, symbol)` binding being checked against that ISA's own bytes (covered by the fat-package code-binding test).
+
+| L3 (Low)
+| The store-path rule admitted the store root (`/nix/store/.`, `/nix/store//`, `/nix/store/./`).
+| Byte 11 must be neither `/` nor `.` in both the Lean model and `mantle_seal_verify.nssa`; new theorems `mantle_seal_rejects_store_root_aliases`, `mantle_seal_eval_rejects_store_root`, `mantle_seal_store_entry_non_vacuous`.
+
+| L4 (Medium)
+| The universal parser theorems fix every harness register and flag.
+| Stated in the README and the scope card (the module header already said it).
+
+| L5 (Low)
+| The SQLite refinement proofs use a private 30-opcode x86 model (shift CF, halting `ret`).
+| Stated in the module header, the README and the scope card.
+
+| N1–N5 (Low)
+| Kernel rejections reported as fuel exhaustion; `axioms_used` covered the whole delta; base checkpoint unpinned; README gate failing; loops the backends refuse.
+| Precise kernel error codes; `target_axioms_used` per target closure; `--base-closure-blake3` and `NOBLE_BASE_CLOSURE_BLAKE3`; regenerated README counts (`255` `.lean` files); the parsers reject `for` bodies that write the loop count or iterator.
+|===
+
+== 3. Behaviour and API changes
+
+* Admission APIs (core admit/seal, execd daemon and agent eval, MCP, the stdlib C ABI, the superopt market and the foundry) require `symbol_bindings` covering every symbol.
+* Statement-only replay reports `replayed_statement_bound_unadmitted` and never `admitted` or `spec_verified`. The Fleet, SQLite, arena, bench and release-script flows stop there until their consumers pin bindings and their proofs are restated over the bytes.
+* `noble-exec eval` needs `--code-def` and `--meaning-closure-blake3` (plus `--exec-text-blake3` for keyless); `noble-exec mcp-eval` needs `--policy-json`.
+* C ABI: codes `-135` to `-139` (binding required, code binding mismatch, code not referenced, meaning closure mismatch, unauthenticated); `NobleStdlibExpectedStmtDesc` grows to 80 bytes with the binding fields.
+* `foundry-run` refuses with `E_FOUNDRY_NO_CODE_BOUND_PROOFS` until it has a code-bound proof kit; `noble-pcc-self` replays but never admits (`E_NPKG_V3_BINDING_REQUIRED`).
+* The CA-store mirror export gates on statement-bound live replay and exports `spec_verified` as recorded.
+* Replay cost claims are rescoped: the `1.5 ms` figure is a 14-symbol microbenchmark of 16-byte stubs with trivial proofs; real Fleet deltas (6.9–54 KB) need 58k–449k kernel steps each.
+
+== 4. Verification receipts
+
+Debug builds, Lean 4.35 supplied through `NOBLE_LEAN_BIN_DIR`.
+
+* Lean 4.35: the five Fleet modules and `NobleSqliteBehavioralRefineProof` compile; exhaustive per-module counts are `84` / `176` / `13` / `130` / `52` declarations for anti-lockout / mantle / onix-mesh / quorum / rising tide, all with axioms within `propext`, `Classical.choice` and `Quot.sound`. The new flake check evaluates to a derivation; the three external kernels were not run for it in this change.
+* Workspace crates: `noble-ssa` `111`, `noble-verify-core` `99` unit + `21` integration (including the code-bound fat-package test), `noble-code-bind-fixture` `6` (including the `5` spec-market admission tests), `noble-store-core` `64`, `noble-embed` `67`, `noble-tools` `41`, `xtask` `94`: all pass. `noble-witness-check` passes except tests that fail identically at `dd31a35` (below).
+* Tools: `noble-execd` `43`, `noble-verify-abi` `11`, `noble-agent-firewall` `41`, `noble-iroh-store` superopt market and foundry `6`, `noble-sqlite` `npkg_sqlite_e2e` `5`: all pass. Fleet bundle suites after rebasing onto main: real-Lean NLD1 export and replay of all five Fleet modules `1`, rising tide `1`, mantle `2`, tier 1 `2`: all pass; quorum passes `1` of `3`. `noble-pcc-self` passes `7` of `8`.
+* Static gates: `cargo xtask check-tcb-hygiene` `16/16` and `cargo xtask readme --check` pass.
+* Failures that are identical at `dd31a35`: `noble-pcc-self` `three_way_differential_parity_zen5_prot_none` (Stage0 C rejects valid NLD1, `52` mismatches); `noble-witness-check` `vcgen_nested_synth` (stack overflow) and `5` `witness_check_cli` tests that require the exact pinned Lean release binary; the `2` quorum tests whose live x86-64 harness is killed by a signal in this sandbox; `cargo clippy --workspace -- -D warnings` (errors in `noble-pcc-elf-core`, untouched here). In the workspace crates it edits, this change adds no new clippy warning; the existing `too_many_arguments` warning on `compute_candidate_cert_blake3` now counts `17` arguments instead of `16`.
+* Not run: the external triple-kernel check, the rescue-guard and SQLite Fleet bundle suites, the arena and bench end-to-end suites, and the iroh QUIC end-to-end tests.
+
+== 5. Open items
+
+. L1: connect each Fleet `eval…` model to its `.nssa` program and bytes (for example by restating the laws over a StoreWorld or ISA semantics), then pin Fleet code bindings so those flows can admit.
+. Restate the SQLite and release-script proofs over the shipped bytes so they can carry code bindings.
+. Re-measure replay latency for code-bound packages before quoting any figure.

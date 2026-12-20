@@ -8231,6 +8231,9 @@ pub struct BaseEnvCheckpoint {
     verified_base_decl_ids: BTreeSet<u32>,
     sorted_base_decl_ids: Vec<u32>,
     base_permitted_axiom_mask: u8,
+    /// Transitive permitted-axiom mask of every verified base declaration (through its type and
+    /// value), so a delta target's axiom closure never re-walks the base.
+    base_axiom_masks: BTreeMap<u32, u8>,
     extra_base_names: BTreeMap<String, u32>,
     base_dag: ExportDag,
     levels: FrozenLevelArena,
@@ -8340,6 +8343,8 @@ pub struct BinaryDeltaKernelReport {
     delta_checked_theorems: usize,
     delta_checked_defs: usize,
     axioms_used: Vec<String>,
+    target_axioms_used: Option<Vec<String>>,
+    meaning_closure_blake3: Option<[u8; 32]>,
     steps_used: u64,
     delta_expr_nodes_allocated: usize,
     total_expr_nodes_in_env: usize,
@@ -8347,6 +8352,19 @@ pub struct BinaryDeltaKernelReport {
 }
 
 impl BinaryDeltaKernelReport {
+    /// Permitted axioms the target theorem actually depends on (transitively through its type
+    /// and proof, across base and delta). `None` when the policy named no `target_root`.
+    pub fn target_axioms_used(&self) -> Option<&[String]> {
+        self.target_axioms_used.as_deref()
+    }
+
+    /// Verified [`DeltaCodeBinding`] meaning-closure digest. `Some` only when the replay ran
+    /// through [`verify_binary_delta_export_with_code_binding`] (or the derive helper) and the
+    /// target theorem was bound to exact code bytes and the consumer's pinned definitions.
+    pub const fn meaning_closure_blake3(&self) -> Option<[u8; 32]> {
+        self.meaning_closure_blake3
+    }
+
     pub const fn base_closure_blake3(&self) -> [u8; 32] {
         self.base_closure_blake3
     }
@@ -8375,6 +8393,9 @@ impl BinaryDeltaKernelReport {
         self.delta_checked_defs
     }
 
+    /// Environment-wide permitted axioms: every permitted axiom present anywhere in the base or
+    /// the delta. This is NOT what the target theorem depends on; use
+    /// [`Self::target_axioms_used`] for that (audit finding N2).
     pub fn axioms_used(&self) -> &[String] {
         &self.axioms_used
     }
@@ -8690,6 +8711,7 @@ pub fn checkpoint_base_dag_with_mode(
         base_permitted_axiom_mask |= AXIOM_BIT_QUOT_SOUND;
     }
     let sorted_base_decl_ids: Vec<u32> = verified_base_decl_ids.iter().copied().collect();
+    let base_axiom_masks = compute_base_axiom_masks(&base_dag, &verified_base_decl_ids)?;
 
     Ok(BaseEnvCheckpoint {
         closure_blake3,
@@ -8697,6 +8719,7 @@ pub fn checkpoint_base_dag_with_mode(
         verified_base_decl_ids,
         sorted_base_decl_ids,
         base_permitted_axiom_mask,
+        base_axiom_masks,
         extra_base_names,
         base_dag,
         levels,
@@ -8716,9 +8739,178 @@ pub fn checkpoint_base_dag_with_mode(
     })
 }
 
+/// Permitted-axiom bit of a declaration named `name` when it is itself an axiom.
+fn permitted_axiom_bit(name: &str) -> Option<u8> {
+    match name {
+        "propext" => Some(AXIOM_BIT_PROPEXT),
+        "Classical.choice" => Some(AXIOM_BIT_CLASSICAL_CHOICE),
+        "Quot.sound" => Some(AXIOM_BIT_QUOT_SOUND),
+        _ => None,
+    }
+}
+
+/// Direct constant dependencies of one declaration (type and value expressions).
+fn base_decl_direct_deps(dag: &ExportDag, decl: &ExportDecl) -> Result<BTreeSet<u32>, NoStdKernelError> {
+    let mut deps = BTreeSet::new();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut stack: Vec<u64> = vec![decl.type_expr];
+    if let Some(v) = decl.value_expr {
+        stack.push(v);
+    }
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match dag.get_expr(id) {
+            Some(ExportExpr::Const { name, us: _ }) => {
+                deps.insert(*name);
+            }
+            Some(ExportExpr::App { fn_expr, arg_expr }) => {
+                stack.push(*fn_expr);
+                stack.push(*arg_expr);
+            }
+            Some(ExportExpr::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty,
+                body,
+            })
+            | Some(ExportExpr::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty,
+                body,
+            }) => {
+                stack.push(*ty);
+                stack.push(*body);
+            }
+            Some(ExportExpr::LetE {
+                decl_name: _,
+                ty,
+                val,
+                body,
+                nondep: _,
+            }) => {
+                stack.push(*ty);
+                stack.push(*val);
+                stack.push(*body);
+            }
+            Some(ExportExpr::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr,
+            }) => stack.push(*struct_expr),
+            Some(ExportExpr::MData { inner }) => stack.push(*inner),
+            Some(ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_)) => {}
+            None => {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_UNKNOWN_CONST,
+                    format!("dangling base expression id 0x{id:x}"),
+                ))
+            }
+        }
+    }
+    Ok(deps)
+}
+
+/// Transitive permitted-axiom mask for every verified base declaration, by iterative post-order
+/// over the declaration graph. Masks computed while a dependency cycle is open (mutual
+/// inductive siblings) are re-derived after the cycle closes, never memoized early.
+fn compute_base_axiom_masks(
+    dag: &ExportDag,
+    verified: &BTreeSet<u32>,
+) -> Result<BTreeMap<u32, u8>, NoStdKernelError> {
+    let mut masks: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut deps_cache: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &root in verified {
+        if masks.contains_key(&root) {
+            continue;
+        }
+        // (decl, next dependency index); `on_stack` marks declarations still being computed.
+        let mut stack: Vec<(u32, usize)> = vec![(root, 0)];
+        let mut on_stack: BTreeSet<u32> = BTreeSet::new();
+        on_stack.insert(root);
+        while let Some(&(d, idx)) = stack.last() {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = deps_cache.entry(d) {
+                let decl = dag.get_decl(d).ok_or_else(|| {
+                    NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, "verified base declaration missing")
+                })?;
+                let deps: Vec<u32> = base_decl_direct_deps(dag, decl)?
+                    .into_iter()
+                    .filter(|dep| *dep != d && verified.contains(dep))
+                    .collect();
+                slot.insert(deps);
+            }
+            let next = deps_cache.get(&d).and_then(|deps| deps.get(idx)).copied();
+            match next {
+                Some(dep) => {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = idx.saturating_add(1);
+                    }
+                    if !masks.contains_key(&dep) && !on_stack.contains(&dep) {
+                        on_stack.insert(dep);
+                        stack.push((dep, 0));
+                    }
+                }
+                None => {
+                    stack.pop();
+                    on_stack.remove(&d);
+                    let decl = dag.get_decl(d).ok_or_else(|| {
+                        NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, "verified base declaration missing")
+                    })?;
+                    let mut mask: u8 = 0;
+                    if decl.kind == ExportDeclKind::Axiom {
+                        let name = dag.names().display(d);
+                        mask |= permitted_axiom_bit(&name).ok_or_else(|| {
+                            NoStdKernelError::new(
+                                E_KERNEL_FORBIDDEN_AXIOM,
+                                format!("base declares non-permitted axiom `{name}`"),
+                            )
+                        })?;
+                    }
+                    let mut complete = true;
+                    for dep in deps_cache.get(&d).map(Vec::as_slice).unwrap_or(&[]) {
+                        match masks.get(dep) {
+                            Some(m) => mask |= *m,
+                            None => complete = false,
+                        }
+                    }
+                    if complete || stack.is_empty() {
+                        masks.insert(d, mask);
+                    }
+                }
+            }
+        }
+    }
+    // Anything left incomplete sat on a cycle: iterate to a fixed point over the full graph.
+    loop {
+        let mut changed = false;
+        for &d in verified {
+            let mut mask = masks.get(&d).copied().unwrap_or(0);
+            for dep in deps_cache.get(&d).map(Vec::as_slice).unwrap_or(&[]) {
+                mask |= masks.get(dep).copied().unwrap_or(0);
+            }
+            if masks.get(&d) != Some(&mask) {
+                masks.insert(d, mask);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(masks)
+}
+
+mod code_binding;
 mod delta_verify;
+pub use code_binding::{
+    DeltaCodeBinding, DELTA_MEANING_CLOSURE_DOMAIN, E_DELTA_CODE_BINDING_MISMATCH,
+    E_DELTA_CODE_NOT_REFERENCED, E_DELTA_MEANING_CLOSURE_MISMATCH,
+};
 pub use delta_verify::{
-    verify_binary_delta_export, verify_binary_delta_export_with_mode,
+    derive_delta_meaning_closure_blake3, verify_binary_delta_export,
+    verify_binary_delta_export_with_code_binding, verify_binary_delta_export_with_mode,
     verify_binary_delta_export_with_observer, verify_delta_against_base_checkpoint,
 };
 
@@ -8778,6 +8970,26 @@ impl crate::ports::NoStdLeanKernel {
             policy,
             self.eval_mode(),
             observer,
+        )
+    }
+
+    /// Replay an `NLD1` delta and bind its target theorem to `exact_code` and the consumer's
+    /// pinned meaning closure ([`DeltaCodeBinding`]).
+    pub fn verify_binary_delta_export_with_code_binding(
+        &self,
+        base_checkpoint: &BaseEnvCheckpoint,
+        delta_bytes: &[u8],
+        policy: &DeltaVerifyPolicy,
+        binding: &DeltaCodeBinding,
+        exact_code: &[u8],
+    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+        verify_binary_delta_export_with_code_binding(
+            base_checkpoint,
+            delta_bytes,
+            policy,
+            self.eval_mode(),
+            binding,
+            exact_code,
         )
     }
 

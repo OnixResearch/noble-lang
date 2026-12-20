@@ -518,6 +518,9 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     let mut symbol_name: Option<String> = None;
     let mut stmt_isa: Option<String> = None;
     let mut expected_stmt_json: Option<String> = None;
+    let mut code_def: Option<String> = None;
+    let mut meaning_closure_hex: Option<String> = None;
+    let mut exec_text_pin_hex: Option<String> = None;
     let mut lms_pubkey_hex: Option<String> = None;
     let mut lms_sig_hex: Option<String> = None;
     let mut max_input_bytes: usize = 65_536;
@@ -534,7 +537,9 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
                 eprintln!(
                     "Usage: noble-exec eval --npkg PATH --base-ndjson PATH --symbol NAME \
                      --expected-stmt-isa ISA --expected-stmt-json JSON \
-                     [--lms-pubkey-hex HEX --lms-sig-hex HEX] [--max-input-bytes N] \
+                     --code-def NAME --meaning-closure-blake3 HEX \
+                     (--lms-pubkey-hex HEX --lms-sig-hex HEX | --exec-text-blake3 HEX) \
+                     [--max-input-bytes N] \
                      [--max-output-bytes N] [--max-steps N] [--allowed-isa CSV] [--input-utf8 STR]"
                 );
                 std::process::exit(0);
@@ -572,6 +577,27 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
                     noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--expected-stmt-json requires JSON")
                 })?;
                 expected_stmt_json = Some(v.to_string_lossy().into_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--code-def" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--code-def requires NAME")
+                })?;
+                code_def = Some(v.to_string_lossy().into_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--meaning-closure-blake3" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--meaning-closure-blake3 requires HEX")
+                })?;
+                meaning_closure_hex = Some(v.to_string_lossy().into_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--exec-text-blake3" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--exec-text-blake3 requires HEX")
+                })?;
+                exec_text_pin_hex = Some(v.to_string_lossy().into_owned());
                 idx = idx.saturating_add(2);
             }
             "--lms-pubkey-hex" => {
@@ -684,8 +710,37 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     )
     .map_err(|e| noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_REPLAY_FAILED, format!("{e}")))?;
 
+    let code_def_name = code_def.ok_or_else(|| {
+        noble_execd::error::Failure::new(
+            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+            "--code-def is required: the theorem must be bound to the symbol's exact bytes",
+        )
+    })?;
+    let pin_hex = meaning_closure_hex.ok_or_else(|| {
+        noble_execd::error::Failure::new(
+            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+            "--meaning-closure-blake3 is required: the consumer's pinned definitions",
+        )
+    })?;
+    let pin = noble_verify_core::decode_hex32_strict(&pin_hex).map_err(|e| {
+        noble_execd::error::Failure::new(
+            noble_execd::error::E_USAGE,
+            format!("invalid --meaning-closure-blake3: {e:?}"),
+        )
+    })?;
+
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
-    expected_statements.insert((isa_str, symbol.clone()), stmt_ast);
+    expected_statements.insert((isa_str.clone(), symbol.clone()), stmt_ast);
+    let mut symbol_bindings: BTreeMap<(String, String), noble_verify_core::DeltaCodeBinding> =
+        BTreeMap::new();
+    symbol_bindings.insert(
+        (isa_str, symbol.clone()),
+        noble_verify_core::DeltaCodeBinding {
+            code_def: code_def_name,
+            code_layout: noble_verify_core::ByteListLayout::FlatU8,
+            meaning_closure_blake3: pin,
+        },
+    );
 
     let allowed_isa = noble_execd::agent_eval::parse_allowed_isa_csv(&allowed_isa_csv)?;
     let grant = noble_execd::agent_eval::EvalCapGrant::strict(
@@ -714,15 +769,31 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
         }
     };
 
-    let auth = match &parsed_pqc {
-        Some((pk, sig)) => NpkgV3Auth::PinnedLmsSignatureV3 {
+    // Keyless replay authenticates nothing unless the exact exec-text bytes are pinned (H1).
+    let exec_text_pin = match exec_text_pin_hex.as_deref() {
+        Some(hex) => Some(noble_verify_core::decode_hex32_strict(hex).map_err(|e| {
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_USAGE,
+                format!("invalid --exec-text-blake3: {e:?}"),
+            )
+        })?),
+        None => None,
+    };
+    let auth = match (&parsed_pqc, exec_text_pin) {
+        (Some(_), Some(_)) => {
+            return Err(noble_execd::error::Failure::new(
+                noble_execd::error::E_USAGE,
+                "pass either --lms-pubkey-hex/--lms-sig-hex or --exec-text-blake3, not both",
+            ))
+        }
+        (Some((pk, sig)), None) => NpkgV3Auth::PinnedLmsSignatureV3 {
             pubkey: pk,
             signature: sig,
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         },
-        None => NpkgV3Auth::ProofReplayWithOptionalPins {
+        (None, pin) => NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
-            expected_exec_text_blake3: None,
+            expected_exec_text_blake3: pin,
             expected_artifact_blake3: None,
         },
     };
@@ -731,7 +802,10 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     let receipt = runtime.eval(
         &npkg_read.bytes,
         &checkpoint,
-        &expected_statements,
+        noble_execd::agent_eval::EvalAdmissionPolicy {
+            expected_statements: &expected_statements,
+            symbol_bindings: &symbol_bindings,
+        },
         &auth,
         &symbol,
         &input_bytes,
@@ -1006,6 +1080,7 @@ fn run_mcp_eval_subcommand(
     };
 
     let mut base_ndjson_path: Option<std::path::PathBuf> = None;
+    let mut policy_json_path: Option<std::path::PathBuf> = None;
     let mut cache_capacity: usize = noble_execd::agent_eval::DEFAULT_EVAL_CACHE_CAPACITY;
     let mut idx = 2usize;
 
@@ -1014,7 +1089,7 @@ fn run_mcp_eval_subcommand(
         match arg.as_ref() {
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: noble-exec mcp-eval --base-ndjson PATH [--cache-capacity N]"
+                    "Usage: noble-exec mcp-eval --base-ndjson PATH --policy-json PATH [--cache-capacity N]"
                 );
                 std::process::exit(0);
             }
@@ -1026,6 +1101,16 @@ fn run_mcp_eval_subcommand(
                     )
                 })?;
                 base_ndjson_path = Some(std::path::PathBuf::from(v));
+                idx = idx.saturating_add(2);
+            }
+            "--policy-json" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::error::E_USAGE,
+                        "--policy-json requires PATH",
+                    )
+                })?;
+                policy_json_path = Some(std::path::PathBuf::from(v));
                 idx = idx.saturating_add(2);
             }
             "--cache-capacity" => {
@@ -1078,8 +1163,25 @@ fn run_mcp_eval_subcommand(
         )
     })?;
 
-    let mut server =
-        noble_execd::mcp_eval_server::McpEvalServer::with_capacity(checkpoint, cache_capacity)?;
+    let policy_file = policy_json_path.ok_or_else(|| {
+        noble_execd::error::Failure::new(
+            noble_execd::error::E_USAGE,
+            "--policy-json PATH is required: statements, code bindings and the trusted publisher key are server-owned",
+        )
+    })?;
+    let policy_read = noble_execd::io::read_regular_file_bounded(
+        &policy_file,
+        noble_execd::mcp_eval_server::MAX_MCP_POLICY_JSON_BYTES,
+        "mcp policy json",
+        noble_execd::error::E_IO,
+    )?;
+    let policy = noble_execd::mcp_eval_server::McpEvalPolicy::from_json_bytes(&policy_read.bytes)?;
+
+    let mut server = noble_execd::mcp_eval_server::McpEvalServer::with_capacity(
+        checkpoint,
+        policy,
+        cache_capacity,
+    )?;
     server.serve_stdio()
 }
 
@@ -1286,18 +1388,18 @@ mod tests {
 
     #[test]
     fn live_subprocess_noble_exec_mcp_eval_e2e_handshake_warm_revoke_and_adversarial_attacks() {
-        use std::collections::BTreeSet;
         use std::io::{BufReader, Write as _};
         use std::process::{Command, Stdio};
 
+        use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
         use noble_execd::agent_eval::{
-            E_EVAL_CAP_INPUT_EXCEEDED, E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_LMS_INVALID,
-            E_EVAL_UNBOUND_STATEMENT, E_EVAL_WX_VIOLATION,
+            E_EVAL_CAP_INPUT_EXCEEDED, E_EVAL_LMS_INVALID, E_EVAL_WX_VIOLATION,
         };
         use noble_execd::mcp_eval_server::{
-            read_next_mcp_frame, write_mcp_frame, McpFrameFormat, E_MCP_DUPLICATE_JSON_KEY,
-            E_MCP_FRAME_TOO_LARGE, E_MCP_UNKNOWN_TOOL, JSONRPC_INVALID_REQUEST,
-            JSONRPC_METHOD_NOT_FOUND, MAX_MCP_FRAME_BYTES, MCP_SERVER_NAME,
+            expr_ast_to_json, read_next_mcp_frame, write_mcp_frame, McpFrameFormat,
+            E_MCP_DUPLICATE_JSON_KEY, E_MCP_FRAME_TOO_LARGE, E_MCP_POLICY_FROM_CALLER_FORBIDDEN,
+            E_MCP_UNKNOWN_TOOL, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
+            MAX_MCP_FRAME_BYTES, MCP_SERVER_NAME,
         };
         use noble_pcc::pqc_lms::{
             shake256_32, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5,
@@ -1307,17 +1409,14 @@ mod tests {
             ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64,
             ET_DYN, EV_CURRENT, PF_R, PF_W, PF_X, PT_LOAD,
         };
-        use noble_verify_core::lean_kernel_nostd::{
-            checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
-        };
         use noble_verify_core::npkg_core::{
             NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode,
         };
         use noble_verify_core::npkg_v3_core::{
             build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
-            NpkgV3BuildSymbol,
+            NpkgV3BuildSymbol, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_UNAUTHENTICATED,
         };
-        use noble_verify_core::{encode_delta_from_text_export, encode_hex};
+        use noble_verify_core::encode_hex;
 
         const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
         const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
@@ -1461,54 +1560,25 @@ mod tests {
             elf
         }
 
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full_ndjson = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"LiveSubprocThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(
-            &full_ndjson,
-            &base_decls,
-            checkpoint.closure_blake3(),
-        )
-        .expect("nld1");
+        // Real Lean 4.35 code-bound proof (noble-code-bind-fixture): the theorem is about the
+        // symbol's exact bytes against the operator's pinned specification.
+        let fixture = CodeBindFixture::get();
+        let honest = x86_nop_padded(16);
+        let honest_nld1 = fixture.proof_for(&honest).nld1.clone();
 
-        let make_v3 = |wx: bool, salt: u8| -> Vec<u8> {
-            let mut exec_text = [0x90u8; 32];
-            exec_text[..16].fill(0xc3u8);
-            exec_text[0] = salt;
-            let payload = build_elf(wx);
+        let make_v3 = |salt: u8, code: &[u8], nld1: &[u8]| -> Vec<u8> {
+            let mut exec_text = code.to_vec();
+            exec_text.resize(code.len().max(32), 0x90u8);
+            let payload = build_elf(false);
             let syms = [NpkgV3BuildSymbol {
                 name: "ai_eval_kernel",
                 exec_offset: 0,
-                size_bytes: 16,
+                size_bytes: u32::try_from(code.len()).expect("symbol size fits u32"),
                 stack_bound_bytes: 0,
                 isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
                 spec_id: [salt; 32],
-                target_root: "LiveSubprocThm",
-                nld1_bytes: &nld1,
+                target_root: X86_ROOT,
+                nld1_bytes: nld1,
             }];
             build_npkg_v3_bytes(&NpkgV3BuildInputs {
                 layout: NpkgFatLayoutMode::SingleIsa,
@@ -1526,8 +1596,8 @@ mod tests {
             .expect("v3 npkg")
         };
 
-        let clean_npkg = make_v3(false, 0x51);
-        let mut wx_npkg = make_v3(false, 0x52);
+        let clean_npkg = make_v3(0x51, &honest, &honest_nld1);
+        let mut wx_npkg = make_v3(0x52, &honest, &honest_nld1);
         let pay_off = usize::try_from(u64::from_le_bytes(
             wx_npkg[176..184].try_into().expect("pay_off"),
         ))
@@ -1544,43 +1614,55 @@ mod tests {
         wx_npkg[320..352].copy_from_slice(&new_pay_b3);
         let new_hdr_b3 = *blake3::hash(&wx_npkg[0..480]).as_bytes();
         wx_npkg[480..512].copy_from_slice(&new_hdr_b3);
+        // Correctly signed package whose bytes are not the bytes its proof is about.
+        let mut swapped_code = honest.clone();
+        swapped_code[0] = 0xcc;
+        let swapped_npkg = make_v3(0x53, &swapped_code, &honest_nld1);
+
         let clean_npkg_hex = encode_hex(&clean_npkg);
         let clean_npkg_b3 = blake3::hash(&clean_npkg).to_hex().to_string();
-        let clean_msg = verify_npkg_v3_structural_bytes(&clean_npkg)
-            .expect("structural")
-            .canonical_lms_signing_message_v3();
+        let msg_of = |npkg: &[u8]| {
+            verify_npkg_v3_structural_bytes(npkg)
+                .expect("structural")
+                .canonical_lms_signing_message_v3()
+        };
 
         let prod_tree_i = [0x61u8; 16];
         let prod_seed = [0x62u8; 32];
         let (prod_pk, prod_nodes) = build_signer(prod_tree_i, prod_seed);
-        let prod_sig = sign_msg(&prod_tree_i, &prod_seed, &prod_nodes, 0, [0x11; 32], &clean_msg);
+        let prod_sig = sign_msg(&prod_tree_i, &prod_seed, &prod_nodes, 0, [0x11; 32], &msg_of(&clean_npkg));
+        let swapped_sig =
+            sign_msg(&prod_tree_i, &prod_seed, &prod_nodes, 1, [0x12; 32], &msg_of(&swapped_npkg));
 
         let dev_tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
         let dev_seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
         let (dev_pk, dev_nodes) = build_signer(dev_tree_i, dev_seed);
-        let dev_sig = sign_msg(&dev_tree_i, &dev_seed, &dev_nodes, 0, [0x22; 32], &clean_msg);
+        let dev_sig = sign_msg(&dev_tree_i, &dev_seed, &dev_nodes, 0, [0x22; 32], &msg_of(&clean_npkg));
 
         let mut forged_zero_sig = vec![0u8; 1292];
         forged_zero_sig[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
         forged_zero_sig[1128..1132].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
 
-        let expected_stmt = serde_json::json!([
-            {
+        // Operator policy: statements, code bindings and the trusted publisher (H2).
+        let binding = fixture.x86_binding();
+        let policy_json = serde_json::json!({
+            "expected_statements": [{
                 "isa": "x86_64-avx2",
                 "symbol": "ai_eval_kernel",
-                "ast": {
-                    "kind": "forall",
-                    "ty": { "kind": "sort", "level": 0 },
-                    "body": {
-                        "kind": "forall",
-                        "ty": { "kind": "bvar", "idx": 0 },
-                        "body": { "kind": "bvar", "idx": 1 }
-                    }
-                }
-            }
-        ]);
+                "ast": expr_ast_to_json(&CodeBindFixture::x86_statement()),
+            }],
+            "symbol_bindings": [{
+                "isa": "x86_64-avx2",
+                "symbol": "ai_eval_kernel",
+                "code_def": binding.code_def,
+                "code_layout": "flat_u8",
+                "meaning_closure_blake3": encode_hex(&binding.meaning_closure_blake3),
+            }],
+            "trusted_publisher": { "lms_pubkey_hex": encode_hex(&prod_pk) },
+        });
 
-        // Write base_ndjson to a private temp file and spawn the REAL compiled `noble-exec mcp-eval`.
+        // Write the base export and policy to a private temp dir and spawn the REAL compiled
+        // `noble-exec mcp-eval`.
         let temp_dir = std::env::temp_dir().join(format!(
             "noble-exec-mcp-e2e-{}",
             std::process::id()
@@ -1588,13 +1670,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).expect("mkdir temp");
         let base_path = temp_dir.join("base.ndjson");
-        std::fs::write(&base_path, base_ndjson.as_bytes()).expect("write base.ndjson");
+        std::fs::write(&base_path, fixture.base_ndjson.as_bytes()).expect("write base.ndjson");
+        let policy_path = temp_dir.join("policy.json");
+        std::fs::write(&policy_path, serde_json::to_vec(&policy_json).expect("policy bytes"))
+            .expect("write policy.json");
 
         let bin_path = locate_compiled_noble_exec_bin();
         let mut child = Command::new(&bin_path)
             .arg("mcp-eval")
             .arg("--base-ndjson")
             .arg(&base_path)
+            .arg("--policy-json")
+            .arg(&policy_path)
             .arg("--cache-capacity")
             .arg("16")
             .stdin(Stdio::piped())
@@ -1619,6 +1706,35 @@ mod tests {
             assert_eq!(got_fmt, fmt, "server must reply in matching framing mode");
             serde_json::from_slice(&got_bytes).expect("valid JSON-RPC response")
         };
+        let admit_req = |id: u64,
+                         npkg_hex: &str,
+                         auth: serde_json::Value,
+                         max_input_bytes: u64,
+                         input_utf8: &str|
+         -> serde_json::Value {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "noble_eval_admit_digest",
+                    "arguments": {
+                        "npkg_hex": npkg_hex,
+                        "symbol": "ai_eval_kernel",
+                        "auth": auth,
+                        "cap_grant": {
+                            "max_input_bytes": max_input_bytes,
+                            "max_output_bytes": 256,
+                            "max_steps": 2_000_000,
+                            "allowed_isa": ["x86_64-avx2"]
+                        },
+                        "input_utf8": input_utf8
+                    }
+                }
+            })
+        };
+        let lms = |sig: &[u8]| serde_json::json!({ "mode": "lms", "signature_hex": encode_hex(sig) });
+        let to_vec = |v: &serde_json::Value| serde_json::to_vec(v).expect("request bytes");
 
         // 1. Handshake over Content-Length LSP framing + notification + newline tools/list
         let init_resp = send_and_recv(
@@ -1645,6 +1761,7 @@ mod tests {
         );
         let tools = list_resp["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 4);
+        assert!(tools.iter().any(|t| t["name"] == "noble_eval_admit_digest"));
 
         // 2. Inspect (.npkg v3 header/symbols/W^X without executing -> admitted: false)
         let inspect_req = serde_json::to_vec(&serde_json::json!({
@@ -1666,39 +1783,18 @@ mod tests {
         assert_eq!(inspect_resp["result"]["structuredContent"]["admitted"], false);
         assert_eq!(inspect_resp["result"]["structuredContent"]["elf_wx_clean"], true);
 
-        // 3. Cold keyless admit + warm cached hit (< 2 ms)
-        let keyless_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "live-subproc-eval"
-                }
-            }
-        }))
-        .expect("keyless req");
-
+        // 3. Cold production-LMS admit + warm cached hit (< 2 ms); the output is a digest.
+        let prod_req = to_vec(&admit_req(4, &clean_npkg_hex, lms(&prod_sig), 64, "live-subproc-eval"));
         let cold_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &keyless_req,
+            &prod_req,
         );
         let cold_sc = &cold_resp["result"]["structuredContent"];
-        assert_eq!(cold_sc["cache_hit"], false);
+        assert_eq!(cold_sc["cache_hit"], false, "{cold_resp}");
         assert_eq!(cold_sc["admitted"], true);
+        assert_eq!(cold_sc["code_executed"], false);
         assert_eq!(cold_sc["is_independent_kernel_verified"], false);
         let expected_output_hex = cold_sc["output_hex"].as_str().expect("output_hex").to_string();
 
@@ -1706,7 +1802,7 @@ mod tests {
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::ContentLength,
-            &keyless_req,
+            &prod_req,
         );
         let warm_sc = &warm_resp["result"]["structuredContent"];
         assert_eq!(warm_sc["cache_hit"], true);
@@ -1730,37 +1826,12 @@ mod tests {
         assert_eq!(stats_before["result"]["structuredContent"]["cold_admissions"], 1);
         assert_eq!(stats_before["result"]["structuredContent"]["warm_hits"], 1);
 
-        // 5. Adversarial Attack 1: Forged all-zero LMS signature AFTER keyless warm hit!
-        let forged_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": encode_hex(&prod_pk),
-                        "signature_hex": encode_hex(&forged_zero_sig)
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        }))
-        .expect("forged");
+        // 5. Adversarial Attack 1: Forged all-zero LMS signature AFTER a warm hit!
         let forged_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &forged_req,
+            &to_vec(&admit_req(6, &clean_npkg_hex, lms(&forged_zero_sig), 64, "forged")),
         );
         assert_eq!(forged_resp["error"]["data"]["error_code"], E_EVAL_LMS_INVALID);
 
@@ -1807,128 +1878,58 @@ mod tests {
         assert_eq!(ov_cl_resp["error"]["code"], JSONRPC_INVALID_REQUEST);
         assert_eq!(ov_cl_resp["error"]["data"]["error_code"], E_MCP_FRAME_TOO_LARGE);
 
-        // 8. Adversarial Attack 4: DEV_CI_LMS_PUBKEY_BLAKE3!
-        let dev_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": encode_hex(&dev_pk),
-                        "signature_hex": encode_hex(&dev_sig)
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        }))
-        .expect("dev");
+        // 8. Adversarial Attack 4: the caller supplies its own (DEV CI) public key!
+        let dev_auth = serde_json::json!({
+            "mode": "lms",
+            "pubkey_hex": encode_hex(&dev_pk),
+            "signature_hex": encode_hex(&dev_sig)
+        });
         let dev_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &dev_req,
+            &to_vec(&admit_req(8, &clean_npkg_hex, dev_auth, 64, "dev")),
         );
-        assert_eq!(dev_resp["error"]["data"]["error_code"], E_EVAL_DEV_KEY_FORBIDDEN);
+        assert_eq!(
+            dev_resp["error"]["data"]["error_code"],
+            E_MCP_POLICY_FROM_CALLER_FORBIDDEN
+        );
 
-        // 9. Adversarial Attack 5: Unbound `expected_statements: null`!
-        let unbound_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": null,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        }))
-        .expect("unbound");
+        // 9. Adversarial Attack 5: the caller supplies its own `expected_statements`!
+        let mut stmt_req = admit_req(9, &clean_npkg_hex, lms(&prod_sig), 64, "stmt");
+        stmt_req["params"]["arguments"]["expected_statements"] = serde_json::Value::Null;
         let unbound_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &unbound_req,
+            &to_vec(&stmt_req),
         );
-        assert_eq!(unbound_resp["error"]["data"]["error_code"], E_EVAL_UNBOUND_STATEMENT);
+        assert_eq!(
+            unbound_resp["error"]["data"]["error_code"],
+            E_MCP_POLICY_FROM_CALLER_FORBIDDEN
+        );
 
         // 10. Adversarial Attack 6: W+X ELF payload!
-        let wx_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": encode_hex(&wx_npkg),
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    }
-                }
-            }
-        }))
-        .expect("wx");
         let wx_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &wx_req,
+            &to_vec(&admit_req(10, &encode_hex(&wx_npkg), lms(&prod_sig), 64, "wx")),
         );
         assert_eq!(wx_resp["error"]["data"]["error_code"], E_EVAL_WX_VIOLATION);
 
         // 11. Adversarial Attack 7: Capability input overshoot!
-        let big_in_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": { "mode": "proof_replay_pins" },
-                    "cap_grant": {
-                        "max_input_bytes": 8,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "this-input-exceeds-eight-bytes"
-                }
-            }
-        }))
-        .expect("big_in");
         let big_in_resp = send_and_recv(
             &mut stdin,
             &mut out_reader,
             McpFrameFormat::NewlineDelimited,
-            &big_in_req,
+            &to_vec(&admit_req(
+                11,
+                &clean_npkg_hex,
+                lms(&prod_sig),
+                8,
+                "this-input-exceeds-eight-bytes",
+            )),
         );
         assert_eq!(big_in_resp["error"]["data"]["error_code"], E_EVAL_CAP_INPUT_EXCEEDED);
 
@@ -1943,10 +1944,37 @@ mod tests {
         assert_eq!(unknown_tool_resp["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
         assert_eq!(unknown_tool_resp["error"]["data"]["error_code"], E_MCP_UNKNOWN_TOOL);
 
-        // 13. Revoke cached handle -> re-admit MUST be cold (and production LMS succeeds while server stays alive!)
+        // 13. Adversarial Attack 9: keyless proof-replay mode (H1/H2)!
+        let keyless_resp = send_and_recv(
+            &mut stdin,
+            &mut out_reader,
+            McpFrameFormat::NewlineDelimited,
+            &to_vec(&admit_req(
+                13,
+                &clean_npkg_hex,
+                serde_json::json!({ "mode": "proof_replay_pins" }),
+                64,
+                "keyless",
+            )),
+        );
+        assert_eq!(keyless_resp["error"]["data"]["error_code"], E_NPKG_V3_UNAUTHENTICATED);
+
+        // 14. Adversarial Attack 10: correctly signed, but the proof is about other bytes (C1)!
+        let swapped_resp = send_and_recv(
+            &mut stdin,
+            &mut out_reader,
+            McpFrameFormat::NewlineDelimited,
+            &to_vec(&admit_req(14, &encode_hex(&swapped_npkg), lms(&swapped_sig), 64, "swap")),
+        );
+        assert_eq!(
+            swapped_resp["error"]["data"]["error_code"],
+            E_NPKG_V3_CODE_BINDING_MISMATCH
+        );
+
+        // 15. Revoke cached handle -> re-admit MUST be cold while the server stays alive.
         let revoke_req = serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 13,
+            "id": 15,
             "method": "tools/call",
             "params": {
                 "name": "noble_eval_revoke",
@@ -1966,49 +1994,14 @@ mod tests {
         let readmit_cold = send_and_recv(
             &mut stdin,
             &mut out_reader,
-            McpFrameFormat::NewlineDelimited,
-            &keyless_req,
+            McpFrameFormat::ContentLength,
+            &prod_req,
         );
+        assert_eq!(readmit_cold["result"]["structuredContent"]["admitted"], true);
         assert_eq!(readmit_cold["result"]["structuredContent"]["cache_hit"], false);
         assert_eq!(readmit_cold["result"]["structuredContent"]["output_hex"], expected_output_hex);
 
-        // Valid production SP 800-208 LMS admit after all attacks proves server stayed healthy.
-        let prod_lms_req = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "noble_eval_admit_run",
-                "arguments": {
-                    "npkg_hex": clean_npkg_hex,
-                    "symbol": "ai_eval_kernel",
-                    "expected_statements": expected_stmt,
-                    "auth": {
-                        "mode": "lms",
-                        "pubkey_hex": encode_hex(&prod_pk),
-                        "signature_hex": encode_hex(&prod_sig)
-                    },
-                    "cap_grant": {
-                        "max_input_bytes": 64,
-                        "max_output_bytes": 256,
-                        "max_steps": 100000,
-                        "allowed_isa": ["x86_64-avx2"]
-                    },
-                    "input_utf8": "live-subproc-eval"
-                }
-            }
-        }))
-        .expect("prod lms");
-        let prod_lms_resp = send_and_recv(
-            &mut stdin,
-            &mut out_reader,
-            McpFrameFormat::ContentLength,
-            &prod_lms_req,
-        );
-        assert_eq!(prod_lms_resp["result"]["structuredContent"]["admitted"], true);
-        assert_eq!(prod_lms_resp["result"]["structuredContent"]["cache_hit"], false);
-
-        // Final stats check confirms 9 rejected attacks, 1 revocation, 3 cold admissions, 1 warm hit!
+        // Final stats: 11 rejected attacks, 1 revocation, 2 cold admissions, 1 warm hit.
         let stats_after = send_and_recv(
             &mut stdin,
             &mut out_reader,
@@ -2016,11 +2009,11 @@ mod tests {
             stats_req,
         );
         let st = &stats_after["result"]["structuredContent"];
-        assert_eq!(st["rejected_attacks"], 9);
+        assert_eq!(st["rejected_attacks"], 11);
         assert_eq!(st["revocations"], 1);
-        assert_eq!(st["cold_admissions"], 3);
+        assert_eq!(st["cold_admissions"], 2);
         assert_eq!(st["warm_hits"], 1);
-        assert_eq!(st["active_handle_count"], 2);
+        assert_eq!(st["active_handle_count"], 1);
 
         drop(stdin);
         let status = child.wait().expect("wait noble-exec mcp-eval");

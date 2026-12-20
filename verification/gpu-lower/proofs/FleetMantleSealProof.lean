@@ -10,11 +10,23 @@ confinement, and proves:
 2. `mantle_seal_double_build_distinct_and_equal`: `DOUBLE_BUILD_REQUIRED` (flag bit 1)
    forces two distinct non-zero builders with bit-identical 256-bit NAR digests
 3. `mantle_seal_symlink_confined_to_store_or_dev_null`: any non-empty symlink target is
-   strictly `/dev/null` or `/nix/store/<non-empty>` and contains zero `..` traversal
+   strictly `/dev/null` or `/nix/store/<entry>` (the byte after `/nix/store/` is neither `/`
+   nor `.`, so the store root aliases `/nix/store/.`, `/nix/store//` and `/nix/store/./` are
+   refused) and contains zero `..` traversal. The `..` rule is conservative: it also refuses
+   legal names such as `/nix/store/a..b` (`-10`).
 4. `mantle_seal_rejects_dev_null2`: `/dev/null2` is neither `/dev/null` nor a
    `/nix/store/` path (and is rejected by `evalMantleSeal`)
 
 Zero `sorry`, zero `axiom`, zero `native_decide`, zero `bv_decide`.
+
+## Scope (audit L1/L2, 2026-12-20)
+
+The `eval…` function below is a hand-written Lean model of the `.nssa` kernel. Nothing in
+Lean connects it to the `.nssa` program, the StoreWorld semantics or either ISA's bytes; the
+model/kernel correspondence is differential-test evidence only. The laws are input validation
+over request fields the caller supplies (signature flags, shard IDs, clocks, nonces, digests,
+channel counts); a security claim about what those fields measure needs a composition theorem
+with whatever produces them.
 -/
 
 namespace FleetMantleSealProof
@@ -56,9 +68,18 @@ def devNull2Bytes : List UInt8 :=
 def nixStorePrefixBytes : List UInt8 :=
   [47, 110, 105, 120, 47, 115, 116, 111, 114, 101, 47]
 
-/-- Predicate: `bs` has length `≥ 12` (non-empty store entry) and starts with `"/nix/store/"`. -/
+/-- The byte after `"/nix/store/"` (index 11) starts a store entry: it exists and is neither
+`/` (`47`) nor `.` (`46`), so `/nix/store/.`, `/nix/store//` and `/nix/store/./` (all the store
+root) are refused (`kernels/fleet/mantle_seal_verify.nssa`, `%n11`). -/
+def storeEntryStartOk : List UInt8 → Bool
+  | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: c :: _ =>
+    decide (c ≠ 47) && decide (c ≠ 46)
+  | _ => false
+
+/-- Predicate: `bs` is `"/nix/store/"` followed by a store entry: length `≥ 12`, the 11-byte
+prefix, and an entry byte that is neither `/` nor `.` (see `storeEntryStartOk`). -/
 def isNixStorePrefix (bs : List UInt8) : Prop :=
-  bs.length ≥ 12 ∧ bs.take 11 = nixStorePrefixBytes
+  bs.length ≥ 12 ∧ bs.take 11 = nixStorePrefixBytes ∧ storeEntryStartOk bs = true
 
 /-- Predicate: `bs` contains two consecutive ASCII `.` (`0x2E = 46`) bytes (`".."`). -/
 def hasDotDot : List UInt8 → Prop
@@ -79,7 +100,8 @@ def ctBytesDiff : List UInt8 → List UInt8 → UInt8
 
 /-- Byte-by-byte symlink scanner matching lines 168-202 of `mantle_seal_verify.nssa`:
 - Rejects any NUL (`0x00`), ASCII control byte (`< 0x20 = 32`), or DEL (`0x7F = 127`) with `-9`
-- Rejects any `..` traversal (consecutive `0x2E = 46` bytes) with `-10` -/
+- Rejects any `..` (consecutive `0x2E = 46` bytes) with `-10`, conservatively including legal
+  names such as `/nix/store/a..b` -/
 def scanSymlinkLoop : List UInt8 → UInt8 → Int
   | [], _ => 0
   | ch :: rest, prev =>
@@ -93,7 +115,7 @@ def scanSymlinkLoop : List UInt8 → UInt8 → Int
 def scanSymlink (bs : List UInt8) : Int :=
   scanSymlinkLoop bs 0
 
-/-- Exact functional semantics of `kernels/fleet/mantle_seal_verify.nssa`. -/
+/-- Hand-written model of `kernels/fleet/mantle_seal_verify.nssa` (not linked to its bytes). -/
 def evalMantleSeal (inp : MantleSealInput) : Int :=
   if inp.req_len = 512 then
     if inp.builder_a ≠ 0 ∧
@@ -110,7 +132,9 @@ def evalMantleSeal (inp : MantleSealInput) : Int :=
                     if inp.symlink_bytes.length = 9 then
                       if ctBytesDiff inp.symlink_bytes devNullBytes = 0 then 0 else -11
                     else if inp.symlink_bytes.length ≥ 12 then
-                      if ctBytesDiff (inp.symlink_bytes.take 11) nixStorePrefixBytes = 0 then 0 else -11
+                      if ctBytesDiff (inp.symlink_bytes.take 11) nixStorePrefixBytes = 0 then
+                        if storeEntryStartOk inp.symlink_bytes = true then 0 else -11
+                      else -11
                     else
                       -11
                   else
@@ -387,8 +411,11 @@ theorem mantle_seal_symlink_confined_to_store_or_dev_null (inp : MantleSealInput
       exact ⟨Or.inl (ctBytesDiff_eq_zero_imp inp.symlink_bytes devNullBytes hDiff), hNoDD⟩
     · rw [ite_neg hLen9] at h
       have ⟨hGe12, h⟩ := ite_eq_zero_of_ne (by decide) h
-      have ⟨hDiff, _⟩ := ite_eq_zero_of_ne (by decide) h
-      exact ⟨Or.inr ⟨hGe12, ctBytesDiff_eq_zero_imp (inp.symlink_bytes.take 11) nixStorePrefixBytes hDiff⟩, hNoDD⟩
+      have ⟨hDiff, h⟩ := ite_eq_zero_of_ne (by decide) h
+      have ⟨hStart, _⟩ := ite_eq_zero_of_ne (by decide) h
+      exact ⟨Or.inr ⟨hGe12,
+        ctBytesDiff_eq_zero_imp (inp.symlink_bytes.take 11) nixStorePrefixBytes hDiff, hStart⟩,
+        hNoDD⟩
   · rw [ite_neg hScan] at h
     exact absurd h hScan
 
@@ -414,6 +441,37 @@ theorem mantle_seal_eval_rejects_dev_null2 (inp : MantleSealInput)
   rcases hConf with hEq | hNix
   · exact hNe hEq
   · exact hNotNix hNix
+
+/-- Theorem 4c (Negative Control — store root aliases rejected, audit L3): `/nix/store/.`,
+`/nix/store//` and `/nix/store/./` name the store root, not a store entry. -/
+theorem mantle_seal_rejects_store_root_aliases :
+    ¬ isNixStorePrefix (nixStorePrefixBytes ++ [46]) ∧
+    ¬ isNixStorePrefix (nixStorePrefixBytes ++ [47]) ∧
+    ¬ isNixStorePrefix (nixStorePrefixBytes ++ [46, 47]) := by
+  unfold isNixStorePrefix
+  decide
+
+/-- Theorem 4d (End-to-End store root rejection): no input whose symlink names the store
+root through `/nix/store/.` or `/nix/store//` is admitted by `evalMantleSeal`. -/
+theorem mantle_seal_eval_rejects_store_root (inp : MantleSealInput)
+    (hSym : inp.symlink_bytes = nixStorePrefixBytes ++ [46] ∨
+      inp.symlink_bytes = nixStorePrefixBytes ++ [47]) :
+    evalMantleSeal inp ≠ 0 := by
+  intro h
+  have ⟨hDot, hSlash, _⟩ := mantle_seal_rejects_store_root_aliases
+  rcases hSym with hS | hS
+  · have hPos : inp.symlink_bytes.length > 0 := by rw [hS]; decide
+    have ⟨hConf, _⟩ := mantle_seal_symlink_confined_to_store_or_dev_null inp h hPos
+    rw [hS] at hConf
+    rcases hConf with hEq | hNix
+    · exact absurd hEq (by decide)
+    · exact hDot hNix
+  · have hPos : inp.symlink_bytes.length > 0 := by rw [hS]; decide
+    have ⟨hConf, _⟩ := mantle_seal_symlink_confined_to_store_or_dev_null inp h hPos
+    rw [hS] at hConf
+    rcases hConf with hEq | hNix
+    · exact absurd hEq (by decide)
+    · exact hSlash hNix
 
 /-- Short-name alias for `.npkg` v3 `NPTB` 63-byte `target_root` wire slot, directly
 backed by `mantle_seal_symlink_confined_to_store_or_dev_null`. -/
@@ -472,12 +530,32 @@ theorem mantle_seal_non_vacuous :
      symlink_bytes := devNullBytes
      flags := 3 }, rfl⟩
 
+/-- Non-vacuity witness for the store rule: `/nix/store/a` (a real entry byte) is admitted. -/
+theorem mantle_seal_store_entry_non_vacuous :
+    ∃ inp : MantleSealInput, inp.symlink_bytes = nixStorePrefixBytes ++ [97] ∧
+      evalMantleSeal inp = 0 :=
+  ⟨{ req_len := 512
+     builder_a := 1
+     builder_b := 2
+     nar_a := { w0 := 0x11, w1 := 0x22, w2 := 0x33, w3 := 0x44 }
+     nar_b := { w0 := 0x11, w1 := 0x22, w2 := 0x33, w3 := 0x44 }
+     uki_pcr_verified := 1
+     closure_has_nix_binary := 0
+     sig_verified := 1
+     reserved0 := 0
+     reserved1 := 0
+     symlink_bytes := nixStorePrefixBytes ++ [97]
+     flags := 3 }, rfl, by decide⟩
+
 #print axioms mantle_seal_zero_nix_enforced
 #print axioms mantle_seal_double_build_distinct_and_equal
 #print axioms mantle_seal_symlink_confined_to_store_or_dev_null
 #print axioms mantle_seal_symlink_confined
 #print axioms mantle_seal_rejects_dev_null2
 #print axioms mantle_seal_eval_rejects_dev_null2
+#print axioms mantle_seal_rejects_store_root_aliases
+#print axioms mantle_seal_eval_rejects_store_root
+#print axioms mantle_seal_store_entry_non_vacuous
 #print axioms mantle_seal_symlink_no_control_bytes
 #print axioms mantle_seal_eval_rejects_del
 #print axioms mantle_seal_non_vacuous

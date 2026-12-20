@@ -10,8 +10,10 @@
 #                                      tournament + 4 KiB `bao-tree` chunk-#0 packet-#1 tamper rejection +
 #                                      consumer-bound `#![no_std]` `NoStdLeanKernel` CIC replay +
 #                                      `SpecHandle(FrozenSpecId)` W^X hot-swap via `RevocableExecMemoryPort`
-#                                      (`active_rx_region_count == 1`, zero RX leaks) + 6-attack rejection +
-#                                      live `noble-iroh-store foundry-run --standard blake3 --rounds 2` CLI
+#                                      (`active_rx_region_count == 1`, zero RX leaks) + 7-attack rejection
+#                                      over real Lean 4.35 code-bound proofs (noble-code-bind-fixture), and
+#                                      the `foundry-run` CLI refusing with E_FOUNDRY_NO_CODE_BOUND_PROOFS
+#                                      (no code-bound proofs exist for the standard kernels yet)
 #
 # Validate:
 #   nickel typecheck workflows/noble-v3-foundry.ncl
@@ -33,7 +35,7 @@ in
   {
     meta = {
       name = "noble-v3-foundry",
-      description = "Noble v3.0 Pillar #1 typed Lattice DAG validating the 11/11 RFC/FIPS/SP-800 Dossier-to-Foundry Frozen Contract Bridge and the live zero-trust autonomous noble-foundry closed loop (4 KiB bao-tree, NoStdLeanKernel CIC replay, SpecMarketIndex Pareto tournament, SpecHandle W^X hot-swap, 6-attack fail-closed suite, and BLAKE3 hash-chained audit ledger).",
+      description = "Noble v3.0 Pillar #1 typed Lattice DAG validating the 11/11 RFC/FIPS/SP-800 Dossier-to-Foundry Frozen Contract Bridge and the live zero-trust autonomous noble-foundry closed loop (4 KiB bao-tree, NoStdLeanKernel CIC replay, SpecMarketIndex Pareto tournament, SpecHandle W^X hot-swap, 7-attack fail-closed suite over code-bound proofs, and BLAKE3 hash-chained audit ledger).",
       created = "2026-12-17T00:00:00Z",
       modified = "2026-12-17T00:00:00Z",
     },
@@ -74,18 +76,18 @@ in
         printf 'dossier-foundry-bridge-11-of-11-ok\n'
       "%,
 
-      # Stage 1: Verify live autonomous foundry closed loop, 6-attack rejection, W^X hot-swap & CLI.
+      # Stage 1: Verify live autonomous foundry closed loop, 7-attack rejection, W^X hot-swap & CLI refusal.
       run_stage 1 600 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/noble-v3-foundry}"
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- foundry_daemon >&2
-        HEAD_SHA="$(git rev-parse --short=12 HEAD)"
-        CLI_OUT="$(cargo --offline run --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard blake3 --rounds 2 --repo-root . --git-commit "$HEAD_SHA")"
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"status": "foundry_cycle_verified"'
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"all_hash_chains_verified": true'
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"active_rx_region_count": 1'
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"total_rejected": 6'
+        # The CLI has no code-bound proofs for the standard kernels and must refuse.
+        if CLI_ERR="$(cargo --offline run --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard blake3 --rounds 2 --repo-root . 2>&1)"; then
+          printf 'foundry-run unexpectedly succeeded without code-bound proofs\n' >&2
+          exit 1
+        fi
+        printf '%s\n' "$CLI_ERR" | grep -Fq 'E_FOUNDRY_NO_CODE_BOUND_PROOFS'
         printf 'iroh-foundry-daemon-e2e-ok\n'
       "%,
 
@@ -113,7 +115,7 @@ in
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         HEAD_SHA="$(git rev-parse --short=12 HEAD)"
-        printf '{"schema":"noble-v3-foundry-gate/v1","status":"PASS","git_commit":"%s","standards_verified":11,"attacks_rejected":6,"verdict":"all_noble_v3_foundry_gates_passed"}\n' "$HEAD_SHA"
+        printf '{"schema":"noble-v3-foundry-gate/v1","status":"PASS","git_commit":"%s","standards_verified":11,"attacks_rejected":7,"verdict":"all_noble_v3_foundry_gates_passed"}\n' "$HEAD_SHA"
       "%%,
 
       # Stage 6: Fail-closed denial terminal node.

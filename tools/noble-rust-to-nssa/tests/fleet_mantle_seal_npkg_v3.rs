@@ -52,7 +52,7 @@ use noble_verify_core::{
 };
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_SPEC_VERIFIED_STATUS,
+    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
 };
 use serde_json::json;
 
@@ -556,7 +556,12 @@ fn oracle_mantle_seal_verify(req: &[u8; REQ_LEN], req_len: u64, flags: u64) -> S
             symlink_class: SYMLINK_CLASS_DEV_NULL_MASK,
             flags_checked,
         }
-    } else if path.len() >= 12 && path.starts_with(b"/nix/store/") {
+    } else if path.len() >= 12
+        && path.starts_with(b"/nix/store/")
+        && path[11] != b'/'
+        && path[11] != b'.'
+    {
+        // Audit L3: the entry's first byte must be neither `/` nor `.` (store root aliases).
         SealAudit {
             decision: ADMIT,
             diff_acc_or_offset: 0,
@@ -822,7 +827,7 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
     }
 
     // 12. Adversarial symlink escapes -> -11
-    let escape_paths: [(&str, &[u8]); 13] = [
+    let escape_paths: [(&str, &[u8]); 16] = [
         ("escape_dev_null2", b"/dev/null2"),
         ("escape_dev_null_slash_x", b"/dev/null/x"),
         ("escape_dev_null_slash_extra", b"/dev/null/extra"),
@@ -836,6 +841,10 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
         ("escape_rel_foo_bar", b"foo/bar"),
         ("escape_root_slash", b"/"),
         ("escape_dev_nul", b"/dev/nul"),
+        // Audit L3: store root aliases are not store entries.
+        ("escape_nix_store_root_dot", b"/nix/store/."),
+        ("escape_nix_store_root_slash", b"/nix/store//"),
+        ("escape_nix_store_root_dot_slash", b"/nix/store/./"),
     ];
     for (name, path) in escape_paths {
         assert_eq!(
@@ -1305,16 +1314,19 @@ fn fleet_mantle_seal_fat_npkg_v3_compile_verify_and_security_controls() {
         npkg_v3.len()
     );
 
-    assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
-    assert!(witness.admitted());
-    assert!(witness.verified());
-    assert!(witness.spec_verified());
+    // Statement-bound replay only: these theorems are not bound to the shipped
+    // bytes (audit C2/L1), so the witness is honestly not admitted.
+    assert_eq!(witness.status(), NPKG_REPLAYED_STATEMENT_ONLY_STATUS);
+    assert!(!witness.code_bound());
+    assert!(!witness.admitted());
+    assert!(!witness.verified());
+    assert!(!witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
     assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 2);
     assert_eq!(witness.replayed_symbol_count(), 2);
-    assert_eq!(witness.verified_symbol_count(), 2);
+    assert_eq!(witness.verified_symbol_count(), 0);
 
     // Negative control C: 1-bit tamper in x86_64 executable code -> E_NPKG_V3_PROOF_TAMPERED
     let mut tampered_x86 = npkg_v3.clone();

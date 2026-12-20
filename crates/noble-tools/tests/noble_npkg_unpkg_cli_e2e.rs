@@ -391,7 +391,9 @@ fn noble_cli_enforces_npkg_proof_mandate_and_unpkg_isolation_end_to_end() {
         String::from_utf8_lossy(&run_legacy.stderr)
     );
 
-    // 7. Upgrade `.unpkg` + statement-bound `--nld1-dir` -> real `.npkg` v3, then `noble run` admits!
+    // 7. Upgrade `.unpkg` + statement-bound `--nld1-dir` -> real `.npkg` v3. The embedded proof is
+    //    `NobleSpecVerified <spec_id> <exec_text_blake3>` with package-defined constants: it
+    //    replays, but it is about names, not bytes (audit C1/C2), so `noble run` refuses it.
     let base_path = dir.path().join("base.ndjson");
     let full_path = dir.path().join("full.ndjson");
     let nld1_dir = dir.path().join("proofs");
@@ -438,15 +440,11 @@ fn noble_cli_enforces_npkg_proof_mandate_and_unpkg_isolation_end_to_end() {
         .arg(&base_path)
         .arg("--json")
         .output()
-        .expect("run proved .npkg v3");
+        .expect("run name-bound .npkg v3");
+    assert!(!run_v3.status.success(), "name-bound .npkg v3 must never run");
     assert!(
-        run_v3.status.success(),
-        "noble run on proved v3 failed: {}",
+        String::from_utf8_lossy(&run_v3.stderr).contains("E_NCLI_UNVERIFIED_EXEC_FORBIDDEN"),
+        "expected E_NCLI_UNVERIFIED_EXEC_FORBIDDEN, got: {}",
         String::from_utf8_lossy(&run_v3.stderr)
     );
-    let j_run: Value = serde_json::from_slice(&run_v3.stdout).expect("parse run v3 json");
-    assert_eq!(j_run["admitted"], true);
-    assert_eq!(j_run["execution_admitted"], true);
-    assert_eq!(j_run["wx_rx_mapped"], true);
-    assert_eq!(j_run["wx_page_state"], "RxClean");
 }

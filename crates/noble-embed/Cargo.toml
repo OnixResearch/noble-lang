@@ -21,6 +21,7 @@ noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-verify-core = { path = "../noble-verify-core" }
 
 [dev-dependencies]
+noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
 noble-store-core = { path = "../noble-store-core", default-features = false }
 
 [[example]]

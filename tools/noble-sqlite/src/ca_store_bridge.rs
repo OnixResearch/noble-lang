@@ -267,10 +267,10 @@ impl SqliteCaStore {
         handle: &VerifiedSqliteNpkgV3Handle,
         meta: &CaPublishMetadata,
     ) -> Result<CaStoreSlotEntry, NpkgSqliteError> {
-        if !handle.spec_verified() || !handle.admitted() || !handle.statement_bound() {
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return Err(ca_err(
                 E_CA_STORE_UNADMITTED,
-                "cannot publish unadmitted artifact into 4-layer CA store",
+                "cannot publish an artifact without statement-bound live replay into the 4-layer CA store",
             ));
         }
         let actual_npkg_b3 = Blake3Hex32::of_bytes(npkg_bytes);
@@ -691,11 +691,13 @@ impl SqliteCaStore {
 
         // Pre-verify 100% of on-disk blobs BEFORE writing any export files!
         for entry in &sorted_entries {
-            if !entry.spec_verified {
+            // Slots enter only through the statement-bound live-replay gate
+            // (`provenance_verified`); `spec_verified` is exported as recorded (audit C1/C2).
+            if !entry.provenance_verified {
                 return Err(ca_err(
                     E_CA_STORE_UNADMITTED,
                     format!(
-                        "refusing to export unverified slot `{}` into noble-content-store/v1",
+                        "refusing to export unreplayed slot `{}` into noble-content-store/v1",
                         entry.artifact_blake3
                     ),
                 ));

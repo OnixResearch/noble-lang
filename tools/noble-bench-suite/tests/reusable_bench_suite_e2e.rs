@@ -129,8 +129,8 @@ fn reusable_bench_suite_all_four_suites_live_and_regression_gate() {
     assert!(sq.sqlite_race.bench3_varint_decode.bit_exact_equal);
     assert!(sq.sqlite_race.bench4_wal_checksum.bit_exact_equal);
     assert!(sq.sqlite_race.bench5_full_sql_engine.bit_exact_equal);
-    assert!(sq.dogfood_ca_index.admitted);
-    assert!(sq.dogfood_ca_index.spec_verified);
+    assert!(!sq.dogfood_ca_index.admitted);
+    assert!(!sq.dogfood_ca_index.spec_verified);
     assert!(sq.dogfood_ca_index.statement_bound);
     assert!(sq.dogfood_ca_index.live_replayed);
     assert_eq!(sq.dogfood_ca_index.integrity_status, "ok");

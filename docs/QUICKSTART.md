@@ -94,7 +94,7 @@ make -C examples/ff-consumer-demo run
 
 ## Path 2 — Verifier & Operator (`nix develop`, Unified `noble` CLI, or OCI Container)
 
-Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`135,918` prod LOC; `noble-pcc` `16,394 <= 16,396` prod LOC).
+Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`137,838` prod LOC; `noble-pcc` `16,394 <= 16,396` prod LOC).
 
 ### Option A: Native `nix develop`
 
