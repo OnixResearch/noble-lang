@@ -1,0 +1,10 @@
+{
+  "depends_on": [
+    "admit-npkg-v3-fleet-security-tcb"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
