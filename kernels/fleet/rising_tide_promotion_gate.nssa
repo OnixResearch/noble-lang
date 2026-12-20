@@ -1,0 +1,72 @@
+// Pure Noble SSA Rising Tide Provenance Promotion Gate Kernel (`rising_tide_promotion_gate`)
+// Fleet Security TCB (`fleet-decision-antilockout-tcb.npkg` v3 — fat x86_64 + aarch64).
+//
+// Single canonical source language: Noble SSA (`.nssa`) — zero Clang/LLVM, zero runtime GC.
+// Compiles directly to native x86_64 (System V AMD64) and aarch64 (AAPCS64) via `noble-lower`.
+//
+// Enforces the fail-closed Rising Tide provenance promotion laws:
+//   Law 1 (Non-Claims Mandatory — Even on Break-Glass):
+//     - `empty_non_claims != 0` -> `-4` (`E_EMPTY_NON_CLAIMS`) ALWAYS, even when
+//       `hardware_override == 1`.
+//   Law 2 (Anti-Substitution — Even on Break-Glass):
+//     - `substituted_mask != 0` -> `-2` (`E_PROVENANCE_SUBSTITUTION`) ALWAYS, even when
+//       `hardware_override == 1`.
+//   Law 3 (Hardware-Signed Break-Glass Override):
+//     - Only exact `hardware_override == 1` (with `empty_non_claims == 0` and
+//       `substituted_mask == 0`) permits break-glass override -> `0` (`ALLOW`).
+//   Law 4 (Freshness / Non-Stale Receipts):
+//     - Without override, `stale_mask != 0` -> `-3` (`E_STALE_RECEIPT`).
+//   Law 5 (Fail-Closed Non-Empty Requirement Set):
+//     - Without override, `required_mask == 0` -> `-5` (`E_EMPTY_REQUIRED_MASK`).
+//   Law 6 (Full Required Provenance Coverage):
+//     - Without override, `(verified_mask & required_mask) != required_mask` -> `-1`
+//       (`E_MISSING_REQUIRED_PROVENANCE`), else `0` (`ALLOW`).
+//
+// ABI (System V AMD64 `rdi, rsi, rdx, rcx, r8, r9` / AAPCS64 `x0..x5` -> `rax` / `x0`):
+//   arg0 (`rdi` / `x0`): %required_mask     : u64 (required provenance class bitmask; bits 0..5)
+//   arg1 (`rsi` / `x1`): %verified_mask     : u64 (verified non-stale provenance class bitmask)
+//   arg2 (`rdx` / `x2`): %substituted_mask  : u64 (non-zero if lower provenance filled higher slot)
+//   arg3 (`rcx` / `x3`): %stale_mask        : u64 (non-zero if required receipt has stale gen/rev/TTL)
+//   arg4 (`r8`  / `x4`): %empty_non_claims  : u64 (non-zero if receipt or override lacks non_claims)
+//   arg5 (`r9`  / `x5`): %hardware_override : u64 (1 if valid hardware-signed break-glass, 0 otherwise)
+//   ret  (`rax` / `x0`): decision           : i64 (`0` = ALLOW, `-1`..`-5` = DENY)
+fn rising_tide_promotion_gate(%required_mask: i64, %verified_mask: i64, %substituted_mask: i64, %stale_mask: i64, %empty_non_claims: i64, %hardware_override: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  let mut %decision = -1
+
+  %has_empty_nc = i64.ne %empty_non_claims, %c0
+  if %has_empty_nc {
+    %decision = const -4
+  } else {
+    %has_sub = i64.ne %substituted_mask, %c0
+    if %has_sub {
+      %decision = const -2
+    } else {
+      %is_override = i64.eq %hardware_override, %c1
+      if %is_override {
+        %decision = const 0
+      } else {
+        %has_stale = i64.ne %stale_mask, %c0
+        if %has_stale {
+          %decision = const -3
+        } else {
+          %req_empty = i64.eq %required_mask, %c0
+          if %req_empty {
+            %decision = const -5
+          } else {
+            %covered = i64.and %verified_mask, %required_mask
+            %all_ok = i64.eq %covered, %required_mask
+            if %all_ok {
+              %decision = const 0
+            } else {
+              %decision = const -1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ret %decision
+}

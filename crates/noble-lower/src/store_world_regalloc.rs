@@ -108,6 +108,17 @@ const ALLOCATABLE_REGS: [Gpr; 9] = [
 /// Entry argument registers under System V AMD64 (`StoreWorld` 4-arg ABI).
 const ARG_REGS: [Gpr; 4] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
 
+/// Full System V AMD64 integer register arguments (`rdi, rsi, rdx, rcx, r8, r9`) for 5..=6-arg
+/// leaf scalar kernels.
+const SYSV_ARG_REGS: [Gpr; 6] = [
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::Rdx,
+    Gpr::Rcx,
+    Gpr::R8,
+    Gpr::R9,
+];
+
 /// Assigned storage location for a `StoreWorld` SSA slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotLoc {
@@ -1184,17 +1195,18 @@ fn mark_reads_in_stmt(stmt: &StoreWorldStmt, seen_read: &mut [bool]) {
 fn collect_top_level_consts(
     stmt: &StoreWorldStmt,
     analysis: &SlotAnalysis,
+    min_non_arg_slot: usize,
     seen_read: &mut [bool],
     consts: &mut [Option<u64>],
 ) {
     match stmt {
         StoreWorldStmt::Pair(a, b) => {
-            collect_top_level_consts(a, analysis, seen_read, consts);
-            collect_top_level_consts(b, analysis, seen_read, consts);
+            collect_top_level_consts(a, analysis, min_non_arg_slot, seen_read, consts);
+            collect_top_level_consts(b, analysis, min_non_arg_slot, seen_read, consts);
         }
         StoreWorldStmt::SetConst { dst, imm } => {
             let s = *dst;
-            if s >= 4
+            if s >= min_non_arg_slot
                 && s < consts.len()
                 && analysis.writes[s] == 1
                 && !analysis.written_in_cf[s]
@@ -1212,6 +1224,7 @@ fn collect_top_level_consts(
 fn collect_fused_conds(
     stmt: &StoreWorldStmt,
     analysis: &SlotAnalysis,
+    min_non_arg_slot: usize,
     ret_slot: usize,
     fused: &mut [bool],
 ) {
@@ -1231,15 +1244,15 @@ fn collect_fused_conds(
             {
                 if is_cmp_op(*op)
                     && *dst == *cond
-                    && *dst >= 4
+                    && *dst >= min_non_arg_slot
                     && *dst != ret_slot
                     && *dst < fused.len()
                     && analysis.writes[*dst] == 1
                     && analysis.reads[*dst] == 1
                 {
                     fused[*dst] = true;
-                    collect_fused_conds(then_body, analysis, ret_slot, fused);
-                    collect_fused_conds(else_body, analysis, ret_slot, fused);
+                    collect_fused_conds(then_body, analysis, min_non_arg_slot, ret_slot, fused);
+                    collect_fused_conds(else_body, analysis, min_non_arg_slot, ret_slot, fused);
                     i += 2;
                     continue;
                 }
@@ -1250,7 +1263,7 @@ fn collect_fused_conds(
             {
                 if is_cmp_op(*op)
                     && *dst == *cond_slot
-                    && *dst >= 4
+                    && *dst >= min_non_arg_slot
                     && *dst != ret_slot
                     && *dst < fused.len()
                     && analysis.writes[*dst] == 1
@@ -1268,11 +1281,11 @@ fn collect_fused_conds(
                 else_body,
                 ..
             } => {
-                collect_fused_conds(then_body, analysis, ret_slot, fused);
-                collect_fused_conds(else_body, analysis, ret_slot, fused);
+                collect_fused_conds(then_body, analysis, min_non_arg_slot, ret_slot, fused);
+                collect_fused_conds(else_body, analysis, min_non_arg_slot, ret_slot, fused);
             }
             StoreWorldStmt::ForLoop { body, .. } => {
-                collect_fused_conds(body, analysis, ret_slot, fused);
+                collect_fused_conds(body, analysis, min_non_arg_slot, ret_slot, fused);
             }
             _ => {}
         }
@@ -1989,7 +2002,7 @@ fn plan_allocation_inner(
             format!("num_slots ({num_slots}) must be >= 4"),
         ));
     }
-    if prog.arity > 4 || prog.arity > num_slots {
+    if prog.arity > SYSV_ARG_REGS.len() || prog.arity > num_slots {
         return Err(CallError::new(
             "E_REGALLOC_ARITY_MISMATCH",
             format!("arity ({}) invalid for num_slots ({num_slots})", prog.arity),
@@ -2002,8 +2015,9 @@ fn plan_allocation_inner(
         ));
     }
 
+    let min_non_arg_slot = prog.arity.max(4);
     let init_args = match emit_mode {
-        RegallocEmitMode::OptimizedLeaf => 4.min(num_slots),
+        RegallocEmitMode::OptimizedLeaf => min_non_arg_slot.min(num_slots),
         RegallocEmitMode::CanonicalLinkedPcc => prog.arity,
     };
     let mut analysis = SlotAnalysis::new(num_slots, init_args);
@@ -2014,11 +2028,23 @@ fn plan_allocation_inner(
 
     let mut seen_read = vec![false; num_slots];
     let mut consts = vec![None; num_slots];
-    collect_top_level_consts(prog.body, &analysis, &mut seen_read, &mut consts);
+    collect_top_level_consts(
+        prog.body,
+        &analysis,
+        min_non_arg_slot,
+        &mut seen_read,
+        &mut consts,
+    );
 
     let mut fused_conds = vec![false; num_slots];
     if emit_mode == RegallocEmitMode::OptimizedLeaf {
-        collect_fused_conds(prog.body, &analysis, ret_slot, &mut fused_conds);
+        collect_fused_conds(
+            prog.body,
+            &analysis,
+            min_non_arg_slot,
+            ret_slot,
+            &mut fused_conds,
+        );
     }
 
     let live_across_any_call = call_liveness.map(|cl| &cl.live_across_any_call);
@@ -4108,6 +4134,67 @@ impl<'a> RegallocEmitter<'a> {
 // Public Entry Points
 // ============================================================================
 
+/// Simultaneously transfer System V AMD64 entry arguments (`rdi, rsi, rdx, rcx, r8, r9`) into
+/// their allocated slots without clobbering `r8`/`r9` before they are read.
+///
+/// Stack-spilled destinations are stored first (zero register clobbers); remaining register-to-
+/// register moves are scheduled via parallel-move resolution using `rax` (disjoint from both
+/// `SYSV_ARG_REGS` and `ALLOCATABLE_REGS`) solely as a cycle-breaking temporary.
+fn emit_entry_arg_moves_sysv6(
+    asm: &mut AsmProgram,
+    arg_locs: &[SlotLoc],
+    canonical_stack: bool,
+) -> Result<(), CallError> {
+    if arg_locs.len() > SYSV_ARG_REGS.len() {
+        return Err(CallError::new(
+            "E_REGALLOC_ARITY_MISMATCH",
+            format!(
+                "entry arg count {} exceeds System V 6-register limit",
+                arg_locs.len()
+            ),
+        ));
+    }
+    let mut pending: Vec<(Gpr, Gpr)> = Vec::new();
+    for (slot_idx, &loc) in arg_locs.iter().enumerate() {
+        let src = SYSV_ARG_REGS[slot_idx];
+        match loc {
+            SlotLoc::Stack(off) => {
+                if canonical_stack {
+                    emit_store_stack_canonical(asm, off, src)?;
+                } else {
+                    emit_store_stack(asm, off, src)?;
+                }
+            }
+            SlotLoc::Reg(dst) => {
+                if pending.iter().any(|&(_, existing_dst)| existing_dst == dst) {
+                    return Err(CallError::new(
+                        "E_REGALLOC_INTERNAL",
+                        format!("duplicate entry arg register destination {dst:?}"),
+                    ));
+                }
+                if dst != src {
+                    pending.push((src, dst));
+                }
+            }
+            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+        }
+    }
+    while !pending.is_empty() {
+        if let Some(pos) = pending
+            .iter()
+            .position(|&(_, dst)| !pending.iter().any(|&(src, _)| src == dst))
+        {
+            let (src, dst) = pending.remove(pos);
+            emit_mov_rr(asm, dst, src);
+        } else {
+            let (src, _dst) = pending[0];
+            emit_mov_rr(asm, Gpr::Rax, src);
+            pending[0].0 = Gpr::Rax;
+        }
+    }
+    Ok(())
+}
+
 /// Compile any leaf `StoreWorldSsaProgram` using loop-aware interval register allocation,
 /// top-level constant propagation, fused `cmp + jcc` lowering, and compact `disp8` spills
 /// into a standalone `-nostdlib` PIC x86-64 ELF64 `.so`.
@@ -4139,13 +4226,18 @@ pub fn compile_store_world_regalloc(
         emit_sub_rsp(&mut emitter.asm, plan.frame_bytes)?;
     }
 
-    // Move live entry arguments `rdi, rsi, rdx, rcx` into their allocated slots.
-    for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
-        match plan.slot_locs[slot_idx] {
-            SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.asm, dr, arg_reg),
-            SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
-            SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+    // Move live entry arguments (`rdi, rsi, rdx, rcx`, plus `r8, r9` for 5..=6-arg kernels)
+    // into their allocated slots.
+    if prog.arity() <= ARG_REGS.len() {
+        for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
+            match plan.slot_locs[slot_idx] {
+                SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.asm, dr, arg_reg),
+                SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
+                SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+            }
         }
+    } else {
+        emit_entry_arg_moves_sysv6(&mut emitter.asm, &plan.slot_locs[..prog.arity()], false)?;
     }
 
     // Body.
@@ -4786,20 +4878,28 @@ fn compile_store_world_regalloc_linked_core(
         }
     }
 
-    // Move live entry arguments `rdi, rsi, rdx, rcx` into their allocated slots.
+    // Move live entry arguments into their allocated slots.
     match emit_mode {
         RegallocEmitMode::OptimizedLeaf => {
-            for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
-                match plan.slot_locs[slot_idx] {
-                    SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.asm, dr, arg_reg),
-                    SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
-                    SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+            if prog.arity <= ARG_REGS.len() {
+                for (slot_idx, &arg_reg) in ARG_REGS.iter().enumerate() {
+                    match plan.slot_locs[slot_idx] {
+                        SlotLoc::Reg(dr) => emit_mov_rr(&mut emitter.asm, dr, arg_reg),
+                        SlotLoc::Stack(off) => emit_store_stack(&mut emitter.asm, off, arg_reg)?,
+                        SlotLoc::Dead | SlotLoc::Const(_) | SlotLoc::FusedCond => {}
+                    }
                 }
+            } else {
+                emit_entry_arg_moves_sysv6(&mut emitter.asm, &plan.slot_locs[..prog.arity], false)?;
             }
         }
         RegallocEmitMode::CanonicalLinkedPcc => {
-            for (slot_idx, &arg_reg) in ARG_REGS.iter().take(prog.arity).enumerate() {
-                emit_store_loc_canonical(&mut emitter.asm, arg_reg, plan.slot_locs[slot_idx])?;
+            if prog.arity <= ARG_REGS.len() {
+                for (slot_idx, &arg_reg) in ARG_REGS.iter().take(prog.arity).enumerate() {
+                    emit_store_loc_canonical(&mut emitter.asm, arg_reg, plan.slot_locs[slot_idx])?;
+                }
+            } else {
+                emit_entry_arg_moves_sysv6(&mut emitter.asm, &plan.slot_locs[..prog.arity], true)?;
             }
         }
     }
@@ -6176,15 +6276,15 @@ impl<'a> RegallocLinkTableParser<'a> {
         if params_str.is_empty() {
             return Err(CallError::new(
                 "E_SW_PARSE",
-                format!("line {line_no}: function must declare 1..4 parameters"),
+                format!("line {line_no}: function must declare 1..6 parameters"),
             ));
         }
         let mut arity = 0usize;
         for (slot_idx, raw_param) in params_str.split(',').enumerate() {
-            if slot_idx >= 4 {
+            if slot_idx >= 6 {
                 return Err(CallError::new(
                     "E_SW_PARSE",
-                    format!("line {line_no}: System V ABI supports at most 4 parameters"),
+                    format!("line {line_no}: System V ABI supports at most 6 register parameters"),
                 ));
             }
             arity = slot_idx + 1;
@@ -6217,6 +6317,7 @@ impl<'a> RegallocLinkTableParser<'a> {
             }
             self.defined.insert(vname);
         }
+        self.next_slot = self.next_slot.max(arity);
 
         let (stmts, ret_opt) = self.parse_block(true)?;
         if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
@@ -6231,7 +6332,7 @@ impl<'a> RegallocLinkTableParser<'a> {
             CallError::new("E_SW_PARSE", "function body missing terminal `ret <operand>`")
         })?;
 
-        let num_slots = self.next_slot.max(4);
+        let num_slots = self.next_slot.max(arity).max(4);
         if num_slots > MAX_SW_SLOTS {
             return Err(CallError::new(
                 "E_SW_PARSE",
@@ -6963,7 +7064,13 @@ pub fn validate_regalloc_linked_alloc_map_invariants(
     analysis.finalize_loop_liveness(prog.ret_slot());
     let mut seen_read = vec![false; prog.num_slots()];
     let mut top_consts = vec![None; prog.num_slots()];
-    collect_top_level_consts(prog.body(), &analysis, &mut seen_read, &mut top_consts);
+    collect_top_level_consts(
+        prog.body(),
+        &analysis,
+        prog.arity().max(4),
+        &mut seen_read,
+        &mut top_consts,
+    );
 
     for (idx, entry) in map.slot_locations.iter().enumerate() {
         if entry.slot != idx {
@@ -10254,5 +10361,43 @@ int main(int argc, char **argv) {
             renamed.locations.as_ref().expect("locations present").fn_name,
             "kv_slot_commit_custom_sym"
         );
+    }
+
+    #[test]
+    fn sysv_six_arg_parallel_move_cycle_and_chain_resolution() {
+        // Test pure swap cycle: slot 4 (R8) -> R9 and slot 5 (R9) -> R8, plus chain Rdi -> R8
+        // cannot collide with dst R8 because destinations are pairwise distinct.
+        let mut asm = AsmProgram::new();
+        let locs = [
+            SlotLoc::Reg(Gpr::R10),
+            SlotLoc::Reg(Gpr::R11),
+            SlotLoc::Reg(Gpr::Rbx),
+            SlotLoc::Reg(Gpr::R12),
+            SlotLoc::Reg(Gpr::R9),
+            SlotLoc::Reg(Gpr::R8),
+        ];
+        emit_entry_arg_moves_sysv6(&mut asm, &locs, false)
+            .expect("parallel move with R8<->R9 cycle must succeed");
+        let encoded = asm
+            .encode_leaf(BranchRelaxPolicy::FixedRel32)
+            .expect("encode parallel entry moves");
+        assert!(!encoded.bytes.is_empty());
+
+        // Test compiling a 6-arg leaf kernel where args 0..3 land in R8/R9/R10/R11 and args 4..5
+        // land in callee-saved registers.
+        let src6 = r#"
+fn mix6(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64) -> i64 {
+  %x0 = i64.xor %a0, %a4
+  %x1 = i64.xor %a1, %a5
+  %x2 = i64.add %x0, %x1
+  %x3 = i64.add %a2, %a3
+  %out = i64.add %x2, %x3
+  ret %out
+}
+"#;
+        let art = compile_store_world_ssa_regalloc(src6, None)
+            .expect("compile 6-arg leaf kernel with regalloc");
+        assert!(!art.text_bytes.is_empty());
+        assert_eq!(art.fn_name, "mix6");
     }
 }

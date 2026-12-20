@@ -4,7 +4,7 @@
 //!
 //! ZERO synthetic `NobleBaseId` (`∀ P, P → P`) placeholders! Every embedded `NLD1` proof delta
 //! in this suite is exported directly from compiled Lean `.olean` modules via
-//! `tools/noble-nld1-export/DirectNld1Export.lean` for the 4 canonical Fleet Security TCB proofs:
+//! `tools/noble-nld1-export/DirectNld1Export.lean` for the 5 canonical Fleet Security TCB proofs:
 //! 1. `FleetAntiLockoutProof.rescue_guard_admitted_preserves_allowlist`  (`onixos_rescue_guard`)
 //! 2. `FleetQuorumAuthProof.quorum_tier2_requires_two_distinct_shards`   (`aspen_quorum_auth`)
 //! 3. `FleetMantleSealProof.mantle_seal_symlink_confined_to_store_or_dev_null`
@@ -12,6 +12,7 @@
 //!     whose transitive closure replays the full proof of
 //!     `mantle_seal_symlink_confined_to_store_or_dev_null`)              (`mantle_seal_verify`)
 //! 4. `FleetOnixMeshFsmProof.drop_transition_exact_legal_set`            (`onix_mesh_drop_transition`)
+//! 5. `FleetRisingTideProof.promotion_gate_admitted_sound`               (`rising_tide_promotion_gate`)
 //!
 //! Architecture & Honesty:
 //! - Compiles all 4 checked-in `verification/gpu-lower/proofs/Fleet*.lean` files to `.olean`
@@ -48,6 +49,7 @@ use noble_pack::fleet_bundles::{
     compute_fleet_bundle_spec_id, find_fleet_kernel_by_symbol, validate_fleet_bundle_admission,
     FleetAdmissionPolicy, FleetBundleId,
 };
+use noble_pack::format::hex_encode;
 use noble_pack::isa::{IsaProfile, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64};
 use noble_pack::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
 use noble_ssa::nssa_call_ir::CalleeRegistry;
@@ -83,11 +85,12 @@ const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
 const LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
 const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
 
-const FLEET_PROOF_PREFIXES: [&str; 4] = [
+const FLEET_PROOF_PREFIXES: [&str; 5] = [
     "FleetAntiLockoutProof.",
     "FleetQuorumAuthProof.",
     "FleetMantleSealProof.",
     "FleetOnixMeshFsmProof.",
+    "FleetRisingTideProof.",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -916,7 +919,7 @@ struct FleetProofTarget {
     required_domain_const: &'static str,
 }
 
-const FLEET_DECISION_TARGETS: [FleetProofTarget; 4] = [
+const FLEET_DECISION_TARGETS: [FleetProofTarget; 5] = [
     FleetProofTarget {
         symbol: "onixos_rescue_guard",
         nssa_rel_path: "kernels/fleet/onixos_rescue_guard.nssa",
@@ -948,6 +951,14 @@ const FLEET_DECISION_TARGETS: [FleetProofTarget; 4] = [
         canonical_theorem: "FleetOnixMeshFsmProof.drop_transition_exact_legal_set",
         npkg_target_root: "FleetOnixMeshFsmProof.drop_transition_exact_legal_set",
         required_domain_const: "FleetOnixMeshFsmProof.dropTransition",
+    },
+    FleetProofTarget {
+        symbol: "rising_tide_promotion_gate",
+        nssa_rel_path: "kernels/fleet/rising_tide_promotion_gate.nssa",
+        lean_module: "FleetRisingTideProof",
+        canonical_theorem: "FleetRisingTideProof.promotion_gate_admitted_sound",
+        npkg_target_root: "FleetRisingTideProof.promotion_gate_admitted_sound",
+        required_domain_const: "FleetRisingTideProof.evalPromotionGate",
     },
 ];
 
@@ -1010,7 +1021,7 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         tc.sysroot.display()
     );
 
-    // 1. Compile all 4 Fleet proof `.lean` files -> `.olean` in temp dir.
+    // 1. Compile all 5 Fleet proof `.lean` files -> `.olean` in temp dir.
     let t_compile = Instant::now();
     for target in &FLEET_DECISION_TARGETS {
         let src = proofs_dir.join(format!("{}.lean", target.lean_module));
@@ -1018,15 +1029,16 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         compile_lean_to_olean(&tc, &proofs_dir, &tmp_str, &src, &out_olean);
         assert!(out_olean.is_file(), "missing {}", out_olean.display());
     }
-    // Compile thin umbrella module importing all 4 proof modules so DirectNld1Export can align
-    // one shared Lean `Init`/`Prelude` base closure across all 4 Fleet theorems.
+    // Compile thin umbrella module importing all 5 proof modules so DirectNld1Export can align
+    // one shared Lean `Init`/`Prelude` base closure across all 5 Fleet theorems.
     let union_lean = tmp.path().join("FleetPreludeUnion.lean");
     fs::write(
         &union_lean,
         "import FleetAntiLockoutProof\n\
          import FleetQuorumAuthProof\n\
          import FleetMantleSealProof\n\
-         import FleetOnixMeshFsmProof\n",
+         import FleetOnixMeshFsmProof\n\
+         import FleetRisingTideProof\n",
     )
     .expect("write FleetPreludeUnion.lean");
     compile_lean_to_olean(
@@ -1037,7 +1049,7 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         &tmp.path().join("FleetPreludeUnion.olean"),
     );
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("LEAN_COMPILE_ALL_4_MODULES_MS={compile_ms:.2}");
+    eprintln!("LEAN_COMPILE_ALL_5_MODULES_MS={compile_ms:.2}");
 
     // 2. Build real Lean `Init`/`Prelude` BaseEnvCheckpoint (strictly zero `Fleet*Proof.*` decls!).
     let union_nld1_path = tmp.path().join("FleetPreludeUnion_full.nld1");
@@ -1338,7 +1350,8 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         compute_fleet_bundle_contract_id(FleetBundleId::DecisionAntiLockoutTcb);
     let bundle_abi_id = compute_fleet_bundle_abi_id(FleetBundleId::DecisionAntiLockoutTcb);
 
-    let mut pack_syms: Vec<PackV3SymbolInput<'_>> = Vec::with_capacity(8);
+    let mut pack_syms: Vec<PackV3SymbolInput<'_>> =
+        Vec::with_capacity(FLEET_DECISION_TARGETS.len() * 2);
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
 
     for (idx, target) in FLEET_DECISION_TARGETS.iter().enumerate() {
@@ -1408,27 +1421,31 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     );
     let prod_pk = signer.public_key();
 
+    let expected_dual_isa_entries = FLEET_DECISION_TARGETS.len() * 2;
+    assert_eq!(expected_dual_isa_entries, 10);
+
     let fleet_policy = FleetAdmissionPolicy::production(FleetBundleId::DecisionAntiLockoutTcb)
         .with_required_symbols([
             "onixos_rescue_guard",
             "aspen_quorum_auth",
             "mantle_seal_verify",
             "onix_mesh_drop_transition",
+            "rising_tide_promotion_gate",
         ]);
     let fleet_verdict =
         validate_fleet_bundle_admission(&npkg_bytes, Some(&prod_pk_bytes), &fleet_policy)
             .expect("fat fleet-decision-antilockout-tcb.npkg v3 passes FleetAdmissionPolicy");
     assert!(fleet_verdict.structural_policy_passed());
     assert!(fleet_verdict.live_cic_replay_required());
-    assert_eq!(fleet_verdict.symbol_count(), 8);
-    assert_eq!(fleet_verdict.nld1_entry_count(), 8);
+    assert_eq!(fleet_verdict.symbol_count(), expected_dual_isa_entries);
+    assert_eq!(fleet_verdict.nld1_entry_count(), expected_dual_isa_entries);
 
     let struct_view = verify_npkg_v3_structural_bytes(&npkg_bytes)
         .expect("verify_npkg_v3_structural_bytes on real Lean .npkg v3");
     let signing_msg = struct_view.canonical_lms_signing_message_v3();
     let lms_sig = signer.sign(0, [0x42; 32], &signing_msg);
 
-    // 6. End-to-end `verify_npkg_v3_with_lms_bound` replaying ALL 8 embedded REAL Lean `NLD1`
+    // 6. End-to-end `verify_npkg_v3_with_lms_bound` replaying ALL 10 embedded REAL Lean `NLD1`
     //    proof deltas through `#![no_std]` `NoStdLeanKernel`!
     let t_v3 = Instant::now();
     let witness = verify_npkg_v3_with_lms_bound(
@@ -1439,7 +1456,7 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         &checkpoint,
         &expected_statements,
     )
-    .expect("verify_npkg_v3_with_lms_bound MUST replay and admit all 8 real Lean NLD1 proofs");
+    .expect("verify_npkg_v3_with_lms_bound MUST replay and admit all 10 real Lean NLD1 proofs");
     let v3_replay_ms = t_v3.elapsed().as_secs_f64() * 1000.0;
 
     assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
@@ -1447,9 +1464,9 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     assert!(witness.spec_verified());
     assert!(witness.statement_bound());
     assert!(witness.live_replayed());
-    assert_eq!(witness.exported_symbol_count(), 8);
-    assert_eq!(witness.replayed_symbol_count(), 8);
-    assert_eq!(witness.verified_symbol_count(), 8);
+    assert_eq!(witness.exported_symbol_count(), expected_dual_isa_entries);
+    assert_eq!(witness.replayed_symbol_count(), expected_dual_isa_entries);
+    assert_eq!(witness.verified_symbol_count(), expected_dual_isa_entries);
 
     for sp in witness.symbol_proofs() {
         assert!(
@@ -1464,11 +1481,64 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     }
 
     eprintln!(
-        "NPKG_V3_REAL_LEAN_REPLAY_PASS bundle=fleet-decision-antilockout-tcb.npkg npkg_bytes={} symbols=8 x86_code_bytes={} a64_code_bytes={} total_v3_replay_ms={v3_replay_ms:.2}",
+        "NPKG_V3_REAL_LEAN_REPLAY_PASS bundle=fleet-decision-antilockout-tcb.npkg npkg_bytes={} symbols={} x86_code_bytes={} a64_code_bytes={} total_v3_replay_ms={v3_replay_ms:.2}",
         npkg_bytes.len(),
+        expected_dual_isa_entries,
         x86_all_code.len(),
         a64_all_code.len(),
     );
+
+    // Optional operator export hook: when `NOBLE_EMIT_FLEET_DECISION_BUNDLE_DIR` is explicitly
+    // set, emit the verified fat multi-ISA `fleet-decision-antilockout-tcb.npkg` v3, its
+    // 4-level pin manifest JSON, and its Lean 4.35 Prelude base-env NDJSON for CA store ingestion.
+    if let Ok(emit_dir) = env::var("NOBLE_EMIT_FLEET_DECISION_BUNDLE_DIR") {
+        let trimmed = emit_dir.trim();
+        if !trimmed.is_empty() {
+            let out_dir = PathBuf::from(trimmed);
+            fs::create_dir_all(&out_dir).expect("create NOBLE_EMIT_FLEET_DECISION_BUNDLE_DIR");
+            let npkg_out = out_dir.join(FleetBundleId::DecisionAntiLockoutTcb.filename());
+            let base_env_out = out_dir.join("fleet-decision-antilockout-tcb.base-env.ndjson");
+            let manifest_out = out_dir.join("fleet-decision-antilockout-tcb.manifest.json");
+            fs::write(&npkg_out, &npkg_bytes).expect("write fleet-decision-antilockout-tcb.npkg");
+            fs::write(&base_env_out, base_ndjson.as_bytes()).expect("write base-env.ndjson");
+            let pins = fleet_verdict.pins();
+            let artifact_b3 = hex_encode(blake3::hash(&npkg_bytes).as_bytes());
+            let lms_pk_b3 = hex_encode(blake3::hash(&prod_pk_bytes).as_bytes());
+            let base_closure_b3 = hex_encode(&checkpoint.closure_blake3());
+            let symbols_json: Vec<String> = FLEET_DECISION_TARGETS
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{{\"symbol\":\"{}\",\"nssa\":\"{}\",\"theorem\":\"{}\"}}",
+                        t.symbol, t.nssa_rel_path, t.npkg_target_root
+                    )
+                })
+                .collect();
+            let manifest_json = format!(
+                "{{\n  \"schema\": \"noble-fleet-decision-tcb-emit/v1\",\n  \"bundle\": \"{}\",\n  \"npkg_bytes\": {},\n  \"dual_isa_entries\": {},\n  \"artifact_blake3\": \"{}\",\n  \"spec_id\": \"{}\",\n  \"contract_id\": \"{}\",\n  \"abi_id\": \"{}\",\n  \"impl_cert\": \"{}\",\n  \"lms_pubkey_blake3\": \"{}\",\n  \"base_env_closure_blake3\": \"{}\",\n  \"lean_toolchain\": \"{}\",\n  \"symbols\": [{}]\n}}\n",
+                FleetBundleId::DecisionAntiLockoutTcb.as_str(),
+                npkg_bytes.len(),
+                expected_dual_isa_entries,
+                artifact_b3,
+                pins.spec_id_hex(),
+                pins.contract_id_hex(),
+                pins.abi_id_hex(),
+                pins.impl_cert_hex(),
+                lms_pk_b3,
+                base_closure_b3,
+                tc.version_line,
+                symbols_json.join(", "),
+            );
+            fs::write(&manifest_out, manifest_json.as_bytes())
+                .expect("write fleet-decision-antilockout-tcb.manifest.json");
+            eprintln!(
+                "EMITTED_FLEET_DECISION_BUNDLE npkg={} artifact_blake3={} impl_cert={}",
+                npkg_out.display(),
+                artifact_b3,
+                pins.impl_cert_hex(),
+            );
+        }
+    }
 
     // 7. Negative Controls on the Real Lean `.npkg` v3 Container:
     // 7a. 1-bit tamper inside an embedded REAL Lean `NLD1` proof delta -> MUST fail closed!
@@ -1506,7 +1576,27 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     .expect_err("trivial ∀ P, P → P statement substitution MUST fail closed");
     assert_eq!(wrong_stmt_err.code, E_NPKG_V3_REPLAY_FAILED);
 
-    // 7c. Unbound replay (`verify_npkg_v3_with_lms`) replays all 8 real Lean proofs yet NEVER admits!
+    // 7c. Substituting trivial statement specifically on `rising_tide_promotion_gate` (aarch64) -> MUST fail closed!
+    let mut wrong_rt_stmts = expected_statements.clone();
+    wrong_rt_stmts.insert(
+        (
+            IsaProfile::Aarch64Neon.as_str().to_string(),
+            "rising_tide_promotion_gate".to_string(),
+        ),
+        trivial_id_prop_ast(),
+    );
+    let wrong_rt_err = verify_npkg_v3_with_lms_bound(
+        &npkg_bytes,
+        &prod_pk,
+        &lms_sig,
+        ReleaseKeyCustodyProfile::ProductionRelease,
+        &checkpoint,
+        &wrong_rt_stmts,
+    )
+    .expect_err("trivial statement substitution on rising_tide_promotion_gate MUST fail closed");
+    assert_eq!(wrong_rt_err.code, E_NPKG_V3_REPLAY_FAILED);
+
+    // 7d. Unbound replay (`verify_npkg_v3_with_lms`) replays all 10 real Lean proofs yet NEVER admits!
     let unbound = verify_npkg_v3_with_lms(
         &npkg_bytes,
         &prod_pk,
@@ -1519,5 +1609,5 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
     assert!(!unbound.admitted());
     assert!(!unbound.spec_verified());
     assert!(!unbound.statement_bound());
-    assert_eq!(unbound.replayed_symbol_count(), 8);
+    assert_eq!(unbound.replayed_symbol_count(), expected_dual_isa_entries);
 }

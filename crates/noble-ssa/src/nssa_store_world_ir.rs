@@ -2709,13 +2709,14 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
                 "StoreWorldSsaProgram cannot mix legacy v1 sw_callees and v2 sw_imports",
             ));
         }
-        if arity == 0 || arity > 4 {
+        if arity == 0 || arity > 6 {
             return Err(CallError::new(
                 "E_SW_PARSE",
-                format!("StoreWorldSsaProgram arity {arity} outside 1..=4"),
+                format!("StoreWorldSsaProgram arity {arity} outside 1..=6"),
             ));
         }
-        if !(4..=MAX_SW_SLOTS).contains(&num_slots) || ret_slot >= num_slots {
+        let min_slots = arity.max(4);
+        if !(min_slots..=MAX_SW_SLOTS).contains(&num_slots) || ret_slot >= num_slots {
             return Err(CallError::new(
                 "E_SW_PARSE",
                 format!("invalid slot layout num_slots={num_slots}, ret_slot={ret_slot}"),
@@ -4282,15 +4283,15 @@ impl<'a> SwParser<'a> {
         if params_str.is_empty() {
             return Err(CallError::new(
                 "E_SW_PARSE",
-                format!("line {line_no}: function must declare 1..4 parameters"),
+                format!("line {line_no}: function must declare 1..6 parameters"),
             ));
         }
         let mut arity = 0usize;
         for (slot_idx, raw_param) in params_str.split(',').enumerate() {
-            if slot_idx >= 4 {
+            if slot_idx >= 6 {
                 return Err(CallError::new(
                     "E_SW_PARSE",
-                    format!("line {line_no}: System V ABI supports at most 4 parameters"),
+                    format!("line {line_no}: System V ABI supports at most 6 register parameters"),
                 ));
             }
             arity = slot_idx.saturating_add(1);
@@ -4323,6 +4324,9 @@ impl<'a> SwParser<'a> {
             }
             self.defined.insert(vname);
         }
+        // Preserve slot layout (`next_slot == 4`) for all 1..=4 arg StoreWorld functions while
+        // reserving slots `0..arity` cleanly for 5..=6 register-argument scalar kernels.
+        self.next_slot = self.next_slot.max(arity);
 
         #[cfg(feature = "experimental-vcgen-annotations")]
         for (post_line, raw_post) in pending_posts {
@@ -4351,7 +4355,7 @@ impl<'a> SwParser<'a> {
             CallError::new("E_SW_PARSE", "function body missing terminal `ret <operand>`")
         })?;
 
-        let num_slots = self.next_slot.max(4);
+        let num_slots = self.next_slot.max(arity).max(4);
         if num_slots > MAX_SW_SLOTS {
             return Err(CallError::new(
                 "E_SW_PARSE",
@@ -5496,7 +5500,7 @@ fn eval_sw_stmt(
             }
             slots[*dst] = eval_store_world_ssa_depth(
                 parsed_prog,
-                call_args,
+                &call_args,
                 mem,
                 Some(store),
                 call_depth.saturating_add(1),
@@ -5575,22 +5579,34 @@ fn eval_sw_stmt(
 
 fn eval_store_world_ssa_depth(
     prog: &StoreWorldSsaProgram,
-    args: [u64; 4],
+    args: &[u64],
     mem: &mut BTreeMap<u64, u8>,
     sw_store: Option<&StoreWorldCalleeStore>,
     call_depth: usize,
 ) -> Result<u64, CallError> {
-    if prog.num_slots < 4 || prog.ret_slot >= prog.num_slots {
+    if prog.num_slots < prog.arity.max(4) || prog.ret_slot >= prog.num_slots {
         return Err(CallError::new(
             "E_SW_EVAL",
             format!(
-                "invalid slot layout (num_slots={}, ret_slot={})",
-                prog.num_slots, prog.ret_slot
+                "invalid slot layout (arity={}, num_slots={}, ret_slot={})",
+                prog.arity, prog.num_slots, prog.ret_slot
+            ),
+        ));
+    }
+    if args.len() < prog.arity || args.len() > 6 {
+        return Err(CallError::new(
+            "E_SW_EVAL",
+            format!(
+                "invalid arg slice length {} for program `{}` (arity {})",
+                args.len(),
+                prog.fn_name,
+                prog.arity
             ),
         ));
     }
     let mut slots = vec![0u64; prog.num_slots];
-    slots[0..4].copy_from_slice(&args);
+    let copy_len = args.len().min(prog.num_slots);
+    slots[0..copy_len].copy_from_slice(&args[0..copy_len]);
     let flow = eval_sw_stmt(
         &prog.body,
         &prog.callees,
@@ -5617,7 +5633,7 @@ pub fn eval_store_world_ssa_with_store(
     mem: &mut BTreeMap<u64, u8>,
     sw_store: Option<&StoreWorldCalleeStore>,
 ) -> Result<u64, CallError> {
-    eval_store_world_ssa_depth(prog, args, mem, sw_store, 0)
+    eval_store_world_ssa_depth(prog, &args, mem, sw_store, 0)
 }
 
 /// Pure Rust reference evaluator mirroring `X86_64StoreWorldSem.evalStoreWorldProg`
@@ -5629,6 +5645,16 @@ pub fn eval_store_world_ssa(
     mem: &mut BTreeMap<u64, u8>,
 ) -> Result<u64, CallError> {
     eval_store_world_ssa_with_store(prog, args, mem, None)
+}
+
+/// Pure Rust reference evaluator supporting full System V AMD64 / AAPCS64 register arity (`1..=6`
+/// scalar/buffer `u64` arguments) for leaf StoreWorld SSA programs.
+pub fn eval_store_world_ssa_args(
+    prog: &StoreWorldSsaProgram,
+    args: &[u64],
+    mem: &mut BTreeMap<u64, u8>,
+) -> Result<u64, CallError> {
+    eval_store_world_ssa_depth(prog, args, mem, None, 0)
 }
 
 #[cfg(test)]
@@ -7010,5 +7036,37 @@ fn bad_if_break(%n: i64, %flag: i64, %c: i64) -> i64 {
             parse_store_world_ssa(bad_var, &reg).expect_err("unknown var in @post").code,
             "E_SW_SPEC_UNKNOWN_VAR"
         );
+    }
+
+    #[test]
+    fn sysv_six_arg_scalar_parse_eval_and_arity_bounds() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src6 = r#"
+fn sum6(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64) -> i64 {
+  %s01 = i64.add %a0, %a1
+  %s23 = i64.add %a2, %a3
+  %s45 = i64.add %a4, %a5
+  %s03 = i64.add %s01, %s23
+  %tot = i64.add %s03, %s45
+  ret %tot
+}
+"#;
+        let prog = parse_store_world_ssa(src6, &reg).expect("parse 6-arg scalar kernel");
+        assert_eq!(prog.arity(), 6);
+        assert!(prog.num_slots() >= 6);
+        let mut mem = BTreeMap::new();
+        let got = eval_store_world_ssa_args(&prog, &[1, 2, 4, 8, 16, 32], &mut mem)
+            .expect("eval 6-arg kernel");
+        assert_eq!(got, 63);
+
+        // Passing fewer arguments than arity must fail closed.
+        let err_short = eval_store_world_ssa_args(&prog, &[1, 2, 3, 4], &mut mem)
+            .expect_err("4 args for 6-arg kernel must fail");
+        assert_eq!(err_short.code, "E_SW_EVAL");
+
+        // 7 parameters exceeds System V 6-register integer ABI and must fail closed.
+        let src7 = "fn too_many(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64) -> i64 {\n  ret %a0\n}\n";
+        let err7 = parse_store_world_ssa(src7, &reg).expect_err("7 params must fail closed");
+        assert_eq!(err7.code, "E_SW_PARSE");
     }
 }

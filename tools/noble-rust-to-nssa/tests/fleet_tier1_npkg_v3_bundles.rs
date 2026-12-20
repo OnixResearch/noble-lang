@@ -783,8 +783,8 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
     }
     assert_eq!(total_dual_isa_kernels, 28);
     let tier2_count = fleet_kernels_for_bundle(FleetBundleId::DecisionAntiLockoutTcb).len();
-    assert_eq!(tier2_count, 4);
-    assert_eq!(total_dual_isa_kernels + tier2_count, 32);
+    assert_eq!(tier2_count, 5);
+    assert_eq!(total_dual_isa_kernels + tier2_count, 33);
 
     // =========================================================================
     // MANDATORY FAIL-CLOSED NEGATIVE CONTROLS ON REAL PACKED TIER 1 BUNDLES

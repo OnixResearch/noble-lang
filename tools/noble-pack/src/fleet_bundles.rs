@@ -178,6 +178,7 @@ impl FleetBundleId {
                 "brittonr/aspen",
                 "OnixResearch/mantle",
                 "OnixResearch/onix-mesh",
+                "OnixResearch/kiln",
             ],
         }
     }
@@ -240,11 +241,12 @@ const DECISION_CONSUMERS: &[&str] = &[
     "brittonr/aspen",
     "OnixResearch/mantle",
     "OnixResearch/onix-mesh",
+    "OnixResearch/kiln",
 ];
 
 /// Canonical Fleet Security TCB kernel catalog covering all Tier 1 existing kernels
 /// (`kernels/crypto/*`, `kernels/gatekeeper/*`, and the 5 `kernels/os/` TCB kernels)
-/// plus all 4 Tier 2 fleet anti-lockout decision kernels (`kernels/fleet/*`).
+/// plus all 5 Tier 2 fleet anti-lockout & promotion-gate decision kernels (`kernels/fleet/*`).
 pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
     // --- Bundle 1: CryptoPqcTcb (`r[FLTTCB-CRYPTO-01]`) ---
     FleetKernelSpec {
@@ -474,6 +476,13 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
     },
+    FleetKernelSpec {
+        symbol: "rising_tide_promotion_gate",
+        nssa_rel_path: "kernels/fleet/rising_tide_promotion_gate.nssa",
+        bundle: FleetBundleId::DecisionAntiLockoutTcb,
+        required_isas: FLEET_REQUIRED_ISAS,
+        consumer_repos: DECISION_CONSUMERS,
+    },
 ];
 
 /// Returns all canonical [`FleetKernelSpec`] entries assigned to `bundle`.
@@ -564,9 +573,10 @@ pub fn compute_fleet_bundle_contract_id(bundle: FleetBundleId) -> [u8; 32] {
 ///
 /// - Tier-1 bundles (`CryptoPqcTcb`, `GatekeeperCompositorTcb`, `StorageCafsTcb`) exclusively
 ///   export the 4-argument StoreWorld ABI `(buf.u8, buf.u8, i64, i64) -> i64`.
-/// - `DecisionAntiLockoutTcb` binds BOTH the 4-argument StoreWorld ABI
-///   (`onixos_rescue_guard`, `aspen_quorum_auth`, `mantle_seal_verify`) AND the 2-argument
-///   scalar ABI `(i64, i64) -> i64` (`onix_mesh_drop_transition`).
+/// - `DecisionAntiLockoutTcb` binds the 4-argument StoreWorld ABI
+///   (`onixos_rescue_guard`, `aspen_quorum_auth`, `mantle_seal_verify`), the 2-argument
+///   scalar ABI `(i64, i64) -> i64` (`onix_mesh_drop_transition`), and the 6-argument
+///   scalar ABI `(u64, u64, u64, u64, u64, u64) -> i64` (`rising_tide_promotion_gate`).
 pub fn compute_fleet_bundle_abi_id(bundle: FleetBundleId) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
@@ -586,6 +596,9 @@ pub fn compute_fleet_bundle_abi_id(bundle: FleetBundleId) -> [u8; 32] {
             h.update(&[0u8]);
             h.update(b"scalar_2arg_i64_i64_to_i64:");
             h.update(b"onix_mesh_drop_transition");
+            h.update(&[0u8]);
+            h.update(b"scalar_6arg_u64x6_to_i64:");
+            h.update(b"rising_tide_promotion_gate");
             h.update(&[0u8]);
         }
     }
@@ -1926,7 +1939,7 @@ mod tests {
     #[test]
     fn fleet_catalog_covers_all_four_bundles_and_fits_nptb_target_roots() {
         assert_eq!(FleetBundleId::ALL.len(), 4);
-        assert_eq!(FLEET_TCB_KERNELS.len(), 32);
+        assert_eq!(FLEET_TCB_KERNELS.len(), 33);
         let mut seen_syms = BTreeSet::new();
         let mut seen_paths = BTreeSet::new();
         for k in FLEET_TCB_KERNELS {
@@ -1960,7 +1973,7 @@ mod tests {
         );
         assert_eq!(
             fleet_kernels_for_bundle(FleetBundleId::DecisionAntiLockoutTcb).len(),
-            4
+            5
         );
     }
 
@@ -2212,7 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_antilockout_abi_id_binds_both_store_world_4arg_and_scalar_2arg_abis() {
+    fn decision_antilockout_abi_id_binds_store_world_4arg_scalar_2arg_and_scalar_6arg_abis() {
         let got = compute_fleet_bundle_abi_id(FleetBundleId::DecisionAntiLockoutTcb);
         let mut expected_h = blake3::Hasher::new();
         expected_h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
@@ -2224,6 +2237,9 @@ mod tests {
         expected_h.update(&[0u8]);
         expected_h.update(b"scalar_2arg_i64_i64_to_i64:");
         expected_h.update(b"onix_mesh_drop_transition");
+        expected_h.update(&[0u8]);
+        expected_h.update(b"scalar_6arg_u64x6_to_i64:");
+        expected_h.update(b"rising_tide_promotion_gate");
         expected_h.update(&[0u8]);
         for arch in FLEET_REQUIRED_ISAS {
             expected_h.update(arch.as_str().as_bytes());
@@ -2244,6 +2260,24 @@ mod tests {
             stale_h.update(&[0u8]);
         }
         assert_ne!(got, *stale_h.finalize().as_bytes());
+
+        // Must also differ from a stale pre-rising-tide (4-arg + 2-arg only) ABI binding.
+        let mut pre_rt_h = blake3::Hasher::new();
+        pre_rt_h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
+        pre_rt_h.update(&[0u8]);
+        pre_rt_h.update(FleetBundleId::DecisionAntiLockoutTcb.as_str().as_bytes());
+        pre_rt_h.update(&[0u8]);
+        pre_rt_h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64:");
+        pre_rt_h.update(b"onixos_rescue_guard,aspen_quorum_auth,mantle_seal_verify");
+        pre_rt_h.update(&[0u8]);
+        pre_rt_h.update(b"scalar_2arg_i64_i64_to_i64:");
+        pre_rt_h.update(b"onix_mesh_drop_transition");
+        pre_rt_h.update(&[0u8]);
+        for arch in FLEET_REQUIRED_ISAS {
+            pre_rt_h.update(arch.as_str().as_bytes());
+            pre_rt_h.update(&[0u8]);
+        }
+        assert_ne!(got, *pre_rt_h.finalize().as_bytes());
 
         // All 4 fleet bundles must have pairwise distinct abi_ids.
         let all_ids: BTreeSet<[u8; 32]> = FleetBundleId::ALL
