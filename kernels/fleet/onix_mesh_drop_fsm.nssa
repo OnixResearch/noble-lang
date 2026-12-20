@@ -1,0 +1,114 @@
+fn onix_mesh_drop_transition(%from_state: i64, %to_state: i64) -> i64 {
+  %_ret_done = const 0
+  %_ret_val = const 0
+  %_const_0 = const 0
+  %_bin_1 = i64.eq %from_state, %_const_0
+  %_b_2 = i64.ne %_bin_1, 0
+  if %_b_2 {
+    %_or_3 = const 1
+    %_or_4 = const 1
+    %_const_5 = const 1
+    %_bin_6 = i64.eq %to_state, %_const_5
+    %_b_7 = i64.ne %_bin_6, 0
+    %_notl_8 = i64.eq %_b_7, 0
+    if %_notl_8 {
+      %_const_9 = const 4
+      %_bin_10 = i64.eq %to_state, %_const_9
+      %_b_11 = i64.ne %_bin_10, 0
+      %_or_4 = i64.ne %_b_11, 0
+    }
+    %_notl_12 = i64.eq %_or_4, 0
+    if %_notl_12 {
+      %_const_13 = const 5
+      %_bin_14 = i64.eq %to_state, %_const_13
+      %_b_15 = i64.ne %_bin_14, 0
+      %_or_3 = i64.ne %_b_15, 0
+    }
+    if %_or_3 {
+      %_imm_16 = const 1
+      %_ret_val = copy %_imm_16
+      %_ret_done = const 1
+    }
+    %_cont_17 = i64.eq %_ret_done, 0
+    if %_cont_17 {
+      %_imm_18 = const 0
+      %_ret_val = copy %_imm_18
+      %_ret_done = const 1
+    }
+  }
+  %_cont_19 = i64.eq %_ret_done, 0
+  %_blk_53 = const 0
+  if %_cont_19 {
+    %_const_20 = const 1
+    %_bin_21 = i64.eq %from_state, %_const_20
+    %_b_22 = i64.ne %_bin_21, 0
+    if %_b_22 {
+      %_or_23 = const 1
+      %_const_24 = const 2
+      %_bin_25 = i64.eq %to_state, %_const_24
+      %_b_26 = i64.ne %_bin_25, 0
+      %_notl_27 = i64.eq %_b_26, 0
+      if %_notl_27 {
+        %_const_28 = const 5
+        %_bin_29 = i64.eq %to_state, %_const_28
+        %_b_30 = i64.ne %_bin_29, 0
+        %_or_23 = i64.ne %_b_30, 0
+      }
+      if %_or_23 {
+        %_imm_31 = const 1
+        %_ret_val = copy %_imm_31
+        %_ret_done = const 1
+      }
+      %_cont_32 = i64.eq %_ret_done, 0
+      if %_cont_32 {
+        %_imm_33 = const 0
+        %_ret_val = copy %_imm_33
+        %_ret_done = const 1
+      }
+    }
+    %_cont_34 = i64.eq %_ret_done, 0
+    %_blk_52 = const 0
+    if %_cont_34 {
+      %_const_35 = const 2
+      %_bin_36 = i64.eq %from_state, %_const_35
+      %_b_37 = i64.ne %_bin_36, 0
+      if %_b_37 {
+        %_or_38 = const 1
+        %_const_39 = const 3
+        %_bin_40 = i64.eq %to_state, %_const_39
+        %_b_41 = i64.ne %_bin_40, 0
+        %_notl_42 = i64.eq %_b_41, 0
+        if %_notl_42 {
+          %_const_43 = const 5
+          %_bin_44 = i64.eq %to_state, %_const_43
+          %_b_45 = i64.ne %_bin_44, 0
+          %_or_38 = i64.ne %_b_45, 0
+        }
+        if %_or_38 {
+          %_imm_46 = const 1
+          %_ret_val = copy %_imm_46
+          %_ret_done = const 1
+        }
+        %_cont_47 = i64.eq %_ret_done, 0
+        if %_cont_47 {
+          %_imm_48 = const 0
+          %_ret_val = copy %_imm_48
+          %_ret_done = const 1
+        }
+      }
+      %_cont_49 = i64.eq %_ret_done, 0
+      %_blk_51 = const 0
+      if %_cont_49 {
+        %_imm_50 = const 0
+        %_blk_51 = copy %_imm_50
+      }
+      %_blk_52 = copy %_blk_51
+    }
+    %_blk_53 = copy %_blk_52
+  }
+  %_fin_54 = i64.eq %_ret_done, 0
+  if %_fin_54 {
+    %_ret_val = copy %_blk_53
+  }
+  ret %_ret_val
+}
