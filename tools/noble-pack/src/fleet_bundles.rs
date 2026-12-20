@@ -456,7 +456,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         consumer_repos: DECISION_CONSUMERS,
     },
     FleetKernelSpec {
-        symbol: "onix_mesh_drop_fsm",
+        symbol: "onix_mesh_drop_transition",
         nssa_rel_path: "kernels/fleet/onix_mesh_drop_fsm.nssa",
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
