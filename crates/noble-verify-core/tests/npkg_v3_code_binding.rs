@@ -10,14 +10,7 @@
 //! `x86ZeroRet` / `a64ZeroRet` are test-fixture semantics, not ISA models: they exist to exercise
 //! the binding, not to prove anything about real instruction behaviour.
 
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,30 +19,28 @@ use noble_pcc_elf_core::elf64_loader::{
     ET_DYN, EV_CURRENT,
 };
 
-use crate::binary_delta_export::encode_delta_from_text_export;
-use crate::lean_kernel_nostd::{
+use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
     verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
     DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits, KernelEvalMode,
     E_DELTA_CODE_BINDING_MISMATCH, E_DELTA_CODE_NOT_REFERENCED,
 };
-use crate::npkg_core::{
+use noble_verify_core::npkg_core::{
     NpkgAuthVerdict, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
-use crate::npkg_v3_core::{
+use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
     verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
     NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
     E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
     E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
 };
-use crate::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
-use crate::pqc_lms::test_signer::TestLmsTree;
-use crate::pqc_lms::{LmsPublicKey, LmsSignature, LmsTreeHeight};
-
-const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_core::pqc_lms::{
+    shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
+};
 
 const X86_CODE: [u8; 3] = [0x31, 0xc0, 0xc3]; // xor eax, eax ; ret
 const A64_CODE: [u8; 8] = [0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]; // mov x0, #0 ; ret
@@ -76,11 +67,19 @@ def a64ZeroRet (code : List UInt8) : Option Nat :=
   if code = [0x00, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6] then some 0 else none
 "#;
 
+/// Lean 4.35 `bin` directory (with `lean` and `leanexport`): `NOBLE_LEAN_BIN_DIR`, else the
+/// first `PATH` entry that holds `lean`.
 fn lean_bin_dir() -> String {
-    std::env::var("NOBLE_LEAN_BIN_DIR")
+    if let Some(dir) = std::env::var("NOBLE_LEAN_BIN_DIR")
         .ok()
         .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| PINNED_LEAN_BIN_DIR.to_string())
+    {
+        return dir;
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).find(|dir| dir.join("lean").is_file()))
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .expect("Lean 4.35 not found: set NOBLE_LEAN_BIN_DIR or put `lean` and `leanexport` on PATH")
 }
 
 struct TempDirGuard(PathBuf);
@@ -366,36 +365,135 @@ fn fat_package(x86: &[u8], a64: &[u8; 8], x86_nld1: &[u8], a64_nld1: &[u8]) -> V
     .expect("build fat code-bound .npkg v3")
 }
 
+// SP 800-208 `LMS_SHAKE_M32_H5` / `LMOTS_SHAKE_N32_W8` test signer built from the public
+// verifier primitives. Only the first `ACTIVE_LEAVES` one-time keys are real; the rest are
+// placeholder leaves that keep the tree well-formed.
+const LMS_H5_LEAVES: u32 = 32;
+const ACTIVE_LEAVES: u32 = 8;
+const D_PBLC: [u8; 2] = [0x80, 0x80];
+const D_MESG: [u8; 2] = [0x81, 0x81];
+const D_LEAF: [u8; 2] = [0x82, 0x82];
+const D_INTR: [u8; 2] = [0x83, 0x83];
+
 struct Signer {
-    tree: TestLmsTree,
+    tree_i: [u8; 16],
+    seed: [u8; 32],
+    nodes: Vec<[u8; 32]>,
     next_leaf: u32,
 }
 
 impl Signer {
+    fn ots_secret(&self, q: u32, i: u16) -> [u8; 32] {
+        let mut buf = [0u8; 55];
+        buf[0..16].copy_from_slice(&self.tree_i);
+        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = 0xff;
+        buf[23..55].copy_from_slice(&self.seed);
+        shake256_32(&buf)
+    }
+
+    fn chain_step(&self, q: u32, i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 55];
+        buf[0..16].copy_from_slice(&self.tree_i);
+        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = j;
+        buf[23..55].copy_from_slice(tmp);
+        shake256_32(&buf)
+    }
+
     fn new() -> Self {
-        let leaves: [u32; 8] = core::array::from_fn(|i| i as u32);
-        Self {
-            tree: TestLmsTree::from_seed_for_leaves(
-                LmsTreeHeight::H5,
-                [0x5au8; 16],
-                [0xa5u8; 32],
-                &leaves,
-            ),
+        let mut signer = Self {
+            tree_i: [0x5a; 16],
+            seed: [0xa5; 32],
+            nodes: vec![[0u8; 32]; (LMS_H5_LEAVES as usize) * 2],
             next_leaf: 0,
+        };
+        for q in 0..LMS_H5_LEAVES {
+            let k_pub = if q < ACTIVE_LEAVES {
+                let mut kc = Vec::with_capacity(22 + LMOTS_P * 32);
+                kc.extend_from_slice(&signer.tree_i);
+                kc.extend_from_slice(&q.to_be_bytes());
+                kc.extend_from_slice(&D_PBLC);
+                for i in 0..LMOTS_P as u16 {
+                    let mut tmp = signer.ots_secret(q, i);
+                    for j in 0u8..255 {
+                        tmp = signer.chain_step(q, i, j, &tmp);
+                    }
+                    kc.extend_from_slice(&tmp);
+                }
+                shake256_32(&kc)
+            } else {
+                shake256_32(&q.to_be_bytes())
+            };
+            let r = LMS_H5_LEAVES + q;
+            let mut leaf_in = Vec::with_capacity(54);
+            leaf_in.extend_from_slice(&signer.tree_i);
+            leaf_in.extend_from_slice(&r.to_be_bytes());
+            leaf_in.extend_from_slice(&D_LEAF);
+            leaf_in.extend_from_slice(&k_pub);
+            signer.nodes[r as usize] = shake256_32(&leaf_in);
         }
+        for r in (1..LMS_H5_LEAVES as usize).rev() {
+            let mut buf = Vec::with_capacity(86);
+            buf.extend_from_slice(&signer.tree_i);
+            buf.extend_from_slice(&(r as u32).to_be_bytes());
+            buf.extend_from_slice(&D_INTR);
+            buf.extend_from_slice(&signer.nodes[2 * r]);
+            buf.extend_from_slice(&signer.nodes[2 * r + 1]);
+            signer.nodes[r] = shake256_32(&buf);
+        }
+        signer
     }
 
     fn public_key(&self) -> LmsPublicKey {
-        self.tree.public_key()
+        let mut raw = [0u8; 56];
+        raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        raw[8..24].copy_from_slice(&self.tree_i);
+        raw[24..56].copy_from_slice(&self.nodes[1]);
+        LmsPublicKey::from_bytes(&raw).expect("valid LMS public key")
     }
 
     fn sign(&mut self, npkg: &[u8]) -> LmsSignature {
         let msg = verify_npkg_v3_structural_bytes(npkg)
             .expect("structural v3")
             .canonical_lms_signing_message_v3();
-        let leaf = self.next_leaf;
+        let q = self.next_leaf;
+        assert!(q < ACTIVE_LEAVES, "test signer ran out of one-time keys");
         self.next_leaf += 1;
-        self.tree.sign(leaf, [leaf as u8 ^ 0x3c; 32], &msg)
+        let c = [q as u8 ^ 0x3c; 32];
+        let mut q_in = Vec::with_capacity(54 + msg.len());
+        q_in.extend_from_slice(&self.tree_i);
+        q_in.extend_from_slice(&q.to_be_bytes());
+        q_in.extend_from_slice(&D_MESG);
+        q_in.extend_from_slice(&c);
+        q_in.extend_from_slice(&msg);
+        let q_hash = shake256_32(&q_in);
+        let checksum: u16 = q_hash.iter().map(|&b| 255 - u16::from(b)).sum();
+        let mut digits = [0u8; LMOTS_P];
+        digits[0..32].copy_from_slice(&q_hash);
+        digits[32..34].copy_from_slice(&checksum.to_be_bytes());
+
+        let mut sig = Vec::with_capacity(4 + 4 + 32 + LMOTS_P * 32 + 4 + 5 * 32);
+        sig.extend_from_slice(&q.to_be_bytes());
+        sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        sig.extend_from_slice(&c);
+        for (i, &a) in digits.iter().enumerate() {
+            let mut tmp = self.ots_secret(q, i as u16);
+            for j in 0..a {
+                tmp = self.chain_step(q, i as u16, j, &tmp);
+            }
+            sig.extend_from_slice(&tmp);
+        }
+        sig.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        let mut r = (LMS_H5_LEAVES + q) as usize;
+        for _ in 0..5 {
+            sig.extend_from_slice(&self.nodes[r ^ 1]);
+            r >>= 1;
+        }
+        LmsSignature::from_bytes(&sig).expect("valid LMS signature")
     }
 }
 

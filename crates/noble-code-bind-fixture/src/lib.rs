@@ -6,8 +6,9 @@
 //! `∀ P, P → P` deltas can no longer be admitted, so tests that exercise what happens AFTER
 //! admission (RX sealing, hot-swap, stores, markets) use this crate instead.
 //!
-//! It compiles a small Lean 4.35 development at test time (the pinned toolchain, or
-//! `NOBLE_LEAN_BIN_DIR`), checkpoints a real `Init` base, and exports:
+//! It compiles a small Lean 4.35 development at test time (`NOBLE_LEAN_BIN_DIR`, else the
+//! `lean` on `PATH`; the directory must also hold `leanexport`), checkpoints a real `Init` base,
+//! and exports:
 //! - a consumer specification build (semantics + placeholder code defs, no proofs) from which
 //!   the consumer meaning pins are derived;
 //! - one honest proof build per x86-64 code variant in [`X86_CODE_VARIANTS`], each also proving
@@ -31,10 +32,6 @@ use noble_verify_core::lean_kernel_nostd::{
     BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
-
-/// Pinned Lean 4.35 release used by the repository's Lean-driven tests.
-pub const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
 
 /// Target theorem for the x86-64 symbol: `x86ZeroRet x86Code = some 0`.
 pub const X86_ROOT: &str = "NobleCodeBind.x86_code_returns_zero";
@@ -208,11 +205,19 @@ fn returns_zero_statement(semantics: &str, code_def: &str) -> OptionBNoStdExprAs
     )
 }
 
+/// Lean 4.35 `bin` directory (with `lean` and `leanexport`): `NOBLE_LEAN_BIN_DIR`, else the
+/// first `PATH` entry that holds `lean`.
 fn lean_bin_dir() -> String {
-    std::env::var("NOBLE_LEAN_BIN_DIR")
+    if let Some(dir) = std::env::var("NOBLE_LEAN_BIN_DIR")
         .ok()
         .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| PINNED_LEAN_BIN_DIR.to_string())
+    {
+        return dir;
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).find(|dir| dir.join("lean").is_file()))
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .expect("Lean 4.35 not found: set NOBLE_LEAN_BIN_DIR or put `lean` and `leanexport` on PATH")
 }
 
 struct TempDirGuard(PathBuf);

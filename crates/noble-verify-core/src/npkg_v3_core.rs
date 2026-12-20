@@ -2698,7 +2698,7 @@ mod tests {
         // 1. Statement-bound replay of all 14 symbols + cold-load replay latency. The theorems
         //    never mention the symbols' bytes, so the view is replayed but NOT spec-verified,
         //    and admission refuses it (audit C2; real code-bound admission is covered by
-        //    `npkg_v3_code_binding_tests`).
+        //    `tests/npkg_v3_code_binding.rs`).
         let started = std::time::Instant::now();
         let replayed = verify_npkg_v3_and_replay_nld1(
             &npkg_v3,
