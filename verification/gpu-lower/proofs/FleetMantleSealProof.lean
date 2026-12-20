@@ -5,10 +5,11 @@ Formalizes the Mantle Generation Seal, `/dev/null` Mask Rule & Double-Build Stor
 Admission Kernel (`kernels/fleet/mantle_seal_verify.nssa`) over its exact 512-byte
 request layout, including constant-time XOR/OR BLAKE3 digest equality and symlink
 confinement, and proves:
-1. `mantle_seal_zero_nix_enforced`: `ZERO_NIX_REQUIRED` (flag bit 0) forces
-   `closure_has_nix_binary = 0`
-2. `mantle_seal_double_build_distinct_and_equal`: `DOUBLE_BUILD_REQUIRED` (flag bit 1)
-   forces two distinct non-zero builders with bit-identical 256-bit NAR digests
+1. `mantle_seal_zero_nix_enforced`: Zero-Nix is enforced by default (`flags = 0`, unless
+   `ALLOW_NIX_BINARY` opt-out bit 0 is explicitly set), forcing `closure_has_nix_binary = 0`
+2. `mantle_seal_double_build_distinct_and_equal`: Double-Build is enforced by default
+   (`flags = 0`, unless `ALLOW_SINGLE_BUILD` opt-out bit 1 is explicitly set), forcing two
+   distinct non-zero builders with bit-identical 256-bit NAR digests
 3. `mantle_seal_symlink_confined_to_store_or_dev_null`: any non-empty symlink target is
    strictly `/dev/null` or `/nix/store/<entry>` (the byte after `/nix/store/` is neither `/`
    nor `.`, so the store root aliases `/nix/store/.`, `/nix/store//` and `/nix/store/./` are

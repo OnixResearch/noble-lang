@@ -222,7 +222,10 @@ fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               }
             }
             %has_free = i64.ult %out_fid, %c64
-            if %has_free {
+            %ff = buf.load.u64 %fs, %c8
+            %ff_pos = i64.ult %c0, %ff
+            %alloc_go = i64.and %has_free, %ff_pos
+            if %alloc_go {
               // Inside !reuse (old_rc != 1), old_rc != 0 iff old_rc >= 2 (CoW split!).
               if %old_rc {
                 %orc1 = i64.sub %old_rc, %c1
@@ -235,7 +238,6 @@ fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               %nfo = i64.shl %out_fid, %c3
               %nfm = i64.and %nfo, %m_ref
               buf.store.u64 %p_ref, %nfm, %c1
-              %ff = buf.load.u64 %fs, %c8
               %ff1 = i64.sub %ff, %c1
               buf.store.u64 %fs, %c8, %ff1
               buf.store.u64 %p_lfid, %l_off, %out_fid

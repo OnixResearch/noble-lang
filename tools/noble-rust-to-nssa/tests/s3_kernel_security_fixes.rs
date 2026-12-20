@@ -547,4 +547,21 @@ fn os_merkle_cafs_guards_slive_and_refcount_underflow() {
     );
     assert_eq!(read_u64(&fs_buf, 16), 0, "snapshot_count decremented to 0");
     assert_eq!(read_u64(&fs_buf, 768), 0, "snapshot 0 marked dead");
+
+    // 6. Corrupted free_frames == 0 during ALLOC_LEAF_WRITE on unallocated leaf 1 MUST fail
+    //    closed (-41) without underflowing free_frames to u64::MAX!
+    put_u64(&mut fs_buf, 8, 0);
+    put_u64(&mut io, 0, 1); // leaf_idx = 1 (unallocated)
+    put_u64(&mut io, 8, 0xAAAA);
+    put_u64(&mut io, 16, 0xBBBB);
+    assert_eq!(
+        run_dual_isa(&k, &mut fs_buf, &mut io, 1, 0, 200_000),
+        -41,
+        "ALLOC_LEAF_WRITE must fail closed when free_frames == 0"
+    );
+    assert_eq!(
+        read_u64(&fs_buf, 8),
+        0,
+        "free_frames MUST NOT wrap to u64::MAX"
+    );
 }

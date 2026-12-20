@@ -317,7 +317,9 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        // Rejected in verification/pcc-route-coverage.json; Lean proofs cover a separate linked
+        // image (`univAeadLinkedImage`), not the loader-view bytes of `chacha20_poly1305_aead.nssa`.
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rfc8439_ct_verify_exec",
@@ -333,7 +335,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        // Rejected in verification/pcc-route-coverage.json; model-level proof only, not byte-bound.
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "noble_blake3_compress",
@@ -407,7 +410,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        // Rejected in verification/pcc-route-coverage.json; `NobleFipsAcvpCodecSem.lean` is model-only.
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ntt_exec",
@@ -431,7 +435,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        // Rejected in verification/pcc-route-coverage.json; `NobleFipsAcvpCodecSem.lean` is model-only.
+        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     // --- Bundle 2: GatekeeperCompositorTcb (`r[FLTTCB-GATE-01]`) ---
     FleetKernelSpec {
@@ -917,6 +922,7 @@ impl FleetAdmissionPolicy {
 /// `MachineByteCodeBound` `NLD1` proof delta.
 pub const BANNED_TAUTOLOGY_BASE_NAMES: &[&str] = &[
     "NobleBaseId",
+    "NobleFleetMantleBase",
     "RisingTideGateStructuralBase",
     "StructuralBaseId",
     "TautologyBase",
@@ -952,6 +958,12 @@ fn read_leb_u64(buf: &[u8], cur: &mut usize) -> Option<u64> {
     None
 }
 
+fn read_u8_at(buf: &[u8], cur: &mut usize) -> Option<u8> {
+    let b = *buf.get(*cur)?;
+    *cur = cur.saturating_add(1);
+    Some(b)
+}
+
 #[derive(Clone, Copy)]
 enum MiniExpr {
     BVar(u64),
@@ -982,26 +994,45 @@ fn is_prop_identity_tautology(exprs: &[MiniExpr], type_expr: u32) -> bool {
         && matches!(exprs.get(inner_body as usize), Some(MiniExpr::BVar(1)))
 }
 
-/// Inspects an `NLD1` binary Merkle-delta blob and returns `Some(reason)` if it contains
-/// either a banned tautology placeholder identifier (`NobleBaseId`,
-/// `RisingTideGateStructuralBase`, ...) OR a theorem declaration whose type is structurally
-/// the vacuous tautology `∀ P : Prop, P → P`.
+/// Inspects an `NLD1` binary Merkle-delta blob and returns `Some(reason)` if it:
+/// 1. Contains a banned tautology placeholder identifier (`NobleBaseId`,
+///    `NobleFleetMantleBase`, `RisingTideGateStructuralBase`, ...), OR
+/// 2. Contains ANY theorem declaration (`DECL_TAG_THM == 2`) across all `0..delta_decl_count`
+///    entries whose type is structurally the vacuous tautology `∀ P : Prop, P → P`, OR
+/// 3. Has a malformed, truncated, or unparseable NLD1 table (strictly fail-closed!).
 pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
+    const E_MALFORMED: &str = "malformed or truncated NLD1 delta table";
     if nld1_bytes.len() < NLD1_HEADER_BYTES || &nld1_bytes[0..4] != b"NLD1" {
-        return None;
+        return Some(E_MALFORMED);
     }
-    let delta_decl_count = read_u32_le(nld1_bytes, 44)? as usize;
-    let string_table_len = read_u32_le(nld1_bytes, 48)? as usize;
-    let name_table_len = read_u32_le(nld1_bytes, 52)? as usize;
-    let level_table_len = read_u32_le(nld1_bytes, 56)? as usize;
-    let expr_table_len = read_u32_le(nld1_bytes, 60)? as usize;
+    let Some(delta_decl_count) = read_u32_le(nld1_bytes, 44).map(|v| v as usize) else {
+        return Some(E_MALFORMED);
+    };
+    let Some(string_table_len) = read_u32_le(nld1_bytes, 48).map(|v| v as usize) else {
+        return Some(E_MALFORMED);
+    };
+    let Some(name_table_len) = read_u32_le(nld1_bytes, 52).map(|v| v as usize) else {
+        return Some(E_MALFORMED);
+    };
+    let Some(level_table_len) = read_u32_le(nld1_bytes, 56).map(|v| v as usize) else {
+        return Some(E_MALFORMED);
+    };
+    let Some(expr_table_len) = read_u32_le(nld1_bytes, 60).map(|v| v as usize) else {
+        return Some(E_MALFORMED);
+    };
 
     let mut cur = NLD1_HEADER_BYTES;
     // 1. string_table — check banned tautology base identifiers directly.
     for _ in 0..string_table_len {
-        let slen = read_leb_u32(nld1_bytes, &mut cur)? as usize;
-        let end = cur.checked_add(slen)?;
-        let sbytes = nld1_bytes.get(cur..end)?;
+        let Some(slen) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+            return Some(E_MALFORMED);
+        };
+        let Some(end) = cur.checked_add(slen) else {
+            return Some(E_MALFORMED);
+        };
+        let Some(sbytes) = nld1_bytes.get(cur..end) else {
+            return Some(E_MALFORMED);
+        };
         cur = end;
         if let Ok(s) = core::str::from_utf8(sbytes) {
             if BANNED_TAUTOLOGY_BASE_NAMES.contains(&s) {
@@ -1011,109 +1042,292 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
     }
     // 2. name_table
     for _ in 0..name_table_len {
-        let tag = *nld1_bytes.get(cur)?;
-        cur = cur.saturating_add(1);
+        let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
+            return Some(E_MALFORMED);
+        };
         match tag {
             1 => {
-                let _parent = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _str_idx = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
             }
             2 => {
-                let _parent = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _val = read_leb_u64(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
             }
-            _ => return None,
+            _ => return Some(E_MALFORMED),
         }
     }
     // 3. level_table
     for _ in 0..level_table_len {
-        let tag = *nld1_bytes.get(cur)?;
-        cur = cur.saturating_add(1);
+        let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
+            return Some(E_MALFORMED);
+        };
         match tag {
             1 | 4 => {
-                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
             }
             2 | 3 => {
-                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _b = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
             }
-            _ => return None,
+            _ => return Some(E_MALFORMED),
         }
     }
     // 4. expr_table — retain structure needed to detect `∀ P : Prop, P → P`.
     let mut exprs = Vec::with_capacity(expr_table_len.min(4096));
     for _ in 0..expr_table_len {
-        let tag = *nld1_bytes.get(cur)?;
-        cur = cur.saturating_add(1);
+        let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
+            return Some(E_MALFORMED);
+        };
         let me = match tag {
-            0 => MiniExpr::BVar(read_leb_u64(nld1_bytes, &mut cur)?),
-            1 => MiniExpr::Sort(read_leb_u32(nld1_bytes, &mut cur)?),
+            0 => {
+                let Some(idx) = read_leb_u64(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::BVar(idx)
+            }
+            1 => {
+                let Some(lvl) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::Sort(lvl)
+            }
             2 => {
-                let _nm = read_leb_u32(nld1_bytes, &mut cur)?;
-                let ucnt = read_leb_u32(nld1_bytes, &mut cur)? as usize;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
+                let Some(ucnt) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+                    return Some(E_MALFORMED);
+                };
                 for _ in 0..ucnt {
-                    let _u = read_leb_u32(nld1_bytes, &mut cur)?;
+                    if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                        return Some(E_MALFORMED);
+                    }
                 }
                 MiniExpr::Other
             }
             3 => {
-                let _f = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _a = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Other
             }
             4 => {
-                let _bn = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _bi = *nld1_bytes.get(cur)?;
-                cur = cur.saturating_add(1);
-                let _ty = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _body = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_u8_at(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Other
             }
             5 => {
-                let _bn = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _bi = *nld1_bytes.get(cur)?;
-                cur = cur.saturating_add(1);
-                let ty = read_leb_u32(nld1_bytes, &mut cur)?;
-                let body = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_u8_at(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
+                let Some(ty) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
                 MiniExpr::Forall { ty, body }
             }
             6 => {
-                let _dn = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _nd = *nld1_bytes.get(cur)?;
-                cur = cur.saturating_add(1);
-                let _ty = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _val = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _body = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_u8_at(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Other
             }
             7 | 8 => {
-                let _si = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Other
             }
             9 => {
-                let _tn = read_leb_u32(nld1_bytes, &mut cur)?;
-                let _idx = read_leb_u64(nld1_bytes, &mut cur)?;
-                let _se = read_leb_u32(nld1_bytes, &mut cur)?;
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Other
             }
-            _ => return None,
+            _ => return Some(E_MALFORMED),
         };
         exprs.push(me);
     }
-    // 5. delta_decls — inspect theorem declarations (only the first decl if multi-decl
-    //    delta starts with a theorem, or any theorem when delta_decl_count == 1).
-    if delta_decl_count == 1 {
-        let kind = *nld1_bytes.get(cur)?;
-        cur = cur.saturating_add(1);
-        let _name = read_leb_u32(nld1_bytes, &mut cur)?;
-        let lp_cnt = read_leb_u32(nld1_bytes, &mut cur)? as usize;
+    // 5. delta_decls — walk EVERY declaration 0..delta_decl_count across all kinds 0..=7
+    //    so multi-decl NLD1 deltas cannot hide a `∀ P : Prop, P → P` theorem behind helper defs.
+    for _ in 0..delta_decl_count {
+        let Some(kind) = read_u8_at(nld1_bytes, &mut cur) else {
+            return Some(E_MALFORMED);
+        };
+        if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+            return Some(E_MALFORMED);
+        }
+        let Some(lp_cnt) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+            return Some(E_MALFORMED);
+        };
         for _ in 0..lp_cnt {
-            let _lp = read_leb_u32(nld1_bytes, &mut cur)?;
+            if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                return Some(E_MALFORMED);
+            }
         }
-        let type_expr = read_leb_u32(nld1_bytes, &mut cur)?;
-        if kind == 2 && is_prop_identity_tautology(&exprs, type_expr) {
-            return Some("vacuous `∀ P : Prop, P → P` tautology theorem in NLD1 delta");
+        let Some(type_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
+            return Some(E_MALFORMED);
+        };
+        match kind {
+            0 => {
+                // DECL_TAG_AXIOM
+            }
+            1 => {
+                // DECL_TAG_DEF: value_expr + hint tag (0=Opaque, 1=Abbrev, 2=Regular(height))
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
+                let Some(hint) = read_u8_at(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                match hint {
+                    0 | 1 => {}
+                    2 => {
+                        if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                            return Some(E_MALFORMED);
+                        }
+                    }
+                    _ => return Some(E_MALFORMED),
+                }
+            }
+            2 => {
+                // DECL_TAG_THM: value_expr + structural tautology check
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
+                if is_prop_identity_tautology(&exprs, type_expr) {
+                    return Some("vacuous `∀ P : Prop, P → P` tautology theorem in NLD1 delta");
+                }
+            }
+            3 => {
+                // DECL_TAG_OPAQUE: value_expr
+                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
+            }
+            4 => {
+                // DECL_TAG_QUOT: quot_kind u8 (0..=3)
+                let Some(qk) = read_u8_at(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                if qk > 3 {
+                    return Some(E_MALFORMED);
+                }
+            }
+            5 => {
+                // DECL_TAG_IND
+                if read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
+                let Some(all_len) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+                    return Some(E_MALFORMED);
+                };
+                for _ in 0..all_len {
+                    if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                        return Some(E_MALFORMED);
+                    }
+                }
+                let Some(ctors_len) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+                    return Some(E_MALFORMED);
+                };
+                for _ in 0..ctors_len {
+                    if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                        return Some(E_MALFORMED);
+                    }
+                }
+                let Some(ind_flags) = read_u8_at(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                if (ind_flags & !0x03) != 0 {
+                    return Some(E_MALFORMED);
+                }
+                if read_leb_u64(nld1_bytes, &mut cur).is_none() {
+                    return Some(E_MALFORMED);
+                }
+            }
+            6 => {
+                // DECL_TAG_CTOR
+                if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
+            }
+            7 => {
+                // DECL_TAG_REC
+                let Some(all_len) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+                    return Some(E_MALFORMED);
+                };
+                for _ in 0..all_len {
+                    if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                        return Some(E_MALFORMED);
+                    }
+                }
+                if read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                {
+                    return Some(E_MALFORMED);
+                }
+                let Some(k_byte) = read_u8_at(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                if k_byte > 1 {
+                    return Some(E_MALFORMED);
+                }
+                let Some(rules_len) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
+                    return Some(E_MALFORMED);
+                };
+                for _ in 0..rules_len {
+                    if read_leb_u32(nld1_bytes, &mut cur).is_none()
+                        || read_leb_u64(nld1_bytes, &mut cur).is_none()
+                        || read_leb_u32(nld1_bytes, &mut cur).is_none()
+                    {
+                        return Some(E_MALFORMED);
+                    }
+                }
+            }
+            _ => return Some(E_MALFORMED),
         }
+    }
+    if cur != nld1_bytes.len() {
+        return Some(E_MALFORMED);
     }
     None
 }
@@ -2193,13 +2407,37 @@ mod tests {
     }
 
     fn minimal_valid_nld1(seed: u8) -> Vec<u8> {
-        let mut wire = vec![0u8; NLD1_HEADER_BYTES + 4];
+        // Structurally valid 1-decl non-tautology NLD1 delta (`theorem SampleThm : SampleProp := SampleProof`).
+        let mut payload = Vec::new();
+        for s in ["SampleThm", "SampleProp", "SampleProof"] {
+            payload.push(s.len() as u8);
+            payload.extend_from_slice(s.as_bytes());
+        }
+        // 3 names (1-based): 1=SampleThm, 2=SampleProp, 3=SampleProof
+        for str_idx in 0u8..3u8 {
+            payload.push(1); // NAME_TAG_STR
+            payload.push(0); // parent=0
+            payload.push(str_idx);
+        }
+        // 0 levels
+        // 2 exprs: 0=Const(2, []), 1=Const(3, [])
+        payload.extend_from_slice(&[2, 2, 0]);
+        payload.extend_from_slice(&[2, 3, 0]);
+        // 1 decl: Thm(name=1, lps=[], type_expr=0, value_expr=1)
+        payload.extend_from_slice(&[2, 1, 0, 0, 1]);
+
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES];
         wire[0..4].copy_from_slice(b"NLD1");
         wire[4..6].copy_from_slice(&1u16.to_le_bytes());
         wire[8..40].copy_from_slice(&[seed; 32]);
-        wire[40..44].copy_from_slice(&1u32.to_le_bytes());
-        wire[44..48].copy_from_slice(&1u32.to_le_bytes());
-        wire[96..100].copy_from_slice(&[seed, 0x02, 0x03, 0x04]);
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes()); // base_decl_count
+        wire[44..48].copy_from_slice(&1u32.to_le_bytes()); // delta_decl_count
+        wire[48..52].copy_from_slice(&3u32.to_le_bytes()); // string_table_len
+        wire[52..56].copy_from_slice(&3u32.to_le_bytes()); // name_table_len
+        wire[56..60].copy_from_slice(&0u32.to_le_bytes()); // level_table_len
+        wire[60..64].copy_from_slice(&2u32.to_le_bytes()); // expr_table_len
+        wire.extend_from_slice(&payload);
+
         let mut h = blake3::Hasher::new();
         h.update(b"noble-lean-delta-export/v1\0");
         h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
@@ -2670,6 +2908,65 @@ mod tests {
         wire
     }
 
+    /// Builds a valid 2-decl NLD1 delta (`def HelperBase : ∀ P : Prop, P → P := λ P h => h`
+    /// followed by `theorem RenamedFake : ∀ P : Prop, P → P := HelperBase`) using fresh names
+    /// outside `BANNED_TAUTOLOGY_BASE_NAMES` to verify multi-decl tautology scanning!
+    fn build_two_decl_tautology_nld1_wire(helper_name: &str, thm_name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        // 4 strings: helper_name, "P", "h", thm_name
+        for s in [helper_name, "P", "h", thm_name] {
+            payload.push(s.len() as u8);
+            payload.extend_from_slice(s.as_bytes());
+        }
+        // 4 names (1-based): 1=helper_name, 2="P", 3="h", 4=thm_name
+        for str_idx in 0u8..4u8 {
+            payload.push(1); // NAME_TAG_STR
+            payload.push(0); // parent=0
+            payload.push(str_idx);
+        }
+        // 0 levels
+        // 8 exprs:
+        //   0: Sort(0)
+        //   1: BVar(0)
+        //   2: BVar(1)
+        //   3: ForallE(name=3, bi=0, ty=1, body=2)
+        //   4: ForallE(name=2, bi=0, ty=0, body=3)   <-- ∀ P : Prop, P → P
+        //   5: Lam(name=3, bi=0, ty=1, body=1)       <-- λ h : P => h
+        //   6: Lam(name=2, bi=0, ty=0, body=5)       <-- λ P : Prop, λ h : P => h
+        //   7: Const(name=1, us=[])                  <-- HelperBase
+        payload.extend_from_slice(&[1, 0]); // Sort(0)
+        payload.extend_from_slice(&[0, 0]); // BVar(0)
+        payload.extend_from_slice(&[0, 1]); // BVar(1)
+        payload.extend_from_slice(&[5, 3, 0, 1, 2]); // ForallE(h : P -> P)
+        payload.extend_from_slice(&[5, 2, 0, 0, 3]); // ForallE(P : Prop, P -> P)
+        payload.extend_from_slice(&[4, 3, 0, 1, 1]); // Lam(h : P => h)
+        payload.extend_from_slice(&[4, 2, 0, 0, 5]); // Lam(P : Prop, h => h)
+        payload.extend_from_slice(&[2, 1, 0]); // Const(helper_name, [])
+                                               // Decl 0: Def(name=1, lps=[], type_expr=4, value_expr=6, hint=Regular(1))
+        payload.extend_from_slice(&[1, 1, 0, 4, 6, 2, 1]);
+        // Decl 1: Thm(name=4, lps=[], type_expr=4, value_expr=7)
+        payload.extend_from_slice(&[2, 4, 0, 4, 7]);
+
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES];
+        wire[0..4].copy_from_slice(b"NLD1");
+        wire[4..6].copy_from_slice(&1u16.to_le_bytes());
+        wire[8..40].copy_from_slice(&[0x66; 32]);
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes()); // base_decl_count
+        wire[44..48].copy_from_slice(&2u32.to_le_bytes()); // delta_decl_count = 2
+        wire[48..52].copy_from_slice(&4u32.to_le_bytes()); // string_table_len
+        wire[52..56].copy_from_slice(&4u32.to_le_bytes()); // name_table_len
+        wire[56..60].copy_from_slice(&0u32.to_le_bytes()); // level_table_len
+        wire[60..64].copy_from_slice(&8u32.to_le_bytes()); // expr_table_len
+        wire.extend_from_slice(&payload);
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-lean-delta-export/v1\0");
+        h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&wire[NLD1_HEADER_BYTES..]);
+        wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        wire
+    }
+
     #[test]
     fn honest_provenance_tiers_and_anti_tautology_guard() {
         for sym in [
@@ -2693,18 +2990,24 @@ mod tests {
             "mantle_seal_verify",
             "onix_mesh_drop_transition",
             "rising_tide_promotion_gate",
+            "rfc8439_aead_exec",
+            "blake3_streaming_tree_exec",
+            "mldsa87_acvp_codec_exec",
+            "mlkem1024_acvp_codec_exec",
         ] {
             let spec = find_fleet_kernel_by_symbol(sym).expect("catalog entry");
             assert_eq!(
                 spec.provenance_tier,
                 ProofProvenanceTier::ModelOnlyUnlinked,
-                "fleet model kernel `{sym}` must be tagged ProofProvenanceTier::ModelOnlyUnlinked"
+                "model-only kernel `{sym}` must be tagged ProofProvenanceTier::ModelOnlyUnlinked"
             );
         }
 
-        // Banned placeholder names AND renamed structural `∀ P : Prop, P → P` tautologies rejected!
+        // Banned placeholder names (including NobleFleetMantleBase) AND renamed structural
+        // `∀ P : Prop, P → P` tautologies rejected!
         for (base_name, thm_name) in [
             ("NobleBaseId", "FakeVerified"),
+            ("NobleFleetMantleBase", "FakeMantle"),
             (
                 "RisingTideGateStructuralBase",
                 "promotion_gate_admitted_sound",
@@ -2726,17 +3029,100 @@ mod tests {
             assert_eq!(err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
         }
 
-        // Unproved catalog kernel cannot be promoted to MachineByteCodeBound even with non-tautology bytes.
-        let non_taut = minimal_valid_nld1(0x77);
-        let promote_err = assert_non_tautology_for_tier(
-            "os_bao_stream_exec",
-            &non_taut,
-            ProofProvenanceTier::MachineByteCodeBound,
-        )
-        .expect_err("unproved kernel cannot be tagged MachineByteCodeBound");
+        // Multi-decl bypass regression (`delta_decl_count == 2`: `def HelperBase` + `theorem RenamedFake`):
+        // MUST be rejected by BOTH `detect_tautology_nld1_reason` AND `FleetAdmissionPolicy::production`!
+        let two_decl_taut = build_two_decl_tautology_nld1_wire("MyFreshHelper", "RenamedFake");
+        assert!(
+            detect_tautology_nld1_reason(&two_decl_taut).is_some(),
+            "2-decl NLD1 delta with renamed ∀ P : Prop, P → P theorem MUST be detected"
+        );
+        let x86_code = [0x90u8, 0x90, 0x90, 0xC3];
+        let a64_code = [0xC0u8, 0x03, 0x5F, 0xD6];
+        let x86_elf = minimal_elf64(ELF_MACHINE_X86_64, &x86_code);
+        let a64_elf = minimal_elf64(ELF_MACHINE_AARCH64, &a64_code);
+        let nfat = build_fat_nfat_payload(&[
+            (IsaProfile::X86_64Avx2, &x86_elf),
+            (IsaProfile::Aarch64Neon, &a64_elf),
+        ])
+        .expect("build nfat");
+        let mut exec_text = Vec::new();
+        exec_text.extend_from_slice(&x86_code);
+        exec_text.extend_from_slice(&a64_code);
+        let syms = [
+            PackV3SymbolInput {
+                name: "rfc8439_ct_verify_exec",
+                exec_offset: 0,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: [0xBB; 32],
+                target_root: "RenamedFake",
+                nld1_bytes: &two_decl_taut,
+            },
+            PackV3SymbolInput {
+                name: "rfc8439_ct_verify_exec",
+                exec_offset: 4,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::Aarch64Neon,
+                spec_id: [0xBB; 32],
+                target_root: "RenamedFake",
+                nld1_bytes: &two_decl_taut,
+            },
+        ];
+        let (two_decl_npkg, _) = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: true,
+            elf_kind: ElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: compute_fleet_bundle_contract_id(FleetBundleId::CryptoPqcTcb),
+            abi_id: compute_fleet_bundle_abi_id(FleetBundleId::CryptoPqcTcb),
+            metadata_bytes: b"{\"bundle\":\"fleet-crypto-tcb\"}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: &nfat,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("pack 2-decl tautology negative control container");
+        let prod_pk = [0x42u8; 56];
+        let prod_policy = FleetAdmissionPolicy::production(FleetBundleId::CryptoPqcTcb);
+        let two_decl_err =
+            validate_fleet_bundle_admission(&two_decl_npkg, Some(&prod_pk), &prod_policy)
+                .expect_err("FleetAdmissionPolicy::production MUST reject 2-decl tautology NLD1");
         assert_eq!(
-            promote_err.kind,
+            two_decl_err.kind,
             FleetAdmissionErrorKind::TautologyProofForbidden
         );
+        assert_eq!(two_decl_err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
+
+        // Fail-closed malformed/truncated NLD1 regression: truncated delta MUST NOT pass as None!
+        let truncated = &two_decl_taut[..two_decl_taut.len() - 3];
+        assert!(
+            detect_tautology_nld1_reason(truncated).is_some(),
+            "truncated/malformed NLD1 delta MUST fail closed"
+        );
+
+        // Unproved & ModelOnlyUnlinked catalog kernels cannot be promoted to MachineByteCodeBound.
+        let non_taut = minimal_valid_nld1(0x77);
+        assert!(
+            detect_tautology_nld1_reason(&non_taut).is_none(),
+            "well-formed non-tautology NLD1 must pass detect_tautology_nld1_reason"
+        );
+        for sym in [
+            "os_bao_stream_exec",
+            "rfc8439_aead_exec",
+            "mlkem1024_acvp_codec_exec",
+        ] {
+            let promote_err = assert_non_tautology_for_tier(
+                sym,
+                &non_taut,
+                ProofProvenanceTier::MachineByteCodeBound,
+            )
+            .expect_err("non-byte-bound kernel cannot be tagged MachineByteCodeBound");
+            assert_eq!(
+                promote_err.kind,
+                FleetAdmissionErrorKind::TautologyProofForbidden
+            );
+        }
     }
 }

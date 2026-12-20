@@ -28,7 +28,7 @@ independence across 9 real ARMv8-A AArch64 machine-word kernels (176 32-bit mach
    - `a64_mldsa87_ntt_butterfly_modq` (18 words = 72 B): exact FIPS 204 `q = 8380417` branchless
      modular butterfly `(w + q - t) mod q` & `(w + t) mod q` for ALL `w, t < 8380417`.
    - `a64_mldsa87_verify_gate` (46 words = 184 B): exact FIPS 204 Category 5 constant-time norm/hint/64B-c_tilde
-     verify gate (`zNorm < 524168 ∧ hintWeight ≤ 75 ∧ mem[x0..+32) = mem[x1..+32) → 0 | -55`).
+     verify gate (`zNorm < 524168 ∧ hintWeight ≤ 75 ∧ mem[x0..+64) = mem[x1..+64) → 0 | -55`).
 4. **AArch64 Relocatable UTF-8 / HTTP/1.1 / DNS Parsers**:
    - `a64_utf8_reloc_8b` (10 words = 40 B): relocatable SWAR 8-byte ASCII validator on arbitrary `[x0..+8)`.
    - `a64_http_reloc_method_gate` (32 words = 128 B): relocatable RFC 9112 method gate on arbitrary `[x0..+8)`.
