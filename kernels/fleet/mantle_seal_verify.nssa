@@ -1,0 +1,350 @@
+// Pure Noble SSA Mantle Generation Seal, `/dev/null` Mask Rule & Double-Build Store Admission Kernel
+// (`mantle_seal_verify`) — Fleet Security TCB `.npkg` v3.
+//
+// Single canonical source language: Noble SSA (`.nssa`) — zero Clang/LLVM, zero runtime GC.
+// Compiles cleanly to both `x86_64` (`noble-lower` `store_world_regalloc`) and `aarch64`
+// (`noble-lower` `aarch64_lower`) with deterministic StoreWorld semantics (`eval_store_world_ssa`).
+//
+// ABI (StoreWorld 4-arg, System V AMD64 & AAPCS64):
+//   arg 0 (%req)     : buf.u8 (512 B, strictly read-only — `@pre readable_const 0 512`)
+//   arg 1 (%audit)   : buf.u8 (32 B, writable structured audit record — `@pre writable_const 1 32`)
+//   arg 2 (%req_len) : i64 (must equal 512, fail-closed -1 = E_BAD_LEN otherwise)
+//   arg 3 (%flags)   : i64 (bit 0 = ZERO_NIX_REQUIRED, bit 1 = DOUBLE_BUILD_REQUIRED)
+//   ret              : i64 (0 = ADMIT, negative = REJECT)
+//
+// Request buffer layout (`%req`, 512 bytes):
+//   [0..8)     u64 builder_a_id            (must be non-zero, else -2 = E_SINGLE_BUILDER)
+//   [8..16)    u64 builder_b_id            (when DOUBLE_BUILD_REQUIRED: non-zero AND != builder_a_id, else -2)
+//   [16..48)   [u8; 32] nar_blake3_a       (4x u64 LE words)
+//   [48..80)   [u8; 32] nar_blake3_b       (when DOUBLE_BUILD_REQUIRED: CT XOR eq nar_blake3_a, else -3)
+//   [80..88)   u64 uki_pcr_verified        (1 = verified, else -4 = E_UKI_ATTEST_MISSING)
+//   [88..96)   u64 closure_has_nix_binary  (when ZERO_NIX_REQUIRED and != 0 -> -5 = E_ZERO_NIX_VIOLATION)
+//   [96..104)  u64 symlink_target_len      (0..=384; 0 = no symlink check; > 384 -> -6 = E_BAD_SYMLINK_LEN)
+//   [104..112) u64 sig_verified            (1 = builder attestation signatures verified, else -7 = E_UNSIGNED_ARTIFACT)
+//   [112..128) [u64; 2] reserved_zero      (must both be 0, else -8 = E_NONZERO_RESERVED)
+//   [128..128+symlink_target_len) symlink target path bytes:
+//     - Rejects any NUL (0x00) or control char (< 0x20) -> -9 = E_FORBIDDEN_PATH_BYTE
+//     - Rejects any `..` traversal (consecutive 0x2E bytes) -> -10 = E_PATH_TRAVERSAL
+//     - Allows exact `/dev/null` (len == 9, symlink_class = 1)
+//     - Allows `/nix/store/<non-empty>` (len >= 12, prefix `/nix/store/`, symlink_class = 2)
+//     - Any other path fails closed -> -11 = E_SYMLINK_ESCAPE
+//
+// Audit record layout (`%audit`, 32 bytes):
+//   [0..8)   i64 decision_code
+//   [8..16)  u64 diff_acc_or_offset
+//   [16..24) u64 symlink_class (0 = none, 1 = dev_null_mask, 2 = nix_store)
+//   [24..32) u64 flags_checked (flags & 0x3)
+@pre readable_const 0 512
+@pre writable_const 1 32
+fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c8 = const 8
+  %c9 = const 9
+  %c12 = const 12
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c46 = const 46
+  %c47 = const 47
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c100 = const 100
+  %c101 = const 101
+  %c104 = const 104
+  %c105 = const 105
+  %c108 = const 108
+  %c110 = const 110
+  %c111 = const 111
+  %c112 = const 112
+  %c114 = const 114
+  %c115 = const 115
+  %c116 = const 116
+  %c117 = const 117
+  %c118 = const 118
+  %c120 = const 120
+  %c128 = const 128
+  %c129 = const 129
+  %c130 = const 130
+  %c131 = const 131
+  %c132 = const 132
+  %c133 = const 133
+  %c134 = const 134
+  %c135 = const 135
+  %c136 = const 136
+  %c137 = const 137
+  %c138 = const 138
+  %c384 = const 384
+  %c511 = const 511
+  %c512 = const 512
+
+  %zero_nix_req = i64.and %flags, %c1
+  %dbl_raw = i64.and %flags, %c2
+  %dbl_req = i64.ne %dbl_raw, %c0
+  %flags_checked = i64.and %flags, %c3
+
+  let mut %decision = -1
+  let mut %diff_out = 0
+  let mut %sym_class = 0
+
+  // Step 1: Exact 512-byte request length check
+  %len_ok = i64.eq %req_len, %c512
+  if %len_ok {
+    // Load fixed 128-byte header fields
+    %builder_a = buf.load.u64 %req, %c0
+    %builder_b = buf.load.u64 %req, %c8
+
+    %a0 = buf.load.u64 %req, %c16
+    %a1 = buf.load.u64 %req, %c24
+    %a2 = buf.load.u64 %req, %c32
+    %a3 = buf.load.u64 %req, %c40
+
+    %b0 = buf.load.u64 %req, %c48
+    %b1 = buf.load.u64 %req, %c56
+    %b2 = buf.load.u64 %req, %c64
+    %b3 = buf.load.u64 %req, %c72
+
+    %uki_pcr = buf.load.u64 %req, %c80
+    %has_nix = buf.load.u64 %req, %c88
+    %sym_len = buf.load.u64 %req, %c96
+    %sig_ok_raw = buf.load.u64 %req, %c104
+    %res0 = buf.load.u64 %req, %c112
+    %res1 = buf.load.u64 %req, %c120
+
+    // Constant-time XOR accumulation across all 4 u64 words of nar_blake3_a vs nar_blake3_b
+    %x0 = i64.xor %a0, %b0
+    %x1 = i64.xor %a1, %b1
+    %x2 = i64.xor %a2, %b2
+    %x3 = i64.xor %a3, %b3
+    %d01 = i64.or %x0, %x1
+    %d23 = i64.or %x2, %x3
+    %diff_acc = i64.or %d01, %d23
+
+    // Step 2: Builder identity check (-2 = E_SINGLE_BUILDER)
+    %a_nz = i64.ne %builder_a, %c0
+    %b_nz = i64.ne %builder_b, %c0
+    %ab_diff = i64.ne %builder_a, %builder_b
+    %dbl_builders_ok = i64.and %b_nz, %ab_diff
+    %no_dbl = i64.eq %dbl_req, %c0
+    %b_ok = i64.or %no_dbl, %dbl_builders_ok
+    %builders_ok = i64.and %a_nz, %b_ok
+
+    if %builders_ok {
+      // Step 3: Double-build digest match (-3 = E_DOUBLE_BUILD_MISMATCH)
+      %digest_eq = i64.eq %diff_acc, %c0
+      %digest_ok = i64.or %no_dbl, %digest_eq
+
+      if %digest_ok {
+        // Step 4: UKI PCR attestation check (-4 = E_UKI_ATTEST_MISSING)
+        %uki_ok = i64.eq %uki_pcr, %c1
+        if %uki_ok {
+          // Step 5: Zero-Nix closure invariant (-5 = E_ZERO_NIX_VIOLATION)
+          %no_zero_nix = i64.eq %zero_nix_req, %c0
+          %nix_absent = i64.eq %has_nix, %c0
+          %zero_nix_ok = i64.or %no_zero_nix, %nix_absent
+
+          if %zero_nix_ok {
+            // Step 6: Symlink target length bound (-6 = E_BAD_SYMLINK_LEN)
+            %sym_len_ok = i64.ule %sym_len, %c384
+            if %sym_len_ok {
+              // Step 7: Builder attestation signature verification (-7 = E_UNSIGNED_ARTIFACT)
+              %sig_ok = i64.eq %sig_ok_raw, %c1
+              if %sig_ok {
+                // Step 8: Reserved-zero fields (-8 = E_NONZERO_RESERVED)
+                %res_or = i64.or %res0, %res1
+                %res_ok = i64.eq %res_or, %c0
+                if %res_ok {
+                  // Step 9: Symlink target policy check (if symlink_target_len > 0)
+                  %has_sym = i64.ne %sym_len, %c0
+                  if %has_sym {
+                    let mut %scan_err = 0
+                    let mut %err_off = 0
+                    let mut %prev = 0
+
+                    for %i in 0..%sym_len {
+                      %still_ok = i64.eq %scan_err, %c0
+                      if %still_ok {
+                        %pos_raw = i64.add %c128, %i
+                        %pos = i64.and %pos_raw, %c511
+                        %ch = buf.load.u8 %req, %pos
+
+                        // Reject NUL (0x00) and any ASCII control char (< 0x20)
+                        %is_ctrl = i64.ult %ch, %c32
+                        if %is_ctrl {
+                          %scan_err = const -9
+                          %err_off = copy %i
+                        } else {
+                          // Reject `..` path traversal (consecutive 0x2E bytes)
+                          %prev_dot = i64.eq %prev, %c46
+                          %ch_dot = i64.eq %ch, %c46
+                          %is_trav = i64.and %prev_dot, %ch_dot
+                          if %is_trav {
+                            %scan_err = const -10
+                            %im1 = i64.sub %i, %c1
+                            %err_off = copy %im1
+                          } else {
+                          }
+                        }
+                        %prev = copy %ch
+                      } else {
+                      }
+                    }
+
+                    %scan_clean = i64.eq %scan_err, %c0
+                    if %scan_clean {
+                      // Allowlist rule 1: exact `/dev/null` (len == 9)
+                      %is_len9 = i64.eq %sym_len, %c9
+                      if %is_len9 {
+                        %p0 = buf.load.u8 %req, %c128
+                        %p1 = buf.load.u8 %req, %c129
+                        %p2 = buf.load.u8 %req, %c130
+                        %p3 = buf.load.u8 %req, %c131
+                        %p4 = buf.load.u8 %req, %c132
+                        %p5 = buf.load.u8 %req, %c133
+                        %p6 = buf.load.u8 %req, %c134
+                        %p7 = buf.load.u8 %req, %c135
+                        %p8 = buf.load.u8 %req, %c136
+
+                        // "/dev/null" = [47, 100, 101, 118, 47, 110, 117, 108, 108]
+                        %dn0 = i64.xor %p0, %c47
+                        %dn1 = i64.xor %p1, %c100
+                        %dn2 = i64.xor %p2, %c101
+                        %dn3 = i64.xor %p3, %c118
+                        %dn4 = i64.xor %p4, %c47
+                        %dn5 = i64.xor %p5, %c110
+                        %dn6 = i64.xor %p6, %c117
+                        %dn7 = i64.xor %p7, %c108
+                        %dn8 = i64.xor %p8, %c108
+
+                        %dna = i64.or %dn0, %dn1
+                        %dnb = i64.or %dn2, %dn3
+                        %dnc = i64.or %dn4, %dn5
+                        %dnd = i64.or %dn6, %dn7
+                        %dne = i64.or %dna, %dnb
+                        %dnf = i64.or %dnc, %dnd
+                        %dng = i64.or %dne, %dnf
+                        %dn_diff = i64.or %dng, %dn8
+
+                        %is_dev_null = i64.eq %dn_diff, %c0
+                        if %is_dev_null {
+                          %decision = copy %c0
+                          %diff_out = copy %c0
+                          %sym_class = copy %c1
+                        } else {
+                          %decision = const -11
+                          %diff_out = copy %c0
+                          %sym_class = copy %c0
+                        }
+                      } else {
+                        // Allowlist rule 2: prefix `/nix/store/` with non-empty entry (len >= 12)
+                        %is_ge12 = i64.ule %c12, %sym_len
+                        if %is_ge12 {
+                          %n0 = buf.load.u8 %req, %c128
+                          %n1 = buf.load.u8 %req, %c129
+                          %n2 = buf.load.u8 %req, %c130
+                          %n3 = buf.load.u8 %req, %c131
+                          %n4 = buf.load.u8 %req, %c132
+                          %n5 = buf.load.u8 %req, %c133
+                          %n6 = buf.load.u8 %req, %c134
+                          %n7 = buf.load.u8 %req, %c135
+                          %n8 = buf.load.u8 %req, %c136
+                          %n9 = buf.load.u8 %req, %c137
+                          %n10 = buf.load.u8 %req, %c138
+
+                          // "/nix/store/" = [47, 110, 105, 120, 47, 115, 116, 111, 114, 101, 47]
+                          %ns0 = i64.xor %n0, %c47
+                          %ns1 = i64.xor %n1, %c110
+                          %ns2 = i64.xor %n2, %c105
+                          %ns3 = i64.xor %n3, %c120
+                          %ns4 = i64.xor %n4, %c47
+                          %ns5 = i64.xor %n5, %c115
+                          %ns6 = i64.xor %n6, %c116
+                          %ns7 = i64.xor %n7, %c111
+                          %ns8 = i64.xor %n8, %c114
+                          %ns9 = i64.xor %n9, %c101
+                          %ns10 = i64.xor %n10, %c47
+
+                          %nsa = i64.or %ns0, %ns1
+                          %nsb = i64.or %ns2, %ns3
+                          %nsc = i64.or %ns4, %ns5
+                          %nsd = i64.or %ns6, %ns7
+                          %nse = i64.or %ns8, %ns9
+                          %nsf = i64.or %nsa, %nsb
+                          %nsg = i64.or %nsc, %nsd
+                          %nsh = i64.or %nse, %ns10
+                          %nsi = i64.or %nsf, %nsg
+                          %ns_diff = i64.or %nsi, %nsh
+
+                          %is_nix_store = i64.eq %ns_diff, %c0
+                          if %is_nix_store {
+                            %decision = copy %c0
+                            %diff_out = copy %c0
+                            %sym_class = copy %c2
+                          } else {
+                            %decision = const -11
+                            %diff_out = copy %c0
+                            %sym_class = copy %c0
+                          }
+                        } else {
+                          %decision = const -11
+                          %diff_out = copy %c0
+                          %sym_class = copy %c0
+                        }
+                      }
+                    } else {
+                      %decision = copy %scan_err
+                      %diff_out = copy %err_off
+                      %sym_class = copy %c0
+                    }
+                  } else {
+                    %decision = copy %c0
+                    %diff_out = copy %c0
+                    %sym_class = copy %c0
+                  }
+                } else {
+                  %decision = const -8
+                  %diff_out = copy %res_or
+                }
+              } else {
+                %decision = const -7
+                %diff_out = copy %c0
+              }
+            } else {
+              %decision = const -6
+              %diff_out = copy %sym_len
+            }
+          } else {
+            %decision = const -5
+            %diff_out = copy %has_nix
+          }
+        } else {
+          %decision = const -4
+          %diff_out = copy %uki_pcr
+        }
+      } else {
+        %decision = const -3
+        %diff_out = copy %diff_acc
+      }
+    } else {
+      %decision = const -2
+      %diff_out = copy %c0
+    }
+  } else {
+    %decision = const -1
+    %diff_out = copy %req_len
+  }
+
+  buf.store.u64 %audit, %c0, %decision
+  buf.store.u64 %audit, %c8, %diff_out
+  buf.store.u64 %audit, %c16, %sym_class
+  buf.store.u64 %audit, %c24, %flags_checked
+  ret %decision
+}
