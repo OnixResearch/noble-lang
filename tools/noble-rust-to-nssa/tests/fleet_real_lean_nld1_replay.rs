@@ -685,7 +685,9 @@ fn delta_expr_to_ast(delta: &BinaryDeltaExport, expr_id: u32) -> OptionBNoStdExp
 
 fn ast_contains_const(ast: &OptionBNoStdExprAst, target: &str) -> bool {
     match ast {
-        OptionBNoStdExprAst::Const(name) => name == target,
+        OptionBNoStdExprAst::Const(name) | OptionBNoStdExprAst::ConstLevels(name, _) => {
+            name == target
+        }
         OptionBNoStdExprAst::App(f, a) => {
             ast_contains_const(f, target) || ast_contains_const(a, target)
         }

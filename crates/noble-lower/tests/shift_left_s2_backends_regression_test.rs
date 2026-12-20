@@ -172,8 +172,8 @@ fn critical1_rising_tide_6arg_parity_and_store_world_emit_fail_closed() {
         ([0x3, 0x3, 1, 0, 0, 1], -2),
         // Law 3 hardware override permits missing provenance when r8=0, rdx=0, r9=1 -> 0
         ([0x3, 0x0, 0, 0, 0, 1], 0),
-        // Non-1 hardware_override (r9 = 2) MUST NOT grant override -> -1
-        ([0x3, 0x0, 0, 0, 0, 2], -1),
+        // Non-boolean hardware_override (r9 = 2) fails closed with E_INVALID_FLAG (-6)
+        ([0x3, 0x0, 0, 0, 0, 2], -6),
         // Law 4 stale receipt -> -3
         ([0x3, 0x3, 0, 1, 0, 0], -3),
         // Law 5 empty required mask -> -5
@@ -182,8 +182,8 @@ fn critical1_rising_tide_6arg_parity_and_store_world_emit_fail_closed() {
         ([0x7, 0x3, 0, 0, 0, 0], -1),
         // Law 6 full coverage -> 0
         ([0x3, 0x7, 0, 0, 0, 0], 0),
-        // High-bit empty_non_claims -> -4
-        ([0x1, 0x1, 0, 0, 0x8000_0000_0000_0000, 1], -4),
+        // Non-boolean high-bit empty_non_claims fails closed with E_INVALID_FLAG (-6)
+        ([0x1, 0x1, 0, 0, 0x8000_0000_0000_0000, 1], -6),
     ];
 
     for (args, expected) in cases {
