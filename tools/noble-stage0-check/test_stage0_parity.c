@@ -2723,6 +2723,161 @@ static void test_stage0_cic_suite(void) {
     nb_finish(&b, base_hash, 1u, 5u, 8u, 8u, 2u, 28u);
     check_eq_int(s0_cic_verify_nld1(b.buf, b.len, 0, &g_test_arena.cic, 0),
                  S0_ERR_CIC_FORBIDDEN_AXIOM, "cic_neg_20_critical3_forged_iff_propext");
+
+    /* Neg 21 (BLOCKING-1): Zero-axiom False forgery via `String.ofByteArray`:
+     *   inductive False : Prop
+     *   inductive ByteArray : Type | mk : False -> ByteArray
+     *   def ByteArray.IsValidUTF8 (_ : ByteArray) : Prop := False
+     *   inductive String : Type | ofByteArray : (b : ByteArray) -> ByteArray.IsValidUTF8 b -> String
+     *   theorem forged_false : False := Proj(String, 1, "")
+     * MUST fail closed with S0_ERR_CIC_INVALID_IND! */
+    nb_init(&b);
+    nb_str(&b, "False");         /* 0 */
+    nb_str(&b, "ByteArray");     /* 1 */
+    nb_str(&b, "mk");            /* 2 */
+    nb_str(&b, "IsValidUTF8");   /* 3 */
+    nb_str(&b, "String");        /* 4 */
+    nb_str(&b, "ofByteArray");   /* 5 */
+    nb_str(&b, "forged_false");  /* 6 */
+    nb_str(&b, "b");             /* 7 */
+    nb_str(&b, "");              /* 8: empty StrLit */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 1: False */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); /* 2: ByteArray */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 2u); nb_var_u32(&b, 2u); /* 3: ByteArray.mk */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 2u); nb_var_u32(&b, 3u); /* 4: ByteArray.IsValidUTF8 */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 4u); /* 5: String */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 5u); nb_var_u32(&b, 5u); /* 6: String.ofByteArray */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 6u); /* 7: forged_false */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 7u); /* 8: b */
+    nb_u8(&b, S0_NLD1_LVL_SUCC); nb_var_u32(&b, 0u);                     /* lvl 1: 1 */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 0u);                    /* 0: Prop */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 1u);                    /* 1: Type 0 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 0u);                    /* 2: b0 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 3: False */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); /* 4: ByteArray */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 4u); nb_var_u32(&b, 0u); /* 5: ByteArray.IsValidUTF8 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 5u); nb_var_u32(&b, 0u); /* 6: String */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 4u); /* 7: False -> ByteArray */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 0u); /* 8: ByteArray -> Prop */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 3u);    /* 9: fun (_:ByteArray) => False */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 5u); nb_var_u32(&b, 2u); /* 10: ByteArray.IsValidUTF8 b0 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 10u); nb_var_u32(&b, 6u); /* 11: IsValidUTF8 b0 -> String */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 11u); /* 12: String.ofByteArray type */
+    nb_u8(&b, S0_NLD1_EXPR_STR_LIT); nb_var_u32(&b, 8u);                 /* 13: "" */
+    nb_u8(&b, S0_NLD1_EXPR_PROJ); nb_var_u32(&b, 5u); nb_var_u32(&b, 1u); nb_var_u32(&b, 13u); /* 14: Proj(String, 1, "") */
+    /* Decl 0: Ind False : Prop */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    /* Decl 1: Ind ByteArray : Type | ByteArray.mk */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 3u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    /* Decl 2: Ctor ByteArray.mk : False -> ByteArray */
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 3u); nb_var_u32(&b, 0u); nb_var_u32(&b, 7u);
+    nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    /* Decl 3: Def ByteArray.IsValidUTF8 : ByteArray -> Prop := fun _ => False */
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 4u); nb_var_u32(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 9u); nb_u8(&b, 1u);
+    /* Decl 4: Ind String : Type | String.ofByteArray */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 5u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 5u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    /* Decl 5: Ctor String.ofByteArray : (b : ByteArray) -> ByteArray.IsValidUTF8 b -> String */
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 6u); nb_var_u32(&b, 0u); nb_var_u32(&b, 12u);
+    nb_var_u32(&b, 5u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u);
+    /* Decl 6: Thm forged_false : False := Proj(String, 1, "") */
+    nb_u8(&b, S0_NLD1_DECL_THM); nb_var_u32(&b, 7u); nb_var_u32(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 14u);
+    nb_finish(&b, base_hash, 1u, 7u, 9u, 8u, 1u, 15u);
+    check_eq_int(s0_cic_verify_nld1(b.buf, b.len, 0, &g_test_arena.cic, 0),
+                 S0_ERR_CIC_INVALID_IND, "cic_neg_21_critical3_forged_string_of_byte_array_false");
+
+    /* Neg 22 (BLOCKING-2): Forged `def Quot` + `def Quot.mk` + `axiom Quot.sound`:
+     *   def Quot.{u} (α : Sort u) (_ : α -> α -> Prop) : Sort u := α
+     *   def Quot.mk.{u} (α : Sort u) (_ : α -> α -> Prop) (a : α) : Quot.{u} α r := a
+     *   axiom Quot.sound.{u} : ...
+     * MUST fail closed with S0_ERR_CIC_FORBIDDEN_AXIOM! */
+    nb_init(&b);
+    nb_str(&b, "Eq");    /* 0 */
+    nb_str(&b, "refl");  /* 1 */
+    nb_str(&b, "Quot");  /* 2 */
+    nb_str(&b, "mk");    /* 3 */
+    nb_str(&b, "sound"); /* 4 */
+    nb_str(&b, "u");     /* 5 */
+    nb_str(&b, "a");     /* 6 */
+    nb_str(&b, "b");     /* 7 */
+    nb_str(&b, "r");     /* 8 */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 1: Eq */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 2: Eq.refl */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u); /* 3: Quot */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 3u); nb_var_u32(&b, 3u); /* 4: Quot.mk */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 3u); nb_var_u32(&b, 4u); /* 5: Quot.sound */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 5u); /* 6: u */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 6u); /* 7: a */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 7u); /* 8: b */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 8u); /* 9: r */
+    nb_u8(&b, S0_NLD1_LVL_PARAM); nb_var_u32(&b, 6u);                    /* lvl 1: u */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 0u);                    /* 0: Prop */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 1u);                    /* 1: Sort u */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 0u);                    /* 2: b0 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 1u);                    /* 3: b1 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 2u);                    /* 4: b2 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 3u);                    /* 5: b3 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 4u);                    /* 6: b4 */
+    /* Canonical Eq + Eq.refl */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 0u); /* 7: α -> Prop (under α, a) */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 7u); /* 8: α -> α -> Prop (under α) */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 8u); /* 9: Eq type */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 10: Eq.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 10u); nb_var_u32(&b, 3u); /* 11: Eq.{u} α */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 11u); nb_var_u32(&b, 2u); /* 12: Eq.{u} α a */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 12u); nb_var_u32(&b, 2u); /* 13: Eq.{u} α a a */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 13u); /* 14 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 14u); /* 15: Eq.refl type */
+    /* Def Quot.{u} : ∀ (α : Sort u), (α -> α -> Prop) -> Sort u := fun α _ => α */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 1u); /* 16: (α->α->Prop) -> Sort u */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 16u); /* 17: Quot type */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 3u);    /* 18: fun (_ : α->α->Prop) => α */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 18u);   /* 19: Quot val */
+    /* Def Quot.mk.{u} : ∀ (α : Sort u) (r : α->α->Prop), α -> Quot.{u} α r := fun α r a => a */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 20: Quot.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 20u); nb_var_u32(&b, 4u); /* 21: Quot.{u} b2 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 21u); nb_var_u32(&b, 3u); /* 22: Quot.{u} b2 b1 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 22u); /* 23: α -> Quot α r */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 23u); /* 24 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 24u); /* 25: Quot.mk type */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 2u);    /* 26: fun (a:α) => a */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 26u);   /* 27 */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 27u);   /* 28: Quot.mk val */
+    /* Axiom Quot.sound.{u} : ∀ α r a b, r a b -> Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b) */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 4u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 29: Quot.mk.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 4u); nb_var_u32(&b, 3u);  /* 30: r a (under α,r,a,b: r=b2,a=b1,b=b0) */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 30u); nb_var_u32(&b, 2u); /* 31: r a b */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 20u); nb_var_u32(&b, 6u); /* 32: Quot.{u} b4 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 32u); nb_var_u32(&b, 5u); /* 33: Quot.{u} b4 b3 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 29u); nb_var_u32(&b, 6u); /* 34: Quot.mk b4 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 34u); nb_var_u32(&b, 5u); /* 35: Quot.mk b4 b3 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 35u); nb_var_u32(&b, 4u); /* 36: Quot.mk b4 b3 b2 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 35u); nb_var_u32(&b, 3u); /* 37: Quot.mk b4 b3 b1 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 10u); nb_var_u32(&b, 33u); /* 38: Eq (Quot α r) */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 38u); nb_var_u32(&b, 36u); /* 39: Eq (Quot α r) (Quot.mk a) */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 39u); nb_var_u32(&b, 37u); /* 40: Eq (Quot α r) (Quot.mk a) (Quot.mk b) */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 31u); nb_var_u32(&b, 40u); /* 41 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 41u);  /* 42 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 42u);  /* 43 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 9u); nb_u8(&b, 0u); nb_var_u32(&b, 8u); nb_var_u32(&b, 43u);  /* 44 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 7u); nb_u8(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 44u);  /* 45: Quot.sound type */
+    /* Decls: canonical Eq + Eq.refl + forged Def Quot + forged Def Quot.mk + Axiom Quot.sound */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_var_u32(&b, 9u);
+    nb_var_u32(&b, 2u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 2u); nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_var_u32(&b, 15u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_var_u32(&b, 17u); nb_var_u32(&b, 19u); nb_u8(&b, 1u);
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 4u); nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_var_u32(&b, 25u); nb_var_u32(&b, 28u); nb_u8(&b, 1u);
+    nb_u8(&b, S0_NLD1_DECL_AXIOM); nb_var_u32(&b, 5u); nb_var_u32(&b, 1u); nb_var_u32(&b, 6u); nb_var_u32(&b, 45u);
+    nb_finish(&b, base_hash, 1u, 5u, 9u, 9u, 1u, 46u);
+    check_eq_int(s0_cic_verify_nld1(b.buf, b.len, 0, &g_test_arena.cic, 0),
+                 S0_ERR_CIC_FORBIDDEN_AXIOM, "cic_neg_22_critical3_forged_def_quot_sound_false");
 }
 
 int main(int argc, char **argv) {

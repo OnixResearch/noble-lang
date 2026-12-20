@@ -318,11 +318,17 @@ typedef struct s0_cic_ctx_s {
     s0_u32           nm_list;
     s0_u32           nm_list_nil;
     s0_u32           nm_list_cons;
+    s0_u32           nm_list_utf8_encode;
+    s0_u32           nm_array;
+    s0_u32           nm_array_mk;
+    s0_u32           nm_uint8;
+    s0_u32           nm_uint8_of_bitvec;
     s0_u32           nm_char;
     s0_u32           nm_char_mk;
     s0_u32           nm_byte_array;
     s0_u32           nm_byte_array_mk;
     s0_u32           nm_byte_array_is_valid_utf8;
+    s0_u32           nm_byte_array_is_valid_utf8_intro;
     s0_u32           nm_eq;
     s0_u32           nm_eq_refl;
     s0_u32           nm_iff;

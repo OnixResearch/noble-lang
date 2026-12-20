@@ -1690,20 +1690,20 @@ fn verify_v3_elf64_pt_dynamic(
         ));
     }
 
+    // Closed allowlist of strictly inert symbol/hash metadata dynamic tags.
+    // Every loader-actionable, DSO-loading, relocation, init/fini, or versioning tag
+    // (including DT_NEEDED, DT_AUDIT, DT_DEPAUDIT, DT_AUXILIARY, DT_FILTER, DT_RPATH,
+    // DT_RUNPATH, DT_FLAGS, DT_FLAGS_1, DT_VERNEED, DT_INIT*, DT_FINI*, DT_PREINIT*,
+    // DT_REL*, DT_RELA*, DT_RELR*, DT_JMPREL, DT_PLTGOT, DT_TEXTREL, etc.) is rejected.
     const DT_NULL: i64 = 0;
-    const DT_NEEDED: i64 = 1;
-    const DT_RELA: i64 = 7;
-    const DT_INIT: i64 = 12;
-    const DT_FINI: i64 = 13;
-    const DT_REL: i64 = 17;
-    const DT_TEXTREL: i64 = 22;
-    const DT_JMPREL: i64 = 23;
-    const DT_INIT_ARRAY: i64 = 25;
-    const DT_FINI_ARRAY: i64 = 26;
-    const DT_FLAGS: i64 = 30;
-    const DT_PREINIT_ARRAY: i64 = 32;
-    const DT_RELR: i64 = 36;
-    const DF_TEXTREL: u64 = 0x4;
+    const DT_HASH: i64 = 4;
+    const DT_STRTAB: i64 = 5;
+    const DT_SYMTAB: i64 = 6;
+    const DT_STRSZ: i64 = 10;
+    const DT_SYMENT: i64 = 11;
+    const DT_SONAME: i64 = 14;
+    const DT_GNU_HASH: i64 = 0x6fff_fef5;
+    const ELF64_SYM_SIZE: u64 = 24;
 
     let mut saw_null = false;
     let mut off = 0usize;
@@ -1725,24 +1725,17 @@ fn verify_v3_elf64_pt_dynamic(
             saw_null = true;
             break;
         }
-        let forbidden = matches!(
-            d_tag,
-            DT_NEEDED
-                | DT_RELA
-                | DT_INIT
-                | DT_FINI
-                | DT_REL
-                | DT_TEXTREL
-                | DT_JMPREL
-                | DT_INIT_ARRAY
-                | DT_FINI_ARRAY
-                | DT_PREINIT_ARRAY
-                | DT_RELR
-        ) || (d_tag == DT_FLAGS && (val_u64 & DF_TEXTREL) != 0);
-        if forbidden {
+        let allowed = match d_tag {
+            DT_HASH | DT_STRTAB | DT_SYMTAB | DT_STRSZ | DT_SONAME | DT_GNU_HASH => true,
+            DT_SYMENT => val_u64 == ELF64_SYM_SIZE,
+            _ => false,
+        };
+        if !allowed {
             return Err(NpkgV3Error::new(
                 NpkgV3ErrorKind::StructuralInvalid,
-                format!("ELF64 PT_DYNAMIC contains forbidden dynamic tag {d_tag}"),
+                format!(
+                    "ELF64 PT_DYNAMIC contains non-allowlisted dynamic tag 0x{d_tag:x} ({d_tag}, d_val=0x{val_u64:x})"
+                ),
             ));
         }
         off += 16;
@@ -1979,8 +1972,16 @@ fn verify_v3_elf64_payload_for_isa(
     }
 
     let mut pf_x = Vec::new();
+    let mut pf_x_count: usize = 0;
     for seg in &pt_loads {
         if (seg.p_flags & PF_X) != 0 {
+            pf_x_count = pf_x_count.saturating_add(1);
+            if pf_x_count > 1 {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 payload must contain exactly one PF_X PT_LOAD segment (multiple PF_X segments forbidden)",
+                ));
+            }
             if seg.p_filesz != seg.p_memsz {
                 return Err(NpkgV3Error::new(
                     NpkgV3ErrorKind::StructuralInvalid,
@@ -1995,10 +1996,10 @@ fn verify_v3_elf64_payload_for_isa(
             )?);
         }
     }
-    if pf_x.is_empty() {
+    if pf_x_count != 1 || pf_x.is_empty() {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::StructuralInvalid,
-            "ELF64 payload must contain at least one non-empty PF_X PT_LOAD segment",
+            "ELF64 payload must contain exactly one non-empty PF_X PT_LOAD segment",
         ));
     }
     Ok(pf_x)
@@ -3757,5 +3758,158 @@ mod tests {
         let replay_err = verify_npkg_v3_and_replay_nld1(&forged, &auth, &policy)
             .expect_err("split-brain container MUST fail replay");
         assert_eq!(replay_err.code, E_NPKG_V3_ARTIFACT_BINDING_MISMATCH);
+    }
+
+    #[test]
+    fn blocking3_pt_dynamic_closed_allowlist_rejects_dt_audit_auxiliary_and_multi_pf_x() {
+        const PF_R: u32 = 4;
+        let code = [0x90u8, 0x90, 0x90, 0xc3];
+
+        // Build an ET_DYN ELF64 with 1 RX PT_LOAD (at 0x1000), 1 RW PT_LOAD (at 0x2000)
+        // carrying PT_DYNAMIC entries, and test both allowlisted inert tags and forbidden DSO tags.
+        let build_dyn_elf = |entries: &[(i64, u64)]| -> Vec<u8> {
+            let dyn_len = (entries.len() * 16) as u64;
+            let mut elf = vec![0u8; 0x2000 + dyn_len as usize];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[6] = 1; // EV_CURRENT
+            elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum = 3
+
+            let write_phdr = |buf: &mut [u8],
+                              idx: usize,
+                              p_type: u32,
+                              p_flags: u32,
+                              off: u64,
+                              vaddr: u64,
+                              sz: u64,
+                              align: u64| {
+                let p = 64 + idx * 56;
+                buf[p..p + 4].copy_from_slice(&p_type.to_le_bytes());
+                buf[p + 4..p + 8].copy_from_slice(&p_flags.to_le_bytes());
+                buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+                buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+                buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+                buf[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes());
+                buf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
+            };
+            write_phdr(
+                &mut elf,
+                0,
+                PT_LOAD,
+                PF_R | PF_X,
+                0x1000,
+                0x1000,
+                code.len() as u64,
+                0x1000,
+            );
+            write_phdr(
+                &mut elf,
+                1,
+                PT_LOAD,
+                PF_R | PF_W,
+                0x2000,
+                0x2000,
+                dyn_len,
+                0x1000,
+            );
+            write_phdr(
+                &mut elf,
+                2,
+                PT_DYNAMIC,
+                PF_R | PF_W,
+                0x2000,
+                0x2000,
+                dyn_len,
+                8,
+            );
+            elf[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            for (i, &(tag, val)) in entries.iter().enumerate() {
+                let o = 0x2000 + i * 16;
+                elf[o..o + 8].copy_from_slice(&(tag as u64).to_le_bytes());
+                elf[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+            elf
+        };
+
+        // 1. Strictly inert symbol/hash metadata tags MUST pass.
+        let clean_elf = build_dyn_elf(&[
+            (5, 0x2000),           // DT_STRTAB
+            (6, 0x2000),           // DT_SYMTAB
+            (10, 16),              // DT_STRSZ
+            (11, 24),              // DT_SYMENT == 24
+            (0x6fff_fef5, 0x2000), // DT_GNU_HASH
+            (0, 0),                // DT_NULL
+        ]);
+        let rx = verify_v3_elf64_payload_for_isa(
+            &clean_elf,
+            NpkgElfKind::Dyn,
+            NpkgCoreIsaProfile::X86_64Baseline,
+        )
+        .expect("allowlisted inert PT_DYNAMIC metadata MUST pass");
+        assert_eq!(rx.as_slice(), &code);
+
+        // 2. Every DSO-loading / audit / rpath / flags / version tag MUST fail closed.
+        for &(label, bad_tag, bad_val) in &[
+            ("DT_AUDIT", 0x6fff_fefc_i64, 1u64),
+            ("DT_DEPAUDIT", 0x6fff_fefb_i64, 1u64),
+            ("DT_AUXILIARY", 0x7fff_fffd_i64, 1u64),
+            ("DT_FILTER", 0x7fff_ffff_i64, 1u64),
+            ("DT_RPATH", 15_i64, 1u64),
+            ("DT_RUNPATH", 29_i64, 1u64),
+            ("DT_FLAGS", 30_i64, 0u64),
+            ("DT_FLAGS_1", 0x6fff_fffb_i64, 0u64),
+            ("DT_VERNEED", 0x6fff_fffe_i64, 0x2000u64),
+            ("DT_SYMENT_BAD_SIZE", 11_i64, 16u64),
+        ] {
+            let bad_elf = build_dyn_elf(&[(bad_tag, bad_val), (0, 0)]);
+            let err = verify_v3_elf64_payload_for_isa(
+                &bad_elf,
+                NpkgElfKind::Dyn,
+                NpkgCoreIsaProfile::X86_64Baseline,
+            )
+            .expect_err(&format!("{label} in PT_DYNAMIC MUST fail closed"));
+            assert_eq!(err.kind, NpkgV3ErrorKind::StructuralInvalid);
+        }
+
+        // 3. Multiple PF_X PT_LOAD segments MUST fail closed (pf_x_count == 1 required).
+        let mut multi_rx = vec![0u8; 0x3000 + code.len()];
+        multi_rx[0..4].copy_from_slice(b"\x7fELF");
+        multi_rx[4] = 2;
+        multi_rx[5] = 1;
+        multi_rx[6] = 1;
+        multi_rx[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        multi_rx[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        multi_rx[20..24].copy_from_slice(&1u32.to_le_bytes());
+        multi_rx[32..40].copy_from_slice(&64u64.to_le_bytes());
+        multi_rx[52..54].copy_from_slice(&64u16.to_le_bytes());
+        multi_rx[54..56].copy_from_slice(&56u16.to_le_bytes());
+        multi_rx[56..58].copy_from_slice(&2u16.to_le_bytes());
+        for (idx, addr) in [(0usize, 0x1000u64), (1usize, 0x3000u64)] {
+            let p = 64 + idx * 56;
+            multi_rx[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            multi_rx[p + 4..p + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+            multi_rx[p + 8..p + 16].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 16..p + 24].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 24..p + 32].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 32..p + 40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+            multi_rx[p + 40..p + 48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+            multi_rx[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            multi_rx[addr as usize..addr as usize + code.len()].copy_from_slice(&code);
+        }
+        let err = verify_v3_elf64_payload_for_isa(
+            &multi_rx,
+            NpkgElfKind::Dyn,
+            NpkgCoreIsaProfile::X86_64Baseline,
+        )
+        .expect_err("multiple PF_X PT_LOAD segments MUST fail closed");
+        assert_eq!(err.kind, NpkgV3ErrorKind::StructuralInvalid);
     }
 }

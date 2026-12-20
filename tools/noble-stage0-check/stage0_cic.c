@@ -316,6 +316,17 @@ static int s0_cic_name_eq2(const s0_cic_ctx *ctx, s0_u32 id,
     return s0_cic_name_eq1(ctx, p, s0, l0);
 }
 
+static int s0_cic_name_eq3(const s0_cic_ctx *ctx, s0_u32 id,
+                           const char *s0, s0_u32 l0,
+                           const char *s1, s0_u32 l1,
+                           const char *s2, s0_u32 l2) {
+    s0_u32 p;
+    if (id == 0u || id > ctx->name_count) { return 0; }
+    if (!s0_cic_name_seg_eq(ctx, id, s2, l2)) { return 0; }
+    p = ctx->names[id - 1u].parent;
+    return s0_cic_name_eq2(ctx, p, s0, l0, s1, l1);
+}
+
 /* Check if canon_id == "<ind_canon_id>.rec" */
 static int s0_cic_name_is_dot_rec(const s0_cic_ctx *ctx, s0_u32 rec_id, s0_u32 ind_id) {
     if (rec_id == 0u || rec_id > ctx->name_count) { return 0; }
@@ -2038,6 +2049,128 @@ static int s0_cic_is_canon_nonempty(s0_cic_ctx *ctx) {
     return 1;
 }
 
+static int s0_cic_is_canon_list(s0_cic_ctx *ctx) {
+    s0_u32 ldi, nildi, consdi;
+    const s0_cic_decl *ld, *nild, *consd;
+    s0_u32 b0, b1, b2;
+    s0_u32 u_l, u_ls, sort_ls, exp_list_ty;
+    s0_u32 u_n, u_ns, sort_ns, list_nu, list_na, exp_nil_ty;
+    s0_u32 u_c, u_cs, sort_cs, list_cu, list_c1, list_c2, c1, c2, exp_cons_ty;
+    int eq = 0;
+
+    if (ctx->nm_list == 0u || ctx->nm_list_nil == 0u || ctx->nm_list_cons == 0u) {
+        return 0;
+    }
+    ldi = s0_cic_lookup_decl(ctx, ctx->nm_list);
+    nildi = s0_cic_lookup_decl(ctx, ctx->nm_list_nil);
+    consdi = s0_cic_lookup_decl(ctx, ctx->nm_list_cons);
+    if (ldi == S0_CIC_NONE || nildi == S0_CIC_NONE || consdi == S0_CIC_NONE) {
+        return 0;
+    }
+    ld = &ctx->decls[ldi];
+    nild = &ctx->decls[nildi];
+    consd = &ctx->decls[consdi];
+    if (ld->kind != 5u || ld->lp_len != 1u || ld->num_params != 1u || ld->num_indices != 0u
+        || ld->all_len != 1u || ctx->name_list_pool[ld->all_off] != ctx->nm_list
+        || ld->ctors_len != 2u || ctx->name_list_pool[ld->ctors_off] != ctx->nm_list_nil
+        || ctx->name_list_pool[ld->ctors_off + 1u] != ctx->nm_list_cons
+        || ld->num_nested != 0u || (ld->flags & 0x06u) != 0u) {
+        return 0;
+    }
+    if (nild->kind != 6u || nild->lp_len != 1u || nild->induct_name != ctx->nm_list
+        || nild->cidx != 0u || nild->num_params != 1u || nild->num_fields != 0u
+        || (nild->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (consd->kind != 6u || consd->lp_len != 1u || consd->induct_name != ctx->nm_list
+        || consd->cidx != 1u || consd->num_params != 1u || consd->num_fields != 2u
+        || (consd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 2u, 0u, 0u, &b2) != S0_CIC_OK) { return 0; }
+
+    /* List.{u} : Type.{u} → Type.{u} */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[ld->lp_off], 0u, &u_l) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_l, &u_ls) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ls, 0u, 0u, &sort_ls) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ls, sort_ls, 0u, &exp_list_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, ld->type_k, exp_list_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* List.nil.{u} : ∀ (α : Type.{u}), List.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[nild->lp_off], 0u, &u_n) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_n, &u_ns) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ns, 0u, 0u, &sort_ns) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_n, 1u, &list_nu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_nu, b0, 0u, &list_na) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ns, list_na, 0u, &exp_nil_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, nild->type_k, exp_nil_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* List.cons.{u} : ∀ (α : Type.{u}), α → List.{u} α → List.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[consd->lp_off], 0u, &u_c) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_c, &u_cs) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_cs, 0u, 0u, &sort_cs) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_c, 1u, &list_cu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_cu, b1, 0u, &list_c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_cu, b2, 0u, &list_c2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_c1, list_c2, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b0, c1, 0u, &c2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_cs, c2, 0u, &exp_cons_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, consd->type_k, exp_cons_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
+static int s0_cic_is_canon_array(s0_cic_ctx *ctx) {
+    s0_u32 adi, amk_di;
+    const s0_cic_decl *ad, *amk;
+    s0_u32 b0, b1;
+    s0_u32 u_a, u_as, sort_as, exp_arr_ty;
+    s0_u32 u_m, u_ms, sort_ms, list_mu, list_ma, arr_mu, arr_ma, c1, exp_mk_ty;
+    int eq = 0;
+
+    if (!s0_cic_is_canon_list(ctx)) { return 0; }
+    if (ctx->nm_array == 0u || ctx->nm_array_mk == 0u) { return 0; }
+    adi = s0_cic_lookup_decl(ctx, ctx->nm_array);
+    amk_di = s0_cic_lookup_decl(ctx, ctx->nm_array_mk);
+    if (adi == S0_CIC_NONE || amk_di == S0_CIC_NONE) { return 0; }
+    ad = &ctx->decls[adi];
+    amk = &ctx->decls[amk_di];
+    if (ad->kind != 5u || ad->lp_len != 1u || ad->num_params != 1u || ad->num_indices != 0u
+        || ad->all_len != 1u || ctx->name_list_pool[ad->all_off] != ctx->nm_array
+        || ad->ctors_len != 1u || ctx->name_list_pool[ad->ctors_off] != ctx->nm_array_mk
+        || ad->num_nested != 0u || (ad->flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if (amk->kind != 6u || amk->lp_len != 1u || amk->induct_name != ctx->nm_array
+        || amk->cidx != 0u || amk->num_params != 1u || amk->num_fields != 1u
+        || (amk->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+
+    /* Array.{u} : Type.{u} → Type.{u} */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[ad->lp_off], 0u, &u_a) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_a, &u_as) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_as, 0u, 0u, &sort_as) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_as, sort_as, 0u, &exp_arr_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, ad->type_k, exp_arr_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* Array.mk.{u} : ∀ (α : Type.{u}), List.{u} α → Array.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[amk->lp_off], 0u, &u_m) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_m, &u_ms) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ms, 0u, 0u, &sort_ms) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_m, 1u, &list_mu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_mu, b0, 0u, &list_ma) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_array, &u_m, 1u, &arr_mu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, arr_mu, b1, 0u, &arr_ma) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_ma, arr_ma, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ms, c1, 0u, &exp_mk_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, amk->type_k, exp_mk_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
 static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
     s0_u32 di, cdi;
     const s0_cic_decl *sd, *cd;
@@ -2069,89 +2202,72 @@ static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
     }
     if (s0_cic_mk_const(ctx, ctx->nm_string, 0, 0u, &str_c) != S0_CIC_OK) { return 0; }
 
-    /* Shape 1 (Lean 4.26+ / Lean 4.35): String.ofByteArray : (b : ByteArray) → ByteArray.IsValidUTF8 b → String */
+    /* Shape 1 (Lean 4.26+ / Lean 4.35):
+     *   String.ofByteArray : (b : ByteArray) → ByteArray.IsValidUTF8 b → String
+     * Validate the ENTIRE canonical inhabitation chain:
+     *   Array + List, UInt8, Char, ByteArray.mk : Array.{0} UInt8 → ByteArray,
+     *   List.utf8Encode : List.{0} Char → ByteArray (Def/Opaque, NOT Axiom),
+     *   Eq, and inductive ByteArray.IsValidUTF8 with ByteArray.IsValidUTF8.intro :
+     *     ∀ (b : ByteArray) (m : List.{0} Char), Eq.{1} ByteArray b (List.utf8Encode m) → ByteArray.IsValidUTF8 b. */
     if (ctx->nm_string_of_byte_array != 0u && ctor_nm == ctx->nm_string_of_byte_array) {
-        s0_u32 bdi, bmk_di, b0, ba_c, valid_c, valid_b, t1, exp_ty;
-        const s0_cic_decl *bd, *bmk;
-        if (cd->num_fields != 2u || ctx->nm_byte_array == 0u
-            || ctx->nm_byte_array_mk == 0u || ctx->nm_byte_array_is_valid_utf8 == 0u) {
+        s0_u32 bdi, bmk_di, u8di, u8mk_di, chdi, chmk_di, utf8_di, vdi, vi_di;
+        const s0_cic_decl *bd, *bmk, *u8d, *u8mk, *chd, *chmk, *utf8d, *vd, *vid;
+        s0_u32 lvl0 = 0u, prop, b0, b1, b2;
+        s0_u32 arr0_c, u8_c, arr_u8, ba_c, exp_bmk_ty;
+        s0_u32 list0_c, char_c, list_char, exp_utf8_ty;
+        s0_u32 valid_c, exp_valid_ty;
+        s0_u32 eq1_c, utf8_c, utf8_m, eq_b_enc, valid_b2, vi_t1, vi_t2, exp_vi_ty;
+        s0_u32 valid_b0, t1, exp_ty;
+        s0_u32 a3[3];
+        if (cd->num_fields != 2u || ctx->nm_byte_array == 0u || ctx->nm_byte_array_mk == 0u
+            || ctx->nm_byte_array_is_valid_utf8 == 0u
+            || ctx->nm_byte_array_is_valid_utf8_intro == 0u
+            || ctx->nm_uint8 == 0u || ctx->nm_uint8_of_bitvec == 0u
+            || ctx->nm_char == 0u || ctx->nm_char_mk == 0u
+            || ctx->nm_list_utf8_encode == 0u) {
             return 0;
         }
+        if (!s0_cic_is_canon_array(ctx) || !s0_cic_is_canon_eq(ctx)) { return 0; }
         bdi = s0_cic_lookup_decl(ctx, ctx->nm_byte_array);
         bmk_di = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_mk);
-        if (bdi == S0_CIC_NONE || bmk_di == S0_CIC_NONE) { return 0; }
-        bd = &ctx->decls[bdi];
-        bmk = &ctx->decls[bmk_di];
-        if (bd->kind != 5u || bd->lp_len != 0u || bd->num_params != 0u || bd->num_indices != 0u
-            || bd->all_len != 1u || ctx->name_list_pool[bd->all_off] != ctx->nm_byte_array
-            || bd->ctors_len != 1u || ctx->name_list_pool[bd->ctors_off] != ctx->nm_byte_array_mk
-            || bd->num_nested != 0u || (bd->flags & 0x07u) != 0u) {
-            return 0;
-        }
-        if (s0_cic_expr_alpha_eq(ctx, bd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
-        if (bmk->kind != 6u || bmk->lp_len != 0u || bmk->induct_name != ctx->nm_byte_array
-            || bmk->cidx != 0u || bmk->num_params != 0u || bmk->num_fields != 1u) {
-            return 0;
-        }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
-        if (s0_cic_mk_const(ctx, ctx->nm_byte_array, 0, 0u, &ba_c) != S0_CIC_OK) { return 0; }
-        if (s0_cic_mk_const(ctx, ctx->nm_byte_array_is_valid_utf8, 0, 0u, &valid_c) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, valid_c, b0, 0u, &valid_b) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, valid_b, str_c, 0u, &t1) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, t1, 0u, &exp_ty) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
-        return 1;
-    }
-
-    /* Shape 2 (classic Lean 4): String.mk : List.{0} Char → String */
-    if (ctx->nm_string_mk != 0u && ctor_nm == ctx->nm_string_mk) {
-        s0_u32 ldi, nildi, consdi, chdi, chmk_di;
-        const s0_cic_decl *ld, *nild, *consd, *chd, *chmk;
-        s0_u32 lvl0 = 0u, u_nil, u_nil_s, sort_u_nil_s, b0, list_u, list_a, exp_nil_ty;
-        s0_u32 list0_c, char_c, list_char, exp_ty;
-        if (cd->num_fields != 1u || ctx->nm_list == 0u || ctx->nm_list_nil == 0u
-            || ctx->nm_list_cons == 0u || ctx->nm_char == 0u || ctx->nm_char_mk == 0u) {
-            return 0;
-        }
-        ldi = s0_cic_lookup_decl(ctx, ctx->nm_list);
-        nildi = s0_cic_lookup_decl(ctx, ctx->nm_list_nil);
-        consdi = s0_cic_lookup_decl(ctx, ctx->nm_list_cons);
+        u8di = s0_cic_lookup_decl(ctx, ctx->nm_uint8);
+        u8mk_di = s0_cic_lookup_decl(ctx, ctx->nm_uint8_of_bitvec);
         chdi = s0_cic_lookup_decl(ctx, ctx->nm_char);
         chmk_di = s0_cic_lookup_decl(ctx, ctx->nm_char_mk);
-        if (ldi == S0_CIC_NONE || nildi == S0_CIC_NONE || consdi == S0_CIC_NONE
-            || chdi == S0_CIC_NONE || chmk_di == S0_CIC_NONE) {
+        utf8_di = s0_cic_lookup_decl(ctx, ctx->nm_list_utf8_encode);
+        vdi = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_is_valid_utf8);
+        vi_di = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_is_valid_utf8_intro);
+        if (bdi == S0_CIC_NONE || bmk_di == S0_CIC_NONE
+            || u8di == S0_CIC_NONE || u8mk_di == S0_CIC_NONE
+            || chdi == S0_CIC_NONE || chmk_di == S0_CIC_NONE
+            || utf8_di == S0_CIC_NONE || vdi == S0_CIC_NONE || vi_di == S0_CIC_NONE) {
             return 0;
         }
-        ld = &ctx->decls[ldi];
-        nild = &ctx->decls[nildi];
-        consd = &ctx->decls[consdi];
+        bd = &ctx->decls[bdi];
+        bmk = &ctx->decls[bmk_di];
+        u8d = &ctx->decls[u8di];
+        u8mk = &ctx->decls[u8mk_di];
         chd = &ctx->decls[chdi];
         chmk = &ctx->decls[chmk_di];
-        if (ld->kind != 5u || ld->lp_len != 1u || ld->num_params != 1u || ld->num_indices != 0u
-            || ld->all_len != 1u || ctx->name_list_pool[ld->all_off] != ctx->nm_list
-            || ld->ctors_len != 2u || ctx->name_list_pool[ld->ctors_off] != ctx->nm_list_nil
-            || ctx->name_list_pool[ld->ctors_off + 1u] != ctx->nm_list_cons
-            || ld->num_nested != 0u) {
-            return 0;
-        }
-        if (nild->kind != 6u || nild->lp_len != 1u || nild->induct_name != ctx->nm_list
-            || nild->cidx != 0u || nild->num_params != 1u || nild->num_fields != 0u) {
-            return 0;
-        }
-        if (consd->kind != 6u || consd->lp_len != 1u || consd->induct_name != ctx->nm_list
-            || consd->cidx != 1u || consd->num_params != 1u || consd->num_fields != 2u) {
-            return 0;
-        }
-        /* Verify List.nil : ∀ (α : Type u), List.{u} α so List Char is canonically inhabited. */
-        if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[nild->lp_off], 0u, &u_nil) != S0_CIC_OK) { return 0; }
-        if (s0_cic_lvl_succ(ctx, u_nil, &u_nil_s) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_nil_s, 0u, 0u, &sort_u_nil_s) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
-        if (s0_cic_mk_const(ctx, ctx->nm_list, &u_nil, 1u, &list_u) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_u, b0, 0u, &list_a) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u_nil_s, list_a, 0u, &exp_nil_ty) != S0_CIC_OK) { return 0; }
-        if (s0_cic_expr_alpha_eq(ctx, nild->type_k, exp_nil_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+        utf8d = &ctx->decls[utf8_di];
+        vd = &ctx->decls[vdi];
+        vid = &ctx->decls[vi_di];
 
+        /* UInt8 : Type, UInt8.ofBitVec (1 field) */
+        if (u8d->kind != 5u || u8d->lp_len != 0u || u8d->num_params != 0u || u8d->num_indices != 0u
+            || u8d->all_len != 1u || ctx->name_list_pool[u8d->all_off] != ctx->nm_uint8
+            || u8d->ctors_len != 1u || ctx->name_list_pool[u8d->ctors_off] != ctx->nm_uint8_of_bitvec
+            || u8d->num_nested != 0u || (u8d->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, u8d->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (u8mk->kind != 6u || u8mk->lp_len != 0u || u8mk->induct_name != ctx->nm_uint8
+            || u8mk->cidx != 0u || u8mk->num_params != 0u || u8mk->num_fields != 1u
+            || (u8mk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+
+        /* Char : Type, Char.mk (2 fields) */
         if (chd->kind != 5u || chd->lp_len != 0u || chd->num_params != 0u || chd->num_indices != 0u
             || chd->all_len != 1u || ctx->name_list_pool[chd->all_off] != ctx->nm_char
             || chd->ctors_len != 1u || ctx->name_list_pool[chd->ctors_off] != ctx->nm_char_mk
@@ -2160,7 +2276,110 @@ static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
         }
         if (s0_cic_expr_alpha_eq(ctx, chd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
         if (chmk->kind != 6u || chmk->lp_len != 0u || chmk->induct_name != ctx->nm_char
-            || chmk->cidx != 0u || chmk->num_params != 0u || chmk->num_fields != 2u) {
+            || chmk->cidx != 0u || chmk->num_params != 0u || chmk->num_fields != 2u
+            || (chmk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+
+        /* ByteArray : Type, ByteArray.mk : Array.{0} UInt8 → ByteArray */
+        if (bd->kind != 5u || bd->lp_len != 0u || bd->num_params != 0u || bd->num_indices != 0u
+            || bd->all_len != 1u || ctx->name_list_pool[bd->all_off] != ctx->nm_byte_array
+            || bd->ctors_len != 1u || ctx->name_list_pool[bd->ctors_off] != ctx->nm_byte_array_mk
+            || bd->num_nested != 0u || (bd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, bd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (bmk->kind != 6u || bmk->lp_len != 0u || bmk->induct_name != ctx->nm_byte_array
+            || bmk->cidx != 0u || bmk->num_params != 0u || bmk->num_fields != 1u
+            || (bmk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_mk_const(ctx, ctx->nm_array, &lvl0, 1u, &arr0_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_uint8, 0, 0u, &u8_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, arr0_c, u8_c, 0u, &arr_u8) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_byte_array, 0, 0u, &ba_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, arr_u8, ba_c, 0u, &exp_bmk_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, bmk->type_k, exp_bmk_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* List.utf8Encode : List.{0} Char → ByteArray (must be Def or Opaque, never Axiom) */
+        if ((utf8d->kind != 1u && utf8d->kind != 3u) || utf8d->lp_len != 0u
+            || (utf8d->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_mk_const(ctx, ctx->nm_list, &lvl0, 1u, &list0_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_char, 0, 0u, &char_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list0_c, char_c, 0u, &list_char) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_char, ba_c, 0u, &exp_utf8_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, utf8d->type_k, exp_utf8_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* ByteArray.IsValidUTF8 : ByteArray → Prop (canonical inductive, 1 param, 0 indices, 1 ctor) */
+        if (vd->kind != 5u || vd->lp_len != 0u || vd->num_params != 1u || vd->num_indices != 0u
+            || vd->all_len != 1u || ctx->name_list_pool[vd->all_off] != ctx->nm_byte_array_is_valid_utf8
+            || vd->ctors_len != 1u || ctx->name_list_pool[vd->ctors_off] != ctx->nm_byte_array_is_valid_utf8_intro
+            || vd->num_nested != 0u || (vd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, 0u, 0u, 0u, &prop) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, prop, 0u, &exp_valid_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, vd->type_k, exp_valid_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* ByteArray.IsValidUTF8.intro :
+         *   ∀ (b : ByteArray) (m : List.{0} Char),
+         *     Eq.{1} ByteArray b (List.utf8Encode m) → ByteArray.IsValidUTF8 b */
+        if (vid->kind != 6u || vid->lp_len != 0u || vid->induct_name != ctx->nm_byte_array_is_valid_utf8
+            || vid->cidx != 0u || vid->num_params != 1u || vid->num_fields != 2u
+            || (vid->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 2u, 0u, 0u, &b2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_eq, &lvl1, 1u, &eq1_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_list_utf8_encode, 0, 0u, &utf8_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_byte_array_is_valid_utf8, 0, 0u, &valid_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, utf8_c, b0, 0u, &utf8_m) != S0_CIC_OK) { return 0; }
+        a3[0] = ba_c; a3[1] = b1; a3[2] = utf8_m;
+        if (s0_cic_mk_apps(ctx, eq1_c, a3, 3u, &eq_b_enc) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, valid_c, b2, 0u, &valid_b2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, eq_b_enc, valid_b2, 0u, &vi_t1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_char, vi_t1, 0u, &vi_t2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, vi_t2, 0u, &exp_vi_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, vid->type_k, exp_vi_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* String.ofByteArray : ∀ (b : ByteArray), ByteArray.IsValidUTF8 b → String */
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, valid_c, b0, 0u, &valid_b0) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, valid_b0, str_c, 0u, &t1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, t1, 0u, &exp_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+        return 1;
+    }
+
+    /* Shape 2 (classic Lean 4): String.mk : List.{0} Char → String */
+    if (ctx->nm_string_mk != 0u && ctor_nm == ctx->nm_string_mk) {
+        s0_u32 chdi, chmk_di;
+        const s0_cic_decl *chd, *chmk;
+        s0_u32 lvl0 = 0u, list0_c, char_c, list_char, exp_ty;
+        if (cd->num_fields != 1u || ctx->nm_char == 0u || ctx->nm_char_mk == 0u) {
+            return 0;
+        }
+        if (!s0_cic_is_canon_list(ctx)) { return 0; }
+        chdi = s0_cic_lookup_decl(ctx, ctx->nm_char);
+        chmk_di = s0_cic_lookup_decl(ctx, ctx->nm_char_mk);
+        if (chdi == S0_CIC_NONE || chmk_di == S0_CIC_NONE) {
+            return 0;
+        }
+        chd = &ctx->decls[chdi];
+        chmk = &ctx->decls[chmk_di];
+        if (chd->kind != 5u || chd->lp_len != 0u || chd->num_params != 0u || chd->num_indices != 0u
+            || chd->all_len != 1u || ctx->name_list_pool[chd->all_off] != ctx->nm_char
+            || chd->ctors_len != 1u || ctx->name_list_pool[chd->ctors_off] != ctx->nm_char_mk
+            || chd->num_nested != 0u || (chd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, chd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (chmk->kind != 6u || chmk->lp_len != 0u || chmk->induct_name != ctx->nm_char
+            || chmk->cidx != 0u || chmk->num_params != 0u || chmk->num_fields != 2u
+            || (chmk->flags & 0x04u) != 0u) {
             return 0;
         }
         if (s0_cic_mk_const(ctx, ctx->nm_list, &lvl0, 1u, &list0_c) != S0_CIC_OK) { return 0; }
@@ -4297,11 +4516,20 @@ static int s0_cic_check_axiom_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
     } else if (d->name == ctx->nm_quot_sound && ctx->nm_quot_sound != 0u) {
         /* ∀ {α : Sort u} {r : α → α → Prop} {a b : α},
          *   r a b → Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b) */
+        s0_u32 qdi, qmkdi;
         s0_u32 u_lvl, sort_u, r_in, r_ty, r_ab, q_c, qmk_c, eq_c;
         s0_u32 q_ar, qmk_a, qmk_b, eq_e, t0, t1, t2, t3;
         s0_u32 a2[2], a3[3];
         if (d->lp_len != 1u || ctx->nm_quot == 0u || ctx->nm_quot_mk == 0u
             || !s0_cic_is_canon_eq(ctx)) {
+            return S0_ERR_CIC_FORBIDDEN_AXIOM;
+        }
+        qdi = s0_cic_lookup_decl(ctx, ctx->nm_quot);
+        qmkdi = s0_cic_lookup_decl(ctx, ctx->nm_quot_mk);
+        if (qdi == S0_CIC_NONE || ctx->decls[qdi].kind != 4u
+            || ctx->decls[qdi].quot_kind != S0_CIC_QUOT_TYPE
+            || qmkdi == S0_CIC_NONE || ctx->decls[qmkdi].kind != 4u
+            || ctx->decls[qmkdi].quot_kind != S0_CIC_QUOT_CTOR) {
             return S0_ERR_CIC_FORBIDDEN_AXIOM;
         }
         rc = s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[d->lp_off], 0u, &u_lvl);
@@ -5901,9 +6129,12 @@ static void s0_cic_ctx_reset(s0_cic_ctx *ctx, const s0_u8 *wire, s0_usize len, c
 
     ctx->nm_nat = 0u; ctx->nm_nat_zero = 0u; ctx->nm_nat_succ = 0u;
     ctx->nm_string = 0u; ctx->nm_string_mk = 0u; ctx->nm_string_of_byte_array = 0u;
-    ctx->nm_list = 0u; ctx->nm_list_nil = 0u; ctx->nm_list_cons = 0u;
+    ctx->nm_list = 0u; ctx->nm_list_nil = 0u; ctx->nm_list_cons = 0u; ctx->nm_list_utf8_encode = 0u;
+    ctx->nm_array = 0u; ctx->nm_array_mk = 0u;
+    ctx->nm_uint8 = 0u; ctx->nm_uint8_of_bitvec = 0u;
     ctx->nm_char = 0u; ctx->nm_char_mk = 0u;
-    ctx->nm_byte_array = 0u; ctx->nm_byte_array_mk = 0u; ctx->nm_byte_array_is_valid_utf8 = 0u;
+    ctx->nm_byte_array = 0u; ctx->nm_byte_array_mk = 0u;
+    ctx->nm_byte_array_is_valid_utf8 = 0u; ctx->nm_byte_array_is_valid_utf8_intro = 0u;
     ctx->nm_eq = 0u; ctx->nm_eq_refl = 0u;
     ctx->nm_iff = 0u; ctx->nm_iff_intro = 0u;
     ctx->nm_nonempty = 0u; ctx->nm_nonempty_intro = 0u;
@@ -5953,11 +6184,17 @@ static void s0_cic_register_well_known_name(s0_cic_ctx *ctx, s0_u32 cid) {
     else if (s0_cic_name_eq1(ctx, cid, "List", 4u)) { ctx->nm_list = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "nil", 3u)) { ctx->nm_list_nil = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "cons", 4u)) { ctx->nm_list_cons = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "utf8Encode", 10u)) { ctx->nm_list_utf8_encode = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "Array", 5u)) { ctx->nm_array = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "Array", 5u, "mk", 2u)) { ctx->nm_array_mk = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "UInt8", 5u)) { ctx->nm_uint8 = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "UInt8", 5u, "ofBitVec", 8u)) { ctx->nm_uint8_of_bitvec = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Char", 4u)) { ctx->nm_char = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Char", 4u, "mk", 2u)) { ctx->nm_char_mk = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "ByteArray", 9u)) { ctx->nm_byte_array = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "ByteArray", 9u, "mk", 2u)) { ctx->nm_byte_array_mk = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "ByteArray", 9u, "IsValidUTF8", 11u)) { ctx->nm_byte_array_is_valid_utf8 = cid; }
+    else if (s0_cic_name_eq3(ctx, cid, "ByteArray", 9u, "IsValidUTF8", 11u, "intro", 5u)) { ctx->nm_byte_array_is_valid_utf8_intro = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Eq", 2u)) { ctx->nm_eq = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Eq", 2u, "refl", 4u)) { ctx->nm_eq_refl = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Iff", 3u)) { ctx->nm_iff = cid; }
