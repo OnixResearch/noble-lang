@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use noble_lower::aarch64_lower::lower_nssa_to_aarch64;
+use noble_lower::aarch64_lower::{eval_a64_insts, lower_nssa_to_aarch64, A64EvalState};
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_pack::elf::ElfKind;
 use noble_pack::fleet_bundles::{
@@ -33,7 +33,7 @@ use noble_pack::v3::{
     pack_npkg_v3, PackV3Inputs, PackV3SymbolInput, E_NPKG_V3_MISSING_EMBEDDED_NLD1,
 };
 use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3ReplayPolicy,
     ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
@@ -444,6 +444,16 @@ fn compile_and_pack_tier1_bundle(
                     "aarch64 code for {} must be 4-byte aligned",
                     spec.symbol
                 );
+                assert!(
+                    a64_art.lap_roundtrip_verified,
+                    "aarch64 LAP roundtrip must be verified for {}",
+                    spec.symbol
+                );
+                assert!(
+                    a64_art.aapcs64_callee_saved_audit_passed,
+                    "aarch64 AAPCS64 callee-saved audit must pass for {}",
+                    spec.symbol
+                );
                 let x86_stack =
                     u32::try_from(x86_art.static_stack_bound_bytes).expect("x86 stack bound u32");
                 let symbol_spec_id = spec.compute_symbol_spec_id(src.as_bytes());
@@ -669,24 +679,20 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
             FleetBundleId::CryptoPqcTcb => {
                 assert_eq!(
                     packed.compiled_kernels.len(),
-                    18,
-                    "expected 18 dual-ISA crypto kernels"
+                    20,
+                    "expected 20/20 dual-ISA crypto kernels"
                 );
-                assert_eq!(
-                    packed.single_isa_skipped.len(),
-                    2,
-                    "expected exactly 2 break_if crypto kernels rejected on aarch64"
+                assert!(
+                    packed.single_isa_skipped.is_empty(),
+                    "expected 0 skipped crypto kernels on aarch64 after break_if lowering"
                 );
-                let skipped_names: BTreeSet<&str> = packed
-                    .single_isa_skipped
+                let compiled_names: BTreeSet<&str> = packed
+                    .compiled_kernels
                     .iter()
-                    .map(|s| s.spec.symbol)
+                    .map(|k| k.spec.symbol)
                     .collect();
-                assert!(skipped_names.contains("blake3_streaming_tree_exec"));
-                assert!(skipped_names.contains("mlkem1024_acvp_codec_exec"));
-                for s in &packed.single_isa_skipped {
-                    assert_eq!(s.a64_rejection_code, "E_A64_LOWER_UNSUPPORTED_STMT");
-                }
+                assert!(compiled_names.contains("blake3_streaming_tree_exec"));
+                assert!(compiled_names.contains("mlkem1024_acvp_codec_exec"));
             }
             FleetBundleId::GatekeeperCompositorTcb => {
                 assert_eq!(packed.compiled_kernels.len(), 5);
@@ -775,7 +781,10 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
 
         packed_bundles.push((packed, prod_sig));
     }
-    assert_eq!(total_dual_isa_kernels, 26);
+    assert_eq!(total_dual_isa_kernels, 28);
+    let tier2_count = fleet_kernels_for_bundle(FleetBundleId::DecisionAntiLockoutTcb).len();
+    assert_eq!(tier2_count, 4);
+    assert_eq!(total_dual_isa_kernels + tier2_count, 32);
 
     // =========================================================================
     // MANDATORY FAIL-CLOSED NEGATIVE CONTROLS ON REAL PACKED TIER 1 BUNDLES
@@ -1161,7 +1170,168 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
     assert_eq!(asym_err.code, E_FLEET_MISSING_REQUIRED_ISA);
 
     println!(
-        "\nALL_7_MANDATORY_NEGATIVE_CONTROLS_PASSED (+ legacy v1 + cross-ISA asymmetry) across {} dual-ISA Tier 1 kernels!",
+        "\nALL_7_MANDATORY_NEGATIVE_CONTROLS_PASSED (+ legacy v1 + cross-ISA asymmetry) across {} dual-ISA Tier 1 kernels (+ 4 Tier 2 = 32/32 = 100% dual-ISA)!",
         total_dual_isa_kernels
+    );
+}
+
+#[test]
+fn aarch64_break_if_crypto_kernels_eval_parity_blake3_and_mlkem1024() {
+    let root = repo_root();
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    const INIT_SP: u64 = 0x0000_0000_0008_0000;
+    const RET_ADDR: u64 = 0xDEAD_BEEF_CAFE_1234;
+    const CTX_ADDR: u64 = 0x0000_0000_0010_0000;
+    const IO_ADDR: u64 = 0x0000_0000_0020_0000;
+
+    // 1. `blake3_streaming_tree.nssa`: Op 1 (INIT) -> Op 2 (UPDATE 65 B) -> Op 3 (FINALIZE)
+    //    Exercises both `break_if %done` and `break_if %cp_stop` on AArch64!
+    let b3_src = fs::read_to_string(root.join("kernels/crypto/blake3_streaming_tree.nssa"))
+        .expect("read blake3_streaming_tree.nssa");
+    let b3_prog = parse_store_world_ssa(&b3_src, &reg).expect("parse blake3_streaming_tree");
+    let b3_a64 = lower_nssa_to_aarch64(&b3_prog).expect("lower blake3_streaming_tree to aarch64");
+    assert!(b3_a64.lap_roundtrip_verified);
+    assert!(b3_a64.aapcs64_callee_saved_audit_passed);
+
+    let msg: Vec<u8> = (0u8..65u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let mut ref_mem: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut a64_mem: BTreeMap<u64, u8> = BTreeMap::new();
+
+    let run_step = |insts: &[noble_lower::aarch64_typed::A64Inst],
+                    prog: &noble_ssa::nssa_store_world_ir::StoreWorldSsaProgram,
+                    args: [u64; 4],
+                    ref_m: &mut BTreeMap<u64, u8>,
+                    a64_m: &mut BTreeMap<u64, u8>,
+                    fuel: u64|
+     -> u64 {
+        let ref_rc = eval_store_world_ssa(prog, args, ref_m).expect("eval_store_world_ssa");
+        let mut st = A64EvalState::aapcs64_entry(&args, INIT_SP, RET_ADDR);
+        st.mem = core::mem::take(a64_m);
+        let post = eval_a64_insts(insts, st, fuel).expect("eval_a64_insts");
+        assert!(post.halted);
+        assert_eq!(post.sp, INIT_SP);
+        assert_eq!(
+            post.regs[0], ref_rc,
+            "return value mismatch for args={args:?}"
+        );
+        *a64_m = post.mem;
+        ref_rc
+    };
+
+    // Op 1: INIT
+    assert_eq!(
+        run_step(
+            &b3_a64.insts,
+            &b3_prog,
+            [CTX_ADDR, IO_ADDR, 1, 0],
+            &mut ref_mem,
+            &mut a64_mem,
+            500_000,
+        ),
+        0
+    );
+    // Write 65-byte message into IO_ADDR for both evaluators.
+    for (i, &b) in msg.iter().enumerate() {
+        ref_mem.insert(IO_ADDR + i as u64, b);
+        a64_mem.insert(IO_ADDR + i as u64, b);
+    }
+    // Op 2: UPDATE 65 bytes
+    assert_eq!(
+        run_step(
+            &b3_a64.insts,
+            &b3_prog,
+            [CTX_ADDR, IO_ADDR, 2, msg.len() as u64],
+            &mut ref_mem,
+            &mut a64_mem,
+            2_000_000,
+        ),
+        msg.len() as u64
+    );
+    // Op 3: FINALIZE
+    assert_eq!(
+        run_step(
+            &b3_a64.insts,
+            &b3_prog,
+            [CTX_ADDR, IO_ADDR, 3, 0],
+            &mut ref_mem,
+            &mut a64_mem,
+            2_000_000,
+        ),
+        64
+    );
+    let mut a64_out64 = [0u8; 64];
+    let mut ref_out64 = [0u8; 64];
+    for i in 0..64 {
+        a64_out64[i] = *a64_mem.get(&(IO_ADDR + i as u64)).unwrap_or(&0);
+        ref_out64[i] = *ref_mem.get(&(IO_ADDR + i as u64)).unwrap_or(&0);
+    }
+    assert_eq!(
+        a64_out64, ref_out64,
+        "blake3_streaming_tree AArch64 64-byte XOF block 0 must match eval_store_world_ssa"
+    );
+    let crate_digest = blake3::hash(&msg);
+    assert_eq!(
+        &a64_out64[..32],
+        crate_digest.as_bytes(),
+        "blake3_streaming_tree AArch64 digest must match Rust blake3 crate bit-for-bit"
+    );
+
+    // 2. `mlkem1024_acvp_codec.nssa`: Op 6 (SampleNTT, 280 triples -> early `break_if %done_ntt`!)
+    let kem_src = fs::read_to_string(root.join("kernels/crypto/mlkem1024_acvp_codec.nssa"))
+        .expect("read mlkem1024_acvp_codec.nssa");
+    let kem_prog = parse_store_world_ssa(&kem_src, &reg).expect("parse mlkem1024_acvp_codec");
+    let kem_a64 = lower_nssa_to_aarch64(&kem_prog).expect("lower mlkem1024_acvp_codec to aarch64");
+    assert!(kem_a64.lap_roundtrip_verified);
+    assert!(kem_a64.aapcs64_callee_saved_audit_passed);
+
+    let mut kem_ref_mem: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut kem_a64_mem: BTreeMap<u64, u8> = BTreeMap::new();
+    for i in 0..840u64 {
+        let byte = ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8;
+        kem_ref_mem.insert(IO_ADDR + 512 + i, byte);
+        kem_a64_mem.insert(IO_ADDR + 512 + i, byte);
+    }
+    let sampled = run_step(
+        &kem_a64.insts,
+        &kem_prog,
+        [CTX_ADDR, IO_ADDR, 6, 280],
+        &mut kem_ref_mem,
+        &mut kem_a64_mem,
+        2_000_000,
+    );
+    assert_eq!(
+        sampled, 256,
+        "SampleNTT over 280 deterministic triples must reach 256 coeffs and exit via break_if"
+    );
+    let read_u64 = |m: &BTreeMap<u64, u8>, addr: u64| -> u64 {
+        let mut arr = [0u8; 8];
+        for i in 0..8 {
+            arr[i] = *m.get(&(addr + i as u64)).unwrap_or(&0);
+        }
+        u64::from_le_bytes(arr)
+    };
+    let triples_ref = read_u64(&kem_ref_mem, CTX_ADDR);
+    let triples_a64 = read_u64(&kem_a64_mem, CTX_ADDR);
+    assert_eq!(triples_a64, triples_ref);
+    assert!(
+        triples_a64 < 280,
+        "break_if %done_ntt must stop early before consuming all 280 triples (got {triples_a64})"
+    );
+    for i in 0..512u64 {
+        assert_eq!(
+            kem_a64_mem.get(&(IO_ADDR + i)).copied().unwrap_or(0),
+            kem_ref_mem.get(&(IO_ADDR + i)).copied().unwrap_or(0),
+            "mlkem1024 SampleNTT coeff byte mismatch at offset {i}"
+        );
+    }
+    println!(
+        "AARCH64_BREAK_IF_CRYPTO_PARITY_VERIFIED: blake3_streaming_tree (a64={} B, stack={} B) & mlkem1024_acvp_codec (a64={} B, stack={} B, triples_consumed={}/280)",
+        b3_a64.byte_len,
+        b3_a64.static_stack_bound_bytes,
+        kem_a64.byte_len,
+        kem_a64.static_stack_bound_bytes,
+        triples_a64,
     );
 }
