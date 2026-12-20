@@ -138,7 +138,7 @@ Limits to keep in mind:
 - **Preview keys are test keys.** The consumer bundle ships a CI development key for testing, which production loaders and verifiers reject. For real key custody, run the air-gapped ceremony in [`docs/KEY_CEREMONY.md`](docs/KEY_CEREMONY.md) or use pins.
 - **Bounds are counts, not time.** Resource bounds are modelled instructions or steps and static stack bytes. They are not cycle-accurate worst-case execution times.
 - **Constant time has preconditions.** The [composition theorem](verification/gpu-lower/proofs/NobleCtComposition.lean) covers terminating runs and requires private frames, the ABI and the callees' leakage contracts. A passing control-flow check on the caller does not discharge them.
-- **The Fleet theorems are about models.** The four Fleet proof modules prove properties of Lean `eval…` functions written to mirror the `kernels/fleet/` sources. Nothing in Lean connects those functions to the `.nssa` programs or their bytes; the correspondence rests on differential tests. Their security laws check fields the caller supplies (signature flags, nonces, digests), so quorum, attestation and anti-lockout claims still need a proof about whatever produces those fields.
+- **The Fleet theorems are about models.** The Fleet proof modules prove properties of Lean `eval…` functions written to mirror the `kernels/fleet/` sources. Nothing in Lean connects those functions to the `.nssa` programs or their bytes; the correspondence rests on differential tests. Their security laws check fields the caller supplies (signature flags, nonces, digests, provenance masks), so quorum, attestation and anti-lockout claims still need a proof about whatever produces those fields.
 - **The parser theorems fix the harness registers.** `dns_universal` and `http_universal` quantify over the input bytes and stack memory, but the entry harness fixes every other register and flag. They do not rule out reads of an uninitialized register, and ABI restoration is shown for those constants only.
 - **The SQLite refinement proofs use their own x86 model.** `NobleSqliteBehavioralRefineProof.lean` defines a 30-opcode decoder in which shifts clear CF and `ret` halts. Every carry-flag reader in the three proved images follows a `cmp`, so the results stand, but the model is extra trusted semantics.
 - **Some kernels are unproved.** [`kernels/crypto/adler32_swar.nssa`](kernels/crypto/adler32_swar.nssa) has known-answer tests and no Lean proof, and the [Levenshtein kernels](#byte-levenshtein-benchmark) are not release-certified.
@@ -184,7 +184,7 @@ Two smaller entry points exist for audits and constrained deployments:
 
 Outside the TCB:
 
-- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,743<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
+- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,769<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
 - Offline tooling such as [`tools/noble-nld1-export/`](tools/noble-nld1-export/) and [`tools/x86-oracle-ci/`](tools/x86-oracle-ci/).
 - [`crates/noble-research/`](crates/noble-research/), which holds exploratory prototypes. No TCB crate depends on it.
 - [`noble-pcc-core`](crates/noble-pcc-core/) (<!-- gen:loc.noble-pcc-core -->20,334<!-- /gen --> lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.
@@ -196,7 +196,7 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 | Check | Result | Reproduce |
 |---|---|---|
 | Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; <!-- gen:verus.obligations-verified -->699/699<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->654<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->394<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
-| Lean 4.35 proofs | <!-- gen:lean.files -->254<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
+| Lean 4.35 proofs | <!-- gen:lean.files -->255<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
 | Static TCB hygiene | 16/16 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |

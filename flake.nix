@@ -3814,7 +3814,7 @@ ${verifyModuleCalls}
       # bytes. The model/kernel correspondence is differential-test evidence only.
       lean-tk-fleet-security-tcb = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-fleet-security-tcb";
-        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of the four Fleet Security TCB model proofs";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of the Fleet Security TCB model proofs";
         receiptName = "lean-tk-fleet-security-tcb.log";
         passBanner = "TRIPLE_KERNEL_FLEET_SECURITY_TCB_PASS";
         modules = [
@@ -3859,6 +3859,22 @@ ${verifyModuleCalls}
               "FleetOnixMeshFsmProof.drop_transition_out_of_range_fail_closed"
               "FleetOnixMeshFsmProof.drop_transition_strictly_increasing"
               "FleetOnixMeshFsmProof.drop_transition_range_binary"
+            ];
+          }
+          {
+            name = "FleetRisingTideProof";
+            minDecls = 50;
+            theorems = [
+              "FleetRisingTideProof.promotion_gate_admitted_sound"
+              "FleetRisingTideProof.promotion_gate_empty_non_claims_always_denied"
+              "FleetRisingTideProof.promotion_gate_substitution_always_denied"
+              "FleetRisingTideProof.promotion_gate_override_admits_iff_clean"
+              "FleetRisingTideProof.promotion_gate_stale_denied_without_override"
+              "FleetRisingTideProof.promotion_gate_empty_required_fail_closed"
+              "FleetRisingTideProof.promotion_gate_missing_provenance_denied"
+              "FleetRisingTideProof.promotion_gate_return_code_exhaustive"
+              "FleetRisingTideProof.promotion_gate_non_vacuous_normal"
+              "FleetRisingTideProof.promotion_gate_non_vacuous_override"
             ];
           }
           {

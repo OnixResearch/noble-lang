@@ -1636,7 +1636,7 @@ fn aspen_quorum_auth_fat_x86_64_aarch64_npkg_v3_build_verify_and_negative_contro
         &art.checkpoint,
         &art.expected_stmts,
     )
-    .expect("fat x86_64 + aarch64 .npkg v3 must replay and admit cleanly");
+    .expect("fat x86_64 + aarch64 .npkg v3 must replay cleanly (statement-bound, not admitted)");
     let verify_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     // Statement-bound replay only: these theorems are not bound to the shipped

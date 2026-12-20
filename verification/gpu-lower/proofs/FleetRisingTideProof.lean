@@ -17,6 +17,15 @@ Decision codes (exact match to `kernels/fleet/rising_tide_promotion_gate.nssa`):
 - `-3` : `E_STALE_RECEIPT` (`stale_mask ≠ 0` without hardware override)
 - `-5` : `E_EMPTY_REQUIRED_MASK` (`required_mask = 0` without hardware override, fail-closed)
 - `-1` : `E_MISSING_REQUIRED_PROVENANCE` (`(verified_mask &&& required_mask) ≠ required_mask`)
+
+## Scope (audit L1/L2, 2026-12-20)
+
+The `eval…` function below is a hand-written Lean model of the `.nssa` kernel. Nothing in
+Lean connects it to the `.nssa` program, the StoreWorld semantics or either ISA's bytes; the
+model/kernel correspondence is differential-test evidence only. The laws are input validation
+over the six register arguments the caller supplies (the required, verified, substituted and
+stale masks, the non-claims flag and the hardware override); a provenance claim needs a
+composition theorem with whatever computes those masks.
 -/
 
 namespace FleetRisingTideProof
@@ -31,7 +40,7 @@ structure PromotionGateInput where
   hardware_override : UInt64
   deriving DecidableEq, Repr
 
-/-- Exact functional semantics of `kernels/fleet/rising_tide_promotion_gate.nssa`.
+/-- Hand-written model of `kernels/fleet/rising_tide_promotion_gate.nssa` (not linked to its bytes).
 Uses propositional `=` / `≠` so the compiled kernel term avoids `Lean.Syntax` /
 `BEq` auto-params and replays purely inside `#![no_std]` `NoStdLeanKernel`. -/
 def evalPromotionGate (inp : PromotionGateInput) : Int :=

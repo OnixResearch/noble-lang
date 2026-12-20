@@ -1456,7 +1456,7 @@ fn fleet_decision_antilockout_real_lean_nld1_export_pack_and_nostd_replay() {
         &checkpoint,
         &expected_statements,
     )
-    .expect("verify_npkg_v3_with_lms_bound MUST replay and admit all 10 real Lean NLD1 proofs");
+    .expect("verify_npkg_v3_with_lms_bound MUST replay all 10 real Lean NLD1 proofs");
     let v3_replay_ms = t_v3.elapsed().as_secs_f64() * 1000.0;
 
     // Statement-bound replay only: these theorems are not bound to the shipped

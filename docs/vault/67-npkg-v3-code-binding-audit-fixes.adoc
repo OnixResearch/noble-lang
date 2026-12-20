@@ -34,7 +34,7 @@ Upstream Friction: none
 
 | L1 (High)
 | The Fleet theorems are about hand-written Lean models, not the `.nssa` kernels or their bytes.
-| **Open.** The four Fleet modules are now in `flake.nix` (`lean-tk-fleet-security-tcb`) and `REQUIRED_LEAN_FILES`, and their docstrings, the README and the scope card say what they prove. The model/kernel link is still differential-test evidence only.
+| **Open.** The four audited Fleet modules, and `FleetRisingTideProof` (added on main the same day, same pattern), are now in `flake.nix` (`lean-tk-fleet-security-tcb`) and `REQUIRED_LEAN_FILES`, and their docstrings, the README and the scope card say what they prove. The model/kernel link is still differential-test evidence only.
 
 | L2 (High)
 | The Fleet security laws restate input validation over caller-supplied fields.
@@ -62,7 +62,7 @@ Upstream Friction: none
 
 | N1–N5 (Low)
 | Kernel rejections reported as fuel exhaustion; `axioms_used` covered the whole delta; base checkpoint unpinned; README gate failing; loops the backends refuse.
-| Precise kernel error codes; `target_axioms_used` per target closure; `--base-closure-blake3` and `NOBLE_BASE_CLOSURE_BLAKE3`; regenerated README counts (`254` `.lean` files); the parsers reject `for` bodies that write the loop count or iterator.
+| Precise kernel error codes; `target_axioms_used` per target closure; `--base-closure-blake3` and `NOBLE_BASE_CLOSURE_BLAKE3`; regenerated README counts (`255` `.lean` files); the parsers reject `for` bodies that write the loop count or iterator.
 |===
 
 == 3. Behaviour and API changes
@@ -79,12 +79,12 @@ Upstream Friction: none
 
 Debug builds, Lean 4.35 supplied through `NOBLE_LEAN_BIN_DIR`.
 
-* Lean 4.35: the four Fleet modules and `NobleSqliteBehavioralRefineProof` compile; exhaustive per-module counts are `84` / `176` / `13` / `130` declarations for anti-lockout / mantle / onix-mesh / quorum, all with axioms within `propext`, `Classical.choice` and `Quot.sound`. The new flake check evaluates to a derivation; the three external kernels were not run for it in this change.
-* Workspace crates: `noble-ssa` `110`, `noble-verify-core` `99` unit + `21` integration (including the code-bound fat-package test), `noble-code-bind-fixture` `6` (including the `5` spec-market admission tests), `noble-store-core` `64`, `noble-embed` `67`, `noble-tools` `41`, `xtask` `94`: all pass. `noble-witness-check` passes except tests that fail identically at `dd31a35` (below).
-* Tools: `noble-execd` `43`, `noble-verify-abi` `11`, `noble-agent-firewall` `41`, `noble-iroh-store` superopt market and foundry `6`, `noble-sqlite` `npkg_sqlite_e2e` `5`, the mantle fleet tests `2`: all pass. `noble-pcc-self` passes `7` of `8`.
+* Lean 4.35: the five Fleet modules and `NobleSqliteBehavioralRefineProof` compile; exhaustive per-module counts are `84` / `176` / `13` / `130` / `52` declarations for anti-lockout / mantle / onix-mesh / quorum / rising tide, all with axioms within `propext`, `Classical.choice` and `Quot.sound`. The new flake check evaluates to a derivation; the three external kernels were not run for it in this change.
+* Workspace crates: `noble-ssa` `111`, `noble-verify-core` `99` unit + `21` integration (including the code-bound fat-package test), `noble-code-bind-fixture` `6` (including the `5` spec-market admission tests), `noble-store-core` `64`, `noble-embed` `67`, `noble-tools` `41`, `xtask` `94`: all pass. `noble-witness-check` passes except tests that fail identically at `dd31a35` (below).
+* Tools: `noble-execd` `43`, `noble-verify-abi` `11`, `noble-agent-firewall` `41`, `noble-iroh-store` superopt market and foundry `6`, `noble-sqlite` `npkg_sqlite_e2e` `5`: all pass. Fleet bundle suites after rebasing onto main: real-Lean NLD1 export and replay of all five Fleet modules `1`, rising tide `1`, mantle `2`, tier 1 `2`: all pass; quorum passes `1` of `3`. `noble-pcc-self` passes `7` of `8`.
 * Static gates: `cargo xtask check-tcb-hygiene` `16/16` and `cargo xtask readme --check` pass.
-* Failures that are identical at `dd31a35`: `noble-pcc-self` `three_way_differential_parity_zen5_prot_none` (Stage0 C rejects valid NLD1, `52` mismatches); `noble-witness-check` `vcgen_nested_synth` (stack overflow) and `5` `witness_check_cli` tests that require the exact pinned Lean release binary; `cargo clippy --workspace -- -D warnings` (errors in `noble-pcc-elf-core`, untouched here). In the workspace crates it edits, this change adds no new clippy warning; the existing `too_many_arguments` warning on `compute_candidate_cert_blake3` now counts `17` arguments instead of `16`.
-* Not run: the external triple-kernel check, the other Fleet tier/quorum/rescue/SQLite bundle suites, the arena and bench end-to-end suites, and the iroh QUIC end-to-end tests.
+* Failures that are identical at `dd31a35`: `noble-pcc-self` `three_way_differential_parity_zen5_prot_none` (Stage0 C rejects valid NLD1, `52` mismatches); `noble-witness-check` `vcgen_nested_synth` (stack overflow) and `5` `witness_check_cli` tests that require the exact pinned Lean release binary; the `2` quorum tests whose live x86-64 harness is killed by a signal in this sandbox; `cargo clippy --workspace -- -D warnings` (errors in `noble-pcc-elf-core`, untouched here). In the workspace crates it edits, this change adds no new clippy warning; the existing `too_many_arguments` warning on `compute_candidate_cert_blake3` now counts `17` arguments instead of `16`.
+* Not run: the external triple-kernel check, the rescue-guard and SQLite Fleet bundle suites, the arena and bench end-to-end suites, and the iroh QUIC end-to-end tests.
 
 == 5. Open items
 

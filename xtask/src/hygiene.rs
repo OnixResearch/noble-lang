@@ -240,6 +240,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/FleetMantleSealProof.lean",
     "verification/gpu-lower/proofs/FleetOnixMeshFsmProof.lean",
     "verification/gpu-lower/proofs/FleetQuorumAuthProof.lean",
+    "verification/gpu-lower/proofs/FleetRisingTideProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
