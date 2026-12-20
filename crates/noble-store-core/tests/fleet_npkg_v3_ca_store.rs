@@ -1139,3 +1139,77 @@ fn fleet_npkg_v3_ca_store_enforces_snix_vs_casita_backend_isolation() {
 
     let _ = fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn fleet_npkg_v3_ca_store_rejects_asymmetric_per_symbol_dual_isa_bundle() {
+    // Regression test: global NFAT slices have both x86_64 & aarch64 AND global proof entries
+    // include both x86_64 & aarch64, yet `sym_a` only has x86_64 and `sym_b` only has aarch64.
+    // `verify_fat_fleet_npkg_v3` MUST reject this fail-closed with `E_FLEET_MISSING_REQUIRED_ISA`
+    // and write zero envelopes to the CA store!
+    let (_checkpoint, deltas) = build_prop_base_and_nld1_deltas(&[
+        "FleetSpec.sym_a_x86_64".to_string(),
+        "FleetSpec.sym_b_aarch64".to_string(),
+    ]);
+    let mut exec_text = Vec::new();
+    exec_text.extend_from_slice(&[0xb8, 1, 0, 0, 0, 0x90, 0x90, 0xc3]); // sym_a x86_64 (8 B)
+    exec_text.extend_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]); // sym_b aarch64 (8 B)
+    let x86_elf = make_mock_elf64(EM_X86_64, b"asym-x86_64-slice");
+    let arm_elf = make_mock_elf64(EM_AARCH64, b"asym-aarch64-slice");
+    let payload = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
+        (NpkgCoreIsaProfile::Aarch64Neon, &arm_elf),
+    ]);
+    let syms = [
+        NpkgV3BuildSymbol {
+            name: "sym_a",
+            exec_offset: 0,
+            size_bytes: 8,
+            stack_bound_bytes: 128,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id: *blake3::hash(b"asym:sym_a").as_bytes(),
+            target_root: deltas[0].0.as_str(),
+            nld1_bytes: deltas[0].1.as_slice(),
+        },
+        NpkgV3BuildSymbol {
+            name: "sym_b",
+            exec_offset: 8,
+            size_bytes: 8,
+            stack_bound_bytes: 128,
+            isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
+            spec_id: *blake3::hash(b"asym:sym_b").as_bytes(),
+            target_root: deltas[1].0.as_str(),
+            nld1_bytes: deltas[1].1.as_slice(),
+        },
+    ];
+    let asym_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::FatMultiIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *blake3::hash(b"asym-spec").as_bytes(),
+        contract_id: *blake3::hash(b"asym-contract").as_bytes(),
+        abi_id: *blake3::hash(b"asym-abi").as_bytes(),
+        metadata_bytes: br#"{"schema":"asym-test/v1"}"#,
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("structurally valid asymmetric fat .npkg v3");
+
+    let (state_dir, mut ca_store) = open_fleet_ca_store("asym-dual-isa", MantleStoreBackend::Snix);
+    let prod_lms_pk = prod_lms_pubkey_blake3();
+    let err = ca_store
+        .publish_verified_npkg_v3("asymmetric-fleet-bundle", &asym_npkg, &prod_lms_pk)
+        .expect_err("asymmetric sym_a@x86_64 + sym_b@aarch64 MUST fail closed");
+    assert!(
+        err.to_string().contains(E_FLEET_MISSING_REQUIRED_ISA),
+        "expected {E_FLEET_MISSING_REQUIRED_ISA}, got: {err}"
+    );
+    assert_eq!(
+        count_castore_envelopes(ca_store.castore_dir()),
+        0,
+        "rejected asymmetric bundle must write zero envelopes"
+    );
+
+    let _ = fs::remove_dir_all(&state_dir);
+}

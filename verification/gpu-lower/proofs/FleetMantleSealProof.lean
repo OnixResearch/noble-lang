@@ -77,13 +77,13 @@ def ctBytesDiff : List UInt8 → List UInt8 → UInt8
   | a :: as, b :: bs => (a ^^^ b) ||| ctBytesDiff as bs
   | _, _ => 1
 
-/-- Byte-by-byte symlink scanner matching lines 168-199 of `mantle_seal_verify.nssa`:
-- Rejects any NUL (`0x00`) or ASCII control byte (`< 0x20 = 32`) with `-9`
+/-- Byte-by-byte symlink scanner matching lines 168-202 of `mantle_seal_verify.nssa`:
+- Rejects any NUL (`0x00`), ASCII control byte (`< 0x20 = 32`), or DEL (`0x7F = 127`) with `-9`
 - Rejects any `..` traversal (consecutive `0x2E = 46` bytes) with `-10` -/
 def scanSymlinkLoop : List UInt8 → UInt8 → Int
   | [], _ => 0
   | ch :: rest, prev =>
-    if ch < 32 then
+    if ch < 32 ∨ ch = 127 then
       -9
     else if prev = 46 ∧ ch = 46 then
       -10
@@ -126,73 +126,97 @@ def evalMantleSeal (inp : MantleSealInput) : Int :=
 
 /-! ### Bit-level soundness lemmas for constant-time XOR/OR equality checks -/
 
-private theorem uint64_eq_of_toBitVec {x y : UInt64} (h : x.toBitVec = y.toBitVec) : x = y := by
-  cases x
-  cases y
-  simp only at h
+private theorem uint64_eq_of_toNat {x y : UInt64} (h : x.toNat = y.toNat) : x = y := by
+  cases x with | ofBitVec xb =>
+  cases y with | ofBitVec yb =>
+  cases xb with | ofFin xf =>
+  cases yb with | ofFin yf =>
+  cases xf with | mk xn hx =>
+  cases yf with | mk yn hy =>
+  simp only [UInt64.toNat, BitVec.toNat] at h
   subst h
   rfl
 
-private theorem uint8_eq_of_toBitVec {x y : UInt8} (h : x.toBitVec = y.toBitVec) : x = y := by
-  cases x
-  cases y
-  simp only at h
+private theorem uint8_eq_of_toNat {x y : UInt8} (h : x.toNat = y.toNat) : x = y := by
+  cases x with | ofBitVec xb =>
+  cases y with | ofBitVec yb =>
+  cases xb with | ofFin xf =>
+  cases yb with | ofFin yf =>
+  cases xf with | mk xn hx =>
+  cases yf with | mk yn hy =>
+  simp only [UInt8.toNat, BitVec.toNat] at h
   subst h
   rfl
 
 private theorem uint64_or_eq_zero {x y : UInt64} (h : (x ||| y) = 0) :
     x = 0 ∧ y = 0 := by
-  have hbv : (x.toBitVec ||| y.toBitVec) = 0#64 := congrArg UInt64.toBitVec h
+  have hnat : (x.toNat ||| y.toNat) = 0 := by
+    have h0 := congrArg UInt64.toNat h
+    rw [UInt64.toNat_or] at h0
+    exact h0
   constructor
-  · apply uint64_eq_of_toBitVec
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
-    simp [hi'.1]
-  · apply uint64_eq_of_toBitVec
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
-    simp [hi'.2]
+  · apply uint64_eq_of_toNat
+    apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) hnat
+    rw [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
+    rw [hi.1]
+    exact (Nat.zero_testBit i).symm
+  · apply uint64_eq_of_toNat
+    apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) hnat
+    rw [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
+    rw [hi.2]
+    exact (Nat.zero_testBit i).symm
 
 private theorem uint64_xor_eq_zero {x y : UInt64} (h : (x ^^^ y) = 0) :
     x = y := by
-  have hbv : (x.toBitVec ^^^ y.toBitVec) = 0#64 := congrArg UInt64.toBitVec h
-  apply uint64_eq_of_toBitVec
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at hi'
-  cases h1 : x.toBitVec.getLsbD i <;> cases h2 : y.toBitVec.getLsbD i <;> simp [h1, h2] at hi' ⊢
+  have hnat : (x.toNat ^^^ y.toNat) = 0 := by
+    have h0 := congrArg UInt64.toNat h
+    rw [UInt64.toNat_xor] at h0
+    exact h0
+  apply uint64_eq_of_toNat
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hi := congrArg (fun n => n.testBit i) hnat
+  rw [Nat.testBit_xor, Nat.zero_testBit] at hi
+  cases h1 : x.toNat.testBit i <;> cases h2 : y.toNat.testBit i <;> simp [h1, h2] at hi ⊢
 
 private theorem uint8_or_eq_zero {x y : UInt8} (h : (x ||| y) = 0) :
     x = 0 ∧ y = 0 := by
-  have hbv : (x.toBitVec ||| y.toBitVec) = 0#8 := congrArg UInt8.toBitVec h
+  have hnat : (x.toNat ||| y.toNat) = 0 := by
+    have h0 := congrArg UInt8.toNat h
+    rw [UInt8.toNat_or] at h0
+    exact h0
   constructor
-  · apply uint8_eq_of_toBitVec
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
-    simp [hi'.1]
-  · apply uint8_eq_of_toBitVec
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-    simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.or_eq_false_iff] at hi'
-    simp [hi'.2]
+  · apply uint8_eq_of_toNat
+    apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) hnat
+    rw [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
+    rw [hi.1]
+    exact (Nat.zero_testBit i).symm
+  · apply uint8_eq_of_toNat
+    apply Nat.eq_of_testBit_eq
+    intro i
+    have hi := congrArg (fun n => n.testBit i) hnat
+    rw [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at hi
+    rw [hi.2]
+    exact (Nat.zero_testBit i).symm
 
 private theorem uint8_xor_eq_zero {x y : UInt8} (h : (x ^^^ y) = 0) :
     x = y := by
-  have hbv : (x.toBitVec ^^^ y.toBitVec) = 0#8 := congrArg UInt8.toBitVec h
-  apply uint8_eq_of_toBitVec
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  have hi' := congrArg (fun bv => bv.getLsbD i) hbv
-  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at hi'
-  cases h1 : x.toBitVec.getLsbD i <;> cases h2 : y.toBitVec.getLsbD i <;> simp [h1, h2] at hi' ⊢
+  have hnat : (x.toNat ^^^ y.toNat) = 0 := by
+    have h0 := congrArg UInt8.toNat h
+    rw [UInt8.toNat_xor] at h0
+    exact h0
+  apply uint8_eq_of_toNat
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hi := congrArg (fun n => n.testBit i) hnat
+  rw [Nat.testBit_xor, Nat.zero_testBit] at hi
+  cases h1 : x.toNat.testBit i <;> cases h2 : y.toNat.testBit i <;> simp [h1, h2] at hi ⊢
 
 /-- Constant-time 4-word XOR/OR digest diff is `0` iff the two 256-bit digests are equal. -/
 theorem ctDigestDiff_eq_zero_iff (a b : NarDigest) :
@@ -216,10 +240,11 @@ theorem ctDigestDiff_eq_zero_iff (a b : NarDigest) :
     unfold ctDigestDiff
     have hSelf : ∀ w : UInt64, (w ^^^ w) = 0 := by
       intro w
-      apply uint64_eq_of_toBitVec
-      apply BitVec.eq_of_getLsbD_eq
-      intro i hi
-      simp
+      apply uint64_eq_of_toNat
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [UInt64.toNat_xor, Nat.testBit_xor, Bool.xor_self]
+      exact (Nat.zero_testBit i).symm
     simp [hSelf]
 
 /-- Constant-time byte-list XOR/OR diff is `0` only if the two byte lists are identical. -/
@@ -235,29 +260,31 @@ private theorem ctBytesDiff_eq_zero_imp :
     have hRest := ctBytesDiff_eq_zero_imp xs ys hTail
     rw [hEq, hRest]
 
-/-- Inductive invariant for `scanSymlinkLoop`: returning `0` guarantees no `..` traversal
-and no control/NUL byte (`< 0x20`). -/
+/-- Inductive invariant for `scanSymlinkLoop`: returning `0` guarantees no `..` traversal,
+no control/NUL byte (`< 0x20`), and no DEL byte (`0x7F = 127`). -/
 private theorem scanSymlinkLoop_clean :
     ∀ (bs : List UInt8) (prev : UInt8),
       scanSymlinkLoop bs prev = 0 →
       (∀ h t, bs = h :: t → ¬ (prev = 46 ∧ h = 46)) ∧
       ¬ hasDotDot bs ∧
-      (∀ b ∈ bs, 32 ≤ b)
+      (∀ b ∈ bs, 32 ≤ b ∧ b ≠ 127)
   | [], _, _ =>
     ⟨fun _ _ h => (nomatch h), fun h => h, fun _ h => (nomatch h)⟩
   | ch :: rest, prev, h => by
     unfold scanSymlinkLoop at h
     split at h
     · contradiction
-    · rename_i hNotCtrl
+    · rename_i hNotForbidden
       split at h
       · contradiction
       · rename_i hNotPair
         have ih := scanSymlinkLoop_clean rest ch h
+        have hNotCtrl : ¬ (ch < 32) := fun hc => hNotForbidden (Or.inl hc)
+        have hChNeDel : ch ≠ 127 := fun hd => hNotForbidden (Or.inr hd)
         have hChGe : 32 ≤ ch := by
           rw [UInt8.le_iff_toNat_le]
           rw [UInt8.lt_iff_toNat_lt] at hNotCtrl
-          omega
+          exact Nat.le_of_not_lt hNotCtrl
         refine ⟨?_, ?_, ?_⟩
         · intro h' t' hEq
           cases hEq
@@ -271,7 +298,7 @@ private theorem scanSymlinkLoop_clean :
             · exact ih.2.1 hLater
         · intro b hb
           cases hb with
-          | head => exact hChGe
+          | head => exact ⟨hChGe, hChNeDel⟩
           | tail _ hMem => exact ih.2.2 b hMem
 
 private theorem ite_pos {p : Prop} [d : Decidable p] {a b : α} (hp : p) :
@@ -348,7 +375,7 @@ theorem mantle_seal_symlink_confined_to_store_or_dev_null (inp : MantleSealInput
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
-  have hNeZero : inp.symlink_bytes.length ≠ 0 := by omega
+  have hNeZero : inp.symlink_bytes.length ≠ 0 := Nat.ne_of_gt hNonEmpty
   rw [ite_neg hNeZero] at h
   by_cases hScan : scanSymlink inp.symlink_bytes = 0
   · rw [ite_pos hScan] at h
@@ -388,11 +415,19 @@ theorem mantle_seal_eval_rejects_dev_null2 (inp : MantleSealInput)
   · exact hNe hEq
   · exact hNotNix hNix
 
-/-- Bonus: Every admitted seal contains zero NUL or ASCII control characters (`< 0x20`)
-in its symlink target bytes. -/
+/-- Short-name alias for `.npkg` v3 `NPTB` 63-byte `target_root` wire slot, directly
+backed by `mantle_seal_symlink_confined_to_store_or_dev_null`. -/
+theorem mantle_seal_symlink_confined (inp : MantleSealInput)
+    (h : evalMantleSeal inp = 0) (hNonEmpty : inp.symlink_bytes.length > 0) :
+    (inp.symlink_bytes = devNullBytes ∨ isNixStorePrefix inp.symlink_bytes) ∧
+    ¬ hasDotDot inp.symlink_bytes :=
+  mantle_seal_symlink_confined_to_store_or_dev_null inp h hNonEmpty
+
+/-- Bonus: Every admitted seal contains zero NUL, ASCII control characters (`< 0x20`),
+or DEL (`0x7F = 127`) bytes in its symlink target bytes. -/
 theorem mantle_seal_symlink_no_control_bytes (inp : MantleSealInput)
     (h : evalMantleSeal inp = 0) :
-    ∀ b ∈ inp.symlink_bytes, 32 ≤ b := by
+    ∀ b ∈ inp.symlink_bytes, 32 ≤ b ∧ b ≠ 127 := by
   unfold evalMantleSeal at h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
   have ⟨_, h⟩ := ite_eq_zero_of_ne (by decide) h
@@ -412,6 +447,13 @@ theorem mantle_seal_symlink_no_control_bytes (inp : MantleSealInput)
     · exact (scanSymlinkLoop_clean inp.symlink_bytes 0 hScan).2.2
     · rw [ite_neg hScan] at h
       exact absurd h hScan
+
+/-- Negative control: Any symlink target containing DEL (`0x7F = 127`) is never admitted. -/
+theorem mantle_seal_eval_rejects_del (inp : MantleSealInput)
+    (hDel : (127 : UInt8) ∈ inp.symlink_bytes) :
+    evalMantleSeal inp ≠ 0 := by
+  intro h
+  exact (mantle_seal_symlink_no_control_bytes inp h 127 hDel).2 rfl
 
 /-- Non-vacuity witness: a valid double-built Zero-Nix seal with `/dev/null` mask symlink
 is admitted (`= 0`). -/
@@ -433,9 +475,11 @@ theorem mantle_seal_non_vacuous :
 #print axioms mantle_seal_zero_nix_enforced
 #print axioms mantle_seal_double_build_distinct_and_equal
 #print axioms mantle_seal_symlink_confined_to_store_or_dev_null
+#print axioms mantle_seal_symlink_confined
 #print axioms mantle_seal_rejects_dev_null2
 #print axioms mantle_seal_eval_rejects_dev_null2
 #print axioms mantle_seal_symlink_no_control_bytes
+#print axioms mantle_seal_eval_rejects_del
 #print axioms mantle_seal_non_vacuous
 
 end FleetMantleSealProof

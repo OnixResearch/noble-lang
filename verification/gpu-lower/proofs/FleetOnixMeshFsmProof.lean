@@ -20,16 +20,37 @@ namespace FleetOnixMeshFsmProof
 
 /-- Exact functional semantics of `onix_mesh_drop_transition` in
 `kernels/fleet/onix_mesh_drop_fsm.nssa`. Returns `1` iff `(from_s, to_s)` is a legal
-FSM edge, and `0` otherwise. -/
+FSM edge, and `0` otherwise.
+Uses propositional `=` / `∨` so the kernel term avoids `Int.instLinearOrderPackage` /
+`Lean.Syntax` auto-params and replays purely inside `#![no_std]` `NoStdLeanKernel`. -/
 def dropTransition (from_s to_s : Int) : Int :=
-  if from_s == 0 then
-    if to_s == 1 || to_s == 4 || to_s == 5 then 1 else 0
-  else if from_s == 1 then
-    if to_s == 2 || to_s == 5 then 1 else 0
-  else if from_s == 2 then
-    if to_s == 3 || to_s == 5 then 1 else 0
+  if from_s = 0 then
+    if to_s = 1 ∨ to_s = 4 ∨ to_s = 5 then 1 else 0
+  else if from_s = 1 then
+    if to_s = 2 ∨ to_s = 5 then 1 else 0
+  else if from_s = 2 then
+    if to_s = 3 ∨ to_s = 5 then 1 else 0
   else
     0
+
+private theorem ite_pos {p : Prop} [d : Decidable p] {a b : α} (hp : p) :
+    (if p then a else b) = a := by
+  cases d with
+  | isTrue _ => rfl
+  | isFalse hnp => exact absurd hp hnp
+
+private theorem ite_neg {p : Prop} [d : Decidable p] {a b : α} (hnp : ¬ p) :
+    (if p then a else b) = b := by
+  cases d with
+  | isTrue hp => exact absurd hp hnp
+  | isFalse _ => rfl
+
+private theorem ite_zero_one_eq_one_iff {p : Prop} [d : Decidable p] :
+    (if p then (1 : Int) else 0) = 1 ↔ p := by
+  cases d with
+  | isTrue hp => exact ⟨fun _ => hp, fun _ => rfl⟩
+  | isFalse hnp =>
+    exact ⟨fun h => absurd (show (0 : Int) = 1 from h) (by decide), fun hp => absurd hp hnp⟩
 
 /-- Exact characterization of all legal Onix Mesh Drop FSM transitions. -/
 theorem drop_transition_exact_legal_set (from_s to_s : Int) :
@@ -39,40 +60,46 @@ theorem drop_transition_exact_legal_set (from_s to_s : Int) :
       (from_s = 2 ∧ (to_s = 3 ∨ to_s = 5)) := by
   unfold dropTransition
   by_cases h0 : from_s = 0
-  · subst h0
-    simp only [beq_self_eq_true, ↓reduceIte, Bool.or_eq_true, beq_iff_eq,
-      true_and, Int.reduceEq, false_and, or_false]
-    split <;> rename_i hTo
-    · simp only [true_iff]
-      rcases hTo with (rfl | rfl) | rfl
-      · exact Or.inl rfl
-      · exact Or.inr (Or.inl rfl)
-      · exact Or.inr (Or.inr rfl)
-    · simp only [Int.zero_ne_one, false_iff]
-      intro hOr
-      apply hTo
-      rcases hOr with rfl | rfl | rfl
-      · exact Or.inl (Or.inl rfl)
-      · exact Or.inl (Or.inr rfl)
-      · exact Or.inr rfl
-  · by_cases h1 : from_s = 1
-    · subst h1
-      simp only [Int.reduceBEq, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
-        Bool.or_eq_true, beq_iff_eq, Int.reduceEq, false_and, true_and, false_or, or_false]
-      split <;> rename_i hTo
-      · simp [hTo]
-      · simp [hTo]
-    · by_cases h2 : from_s = 2
-      · subst h2
-        simp only [Int.reduceBEq, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
-          Bool.or_eq_true, beq_iff_eq, Int.reduceEq, false_and, true_and, false_or]
-        split <;> rename_i hTo
-        · simp [hTo]
-        · simp [hTo]
-      · have hb0 : (from_s == 0) = false := beq_false_of_ne h0
-        have hb1 : (from_s == 1) = false := beq_false_of_ne h1
-        have hb2 : (from_s == 2) = false := beq_false_of_ne h2
-        simp [hb0, hb1, hb2, h0, h1, h2]
+  · rw [ite_pos h0, ite_zero_one_eq_one_iff]
+    constructor
+    · intro hTo
+      exact Or.inl ⟨h0, hTo⟩
+    · intro hDisj
+      rcases hDisj with ⟨_, hTo⟩ | ⟨h1, _⟩ | ⟨h2, _⟩
+      · exact hTo
+      · exact absurd (h0.symm.trans h1) (by decide)
+      · exact absurd (h0.symm.trans h2) (by decide)
+  · rw [ite_neg h0]
+    by_cases h1 : from_s = 1
+    · rw [ite_pos h1, ite_zero_one_eq_one_iff]
+      constructor
+      · intro hTo
+        exact Or.inr (Or.inl ⟨h1, hTo⟩)
+      · intro hDisj
+        rcases hDisj with ⟨h0', _⟩ | ⟨_, hTo⟩ | ⟨h2, _⟩
+        · exact absurd h0' h0
+        · exact hTo
+        · exact absurd (h1.symm.trans h2) (by decide)
+    · rw [ite_neg h1]
+      by_cases h2 : from_s = 2
+      · rw [ite_pos h2, ite_zero_one_eq_one_iff]
+        constructor
+        · intro hTo
+          exact Or.inr (Or.inr ⟨h2, hTo⟩)
+        · intro hDisj
+          rcases hDisj with ⟨h0', _⟩ | ⟨h1', _⟩ | ⟨_, hTo⟩
+          · exact absurd h0' h0
+          · exact absurd h1' h1
+          · exact hTo
+      · rw [ite_neg h2]
+        constructor
+        · intro hEq
+          exact absurd hEq (by decide)
+        · intro hDisj
+          rcases hDisj with ⟨h0', _⟩ | ⟨h1', _⟩ | ⟨h2', _⟩
+          · exact absurd h0' h0
+          · exact absurd h1' h1
+          · exact absurd h2' h2
 
 /-- Terminal states (`3 = Verified`, `4 = Declined`, `5 = Failed`) are absorbing:
 no outgoing transition is ever admitted. -/
@@ -86,25 +113,21 @@ theorem drop_transition_out_of_range_fail_closed (from_s to_s : Int)
     (hOor : from_s < 0 ∨ from_s ≥ 6 ∨ to_s < 0 ∨ to_s ≥ 6) :
     dropTransition from_s to_s = 0 := by
   unfold dropTransition
-  split <;> rename_i h0
-  · simp only [beq_iff_eq] at h0
-    split <;> rename_i hTo
-    · simp only [Bool.or_eq_true, beq_iff_eq] at hTo
-      omega
-    · rfl
-  · split <;> rename_i h1
-    · simp only [beq_iff_eq] at h1
-      split <;> rename_i hTo
-      · simp only [Bool.or_eq_true, beq_iff_eq] at hTo
-        omega
-      · rfl
-    · split <;> rename_i h2
-      · simp only [beq_iff_eq] at h2
-        split <;> rename_i hTo
-        · simp only [Bool.or_eq_true, beq_iff_eq] at hTo
-          omega
-        · rfl
-      · rfl
+  by_cases h0 : from_s = 0
+  · rw [ite_pos h0]
+    have hTo : ¬ (to_s = 1 ∨ to_s = 4 ∨ to_s = 5) := by omega
+    exact ite_neg hTo
+  · rw [ite_neg h0]
+    by_cases h1 : from_s = 1
+    · rw [ite_pos h1]
+      have hTo : ¬ (to_s = 2 ∨ to_s = 5) := by omega
+      exact ite_neg hTo
+    · rw [ite_neg h1]
+      by_cases h2 : from_s = 2
+      · rw [ite_pos h2]
+        have hTo : ¬ (to_s = 3 ∨ to_s = 5) := by omega
+        exact ite_neg hTo
+      · exact ite_neg h2
 
 /-- Strict monotonic progression (DAG acyclicity): every legal transition strictly
 increases the state ordinal, forbidding self-loops and backward state regressions. -/
@@ -119,12 +142,18 @@ theorem drop_transition_range_binary (from_s to_s : Int) :
     dropTransition from_s to_s = 0 ∨ dropTransition from_s to_s = 1 := by
   unfold dropTransition
   split
-  · split <;> simp
   · split
-    · split <;> simp
+    · exact Or.inr rfl
+    · exact Or.inl rfl
+  · split
     · split
-      · split <;> simp
-      · simp
+      · exact Or.inr rfl
+      · exact Or.inl rfl
+    · split
+      · split
+        · exact Or.inr rfl
+        · exact Or.inl rfl
+      · exact Or.inl rfl
 
 #print axioms drop_transition_exact_legal_set
 #print axioms drop_transition_terminal_states_absorbing

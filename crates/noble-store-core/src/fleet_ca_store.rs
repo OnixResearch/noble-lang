@@ -23,6 +23,7 @@
 //!   still requires unconditional `#![no_std]` `NoStdLeanKernel` replay with consumer-owned
 //!   `expected_statements` (`verify_npkg_v3_and_admit`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use noble_verify_core::binary_delta_export::{
@@ -301,19 +302,31 @@ fn verify_fat_fleet_npkg_v3<'a>(
         )));
     }
 
-    let mut proof_has_x86_64 = false;
-    let mut proof_has_aarch64 = false;
+    // Enforce strict per-symbol dual-ISA parity: EVERY exported symbol MUST have BOTH an
+    // `x86_64` AND an `aarch64` embedded NLD1 proof entry (rejects asymmetric bundles such as
+    // `sym_a@x86_64` + `sym_b@aarch64` fail-closed with zero cross-ISA credit transfer).
+    let mut symbol_isas: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
     for entry in view.proof_entries() {
+        let coverage = symbol_isas
+            .entry(entry.symbol_name())
+            .or_insert((false, false));
         match isa_family(entry.isa_profile()) {
-            FLEET_REQUIRED_ISA_X86_64 => proof_has_x86_64 = true,
-            FLEET_REQUIRED_ISA_AARCH64 => proof_has_aarch64 = true,
+            FLEET_REQUIRED_ISA_X86_64 => coverage.0 = true,
+            FLEET_REQUIRED_ISA_AARCH64 => coverage.1 = true,
             _ => {}
         }
     }
-    if !proof_has_x86_64 || !proof_has_aarch64 {
+    if symbol_isas.is_empty() {
         return Err(StoreError::Storage(format!(
-            "{E_FLEET_MISSING_REQUIRED_ISA}: fat .npkg v3 embedded NLD1 proof table must cover both `{FLEET_REQUIRED_ISA_X86_64}` and `{FLEET_REQUIRED_ISA_AARCH64}`"
+            "{E_FLEET_MISSING_REQUIRED_ISA}: fat .npkg v3 embedded NLD1 proof table contains zero symbols"
         )));
+    }
+    for (sym_name, (has_x86_64, has_aarch64)) in symbol_isas {
+        if !has_x86_64 || !has_aarch64 {
+            return Err(StoreError::Storage(format!(
+                "{E_FLEET_MISSING_REQUIRED_ISA}: symbol `{sym_name}` in fat .npkg v3 must have embedded NLD1 proof entries for both `{FLEET_REQUIRED_ISA_X86_64}` (present={has_x86_64}) and `{FLEET_REQUIRED_ISA_AARCH64}` (present={has_aarch64})"
+            )));
+        }
     }
 
     Ok(view)

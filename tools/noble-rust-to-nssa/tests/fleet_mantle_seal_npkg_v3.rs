@@ -530,7 +530,7 @@ fn oracle_mantle_seal_verify(req: &[u8; REQ_LEN], req_len: u64, flags: u64) -> S
     let path = &req[128..128 + (sym_len as usize)];
     let mut prev = 0u8;
     for (i, &ch) in path.iter().enumerate() {
-        if ch < 0x20 {
+        if ch < 0x20 || ch == 0x7F {
             return SealAudit {
                 decision: E_FORBIDDEN_PATH_BYTE,
                 diff_acc_or_offset: i as u64,
@@ -787,14 +787,17 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
         E_NONZERO_RESERVED
     );
 
-    // 10. Forbidden path bytes (NUL & control < 0x20) -> -9
-    let forbidden_paths: [(&str, &[u8]); 6] = [
+    // 10. Forbidden path bytes (NUL, ASCII control < 0x20, & DEL 0x7F) -> -9
+    let forbidden_paths: [(&str, &[u8]); 9] = [
         ("embedded_nul_nix_store", b"/nix/store/abc\x00def"),
         ("trailing_nul_dev_null", b"/dev/null\x00"),
         ("leading_nul", b"\x00/dev/null"),
         ("newline_in_path", b"/nix/store/abc\ndef"),
         ("tab_in_path", b"/nix/store/abc\tdef"),
         ("ctrl_0x1f_in_path", b"/nix/store/abc\x1fdef"),
+        ("del_0x7f_in_nix_store", b"/nix/store/abc\x7fdef"),
+        ("trailing_del_0x7f_dev_null", b"/dev/null\x7f"),
+        ("leading_del_0x7f", b"\x7f/dev/null"),
     ];
     for (name, path) in forbidden_paths {
         assert_eq!(

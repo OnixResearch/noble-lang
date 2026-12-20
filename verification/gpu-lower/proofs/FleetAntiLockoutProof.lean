@@ -33,28 +33,37 @@ structure RescueGuardInput where
   deriving DecidableEq, Repr
 
 /-- Exact functional semantics of `kernels/fleet/onixos_rescue_guard.nssa`.
-Note: `%flags` is ignored by the kernel and can never weaken any anti-lockout invariant. -/
+Note: `%flags` is ignored by the kernel and can never weaken any anti-lockout invariant.
+Uses propositional `=` / `≠` / `∧` (matching `FleetQuorumAuthProof`) so the compiled kernel
+term avoids `Std.Packages.LinearPreorderOfLEArgs` / `Lean.Syntax` auto-params and replays
+purely inside `#![no_std]` `NoStdLeanKernel`. -/
 def evalRescueGuard (inp : RescueGuardInput) : Int :=
-  if inp.req_len != 64 then
+  if inp.req_len ≠ 64 then
     -1
-  else if !(1 ≤ inp.mutation_kind && inp.mutation_kind ≤ 4) then
+  else if ¬ (1 ≤ inp.mutation_kind ∧ inp.mutation_kind ≤ 4) then
     -1
-  else if (inp.protected_allowlist_mask &&& 0x1F) != 0x1F then
+  else if (inp.protected_allowlist_mask &&& 0x1F) ≠ 0x1F then
     -2
-  else if (inp.target_disable_mask &&& inp.protected_allowlist_mask) != 0 then
+  else if (inp.target_disable_mask &&& inp.protected_allowlist_mask) ≠ 0 then
     -3
-  else if !(2 ≤ inp.remaining_rescue_channels) then
+  else if ¬ (2 ≤ inp.remaining_rescue_channels) then
     -4
-  else if inp.gc_targets_blessed_or_current != 0 then
+  else if inp.gc_targets_blessed_or_current ≠ 0 then
     -5
-  else if inp.mutation_kind == 1 && inp.has_boot_bless_watchdog != 1 then
+  else if inp.mutation_kind = 1 ∧ inp.has_boot_bless_watchdog ≠ 1 then
     -6
-  else if inp.iphone_se_quorum_preserved != 1 then
+  else if inp.iphone_se_quorum_preserved ≠ 1 then
     -7
-  else if inp.reserved_zero != 0 then
+  else if inp.reserved_zero ≠ 0 then
     -8
   else
     0
+
+private theorem ite_neg_eq_zero {p : Prop} [d : Decidable p] {k : Int} {rest : Int}
+    (hk : k ≠ 0) (h : (if p then k else rest) = 0) : ¬ p ∧ rest = 0 := by
+  cases d with
+  | isTrue _ => exact absurd h hk
+  | isFalse hnp => exact ⟨hnp, h⟩
 
 /-- Law 1: Any admitted mutation preserves all 5 mandatory rescue allowlist bits (`0x1F`)
 and never disables any bit in the protected allowlist. -/
@@ -63,42 +72,36 @@ theorem rescue_guard_admitted_preserves_allowlist (inp : RescueGuardInput)
     (inp.protected_allowlist_mask &&& 0x1F) = 0x1F ∧
     (inp.target_disable_mask &&& inp.protected_allowlist_mask) = 0 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ hAllow hOverlap
-  simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hAllow hOverlap
-  exact ⟨hAllow, hOverlap⟩
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hAllow, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hOverlap, _⟩ := ite_neg_eq_zero (by decide) h
+  exact ⟨Decidable.of_not_not hAllow, Decidable.of_not_not hOverlap⟩
 
 /-- Law 2: Any admitted mutation leaves at least 2 reachable rescue channels. -/
 theorem rescue_guard_admitted_preserves_two_channels (inp : RescueGuardInput)
     (h : evalRescueGuard inp = 0) :
     inp.remaining_rescue_channels >= 2 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ _ _ hCh
-  simp only [Bool.not_eq_true', decide_eq_false_iff_not, Decidable.not_not] at hCh
-  exact hCh
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hCh, _⟩ := ite_neg_eq_zero (by decide) h
+  exact Decidable.of_not_not hCh
 
 /-- Law 3a: No admitted mutation may GC a blessed or currently booted generation. -/
 theorem rescue_guard_admitted_forbids_gc_blessed (inp : RescueGuardInput)
     (h : evalRescueGuard inp = 0) :
     inp.gc_targets_blessed_or_current = 0 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ _ _ _ hGc
-  simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hGc
-  exact hGc
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hGc, _⟩ := ite_neg_eq_zero (by decide) h
+  exact Decidable.of_not_not hGc
 
 /-- Law 3b: Any admitted `DEPLOY_SWITCH` (`mutation_kind = 1`) requires an armed
 boot-bless auto-rollback watchdog (`has_boot_bless_watchdog = 1`). -/
@@ -106,33 +109,29 @@ theorem rescue_guard_deploy_requires_watchdog (inp : RescueGuardInput)
     (h : evalRescueGuard inp = 0) (hDeploy : inp.mutation_kind = 1) :
     inp.has_boot_bless_watchdog = 1 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ _ _ _ _ hWd
-  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq, not_and, Decidable.not_not] at hWd
-  exact hWd hDeploy
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hWd, _⟩ := ite_neg_eq_zero (by decide) h
+  exact Decidable.of_not_not (fun hNe => hWd ⟨hDeploy, hNe⟩)
 
 /-- Law 4a: Any admitted mutation preserves the iPhone Secure Enclave quorum path. -/
 theorem rescue_guard_preserves_iphone_se_quorum (inp : RescueGuardInput)
     (h : evalRescueGuard inp = 0) :
     inp.iphone_se_quorum_preserved = 1 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i _ _ _ _ _ _ _ hQuorum
-  simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hQuorum
-  exact hQuorum
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hQuorum, _⟩ := ite_neg_eq_zero (by decide) h
+  exact Decidable.of_not_not hQuorum
 
 /-- Law 4b + framing: Any admitted mutation has exact 64-byte length, valid mutation kind
 in `1..=4`, and zero reserved field. -/
@@ -140,20 +139,17 @@ theorem rescue_guard_admitted_framing (inp : RescueGuardInput)
     (h : evalRescueGuard inp = 0) :
     inp.req_len = 64 ∧ 1 ≤ inp.mutation_kind ∧ inp.mutation_kind ≤ 4 ∧ inp.reserved_zero = 0 := by
   unfold evalRescueGuard at h
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i hLen hKind _ _ _ _ _ _ hRsv
-  simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hLen hRsv
-  simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not,
-    not_or, Decidable.not_not] at hKind
-  exact ⟨hLen, hKind.1, hKind.2, hRsv⟩
+  have ⟨hLen, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hKind, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨_, h⟩ := ite_neg_eq_zero (by decide) h
+  have ⟨hRsv, _⟩ := ite_neg_eq_zero (by decide) h
+  have hKind' := Decidable.of_not_not hKind
+  exact ⟨Decidable.of_not_not hLen, hKind'.1, hKind'.2, Decidable.of_not_not hRsv⟩
 
 /-- Non-vacuity witness: a valid `DEPLOY_SWITCH` request is admitted (`= 0`). -/
 theorem rescue_guard_non_vacuous :

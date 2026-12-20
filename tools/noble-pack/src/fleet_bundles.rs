@@ -79,12 +79,24 @@ pub const E_FLEET_UNPKG_REJECTED: &str = E_UNPKG_NOT_NPKG;
 pub const E_FLEET_LEGACY_VERSION_REJECTED: &str = "E_NPKG_LEGACY_UNREPLAYED_RETIRED";
 pub const E_FLEET_DEV_KEY_FORBIDDEN: &str = "E_FLEET_DEV_KEY_FORBIDDEN";
 pub const E_FLEET_LMS_PUBKEY_REQUIRED: &str = "E_FLEET_LMS_PUBKEY_REQUIRED";
+pub const E_FLEET_INVALID_LMS_PUBKEY: &str = "E_FLEET_INVALID_LMS_PUBKEY";
+pub const E_FLEET_UNKNOWN_FLAGS: &str = "E_FLEET_UNKNOWN_FLAGS";
 pub const E_FLEET_NOT_FAT_MULTI_ISA: &str = "E_FLEET_NOT_FAT_MULTI_ISA";
 pub const E_FLEET_MISSING_REQUIRED_ISA: &str = "E_FLEET_MISSING_REQUIRED_ISA";
 pub const E_FLEET_MISSING_EMBEDDED_NLD1: &str = E_NPKG_V3_MISSING_EMBEDDED_NLD1;
 pub const E_FLEET_PROOF_TAMPERED: &str = "E_NPKG_V3_PROOF_TAMPERED";
 pub const E_FLEET_INVALID_CONTAINER: &str = E_NPKG_V3_INVALID;
 pub const E_FLEET_SYMBOL_COVERAGE_INCOMPLETE: &str = "E_FLEET_SYMBOL_COVERAGE_INCOMPLETE";
+
+/// Exact bitmask of valid `.npkg` v3 header flags bits; any bit outside this mask fails closed
+/// with [`E_FLEET_UNKNOWN_FLAGS`].
+pub const KNOWN_V3_FLAGS_MASK: u32 = FLAG_HAS_EXEC_TEXT
+    | FLAG_HAS_WITNESS
+    | FLAG_HAS_APPROVAL
+    | FLAG_ELF_EXEC
+    | FLAG_ELF_DYN
+    | FLAG_FAT_MULTI_ISA
+    | NPKG_FLAG_HAS_PROOF_TABLE;
 
 /// Closed tier classification for Fleet Security TCB bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -548,15 +560,35 @@ pub fn compute_fleet_bundle_contract_id(bundle: FleetBundleId) -> [u8; 32] {
 }
 
 /// Computes deterministic bundle-level `abi_id` bound to the canonical fat `x86_64`+`aarch64`
-/// 4-argument StoreWorld ABI `(buf.u8, buf.u8, i64, i64) -> i64`.
+/// calling convention(s) of `bundle`.
+///
+/// - Tier-1 bundles (`CryptoPqcTcb`, `GatekeeperCompositorTcb`, `StorageCafsTcb`) exclusively
+///   export the 4-argument StoreWorld ABI `(buf.u8, buf.u8, i64, i64) -> i64`.
+/// - `DecisionAntiLockoutTcb` binds BOTH the 4-argument StoreWorld ABI
+///   (`onixos_rescue_guard`, `aspen_quorum_auth`, `mantle_seal_verify`) AND the 2-argument
+///   scalar ABI `(i64, i64) -> i64` (`onix_mesh_drop_transition`).
 pub fn compute_fleet_bundle_abi_id(bundle: FleetBundleId) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
     h.update(&[0u8]);
     h.update(bundle.as_str().as_bytes());
     h.update(&[0u8]);
-    h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64");
-    h.update(&[0u8]);
+    match bundle {
+        FleetBundleId::CryptoPqcTcb
+        | FleetBundleId::GatekeeperCompositorTcb
+        | FleetBundleId::StorageCafsTcb => {
+            h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64");
+            h.update(&[0u8]);
+        }
+        FleetBundleId::DecisionAntiLockoutTcb => {
+            h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64:");
+            h.update(b"onixos_rescue_guard,aspen_quorum_auth,mantle_seal_verify");
+            h.update(&[0u8]);
+            h.update(b"scalar_2arg_i64_i64_to_i64:");
+            h.update(b"onix_mesh_drop_transition");
+            h.update(&[0u8]);
+        }
+    }
     for arch in FLEET_REQUIRED_ISAS {
         h.update(arch.as_str().as_bytes());
         h.update(&[0u8]);
@@ -592,6 +624,16 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Returns `true` iff `pubkey_bytes` (56-byte LMS public key or 60-byte HSS root public key)
+/// is all-zero (or an HSS root whose 56-byte top LMS public key is all-zero).
+pub fn is_all_zero_lms_pubkey(pubkey_bytes: &[u8]) -> bool {
+    match pubkey_bytes.len() {
+        56 => pubkey_bytes.iter().all(|&b| b == 0),
+        60 => pubkey_bytes.iter().all(|&b| b == 0) || pubkey_bytes[4..60].iter().all(|&b| b == 0),
+        _ => false,
+    }
 }
 
 /// Returns `true` iff `pubkey_bytes` (56-byte LMS public key or 60-byte HSS root public key)
@@ -684,6 +726,8 @@ pub enum FleetAdmissionErrorKind {
     LegacyVersionRejected,
     DevKeyForbidden,
     LmsPubkeyRequired,
+    InvalidLmsPubkey,
+    UnknownFlags,
     NotFatMultiIsa,
     MissingRequiredIsa,
     MissingEmbeddedNld1,
@@ -699,6 +743,8 @@ impl FleetAdmissionErrorKind {
             Self::LegacyVersionRejected => E_FLEET_LEGACY_VERSION_REJECTED,
             Self::DevKeyForbidden => E_FLEET_DEV_KEY_FORBIDDEN,
             Self::LmsPubkeyRequired => E_FLEET_LMS_PUBKEY_REQUIRED,
+            Self::InvalidLmsPubkey => E_FLEET_INVALID_LMS_PUBKEY,
+            Self::UnknownFlags => E_FLEET_UNKNOWN_FLAGS,
             Self::NotFatMultiIsa => E_FLEET_NOT_FAT_MULTI_ISA,
             Self::MissingRequiredIsa => E_FLEET_MISSING_REQUIRED_ISA,
             Self::MissingEmbeddedNld1 => E_FLEET_MISSING_EMBEDDED_NLD1,
@@ -1066,6 +1112,12 @@ pub fn validate_fleet_bundle_admission(
                     ),
                 ));
             }
+            if is_all_zero_lms_pubkey(pk_bytes) {
+                return Err(FleetAdmissionError::new(
+                    FleetAdmissionErrorKind::InvalidLmsPubkey,
+                    "all-zero 56/60-byte LMS/HSS public key is forbidden for Fleet Security TCB admission",
+                ));
+            }
             if policy.reject_dev_ci_lms_key && is_dev_ci_lms_pubkey(pk_bytes) {
                 return Err(FleetAdmissionError::new(
                     FleetAdmissionErrorKind::DevKeyForbidden,
@@ -1102,6 +1154,14 @@ pub fn validate_fleet_bundle_admission(
     }
 
     let flags = hdr_u32(npkg_bytes, 12)?;
+    if (flags & !KNOWN_V3_FLAGS_MASK) != 0 {
+        return Err(FleetAdmissionError::new(
+            FleetAdmissionErrorKind::UnknownFlags,
+            format!(
+                "unknown .npkg v3 header flags bits set: flags=0x{flags:08x} (allowed mask=0x{KNOWN_V3_FLAGS_MASK:08x})"
+            ),
+        ));
+    }
     let has_elf_exec = (flags & FLAG_ELF_EXEC) != 0;
     let has_elf_dyn = (flags & FLAG_ELF_DYN) != 0;
     if has_elf_exec == has_elf_dyn {
@@ -1371,24 +1431,66 @@ pub fn validate_fleet_bundle_admission(
                     format!("NFAT slice `{}` BLAKE3 mismatch", isa.as_str()),
                 ));
             }
-            if blob.starts_with(&ELF_MAGIC) {
-                let target = match isa.target_arch() {
-                    TargetArch::X86_64 => TargetIsa::X86_64,
-                    TargetArch::Aarch64 => TargetIsa::Aarch64,
-                    TargetArch::Riscv64 => TargetIsa::Riscv64,
-                    TargetArch::Wasm32 => {
+            match isa.target_arch() {
+                TargetArch::X86_64 => {
+                    if !blob.starts_with(&ELF_MAGIC) {
+                        return Err(FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!(
+                                "NFAT x86_64 slice `{}` missing mandatory ELF64 magic",
+                                isa.as_str()
+                            ),
+                        ));
+                    }
+                    parse_elf64_header_for_isa(blob, TargetIsa::X86_64).map_err(|e| {
+                        FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!("NFAT ELF64 slice `{}` invalid: {e:?}", isa.as_str()),
+                        )
+                    })?;
+                }
+                TargetArch::Aarch64 => {
+                    if !blob.starts_with(&ELF_MAGIC) {
+                        return Err(FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!(
+                                "NFAT aarch64 slice `{}` missing mandatory ELF64 magic",
+                                isa.as_str()
+                            ),
+                        ));
+                    }
+                    parse_elf64_header_for_isa(blob, TargetIsa::Aarch64).map_err(|e| {
+                        FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!("NFAT ELF64 slice `{}` invalid: {e:?}", isa.as_str()),
+                        )
+                    })?;
+                }
+                TargetArch::Riscv64 => {
+                    if !blob.starts_with(&ELF_MAGIC) {
+                        return Err(FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!(
+                                "NFAT riscv64 slice `{}` missing mandatory ELF64 magic",
+                                isa.as_str()
+                            ),
+                        ));
+                    }
+                    parse_elf64_header_for_isa(blob, TargetIsa::Riscv64).map_err(|e| {
+                        FleetAdmissionError::new(
+                            FleetAdmissionErrorKind::InvalidContainer,
+                            format!("NFAT ELF64 slice `{}` invalid: {e:?}", isa.as_str()),
+                        )
+                    })?;
+                }
+                TargetArch::Wasm32 => {
+                    if blob.starts_with(&ELF_MAGIC) {
                         return Err(FleetAdmissionError::new(
                             FleetAdmissionErrorKind::InvalidContainer,
                             "wasm32 NFAT slice must not carry an ELF64 payload",
                         ));
                     }
-                };
-                parse_elf64_header_for_isa(blob, target).map_err(|e| {
-                    FleetAdmissionError::new(
-                        FleetAdmissionErrorKind::InvalidContainer,
-                        format!("NFAT ELF64 slice `{}` invalid: {e:?}", isa.as_str()),
-                    )
-                })?;
+                }
             }
             nfat_arches.insert(isa.target_arch());
             present_isas.insert(*isa);
@@ -1990,5 +2092,164 @@ mod tests {
         let nld1_err = validate_fleet_bundle_admission(&tampered_nld1, Some(&prod_pk), &policy)
             .expect_err("1-byte NLD1 tamper must be rejected");
         assert_eq!(nld1_err.code, E_FLEET_PROOF_TAMPERED);
+    }
+
+    #[test]
+    fn fleet_admission_rejects_all_zero_56_and_60_byte_lms_pubkeys() {
+        let fat_v3 = build_sample_fat_v3();
+        let policy = FleetAdmissionPolicy::production(FleetBundleId::StorageCafsTcb)
+            .with_required_symbols(["os_bao_stream_exec"]);
+
+        // 56-byte all-zero LMS public key -> E_FLEET_INVALID_LMS_PUBKEY
+        let zero_lms = [0u8; 56];
+        let err56 = validate_fleet_bundle_admission(&fat_v3, Some(&zero_lms), &policy)
+            .expect_err("all-zero 56-byte LMS pubkey must fail closed");
+        assert_eq!(err56.kind, FleetAdmissionErrorKind::InvalidLmsPubkey);
+        assert_eq!(err56.code, E_FLEET_INVALID_LMS_PUBKEY);
+
+        // 60-byte all-zero HSS root public key -> E_FLEET_INVALID_LMS_PUBKEY
+        let zero_hss = [0u8; 60];
+        let err60 = validate_fleet_bundle_admission(&fat_v3, Some(&zero_hss), &policy)
+            .expect_err("all-zero 60-byte HSS pubkey must fail closed");
+        assert_eq!(err60.kind, FleetAdmissionErrorKind::InvalidLmsPubkey);
+        assert_eq!(err60.code, E_FLEET_INVALID_LMS_PUBKEY);
+
+        // 60-byte HSS root with non-zero level count L=2 but all-zero top LMS pubkey -> E_FLEET_INVALID_LMS_PUBKEY
+        let mut zero_top_hss = [0u8; 60];
+        zero_top_hss[0..4].copy_from_slice(&2u32.to_be_bytes());
+        let err60_top = validate_fleet_bundle_admission(&fat_v3, Some(&zero_top_hss), &policy)
+            .expect_err("60-byte HSS with all-zero top LMS pubkey must fail closed");
+        assert_eq!(err60_top.kind, FleetAdmissionErrorKind::InvalidLmsPubkey);
+        assert_eq!(err60_top.code, E_FLEET_INVALID_LMS_PUBKEY);
+    }
+
+    #[test]
+    fn fleet_admission_rejects_unknown_high_flags_bit_31() {
+        let prod_pk = [0x42u8; 56];
+        let mut fat_v3 = build_sample_fat_v3();
+        let policy = FleetAdmissionPolicy::production(FleetBundleId::StorageCafsTcb)
+            .with_required_symbols(["os_bao_stream_exec"]);
+
+        let old_flags = hdr_u32(&fat_v3, 12).expect("flags");
+        let bad_flags = old_flags | (1u32 << 31);
+        fat_v3[12..16].copy_from_slice(&bad_flags.to_le_bytes());
+        // Recompute header_blake3 so the failure is specifically E_FLEET_UNKNOWN_FLAGS.
+        let hdr_b3 = *blake3::hash(&fat_v3[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+        fat_v3[480..512].copy_from_slice(&hdr_b3);
+
+        let err = validate_fleet_bundle_admission(&fat_v3, Some(&prod_pk), &policy)
+            .expect_err("unknown flag bit 31 must fail closed");
+        assert_eq!(err.kind, FleetAdmissionErrorKind::UnknownFlags);
+        assert_eq!(err.code, E_FLEET_UNKNOWN_FLAGS);
+    }
+
+    #[test]
+    fn fleet_admission_unconditionally_rejects_non_elf_nfat_slice() {
+        let prod_pk = [0x42u8; 56];
+        let x86_code = [0x90u8, 0x90, 0x90, 0xC3];
+        let a64_code = [0xC0u8, 0x03, 0x5F, 0xD6];
+        let x86_elf = minimal_elf64(ELF_MACHINE_X86_64, &x86_code);
+        let non_elf_arm_slice = b"NOT_AN_ELF64_PAYLOAD_AT_ALL_0123456789ABCDEF";
+        let nfat = build_fat_nfat_payload(&[
+            (IsaProfile::X86_64Avx2, &x86_elf),
+            (IsaProfile::Aarch64Neon, non_elf_arm_slice),
+        ])
+        .expect("build nfat with non-ELF aarch64 slice");
+
+        let mut exec_text = Vec::new();
+        exec_text.extend_from_slice(&x86_code);
+        exec_text.extend_from_slice(&a64_code);
+        let nld1_x = minimal_valid_nld1(0x41);
+        let nld1_a = minimal_valid_nld1(0x42);
+        let syms = [
+            PackV3SymbolInput {
+                name: "os_bao_stream_exec",
+                exec_offset: 0,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::X86_64Avx2,
+                spec_id: [0xAA; 32],
+                target_root: "FleetTcb.x64.os_bao_stream_exec",
+                nld1_bytes: &nld1_x,
+            },
+            PackV3SymbolInput {
+                name: "os_bao_stream_exec",
+                exec_offset: 4,
+                size_bytes: 4,
+                stack_bound_bytes: 64,
+                isa_profile: IsaProfile::Aarch64Neon,
+                spec_id: [0xAA; 32],
+                target_root: "FleetTcb.a64.os_bao_stream_exec",
+                nld1_bytes: &nld1_a,
+            },
+        ];
+        let (bad_v3, _) = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: true,
+            elf_kind: ElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: compute_fleet_bundle_contract_id(FleetBundleId::StorageCafsTcb),
+            abi_id: compute_fleet_bundle_abi_id(FleetBundleId::StorageCafsTcb),
+            metadata_bytes: b"{\"bundle\":\"fleet-storage-sqlite-tcb\"}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: &nfat,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("pack fat v3 with non-ELF NFAT slice");
+
+        let policy = FleetAdmissionPolicy::production(FleetBundleId::StorageCafsTcb)
+            .with_required_symbols(["os_bao_stream_exec"]);
+        let err = validate_fleet_bundle_admission(&bad_v3, Some(&prod_pk), &policy)
+            .expect_err("non-ELF aarch64 NFAT slice must fail closed unconditionally");
+        assert_eq!(err.kind, FleetAdmissionErrorKind::InvalidContainer);
+        assert_eq!(err.code, E_FLEET_INVALID_CONTAINER);
+        assert!(
+            err.message.contains("missing mandatory ELF64 magic"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn decision_antilockout_abi_id_binds_both_store_world_4arg_and_scalar_2arg_abis() {
+        let got = compute_fleet_bundle_abi_id(FleetBundleId::DecisionAntiLockoutTcb);
+        let mut expected_h = blake3::Hasher::new();
+        expected_h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
+        expected_h.update(&[0u8]);
+        expected_h.update(FleetBundleId::DecisionAntiLockoutTcb.as_str().as_bytes());
+        expected_h.update(&[0u8]);
+        expected_h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64:");
+        expected_h.update(b"onixos_rescue_guard,aspen_quorum_auth,mantle_seal_verify");
+        expected_h.update(&[0u8]);
+        expected_h.update(b"scalar_2arg_i64_i64_to_i64:");
+        expected_h.update(b"onix_mesh_drop_transition");
+        expected_h.update(&[0u8]);
+        for arch in FLEET_REQUIRED_ISAS {
+            expected_h.update(arch.as_str().as_bytes());
+            expected_h.update(&[0u8]);
+        }
+        assert_eq!(got, *expected_h.finalize().as_bytes());
+
+        // Must differ from a stale 4-arg-only ABI binding for DecisionAntiLockoutTcb.
+        let mut stale_h = blake3::Hasher::new();
+        stale_h.update(FLEET_ABI_ID_DOMAIN.as_bytes());
+        stale_h.update(&[0u8]);
+        stale_h.update(FleetBundleId::DecisionAntiLockoutTcb.as_str().as_bytes());
+        stale_h.update(&[0u8]);
+        stale_h.update(b"store_world_4arg_buf_buf_i64_i64_to_i64");
+        stale_h.update(&[0u8]);
+        for arch in FLEET_REQUIRED_ISAS {
+            stale_h.update(arch.as_str().as_bytes());
+            stale_h.update(&[0u8]);
+        }
+        assert_ne!(got, *stale_h.finalize().as_bytes());
+
+        // All 4 fleet bundles must have pairwise distinct abi_ids.
+        let all_ids: BTreeSet<[u8; 32]> = FleetBundleId::ALL
+            .iter()
+            .map(|&b| compute_fleet_bundle_abi_id(b))
+            .collect();
+        assert_eq!(all_ids.len(), FleetBundleId::ALL.len());
     }
 }

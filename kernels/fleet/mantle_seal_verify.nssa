@@ -23,7 +23,7 @@
 //   [104..112) u64 sig_verified            (1 = builder attestation signatures verified, else -7 = E_UNSIGNED_ARTIFACT)
 //   [112..128) [u64; 2] reserved_zero      (must both be 0, else -8 = E_NONZERO_RESERVED)
 //   [128..128+symlink_target_len) symlink target path bytes:
-//     - Rejects any NUL (0x00) or control char (< 0x20) -> -9 = E_FORBIDDEN_PATH_BYTE
+//     - Rejects any NUL (0x00), ASCII control char (< 0x20), or DEL (0x7F) -> -9 = E_FORBIDDEN_PATH_BYTE
 //     - Rejects any `..` traversal (consecutive 0x2E bytes) -> -10 = E_PATH_TRAVERSAL
 //     - Allows exact `/dev/null` (len == 9, symlink_class = 1)
 //     - Allows `/nix/store/<non-empty>` (len >= 12, prefix `/nix/store/`, symlink_class = 2)
@@ -71,6 +71,7 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
   %c117 = const 117
   %c118 = const 118
   %c120 = const 120
+  %c127 = const 127
   %c128 = const 128
   %c129 = const 129
   %c130 = const 130
@@ -176,9 +177,11 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
                         %pos = i64.and %pos_raw, %c511
                         %ch = buf.load.u8 %req, %pos
 
-                        // Reject NUL (0x00) and any ASCII control char (< 0x20)
+                        // Reject NUL (0x00), any ASCII control char (< 0x20), or DEL (0x7F = 127)
                         %is_ctrl = i64.ult %ch, %c32
-                        if %is_ctrl {
+                        %is_del = i64.eq %ch, %c127
+                        %is_forbidden = i64.or %is_ctrl, %is_del
+                        if %is_forbidden {
                           %scan_err = const -9
                           %err_off = copy %i
                         } else {
