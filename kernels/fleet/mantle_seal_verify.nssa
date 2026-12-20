@@ -25,8 +25,10 @@
 //   [128..128+symlink_target_len) symlink target path bytes:
 //     - Rejects any NUL (0x00), ASCII control char (< 0x20), or DEL (0x7F) -> -9 = E_FORBIDDEN_PATH_BYTE
 //     - Rejects any `..` traversal (consecutive 0x2E bytes) -> -10 = E_PATH_TRAVERSAL
+//       (conservative: also refuses legal names such as `/nix/store/a..b`)
 //     - Allows exact `/dev/null` (len == 9, symlink_class = 1)
-//     - Allows `/nix/store/<non-empty>` (len >= 12, prefix `/nix/store/`, symlink_class = 2)
+//     - Allows `/nix/store/<entry>` (len >= 12, prefix `/nix/store/`, entry byte 11 neither `/`
+//       nor `.`, so the store root aliases `/nix/store/.` and `/nix/store//` fail; symlink_class = 2)
 //     - Any other path fails closed -> -11 = E_SYMLINK_ESCAPE
 //
 // Audit record layout (`%audit`, 32 bytes):
@@ -83,6 +85,7 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
   %c136 = const 136
   %c137 = const 137
   %c138 = const 138
+  %c139 = const 139
   %c384 = const 384
   %c511 = const 511
   %c512 = const 512
@@ -247,7 +250,9 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
                           %sym_class = copy %c0
                         }
                       } else {
-                        // Allowlist rule 2: prefix `/nix/store/` with non-empty entry (len >= 12)
+                        // Allowlist rule 2: prefix `/nix/store/` followed by a store entry (len >= 12,
+                        // and the entry's first byte is neither `/` nor `.`: `/nix/store/.`,
+                        // `/nix/store//` and `/nix/store/./` all name the store root)
                         %is_ge12 = i64.ule %c12, %sym_len
                         if %is_ge12 {
                           %n0 = buf.load.u8 %req, %c128
@@ -286,7 +291,13 @@ fn mantle_seal_verify(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) ->
                           %nsi = i64.or %nsf, %nsg
                           %ns_diff = i64.or %nsi, %nsh
 
-                          %is_nix_store = i64.eq %ns_diff, %c0
+                          %prefix_ok = i64.eq %ns_diff, %c0
+                          %n11 = buf.load.u8 %req, %c139
+                          %n11_slash = i64.eq %n11, %c47
+                          %n11_dot = i64.eq %n11, %c46
+                          %n11_bad = i64.or %n11_slash, %n11_dot
+                          %entry_ok = i64.eq %n11_bad, %c0
+                          %is_nix_store = i64.and %prefix_ok, %entry_ok
                           if %is_nix_store {
                             %decision = copy %c0
                             %diff_out = copy %c0

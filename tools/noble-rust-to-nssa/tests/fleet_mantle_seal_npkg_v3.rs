@@ -556,7 +556,12 @@ fn oracle_mantle_seal_verify(req: &[u8; REQ_LEN], req_len: u64, flags: u64) -> S
             symlink_class: SYMLINK_CLASS_DEV_NULL_MASK,
             flags_checked,
         }
-    } else if path.len() >= 12 && path.starts_with(b"/nix/store/") {
+    } else if path.len() >= 12
+        && path.starts_with(b"/nix/store/")
+        && path[11] != b'/'
+        && path[11] != b'.'
+    {
+        // Audit L3: the entry's first byte must be neither `/` nor `.` (store root aliases).
         SealAudit {
             decision: ADMIT,
             diff_acc_or_offset: 0,
@@ -822,7 +827,7 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
     }
 
     // 12. Adversarial symlink escapes -> -11
-    let escape_paths: [(&str, &[u8]); 13] = [
+    let escape_paths: [(&str, &[u8]); 16] = [
         ("escape_dev_null2", b"/dev/null2"),
         ("escape_dev_null_slash_x", b"/dev/null/x"),
         ("escape_dev_null_slash_extra", b"/dev/null/extra"),
@@ -836,6 +841,10 @@ fn build_exhaustive_test_vectors() -> Vec<TestVector> {
         ("escape_rel_foo_bar", b"foo/bar"),
         ("escape_root_slash", b"/"),
         ("escape_dev_nul", b"/dev/nul"),
+        // Audit L3: store root aliases are not store entries.
+        ("escape_nix_store_root_dot", b"/nix/store/."),
+        ("escape_nix_store_root_slash", b"/nix/store//"),
+        ("escape_nix_store_root_dot_slash", b"/nix/store/./"),
     ];
     for (name, path) in escape_paths {
         assert_eq!(

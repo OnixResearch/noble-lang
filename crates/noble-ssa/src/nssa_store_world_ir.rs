@@ -216,6 +216,76 @@ pub enum StoreWorldStmt {
 }
 
 impl StoreWorldStmt {
+    /// `true` when this statement (including nested loops and branches) writes `slot`.
+    ///
+    /// A nested loop writes its own iterator. Used to reject `for` bodies that write the
+    /// enclosing loop's count or iterator, which every backend refuses (audit N5).
+    pub fn writes_slot(&self, slot: usize) -> bool {
+        match self {
+            Self::Nop
+            | Self::Store {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | Self::StoreBE {
+                rc: _,
+                width: _,
+                base: _,
+                idx: _,
+                val: _,
+            }
+            | Self::BreakIf { cond_slot: _ } => false,
+            Self::SetConst { dst, imm: _ }
+            | Self::Copy { dst, src: _ }
+            | Self::BinOp {
+                op: _,
+                dst,
+                lhs: _,
+                rhs: _,
+            }
+            | Self::Load {
+                rc: _,
+                width: _,
+                dst,
+                base: _,
+                idx: _,
+            }
+            | Self::LoadBE {
+                rc: _,
+                width: _,
+                dst,
+                base: _,
+                idx: _,
+            }
+            | Self::Call {
+                dst,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            }
+            | Self::CallSW {
+                dst,
+                callee_idx: _,
+                callee_hash: _,
+                args: _,
+            } => *dst == slot,
+            Self::IfNz {
+                cond: _,
+                then_body,
+                else_body,
+            } => then_body.writes_slot(slot) || else_body.writes_slot(slot),
+            Self::ForLoop {
+                count_slot: _,
+                iter_slot,
+                body,
+            } => *iter_slot == slot || body.writes_slot(slot),
+            Self::Pair(a, b) => a.writes_slot(slot) || b.writes_slot(slot),
+        }
+    }
+
     /// Count executable leaf/control statements in this tree (for diagnostics).
     pub fn stmt_count(&self) -> usize {
         match self {
@@ -5154,10 +5224,19 @@ impl<'a> SwParser<'a> {
         debug_assert_eq!(close, BlockClose::Brace);
         // Restore pre-loop defined set (sound for 0-trip loops).
         self.defined = pre_defined;
+        let body = seq_sw_stmts(body_stmts);
+        if body.writes_slot(count_slot) || body.writes_slot(iter_slot) {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!(
+                    "line {line_no}: `for` body must not write the loop count or iterator (no backend compiles such loops)"
+                ),
+            ));
+        }
         Ok(StoreWorldStmt::ForLoop {
             count_slot,
             iter_slot,
-            body: Box::new(seq_sw_stmts(body_stmts)),
+            body: Box::new(body),
         })
     }
 }
@@ -6805,6 +6884,74 @@ fn bad_double(%a: i64) -> i64 {
         let err_double_else = parse_store_world_ssa(bad_double_else, &reg)
             .expect_err("duplicate `} else {` must be rejected fail-closed");
         assert_eq!(err_double_else.code, "E_SW_PARSE");
+    }
+
+    #[test]
+    fn for_body_writing_loop_count_or_iterator_is_rejected_at_parse_time() {
+        // Audit N5: every backend refuses such loops (E_REGALLOC_LOOP_ALIAS,
+        // E_A64_LOWER_UNSUPPORTED_STMT), so the language rejects them too.
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let writes_count = r#"
+fn writes_count(%n: i64) -> i64 {
+  %acc = const 0
+  for %i in 0..%n {
+    %n = i64.add %n, 1
+    %acc = i64.add %acc, 1
+  }
+  ret %acc
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(writes_count, &reg)
+                .expect_err("loop body writing the count MUST fail closed")
+                .code,
+            "E_SW_PARSE"
+        );
+        let writes_iter = r#"
+fn writes_iter(%n: i64) -> i64 {
+  %acc = const 0
+  for %i in 0..%n {
+    %i = const 0
+    %acc = i64.add %acc, 1
+  }
+  ret %acc
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(writes_iter, &reg)
+                .expect_err("loop body writing the iterator MUST fail closed")
+                .code,
+            "E_SW_PARSE"
+        );
+        let nested_shadow = r#"
+fn nested_shadow(%n: i64) -> i64 {
+  %acc = const 0
+  for %i in 0..%n {
+    for %i in 0..%n {
+      %acc = i64.add %acc, 1
+    }
+  }
+  ret %acc
+}
+"#;
+        assert_eq!(
+            parse_store_world_ssa(nested_shadow, &reg)
+                .expect_err("inner loop reusing the outer iterator writes it and MUST fail closed")
+                .code,
+            "E_SW_PARSE"
+        );
+        let reads_only = r#"
+fn reads_only(%n: i64) -> i64 {
+  %acc = const 0
+  for %i in 0..%n {
+    %acc = i64.add %acc, %i
+  }
+  ret %acc
+}
+"#;
+        let prog = parse_store_world_ssa(reads_only, &reg).expect("reading count/iter is fine");
+        let mut mem = BTreeMap::new();
+        assert_eq!(eval_store_world_ssa(&prog, [4, 0, 0, 0], &mut mem).unwrap(), 6);
     }
 
     #[test]
