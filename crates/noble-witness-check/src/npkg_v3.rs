@@ -17,8 +17,8 @@ use std::path::Path;
 
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey as PccLmsPublicKey};
 use noble_verify_core::lean_kernel_nostd::{
-    checkpoint_base_env, BaseCheckpointRoots, BaseEnvCheckpoint, DeltaVerifyPolicy,
-    KernelCheckLimits,
+    checkpoint_base_env, BaseCheckpointRoots, BaseEnvCheckpoint, DeltaCodeBinding,
+    DeltaVerifyPolicy, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{
     NpkgAuthVerdict, NpkgCoreIsaProfile, NpkgFatLayoutMode, NPKG_MAX_FILE_BYTES,
@@ -46,7 +46,13 @@ use crate::npkg::{
 use crate::{parse_strict_json, werr, WitnessCheckError};
 
 pub const NPKG_V3_WITNESS_SCHEMA: &str = "noble-witness-check-npkg-v3/v1";
+/// Every theorem matched the consumer statement AND is bound to its symbol's exact bytes and the
+/// consumer's pinned meaning closure.
 pub const NPKG_SPEC_VERIFIED_STATUS: &str = "spec_verified";
+/// Statements matched, but nothing ties them to the symbols' bytes or to the expected
+/// definitions of the constants they mention (audit C1/C2): never admitted.
+pub const NPKG_REPLAYED_STATEMENT_ONLY_STATUS: &str = "replayed_statement_bound_unadmitted";
+/// Kernel replay only, with no consumer statements: never admitted.
 pub const NPKG_REPLAYED_UNBOUND_STATUS: &str = "replayed_unbound_unadmitted";
 pub const MAX_BASE_NDJSON_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -62,7 +68,12 @@ pub struct VerifiedNpkgV3SymbolProof {
     nld1_blake3: String,
     delta_checked_decls: usize,
     delta_checked_theorems: usize,
+    /// Environment-wide permitted axioms (base and delta), not this theorem's dependencies.
     axioms_used: Vec<String>,
+    /// Permitted axioms this symbol's theorem actually depends on.
+    target_axioms_used: Vec<String>,
+    /// Verified meaning-closure pin when the symbol was code-bound.
+    meaning_closure_blake3: Option<String>,
     steps_used: u64,
 }
 
@@ -76,6 +87,8 @@ impl VerifiedNpkgV3SymbolProof {
     pub const fn delta_checked_decls(&self) -> usize { self.delta_checked_decls }
     pub const fn delta_checked_theorems(&self) -> usize { self.delta_checked_theorems }
     pub fn axioms_used(&self) -> &[String] { &self.axioms_used }
+    pub fn target_axioms_used(&self) -> &[String] { &self.target_axioms_used }
+    pub fn meaning_closure_blake3(&self) -> Option<&str> { self.meaning_closure_blake3.as_deref() }
     pub const fn steps_used(&self) -> u64 { self.steps_used }
 }
 
@@ -86,6 +99,8 @@ pub struct VerifiedNpkgV3Witness {
     schema: &'static str,
     status: &'static str,
     statement_bound: bool,
+    code_bound: bool,
+    authenticated: bool,
     admitted: bool,
     verified: bool,
     spec_verified: bool,
@@ -110,6 +125,8 @@ impl VerifiedNpkgV3Witness {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn status(&self) -> &'static str { self.status }
     pub const fn statement_bound(&self) -> bool { self.statement_bound }
+    pub const fn code_bound(&self) -> bool { self.code_bound }
+    pub const fn authenticated(&self) -> bool { self.authenticated }
     pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verified(&self) -> bool { self.verified }
     pub const fn spec_verified(&self) -> bool { self.spec_verified }
@@ -194,23 +211,29 @@ pub fn verify_npkg_v3_with_nostd_replay(
             delta_checked_decls: rep.delta_checked_decls(),
             delta_checked_theorems: rep.delta_checked_theorems(),
             axioms_used: rep.axioms_used().to_vec(),
+            target_axioms_used: rep.target_axioms_used().map(<[String]>::to_vec).unwrap_or_default(),
+            meaning_closure_blake3: rep.meaning_closure_blake3().map(|d| encode_hex(&d)),
             steps_used: rep.steps_used(),
         });
     }
 
     let statement_bound = view.statement_bound();
+    let code_bound = view.code_bound();
+    let authenticated = view.authenticated();
     let admitted = view.admitted();
     let spec_verified = view.spec_verified();
-    let status = if statement_bound {
-        NPKG_SPEC_VERIFIED_STATUS
-    } else {
-        NPKG_REPLAYED_UNBOUND_STATUS
+    let status = match (spec_verified, statement_bound) {
+        (true, _) => NPKG_SPEC_VERIFIED_STATUS,
+        (false, true) => NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+        (false, false) => NPKG_REPLAYED_UNBOUND_STATUS,
     };
 
     Ok(VerifiedNpkgV3Witness {
         schema: NPKG_V3_WITNESS_SCHEMA,
         status,
         statement_bound,
+        code_bound,
+        authenticated,
         admitted,
         verified: admitted,
         spec_verified,
@@ -226,7 +249,7 @@ pub fn verify_npkg_v3_with_nostd_replay(
         exec_text_blake3: encode_hex(s.exec_text_blake3()),
         exported_symbol_count: s.symbols().len(),
         replayed_symbol_count: symbol_proofs.len(),
-        verified_symbol_count: if statement_bound { symbol_proofs.len() } else { 0 },
+        verified_symbol_count: if spec_verified { symbol_proofs.len() } else { 0 },
         base_closure_blake3: encode_hex(&replay_policy.base_checkpoint.closure_blake3()),
         symbol_proofs,
     })
@@ -238,7 +261,9 @@ pub fn convert_pcc_pubkey_to_core(pk: &PccLmsPublicKey) -> Result<LmsPublicKey, 
         .map_err(|e| werr("E_WITNESS_INVALID_PUBKEY", format!("LMS pubkey conversion failed: {e}")))
 }
 
-/// Verifies a `.npkg` v3 container with a 2-level HSS key + statement-bound `NoStdLeanKernel` replay.
+/// Verifies a `.npkg` v3 container with a 2-level HSS key + statement-bound `NoStdLeanKernel`
+/// replay. Statement binding alone never admits (status
+/// [`NPKG_REPLAYED_STATEMENT_ONLY_STATUS`]); use [`verify_npkg_v3_with_hss_code_bound`] to admit.
 pub fn verify_npkg_v3_with_hss_bound(
     npkg_bytes: &[u8],
     pubkey: &HssPublicKey,
@@ -258,12 +283,15 @@ pub fn verify_npkg_v3_with_hss_bound(
             base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(expected_statements),
+            symbol_bindings: None,
             limits: KernelCheckLimits::default_nostd(),
         },
     )
 }
 
-/// Verifies a `.npkg` v3 container with a 1-level LMS key + statement-bound `NoStdLeanKernel` replay.
+/// Verifies a `.npkg` v3 container with a 1-level LMS key + statement-bound `NoStdLeanKernel`
+/// replay. Statement binding alone never admits (status
+/// [`NPKG_REPLAYED_STATEMENT_ONLY_STATUS`]); use [`verify_npkg_v3_with_lms_code_bound`] to admit.
 pub fn verify_npkg_v3_with_lms_bound(
     npkg_bytes: &[u8],
     pubkey: &LmsPublicKey,
@@ -283,6 +311,63 @@ pub fn verify_npkg_v3_with_lms_bound(
             base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(expected_statements),
+            symbol_bindings: None,
+            limits: KernelCheckLimits::default_nostd(),
+        },
+    )
+}
+
+/// Verifies a `.npkg` v3 container with a 1-level LMS key, consumer statements AND consumer code
+/// bindings: the only LMS entry point whose witness can be `spec_verified` and `admitted`.
+pub fn verify_npkg_v3_with_lms_code_bound(
+    npkg_bytes: &[u8],
+    pubkey: &LmsPublicKey,
+    signature: &LmsSignature,
+    custody: ReleaseKeyCustodyProfile,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: &BTreeMap<(String, String), DeltaCodeBinding>,
+) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
+    verify_npkg_v3_with_nostd_replay(
+        npkg_bytes,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        },
+        &NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(expected_statements),
+            symbol_bindings: Some(symbol_bindings),
+            limits: KernelCheckLimits::default_nostd(),
+        },
+    )
+}
+
+/// Verifies a `.npkg` v3 container with a 2-level HSS key, consumer statements AND consumer code
+/// bindings: the only HSS entry point whose witness can be `spec_verified` and `admitted`.
+pub fn verify_npkg_v3_with_hss_code_bound(
+    npkg_bytes: &[u8],
+    pubkey: &HssPublicKey,
+    signature: &HssSignature,
+    custody: ReleaseKeyCustodyProfile,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: &BTreeMap<(String, String), DeltaCodeBinding>,
+) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
+    verify_npkg_v3_with_nostd_replay(
+        npkg_bytes,
+        &NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        },
+        &NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(expected_statements),
+            symbol_bindings: Some(symbol_bindings),
             limits: KernelCheckLimits::default_nostd(),
         },
     )
@@ -307,6 +392,7 @@ pub fn verify_npkg_v3_with_hss(
             base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,
+            symbol_bindings: None,
             limits: KernelCheckLimits::default_nostd(),
         },
     )
@@ -331,6 +417,7 @@ pub fn verify_npkg_v3_with_lms(
             base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,
+            symbol_bindings: None,
             limits: KernelCheckLimits::default_nostd(),
         },
     )
@@ -575,6 +662,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             base_checkpoint: &base_checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,
+            symbol_bindings: None,
             limits: KernelCheckLimits::default_nostd(),
         };
         let view = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
@@ -647,8 +735,12 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), true) => {
                 NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
             }
-            (NpkgAuthVerdict::KeylessBlake3Pin, true) => NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
-            (NpkgAuthVerdict::KeylessBlake3Pin, false) => {
+            // The library saw no byte pin; the pinned spec manifest checked every symbol's
+            // exact bytes above (`verify_v3_pinned_spec_policy`), which is what authenticates.
+            (NpkgAuthVerdict::Unauthenticated | NpkgAuthVerdict::KeylessBlake3Pin, true) => {
+                NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY
+            }
+            (NpkgAuthVerdict::Unauthenticated | NpkgAuthVerdict::KeylessBlake3Pin, false) => {
                 return Err(werr(
                     "E_NPKG_AUTH_REQUIRED",
                     ".npkg v3 CLI verification requires verified LMS/HSS signature or PinnedSpecPolicy",

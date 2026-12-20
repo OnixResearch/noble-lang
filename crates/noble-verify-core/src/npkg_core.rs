@@ -418,6 +418,11 @@ pub enum NpkgCoreAuth<'a> {
 /// Sealed authentication verdict attached to [`NpkgContainerView`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NpkgAuthVerdict {
+    /// Keyless mode that checked no byte pin (`.npkg` v3 `ProofReplayWithOptionalPins` with
+    /// neither `expected_exec_text_blake3` nor `expected_artifact_blake3`). Nothing about the
+    /// publisher or the bytes was authenticated; admission refuses it (audit finding H1).
+    Unauthenticated,
+    /// Keyless mode that checked at least one consumer-pinned BLAKE3 byte digest.
     KeylessBlake3Pin,
     LmsVerified(VerifiedLmsSignature),
     HssVerified(VerifiedHssAudit),

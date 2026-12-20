@@ -18,6 +18,9 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-verify-core = { path = "../noble-verify-core" }
 
+[dev-dependencies]
+noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
+
 [[test]]
 name = "step6_store_controls"
 required-features = ["std"]

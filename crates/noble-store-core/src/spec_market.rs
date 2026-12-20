@@ -10,8 +10,9 @@
 //!   1. Exact `spec_id`, `contract_id`, and `abi_id` constant-time binding,
 //!   2. Non-dev SP 800-208 LMS/HSS authentication (rejecting `DEV_CI_LMS_PUBKEY_BLAKE3` with
 //!      `E_RELEASE_DEV_KEY_FORBIDDEN`) or keyless pinned-spec proof-replay binding,
-//!   3. `statement_bound == true` AND `nld1_replayed == true` derived strictly from a sealed
-//!      [`VerifiedReplayEvidence`] constructed from [`NpkgV3SpecVerifiedView`],
+//!   3. `statement_bound == true`, `code_bound == true` (theorems about the exact candidate
+//!      bytes with consumer-pinned definitions) AND `nld1_replayed == true` derived strictly from
+//!      a sealed [`VerifiedReplayEvidence`] constructed from [`NpkgV3SpecVerifiedView`],
 //!   4. Monotonic non-widening subtype verification via [`VerifiedNstoUpgradeCert`]
 //!      (`candidate.peak_stack_bytes <= incumbent.peak_stack_bytes`,
 //!      `candidate.fuel_bound <= incumbent.fuel_bound`, contravariant inputs, covariant outputs).
@@ -121,6 +122,9 @@ pub const E_MARKET_INVALID_DIGEST: &str = "E_MARKET_INVALID_DIGEST";
 pub const E_MARKET_SPEC_ID_MISMATCH: &str = "E_MARKET_SPEC_ID_MISMATCH";
 pub const E_MARKET_CONTRACT_OR_ABI_MISMATCH: &str = "E_MARKET_CONTRACT_OR_ABI_MISMATCH";
 pub const E_MARKET_STATEMENT_UNBOUND: &str = "E_MARKET_STATEMENT_UNBOUND";
+/// Candidate refused: its theorems were not bound to the exact candidate bytes and the
+/// consumer's pinned definitions (audit C1/C2).
+pub const E_MARKET_CODE_UNBOUND: &str = "E_MARKET_CODE_UNBOUND";
 pub const E_MARKET_NLD1_NOT_REPLAYED: &str = "E_MARKET_NLD1_NOT_REPLAYED";
 pub const E_MARKET_AUTH_FAILED: &str = "E_MARKET_AUTH_FAILED";
 pub const E_MARKET_DEV_KEY_FORBIDDEN: &str = E_RELEASE_DEV_KEY_FORBIDDEN;
@@ -160,6 +164,7 @@ pub enum SpecMarketErrorKind {
     SpecIdMismatch,
     ContractOrAbiMismatch,
     StatementUnbound,
+    CodeUnbound,
     Nld1NotReplayed,
     AuthFailed,
     DevKeyForbidden,
@@ -196,6 +201,7 @@ impl SpecMarketErrorKind {
             Self::SpecIdMismatch => E_MARKET_SPEC_ID_MISMATCH,
             Self::ContractOrAbiMismatch => E_MARKET_CONTRACT_OR_ABI_MISMATCH,
             Self::StatementUnbound => E_MARKET_STATEMENT_UNBOUND,
+            Self::CodeUnbound => E_MARKET_CODE_UNBOUND,
             Self::Nld1NotReplayed => E_MARKET_NLD1_NOT_REPLAYED,
             Self::AuthFailed => E_MARKET_AUTH_FAILED,
             Self::DevKeyForbidden => E_MARKET_DEV_KEY_FORBIDDEN,
@@ -498,6 +504,7 @@ pub struct VerifiedReplayEvidence {
     max_symbol_stack_bound: u32,
     replayed_symbol_count: usize,
     statement_bound: bool,
+    code_bound: bool,
     nld1_replayed: bool,
     observed_isas: Vec<TargetIsa>,
 }
@@ -529,6 +536,7 @@ impl VerifiedReplayEvidence {
             max_symbol_stack_bound: max_stack,
             replayed_symbol_count: view.replayed_symbol_count(),
             statement_bound: view.statement_bound(),
+            code_bound: view.code_bound(),
             nld1_replayed: view.live_replayed(),
             observed_isas,
         }
@@ -572,6 +580,10 @@ impl VerifiedReplayEvidence {
 
     pub const fn statement_bound(&self) -> bool {
         self.statement_bound
+    }
+
+    pub const fn code_bound(&self) -> bool {
+        self.code_bound
     }
 
     pub const fn nld1_replayed(&self) -> bool {
@@ -897,6 +909,7 @@ pub struct VerifiedCandidateCert {
     perf: PerfMetric,
     fuel_bound: u64,
     statement_bound: bool,
+    code_bound: bool,
     nld1_replayed: bool,
     replayed_symbol_count: usize,
     auth_kind: CandidateAuthKind,
@@ -961,6 +974,10 @@ impl VerifiedCandidateCert {
 
     pub const fn statement_bound(&self) -> bool {
         self.statement_bound
+    }
+
+    pub const fn code_bound(&self) -> bool {
+        self.code_bound
     }
 
     pub const fn nld1_replayed(&self) -> bool {
@@ -1105,6 +1122,7 @@ pub fn canonical_candidate_signing_message(
         max_symbol_stack_bound: _,
         replayed_symbol_count: _,
         statement_bound: _,
+        code_bound: _,
         nld1_replayed: _,
         observed_isas: _,
     } = replay_evidence;
@@ -1311,6 +1329,7 @@ pub fn canonical_leaf_asm_signing_message(
         max_symbol_stack_bound: _,
         replayed_symbol_count: _,
         statement_bound: _,
+        code_bound: _,
         nld1_replayed: _,
         observed_isas: _,
     } = replay_evidence;
@@ -1386,6 +1405,7 @@ fn compute_candidate_cert_blake3(
     perf: PerfMetric,
     fuel_bound: u64,
     statement_bound: bool,
+    code_bound: bool,
     nld1_replayed: bool,
     replayed_symbol_count: usize,
     auth_kind: CandidateAuthKind,
@@ -1412,7 +1432,11 @@ fn compute_candidate_cert_blake3(
     hasher.update(&code_bytes.to_le_bytes());
     hasher.update(&peak_stack_bytes.to_le_bytes());
     hasher.update(&fuel_bound.to_le_bytes());
-    hasher.update(&[u8::from(statement_bound), u8::from(nld1_replayed)]);
+    hasher.update(&[
+        u8::from(statement_bound),
+        u8::from(code_bound),
+        u8::from(nld1_replayed),
+    ]);
     hasher.update(&(replayed_symbol_count as u64).to_le_bytes());
     hasher.update(&[auth_kind.wire_byte()]);
     hasher.update(&[origin.wire_byte()]);
@@ -1444,7 +1468,8 @@ pub fn is_forbidden_dev_lms_pubkey(pubkey: &LmsPublicKey) -> bool {
 /// Sole constructor for [`VerifiedCandidateCert`].
 ///
 /// Fail-closed admission enforces ALL invariants before minting a certificate:
-/// 1. `statement_bound == true` AND `nld1_replayed == true` from [`VerifiedReplayEvidence`],
+/// 1. `statement_bound == true`, `code_bound == true` AND `nld1_replayed == true` from
+///    [`VerifiedReplayEvidence`],
 /// 2. Exact constant-time `spec_id`, `contract_id`, and `abi_id` equality,
 /// 3. Target ISA consistency with replayed `.npkg` v3 proof entries (when present),
 /// 4. Verified `code_bytes` derived strictly from `.npkg` v3 `exec_text_len` (never self-reported),
@@ -1484,6 +1509,7 @@ pub fn admit_candidate(
         max_symbol_stack_bound: ev_max_symbol_stack_bound,
         replayed_symbol_count: ev_replayed_symbol_count,
         statement_bound: ev_statement_bound,
+        code_bound: ev_code_bound,
         nld1_replayed: ev_nld1_replayed,
         observed_isas: ev_observed_isas,
     } = replay_evidence;
@@ -1498,6 +1524,12 @@ pub fn admit_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::StatementUnbound,
             "candidate refused: consumer-owned statement binding (statement_bound == true) is mandatory",
+        ));
+    }
+    if !*ev_code_bound {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::CodeUnbound,
+            "candidate refused: theorems must be bound to the exact candidate bytes and the consumer's pinned definitions (code_bound == true)",
         ));
     }
 
@@ -1712,6 +1744,7 @@ pub fn admit_candidate(
         perf,
         fuel_bound,
         *ev_statement_bound,
+        *ev_code_bound,
         *ev_nld1_replayed,
         *ev_replayed_symbol_count,
         auth_kind,
@@ -1731,6 +1764,7 @@ pub fn admit_candidate(
         perf,
         fuel_bound,
         statement_bound: *ev_statement_bound,
+        code_bound: *ev_code_bound,
         nld1_replayed: *ev_nld1_replayed,
         replayed_symbol_count: *ev_replayed_symbol_count,
         auth_kind,
@@ -1782,6 +1816,7 @@ pub fn admit_leaf_asm_candidate(
         max_symbol_stack_bound: ev_max_symbol_stack_bound,
         replayed_symbol_count: ev_replayed_symbol_count,
         statement_bound: ev_statement_bound,
+        code_bound: ev_code_bound,
         nld1_replayed: ev_nld1_replayed,
         observed_isas: ev_observed_isas,
     } = replay_evidence;
@@ -1809,6 +1844,12 @@ pub fn admit_leaf_asm_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::StatementUnbound,
             "leaf-asm candidate refused: consumer-owned statement binding (statement_bound == true) is mandatory",
+        ));
+    }
+    if !*ev_code_bound {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::CodeUnbound,
+            "leaf-asm candidate refused: theorems must be bound to the exact candidate bytes and the consumer's pinned definitions (code_bound == true)",
         ));
     }
     if !ct_root_eq(ev_spec_id.as_bytes(), expected_spec_id.as_bytes()) {
@@ -2149,6 +2190,7 @@ pub fn admit_leaf_asm_candidate(
         perf,
         fuel_bound,
         *ev_statement_bound,
+        *ev_code_bound,
         *ev_nld1_replayed,
         *ev_replayed_symbol_count,
         auth_kind,
@@ -2175,6 +2217,7 @@ pub fn admit_leaf_asm_candidate(
         perf,
         fuel_bound,
         statement_bound: *ev_statement_bound,
+        code_bound: *ev_code_bound,
         nld1_replayed: *ev_nld1_replayed,
         replayed_symbol_count: *ev_replayed_symbol_count,
         auth_kind,
@@ -2632,27 +2675,20 @@ impl SpecMarketIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{
-        boxed::Box,
-        collections::BTreeSet,
-        string::ToString,
-        vec,
-    };
+    use alloc::vec;
+    use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
     use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3BuildInputs,
         NpkgV3BuildSymbol, NpkgV3ReplayPolicy,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+    use noble_verify_core::DeltaCodeBinding;
     use noble_verify_core::pqc_lms::{
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
         LMS_TREE_HEIGHT,
     };
     use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
-    use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-        KernelCheckLimits,
-    };
 
     use crate::nsto_subtype_edges::parse_canonical_refined_type;
 
@@ -2809,62 +2845,31 @@ mod tests {
         }
     }
 
+    /// Real Lean 4.35 code-bound fixture: every candidate's theorem is about its exact bytes
+    /// against the consumer's pinned specification (audit C1/C2).
     struct TestFixture {
-        checkpoint: BaseEnvCheckpoint,
-        nld1: Vec<u8>,
+        code: &'static CodeBindFixture,
         expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        bindings: BTreeMap<(String, String), DeltaCodeBinding>,
     }
 
     fn build_test_fixture() -> TestFixture {
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"MarketThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
-            .expect("nld1");
-        let expected_stmt_ast = OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-            body: Box::new(OptionBNoStdExprAst::ForallE {
-                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-                body: Box::new(OptionBNoStdExprAst::BVar(1)),
-            }),
-        };
-        let mut expected_stmts = BTreeMap::new();
-        expected_stmts.insert(
-            (
-                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
-                "noble_market_kernel".to_string(),
-            ),
-            expected_stmt_ast,
-        );
+        let code = CodeBindFixture::get();
+        let (expected_stmts, bindings) = code
+            .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "noble_market_kernel")]);
         TestFixture {
-            checkpoint,
-            nld1,
+            code,
             expected_stmts,
+            bindings,
         }
+    }
+
+    /// Which consumer bindings the replay of a candidate runs with.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Binding {
+        None,
+        StatementOnly,
+        Full,
     }
 
     fn make_replayed_evidence(
@@ -2874,7 +2879,7 @@ mod tests {
         abi_id: [u8; 32],
         exec_text: &[u8],
         stack_bound: u32,
-        bind_statements: bool,
+        binding: Binding,
     ) -> (Vec<u8>, VerifiedReplayEvidence) {
         let mut payload = vec![0u8; 64];
         let exec_digest = *blake3::hash(exec_text).as_bytes();
@@ -2887,8 +2892,8 @@ mod tests {
             stack_bound_bytes: stack_bound,
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
             spec_id: *spec_id.as_bytes(),
-            target_root: "MarketThm",
-            nld1_bytes: &fx.nld1,
+            target_root: X86_ROOT,
+            nld1_bytes: &fx.code.proof_for(exec_text).nld1,
         }];
         let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
@@ -2905,14 +2910,17 @@ mod tests {
         })
         .expect("build npkg v3");
         let policy = NpkgV3ReplayPolicy {
-            base_checkpoint: &fx.checkpoint,
+            base_checkpoint: &fx.code.checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: if bind_statements {
-                Some(&fx.expected_stmts)
-            } else {
-                None
+            expected_statements: match binding {
+                Binding::None => None,
+                Binding::StatementOnly | Binding::Full => Some(&fx.expected_stmts),
             },
-            limits: KernelCheckLimits::default_nostd(),
+            symbol_bindings: match binding {
+                Binding::None | Binding::StatementOnly => None,
+                Binding::Full => Some(&fx.bindings),
+            },
+            limits: fx.code.limits,
         };
         let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some(*spec_id.as_bytes()),
@@ -2949,7 +2957,7 @@ mod tests {
 
         // v1 baseline: latency 500ns, verified code 64B, stack 128B, fuel 200
         let (_npkg1, ev1) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 64], 128, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(64), 128, Binding::Full);
         let c1 = make_contract("self <= 100", "self <= 50", 128, 200);
         let out1 = market
             .register_or_compete(
@@ -2987,7 +2995,7 @@ mod tests {
 
         // Negative: unbound statement (`expected_statements: None`) MUST fail closed
         let (_npkg_unbound, ev_unbound) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 32], 64, false);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(32), 64, Binding::None);
         let c_fast = make_contract("self <= 200", "self <= 40", 64, 150);
         let err_unbound = market
             .register_or_compete(
@@ -3014,9 +3022,46 @@ mod tests {
         assert_eq!(err_unbound.code, E_MARKET_STATEMENT_UNBOUND);
         assert_eq!(market.slot_generation(spec_id, TargetIsa::X86_64), Some(1));
 
+        // Negative (audit C1/C2): the statement matched, but the replay ran without consumer code
+        // bindings, so nothing ties the theorem to these bytes or to the expected definitions.
+        let (_npkg_stmt_only, ev_stmt_only) = make_replayed_evidence(
+            &fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            &x86_nop_padded(32),
+            64,
+            Binding::StatementOnly,
+        );
+        assert!(ev_stmt_only.statement_bound() && !ev_stmt_only.code_bound());
+        let err_code_unbound = market
+            .register_or_compete(
+                SelectionObjective::ParetoDominates,
+                CandidateAdmissionInput {
+                    expected_spec_id: spec_id,
+                    expected_contract_id: contract_id,
+                    expected_abi_id: abi_id,
+                    target_isa: TargetIsa::X86_64,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 200,
+                        peak_stack_bytes: 64,
+                    },
+                    fuel_bound: 150,
+                    callee_contract: c_fast.clone(),
+                    replay_evidence: &ev_stmt_only,
+                    auth: CandidateAuthProof::PinnedSpecProofReplay {
+                        expected_spec_id: spec_id,
+                        expected_artifact_blake3: *ev_stmt_only.artifact_blake3(),
+                    },
+                },
+            )
+            .expect_err("statement-only replay must be rejected");
+        assert_eq!(err_code_unbound.code, E_MARKET_CODE_UNBOUND);
+        assert_eq!(market.slot_generation(spec_id, TargetIsa::X86_64), Some(1));
+
         // Negative: widened peak_stack_bytes (256 > 128) rejected fail-closed
         let (_npkg_wide_stack, ev_wide_stack) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 48], 256, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(48), 256, Binding::Full);
         let c_wide_stack = make_contract("self <= 200", "self <= 40", 256, 150);
         let err_stack = market
             .register_or_compete(
@@ -3044,7 +3089,7 @@ mod tests {
 
         // Negative: widened fuel_bound (250 > 200) rejected fail-closed
         let (_npkg_wide_fuel, ev_wide_fuel) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 40], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(40), 64, Binding::Full);
         let c_wide_fuel = make_contract("self <= 200", "self <= 40", 64, 250);
         let err_fuel = market
             .register_or_compete(
@@ -3072,7 +3117,7 @@ mod tests {
 
         // Negative: weakened subtype variance (covariant output self <= 80 does NOT imply self <= 50)
         let (_npkg_bad_sub, ev_bad_sub) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 36], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(36), 64, Binding::Full);
         let c_bad_sub = make_contract("self <= 200", "self <= 80", 64, 150);
         let err_sub = market
             .register_or_compete(
@@ -3100,7 +3145,7 @@ mod tests {
 
         // Negative: non-dominating candidate (faster latency 200ns, but larger verified code 80 > 64)
         let (_npkg_nondom, ev_nondom) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 80], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(80), 64, Binding::Full);
         let err_nondom = market
             .register_or_compete(
                 SelectionObjective::ParetoDominates,
@@ -3127,7 +3172,7 @@ mod tests {
 
         // Positive: Pareto-dominating v2 with non-dev production LMS signature over canonical message
         let (_npkg2, ev2) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 32], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(32), 64, Binding::Full);
         let v2_perf = ConsumerMeasuredPerf {
             consumer_measured_latency_ns: 200,
             peak_stack_bytes: 64,
@@ -3247,9 +3292,9 @@ mod tests {
         let abi_id = [0x88; 32];
 
         let (_npkg_a, ev_a) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 48], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(48), 64, Binding::Full);
         let (_npkg_b, ev_b) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 48], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(40), 64, Binding::Full);
         assert_ne!(ev_a.artifact_blake3(), ev_b.artifact_blake3());
 
         let perf_a = ConsumerMeasuredPerf {
@@ -3445,7 +3490,7 @@ mod tests {
 
         let spec_a = FrozenSpecId::from_bytes([0xaa; 32]);
         let (_n1, ev1) =
-            make_replayed_evidence(&fx, spec_a, contract_id, abi_id, &[0x90; 48], 64, true);
+            make_replayed_evidence(&fx, spec_a, contract_id, abi_id, &x86_nop_padded(48), 64, Binding::Full);
         let c1 = make_contract("self <= 10", "self <= 10", 64, 100);
         market
             .register_or_compete(
@@ -3473,7 +3518,7 @@ mod tests {
         // Second distinct slot exceeds max_slots=1 -> E_MARKET_CAPACITY_EXCEEDED
         let spec_b = FrozenSpecId::from_bytes([0xbb; 32]);
         let (_n2, ev2) =
-            make_replayed_evidence(&fx, spec_b, contract_id, abi_id, &[0x90; 48], 64, true);
+            make_replayed_evidence(&fx, spec_b, contract_id, abi_id, &x86_nop_padded(48), 64, Binding::Full);
         let cap_err = market
             .register_or_compete(
                 SelectionObjective::MinLatency,
@@ -3511,7 +3556,7 @@ mod tests {
 
         // 1. Install scalar PureNssa baseline at generation 1 (latency 480ns, 96B code, 128B stack, 300 fuel).
         let (_n_scalar, ev_scalar) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 96], 128, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(96), 128, Binding::Full);
         let c_scalar = make_contract("self <= 1024", "self <= 4096", 128, 300);
         let out_scalar = market
             .register_or_compete(
@@ -3551,7 +3596,7 @@ mod tests {
         // 2. Build verified AVX-512VL + AVX-512VNNI leaf-asm candidate competing under the EXACT SAME
         //    frozen spec_id + contract_id + abi_id (latency 85ns, 64B code, 64B stack, 120 fuel).
         let (_n_avx512, ev_avx512) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xC3; 64], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(64), 64, Binding::Full);
         let c_avx512 = make_contract("self <= 2048", "self <= 2048", 64, 120);
         let avx512_perf = ConsumerMeasuredPerf {
             consumer_measured_latency_ns: 85,
@@ -3671,7 +3716,7 @@ mod tests {
 
         // 4. Verify 2-level production HSS signature also promotes an even faster leaf-asm (gen 2 -> 3).
         let (_n_avx512_v2, ev_avx512_v2) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xC3; 48], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(48), 64, Binding::Full);
         let avx512_v2_perf = ConsumerMeasuredPerf {
             consumer_measured_latency_ns: 60,
             peak_stack_bytes: 64,
@@ -3752,7 +3797,7 @@ mod tests {
         let baseline_cert_b3 = *blake3::hash(b"cert:adler32:pure_nssa_baseline").as_bytes();
 
         let (_npkg, ev) =
-            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xC3; 48], 64, true);
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &x86_nop_padded(48), 64, Binding::Full);
         let contract = make_contract("self <= 1000", "self <= 500", 64, 100);
         let perf = ConsumerMeasuredPerf {
             consumer_measured_latency_ns: 90,

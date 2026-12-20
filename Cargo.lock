@@ -96,10 +96,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-code-bind-fixture"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-embed"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-store-core",
@@ -199,6 +208,7 @@ name = "noble-store-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-code-bind-fixture",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -230,6 +240,7 @@ name = "noble-witness-check"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-ssa-ast",

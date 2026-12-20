@@ -33,7 +33,8 @@ use noble_pcc_elf_core::wx_hotswap_core::{
     wx_seal_rx_after_verify, WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::npkg_v3_core::{
-    NpkgV3Auth, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView, E_NPKG_V3_UNBOUND_STATEMENT,
+    require_npkg_v3_admission_policy, NpkgV3Auth, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView,
+    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
 };
 use noble_verify_core::ports::{
     ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, SimulatedWxMemoryPort,
@@ -984,6 +985,23 @@ pub struct SpecHandle {
     cic_replay_count: u64,
 }
 
+/// Denial code for the first admission property a replay failed to establish, or `None` when
+/// the binding is fully admitted (statement-bound, code-bound, authenticated).
+fn admission_gap(
+    binding: &VerifiedNpkgV3EmbedBinding,
+    view: &NpkgV3SpecVerifiedView<'_>,
+) -> Option<&'static str> {
+    if !binding.statement_bound() || !view.statement_bound() {
+        Some(E_NPKG_V3_UNBOUND_STATEMENT)
+    } else if !binding.code_bound() || !view.code_bound() {
+        Some(E_NPKG_V3_BINDING_REQUIRED)
+    } else if !binding.admitted() || !binding.spec_verified() || !view.admitted() {
+        Some(E_NPKG_V3_UNAUTHENTICATED)
+    } else {
+        None
+    }
+}
+
 impl SpecHandle {
     /// Bind a new [`SpecHandle`] to a frozen `(spec_id, contract_id, abi_id)` using an initial
     /// `.npkg` v3 baseline artifact and initial [`RefinementCalleeContract`] at `logical_generation = 1`.
@@ -997,20 +1015,17 @@ impl SpecHandle {
         auth: &NpkgV3Auth<'_>,
         replay_policy: &NpkgV3ReplayPolicy<'_>,
     ) -> Result<Self, SpecHotSwapError> {
-        if replay_policy.expected_statements.is_none() {
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "SpecHandle::bind_initial refuses unbound replay without expected_statements",
-            ));
-        }
+        require_npkg_v3_admission_policy(auth, replay_policy).map_err(|e| {
+            SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
+        })?;
 
         // Single `#![no_std]` NoStdLeanKernel CIC replay (zero duplicate replay!)
         let (binding, view) = verify_npkg_v3_embed_nostd(initial_npkg_v3, auth, replay_policy)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+        if let Some(code) = admission_gap(&binding, &view) {
             return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "SpecHandle::bind_initial refused: statement binding not established",
+                SpecHotSwapErrorKind::EmbedVerify(code),
+                "SpecHandle::bind_initial refused: replay did not establish full admission",
             ));
         }
         Self::check_identity_pins(&binding, spec_id, &contract_id, &abi_id)?;
@@ -1264,12 +1279,13 @@ impl SpecHandle {
             }
         };
 
-        // 2. Enforce mandatory consumer-owned expected_statements BEFORE any allocation
-        if replay_policy.expected_statements.is_none() {
+        // 2. Enforce consumer-owned statements AND code bindings plus an authenticated
+        //    publisher or byte pin BEFORE any allocation (audit C1/C2/H1).
+        if let Err(e) = require_npkg_v3_admission_policy(auth, replay_policy) {
             self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
             return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "SpecHandle::hotswap_from_bao_stream refuses unbound replay without expected_statements",
+                SpecHotSwapErrorKind::EmbedVerify(e.code),
+                e.message,
             ));
         }
 
@@ -1294,11 +1310,11 @@ impl SpecHandle {
                     ));
                 }
             };
-        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+        if let Some(code) = admission_gap(&binding, &view) {
             self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
             return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "hotswap refused: consumer statement binding not established",
+                SpecHotSwapErrorKind::EmbedVerify(code),
+                "hotswap refused: replay did not establish full admission",
             ));
         }
 
@@ -1477,12 +1493,9 @@ impl SpecHandle {
         auth: &NpkgV3Auth<'_>,
         replay_policy: &NpkgV3ReplayPolicy<'_>,
     ) -> Result<SpecRollbackReceipt, SpecHotSwapError> {
-        if replay_policy.expected_statements.is_none() {
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "SpecHandle::rollback refuses unbound replay without expected_statements",
-            ));
-        }
+        require_npkg_v3_admission_policy(auth, replay_policy).map_err(|e| {
+            SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
+        })?;
         let prior = self.rollback_stack.last().ok_or_else(|| {
             SpecHotSwapError::new(
                 SpecHotSwapErrorKind::NoRollbackHistory,
@@ -1502,10 +1515,10 @@ impl SpecHandle {
             verify_npkg_v3_embed_nostd(&prior.npkg_bytes, auth, replay_policy).map_err(|e| {
                 SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
             })?;
-        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+        if let Some(code) = admission_gap(&binding, &view) {
             return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
-                "rollback refused: statement binding not established",
+                SpecHotSwapErrorKind::EmbedVerify(code),
+                "rollback refused: replay did not establish full admission",
             ));
         }
         Self::check_identity_pins(&binding, self.spec_id, &self.contract_id, &self.abi_id)?;
@@ -1597,20 +1610,17 @@ impl SpecHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{
-        boxed::Box,
-        collections::{BTreeMap, BTreeSet},
-        string::ToString,
-        vec,
-    };
+    use alloc::{collections::BTreeMap, vec};
     use std::time::Instant;
 
     use noble_pcc_elf_core::wx_hotswap_core::PagePermState;
 
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+    use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
+        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
+        NpkgV3BuildSymbol, ReleaseKeyCustodyProfile, E_NPKG_V3_CODE_BINDING_MISMATCH,
         E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
@@ -1620,10 +1630,7 @@ mod tests {
         LMS_TREE_HEIGHT,
     };
     use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
-    use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-        KernelCheckLimits,
-    };
+    use noble_verify_core::DeltaCodeBinding;
 
     const D_PBLC: [u8; 2] = [0x80, 0x80];
     const D_MESG: [u8; 2] = [0x81, 0x81];
@@ -1755,61 +1762,47 @@ mod tests {
         (pk, sig)
     }
 
+    const HOTSWAP_SYMBOL: &str = "noble_hotswap_kernel";
+
+    /// Real Lean 4.35 code-bound fixture: every package version below carries a theorem about
+    /// its exact bytes against the consumer's pinned specification.
     struct HotSwapFixture {
-        checkpoint: BaseEnvCheckpoint,
-        nld1: Vec<u8>,
+        code: &'static CodeBindFixture,
         expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    }
+
+    impl HotSwapFixture {
+        fn policy(&self) -> NpkgV3ReplayPolicy<'_> {
+            NpkgV3ReplayPolicy {
+                base_checkpoint: &self.code.checkpoint,
+                expected_symbol_spec_ids: None,
+                expected_statements: Some(&self.expected_stmts),
+                symbol_bindings: Some(&self.bindings),
+                limits: self.code.limits,
+            }
+        }
     }
 
     fn build_hotswap_fixture() -> HotSwapFixture {
-        let base_ndjson = concat!(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
-            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
-            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-            "{\"ie\":0,\"sort\":0}\n",
-            "{\"ie\":1,\"bvar\":0}\n",
-            "{\"ie\":2,\"bvar\":1}\n",
-            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
-            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
-            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
-            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
-        );
-        let checkpoint = checkpoint_base_env(
-            base_ndjson.as_bytes(),
-            BaseCheckpointRoots::AllDeclsInDag,
-            1024 * 1024,
-            &KernelCheckLimits::default_nostd(),
-        )
-        .expect("checkpoint");
-        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
-        let full = format!(
-            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"HotSwapThm\"}}}}\n\
-             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
-        );
-        let nld1 = encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
-            .expect("nld1");
-        let expected_stmt_ast = OptionBNoStdExprAst::ForallE {
-            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
-            body: Box::new(OptionBNoStdExprAst::ForallE {
-                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
-                body: Box::new(OptionBNoStdExprAst::BVar(1)),
-            }),
-        };
-        let mut expected_stmts = BTreeMap::new();
-        expected_stmts.insert(
-            (
-                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
-                "noble_hotswap_kernel".to_string(),
-            ),
-            expected_stmt_ast,
-        );
+        let code = CodeBindFixture::get();
+        let (expected_stmts, bindings) = code
+            .x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), HOTSWAP_SYMBOL)]);
         HotSwapFixture {
-            checkpoint,
-            nld1,
+            code,
             expected_stmts,
+            bindings,
+        }
+    }
+
+    /// Keyless auth pinned to this package's spec_id AND exact exec text (audit H1: only a byte
+    /// pin or a signature authenticates).
+    fn pinned_auth(npkg: &[u8]) -> NpkgV3Auth<'static> {
+        let s = verify_npkg_v3_structural_bytes(npkg).expect("structural v3");
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(*s.spec_id()),
+            expected_exec_text_blake3: Some(*s.exec_text_blake3()),
+            expected_artifact_blake3: None,
         }
     }
 
@@ -1823,18 +1816,43 @@ mod tests {
         target_root: &str,
         payload_tag: u8,
     ) -> Vec<u8> {
+        build_npkg_v3_with_proof(
+            fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            exec_text,
+            exec_text,
+            stack_bound_bytes,
+            target_root,
+            payload_tag,
+        )
+    }
+
+    /// Package `exec_text` with the fixture proof of `proof_code` (which may differ).
+    fn build_npkg_v3_with_proof(
+        fx: &HotSwapFixture,
+        spec_id: FrozenSpecId,
+        contract_id: [u8; 32],
+        abi_id: [u8; 32],
+        exec_text: &[u8],
+        proof_code: &[u8],
+        stack_bound_bytes: u32,
+        target_root: &str,
+        payload_tag: u8,
+    ) -> Vec<u8> {
         let mut payload = vec![payload_tag; 9216];
         let exec_hash = *blake3::hash(exec_text).as_bytes();
         payload[0..32].copy_from_slice(&exec_hash);
         let syms = [NpkgV3BuildSymbol {
-            name: "noble_hotswap_kernel",
+            name: HOTSWAP_SYMBOL,
             exec_offset: 0,
             size_bytes: exec_text.len() as u32,
             stack_bound_bytes,
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
             spec_id: *spec_id.as_bytes(),
             target_root,
-            nld1_bytes: &fx.nld1,
+            nld1_bytes: &fx.code.proof_for(proof_code).nld1,
         }];
         build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
@@ -1867,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_handle_live_wx_hotswap_sub_2ms_replay_tamper_rejection_zero_rx_leaks_and_monotonic_rollback() {
+    fn spec_handle_live_wx_hotswap_code_bound_replay_tamper_rejection_zero_rx_leaks_and_monotonic_rollback() {
         let fx = build_hotswap_fixture();
         let spec_id = FrozenSpecId::from_bytes([0x7a; 32]);
         let contract_id = [0x8b; 32];
@@ -1875,30 +1893,21 @@ mod tests {
 
         let mut mem = RevocableInMemoryExecPort::new(256 * 1024);
 
-        let policy = NpkgV3ReplayPolicy {
-            base_checkpoint: &fx.checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: Some(&fx.expected_stmts),
-            limits: KernelCheckLimits::default_nostd(),
-        };
-        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
-            expected_spec_id: Some(*spec_id.as_bytes()),
-            expected_exec_text_blake3: None,
-            expected_artifact_blake3: None,
-        };
+        let policy = fx.policy();
 
         // 1. Bind baseline v1 .npkg v3 -> execute (gen = 1, active RX regions == 1, single CIC replay)
-        let v1_code = [0x90u8; 32];
+        let v1_code: &[u8] = X86_ZERO_RET_FORMS[0];
         let v1_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
-            &v1_code,
+            v1_code,
             128,
-            "HotSwapThm",
+            X86_ROOT,
             0x11,
         );
+        let v1_auth = pinned_auth(&v1_npkg);
         let c_v1 = make_contract("self <= 100", "self <= 50", 128, 300);
         let mut handle = SpecHandle::bind_initial(
             &mut mem,
@@ -1907,7 +1916,7 @@ mod tests {
             abi_id,
             &v1_npkg,
             c_v1,
-            &auth,
+            &v1_auth,
             &policy,
         )
         .expect("bind initial v1");
@@ -1927,35 +1936,39 @@ mod tests {
                     mem.region_state(view.sealed_region.region_id()).unwrap(),
                     WxPageState::RxClean
                 );
-                assert_eq!(view.code_bytes.len(), 32);
+                assert_eq!(view.code_bytes, v1_code);
                 view.sealed_region.region_id()
             })
             .expect("execute v1");
 
-        // 2. Stream faster & tighter v2 .npkg v3 over 4 KiB Bao -> measure replay + hot-swap (< 2 ms!)
-        let v2_code = [0xc3u8; 16];
+        // 2. Stream faster & tighter v2 .npkg v3 over 4 KiB Bao -> measure replay + hot-swap.
+        let v2_code: &[u8] = X86_ZERO_RET_FORMS[1];
         let v2_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
-            &v2_code,
+            v2_code,
             64,
-            "HotSwapThm",
+            X86_ROOT,
             0x22,
         );
+        let v2_auth = pinned_auth(&v2_npkg);
         let v2_stream = encode_spec_bao_stream(&v2_npkg).expect("encode v2 bao");
         assert!(v2_stream.chunk_count >= 3);
 
-        // Measure pure NLD1 embedded proof replay latency against consumer expected_statements
+        // Measure one full code-bound replay of a real Lean 4.35 `decide` proof over `Init`
+        // (structure, kernel replay, statement + code + meaning binding, axiom closure). The
+        // previous 2 ms target timed a trivial `∀ P, P → P` delta that proved nothing about the
+        // code; this bound is a regression guard with headroom for slow CI hosts, not a claim.
         let replay_t0 = Instant::now();
         let (_replayed_binding, _replayed_view) =
-            verify_npkg_v3_embed_nostd(&v2_npkg, &auth, &policy).expect("live v2 NLD1 replay");
+            verify_npkg_v3_embed_nostd(&v2_npkg, &v2_auth, &policy).expect("live v2 NLD1 replay");
         let replay_elapsed = replay_t0.elapsed();
-        let max_replay_us: u128 = if cfg!(debug_assertions) { 20_000 } else { 2_000 };
+        let max_replay_us: u128 = if cfg!(debug_assertions) { 100_000 } else { 15_000 };
         assert!(
             replay_elapsed.as_micros() < max_replay_us,
-            "embedded NLD1 replay took {} us (limit {} us; release target < 2000 us / 2 ms)",
+            "code-bound embedded NLD1 replay took {} us (limit {} us)",
             replay_elapsed.as_micros(),
             max_replay_us
         );
@@ -1967,7 +1980,7 @@ mod tests {
                 &v2_stream.root_hash,
                 &v2_stream,
                 c_v2.clone(),
-                &auth,
+                &v2_auth,
                 &policy,
             )
             .expect("atomic W^X hot-swap 1 -> 2");
@@ -1994,7 +2007,7 @@ mod tests {
         let v2_region_id = handle
             .execute(|view| {
                 assert_eq!(view.logical_generation, 2);
-                assert_eq!(view.code_bytes, &v2_code);
+                assert_eq!(view.code_bytes, v2_code);
                 view.sealed_region.region_id()
             })
             .expect("execute v2");
@@ -2002,17 +2015,18 @@ mod tests {
         let alloc_before_attacks = mem.allocated_bytes();
 
         // 3a. Reject tampered v3 candidate: 1-bit Bao chunk-0 flip -> rejected on packet #1!
-        let v3_code = [0x48u8; 16];
+        let v3_code: &[u8] = X86_ZERO_RET_FORMS[2];
         let v3_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
-            &v3_code,
+            v3_code,
             64,
-            "HotSwapThm",
+            X86_ROOT,
             0x33,
         );
+        let v3_auth = pinned_auth(&v3_npkg);
         let v3_stream = encode_spec_bao_stream(&v3_npkg).expect("encode v3 bao");
         let mut tampered_v3_stream = v3_stream.clone();
         tampered_v3_stream.packets[0].data[0] ^= 0x01;
@@ -2022,7 +2036,7 @@ mod tests {
                 &v3_stream.root_hash,
                 &tampered_v3_stream,
                 c_v2.clone(),
-                &auth,
+                &v3_auth,
                 &policy,
             )
             .expect_err("1-bit Bao chunk-0 tamper must fail closed");
@@ -2035,7 +2049,7 @@ mod tests {
             spec_id,
             contract_id,
             abi_id,
-            &v3_code,
+            v3_code,
             64,
             "ForgedThm",
             0x34,
@@ -2047,7 +2061,7 @@ mod tests {
                 &forged_stream.root_hash,
                 &forged_stream,
                 c_v2.clone(),
-                &auth,
+                &pinned_auth(&forged_v3),
                 &policy,
             )
             .expect_err("forged proof must fail closed");
@@ -2055,10 +2069,8 @@ mod tests {
 
         // 3c. Reject unbound policy (expected_statements: None)
         let unbound_policy = NpkgV3ReplayPolicy {
-            base_checkpoint: &fx.checkpoint,
-            expected_symbol_spec_ids: None,
             expected_statements: None,
-            limits: KernelCheckLimits::default_nostd(),
+            ..fx.policy()
         };
         let err_unbound = handle
             .hotswap_from_bao_stream(
@@ -2066,11 +2078,72 @@ mod tests {
                 &v3_stream.root_hash,
                 &v3_stream,
                 c_v2.clone(),
-                &auth,
+                &v3_auth,
                 &unbound_policy,
             )
             .expect_err("unbound replay must fail closed");
         assert_eq!(err_unbound.code, E_NPKG_V3_UNBOUND_STATEMENT);
+
+        // 3c-1. Statement-only policy (no code bindings) is refused before any replay (audit C2).
+        let stmt_only_policy = NpkgV3ReplayPolicy {
+            symbol_bindings: None,
+            ..fx.policy()
+        };
+        let err_stmt_only = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_v2.clone(),
+                &v3_auth,
+                &stmt_only_policy,
+            )
+            .expect_err("statement-only policy must fail closed");
+        assert_eq!(err_stmt_only.code, E_NPKG_V3_BINDING_REQUIRED);
+
+        // 3c-2. Keyless with only a spec_id pin authenticates nothing (audit H1).
+        let spec_only_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(*spec_id.as_bytes()),
+            expected_exec_text_blake3: None,
+            expected_artifact_blake3: None,
+        };
+        let err_unauth = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_v2.clone(),
+                &spec_only_auth,
+                &policy,
+            )
+            .expect_err("unauthenticated keyless hot-swap must fail closed");
+        assert_eq!(err_unauth.code, E_NPKG_V3_UNAUTHENTICATED);
+
+        // 3c-3. Valid proof of DIFFERENT bytes, authenticated by a pin on the new bytes: the
+        //       theorem is not about the RX bytes, so the code binding refuses it (audit C2/M1).
+        let swapped_npkg = build_npkg_v3_with_proof(
+            &fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            v3_code,
+            v2_code,
+            64,
+            X86_ROOT,
+            0x37,
+        );
+        let swapped_stream = encode_spec_bao_stream(&swapped_npkg).expect("encode swapped");
+        let err_swapped = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &swapped_stream.root_hash,
+                &swapped_stream,
+                c_v2.clone(),
+                &pinned_auth(&swapped_npkg),
+                &policy,
+            )
+            .expect_err("proof about other bytes must fail closed");
+        assert_eq!(err_swapped.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
 
         // 3d. Reject wrong spec_id
         let wrong_spec = FrozenSpecId::from_bytes([0xff; 32]);
@@ -2079,24 +2152,19 @@ mod tests {
             wrong_spec,
             contract_id,
             abi_id,
-            &v3_code,
+            v3_code,
             64,
-            "HotSwapThm",
+            X86_ROOT,
             0x35,
         );
         let wrong_stream = encode_spec_bao_stream(&wrong_v3).expect("encode wrong");
-        let open_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
-            expected_spec_id: None,
-            expected_exec_text_blake3: None,
-            expected_artifact_blake3: None,
-        };
         let err_wrong_spec = handle
             .hotswap_from_bao_stream(
                 &mut mem,
                 &wrong_stream.root_hash,
                 &wrong_stream,
                 c_v2.clone(),
-                &open_auth,
+                &pinned_auth(&wrong_v3),
                 &policy,
             )
             .expect_err("wrong spec_id must fail closed");
@@ -2127,9 +2195,9 @@ mod tests {
             spec_id,
             contract_id,
             abi_id,
-            &v3_code,
+            v3_code,
             128,
-            "HotSwapThm",
+            X86_ROOT,
             0x36,
         );
         let wide_stack_stream = encode_spec_bao_stream(&wide_stack_npkg).expect("encode wide stack");
@@ -2140,7 +2208,7 @@ mod tests {
                 &wide_stack_stream.root_hash,
                 &wide_stack_stream,
                 c_wide_stack,
-                &auth,
+                &pinned_auth(&wide_stack_npkg),
                 &policy,
             )
             .expect_err("widened stack must fail closed");
@@ -2154,7 +2222,7 @@ mod tests {
                 &v3_stream.root_hash,
                 &v3_stream,
                 c_wide_fuel,
-                &auth,
+                &v3_auth,
                 &policy,
             )
             .expect_err("widened fuel must fail closed");
@@ -2168,31 +2236,31 @@ mod tests {
                 &v3_stream.root_hash,
                 &v3_stream,
                 c_weak_sub,
-                &auth,
+                &v3_auth,
                 &policy,
             )
             .expect_err("weakened subtype variance must fail closed");
         assert_eq!(err_weak_sub.code, E_SPEC_HOTSWAP_SUBTYPE_VARIANCE_VIOLATION);
 
-        // Zero service interruption & zero RX allocation leaked across all 8 rejected attacks!
+        // Zero service interruption & zero RX allocation leaked across all 11 rejected attacks!
         assert_eq!(handle.generation(), 2);
-        assert_eq!(handle.rejected_upgrades(), 8);
+        assert_eq!(handle.rejected_upgrades(), 11);
         assert_eq!(mem.allocated_bytes(), alloc_before_attacks);
         assert_eq!(mem.active_rx_region_count(), 1);
         let still_v2 = handle
             .execute(|view| {
                 assert_eq!(view.logical_generation, 2);
-                assert_eq!(view.code_bytes, &v2_code);
+                assert_eq!(view.code_bytes, v2_code);
                 view.code_bytes.len()
             })
             .expect("v2 still executing seamlessly");
-        assert_eq!(still_v2, 16);
+        assert_eq!(still_v2, v2_code.len());
 
         // 4. Atomic rollback: logical generation advances MONOTONICALLY 2 -> 3 (NEVER backwards 2 -> 1!),
         // fresh disjoint W^X slot at wx_epoch = 3, v2 RX region immediately revoked -> active_rx_region_count == 1!
         let replays_before_rb = handle.cic_replay_count();
         let rb = handle
-            .rollback(&mut mem, &auth, &policy)
+            .rollback(&mut mem, &v1_auth, &policy)
             .expect("atomic monotonic rollback 2 -> 3");
         assert_eq!(rb.from_generation, 2);
         assert_eq!(rb.restored_from_generation, 1);
@@ -2222,7 +2290,7 @@ mod tests {
         let restored_region_id = handle
             .execute(|view| {
                 assert_eq!(view.logical_generation, 3);
-                assert_eq!(view.code_bytes, &v1_code);
+                assert_eq!(view.code_bytes, v1_code);
                 view.sealed_region.region_id()
             })
             .expect("v1 executes after monotonic rollback");
@@ -2234,7 +2302,7 @@ mod tests {
                 &v3_stream.root_hash,
                 &v3_stream,
                 c_v2,
-                &auth,
+                &v3_auth,
                 &policy,
             )
             .expect("hotswap after rollback 3 -> 4");

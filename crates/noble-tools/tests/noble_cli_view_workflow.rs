@@ -705,7 +705,7 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
 }
 
 #[test]
-fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
+fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper_fail_closed() {
     let dir = TempDirGuard::create("spec-verified-and-tamper");
     let cache_dir = dir.path().join(".noble-cache");
 
@@ -717,7 +717,10 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         "{{\"verification_depth\":\"authenticated_unreplayed\",\"spec_id\":\"{spec_id_hex}\"}}"
     );
 
-    // Generate a real statement-bound NLD1 proving `NobleSpecVerified <spec_id> <exec_text_blake3>`.
+    // Generate a statement-bound NLD1 proving `NobleSpecVerified <spec_id> <exec_text_blake3>`.
+    // Those constants are defined by the package itself (here `NobleSpecVerified` is `∀ p, p → p`
+    // and the hash constants are arbitrary), so the theorem matches by name only and says nothing
+    // about the bytes (audit C1/C2).
     let base_path = dir.path().join("base.ndjson");
     let full_path = dir.path().join("full.ndjson");
     let nld1_path = dir.path().join("proof.nld1");
@@ -773,8 +776,8 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     let jb: Value = serde_json::from_slice(&build.stdout).expect("parse build json");
     let cache_key = jb["cache_key"].as_str().expect("cache_key").to_string();
 
-    // Positive: `noble verify` replays consumer-bound NLD1 via embedded `#![no_std]` CIC kernel
-    // and admits `spec_verified` strictly from statement-bound replay!
+    // `noble verify` still replays the NLD1 through the embedded `#![no_std]` CIC kernel, but a
+    // name-only statement is never `spec_verified`: the strict default refuses it.
     let ver = Command::new(noble_bin())
         .args(["verify", "--cache-dir"])
         .arg(&cache_dir)
@@ -782,20 +785,34 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         .arg(&base_path)
         .arg("--json")
         .output()
-        .expect("verify cached spec_verified");
+        .expect("verify cached name-bound replay");
+    assert!(!ver.status.success(), "name-bound replay must not be admitted");
     assert!(
-        ver.status.success(),
-        "verify failed: {}",
+        String::from_utf8_lossy(&ver.stderr).contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN),
+        "expected {E_NCLI_UNVERIFIED_EXEC_FORBIDDEN}, got: {}",
         String::from_utf8_lossy(&ver.stderr)
     );
-    let jv: Value = serde_json::from_slice(&ver.stdout).expect("parse verify json");
-    assert_eq!(jv["admitted"], true);
-    assert_eq!(jv["execution_admitted"], true);
+    let ver_diag = Command::new(noble_bin())
+        .args(["verify", "--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--cache-key", &cache_key, "--base"])
+        .arg(&base_path)
+        .args(["--allow-unreplayed-auth-only", "--json"])
+        .output()
+        .expect("diagnostic verify of name-bound replay");
+    assert!(
+        ver_diag.status.success(),
+        "diagnostic verify failed: {}",
+        String::from_utf8_lossy(&ver_diag.stderr)
+    );
+    let jv: Value = serde_json::from_slice(&ver_diag.stdout).expect("parse verify json");
+    assert_eq!(jv["admitted"], false);
+    assert_eq!(jv["execution_admitted"], false);
     assert_eq!(jv["receipt_minted"], false);
-    assert_eq!(jv["verification_depth"], "spec_verified");
+    assert_ne!(jv["verification_depth"], "spec_verified");
     assert_eq!(jv["nld1_replayed_by_nostd_kernel"], true);
 
-    // Positive: `noble run` seals verified code through zero-unsafe W^X `RxClean` port!
+    // `noble run` never maps the name-bound artifact executable.
     let run = Command::new(noble_bin())
         .args(["run", "--cache-dir"])
         .arg(&cache_dir)
@@ -803,18 +820,13 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         .arg(&base_path)
         .arg("--json")
         .output()
-        .expect("run cached spec_verified");
+        .expect("run cached name-bound replay");
+    assert!(!run.status.success(), "name-bound replay must never run");
     assert!(
-        run.status.success(),
-        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr).contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN),
+        "expected {E_NCLI_UNVERIFIED_EXEC_FORBIDDEN}, got: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let jr: Value = serde_json::from_slice(&run.stdout).expect("parse run json");
-    assert_eq!(jr["admitted"], true);
-    assert_eq!(jr["execution_admitted"], true);
-    assert_eq!(jr["wx_rx_mapped"], true);
-    assert_eq!(jr["wx_page_state"], "RxClean");
-    assert_eq!(jr["sealed_rx_code_blake3"].as_str().map(str::len), Some(64));
 
     // Negative Control A: flip 1 bit in cached `artifact.npkg` -> MUST fail closed with `E_NCLI_CACHE_TAMPERED`!
     let cached_npkg = cache_dir.join("entries").join(&cache_key).join("artifact.npkg");

@@ -21,7 +21,9 @@
 //!   identity (`spec_id`, `contract_id`, `abi_id`, `impl_cert`) on EVERY read.
 //! - Storage in the CA store NEVER grants execution admission by itself — execution admission
 //!   still requires unconditional `#![no_std]` `NoStdLeanKernel` replay with consumer-owned
-//!   `expected_statements` (`verify_npkg_v3_and_admit`).
+//!   `expected_statements` AND `symbol_bindings` (theorems about the exact symbol bytes with
+//!   consumer-pinned definitions) plus an authenticated publisher or byte pin
+//!   (`verify_npkg_v3_and_admit`).
 
 use std::collections::BTreeMap;
 use std::path::Path;

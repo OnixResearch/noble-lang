@@ -5814,6 +5814,7 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
                 "delta_checked_theorems": report.delta_checked_theorems(),
                 "delta_checked_defs": report.delta_checked_defs(),
                 "axioms_used": report.axioms_used(),
+                "target_axioms_used": report.target_axioms_used(),
                 "steps_used": report.steps_used(),
                 "delta_expr_nodes_allocated": report.delta_expr_nodes_allocated(),
                 "total_expr_nodes_in_env": report.total_expr_nodes_in_env(),
@@ -5844,7 +5845,10 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
                 report.delta_checked_defs(),
                 report.steps_used()
             );
-            println!("  axioms_used          : {:?}", report.axioms_used());
+            println!("  axioms_used (env)    : {:?}", report.axioms_used());
+            if let Some(target_axioms) = report.target_axioms_used() {
+                println!("  target_axioms_used   : {target_axioms:?}");
+            }
             println!("  delta_wire_bytes     : {} B", report.delta_wire_bytes());
             println!(
                 "  elapsed_ms           : {elapsed_ms:.3} ms (base_checkpoint_ms={base_checkpoint_ms:.3} ms, total_ms={total_ms:.3} ms)"

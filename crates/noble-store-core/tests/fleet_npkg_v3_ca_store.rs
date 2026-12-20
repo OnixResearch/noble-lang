@@ -32,7 +32,8 @@ use noble_verify_core::npkg_core::{
     NPKG_MAGIC_V2, NPKG_VERSION, NPKG_VERSION_V2,
 };
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, compute_v3_ext_header_blake3, verify_npkg_v3_and_admit, NpkgV3Auth,
+    build_npkg_v3_bytes, compute_v3_ext_header_blake3, verify_npkg_v3_and_admit,
+    verify_npkg_v3_and_replay_nld1, NpkgV3Auth, E_NPKG_V3_BINDING_REQUIRED,
     NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3ReplayPolicy, DEV_CI_LMS_PUBKEY_BLAKE3,
     E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_SPEC_ID_MISMATCH,
     E_RELEASE_DEV_KEY_FORBIDDEN,
@@ -659,27 +660,32 @@ fn run_fleet_tcb_ca_store_end_to_end_suite(backend: MantleStoreBackend) {
         assert_eq!(fetched, fixture.npkg_bytes);
 
         // Run live `#![no_std]` NoStdLeanKernel CIC replay on the fetched bytes with consumer-owned
-        // expected_statements!
+        // expected_statements. These fixture theorems are `∀ P, P → P`: they replay, but they say
+        // nothing about the symbols' bytes, so storage round-trips never turn them into an
+        // admission (audit C2). Code-bound admission is covered by `noble-verify-core` and
+        // `noble-embed` with real Lean proofs.
         let replay_policy = NpkgV3ReplayPolicy {
+            symbol_bindings: None,
             base_checkpoint: &fixture.checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: Some(&fixture.expected_statements),
             limits: KernelCheckLimits::default_nostd(),
         };
-        let admitted = verify_npkg_v3_and_admit(
-            &fetched,
-            &NpkgV3Auth::ProofReplayWithOptionalPins {
-                expected_spec_id: Some(fixture.spec_id),
-                expected_exec_text_blake3: None,
-                expected_artifact_blake3: None,
-            },
-            &replay_policy,
-        )
-        .expect("fetched CA store bundle replays and admits via NoStdLeanKernel");
-        assert!(admitted.admitted());
-        assert!(admitted.spec_verified());
-        assert!(admitted.statement_bound());
-        assert_eq!(admitted.replayed_symbol_count(), first_report.symbol_count);
+        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(fixture.spec_id),
+            expected_exec_text_blake3: None,
+            expected_artifact_blake3: None,
+        };
+        let replayed = verify_npkg_v3_and_replay_nld1(&fetched, &auth, &replay_policy)
+            .expect("fetched CA store bundle replays via NoStdLeanKernel");
+        assert!(replayed.statement_bound());
+        assert!(!replayed.code_bound());
+        assert!(!replayed.spec_verified());
+        assert!(!replayed.admitted());
+        assert_eq!(replayed.replayed_symbol_count(), first_report.symbol_count);
+        let refused = verify_npkg_v3_and_admit(&fetched, &auth, &replay_policy)
+            .expect_err("statement-only fleet bundle must never be admitted");
+        assert_eq!(refused.code, E_NPKG_V3_BINDING_REQUIRED);
 
         pins.push(pin_direct);
     }
