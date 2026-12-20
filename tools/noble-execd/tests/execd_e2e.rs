@@ -1159,7 +1159,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
+        NpkgV3AdmissionPolicy, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
         E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_BINDING_REQUIRED,
         E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
         E_RELEASE_DEV_KEY_FORBIDDEN,
@@ -1213,14 +1213,12 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     let sig = CoreLmsSig::from_bytes(&prod_signer.sign(0, [0x11; 32], &msg).to_bytes())
         .expect("core sig");
 
-    // Unbound replay (`expected_statements: None`) MUST fail closed for daemon admission!
-    let unbound_policy = NpkgV3ReplayPolicy {
-        symbol_bindings: None,
-        base_checkpoint: checkpoint,
-        expected_symbol_spec_ids: None,
-        expected_statements: None,
-        limits: KernelCheckLimits::default_nostd(),
-    };
+    // Daemon admission takes `NpkgV3AdmissionPolicy`: omitting the statements or the code
+    // bindings does not compile. Maps that miss the symbol fail closed at replay.
+    let no_stmts: std::collections::BTreeMap<
+        (String, String),
+        noble_verify_core::option_b_dag::OptionBNoStdExprAst,
+    > = std::collections::BTreeMap::new();
     let unbound_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
         &signed,
         &NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -1228,20 +1226,21 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
             signature: &sig,
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         },
-        &unbound_policy,
+        &NpkgV3AdmissionPolicy {
+            base_checkpoint: checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: &no_stmts,
+            symbol_bindings: &bindings,
+            limits: KernelCheckLimits::default_nostd(),
+        },
     )
     .expect_err("unbound v3 replay MUST NOT be admitted by daemon");
     assert_eq!(unbound_err.code(), E_NPKG_V3_UNBOUND_STATEMENT);
 
-    // Statement-only replay (no code binding) MUST fail closed too: the theorem need not
+    // Statement-only (no binding for the symbol) MUST fail closed too: the theorem need not
     // mention the symbol's bytes (audit C1).
-    let statement_only_policy = NpkgV3ReplayPolicy {
-        symbol_bindings: None,
-        base_checkpoint: checkpoint,
-        expected_symbol_spec_ids: None,
-        expected_statements: Some(&expected_stmts),
-        limits: KernelCheckLimits::default_nostd(),
-    };
+    let no_bindings: std::collections::BTreeMap<(String, String), noble_verify_core::DeltaCodeBinding> =
+        std::collections::BTreeMap::new();
     let statement_only_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
         &signed,
         &NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -1249,16 +1248,22 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
             signature: &sig,
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         },
-        &statement_only_policy,
+        &NpkgV3AdmissionPolicy {
+            base_checkpoint: checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: &expected_stmts,
+            symbol_bindings: &no_bindings,
+            limits: KernelCheckLimits::default_nostd(),
+        },
     )
     .expect_err("statement-only v3 replay MUST NOT be admitted by daemon");
     assert_eq!(statement_only_err.code(), E_NPKG_V3_BINDING_REQUIRED);
 
-    let policy = NpkgV3ReplayPolicy {
-        symbol_bindings: Some(&bindings),
+    let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: checkpoint,
         expected_symbol_spec_ids: None,
-        expected_statements: Some(&expected_stmts),
+        expected_statements: &expected_stmts,
+        symbol_bindings: &bindings,
         limits: KernelCheckLimits::default_nostd(),
     };
     let (admitted, _) = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(

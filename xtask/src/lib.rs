@@ -3,6 +3,9 @@
 
 pub mod util;
 
+// Gate 17: typed .npkg v3 admission ledger
+pub mod admission_gate;
+
 // Worker 1 (xt-hygiene)
 pub mod hygiene;
 pub mod mneme_vault;

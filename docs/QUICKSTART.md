@@ -94,7 +94,7 @@ make -C examples/ff-consumer-demo run
 
 ## Path 2 — Verifier & Operator (`nix develop`, Unified `noble` CLI, or OCI Container)
 
-Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`137,838` prod LOC; `noble-pcc` `16,394 <= 16,396` prod LOC).
+Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`137,978` prod LOC; `noble-pcc` `16,394 <= 16,396` prod LOC).
 
 ### Option A: Native `nix develop`
 
@@ -156,7 +156,7 @@ cargo run --offline -p noble-tools --bin noble-tools -- crypto-so verify-and-smo
 cargo test --offline -p noble-witness-check --test witness_check_cli -- --ignored --exact live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness
 ```
 
-#### 4. Static TCB Hygiene (`16/16`), Public-Release Gate, Zero-POSIX (`7/7`), Verus (`2,366` verified, `699/699` obligations), Schema Freeze & TCB Footprint Report
+#### 4. Static TCB Hygiene (`17/17`), Public-Release Gate, Zero-POSIX (`7/7`), Verus (`2,366` verified, `699/699` obligations), Schema Freeze & TCB Footprint Report
 
 ```sh
 cargo xtask check-tcb-hygiene

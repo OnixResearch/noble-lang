@@ -33,8 +33,7 @@ use noble_pcc_elf_core::wx_hotswap_core::{
     wx_seal_rx_after_verify, WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::npkg_v3_core::{
-    require_npkg_v3_admission_policy, NpkgV3Auth, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView,
-    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
+    NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth, NpkgV3SpecVerifiedView,
 };
 use noble_verify_core::ports::{
     ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, SimulatedWxMemoryPort,
@@ -47,7 +46,7 @@ use noble_verify_core::vcgen_refine_pipeline::refinements::{
 };
 
 use crate::baremetal_hotswap::{MAX_BAREMETAL_CODE_BYTES, MAX_REVOKED_SLOT_HISTORY};
-use crate::npkg_v3::{verify_npkg_v3_embed_nostd, VerifiedNpkgV3EmbedBinding};
+use crate::npkg_v3::{verify_npkg_v3_embed_admitted, VerifiedNpkgV3EmbedBinding};
 
 /// 4 KiB chunk-group granularity (bit-identical with `noble-iroh-store::bao_stream_verify`).
 pub const SPEC_BAO_CHUNK_GROUP_BYTES: usize = 4096;
@@ -854,13 +853,16 @@ fn extract_max_symbol_stack_bound(view: &NpkgV3SpecVerifiedView<'_>) -> u32 {
     max_stack
 }
 
-/// Stage and seal verified executable bytes into `mem` (`RwNx -> RxClean`) and verify the
-/// sealed digest matches `expected_exec_text_blake3`, immediately revoking on any mismatch.
+/// Stage and seal an ADMITTED package's `exec_text` into `mem` (`RwNx -> RxClean`) and verify
+/// the sealed digest matches `expected_exec_text_blake3`, immediately revoking on any mismatch.
+/// It takes [`NpkgV3Admitted`], so only code that passed statement binding, code binding and
+/// authentication can be mapped RX here (xtask gate 17 keeps this signature).
 fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
     mem: &mut M,
-    exec_code: &[u8],
+    admitted: &NpkgV3Admitted<'_>,
     expected_exec_text_blake3: &[u8; 32],
 ) -> Result<SealedExecRegion, SpecHotSwapError> {
+    let exec_code = admitted.view().structure().exec_text_slice();
     let region = mem
         .alloc_rw_pages(exec_code.len())
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
@@ -985,23 +987,6 @@ pub struct SpecHandle {
     cic_replay_count: u64,
 }
 
-/// Denial code for the first admission property a replay failed to establish, or `None` when
-/// the binding is fully admitted (statement-bound, code-bound, authenticated).
-fn admission_gap(
-    binding: &VerifiedNpkgV3EmbedBinding,
-    view: &NpkgV3SpecVerifiedView<'_>,
-) -> Option<&'static str> {
-    if !binding.statement_bound() || !view.statement_bound() {
-        Some(E_NPKG_V3_UNBOUND_STATEMENT)
-    } else if !binding.code_bound() || !view.code_bound() {
-        Some(E_NPKG_V3_BINDING_REQUIRED)
-    } else if !binding.admitted() || !binding.spec_verified() || !view.admitted() {
-        Some(E_NPKG_V3_UNAUTHENTICATED)
-    } else {
-        None
-    }
-}
-
 impl SpecHandle {
     /// Bind a new [`SpecHandle`] to a frozen `(spec_id, contract_id, abi_id)` using an initial
     /// `.npkg` v3 baseline artifact and initial [`RefinementCalleeContract`] at `logical_generation = 1`.
@@ -1013,24 +998,16 @@ impl SpecHandle {
         initial_npkg_v3: &[u8],
         callee_contract: RefinementCalleeContract,
         auth: &NpkgV3Auth<'_>,
-        replay_policy: &NpkgV3ReplayPolicy<'_>,
+        policy: &NpkgV3AdmissionPolicy<'_>,
     ) -> Result<Self, SpecHotSwapError> {
-        require_npkg_v3_admission_policy(auth, replay_policy).map_err(|e| {
-            SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
-        })?;
-
-        // Single `#![no_std]` NoStdLeanKernel CIC replay (zero duplicate replay!)
-        let (binding, view) = verify_npkg_v3_embed_nostd(initial_npkg_v3, auth, replay_policy)
+        // Single `#![no_std]` NoStdLeanKernel CIC replay with consumer statements AND code
+        // bindings plus authentication; only an admitted package gets past this line.
+        let (binding, admitted) = verify_npkg_v3_embed_admitted(initial_npkg_v3, auth, policy)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-        if let Some(code) = admission_gap(&binding, &view) {
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(code),
-                "SpecHandle::bind_initial refused: replay did not establish full admission",
-            ));
-        }
+        let view = admitted.view();
         Self::check_identity_pins(&binding, spec_id, &contract_id, &abi_id)?;
 
-        let max_symbol_stack_bound = extract_max_symbol_stack_bound(&view);
+        let max_symbol_stack_bound = extract_max_symbol_stack_bound(view);
         if callee_contract.max_stack_bytes < max_symbol_stack_bound as u64 {
             return Err(SpecHotSwapError::new(
                 SpecHotSwapErrorKind::StackBelowProven,
@@ -1079,7 +1056,7 @@ impl SpecHandle {
             })?;
 
         // Seal RX through RevocableExecMemoryPort AFTER single replay & W^X verification
-        let sealed_region = seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())?;
+        let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
 
         Ok(Self {
             spec_id,
@@ -1268,7 +1245,7 @@ impl SpecHandle {
         stream: &SpecBaoStream,
         candidate_contract: RefinementCalleeContract,
         auth: &NpkgV3Auth<'_>,
-        replay_policy: &NpkgV3ReplayPolicy<'_>,
+        policy: &NpkgV3AdmissionPolicy<'_>,
     ) -> Result<SpecHotSwapReceipt, SpecHotSwapError> {
         // 1. Fail-closed 4 KiB Bao stream verification (rejects chunk-0 tamper on packet #1!)
         let npkg_bytes = match verify_bao_stream_4k_incremental(expected_bao_root, stream) {
@@ -1279,15 +1256,9 @@ impl SpecHandle {
             }
         };
 
-        // 2. Enforce consumer-owned statements AND code bindings plus an authenticated
-        //    publisher or byte pin BEFORE any allocation (audit C1/C2/H1).
-        if let Err(e) = require_npkg_v3_admission_policy(auth, replay_policy) {
-            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(e.code),
-                e.message,
-            ));
-        }
+        // 2. Consumer-owned statements AND code bindings are required by the
+        //    `NpkgV3AdmissionPolicy` type; authentication is checked first inside admission,
+        //    before any replay or allocation (audit C1/C2/H1).
 
         if self.revoked_slots.len() >= MAX_REVOKED_SLOT_HISTORY {
             self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
@@ -1299,8 +1270,8 @@ impl SpecHandle {
 
         // 3. SINGLE unconditional `#![no_std]` NoStdLeanKernel CIC replay + dev-key firewall
         self.cic_replay_count = self.cic_replay_count.saturating_add(1);
-        let (binding, view) =
-            match verify_npkg_v3_embed_nostd(&npkg_bytes, auth, replay_policy) {
+        let (binding, admitted) =
+            match verify_npkg_v3_embed_admitted(&npkg_bytes, auth, policy) {
                 Ok(pair) => pair,
                 Err(e) => {
                     self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
@@ -1310,13 +1281,7 @@ impl SpecHandle {
                     ));
                 }
             };
-        if let Some(code) = admission_gap(&binding, &view) {
-            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(code),
-                "hotswap refused: replay did not establish full admission",
-            ));
-        }
+        let view = admitted.view();
 
         if let Err(err) = Self::check_identity_pins(
             &binding,
@@ -1329,7 +1294,7 @@ impl SpecHandle {
         }
 
         // 4. Enforce non-widening stack / fuel / subtype variance against incumbent BEFORE sealing RX!
-        let candidate_max_symbol_stack = extract_max_symbol_stack_bound(&view);
+        let candidate_max_symbol_stack = extract_max_symbol_stack_bound(view);
         if candidate_contract.max_stack_bytes < candidate_max_symbol_stack as u64 {
             self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
             return Err(SpecHotSwapError::new(
@@ -1415,7 +1380,7 @@ impl SpecHandle {
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
         // 6. Seal RX through RevocableExecMemoryPort (ZERO duplicate CIC replay!)
-        let sealed_region = match seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())
+        let sealed_region = match seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())
         {
             Ok(region) => region,
             Err(err) => {
@@ -1491,11 +1456,8 @@ impl SpecHandle {
         &mut self,
         mem: &mut M,
         auth: &NpkgV3Auth<'_>,
-        replay_policy: &NpkgV3ReplayPolicy<'_>,
+        policy: &NpkgV3AdmissionPolicy<'_>,
     ) -> Result<SpecRollbackReceipt, SpecHotSwapError> {
-        require_npkg_v3_admission_policy(auth, replay_policy).map_err(|e| {
-            SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
-        })?;
         let prior = self.rollback_stack.last().ok_or_else(|| {
             SpecHotSwapError::new(
                 SpecHotSwapErrorKind::NoRollbackHistory,
@@ -1511,16 +1473,11 @@ impl SpecHandle {
 
         // SINGLE CIC replay for rollback verification (zero duplicate replay!)
         self.cic_replay_count = self.cic_replay_count.saturating_add(1);
-        let (binding, view) =
-            verify_npkg_v3_embed_nostd(&prior.npkg_bytes, auth, replay_policy).map_err(|e| {
+        let (binding, admitted) =
+            verify_npkg_v3_embed_admitted(&prior.npkg_bytes, auth, policy).map_err(|e| {
                 SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
             })?;
-        if let Some(code) = admission_gap(&binding, &view) {
-            return Err(SpecHotSwapError::new(
-                SpecHotSwapErrorKind::EmbedVerify(code),
-                "rollback refused: replay did not establish full admission",
-            ));
-        }
+        let view = admitted.view();
         Self::check_identity_pins(&binding, self.spec_id, &self.contract_id, &self.abi_id)?;
         if !ct_root_eq(binding.artifact_blake3(), &prior.expected_artifact_blake3) {
             return Err(SpecHotSwapError::new(
@@ -1559,7 +1516,7 @@ impl SpecHandle {
         let flushed_slot = wx_mark_tlb_flushed(rx_slot)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
-        let sealed_region = seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())?;
+        let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
 
         // Atomic Verus W^X commit + immediate RX revocation of replaced (or failed-commit) region!
         let (active_restored_slot, revoked_slot) = commit_wx_and_revoke_old(
@@ -1620,8 +1577,9 @@ mod tests {
     use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol, ReleaseKeyCustodyProfile, E_NPKG_V3_CODE_BINDING_MISMATCH,
-        E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
+        NpkgV3BuildSymbol, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNAUTHENTICATED,
+        E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::ports::WxPageState;
@@ -1773,12 +1731,12 @@ mod tests {
     }
 
     impl HotSwapFixture {
-        fn policy(&self) -> NpkgV3ReplayPolicy<'_> {
-            NpkgV3ReplayPolicy {
+        fn policy(&self) -> NpkgV3AdmissionPolicy<'_> {
+            NpkgV3AdmissionPolicy {
                 base_checkpoint: &self.code.checkpoint,
                 expected_symbol_spec_ids: None,
-                expected_statements: Some(&self.expected_stmts),
-                symbol_bindings: Some(&self.bindings),
+                expected_statements: &self.expected_stmts,
+                symbol_bindings: &self.bindings,
                 limits: self.code.limits,
             }
         }
@@ -1974,8 +1932,8 @@ mod tests {
         // previous 2 ms target timed a trivial `∀ P, P → P` delta that proved nothing about the
         // code; this bound is a regression guard with headroom for slow CI hosts, not a claim.
         let replay_t0 = Instant::now();
-        let (_replayed_binding, _replayed_view) =
-            verify_npkg_v3_embed_nostd(&v2_npkg, &v2_auth, &policy).expect("live v2 NLD1 replay");
+        let (_replayed_binding, _admitted) = verify_npkg_v3_embed_admitted(&v2_npkg, &v2_auth, &policy)
+            .expect("live v2 NLD1 admission");
         let replay_elapsed = replay_t0.elapsed();
         let max_replay_us: u128 = if cfg!(debug_assertions) { 100_000 } else { 15_000 };
         assert!(
@@ -2079,9 +2037,11 @@ mod tests {
             .expect_err("forged proof must fail closed");
         assert_eq!(err_forged.code, E_NPKG_V3_REPLAY_FAILED);
 
-        // 3c. Reject unbound policy (expected_statements: None)
-        let unbound_policy = NpkgV3ReplayPolicy {
-            expected_statements: None,
+        // 3c. Statements that miss the symbol are refused. Omitting the statements entirely
+        //     does not compile (`NpkgV3AdmissionPolicy` requires them).
+        let no_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+        let unbound_policy = NpkgV3AdmissionPolicy {
+            expected_statements: &no_stmts,
             ..fx.policy()
         };
         let err_unbound = handle
@@ -2096,9 +2056,11 @@ mod tests {
             .expect_err("unbound replay must fail closed");
         assert_eq!(err_unbound.code, E_NPKG_V3_UNBOUND_STATEMENT);
 
-        // 3c-1. Statement-only policy (no code bindings) is refused before any replay (audit C2).
-        let stmt_only_policy = NpkgV3ReplayPolicy {
-            symbol_bindings: None,
+        // 3c-1. Bindings that miss the symbol are refused (audit C2). Omitting the bindings
+        //       entirely does not compile.
+        let no_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+        let stmt_only_policy = NpkgV3AdmissionPolicy {
+            symbol_bindings: &no_bindings,
             ..fx.policy()
         };
         let err_stmt_only = handle
@@ -2332,15 +2294,24 @@ mod tests {
         );
     }
 
+    /// Seals raw bytes straight through the port. This test exercises
+    /// `commit_wx_and_revoke_old`, not admission, so it needs no `.npkg`.
+    fn seal_raw_rx_for_commit_test(
+        mem: &mut RevocableInMemoryExecPort,
+        code: &[u8],
+    ) -> SealedExecRegion {
+        let region = mem.alloc_rw_pages(code.len()).expect("alloc RW");
+        mem.write_code(region, 0, code).expect("write code");
+        mem.seal_rx_and_flush(region).expect("seal RX")
+    }
+
     #[test]
     fn p0_failed_wx_commit_immediately_revokes_staged_rx_region_zero_leaks() {
         let mut mem = RevocableInMemoryExecPort::new(64 * 1024);
 
         // Seal an initial active RX region at DEFAULT_SPEC_WX_BASE_VADDR (1 active RX region)
         let active_code = [0x90u8; 32];
-        let active_hash = *blake3::hash(&active_code).as_bytes();
-        let active_region = seal_verified_code_rx(&mut mem, &active_code, &active_hash)
-            .expect("seal active");
+        let active_region = seal_raw_rx_for_commit_test(&mut mem, &active_code);
         let active_slot = wx_mark_tlb_flushed(
             wx_seal_rx_after_verify(
                 wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, active_code.len() as u64, 1)
@@ -2356,9 +2327,7 @@ mod tests {
         // Seal a candidate RX region, then force wx_commit_hotswap to FAIL by giving it an
         // overlapping base_vaddr (SlotsNotDisjoint)!
         let staged_code = [0xc3u8; 16];
-        let staged_hash = *blake3::hash(&staged_code).as_bytes();
-        let staged_region = seal_verified_code_rx(&mut mem, &staged_code, &staged_hash)
-            .expect("seal staged");
+        let staged_region = seal_raw_rx_for_commit_test(&mut mem, &staged_code);
         assert_eq!(mem.active_rx_region_count(), 2);
 
         let overlapping_staged_slot = wx_mark_tlb_flushed(

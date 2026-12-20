@@ -133,7 +133,7 @@ Authenticating a package, replaying a theorem and proving what a shipped symbol 
 Limits to keep in mind:
 
 - **Coverage is per symbol and per target.** The number of symbols in a package is not a count of machine-code proofs, and evidence never transfers between symbols or between ISA slices.
-- **Admission needs the consumer's statement and code binding.** `.npkg` v3 reports `admitted: true, spec_verified: true` only when consumer-owned statements and code bindings cover every symbol and the package is authenticated. The Fleet, SQLite and release-script flows bind statements only, so they report `replayed_statement_bound_unadmitted`. To certify each symbol's contract, supply trusted profiles, programs and exports to `noble_witness_check::option_b::certify_npkg_store_world`, or use `noble-witness-check certify-native-refine`. A missing receipt, an unmatched symbol or a digest mismatch stops certification.
+- **Admission needs the consumer's statement and code binding.** `.npkg` v3 reports `admitted: true, spec_verified: true` only when consumer-owned statements and code bindings cover every symbol and the package is authenticated. The Fleet, SQLite and release-script flows bind statements only, so they report `replayed_statement_bound_unadmitted`. To certify each symbol's contract, supply trusted profiles, programs and exports to `noble_witness_check::option_b::certify_npkg_store_world`, or use `noble-witness-check certify-native-refine`. A missing receipt, an unmatched symbol or a digest mismatch stops certification. The rule is enforced at compile time: `verify_npkg_v3_and_admit` takes an `NpkgV3AdmissionPolicy` in which both maps are required fields, and only it returns `NpkgV3Admitted`, the type `noble-embed` needs to map code executable. Gate 17 of `cargo xtask check-tcb-hygiene` fails on any new admission call, statement-only replay or executable-memory seal that is not on its reviewed list.
 - **One kernel is not three.** In-process replay by the embedded kernel reports `independent_kernel_verified: false`. Only the three-kernel replay sets it.
 - **Preview keys are test keys.** The consumer bundle ships a CI development key for testing, which production loaders and verifiers reject. For real key custody, run the air-gapped ceremony in [`docs/KEY_CEREMONY.md`](docs/KEY_CEREMONY.md) or use pins.
 - **Bounds are counts, not time.** Resource bounds are modelled instructions or steps and static stack bytes. They are not cycle-accurate worst-case execution times.
@@ -170,12 +170,12 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 |---|---|---:|
 | [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->47,295<!-- /gen --> |
 | [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->6,766<!-- /gen --> |
-| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->51,461<!-- /gen --> |
+| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->51,601<!-- /gen --> |
 | [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->15,922<!-- /gen --> |
 | [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->16,396<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->16,394<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->137,838<!-- /gen -->** |
+| **Total** | | **<!-- gen:loc.tcb-total -->137,978<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->105,522<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,307<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,656<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->105,662<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,307<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,656<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
@@ -197,12 +197,12 @@ The external verifier binaries are pinned by BLAKE3 in [`flake.nix`](flake.nix) 
 |---|---|---|
 | Verus proofs of the `#![no_std]` core | 2,366 items verified, 0 errors; <!-- gen:verus.obligations-verified -->699/699<!-- /gen --> pinned obligations, <!-- gen:verus.spec-fns -->654<!-- /gen --> `spec_fns`, <!-- gen:verus.consts -->394<!-- /gen --> `pub const`s | `cargo xtask verify-verus` |
 | Lean 4.35 proofs | <!-- gen:lean.files -->255<!-- /gen --> `.lean` files; no `sorry`, `native_decide` or `bv_decide`; axioms limited to `propext`, `Classical.choice` and `Quot.sound` | `nix flake check --offline -L` |
-| Static TCB hygiene | 16/16 gates | `cargo xtask check-tcb-hygiene` |
+| Static TCB hygiene | 17/17 gates | `cargo xtask check-tcb-hygiene` |
 | Bare-metal build of the core | 7/7 gates | `cargo xtask check-zero-posix` |
 | Differential fuzzing across five verifiers | 250/250 cases, 0 divergences | `cargo xtask diff-fuzz-5-verifiers` |
 | Frozen wire and container schemas | 9/9 golden fixtures | `noble schemas --json` |
 
-Two adversarial review passes ("Pass-3" and "Pass-4") each ended with no open P0 or P1 findings. Findings and fixes are recorded in [Vault 64](docs/vault/64-v1-production-readiness-audit-and-release-gate.adoc) and [Vault 65](docs/vault/65-noble-v2-100x-swarm-and-adversarial-audit.adoc). A later audit found that `.npkg` v3 admission did not bind theorems to the shipped bytes; the fix and the one open item are in [Vault 67](docs/vault/67-npkg-v3-code-binding-audit-fixes.adoc).
+Two adversarial review passes ("Pass-3" and "Pass-4") each ended with no open P0 or P1 findings. Findings and fixes are recorded in [Vault 64](docs/vault/64-v1-production-readiness-audit-and-release-gate.adoc) and [Vault 65](docs/vault/65-noble-v2-100x-swarm-and-adversarial-audit.adoc). A later audit found that `.npkg` v3 admission did not bind theorems to the shipped bytes; the fix and the one open item are in [Vault 67](docs/vault/67-npkg-v3-code-binding-audit-fixes.adoc), and [Vault 68](docs/vault/68-npkg-v3-typed-admission-shift-left.adoc) records how the fix is enforced by types and by Gate 17.
 
 The line counts in the previous section and the Verus pin and Lean file counts in this table are generated. In this file's source they sit between `gen:` comment markers; `cargo xtask readme` rewrites them from the tree, and CI fails on `cargo xtask readme --check` when one is stale. The other results in the table are entered by hand from the runs that produce them.
 

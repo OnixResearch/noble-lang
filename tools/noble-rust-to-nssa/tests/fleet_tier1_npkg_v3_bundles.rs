@@ -35,10 +35,10 @@ use noble_pack::v3::{
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3ReplayPolicy,
+    verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
     ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
-    E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_SPEC_ID_MISMATCH,
-    E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
+    E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
+    E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::{
     checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
@@ -955,11 +955,13 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
             signature: storage_sig,
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         },
-        &NpkgV3ReplayPolicy {
-            symbol_bindings: None,
+        // Admission takes `NpkgV3AdmissionPolicy`: leaving out the statements or the code
+        // bindings does not compile; maps that miss these symbols fail closed at replay.
+        &NpkgV3AdmissionPolicy {
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: None,
+            expected_statements: &BTreeMap::new(),
+            symbol_bindings: &BTreeMap::new(),
             limits: KernelCheckLimits::default_nostd(),
         },
     )
@@ -982,7 +984,7 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
         &incomplete_stmts,
     )
     .expect_err("missing consumer expected_statement entry must fail closed");
-    assert_eq!(incomplete_err.code, E_NPKG_V3_SPEC_ID_MISMATCH);
+    assert_eq!(incomplete_err.code, E_NPKG_V3_UNBOUND_STATEMENT);
 
     let mut mismatched_stmts = storage_bundle.expected_statements.clone();
     if let Some(first_val) = mismatched_stmts.values_mut().next() {

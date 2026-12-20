@@ -33,8 +33,10 @@ use noble_verify_core::npkg_core::{
 };
 use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, compute_v3_ext_header_blake3, verify_npkg_v3_and_admit,
-    verify_npkg_v3_and_replay_nld1, NpkgV3Auth, E_NPKG_V3_BINDING_REQUIRED,
-    NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3ReplayPolicy, DEV_CI_LMS_PUBKEY_BLAKE3,
+    verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes, NpkgV3Auth,
+    E_NPKG_V3_BINDING_REQUIRED,
+    NpkgV3AdmissionPolicy, NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3ReplayPolicy,
+    DEV_CI_LMS_PUBKEY_BLAKE3,
     E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_SPEC_ID_MISMATCH,
     E_RELEASE_DEV_KEY_FORBIDDEN,
 };
@@ -683,8 +685,29 @@ fn run_fleet_tcb_ca_store_end_to_end_suite(backend: MantleStoreBackend) {
         assert!(!replayed.spec_verified());
         assert!(!replayed.admitted());
         assert_eq!(replayed.replayed_symbol_count(), first_report.symbol_count);
-        let refused = verify_npkg_v3_and_admit(&fetched, &auth, &replay_policy)
-            .expect_err("statement-only fleet bundle must never be admitted");
+        // Admission takes `NpkgV3AdmissionPolicy`, whose statements and bindings are required
+        // fields; a binding map that does not cover these symbols is refused at replay.
+        let no_bindings = std::collections::BTreeMap::new();
+        let refused = verify_npkg_v3_and_admit(
+            &fetched,
+            &NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: None,
+                expected_exec_text_blake3: Some(
+                    *verify_npkg_v3_structural_bytes(&fetched)
+                        .expect("structural")
+                        .exec_text_blake3(),
+                ),
+                expected_artifact_blake3: None,
+            },
+            &NpkgV3AdmissionPolicy {
+                base_checkpoint: &fixture.checkpoint,
+                expected_symbol_spec_ids: None,
+                expected_statements: &fixture.expected_statements,
+                symbol_bindings: &no_bindings,
+                limits: KernelCheckLimits::default_nostd(),
+            },
+        )
+        .expect_err("statement-only fleet bundle must never be admitted");
         assert_eq!(refused.code, E_NPKG_V3_BINDING_REQUIRED);
 
         pins.push(pin_direct);

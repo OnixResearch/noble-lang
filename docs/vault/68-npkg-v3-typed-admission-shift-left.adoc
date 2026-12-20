@@ -1,0 +1,156 @@
+= `.npkg` v3 Typed Admission: Code Binding Required at Compile Time & Gate 17 (`2026-12-20`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, npkg-v3, admission, code-binding, typestate, compile-fail, hygiene-gate, ci
+:updated: 2026-12-20
+
+== 1. Summary
+
+The C1/C2/H1 fixes in Vault 67 made admission check code binding, but only at run time. `NpkgV3ReplayPolicy` kept `expected_statements` and `symbol_bindings` as `Option`; RX sealing and spec-market evidence accepted any `NpkgV3SpecVerifiedView`; and the foundry's public `HandleInstallPayload` carried raw `exec_code` bytes. A later caller could replay statement-only, or pass raw bytes, and still seal or install code. This change moves the requirement into types, proves it with `compile_fail` doctests, and adds hygiene Gate 17, a pre-commit hook and a CI job so a new call site cannot bypass it quietly.
+
+Upstream Friction: none
+
+== 2. Typed admission API (`noble-verify-core`)
+
+[cols="2,3"]
+|===
+| Item | Guarantee
+
+| `NpkgV3AdmissionPolicy<'a>`
+| `expected_statements` and `symbol_bindings` are required `&BTreeMap` fields. Leaving one out is `E0063`; passing `None` is `E0308`. `replay_policy()` destructures every field (no `..`).
+
+| `verify_npkg_v3_and_replay_code_bound` -> `NpkgV3CodeBound`
+| Statement-bound and code-bound replay of every symbol. A missing statement is `E_NPKG_V3_UNBOUND_STATEMENT`; a missing binding is `E_NPKG_V3_BINDING_REQUIRED`. Private field. Does not imply publisher authentication.
+
+| `verify_npkg_v3_and_admit` -> `NpkgV3Admitted`
+| Refuses unauthenticated keyless replay first (`E_NPKG_V3_UNAUTHENTICATED`), then requires the code-bound replay. Private field; the only way to obtain the type.
+|===
+
+`require_npkg_v3_admission_policy` (the run-time `None` check) is removed. Behaviour change: replaying a package with no consumer statement for a symbol now reports `E_NPKG_V3_UNBOUND_STATEMENT` instead of `E_NPKG_V3_SPEC_ID_MISMATCH`.
+
+== 3. Consumers moved onto the types
+
+* `noble-embed`: `seal_admitted_npkg_v3_rx(mem, &NpkgV3Admitted)`. `verify_npkg_v3_and_seal_rx` and the hot-swap handle's `bind_initial`, `hotswap_from_bao_stream` and `rollback` take `&NpkgV3AdmissionPolicy`. The hot-swap's private `seal_verified_code_rx` takes `&NpkgV3Admitted` instead of raw bytes. `verify_npkg_v3_embed_nostd` stays as a reporting path whose view cannot be sealed.
+* `noble-store-core`: `VerifiedReplayEvidence::from_code_bound_replay(&NpkgV3CodeBound)` replaces `from_npkg_v3_view`.
+* `noble-iroh-store`: superopt market submissions carry an `NpkgV3AdmissionPolicy`; stage 3 uses code-bound replay. The foundry's `HandleInstallPayload` carries `code_bound: &NpkgV3CodeBound` in place of the public `exec_code` and `exec_text_blake3` fields.
+* `noble-execd` (`verify_npkg_v3_bytes_for_daemon`, `admit_npkg_v3`) and `noble-verify-abi` (`noble_stdlib_admit_npkg_v3`) use `NpkgV3AdmissionPolicy` and `NpkgV3Admitted`.
+* Tests that built unbound evidence or sealed an unbound view now assert the replay-level refusal instead, because those states no longer compile.
+
+== 4. Proof that the requirement holds
+
+=== 4.1 `compile_fail` doctests (error codes pinned)
+
+Rustdoc fails a `compile_fail,EXXXX` doctest that compiles, and also one that fails with a different error code (checked on the pinned nightly).
+
+* `noble-verify-core` (6): policy without `symbol_bindings` (`E0063`); `symbol_bindings: None` (`E0308`); forging `NpkgV3CodeBound` and `NpkgV3Admitted` with struct literals (`E0451` x2); a replay view where `NpkgV3CodeBound` is required, and `NpkgV3CodeBound` where `NpkgV3Admitted` is required (`E0308` x2).
+* `noble-embed` (1): a replay view passed to `seal_admitted_npkg_v3_rx` (`E0308`).
+* `noble-store-core` (1): a replay view passed to `from_code_bound_replay` (`E0308`).
+* `noble-iroh-store` (1): raw bytes in `HandleInstallPayload.code_bound` (`E0308`).
+
+=== 4.2 Hygiene Gate 17 (`xtask/src/admission_gate.rs`)
+
+Run by `cargo xtask check-tcb-hygiene` (now 17 gates) and alone by `cargo xtask check-admission-binding`.
+
+. Type tripwires (9): the policy maps stay required; `NpkgV3CodeBound` and `NpkgV3Admitted` keep private fields and are built only inside their minting functions (a struct literal anywhere else, or `Self { .. }` in any `impl` block for them such as a constructor, `From` or `Default`, is `E_ADMISSION_FORGEABLE`); the admission, sealing, evidence and install signatures keep the proof types; and the 9 `compile_fail` doctests above stay in place.
+. Entry-point ledger (8 entry points): every non-test use of `verify_npkg_v3_and_admit` or `verify_npkg_v3_and_replay_code_bound` (calls, paths and function pointers; imports and comments are ignored) must be in a registered entry point; importing a guarded function under another name is `E_ADMISSION_ALIAS`. Each entry point's tests must reference its refusal codes outside imports and comments. The foundry's attacks are built into `run_live_autonomous_foundry_cycle`, so the gate checks the codes there and that the tests call it.
+. Ratchets: statement-only replay outside the core is limited to 5 reviewed reporting sites, and `seal_rx_and_flush` to 4 reviewed functions (port implementations that only delegate are not sites). New sites and stale entries both fail.
+
+The gate's 20 unit tests apply each regression class as an in-memory mutation of the real sources and require the matching error: optional bindings field, public proof field, extra constructor, struct literal outside the minter, `From` impl, removed doctest, raw-bytes hot-swap seal and foundry install signatures, unregistered entry point, function-pointer alias, renamed import, dropped attack test, dropped built-in foundry attack, new statement-only replay, new RX seal site and stale ledger entry. Two synthetic tests pin what is ignored (tests, imports, comments, delegating ports) and that a refusal code in an import or comment does not count. On its first run the gate also caught an error in its own ledger: the agent-eval unauthenticated test lives in the inline tests, not the flagship end-to-end file.
+
+=== 4.3 Where it runs
+
+* Pre-commit: `.pre-commit-config.yaml` runs `cargo xtask check-admission-binding` when Rust files change.
+* CI: new job `admission-binding-gate` (hosted, no Lean or Nix needed) runs Gate 17, its mutation tests and the core, embed and store-core doctests. The hosted `check-tcb-hygiene` step now points Gate 11 at the runner's `clang`; before this it failed on every run because the Nix-pinned clang is absent, so no hygiene regression could show up as a new failure.
+
+== 5. Verification receipts
+
+All runs on the branch tip, debug profile, on a 2-core x86_64 Linux host with the official Lean 4.35.0 release for the Lean-backed tests.
+
+[cols="3,2,3"]
+|===
+| Run | Result | Notes
+
+| `cargo build --workspace --all-targets`
+| clean
+|
+
+| `noble-verify-core` (lib, integration, doc)
+| 126 passed, 0 failed
+| includes the 6 `compile_fail` doctests and `npkg_v3_code_binding`
+
+| `noble-embed`, `noble-store-core`, `noble-code-bind-fixture`
+| 68, 65 and 6 passed, 0 failed
+| one `compile_fail` doctest each in embed and store-core
+
+| `noble-tools`
+| 41 passed, 0 failed
+|
+
+| `xtask`
+| 115 passed, 0 failed
+| 20 Gate 17 mutation tests; README facts regenerated (verify-core `+140` prod LOC)
+
+| `noble-execd`
+| 56 passed, 2 failed
+| the 2 failures need a `cloud-hypervisor` binary, absent on the test host
+
+| `noble-verify-abi`
+| 11 passed, 0 failed
+|
+
+| `noble-iroh-store` market + foundry lib, `foundry_bridge_e2e`, doctests
+| 6, 1 and 1 passed, 0 failed
+| the doctest is the `HandleInstallPayload` `compile_fail` proof
+
+| `noble-rust-to-nssa` fleet tier-1 and SQLite `.npkg` v3
+| 3 passed, 0 failed
+|
+
+| `noble-witness-check`
+| 66 passed, 5 failed, 1 aborted
+| unchanged baseline: 5 CLI tests refuse a Lean binary outside the Nix store; `vcgen_nested_synth` overflows its stack
+
+| `clippy --no-deps --all-targets` on the 9 changed crates
+| 0 diagnostics on changed lines
+| 213 pre-existing diagnostics elsewhere
+
+| `cargo xtask check-tcb-hygiene`
+| 17/17
+| Gate 11 pointed at the host clang (`NOBLE_FREESTANDING_CLANG`)
+
+| `cargo xtask readme --check`, `check-admission-binding`
+| pass
+|
+
+| `pre-commit run noble-admission-binding`
+| pass; fails on an injected statement-only replay in `noble-execd`
+| `E_STATEMENT_ONLY_REPLAY_UNREVIEWED`
+|===
+
+Mutation proof on a scratch copy of the tree (each weakening kept the library compiling):
+
+[cols="3,2,2"]
+|===
+| Weakening | `compile_fail` doctests | Gate 17
+
+| `symbol_bindings` made `Option` (conversion adjusted)
+| fail: the `symbol_bindings: None` doctest compiles
+| fail: `E_ADMISSION_TYPE_WEAKENED`
+
+| `NpkgV3Admitted.code_bound` made `pub`
+| fail: the forging doctest compiles
+| fail: `E_ADMISSION_TYPE_WEAKENED`
+
+| `impl From<NpkgV3CodeBound> for NpkgV3Admitted`
+| pass (shape not covered)
+| fail: `E_ADMISSION_FORGEABLE`
+|===
+
+== 6. Limits
+
+* Gate 17 is a static ledger over source text. It catches new call sites and weakened types and signatures; it does not prove that the body of an already-reviewed function stays correct.
+* Inside a reviewed module, a new caller of a private raw-bytes helper is not caught. The foundry's `seal_verified_code_rx` still takes bytes because rollback re-seals a snapshot of code that was installed from a `NpkgV3CodeBound` payload.
+* `NpkgV3CodeBound` does not imply publisher authentication; the spec market and foundry authenticate candidates themselves (LMS signatures).
+* `noble run` seals into the simulated W^X port after a run-time admission gate. It has no consumer bindings, so v3 packages never reach that seal.
+* The `noble-iroh-store` doctest runs only where that workspace's doctests run; the gate checks that it stays in place.
+* Merging still needs a required status check: `main` has no branch protection, so the CI job blocks nothing until `admission-binding-gate` (and a green `check-tcb-hygiene`) are required.

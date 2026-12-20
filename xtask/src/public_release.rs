@@ -531,7 +531,7 @@ Verifies public-release readiness fail-closed:
   1. Required root governance files (LICENSE, NOTICE, SECURITY.md, CONTRIBUTING.md, CHANGELOG.md) exist and are non-empty.
   2. Root Cargo.toml declares a non-empty `license = \"...\"` field.
   3. Zero private host/username/LAN-IP leaks across README.md, docs/, crates/, and tools/.
-  4. All 16/16 static TCB hygiene & docs-sync gates (`cargo xtask check-tcb-hygiene`)."
+  4. All 17/17 static TCB hygiene, admission-binding & docs-sync gates (`cargo xtask check-tcb-hygiene`)."
             );
             return Ok(());
         }

@@ -29,7 +29,7 @@ use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_structural_bytes, ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3,
-    E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_SPEC_ID_MISMATCH,
+    E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
     E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::{
@@ -988,7 +988,7 @@ fn noble_sqlite_fat_x86_64_aarch64_npkg_v3_compile_pack_replay_parity_and_negati
         &incomplete_stmts,
     )
     .expect_err("incomplete expected_statements must fail closed");
-    assert_eq!(incomplete_err.code, E_NPKG_V3_SPEC_ID_MISMATCH);
+    assert_eq!(incomplete_err.code, E_NPKG_V3_UNBOUND_STATEMENT);
 
     let mut mismatched_stmts = expected_statements.clone();
     if let Some(first_val) = mismatched_stmts.values_mut().next() {

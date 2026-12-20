@@ -12,7 +12,7 @@
 //!      `E_RELEASE_DEV_KEY_FORBIDDEN`) or keyless pinned-spec proof-replay binding,
 //!   3. `statement_bound == true`, `code_bound == true` (theorems about the exact candidate
 //!      bytes with consumer-pinned definitions) AND `nld1_replayed == true` derived strictly from
-//!      a sealed [`VerifiedReplayEvidence`] constructed from [`NpkgV3SpecVerifiedView`],
+//!      a sealed [`VerifiedReplayEvidence`] constructed from an [`NpkgV3CodeBound`] replay,
 //!   4. Monotonic non-widening subtype verification via [`VerifiedNstoUpgradeCert`]
 //!      (`candidate.peak_stack_bytes <= incumbent.peak_stack_bytes`,
 //!      `candidate.fuel_bound <= incumbent.fuel_bound`, contravariant inputs, covariant outputs).
@@ -33,7 +33,7 @@ use core::fmt;
 
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
-    enforce_release_hss_key_custody, enforce_release_lms_key_custody, NpkgV3SpecVerifiedView,
+    enforce_release_hss_key_custody, enforce_release_lms_key_custody, NpkgV3CodeBound,
     ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3, E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::pqc_lms::{
@@ -486,11 +486,12 @@ pub enum CandidateAuthProof<'a> {
     },
 }
 
-/// Sealed, private-constructor replay witness extracted SOLELY from a live-replayed
-/// [`NpkgV3SpecVerifiedView`].
+/// Sealed, private-constructor replay witness extracted SOLELY from a live, code-bound
+/// [`NpkgV3CodeBound`] replay.
 ///
-/// Guarantees that `statement_bound` and `nld1_replayed` are NEVER self-reported booleans from
-/// untrusted disk/wire JSON: they can ONLY come from [`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1`].
+/// Guarantees that `statement_bound`, `code_bound` and `nld1_replayed` are NEVER self-reported
+/// booleans from untrusted disk/wire JSON: they can ONLY come from
+/// [`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_code_bound`].
 /// Intentionally has ZERO `Deserialize` and ZERO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedReplayEvidence {
@@ -510,9 +511,21 @@ pub struct VerifiedReplayEvidence {
 }
 
 impl VerifiedReplayEvidence {
-    /// Extract a sealed replay witness directly from a live `#![no_std]` `NoStdLeanKernel`
-    /// [`NpkgV3SpecVerifiedView`].
-    pub fn from_npkg_v3_view(view: &NpkgV3SpecVerifiedView<'_>) -> Self {
+    /// Extract a sealed replay witness from a code-bound `#![no_std]` `NoStdLeanKernel` replay:
+    /// every symbol's theorem matched the consumer statement and is about the symbol's exact
+    /// bytes under the consumer-pinned definitions (audit C1/C2). Statement-only or unbound
+    /// replays cannot become market evidence:
+    ///
+    /// ```compile_fail,E0308
+    /// # use noble_store_core::spec_market::VerifiedReplayEvidence;
+    /// # use noble_verify_core::npkg_v3_core::NpkgV3SpecVerifiedView;
+    /// # fn f(view: &NpkgV3SpecVerifiedView<'_>) {
+    /// // A plain replay view is not code-bound: E0308 (mismatched types).
+    /// let _ = VerifiedReplayEvidence::from_code_bound_replay(view);
+    /// # }
+    /// ```
+    pub fn from_code_bound_replay(code_bound: &NpkgV3CodeBound<'_>) -> Self {
+        let view = code_bound.view();
         let s = view.structure();
         let mut max_stack = 0u32;
         let mut observed_isas = Vec::with_capacity(s.proof_entries().len());

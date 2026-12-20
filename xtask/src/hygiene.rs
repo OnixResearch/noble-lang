@@ -434,7 +434,7 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("1/16 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
+    Ok("1/17 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
 }
 
 // ============================================================================
@@ -463,7 +463,7 @@ fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
     if !missing.is_empty() {
         return Err("Missing #![forbid(unsafe_code)] in workspace crate root".to_string());
     }
-    Ok("2/16 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
+    Ok("2/17 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
 }
 
 // ============================================================================
@@ -641,7 +641,7 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
         }
         return Err("Proof-witness Deserialize scan failed".to_string());
     }
-    Ok("3/16 Zero Deserialize derives on proof-witness types".to_string())
+    Ok("3/17 Zero Deserialize derives on proof-witness types".to_string())
 }
 
 // ============================================================================
@@ -696,7 +696,7 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
             "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/".to_string(),
         );
     }
-    Ok("4/16 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
+    Ok("4/17 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
 }
 
 // ============================================================================
@@ -725,7 +725,7 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("5/16 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
+    Ok("5/17 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
 }
 
 // ============================================================================
@@ -984,7 +984,7 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
         return Err("Canonical Lean sorry/admit/native_decide/bv_decide scan failed".to_string());
     }
     Ok(
-        "6/16 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
+        "6/17 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
             .to_string(),
     )
 }
@@ -998,7 +998,7 @@ fn gate7_mneme_vault(root: &Path) -> Result<String, String> {
         eprintln!("{err}");
         return Err("Mneme vault hygiene gate failed".to_string());
     }
-    Ok("7/16 Mneme vault hygiene gate clean".to_string())
+    Ok("7/17 Mneme vault hygiene gate clean".to_string())
 }
 
 // ============================================================================
@@ -1069,7 +1069,7 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
         );
     }
     Ok(
-        "8/16 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+        "8/17 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
             .to_string(),
     )
 }
@@ -1088,7 +1088,7 @@ fn gate9_agents_md_size(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "9/16 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
+        "9/17 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
     ))
 }
 
@@ -1299,7 +1299,7 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "10/16 noble-pcc production-LOC ceiling ratchet clean ({summary})"
+        "10/17 noble-pcc production-LOC ceiling ratchet clean ({summary})"
     ))
 }
 
@@ -1307,7 +1307,7 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
 // Gate 11: Zero-POSIX core source/header/tree ban & 3-target freestanding C99
 // ============================================================================
 
-fn strip_cfg_test_and_line_comments(src: &str) -> String {
+pub(crate) fn strip_cfg_test_and_line_comments(src: &str) -> String {
     let mut lines = Vec::new();
     let mut in_test = false;
     let mut depth: isize = 0;
@@ -1562,7 +1562,7 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         }
     }
     Ok(format!(
-        "11/16 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
+        "11/17 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
     ))
 }
 
@@ -1610,7 +1610,7 @@ fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "12/16 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
+        "12/17 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
         tracked.len(),
         allowed.len()
     ))
@@ -1836,7 +1836,7 @@ fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "13/16 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
+        "13/17 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
         allowlist.len()
     ))
 }
@@ -1926,7 +1926,7 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
     }
     match check_script_ratchet_entries(&entries) {
         Ok(allowed_found) => Ok(format!(
-            "14/16 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
+            "14/17 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
             APPROVED_SCRIPT_ALLOWLIST.len()
         )),
         Err(violations) => {
@@ -2896,7 +2896,7 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
     }
 
     Ok(format!(
-        "15/16 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",
+        "15/17 Whole-library Lean anti-bypass & import-graph lint clean ({} .lean files, 0 bypass attrs/unsafe/init, {allowlisted_partial_total} <= {partial_allowlist_total} allowlisted tactic partial decls, {} local import edges, 0 broken imports, 0 cycles, import-graph roots={}, unregistered-unimported={}, isolated={}; supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 + nanoda_bin 8 MiB + con-ron + leanchecker-paranoid)",
         graph.total_modules,
         graph.local_import_edges,
         graph.unimported_modules.len(),
@@ -2912,7 +2912,7 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
 fn gate16_docs_sync(root: &Path) -> Result<String, String> {
     match crate::public_release::check_docs_sync_at(root, PCC_PROD_LOC_CEILING) {
         Ok((metrics, checked_docs)) => Ok(format!(
-            "16/16 Docs sync & zero private-leak hygiene clean ({checked_docs} docs checked, Verus {}/{} obligations / {} spec_fns / {} consts, {} .lean files, noble-pcc ceiling {})",
+            "16/17 Docs sync & zero private-leak hygiene clean ({checked_docs} docs checked, Verus {}/{} obligations / {} spec_fns / {} consts, {} .lean files, noble-pcc ceiling {})",
             metrics.verus_obligations,
             metrics.verus_obligations,
             metrics.verus_spec_fns,
@@ -2933,6 +2933,27 @@ fn gate16_docs_sync(root: &Path) -> Result<String, String> {
 }
 
 // ============================================================================
+// Gate 17: Typed `.npkg` v3 admission keeps code + meaning binding required
+// ============================================================================
+
+fn gate17_admission_binding(root: &Path) -> Result<String, String> {
+    match crate::admission_gate::check_repo(root) {
+        Ok(summary) => Ok(format!(
+            "17/17 .npkg v3 admission binding clean ({summary})"
+        )),
+        Err(errs) => {
+            for e in &errs {
+                eprintln!("{e}");
+            }
+            Err(format!(
+                ".npkg v3 admission binding gate failed ({} violation(s))",
+                errs.len()
+            ))
+        }
+    }
+}
+
+// ============================================================================
 // Public Entrypoints
 // ============================================================================
 
@@ -2940,7 +2961,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
             println!(
-                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 16 permanent static TCB hygiene, anti-regression & docs-sync gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
+                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 17 permanent static TCB hygiene, anti-regression, admission-binding & docs-sync gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
             );
             return Ok(());
         }
@@ -2949,7 +2970,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
 
     type HygieneGateFn = fn(&Path) -> Result<String, String>;
     let root = repo_root()?;
-    let gates: [HygieneGateFn; 16] = [
+    let gates: [HygieneGateFn; 17] = [
         gate1_zero_allow,
         gate2_forbid_unsafe,
         gate3_zero_witness_deserialize,
@@ -2966,6 +2987,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         gate14_zero_bash_python_scripts,
         gate15_lean_anti_bypass_and_import_graph,
         gate16_docs_sync,
+        gate17_admission_binding,
     ];
 
     let mut failed = 0usize;
@@ -3424,7 +3446,7 @@ def decoy2 : String := \"-/\"
         let root = repo_root().expect("repo root");
         let msg = gate15_lean_anti_bypass_and_import_graph(&root)
             .expect("Gate 15 must pass on repository proofs");
-        assert!(msg.contains("15/16"));
+        assert!(msg.contains("15/17"));
         assert!(msg.contains("supplementary CI defense-in-depth"));
     }
 
@@ -3432,6 +3454,13 @@ def decoy2 : String := \"-/\"
     fn gate16_docs_sync_passes_on_repo() {
         let root = repo_root().expect("repo root");
         let msg = gate16_docs_sync(&root).expect("Gate 16 must pass on repository docs");
-        assert!(msg.contains("16/16"));
+        assert!(msg.contains("16/17"));
+    }
+
+    #[test]
+    fn gate17_admission_binding_passes_on_repo() {
+        let root = repo_root().expect("repo root");
+        let msg = gate17_admission_binding(&root).expect("Gate 17 must pass on repository sources");
+        assert!(msg.contains("17/17"));
     }
 }

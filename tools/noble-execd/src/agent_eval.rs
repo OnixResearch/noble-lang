@@ -33,7 +33,7 @@ use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding, 
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
     is_dev_ci_hss_pubkey, is_dev_ci_lms_pubkey, reject_legacy_v1_v2_container,
-    verify_npkg_v3_and_admit, NpkgV3Auth, NpkgV3ErrorKind, NpkgV3ReplayPolicy,
+    verify_npkg_v3_and_admit, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3ErrorKind,
     ReleaseKeyCustodyProfile,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
@@ -1209,16 +1209,18 @@ impl AgentEvalRuntime {
         let cold_t0 = Instant::now();
         let mut limits = KernelCheckLimits::default_nostd();
         limits.max_steps = limits.max_steps.min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
-        let replay_policy = NpkgV3ReplayPolicy {
-            symbol_bindings: Some(symbol_bindings),
+        let policy = NpkgV3AdmissionPolicy {
             base_checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: Some(expected_statements),
+            expected_statements,
+            symbol_bindings,
             limits,
         };
 
-        let view = verify_npkg_v3_and_admit(npkg_bytes, auth, &replay_policy)
+        let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, &policy)
             .map_err(|e| map_v3_err_to_eval(&e))?;
+        let view = admitted.view();
+        // Defense in depth: `NpkgV3Admitted` already guarantees all three.
         if !view.admitted() || !view.statement_bound() || !view.code_bound() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNBOUND_STATEMENT,

@@ -15,8 +15,8 @@
 use alloc::vec::Vec;
 
 use noble_verify_core::npkg_v3_core::{
-    enforce_default_spec_verified_mode, require_npkg_v3_admission_policy,
-    verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
+    enforce_default_spec_verified_mode, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
+    NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
     NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
     DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_BINDING_REQUIRED,
     E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
@@ -60,8 +60,9 @@ impl EmbedReleaseAdmissionPolicy {
 
 /// Sealed, private-constructor `noble-embed` `.npkg` v3 replay binding.
 ///
-/// Minted SOLELY by [`verify_npkg_v3_embed_nostd`] after 100% of embedded `NLD1` proofs
-/// have been replayed by `#![no_std]` `NoStdLeanKernel`. Mirrors the core view:
+/// Minted SOLELY by [`verify_npkg_v3_embed_nostd`] (report) and [`verify_npkg_v3_embed_admitted`]
+/// (admission) after 100% of embedded `NLD1` proofs have been replayed by `#![no_std]`
+/// `NoStdLeanKernel`. Mirrors the core view:
 /// `spec_verified()` needs consumer statements AND consumer code bindings for 100% of exported
 /// symbols; `admitted()` additionally needs an authenticated publisher or byte pin.
 /// Intentionally implements ZERO `Deserialize` and ZERO `Default`.
@@ -116,17 +117,10 @@ pub fn enforce_embed_default_spec_verified_policy(
     enforce_default_spec_verified_mode(policy.to_core_mode()).map_err(map_v3_embed_err)
 }
 
-/// Pure `#![no_std]` `.npkg` v3 verification & UNCONDITIONAL embedded `NLD1` replay for
-/// `noble-embed` (`r[NPKGV3-LOADER-01]`, `r[RELDEF-DEFAULT-01]`, `r[RELDEF-KEYS-01]`).
-pub fn verify_npkg_v3_embed_nostd<'a>(
-    npkg_bytes: &'a [u8],
-    auth: &NpkgV3Auth<'_>,
-    replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<(VerifiedNpkgV3EmbedBinding, NpkgV3SpecVerifiedView<'a>), EmbedError> {
-    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, replay_policy)
-        .map_err(map_v3_embed_err)?;
+/// The embed binding for a replay `view` of `npkg_bytes` (flags copied from the view).
+fn embed_binding(npkg_bytes: &[u8], view: &NpkgV3SpecVerifiedView<'_>) -> VerifiedNpkgV3EmbedBinding {
     let s = view.structure();
-    let binding = VerifiedNpkgV3EmbedBinding {
+    VerifiedNpkgV3EmbedBinding {
         statement_bound: view.statement_bound(),
         code_bound: view.code_bound(),
         authenticated: view.authenticated(),
@@ -145,51 +139,77 @@ pub fn verify_npkg_v3_embed_nostd<'a>(
             .iter()
             .map(|sym| alloc::string::String::from(sym.name()))
             .collect(),
-    };
-    Ok((binding, view))
+    }
 }
 
-/// Verifies `.npkg` v3 via UNCONDITIONAL embedded `NLD1` `NoStdLeanKernel` CIC replay,
-/// consumer-owned statement AND code binding for 100% of symbols, and publisher authentication
-/// (or a byte pin) FIRST, and ONLY THEN stages and seals `exec_text` RX
-/// (`mprotect(PROT_READ | PROT_EXEC)`) via `ExecMemoryPort` — guaranteeing `mprotect(RX)` is
-/// NEVER invoked on unbound, code-unbound, unauthenticated, forged, tampered, compromised-key,
-/// dev-key, or legacy unreplayed inputs (audit C1/C2/H1).
-pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
-    mem: &mut M,
-    npkg_bytes: &[u8],
+/// Pure `#![no_std]` `.npkg` v3 verification & UNCONDITIONAL embedded `NLD1` replay for
+/// `noble-embed` (`r[NPKGV3-LOADER-01]`, `r[RELDEF-DEFAULT-01]`, `r[RELDEF-KEYS-01]`).
+///
+/// Reports only: the result cannot be sealed RX. Use [`verify_npkg_v3_embed_admitted`] to admit.
+pub fn verify_npkg_v3_embed_nostd<'a>(
+    npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
     replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<(VerifiedNpkgV3EmbedBinding, SealedExecRegion), EmbedError> {
-    require_npkg_v3_admission_policy(auth, replay_policy).map_err(map_v3_embed_err)?;
-    let (binding, view) = verify_npkg_v3_embed_nostd(npkg_bytes, auth, replay_policy)?;
-    if !view.statement_bound() {
-        return Err(EmbedError::new(
-            E_NPKG_V3_UNBOUND_STATEMENT,
-            "refusing to seal .npkg v3 RX pages: statement binding not established",
-        ));
-    }
-    if !view.code_bound() {
-        return Err(EmbedError::new(
-            E_NPKG_V3_BINDING_REQUIRED,
-            "refusing to seal .npkg v3 RX pages: code binding not established",
-        ));
-    }
-    if !binding.admitted() || !view.admitted() {
-        return Err(EmbedError::new(
-            E_NPKG_V3_UNAUTHENTICATED,
-            "refusing to seal .npkg v3 RX pages: publisher not authenticated",
-        ));
-    }
-    let exec_bytes = view.structure().exec_text_slice();
+) -> Result<(VerifiedNpkgV3EmbedBinding, NpkgV3SpecVerifiedView<'a>), EmbedError> {
+    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, replay_policy)
+        .map_err(map_v3_embed_err)?;
+    Ok((embed_binding(npkg_bytes, &view), view))
+}
+
+/// `noble-embed` admission: [`verify_npkg_v3_and_admit`] (consumer statements AND code bindings
+/// for 100% of symbols, plus an authenticated publisher or byte pin) and the matching binding.
+/// The returned [`NpkgV3Admitted`] is what [`seal_admitted_npkg_v3_rx`] requires.
+pub fn verify_npkg_v3_embed_admitted<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<(VerifiedNpkgV3EmbedBinding, NpkgV3Admitted<'a>), EmbedError> {
+    let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, policy).map_err(map_v3_embed_err)?;
+    let binding = embed_binding(npkg_bytes, admitted.view());
+    Ok((binding, admitted))
+}
+
+/// Stages an ADMITTED package's `exec_text` RW, then seals it RX
+/// (`mprotect(PROT_READ | PROT_EXEC)`) via `ExecMemoryPort`. It takes [`NpkgV3Admitted`], which
+/// only [`verify_npkg_v3_and_admit`] mints, so a statement-only, code-unbound or
+/// unauthenticated replay cannot reach this call:
+///
+/// ```compile_fail,E0308
+/// # use noble_embed::npkg_v3::seal_admitted_npkg_v3_rx;
+/// # use noble_verify_core::npkg_v3_core::NpkgV3SpecVerifiedView;
+/// # use noble_verify_core::ports::ExecMemoryPort;
+/// # fn f<M: ExecMemoryPort>(mem: &mut M, view: &NpkgV3SpecVerifiedView<'_>) {
+/// // A replay view is not an admission: E0308 (mismatched types).
+/// let _ = seal_admitted_npkg_v3_rx(mem, view);
+/// # }
+/// ```
+pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
+    mem: &mut M,
+    admitted: &NpkgV3Admitted<'_>,
+) -> Result<SealedExecRegion, EmbedError> {
+    let exec_bytes = admitted.view().structure().exec_text_slice();
     let region = mem
         .alloc_rw_pages(exec_bytes.len())
         .map_err(|e| EmbedError::new(e.code, e.message))?;
     mem.write_code(region, 0, exec_bytes)
         .map_err(|e| EmbedError::new(e.code, e.message))?;
-    let sealed = mem
-        .seal_rx_and_flush(region)
-        .map_err(|e| EmbedError::new(e.code, e.message))?;
+    mem.seal_rx_and_flush(region)
+        .map_err(|e| EmbedError::new(e.code, e.message))
+}
+
+/// Admits `.npkg` v3 ([`verify_npkg_v3_embed_admitted`]: UNCONDITIONAL embedded `NLD1` replay,
+/// consumer statement AND code binding for 100% of symbols, and an authenticated publisher or
+/// byte pin) FIRST, and ONLY THEN seals `exec_text` RX ([`seal_admitted_npkg_v3_rx`]), so
+/// `mprotect(RX)` is never invoked on unbound, code-unbound, unauthenticated, forged, tampered,
+/// compromised-key, dev-key or legacy unreplayed inputs (audit C1/C2/H1).
+pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
+    mem: &mut M,
+    npkg_bytes: &[u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<(VerifiedNpkgV3EmbedBinding, SealedExecRegion), EmbedError> {
+    let (binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, auth, policy)?;
+    let sealed = seal_admitted_npkg_v3_rx(mem, &admitted)?;
     Ok((binding, sealed))
 }
 
@@ -331,12 +351,8 @@ mod tests {
         assert!(!unbound_binding.admitted());
         assert!(!unbound_binding.spec_verified());
         assert!(!unbound_view.admitted());
-        let mut unbound_port = SimulatedWxMemoryPort::new(64 * 1024);
-        let unbound_err =
-            verify_npkg_v3_and_seal_rx(&mut unbound_port, &valid_v3, &auth, &unbound_policy)
-                .expect_err("unbound replay must NEVER seal RX pages");
-        assert_eq!(unbound_err.code, EMBED_E_NPKG_V3_UNBOUND_STATEMENT);
-        assert_eq!(unbound_port.allocated_bytes(), 0);
+        // Sealing takes `NpkgV3Admitted`, so this view cannot reach RX at all (compile-time; see
+        // the `seal_admitted_npkg_v3_rx` compile_fail doctest).
 
         // Negative (audit C2/H1): `∀ P, P → P` matches the statement but says nothing about the
         // 16 RET bytes, and the keyless auth checked no byte pin. Replay succeeds; sealing never.
@@ -345,9 +361,29 @@ mod tests {
         assert!(stmt_binding.statement_bound());
         assert!(!stmt_binding.code_bound() && !stmt_binding.authenticated());
         assert!(!stmt_binding.spec_verified() && !stmt_binding.admitted());
+        // Admission needs a binding map; one that misses the symbol fails before any allocation,
+        // even with the bytes pinned.
+        let no_bindings = alloc::collections::BTreeMap::new();
+        let missing_binding = NpkgV3AdmissionPolicy {
+            base_checkpoint: &checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: &expected_stmts,
+            symbol_bindings: &no_bindings,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+        let valid_pin = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: Some(
+                *verify_npkg_v3_structural_bytes(&valid_v3)
+                    .expect("structural")
+                    .exec_text_blake3(),
+            ),
+            expected_artifact_blake3: None,
+        };
         let mut stmt_port = SimulatedWxMemoryPort::new(64 * 1024);
-        let stmt_err = verify_npkg_v3_and_seal_rx(&mut stmt_port, &valid_v3, &auth, &policy)
-            .expect_err("statement-only replay must never seal RX");
+        let stmt_err =
+            verify_npkg_v3_and_seal_rx(&mut stmt_port, &valid_v3, &valid_pin, &missing_binding)
+                .expect_err("statement-only theorems must never seal RX");
         assert_eq!(stmt_err.code, EMBED_E_NPKG_V3_BINDING_REQUIRED);
         assert_eq!(stmt_port.allocated_bytes(), 0);
 
@@ -392,11 +428,11 @@ mod tests {
             NpkgCoreIsaProfile::X86_64Avx2.as_str(),
             "noble_embed_v3_fn",
         )]);
-        let bound_policy = NpkgV3ReplayPolicy {
+        let bound_policy = NpkgV3AdmissionPolicy {
             base_checkpoint: &fx.checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: Some(&bound_stmts),
-            symbol_bindings: Some(&bindings),
+            expected_statements: &bound_stmts,
+            symbol_bindings: &bindings,
             limits: fx.limits,
         };
         let bound_v3 = build_bound(code, code, X86_ROOT);

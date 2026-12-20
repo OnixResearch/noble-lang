@@ -1517,18 +1517,18 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             },
         };
 
-        let replay_policy = noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
-            symbol_bindings: Some(&symbol_bindings),
+        let policy = noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy {
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: Some(&expected_statements),
+            expected_statements: &expected_statements,
+            symbol_bindings: &symbol_bindings,
             limits: noble_verify_core::KernelCheckLimits::default_nostd(),
         };
 
-        let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(
+        let admitted = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(
             npkg_bytes,
             &auth,
-            &replay_policy,
+            &policy,
         )
         .map_err(|e| {
             if e.kind == noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::ReplayFailed
@@ -1542,6 +1542,7 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             }
         })?;
 
+        let view = admitted.view();
         let s = view.structure();
         let mut total_decls: u32 = 0;
         let mut total_thms: u32 = 0;
