@@ -217,8 +217,9 @@ impl EvalSandboxExecutor for CountingEvalExecutor {
     }
 }
 
-fn build_clean_wx_elf64_carrier() -> Vec<u8> {
-    let mut elf = vec![0u8; 4096];
+fn build_clean_wx_elf64_carrier(code: &[u8]) -> Vec<u8> {
+    let text_off = 4096usize;
+    let mut elf = vec![0u8; text_off + code.len()];
     elf[0..4].copy_from_slice(&ELF_MAGIC);
     elf[4] = ELFCLASS64;
     elf[5] = ELFDATA2LSB;
@@ -231,21 +232,23 @@ fn build_clean_wx_elf64_carrier() -> Vec<u8> {
     elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
     elf[56..58].copy_from_slice(&2u16.to_le_bytes());
 
-    // PHDR[0]: RX PT_LOAD (strict W^X)
+    // PHDR[0]: RX PT_LOAD (strict W^X) covering `code` at page 0x1000
     let ph0 = ELF64_EHDR_SIZE;
+    let clen = code.len() as u64;
     elf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
     elf[ph0 + 4..ph0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
-    elf[ph0 + 8..ph0 + 16].copy_from_slice(&0u64.to_le_bytes());
-    elf[ph0 + 16..ph0 + 24].copy_from_slice(&0u64.to_le_bytes());
-    elf[ph0 + 24..ph0 + 32].copy_from_slice(&0u64.to_le_bytes());
-    elf[ph0 + 32..ph0 + 40].copy_from_slice(&4096u64.to_le_bytes());
-    elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes());
+    elf[ph0 + 8..ph0 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[ph0 + 16..ph0 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[ph0 + 24..ph0 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    elf[ph0 + 32..ph0 + 40].copy_from_slice(&clen.to_le_bytes());
+    elf[ph0 + 40..ph0 + 48].copy_from_slice(&clen.to_le_bytes());
     elf[ph0 + 48..ph0 + 56].copy_from_slice(&4096u64.to_le_bytes());
 
     // PHDR[1]: Non-executable PT_GNU_STACK (RW only)
     let ph1 = ph0 + usize::from(ELF64_PHENTSIZE);
     elf[ph1..ph1 + 4].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
     elf[ph1 + 4..ph1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+    elf[text_off..text_off + code.len()].copy_from_slice(code);
     elf
 }
 
@@ -323,7 +326,7 @@ fn build_flagship_npkg_v3_with(
     assert!(code.len() <= 64, "flagship symbol must fit the 64-byte section");
     let mut exec_text = [0x90u8; 64];
     exec_text[..code.len()].copy_from_slice(code);
-    let payload = build_clean_wx_elf64_carrier();
+    let payload = build_clean_wx_elf64_carrier(&exec_text);
     let syms = [NpkgV3BuildSymbol {
         name: FLAGSHIP_SYMBOL,
         exec_offset: 0,

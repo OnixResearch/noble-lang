@@ -1617,7 +1617,7 @@ fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
 
     let mut exec_text = vec![0u8; 64];
     exec_text[0] = 0xc3;
-    let payload = [0u8; 64];
+    let payload = exec_text.clone();
     let spec_id = [0x11u8; 32];
     let exec_b3 = *blake3::hash(&exec_text).as_bytes();
 

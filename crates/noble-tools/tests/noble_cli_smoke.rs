@@ -284,7 +284,7 @@ fn noble_inspect_npkg_handles_v1_v2_and_rejects_tampered_bytes_fail_closed() {
         abi_id: [0x33; 32],
         metadata_bytes: br#"{"schema":"npkg-metadata/v1"}"#,
         exec_text_bytes: &[0x90, 0x90, 0x90, 0xc3],
-        payload_bytes: b"non-elf-smoke-v3-payload",
+        payload_bytes: &[0x90, 0x90, 0x90, 0xc3],
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &[NpkgV3BuildSymbol {
@@ -326,8 +326,11 @@ fn noble_inspect_npkg_handles_v1_v2_and_rejects_tampered_bytes_fail_closed() {
     // 2. Valid synthetic v3 fat multi-ISA npkg
     let spec_v3_fat = *blake3::hash(b"cli-smoke-spec-v3-fat").as_bytes();
     let nfat = build_nfat_payload(&[
-        (NpkgCoreIsaProfile::X86_64Avx512Vl, b"x86-slice-payload"),
-        (NpkgCoreIsaProfile::Aarch64Neon, b"arm-slice-payload"),
+        (NpkgCoreIsaProfile::X86_64Avx512Vl, &[0x90, 0x90, 0x90, 0xc3]),
+        (
+            NpkgCoreIsaProfile::Aarch64Neon,
+            &[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6],
+        ),
     ]);
     let mut exec_v3_fat = vec![0u8; 4096 + 8];
     exec_v3_fat[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);

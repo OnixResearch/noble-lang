@@ -285,8 +285,10 @@ fn returns_zero_statement(semantics: &str, code: &str) -> OptionBNoStdExprAst {
     )
 }
 
-fn mock_elf64(e_machine: u16) -> Vec<u8> {
-    let mut buf = vec![0u8; 64];
+fn mock_elf64(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    use noble_pcc_elf_core::elf64_loader::{PF_R, PF_X, PT_LOAD};
+    let text_off = 4096usize;
+    let mut buf = vec![0u8; text_off + code.len()];
     buf[0..4].copy_from_slice(&ELF_MAGIC);
     buf[4] = ELFCLASS64;
     buf[5] = ELFDATA2LSB;
@@ -294,8 +296,32 @@ fn mock_elf64(e_machine: u16) -> Vec<u8> {
     buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
     buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
     buf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+    buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff
     buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
     buf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+    let p0 = ELF64_EHDR_SIZE as usize;
+    let ro_sz = (ELF64_EHDR_SIZE as usize + 2 * usize::from(ELF64_PHENTSIZE)) as u64;
+    buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p0 + 4..p0 + 8].copy_from_slice(&PF_R.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&ro_sz.to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&ro_sz.to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+    let p1 = p0 + usize::from(ELF64_PHENTSIZE);
+    let clen = code.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
     buf
 }
 
@@ -322,8 +348,8 @@ fn fat_package(x86: &[u8], a64: &[u8; 8], x86_nld1: &[u8], a64_nld1: &[u8]) -> V
     let mut exec_text = vec![0u8; A64_OFFSET + a64.len()];
     exec_text[..x86.len()].copy_from_slice(x86);
     exec_text[A64_OFFSET..].copy_from_slice(a64);
-    let x86_elf = mock_elf64(EM_X86_64);
-    let a64_elf = mock_elf64(EM_AARCH64);
+    let x86_elf = mock_elf64(EM_X86_64, x86);
+    let a64_elf = mock_elf64(EM_AARCH64, a64);
     let payload = nfat_payload(&[
         (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
         (NpkgCoreIsaProfile::Aarch64Neon, &a64_elf),
@@ -647,18 +673,67 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
         .expect("replay itself still runs");
     assert_eq!(replayed.auth_verdict(), &NpkgAuthVerdict::Unauthenticated);
     assert!(replayed.spec_verified() && !replayed.authenticated() && !replayed.admitted());
+    let honest_struct = verify_npkg_v3_structural_bytes(&honest).expect("structural");
+    // Single-pin keyless (exec_text only without artifact_blake3) MUST fail closed as Unauthenticated!
+    let exec_only_pinned = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: None,
+        expected_exec_text_blake3: Some(*honest_struct.exec_text_blake3()),
+        expected_artifact_blake3: None,
+    };
+    let err_exec_only = verify_npkg_v3_and_admit(&honest, &exec_only_pinned, &policy)
+        .expect_err("keyless with only exec_text_blake3 (no artifact pin) must fail closed");
+    assert_eq!(err_exec_only.code, E_NPKG_V3_UNAUTHENTICATED);
+
     let pinned = NpkgV3Auth::ProofReplayWithOptionalPins {
         expected_spec_id: None,
-        expected_exec_text_blake3: Some(
-            *verify_npkg_v3_structural_bytes(&honest)
-                .expect("structural")
-                .exec_text_blake3(),
-        ),
-        expected_artifact_blake3: None,
+        expected_exec_text_blake3: Some(*honest_struct.exec_text_blake3()),
+        expected_artifact_blake3: Some(*honest_struct.artifact_blake3()),
     };
     let admitted =
         verify_npkg_v3_and_admit(&honest, &pinned, &policy).expect("pinned keyless admits");
     assert_eq!(admitted.view().auth_verdict(), &NpkgAuthVerdict::KeylessBlake3Pin);
+
+    // 4b. CRITICAL-1 FatMultiIsa split-brain attack: keep honest exec_text + honest NLD1 proofs,
+    //     swap the NFAT x86_64 ELF64 slice in-place to malicious W^X-clean ELF64 code, recompute
+    //     NFAT slice BLAKE3 + outer header BLAKE3s + re-sign with REAL LMS key -> MUST FAIL CLOSED!
+    {
+        let mut split_pkg = honest.clone();
+        let mal_x86_elf = mock_elf64(EM_X86_64, &[0xccu8, 0xeb, 0xfe]);
+        let honest_a64_elf = mock_elf64(EM_AARCH64, &A64_CODE);
+        let mal_nfat = nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Baseline, &mal_x86_elf),
+            (NpkgCoreIsaProfile::Aarch64Neon, &honest_a64_elf),
+        ]);
+        let payload_off = u64::from_le_bytes(split_pkg[176..184].try_into().unwrap()) as usize;
+        let payload_len = u64::from_le_bytes(split_pkg[184..192].try_into().unwrap()) as usize;
+        assert_eq!(payload_len, mal_nfat.len());
+        split_pkg[payload_off..payload_off + payload_len].copy_from_slice(&mal_nfat);
+        let mal_b3 = *blake3::hash(&mal_nfat).as_bytes();
+        split_pkg[112..144].copy_from_slice(&mal_b3);
+        split_pkg[320..352].copy_from_slice(&mal_b3);
+        let hdr_b3 = *blake3::hash(&split_pkg[0..480]).as_bytes();
+        split_pkg[480..512].copy_from_slice(&hdr_b3);
+        let err_struct = verify_npkg_v3_structural_bytes(&split_pkg)
+            .expect_err("FatMultiIsa split-brain NFAT swap must fail structural verification");
+        assert_eq!(
+            err_struct.code,
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_ARTIFACT_BINDING_MISMATCH
+        );
+        let err_admit = verify_npkg_v3_and_admit(
+            &split_pkg,
+            &NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: None,
+                expected_exec_text_blake3: Some(*honest_struct.exec_text_blake3()),
+                expected_artifact_blake3: Some(mal_b3),
+            },
+            &policy,
+        )
+        .expect_err("FatMultiIsa split-brain NFAT swap must fail verify_npkg_v3_and_admit");
+        assert_eq!(
+            err_admit.code,
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_ARTIFACT_BINDING_MISMATCH
+        );
+    }
 
     // 5. Every symbol needs a consumer binding and statement.
     let mut partial = bindings.clone();

@@ -1537,8 +1537,9 @@ mod tests {
             raw
         }
 
-        fn build_elf(wx: bool) -> Vec<u8> {
-            let mut elf = vec![0u8; 4096];
+        fn build_elf(wx: bool, code: &[u8]) -> Vec<u8> {
+            let text_off = 4096usize;
+            let mut elf = vec![0u8; text_off + code.len()];
             elf[0..4].copy_from_slice(&ELF_MAGIC);
             elf[4] = ELFCLASS64;
             elf[5] = ELFDATA2LSB;
@@ -1552,11 +1553,16 @@ mod tests {
             elf[56..58].copy_from_slice(&1u16.to_le_bytes());
             let ph = ELF64_EHDR_SIZE;
             let flags = if wx { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+            let clen = code.len() as u64;
             elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
             elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
-            elf[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes());
-            elf[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes());
+            elf[ph + 8..ph + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+            elf[ph + 16..ph + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+            elf[ph + 24..ph + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+            elf[ph + 32..ph + 40].copy_from_slice(&clen.to_le_bytes());
+            elf[ph + 40..ph + 48].copy_from_slice(&clen.to_le_bytes());
             elf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
+            elf[text_off..text_off + code.len()].copy_from_slice(code);
             elf
         }
 
@@ -1569,7 +1575,7 @@ mod tests {
         let make_v3 = |salt: u8, code: &[u8], nld1: &[u8]| -> Vec<u8> {
             let mut exec_text = code.to_vec();
             exec_text.resize(code.len().max(32), 0x90u8);
-            let payload = build_elf(false);
+            let payload = build_elf(false, &exec_text);
             let syms = [NpkgV3BuildSymbol {
                 name: "ai_eval_kernel",
                 exec_offset: 0,

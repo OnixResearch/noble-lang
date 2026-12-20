@@ -10,7 +10,7 @@ const NPKG_PAYLOAD_LEN_HDR: usize = 184;
 const ELF_PT_LOAD: u32 = 1;
 
 /// Closed admission kind distinguishing direct ELF execution from library zero-copy `mmap`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AdmissionKind {
     Exec,
     Library,

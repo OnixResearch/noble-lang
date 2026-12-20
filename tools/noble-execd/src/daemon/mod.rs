@@ -30,6 +30,312 @@ pub struct Config {
     pub max_in_flight_bytes: u64,
 }
 
+const V3_POLICY_KEY_DOMAIN: &[u8] = b"noble-execd-v3-policy-key/v1\0";
+const V3_AUTH_KEY_DOMAIN: &[u8] = b"noble-execd-v3-auth-key/v1\0";
+
+/// Typed warm-cache lookup key for `.npkg` v3 daemon admissions.
+///
+/// The private fields and single constructor make looking up or inserting a v3 warm-cache entry
+/// without hashing the COMPLETE `(npkg_b3, kind, policy, auth)` tuple a compile error,
+/// closing warm-cache policy and signature bypasses by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct V3AdmitCacheKey {
+    npkg_b3: [u8; 32],
+    kind: crate::admit::AdmissionKind,
+    policy_digest_b3: [u8; 32],
+    auth_context_b3: [u8; 32],
+}
+
+impl V3AdmitCacheKey {
+    pub fn new(
+        npkg_b3: [u8; 32],
+        kind: crate::admit::AdmissionKind,
+        auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,
+        policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
+    ) -> Self {
+        Self {
+            npkg_b3,
+            kind,
+            policy_digest_b3: hash_v3_admission_policy(policy),
+            auth_context_b3: hash_v3_auth_context(auth),
+        }
+    }
+
+    pub const fn npkg_b3(&self) -> &[u8; 32] {
+        &self.npkg_b3
+    }
+
+    pub const fn kind(&self) -> crate::admit::AdmissionKind {
+        self.kind
+    }
+
+    pub const fn policy_digest_b3(&self) -> &[u8; 32] {
+        &self.policy_digest_b3
+    }
+
+    pub const fn auth_context_b3(&self) -> &[u8; 32] {
+        &self.auth_context_b3
+    }
+}
+
+fn hash_v3_level_ast(
+    h: &mut blake3::Hasher,
+    lvl: &noble_verify_core::option_b_dag::OptionBNoStdLevelAst,
+) {
+    use noble_verify_core::option_b_dag::OptionBNoStdLevelAst;
+    match lvl {
+        OptionBNoStdLevelAst::Zero => {
+            h.update(&[0x01]);
+        }
+        OptionBNoStdLevelAst::Succ(inner) => {
+            h.update(&[0x02]);
+            hash_v3_level_ast(h, inner);
+        }
+        OptionBNoStdLevelAst::Max(a, b) => {
+            h.update(&[0x03]);
+            hash_v3_level_ast(h, a);
+            hash_v3_level_ast(h, b);
+        }
+        OptionBNoStdLevelAst::IMax(a, b) => {
+            h.update(&[0x04]);
+            hash_v3_level_ast(h, a);
+            hash_v3_level_ast(h, b);
+        }
+        OptionBNoStdLevelAst::Param(name) => {
+            h.update(&[0x05]);
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+    }
+}
+
+fn hash_v3_expr_ast(
+    h: &mut blake3::Hasher,
+    ast: &noble_verify_core::option_b_dag::OptionBNoStdExprAst,
+) {
+    use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+    match ast {
+        OptionBNoStdExprAst::BVar(idx) => {
+            h.update(&[0x01]);
+            h.update(&idx.to_le_bytes());
+        }
+        OptionBNoStdExprAst::Sort(lvl) => {
+            h.update(&[0x02]);
+            h.update(&lvl.to_le_bytes());
+        }
+        OptionBNoStdExprAst::Const(name) => {
+            h.update(&[0x03]);
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        OptionBNoStdExprAst::ConstLevels(name, levels) => {
+            h.update(&[0x0b]);
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(levels.len() as u64).to_le_bytes());
+            for lvl in levels {
+                hash_v3_level_ast(h, lvl);
+            }
+        }
+        OptionBNoStdExprAst::App(f, a) => {
+            h.update(&[0x04]);
+            hash_v3_expr_ast(h, f);
+            hash_v3_expr_ast(h, a);
+        }
+        OptionBNoStdExprAst::Lam { ty, body } => {
+            h.update(&[0x05]);
+            hash_v3_expr_ast(h, ty);
+            hash_v3_expr_ast(h, body);
+        }
+        OptionBNoStdExprAst::ForallE { ty, body } => {
+            h.update(&[0x06]);
+            hash_v3_expr_ast(h, ty);
+            hash_v3_expr_ast(h, body);
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            h.update(&[0x07]);
+            hash_v3_expr_ast(h, ty);
+            hash_v3_expr_ast(h, val);
+            hash_v3_expr_ast(h, body);
+        }
+        OptionBNoStdExprAst::Proj {
+            type_name,
+            idx,
+            struct_expr,
+        } => {
+            h.update(&[0x08]);
+            h.update(&(type_name.len() as u64).to_le_bytes());
+            h.update(type_name.as_bytes());
+            h.update(&idx.to_le_bytes());
+            hash_v3_expr_ast(h, struct_expr);
+        }
+        OptionBNoStdExprAst::NatVal(val) => {
+            h.update(&[0x09]);
+            h.update(&(val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+        }
+        OptionBNoStdExprAst::StrVal(val) => {
+            h.update(&[0x0a]);
+            h.update(&(val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+        }
+    }
+}
+
+fn hash_v3_admission_policy(
+    policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(V3_POLICY_KEY_DOMAIN);
+    h.update(&policy.base_checkpoint.closure_blake3());
+    h.update(&(policy.base_checkpoint.base_decl_count() as u64).to_le_bytes());
+
+    match policy.expected_symbol_spec_ids {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(map) => {
+            h.update(&[1u8]);
+            h.update(&(map.len() as u64).to_le_bytes());
+            for ((isa, sym), spec_id) in map {
+                h.update(&(isa.len() as u64).to_le_bytes());
+                h.update(isa.as_bytes());
+                h.update(&(sym.len() as u64).to_le_bytes());
+                h.update(sym.as_bytes());
+                h.update(spec_id);
+            }
+        }
+    }
+
+    h.update(&[1u8]);
+    h.update(&(policy.expected_statements.len() as u64).to_le_bytes());
+    for ((isa, sym), ast) in policy.expected_statements {
+        h.update(&(isa.len() as u64).to_le_bytes());
+        h.update(isa.as_bytes());
+        h.update(&(sym.len() as u64).to_le_bytes());
+        h.update(sym.as_bytes());
+        hash_v3_expr_ast(&mut h, ast);
+    }
+
+    h.update(&[1u8]);
+    h.update(&(policy.symbol_bindings.len() as u64).to_le_bytes());
+    for ((isa, sym), binding) in policy.symbol_bindings {
+        h.update(&(isa.len() as u64).to_le_bytes());
+        h.update(isa.as_bytes());
+        h.update(&(sym.len() as u64).to_le_bytes());
+        h.update(sym.as_bytes());
+        h.update(&(binding.code_def.len() as u64).to_le_bytes());
+        h.update(binding.code_def.as_bytes());
+        let layout_tag = match binding.code_layout {
+            noble_verify_core::option_b_dag::ByteListLayout::FlatU8 => 0u8,
+            noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8 => 1u8,
+        };
+        h.update(&[layout_tag]);
+        h.update(&binding.meaning_closure_blake3);
+    }
+
+    h.update(&policy.limits.max_steps.to_le_bytes());
+    h.update(&(policy.limits.max_depth as u64).to_le_bytes());
+    h.update(&(policy.limits.max_expr_nodes as u64).to_le_bytes());
+    h.update(&(policy.limits.max_decls as u64).to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn hash_v3_custody(
+    h: &mut blake3::Hasher,
+    custody: noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile,
+) {
+    let tag = match custody {
+        noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease => 1u8,
+        noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::DevTestOnly => 2u8,
+    };
+    h.update(&[tag]);
+}
+
+fn hash_opt_digest(h: &mut blake3::Hasher, d: &Option<[u8; 32]>) {
+    match d {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(bytes) => {
+            h.update(&[1u8]);
+            h.update(bytes);
+        }
+    }
+}
+
+fn hash_v3_auth_context(auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>) -> [u8; 32] {
+    use noble_verify_core::npkg_v3_core::NpkgV3Auth;
+    let mut h = blake3::Hasher::new();
+    h.update(V3_AUTH_KEY_DOMAIN);
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        } => {
+            h.update(&[0u8]);
+            hash_opt_digest(&mut h, expected_spec_id);
+            hash_opt_digest(&mut h, expected_exec_text_blake3);
+            hash_opt_digest(&mut h, expected_artifact_blake3);
+        }
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            h.update(&[1u8]);
+            hash_v3_custody(&mut h, *custody);
+            let pk_bytes = pubkey.to_bytes();
+            let sig_bytes = signature.to_bytes();
+            h.update(&(pk_bytes.len() as u64).to_le_bytes());
+            h.update(&pk_bytes);
+            h.update(&(sig_bytes.len() as u64).to_le_bytes());
+            h.update(&sig_bytes);
+        }
+        NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            h.update(&[2u8]);
+            hash_v3_custody(&mut h, *custody);
+            let pk_bytes = pubkey.to_bytes();
+            let sig_bytes = signature.to_bytes();
+            h.update(&(pk_bytes.len() as u64).to_le_bytes());
+            h.update(&pk_bytes);
+            h.update(&(sig_bytes.len() as u64).to_le_bytes());
+            h.update(&sig_bytes);
+        }
+        NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            h.update(&[3u8]);
+            hash_v3_custody(&mut h, *custody);
+            let pk_bytes = pubkey.to_bytes();
+            let sig_bytes = signature.to_bytes();
+            h.update(&(pk_bytes.len() as u64).to_le_bytes());
+            h.update(&pk_bytes);
+            h.update(&(sig_bytes.len() as u64).to_le_bytes());
+            h.update(&sig_bytes);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Separate cache namespaces so legacy socket admissions and `.npkg` v3 policy-bound admissions
+/// can NEVER collide in `AdmissionIndex`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AdmissionCacheKey {
+    LegacySocket {
+        npkg_b3: [u8; 32],
+        kind: crate::admit::AdmissionKind,
+    },
+    V3(V3AdmitCacheKey),
+}
+
 #[derive(Clone, Debug)]
 struct CachedEntry {
     admission: crate::admit::VerifiedAdmission,
@@ -37,8 +343,8 @@ struct CachedEntry {
 }
 
 struct AdmissionIndex {
-    entries: std::collections::BTreeMap<[u8; 32], CachedEntry>,
-    fifo_order: std::collections::VecDeque<[u8; 32]>,
+    entries: std::collections::BTreeMap<AdmissionCacheKey, CachedEntry>,
+    fifo_order: std::collections::VecDeque<AdmissionCacheKey>,
     verifications_total: u64,
     cache_hits: u64,
     cache_misses: u64,
@@ -61,7 +367,7 @@ impl AdmissionIndex {
         }
     }
 
-    fn insert_bounded(&mut self, key: [u8; 32], entry: CachedEntry) {
+    fn insert_bounded(&mut self, key: AdmissionCacheKey, entry: CachedEntry) {
         if self.entries.contains_key(&key) {
             self.entries.insert(key, entry);
             return;
@@ -469,8 +775,15 @@ impl State {
             "E_NPKG_TOO_LARGE",
         )?;
         let npkg_b3 = *blake3::hash(&read.bytes).as_bytes();
+        if noble_witness_check::npkg_v3::is_npkg_v3_bytes(&read.bytes) {
+            return Err(crate::error::Failure::new(
+                noble_verify_core::npkg_v3_core::E_NPKG_V3_UNBOUND_STATEMENT,
+                "live socket admission for .npkg v3 requires consumer-owned expected_statements and BaseEnvCheckpoint via State::admit_v3_bytes / verify_npkg_v3_bytes_for_daemon",
+            ));
+        }
 
-        if let Some(hit) = self.try_warm_hit(npkg_b3, kind)? {
+        let cache_key = AdmissionCacheKey::LegacySocket { npkg_b3, kind };
+        if let Some(hit) = self.try_warm_hit(cache_key, kind)? {
             return Ok(hit);
         }
 
@@ -486,14 +799,7 @@ impl State {
 
         crate::admit::reject_dev_ci_pubkey(&self.pubkey)?;
         let (admission, payload_slice) =
-            if noble_witness_check::npkg_v3::is_npkg_v3_bytes(&read.bytes) {
-                return Err(crate::error::Failure::new(
-                    noble_verify_core::npkg_v3_core::E_NPKG_V3_UNBOUND_STATEMENT,
-                    "live socket admission for .npkg v3 requires consumer-owned expected_statements and BaseEnvCheckpoint via State::admit_v3_bytes / verify_npkg_v3_bytes_for_daemon",
-                ));
-            } else {
-                crate::admit::verify_npkg_bytes(&read.bytes, &self.pubkey, replay_policy)?
-            };
+            crate::admit::verify_npkg_bytes(&read.bytes, &self.pubkey, replay_policy)?;
         admission.ensure_executable_if_required(kind)?;
 
         let cached = self
@@ -503,7 +809,7 @@ impl State {
 
         {
             let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
-            guard.insert_bounded(npkg_b3, CachedEntry { admission, cached });
+            guard.insert_bounded(cache_key, CachedEntry { admission, cached });
             record_kind_stat(&mut guard, kind);
         }
         Ok(wire)
@@ -520,9 +826,6 @@ impl State {
     ) -> Result<crate::rpc::protocol::AdmitWirePayload, crate::error::Failure> {
         crate::admit::reject_dev_ci_pubkey(&self.pubkey)?;
         let npkg_b3 = *blake3::hash(npkg_bytes).as_bytes();
-        if let Some(hit) = self.try_warm_hit(npkg_b3, kind)? {
-            return Ok(hit);
-        }
         let core_pk = noble_verify_core::pqc_lms::LmsPublicKey::from_bytes(&self.pubkey.to_bytes())
             .map_err(|e| {
                 crate::error::Failure::new(
@@ -535,6 +838,11 @@ impl State {
             signature,
             custody: noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease,
         };
+        let cache_key =
+            AdmissionCacheKey::V3(V3AdmitCacheKey::new(npkg_b3, kind, &auth, policy));
+        if let Some(hit) = self.try_warm_hit(cache_key, kind)? {
+            return Ok(hit);
+        }
         {
             let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
             guard.cache_misses = guard.cache_misses.saturating_add(1);
@@ -549,7 +857,7 @@ impl State {
         let wire = build_admit_wire(&admission, &cached, false);
         {
             let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
-            guard.insert_bounded(npkg_b3, CachedEntry { admission, cached });
+            guard.insert_bounded(cache_key, CachedEntry { admission, cached });
             record_kind_stat(&mut guard, kind);
         }
         Ok(wire)
@@ -557,12 +865,12 @@ impl State {
 
     fn try_warm_hit(
         &self,
-        npkg_b3: [u8; 32],
+        cache_key: AdmissionCacheKey,
         kind: crate::admit::AdmissionKind,
     ) -> Result<Option<crate::rpc::protocol::AdmitWirePayload>, crate::error::Failure> {
         let maybe_entry = {
             let guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
-            guard.entries.get(&npkg_b3).cloned()
+            guard.entries.get(&cache_key).cloned()
         };
         let Some(entry) = maybe_entry else {
             return Ok(None);
@@ -576,7 +884,13 @@ impl State {
         guard.cache_hits = guard.cache_hits.saturating_add(1);
         record_kind_stat(&mut guard, kind);
         if validated != entry.cached {
-            guard.insert_bounded(npkg_b3, CachedEntry { admission: entry.admission, cached: validated });
+            guard.insert_bounded(
+                cache_key,
+                CachedEntry {
+                    admission: entry.admission,
+                    cached: validated,
+                },
+            );
         }
         Ok(Some(wire))
     }
@@ -672,5 +986,184 @@ mod tests {
         assert_eq!(counter.load(Ordering::Acquire), 600);
         drop(g1);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn high1_v3_warm_cache_rejects_different_policy_and_invalid_signature() {
+        use crate::agent_eval::tests::TestSigner;
+        use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
+        use noble_verify_core::npkg_v3_core::{
+            build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy,
+            NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        };
+        use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+        use noble_verify_core::{
+            KernelCheckLimits, LmsSignature as CoreLmsSig, NpkgCoreIsaProfile, NpkgElfKind,
+            NpkgFatLayoutMode,
+        };
+
+        let fixture = CodeBindFixture::get();
+        let code = x86_nop_padded(16);
+        let nld1 = fixture.proof_for(&code).nld1.clone();
+        let (expected_stmts_a, bindings_a) =
+            fixture.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), "warm_cache_sym")]);
+
+        let mut exec_text = [0x90u8; 32];
+        exec_text[..16].copy_from_slice(&code);
+        let syms = [NpkgV3BuildSymbol {
+            name: "warm_cache_sym",
+            exec_offset: 0,
+            size_bytes: 16,
+            stack_bound_bytes: 0,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [0x11; 32],
+            target_root: X86_ROOT,
+            nld1_bytes: &nld1,
+        }];
+        let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: &exec_text,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build valid v3 npkg");
+
+        let signer = TestSigner::from_seed([0x61; 16], [0x72; 32]);
+        let pcc_pk =
+            noble_pcc::pqc_lms::LmsPublicKey::from_bytes(&signer.public_key_core().to_bytes())
+                .expect("pcc pk");
+        let msg = verify_npkg_v3_structural_bytes(&npkg)
+            .expect("structural")
+            .canonical_lms_signing_message_v3();
+        let valid_sig = signer.sign_core(0, [0x11; 32], &msg);
+        // Corrupt a byte of the LMS signature to produce an invalid signature.
+        let mut bad_sig_bytes = valid_sig.to_bytes();
+        let last = bad_sig_bytes.len() - 1;
+        bad_sig_bytes[last] ^= 0xff;
+        let invalid_sig = CoreLmsSig::from_bytes(&bad_sig_bytes).expect("bad sig bytes");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noble-execd-high1-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let state = State::new(&Config {
+            socket_path: tmp.join("execd.sock"),
+            cache_dir: tmp.join("cache"),
+            pubkey: pcc_pk,
+            live_replay: None,
+            fsverity_mode: crate::cache::FsVerityMode::Off,
+            fsverity_bin: None,
+            cache_verify_mode: crate::cache::VerifyMode::Rehash,
+            socket_mode: 0o600,
+            allowed_npkg_roots: Vec::new(),
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
+        })
+        .expect("init daemon state");
+
+        let policy_a = NpkgV3AdmissionPolicy {
+            base_checkpoint: &fixture.checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: &expected_stmts_a,
+            symbol_bindings: &bindings_a,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+
+        // 1. Cold admit under Policy A + valid signature succeeds (`is_cache_hit == false`).
+        let cold = state
+            .admit_v3_bytes(
+                &npkg,
+                crate::admit::AdmissionKind::Library,
+                &valid_sig,
+                &policy_a,
+            )
+            .expect("cold admit under Policy A");
+        assert!(!cold.is_cache_hit);
+
+        // 2. Identical Policy A + valid signature hits warm cache (`is_cache_hit == true`).
+        let warm = state
+            .admit_v3_bytes(
+                &npkg,
+                crate::admit::AdmissionKind::Library,
+                &valid_sig,
+                &policy_a,
+            )
+            .expect("warm hit under identical Policy A + valid sig");
+        assert!(warm.is_cache_hit);
+
+        // 3. Policy B (different expected_statements) MUST MISS cache and FAIL CLOSED!
+        let mut expected_stmts_b = expected_stmts_a.clone();
+        expected_stmts_b.insert(
+            (
+                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
+                "warm_cache_sym".to_string(),
+            ),
+            OptionBNoStdExprAst::Const("False".to_string()),
+        );
+        let policy_b = NpkgV3AdmissionPolicy {
+            expected_statements: &expected_stmts_b,
+            ..policy_a.clone()
+        };
+        let err_pol_b = state
+            .admit_v3_bytes(
+                &npkg,
+                crate::admit::AdmissionKind::Library,
+                &valid_sig,
+                &policy_b,
+            )
+            .expect_err("Policy B MUST NOT hit Policy A warm cache");
+        assert_eq!(
+            err_pol_b.code(),
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_REPLAY_FAILED
+        );
+
+        // 4. Policy C (different meaning_closure_blake3 pin) MUST MISS cache and FAIL CLOSED!
+        let mut bindings_c = bindings_a.clone();
+        for b in bindings_c.values_mut() {
+            b.meaning_closure_blake3[0] ^= 0xff;
+        }
+        let policy_c = NpkgV3AdmissionPolicy {
+            symbol_bindings: &bindings_c,
+            ..policy_a.clone()
+        };
+        let err_pol_c = state
+            .admit_v3_bytes(
+                &npkg,
+                crate::admit::AdmissionKind::Library,
+                &valid_sig,
+                &policy_c,
+            )
+            .expect_err("different meaning_closure_blake3 MUST NOT hit Policy A warm cache");
+        assert_eq!(
+            err_pol_c.code(),
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_MEANING_CLOSURE_MISMATCH
+        );
+
+        // 5. Same Policy A + INVALID signature MUST MISS cache and FAIL CLOSED!
+        let err_sig = state
+            .admit_v3_bytes(
+                &npkg,
+                crate::admit::AdmissionKind::Library,
+                &invalid_sig,
+                &policy_a,
+            )
+            .expect_err("invalid signature MUST NOT hit Policy A warm cache");
+        assert_eq!(
+            err_sig.code(),
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_LMS_SIGNATURE_INVALID
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

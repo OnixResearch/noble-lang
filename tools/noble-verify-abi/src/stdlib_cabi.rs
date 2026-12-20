@@ -1924,7 +1924,6 @@ mod tests {
         let build_pkg = |code: &[u8], nld1: &[u8]| {
             let mut exec_text = code.to_vec();
             exec_text.resize(32, 0x90u8);
-            let payload = [0u8; 64];
             let syms = [NpkgV3BuildSymbol {
                 name: "stdlib_v3_sym",
                 exec_offset: 0,
@@ -1943,7 +1942,7 @@ mod tests {
                 abi_id: [0x55; 32],
                 metadata_bytes: b"{}",
                 exec_text_bytes: &exec_text,
-                payload_bytes: &payload,
+                payload_bytes: &exec_text,
                 witness_bytes: &[],
                 approval_bytes: &[],
                 symbols: &syms,
@@ -2119,7 +2118,7 @@ mod tests {
         match ast {
             A::BVar(i) => format!(r#"{{"kind":"bvar","idx":{i}}}"#),
             A::Sort(l) => format!(r#"{{"kind":"sort","level":{l}}}"#),
-            A::Const(n) => format!(r#"{{"kind":"const","name":"{n}"}}"#),
+            A::Const(n) | A::ConstLevels(n, _) => format!(r#"{{"kind":"const","name":"{n}"}}"#),
             A::App(f, a) => format!(
                 r#"{{"kind":"app","fn":{},"arg":{}}}"#,
                 stmt_to_json(f),

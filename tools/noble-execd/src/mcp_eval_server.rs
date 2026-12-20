@@ -1856,6 +1856,25 @@ pub fn parse_expr_ast_json(
     }
 }
 
+fn level_ast_to_json(
+    lvl: &noble_verify_core::option_b_dag::OptionBNoStdLevelAst,
+) -> serde_json::Value {
+    use noble_verify_core::option_b_dag::OptionBNoStdLevelAst;
+    match lvl {
+        OptionBNoStdLevelAst::Zero => serde_json::json!({ "kind": "zero" }),
+        OptionBNoStdLevelAst::Succ(inner) => {
+            serde_json::json!({ "kind": "succ", "inner": level_ast_to_json(inner) })
+        }
+        OptionBNoStdLevelAst::Max(a, b) => {
+            serde_json::json!({ "kind": "max", "lhs": level_ast_to_json(a), "rhs": level_ast_to_json(b) })
+        }
+        OptionBNoStdLevelAst::IMax(a, b) => {
+            serde_json::json!({ "kind": "imax", "lhs": level_ast_to_json(a), "rhs": level_ast_to_json(b) })
+        }
+        OptionBNoStdLevelAst::Param(name) => serde_json::json!({ "kind": "param", "name": name }),
+    }
+}
+
 /// Render an [`OptionBNoStdExprAst`] in the JSON form [`parse_expr_ast_json`] accepts, so an
 /// operator can write `--policy-json` statements from a trusted statement builder.
 pub fn expr_ast_to_json(ast: &OptionBNoStdExprAst) -> serde_json::Value {
@@ -1863,6 +1882,11 @@ pub fn expr_ast_to_json(ast: &OptionBNoStdExprAst) -> serde_json::Value {
         OptionBNoStdExprAst::BVar(idx) => serde_json::json!({ "kind": "bvar", "idx": idx }),
         OptionBNoStdExprAst::Sort(level) => serde_json::json!({ "kind": "sort", "level": level }),
         OptionBNoStdExprAst::Const(name) => serde_json::json!({ "kind": "const", "name": name }),
+        OptionBNoStdExprAst::ConstLevels(name, levels) => serde_json::json!({
+            "kind": "const_levels",
+            "name": name,
+            "levels": levels.iter().map(level_ast_to_json).collect::<Vec<_>>(),
+        }),
         OptionBNoStdExprAst::App(f, a) => serde_json::json!({
             "kind": "app",
             "fn": expr_ast_to_json(f),
@@ -2508,8 +2532,9 @@ mod tests {
         }
     }
 
-    fn build_minimal_elf_carrier(wx_violation: bool) -> Vec<u8> {
-        let mut elf = vec![0u8; 4096];
+    fn build_minimal_elf_carrier(wx_violation: bool, code: &[u8]) -> Vec<u8> {
+        let text_off = 4096usize;
+        let mut elf = vec![0u8; text_off + code.len()];
         elf[0..4].copy_from_slice(&ELF_MAGIC);
         elf[4] = ELFCLASS64;
         elf[5] = ELFDATA2LSB;
@@ -2524,14 +2549,16 @@ mod tests {
 
         let ph = ELF64_EHDR_SIZE;
         let flags = if wx_violation { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+        let clen = code.len() as u64;
         elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
         elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
-        elf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
-        elf[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes());
-        elf[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
-        elf[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes());
-        elf[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&clen.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&clen.to_le_bytes());
         elf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes());
+        elf[text_off..text_off + code.len()].copy_from_slice(code);
         elf
     }
 
@@ -2564,7 +2591,7 @@ mod tests {
     fn mcp_build_pkg(salt: u8, code: &[u8], nld1: &[u8]) -> Vec<u8> {
         let mut exec_text = code.to_vec();
         exec_text.resize(code.len().max(32), 0x90u8);
-        let payload = build_minimal_elf_carrier(false);
+        let payload = build_minimal_elf_carrier(false, &exec_text);
         let syms = [NpkgV3BuildSymbol {
             name: MCP_SYMBOL,
             exec_offset: 0,
@@ -2948,5 +2975,4 @@ mod tests {
         let deep_resp = call(&mut server, deep.as_bytes());
         assert_eq!(deep_resp["error"]["code"], JSONRPC_INVALID_REQUEST);
     }
-
 }

@@ -84,6 +84,7 @@ fn closed_loop_theorem_driver_accepts_valid_prop_and_rejects_forgeries() {
         ind_ctors_strictly_positive: true,
         ctor_parent_ind: 0,
         is_struct_proj_target: false,
+        rec_rules_valid: false,
     };
 
     // Valid chronological environment (newest first):
