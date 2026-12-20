@@ -77,9 +77,14 @@ Upstream Friction: none
 
 == 4. Verification receipts
 
+Debug builds, Lean 4.35 supplied through `NOBLE_LEAN_BIN_DIR`.
+
 * Lean 4.35: the four Fleet modules and `NobleSqliteBehavioralRefineProof` compile; exhaustive per-module counts are `84` / `176` / `13` / `130` declarations for anti-lockout / mantle / onix-mesh / quorum, all with axioms within `propext`, `Classical.choice` and `Quot.sound`. The new flake check evaluates to a derivation; the three external kernels were not run for it in this change.
-* Rust: see the pull request for the per-crate test results of this change.
-* Pre-existing failure, unchanged at `dd31a35`: `noble-pcc-self` `three_way_differential_parity_zen5_prot_none` (the Stage0 C checker rejects valid NLD1).
+* Workspace crates: `noble-ssa` `110`, `noble-verify-core` `99` unit + `21` integration (including the code-bound fat-package test), `noble-code-bind-fixture` `6` (including the `5` spec-market admission tests), `noble-store-core` `64`, `noble-embed` `67`, `noble-tools` `41`, `xtask` `94`: all pass. `noble-witness-check` passes except tests that fail identically at `dd31a35` (below).
+* Tools: `noble-execd` `43`, `noble-verify-abi` `11`, `noble-agent-firewall` `41`, `noble-iroh-store` superopt market and foundry `6`, `noble-sqlite` `npkg_sqlite_e2e` `5`, the mantle fleet tests `2`: all pass. `noble-pcc-self` passes `7` of `8`.
+* Static gates: `cargo xtask check-tcb-hygiene` `16/16` and `cargo xtask readme --check` pass.
+* Failures that are identical at `dd31a35`: `noble-pcc-self` `three_way_differential_parity_zen5_prot_none` (Stage0 C rejects valid NLD1, `52` mismatches); `noble-witness-check` `vcgen_nested_synth` (stack overflow) and `5` `witness_check_cli` tests that require the exact pinned Lean release binary; `cargo clippy --workspace -- -D warnings` (errors in `noble-pcc-elf-core`, untouched here). In the workspace crates it edits, this change adds no new clippy warning; the existing `too_many_arguments` warning on `compute_candidate_cert_blake3` now counts `17` arguments instead of `16`.
+* Not run: the external triple-kernel check, the other Fleet tier/quorum/rescue/SQLite bundle suites, the arena and bench end-to-end suites, and the iroh QUIC end-to-end tests.
 
 == 5. Open items
 
