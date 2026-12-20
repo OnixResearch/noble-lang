@@ -1,0 +1,15 @@
+{
+  "depends_on": [
+    "aarch64-general-regalloc-and-silicon-gate",
+    "default-spec-verified-release-bundles",
+    "mandatory-nld1-embedded-npkg-v3",
+    "nostd-lean-kernel-driver-end-to-end-proof",
+    "shipped-crypto-parser-universal-native-proofs",
+    "v1-production-readiness-audit-gate"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
