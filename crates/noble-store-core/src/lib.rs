@@ -40,6 +40,8 @@ pub use proof_commit_store::{
 };
 
 #[cfg(feature = "std")]
+pub mod fleet_ca_store;
+#[cfg(feature = "std")]
 pub mod fs_slot;
 #[cfg(feature = "std")]
 pub mod local_disk;
