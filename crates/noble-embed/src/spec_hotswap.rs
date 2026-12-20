@@ -1818,9 +1818,11 @@ mod tests {
     ) -> Vec<u8> {
         build_npkg_v3_with_proof(
             fx,
-            spec_id,
-            contract_id,
-            abi_id,
+            PackageIds {
+                spec_id,
+                contract_id,
+                abi_id,
+            },
             exec_text,
             exec_text,
             stack_bound_bytes,
@@ -1829,18 +1831,28 @@ mod tests {
         )
     }
 
-    /// Package `exec_text` with the fixture proof of `proof_code` (which may differ).
-    fn build_npkg_v3_with_proof(
-        fx: &HotSwapFixture,
+    /// The three identity digests a test package is built under.
+    struct PackageIds {
         spec_id: FrozenSpecId,
         contract_id: [u8; 32],
         abi_id: [u8; 32],
+    }
+
+    /// Package `exec_text` with the fixture proof of `proof_code` (which may differ).
+    fn build_npkg_v3_with_proof(
+        fx: &HotSwapFixture,
+        ids: PackageIds,
         exec_text: &[u8],
         proof_code: &[u8],
         stack_bound_bytes: u32,
         target_root: &str,
         payload_tag: u8,
     ) -> Vec<u8> {
+        let PackageIds {
+            spec_id,
+            contract_id,
+            abi_id,
+        } = ids;
         let mut payload = vec![payload_tag; 9216];
         let exec_hash = *blake3::hash(exec_text).as_bytes();
         payload[0..32].copy_from_slice(&exec_hash);
@@ -2123,9 +2135,11 @@ mod tests {
         //       theorem is not about the RX bytes, so the code binding refuses it (audit C2/M1).
         let swapped_npkg = build_npkg_v3_with_proof(
             &fx,
-            spec_id,
-            contract_id,
-            abi_id,
+            PackageIds {
+                spec_id,
+                contract_id,
+                abi_id,
+            },
             v3_code,
             v2_code,
             64,

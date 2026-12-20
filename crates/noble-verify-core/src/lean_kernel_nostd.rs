@@ -8831,7 +8831,7 @@ fn compute_base_axiom_masks(
         let mut on_stack: BTreeSet<u32> = BTreeSet::new();
         on_stack.insert(root);
         while let Some(&(d, idx)) = stack.last() {
-            if !deps_cache.contains_key(&d) {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = deps_cache.entry(d) {
                 let decl = dag.get_decl(d).ok_or_else(|| {
                     NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, "verified base declaration missing")
                 })?;
@@ -8839,7 +8839,7 @@ fn compute_base_axiom_masks(
                     .into_iter()
                     .filter(|dep| *dep != d && verified.contains(dep))
                     .collect();
-                deps_cache.insert(d, deps);
+                slot.insert(deps);
             }
             let next = deps_cache.get(&d).and_then(|deps| deps.get(idx)).copied();
             match next {
