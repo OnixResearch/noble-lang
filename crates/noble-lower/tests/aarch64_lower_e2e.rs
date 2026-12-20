@@ -567,9 +567,10 @@ fn a64_spill_test(%a: i64, %b: i64) -> i64 {
     assert_eq!(spill_post.regs[0], spill_ref);
     assert_eq!(spill_post.regs[0], 355);
 
-    // 3. Fail-closed negative controls: unsupported `break_if` and callee-saved x19 clobber
+    // 3. `break_if` inside `for` now lowers cleanly on AArch64; fail-closed negative controls
+    //    verify still-unsupported `load_be` and callee-saved x19 clobber rejection.
     let ssa_break = r#"
-fn a64_unsupported_break(%n: i64) -> i64 {
+fn a64_supported_break(%n: i64) -> i64 {
     %acc = const 0
     for %i in 0..%n {
         break_if %i
@@ -579,10 +580,23 @@ fn a64_unsupported_break(%n: i64) -> i64 {
 }
 "#;
     let break_prog = parse_store_world_ssa(ssa_break, &reg).expect("parse break_if .nssa");
-    let break_err = lower_nssa_to_aarch64(&break_prog).unwrap_err();
+    let break_lowered = lower_nssa_to_aarch64(&break_prog).expect("lower break_if .nssa");
+    assert!(break_lowered.lap_roundtrip_verified);
+    assert!(break_lowered.aapcs64_callee_saved_audit_passed);
+
+    let ssa_load_be = r#"
+@pre writable_const 0 16
+fn a64_unsupported_load_be(buf.u8 %b) -> i64 {
+    %c0 = const 0
+    %v = buf.load_be.u64 %b, %c0
+    ret %v
+}
+"#;
+    let load_be_prog = parse_store_world_ssa(ssa_load_be, &reg).expect("parse load_be .nssa");
+    let load_be_err = lower_nssa_to_aarch64(&load_be_prog).unwrap_err();
     assert!(matches!(
-        break_err,
-        Aarch64LowerError::UnsupportedStmt { op: "break_if", .. }
+        load_be_err,
+        Aarch64LowerError::UnsupportedStmt { op: "load_be", .. }
     ));
 
     let bad_cs = vec![
