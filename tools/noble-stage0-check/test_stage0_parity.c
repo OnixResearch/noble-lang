@@ -2878,6 +2878,192 @@ static void test_stage0_cic_suite(void) {
     nb_finish(&b, base_hash, 1u, 5u, 9u, 9u, 1u, 46u);
     check_eq_int(s0_cic_verify_nld1(b.buf, b.len, 0, &g_test_arena.cic, 0),
                  S0_ERR_CIC_FORBIDDEN_AXIOM, "cic_neg_22_critical3_forged_def_quot_sound_false");
+
+    /* Pos (Gate Re-Review): Canonical Lean 4.35 `String.ofByteArray` chain + StrLit `"hello"`
+     * MUST PASS with S0_CIC_OK (verifies `List.utf8Encode` has_value flag `0x04u` and full
+     * canonical List/Array/Eq/UInt8/Char/ByteArray/IsValidUTF8/String chain end-to-end). */
+    nb_init(&b);
+    nb_str(&b, "Eq");          /* 0 */
+    nb_str(&b, "refl");        /* 1 */
+    nb_str(&b, "List");        /* 2 */
+    nb_str(&b, "nil");         /* 3 */
+    nb_str(&b, "cons");        /* 4 */
+    nb_str(&b, "utf8Encode");  /* 5 */
+    nb_str(&b, "Array");       /* 6 */
+    nb_str(&b, "mk");          /* 7 */
+    nb_str(&b, "UInt8");       /* 8 */
+    nb_str(&b, "ofBitVec");    /* 9 */
+    nb_str(&b, "Char");        /* 10 */
+    nb_str(&b, "ByteArray");   /* 11 */
+    nb_str(&b, "IsValidUTF8"); /* 12 */
+    nb_str(&b, "intro");       /* 13 */
+    nb_str(&b, "String");      /* 14 */
+    nb_str(&b, "ofByteArray"); /* 15 */
+    nb_str(&b, "ok_str");      /* 16 */
+    nb_str(&b, "u");           /* 17 */
+    nb_str(&b, "a");           /* 18 */
+    nb_str(&b, "b");           /* 19 */
+    nb_str(&b, "hello");       /* 20 */
+    /* Names 1..20 */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u);  /* 1: Eq */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u);  /* 2: Eq.refl */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u);  /* 3: List */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 3u); nb_var_u32(&b, 3u);  /* 4: List.nil */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 3u); nb_var_u32(&b, 4u);  /* 5: List.cons */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 3u); nb_var_u32(&b, 5u);  /* 6: List.utf8Encode */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 6u);  /* 7: Array */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 7u); nb_var_u32(&b, 7u);  /* 8: Array.mk */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 8u);  /* 9: UInt8 */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 9u); nb_var_u32(&b, 9u);  /* 10: UInt8.ofBitVec */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 10u); /* 11: Char */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 11u); nb_var_u32(&b, 7u); /* 12: Char.mk */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 11u); /* 13: ByteArray */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 13u); nb_var_u32(&b, 7u); /* 14: ByteArray.mk */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 13u); nb_var_u32(&b, 12u); /* 15: ByteArray.IsValidUTF8 */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 15u); nb_var_u32(&b, 13u); /* 16: ByteArray.IsValidUTF8.intro */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 14u); /* 17: String */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 17u); nb_var_u32(&b, 15u); /* 18: String.ofByteArray */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 16u); /* 19: ok_str */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 17u); /* 20: u */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 18u); /* 21: a */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 19u); /* 22: b */
+    /* Levels 1..3 (0 is Zero) */
+    nb_u8(&b, S0_NLD1_LVL_SUCC); nb_var_u32(&b, 0u);                      /* lvl 1: 1 */
+    nb_u8(&b, S0_NLD1_LVL_PARAM); nb_var_u32(&b, 20u);                    /* lvl 2: u */
+    nb_u8(&b, S0_NLD1_LVL_SUCC); nb_var_u32(&b, 2u);                      /* lvl 3: u+1 */
+    /* Expressions 0..64 */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 0u);                     /* 0: Prop */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 1u);                     /* 1: Type 0 */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 2u);                     /* 2: Sort u */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 3u);                     /* 3: Type u = Sort(u+1) */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 0u);                     /* 4: b0 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 1u);                     /* 5: b1 */
+    nb_u8(&b, S0_NLD1_EXPR_BVAR); nb_var_u32(&b, 2u);                     /* 6: b2 */
+    /* Eq & Eq.refl */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 5u); nb_var_u32(&b, 0u); /* 7: α -> Prop */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 7u); /* 8 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 8u); /* 9: Eq type */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); /* 10: Eq.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 10u); nb_var_u32(&b, 5u); /* 11: Eq.{u} b1 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 11u); nb_var_u32(&b, 4u); /* 12: Eq.{u} b1 b0 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 12u); nb_var_u32(&b, 4u); /* 13: Eq.{u} b1 b0 b0 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 13u); /* 14 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 14u); /* 15: Eq.refl type */
+    /* List, List.nil, List.cons */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 3u); /* 16: Type u -> Type u */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); /* 17: List.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 17u); nb_var_u32(&b, 4u); /* 18: List.{u} b0 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 18u); /* 19: List.nil type */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 17u); nb_var_u32(&b, 5u); /* 20: List.{u} b1 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 17u); nb_var_u32(&b, 6u); /* 21: List.{u} b2 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 20u); nb_var_u32(&b, 21u); /* 22 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 4u); nb_var_u32(&b, 22u);  /* 23 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 23u);  /* 24: List.cons type */
+    /* Array, Array.mk */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 7u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); /* 25: Array.{u} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 25u); nb_var_u32(&b, 5u); /* 26: Array.{u} b1 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 18u); nb_var_u32(&b, 26u); /* 27 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 3u); nb_var_u32(&b, 27u);  /* 28: Array.mk type */
+    /* UInt8, UInt8.ofBitVec, Char, Char.mk */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 9u); nb_var_u32(&b, 0u);  /* 29: UInt8 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 29u); /* 30: Prop -> UInt8 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 11u); nb_var_u32(&b, 0u); /* 31: Char */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 31u); /* 32: Prop -> Char */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 32u); /* 33: Prop -> Prop -> Char */
+    /* ByteArray, ByteArray.mk : Array.{0} UInt8 -> ByteArray */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 7u); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 34: Array.{0} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 34u); nb_var_u32(&b, 29u); /* 35: Array.{0} UInt8 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 13u); nb_var_u32(&b, 0u); /* 36: ByteArray */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 35u); nb_var_u32(&b, 36u); /* 37: ByteArray.mk type */
+    /* List.utf8Encode : List.{0} Char -> ByteArray := fun _ => ByteArray.mk (Array.mk.{0} UInt8 (List.nil.{0} UInt8)) */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 38: List.{0} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 38u); nb_var_u32(&b, 31u); /* 39: List.{0} Char */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 39u); nb_var_u32(&b, 36u); /* 40: List.utf8Encode type */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 4u); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 41: List.nil.{0} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 41u); nb_var_u32(&b, 29u); /* 42: List.nil.{0} UInt8 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 8u); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 43: Array.mk.{0} */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 43u); nb_var_u32(&b, 29u); /* 44: Array.mk.{0} UInt8 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 44u); nb_var_u32(&b, 42u); /* 45: Array.mk.{0} UInt8 (List.nil.{0} UInt8) */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 14u); nb_var_u32(&b, 0u); /* 46: ByteArray.mk */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 46u); nb_var_u32(&b, 45u); /* 47: ByteArray.mk (...) */
+    nb_u8(&b, S0_NLD1_EXPR_LAM); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 39u); nb_var_u32(&b, 47u); /* 48: List.utf8Encode val */
+    /* ByteArray.IsValidUTF8 & intro */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 36u); nb_var_u32(&b, 0u); /* 49: ByteArray -> Prop */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 50: Eq.{1} */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 6u); nb_var_u32(&b, 0u);  /* 51: List.utf8Encode */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 15u); nb_var_u32(&b, 0u); /* 52: ByteArray.IsValidUTF8 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 51u); nb_var_u32(&b, 4u);   /* 53: List.utf8Encode b0 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 50u); nb_var_u32(&b, 36u);  /* 54: Eq.{1} ByteArray */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 54u); nb_var_u32(&b, 5u);   /* 55: Eq.{1} ByteArray b1 */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 55u); nb_var_u32(&b, 53u);  /* 56: Eq.{1} ByteArray b1 (utf8Encode b0) */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 52u); nb_var_u32(&b, 6u);   /* 57: IsValidUTF8 b2 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 56u); nb_var_u32(&b, 57u); /* 58 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 39u); nb_var_u32(&b, 58u); /* 59 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 36u); nb_var_u32(&b, 59u); /* 60: IsValidUTF8.intro type */
+    /* String, String.ofByteArray, and StrLit "hello" */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 17u); nb_var_u32(&b, 0u); /* 61: String */
+    nb_u8(&b, S0_NLD1_EXPR_APP); nb_var_u32(&b, 52u); nb_var_u32(&b, 4u);   /* 62: IsValidUTF8 b0 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 21u); nb_u8(&b, 0u); nb_var_u32(&b, 62u); nb_var_u32(&b, 61u); /* 63 */
+    nb_u8(&b, S0_NLD1_EXPR_FORALL); nb_var_u32(&b, 22u); nb_u8(&b, 0u); nb_var_u32(&b, 36u); nb_var_u32(&b, 63u); /* 64: String.ofByteArray type */
+    nb_u8(&b, S0_NLD1_EXPR_STR_LIT); nb_var_u32(&b, 20u);                   /* 65: "hello" */
+    /* 19 declarations */
+    /* 1-2: Eq, Eq.refl */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 9u);
+    nb_var_u32(&b, 2u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 2u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 15u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u);
+    /* 3-5: List, List.nil, List.cons */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 16u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 3u);
+    nb_var_u32(&b, 2u); nb_var_u32(&b, 4u); nb_var_u32(&b, 5u); nb_u8(&b, 1u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 4u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 19u);
+    nb_var_u32(&b, 3u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 5u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 24u);
+    nb_var_u32(&b, 3u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u);
+    /* 6-7: Array, Array.mk */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 7u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 16u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 7u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 8u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 8u); nb_var_u32(&b, 1u); nb_var_u32(&b, 20u); nb_var_u32(&b, 28u);
+    nb_var_u32(&b, 7u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u);
+    /* 8-9: UInt8, UInt8.ofBitVec */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 9u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 9u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 10u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 10u); nb_var_u32(&b, 0u); nb_var_u32(&b, 30u);
+    nb_var_u32(&b, 9u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    /* 10-11: Char, Char.mk */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 11u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 11u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 12u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 12u); nb_var_u32(&b, 0u); nb_var_u32(&b, 33u);
+    nb_var_u32(&b, 11u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u);
+    /* 12-13: ByteArray, ByteArray.mk */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 13u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 13u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 14u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 14u); nb_var_u32(&b, 0u); nb_var_u32(&b, 37u);
+    nb_var_u32(&b, 13u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    /* 14: Def List.utf8Encode */
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 6u); nb_var_u32(&b, 0u); nb_var_u32(&b, 40u); nb_var_u32(&b, 48u); nb_u8(&b, 1u);
+    /* 15-16: ByteArray.IsValidUTF8, ByteArray.IsValidUTF8.intro */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 15u); nb_var_u32(&b, 0u); nb_var_u32(&b, 49u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 15u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 16u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 16u); nb_var_u32(&b, 0u); nb_var_u32(&b, 60u);
+    nb_var_u32(&b, 15u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u);
+    /* 17-18: String, String.ofByteArray */
+    nb_u8(&b, S0_NLD1_DECL_IND); nb_var_u32(&b, 17u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u);
+    nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_var_u32(&b, 17u);
+    nb_var_u32(&b, 1u); nb_var_u32(&b, 18u); nb_u8(&b, 0u); nb_var_u32(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_CTOR); nb_var_u32(&b, 18u); nb_var_u32(&b, 0u); nb_var_u32(&b, 64u);
+    nb_var_u32(&b, 17u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u);
+    /* 19: Def ok_str : String := "hello" */
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 19u); nb_var_u32(&b, 0u); nb_var_u32(&b, 61u); nb_var_u32(&b, 65u); nb_u8(&b, 1u);
+    nb_finish(&b, base_hash, 1u, 19u, 21u, 22u, 3u, 66u);
+    check_eq_int(s0_cic_verify_nld1(b.buf, b.len, 0, &g_test_arena.cic, 0),
+                 S0_CIC_OK, "cic_pos_canon_lean435_string_of_byte_array_strlit");
 }
 
 int main(int argc, char **argv) {

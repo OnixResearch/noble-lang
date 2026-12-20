@@ -2301,9 +2301,9 @@ static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
         if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, arr_u8, ba_c, 0u, &exp_bmk_ty) != S0_CIC_OK) { return 0; }
         if (s0_cic_expr_alpha_eq(ctx, bmk->type_k, exp_bmk_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
 
-        /* List.utf8Encode : List.{0} Char → ByteArray (must be Def or Opaque, never Axiom) */
+        /* List.utf8Encode : List.{0} Char → ByteArray (must be Def or Opaque with value, never Axiom) */
         if ((utf8d->kind != 1u && utf8d->kind != 3u) || utf8d->lp_len != 0u
-            || (utf8d->flags & 0x04u) != 0u) {
+            || (utf8d->flags & 0x04u) == 0u) {
             return 0;
         }
         if (s0_cic_mk_const(ctx, ctx->nm_list, &lvl0, 1u, &list0_c) != S0_CIC_OK) { return 0; }
