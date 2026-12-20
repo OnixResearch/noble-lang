@@ -1,0 +1,164 @@
+// Pure Noble SSA OnixOS Anti-Lockout Invariant Kernel (`onixos_rescue_guard`)
+// Fleet Security TCB (`onixos_rescue_guard.npkg` v3 — fat x86_64 + aarch64).
+//
+// Single canonical source language: Noble SSA (`.nssa`) — zero Clang/LLVM, zero runtime GC.
+// Compiles directly to native x86_64 (System V AMD64) and aarch64 (AAPCS64) via `noble-lower`.
+//
+// Enforces the 4 OnixOS Anti-Lockout Safety Laws on a bounded 64-byte structured mutation
+// descriptor `%req` (`%req_len == 64`, fail-closed otherwise before reading any `%req` bytes):
+//   Law 1 (Protected Rescue Allowlist Integrity & Non-Targeting):
+//     - `protected_allowlist_mask` must retain at least bits 0..=4 (`0x1F`: `sshd`,
+//       `onixos-rescue-iroh`, `local-tty`, `fallback-grub`, `last-blessed-gen`; bit 5 =
+//       `offline-fido2-slot`), else `-2` (`E_ALLOWLIST_WEAKENED`).
+//     - `(target_disable_mask & protected_allowlist_mask) == 0`, else `-3`
+//       (`E_PROTECTED_RESCUE_TARGETED`).
+//   Law 2 (Minimum Reachable Rescue Channel Floor):
+//     - `remaining_rescue_channels >= 2` ALWAYS (unsigned; `%flags` can never weaken this),
+//       else `-4` (`E_INSUFFICIENT_RESCUE_CHANNELS`).
+//   Law 3 (Generation & Boot-Bless Rollback Safety):
+//     - `gc_targets_blessed_or_current == 0` for all mutations, else `-5` (`E_GC_PROTECTED_GEN`).
+//     - For `DEPLOY_SWITCH` (`mutation_kind == 1`), `has_boot_bless_watchdog == 1` (auto-rollback
+//       armed), else `-6` (`E_NO_ROLLBACK_WATCHDOG`).
+//   Law 4 (Quorum Preservation & Zero Reserved Fields):
+//     - `iphone_se_quorum_preserved == 1` (iPhone Secure Enclave approval path or offline FIDO2
+//       fallback preserved), else `-7` (`E_QUORUM_LOCKOUT`).
+//     - `reserved_zero == 0`, else `-8` (`E_NONZERO_RESERVED`).
+//
+// ABI (System V AMD64 / AAPCS64, StoreWorld 4-arg):
+//   arg0 (`rdi` / `x0`): %req     : u8* (64 B, read-only; untouched when %req_len != 64)
+//   arg1 (`rsi` / `x1`): %audit   : u8* (32 B, writable structured audit record)
+//   arg2 (`rdx` / `x2`): %req_len : i64 (must equal 64; fail-closed -1 otherwise)
+//   arg3 (`rcx` / `x3`): %flags   : i64 (reserved; cannot weaken any anti-lockout invariant)
+//   ret  (`rax` / `x0`): decision : i64 (`0` = ALLOW, `-1`..`-8` = DENY)
+//
+// Request descriptor layout (`%req`, 64 bytes little-endian u64 words):
+//   [0..8)   u64 mutation_kind                 (1=DEPLOY_SWITCH, 2=CONTAINMENT_ACTION,
+//                                               3=GC_PLAN, 4=FIREWALL_REWRITE; else -1)
+//   [8..16)  u64 protected_allowlist_mask      (bits 0..=4 mandatory = 0x1F; else -2)
+//   [16..24) u64 target_disable_mask           (must not intersect allowlist; else -3)
+//   [24..32) u64 remaining_rescue_channels     (must be >= 2 unsigned; else -4)
+//   [32..40) u64 gc_targets_blessed_or_current (must be == 0; else -5)
+//   [40..48) u64 has_boot_bless_watchdog       (must be == 1 for DEPLOY_SWITCH; else -6)
+//   [48..56) u64 iphone_se_quorum_preserved    (must be == 1; else -7)
+//   [56..64) u64 reserved_zero                 (must be == 0; else -8)
+//
+// Audit record layout (`%audit`, 32 bytes little-endian u64 words):
+//   [0..8)   i64 decision_code      (0=ALLOW, -1..-8=DENY)
+//   [8..16)  u64 violated_mask      (missing allowlist bits on -2, overlap bits on -3, else 0)
+//   [16..24) u64 remaining_channels (0 on bad length, else loaded remaining_rescue_channels)
+//   [24..32) u64 checked_kind       (0 on bad length, else loaded mutation_kind)
+@pre readable_const 0 64
+@pre writable_const 1 32
+fn onixos_rescue_guard(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c31 = const 31
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+
+  let mut %decision = -1
+  let mut %violated_mask = 0
+  let mut %audit_rem = 0
+  let mut %checked_kind = 0
+
+  %len_ok = i64.eq %req_len, %c64
+  if %len_ok {
+    %kind = buf.load.u64 %req, %c0
+    %allow_mask = buf.load.u64 %req, %c8
+    %disable_mask = buf.load.u64 %req, %c16
+    %rem_ch = buf.load.u64 %req, %c24
+    %gc_prot = buf.load.u64 %req, %c32
+    %watchdog = buf.load.u64 %req, %c40
+    %quorum = buf.load.u64 %req, %c48
+    %rsv = buf.load.u64 %req, %c56
+
+    %audit_rem = copy %rem_ch
+    %checked_kind = copy %kind
+
+    // Step 1: mutation_kind in 1..=4 (unsigned)
+    %kind_ge1 = i64.ule %c1, %kind
+    %kind_le4 = i64.ule %kind, %c4
+    %kind_ok = i64.and %kind_ge1, %kind_le4
+    if %kind_ok {
+      // Step 2: protected_allowlist_mask must retain at least bits 0..=4 (0x1F = 31)
+      %allow_low5 = i64.and %allow_mask, %c31
+      %allow_ok = i64.eq %allow_low5, %c31
+      if %allow_ok {
+        // Step 3: target_disable_mask must NOT intersect protected_allowlist_mask
+        %overlap = i64.and %disable_mask, %allow_mask
+        %no_overlap = i64.eq %overlap, %c0
+        if %no_overlap {
+          // Step 4: remaining_rescue_channels >= 2 ALWAYS (unsigned)
+          %ch_ok = i64.ule %c2, %rem_ch
+          if %ch_ok {
+            // Step 5: gc_targets_blessed_or_current == 0
+            %gc_ok = i64.eq %gc_prot, %c0
+            if %gc_ok {
+              // Step 6: DEPLOY_SWITCH (kind == 1) requires has_boot_bless_watchdog == 1
+              %is_deploy = i64.eq %kind, %c1
+              %not_deploy = i64.eq %is_deploy, %c0
+              %wd_is_one = i64.eq %watchdog, %c1
+              %wd_ok = i64.or %not_deploy, %wd_is_one
+              if %wd_ok {
+                // Step 7: iphone_se_quorum_preserved == 1
+                %quorum_ok = i64.eq %quorum, %c1
+                if %quorum_ok {
+                  // Step 8: reserved_zero == 0
+                  %rsv_ok = i64.eq %rsv, %c0
+                  if %rsv_ok {
+                    %decision = copy %c0
+                    %violated_mask = copy %c0
+                  } else {
+                    %decision = const -8
+                    %violated_mask = copy %c0
+                  }
+                } else {
+                  %decision = const -7
+                  %violated_mask = copy %c0
+                }
+              } else {
+                %decision = const -6
+                %violated_mask = copy %c0
+              }
+            } else {
+              %decision = const -5
+              %violated_mask = copy %c0
+            }
+          } else {
+            %decision = const -4
+            %violated_mask = copy %c0
+          }
+        } else {
+          %decision = const -3
+          %violated_mask = copy %overlap
+        }
+      } else {
+        %decision = const -2
+        %missing_allow = i64.xor %allow_low5, %c31
+        %violated_mask = copy %missing_allow
+      }
+    } else {
+      %decision = const -1
+      %violated_mask = copy %c0
+    }
+  } else {
+    %decision = const -1
+    %violated_mask = copy %c0
+    %audit_rem = copy %c0
+    %checked_kind = copy %c0
+  }
+
+  buf.store.u64 %audit, %c0, %decision
+  buf.store.u64 %audit, %c8, %violated_mask
+  buf.store.u64 %audit, %c16, %audit_rem
+  buf.store.u64 %audit, %c24, %checked_kind
+  ret %decision
+}
