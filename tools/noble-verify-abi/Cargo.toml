@@ -13,7 +13,9 @@ description = "Standalone bounded C-ABI bridge over Verus-verified noble-pcc-elf
 
 [features]
 default = ["std"]
-std = ["dep:noble-verify-core"]
+# `os_exec_memory` is the audited OS exec-memory port: it is the one crate allowed to enable
+# `noble-verify-core/audited-os-exec-port` (Gate 17, audit F4).
+std = ["dep:noble-verify-core", "noble-verify-core/audited-os-exec-port"]
 baremetal-panic-handler = []
 
 [lib]

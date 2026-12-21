@@ -18,7 +18,7 @@
 //!   fail closed (`E_NPKG_LEGACY_UNREPLAYED_RETIRED` / `E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`).
 
 use alloc::{
-    borrow::ToOwned,
+    borrow::{Cow, ToOwned},
     collections::{BTreeMap, BTreeSet},
     format,
     string::String,
@@ -61,6 +61,8 @@ use crate::npkg_core::{
     NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, NPKG_MAX_SYMBOLS, NPKG_PAGE_SIZE,
     NPKG_SYMTAB_ENTRY_SIZE, NPKG_SYM_ISA_MAX, NPKG_SYM_NAME_MAX, NPKG_VERSION, NPKG_VERSION_V2,
 };
+use noble_pcc_elf_core::wx_hotswap_core::{wx_seal_rx_after_verify, WxHotswapError, WxPageSlot};
+
 use crate::option_b_dag::OptionBNoStdExprAst;
 use crate::ports::NoStdLeanKernel;
 use crate::pqc_lms::{
@@ -106,6 +108,8 @@ pub const E_NPKG_V3_MEANING_CLOSURE_MISMATCH: &str = "E_NPKG_V3_MEANING_CLOSURE_
 /// Admission refused: keyless mode with neither an exec-text nor an artifact pin.
 pub const E_NPKG_V3_UNAUTHENTICATED: &str = "E_NPKG_V3_UNAUTHENTICATED";
 pub const E_NPKG_V3_LMS_SIGNATURE_INVALID: &str = "E_NPKG_V3_LMS_SIGNATURE_INVALID";
+/// No exported symbol is code for the architecture the host would execute (audit finding F5).
+pub const E_NPKG_V3_EXEC_ARCH_ABSENT: &str = "E_NPKG_V3_EXEC_ARCH_ABSENT";
 pub const E_NPKG_V3_STRUCTURAL_INVALID: &str = "E_NPKG_V3_STRUCTURAL_INVALID";
 pub const E_RELEASE_DEV_KEY_FORBIDDEN: &str = "E_RELEASE_DEV_KEY_FORBIDDEN";
 pub const E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: &str =
@@ -131,6 +135,7 @@ pub enum NpkgV3ErrorKind {
     DevKeyForbidden,
     UnreplayedForbiddenByDefault,
     StructuralInvalid,
+    ExecArchAbsent,
 }
 
 impl NpkgV3ErrorKind {
@@ -153,6 +158,7 @@ impl NpkgV3ErrorKind {
             Self::DevKeyForbidden => E_RELEASE_DEV_KEY_FORBIDDEN,
             Self::UnreplayedForbiddenByDefault => E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
             Self::StructuralInvalid => E_NPKG_V3_STRUCTURAL_INVALID,
+            Self::ExecArchAbsent => E_NPKG_V3_EXEC_ARCH_ABSENT,
         }
     }
 }
@@ -530,6 +536,128 @@ impl<'a> NpkgV3StructuralView<'a> {
         let mut inputs = self.lms_signing_inputs_v3();
         inputs.approval_blake3 = *blake3::hash(b"").as_bytes();
         canonical_npkg_lms_signing_message_v3(&inputs)
+    }
+}
+
+/// Machine architecture whose code a host maps executable (audit finding F5).
+///
+/// A fat `.npkg` v3 keeps every ISA's code side by side in one `exec_text`. A host may only make
+/// its own architecture's code executable; see [`NpkgV3StructuralView::exec_image_for_arch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NpkgExecArch {
+    X86_64,
+    Aarch64,
+    Riscv64,
+}
+
+impl NpkgExecArch {
+    /// The architecture this build executes, or `None` on targets with no native `.npkg` code
+    /// (`wasm32`, 32-bit hosts).
+    pub const fn native() -> Option<Self> {
+        if cfg!(target_arch = "x86_64") {
+            Some(Self::X86_64)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(Self::Aarch64)
+        } else if cfg!(target_arch = "riscv64") {
+            Some(Self::Riscv64)
+        } else {
+            None
+        }
+    }
+
+    /// Architecture of an ISA profile; `None` for `wasm32`, which is never mapped natively.
+    pub const fn of_profile(profile: NpkgCoreIsaProfile) -> Option<Self> {
+        match profile {
+            NpkgCoreIsaProfile::X86_64Avx512Vl
+            | NpkgCoreIsaProfile::X86_64Avx2
+            | NpkgCoreIsaProfile::X86_64Baseline => Some(Self::X86_64),
+            NpkgCoreIsaProfile::Aarch64Neon => Some(Self::Aarch64),
+            NpkgCoreIsaProfile::Riscv64 => Some(Self::Riscv64),
+            NpkgCoreIsaProfile::Wasm32 => None,
+        }
+    }
+
+    /// Fill byte that traps when executed: `int3` on x86-64. An all-zero 32-bit word is
+    /// permanently undefined (`udf #0`) on AArch64 and an illegal instruction on RISC-V.
+    pub const fn trap_fill_byte(self) -> u8 {
+        match self {
+            Self::X86_64 => 0xCC,
+            Self::Aarch64 | Self::Riscv64 => 0x00,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
+        }
+    }
+}
+
+impl<'a> NpkgV3StructuralView<'a> {
+    /// The bytes to map executable on a host of `arch` (audit finding F5).
+    ///
+    /// When every exported symbol is `arch` code, this is `exec_text` unchanged. Otherwise only
+    /// the byte ranges of `arch`'s symbols are kept, at their original offsets, and every other
+    /// byte (other architectures' code and all padding) becomes `arch`'s trap fill: symbol
+    /// offsets stay valid and no other architecture's bytes become executable.
+    /// [`E_NPKG_V3_EXEC_ARCH_ABSENT`] when no exported symbol is `arch` code.
+    pub fn exec_image_for_arch(&self, arch: NpkgExecArch) -> Result<Cow<'a, [u8]>, NpkgV3Error> {
+        let mut has_arch = false;
+        let mut all_arch = true;
+        for sym in &self.symbols {
+            if NpkgExecArch::of_profile(resolve_symbol_isa_profile(sym.isa())?) == Some(arch) {
+                has_arch = true;
+            } else {
+                all_arch = false;
+            }
+        }
+        if !has_arch {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::ExecArchAbsent,
+                format!("no exported symbol in this .npkg v3 is `{}` code", arch.as_str()),
+            ));
+        }
+        if all_arch {
+            return Ok(Cow::Borrowed(self.exec_text_slice));
+        }
+        let mut image = vec![arch.trap_fill_byte(); self.exec_text_slice.len()];
+        for sym in &self.symbols {
+            if NpkgExecArch::of_profile(resolve_symbol_isa_profile(sym.isa())?) != Some(arch) {
+                continue;
+            }
+            let start = usize::try_from(sym.exec_offset()).map_err(|_| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym offset overflow")
+            })?;
+            let len = usize::try_from(sym.size_bytes()).map_err(|_| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym size overflow")
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym end overflow")
+            })?;
+            let src = self.exec_text_slice.get(start..end).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym RX bytes OOB")
+            })?;
+            let dst = image.get_mut(start..end).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym RX bytes OOB")
+            })?;
+            dst.copy_from_slice(src);
+        }
+        Ok(Cow::Owned(image))
+    }
+
+    /// [`Self::exec_image_for_arch`] for the architecture this build executes
+    /// ([`NpkgExecArch::native`]); fails closed with [`E_NPKG_V3_EXEC_ARCH_ABSENT`] on targets
+    /// that have no native `.npkg` code.
+    pub fn native_exec_image(&self) -> Result<Cow<'a, [u8]>, NpkgV3Error> {
+        let arch = NpkgExecArch::native().ok_or_else(|| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::ExecArchAbsent,
+                "this build target has no native .npkg v3 code architecture",
+            )
+        })?;
+        self.exec_image_for_arch(arch)
     }
 }
 
@@ -2591,6 +2719,36 @@ pub fn verify_npkg_v3_and_admit<'a>(
     Ok(NpkgV3Admitted { code_bound })
 }
 
+/// Seals a staged Verus W^X slot RX for an ADMITTED package (audit finding F4).
+///
+/// The Verus core's `wx_seal_rx_after_verify(slot, admission_ok, bytes_hash_matched)` proves
+/// the page-state machine for whatever two booleans it is given. Here neither is typed in:
+/// holding [`NpkgV3Admitted`] is the admission, and `staged_code` must equal this host's exec
+/// image of that package ([`NpkgV3StructuralView::native_exec_image`]) byte for byte. Gate 17
+/// keeps every direct caller of the boolean form on a reviewed ledger.
+///
+/// ```compile_fail,E0308
+/// # use noble_pcc_elf_core::wx_hotswap_core::wx_begin_stage;
+/// # use noble_verify_core::npkg_v3_core::{wx_seal_rx_for_admitted, NpkgV3CodeBound};
+/// # fn f(code_bound: &NpkgV3CodeBound<'_>, code: &[u8]) {
+/// let staged = wx_begin_stage(0x1000, 1, code.len() as u64, 1).unwrap();
+/// // Code-bound but not authenticated: E0308 (mismatched types).
+/// let _ = wx_seal_rx_for_admitted(staged, code_bound, code);
+/// # }
+/// ```
+pub fn wx_seal_rx_for_admitted(
+    staged: WxPageSlot,
+    admitted: &NpkgV3Admitted<'_>,
+    staged_code: &[u8],
+) -> Result<WxPageSlot, WxHotswapError> {
+    let image_matches = admitted
+        .view()
+        .structure()
+        .native_exec_image()
+        .is_ok_and(|image| image.as_ref() == staged_code);
+    wx_seal_rx_after_verify(staged, true, image_matches)
+}
+
 /// Explicit structural + CIC replay inspection helper WITHOUT consumer statement binding.
 /// Always mints an explicitly UNADMITTED view (`statement_bound() == false`,
 /// `admitted() == false`, `spec_verified() == false`) — suitable only for diagnostics/tests.
@@ -3419,6 +3577,20 @@ mod tests {
             symbols: &[sym.clone()],
         })
         .expect("valid riscv64 .npkg v3");
+
+        // Audit F5: a single-architecture package maps unchanged (no copy) on its own
+        // architecture and not at all on another one.
+        let structure = verify_npkg_v3_structural_bytes(&rv64_npkg).expect("structural rv64");
+        let image = structure
+            .exec_image_for_arch(NpkgExecArch::Riscv64)
+            .expect("riscv64 image");
+        assert!(matches!(image, Cow::Borrowed(_)));
+        assert_eq!(&*image, &rv64_exec[..]);
+        let err = structure
+            .exec_image_for_arch(NpkgExecArch::X86_64)
+            .expect_err("no x86-64 code in a riscv64 package");
+        assert_eq!(err.kind, NpkgV3ErrorKind::ExecArchAbsent);
+        assert_eq!(err.code, E_NPKG_V3_EXEC_ARCH_ABSENT);
 
         let replay_policy = NpkgV3ReplayPolicy {
             base_checkpoint: &checkpoint,

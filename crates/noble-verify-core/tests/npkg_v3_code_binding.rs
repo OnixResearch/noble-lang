@@ -32,9 +32,9 @@ use noble_verify_core::npkg_core::{
 };
 use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
-    verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    NpkgV3AdmissionPolicy, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
-    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
+    verify_npkg_v3_structural_bytes, NpkgExecArch, NpkgV3Auth, NpkgV3BuildInputs,
+    NpkgV3BuildSymbol, NpkgV3AdmissionPolicy, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
+    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_UNBOUND_STATEMENT,
     E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
     E_NPKG_V3_UNAUTHENTICATED,
 };
@@ -623,6 +623,31 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     let mut want = vec![x86_pin, a64_pin];
     want.sort_unstable();
     assert_eq!(seen, want);
+
+    // 1b. Audit F5: a host maps only its own architecture's code. The x86-64 image keeps the
+    //     x86 symbol at its offset and turns the AArch64 slice into `int3`; the AArch64 image
+    //     keeps the AArch64 symbol and zero-fills (`udf #0`) the x86 bytes. No RISC-V code here.
+    let structure = view.structure();
+    let exec_text = structure.exec_text_slice();
+    let x86_image = structure
+        .exec_image_for_arch(NpkgExecArch::X86_64)
+        .expect("x86-64 image");
+    assert_eq!(x86_image.len(), exec_text.len());
+    assert_eq!(&x86_image[..X86_CODE.len()], &X86_CODE[..]);
+    assert!(x86_image[X86_CODE.len()..].iter().all(|&b| b == 0xCC));
+    let a64_image = structure
+        .exec_image_for_arch(NpkgExecArch::Aarch64)
+        .expect("aarch64 image");
+    assert_eq!(a64_image.len(), exec_text.len());
+    assert_eq!(&a64_image[A64_OFFSET..], &A64_CODE[..]);
+    assert!(a64_image[..A64_OFFSET].iter().all(|&b| b == 0x00));
+    let err = structure
+        .exec_image_for_arch(NpkgExecArch::Riscv64)
+        .expect_err("no riscv64 code in this package");
+    assert_eq!(err.code, E_NPKG_V3_EXEC_ARCH_ABSENT);
+    if NpkgExecArch::native() == Some(NpkgExecArch::X86_64) {
+        assert_eq!(structure.native_exec_image().expect("native image"), x86_image);
+    }
 
     // 2. M1/M2: keep the valid proof, change one code byte, re-sign with the real key.
     //    Must fail on EACH ISA of the fat package.

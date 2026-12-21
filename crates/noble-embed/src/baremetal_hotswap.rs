@@ -11,8 +11,14 @@
 //!   ZERO `#[allow(...)]`, ZERO `..` struct wildcards, ZERO `Deserialize` on proof/slot witnesses.
 //! - Anti-TOCTOU staging: bytes are copied into a private 4 KiB-aligned `RwNx` page buffer first,
 //!   then re-hashed directly from that staged buffer before calling `wx_seal_rx_after_verify`.
-//! - Hardware TLB / instruction-cache synchronization (`wx_mark_tlb_flushed`) is strictly required
-//!   after sealing `RxClean` and before execution or atomic hot-swap commit (`wx_commit_hotswap`).
+//! - Hardware TLB / instruction-cache synchronization is strictly required after sealing
+//!   `RxClean` and before execution or atomic hot-swap commit (`wx_commit_hotswap`):
+//!   [`BareMetalWxDispatcher::mark_tlb_flushed`] takes the [`IcacheFlushWitness`] of an
+//!   exec-memory port seal of exactly the staged bytes (audit F4).
+//! - In default builds a [`VerifiedBareMetalCodeImage`] is minted only from [`NpkgV3Admitted`],
+//!   and holds only the host architecture's code (audits F1 and F5). The raw-bytes path
+//!   `verify_unadmitted_raw_code_image` exists only in tests and behind the
+//!   `unadmitted-raw-images` feature, which Gate 17 keeps out of every dependency edge.
 //! - Old active slots are atomically transitioned to `PagePermState::Revoked` (`P=0` guard page)
 //!   on commit and can NEVER be executed again.
 
@@ -20,14 +26,14 @@ use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
-    wx_seal_rx_after_verify, PagePermState, WxHotswapError, WxPageSlot, WX_MAX_PAGES,
-    WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, PagePermState,
+    WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::evidence::{AdmissionCapability, AdmissionSlotBinding};
 #[cfg(test)]
 use noble_verify_core::npkg_core::{verify_npkg_container_bytes, NpkgCoreAuth};
 use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
+use noble_verify_core::ports::{wx_mark_tlb_flushed_with_witness, IcacheFlushWitness};
 use noble_verify_core::pqc_lms::ct_root_eq;
 
 /// Maximum number of revoked guard-page descriptors retained in [`BareMetalWxDispatcher`].
@@ -128,16 +134,21 @@ impl core::error::Error for BareMetalHotswapError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VerifiedImageSourceKind {
     NpkgContainer,
+    /// Raw bytes matched only against a capability's artifact digest: no proof replay and no
+    /// code binding (audit F1). Exists only in tests and under `unadmitted-raw-images`.
+    #[cfg(any(test, feature = "unadmitted-raw-images"))]
     RawCodeArtifact,
 }
 
-/// Sealed, authenticated bare-metal executable code image minted SOLELY by
-/// [`BareMetalAdmissionLoader::load_admitted_npkg_v3`] or
-/// [`BareMetalAdmissionLoader::verify_raw_code_image`] (private fields, ZERO `Deserialize`,
-/// ZERO `Default`).
+/// Sealed, authenticated bare-metal executable code image (private fields, ZERO `Deserialize`,
+/// ZERO `Default`). In default builds it is minted SOLELY by
+/// [`BareMetalAdmissionLoader::load_admitted_npkg_v3`], which requires [`NpkgV3Admitted`]
+/// (audit F1). Tests and the `unadmitted-raw-images` feature add
+/// `BareMetalAdmissionLoader::verify_unadmitted_raw_code_image`, which replays no proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedBareMetalCodeImage {
     code_bytes: Vec<u8>,
+    code_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
     artifact_blake3: [u8; 32],
     spec_id: [u8; 32],
@@ -147,10 +158,19 @@ pub struct VerifiedBareMetalCodeImage {
 }
 
 impl VerifiedBareMetalCodeImage {
+    /// The bytes this image stages executable: the host architecture's exec image of the
+    /// package (audit F5).
     pub fn code_bytes(&self) -> &[u8] {
         &self.code_bytes
     }
 
+    /// BLAKE3 of [`Self::code_bytes`], the digest staging and sealing re-check.
+    pub const fn code_blake3(&self) -> &[u8; 32] {
+        &self.code_blake3
+    }
+
+    /// BLAKE3 of the package's whole `exec_text` section, as admission verified it. Equal to
+    /// [`Self::code_blake3`] unless the package also carries other architectures' code.
     pub const fn exec_text_blake3(&self) -> &[u8; 32] {
         &self.exec_text_blake3
     }
@@ -172,8 +192,22 @@ impl VerifiedBareMetalCodeImage {
     }
 }
 
-/// Pure `#![no_std]` zero-POSIX bare-metal loader authenticating `.npkg` containers or raw
-/// certified code bytes against a sealed [`AdmissionCapability`].
+/// Pure `#![no_std]` zero-POSIX bare-metal loader binding an admitted `.npkg` v3 package to a
+/// sealed [`AdmissionCapability`].
+///
+/// Default builds have no raw-bytes path (audit F1):
+#[cfg_attr(
+    not(feature = "unadmitted-raw-images"),
+    doc = r#"
+```compile_fail,E0599
+use noble_embed::baremetal_hotswap::BareMetalAdmissionLoader;
+use noble_verify_core::evidence::AdmissionCapability;
+fn raw(cap: &AdmissionCapability) {
+    let _ = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(cap, &[0xc3]);
+}
+```
+"#
+)]
 pub struct BareMetalAdmissionLoader;
 
 impl BareMetalAdmissionLoader {
@@ -205,10 +239,15 @@ impl BareMetalAdmissionLoader {
         Ok(pages)
     }
 
-    /// Verifies raw executable code bytes directly against a sealed [`AdmissionCapability`]
-    /// by checking `blake3(code_bytes) == capability.identities().artifact_blake3` (constant-time)
-    /// and binding the resulting [`VerifiedBareMetalCodeImage`] to that capability.
-    pub fn verify_raw_code_image(
+    /// UNADMITTED raw-bytes path: checks only `blake3(code_bytes) ==
+    /// capability.identities().artifact_blake3` (constant-time) and binds the resulting
+    /// [`VerifiedBareMetalCodeImage`] to that capability. No proof is replayed and no code
+    /// binding is checked, and an [`AdmissionCapability`] is minted from claims, so this
+    /// admits nothing (audit F1). It is compiled only for tests and under the
+    /// `unadmitted-raw-images` feature (the zero-trust demo); Gate 17 rejects any manifest
+    /// that enables that feature through a dependency.
+    #[cfg(any(test, feature = "unadmitted-raw-images"))]
+    pub fn verify_unadmitted_raw_code_image(
         capability: &AdmissionCapability,
         code_bytes: &[u8],
     ) -> Result<VerifiedBareMetalCodeImage, BareMetalHotswapError> {
@@ -254,6 +293,7 @@ impl BareMetalAdmissionLoader {
 
         Ok(VerifiedBareMetalCodeImage {
             code_bytes: code_bytes.to_vec(),
+            code_blake3: actual_code_b3,
             exec_text_blake3: actual_code_b3,
             artifact_blake3: actual_code_b3,
             spec_id,
@@ -269,6 +309,10 @@ impl BareMetalAdmissionLoader {
     /// Replaces legacy unreplayed v1/v2 container loading in production paths so bare-metal
     /// code staging requires compile-time proof of full `NoStdLeanKernel` CIC replay, consumer
     /// statement binding, code binding, and publisher authentication.
+    ///
+    /// The image holds only the host architecture's code: other architectures' bytes of a fat
+    /// `exec_text` become trap filler, and a package with no code for the host is refused
+    /// (`E_NPKG_V3_EXEC_ARCH_ABSENT`, audit F5).
     ///
     /// ```compile_fail,E0308
     /// use noble_embed::baremetal_hotswap::BareMetalAdmissionLoader;
@@ -335,8 +379,17 @@ impl BareMetalAdmissionLoader {
             ));
         }
 
+        let native_image = structure.native_exec_image().map_err(|e| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::NpkgVerificationFailed,
+                format!("{}: {}", e.code, e.message),
+            )
+        })?;
+        let code_b3 = *blake3::hash(&native_image).as_bytes();
+
         Ok(VerifiedBareMetalCodeImage {
-            code_bytes: exec_slice.to_vec(),
+            code_bytes: native_image.into_owned(),
+            code_blake3: code_b3,
             exec_text_blake3: actual_exec_b3,
             artifact_blake3: *structure.artifact_blake3(),
             spec_id: *structure.spec_id(),
@@ -347,8 +400,8 @@ impl BareMetalAdmissionLoader {
     }
 
     /// Legacy v1/v2 unreplayed `.npkg` loader retained ONLY under `#[cfg(test)]` for
-    /// container-level negative tests (production callers MUST use [`Self::load_admitted_npkg_v3`]
-    /// or [`Self::verify_raw_code_image`]).
+    /// container-level negative tests (production callers MUST use
+    /// [`Self::load_admitted_npkg_v3`]).
     #[cfg(test)]
     pub fn load_verified_npkg(
         npkg_bytes: &[u8],
@@ -439,6 +492,7 @@ impl BareMetalAdmissionLoader {
 
         Ok(VerifiedBareMetalCodeImage {
             code_bytes: exec_slice.to_vec(),
+            code_blake3: actual_exec_b3,
             exec_text_blake3: actual_exec_b3,
             artifact_blake3: *view.artifact_blake3(),
             spec_id: *view.spec_id(),
@@ -627,7 +681,8 @@ impl BareMetalWxDispatcher {
     ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
         let VerifiedBareMetalCodeImage {
             code_bytes,
-            exec_text_blake3,
+            code_blake3,
+            exec_text_blake3: _,
             artifact_blake3,
             spec_id: _,
             capability_blake3,
@@ -654,11 +709,11 @@ impl BareMetalWxDispatcher {
 
         let observed_b3 = *blake3::hash(code_bytes).as_bytes();
         let digest_ok = match source_kind {
+            #[cfg(any(test, feature = "unadmitted-raw-images"))]
             VerifiedImageSourceKind::RawCodeArtifact => {
-                ct_root_eq(&observed_b3, exec_text_blake3)
-                    && ct_root_eq(&observed_b3, artifact_blake3)
+                ct_root_eq(&observed_b3, code_blake3) && ct_root_eq(&observed_b3, artifact_blake3)
             }
-            VerifiedImageSourceKind::NpkgContainer => ct_root_eq(&observed_b3, exec_text_blake3),
+            VerifiedImageSourceKind::NpkgContainer => ct_root_eq(&observed_b3, code_blake3),
         };
         if !digest_ok {
             return Err(BareMetalHotswapError::from_wx_core(
@@ -698,7 +753,7 @@ impl BareMetalWxDispatcher {
             descriptor,
             page_backing,
             code_len_usize: code_bytes.len(),
-            expected_code_blake3: *exec_text_blake3,
+            expected_code_blake3: *code_blake3,
             expected_artifact_blake3: *artifact_blake3,
             expected_capability_blake3: *capability_blake3,
             slot_binding_blake3: *slot_binding_blake3,
@@ -754,6 +809,7 @@ impl BareMetalWxDispatcher {
         let staged_code = &page_backing[..code_len_usize];
         let observed_hash = *blake3::hash(staged_code).as_bytes();
         let bytes_hash_matched = match source_kind {
+            #[cfg(any(test, feature = "unadmitted-raw-images"))]
             VerifiedImageSourceKind::RawCodeArtifact => {
                 ct_root_eq(&observed_hash, &expected_code_blake3)
                     && ct_root_eq(&observed_hash, &expected_artifact_blake3)
@@ -780,11 +836,23 @@ impl BareMetalWxDispatcher {
         })
     }
 
-    /// Records hardware TLB / icache synchronization (`invlpg`/CR3/`ISB`/`FENCE.I`) via
-    /// [`wx_mark_tlb_flushed`].
+    /// Records hardware TLB / I-cache synchronization (`invlpg`/CR3/`ISB`/`FENCE.I`) for a
+    /// sealed slot. `flush` must be the [`IcacheFlushWitness`] of an exec-memory port seal of
+    /// exactly this slot's bytes (same length and BLAKE3), checked by
+    /// [`wx_mark_tlb_flushed_with_witness`]; the unwitnessed transition is no longer reachable
+    /// from here (audit F4).
+    ///
+    /// ```compile_fail,E0061
+    /// use noble_embed::baremetal_hotswap::{BareMetalWxDispatcher, ManagedWxSlot};
+    /// fn unwitnessed(d: &BareMetalWxDispatcher, sealed: ManagedWxSlot) {
+    ///     // No I-cache witness: E0061 (wrong number of arguments).
+    ///     let _ = d.mark_tlb_flushed(sealed);
+    /// }
+    /// ```
     pub fn mark_tlb_flushed(
         &self,
         sealed: ManagedWxSlot,
+        flush: &IcacheFlushWitness,
     ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
         let ManagedWxSlot {
             descriptor,
@@ -797,8 +865,10 @@ impl BareMetalWxDispatcher {
             source_kind,
         } = sealed;
 
-        let flushed_descriptor = wx_mark_tlb_flushed(descriptor)
-            .map_err(|e| BareMetalHotswapError::from_wx_core(e, "wx_mark_tlb_flushed failed"))?;
+        let flushed_descriptor =
+            wx_mark_tlb_flushed_with_witness(descriptor, flush, &expected_code_blake3).map_err(
+                |e| BareMetalHotswapError::from_wx_core(e, "wx_mark_tlb_flushed_with_witness failed"),
+            )?;
 
         Ok(ManagedWxSlot {
             descriptor: flushed_descriptor,
@@ -934,10 +1004,40 @@ mod tests {
         NPKG_FLAG_ELF_DYN, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
         NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
     };
+    use noble_pcc_elf_core::wx_hotswap_core::wx_mark_tlb_flushed;
+    use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion, SimulatedWxMemoryPort};
     use noble_verify_core::resource_bound::{
         AccountingRule, BoundExpr, InputDomain, InputParamRange, ProvenBound, ResourceEvidence,
         ResourceUnit,
     };
+
+    /// Seals `bytes` RX in a simulated exec-memory port; the region's I-cache witness is what
+    /// [`BareMetalWxDispatcher::mark_tlb_flushed`] requires (audit F4).
+    fn simulated_seal(bytes: &[u8]) -> SealedExecRegion {
+        let mut port = SimulatedWxMemoryPort::new(MAX_BAREMETAL_CODE_BYTES);
+        let region = port.alloc_rw_pages(bytes.len()).expect("simulated alloc");
+        port.write_code(region, 0, bytes).expect("simulated write");
+        port.seal_rx_and_flush(region).expect("simulated seal")
+    }
+
+    trait SimulatedFlush {
+        fn mark_tlb_flushed_simulated(
+            &self,
+            sealed: ManagedWxSlot,
+        ) -> Result<ManagedWxSlot, BareMetalHotswapError>;
+    }
+
+    impl SimulatedFlush for BareMetalWxDispatcher {
+        /// Seals the slot's staged bytes through a simulated port, then records the flush with
+        /// that seal's witness.
+        fn mark_tlb_flushed_simulated(
+            &self,
+            sealed: ManagedWxSlot,
+        ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
+            let region = simulated_seal(sealed.code_bytes());
+            self.mark_tlb_flushed(sealed, region.icache_flush_witness())
+        }
+    }
 
     fn align_up(v: usize, align: usize) -> usize {
         (v + align - 1) / align * align
@@ -1166,7 +1266,7 @@ mod tests {
         assert!(!sealed_v1.descriptor().tlb_flushed());
 
         let flushed_v1 = dispatcher
-            .mark_tlb_flushed(sealed_v1)
+            .mark_tlb_flushed_simulated(sealed_v1)
             .expect("flush TLB v1");
         assert!(flushed_v1.descriptor().tlb_flushed());
 
@@ -1186,7 +1286,7 @@ mod tests {
             .seal_rx_after_verify(staged_v2, Some(&cap_v2))
             .expect("seal v2 RxClean");
         let flushed_v2 = dispatcher
-            .mark_tlb_flushed(sealed_v2)
+            .mark_tlb_flushed_simulated(sealed_v2)
             .expect("flush TLB v2");
 
         let receipt = dispatcher
@@ -1198,7 +1298,7 @@ mod tests {
         assert_eq!(receipt.revoked_old().generation(), 1);
         assert_eq!(receipt.revoked_old().base_vaddr(), 0x10_0000);
         assert_eq!(receipt.revoked_old().perm(), PagePermState::Revoked);
-        assert_eq!(receipt.new_code_blake3(), img_v2.exec_text_blake3());
+        assert_eq!(receipt.new_code_blake3(), img_v2.code_blake3());
         assert_eq!(receipt.new_artifact_blake3(), img_v2.artifact_blake3());
         assert_eq!(
             receipt.new_slot_binding_blake3(),
@@ -1296,7 +1396,7 @@ mod tests {
         );
         assert_eq!(err_exec.code, "E_BM_WX_TLB_NOT_FLUSHED");
 
-        let flushed_v1 = dispatcher.mark_tlb_flushed(sealed_v1).expect("flush v1");
+        let flushed_v1 = dispatcher.mark_tlb_flushed_simulated(sealed_v1).expect("flush v1");
         dispatcher
             .install_initial_active(flushed_v1)
             .expect("install v1");
@@ -1331,7 +1431,7 @@ mod tests {
 
         let mut dispatcher = BareMetalWxDispatcher::new();
         let ready_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1349,7 +1449,7 @@ mod tests {
 
         // Stage v2 at 0x40_1000 which aliases the second page of v1 [0x40_0000, 0x40_2000)!
         let ready_v2_overlap = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1379,7 +1479,7 @@ mod tests {
 
         let mut dispatcher = BareMetalWxDispatcher::new();
         let ready_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1396,7 +1496,7 @@ mod tests {
 
         for bad_gen in [0u64, 4u64, 5u64, 7u64] {
             let ready_bad = dispatcher
-                .mark_tlb_flushed(
+                .mark_tlb_flushed_simulated(
                     dispatcher
                         .seal_rx_after_verify(
                             dispatcher
@@ -1426,7 +1526,7 @@ mod tests {
 
         let mut dispatcher = BareMetalWxDispatcher::new();
         let ready_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1442,7 +1542,7 @@ mod tests {
             .expect("install v1");
 
         let ready_v2 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1482,17 +1582,17 @@ mod tests {
     }
 
     #[test]
-    fn positive_verify_raw_code_image_stage_seal_and_hotswap() {
+    fn positive_verify_unadmitted_raw_code_image_stage_seal_and_hotswap() {
         let spec_id = *blake3::hash(b"noble-bm-wx-raw-pos").as_bytes();
         let raw_v1 = [0x48u8, 0x31, 0xc0, 0xc3];
         let raw_v2 = [0xb8u8, 0x07, 0x00, 0x00, 0x00, 0xc3];
         let cap_v1 = mint_admitted_capability("raw_v1", spec_id, *blake3::hash(&raw_v1).as_bytes());
         let cap_v2 = mint_admitted_capability("raw_v2", spec_id, *blake3::hash(&raw_v2).as_bytes());
 
-        let img_v1 = BareMetalAdmissionLoader::verify_raw_code_image(&cap_v1, &raw_v1)
-            .expect("verify_raw_code_image v1");
-        let img_v2 = BareMetalAdmissionLoader::verify_raw_code_image(&cap_v2, &raw_v2)
-            .expect("verify_raw_code_image v2");
+        let img_v1 = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(&cap_v1, &raw_v1)
+            .expect("verify_unadmitted_raw_code_image v1");
+        let img_v2 = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(&cap_v2, &raw_v2)
+            .expect("verify_unadmitted_raw_code_image v2");
 
         let mut dispatcher = BareMetalWxDispatcher::new();
         let staged_v1 = dispatcher
@@ -1501,7 +1601,7 @@ mod tests {
         assert_eq!(staged_v1.expected_artifact_blake3(), img_v1.artifact_blake3());
         assert_eq!(staged_v1.expected_code_blake3(), img_v1.artifact_blake3());
         let ready_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(staged_v1, Some(&cap_v1))
                     .expect("seal raw v1"),
@@ -1512,7 +1612,7 @@ mod tests {
             .expect("install raw v1");
 
         let ready_v2 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1525,7 +1625,7 @@ mod tests {
             .expect("flush raw v2");
         let receipt = dispatcher.commit_hotswap(ready_v2).expect("hotswap raw v2");
         assert_eq!(receipt.new_artifact_blake3(), img_v2.artifact_blake3());
-        assert_eq!(receipt.new_code_blake3(), img_v2.exec_text_blake3());
+        assert_eq!(receipt.new_code_blake3(), img_v2.code_blake3());
     }
 
     #[test]
@@ -1533,7 +1633,7 @@ mod tests {
         // Reproduces gate-zposix P1 PoC: attempt to admit raw unverified bytes `[0xCC; 4]`
         // under an unrelated valid AdmissionCapability.
         // Because `stage_code_pages` requires `&VerifiedBareMetalCodeImage` (private constructor)
-        // and `verify_raw_code_image` checks `blake3(code_bytes) == cap.identities().artifact_blake3`,
+        // and `verify_unadmitted_raw_code_image` checks `blake3(code_bytes) == cap.identities().artifact_blake3`,
         // raw unverified bytes can NEVER be staged or sealed under an unrelated capability.
         let spec_id = *blake3::hash(b"noble-bm-wx-p1-poc").as_bytes();
         let legit_bytes = [0x48u8, 0x31, 0xc0, 0xc3];
@@ -1544,7 +1644,7 @@ mod tests {
         );
         let hostile_bytes = [0xCCu8; 4];
 
-        let err = BareMetalAdmissionLoader::verify_raw_code_image(&unrelated_cap, &hostile_bytes)
+        let err = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(&unrelated_cap, &hostile_bytes)
             .expect_err("hostile raw bytes must fail closed against unrelated capability");
         assert_eq!(err.kind, BareMetalHotswapErrorKind::ArtifactDigestMismatch);
         assert_eq!(err.code, "E_BM_WX_ARTIFACT_DIGEST_MISMATCH");
@@ -1552,8 +1652,8 @@ mod tests {
         // Even if a legitimate VerifiedBareMetalCodeImage is minted for `legit_bytes`,
         // tampering its staged page bytes OR passing a different AdmissionCapability
         // unconditionally fails closed in `seal_rx_after_verify` (zero `None => true` bypass).
-        let legit_img = BareMetalAdmissionLoader::verify_raw_code_image(&unrelated_cap, &legit_bytes)
-            .expect("verify_raw_code_image legit");
+        let legit_img = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(&unrelated_cap, &legit_bytes)
+            .expect("verify_unadmitted_raw_code_image legit");
         let dispatcher = BareMetalWxDispatcher::new();
 
         let other_cap = mint_admitted_capability(
@@ -1601,7 +1701,7 @@ mod tests {
 
         let mut dispatcher = BareMetalWxDispatcher::new();
         let ready_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1620,7 +1720,7 @@ mod tests {
         // Pre-stage a gen 3 slot overlapping v1's second page [0x70_1000, 0x70_2000) BEFORE
         // v1 is revoked, so we also exercise `commit_hotswap`'s revoked_history guard directly!
         let pre_staged_v3_reusing_v1 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1634,7 +1734,7 @@ mod tests {
 
         // Commit v2 at [0x70_2000, 0x70_3000) -> v1 [0x70_0000, 0x70_2000) becomes Revoked!
         let ready_v2 = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1672,7 +1772,7 @@ mod tests {
 
         // 4) Staging & committing gen 3 at fresh disjoint range 0x70_3000 succeeds cleanly!
         let ready_v3_fresh = dispatcher
-            .mark_tlb_flushed(
+            .mark_tlb_flushed_simulated(
                 dispatcher
                     .seal_rx_after_verify(
                         dispatcher
@@ -1800,5 +1900,108 @@ mod tests {
         let err_spec = BareMetalAdmissionLoader::load_admitted_npkg_v3(&admitted, &bad_spec_cap)
             .expect_err("spec_id mismatch must fail closed");
         assert_eq!(err_spec.kind, BareMetalHotswapErrorKind::SpecIdMismatch);
+    }
+
+    #[test]
+    fn f4_mark_tlb_flushed_requires_the_seal_witness_of_the_staged_bytes() {
+        let spec_id = *blake3::hash(b"noble-bm-wx-f4").as_bytes();
+        let code = [0x48u8, 0x31, 0xc0, 0xc3];
+        let (img, cap) = load_fixture_image(spec_id, &code, b"payload-f4", "k_f4");
+        let dispatcher = BareMetalWxDispatcher::new();
+        let sealed = dispatcher
+            .seal_rx_after_verify(
+                dispatcher
+                    .stage_verified_image(&img, 0x90_0000, 1)
+                    .expect("stage"),
+                Some(&cap),
+            )
+            .expect("seal");
+
+        // A seal of other bytes of the same length is not a flush of these bytes.
+        let other = simulated_seal(&[0x90u8, 0x90, 0x90, 0xc3]);
+        let err = dispatcher
+            .mark_tlb_flushed(sealed.clone(), other.icache_flush_witness())
+            .expect_err("witness for other bytes must be refused");
+        assert_eq!(
+            err.kind,
+            BareMetalHotswapErrorKind::WxCore(WxHotswapError::BytesHashMismatch)
+        );
+        // Nor is a seal of a prefix.
+        let prefix = simulated_seal(&code[..2]);
+        let err = dispatcher
+            .mark_tlb_flushed(sealed.clone(), prefix.icache_flush_witness())
+            .expect_err("witness for a prefix must be refused");
+        assert_eq!(
+            err.kind,
+            BareMetalHotswapErrorKind::WxCore(WxHotswapError::BytesHashMismatch)
+        );
+
+        let own = simulated_seal(sealed.code_bytes());
+        let flushed = dispatcher
+            .mark_tlb_flushed(sealed, own.icache_flush_witness())
+            .expect("witness of the staged bytes");
+        assert!(flushed.descriptor().tlb_flushed());
+    }
+
+    #[test]
+    fn f5_fat_package_loads_only_the_host_architecture_code() {
+        use noble_code_bind_fixture::{CodeBindFixture, X86_ZERO_RET_FORMS};
+        use noble_verify_core::npkg_v3_core::{
+            verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgExecArch,
+            NpkgV3AdmissionPolicy, NpkgV3Auth,
+        };
+
+        let fix = CodeBindFixture::get();
+        let x86 = X86_ZERO_RET_FORMS[0];
+        let fat = fix.fat_npkg_v3(x86, "k_bm_fat");
+        let structural = verify_npkg_v3_structural_bytes(&fat.bytes).expect("structural fat v3");
+        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(*structural.spec_id()),
+            expected_exec_text_blake3: Some(*structural.exec_text_blake3()),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        };
+        let policy = NpkgV3AdmissionPolicy {
+            base_checkpoint: &fix.checkpoint,
+            limits: fix.limits,
+            expected_statements: &fat.statements,
+            symbol_bindings: &fat.bindings,
+            expected_symbol_spec_ids: None,
+        };
+        let admitted =
+            verify_npkg_v3_and_admit(&fat.bytes, &auth, &policy).expect("admit fat code-bound v3");
+        let cap = mint_admitted_capability(
+            "k_bm_fat",
+            *structural.spec_id(),
+            *structural.artifact_blake3(),
+        );
+
+        let img = BareMetalAdmissionLoader::load_admitted_npkg_v3(&admitted, &cap)
+            .expect("load fat package");
+        let native = structural.native_exec_image().expect("native image");
+        assert_eq!(img.code_bytes(), &native[..]);
+        assert_eq!(img.code_blake3(), blake3::hash(img.code_bytes()).as_bytes());
+        assert_eq!(img.exec_text_blake3(), structural.exec_text_blake3());
+        assert_ne!(img.code_blake3(), img.exec_text_blake3());
+        if NpkgExecArch::native() == Some(NpkgExecArch::X86_64) {
+            assert_eq!(&img.code_bytes()[..x86.len()], x86);
+            assert!(img.code_bytes()[x86.len()..].iter().all(|&b| b == 0xCC));
+        }
+
+        // The native image is what gets staged, sealed, flushed and installed.
+        let mut dispatcher = BareMetalWxDispatcher::new();
+        let ready = dispatcher
+            .mark_tlb_flushed_simulated(
+                dispatcher
+                    .seal_rx_after_verify(
+                        dispatcher
+                            .stage_verified_image(&img, 0xa0_0000, 1)
+                            .expect("stage fat"),
+                        Some(&cap),
+                    )
+                    .expect("seal fat"),
+            )
+            .expect("flush fat");
+        assert_eq!(ready.code_bytes(), &native[..]);
+        dispatcher.install_initial_active(ready).expect("install fat");
     }
 }

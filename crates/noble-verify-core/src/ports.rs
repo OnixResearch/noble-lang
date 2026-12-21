@@ -450,6 +450,10 @@ impl ExecRegionId {
     }
 
     /// Construct a region handle from an audited OS [`ExecMemoryPort`] implementation.
+    ///
+    /// Compiled only with the `audited-os-exec-port` feature (audit finding F4). Gate 17
+    /// (`xtask::admission_gate`) allows only `tools/noble-verify-abi` to enable it.
+    #[cfg(feature = "audited-os-exec-port")]
     pub const fn from_audited_os_port(raw: u64) -> Self {
         Self(raw)
     }
@@ -470,20 +474,27 @@ pub enum IcacheBarrierKind {
     OsClearCache,
 }
 
-/// Sealed instruction-cache / TLB coherency flush witness minted ONLY by
-/// [`ExecMemoryPort::seal_rx_and_flush`] after transitioning a region from `RwNx` to `RxClean`
-/// and completing its architecture-specific I-cache barrier.
+/// Instruction-cache / TLB coherency flush witness for a sealed region.
 ///
-/// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
+/// Private fields, no `Deserialize`, no `Default`. Two places mint one:
+/// - `SimulatedWxMemoryPort::seal_rx_and_flush`, with [`IcacheBarrierKind::Simulated`]; no
+///   hardware is involved;
+/// - `SealedExecRegion::from_audited_os_seal`, which exists only with the
+///   `audited-os-exec-port` feature. Gate 17 allows only `tools/noble-verify-abi`, whose OS port
+///   runs the real barrier, to enable that feature.
+///
+/// A struct literal does not compile:
 ///
 /// ```compile_fail,E0451
 /// use noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, IcacheFlushWitness};
-/// let _ = IcacheFlushWitness {
-///     region_id: ExecRegionId::from_audited_os_port(1),
-///     byte_len: 4,
-///     code_blake3: [0u8; 32],
-///     barrier_kind: IcacheBarrierKind::Simulated,
-/// };
+/// fn forge(region_id: ExecRegionId) -> IcacheFlushWitness {
+///     IcacheFlushWitness {
+///         region_id,
+///         byte_len: 4,
+///         code_blake3: [0u8; 32],
+///         barrier_kind: IcacheBarrierKind::X86_64SerializingBarrier,
+///     }
+/// }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IcacheFlushWitness {
@@ -533,11 +544,29 @@ impl fmt::Display for ExecMemoryError {
     }
 }
 
-/// Sealed witness minted ONLY by [`ExecMemoryPort::seal_rx_and_flush`] after transitioning a
-/// region from `RwNx` to `RxClean`, executing the I-cache coherency barrier, and hashing the
-/// immutable executable bytes.
+/// Witness of a region sealed from `RwNx` to `RxClean`, with its I-cache barrier and the BLAKE3
+/// of the immutable executable bytes.
 ///
-/// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
+/// Private fields, no `Deserialize`, no `Default`. Minted by [`SimulatedWxMemoryPort`] and, under
+/// the `audited-os-exec-port` feature only, by `SealedExecRegion::from_audited_os_seal`. Without
+/// the feature a caller cannot claim a hardware barrier (audit F4):
+#[cfg_attr(
+    not(feature = "audited-os-exec-port"),
+    doc = r#"
+```compile_fail,E0599
+use noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, SealedExecRegion};
+fn forge(region_id: ExecRegionId) {
+    let _ = SealedExecRegion::from_audited_os_seal(
+        region_id,
+        4,
+        4096,
+        [0u8; 32],
+        IcacheBarrierKind::X86_64SerializingBarrier,
+    );
+}
+```
+"#
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SealedExecRegion {
     region_id: ExecRegionId,
@@ -551,8 +580,12 @@ impl SealedExecRegion {
     /// Construct a [`SealedExecRegion`] from an audited OS [`ExecMemoryPort`] after real
     /// `mprotect(PROT_READ | PROT_EXEC)` and hardware I-cache coherency barrier completion.
     ///
-    /// Gate 17 (`xtask::admission_gate`) restricts calls to audited OS memory port adapters.
-    /// Rejects `IcacheBarrierKind::Simulated` and malformed region lengths fail-closed.
+    /// The caller asserts that the barrier ran; nothing here can check it. That is why this
+    /// constructor exists only with the `audited-os-exec-port` feature (audit finding F4), and
+    /// why Gate 17 (`xtask::admission_gate`) allows only `tools/noble-verify-abi` to enable the
+    /// feature and only its OS port to call this. Rejects `IcacheBarrierKind::Simulated` and
+    /// malformed region lengths fail-closed.
+    #[cfg(feature = "audited-os-exec-port")]
     pub fn from_audited_os_seal(
         region_id: ExecRegionId,
         byte_len: usize,
@@ -610,12 +643,13 @@ impl SealedExecRegion {
 }
 
 /// Transition an `RxClean` Verus [`WxPageSlot`](noble_pcc_elf_core::wx_hotswap_core::WxPageSlot)
-/// to TLB-flushed ONLY after presenting a sealed [`IcacheFlushWitness`] minted by
-/// [`ExecMemoryPort::seal_rx_and_flush`], verifying that the witness covers the exact slot byte
-/// length and expected code BLAKE3 digest.
+/// to TLB-flushed only after presenting the [`IcacheFlushWitness`] of a sealed region that covers
+/// the slot's exact byte length and expected code BLAKE3 digest.
 ///
-/// This enforces at compile time that RX sealing and hardware I-cache maintenance ALWAYS precede
-/// `wx_mark_tlb_flushed`.
+/// What is enforced where: the witness argument is required by this signature (the doctest
+/// below), and the witness can only come from a seal (see [`IcacheFlushWitness`]). The
+/// unwitnessed `noble_pcc_elf_core::wx_hotswap_core::wx_mark_tlb_flushed` stays public in the
+/// Verus core; Gate 17 keeps its direct callers on a reviewed ledger.
 ///
 /// ```compile_fail,E0308
 /// use noble_pcc_elf_core::wx_hotswap_core::{wx_begin_stage, wx_seal_rx_after_verify};

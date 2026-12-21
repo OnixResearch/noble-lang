@@ -1745,12 +1745,14 @@ class LoadedNpkgModule:
         self.close()
 
 
-def load_verified_npkg(
+def load_unadmitted_npkg(
     npkg_bytes: bytes,
     manifest_json: str,
     target_isa: Optional[str] = None,
 ) -> LoadedNpkgModule:
-    """Authenticate an `.npkg` against a v2 pinned manifest BEFORE mapping executable memory."""
+    """UNADMITTED: authenticates an `.npkg` against a v2 pinned manifest, then maps its code
+    read+execute. No proof is replayed or bound to these bytes, so the mapped code is not
+    admitted (audit F2; this was `load_verified_npkg`)."""
     authenticated = verify_npkg_with_pinned_manifest(
         npkg_bytes, manifest_json, target_isa=target_isa
     )
@@ -1880,7 +1882,9 @@ class VerifiedAbiNpkgNld1Summary:
     npkg_blake3: bytes
     base_closure_blake3: bytes
     delta_payload_blake3: bytes
-    trust_level: str = "spec_verified_nld1"
+    # The sidecar NLD1 theorem is checked against no consumer statement and bound to no code
+    # bytes, so this is never admission (audit F2).
+    trust_level: str = "replayed_unbound_unadmitted"
     lean_proof_replayed: bool = True
 
 
@@ -2093,7 +2097,7 @@ class VerifiedAbiBridge:
             ctypes.addressof(delta_pin_buf) if delta_pin_buf is not None else None,
             ctypes.byref(out),
         )
-        if rc != 0 or out.admitted != 1:
+        if rc != 0:
             code = self.status_code(rc)
             raise NpkgError(code, f"libnoble_verify_abi rejected .npkg+NLD1 (status={rc})")
         return VerifiedAbiNpkgNld1Summary(
@@ -2266,7 +2270,7 @@ def verify_npkg_nld1_via_verified_abi(
     )
 
 
-def load_verified_npkg_nld1(
+def load_unadmitted_npkg_nld1(
     npkg_bytes: bytes,
     manifest_json: str,
     base_ndjson: bytes,
@@ -2275,13 +2279,26 @@ def load_verified_npkg_nld1(
     *,
     target_isa: Optional[str] = None,
     lib_path: Optional[str] = None,
+    expected_spec_id: Optional[bytes] = None,
+    expected_exec_text_blake3: Optional[bytes] = None,
+    expected_base_closure_blake3: Optional[bytes] = None,
+    expected_delta_payload_blake3: Optional[bytes] = None,
 ) -> Tuple[LoadedNpkgModule, VerifiedAbiNpkgNld1Summary]:
-    """Verify `.npkg` + `NLD1` CIC proof via `libnoble_verify_abi` BEFORE any `mprotect(RX)`."""
+    """UNADMITTED: replays a sidecar `NLD1` proof via `libnoble_verify_abi` and checks the
+    pinned manifest BEFORE any `mprotect(RX)`, then maps the code. The proof is checked
+    against no consumer statement and bound to no code bytes, so the mapped code is not
+    admitted (audit F2; this was `load_verified_npkg_nld1`). The ABI pairs the delta with
+    the package only through the package's witness commitment or the caller's pins (a spec
+    id or exec-text BLAKE3 pin plus the delta payload pin)."""
     nld1_summary = verify_npkg_nld1_via_verified_abi(
         npkg_bytes,
         base_ndjson,
         nld1_bytes,
         target_root,
+        expected_spec_id=expected_spec_id,
+        expected_exec_text_blake3=expected_exec_text_blake3,
+        expected_base_closure_blake3=expected_base_closure_blake3,
+        expected_delta_payload_blake3=expected_delta_payload_blake3,
         lib_path=lib_path,
     )
     authenticated = verify_npkg_with_pinned_manifest(

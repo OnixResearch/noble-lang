@@ -3,7 +3,7 @@
 This example demonstrates calling Noble's authenticated-byte `.npkg` bundles directly from plain C99 with:
 
 - **Zero Nix, zero Rust, zero Lean** at consumer runtime
-- **Zero `dlopen`, zero `-ldl`, zero `ld-linux.so`** dynamic linker involvement (`noble_npkg_open()` BLAKE3-verifies the entire container before `mmap(PROT_READ | PROT_EXEC)`)
+- **Zero `dlopen`, zero `-ldl`, zero `ld-linux.so`** dynamic linker involvement (`noble_npkg_open_unadmitted()` BLAKE3-verifies the entire container before `mmap(PROT_READ | PROT_EXEC)`)
 - **Explicit fail-closed CPUID gating** (`noble_npkg_detect_host_isa_caps()`): checks required ISA capabilities before calling any AVX-512VL / AVX2 / BMI1 symbol so non-AVX-512 hosts never hit raw `SIGILL`.
 
 ## Shipped Authenticated-Byte `.npkg` Bundles Exercised by `demo.c`

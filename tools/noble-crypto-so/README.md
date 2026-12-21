@@ -70,7 +70,7 @@ lattice --config "$LDIR/config.ncl" --data-dir "$LDIR/data" run noble-crypto-so-
 
 ## Zero-Copy `.npkg` Execution & C / Rust FFI Integration
 
-- **Preferred (Zero-Copy `.npkg`, zero `dlopen` / zero `ld-linux.so`):** Include [`tools/noble-pack/include/noble_npkg.h`](../noble-pack/include/noble_npkg.h) alongside [`include/noble_crypto.h`](include/noble_crypto.h) and call `noble_npkg_open("libnoble_crypto.npkg", &pkg, &err)` + `noble_npkg_lookup(&pkg, "noble_chacha20_block")` + `noble_npkg_close(&pkg)`. Every byte of the container (header, 6 sections, and zero-padding gaps) is BLAKE3-verified BEFORE any `PROT_READ | PROT_EXEC` mapping is created.
+- **Preferred (Zero-Copy `.npkg`, zero `dlopen` / zero `ld-linux.so`):** Include [`tools/noble-pack/include/noble_npkg.h`](../noble-pack/include/noble_npkg.h) alongside [`include/noble_crypto.h`](include/noble_crypto.h) and call `noble_npkg_open_unadmitted("libnoble_crypto.npkg", &pkg, &err)` + `noble_npkg_lookup(&pkg, "noble_chacha20_block")` + `noble_npkg_close(&pkg)`. Every byte of the container (header, 6 sections, and zero-padding gaps) is BLAKE3-verified BEFORE any `PROT_READ | PROT_EXEC` mapping is created.
 - **Standalone `.so` Compatibility:** Include [`include/noble_crypto.h`](include/noble_crypto.h) and link or `dlopen("libnoble_crypto.so")` after verifying it statically with `noble-witness-check verify-package-so`. See `include/noble_crypto.h` for exact non-NULL, `restrict`/disjointness, alignment, operation-code, and Lean-proved stack-headroom preconditions.
 
 ## Iroh `abi_id` Distribution & Atomic Hot-Swap

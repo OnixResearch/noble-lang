@@ -100,7 +100,7 @@ extern "C" {
 #define NOBLE_NPKG_ISA_X86_64_AVX512DQ  (1u << 10)
 #define NOBLE_NPKG_ISA_RISCV64          (1u << 11)
 
-/* Open mode flags for POSIX adapter noble_npkg_open_ex() */
+/* Open mode flags for POSIX adapter noble_npkg_open_unadmitted_ex() */
 #define NOBLE_NPKG_OPEN_FULL            0u
 #define NOBLE_NPKG_OPEN_FAST_PIC        1u
 

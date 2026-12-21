@@ -169,10 +169,13 @@ pub fn verify_npkg_v3_embed_admitted<'a>(
     Ok((binding, admitted))
 }
 
-/// Stages an ADMITTED package's `exec_text` RW, then seals it RX
-/// (`mprotect(PROT_READ | PROT_EXEC)`) via `ExecMemoryPort`. It takes [`NpkgV3Admitted`], which
-/// only [`verify_npkg_v3_and_admit`] mints, so a statement-only, code-unbound or
-/// unauthenticated replay cannot reach this call:
+/// Stages an ADMITTED package's native-architecture exec image RW, then seals it RX
+/// (`mprotect(PROT_READ | PROT_EXEC)`) via `ExecMemoryPort`. Only the symbols compiled for the
+/// host architecture are copied; every other byte of a fat multi-ISA `exec_text` becomes a trap
+/// filler, so another ISA's code is never executable here (audit F5). A package with no symbol
+/// for the host architecture is refused (`E_NPKG_V3_EXEC_ARCH_ABSENT`). It takes
+/// [`NpkgV3Admitted`], which only [`verify_npkg_v3_and_admit`] mints, so a statement-only,
+/// code-unbound or unauthenticated replay cannot reach this call:
 ///
 /// ```compile_fail,E0308
 /// # use noble_embed::npkg_v3::seal_admitted_npkg_v3_rx;
@@ -187,11 +190,15 @@ pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
     mem: &mut M,
     admitted: &NpkgV3Admitted<'_>,
 ) -> Result<SealedExecRegion, EmbedError> {
-    let exec_bytes = admitted.view().structure().exec_text_slice();
+    let exec_bytes = admitted
+        .view()
+        .structure()
+        .native_exec_image()
+        .map_err(map_v3_embed_err)?;
     let region = mem
         .alloc_rw_pages(exec_bytes.len())
         .map_err(|e| EmbedError::new(e.code, e.message))?;
-    mem.write_code(region, 0, exec_bytes)
+    mem.write_code(region, 0, &exec_bytes)
         .map_err(|e| EmbedError::new(e.code, e.message))?;
     mem.seal_rx_and_flush(region)
         .map_err(|e| EmbedError::new(e.code, e.message))
@@ -199,7 +206,8 @@ pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
 
 /// Admits `.npkg` v3 ([`verify_npkg_v3_embed_admitted`]: UNCONDITIONAL embedded `NLD1` replay,
 /// consumer statement AND code binding for 100% of symbols, and an authenticated publisher or
-/// byte pin) FIRST, and ONLY THEN seals `exec_text` RX ([`seal_admitted_npkg_v3_rx`]), so
+/// byte pin) FIRST, and ONLY THEN seals the native-architecture exec image RX
+/// ([`seal_admitted_npkg_v3_rx`]), so
 /// `mprotect(RX)` is never invoked on unbound, code-unbound, unauthenticated, forged, tampered,
 /// compromised-key, dev-key or legacy unreplayed inputs (audit C1/C2/H1).
 pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
@@ -473,5 +481,61 @@ mod tests {
                 .expect_err("forged v3 must never seal RX");
         assert_eq!(forged_err.code, E_NPKG_V3_REPLAY_FAILED);
         assert_eq!(bad_port.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn f5_fat_package_seals_only_the_host_architecture_code() {
+        use noble_verify_core::npkg_v3_core::{NpkgExecArch, E_NPKG_V3_EXEC_ARCH_ABSENT};
+
+        let fx = CodeBindFixture::get();
+        let x86 = X86_ZERO_RET_FORMS[0];
+        let fat = fx.fat_npkg_v3(x86, "noble_embed_v3_fat");
+        let structural = verify_npkg_v3_structural_bytes(&fat.bytes).expect("structural");
+        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: Some(*structural.exec_text_blake3()),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        };
+        let policy = NpkgV3AdmissionPolicy {
+            base_checkpoint: &fx.checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: &fat.statements,
+            symbol_bindings: &fat.bindings,
+            limits: fx.limits,
+        };
+        let mut port = SimulatedWxMemoryPort::new(64 * 1024);
+        let (binding, sealed) = verify_npkg_v3_and_seal_rx(&mut port, &fat.bytes, &auth, &policy)
+            .expect("fat code-bound package seals");
+        assert!(binding.admitted());
+        assert_eq!(binding.replayed_symbol_count(), 2);
+
+        let exec_text = structural.exec_text_slice();
+        let mapped = port.read_sealed_bytes(sealed.region_id()).expect("sealed bytes");
+        assert_eq!(mapped.len(), exec_text.len());
+        assert_ne!(mapped, exec_text, "the other ISA's bytes must not be mapped");
+        let native = structural.native_exec_image().expect("native image");
+        assert_eq!(mapped, &native[..]);
+        assert_eq!(&sealed.code_blake3(), blake3::hash(&native).as_bytes());
+        match NpkgExecArch::native() {
+            Some(NpkgExecArch::X86_64) => {
+                assert_eq!(&mapped[..x86.len()], x86);
+                assert!(mapped[x86.len()..].iter().all(|&b| b == 0xCC));
+            }
+            Some(NpkgExecArch::Aarch64) => {
+                assert!(mapped[..fat.a64_offset].iter().all(|&b| b == 0x00));
+            }
+            Some(NpkgExecArch::Riscv64) | None => {}
+        }
+
+        // A package with no code for the host architecture never reaches RW allocation.
+        let foreign = if NpkgExecArch::native() == Some(NpkgExecArch::Riscv64) {
+            NpkgExecArch::X86_64
+        } else {
+            NpkgExecArch::Riscv64
+        };
+        let err = structural
+            .exec_image_for_arch(foreign)
+            .expect_err("no code for this architecture");
+        assert_eq!(err.code, E_NPKG_V3_EXEC_ARCH_ABSENT);
     }
 }

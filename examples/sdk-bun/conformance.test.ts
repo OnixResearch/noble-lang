@@ -14,8 +14,8 @@ import {
   blake3_256,
   discoverVerifiedAbiLib,
   HONEST_TRUST_LEVEL,
-  loadVerifiedNpkg,
-  loadVerifiedNpkgNld1,
+  loadUnadmittedNpkg,
+  loadUnadmittedNpkgNld1,
   NPKG_HEADER_HASH_COVERED,
   NpkgError,
   SCHEMA_PINNED_SPEC_MANIFEST_V2,
@@ -239,7 +239,7 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
         try {
           if (vec.post_auth_lookup_symbol !== null) {
             if (process.arch === "x64") {
-              const mod = loadVerifiedNpkg(npkgBytes, manifestJson, targetIsa);
+              const mod = loadUnadmittedNpkg(npkgBytes, manifestJson, targetIsa);
               try {
                 mod.getFunction(vec.post_auth_lookup_symbol, {
                   args: [FFIType.u32],
@@ -306,7 +306,7 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     }
   });
 
-  test("admits valid NLD1 proof and rejects 1-bit tampered NLD1 before mprotect(RX)", () => {
+  test("replays a pinned NLD1 proof unadmitted and rejects 1-bit tampered NLD1 before mprotect(RX)", () => {
     const libPath = discoverVerifiedAbiLib();
     if (!libPath || !existsSync(libPath)) {
       return;
@@ -333,17 +333,36 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
         "0101000201000302020001000000040400020204030001030201000004"
     );
 
-    const { mod, nld1 } = loadVerifiedNpkgNld1(
+    // The ABI pairs a sidecar NLD1 with a package only through the package's witness
+    // commitment or caller pins; without either it fails closed.
+    let caughtUnbound: unknown = null;
+    try {
+      loadUnadmittedNpkgNld1(npkgBytes, manifestJson, baseNdjson, nld1Wire, "DeltaIdThm", undefined, libPath);
+    } catch (err) {
+      caughtUnbound = err;
+    }
+    expect(caughtUnbound).toBeInstanceOf(NpkgError);
+    expect((caughtUnbound as NpkgError).code).toBe("E_NLD1_DELTA_PIN_MISMATCH");
+    const pins = {
+      expectedSpecId: npkgBytes.slice(16, 48),
+      expectedExecTextBlake3: npkgBytes.slice(352, 384),
+      expectedDeltaPayloadBlake3: nld1Wire.slice(64, 96),
+    };
+
+    const { mod, nld1 } = loadUnadmittedNpkgNld1(
       npkgBytes,
       manifestJson,
       baseNdjson,
       nld1Wire,
       "DeltaIdThm",
       undefined,
-      libPath
+      libPath,
+      pins
     );
     try {
-      expect(nld1.admitted).toBe(true);
+      // Replayed, but bound to no consumer statement or code bytes: not admission (audit F2).
+      expect(nld1.admitted).toBe(false);
+      expect(nld1.trustLevel).toBe("replayed_unbound_unadmitted");
       expect(nld1.leanProofReplayed).toBe(true);
       expect(nld1.deltaCheckedTheorems).toBe(1);
       if (process.arch === "x64") {
@@ -362,7 +381,7 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     badNld1[badNld1.length - 1] ^= 0x01;
     let caughtTamper: unknown = null;
     try {
-      loadVerifiedNpkgNld1(npkgBytes, manifestJson, baseNdjson, badNld1, "DeltaIdThm", undefined, libPath);
+      loadUnadmittedNpkgNld1(npkgBytes, manifestJson, baseNdjson, badNld1, "DeltaIdThm", undefined, libPath, pins);
     } catch (err) {
       caughtTamper = err;
     }

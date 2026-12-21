@@ -11,6 +11,11 @@ workspace = true
 [features]
 default = ["std"]
 std = ["dep:noble-pcc", "blake3/std", "serde/std", "serde_json/std"]
+# Compiles `BareMetalAdmissionLoader::verify_unadmitted_raw_code_image`, which stages raw bytes
+# matched only against an `AdmissionCapability` digest: no proof replay, no code binding (audit
+# F1). Only the zero-trust demo and its e2e test use it. Gate 17
+# (`cargo xtask check-admission-binding`) rejects any manifest that enables it on a dependency.
+unadmitted-raw-images = []
 
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }
@@ -30,7 +35,7 @@ required-features = ["std"]
 
 [[example]]
 name = "zerotrust_autoopt_hotswap"
-required-features = ["std"]
+required-features = ["std", "unadmitted-raw-images"]
 
 [[test]]
 name = "boundary_envelope_lms"
@@ -50,4 +55,4 @@ required-features = ["std"]
 
 [[test]]
 name = "zerotrust_autoopt_hotswap_e2e"
-required-features = ["std"]
+required-features = ["std", "unadmitted-raw-images"]

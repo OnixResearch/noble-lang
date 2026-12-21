@@ -685,6 +685,29 @@ fn evidence_transport_positive_and_all_fail_closed_controls() {
     bad_admitted["admitted"] = json!(true);
     assert!(assert_authenticated_unreplayed_verdict(&bad_admitted, &ExpectedVerdict::default()).is_err());
 
+    // `.npkg` verdicts carry span coverage as `uncovered_text_bytes`; with `verified: false`
+    // every exec_text byte must be reported unverified (audit F7).
+    let mut npkg_verdict = base_verdict.clone();
+    npkg_verdict["exec_text_len"] = json!(4096);
+    npkg_verdict["uncovered_text_bytes"] = json!(0);
+    npkg_verdict["unverified_text_bytes"] = json!(4096);
+    assert_authenticated_unreplayed_verdict(&npkg_verdict, &ExpectedVerdict::default())
+        .expect("npkg verdict ok");
+    let mut zero_unverified = npkg_verdict.clone();
+    zero_unverified["unverified_text_bytes"] = json!(0);
+    assert!(assert_authenticated_unreplayed_verdict(&zero_unverified, &ExpectedVerdict::default()).is_err());
+    // Bytes outside every symbol are checked padding: reported, not required to be 0.
+    let mut padded = npkg_verdict.clone();
+    padded["uncovered_text_bytes"] = json!(16);
+    assert_authenticated_unreplayed_verdict(&padded, &ExpectedVerdict::default())
+        .expect("padded npkg verdict ok");
+    let mut impossible = npkg_verdict.clone();
+    impossible["uncovered_text_bytes"] = json!(4097);
+    assert!(assert_authenticated_unreplayed_verdict(&impossible, &ExpectedVerdict::default()).is_err());
+    let mut no_len = npkg_verdict.clone();
+    no_len.as_object_mut().expect("object").remove("exec_text_len");
+    assert!(assert_authenticated_unreplayed_verdict(&no_len, &ExpectedVerdict::default()).is_err());
+
     let stmt_verdict = json!({
         "status": STATEMENT_CHECKED_UNADMITTED_STATUS,
         "authenticated": true,

@@ -697,7 +697,7 @@ static bool run_tamper_control(const uint8_t *raw, size_t len, size_t flip_off,
     uint64_t before = noble_npkg_exec_mmap_count();
     noble_npkg_t pkg;
     const char *err = NULL;
-    bool ok = noble_npkg_open_ex(path, open_flags, &pkg, &err);
+    bool ok = noble_npkg_open_unadmitted_ex(path, open_flags, &pkg, &err);
     uint64_t after = noble_npkg_exec_mmap_count();
     remove(path);
 
@@ -738,8 +738,8 @@ int main(int argc, char **argv) {
 
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(npkg_path, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open(%s) failed: %s\n", npkg_path, err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted(npkg_path, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_open_unadmitted(%s) failed: %s\n", npkg_path, err ? err : "(null)");
         return 1;
     }
     if (pkg.sym_count != 14u) {
@@ -756,8 +756,8 @@ int main(int argc, char **argv) {
     }
 
     /* Also exercise fast single-pread PIC open mode */
-    if (!noble_npkg_open_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_open_unadmitted_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
         return 1;
     }
     bool fast_ok = run_all_14_kernel_kats(&pkg);

@@ -227,7 +227,16 @@ fn verify_one(
     assert!(!witness.verified());
     assert!(!witness.live_replayed());
     assert!(!witness.independent_kernel_verified());
-    assert_eq!(witness.unverified_text_bytes(), 0);
+    // Nothing is verified, so every exec_text byte is unverified (audit F7). Symbol coverage is
+    // computed from the symbol spans, not assumed: the gap bytes between symbols are uncovered.
+    assert_eq!(witness.unverified_text_bytes(), witness.exec_text_len());
+    // `symbols()` lists the selected slice only; coverage counts every ISA's symbols.
+    let covered: u64 = witness.symbols().iter().map(|s| u64::from(s.size())).sum();
+    if target_isa.is_none() {
+        assert_eq!(witness.uncovered_text_bytes(), witness.exec_text_len() - covered);
+    } else {
+        assert!(witness.uncovered_text_bytes() <= witness.exec_text_len() - covered);
+    }
     assert!(witness.wx_clean());
 
     if let Some(lookup_sym) = post_auth_lookup_symbol {

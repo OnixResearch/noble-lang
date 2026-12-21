@@ -22,7 +22,9 @@
 #      and ZERO `--allow-unpinned-verus` override.
 #   4. `release-bundle-embed` (ubuntu-24.04):
 #      Installs clang + lld (for the fat package's wasm32 slice), builds the consumer release
-#      bundle, runs its six `verify-and-run.sh` gates, then loads
+#      bundle, runs its six `verify-and-run.sh` gates (executing nothing, since the checker
+#      reports admitted=false), runs them again with `--run-unadmitted-demo` to execute the demo
+#      kernels as labelled unadmitted code, then loads
 #      every bundled `.npkg` through `noble-embed` (example `verify_release_bundle`): keyless
 #      with the shipped pins, LMS with the dev/CI key for both single-ISA packages and every
 #      native slice of the fat package, and rewritten copies refused.
@@ -151,7 +153,20 @@ jobs:
           done
 
       - name: Enforce clippy -D warnings across all 17 workspace crates and targets
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          # The zero-trust demo and its e2e test need the unadmitted raw-images feature (audit F1).
+          cargo clippy --locked -p noble-embed --all-targets --features unadmitted-raw-images -- -D warnings
+
+      - name: Run the zero-trust demo e2e (unadmitted raw-images feature, audit F1)
+        run: |
+          set -euo pipefail
+          out="$(cargo test --locked -p noble-embed --features unadmitted-raw-images --test zerotrust_autoopt_hotswap_e2e 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'; then
+            echo "ERROR: zerotrust_autoopt_hotswap_e2e did not execute with >=1 passed, 0 failed, 0 ignored" >&2
+            exit 1
+          fi
 
       - name: Enforce trusted noble-pcc zero dependency on untrusted/legacy crates
         run: |
@@ -411,9 +426,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bundle"
           tar -xzf "$RUNNER_TEMP/bundle-out/noble-v0.1-alpha-x86_64-linux-consumer.tar.gz" -C "$RUNNER_TEMP/bundle"
 
-      - name: Run the bundle's six consumer verification gates
+      - name: Run the bundle's six consumer verification gates (default mode executes nothing)
         working-directory: ${{ runner.temp }}/bundle/noble-v0.1-alpha-x86_64-linux-consumer
         run: ./verify-and-run.sh
+
+      - name: Run the demo kernels as explicitly unadmitted code (silicon smoke test, audit F2)
+        working-directory: ${{ runner.temp }}/bundle/noble-v0.1-alpha-x86_64-linux-consumer
+        run: ./verify-and-run.sh --run-unadmitted-demo
 
       - name: Load every bundled .npkg through noble-embed & refuse rewritten copies
         run: |

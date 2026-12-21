@@ -685,6 +685,9 @@ impl NobleNpkgVerifyOut {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NobleNpkgNld1VerifyOut {
+    /// 1 only when consumer statements AND code bindings bound every symbol
+    /// (`noble_stdlib_admit_npkg_v3`). `noble_abi_verify_npkg_nld1` and
+    /// `noble_abi_verify_npkg_v3` take neither, so they always write 0 (audit F2).
     pub admitted: u32,
     pub npkg_version: u32,
     pub npkg_flags: u32,
@@ -731,6 +734,9 @@ impl NobleNpkgNld1VerifyOut {
         }
     }
 
+    /// Summary of a v1/v2 container plus a replayed sidecar `NLD1` delta. The delta proves a
+    /// theorem the producer named (`target_root`), checked against no consumer statement and
+    /// bound to no code bytes, so this is never admission: `admitted` is 0 (audit F2).
     #[cfg(feature = "std")]
     fn from_verified(
         view: &NpkgStructuralView<'_>,
@@ -738,7 +744,7 @@ impl NobleNpkgNld1VerifyOut {
         report: &BinaryDeltaKernelReport,
     ) -> Result<Self, AbiStatus> {
         Ok(Self {
-            admitted: 1u32,
+            admitted: 0u32,
             npkg_version: view.version(),
             npkg_flags: view.flags(),
             sym_count: view.symtab_count(),
@@ -1475,6 +1481,8 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
             AbiStatus::ReleaseUnreplayedForbiddenByDefault
         }
         NpkgV3ErrorKind::StructuralInvalid => AbiStatus::NpkgBadVersion,
+        // No exported symbol for the requested machine architecture (audit F5).
+        NpkgV3ErrorKind::ExecArchAbsent => AbiStatus::NpkgIsaSliceNotFound,
     }
 }
 

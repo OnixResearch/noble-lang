@@ -356,7 +356,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         self.assertIsNotNone(selected)
 
         if platform.machine().lower() in ("x86_64", "amd64"):
-            with sdk.load_verified_npkg(
+            with sdk.load_unadmitted_npkg(
                 npkg_bytes, manifest_json, target_isa="x86_64-baseline"
             ) as mod:
                 self.assertEqual(mod.trust_level, "authenticated_pinned_code")
@@ -378,28 +378,28 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         bad_hdr = bytearray(npkg_bytes)
         bad_hdr[20] ^= 0x01
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(bytes(bad_hdr), manifest_json, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(bytes(bad_hdr), manifest_json, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_HEADER_HASH_MISMATCH")
 
         # 2. Flip 1 bit inside exec_text -> section BLAKE3 mismatch
         bad_exec = bytearray(npkg_bytes)
         bad_exec[sdk.NPKG_PAGE_SIZE] ^= 0x01
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(bytes(bad_exec), manifest_json, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(bytes(bad_exec), manifest_json, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_SECTION_HASH_MISMATCH")
 
         # 3. Flip 1 bit inside zero-padding gap between metadata and exec_text -> padding tamper
         bad_pad = bytearray(npkg_bytes)
         bad_pad[sdk.NPKG_PAGE_SIZE - 1] ^= 0x01
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(bytes(bad_pad), manifest_json, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(bytes(bad_pad), manifest_json, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_PADDING_TAMPER")
 
         # 4. Flip 1 bit inside NFAT payload slice -> section BLAKE3 mismatch
         bad_pay = bytearray(npkg_bytes)
         bad_pay[-1] ^= 0x01
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(bytes(bad_pay), manifest_json, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(bytes(bad_pay), manifest_json, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_SECTION_HASH_MISMATCH")
 
         # 5. Reject noble-pinned-spec-manifest/v1 fail-closed
@@ -410,7 +410,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
             }
         )
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(npkg_bytes, v1_manifest, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(npkg_bytes, v1_manifest, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_PINNED_SPEC_V1_REJECTED")
 
         # 6. Flip 1 hex char in pinned artifact_blake3 -> E_NPKG_PIN_MISMATCH
@@ -420,7 +420,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
             ("1" if orig_hex[0] == "0" else "0") + orig_hex[1:]
         )
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(
+            sdk.load_unadmitted_npkg(
                 npkg_bytes, json.dumps(parsed_m), target_isa="x86_64-baseline"
             )
         self.assertEqual(ctx.exception.code, "E_NPKG_PIN_MISMATCH")
@@ -429,7 +429,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         parsed_m2 = json.loads(manifest_json)
         parsed_m2["symbols"]["noble_add_u32"]["exec_offset"] = 16
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(
+            sdk.load_unadmitted_npkg(
                 npkg_bytes, json.dumps(parsed_m2), target_isa="x86_64-baseline"
             )
         self.assertEqual(ctx.exception.code, "E_NPKG_PIN_OFFSET_MISMATCH")
@@ -437,7 +437,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         # 8. Duplicate JSON key in manifest -> E_NPKG_MANIFEST_DUPLICATE_KEY
         dup_manifest = '{"schema":"noble-pinned-spec-manifest/v2","schema":"noble-pinned-spec-manifest/v2","symbols":{}}'
         with self.assertRaises(sdk.NpkgError) as ctx:
-            sdk.load_verified_npkg(npkg_bytes, dup_manifest, target_isa="x86_64-baseline")
+            sdk.load_unadmitted_npkg(npkg_bytes, dup_manifest, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_MANIFEST_DUPLICATE_KEY")
 
     def test_bijection_pinned_lookup_and_symbol_receipts_witness_controls(self) -> None:
@@ -453,7 +453,7 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         #    default get_cfunc(name) strictly to authenticated target_isa (never overwritten by aarch64!)
         npkg_bytes, manifest_ok, _ = _build_demo_npkg_v2()
         if platform.machine().lower() in ("x86_64", "amd64"):
-            with sdk.load_verified_npkg(
+            with sdk.load_unadmitted_npkg(
                 npkg_bytes, manifest_ok, target_isa="x86_64-baseline"
             ) as mod:
                 # Default lookup without isa= resolves to x86_64-baseline (offset 0), not aarch64!

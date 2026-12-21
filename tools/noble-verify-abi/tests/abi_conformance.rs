@@ -907,10 +907,12 @@ fn abi_verify_npkg_nld1_positive_and_fail_closed_negatives() {
     assert_eq!(
         rc,
         AbiStatus::Ok.as_i32(),
-        "valid NLD1 must admit, got status={rc} ({})",
+        "valid pinned NLD1 must verify, got status={rc} ({})",
         status_code_str(rc)
     );
-    assert_eq!(out.admitted, 1);
+    // The sidecar theorem is checked against no consumer statement and bound to no code
+    // bytes, so verification is not admission (audit F2).
+    assert_eq!(out.admitted, 0);
     assert_eq!(out.npkg_version, 1);
     assert_eq!(out.sym_count, 2);
     assert_eq!(out.base_decl_count, 1);
@@ -1181,7 +1183,7 @@ int noble_abi_header_check(void) {
 
     // 2. Verify `tools/noble-pack/include/noble_npkg.h` uses `libnoble_verify_abi` BY DEFAULT
     //    (with ZERO `-DNOBLE_NPKG_USE_VERIFIED_ABI` opt-in macro!), opens & executes
-    //    `v1_single_isa.npkg` via BOTH `noble_npkg_open` and `noble_npkg_open_nld1`,
+    //    `v1_single_isa.npkg` via BOTH `noble_npkg_open_unadmitted` and `noble_npkg_open_nld1_unadmitted`,
     //    and rejects 1-bit tampered `.npkg` and `.nld1` copies BEFORE any PROT_EXEC mmap!
     let exe_dir = std::env::current_exe()
         .expect("current_exe")
@@ -1243,7 +1245,7 @@ int main(int argc, char **argv) {
     assert(argc == 7);
     noble_npkg_t pkg;
     const char *err = NULL;
-    assert(noble_npkg_open(argv[1], &pkg, &err));
+    assert(noble_npkg_open_unadmitted(argv[1], &pkg, &err));
     assert(pkg.full_verified);
     assert(pkg.sym_count == 2);
     uint8_t pinned_spec_id[32];
@@ -1260,7 +1262,7 @@ int main(int argc, char **argv) {
     uint64_t mmaps_before = noble_npkg_exec_mmap_count();
     noble_npkg_t bad;
     err = NULL;
-    assert(!noble_npkg_open(argv[2], &bad, &err));
+    assert(!noble_npkg_open_unadmitted(argv[2], &bad, &err));
     assert(err != NULL);
     assert(noble_npkg_exec_mmap_count() == mmaps_before);
 
@@ -1274,18 +1276,18 @@ int main(int argc, char **argv) {
     noble_npkg_t unbound_pkg;
     noble_npkg_nld1_verify_out_t unbound_out;
     err = NULL;
-    assert(!noble_npkg_open_nld1(argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6], &unbound_pkg, &unbound_out, &err));
+    assert(!noble_npkg_open_nld1_unadmitted(argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6], &unbound_pkg, &unbound_out, &err));
     assert(unbound_out.admitted == 0u);
     assert(err != NULL && strcmp(err, "E_NLD1_DELTA_PIN_MISMATCH") == 0);
 
     noble_npkg_t nld1_pkg;
     noble_npkg_nld1_verify_out_t nld1_out;
     err = NULL;
-    assert(noble_npkg_open_nld1_pinned(
+    assert(noble_npkg_open_nld1_unadmitted_pinned(
         argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6],
         pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
         &nld1_pkg, &nld1_out, &err));
-    assert(nld1_out.admitted == 1u);
+    assert(nld1_out.admitted == 0u); /* replayed, not admitted (audit F2) */
     assert(nld1_out.delta_checked_theorems == 1u);
 #if defined(__x86_64__)
     add_u32_fn fn2 = (add_u32_fn)noble_npkg_lookup(&nld1_pkg, "noble_add_u32");
@@ -1298,7 +1300,7 @@ int main(int argc, char **argv) {
     noble_npkg_t bad_nld1_pkg;
     noble_npkg_nld1_verify_out_t bad_nld1_out;
     err = NULL;
-    assert(!noble_npkg_open_nld1_pinned(
+    assert(!noble_npkg_open_nld1_unadmitted_pinned(
         argv[1], base_buf, base_len, bad_nld1_buf, bad_nld1_len, argv[6],
         pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
         &bad_nld1_pkg, &bad_nld1_out, &err));

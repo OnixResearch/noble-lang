@@ -3982,7 +3982,8 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert!(!w_static.verified(), "static authentication must not mark verified");
     assert!(!w_static.live_replayed());
     assert!(!w_static.independent_kernel_verified());
-    assert_eq!(w_static.unverified_text_bytes(), 0);
+    assert_eq!(w_static.unverified_text_bytes(), w_static.exec_text_len());
+    assert_eq!(w_static.uncovered_text_bytes(), 0);
     assert!(w_static.wx_clean());
     assert_eq!(w_static.npkg_blake3(), encode_hex(blake3::hash(&npkg_bytes).as_bytes()));
     assert_eq!(w_static.artifact_blake3(), w_static.so_blake3());
@@ -4015,7 +4016,8 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert_eq!(js["verified"], false);
     assert_eq!(js["live_replayed"], false);
     assert_eq!(js["independent_kernel_verified"], false);
-    assert_eq!(js["unverified_text_bytes"], 0);
+    assert_eq!(js["unverified_text_bytes"], js["exec_text_len"]);
+    assert_eq!(js["uncovered_text_bytes"], 0);
     assert_eq!(js["wx_clean"], true);
     assert_eq!(js["npkg_blake3"], encode_hex(blake3::hash(&npkg_bytes).as_bytes()));
     assert_eq!(js["spec_id"], env.spec_id);
@@ -4057,7 +4059,8 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert_eq!(jl["verified"], false);
     assert_eq!(jl["live_replayed"], true);
     assert_eq!(jl["independent_kernel_verified"], true);
-    assert_eq!(jl["unverified_text_bytes"], 0);
+    assert_eq!(jl["unverified_text_bytes"], jl["exec_text_len"]);
+    assert_eq!(jl["uncovered_text_bytes"], 0);
     assert_eq!(jl["wx_clean"], true);
     assert_eq!(jl["exported_symbol_count"], 2);
     assert_eq!(jl["authenticated_symbol_count"], 2);

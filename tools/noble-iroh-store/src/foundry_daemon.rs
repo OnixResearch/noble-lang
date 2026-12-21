@@ -35,8 +35,8 @@ use std::path::Path;
 
 use noble_pcc_core::dossier_gate_core::check_mutation_kill_gate;
 use noble_pcc_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
-    wx_seal_rx_after_verify, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, WxPageSlot,
+    WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
 use noble_store_core::spec_market::{
@@ -51,8 +51,8 @@ use noble_verify_core::npkg_v3_core::{
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{
-    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, SimulatedWxMemoryPort,
-    WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
+    wx_mark_tlb_flushed_with_witness, ExecMemoryError, ExecMemoryPort, ExecRegionId,
+    SealedExecRegion, SimulatedWxMemoryPort, WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
 };
 use noble_verify_core::pqc_lms::{
     ct_root_eq, decode_hex, encode_hex, shake256, LmsPublicKey, LmsSignature, LMOTS_P,
@@ -1044,6 +1044,8 @@ struct ActiveHandleGeneration {
     sealed_region: SealedExecRegion,
     artifact_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
+    /// BLAKE3 of `exec_code_snapshot`, the native-architecture image that is mapped (audit F5).
+    exec_image_blake3: [u8; 32],
     cert_blake3: [u8; 32],
     peak_stack_bytes: u32,
     fuel_bound: u64,
@@ -1054,6 +1056,7 @@ struct ActiveHandleGeneration {
 struct RollbackHandleRecord {
     artifact_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
+    exec_image_blake3: [u8; 32],
     cert_blake3: [u8; 32],
     peak_stack_bytes: u32,
     fuel_bound: u64,
@@ -1114,6 +1117,50 @@ fn ranges_overlap(a_start: u64, a_pages: u64, b_start: u64, b_pages: u64) -> Opt
     Some(a_start < b_end && b_start < a_end)
 }
 
+/// Bytes to map executable for a code-bound winner: this host's exec image of the package, with
+/// other architectures' code replaced by trap filler (audit F5), plus whether the package's
+/// `exec_text` still hashes to the digest replay verified (anti-TOCTOU).
+fn native_exec_image(
+    code_bound: &NpkgV3CodeBound<'_>,
+) -> Result<(Vec<u8>, bool), FoundryDaemonError> {
+    let structure = code_bound.view().structure();
+    let source_ok = ct_root_eq(
+        blake3::hash(structure.exec_text_slice()).as_bytes(),
+        structure.exec_text_blake3(),
+    );
+    let image = structure.native_exec_image().map_err(|e| {
+        FoundryDaemonError::new(
+            FoundryDaemonErrorKind::HotSwapFailed,
+            format!("{}: {}", e.code, e.message),
+        )
+    })?;
+    Ok((image.into_owned(), source_ok))
+}
+
+/// Records the TLB flush of `rx_slot` against the I-cache witness of `sealed` (audit F4),
+/// revoking `sealed` if the witness does not cover exactly the expected bytes.
+fn flush_with_seal_witness<M: RevocableExecMemoryPort>(
+    mem: &mut M,
+    rx_slot: WxPageSlot,
+    sealed: SealedExecRegion,
+    expected_image_blake3: &[u8; 32],
+    context: &str,
+) -> Result<WxPageSlot, FoundryDaemonError> {
+    let flushed = wx_mark_tlb_flushed_with_witness(
+        rx_slot,
+        sealed.icache_flush_witness(),
+        expected_image_blake3,
+    )
+    .and_then(|slot| wx_can_execute(slot).map(|()| slot));
+    flushed.map_err(|e| {
+        let _cleanup = mem.revoke_rx_region(sealed);
+        FoundryDaemonError::new(
+            FoundryDaemonErrorKind::HotSwapFailed,
+            format!("{context} witnessed TLB flush failed: {e:?}"),
+        )
+    })
+}
+
 fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
     mem: &mut M,
     exec_code: &[u8],
@@ -1141,7 +1188,7 @@ fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
         let _cleanup = mem.revoke_rx_region(sealed);
         return Err(FoundryDaemonError::new(
             FoundryDaemonErrorKind::HotSwapFailed,
-            "sealed RX region BLAKE3 diverged from verified exec_text_blake3",
+            "sealed RX region BLAKE3 diverged from the verified native exec image",
         ));
     }
     Ok(sealed)
@@ -1164,7 +1211,8 @@ pub struct HandleInstallPayload<'a> {
     pub spec_id: FrozenSpecId,
     pub contract_id: [u8; 32],
     pub abi_id: [u8; 32],
-    /// Code-bound replay of the winner; its `exec_text` is what gets sealed RX.
+    /// Code-bound replay of the winner; its native-architecture exec image is what gets sealed
+    /// RX.
     pub code_bound: &'a NpkgV3CodeBound<'a>,
     pub artifact_blake3: [u8; 32],
     pub cert_blake3: [u8; 32],
@@ -1187,8 +1235,9 @@ impl FoundrySpecHandle {
             peak_stack_bytes,
             fuel_bound,
         } = payload;
-        let exec_code = code_bound.view().structure().exec_text_slice();
         let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
+        let (exec_code, hash_ok) = native_exec_image(code_bound)?;
+        let exec_image_blake3 = *blake3::hash(&exec_code).as_bytes();
 
         let num_pages = required_pages_4k(exec_code.len())?;
         let base_vaddr = DEFAULT_FOUNDRY_WX_BASE_VADDR;
@@ -1199,24 +1248,10 @@ impl FoundrySpecHandle {
                     format!("wx_begin_stage failed: {e:?}"),
                 )
             })?;
-        let rehashed = *blake3::hash(exec_code).as_bytes();
-        let hash_ok = ct_root_eq(&rehashed, &exec_text_blake3);
         let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
                 format!("wx_seal_rx_after_verify failed: {e:?}"),
-            )
-        })?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_mark_tlb_flushed failed: {e:?}"),
-            )
-        })?;
-        wx_can_execute(flushed_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_can_execute failed: {e:?}"),
             )
         })?;
 
@@ -1233,7 +1268,11 @@ impl FoundrySpecHandle {
             )
         })?;
 
-        let sealed_region = seal_verified_code_rx(mem, exec_code, &exec_text_blake3)?;
+        // Port seal (RX + I-cache barrier) first; the slot is marked flushed only against
+        // that seal's witness (audit F4).
+        let sealed_region = seal_verified_code_rx(mem, &exec_code, &exec_image_blake3)?;
+        let flushed_slot =
+            flush_with_seal_witness(mem, rx_slot, sealed_region, &exec_image_blake3, "initial")?;
 
         Ok(Self {
             spec_id,
@@ -1245,10 +1284,11 @@ impl FoundrySpecHandle {
                 sealed_region,
                 artifact_blake3,
                 exec_text_blake3,
+                exec_image_blake3,
                 cert_blake3,
                 peak_stack_bytes,
                 fuel_bound,
-                exec_code_snapshot: exec_code.to_vec(),
+                exec_code_snapshot: exec_code,
             },
             rollback_stack: Vec::new(),
             revoked_slots: Vec::new(),
@@ -1337,8 +1377,9 @@ impl FoundrySpecHandle {
             peak_stack_bytes,
             fuel_bound,
         } = payload;
-        let exec_code = code_bound.view().structure().exec_text_slice();
         let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
+        let (exec_code, hash_ok) = native_exec_image(code_bound)?;
+        let exec_image_blake3 = *blake3::hash(&exec_code).as_bytes();
 
         if !ct_root_eq(spec_id.as_bytes(), self.spec_id.as_bytes())
             || !ct_root_eq(&contract_id, &self.contract_id)
@@ -1395,24 +1436,10 @@ impl FoundrySpecHandle {
                     format!("wx_begin_stage failed: {e:?}"),
                 )
             })?;
-        let rehashed = *blake3::hash(exec_code).as_bytes();
-        let hash_ok = ct_root_eq(&rehashed, &exec_text_blake3);
         let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
                 format!("wx_seal_rx_after_verify failed: {e:?}"),
-            )
-        })?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_mark_tlb_flushed failed: {e:?}"),
-            )
-        })?;
-        wx_can_execute(flushed_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_can_execute failed: {e:?}"),
             )
         })?;
 
@@ -1429,7 +1456,9 @@ impl FoundrySpecHandle {
             )
         })?;
 
-        let staged_region = seal_verified_code_rx(mem, exec_code, &exec_text_blake3)?;
+        let staged_region = seal_verified_code_rx(mem, &exec_code, &exec_image_blake3)?;
+        let flushed_slot =
+            flush_with_seal_witness(mem, rx_slot, staged_region, &exec_image_blake3, "hot-swap")?;
 
         let (active_new_slot, revoked_old_slot) =
             match wx_commit_hotswap(self.active.wx_slot, flushed_slot) {
@@ -1458,6 +1487,7 @@ impl FoundrySpecHandle {
         self.rollback_stack.push(RollbackHandleRecord {
             artifact_blake3: self.active.artifact_blake3,
             exec_text_blake3: self.active.exec_text_blake3,
+            exec_image_blake3: self.active.exec_image_blake3,
             cert_blake3: self.active.cert_blake3,
             peak_stack_bytes: self.active.peak_stack_bytes,
             fuel_bound: self.active.fuel_bound,
@@ -1473,10 +1503,11 @@ impl FoundrySpecHandle {
             sealed_region: staged_region,
             artifact_blake3,
             exec_text_blake3,
+            exec_image_blake3,
             cert_blake3,
             peak_stack_bytes,
             fuel_bound,
-            exec_code_snapshot: exec_code.to_vec(),
+            exec_code_snapshot: exec_code,
         };
         Ok(next_gen)
     }
@@ -1528,23 +1559,11 @@ impl FoundrySpecHandle {
             )
         })?;
         let rehashed = *blake3::hash(&prev.exec_code_snapshot).as_bytes();
-        let hash_ok = ct_root_eq(&rehashed, &prev.exec_text_blake3);
+        let hash_ok = ct_root_eq(&rehashed, &prev.exec_image_blake3);
         let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
                 format!("rollback wx_seal_rx_after_verify failed: {e:?}"),
-            )
-        })?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("rollback wx_mark_tlb_flushed failed: {e:?}"),
-            )
-        })?;
-        wx_can_execute(flushed_slot).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("rollback wx_can_execute failed: {e:?}"),
             )
         })?;
 
@@ -1562,7 +1581,14 @@ impl FoundrySpecHandle {
         })?;
 
         let staged_region =
-            seal_verified_code_rx(mem, &prev.exec_code_snapshot, &prev.exec_text_blake3)?;
+            seal_verified_code_rx(mem, &prev.exec_code_snapshot, &prev.exec_image_blake3)?;
+        let flushed_slot = flush_with_seal_witness(
+            mem,
+            rx_slot,
+            staged_region,
+            &prev.exec_image_blake3,
+            "rollback",
+        )?;
 
         let (active_new_slot, revoked_old_slot) =
             match wx_commit_hotswap(self.active.wx_slot, flushed_slot) {
@@ -1593,6 +1619,7 @@ impl FoundrySpecHandle {
             sealed_region: staged_region,
             artifact_blake3: prev.artifact_blake3,
             exec_text_blake3: prev.exec_text_blake3,
+            exec_image_blake3: prev.exec_image_blake3,
             cert_blake3: prev.cert_blake3,
             peak_stack_bytes: prev.peak_stack_bytes,
             fuel_bound: prev.fuel_bound,

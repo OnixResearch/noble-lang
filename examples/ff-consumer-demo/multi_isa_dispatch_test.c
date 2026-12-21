@@ -7,7 +7,7 @@
  *
  * Exercises:
  *   1. Portable CPUID leaf 7 / aarch64 AT_HWCAP detection (`noble_npkg_detect_host_isa_caps`)
- *   2. Zero-copy BLAKE3-authenticated mmap of a 5-ISA fat .npkg (`noble_npkg_open`)
+ *   2. Zero-copy BLAKE3-authenticated mmap of a 5-ISA fat .npkg (`noble_npkg_open_unadmitted`)
  *   3. Deterministic slice selection (`noble_npkg_select_symbol_for_isa`) for:
  *      - x86_64-avx512vl, x86_64-avx2, x86_64-baseline, aarch64-neon, wasm32
  *   4. Live execution of authenticated x86_64 slices on the current host via `noble_npkg_select_symbol_for_host`
@@ -38,8 +38,8 @@ int main(int argc, char **argv) {
 
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(argv[1], &pkg, &err)) {
-        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", argv[1], err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted(argv[1], &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_unadmitted(%s): %s\n", argv[1], err ? err : "(null)");
         return 1;
     }
     if ((pkg.header.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) == 0u) {

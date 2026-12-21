@@ -822,7 +822,7 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
             .find(|k| k.symbol == sym)
             .unwrap_or_else(|| panic!("expected catalog entry for `{sym}`"));
         assert_eq!(
-            found.provenance_tier,
+            found.unbound_tier,
             ProofProvenanceTier::Unproved,
             "unproved kernel `{sym}` must be honestly tagged ProofProvenanceTier::Unproved"
         );

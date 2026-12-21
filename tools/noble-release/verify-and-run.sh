@@ -25,12 +25,16 @@
 #   [2/6] Verify lib/libnoble_parse.npkg via bin/noble-witness-check verify-npkg
 #   [3/6] Verify multi-ISA fat lib/libnoble_crypto_fat.npkg via bin/noble-pack inspect-isa
 #   [4/6] Compile examples/ff-consumer-demo/demo.c with stock cc (zero -ldl)
-#   [5/6] Execute zero-copy mmap demo across ALL 3 shipped .npkg bundles
+#   [5/6] Check all 3 shipped .npkg bundles with the C loader's integrity check. Steps 1 and 2
+#         report admitted=false, so by default NOTHING IS EXECUTED (audit F2). Only with
+#         --run-unadmitted-demo does the demo map the code read+execute and run its
+#         known-answer tests, labelled as unadmitted code.
 #   [6/6] Prove live fail-closed rejections: 1-bit .npkg tamper + 1-bit .nld1/proof_table tamper
 #         + dev-key refusal (`E_RELEASE_DEV_KEY_FORBIDDEN`) + default unreplayed refusal
 set -euo pipefail
 
 ALLOW_UNREPLAYED_AUTH_ONLY=0
+RUN_UNADMITTED_DEMO=0
 CUSTOM_PUBKEY_JSON=""
 CUSTOM_BASE_NDJSON=""
 
@@ -38,6 +42,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-unreplayed-auth-only)
       ALLOW_UNREPLAYED_AUTH_ONLY=1
+      shift
+      ;;
+    --run-unadmitted-demo)
+      RUN_UNADMITTED_DEMO=1
       shift
       ;;
     --pubkey-json)
@@ -49,7 +57,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--allow-unreplayed-auth-only] [--pubkey-json <path>] [--base-ndjson <path>]"
+      echo "Usage: $0 [--allow-unreplayed-auth-only] [--run-unadmitted-demo] [--pubkey-json <path>] [--base-ndjson <path>]"
       exit 0
       ;;
     *)
@@ -142,6 +150,31 @@ flip_bit_at() {
   printf "\\${flip_oct}" | dd of="$file" bs=1 seek="$off" count=1 conv=notrunc status=none
 }
 
+# Every exec_text byte is unverified while admitted=false (audit F7: the checker used to report 0).
+require_all_text_unverified() {
+  local verdict="$1" label="$2" len unverified
+  len="$(grep -m1 '"exec_text_len"' "$verdict" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+  unverified="$(grep -m1 '"unverified_text_bytes"' "$verdict" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+  if [ -z "$len" ] || [ "$unverified" != "$len" ]; then
+    echo "[FAIL] ${label}: unverified_text_bytes=${unverified:-missing} must equal exec_text_len=${len:-missing} while admitted=false" >&2
+    exit 1
+  fi
+}
+
+# Symbol coverage is measured, not assumed (audit F7): bytes outside every symbol span
+# (alignment padding, for example) are reported, not required to be 0. Prints the count;
+# fails if it is missing or larger than exec_text.
+measured_uncovered_text_bytes() {
+  local verdict="$1" label="$2" len uncovered
+  len="$(grep -m1 '"exec_text_len"' "$verdict" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+  uncovered="$(grep -m1 '"uncovered_text_bytes"' "$verdict" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+  if [ -z "$len" ] || [ -z "$uncovered" ] || [ "$uncovered" -gt "$len" ]; then
+    echo "[FAIL] ${label}: uncovered_text_bytes=${uncovered:-missing} must be a count no larger than exec_text_len=${len:-missing}" >&2
+    exit 1
+  fi
+  printf '%s' "$uncovered"
+}
+
 # ---------------------------------------------------------------------------
 # [1/6] Verify libnoble_crypto.npkg via standalone noble-witness-check
 # ---------------------------------------------------------------------------
@@ -159,7 +192,6 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   if ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$CRYPTO_VERDICT" || \
      ! grep -q '"live_replayed":[[:space:]]*true' "$CRYPTO_VERDICT" || \
      ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_VERDICT" || \
-     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
      ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
      ! grep -q '"replayed_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT"; then
     echo "[FAIL] Unexpected libnoble_crypto.npkg replay verdict:" >&2
@@ -172,7 +204,6 @@ else
      ! grep -q '"authenticated":[[:space:]]*true' "$CRYPTO_VERDICT" || \
      ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_VERDICT" || \
      ! grep -q '"verified":[[:space:]]*false' "$CRYPTO_VERDICT" || \
-     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
      ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
      ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_VERDICT"; then
     echo "[FAIL] Unexpected libnoble_crypto.npkg LMS verdict:" >&2
@@ -185,11 +216,13 @@ CRYPTO_B3="$(grep -m1 '"npkg_blake3"' "$CRYPTO_VERDICT" | sed -E 's/.*"npkg_blak
 CRYPTO_ABI_ID="$(grep -m1 '"abi_id"' "$CRYPTO_VERDICT" | sed -E 's/.*"abi_id":[[:space:]]*"([^"]+)".*/\1/')"
 CRYPTO_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 CRYPTO_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+require_all_text_unverified "$CRYPTO_VERDICT" "libnoble_crypto.npkg"
+CRYPTO_UNCOVERED="$(measured_uncovered_text_bytes "$CRYPTO_VERDICT" "libnoble_crypto.npkg")" || exit 1
 
 if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
-  echo "[PASS] libnoble_crypto.npkg live NLD1 replay: 14/14 symbols replayed, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0 (status=replayed_unbound_unadmitted: not bound to the bytes, admitted=false)"
+  echo "[PASS] libnoble_crypto.npkg live NLD1 replay: 14/14 symbols replayed, .text=${CRYPTO_EXEC_LEN} B, uncovered_text_bytes=${CRYPTO_UNCOVERED} (outside every symbol span), unverified_text_bytes=${CRYPTO_EXEC_LEN} (status=replayed_unbound_unadmitted: not bound to the bytes, admitted=false)"
 else
-  echo "[PASS] libnoble_crypto.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 14/14 authenticated, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+  echo "[PASS] libnoble_crypto.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 14/14 authenticated, .text=${CRYPTO_EXEC_LEN} B, uncovered_text_bytes=${CRYPTO_UNCOVERED} (outside every symbol span), unverified_text_bytes=${CRYPTO_EXEC_LEN}"
 fi
 echo "       npkg_blake3=${CRYPTO_B3}"
 echo "       abi_id=${CRYPTO_ABI_ID}"
@@ -199,7 +232,6 @@ CRYPTO_KEYLESS="$WORK_DIR/crypto_keyless.json"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
    ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_KEYLESS" || \
    ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
    ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
    ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$CRYPTO_KEYLESS"; then
@@ -207,6 +239,8 @@ if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLES
   cat "$CRYPTO_KEYLESS" >&2
   exit 1
 fi
+require_all_text_unverified "$CRYPTO_KEYLESS" "libnoble_crypto.npkg keyless"
+measured_uncovered_text_bytes "$CRYPTO_KEYLESS" "libnoble_crypto.npkg keyless" > /dev/null || exit 1
 echo "[PASS] libnoble_crypto.npkg keyless BLAKE3 pin check (--pinned-spec-manifest): 14/14 symbols pinned"
 
 # ---------------------------------------------------------------------------
@@ -226,7 +260,6 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   if ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$PARSE_VERDICT" || \
      ! grep -q '"live_replayed":[[:space:]]*true' "$PARSE_VERDICT" || \
      ! grep -q '"admitted":[[:space:]]*false' "$PARSE_VERDICT" || \
-     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
      ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
      ! grep -q '"replayed_symbol_count":[[:space:]]*3' "$PARSE_VERDICT"; then
     echo "[FAIL] Unexpected libnoble_parse.npkg replay verdict:" >&2
@@ -238,7 +271,6 @@ else
   if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_VERDICT" || \
      ! grep -q '"authenticated":[[:space:]]*true' "$PARSE_VERDICT" || \
      ! grep -q '"admitted":[[:space:]]*false' "$PARSE_VERDICT" || \
-     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
      ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
      ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_VERDICT"; then
     echo "[FAIL] Unexpected libnoble_parse.npkg LMS verdict:" >&2
@@ -250,11 +282,13 @@ fi
 PARSE_B3="$(grep -m1 '"npkg_blake3"' "$PARSE_VERDICT" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
 PARSE_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 PARSE_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
+require_all_text_unverified "$PARSE_VERDICT" "libnoble_parse.npkg"
+PARSE_UNCOVERED="$(measured_uncovered_text_bytes "$PARSE_VERDICT" "libnoble_parse.npkg")" || exit 1
 
 if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
-  echo "[PASS] libnoble_parse.npkg live NLD1 replay: 3/3 symbols replayed, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0 (status=replayed_unbound_unadmitted: not bound to the bytes, admitted=false)"
+  echo "[PASS] libnoble_parse.npkg live NLD1 replay: 3/3 symbols replayed, .text=${PARSE_EXEC_LEN} B, uncovered_text_bytes=${PARSE_UNCOVERED} (outside every symbol span), unverified_text_bytes=${PARSE_EXEC_LEN} (status=replayed_unbound_unadmitted: not bound to the bytes, admitted=false)"
 else
-  echo "[PASS] libnoble_parse.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 3/3 authenticated, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+  echo "[PASS] libnoble_parse.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 3/3 authenticated, .text=${PARSE_EXEC_LEN} B, uncovered_text_bytes=${PARSE_UNCOVERED} (outside every symbol span), unverified_text_bytes=${PARSE_EXEC_LEN}"
 fi
 echo "       npkg_blake3=${PARSE_B3}"
 
@@ -263,7 +297,6 @@ PARSE_KEYLESS="$WORK_DIR/parse_keyless.json"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
    ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_KEYLESS" || \
    ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_KEYLESS" || \
    ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
    ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_KEYLESS" || \
    ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$PARSE_KEYLESS"; then
@@ -271,6 +304,8 @@ if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS
   cat "$PARSE_KEYLESS" >&2
   exit 1
 fi
+require_all_text_unverified "$PARSE_KEYLESS" "libnoble_parse.npkg keyless"
+measured_uncovered_text_bytes "$PARSE_KEYLESS" "libnoble_parse.npkg keyless" > /dev/null || exit 1
 echo "[PASS] libnoble_parse.npkg keyless BLAKE3 pin check (pins/parse-spec-pins.json): 3/3 symbols pinned"
 
 # ---------------------------------------------------------------------------
@@ -335,11 +370,19 @@ DEMO_BIN="$WORK_DIR/demo"
 echo "[PASS] Compiled $DEMO_BIN cleanly"
 
 # ---------------------------------------------------------------------------
-# [5/6] Execute zero-copy mmap consumer demo across ALL 3 shipped .npkg bundles
+# [5/6] C loader integrity check of ALL 3 shipped .npkg bundles. Steps 1 and 2 reported
+#       admitted=false, so nothing runs unless --run-unadmitted-demo asks for it (audit F2).
 # ---------------------------------------------------------------------------
 echo ""
-echo "[5/6] Executing verified kernels directly from all 3 shipped .npkg bundles..."
-"$DEMO_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG"
+if [ "$RUN_UNADMITTED_DEMO" -eq 1 ]; then
+  echo "[5/6] --run-unadmitted-demo: executing UNADMITTED kernels from all 3 shipped .npkg bundles"
+  echo "      (integrity checked and replayed, but admitted=false: the proofs are not bound to these bytes)..."
+  "$DEMO_BIN" --run-unadmitted "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG"
+else
+  echo "[5/6] Checking all 3 shipped .npkg bundles with the C loader (nothing is executed: admitted=false)..."
+  "$DEMO_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG"
+  echo "[INFO] Kernels not executed. Pass --run-unadmitted-demo to run them as unadmitted code."
+fi
 
 # ---------------------------------------------------------------------------
 # [6/6] Live 1-bit tamper checks on crypto, parse, AND fat .npkg (fail-closed)
@@ -377,14 +420,16 @@ KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$KEYLESS_TAMPER_OUT" | sed -E 's/
 echo "[PASS] crypto keyless --pinned-spec-manifest rejected 1-bit tamper (${KEYLESS_TAMPER_ERR})"
 
 set +e
-DEMO_TAMPER_OUT="$("$DEMO_BIN" "$TAMPERED_CRYPTO" 2>&1)"
+"$DEMO_BIN" "$TAMPERED_CRYPTO" > /dev/null 2>&1
 DEMO_TAMPER_RC=$?
+"$DEMO_BIN" --run-unadmitted "$TAMPERED_CRYPTO" > /dev/null 2>&1
+DEMO_TAMPER_RUN_RC=$?
 set -e
-if [ "$DEMO_TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: noble_npkg_open admitted a 1-bit tampered libnoble_crypto.npkg!" >&2
+if [ "$DEMO_TAMPER_RC" -eq 0 ] || [ "$DEMO_TAMPER_RUN_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: the C loader accepted a 1-bit tampered libnoble_crypto.npkg!" >&2
   exit 1
 fi
-echo "[PASS] noble_npkg_open() rejected 1-bit tampered libnoble_crypto.npkg BEFORE PROT_EXEC mmap"
+echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_crypto.npkg BEFORE PROT_EXEC mmap"
 
 # 6b. 1-bit tamper on libnoble_parse.npkg
 TAMPERED_PARSE="$WORK_DIR/libnoble_parse_tampered.npkg"
@@ -416,14 +461,16 @@ PARSE_KEYLESS_TAMPER_ERR="$(grep -m1 '"error_code"' "$PARSE_KEYLESS_TAMPER_OUT" 
 echo "[PASS] parse keyless --pinned-spec-manifest rejected 1-bit tamper (${PARSE_KEYLESS_TAMPER_ERR})"
 
 set +e
-PARSE_DEMO_TAMPER_OUT="$("$DEMO_BIN" --parse-only "$TAMPERED_PARSE" 2>&1)"
+"$DEMO_BIN" --parse-only "$TAMPERED_PARSE" > /dev/null 2>&1
 PARSE_DEMO_TAMPER_RC=$?
+"$DEMO_BIN" --run-unadmitted --parse-only "$TAMPERED_PARSE" > /dev/null 2>&1
+PARSE_DEMO_TAMPER_RUN_RC=$?
 set -e
-if [ "$PARSE_DEMO_TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: noble_npkg_open admitted a 1-bit tampered libnoble_parse.npkg!" >&2
+if [ "$PARSE_DEMO_TAMPER_RC" -eq 0 ] || [ "$PARSE_DEMO_TAMPER_RUN_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: the C loader accepted a 1-bit tampered libnoble_parse.npkg!" >&2
   exit 1
 fi
-echo "[PASS] noble_npkg_open() rejected 1-bit tampered libnoble_parse.npkg BEFORE PROT_EXEC mmap"
+echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_parse.npkg BEFORE PROT_EXEC mmap"
 
 # 6c. 1-bit tamper on libnoble_crypto_fat.npkg (exec_text section starts at 4096-byte page boundary)
 TAMPERED_FAT="$WORK_DIR/libnoble_crypto_fat_tampered.npkg"
@@ -435,12 +482,14 @@ set +e
 FAT_INSP_TAMPER_RC=$?
 "$DEMO_BIN" --fat-only "$TAMPERED_FAT" > /dev/null 2>&1
 FAT_DEMO_TAMPER_RC=$?
+"$DEMO_BIN" --run-unadmitted --fat-only "$TAMPERED_FAT" > /dev/null 2>&1
+FAT_DEMO_TAMPER_RUN_RC=$?
 set -e
-if [ "$FAT_INSP_TAMPER_RC" -eq 0 ] || [ "$FAT_DEMO_TAMPER_RC" -eq 0 ]; then
-  echo "[FAIL] SECURITY FAILURE: 1-bit tampered libnoble_crypto_fat.npkg was admitted!" >&2
+if [ "$FAT_INSP_TAMPER_RC" -eq 0 ] || [ "$FAT_DEMO_TAMPER_RC" -eq 0 ] || [ "$FAT_DEMO_TAMPER_RUN_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: 1-bit tampered libnoble_crypto_fat.npkg was accepted!" >&2
   exit 1
 fi
-echo "[PASS] libnoble_crypto_fat.npkg 1-bit tamper rejected fail-closed by BOTH noble-pack inspect-isa AND noble_npkg_open()"
+echo "[PASS] libnoble_crypto_fat.npkg 1-bit tamper rejected fail-closed by noble-pack inspect-isa, noble_npkg_check_integrity() AND noble_npkg_open_unadmitted()"
 
 # 6d. Default unreplayed refusal (`E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`)
 UNREPLAYED_REFUSE_OUT="$WORK_DIR/unreplayed_refuse.json"

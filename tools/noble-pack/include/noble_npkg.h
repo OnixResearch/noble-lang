@@ -12,9 +12,17 @@
  *   - `noble_npkg_core.h`
  *   - `noble_npkg_port_baremetal.h`
  *
- * Public POSIX API (100% backwards-compatible):
- *   - bool noble_npkg_open(const char *path, noble_npkg_t *out, const char **err_out)
- *   - bool noble_npkg_open_ex(const char *path, unsigned open_flags, noble_npkg_t *out, const char **err_out)
+ * NOTHING IN THIS HEADER ADMITS CODE. Admission means the package's proofs are about the
+ * consumer's statements AND each symbol's exact bytes (`noble_stdlib_admit_npkg_v3`, or
+ * `verify_npkg_v3_and_admit` in Rust). The loaders below check container integrity (and,
+ * for the `_nld1_` ones, that a sidecar proof replays) and then map `exec_text` read+execute,
+ * so they are named `*_unadmitted` (audit F2). `noble_npkg_check_integrity` runs the same
+ * checks and maps nothing.
+ *
+ * Public POSIX API:
+ *   - bool noble_npkg_check_integrity(const char *path, const char **err_out)
+ *   - bool noble_npkg_open_unadmitted(const char *path, noble_npkg_t *out, const char **err_out)
+ *   - bool noble_npkg_open_unadmitted_ex(const char *path, unsigned open_flags, noble_npkg_t *out, const char **err_out)
  *   - void *noble_npkg_lookup(const noble_npkg_t *handle, const char *symbol_name)
  *   - const noble_npkg_sym_t *noble_npkg_lookup_sym(const noble_npkg_t *handle, const char *symbol_name)
  *   - void *noble_npkg_select_symbol_for_isa(...)
@@ -76,9 +84,11 @@
      (defined(__has_include) && __has_include("noble_verify_abi.h")))
 /* Default single-core Verus-verified C-ABI delegation (`tools/noble-verify-abi/`).
  * Automatically active whenever `noble_verify_abi.h` is on the include path (zero
- * opt-in macro required): delegates 100% of `.npkg` v1/v2 container geometry, zero-padding
- * gap, NFAT directory, section BLAKE3, and `NLD1` `#![no_std]` CIC proof replay directly
- * to `libnoble_verify_abi` BEFORE any `PROT_EXEC` mapping. */
+ * opt-in macro required): delegates `.npkg` v1/v2 container geometry, zero-padding gap,
+ * NFAT directory and section BLAKE3 checks to `libnoble_verify_abi` BEFORE any `PROT_EXEC`
+ * mapping. That check replays no proof (`noble_baremetal_verify_npkg_abi` is a container
+ * verifier); only the `_nld1_` loaders replay a sidecar proof, and that proof is not bound to
+ * the consumer's statement or to the bytes, so they are unadmitted too (audit F2). */
 #include "noble_verify_abi.h"
 #define NOBLE_NPKG_VERIFIED_ABI_ACTIVE 1
 #endif
@@ -505,8 +515,70 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
     return true;
 }
 
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open_flags,
-                                                 noble_npkg_t *out, const char **err_out) {
+/* Integrity check only: reads `path` and verifies the container exactly as
+ * `noble_npkg_open_unadmitted` does (header, sections, symtab, zero-padding gaps and every
+ * section BLAKE3), then frees it. Maps nothing, makes nothing executable and admits nothing. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_check_integrity(const char *path, const char **err_out) {
+    if (path == NULL) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return false;
+    }
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    oflags |= O_NONBLOCK;
+#endif
+    int fd = open(path, oflags);
+    if (fd < 0) {
+        noble_npkg_set_err_(err_out, "E_OPEN");
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
+        (uint64_t)st.st_size > NOBLE_NPKG_MAX_FILE_BYTES) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_NPKG_BAD_FILE_SIZE");
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *snapshot = (uint8_t *)malloc(fsz);
+    if (!snapshot) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_OOM");
+        return false;
+    }
+    if (!noble_npkg_pread_exact_(fd, snapshot, fsz, 0)) {
+        free(snapshot);
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_PREAD");
+        return false;
+    }
+    close(fd);
+#ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
+    noble_npkg_verify_out_t abi_out;
+    memset(&abi_out, 0, sizeof(abi_out));
+    int32_t abi_rc = noble_baremetal_verify_npkg_abi(snapshot, fsz, &abi_out);
+    free(snapshot);
+    if (abi_rc != NOBLE_ABI_OK) {
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        return false;
+    }
+    return true;
+#else
+    noble_npkg_core_view_t view;
+    bool ok = noble_npkg_core_parse_and_verify(snapshot, fsz, &view, err_out);
+    free(snapshot);
+    return ok;
+#endif
+}
+
+/* UNADMITTED: maps `exec_text` read+execute after the integrity checks of
+ * `noble_npkg_check_integrity` only. No proof is replayed or bound to these bytes. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted_ex(const char *path, unsigned open_flags,
+                                                            noble_npkg_t *out, const char **err_out) {
     if (path == NULL || out == NULL) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
         return false;
@@ -546,13 +618,19 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open
     return true;
 }
 
-static NOBLE_NPKG_UNUSED bool noble_npkg_open(const char *path, noble_npkg_t *out,
-                                              const char **err_out) {
-    return noble_npkg_open_ex(path, NOBLE_NPKG_OPEN_FULL, out, err_out);
+/* UNADMITTED: `noble_npkg_open_unadmitted_ex` with `NOBLE_NPKG_OPEN_FULL`. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted(const char *path, noble_npkg_t *out,
+                                                         const char **err_out) {
+    return noble_npkg_open_unadmitted_ex(path, NOBLE_NPKG_OPEN_FULL, out, err_out);
 }
 
 #ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_pinned(
+/* UNADMITTED: `noble_abi_verify_npkg_nld1` checks the v1/v2 container, replays a sidecar NLD1
+ * delta that must prove a theorem named `target_root`, and binds that delta to this package
+ * (witness commitment or caller pins). The theorem is not checked against a consumer
+ * statement and need not mention the code bytes, so it reports `admitted == 0` and the code
+ * mapped here is not admitted (audit F2). */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted_pinned(
     const char *path,
     const uint8_t *base_ndjson,
     size_t base_ndjson_len,
@@ -627,11 +705,9 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_pinned(
         expected_base_closure_blake3_32,
         expected_delta_payload_blake3_32,
         &local_nld1);
-    if (abi_rc != NOBLE_ABI_OK || local_nld1.admitted != 1u) {
+    if (abi_rc != NOBLE_ABI_OK) {
         free(snapshot);
-        noble_npkg_set_err_(
-            err_out,
-            abi_rc != NOBLE_ABI_OK ? noble_verify_abi_status_code(abi_rc) : "E_NLD1_DELTA_PIN_MISMATCH");
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
         return false;
     }
 
@@ -692,7 +768,8 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_pinned(
     return true;
 }
 
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
+/* UNADMITTED: `noble_npkg_open_nld1_unadmitted_pinned` without caller pins. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted(
     const char *path,
     const uint8_t *base_ndjson,
     size_t base_ndjson_len,
@@ -702,7 +779,7 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
     noble_npkg_t *out,
     noble_npkg_nld1_verify_out_t *nld1_out,
     const char **err_out) {
-    return noble_npkg_open_nld1_pinned(
+    return noble_npkg_open_nld1_unadmitted_pinned(
         path,
         base_ndjson,
         base_ndjson_len,
@@ -720,6 +797,9 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
 
 /* Open a `.npkg` v3 container with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
  * 100% of embedded per-symbol NLD1 proofs BEFORE `mprotect(PROT_READ | PROT_EXEC)` (`r[NPKGV3-LOADER-01]`).
+ * Maps only when `noble_abi_verify_npkg_v3` reports `admitted == 1`. That ABI takes no consumer
+ * statements or code bindings, so it reports 0 and this call refuses every package today
+ * (fail closed); admission goes through `noble_stdlib_admit_npkg_v3`.
  * Rejects legacy unreplayed v1/v2 containers (E_NPKG_LEGACY_UNREPLAYED_RETIRED), CI dev keys
  * when `require_prod_key_custody != 0` (E_RELEASE_DEV_KEY_FORBIDDEN), and compromised-key forgeries. */
 static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(

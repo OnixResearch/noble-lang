@@ -1307,31 +1307,210 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
 // Gate 11: Zero-POSIX core source/header/tree ban & 3-target freestanding C99
 // ============================================================================
 
+/// What a byte of Rust source is, for gates that read Rust as text (audit F3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteClass {
+    Code,
+    /// `//` and nested `/* */` comments, doc comments included.
+    Comment,
+    /// String, raw string, byte string and char literals, quotes included.
+    Literal,
+}
+
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Classifies every byte of `src` as code, comment or literal. It understands `//` and nested
+/// `/* */` comments, `"..."` with escapes, raw strings (`r#"..."#`, also `b`/`c`-prefixed),
+/// and tells char literals (`'{'`, `'\''`, `'\u{7b}'`) from lifetimes and labels (`'a`), so a
+/// `//` or a brace inside a literal is never read as code. Unterminated literals and comments
+/// run to the end of the file.
+pub(crate) fn rust_byte_classes(src: &str) -> Vec<ByteClass> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = vec![ByteClass::Code; n];
+    let mut i = 0usize;
+    let fill = |out: &mut [ByteClass], from: usize, to: usize, class: ByteClass| {
+        for c in &mut out[from..to.min(n)] {
+            *c = class;
+        }
+    };
+    while i < n {
+        let c = b[i];
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let end = src[i..].find('\n').map_or(n, |p| i + p);
+            fill(&mut out, i, end, ByteClass::Comment);
+            i = end;
+            continue;
+        }
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < n && depth > 0 {
+                if b[j] == b'/' && j + 1 < n && b[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && j + 1 < n && b[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            fill(&mut out, i, j, ByteClass::Comment);
+            i = j;
+            continue;
+        }
+        // Raw strings: `r"`, `r#"`, `br#"`, `cr#"` (the prefix must start a token).
+        if c == b'r' {
+            let prefix_start = if i > 0 && (b[i - 1] == b'b' || b[i - 1] == b'c') {
+                i - 1
+            } else {
+                i
+            };
+            let starts_token = prefix_start == 0 || !ident_byte(b[prefix_start - 1]);
+            let mut j = i + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if starts_token && j < n && b[j] == b'"' {
+                let hashes = j - i - 1;
+                let mut close = None;
+                let mut k = j + 1;
+                while k < n {
+                    if b[k] == b'"' && b[k + 1..].iter().take(hashes).filter(|&&h| h == b'#').count() == hashes {
+                        close = Some(k + 1 + hashes);
+                        break;
+                    }
+                    k += 1;
+                }
+                let end = close.unwrap_or(n);
+                fill(&mut out, i, end, ByteClass::Literal);
+                i = end;
+                continue;
+            }
+        }
+        if c == b'"' {
+            let mut j = i + 1;
+            while j < n {
+                match b[j] {
+                    b'\\' => j += 2,
+                    b'"' => {
+                        j += 1;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            fill(&mut out, i, j, ByteClass::Literal);
+            i = j;
+            continue;
+        }
+        if c == b'\'' {
+            // Char literal: `'\...'` or exactly one char then `'`; otherwise a lifetime/label.
+            if i + 1 < n && b[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j < n {
+                    j += 1; // the escaped byte (`'`, `\\`, `n`, `u`, `x`, ...)
+                }
+                while j < n && b[j] != b'\'' && b[j] != b'\n' {
+                    j += 1;
+                }
+                let end = if j < n && b[j] == b'\'' { j + 1 } else { j };
+                fill(&mut out, i, end, ByteClass::Literal);
+                i = end;
+                continue;
+            }
+            if let Some(ch) = src[i + 1..].chars().next() {
+                let after = i + 1 + ch.len_utf8();
+                if ch != '\'' && after < n && b[after] == b'\'' {
+                    fill(&mut out, i, after + 1, ByteClass::Literal);
+                    i = after + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `src` with every byte of class `class` replaced by a space (newlines kept), so byte offsets
+/// and line numbers are unchanged.
+pub(crate) fn mask_rust_bytes(src: &str, classes: &[ByteClass], class: ByteClass) -> String {
+    let bytes: Vec<u8> = src
+        .bytes()
+        .zip(classes)
+        .map(|(b, &c)| if c == class && b != b'\n' { b' ' } else { b })
+        .collect();
+    // Only whole multi-byte chars are ever masked (literal and comment spans start and end on
+    // ASCII), so the result stays UTF-8; fall back to the input if that ever fails.
+    String::from_utf8(bytes).unwrap_or_else(|_| src.to_string())
+}
+
+/// Production Rust text: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items removed and comments
+/// blanked. Comment detection and the brace counting that finds the end of a test item ignore
+/// string and char literals (audit F3: `"https://..."` no longer hides the rest of its line, and
+/// `'{'` in a test item no longer hides the rest of the file). String contents stay visible.
 pub(crate) fn strip_cfg_test_and_line_comments(src: &str) -> String {
+    let classes = rust_byte_classes(src);
+    let decommented = mask_rust_bytes(src, &classes, ByteClass::Comment);
     let mut lines = Vec::new();
     let mut in_test = false;
     let mut depth: isize = 0;
-    for line in src.lines() {
+    let mut offset = 0usize;
+    for raw in decommented.split('\n') {
+        let line_start = offset;
+        offset += raw.len() + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let code_braces = |from: usize, to: usize| -> (isize, isize) {
+            let mut opens = 0isize;
+            let mut closes = 0isize;
+            for (k, byte) in line.bytes().enumerate().take(to).skip(from) {
+                if classes[line_start + k] == ByteClass::Code {
+                    match byte {
+                        b'{' => opens += 1,
+                        b'}' => closes += 1,
+                        _ => {}
+                    }
+                }
+            }
+            (opens, closes)
+        };
         let s = line.trim();
-        if !in_test && (s.starts_with("#[cfg(test)]") || s.starts_with("#[cfg(all(test,")) {
+        let mut item_from = 0usize;
+        let attr_start = line.len() - line.trim_start().len();
+        let attr_is_code = classes
+            .get(line_start + attr_start)
+            .is_some_and(|c| *c == ByteClass::Code);
+        if !in_test
+            && attr_is_code
+            && (s.starts_with("#[cfg(test)]") || s.starts_with("#[cfg(all(test,"))
+        {
             in_test = true;
             depth = 0;
-            continue;
+            // An item on the same line as its attribute starts right after the attribute.
+            let attr_end = line[attr_start..]
+                .find(']')
+                .map_or(line.len(), |p| attr_start + p + 1);
+            if line[attr_end..].trim().is_empty() {
+                continue;
+            }
+            item_from = attr_end;
         }
         if in_test {
-            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
-            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            let (opens, closes) = code_braces(item_from, line.len());
             depth += opens - closes;
-            if depth <= 0 && (line.contains('}') || s.ends_with(';')) {
+            let rest = line[item_from..].trim();
+            if depth <= 0 && (closes > 0 || rest.ends_with(';')) {
                 in_test = false;
             }
             continue;
         }
-        let code = match line.find("//") {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
-        lines.push(code);
+        lines.push(line.trim_end());
     }
     lines.join("\n")
 }

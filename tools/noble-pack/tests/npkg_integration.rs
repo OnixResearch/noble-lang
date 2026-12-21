@@ -1486,7 +1486,10 @@ fn authenticated_bytes_declarations_and_verdict_downgrades() {
         "exported_symbol_count": 1, "authenticated_symbol_count": 1,
         "live_replayed": false, "independent_kernel_verified": false,
         "replayed_symbol_count": 0, "verified_symbol_count": 0,
-        "unverified_text_bytes": 0, "wx_clean": true,
+        // Nothing verified: every exec_text byte is unverified (audit F7).
+        "exec_text_len": verified.header().exec_text_len,
+        "unverified_text_bytes": verified.header().exec_text_len,
+        "uncovered_text_bytes": 0, "wx_clean": true,
     });
     let report = verify(&response, true, false).expect("authenticated only");
     assert!(report.authentication.authenticated && report.span_coverage.complete);
@@ -1500,6 +1503,9 @@ fn authenticated_bytes_declarations_and_verdict_downgrades() {
         ("authenticated", serde_json::json!(false)),
         ("authenticated_symbol_count", serde_json::json!(0)),
         ("verified_symbol_count", serde_json::json!(1)),
+        // The old hard-coded 0 claimed verified bytes beside `verified: false` (audit F7).
+        ("unverified_text_bytes", serde_json::json!(0)),
+        ("exec_text_len", serde_json::Value::Null),
     ] {
         let mut altered = response.clone();
         altered[field] = bad;
