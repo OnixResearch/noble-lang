@@ -53,6 +53,30 @@ pub const FASTVC_TRUST_ROLE: &str = "fastvc_static_precheck_only";
 /// Maximum accepted size for a Valence verification cache JSON file (8 MiB).
 pub const MAX_VALENCE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Schema identifier for RSI Loop #4 Valence distilled synthesis hints (`valence.distilled-hints.v1`).
+pub const DISTILLED_HINTS_SCHEMA_V1: &str = "valence.distilled-hints.v1";
+
+/// Honest trust-role label for distilled hints (strictly untrusted synthesis hints; NEVER admits execution).
+pub const DISTILLED_HINT_TRUST_ROLE: &str = "untrusted_synthesis_hint";
+
+/// Domain separator for deterministic distilled-hint content IDs.
+pub const DISTILLED_HINT_ID_DOMAIN: &str = "valence.distilled-hint.id.v1";
+
+/// Maximum accepted size for a serialized `valence.distilled-hints.v1` JSON file (4 MiB).
+pub const MAX_DISTILLED_HINTS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Hard capacity ceiling on entries inside a [`DistilledHintStore`].
+pub const MAX_DISTILLED_HINTS_ENTRIES: usize = 4_096;
+
+/// Hard ceiling on matched hints returned by a single [`lookup_distilled_hints_for_functions`] call.
+pub const MAX_HINTS_PER_LOOKUP: usize = 64;
+
+/// Hard byte ceiling on a single distilled hint string.
+pub const MAX_HINT_TEXT_BYTES: usize = 1_024;
+
+/// Hard ceiling on diagnostic codes tagged on a single distilled hint entry.
+pub const MAX_DIAGNOSTIC_CODES_PER_HINT: usize = 32;
+
 /// Domain separator for Valence content-addressed proof-cache keys
 /// (matches `valence-core::proof_cache::PROOF_CACHE_KEY_DOMAIN`).
 pub const PROOF_CACHE_KEY_DOMAIN: &str = "valence.proof-cache.key.v1";
@@ -181,6 +205,359 @@ pub struct ValenceCacheLookupReport {
     pub lookups: Vec<ValenceCacheFunctionLookup>,
 }
 
+/// Category of an untrusted synthesis hint distilled from a prior verified proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistilledHintKind {
+    LoopInvariant,
+    BoundsGuard,
+    LeanTactic,
+    CtMasking,
+    Precondition,
+}
+
+impl DistilledHintKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopInvariant => "loop_invariant",
+            Self::BoundsGuard => "bounds_guard",
+            Self::LeanTactic => "lean_tactic",
+            Self::CtMasking => "ct_masking",
+            Self::Precondition => "precondition",
+        }
+    }
+}
+
+/// Canonical untrusted synthesis hint entry inside `valence.distilled-hints.v1`.
+///
+/// Strict TCB boundary: this is NEVER a proof witness (`trust_role == "untrusted_synthesis_hint"`,
+/// `execution_admitted == false` enforced fail-closed by [`Self::validate`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistilledHintEntry {
+    pub hint_id: String,
+    pub canonical_fn_blake3: String,
+    pub function_name: String,
+    pub kind: DistilledHintKind,
+    pub diagnostic_codes: BTreeSet<String>,
+    pub hint_text: String,
+    pub source_proof_hash: Option<String>,
+    pub trust_role: String,
+    pub execution_admitted: bool,
+    pub observed_success_count: u64,
+}
+
+impl DistilledHintEntry {
+    /// Validate every field exhaustively (zero `..` wildcards) and enforce untrusted-hint posture.
+    pub fn validate(&self) -> Result<(), ValenceBridgeError> {
+        let Self {
+            hint_id,
+            canonical_fn_blake3,
+            function_name,
+            kind,
+            diagnostic_codes,
+            hint_text,
+            source_proof_hash,
+            trust_role,
+            execution_admitted,
+            observed_success_count,
+        } = self;
+
+        if trust_role != DISTILLED_HINT_TRUST_ROLE {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_INVALID_TRUST_ROLE",
+                format!(
+                    "distilled hint trust_role `{trust_role}` must equal `{DISTILLED_HINT_TRUST_ROLE}`"
+                ),
+            ));
+        }
+        if *execution_admitted {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_ADMISSION_FORBIDDEN",
+                "distilled synthesis hints MUST NEVER set execution_admitted=true",
+            ));
+        }
+        check_digest("hint_id", hint_id)?;
+        check_digest("canonical_fn_blake3", canonical_fn_blake3)?;
+        if let Some(proof_hex) = source_proof_hash {
+            check_digest("source_proof_hash", proof_hex)?;
+        }
+        if function_name.trim().is_empty() {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_EMPTY_FIELD",
+                "distilled hint `function_name` must not be empty",
+            ));
+        }
+        if hint_text.trim().is_empty() || hint_text.len() > MAX_HINT_TEXT_BYTES {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_INVALID_TEXT",
+                format!(
+                    "distilled hint `hint_text` length {} must be in 1..={MAX_HINT_TEXT_BYTES}",
+                    hint_text.len()
+                ),
+            ));
+        }
+        if diagnostic_codes.len() > MAX_DIAGNOSTIC_CODES_PER_HINT {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_CAPACITY",
+                format!(
+                    "distilled hint has {} diagnostic_codes (cap {MAX_DIAGNOSTIC_CODES_PER_HINT})",
+                    diagnostic_codes.len()
+                ),
+            ));
+        }
+        for code in diagnostic_codes {
+            if code.trim().is_empty() {
+                return Err(ValenceBridgeError::new(
+                    "E_VALENCE_HINT_EMPTY_FIELD",
+                    "distilled hint `diagnostic_codes` must not contain empty entries",
+                ));
+            }
+        }
+        if *observed_success_count == 0 {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_ZERO_SUCCESS",
+                "distilled hint `observed_success_count` must be >= 1",
+            ));
+        }
+        let expected_id = compute_distilled_hint_id(canonical_fn_blake3, *kind, hint_text);
+        if hint_id != &expected_id {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_ID_MISMATCH",
+                format!("distilled hint_id mismatch: expected `{expected_id}`, found `{hint_id}`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded deterministic `valence.distilled-hints.v1` feedback cache store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistilledHintStore {
+    pub schema: String,
+    pub trust_role: String,
+    pub execution_admitted: bool,
+    pub max_entries: usize,
+    pub entries: BTreeMap<String, DistilledHintEntry>,
+}
+
+impl DistilledHintStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            schema: DISTILLED_HINTS_SCHEMA_V1.to_string(),
+            trust_role: DISTILLED_HINT_TRUST_ROLE.to_string(),
+            execution_admitted: false,
+            max_entries: MAX_DISTILLED_HINTS_ENTRIES,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_capacity_limit(max_entries: usize) -> Result<Self, ValenceBridgeError> {
+        if max_entries == 0 || max_entries > MAX_DISTILLED_HINTS_ENTRIES {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_CAPACITY",
+                format!(
+                    "distilled hint store max_entries {max_entries} must be in 1..={MAX_DISTILLED_HINTS_ENTRIES}"
+                ),
+            ));
+        }
+        Ok(Self {
+            schema: DISTILLED_HINTS_SCHEMA_V1.to_string(),
+            trust_role: DISTILLED_HINT_TRUST_ROLE.to_string(),
+            execution_admitted: false,
+            max_entries,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// Validate schema, trust role, capacity bounds, and every entry exhaustively.
+    pub fn validate(&self) -> Result<(), ValenceBridgeError> {
+        let Self {
+            schema,
+            trust_role,
+            execution_admitted,
+            max_entries,
+            entries,
+        } = self;
+
+        if schema != DISTILLED_HINTS_SCHEMA_V1 {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_INVALID_SCHEMA",
+                format!(
+                    "invalid distilled hints schema `{schema}`; expected `{DISTILLED_HINTS_SCHEMA_V1}`"
+                ),
+            ));
+        }
+        if trust_role != DISTILLED_HINT_TRUST_ROLE {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_INVALID_TRUST_ROLE",
+                format!(
+                    "distilled hint store trust_role `{trust_role}` must equal `{DISTILLED_HINT_TRUST_ROLE}`"
+                ),
+            ));
+        }
+        if *execution_admitted {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_ADMISSION_FORBIDDEN",
+                "distilled hint store MUST NEVER set execution_admitted=true",
+            ));
+        }
+        if *max_entries == 0 || *max_entries > MAX_DISTILLED_HINTS_ENTRIES {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_CAPACITY",
+                format!(
+                    "distilled hint store max_entries {max_entries} must be in 1..={MAX_DISTILLED_HINTS_ENTRIES}"
+                ),
+            ));
+        }
+        if entries.len() > *max_entries {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_CAPACITY",
+                format!(
+                    "distilled hint store entry count {} exceeds max_entries {max_entries}",
+                    entries.len()
+                ),
+            ));
+        }
+        for (map_key, entry) in entries {
+            entry.validate()?;
+            if map_key != &entry.hint_id {
+                return Err(ValenceBridgeError::new(
+                    "E_VALENCE_HINT_ID_MISMATCH",
+                    format!(
+                        "distilled hint map key `{map_key}` does not match entry hint_id `{}`",
+                        entry.hint_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingest a distilled synthesis hint into the bounded store (upserting & incrementing
+    /// `observed_success_count` if already present, or failing closed when capacity is full).
+    pub fn ingest_hint(
+        &mut self,
+        canonical_fn_blake3: &str,
+        function_name: &str,
+        kind: DistilledHintKind,
+        diagnostic_codes: BTreeSet<String>,
+        hint_text: &str,
+        source_proof_hash: Option<String>,
+    ) -> Result<DistilledHintEntry, ValenceBridgeError> {
+        self.validate()?;
+        check_digest("canonical_fn_blake3", canonical_fn_blake3)?;
+        if let Some(ref proof_hex) = source_proof_hash {
+            check_digest("source_proof_hash", proof_hex)?;
+        }
+        let hint_id = compute_distilled_hint_id(canonical_fn_blake3, kind, hint_text);
+
+        if let Some(existing) = self.entries.get_mut(&hint_id) {
+            for code in diagnostic_codes {
+                if existing.diagnostic_codes.len() >= MAX_DIAGNOSTIC_CODES_PER_HINT {
+                    break;
+                }
+                if !code.trim().is_empty() {
+                    existing.diagnostic_codes.insert(code);
+                }
+            }
+            if existing.source_proof_hash.is_none() && source_proof_hash.is_some() {
+                existing.source_proof_hash = source_proof_hash;
+            }
+            existing.observed_success_count = existing.observed_success_count.saturating_add(1);
+            let cloned = existing.clone();
+            cloned.validate()?;
+            return Ok(cloned);
+        }
+
+        if self.entries.len() >= self.max_entries {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_CAPACITY",
+                format!(
+                    "distilled hint store reached bounded capacity ({} entries)",
+                    self.max_entries
+                ),
+            ));
+        }
+
+        let entry = DistilledHintEntry {
+            hint_id: hint_id.clone(),
+            canonical_fn_blake3: canonical_fn_blake3.to_string(),
+            function_name: function_name.trim().to_string(),
+            kind,
+            diagnostic_codes,
+            hint_text: hint_text.to_string(),
+            source_proof_hash,
+            trust_role: DISTILLED_HINT_TRUST_ROLE.to_string(),
+            execution_admitted: false,
+            observed_success_count: 1,
+        };
+        entry.validate()?;
+        self.entries.insert(hint_id, entry.clone());
+        Ok(entry)
+    }
+
+    /// Ingest feedback distilled from a validated `ValenceVerdict::Verified` receipt.
+    ///
+    /// Fails closed if the receipt is not `Verified` or lacks a canonical `proof_artifact_hash`.
+    pub fn ingest_feedback_from_verified_receipt(
+        &mut self,
+        receipt: &ValenceVerificationReceipt,
+        function_name: &str,
+        kind: DistilledHintKind,
+        diagnostic_codes: BTreeSet<String>,
+        hint_text: &str,
+    ) -> Result<DistilledHintEntry, ValenceBridgeError> {
+        receipt.validate()?;
+        if receipt.verdict != ValenceVerdict::Verified || receipt.proof_artifact_hash.is_none() {
+            return Err(ValenceBridgeError::new(
+                "E_VALENCE_HINT_UNVERIFIED_SOURCE",
+                "only verified receipts with a canonical proof_artifact_hash may feed distilled hints",
+            ));
+        }
+        self.ingest_hint(
+            &receipt.canonical_fn_blake3,
+            function_name,
+            kind,
+            diagnostic_codes,
+            hint_text,
+            receipt.proof_artifact_hash.clone(),
+        )
+    }
+}
+
+impl Default for DistilledHintStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Single matched distilled hint surfaced during `guard-nssa --hints` or `build-verified --hints`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistilledHintMatch {
+    pub hint_id: String,
+    pub function_name: String,
+    pub match_basis: String,
+    pub kind: DistilledHintKind,
+    pub hint_text: String,
+    pub source_proof_hash: Option<String>,
+    pub observed_success_count: u64,
+    pub trust_role: String,
+    pub execution_admitted: bool,
+}
+
+/// Aggregate distilled-hint lookup report attached when `--hints` is supplied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistilledHintsLookupReport {
+    pub hints_schema: String,
+    pub trust_role: String,
+    pub execution_admitted: bool,
+    pub matched_count: usize,
+    pub matches: Vec<DistilledHintMatch>,
+}
+
 /// Canonical `<5ms` shift-left guard report (`noble.guard-nssa.v1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NssaGuardReport {
@@ -193,6 +570,8 @@ pub struct NssaGuardReport {
     pub fastvc: Option<FastVcReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<ValenceCacheLookupReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distilled_hints: Option<DistilledHintsLookupReport>,
 }
 
 /// Verification verdict matching `valence-core::proof_cache::VerificationVerdict`.
@@ -405,6 +784,21 @@ pub fn compute_valence_key_hash(
     hash_length_prefixed(&mut hasher, contract_hash.as_bytes());
     hash_length_prefixed(&mut hasher, policy_hash.as_bytes());
     hash_length_prefixed(&mut hasher, verifier_kind.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Compute the deterministic content-addressed `hint_id` for a `valence.distilled-hints.v1` entry.
+#[must_use]
+pub fn compute_distilled_hint_id(
+    canonical_fn_blake3: &str,
+    kind: DistilledHintKind,
+    hint_text: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_length_prefixed(&mut hasher, DISTILLED_HINT_ID_DOMAIN.as_bytes());
+    hash_length_prefixed(&mut hasher, canonical_fn_blake3.as_bytes());
+    hash_length_prefixed(&mut hasher, kind.as_str().as_bytes());
+    hash_length_prefixed(&mut hasher, hint_text.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -637,6 +1031,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
             }],
             fastvc: None,
             cache: None,
+            distilled_hints: None,
         };
     }
 
@@ -676,6 +1071,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 diagnostics,
                 fastvc: None,
                 cache: None,
+                distilled_hints: None,
             };
         }
         Err(err) => {
@@ -710,6 +1106,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                         diagnostics,
                         fastvc: None,
                         cache: None,
+                        distilled_hints: None,
                     };
                 }
             }
@@ -767,6 +1164,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 diagnostics,
                 fastvc: None,
                 cache: None,
+                distilled_hints: None,
             };
         }
         Ok(_empty) => None,
@@ -826,6 +1224,7 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
         diagnostics,
         fastvc: None,
         cache: None,
+        distilled_hints: None,
     }
 }
 
@@ -1883,22 +2282,123 @@ pub fn lookup_functions_in_valence_cache(
     })
 }
 
+/// Strictly parse and validate a serialized `valence.distilled-hints.v1` JSON store.
+///
+/// Rejects unknown fields, forged `execution_admitted: true`, invalid `trust_role`, malformed
+/// digests, mismatched `hint_id` values, and entries exceeding bounded capacity.
+pub fn parse_and_validate_distilled_hints_json(
+    raw_json: &str,
+) -> Result<DistilledHintStore, ValenceBridgeError> {
+    let store: DistilledHintStore = serde_json::from_str(raw_json).map_err(|err| {
+        ValenceBridgeError::new(
+            "E_VALENCE_HINTS_JSON",
+            format!("invalid Valence distilled hints JSON: {err}"),
+        )
+    })?;
+    store.validate()?;
+    Ok(store)
+}
+
+/// Look up reusable `@inv` / bounds / Lean tactic synthesis hints from a validated
+/// `valence.distilled-hints.v1` store for guarded functions and optional FastVC diagnostics.
+///
+/// Strict TCB boundary: every returned match is explicitly tagged
+/// `trust_role: "untrusted_synthesis_hint"`, `execution_admitted: false`.
+pub fn lookup_distilled_hints_for_functions(
+    functions: &[NssaGuardedFunction],
+    fastvc: Option<&FastVcReport>,
+    store: &DistilledHintStore,
+) -> Result<DistilledHintsLookupReport, ValenceBridgeError> {
+    store.validate()?;
+
+    let fn_hashes: BTreeSet<&str> = functions
+        .iter()
+        .map(|f| f.canonical_fn_blake3.as_str())
+        .collect();
+    let fn_names: BTreeSet<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    let active_diag_codes: BTreeSet<&str> = fastvc
+        .map(|fvc| {
+            fvc.diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<BTreeSet<&str>>()
+        })
+        .unwrap_or_default();
+
+    let mut ranked: Vec<(u8, u64, &DistilledHintEntry, &'static str)> = Vec::new();
+    for entry in store.entries.values() {
+        let basis = if fn_hashes.contains(entry.canonical_fn_blake3.as_str()) {
+            Some((0u8, "exact_fn_blake3"))
+        } else if !active_diag_codes.is_empty()
+            && entry
+                .diagnostic_codes
+                .iter()
+                .any(|c| active_diag_codes.contains(c.as_str()))
+        {
+            Some((1u8, "diagnostic_code"))
+        } else if fn_names.contains(entry.function_name.as_str()) {
+            Some((2u8, "function_name"))
+        } else {
+            None
+        };
+
+        if let Some((priority, label)) = basis {
+            ranked.push((priority, entry.observed_success_count, entry, label));
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.hint_id.cmp(&b.2.hint_id))
+    });
+
+    let mut matches = Vec::with_capacity(ranked.len().min(MAX_HINTS_PER_LOOKUP));
+    for (_prio, _succ, entry, match_basis) in ranked.into_iter().take(MAX_HINTS_PER_LOOKUP) {
+        matches.push(DistilledHintMatch {
+            hint_id: entry.hint_id.clone(),
+            function_name: entry.function_name.clone(),
+            match_basis: match_basis.to_string(),
+            kind: entry.kind,
+            hint_text: entry.hint_text.clone(),
+            source_proof_hash: entry.source_proof_hash.clone(),
+            observed_success_count: entry.observed_success_count,
+            trust_role: DISTILLED_HINT_TRUST_ROLE.to_string(),
+            execution_admitted: false,
+        });
+    }
+
+    let matched_count = matches.len();
+    Ok(DistilledHintsLookupReport {
+        hints_schema: store.schema.clone(),
+        trust_role: DISTILLED_HINT_TRUST_ROLE.to_string(),
+        execution_admitted: false,
+        matched_count,
+        matches,
+    })
+}
+
 /// Run the full keystroke-time `<50 ms` shift-left guard combining:
 /// 1. `<5 ms` AST + canonical alpha-normalized `fn_blake3` structural guard ([`guard_nssa_source`]),
 /// 2. optional deterministic FastVC bounds/overflow/CT-taint/missing-invariant pre-check
-///    ([`run_fastvc_precheck`]), and
-/// 3. optional Valence verification cache early-cutoff lookup ([`lookup_functions_in_valence_cache`]).
+///    ([`run_fastvc_precheck`]),
+/// 3. optional Valence verification cache early-cutoff lookup ([`lookup_functions_in_valence_cache`]),
+/// 4. optional Valence distilled synthesis-hint lookup ([`lookup_distilled_hints_for_functions`]).
 ///
 /// Fails closed (`report.ok = false`) on any structural or blocking FastVC error, and NEVER
 /// fabricates `verdict: "verified"` for cache misses or unverified entries.
-pub fn guard_nssa_with_fastvc_and_cache(
+pub fn guard_nssa_with_fastvc_cache_and_hints(
     path: &str,
     source: &str,
     run_fastvc: bool,
     cache: Option<&ValenceVerificationCache>,
+    hints: Option<&DistilledHintStore>,
 ) -> Result<NssaGuardReport, ValenceBridgeError> {
     if let Some(cache_store) = cache {
         cache_store.validate()?;
+    }
+    if let Some(hint_store) = hints {
+        hint_store.validate()?;
     }
 
     let mut report = guard_nssa_source(path, source);
@@ -1926,7 +2426,27 @@ pub fn guard_nssa_with_fastvc_and_cache(
         report.cache = Some(lookup);
     }
 
+    if let Some(hint_store) = hints {
+        let lookup = lookup_distilled_hints_for_functions(
+            &report.functions,
+            report.fastvc.as_ref(),
+            hint_store,
+        )?;
+        report.distilled_hints = Some(lookup);
+    }
+
     Ok(report)
+}
+
+/// Run the full keystroke-time `<50 ms` shift-left guard combining structural guard, optional
+/// FastVC pre-check, and optional Valence verification cache early-cutoff lookup.
+pub fn guard_nssa_with_fastvc_and_cache(
+    path: &str,
+    source: &str,
+    run_fastvc: bool,
+    cache: Option<&ValenceVerificationCache>,
+) -> Result<NssaGuardReport, ValenceBridgeError> {
+    guard_nssa_with_fastvc_cache_and_hints(path, source, run_fastvc, cache, None)
 }
 
 /// Construct and validate a canonical `valence.verification-receipt.v1` entry.
