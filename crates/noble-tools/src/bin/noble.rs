@@ -68,6 +68,10 @@ use noble_tools::stdlib_ffi_pack::{
     FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
     FFI_PACK_SCHEMA_V1,
 };
+use noble_tools::valence_bridge::{
+    export_valence_cache_for_nssa, guard_nssa_source, NssaGuardDiagnostic, NssaGuardReport,
+    NssaGuardedFunction, ValenceBridgeError, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_EVIDENCE_BYTES,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -169,6 +173,12 @@ fn print_usage() {
                Sub-50ms interactive static preflight of an .nssa kernel (full parse, whole-input\n\
                exhaustion, alpha-canonical ssa_blake3, definite assignment, linearity, and CT/loop\n\
                hazard audit; static_preflight_only, execution_admitted=false).\n\
+           guard-nssa (<FILE.nssa> | --stdin) [--json]\n\
+               Sub-5ms shift-left .nssa structural guard and canonical BLAKE3 kernel fingerprinter\n\
+               (noble.guard-nssa.v1; exits 0 on pass, 1 on error; never admits execution).\n\
+           valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]\n\
+               Export canonical valence.verification-cache.v1 receipts for .nssa kernels\n\
+               (strict TCB: NEVER fabricates verified without real .npkg v3 or evidence verification).\n\
            recipe <inspect|cutoff|verify|replay-alpha> [args...]\n\
                Inspect noble-recipe/v1 derivations, evaluate 4-layer semantic early cutoff,\n\
                deterministically verify/replay recipes (Noble's `jj verify`), or run alpha-rename.\n\
@@ -346,6 +356,11 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "check" => {
             cmd_check(rest)?;
+            Ok(0)
+        }
+        "guard-nssa" => cmd_guard_nssa(rest),
+        "valence-export" => {
+            cmd_valence_export(rest)?;
             Ok(0)
         }
         "recipe" => {
@@ -6444,6 +6459,382 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
             }
         }
     }
+    Ok(())
+}
+
+fn map_valence_err(err: ValenceBridgeError) -> CliError {
+    CliError::fail(err.code, err.message)
+}
+
+fn read_stdin_bounded(max_bytes: u64) -> Result<Vec<u8>, CliError> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    std::io::stdin()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| CliError::fail("E_NOBLE_IO_READ", format!("failed to read stdin: {e}")))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(CliError::fail(
+            "E_NOBLE_FILE_TOO_LARGE",
+            format!("stdin .nssa input exceeds limit {max_bytes} B"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
+    let mut file_path: Option<PathBuf> = None;
+    let mut use_stdin = false;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "--stdin" => {
+                use_stdin = true;
+                i += 1;
+            }
+            "--file" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--file requires a path argument"))?;
+                set_unique_path(&mut file_path, "--file", val, "noble guard-nssa")?;
+                i += 2;
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: noble guard-nssa (<FILE.nssa> | --stdin [--file <LABEL>]) [--json]");
+                return Ok(0);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--file=") {
+                    set_unique_path(&mut file_path, "--file", val, "noble guard-nssa")?;
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble guard-nssa`"
+                    )));
+                } else {
+                    set_unique_path(&mut file_path, "<FILE>", other, "noble guard-nssa")?;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let (display_label, bytes) = if use_stdin {
+        let label = file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<stdin>".to_string());
+        (label, read_stdin_bounded(MAX_GUARD_NSSA_BYTES)?)
+    } else {
+        let path = file_path.ok_or_else(|| {
+            CliError::usage("usage: noble guard-nssa (<FILE.nssa> | --stdin) [--json]")
+        })?;
+        let label = path.display().to_string();
+        let bytes = read_regular_file_bounded(&path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
+        (label, bytes)
+    };
+
+    let source = String::from_utf8(bytes).map_err(|e| {
+        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+    })?;
+    let report = guard_nssa_source(&display_label, &source);
+    let ok = report.ok;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            let NssaGuardReport {
+                schema,
+                ok: report_ok,
+                file,
+                functions,
+                diagnostics,
+            } = report;
+            let status = if report_ok { "PASS" } else { "FAIL" };
+            println!("NOBLE GUARD-NSSA {status}: {file} (schema={schema})");
+            for func in functions {
+                let NssaGuardedFunction {
+                    name,
+                    canonical_fn_blake3,
+                    has_precondition,
+                    param_count,
+                } = func;
+                println!(
+                    "  fn {name} (params={param_count}, @pre={has_precondition}) blake3={canonical_fn_blake3}"
+                );
+            }
+            for diag in diagnostics {
+                let NssaGuardDiagnostic {
+                    code,
+                    severity,
+                    line,
+                    message,
+                } = diag;
+                println!("  [{severity} {code} line {line}] {message}");
+            }
+        }
+    }
+
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn set_unique_string(
+    slot: &mut Option<String>,
+    flag: &str,
+    val: &str,
+    cmd_name: &str,
+) -> Result<(), CliError> {
+    if val.trim().is_empty() {
+        return Err(CliError::usage(format!(
+            "{flag} requires a non-empty value for `{cmd_name}`"
+        )));
+    }
+    if slot.is_some() {
+        return Err(CliError::usage(format!(
+            "duplicate {flag} argument for `{cmd_name}`"
+        )));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
+fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
+    let mut nssa_path: Option<PathBuf> = None;
+    let mut spec_id: Option<String> = None;
+    let mut contract_id: Option<String> = None;
+    let mut npkg_path: Option<PathBuf> = None;
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut repos = BTreeSet::new();
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nssa" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--nssa requires a file path"))?;
+                set_unique_path(&mut nssa_path, "--nssa", val, "noble valence-export")?;
+                i += 2;
+            }
+            "--spec-id" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--spec-id requires a 64-hex BLAKE3 digest"))?;
+                set_unique_string(&mut spec_id, "--spec-id", val, "noble valence-export")?;
+                i += 2;
+            }
+            "--contract-id" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--contract-id requires a 64-hex BLAKE3 digest")
+                })?;
+                set_unique_string(
+                    &mut contract_id,
+                    "--contract-id",
+                    val,
+                    "noble valence-export",
+                )?;
+                i += 2;
+            }
+            "--npkg" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--npkg requires a file path"))?;
+                set_unique_path(&mut npkg_path, "--npkg", val, "noble valence-export")?;
+                i += 2;
+            }
+            "--evidence" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--evidence requires a file path"))?;
+                set_unique_path(&mut evidence_path, "--evidence", val, "noble valence-export")?;
+                i += 2;
+            }
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--repo requires a repository name"))?;
+                if val.trim().is_empty() {
+                    return Err(CliError::usage("--repo requires a non-empty repository name"));
+                }
+                repos.insert(val.trim().to_string());
+                i += 2;
+            }
+            "--out" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--out requires a file path"))?;
+                set_unique_path(&mut out_path, "--out", val, "noble valence-export")?;
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noble valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]"
+                );
+                return Ok(());
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--nssa=") {
+                    set_unique_path(&mut nssa_path, "--nssa", val, "noble valence-export")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--spec-id=") {
+                    set_unique_string(&mut spec_id, "--spec-id", val, "noble valence-export")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--contract-id=") {
+                    set_unique_string(
+                        &mut contract_id,
+                        "--contract-id",
+                        val,
+                        "noble valence-export",
+                    )?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--npkg=") {
+                    set_unique_path(&mut npkg_path, "--npkg", val, "noble valence-export")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--evidence=") {
+                    set_unique_path(&mut evidence_path, "--evidence", val, "noble valence-export")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--repo=") {
+                    if val.trim().is_empty() {
+                        return Err(CliError::usage("--repo= requires a non-empty repository name"));
+                    }
+                    repos.insert(val.trim().to_string());
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--out=") {
+                    set_unique_path(&mut out_path, "--out", val, "noble valence-export")?;
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble valence-export`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let nssa_path = nssa_path.ok_or_else(|| {
+        CliError::usage("`noble valence-export` requires --nssa <FILE>")
+    })?;
+    let spec_id = spec_id.ok_or_else(|| {
+        CliError::usage("`noble valence-export` requires --spec-id <HEX>")
+    })?;
+    let contract_id = contract_id.ok_or_else(|| {
+        CliError::usage("`noble valence-export` requires --contract-id <HEX>")
+    })?;
+
+    let nssa_bytes = read_regular_file_bounded(&nssa_path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
+    let nssa_source = String::from_utf8(nssa_bytes).map_err(|e| {
+        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+    })?;
+
+    let npkg_bytes = match &npkg_path {
+        Some(p) => Some(read_regular_file_bounded(
+            p,
+            NPKG_MAX_FILE_BYTES,
+            ".npkg container",
+        )?),
+        None => None,
+    };
+
+    let evidence_source = match &evidence_path {
+        Some(p) => {
+            let ev_bytes = read_regular_file_bounded(
+                p,
+                MAX_VALENCE_EVIDENCE_BYTES,
+                "Noble evidence JSON",
+            )?;
+            let ev_str = String::from_utf8(ev_bytes).map_err(|e| {
+                CliError::fail(
+                    "E_VALENCE_EVIDENCE_JSON",
+                    format!("evidence JSON is not valid UTF-8: {e}"),
+                )
+            })?;
+            Some(ev_str)
+        }
+        None => None,
+    };
+
+    let display_path = nssa_path.display().to_string();
+    let cache = export_valence_cache_for_nssa(
+        &display_path,
+        &nssa_source,
+        &spec_id,
+        &contract_id,
+        npkg_bytes.as_deref(),
+        evidence_source.as_deref(),
+        repos,
+    )
+    .map_err(map_valence_err)?;
+
+    let rendered = serde_json::to_string_pretty(&cache)
+        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+
+    if let Some(out) = &out_path {
+        if let Ok(meta) = fs::symlink_metadata(out) {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::fail(
+                    "E_NOBLE_SYMLINK_REJECTED",
+                    format!("refusing to write symlink destination `{}`", out.display()),
+                ));
+            }
+        }
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CliError::fail(
+                        "E_NOBLE_IO_WRITE",
+                        format!("failed creating parent dir `{}`: {e}", parent.display()),
+                    )
+                })?;
+            }
+        }
+        fs::write(out, format!("{rendered}\n")).map_err(|e| {
+            CliError::fail(
+                "E_NOBLE_IO_WRITE",
+                format!("failed writing `{}`: {e}", out.display()),
+            )
+        })?;
+    }
+
+    match format {
+        OutputFormat::Json => {
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!(
+                "NOBLE VALENCE-EXPORT: schema={} entries={}",
+                cache.schema,
+                cache.entries.len()
+            );
+            for (key_hash, receipt) in &cache.entries {
+                println!(
+                    "  key={key_hash} verdict={} badge=\"{}\" fn={}",
+                    receipt.verdict.as_str(),
+                    receipt.provenance_badge,
+                    receipt.canonical_fn_blake3
+                );
+            }
+            if let Some(out) = &out_path {
+                println!("  wrote: {}", out.display());
+            }
+        }
+    }
+
     Ok(())
 }
 

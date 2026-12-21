@@ -188,6 +188,21 @@ pub fn mcp_tools_schema() -> Value {
                 "required": ["ssa"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "noble_guard_nssa",
+            "description": "Run the <5ms shift-left .nssa structural guard and canonical BLAKE3 kernel fingerprinter on a repo-confined .nssa file (static preflight only; never admits execution or fabricates proofs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ssa": {
+                        "type": "string",
+                        "description": "Repo-confined path to a Noble SSA (.nssa) source file."
+                    }
+                },
+                "required": ["ssa"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -1075,6 +1090,49 @@ impl NobleMcpServer {
         Ok(Value::Object(out))
     }
 
+    fn tool_guard_nssa(&self, args: &Value) -> Result<Value, McpRpcError> {
+        let obj = assert_allowed_keys(args, &["ssa"], "noble_guard_nssa")?;
+        let raw_ssa = obj.get("ssa").and_then(Value::as_str).unwrap_or("");
+        let confined_ssa = confine_repo_path(raw_ssa, &self.repo_root_real, Some(&[".nssa"]))?;
+
+        let meta = fs::metadata(&confined_ssa.abs_path).map_err(|e| {
+            McpRpcError::new(
+                -32000,
+                "E_MCP_IO",
+                format!("Failed inspecting {}: {e}", confined_ssa.rel_path),
+            )
+        })?;
+        if meta.len() > crate::valence_bridge::MAX_GUARD_NSSA_BYTES {
+            return Err(McpRpcError::new(
+                -32602,
+                "E_MCP_FILE_TOO_LARGE",
+                format!(
+                    "File {} ({} bytes) exceeds maximum allowed size ({} bytes)",
+                    confined_ssa.rel_path,
+                    meta.len(),
+                    crate::valence_bridge::MAX_GUARD_NSSA_BYTES
+                ),
+            ));
+        }
+
+        let source = fs::read_to_string(&confined_ssa.abs_path).map_err(|e| {
+            McpRpcError::new(
+                -32000,
+                "E_MCP_IO",
+                format!("Failed reading {}: {e}", confined_ssa.rel_path),
+            )
+        })?;
+        let report = crate::valence_bridge::guard_nssa_source(&confined_ssa.rel_path, &source);
+        Ok(json!({
+            "trust_role": TRUST_ROLE,
+            "execution_admitted": false,
+            "proof_replayed": false,
+            "ssa": confined_ssa.rel_path,
+            "ok": report.ok,
+            "report": report,
+        }))
+    }
+
     pub fn handle_json_rpc_message(&self, msg: &Value) -> Option<Value> {
         let Some(obj) = msg.as_object() else {
             return Some(json!({
@@ -1214,6 +1272,7 @@ impl NobleMcpServer {
                             "noble_tcb_hygiene" => self.tool_tcb_hygiene(tool_args),
                             "noble_vermilion_status" => self.tool_vermilion_status(tool_args),
                             "noble_ca_hash_ssa" => self.tool_ca_hash_ssa(tool_args),
+                            "noble_guard_nssa" => self.tool_guard_nssa(tool_args),
                             other => Err(McpRpcError::new(
                                 -32602,
                                 "E_MCP_UNKNOWN_TOOL",
@@ -1452,7 +1511,7 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         .ok_or("ping returned None")?;
     check(ping["id"] == 2 && ping["result"].is_object() && ping.get("error").is_none(), "ping ok")?;
 
-    // 3. tools/list (all 7 tools)
+    // 3. tools/list (all 8 tools)
     let expected_tools = [
         "noble_skill_list",
         "noble_skill_get",
@@ -1461,6 +1520,7 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         "noble_tcb_hygiene",
         "noble_vermilion_status",
         "noble_ca_hash_ssa",
+        "noble_guard_nssa",
     ];
     let list = server
         .handle_json_rpc_message(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
@@ -1468,7 +1528,7 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     let tools_arr = list["result"]["tools"]
         .as_array()
         .ok_or("tools/list missing array")?;
-    check(tools_arr.len() == expected_tools.len(), "7 tools listed")?;
+    check(tools_arr.len() == expected_tools.len(), "8 tools listed")?;
     for name in expected_tools {
         let tool = tools_arr.iter().find(|t| t["name"] == name);
         check(tool.is_some(), &format!("tool {name} present"))?;
@@ -1662,6 +1722,35 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
     check(cah_payload["trust_role"] == TRUST_ROLE, "ca_hash_ssa trust_role")?;
     check(cah_payload["available"].is_boolean(), "ca_hash_ssa available bool")?;
 
+    let guard = server
+        .handle_json_rpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 135,
+            "method": "tools/call",
+            "params": {
+                "name": "noble_guard_nssa",
+                "arguments": { "ssa": "fixtures/pilot/mem_fill.nssa" }
+            }
+        }))
+        .ok_or("guard None")?;
+    check(guard.get("error").is_none(), "guard_nssa structured")?;
+    let guard_payload: Value =
+        serde_json::from_str(guard["result"]["content"][0]["text"].as_str().unwrap_or(""))
+            .unwrap_or(Value::Null);
+    check(guard_payload["trust_role"] == TRUST_ROLE, "guard_nssa trust_role")?;
+    check(guard_payload["execution_admitted"] == false, "guard_nssa execution_admitted=false")?;
+    check(guard_payload["ok"] == true, "guard_nssa mem_fill ok")?;
+    check(
+        guard_payload["report"]["schema"] == crate::valence_bridge::GUARD_NSSA_SCHEMA_V1,
+        "guard_nssa schema",
+    )?;
+    check(
+        guard_payload["report"]["functions"][0]["canonical_fn_blake3"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "guard_nssa 64-hex canonical_fn_blake3",
+    )?;
+
     // 9. Security negative controls
     let unk_tool = server
         .handle_json_rpc_message(&json!({
@@ -1694,6 +1783,11 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         ("noble_ca_hash_ssa", "ssa", "README.md", "E_MCP_INVALID_EXTENSION"),
         ("noble_ca_hash_ssa", "ssa", "kernels/nonexistent.nssa", "E_MCP_PATH_NOT_FOUND"),
         ("noble_ca_hash_ssa", "ssa", "bad\0path.nssa", "E_MCP_INVALID_PATH"),
+        ("noble_guard_nssa", "ssa", "../../../etc/passwd", "E_MCP_PATH_TRAVERSAL"),
+        ("noble_guard_nssa", "ssa", "/etc/passwd", "E_MCP_PATH_OUTSIDE_REPO"),
+        ("noble_guard_nssa", "ssa", "README.md", "E_MCP_INVALID_EXTENSION"),
+        ("noble_guard_nssa", "ssa", "kernels/nonexistent.nssa", "E_MCP_PATH_NOT_FOUND"),
+        ("noble_guard_nssa", "ssa", "bad\0path.nssa", "E_MCP_INVALID_PATH"),
     ] {
         let mut m = Map::new();
         m.insert(key.to_string(), json!(path));
@@ -1787,6 +1881,7 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
         ("noble_tcb_hygiene", json!({ "extra": 1 })),
         ("noble_vermilion_status", json!({ "extra": 1 })),
         ("noble_ca_hash_ssa", json!({ "ssa": "a.nssa", "extra": 1 })),
+        ("noble_guard_nssa", json!({ "ssa": "a.nssa", "extra": 1 })),
     ] {
         let resp = server
             .handle_json_rpc_message(&json!({
