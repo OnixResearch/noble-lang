@@ -943,26 +943,23 @@ impl<'a> Interp<'a> {
             && l.ty.is_signed() != r.ty.is_signed()
             && !matches!(l.ty, RustType::Bool)
             && !matches!(r.ty, RustType::Bool)
+            && strict
         {
-            if strict {
-                return Err(TranspileError::with_span(
-                    "E_R2N_MIXED_SIGNEDNESS",
-                    span,
-                    format!(
-                        "mixed signed/unsigned operation between `{:?}` and `{:?}` is forbidden",
-                        l.ty, r.ty
-                    ),
-                )
-                .with_hint("insert an explicit cast so both operands share signedness"));
-            }
+            return Err(TranspileError::with_span(
+                "E_R2N_MIXED_SIGNEDNESS",
+                span,
+                format!(
+                    "mixed signed/unsigned operation between `{:?}` and `{:?}` is forbidden",
+                    l.ty, r.ty
+                ),
+            )
+            .with_hint("insert an explicit cast so both operands share signedness"));
         }
         if l.untyped && r.untyped {
             Ok(RustType::U64)
         } else if l.untyped {
             Ok(r.ty)
-        } else if r.untyped {
-            Ok(l.ty)
-        } else if l.ty == r.ty {
+        } else if r.untyped || l.ty == r.ty {
             Ok(l.ty)
         } else if l.ty.is_signed() || r.ty.is_signed() {
             Ok(RustType::I64)

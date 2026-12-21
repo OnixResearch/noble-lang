@@ -253,14 +253,12 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Result<RustType, TranspileError> {
         let tok = self.bump();
         match tok.kind {
-            TokenKind::Star => {
-                return Err(TranspileError::with_span(
-                    "E_R2N_RAW_POINTER_FORBIDDEN",
-                    tok.span,
-                    "raw pointer types (`*const T` / `*mut T`) are forbidden in Noble SSA",
-                )
-                .with_hint("use safe bounded slices (`&[u8]` / `&mut [u8]`) with `@pre readable_const`"));
-            }
+            TokenKind::Star => Err(TranspileError::with_span(
+                "E_R2N_RAW_POINTER_FORBIDDEN",
+                tok.span,
+                "raw pointer types (`*const T` / `*mut T`) are forbidden in Noble SSA",
+            )
+            .with_hint("use safe bounded slices (`&[u8]` / `&mut [u8]`) with `@pre readable_const`")),
             TokenKind::Amp => {
                 let is_mut = if self.peek().kind == TokenKind::Mut {
                     self.bump();

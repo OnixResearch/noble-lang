@@ -17,6 +17,12 @@ use crate::diff_fuzz::{eval_nssa_program, NssaArg, DEFAULT_NSSA_MAX_STEPS};
 /// Hard upper bound on test cases accepted in a single JSON request.
 pub const MAX_EVAL_JSON_CASES: usize = 512;
 
+/// Hard upper bound on items accepted in a single `eval-batch` invocation.
+pub const MAX_EVAL_BATCH_ITEMS: usize = 4_096;
+
+/// Hard upper bound on worker threads spawned by `eval-batch`.
+pub const MAX_EVAL_BATCH_WORKERS: usize = 32;
+
 /// Hard upper bound on interpreter steps per case.
 pub const MAX_EVAL_JSON_STEPS: usize = 500_000;
 
@@ -420,6 +426,94 @@ fn format_buffer_mismatch(idx: usize, arg_idx: usize, expected: &[u8], actual: &
             actual.len(),
         )
     }
+}
+
+/// One NDJSON line accepted by `noble-rust-to-nssa eval-batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EvalBatchRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub request: EvalJsonRequest,
+}
+
+/// One NDJSON response line emitted by `noble-rust-to-nssa eval-batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvalBatchResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub response: EvalJsonResponse,
+}
+
+/// Evaluate one raw NDJSON line into a deterministic [`EvalBatchResponse`].
+/// Malformed JSON fails closed with `E_EVAL_BATCH_PARSE` while preserving 1-to-1 line alignment.
+#[must_use]
+pub fn evaluate_batch_line(line: &str) -> EvalBatchResponse {
+    match serde_json::from_str::<EvalBatchRequest>(line) {
+        Ok(item) => EvalBatchResponse {
+            id: item.id,
+            response: evaluate_json_request(&item.request),
+        },
+        Err(err) => EvalBatchResponse {
+            id: None,
+            response: EvalJsonResponse::base_error(
+                "E_EVAL_BATCH_PARSE",
+                format!("parse eval-batch NDJSON line: {err}"),
+            ),
+        },
+    }
+}
+
+/// Evaluate a bounded batch of NDJSON request lines in parallel while preserving exact input order.
+pub fn evaluate_batch_lines_parallel(
+    lines: &[String],
+    jobs: usize,
+) -> Result<Vec<EvalBatchResponse>, String> {
+    if lines.len() > MAX_EVAL_BATCH_ITEMS {
+        return Err(format!(
+            "E_EVAL_BATCH_LIMIT: batch size {} exceeds max {}",
+            lines.len(),
+            MAX_EVAL_BATCH_ITEMS
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = jobs.clamp(1, MAX_EVAL_BATCH_WORKERS).min(lines.len());
+    if worker_count <= 1 {
+        return Ok(lines.iter().map(|line| evaluate_batch_line(line)).collect());
+    }
+    let chunk_size = lines.len().div_ceil(worker_count);
+    let mut chunk_results: Vec<Vec<EvalBatchResponse>> = Vec::with_capacity(worker_count);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in lines.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|line| evaluate_batch_line(line))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => chunk_results.push(res),
+                Err(_) => chunk_results.push(vec![EvalBatchResponse {
+                    id: None,
+                    response: EvalJsonResponse::base_error(
+                        "E_EVAL_BATCH_WORKER_PANIC",
+                        "eval-batch worker thread panicked",
+                    ),
+                }]),
+            }
+        }
+    });
+    let mut out = Vec::with_capacity(lines.len());
+    for part in chunk_results {
+        out.extend(part);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -933,5 +1027,69 @@ pub fn write_tail(state: &mut [u8]) -> i64 {
         let msg = resp.first_failure.as_deref().unwrap_or("");
         assert!(msg.contains("byte offset 40"), "expected offset 40 in msg: {msg}");
         assert!(msg.contains("u64_le@40 expected=99999, got=12345"), "expected u64_le diff in msg: {msg}");
+    }
+
+    #[test]
+    fn eval_batch_parallel_preserves_order_ids_and_fails_closed_on_malformed_line() {
+        let valid_src = r#"
+/// @post ret >= 0
+/// @ct public(a, b) secret(flag)
+pub fn ct_select_wneg(a: u64, b: u64, flag: u64) -> i64 {
+    let eq: u64 = (flag == 1u64) as u64;
+    let m: u64 = eq.wrapping_neg();
+    let sel: u64 = (a & m) | (b & !m);
+    return sel as i64;
+}
+"#;
+        let ok_req = EvalBatchRequest {
+            id: Some("task-ok".to_string()),
+            request: EvalJsonRequest {
+                source: valid_src.to_string(),
+                expected_fn: Some("ct_select_wneg".to_string()),
+                require_ct: true,
+                require_pre_count: 0,
+                require_post_count: 1,
+                max_nssa_stmts: None,
+                max_nssa_branches: Some(0),
+                max_eval_steps: None,
+                cases: vec![EvalJsonCase {
+                    args: vec![
+                        EvalJsonArg::U64 { u64: 7 },
+                        EvalJsonArg::U64 { u64: 9 },
+                        EvalJsonArg::U64 { u64: 1 },
+                    ],
+                    expected_ret: 7,
+                    expected_bufs: vec![],
+                }],
+            },
+        };
+        let bad_req = EvalBatchRequest {
+            id: Some("task-bad".to_string()),
+            request: EvalJsonRequest {
+                source: "pub fn broken(a: u64) -> i64 { while a > 0u64 {} return 0i64; }".to_string(),
+                expected_fn: Some("broken".to_string()),
+                require_ct: false,
+                require_pre_count: 0,
+                require_post_count: 0,
+                max_nssa_stmts: None,
+                max_nssa_branches: None,
+                max_eval_steps: None,
+                cases: vec![],
+            },
+        };
+        let lines = vec![
+            serde_json::to_string(&ok_req).expect("serialize ok"),
+            "{not-valid-json".to_string(),
+            serde_json::to_string(&bad_req).expect("serialize bad"),
+        ];
+        let results = evaluate_batch_lines_parallel(&lines, 4).expect("batch eval");
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].id.as_deref(), Some("task-ok"));
+        assert!(results[0].response.ok);
+        assert_eq!(results[1].id, None);
+        assert!(!results[1].response.ok);
+        assert_eq!(results[1].response.error_code.as_deref(), Some("E_EVAL_BATCH_PARSE"));
+        assert_eq!(results[2].id.as_deref(), Some("task-bad"));
+        assert!(!results[2].response.ok);
     }
 }

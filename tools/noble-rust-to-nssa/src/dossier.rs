@@ -99,11 +99,14 @@ pub struct ParserTestCase {
     pub violated_clause: String,
 }
 
+/// Evaluator closure for a semantic mutant.
+pub type MutantEvaluator = Box<dyn Fn(i64, &[u8]) -> i64>;
+
 /// Semantic mutant evaluated against the test corpus.
 pub struct SemanticMutant {
     pub id: String,
     pub description: String,
-    pub eval: Box<dyn Fn(i64, &[u8]) -> i64>,
+    pub eval: MutantEvaluator,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

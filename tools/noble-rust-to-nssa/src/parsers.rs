@@ -175,9 +175,8 @@ pub fn asn1_der_spec_b(op: i64, wire: &[u8]) -> i64 {
     let mut stack = [0usize; 32];
     let mut depth = 0usize;
     let mut off = 0usize;
-    let mut tlv_count = 0usize;
 
-    for _ in 0..2048 {
+    for tlv_count in 0..2048usize {
         while depth > 0 {
             let top_end = stack[depth - 1];
             if off == top_end {
@@ -259,7 +258,6 @@ pub fn asn1_der_spec_b(op: i64, wire: &[u8]) -> i64 {
             return -5;
         }
         let tlv_end = off + clen;
-        tlv_count += 1;
         if is_constructed {
             if clen > 0 {
                 if depth >= 31 {

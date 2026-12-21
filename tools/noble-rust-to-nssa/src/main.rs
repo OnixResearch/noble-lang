@@ -5,12 +5,15 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use noble_rust_to_nssa::dossier::render_dossier_markdown;
-use noble_rust_to_nssa::eval_json::{evaluate_json_request, EvalJsonRequest};
+use noble_rust_to_nssa::eval_json::{
+    evaluate_batch_line, evaluate_batch_lines_parallel, evaluate_json_request, EvalJsonRequest,
+    MAX_EVAL_BATCH_WORKERS,
+};
 use noble_rust_to_nssa::parsers::{
     build_asn1_der_dossier, build_cbor_canon_dossier, ASN1_DER_RUST_SOURCE, CBOR_CANON_RUST_SOURCE,
 };
@@ -379,6 +382,95 @@ fn cmd_eval_json(input_path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_eval_batch(args: &[String]) -> Result<(), String> {
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(MAX_EVAL_BATCH_WORKERS);
+    let mut jobs = default_jobs;
+    let mut stream = false;
+    let mut input_path: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--stream" {
+            stream = true;
+            idx += 1;
+        } else if arg == "--jobs" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| "usage: noble-rust-to-nssa eval-batch [--jobs N] [--stream] [reqs.ndjson]".to_string())?;
+            jobs = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --jobs value: {val}"))?
+                .clamp(1, MAX_EVAL_BATCH_WORKERS);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--jobs=") {
+            jobs = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --jobs value: {val}"))?
+                .clamp(1, MAX_EVAL_BATCH_WORKERS);
+            idx += 1;
+        } else if arg.starts_with("--") {
+            return Err(format!("unrecognized eval-batch flag: {arg}"));
+        } else if input_path.is_none() {
+            input_path = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(format!("unexpected extra eval-batch argument: {arg}"));
+        }
+    }
+
+    if stream {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        for line_res in stdin.lock().lines() {
+            let line = line_res.map_err(|e| format!("read stdin line: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp = evaluate_batch_line(trimmed);
+            let encoded =
+                serde_json::to_string(&resp).map_err(|e| format!("serialize response: {e}"))?;
+            writeln!(out, "{encoded}").map_err(|e| format!("write stdout: {e}"))?;
+            out.flush().map_err(|e| format!("flush stdout: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    let lines: Vec<String> = match input_path.as_deref() {
+        Some(p) => {
+            let file = fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
+            BufReader::new(file)
+                .lines()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read {}: {e}", p.display()))?
+        }
+        None => io::stdin()
+            .lock()
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read stdin: {e}"))?,
+    }
+    .into_iter()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty())
+    .collect();
+
+    let responses = evaluate_batch_lines_parallel(&lines, jobs)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for resp in &responses {
+        let encoded =
+            serde_json::to_string(resp).map_err(|e| format!("serialize response: {e}"))?;
+        writeln!(out, "{encoded}").map_err(|e| format!("write stdout: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("flush stdout: {e}"))?;
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -397,6 +489,7 @@ fn main() {
         Some("lift") => parse_common_flags(&args[2..]).and_then(|f| cmd_lift(&f)),
         Some("check") => parse_common_flags(&args[2..]).and_then(|f| cmd_check(&f)),
         Some("eval-json") => cmd_eval_json(args.get(2).map(Path::new)),
+        Some("eval-batch") => cmd_eval_batch(&args[2..]),
         Some("lsp") | Some("--lsp") => {
             match parse_common_flags(&args[2..]) {
                 Ok(flags) => {

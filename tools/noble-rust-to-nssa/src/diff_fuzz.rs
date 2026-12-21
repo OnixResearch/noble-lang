@@ -251,12 +251,15 @@ impl NssaEvalState {
     }
 }
 
+/// Concrete evaluation result: return value plus post-call snapshots of each buffer argument.
+pub type NssaEvalOutcome = (i64, Vec<Option<Vec<u8>>>);
+
 /// Independently executes a TCB-parsed [`StoreWorldSsaProgram`] on concrete inputs.
 pub fn eval_nssa_program(
     prog: &StoreWorldSsaProgram,
     args: &[NssaArg],
     max_steps: usize,
-) -> Result<(i64, Vec<Option<Vec<u8>>>), String> {
+) -> Result<NssaEvalOutcome, String> {
     if args.len() != prog.arity() {
         return Err(format!(
             "arity mismatch: program `{}` expects {}, got {}",
