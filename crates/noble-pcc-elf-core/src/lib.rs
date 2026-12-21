@@ -808,7 +808,7 @@ mod tests {
             sig.extend_from_slice(&q_be);
             sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
             sig.extend_from_slice(&c);
-            for i in 0..LMOTS_P {
+            for (i, &q_step) in q_cksm.iter().enumerate().take(LMOTS_P) {
                 let mut sbuf = [0u8; 55];
                 sbuf[0..16].copy_from_slice(&tree_i);
                 sbuf[16..20].copy_from_slice(&q_be);
@@ -816,7 +816,7 @@ mod tests {
                 sbuf[22] = 0xff;
                 sbuf[23..55].copy_from_slice(&seed);
                 let mut tmp = shake256_32(&sbuf);
-                for j in 0..q_cksm[i] {
+                for j in 0..q_step {
                     tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
                 }
                 sig.extend_from_slice(&tmp);
@@ -2027,8 +2027,8 @@ mod tests {
 
         // 2. Exact parity with NobleBlake3FastByteProof.lean `blake3_kat_64b_vector`
         let mut seq64 = [0u8; 64];
-        for i in 0..64usize {
-            seq64[i] = i as u8;
+        for (i, slot) in seq64.iter_mut().enumerate() {
+            *slot = i as u8;
         }
         let kat_64b_expected: [u8; 64] = [
             0x4e, 0xed, 0x71, 0x41, 0xea, 0x4a, 0x5c, 0xd4, 0xb7, 0x88, 0x60, 0x6b, 0xd2, 0x3f,
@@ -2867,7 +2867,7 @@ mod tests {
         assert_eq!(validate_cbpf_program_bounds(&strict_prog), Ok(()));
         assert_eq!(build_strict_allowlist_seccomp_cbpf_bytes().len(), STRICT_ALLOWLIST_BYTES_LEN);
         assert_eq!(eval_cbpf_program(&strict_prog, 0x4000_0003, 0, 0), SECCOMP_RET_KILL_PROCESS); // i386 arch killed
-        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 0, 0), SECCOMP_RET_KILL_PROCESS); // x32 killed
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT, 0), SECCOMP_RET_KILL_PROCESS); // x32 killed
         for killed_nr in [SYS_EXECVE, SYS_SOCKET, SYS_CONNECT, SYS_PTRACE, 56, 321, 999] {
             assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, killed_nr, 0), SECCOMP_RET_KILL_PROCESS);
         }

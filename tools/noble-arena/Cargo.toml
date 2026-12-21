@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "noble-arena"
 version = "0.1.0"
@@ -39,11 +37,3 @@ noble-witness-check = { path = "../../crates/noble-witness-check" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
-
-[profile.dev]
-panic = "unwind"
-overflow-checks = true
-
-[profile.release]
-panic = "unwind"
-overflow-checks = true

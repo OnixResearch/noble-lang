@@ -1323,7 +1323,7 @@ fn validate_wasm_body_mem_and_align(
         pos = pos + 1;
         match op_byte {
             0x00u8 | 0x01u8 | 0x0fu8 | 0x1au8 | 0x1bu8 => {}
-            0x02u8 | 0x03u8 | 0x04u8 => {
+            0x02u8..=0x04u8 => {
                 if pos >= expr_bytes.len() {
                     return Err(WasmInterpError::Truncated);
                 }
@@ -1556,6 +1556,12 @@ pub fn lookup_code_body_span_core(
     }
 }
 
+type WasmModuleParseOutput = (
+    WasmModuleSummary,
+    Option<WasmExportedFuncMeta>,
+    Option<(usize, usize)>,
+);
+
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -1586,7 +1592,7 @@ fn parse_wasm_module_internal(
     lookup_export: bool,
     target_code_idx: usize,
     lookup_code_span: bool,
-) -> Result<(WasmModuleSummary, Option<WasmExportedFuncMeta>, Option<(usize, usize)>), WasmInterpError> {
+) -> Result<WasmModuleParseOutput, WasmInterpError> {
     if bytes.len() < 8 {
         return Err(WasmInterpError::BadMagic);
     }

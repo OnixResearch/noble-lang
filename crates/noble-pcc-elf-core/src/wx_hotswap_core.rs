@@ -703,7 +703,7 @@ pub fn wx_mark_tlb_flushed(slot: WxPageSlot) -> Result<WxPageSlot, WxHotswapErro
 /// - `slot.perm == PagePermState::RxClean` and valid 4 KiB-aligned geometry,
 /// - `slot.admission_verified && slot.bytes_hash_matched`,
 /// - `witness_len == slot.code_len` and `witness_hash_matched == true`,
-/// yielding a slot proven to satisfy `spec_wx_can_execute(flushed)`.
+///   yielding a slot proven to satisfy `spec_wx_can_execute(flushed)`.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>

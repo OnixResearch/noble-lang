@@ -1,0 +1,70 @@
+# =============================================================================
+# Noble Tier-2 Untrusted Tools & Runtime Workspace (`tools/Cargo.toml`)
+# =============================================================================
+#
+# Strict 2-Tier TCB-vs-Tools Isolation Boundary:
+#   - Tier 1 (Root `Cargo.toml` + `Cargo.lock`): Trusted Computing Base (TCB)
+#     and core compiler/verification crates (`noble-pcc-elf-core`,
+#     `noble-pcc-core`, `noble-ssa-ast`, `noble-verify-core`, `noble-pcc`,
+#     `noble-witness-check`, etc.). Root TCB crates NEVER inherit untrusted
+#     runtime, networking, database, or benchmark dependencies (`iroh`, `tokio`,
+#     `redb`, `rusqlite`, etc.) from `tools/`.
+#   - Tier 2 (This manifest `tools/Cargo.toml` + `tools/Cargo.lock`): Active
+#     out-of-TCB tool, store, fabric, benchmark, SQLite, and transpiler crates
+#     consolidated under a single shared lockfile and offline build graph.
+#
+# Intentionally Excluded Standalone Crates (`exclude = [...]`):
+#   - `noble-pcc-self`: Minimal zero-glue `#![no_std]` TCB admitter facade
+#     depending ONLY on Verus-verified `noble-pcc-elf-core`. MUST remain
+#     strictly isolated from the untrusted Tier-2 tools workspace.
+#   - `noble-execd`, `noble-agent-firewall`, `noble-pack`: Standalone Nix
+#     `flake.nix` `buildRustPackage` roots (`cargoRoot = "tools/<crate>"`,
+#     pinned per-crate `tools/<crate>/Cargo.lock`) and zero-POSIX `#![no_std]`
+#     FCIS `--frozen` targets in `xtask/src/zero_posix.rs`.
+#   - `noble-verify-abi`: Standalone C-ABI `cdylib`/`staticlib` bridge requiring
+#     `panic = "abort"` release profile for bare-metal `x86_64-unknown-none`,
+#     isolated `unsafe` FFI boundary, CI-pinned `Cargo.lock`, and exclusive
+#     Gate 17 feature-gate scoping so its feature is never unified across
+#     other Tier-2 workspace crates.
+#   - `egglog-worker`, `noble-chaoscontrol-dst`: Optional research/DST crates
+#     with external registry dependencies (`egglog`, `chaoscontrol-sdk`) not
+#     required for offline Tier-2 workspace builds.
+# =============================================================================
+
+[workspace]
+members = [
+    "noble-arena",
+    "noble-bench-suite",
+    "noble-ca-fabric",
+    "noble-codebase",
+    "noble-compiler-lab-bench",
+    "noble-goose-bench",
+    "noble-human-signer",
+    "noble-iroh-store",
+    "noble-nld1-export",
+    "noble-nostd-to-nssa",
+    "noble-prod-stack",
+    "noble-rust-to-nssa",
+    "noble-sqlite",
+    "noble-sqlite-bench",
+    "noble-sqlite-kernels",
+    "noble-stepper",
+]
+exclude = [
+    "egglog-worker",
+    "noble-agent-firewall",
+    "noble-chaoscontrol-dst",
+    "noble-execd",
+    "noble-pack",
+    "noble-pcc-self",
+    "noble-verify-abi",
+]
+resolver = "2"
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true

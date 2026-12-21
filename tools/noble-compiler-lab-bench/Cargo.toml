@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "noble-compiler-lab-bench"
 version = "0.1.0"
