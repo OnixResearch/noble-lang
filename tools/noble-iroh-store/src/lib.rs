@@ -22,6 +22,7 @@ pub mod foundry_daemon;
 pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod microvm_teleport;
+pub mod rsi_market_loop;
 pub mod spec_resolver;
 pub mod sqlite_npkg_index;
 pub mod store_bridge;
