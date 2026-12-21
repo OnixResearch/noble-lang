@@ -115,8 +115,8 @@ uint64_t noble_net_get_cksum_precond_rejects(void);
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
 /* StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis, and TCP SYN-ACK/PSH-ACK
  * reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`, <= 4 KiB single W^X RX page;
- * pending Option-B PVH bundle wiring in `unikernel.rs` — NOT yet Option-B certified in the
- * default PVH bundle). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
+ * wired into the 10-kernel PVH unikernel builder via `run_build_unikernel_with_tcp_arp_tx` in
+ * `unikernel.rs`). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
  * reply/request framing, and TCP/IPv4 TX framing are compiled out completely (zero C fallback),
  * and checksums delegate deterministically to `g_noble_tcp_arp_tx_fn`. */
 typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
@@ -376,8 +376,8 @@ uint64_t noble_net_get_cksum_precond_rejects(void);
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
 /* StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis, and TCP SYN-ACK/PSH-ACK
  * reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`, <= 4 KiB single W^X RX page;
- * pending Option-B PVH bundle wiring in `unikernel.rs` — NOT yet Option-B certified in the
- * default PVH bundle). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
+ * wired into the 10-kernel PVH unikernel builder via `run_build_unikernel_with_tcp_arp_tx` in
+ * `unikernel.rs`). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
  * reply/request framing, and TCP/IPv4 TX framing are compiled out completely (zero C fallback),
  * and checksums delegate deterministically to `g_noble_tcp_arp_tx_fn`. */
 typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
