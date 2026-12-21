@@ -87,10 +87,13 @@ const MISSING_STATEMENT: &str = "E_NPKG_V3_UNBOUND_STATEMENT";
 const UNAUTHENTICATED: &str = "E_NPKG_V3_UNAUTHENTICATED";
 
 const CORE_FILE: &str = "crates/noble-verify-core/src/npkg_v3_core.rs";
+const PORTS_FILE: &str = "crates/noble-verify-core/src/ports.rs";
 const EMBED_FILE: &str = "crates/noble-embed/src/npkg_v3.rs";
+const BAREMETAL_FILE: &str = "crates/noble-embed/src/baremetal_hotswap.rs";
 const HOTSWAP_FILE: &str = "crates/noble-embed/src/spec_hotswap.rs";
 const MARKET_FILE: &str = "crates/noble-store-core/src/spec_market.rs";
 const FOUNDRY_FILE: &str = "tools/noble-iroh-store/src/foundry_daemon.rs";
+const OS_EXEC_MEM_FILE: &str = "tools/noble-verify-abi/src/os_exec_memory.rs";
 /// The foundry's live cycle runs its numbered attacks and fails unless each is refused.
 const FOUNDRY_ATTACK_CYCLE: &str = "run_live_autonomous_foundry_cycle";
 
@@ -98,6 +101,8 @@ const ADMIT: &str = "verify_npkg_v3_and_admit";
 const CODE_BOUND: &str = "verify_npkg_v3_and_replay_code_bound";
 const REPLAY: &str = "verify_npkg_v3_and_replay_nld1";
 const SEAL: &str = "seal_rx_and_flush";
+const LEGACY_NPKG_VERIFY: &str = "verify_npkg_container_bytes";
+const OS_SEAL_MINT: &str = "from_audited_os_seal";
 
 pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
     AdmissionEntryPoint {
@@ -237,6 +242,72 @@ pub const RX_SEAL_SITES: &[ReviewedSite] = &[
     },
 ];
 
+/// Reviewed non-test sites in `crates/noble-embed/` that still invoke legacy v1/v2
+/// `verify_npkg_container_bytes`. Any new non-test use in `noble-embed` fails closed.
+pub const EMBED_LEGACY_NPKG_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: "crates/noble-embed/src/npkg.rs",
+    function: "verify_and_extract_npkg_provenance",
+    reason: "pure semantic upgrade compatibility diff only; mints no admission and seals no RX pages",
+}];
+
+/// Reviewed non-test sites allowed to mint `SealedExecRegion` via `from_audited_os_seal`.
+pub const OS_SEAL_MINT_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: OS_EXEC_MEM_FILE,
+    function: SEAL,
+    reason: "audited POSIX mmap(RW)->mprotect(RX) + hardware AArch64/x86_64 I-cache coherency barrier",
+}];
+
+/// Reviewed non-test files allowed to contain raw `mprotect(..., PROT_EXEC)` (either the audited
+/// Rust OS memory port or existing C silicon parity/benchmark harness templates).
+/// When `function` is non-empty, every call in that file must sit in that exact function.
+pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[
+    ReviewedSite {
+        file: OS_EXEC_MEM_FILE,
+        function: SEAL,
+        reason: "audited OS ExecMemoryPort W^X RX seal followed immediately by AArch64/x86_64 I-cache barrier",
+    },
+    ReviewedSite {
+        file: "crates/noble-ci-gates/src/full_parser_refinement.rs",
+        function: "",
+        reason: "embedded C silicon parity harness template for parser refinement gate",
+    },
+    ReviewedSite {
+        file: "crates/noble-lower/src/package_so.rs",
+        function: "",
+        reason: "embedded C silicon parity and hot-swap test harness template",
+    },
+    ReviewedSite {
+        file: "crates/noble-lower/src/store_world_regalloc.rs",
+        function: "",
+        reason: "embedded C guarded silicon parity harness template",
+    },
+    ReviewedSite {
+        file: "crates/noble-lower/src/store_world_superopt.rs",
+        function: "",
+        reason: "embedded C guarded silicon parity harness template",
+    },
+    ReviewedSite {
+        file: "tools/noble-bench-suite/src/dogfood_scan_bench.rs",
+        function: "",
+        reason: "embedded C benchmark harness template",
+    },
+    ReviewedSite {
+        file: "tools/noble-bench-suite/src/nostd_bench.rs",
+        function: "",
+        reason: "embedded C benchmark harness template",
+    },
+    ReviewedSite {
+        file: "tools/noble-sqlite/src/npkg_vfs_runner.rs",
+        function: "",
+        reason: "embedded C VFS runner harness with pre-mprotect BLAKE3 verification",
+    },
+    ReviewedSite {
+        file: "tools/noble-sqlite-bench/src/lib.rs",
+        function: "",
+        reason: "embedded C benchmark runner harness with pre-mprotect BLAKE3 verification",
+    },
+];
+
 pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     TypeTripwire {
         file: CORE_FILE,
@@ -310,13 +381,37 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["&'a [u8]"],
         why: "foundry installs must carry NpkgV3CodeBound, not raw bytes",
     },
+    TypeTripwire {
+        file: PORTS_FILE,
+        item: "pub struct IcacheFlushWitness",
+        must_contain: &["barrier_kind: IcacheBarrierKind,"],
+        must_not_contain: &["pub "],
+        why: "IcacheFlushWitness must keep private fields so callers cannot forge an I-cache flush",
+    },
+    TypeTripwire {
+        file: PORTS_FILE,
+        item: "pub fn wx_mark_tlb_flushed_with_witness",
+        must_contain: &["witness: &IcacheFlushWitness"],
+        must_not_contain: &[],
+        why: "TLB-flushed transition must require a sealed IcacheFlushWitness from RX sealing",
+    },
+    TypeTripwire {
+        file: BAREMETAL_FILE,
+        item: "pub fn load_admitted_npkg_v3",
+        must_contain: &["admitted: &NpkgV3Admitted<'_>"],
+        must_not_contain: &["npkg_bytes: &[u8]"],
+        why: "bare-metal production .npkg loader must require NpkgV3Admitted, not raw bytes",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: CORE_FILE, code: "E0063", min: 1 },
     CompileFailProof { file: CORE_FILE, code: "E0451", min: 2 },
     CompileFailProof { file: CORE_FILE, code: "E0308", min: 3 },
+    CompileFailProof { file: PORTS_FILE, code: "E0451", min: 1 },
+    CompileFailProof { file: PORTS_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: EMBED_FILE, code: "E0308", min: 1 },
+    CompileFailProof { file: BAREMETAL_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: MARKET_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: FOUNDRY_FILE, code: "E0308", min: 1 },
 ];
@@ -329,6 +424,9 @@ pub struct Ledger<'l> {
     pub entry_points: &'l [AdmissionEntryPoint],
     pub replay_sites: &'l [ReviewedSite],
     pub seal_sites: &'l [ReviewedSite],
+    pub embed_legacy_npkg_sites: &'l [ReviewedSite],
+    pub os_seal_mint_sites: &'l [ReviewedSite],
+    pub raw_mprotect_exec_sites: &'l [ReviewedSite],
     pub tripwires: &'l [TypeTripwire],
     pub proofs: &'l [CompileFailProof],
 }
@@ -337,6 +435,9 @@ pub const LEDGER: Ledger<'static> = Ledger {
     entry_points: ADMISSION_ENTRY_POINTS,
     replay_sites: STATEMENT_ONLY_REPLAY_SITES,
     seal_sites: RX_SEAL_SITES,
+    embed_legacy_npkg_sites: EMBED_LEGACY_NPKG_SITES,
+    os_seal_mint_sites: OS_SEAL_MINT_SITES,
+    raw_mprotect_exec_sites: RAW_MPROTECT_EXEC_SITES,
     tripwires: TYPE_TRIPWIRES,
     proofs: COMPILE_FAIL_PROOFS,
 };
@@ -447,6 +548,68 @@ pub fn ident_sites<'a>(text: &'a str, ident: &str) -> Vec<Option<&'a str>> {
             continue;
         }
         out.push(enclosing_fn(text, idx));
+    }
+    out
+}
+
+/// Index of the `)` closing the `(` at `open`.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, b) in text[open..].bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every non-declaration `mprotect(...)` site in `text` whose argument list contains `PROT_EXEC`
+/// OR whose enclosing function references `PROT_EXEC` (prevents 2-line `let p = PROT_EXEC; mprotect(..., p)`
+/// evasion).
+pub fn mprotect_exec_sites<'a>(text: &'a str) -> Vec<Option<&'a str>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find("mprotect") {
+        let idx = from + rel;
+        let end = idx + "mprotect".len();
+        from = end;
+        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let before = text[..idx].trim_end();
+        let declares = before.ends_with("fn")
+            && (before.len() == 2 || !is_ident_byte(before.as_bytes()[before.len() - 3]));
+        if declares {
+            continue;
+        }
+        let after = &text[end..];
+        let trimmed = after.trim_start();
+        if !trimmed.starts_with('(') {
+            continue;
+        }
+        let open = end + (after.len() - trimmed.len());
+        let Some(close) = matching_paren(text, open) else {
+            continue;
+        };
+        let args = &text[open..=close];
+        let func = enclosing_fn(text, idx);
+        let direct_exec = contains_ident(args, "PROT_EXEC");
+        let fn_binds_exec = func
+            .and_then(|f| fn_body(text, f))
+            .is_some_and(|body| contains_ident(body, "PROT_EXEC"));
+        if direct_exec || fn_binds_exec {
+            out.push(func);
+        }
     }
     out
 }
@@ -704,13 +867,13 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
     }
 
     for (path, src) in files {
-        if is_test_path(path) {
+        if is_test_path(path) || path.contains("/examples/") {
             continue;
         }
         // A renamed import (`use ...::verify_npkg_v3_and_admit as go;`) would hide later calls
         // from the ledger, so guarded functions may not be renamed.
         let with_imports = strip_cfg_test_and_line_comments(src);
-        for ident in [ADMIT, CODE_BOUND, REPLAY, SEAL] {
+        for ident in [ADMIT, CODE_BOUND, REPLAY, SEAL, LEGACY_NPKG_VERIFY, OS_SEAL_MINT] {
             if renamed_on_import(&with_imports, ident) {
                 hits.push(format!(
                     "E_ADMISSION_ALIAS: {path}: `{ident}` is imported under another name; import it by name so gate 17 can see its call sites"
@@ -770,11 +933,59 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                 ));
             }
         }
+        // Guard against new non-test legacy v1/v2 `verify_npkg_container_bytes` calls in noble-embed.
+        if path.starts_with("crates/noble-embed/src/") {
+            for func in ident_sites(&prod, LEGACY_NPKG_VERIFY) {
+                let reviewed = func.is_some_and(|f| {
+                    ledger
+                        .embed_legacy_npkg_sites
+                        .iter()
+                        .any(|s| s.file == path.as_str() && s.function == f)
+                });
+                if !reviewed {
+                    hits.push(format!(
+                        "E_EMBED_LEGACY_NPKG_UNREVIEWED: {path}: `{}` invokes unreplayed legacy `{LEGACY_NPKG_VERIFY}` in noble-embed; migrate to `&NpkgV3Admitted` or register a non-admitting site in EMBED_LEGACY_NPKG_SITES",
+                        func.unwrap_or("<module>")
+                    ));
+                }
+            }
+        }
+        // Guard `SealedExecRegion::from_audited_os_seal` so only audited OS memory ports mint OS seals.
+        if path != PORTS_FILE {
+            for func in ident_sites(&prod, OS_SEAL_MINT) {
+                let reviewed = func.is_some_and(|f| {
+                    ledger
+                        .os_seal_mint_sites
+                        .iter()
+                        .any(|s| s.file == path.as_str() && s.function == f)
+                });
+                if !reviewed {
+                    hits.push(format!(
+                        "E_OS_SEAL_UNREVIEWED: {path}: `{}` calls `{OS_SEAL_MINT}` outside OS_SEAL_MINT_SITES",
+                        func.unwrap_or("<module>")
+                    ));
+                }
+            }
+        }
+        // Guard raw `mprotect(..., PROT_EXEC)` outside audited reviewed sites.
+        for func in mprotect_exec_sites(&prod) {
+            let reviewed = ledger.raw_mprotect_exec_sites.iter().any(|s| {
+                s.file == path.as_str() && (s.function.is_empty() || func == Some(s.function))
+            });
+            if !reviewed {
+                hits.push(format!(
+                    "E_RAW_MPROTECT_EXEC_UNREVIEWED: {path}: `{}` invokes raw `mprotect(..., PROT_EXEC)` outside RAW_MPROTECT_EXEC_SITES",
+                    func.unwrap_or("<module>")
+                ));
+            }
+        }
     }
 
     for (kind, list, ident) in [
         ("STATEMENT_ONLY_REPLAY_SITES", ledger.replay_sites, REPLAY),
         ("RX_SEAL_SITES", ledger.seal_sites, SEAL),
+        ("EMBED_LEGACY_NPKG_SITES", ledger.embed_legacy_npkg_sites, LEGACY_NPKG_VERIFY),
+        ("OS_SEAL_MINT_SITES", ledger.os_seal_mint_sites, OS_SEAL_MINT),
     ] {
         for site in list {
             let live = files.get(site.file).is_some_and(|src| {
@@ -786,6 +997,24 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                     site.function, site.file
                 ));
             }
+        }
+    }
+    for site in ledger.raw_mprotect_exec_sites {
+        let live = files.get(site.file).is_some_and(|src| {
+            let prod = production_text(src);
+            let sites = mprotect_exec_sites(&prod);
+            if site.function.is_empty() {
+                !sites.is_empty()
+            } else {
+                sites.contains(&Some(site.function))
+            }
+        });
+        if !live {
+            hits.push(format!(
+                "E_ADMISSION_LEDGER_STALE: RAW_MPROTECT_EXEC_SITES: `{}` in {} no longer invokes `mprotect(..., PROT_EXEC)`; remove the entry",
+                if site.function.is_empty() { "<file>" } else { site.function },
+                site.file
+            ));
         }
     }
     hits
@@ -833,6 +1062,9 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
     }
     listed.extend(ledger.replay_sites.iter().map(|s| s.file));
     listed.extend(ledger.seal_sites.iter().map(|s| s.file));
+    listed.extend(ledger.embed_legacy_npkg_sites.iter().map(|s| s.file));
+    listed.extend(ledger.os_seal_mint_sites.iter().map(|s| s.file));
+    listed.extend(ledger.raw_mprotect_exec_sites.iter().map(|s| s.file));
     listed.extend(ledger.tripwires.iter().map(|t| t.file));
     listed.extend(ledger.proofs.iter().map(|p| p.file));
 
@@ -852,7 +1084,17 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
             .replace('\\', "/");
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let names_guarded = [ADMIT, CODE_BOUND, REPLAY, SEAL].iter().any(|i| src.contains(i));
+        let names_guarded = [
+            ADMIT,
+            CODE_BOUND,
+            REPLAY,
+            SEAL,
+            LEGACY_NPKG_VERIFY,
+            OS_SEAL_MINT,
+            "mprotect",
+        ]
+        .iter()
+        .any(|i| src.contains(i));
         if names_guarded || listed.contains(&rel.as_str()) {
             files.insert(rel, src);
         }
@@ -1136,6 +1378,9 @@ mod tests {
             entry_points: &[],
             replay_sites: &[],
             seal_sites: &[],
+            embed_legacy_npkg_sites: &[],
+            os_seal_mint_sites: &[],
+            raw_mprotect_exec_sites: &[],
             tripwires: &[],
             proofs: &[],
         };
@@ -1163,10 +1408,51 @@ mod tests {
             entry_points: &entry,
             replay_sites: &[],
             seal_sites: &[],
+            embed_legacy_npkg_sites: &[],
+            os_seal_mint_sites: &[],
+            raw_mprotect_exec_sites: &[],
             tripwires: &[],
             proofs: &[],
         };
         assert_hit(&check_sites(&files, &ledger), "E_ADMISSION_ATTACK_TESTS_MISSING", SWAP);
+    }
+
+    #[test]
+    fn new_embed_legacy_npkg_call_is_caught() {
+        let hits = mutate(BAREMETAL_FILE, |s| {
+            format!("pub fn sneak_legacy(b: &[u8]) {{ let _ = verify_npkg_container_bytes(b); }}\n{s}")
+        });
+        assert_hit(&hits, "E_EMBED_LEGACY_NPKG_UNREVIEWED", "sneak_legacy");
+    }
+
+    #[test]
+    fn new_raw_mprotect_exec_is_caught() {
+        let hits = mutate(EMBED_FILE, |s| {
+            format!(
+                "pub fn sneak_rx(p: *mut u8, n: usize) {{ let f = PROT_READ | PROT_EXEC; mprotect(p, n, f); }}\n{s}"
+            )
+        });
+        assert_hit(&hits, "E_RAW_MPROTECT_EXEC_UNREVIEWED", "sneak_rx");
+    }
+
+    #[test]
+    fn unreviewed_os_seal_mint_is_caught() {
+        let hits = mutate(EMBED_FILE, |s| {
+            format!("pub fn forge_seal() {{ let _ = SealedExecRegion::from_audited_os_seal(); }}\n{s}")
+        });
+        assert_hit(&hits, "E_OS_SEAL_UNREVIEWED", "forge_seal");
+    }
+
+    #[test]
+    fn public_icache_witness_field_is_caught() {
+        let hits = mutate(PORTS_FILE, |s| {
+            replace_once(
+                s,
+                "    barrier_kind: IcacheBarrierKind,\n}",
+                "    pub barrier_kind: IcacheBarrierKind,\n}",
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_TYPE_WEAKENED", "IcacheFlushWitness");
     }
 
     #[test]

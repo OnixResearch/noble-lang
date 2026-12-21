@@ -1608,4 +1608,132 @@ mod tests {
         assert_eq!(out_tamp.admitted, 0);
         assert_eq!(out_tamp.is_independent_kernel_verified, 0);
     }
+
+    #[test]
+    fn minimal_bridge_l1_c1_rejects_forged_def_quot_bvar_ovf_and_bounds_diamond_dag() {
+        let cp = test_checkpoint();
+        let cp_wire = encode_minimal_base_checkpoint_wire(&cp).expect("encode NBCP v1");
+        let spec_id = [0x29u8; 32];
+
+        let seal_delta = |delta_decls: u32, strs: u32, nms: u32, exs: u32, payload: &[u8]| -> Vec<u8> {
+            let mut wire = Vec::with_capacity(96 + payload.len());
+            wire.extend_from_slice(b"NLD1");
+            wire.extend_from_slice(&1u16.to_le_bytes());
+            wire.extend_from_slice(&0u16.to_le_bytes());
+            wire.extend_from_slice(&BASE_B3);
+            wire.extend_from_slice(&BASE_DECLS.to_le_bytes());
+            wire.extend_from_slice(&delta_decls.to_le_bytes());
+            wire.extend_from_slice(&strs.to_le_bytes());
+            wire.extend_from_slice(&nms.to_le_bytes());
+            wire.extend_from_slice(&0u32.to_le_bytes());
+            wire.extend_from_slice(&exs.to_le_bytes());
+            wire.extend_from_slice(&[0u8; 32]);
+            wire.extend_from_slice(payload);
+            let mut h = Blake3CoreHasher::new();
+            h.update(b"noble-lean-delta-export/v1");
+            h.update(&[0u8]);
+            h.update(&wire[..64]);
+            h.update(&wire[96..]);
+            let d = h.finalize();
+            wire[64..96].copy_from_slice(&d);
+            wire
+        };
+
+        // 1. Forged delta `def Quot : P := p` -> C-ABI denies with Nld1KernelRejected!
+        {
+            let mut p = Vec::new();
+            for s in ["P", "p", "Quot"] {
+                push_var_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for idx in 0..3u32 {
+                p.push(1);
+                push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, idx);
+            }
+            p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 0: P
+            p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 1: p
+            p.push(1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); p.push(0);
+            let nld1 = seal_delta(1, 3, 3, 2, &p);
+            let dec = decode_nld1_wire(&nld1).expect("decode forged def Quot");
+            let stmt_b3 = compute_canonical_expr_blake3(&dec, 0);
+            let npkg = build_valid_npkg_v3_single(spec_id, "k_quot", "Quot", &nld1);
+            let stmt_desc = make_stmt_desc(MinimalIsaProfile::X86_64Baseline, "k_quot", stmt_b3);
+            let mut out = NobleMinimalAdmitOut::zeroed();
+            let rc = unsafe {
+                noble_verify_abi_admit_npkg_v3_minimal(
+                    npkg.as_ptr(), npkg.len(), cp_wire.as_ptr(), cp_wire.len(),
+                    NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC, spec_id.as_ptr(), ptr::null(), ptr::null(),
+                    ptr::null(), 0, ptr::null(), 0, &stmt_desc, 1, &mut out,
+                )
+            };
+            assert_eq!(rc, AbiStatus::Nld1KernelRejected.as_i32());
+            assert_eq!(out.admitted, 0);
+        }
+
+        // 2. BVar((u32::MAX as u64) + 1) overflow -> C-ABI denies with NpkgV3ProofTampered!
+        {
+            let mut p = Vec::new();
+            for s in ["P", "p", "thm_ovf"] {
+                push_var_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for idx in 0..3u32 {
+                p.push(1);
+                push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, idx);
+            }
+            // Expr 0: BVar(0x1_0000_0000) encoded as canonical 5-byte LEB128 [0x80, 0x80, 0x80, 0x80, 0x10]
+            p.push(0);
+            p.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+            p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+            let nld1 = seal_delta(1, 3, 3, 1, &p);
+            let npkg = build_valid_npkg_v3_single(spec_id, "k_ovf", "thm_ovf", &nld1);
+            let stmt_desc = make_stmt_desc(MinimalIsaProfile::X86_64Baseline, "k_ovf", [0x11u8; 32]);
+            let mut out = NobleMinimalAdmitOut::zeroed();
+            let rc = unsafe {
+                noble_verify_abi_admit_npkg_v3_minimal(
+                    npkg.as_ptr(), npkg.len(), cp_wire.as_ptr(), cp_wire.len(),
+                    NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC, spec_id.as_ptr(), ptr::null(), ptr::null(),
+                    ptr::null(), 0, ptr::null(), 0, &stmt_desc, 1, &mut out,
+                )
+            };
+            assert_eq!(rc, AbiStatus::NpkgV3ProofTampered.as_i32());
+            assert_eq!(out.admitted, 0);
+        }
+
+        // 3. 64-node diamond App(x, x) DAG -> C-ABI terminates in O(N) (no exponential hang)!
+        {
+            let mut p = Vec::new();
+            for s in ["P", "p", "thm_dia"] {
+                push_var_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for idx in 0..3u32 {
+                p.push(1);
+                push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, idx);
+            }
+            p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 0: P
+            for k in 1..=64u32 {
+                p.push(3); push_var_u32(&mut p, k - 1); push_var_u32(&mut p, k - 1);
+            }
+            p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 64); push_var_u32(&mut p, 0);
+            let nld1 = seal_delta(1, 3, 3, 65, &p);
+            let dec = decode_nld1_wire(&nld1).expect("decode 64-node diamond");
+            let stmt_b3 = compute_canonical_expr_blake3(&dec, 64);
+            let npkg = build_valid_npkg_v3_single(spec_id, "k_dia", "thm_dia", &nld1);
+            let stmt_desc = make_stmt_desc(MinimalIsaProfile::X86_64Baseline, "k_dia", stmt_b3);
+            let mut out = NobleMinimalAdmitOut::zeroed();
+            let rc = unsafe {
+                noble_verify_abi_admit_npkg_v3_minimal(
+                    npkg.as_ptr(), npkg.len(), cp_wire.as_ptr(), cp_wire.len(),
+                    NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC, spec_id.as_ptr(), ptr::null(), ptr::null(),
+                    ptr::null(), 0, ptr::null(), 0, &stmt_desc, 1, &mut out,
+                )
+            };
+            assert_eq!(rc, AbiStatus::Nld1KernelRejected.as_i32());
+            assert_eq!(out.admitted, 0);
+        }
+    }
 }

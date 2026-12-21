@@ -216,14 +216,16 @@ pub use option_b_dag::{
     OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 pub use ports::{
-    ArtifactByteSourcePort, CheckedExportReceipt, DisabledSandboxPort, ExecMemoryError,
-    ExecMemoryPort, ExecRegionId, HashKernelPort, LmsVerifierPort, MonotonicClockPort,
-    NoStdLeanKernel, NpkgVerifierPort, ProofKernelError, ProofKernelPort, RustHashKernel,
-    RustLmsVerifier, RustNpkgVerifier, SandboxQuotas, SealedExecRegion, SimulatedWxMemoryPort,
+    wx_mark_tlb_flushed_with_witness, ArtifactByteSourcePort, CheckedExportReceipt,
+    DisabledSandboxPort, ExecMemoryError, ExecMemoryPort, ExecRegionId, HashKernelPort,
+    IcacheBarrierKind, IcacheFlushWitness, LmsVerifierPort, MonotonicClockPort, NoStdLeanKernel,
+    NpkgVerifierPort, ProofKernelError, ProofKernelPort, RustHashKernel, RustLmsVerifier,
+    RustNpkgVerifier, SandboxQuotas, SealedExecRegion, SimulatedWxMemoryPort,
     UntrustedElaborationRequest, UntrustedExportArtifact, WxPageState, ZeroTrustSandboxError,
     ZeroTrustSandboxPort, E_EXEC_MEM_ALREADY_SEALED, E_EXEC_MEM_CAPACITY_EXCEEDED,
-    E_EXEC_MEM_OUT_OF_BOUNDS, E_EXEC_MEM_UNKNOWN_REGION, E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
-    E_EXEC_MEM_ZERO_SIZE, E_SANDBOX_DISABLED_IN_NOSTD, NOSTD_LEAN_KERNEL_ID,
+    E_EXEC_MEM_OS_SYSCALL_FAILED, E_EXEC_MEM_OUT_OF_BOUNDS, E_EXEC_MEM_UNKNOWN_REGION,
+    E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN, E_EXEC_MEM_WX_FORBIDDEN, E_EXEC_MEM_ZERO_SIZE,
+    E_SANDBOX_DISABLED_IN_NOSTD, NOSTD_LEAN_KERNEL_ID,
 };
 pub use npkg_core::{
     canonical_npkg_lms_signing_message, canonical_npkg_lms_signing_message_v2,

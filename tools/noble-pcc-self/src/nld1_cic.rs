@@ -29,10 +29,10 @@ enum RawName { Str { parent: u32, str_idx: u32 }, Num { parent: u32, val: u64 } 
 
 #[derive(Clone)]
 enum RawExpr {
-    BVar(u64), Sort(u32), Const { name: u32, us: Vec<u32> }, App { f: u32, a: u32 },
+    BVar(u32), Sort(u32), Const { name: u32, us: Vec<u32> }, App { f: u32, a: u32 },
     Lam { bi: u8, ty: u32, body: u32 }, Forall { bi: u8, ty: u32, body: u32 },
     Let { nondep: bool, ty: u32, val: u32, body: u32 }, NatLit(u32), StrLit(u32),
-    Proj { ty_name: u32, idx: u64, st: u32 },
+    Proj { ty_name: u32, idx: u32, st: u32 },
 }
 
 #[derive(Clone)]
@@ -86,11 +86,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn is_canonical_nat(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty() && !(b.len() > 1 && b[0] == b'0') && b.iter().all(u8::is_ascii_digit)
-}
-
 fn render_name(strings: &[String], names: &[RawName], mut idx: u32) -> String {
     let mut parts = Vec::new();
     while idx != 0 {
@@ -108,11 +103,15 @@ fn is_forbidden_native_const(name: &str) -> bool {
     matches!(name, "sorryAx" | "Lean.ofReduceBool" | "Lean.ofReduceNat" | "Lean.trustCompiler")
 }
 
+fn is_reserved_axiom_carrier(name: &str) -> bool {
+    matches!(name, "Quot" | "Quot.mk" | "Quot.lift" | "Quot.ind" | "Eq" | "Eq.refl" | "Iff" | "Nonempty")
+}
+
 fn verify_permitted_axiom_shape(
     strings: &[String], names: &[RawName], levels: &[LevelNode], exprs: &[RawExpr], decl: &RawDecl,
 ) -> Result<u8, AdmitError> {
     let is_sort0 = |id: u32| matches!(exprs.get(id as usize), Some(RawExpr::Sort(0)));
-    let is_bvar = |id: u32, want: u64| matches!(exprs.get(id as usize), Some(&RawExpr::BVar(v)) if v == want);
+    let is_bvar = |id: u32, want: u32| matches!(exprs.get(id as usize), Some(&RawExpr::BVar(v)) if v == want);
     let is_succ0 = |lid: u32| lid > 0 && levels.get((lid - 1) as usize)
         .map(|n| matches!(n.kind, LevelNodeKind::Succ) && n.a == 0).unwrap_or(false);
     let is_param = |lid: u32, lp: u32| lid > 0 && levels.get((lid - 1) as usize)
@@ -125,7 +124,7 @@ fn verify_permitted_axiom_shape(
     let as_pi = |id: u32, want_bi: u8| match exprs.get(id as usize) {
         Some(&RawExpr::Forall { bi, ty, body }) if bi == want_bi => Some((ty, body)), _ => None,
     };
-    let is_quot_mk = |id: u32, lp: u32, arg_bv: u64| -> bool {
+    let is_quot_mk = |id: u32, lp: u32, arg_bv: u32| -> bool {
         let Some((f0, a0)) = as_app(id) else { return false };
         let Some((f1, a1)) = as_app(f0) else { return false };
         let Some((f2, a2)) = as_app(f1) else { return false };
@@ -133,63 +132,49 @@ fn verify_permitted_axiom_shape(
     };
     match decl.name_str.as_str() {
         "propext" if decl.level_params.is_empty() => {
-            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
-                if let Some((tb, bb)) = as_pi(ba, 1) {
-                    if let Some((tiff, beq)) = as_pi(bb, 0) {
-                        let iff_ok = as_app(tiff).and_then(|(f0, a0)| as_app(f0).map(|(f1, a1)| (f1, a1, a0)))
-                            .map(|(f1, a1, a0)| is_bvar(a0, 0) && is_bvar(a1, 1)
-                                && matches!(exprs.get(f1 as usize), Some(RawExpr::Const { name, us }) if us.is_empty() && render_name(strings, names, *name) == "Iff"))
-                            .unwrap_or(false);
-                        let eq_ok = as_app(beq).and_then(|(f0, r)| as_app(f0).and_then(|(f1, l)| as_app(f1).map(|(f2, ty)| (f2, ty, l, r))))
-                            .map(|(f2, ty, l, r)| is_bvar(r, 1) && is_bvar(l, 2) && is_sort0(ty)
-                                && matches!(exprs.get(f2 as usize), Some(RawExpr::Const { name, us }) if us.len() == 1 && is_succ0(us[0]) && render_name(strings, names, *name) == "Eq"))
-                            .unwrap_or(false);
-                        if is_sort0(ta) && is_sort0(tb) && iff_ok && eq_ok { return Ok(AXIOM_BIT_PROPEXT); }
-                    }
-                }
-            }
+            let Some((ta, tb, tiff, beq)) = as_pi(decl.type_expr, 1)
+                .and_then(|(ta, ba)| as_pi(ba, 1).and_then(|(tb, bb)| as_pi(bb, 0).map(|(tiff, beq)| (ta, tb, tiff, beq))))
+            else { return deny(AdmitErrorKind::ReplayFailed, "forged propext axiom type"); };
+            let iff_ok = as_app(tiff).and_then(|(f0, a0)| as_app(f0).map(|(f1, a1)| (f1, a1, a0)))
+                .map(|(f1, a1, a0)| is_bvar(a0, 0) && is_bvar(a1, 1)
+                    && matches!(exprs.get(f1 as usize), Some(RawExpr::Const { name, us }) if us.is_empty() && render_name(strings, names, *name) == "Iff"))
+                .unwrap_or(false);
+            let eq_ok = as_app(beq).and_then(|(f0, r)| as_app(f0).and_then(|(f1, l)| as_app(f1).map(|(f2, ty)| (f2, ty, l, r))))
+                .map(|(f2, ty, l, r)| is_bvar(r, 1) && is_bvar(l, 2) && is_sort0(ty)
+                    && matches!(exprs.get(f2 as usize), Some(RawExpr::Const { name, us }) if us.len() == 1 && is_succ0(us[0]) && render_name(strings, names, *name) == "Eq"))
+                .unwrap_or(false);
+            if is_sort0(ta) && is_sort0(tb) && iff_ok && eq_ok { return Ok(AXIOM_BIT_PROPEXT); }
             deny(AdmitErrorKind::ReplayFailed, "forged propext axiom type")
         }
         "Classical.choice" if decl.level_params.len() == 1 => {
             let lp = decl.level_params[0];
-            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
-                if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
-                    if let Some((tne, bres)) = as_pi(ba, 0) {
-                        if matches!(as_app(tne), Some((f, a)) if is_bvar(a, 0) && is_const1(f, "Nonempty", lp)) && is_bvar(bres, 1) {
-                            return Ok(AXIOM_BIT_CLASSICAL_CHOICE);
-                        }
-                    }
-                }
-            }
+            let Some((ta, tne, bres)) = as_pi(decl.type_expr, 1)
+                .and_then(|(ta, ba)| as_pi(ba, 0).map(|(tne, bres)| (ta, tne, bres)))
+            else { return deny(AdmitErrorKind::ReplayFailed, "forged Classical.choice axiom type"); };
+            if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp))
+                && matches!(as_app(tne), Some((f, a)) if is_bvar(a, 0) && is_const1(f, "Nonempty", lp)) && is_bvar(bres, 1)
+            { return Ok(AXIOM_BIT_CLASSICAL_CHOICE); }
             deny(AdmitErrorKind::ReplayFailed, "forged Classical.choice axiom type")
         }
         "Quot.sound" if decl.level_params.len() == 1 => {
             let lp = decl.level_params[0];
-            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
-                if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
-                    if let Some((tr, br)) = as_pi(ba, 1) {
-                        let r_ok = as_pi(tr, 0).and_then(|(r0, rb0)| as_pi(rb0, 0).map(|(r1, rb1)| (r0, r1, rb1)))
-                            .map(|(r0, r1, rb1)| is_bvar(r0, 0) && is_bvar(r1, 1) && is_sort0(rb1)).unwrap_or(false);
-                        if let Some((ta2, ba2)) = as_pi(br, 1) {
-                            if let Some((tb2, bb2)) = as_pi(ba2, 1) {
-                                if let Some((trab, beq)) = as_pi(bb2, 0) {
-                                    let rab_ok = as_app(trab).and_then(|(f0, b0)| as_app(f0).map(|(f1, a0)| (f1, a0, b0)))
-                                        .map(|(f1, a0, b0)| is_bvar(b0, 0) && is_bvar(a0, 1) && is_bvar(f1, 2)).unwrap_or(false);
-                                    let eq_ok = as_app(beq).and_then(|(f0, rhs)| as_app(f0).and_then(|(f1, lhs)| as_app(f1).map(|(f2, q)| (f2, q, lhs, rhs))))
-                                        .map(|(f2, q, lhs, rhs)| {
-                                            let q_ok = as_app(q).and_then(|(qf0, qr)| as_app(qf0).map(|(qf1, qa)| (qf1, qa, qr)))
-                                                .map(|(qf1, qa, qr)| is_bvar(qr, 3) && is_bvar(qa, 4) && is_const1(qf1, "Quot", lp)).unwrap_or(false);
-                                            is_const1(f2, "Eq", lp) && q_ok && is_quot_mk(lhs, lp, 2) && is_quot_mk(rhs, lp, 1)
-                                        }).unwrap_or(false);
-                                    if r_ok && is_bvar(ta2, 1) && is_bvar(tb2, 2) && rab_ok && eq_ok {
-                                        return Ok(AXIOM_BIT_QUOT_SOUND);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let Some((ta, tr, ta2, tb2, trab, beq)) = as_pi(decl.type_expr, 1).and_then(|(ta, ba)| {
+                as_pi(ba, 1).and_then(|(tr, br)| as_pi(br, 1).and_then(|(ta2, ba2)| {
+                    as_pi(ba2, 1).and_then(|(tb2, bb2)| as_pi(bb2, 0).map(|(trab, beq)| (ta, tr, ta2, tb2, trab, beq)))
+                }))
+            }) else { return deny(AdmitErrorKind::ReplayFailed, "forged Quot.sound axiom type"); };
+            let r_ok = as_pi(tr, 0).and_then(|(r0, rb0)| as_pi(rb0, 0).map(|(r1, rb1)| (r0, r1, rb1)))
+                .map(|(r0, r1, rb1)| is_bvar(r0, 0) && is_bvar(r1, 1) && is_sort0(rb1)).unwrap_or(false);
+            let rab_ok = as_app(trab).and_then(|(f0, b0)| as_app(f0).map(|(f1, a0)| (f1, a0, b0)))
+                .map(|(f1, a0, b0)| is_bvar(b0, 0) && is_bvar(a0, 1) && is_bvar(f1, 2)).unwrap_or(false);
+            let eq_ok = as_app(beq).and_then(|(f0, rhs)| as_app(f0).and_then(|(f1, lhs)| as_app(f1).map(|(f2, q)| (f2, q, lhs, rhs))))
+                .map(|(f2, q, lhs, rhs)| {
+                    let q_ok = as_app(q).and_then(|(qf0, qr)| as_app(qf0).map(|(qf1, qa)| (qf1, qa, qr)))
+                        .map(|(qf1, qa, qr)| is_bvar(qr, 3) && is_bvar(qa, 4) && is_const1(qf1, "Quot", lp)).unwrap_or(false);
+                    is_const1(f2, "Eq", lp) && q_ok && is_quot_mk(lhs, lp, 2) && is_quot_mk(rhs, lp, 1)
+                }).unwrap_or(false);
+            if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp))
+                && r_ok && is_bvar(ta2, 1) && is_bvar(tb2, 2) && rab_ok && eq_ok { return Ok(AXIOM_BIT_QUOT_SOUND); }
             deny(AdmitErrorKind::ReplayFailed, "forged Quot.sound axiom type")
         }
         _ => deny(AdmitErrorKind::ReplayFailed, format!("unpermitted axiom `{}`", decl.name_str)),
@@ -199,6 +184,9 @@ fn verify_permitted_axiom_shape(
 pub fn verify_nld1_permitted_axioms(decoded: &DecodedNld1) -> Result<u8, AdmitError> {
     let mut mask = 0u8;
     for d in &decoded.decls {
+        if is_reserved_axiom_carrier(&d.name_str) {
+            return deny(AdmitErrorKind::ReplayFailed, format!("forged delta axiom carrier `{}`", d.name_str));
+        }
         if matches!(d.kind, DriverDeclKind::Axiom) {
             mask |= verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?;
         }
@@ -334,7 +322,7 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
     for i in 0..env.expr_table_len {
         let tag = cur.u8()?;
         let (ex, d) = match tag {
-            0 => (RawExpr::BVar(cur.var_u64()?), 1),
+            0 => (RawExpr::BVar(cur.var_u32()?), 1),
             1 => {
                 let l = cur.var_u32()?;
                 if l > env.level_table_len { return deny(AdmitErrorKind::ProofTampered, "bad Sort lvl"); }
@@ -369,8 +357,10 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
             }
             7 => {
                 let si = cur.var_u32()?;
-                let s = strings.get(si as usize).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "bad NatLit"))?;
-                if !is_canonical_nat(s) { return deny(AdmitErrorKind::ProofTampered, "non-canonical NatLit"); }
+                let b = strings.get(si as usize).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "bad NatLit"))?.as_bytes();
+                if b.is_empty() || (b.len() > 1 && b[0] == b'0') || !b.iter().all(u8::is_ascii_digit) {
+                    return deny(AdmitErrorKind::ProofTampered, "non-canonical NatLit");
+                }
                 (RawExpr::NatLit(si), 1)
             }
             8 => {
@@ -379,7 +369,7 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
                 (RawExpr::StrLit(si), 1)
             }
             9 => {
-                let (tn, idx, st) = (cur.var_u32()?, cur.var_u64()?, cur.var_u32()?);
+                let (tn, idx, st) = (cur.var_u32()?, cur.var_u32()?, cur.var_u32()?);
                 if tn == 0 || tn > env.name_table_len || st >= i { return deny(AdmitErrorKind::ProofTampered, "bad Proj"); }
                 (RawExpr::Proj { ty_name: tn, idx, st }, edepths[st as usize] + 1)
             }
@@ -460,50 +450,46 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
 }
 
 pub fn compute_canonical_expr_blake3(decoded: &DecodedNld1, eid: u32) -> [u8; 32] {
-    fn push_str(out: &mut Vec<u8>, s: &str) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    fn enc_lvl(d: &DecodedNld1, lid: u32, out: &mut Vec<u8>) {
-        if lid == 0 { out.push(0); return; }
-        let n = d.levels[(lid - 1) as usize];
-        out.push(n.kind as u8 + 1);
+    fn hash_str(h: &mut Blake3CoreHasher, s: &str) { h.update(&(s.len() as u32).to_le_bytes()); h.update(s.as_bytes()); }
+    if (eid as usize) >= decoded.exprs.len() { return [0u8; 32]; }
+    let mut lm = Vec::with_capacity(decoded.levels.len() + 1);
+    lm.push(blake3_hash_256(b"noble-pcc-self-lvl/v1\0\0"));
+    for &n in &decoded.levels {
+        let mut h = Blake3CoreHasher::new();
+        h.update(b"noble-pcc-self-lvl/v1\0");
+        h.update(&[n.kind as u8 + 1]);
         match n.kind {
             LevelNodeKind::Zero => {}
-            LevelNodeKind::Succ => enc_lvl(d, n.a, out),
-            LevelNodeKind::Max | LevelNodeKind::IMax => { enc_lvl(d, n.a, out); enc_lvl(d, n.b, out); }
-            LevelNodeKind::Param => push_str(out, &render_name(&d.strings, &d.names, n.a)),
+            LevelNodeKind::Succ => h.update(&lm[n.a as usize]),
+            LevelNodeKind::Max | LevelNodeKind::IMax => { h.update(&lm[n.a as usize]); h.update(&lm[n.b as usize]); }
+            LevelNodeKind::Param => hash_str(&mut h, &render_name(&decoded.strings, &decoded.names, n.a)),
         }
+        lm.push(h.finalize());
     }
-    fn enc_expr(d: &DecodedNld1, eid: u32, out: &mut Vec<u8>) {
-        match &d.exprs[eid as usize] {
-            RawExpr::BVar(v) => { out.push(0); out.extend_from_slice(&v.to_le_bytes()); }
-            RawExpr::Sort(l) => { out.push(1); enc_lvl(d, *l, out); }
+    let mut em: Vec<[u8; 32]> = Vec::with_capacity(eid as usize + 1);
+    for ex in &decoded.exprs[..=eid as usize] {
+        let mut h = Blake3CoreHasher::new();
+        h.update(NLD1_STMT_DIGEST_DOMAIN);
+        h.update(&[0u8]);
+        match ex {
+            RawExpr::BVar(v) => { h.update(&[0]); h.update(&u64::from(*v).to_le_bytes()); }
+            RawExpr::Sort(l) => { h.update(&[1]); h.update(&lm[*l as usize]); }
             RawExpr::Const { name, us } => {
-                out.push(2);
-                push_str(out, &render_name(&d.strings, &d.names, *name));
-                out.extend_from_slice(&(us.len() as u32).to_le_bytes());
-                for &u in us { enc_lvl(d, u, out); }
+                h.update(&[2]); hash_str(&mut h, &render_name(&decoded.strings, &decoded.names, *name));
+                h.update(&(us.len() as u32).to_le_bytes());
+                for &u in us { h.update(&lm[u as usize]); }
             }
-            RawExpr::App { f, a } => { out.push(3); enc_expr(d, *f, out); enc_expr(d, *a, out); }
-            RawExpr::Lam { bi, ty, body } => { out.push(4); out.push(*bi); enc_expr(d, *ty, out); enc_expr(d, *body, out); }
-            RawExpr::Forall { bi, ty, body } => { out.push(5); out.push(*bi); enc_expr(d, *ty, out); enc_expr(d, *body, out); }
-            RawExpr::Let { nondep, ty, val, body } => {
-                out.push(6); out.push(u8::from(*nondep)); enc_expr(d, *ty, out); enc_expr(d, *val, out); enc_expr(d, *body, out);
-            }
-            RawExpr::NatLit(si) => { out.push(7); push_str(out, &d.strings[*si as usize]); }
-            RawExpr::StrLit(si) => { out.push(8); push_str(out, &d.strings[*si as usize]); }
-            RawExpr::Proj { ty_name, idx, st } => {
-                out.push(9); push_str(out, &render_name(&d.strings, &d.names, *ty_name));
-                out.extend_from_slice(&idx.to_le_bytes()); enc_expr(d, *st, out);
-            }
+            RawExpr::App { f, a } => { h.update(&[3]); h.update(&em[*f as usize]); h.update(&em[*a as usize]); }
+            RawExpr::Lam { bi, ty, body } => { h.update(&[4, *bi]); h.update(&em[*ty as usize]); h.update(&em[*body as usize]); }
+            RawExpr::Forall { bi, ty, body } => { h.update(&[5, *bi]); h.update(&em[*ty as usize]); h.update(&em[*body as usize]); }
+            RawExpr::Let { nondep, ty, val, body } => { h.update(&[6, u8::from(*nondep)]); h.update(&em[*ty as usize]); h.update(&em[*val as usize]); h.update(&em[*body as usize]); }
+            RawExpr::NatLit(si) => { h.update(&[7]); hash_str(&mut h, &decoded.strings[*si as usize]); }
+            RawExpr::StrLit(si) => { h.update(&[8]); hash_str(&mut h, &decoded.strings[*si as usize]); }
+            RawExpr::Proj { ty_name, idx, st } => { h.update(&[9]); hash_str(&mut h, &render_name(&decoded.strings, &decoded.names, *ty_name)); h.update(&u64::from(*idx).to_le_bytes()); h.update(&em[*st as usize]); }
         }
+        em.push(h.finalize());
     }
-    let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(NLD1_STMT_DIGEST_DOMAIN);
-    buf.push(0);
-    enc_expr(decoded, eid, &mut buf);
-    blake3_hash_256(&buf)
+    em[eid as usize]
 }
 
 fn ensure_sort(
@@ -547,7 +533,7 @@ impl<'a> LowerCtx<'a> {
             }
             let get = |m: &[Option<u32>], x: u32| m[x as usize].ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "unlowered child"));
             let node = match &self.decoded.exprs[eid as usize] {
-                RawExpr::BVar(v) => CicExprNode { kind: CicExprKind::BVar, a: (*v).min(u32::MAX as u64) as u32, b: 0, c: 0 },
+                RawExpr::BVar(v) => CicExprNode { kind: CicExprKind::BVar, a: *v, b: 0, c: 0 },
                 RawExpr::Sort(lid) => {
                     let mapped = if *lid == 0 { 0 } else { self.base_lvl_len + *lid - 1 };
                     let id = ensure_sort(mapped, self.base_lvl_len, &mut self.sort_cache, &mut self.delta_levels, &mut self.exprs);
@@ -592,7 +578,7 @@ impl<'a> LowerCtx<'a> {
                 RawExpr::Proj { ty_name, idx: fi, st } => {
                     let rendered = render_name(&self.decoded.strings, &self.decoded.names, *ty_name);
                     let tid = *self.name_to_id.get(&rendered).ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("unknown proj `{rendered}`")))?;
-                    CicExprNode { kind: CicExprKind::Proj, a: tid, b: (*fi).min(u32::MAX as u64) as u32, c: get(&self.map_eid, *st)? }
+                    CicExprNode { kind: CicExprKind::Proj, a: tid, b: *fi, c: get(&self.map_eid, *st)? }
                 }
             };
             let key = (node.kind as u8, node.a, node.b, node.c);
@@ -665,13 +651,25 @@ pub fn replay_nld1_with_driver(
     });
     env.extend_from_slice(&base.base_env);
 
+    let req_base = |nm: &str, want: DriverDeclKind, eq_ctor: bool| -> Result<(), AdmitError> {
+        let id = base.base_decl_names.get(nm).copied().ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("missing base `{nm}`")))?;
+        let ok = base.base_env.iter().any(|e| e.name == id && e.kind == want && (!eq_ctor || e.quot_eq_single_ctor));
+        if ok { Ok(()) } else { deny(AdmitErrorKind::ReplayFailed, format!("forged base carrier `{nm}`")) }
+    };
     let (mut summaries, mut target_info) = (Vec::with_capacity(n), None);
     for (idx, (d, &did)) in decoded.decls.iter().zip(delta_ids.iter()).enumerate() {
-        if matches!(d.kind, DriverDeclKind::Quot | DriverDeclKind::Ind | DriverDeclKind::Ctor | DriverDeclKind::Rec) {
+        if matches!(d.kind, DriverDeclKind::Quot | DriverDeclKind::Ind | DriverDeclKind::Ctor | DriverDeclKind::Rec) || is_reserved_axiom_carrier(&d.name_str) {
             return deny(AdmitErrorKind::ReplayFailed, format!("unverified delta {:?} `{}` forbidden", d.kind, d.name_str));
         }
         let axiom_bit = if matches!(d.kind, DriverDeclKind::Axiom) {
-            verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?
+            let b = verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?;
+            match b {
+                AXIOM_BIT_PROPEXT => { req_base("Iff", DriverDeclKind::Ind, false)?; req_base("Eq", DriverDeclKind::Ind, true)?; }
+                AXIOM_BIT_CLASSICAL_CHOICE => { req_base("Nonempty", DriverDeclKind::Ind, false)?; }
+                AXIOM_BIT_QUOT_SOUND => { req_base("Eq", DriverDeclKind::Ind, true)?; req_base("Quot", DriverDeclKind::Quot, false)?; req_base("Quot.mk", DriverDeclKind::Quot, false)?; }
+                _ => return deny(AdmitErrorKind::ReplayFailed, "invalid axiom bit"),
+            }
+            b
         } else { 0u8 };
         let type_id = ctx.lower(d.type_expr)?;
         let val_id = match d.value_expr { Some(v) => Some(ctx.lower(v)?), None => None };

@@ -16,7 +16,12 @@ pub mod admit_minimal_bridge;
 pub mod baremetal_npkg;
 #[cfg(feature = "std")]
 mod manifest_elf;
+#[cfg(all(feature = "std", unix))]
+pub mod os_exec_memory;
 pub mod stdlib_cabi;
+
+#[cfg(all(feature = "std", unix))]
+pub use os_exec_memory::OsExecMemoryPort;
 
 pub use admit_minimal_bridge::{
     decode_minimal_base_checkpoint_wire, encode_minimal_base_checkpoint_wire,

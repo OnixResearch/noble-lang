@@ -2599,3 +2599,268 @@ int main(int argc, char** argv) {
         compiler_verdicts[1].2.trim(),
     );
 }
+
+fn push_var_u64(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// L1-C1 Exploit Regression Suite:
+/// 1. Forged delta `def Quot` / `def Nonempty` / `def Iff` / `def Eq` paired with canonical axioms
+///    MUST fail closed (zero name-only axiom acceptance).
+/// 2. Forged base checkpoint defining `Quot` as `Def` (instead of `Quot`) + canonical `Quot.sound`
+///    MUST fail closed in `replay_nld1_with_driver`.
+/// 3. `RawExpr::BVar(v)` and `RawExpr::Proj.idx` overflow `> u32::MAX` MUST fail closed on decode
+///    (never silently clamped via `.min(u32::MAX as u64)`).
+/// 4. 64-node diamond `App(x, x)` DAG ($2^{64}$ tree nodes) MUST hash in O(N) (<100ms, no hang!).
+#[test]
+fn exploit_regression_l1_c1_forged_def_quot_bvar_ovf_and_diamond_dag() {
+    // 1. Forged delta `def Quot`, `def Nonempty`, `def Iff`, `def Eq` MUST fail closed!
+    for carrier in ["Quot", "Quot.mk", "Nonempty", "Iff", "Eq"] {
+        let mut p = Vec::new();
+        let parts: Vec<&str> = carrier.split('.').collect();
+        let mut strs: Vec<&str> = vec!["P", "p"];
+        strs.extend_from_slice(&parts);
+        for s in &strs {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        // Names (1-based): 1=P, 2=p, then chained parts
+        p.push(1);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0); // 1: P
+        p.push(1);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 1); // 2: p
+        let mut parent = 0u32;
+        for (i, _) in parts.iter().enumerate() {
+            p.push(1);
+            push_var_u32(&mut p, parent);
+            push_var_u32(&mut p, (2 + i) as u32);
+            parent = (3 + i) as u32;
+        }
+        let carrier_name_id = parent;
+        // Exprs: 0: Const("P"), 1: Const("p")
+        p.push(2);
+        push_var_u32(&mut p, 1);
+        push_var_u32(&mut p, 0);
+        p.push(2);
+        push_var_u32(&mut p, 2);
+        push_var_u32(&mut p, 0);
+        // Decl 0: Def <carrier> : P := p (hint=0)
+        p.push(1);
+        push_var_u32(&mut p, carrier_name_id);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 1);
+        p.push(0);
+        let wire = seal_nld1(
+            BASE_CLOSURE_B3,
+            BASE_DECL_COUNT,
+            1,
+            strs.len() as u32,
+            (2 + parts.len()) as u32,
+            0,
+            2,
+            &p,
+        );
+        let dec = decode_nld1_wire(&wire).expect("structurally valid NLD1");
+        assert!(
+            verify_nld1_permitted_axioms(&dec).is_err(),
+            "L1-C1 BYPASS: forged delta `def {carrier}` was accepted by verify_nld1_permitted_axioms!"
+        );
+        let base = test_base_checkpoint();
+        let exp = expected_stmt_for_nld1(&wire);
+        assert!(
+            replay_nld1_with_driver(&base, &wire, carrier, &exp, default_limits(), 64).is_err(),
+            "L1-C1 BYPASS: forged delta `def {carrier}` was accepted by replay_nld1_with_driver!"
+        );
+    }
+
+    // 2. Forged base checkpoint where `Quot` is `Def` (not `Quot`) + canonical `Quot.sound` -> DENIED!
+    {
+        let mut forged_base = test_base_checkpoint();
+        // Add `Eq` (Ind, quot_eq_single_ctor=true), `Quot` (FORGED as Def!), `Quot.mk` (Quot)
+        let mk_entry = |name: u32, kind: DriverDeclKind, eq_sc: bool| CicDeclEntry {
+            name,
+            kind,
+            level_params_len: 1,
+            type_expr: 0,
+            value_expr: if matches!(kind, DriverDeclKind::Def) { Some(0) } else { None },
+            axiom_permitted: false,
+            quot_eq_single_ctor: eq_sc,
+            ind_mutual_scc_valid: true,
+            ind_ctors_strictly_positive: true,
+            ctor_parent_ind: 0,
+            is_struct_proj_target: false,
+            rec_rules_valid: false,
+        };
+        forged_base.base_decl_names.insert("Eq".to_string(), 10);
+        forged_base.base_decl_names.insert("Quot".to_string(), 11);
+        forged_base.base_decl_names.insert("Quot.mk".to_string(), 12);
+        forged_base.base_env.insert(0, mk_entry(10, DriverDeclKind::Ind, true));
+        forged_base.base_env.insert(0, mk_entry(11, DriverDeclKind::Def, false)); // FORGED Def Quot!
+        forged_base.base_env.insert(0, mk_entry(12, DriverDeclKind::Quot, false));
+        // Build a delta with ONLY canonical `Quot.sound` + `thm_qs_only : P := p`
+        let mut p = Vec::new();
+        for s in ["Eq", "Quot", "sound", "mk", "u", "P", "p", "thm_qs_only"] {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: Eq
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); // 2: Quot
+        p.push(1); push_var_u32(&mut p, 2); push_var_u32(&mut p, 2); // 3: Quot.sound
+        p.push(1); push_var_u32(&mut p, 2); push_var_u32(&mut p, 3); // 4: Quot.mk
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 4); // 5: u
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: P
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 6); // 7: p
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7); // 8: thm_qs_only
+        p.push(4); push_var_u32(&mut p, 5); // lvl 1: Param(u)
+        p.push(1); push_var_u32(&mut p, 0); // 0: Sort 0
+        p.push(1); push_var_u32(&mut p, 1); // 1: Sort u
+        for bv in 0..5u32 { p.push(0); push_var_u32(&mut p, bv); } // 2..6: BVar 0..4
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); // 7
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 2); push_var_u32(&mut p, 7); // 8
+        p.push(3); push_var_u32(&mut p, 4); push_var_u32(&mut p, 3); // 9
+        p.push(3); push_var_u32(&mut p, 9); push_var_u32(&mut p, 2); // 10
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 11: Quot.{u}
+        p.push(3); push_var_u32(&mut p, 11); push_var_u32(&mut p, 6); // 12
+        p.push(3); push_var_u32(&mut p, 12); push_var_u32(&mut p, 5); // 13
+        p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 14: Quot.mk.{u}
+        p.push(3); push_var_u32(&mut p, 14); push_var_u32(&mut p, 6); // 15
+        p.push(3); push_var_u32(&mut p, 15); push_var_u32(&mut p, 5); // 16
+        p.push(3); push_var_u32(&mut p, 16); push_var_u32(&mut p, 4); // 17
+        p.push(3); push_var_u32(&mut p, 16); push_var_u32(&mut p, 3); // 18
+        p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 19: Eq.{u}
+        p.push(3); push_var_u32(&mut p, 19); push_var_u32(&mut p, 13); // 20
+        p.push(3); push_var_u32(&mut p, 20); push_var_u32(&mut p, 17); // 21
+        p.push(3); push_var_u32(&mut p, 21); push_var_u32(&mut p, 18); // 22
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 10); push_var_u32(&mut p, 22); // 23
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 23); // 24
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 24); // 25
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 8); push_var_u32(&mut p, 25); // 26
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 26); // 27: Quot.sound ty
+        p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 0); // 28: P
+        p.push(2); push_var_u32(&mut p, 7); push_var_u32(&mut p, 0); // 29: p
+        p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 5); push_var_u32(&mut p, 27);
+        p.push(2); push_var_u32(&mut p, 8); push_var_u32(&mut p, 0); push_var_u32(&mut p, 28); push_var_u32(&mut p, 29);
+        let qs_wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 8, 8, 1, 30, &p);
+        let dec = decode_nld1_wire(&qs_wire).expect("decode qs_wire");
+        let exp = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 28));
+        let err = replay_nld1_with_driver(&forged_base, &qs_wire, "thm_qs_only", &exp, default_limits(), 64)
+            .expect_err("L1-C1 BYPASS: forged base `Def Quot` accepted with canonical Quot.sound!");
+        assert_eq!(err.kind, AdmitErrorKind::ReplayFailed);
+        assert!(err.message.contains("forged base carrier `Quot`"), "unexpected error: {}", err.message);
+    }
+
+    // 3. RawExpr::BVar(v) overflow > u32::MAX MUST fail closed on decode (never clamped!)
+    {
+        let mut p = Vec::new();
+        for s in ["P", "p", "thm_bvar_ovf"] {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        for idx in 0..3u32 {
+            p.push(1);
+            push_var_u32(&mut p, 0);
+            push_var_u32(&mut p, idx);
+        }
+        // Expr 0: BVar((u32::MAX as u64) + 1) -> MUST fail closed!
+        p.push(0);
+        push_var_u64(&mut p, u64::from(u32::MAX) + 1);
+        // Decl 0: Thm thm_bvar_ovf : expr 0 := expr 0
+        p.push(2);
+        push_var_u32(&mut p, 3);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 1, &p);
+        let err = decode_nld1_wire(&wire)
+            .err()
+            .expect("L1-C1 BYPASS: BVar((u32::MAX as u64)+1) overflow was accepted!");
+        assert_eq!(err.kind, AdmitErrorKind::ProofTampered);
+    }
+
+    // 3b. RawExpr::Proj.idx overflow > u32::MAX MUST fail closed on decode (never clamped!)
+    {
+        let mut p = Vec::new();
+        for s in ["P", "p", "thm_proj_ovf"] {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        for idx in 0..3u32 {
+            p.push(1);
+            push_var_u32(&mut p, 0);
+            push_var_u32(&mut p, idx);
+        }
+        // Expr 0: Const("p"), Expr 1: Proj { ty_name: 1 ("P"), idx: u32::MAX + 1, st: 0 }
+        p.push(2);
+        push_var_u32(&mut p, 2);
+        push_var_u32(&mut p, 0);
+        p.push(9);
+        push_var_u32(&mut p, 1);
+        push_var_u64(&mut p, u64::from(u32::MAX) + 1);
+        push_var_u32(&mut p, 0);
+        p.push(2);
+        push_var_u32(&mut p, 3);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 1);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 2, &p);
+        let err = decode_nld1_wire(&wire)
+            .err()
+            .expect("L1-C1 BYPASS: Proj.idx > u32::MAX overflow was accepted!");
+        assert_eq!(err.kind, AdmitErrorKind::ProofTampered);
+    }
+
+    // 4. 64-node diamond App(x, x) DAG ($2^{64}$ unmemoized leaves!) MUST complete in O(N)!
+    {
+        let mut p = Vec::new();
+        for s in ["P", "p", "thm_diamond"] {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        for idx in 0..3u32 {
+            p.push(1);
+            push_var_u32(&mut p, 0);
+            push_var_u32(&mut p, idx);
+        }
+        // Expr 0: Const("P"), Expr k = App(k-1, k-1) for k = 1..=64
+        p.push(2);
+        push_var_u32(&mut p, 1);
+        push_var_u32(&mut p, 0);
+        for k in 1..=64u32 {
+            p.push(3);
+            push_var_u32(&mut p, k - 1);
+            push_var_u32(&mut p, k - 1);
+        }
+        // Decl 0: Thm thm_diamond : expr 64 := expr 0
+        p.push(2);
+        push_var_u32(&mut p, 3);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 64);
+        push_var_u32(&mut p, 0);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 65, &p);
+        let dec = decode_nld1_wire(&wire).expect("decode 64-node diamond DAG");
+        let t0 = std::time::Instant::now();
+        let d64 = compute_canonical_expr_blake3(&dec, 64);
+        let d63 = compute_canonical_expr_blake3(&dec, 63);
+        let elapsed = t0.elapsed();
+        assert_ne!(d64, [0u8; 32]);
+        assert_ne!(d64, d63, "distinct diamond depths must produce distinct Merkle digests");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "64-node diamond DAG hashing took {:?} (expected O(N) < 1s)",
+            elapsed
+        );
+    }
+}

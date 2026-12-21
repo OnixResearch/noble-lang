@@ -29,15 +29,15 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
-    wx_seal_rx_after_verify, WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, WxHotswapError,
+    WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::npkg_v3_core::{
     NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth, NpkgV3SpecVerifiedView,
 };
 use noble_verify_core::ports::{
-    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, SimulatedWxMemoryPort,
-    WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
+    wx_mark_tlb_flushed_with_witness, ExecMemoryError, ExecMemoryPort, ExecRegionId,
+    SealedExecRegion, SimulatedWxMemoryPort, WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
 };
 use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
 use noble_verify_core::vcgen_refine_pipeline::refinements::{
@@ -1033,10 +1033,6 @@ impl SpecHandle {
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot)
-            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        wx_can_execute(flushed_slot)
-            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
         let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             SpecHotSwapError::new(
@@ -1055,8 +1051,30 @@ impl SpecHandle {
                 )
             })?;
 
-        // Seal RX through RevocableExecMemoryPort AFTER single replay & W^X verification
+        // Seal RX & flush I-cache through RevocableExecMemoryPort BEFORE marking TLB flushed
+        // (compile-time enforced by IcacheFlushWitness!).
         let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
+        let flushed_slot = match wx_mark_tlb_flushed_with_witness(
+            rx_slot,
+            sealed_region.icache_flush_witness(),
+            binding.exec_text_blake3(),
+        ) {
+            Ok(slot) => slot,
+            Err(e) => {
+                let _ = mem.revoke_rx_region(sealed_region);
+                return Err(SpecHotSwapError::new(
+                    SpecHotSwapErrorKind::WxCore(e),
+                    format!("{e:?}"),
+                ));
+            }
+        };
+        if let Err(e) = wx_can_execute(flushed_slot) {
+            let _ = mem.revoke_rx_region(sealed_region);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::WxCore(e),
+                format!("{e:?}"),
+            ));
+        }
 
         Ok(Self {
             spec_id,
@@ -1376,16 +1394,30 @@ impl SpecHandle {
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot)
-            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
-        // 6. Seal RX through RevocableExecMemoryPort (ZERO duplicate CIC replay!)
+        // 6. Seal RX & execute I-cache coherency barrier through RevocableExecMemoryPort
+        //    BEFORE marking TLB flushed (compile-time enforced by IcacheFlushWitness!).
         let sealed_region = match seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())
         {
             Ok(region) => region,
             Err(err) => {
                 self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
                 return Err(err);
+            }
+        };
+        let flushed_slot = match wx_mark_tlb_flushed_with_witness(
+            rx_slot,
+            sealed_region.icache_flush_witness(),
+            binding.exec_text_blake3(),
+        ) {
+            Ok(slot) => slot,
+            Err(e) => {
+                let _ = mem.revoke_rx_region(sealed_region);
+                self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+                return Err(SpecHotSwapError::new(
+                    SpecHotSwapErrorKind::WxCore(e),
+                    format!("{e:?}"),
+                ));
             }
         };
 
@@ -1513,10 +1545,22 @@ impl SpecHandle {
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let flushed_slot = wx_mark_tlb_flushed(rx_slot)
-            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
         let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
+        let flushed_slot = match wx_mark_tlb_flushed_with_witness(
+            rx_slot,
+            sealed_region.icache_flush_witness(),
+            binding.exec_text_blake3(),
+        ) {
+            Ok(slot) => slot,
+            Err(e) => {
+                let _ = mem.revoke_rx_region(sealed_region);
+                return Err(SpecHotSwapError::new(
+                    SpecHotSwapErrorKind::WxCore(e),
+                    format!("{e:?}"),
+                ));
+            }
+        };
 
         // Atomic Verus W^X commit + immediate RX revocation of replaced (or failed-commit) region!
         let (active_restored_slot, revoked_slot) = commit_wx_and_revoke_old(
@@ -2349,8 +2393,9 @@ mod tests {
 
         // Seal an initial active RX region at DEFAULT_SPEC_WX_BASE_VADDR (1 active RX region)
         let active_code = [0x90u8; 32];
+        let active_b3 = *blake3::hash(&active_code).as_bytes();
         let active_region = seal_raw_rx_for_commit_test(&mut mem, &active_code);
-        let active_slot = wx_mark_tlb_flushed(
+        let active_slot = wx_mark_tlb_flushed_with_witness(
             wx_seal_rx_after_verify(
                 wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, active_code.len() as u64, 1)
                     .unwrap(),
@@ -2358,6 +2403,8 @@ mod tests {
                 true,
             )
             .unwrap(),
+            active_region.icache_flush_witness(),
+            &active_b3,
         )
         .unwrap();
         assert_eq!(mem.active_rx_region_count(), 1);
@@ -2365,10 +2412,11 @@ mod tests {
         // Seal a candidate RX region, then force wx_commit_hotswap to FAIL by giving it an
         // overlapping base_vaddr (SlotsNotDisjoint)!
         let staged_code = [0xc3u8; 16];
+        let staged_b3 = *blake3::hash(&staged_code).as_bytes();
         let staged_region = seal_raw_rx_for_commit_test(&mut mem, &staged_code);
         assert_eq!(mem.active_rx_region_count(), 2);
 
-        let overlapping_staged_slot = wx_mark_tlb_flushed(
+        let overlapping_staged_slot = wx_mark_tlb_flushed_with_witness(
             wx_seal_rx_after_verify(
                 wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, staged_code.len() as u64, 2)
                     .unwrap(),
@@ -2376,6 +2424,8 @@ mod tests {
                 true,
             )
             .unwrap(),
+            staged_region.icache_flush_witness(),
+            &staged_b3,
         )
         .unwrap();
 
@@ -2400,5 +2450,108 @@ mod tests {
             mem.revocable_state(active_region.region_id()),
             Some(RevocableRxState::RxClean)
         );
+    }
+
+    #[test]
+    fn l1_c3_icache_flush_witness_enforces_seal_before_tlb_flush_and_binds_digest() {
+        let mut mem = RevocableInMemoryExecPort::new(64 * 1024);
+        let code = [0x48u8, 0x31, 0xc0, 0xc3];
+        let code_b3 = *blake3::hash(&code).as_bytes();
+        let wrong_b3 = [0xffu8; 32];
+
+        let sealed = seal_raw_rx_for_commit_test(&mut mem, &code);
+        let witness = sealed.icache_flush_witness();
+        assert_eq!(witness.region_id(), sealed.region_id());
+        assert_eq!(witness.byte_len(), code.len());
+        assert_eq!(witness.code_blake3(), code_b3);
+
+        let rx_slot = wx_seal_rx_after_verify(
+            wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, code.len() as u64, 1).unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+
+        // Wrong digest rejected fail-closed!
+        assert_eq!(
+            wx_mark_tlb_flushed_with_witness(rx_slot, witness, &wrong_b3),
+            Err(WxHotswapError::BytesHashMismatch)
+        );
+
+        // Wrong byte length rejected fail-closed!
+        let wrong_len_slot = wx_seal_rx_after_verify(
+            wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, (code.len() + 4) as u64, 1).unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            wx_mark_tlb_flushed_with_witness(wrong_len_slot, witness, &code_b3),
+            Err(WxHotswapError::BytesHashMismatch)
+        );
+
+        // Genuine witness minted by seal_rx_and_flush succeeds and permits execution!
+        let flushed = wx_mark_tlb_flushed_with_witness(rx_slot, witness, &code_b3)
+            .expect("genuine IcacheFlushWitness must mark TLB flushed");
+        assert!(flushed.tlb_flushed());
+        wx_can_execute(flushed).expect("flushed RX slot must be executable");
+
+        // Verify a failing seal_rx_and_flush aborts BEFORE TLB flush with zero leaked RX regions!
+        struct FailingSealExecPort {
+            inner: RevocableInMemoryExecPort,
+            fail_next_seal: bool,
+            seal_calls: usize,
+        }
+        impl ExecMemoryPort for FailingSealExecPort {
+            fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+                self.inner.alloc_rw_pages(byte_len)
+            }
+            fn write_code(
+                &mut self,
+                region: ExecRegionId,
+                offset: usize,
+                bytes: &[u8],
+            ) -> Result<(), ExecMemoryError> {
+                self.inner.write_code(region, offset, bytes)
+            }
+            fn seal_rx_and_flush(
+                &mut self,
+                region: ExecRegionId,
+            ) -> Result<SealedExecRegion, ExecMemoryError> {
+                self.seal_calls += 1;
+                if self.fail_next_seal {
+                    return Err(ExecMemoryError::new(
+                        noble_verify_core::ports::E_EXEC_MEM_OS_SYSCALL_FAILED,
+                        "injected mprotect/icache seal failure",
+                    ));
+                }
+                self.inner.seal_rx_and_flush(region)
+            }
+            fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+                self.inner.region_state(region)
+            }
+        }
+        impl RevocableExecMemoryPort for FailingSealExecPort {
+            fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError> {
+                self.inner.revoke_rx_region(region)
+            }
+            fn active_rx_region_count(&self) -> usize {
+                self.inner.active_rx_region_count()
+            }
+        }
+
+        let mut failing_port = FailingSealExecPort {
+            inner: RevocableInMemoryExecPort::new(64 * 1024),
+            fail_next_seal: true,
+            seal_calls: 0,
+        };
+        let r = failing_port.alloc_rw_pages(code.len()).unwrap();
+        failing_port.write_code(r, 0, &code).unwrap();
+        let seal_err = failing_port
+            .seal_rx_and_flush(r)
+            .expect_err("injected seal failure must prevent IcacheFlushWitness minting");
+        assert_eq!(seal_err.code, noble_verify_core::ports::E_EXEC_MEM_OS_SYSCALL_FAILED);
+        assert_eq!(failing_port.seal_calls, 1);
+        assert_eq!(failing_port.active_rx_region_count(), 0);
     }
 }

@@ -25,7 +25,9 @@ use noble_pcc_elf_core::wx_hotswap_core::{
     WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::evidence::{AdmissionCapability, AdmissionSlotBinding};
+#[cfg(test)]
 use noble_verify_core::npkg_core::{verify_npkg_container_bytes, NpkgCoreAuth};
+use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
 use noble_verify_core::pqc_lms::ct_root_eq;
 
 /// Maximum number of revoked guard-page descriptors retained in [`BareMetalWxDispatcher`].
@@ -130,7 +132,7 @@ enum VerifiedImageSourceKind {
 }
 
 /// Sealed, authenticated bare-metal executable code image minted SOLELY by
-/// [`BareMetalAdmissionLoader::load_verified_npkg`] or
+/// [`BareMetalAdmissionLoader::load_admitted_npkg_v3`] or
 /// [`BareMetalAdmissionLoader::verify_raw_code_image`] (private fields, ZERO `Deserialize`,
 /// ZERO `Default`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,8 +263,93 @@ impl BareMetalAdmissionLoader {
         })
     }
 
-    /// Verifies an `.npkg` binary container in pure `#![no_std]` RAM and binds its executable
-    /// text to an authorized [`AdmissionCapability`].
+    /// Bind a code-bound, CIC-replayed [`NpkgV3Admitted`] `.npkg` v3 container to a sealed
+    /// [`AdmissionCapability`] in pure `#![no_std]` RAM.
+    ///
+    /// Replaces legacy unreplayed v1/v2 container loading in production paths so bare-metal
+    /// code staging requires compile-time proof of full `NoStdLeanKernel` CIC replay, consumer
+    /// statement binding, code binding, and publisher authentication.
+    ///
+    /// ```compile_fail,E0308
+    /// use noble_embed::baremetal_hotswap::BareMetalAdmissionLoader;
+    /// use noble_verify_core::evidence::AdmissionCapability;
+    /// use noble_verify_core::npkg_v3_core::NpkgV3SpecVerifiedView;
+    /// fn reject_unadmitted(view: &NpkgV3SpecVerifiedView<'_>, cap: &AdmissionCapability) {
+    ///     let _ = BareMetalAdmissionLoader::load_admitted_npkg_v3(view, cap);
+    /// }
+    /// ```
+    pub fn load_admitted_npkg_v3(
+        admitted: &NpkgV3Admitted<'_>,
+        capability: &AdmissionCapability,
+    ) -> Result<VerifiedBareMetalCodeImage, BareMetalHotswapError> {
+        let view = admitted.view();
+        let structure = view.structure();
+
+        let slot_binding = AdmissionSlotBinding::from_capability(capability).map_err(|e| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::AdmissionBindingFailed,
+                format!("AdmissionSlotBinding derivation failed: {e}"),
+            )
+        })?;
+
+        let cap_ids = capability.identities();
+        if !ct_root_eq(structure.artifact_blake3(), &cap_ids.artifact_blake3) {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::ArtifactDigestMismatch,
+                "npkg v3 artifact_blake3 disagrees with AdmissionCapability.identities.artifact_blake3",
+            ));
+        }
+
+        if let Some(expected_spec_id) = cap_ids.spec_id {
+            if !ct_root_eq(structure.spec_id(), &expected_spec_id) {
+                return Err(BareMetalHotswapError::new(
+                    BareMetalHotswapErrorKind::SpecIdMismatch,
+                    "npkg v3 spec_id disagrees with AdmissionCapability.identities.spec_id",
+                ));
+            }
+        }
+
+        let exec_slice = structure.exec_text_slice();
+        if exec_slice.is_empty() {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::EmptyCodeImage,
+                "npkg v3 exec_text section is empty",
+            ));
+        }
+        if exec_slice.len() > MAX_BAREMETAL_CODE_BYTES {
+            return Err(BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::CodeImageTooLarge,
+                format!(
+                    "npkg v3 exec_text length {} exceeds MAX_BAREMETAL_CODE_BYTES ({})",
+                    exec_slice.len(),
+                    MAX_BAREMETAL_CODE_BYTES
+                ),
+            ));
+        }
+
+        let actual_exec_b3 = *blake3::hash(exec_slice).as_bytes();
+        if !ct_root_eq(&actual_exec_b3, structure.exec_text_blake3()) {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::BytesHashMismatch,
+                "recomputed exec_text BLAKE3 mismatch",
+            ));
+        }
+
+        Ok(VerifiedBareMetalCodeImage {
+            code_bytes: exec_slice.to_vec(),
+            exec_text_blake3: actual_exec_b3,
+            artifact_blake3: *structure.artifact_blake3(),
+            spec_id: *structure.spec_id(),
+            capability_blake3: capability.capability_blake3(),
+            slot_binding_blake3: slot_binding.slot_binding_blake3(),
+            source_kind: VerifiedImageSourceKind::NpkgContainer,
+        })
+    }
+
+    /// Legacy v1/v2 unreplayed `.npkg` loader retained ONLY under `#[cfg(test)]` for
+    /// container-level negative tests (production callers MUST use [`Self::load_admitted_npkg_v3`]
+    /// or [`Self::verify_raw_code_image`]).
+    #[cfg(test)]
     pub fn load_verified_npkg(
         npkg_bytes: &[u8],
         auth: &NpkgCoreAuth<'_>,
@@ -1602,5 +1689,116 @@ mod tests {
         assert_eq!(receipt_v3.new_active().generation(), 3);
         assert_eq!(receipt_v3.new_active().base_vaddr(), 0x70_3000);
         assert_eq!(dispatcher.revoked_slots().len(), 2);
+    }
+
+    #[test]
+    fn l1_m1_load_admitted_npkg_v3_requires_code_bound_admitted_and_binds_capability() {
+        use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
+        use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+        use noble_verify_core::npkg_v3_core::{
+            build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes,
+            NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        };
+
+        let fix = CodeBindFixture::get();
+        let code = X86_ZERO_RET_FORMS[0];
+        let spec_id = [0x44u8; 32];
+        let contract_id = [0x55u8; 32];
+        let abi_id = [0x66u8; 32];
+
+        let ro_end: usize = 8192;
+        let mut elf = vec![0u8; ro_end + code.len()];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let p0 = 64usize;
+        elf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+        elf[p0 + 32..p0 + 40].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[p0 + 40..p0 + 48].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+        let p1 = p0 + 56;
+        let clen = code.len() as u64;
+        elf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[p1 + 8..p1 + 16].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[p1 + 16..p1 + 24].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[p1 + 24..p1 + 32].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        elf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+        elf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+        elf[ro_end..ro_end + code.len()].copy_from_slice(code);
+
+        let syms = [NpkgV3BuildSymbol {
+            name: "k_bm_v3",
+            exec_offset: 0,
+            size_bytes: code.len() as u32,
+            stack_bound_bytes: 32,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id,
+            target_root: X86_ROOT,
+            nld1_bytes: &fix.proof_for(code).nld1,
+        }];
+        let npkg_v3 = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id,
+            contract_id,
+            abi_id,
+            metadata_bytes: b"{}",
+            payload_bytes: &elf,
+            exec_text_bytes: code,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build npkg v3");
+
+        let structural = verify_npkg_v3_structural_bytes(&npkg_v3).expect("structural v3");
+        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(spec_id),
+            expected_exec_text_blake3: Some(*structural.exec_text_blake3()),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        };
+        let (expected_statements, symbol_bindings) =
+            fix.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Baseline.as_str(), "k_bm_v3")]);
+        let policy = NpkgV3AdmissionPolicy {
+            base_checkpoint: &fix.checkpoint,
+            limits: fix.limits,
+            expected_statements: &expected_statements,
+            symbol_bindings: &symbol_bindings,
+            expected_symbol_spec_ids: None,
+        };
+        let admitted =
+            verify_npkg_v3_and_admit(&npkg_v3, &auth, &policy).expect("admit code-bound v3");
+
+        let cap = mint_admitted_capability("k_bm_v3", spec_id, *structural.artifact_blake3());
+        let img = BareMetalAdmissionLoader::load_admitted_npkg_v3(&admitted, &cap)
+            .expect("load_admitted_npkg_v3 succeeds");
+        assert_eq!(img.code_bytes(), code);
+        assert_eq!(img.spec_id(), &spec_id);
+        assert_eq!(img.artifact_blake3(), structural.artifact_blake3());
+
+        // Mismatched artifact capability fails closed!
+        let bad_cap = mint_admitted_capability("k_bm_v3", spec_id, [0xeeu8; 32]);
+        let err = BareMetalAdmissionLoader::load_admitted_npkg_v3(&admitted, &bad_cap)
+            .expect_err("artifact digest mismatch must fail closed");
+        assert_eq!(err.kind, BareMetalHotswapErrorKind::ArtifactDigestMismatch);
+
+        // Mismatched spec_id capability fails closed!
+        let bad_spec_cap =
+            mint_admitted_capability("k_bm_v3", [0x99u8; 32], *structural.artifact_blake3());
+        let err_spec = BareMetalAdmissionLoader::load_admitted_npkg_v3(&admitted, &bad_spec_cap)
+            .expect_err("spec_id mismatch must fail closed");
+        assert_eq!(err_spec.kind, BareMetalHotswapErrorKind::SpecIdMismatch);
     }
 }

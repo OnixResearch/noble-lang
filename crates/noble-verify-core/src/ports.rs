@@ -185,6 +185,10 @@ pub const E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN: &str = "E_EXEC_MEM_WRITE_TO_RX_FORBI
 pub const E_EXEC_MEM_OUT_OF_BOUNDS: &str = "E_EXEC_MEM_OUT_OF_BOUNDS";
 /// Denial code: attempted to seal a region already in `RxClean` state.
 pub const E_EXEC_MEM_ALREADY_SEALED: &str = "E_EXEC_MEM_ALREADY_SEALED";
+/// Denial code: simultaneous write + execute (`W+X`) protection requested or OS seal invalid.
+pub const E_EXEC_MEM_WX_FORBIDDEN: &str = "E_EXEC_MEM_WX_FORBIDDEN";
+/// Denial code: OS memory mapping or `mprotect` syscall failed.
+pub const E_EXEC_MEM_OS_SYSCALL_FAILED: &str = "E_EXEC_MEM_OS_SYSCALL_FAILED";
 
 /// Fail-closed error returned by [`ProofKernelPort`] implementations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,6 +448,67 @@ impl ExecRegionId {
     pub const fn raw(self) -> u64 {
         self.0
     }
+
+    /// Construct a region handle from an audited OS [`ExecMemoryPort`] implementation.
+    pub const fn from_audited_os_port(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// Architecture-specific instruction-cache / TLB coherency barrier executed when sealing
+/// executable pages from `RwNx` to `RxClean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcacheBarrierKind {
+    /// Pure `#![no_std]` simulated memory port (no hardware OS pages mapped).
+    Simulated,
+    /// Real OS AArch64 hardware I-cache coherency barrier:
+    /// `CTR_EL0` (`DminLine`/`IminLine`) -> `DC CVAU` -> `DSB ISH` -> `IC IVAU` -> `DSB ISH` -> `ISB`.
+    Aarch64DcCvauIcIvauIsb,
+    /// Real OS x86_64 serializing instruction-fetch barrier (`CPUID` + `LFENCE`).
+    X86_64SerializingBarrier,
+    /// Real OS fallback `__clear_cache` barrier on other Unix architectures.
+    OsClearCache,
+}
+
+/// Sealed instruction-cache / TLB coherency flush witness minted ONLY by
+/// [`ExecMemoryPort::seal_rx_and_flush`] after transitioning a region from `RwNx` to `RxClean`
+/// and completing its architecture-specific I-cache barrier.
+///
+/// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
+///
+/// ```compile_fail,E0451
+/// use noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, IcacheFlushWitness};
+/// let _ = IcacheFlushWitness {
+///     region_id: ExecRegionId::from_audited_os_port(1),
+///     byte_len: 4,
+///     code_blake3: [0u8; 32],
+///     barrier_kind: IcacheBarrierKind::Simulated,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IcacheFlushWitness {
+    region_id: ExecRegionId,
+    byte_len: usize,
+    code_blake3: [u8; 32],
+    barrier_kind: IcacheBarrierKind,
+}
+
+impl IcacheFlushWitness {
+    pub const fn region_id(&self) -> ExecRegionId {
+        self.region_id
+    }
+
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub const fn code_blake3(&self) -> [u8; 32] {
+        self.code_blake3
+    }
+
+    pub const fn barrier_kind(&self) -> IcacheBarrierKind {
+        self.barrier_kind
+    }
 }
 
 /// Fail-closed error returned by [`ExecMemoryPort`] implementations.
@@ -469,7 +534,8 @@ impl fmt::Display for ExecMemoryError {
 }
 
 /// Sealed witness minted ONLY by [`ExecMemoryPort::seal_rx_and_flush`] after transitioning a
-/// region from `RwNx` to `RxClean` and hashing the immutable executable bytes.
+/// region from `RwNx` to `RxClean`, executing the I-cache coherency barrier, and hashing the
+/// immutable executable bytes.
 ///
 /// Private fields, private constructor, ZERO `Deserialize`, ZERO `Default`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,9 +544,49 @@ pub struct SealedExecRegion {
     byte_len: usize,
     page_aligned_len: usize,
     code_blake3: [u8; 32],
+    icache_flush_witness: IcacheFlushWitness,
 }
 
 impl SealedExecRegion {
+    /// Construct a [`SealedExecRegion`] from an audited OS [`ExecMemoryPort`] after real
+    /// `mprotect(PROT_READ | PROT_EXEC)` and hardware I-cache coherency barrier completion.
+    ///
+    /// Gate 17 (`xtask::admission_gate`) restricts calls to audited OS memory port adapters.
+    /// Rejects `IcacheBarrierKind::Simulated` and malformed region lengths fail-closed.
+    pub fn from_audited_os_seal(
+        region_id: ExecRegionId,
+        byte_len: usize,
+        page_aligned_len: usize,
+        code_blake3: [u8; 32],
+        barrier_kind: IcacheBarrierKind,
+    ) -> Result<Self, ExecMemoryError> {
+        if matches!(barrier_kind, IcacheBarrierKind::Simulated) {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_WX_FORBIDDEN,
+                "audited OS seal must execute a real hardware I-cache coherency barrier",
+            ));
+        }
+        if byte_len == 0 || page_aligned_len < byte_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_ZERO_SIZE,
+                "audited OS seal requires non-zero byte_len <= page_aligned_len",
+            ));
+        }
+        let icache_flush_witness = IcacheFlushWitness {
+            region_id,
+            byte_len,
+            code_blake3,
+            barrier_kind,
+        };
+        Ok(Self {
+            region_id,
+            byte_len,
+            page_aligned_len,
+            code_blake3,
+            icache_flush_witness,
+        })
+    }
+
     pub const fn region_id(&self) -> ExecRegionId {
         self.region_id
     }
@@ -496,6 +602,43 @@ impl SealedExecRegion {
     pub const fn code_blake3(&self) -> [u8; 32] {
         self.code_blake3
     }
+
+    /// Borrow the sealed [`IcacheFlushWitness`] proving RX sealing + I-cache maintenance completed.
+    pub const fn icache_flush_witness(&self) -> &IcacheFlushWitness {
+        &self.icache_flush_witness
+    }
+}
+
+/// Transition an `RxClean` Verus [`WxPageSlot`](noble_pcc_elf_core::wx_hotswap_core::WxPageSlot)
+/// to TLB-flushed ONLY after presenting a sealed [`IcacheFlushWitness`] minted by
+/// [`ExecMemoryPort::seal_rx_and_flush`], verifying that the witness covers the exact slot byte
+/// length and expected code BLAKE3 digest.
+///
+/// This enforces at compile time that RX sealing and hardware I-cache maintenance ALWAYS precede
+/// `wx_mark_tlb_flushed`.
+///
+/// ```compile_fail,E0308
+/// use noble_pcc_elf_core::wx_hotswap_core::{wx_begin_stage, wx_seal_rx_after_verify};
+/// use noble_verify_core::ports::wx_mark_tlb_flushed_with_witness;
+/// let staged = wx_begin_stage(0x1000, 1, 4, 1).unwrap();
+/// let rx = wx_seal_rx_after_verify(staged, true, true).unwrap();
+/// let _ = wx_mark_tlb_flushed_with_witness(rx, &(), &[0u8; 32]);
+/// ```
+pub fn wx_mark_tlb_flushed_with_witness(
+    rx_slot: noble_pcc_elf_core::wx_hotswap_core::WxPageSlot,
+    witness: &IcacheFlushWitness,
+    expected_code_blake3: &[u8; 32],
+) -> Result<
+    noble_pcc_elf_core::wx_hotswap_core::WxPageSlot,
+    noble_pcc_elf_core::wx_hotswap_core::WxHotswapError,
+> {
+    if (witness.byte_len() as u64) != rx_slot.code_len() {
+        return Err(noble_pcc_elf_core::wx_hotswap_core::WxHotswapError::BytesHashMismatch);
+    }
+    if !crate::pqc_lms::ct_root_eq(&witness.code_blake3(), expected_code_blake3) {
+        return Err(noble_pcc_elf_core::wx_hotswap_core::WxHotswapError::BytesHashMismatch);
+    }
+    noble_pcc_elf_core::wx_hotswap_core::wx_mark_tlb_flushed(rx_slot)
 }
 
 /// Hexagonal port for zero-POSIX W^X executable memory allocation, code staging, and RX sealing.
@@ -691,11 +834,18 @@ impl ExecMemoryPort for SimulatedWxMemoryPort {
         }
         entry.state = WxPageState::RxClean;
         let code_blake3 = *blake3::hash(&entry.pages[..entry.requested_len]).as_bytes();
+        let icache_flush_witness = IcacheFlushWitness {
+            region_id: region,
+            byte_len: entry.requested_len,
+            code_blake3,
+            barrier_kind: IcacheBarrierKind::Simulated,
+        };
         Ok(SealedExecRegion {
             region_id: region,
             byte_len: entry.requested_len,
             page_aligned_len: entry.pages.len(),
             code_blake3,
+            icache_flush_witness,
         })
     }
 

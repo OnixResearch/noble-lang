@@ -5117,129 +5117,130 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     }
 
     fn expr_mentions_any(
-        &self,
-        e: KExprId,
+        &mut self,
+        root: KExprId,
         targets: &BTreeSet<u32>,
         depth: usize,
     ) -> Result<bool, NoStdKernelError> {
-        self.check_depth(depth)?;
-        match self.exprs.get(e) {
-            KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => Ok(false),
-            KExpr::Const { name, us: _ } => Ok(targets.contains(name)),
-            KExpr::App(f, a) => {
-                Ok(self.expr_mentions_any(*f, targets, depth.saturating_add(1))?
-                    || self.expr_mentions_any(*a, targets, depth.saturating_add(1))?)
+        let mut visited: BTreeSet<KExprId> = BTreeSet::new();
+        let mut worklist: Vec<(KExprId, usize)> = vec![(root, depth)];
+        while let Some((e, d)) = worklist.pop() {
+            self.check_depth(d)?;
+            if !visited.insert(e) {
+                continue;
             }
-            KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
-                Ok(self.expr_mentions_any(*ty, targets, depth.saturating_add(1))?
-                    || self.expr_mentions_any(*body, targets, depth.saturating_add(1))?)
+            self.consume_step()?;
+            let next_d = d.saturating_add(1);
+            match self.exprs.get(e) {
+                KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => {}
+                KExpr::Const { name, us: _ } => {
+                    if targets.contains(name) {
+                        return Ok(true);
+                    }
+                }
+                KExpr::App(f, a) => {
+                    worklist.push((*a, next_d));
+                    worklist.push((*f, next_d));
+                }
+                KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
+                    worklist.push((*body, next_d));
+                    worklist.push((*ty, next_d));
+                }
+                KExpr::LetE {
+                    name: _,
+                    ty,
+                    val,
+                    body,
+                } => {
+                    worklist.push((*body, next_d));
+                    worklist.push((*val, next_d));
+                    worklist.push((*ty, next_d));
+                }
+                KExpr::Proj {
+                    type_name,
+                    idx: _,
+                    struct_expr,
+                } => {
+                    if targets.contains(type_name) {
+                        return Ok(true);
+                    }
+                    worklist.push((*struct_expr, next_d));
+                }
             }
-            KExpr::LetE {
-                name: _,
-                ty,
-                val,
-                body,
-            } => Ok(self.expr_mentions_any(*ty, targets, depth.saturating_add(1))?
-                || self.expr_mentions_any(*val, targets, depth.saturating_add(1))?
-                || self.expr_mentions_any(*body, targets, depth.saturating_add(1))?),
-            KExpr::Proj {
-                type_name,
-                idx: _,
-                struct_expr,
-            } => Ok(targets.contains(type_name)
-                || self.expr_mentions_any(*struct_expr, targets, depth.saturating_add(1))?),
         }
+        Ok(false)
     }
 
     fn expr_mentions_any_or_block_rec(
-        &self,
-        e: KExprId,
+        &mut self,
+        root: KExprId,
         targets: &BTreeSet<u32>,
         ind_all: &[u32],
         depth: usize,
     ) -> Result<bool, NoStdKernelError> {
-        self.check_depth(depth)?;
-        match self.exprs.get(e) {
-            KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => Ok(false),
-            KExpr::Const { name, us: _ } => {
-                if targets.contains(name) {
-                    return Ok(true);
-                }
-                if let Some(d) = self.dag.get_decl(*name) {
-                    if let ExportDeclDetail::Rec {
-                        all: ref r_all,
-                        num_params: _,
-                        num_indices: _,
-                        num_motives: _,
-                        num_minors: _,
-                        rules: _,
-                        k: _,
-                    } = d.detail
-                    {
-                        if r_all.iter().any(|r| ind_all.contains(r)) {
-                            return Ok(true);
+        let mut visited: BTreeSet<KExprId> = BTreeSet::new();
+        let mut worklist: Vec<(KExprId, usize)> = vec![(root, depth)];
+        while let Some((e, d)) = worklist.pop() {
+            self.check_depth(d)?;
+            if !visited.insert(e) {
+                continue;
+            }
+            self.consume_step()?;
+            let next_d = d.saturating_add(1);
+            match self.exprs.get(e) {
+                KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => {}
+                KExpr::Const { name, us: _ } => {
+                    if targets.contains(name) {
+                        return Ok(true);
+                    }
+                    if let Some(decl) = self.dag.get_decl(*name) {
+                        if let ExportDeclDetail::Rec {
+                            all: ref r_all,
+                            num_params: _,
+                            num_indices: _,
+                            num_motives: _,
+                            num_minors: _,
+                            rules: _,
+                            k: _,
+                        } = decl.detail
+                        {
+                            if r_all.iter().any(|r| ind_all.contains(r)) {
+                                return Ok(true);
+                            }
                         }
                     }
                 }
-                Ok(false)
+                KExpr::App(f, a) => {
+                    worklist.push((*a, next_d));
+                    worklist.push((*f, next_d));
+                }
+                KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
+                    worklist.push((*body, next_d));
+                    worklist.push((*ty, next_d));
+                }
+                KExpr::LetE {
+                    name: _,
+                    ty,
+                    val,
+                    body,
+                } => {
+                    worklist.push((*body, next_d));
+                    worklist.push((*val, next_d));
+                    worklist.push((*ty, next_d));
+                }
+                KExpr::Proj {
+                    type_name,
+                    idx: _,
+                    struct_expr,
+                } => {
+                    if targets.contains(type_name) {
+                        return Ok(true);
+                    }
+                    worklist.push((*struct_expr, next_d));
+                }
             }
-            KExpr::App(f, a) => Ok(self.expr_mentions_any_or_block_rec(
-                *f,
-                targets,
-                ind_all,
-                depth.saturating_add(1),
-            )? || self.expr_mentions_any_or_block_rec(
-                *a,
-                targets,
-                ind_all,
-                depth.saturating_add(1),
-            )?),
-            KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
-                Ok(self.expr_mentions_any_or_block_rec(
-                    *ty,
-                    targets,
-                    ind_all,
-                    depth.saturating_add(1),
-                )? || self.expr_mentions_any_or_block_rec(
-                    *body,
-                    targets,
-                    ind_all,
-                    depth.saturating_add(1),
-                )?)
-            }
-            KExpr::LetE {
-                name: _,
-                ty,
-                val,
-                body,
-            } => Ok(self.expr_mentions_any_or_block_rec(
-                *ty,
-                targets,
-                ind_all,
-                depth.saturating_add(1),
-            )? || self.expr_mentions_any_or_block_rec(
-                *val,
-                targets,
-                ind_all,
-                depth.saturating_add(1),
-            )? || self.expr_mentions_any_or_block_rec(
-                *body,
-                targets,
-                ind_all,
-                depth.saturating_add(1),
-            )?),
-            KExpr::Proj {
-                type_name,
-                idx: _,
-                struct_expr,
-            } => Ok(targets.contains(type_name)
-                || self.expr_mentions_any_or_block_rec(
-                    *struct_expr,
-                    targets,
-                    ind_all,
-                    depth.saturating_add(1),
-                )?),
         }
+        Ok(false)
     }
 
     fn mk_forall_binders(
@@ -5400,8 +5401,8 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     num_indices: eq_ni,
                     all: ref eq_all,
                     ctors: ref eq_ctors,
-                    is_rec: _,
-                    is_reflexive: _,
+                    is_rec: eq_is_rec,
+                    is_reflexive: eq_is_reflexive,
                     num_nested: eq_nested,
                 } = eq_decl.detail
                 else {
@@ -5410,26 +5411,91 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let eq_refl_nm = validate_quot_eq_single_ctor(eq_ctors).map_err(|_| {
                     inv("`Eq` in `Quot.lift` must have exactly 1 constructor".to_string())
                 })?;
-                let eq_refl_ok = self.dag.names().matches_dotted_str(eq_refl_nm, "Eq.refl")
-                    && self.dag.get_decl(eq_refl_nm).is_some_and(|cd| {
-                        matches!(
-                            cd.detail,
-                            ExportDeclDetail::Ctor {
-                                induct,
-                                cidx: 0,
-                                num_params: 2,
-                                num_fields: 0,
-                            } if induct == eq_nm
-                        )
-                    });
-                if eq_np != 2
+                let eq_refl_decl = self.dag.get_decl(eq_refl_nm).ok_or_else(|| {
+                    inv("`Eq.refl` declaration missing from DAG for `Quot.lift`".to_string())
+                })?;
+                let eq_refl_meta_ok = self.dag.names().matches_dotted_str(eq_refl_nm, "Eq.refl")
+                    && eq_refl_decl.value_expr.is_none()
+                    && eq_refl_decl.level_params.len() == 1
+                    && matches!(
+                        eq_refl_decl.detail,
+                        ExportDeclDetail::Ctor {
+                            induct,
+                            cidx: 0,
+                            num_params: 2,
+                            num_fields: 0,
+                        } if induct == eq_nm
+                    );
+                if eq_decl.value_expr.is_some()
+                    || eq_decl.level_params.len() != 1
+                    || eq_np != 2
                     || eq_ni != 1
                     || eq_all.len() != 1
+                    || eq_all[0] != eq_nm
+                    || eq_is_rec
+                    || eq_is_reflexive
                     || eq_nested != 0
-                    || !eq_refl_ok
+                    || !eq_refl_meta_ok
                 {
                     return Err(inv(
                         "`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` inductive"
+                            .to_string(),
+                    ));
+                }
+                // Parity with stage0_cic.c: verify exact canonical `Eq` and `Eq.refl` type signatures.
+                let eq_lp = eq_decl.level_params[0];
+                let eq_type_expr = eq_decl.type_expr;
+                let refl_lp = eq_refl_decl.level_params[0];
+                let refl_type_expr = eq_refl_decl.type_expr;
+
+                // Canonical `Eq.{u} : ∀ {α : Sort u} (a : α), α → Prop`
+                let eq_ty_k = self.import_expr(eq_type_expr, 0)?;
+                let u_eq = self.levels.alloc(KLevel::Param(eq_lp))?;
+                let sort_u_eq = self.exprs.alloc(KExpr::Sort(u_eq))?;
+                let eq_t1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b1,
+                    body: prop,
+                })?;
+                let eq_t2 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b0,
+                    body: eq_t1,
+                })?;
+                let exp_eq_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u_eq,
+                    body: eq_t2,
+                })?;
+                if !self.expr_alpha_eq(eq_ty_k, exp_eq_ty, 0)? {
+                    return Err(inv(
+                        "`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` type signature"
+                            .to_string(),
+                    ));
+                }
+
+                // Canonical `Eq.refl.{u} : ∀ {α : Sort u} (a : α), Eq.{u} α a a`
+                let refl_ty_k = self.import_expr(refl_type_expr, 0)?;
+                let u_refl = self.levels.alloc(KLevel::Param(refl_lp))?;
+                let sort_u_refl = self.exprs.alloc(KExpr::Sort(u_refl))?;
+                let eq_refl_head = self.exprs.alloc(KExpr::Const {
+                    name: eq_nm,
+                    us: vec![u_refl],
+                })?;
+                let eq_refl_app = self.exprs.mk_apps(eq_refl_head, &[b1, b0, b0])?;
+                let refl_t1 = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: b0,
+                    body: eq_refl_app,
+                })?;
+                let exp_refl_ty = self.exprs.alloc(KExpr::ForallE {
+                    name: 0,
+                    ty: sort_u_refl,
+                    body: refl_t1,
+                })?;
+                if !self.expr_alpha_eq(refl_ty_k, exp_refl_ty, 0)? {
+                    return Err(inv(
+                        "`Eq.refl` in `Quot.lift` does not match canonical Lean 4 `Eq.refl` type signature"
                             .to_string(),
                     ));
                 }
@@ -10232,5 +10298,175 @@ theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
         assert_eq!(rec.events()[0].context, DeltaUnfoldContext::Whnf);
         assert_eq!(rec.events()[1].decl_name, "Foo.baz");
         assert_eq!(rec.events()[1].context, DeltaUnfoldContext::DefEqLeft);
+    }
+
+    #[test]
+    fn l1_h1_diamond_dag_inside_ind_ctor_runs_in_linear_time_and_respects_fuel() {
+        // Build a 64-node diamond DAG `e_{k+1} = App(e_k, e_k)` inside an Ind/Ctor type
+        // using only Sort 0 (zero undeclared constants, so `check_ind_decl` reaches
+        // `expr_mentions_any_or_block_rec` directly on the 64-node diamond!).
+        // Without visited-set memoization + consume_step(), `expr_mentions_any_or_block_rec`
+        // would traverse 2^64 nodes and hang forever with zero fuel consumed.
+        let mut ndjson = String::from(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+             {\"in\":1,\"str\":{\"pre\":0,\"str\":\"DiamondInd\"}}\n\
+             {\"in\":2,\"str\":{\"pre\":1,\"str\":\"mk\"}}\n\
+             {\"il\":1,\"succ\":0}\n\
+             {\"ie\":0,\"sort\":0}\n\
+             {\"ie\":1,\"sort\":1}\n",
+        );
+        // ie 2..=65: 64-level diamond App(k-1, k-1) rooted at Sort 0 => 2^64 tree expansion!
+        ndjson.push_str("{\"ie\":2,\"app\":{\"fn\":0,\"arg\":0}}\n");
+        for k in 3..=65usize {
+            let prev = k - 1;
+            ndjson.push_str(&format!(
+                "{{\"ie\":{k},\"app\":{{\"fn\":{prev},\"arg\":{prev}}}}}\n"
+            ));
+        }
+        // ie 66: ForallE(_, diamond_64, Sort 0) as Ind type (exercising expr_mentions_any_or_block_rec)
+        ndjson.push_str(
+            "{\"ie\":66,\"forallE\":{\"name\":0,\"type\":65,\"body\":0,\"binderInfo\":\"default\"}}\n\
+             {\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":66,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":66,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n",
+        );
+        let dag = ExportDag::parse_ndjson(ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse 64-node diamond Ind/Ctor DAG");
+
+        // 1. With standard limits: MUST terminate quickly in O(N) (never 2^64 hang!).
+        let limits = KernelCheckLimits::default_nostd();
+        let res = check_export_dag_kernel(&dag, "DiamondInd", &limits);
+        assert!(
+            res.is_err(),
+            "ill-typed diamond Ind must fail closed cleanly, never hang"
+        );
+
+        // 2. With tight fuel (max_steps = 10 < 64 diamond nodes): MUST trip E_KERNEL_FUEL_EXHAUSTED!
+        let mut tight = KernelCheckLimits::default_nostd();
+        tight.max_steps = 10;
+        let err = check_export_dag_kernel(&dag, "DiamondInd", &tight)
+            .expect_err("tight step budget must reject 64-node diamond traversal");
+        assert_eq!(
+            err.code, E_KERNEL_FUEL_EXHAUSTED,
+            "expected E_KERNEL_FUEL_EXHAUSTED on diamond DAG with tight fuel, got {}: {}",
+            err.code, err.message
+        );
+    }
+
+    #[test]
+    fn l1_h1_quot_lift_rejects_forged_eq_and_eq_refl_type_signatures() {
+        let build_quot_lift_dag = |eq_type_ie: usize, eq_refl_type_ie: usize| -> String {
+            // Names: 1=Eq, 2=Eq.refl, 3=Quot, 4=Quot.lift, 5=u, 6=v, 7=myId
+            // Levels: 1=Param(u=5), 2=Param(v=6)
+            // Exprs:
+            //   10: canonical Eq.{u} : ∀ (α : Sort u) (a : α), α → Prop
+            //   13: forged valid Ind Eq.{u} : ∀ (α : Sort u) (a : α), Prop → Prop
+            //   19: canonical Eq.refl.{u} : ∀ (α : Sort u) (a : α), Eq.{u} α a a
+            //   47: valid Ctor for forged Eq : ∀ (α : Sort u) (a : α), Eq.{u} α a Prop
+            //   57: valid Ctor for canonical Eq : ∀ (α : Sort u) (a : α), Eq.{u} α a (myId.{u} α a)
+            format!(
+                "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n\
+                 {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"Eq\"}}}}\n\
+                 {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"refl\"}}}}\n\
+                 {{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"Quot\"}}}}\n\
+                 {{\"in\":4,\"str\":{{\"pre\":3,\"str\":\"lift\"}}}}\n\
+                 {{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n\
+                 {{\"in\":6,\"str\":{{\"pre\":0,\"str\":\"v\"}}}}\n\
+                 {{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"myId\"}}}}\n\
+                 {{\"il\":1,\"param\":5}}\n\
+                 {{\"il\":2,\"param\":6}}\n\
+                 {{\"ie\":0,\"sort\":0}}\n\
+                 {{\"ie\":1,\"sort\":1}}\n\
+                 {{\"ie\":2,\"sort\":2}}\n\
+                 {{\"ie\":3,\"bvar\":0}}\n\
+                 {{\"ie\":4,\"bvar\":1}}\n\
+                 {{\"ie\":5,\"bvar\":2}}\n\
+                 {{\"ie\":6,\"bvar\":3}}\n\
+                 {{\"ie\":7,\"bvar\":4}}\n\
+                 {{\"ie\":8,\"forallE\":{{\"name\":0,\"type\":4,\"body\":0,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":9,\"forallE\":{{\"name\":0,\"type\":3,\"body\":8,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":10,\"forallE\":{{\"name\":0,\"type\":1,\"body\":9,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":11,\"forallE\":{{\"name\":0,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":12,\"forallE\":{{\"name\":0,\"type\":3,\"body\":11,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":13,\"forallE\":{{\"name\":0,\"type\":1,\"body\":12,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":14,\"const\":{{\"name\":1,\"us\":[1]}}}}\n\
+                 {{\"ie\":15,\"app\":{{\"fn\":14,\"arg\":4}}}}\n\
+                 {{\"ie\":16,\"app\":{{\"fn\":15,\"arg\":3}}}}\n\
+                 {{\"ie\":17,\"app\":{{\"fn\":16,\"arg\":3}}}}\n\
+                 {{\"ie\":18,\"forallE\":{{\"name\":0,\"type\":3,\"body\":17,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":19,\"forallE\":{{\"name\":0,\"type\":1,\"body\":18,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":20,\"app\":{{\"fn\":16,\"arg\":0}}}}\n\
+                 {{\"ie\":21,\"forallE\":{{\"name\":0,\"type\":3,\"body\":20,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":22,\"forallE\":{{\"name\":0,\"type\":4,\"body\":0,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":23,\"forallE\":{{\"name\":0,\"type\":3,\"body\":22,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":24,\"forallE\":{{\"name\":0,\"type\":23,\"body\":1,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":25,\"forallE\":{{\"name\":0,\"type\":1,\"body\":24,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":26,\"const\":{{\"name\":3,\"us\":[1]}}}}\n\
+                 {{\"ie\":27,\"const\":{{\"name\":1,\"us\":[2]}}}}\n\
+                 {{\"ie\":28,\"forallE\":{{\"name\":0,\"type\":5,\"body\":4,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":29,\"app\":{{\"fn\":7,\"arg\":4}}}}\n\
+                 {{\"ie\":30,\"app\":{{\"fn\":29,\"arg\":3}}}}\n\
+                 {{\"ie\":31,\"app\":{{\"fn\":6,\"arg\":5}}}}\n\
+                 {{\"ie\":32,\"app\":{{\"fn\":6,\"arg\":4}}}}\n\
+                 {{\"ie\":33,\"app\":{{\"fn\":27,\"arg\":7}}}}\n\
+                 {{\"ie\":34,\"app\":{{\"fn\":33,\"arg\":31}}}}\n\
+                 {{\"ie\":35,\"app\":{{\"fn\":34,\"arg\":32}}}}\n\
+                 {{\"ie\":36,\"forallE\":{{\"name\":0,\"type\":30,\"body\":35,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":37,\"forallE\":{{\"name\":0,\"type\":7,\"body\":36,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":38,\"forallE\":{{\"name\":0,\"type\":6,\"body\":37,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":39,\"app\":{{\"fn\":26,\"arg\":7}}}}\n\
+                 {{\"ie\":40,\"app\":{{\"fn\":39,\"arg\":6}}}}\n\
+                 {{\"ie\":41,\"forallE\":{{\"name\":0,\"type\":40,\"body\":6,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":42,\"forallE\":{{\"name\":0,\"type\":38,\"body\":41,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":43,\"forallE\":{{\"name\":0,\"type\":28,\"body\":42,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":44,\"forallE\":{{\"name\":0,\"type\":2,\"body\":43,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":45,\"forallE\":{{\"name\":0,\"type\":23,\"body\":44,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":46,\"forallE\":{{\"name\":0,\"type\":1,\"body\":45,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":47,\"forallE\":{{\"name\":0,\"type\":1,\"body\":21,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"ie\":48,\"forallE\":{{\"name\":0,\"type\":3,\"body\":4,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":49,\"forallE\":{{\"name\":0,\"type\":1,\"body\":48,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":50,\"lam\":{{\"name\":0,\"type\":3,\"body\":3,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":51,\"lam\":{{\"name\":0,\"type\":1,\"body\":50,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":52,\"const\":{{\"name\":7,\"us\":[1]}}}}\n\
+                 {{\"ie\":53,\"app\":{{\"fn\":52,\"arg\":4}}}}\n\
+                 {{\"ie\":54,\"app\":{{\"fn\":53,\"arg\":3}}}}\n\
+                 {{\"ie\":55,\"app\":{{\"fn\":16,\"arg\":54}}}}\n\
+                 {{\"ie\":56,\"forallE\":{{\"name\":0,\"type\":3,\"body\":55,\"binderInfo\":\"default\"}}}}\n\
+                 {{\"ie\":57,\"forallE\":{{\"name\":0,\"type\":1,\"body\":56,\"binderInfo\":\"implicit\"}}}}\n\
+                 {{\"def\":{{\"name\":7,\"levelParams\":[5],\"type\":49,\"value\":51,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[7]}}}}\n\
+                 {{\"inductive\":{{\"types\":[{{\"name\":1,\"levelParams\":[5],\"type\":{eq_type_ie},\"numParams\":2,\"numIndices\":1,\"all\":[1],\"ctors\":[2],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}}],\"ctors\":[{{\"name\":2,\"levelParams\":[5],\"type\":{eq_refl_type_ie},\"induct\":1,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}}],\"recs\":[]}}}}\n\
+                 {{\"quot\":{{\"name\":3,\"levelParams\":[5],\"type\":25,\"kind\":\"type\"}}}}\n\
+                 {{\"quot\":{{\"name\":4,\"levelParams\":[5,6],\"type\":46,\"kind\":\"lift\"}}}}\n"
+            )
+        };
+        let limits = KernelCheckLimits::default_nostd();
+
+        // Positive control: canonical Eq (ie=10) + canonical Eq.refl (ie=19) -> PASSES!
+        let valid_ndjson = build_quot_lift_dag(10, 19);
+        let valid_dag = ExportDag::parse_ndjson(valid_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse valid Quot.lift DAG");
+        check_export_dag_kernel(&valid_dag, "Quot.lift", &limits)
+            .expect("canonical Eq + Eq.refl + Quot.lift must pass kernel");
+
+        // Negative 1: well-typed forged Eq (ie=13: ∀ α a, Prop → Prop) + valid ctor (ie=47)
+        // -> passes Ind/Ctor checks, MUST fail closed in Quot.lift!
+        let forged_eq_ndjson = build_quot_lift_dag(13, 47);
+        let forged_eq_dag = ExportDag::parse_ndjson(forged_eq_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse forged-Eq Quot.lift DAG");
+        assert!(
+            check_export_dag_kernel(&forged_eq_dag, "Quot.lift", &limits).is_err(),
+            "L1-H1 BYPASS: forged Eq type signature accepted by Quot.lift!"
+        );
+
+        // Negative 2: canonical Eq (ie=10) + well-typed non-canonical Eq.refl (ie=57: Eq α a (myId α a))
+        // -> passes Ind & Ctor checks, MUST fail closed in Quot.lift with E_KERNEL_INVALID_QUOT!
+        let forged_refl_ndjson = build_quot_lift_dag(10, 57);
+        let forged_refl_dag = ExportDag::parse_ndjson(forged_refl_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse forged-Eq.refl Quot.lift DAG");
+        let err = check_export_dag_kernel(&forged_refl_dag, "Quot.lift", &limits)
+            .expect_err("L1-H1 BYPASS: forged Eq.refl type signature accepted by Quot.lift!");
+        assert_eq!(
+            err.code, E_KERNEL_INVALID_QUOT,
+            "expected E_KERNEL_INVALID_QUOT for non-canonical Eq.refl, got {}: {}",
+            err.code, err.message
+        );
     }
 }

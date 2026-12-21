@@ -1171,8 +1171,7 @@ impl ZeroTrustConsumer {
                 installed_receipt: _,
             } => {
                 let (active_desc, revoked_opt) = self.stage_seal_flush_and_activate(
-                    npkg_bytes,
-                    lms_signature,
+                    exec_slice,
                     &capability,
                     false,
                 )?;
@@ -1228,8 +1227,7 @@ impl ZeroTrustConsumer {
                     } => "hotswapped_heuristic",
                 };
                 let (active_desc, revoked_opt) = self.stage_seal_flush_and_activate(
-                    npkg_bytes,
-                    lms_signature,
+                    exec_slice,
                     &capability,
                     true,
                 )?;
@@ -1264,22 +1262,17 @@ impl ZeroTrustConsumer {
     }
 
     /// Step 6: Pure #![no_std] BareMetalAdmissionLoader + BareMetalWxDispatcher:
-    /// `load_verified_npkg` -> `stage_verified_image` (`RW+NX`) -> `seal_rx_after_verify`
+    /// `verify_raw_code_image` -> `stage_verified_image` (`RW+NX`) -> `seal_rx_after_verify`
     /// (anti-TOCTOU re-hash -> `R+X`) -> `mark_tlb_flushed` -> `install_initial_active` /
     /// `commit_hotswap` (revoking old page to `P=0` `PagePermState::Revoked`).
     fn stage_seal_flush_and_activate(
         &mut self,
-        npkg_bytes: &[u8],
-        lms_signature: &LmsSignature,
+        exec_slice: &[u8],
         capability: &AdmissionCapability,
         is_hotswap: bool,
     ) -> Result<(WxPageSlot, Option<WxPageSlot>), ConsumerDenial> {
-        let auth = NpkgCoreAuth::PinnedLmsSignature {
-            pubkey: &self.pinned_lms_pubkey,
-            signature: lms_signature,
-        };
         let verified_img =
-            BareMetalAdmissionLoader::load_verified_npkg(npkg_bytes, &auth, capability)
+            BareMetalAdmissionLoader::verify_raw_code_image(capability, exec_slice)
                 .map_err(|e| ConsumerDenial::new(e.code, "baremetal_loader", e.message))?;
 
         let page_vaddr = self.next_page_vaddr;
