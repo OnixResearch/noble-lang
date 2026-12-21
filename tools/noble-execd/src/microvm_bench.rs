@@ -453,11 +453,14 @@ pub fn build_and_audit_pure_noble_os_image(
 
     if !output.status.success() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(MicroVmBenchError::BuilderFailed {
             detail: format!(
-                "status={:?}, stderr={}",
+                "status={:?}, stderr={}, stdout={}",
                 output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
+                stderr.trim(),
+                stdout.trim(),
             ),
         });
     }
