@@ -81,15 +81,39 @@ use noble_lower::store_world_emit::{
     compile_store_world_ssa_with_link_inputs, compile_store_world_ssa_with_sw_store,
     store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
 };
+use noble_isa_lap::x86_typed::decode_stream_regalloc;
+use noble_lower::multi_target_npkg::{
+    assemble_nfat_v3_slices, lower_nssa_to_multi_target_npkg_v3, verify_multi_target_bundle,
+    MultiTargetNpkgBundle, MultiTargetSlice, MultiTargetSliceKind, RtlVerilogMetadata,
+    MULTI_TARGET_NFAT_VERSION,
+};
+use noble_lower::nssa_fast_codegen::compile_store_world_fast_with_tv;
+use noble_lower::opt_path_groupoid::{
+    HomotopyPathArchive, OptNodeId, OptPath, OptPathGroupoidReceipt, OptStepKind, PathCost,
+    VerifiedOptEdge,
+};
+use noble_lower::rep_transport_rsi::{
+    compile_and_verify_rep_transport_pair, run_all_rep_transport_rsi_pairs, RepEquivWitness,
+    RepKind,
+};
+use noble_lower::self_evolving_passes::{
+    load_default_evolution_corpus, run_self_evolving_pass_campaign,
+    validate_candidate_with_self_tv, validate_fast_tv_bundle_with_self_tv, CompilerPassCandidate,
+    CompilerPassSpec, PeepholePassRule, RegAllocStrategy, SelfTvValidatorSuite,
+};
 use noble_lower::store_world_regalloc::{
-    build_regalloc_cli_output, build_regalloc_linked_cli_output, compile_store_world_ssa_regalloc,
+    build_regalloc_cli_output, build_regalloc_linked_cli_output, compile_store_world_regalloc,
     compile_store_world_regalloc_ssa_with_link_table, compile_store_world_regalloc_ssa_with_store,
-    load_sw_link_input_table_from_path, RegallocCalleeAbiKind, RegallocCliOutputs,
+    compile_store_world_ssa_regalloc, load_sw_link_input_table_from_path,
+    optimize_regalloc_text_with_rewrite_trace, RegallocCalleeAbiKind, RegallocCliOutputs,
     RegallocEmitMode,
 };
 use noble_lower::store_world_superopt::{
-    build_superopt_cli_output, compile_store_world_ssa_superopt, SuperoptCliOutputs,
+    build_superopt_cli_output, compile_store_world_ssa_superopt, compile_store_world_superopt,
+    SuperoptCliOutputs,
 };
+use noble_ssa::identity::VerificationTier;
+use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_noble_os, run_build_unikernel, BuildNobleOsArgs,
     BuildUnikernelArgs, NobleOsVmmTarget, UnikernelDiagnosticMode, UnikernelMode,
@@ -99,7 +123,7 @@ use noble_lower::unikernel::{
     DEFAULT_VIRTIO_TX_RECLAIM_FN, DEFAULT_VIRTIO_TX_SUBMIT_FN,
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct CrossoverSearchPayload {
@@ -589,10 +613,985 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
     }
 }
 
+const DEFAULT_MULTI_TARGET_NSSA_FALLBACK: &str =
+    include_str!("../../../kernels/fleet/rising_tide_promotion_gate.nssa");
+
+#[derive(Serialize)]
+struct PackMultiTargetSliceSummary {
+    target: MultiTargetSliceKind,
+    target_tag: String,
+    abi_name: String,
+    spec_id: String,
+    fn_name: String,
+    verification_tier: VerificationTier,
+    residual_assumptions: Vec<String>,
+    payload_len: usize,
+    payload_blake3: String,
+    slice_blake3: String,
+    static_stack_bound_bytes: usize,
+    instruction_or_op_count: usize,
+    lap_roundtrip_verified: bool,
+    rtl_metadata: Option<RtlVerilogMetadata>,
+}
+
+#[derive(Serialize)]
+struct PackMultiTargetCliReport {
+    schema: String,
+    compiler_trust_role: String,
+    independent_kernel_verified: bool,
+    execution_admitted: bool,
+    fn_name: String,
+    arity: usize,
+    spec_id: String,
+    spec_sem_id: String,
+    nssa_source_blake3: String,
+    slice_count: usize,
+    targets: Vec<String>,
+    nfat_magic: String,
+    nfat_version: u16,
+    nfat_bytes_len: usize,
+    nfat_blake3: String,
+    bundle_blake3: String,
+    slices: Vec<PackMultiTargetSliceSummary>,
+}
+
+fn noble_lower_usage_text() -> &'static str {
+    "noble-lower 0.1.0 — Untrusted Noble SSA compiler, superoptimizer, RSI/HoTT & multi-ISA CLI
+
+USAGE:
+  noble-lower <SUBCOMMAND> [OPTIONS]
+  noble-lower --help | -h | --version
+
+RSI, HoTT & MULTI-ISA SUBCOMMANDS:
+  evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]
+      Run RSI Loop #2 self-evolving compiler pass campaign gated by self-hosted
+      kernels/verify/tv_*.nssa validators over the real Noble corpus
+      (emits noble.self-evolving-passes.v1, execution_admitted: false).
+
+  rep-transport-rsi [--json] [--out <FILE>]
+      Run HoTT Idea #1 representation-changing RSI across all 3 bijective .nssa
+      pairs (AosToSoaPair64, Unpacked2xU32ToPackedU64, PlainToXorMasked64),
+      verifying >= 1,024 bijectivity vectors each and StoreWorld SSA univalent
+      commutation (emits noble.rep-transport-rsi.v1, execution_admitted: false).
+
+  opt-path-groupoid [--repo-root <DIR>] [--json] [--out <FILE>]
+      Run HoTT Idea #2 proof-relevant OptPath groupoid over real tv_*.nssa and
+      RepEquivWitness trajectories, deduplicating homotopic paths to Pareto
+      winners (emits noble.opt-path-groupoid.v1, execution_admitted: false).
+
+  pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]
+      Lower a canonical .nssa kernel across x86_64, aarch64, riscv64, wasm32,
+      and clocked RTL Verilog under one shared spec_id, verify the multi-target
+      bundle, and assemble NFAT v3 slices (execution_admitted: false).
+
+CORE LOWERING & BUILD SUBCOMMANDS:
+  compile-store-world | compile-store-world-regalloc | compile-store-world-superopt
+  compile-aarch64 | compile-wasm | build-native | build-ffi | build-nssa
+  build-unikernel | build-noble-os | build-pure-noble-os | propagate-hash
+  merkle-hash | check | lsp | synth-check-nvme | crossover-search
+  --request <JSON_FILE> (or JSON request on stdin)"
+}
+
+fn emit_subcmd_error(code: &str, error: &str, exit_code: i32) -> ! {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "status": "error",
+            "code": code,
+            "error": error,
+        })
+    );
+    std::process::exit(exit_code);
+}
+
+fn parse_flag_value_strict(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    let raw = args
+        .get(*idx)
+        .ok_or_else(|| format!("{flag} missing argument"))?;
+    let val = if raw == flag {
+        let next = args
+            .get(*idx + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        *idx += 2;
+        next.as_str()
+    } else if let Some(stripped) = raw.strip_prefix(&format!("{flag}=")) {
+        *idx += 1;
+        stripped
+    } else {
+        return Err(format!("unexpected flag `{raw}` while parsing `{flag}`"));
+    };
+    if val.trim().is_empty() || val.starts_with('-') {
+        return Err(format!(
+            "invalid value `{val}` for {flag}: expected a non-empty non-flag argument"
+        ));
+    }
+    Ok(val.to_string())
+}
+
+fn write_out_file_strict(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("output path must not be empty".to_string());
+    }
+    if path.is_dir() {
+        return Err(format!(
+            "output path `{}` is a directory, not a file",
+            path.display()
+        ));
+    }
+    std::fs::write(path, bytes)
+        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+}
+
+fn has_tv_suite_root(dir: &std::path::Path) -> bool {
+    dir.join("kernels/verify/tv_peephole_equiv.nssa").is_file()
+        && dir.join("kernels/verify/tv_cfg_regalloc.nssa").is_file()
+}
+
+fn resolve_repo_root_for_cli(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        if !dir.is_dir() {
+            return Err(format!(
+                "--repo-root `{}` is not an existing directory",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            if has_tv_suite_root(anc) {
+                return Ok(anc.to_path_buf());
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if has_tv_suite_root(anc) {
+                return Ok(anc.to_path_buf());
+            }
+        }
+    }
+    if let Some(manifest_root) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+    {
+        if has_tv_suite_root(manifest_root) {
+            return Ok(manifest_root.to_path_buf());
+        }
+    }
+    Err("unable to locate Noble repository root containing kernels/verify/tv_*.nssa; pass --repo-root <DIR>".to_string())
+}
+
+fn count_decoded_x86_insts(bytes: &[u8]) -> usize {
+    decode_stream_regalloc(bytes)
+        .map(|v| v.len())
+        .unwrap_or_else(|_| (bytes.len() / 4).max(1))
+}
+
+fn run_evolve_passes_cli(rest: &[String]) {
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: noble-lower evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]");
+            return;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
+            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
+                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--out" || arg.starts_with("--out=") {
+            match parse_flag_value_strict(rest, &mut i, "--out") {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else {
+            emit_subcmd_error(
+                "E_USAGE",
+                &format!(
+                    "unknown argument `{arg}` for evolve-passes (expected [--repo-root <DIR>] [--json] [--out <FILE>])"
+                ),
+                2,
+            );
+        }
+    }
+
+    let repo_root = match resolve_repo_root_for_cli(repo_root_arg) {
+        Ok(r) => r,
+        Err(e) => emit_subcmd_error("E_EVOLVE_REPO_ROOT", &e, 1),
+    };
+    let suite = match SelfTvValidatorSuite::load_from_repo_root(&repo_root) {
+        Ok(s) => s,
+        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    };
+    let corpus = match load_default_evolution_corpus(&repo_root) {
+        Ok(c) => c,
+        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    };
+    let output = match run_self_evolving_pass_campaign(&suite, &corpus) {
+        Ok(o) => o,
+        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    };
+    if let Err(e) = output.receipt.verify_receipt_blake3() {
+        emit_subcmd_error(e.code, &e.to_string(), 1);
+    }
+
+    let pretty = match serde_json::to_string_pretty(&output.receipt) {
+        Ok(s) => s,
+        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
+    };
+    if let Some(ref p) = out_path {
+        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+    if as_json {
+        println!("{pretty}");
+    } else {
+        let r = &output.receipt;
+        println!(
+            "evolve-passes (schema={}, trust_role={}, execution_admitted={})\n  corpus_kernels: {}\n  text_bytes: {}B -> {}B (saved {:+}B / {:.2}%)\n  inst_count: {} -> {} (saved {:+})\n  mutants_killed: {}/{} ({:.1}%)\n  pareto_entries: {}\n  receipt_blake3: {}",
+            r.schema,
+            r.trust_role,
+            r.execution_admitted,
+            r.corpus_count,
+            r.baseline_total_text_bytes,
+            r.evolved_total_text_bytes,
+            r.total_text_bytes_saved,
+            r.total_text_reduction_pct,
+            r.baseline_total_insts,
+            r.evolved_total_insts,
+            r.total_insts_saved,
+            r.mutants_killed,
+            r.mutants_tested,
+            r.mutant_kill_rate_pct,
+            r.pareto_archive.entries().len(),
+            r.receipt_blake3,
+        );
+    }
+}
+
+fn run_rep_transport_rsi_cli(rest: &[String]) {
+    let mut out_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: noble-lower rep-transport-rsi [--json] [--out <FILE>]");
+            return;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--out" || arg.starts_with("--out=") {
+            match parse_flag_value_strict(rest, &mut i, "--out") {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else {
+            emit_subcmd_error(
+                "E_USAGE",
+                &format!(
+                    "unknown argument `{arg}` for rep-transport-rsi (expected [--json] [--out <FILE>])"
+                ),
+                2,
+            );
+        }
+    }
+
+    let (receipt, _compiled_pairs) =
+        match run_all_rep_transport_rsi_pairs(2_048, 128, 0x517C_C1B7_2722_0A95) {
+            Ok(res) => res,
+            Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+        };
+    if let Err(e) = receipt.verify_receipt_blake3() {
+        emit_subcmd_error(e.code, &e.to_string(), 1);
+    }
+
+    let pretty = match serde_json::to_string_pretty(&receipt) {
+        Ok(s) => s,
+        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
+    };
+    if let Some(ref p) = out_path {
+        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+    if as_json {
+        println!("{pretty}");
+    } else {
+        println!(
+            "rep-transport-rsi (schema={}, trust_role={}, execution_admitted={})\n  pairs: {}\n  code_bytes: {}B -> {}B (saved {:+}B)\n  insn_count: {} -> {} (saved {:+})\n  bijectivity_vectors_checked: {}\n  ssa_commutation_vectors_checked: {}\n  receipt_blake3: {}",
+            receipt.schema,
+            receipt.trust_role,
+            receipt.execution_admitted,
+            receipt.pairs.len(),
+            receipt.total_baseline_code_bytes,
+            receipt.total_transformed_code_bytes,
+            receipt.total_code_bytes_saved,
+            receipt.total_baseline_insn_count,
+            receipt.total_transformed_insn_count,
+            receipt.total_insn_count_saved,
+            receipt.total_bijectivity_vectors_checked,
+            receipt.total_ssa_commutation_vectors_checked,
+            receipt.receipt_blake3,
+        );
+        for pair in &receipt.pairs {
+            println!(
+                "  - {}: {}B/{}i -> {}B/{}i (saved {:+}B/{:+}i)",
+                pair.rep_kind.as_str(),
+                pair.baseline_code_bytes,
+                pair.baseline_insn_count,
+                pair.transformed_code_bytes,
+                pair.transformed_insn_count,
+                pair.code_bytes_saved,
+                pair.insn_count_saved,
+            );
+        }
+    }
+}
+
+fn build_opt_path_groupoid_receipt(
+    repo_root: &std::path::Path,
+) -> Result<OptPathGroupoidReceipt, (String, String)> {
+    let suite = SelfTvValidatorSuite::load_from_repo_root(repo_root)
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+    let cand_ra_lin = CompilerPassCandidate::new(
+        "hott_ra_linear",
+        1,
+        None,
+        CompilerPassSpec::RegAlloc(RegAllocStrategy::LinearScanCallerFirst),
+        "9-GPR linear scan regalloc",
+    );
+    let verdict_ra_lin = validate_candidate_with_self_tv(&suite, &cand_ra_lin)
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let cand_ra_sup = CompilerPassCandidate::new(
+        "hott_ra_superopt",
+        1,
+        None,
+        CompilerPassSpec::RegAlloc(RegAllocStrategy::SuperoptPool11Gpr),
+        "11-GPR leaf superopt pool",
+    );
+    let verdict_ra_sup = validate_candidate_with_self_tv(&suite, &cand_ra_sup)
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let cand_peep = CompilerPassCandidate::new(
+        "hott_peep_alg",
+        1,
+        None,
+        CompilerPassSpec::Peephole(PeepholePassRule::AlgebraicIdentityAndStrengthReduce),
+        "LAP peephole rewrite trace",
+    );
+    let verdict_peep = validate_candidate_with_self_tv(&suite, &cand_peep)
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    // Homotopy Class 1: real `kernels/nssa2/kv_slot_commit.nssa` across 3 parallel routes.
+    let kv_path = repo_root.join("kernels/nssa2/kv_slot_commit.nssa");
+    let kv_src = std::fs::read_to_string(&kv_path).map_err(|e| {
+        (
+            "E_OPT_PATH_IO".to_string(),
+            format!("failed reading {}: {e}", kv_path.display()),
+        )
+    })?;
+    let kv_prog = parse_store_world_ssa(&kv_src, &reg)
+        .map_err(|e| ("E_OPT_PATH_PARSE".to_string(), e.to_string()))?;
+    let kv_spec_id = format!("spec:kv_slot_commit:{}", kv_prog.ssa_blake3());
+
+    let kv_ra = compile_store_world_regalloc(&kv_prog)
+        .map_err(|e| ("E_OPT_PATH_COMPILE".to_string(), e.to_string()))?;
+    let kv_ra_insts = count_decoded_x86_insts(&kv_ra.text_bytes);
+    let kv_peep = optimize_regalloc_text_with_rewrite_trace(&kv_ra.text_bytes, None)
+        .map_err(|e| ("E_OPT_PATH_PEEPHOLE".to_string(), e.to_string()))?;
+    let kv_peep_blake3 = blake3::hash(&kv_peep.bytes).to_hex().to_string();
+    let kv_sup = compile_store_world_superopt(&kv_prog)
+        .map_err(|e| ("E_OPT_PATH_SUPEROPT".to_string(), e.to_string()))?;
+    let kv_sup_insts = count_decoded_x86_insts(&kv_sup.text_bytes);
+    let (kv_fast, kv_fast_bundle) = compile_store_world_fast_with_tv(&kv_prog)
+        .map_err(|e| ("E_OPT_PATH_FAST_TV".to_string(), e.to_string()))?;
+    let kv_fast_insts = count_decoded_x86_insts(&kv_fast.text_bytes);
+    let kv_fast_verdict =
+        validate_fast_tv_bundle_with_self_tv(&suite, &kv_fast_bundle, &kv_fast.text_bytes)
+            .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let kv_node_canon = OptNodeId::new(&kv_spec_id, "canonical_ssa", kv_prog.ssa_blake3());
+    let kv_cost_canon = PathCost::new(
+        kv_ra.text_len.saturating_add(32),
+        kv_ra.static_stack_bound_bytes.saturating_add(16),
+        kv_ra_insts.saturating_add(8),
+        true,
+    );
+    let kv_node_ra = OptNodeId::new(&kv_spec_id, "canonical_x86", &kv_ra.text_blake3);
+    let kv_cost_ra = PathCost::new(
+        kv_ra.text_len,
+        kv_ra.static_stack_bound_bytes,
+        kv_ra_insts,
+        true,
+    );
+    let kv_node_peep = OptNodeId::new(&kv_spec_id, "canonical_x86", &kv_peep_blake3);
+    let kv_cost_peep = PathCost::new(
+        kv_peep.bytes.len(),
+        kv_ra.static_stack_bound_bytes,
+        kv_peep.insts.len(),
+        true,
+    );
+    let kv_node_sup = OptNodeId::new(&kv_spec_id, "canonical_x86", &kv_sup.text_blake3);
+    let kv_cost_sup = PathCost::new(
+        kv_sup.text_len,
+        kv_sup.static_stack_bound_bytes,
+        kv_sup_insts,
+        true,
+    );
+    let kv_node_fast = OptNodeId::new(&kv_spec_id, "canonical_x86", &kv_fast.text_blake3);
+    let kv_cost_fast = PathCost::new(
+        kv_fast.text_len,
+        kv_fast.static_stack_bound_bytes,
+        kv_fast_insts,
+        true,
+    );
+
+    let e_kv_ra = VerifiedOptEdge::from_self_tv_pass_verdict(
+        "kv:regalloc_linear",
+        kv_node_canon.clone(),
+        kv_node_ra.clone(),
+        kv_cost_canon,
+        kv_cost_ra,
+        &verdict_ra_lin,
+    )
+    .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    let e_kv_peep = VerifiedOptEdge::from_self_tv_pass_verdict(
+        "kv:peephole_trace",
+        kv_node_ra,
+        kv_node_peep,
+        kv_cost_ra,
+        kv_cost_peep,
+        &verdict_peep,
+    )
+    .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    let path_kv_1a = OptPath::from_edge(e_kv_ra)
+        .compose(&OptPath::from_edge(e_kv_peep))
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let path_kv_1b = OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_pass_verdict(
+            "kv:superopt_11gpr",
+            kv_node_canon.clone(),
+            kv_node_sup,
+            kv_cost_canon,
+            kv_cost_sup,
+            &verdict_ra_sup,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    );
+
+    let path_kv_1c = OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_bundle_verdict(
+            "kv:fast_codegen_tv",
+            OptStepKind::RegAllocHeuristic,
+            kv_node_canon,
+            kv_node_fast,
+            kv_cost_canon,
+            kv_cost_fast,
+            &kv_fast_verdict,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    );
+
+    // Homotopy Class 2: `Unpacked2xU32ToPackedU64` crossing a representation boundary via RepEquivWitness.
+    let rep_kind = RepKind::Unpacked2xU32ToPackedU64;
+    let rep_witness = RepEquivWitness::verify_bijection(rep_kind, 1_024, 0xCAFE_BABE_1234_5678)
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    let rep_pair =
+        compile_and_verify_rep_transport_pair(rep_kind, &rep_witness, 64, 0xCAFE_BABE_1234_5678)
+            .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    let rep_spec = rep_kind.spec_id();
+
+    let unpacked_prog = parse_store_world_ssa(rep_kind.source_nssa(), &reg)
+        .map_err(|e| ("E_OPT_PATH_PARSE".to_string(), e.to_string()))?;
+    let unpacked_sup = compile_store_world_superopt(&unpacked_prog)
+        .map_err(|e| ("E_OPT_PATH_SUPEROPT".to_string(), e.to_string()))?;
+    let unpacked_sup_insts = count_decoded_x86_insts(&unpacked_sup.text_bytes);
+    let unpacked_peep =
+        optimize_regalloc_text_with_rewrite_trace(&rep_pair.baseline_text_bytes, None)
+            .map_err(|e| ("E_OPT_PATH_PEEPHOLE".to_string(), e.to_string()))?;
+    let unpacked_peep_blake3 = blake3::hash(&unpacked_peep.bytes).to_hex().to_string();
+
+    let rep_node_src = OptNodeId::new(
+        rep_spec,
+        rep_kind.source_repr_tag(),
+        &rep_pair.summary.source_ssa_blake3,
+    );
+    let rep_cost_src = PathCost::new(
+        rep_pair.summary.baseline_code_bytes.saturating_add(48),
+        rep_pair.summary.baseline_stack_bytes.saturating_add(16),
+        rep_pair.summary.baseline_insn_count.saturating_add(10),
+        true,
+    );
+    let rep_node_ra = OptNodeId::new(
+        rep_spec,
+        rep_kind.source_repr_tag(),
+        &rep_pair.summary.baseline_text_blake3,
+    );
+    let rep_cost_ra = PathCost::new(
+        rep_pair.summary.baseline_code_bytes,
+        rep_pair.summary.baseline_stack_bytes,
+        rep_pair.summary.baseline_insn_count,
+        true,
+    );
+    let rep_node_peep = OptNodeId::new(rep_spec, rep_kind.source_repr_tag(), &unpacked_peep_blake3);
+    let rep_cost_peep = PathCost::new(
+        unpacked_peep.bytes.len(),
+        rep_pair.summary.baseline_stack_bytes,
+        unpacked_peep.insts.len(),
+        true,
+    );
+    let rep_node_sup = OptNodeId::new(
+        rep_spec,
+        rep_kind.source_repr_tag(),
+        &unpacked_sup.text_blake3,
+    );
+    let rep_cost_sup = PathCost::new(
+        unpacked_sup.text_len,
+        unpacked_sup.static_stack_bound_bytes,
+        unpacked_sup_insts,
+        true,
+    );
+    let rep_node_packed_ssa = OptNodeId::new(
+        rep_spec,
+        rep_kind.target_repr_tag(),
+        &rep_pair.summary.target_ssa_blake3,
+    );
+    let rep_cost_packed_ssa = PathCost::new(
+        rep_pair.summary.transformed_regalloc_code_bytes,
+        rep_pair.summary.transformed_stack_bytes,
+        rep_pair.summary.transformed_regalloc_insn_count,
+        true,
+    );
+    let rep_node_packed_opt = OptNodeId::new(
+        rep_spec,
+        rep_kind.target_repr_tag(),
+        &rep_pair.summary.transformed_text_blake3,
+    );
+    let rep_cost_packed_opt = PathCost::new(
+        rep_pair.summary.transformed_code_bytes,
+        rep_pair.summary.transformed_stack_bytes,
+        rep_pair.summary.transformed_insn_count,
+        true,
+    );
+
+    let path_rep_2a = OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_pass_verdict(
+            "rep:unpacked_regalloc",
+            rep_node_src.clone(),
+            rep_node_ra.clone(),
+            rep_cost_src,
+            rep_cost_ra,
+            &verdict_ra_lin,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    )
+    .compose(&OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_pass_verdict(
+            "rep:unpacked_peephole",
+            rep_node_ra,
+            rep_node_peep,
+            rep_cost_ra,
+            rep_cost_peep,
+            &verdict_peep,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    ))
+    .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let path_rep_2b = OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_pass_verdict(
+            "rep:unpacked_superopt",
+            rep_node_src.clone(),
+            rep_node_sup,
+            rep_cost_src,
+            rep_cost_sup,
+            &verdict_ra_sup,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    );
+
+    let path_rep_2c = OptPath::from_edge(
+        VerifiedOptEdge::from_rep_equiv_witness(
+            "rep:unpacked2xu32_to_packed_u64",
+            rep_node_src,
+            rep_node_packed_ssa.clone(),
+            rep_cost_src,
+            rep_cost_packed_ssa,
+            &rep_witness,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    )
+    .compose(&OptPath::from_edge(
+        VerifiedOptEdge::from_self_tv_pass_verdict(
+            "rep:packed_superopt",
+            rep_node_packed_ssa,
+            rep_node_packed_opt,
+            rep_cost_packed_ssa,
+            rep_cost_packed_opt,
+            &verdict_ra_sup,
+        )
+        .map_err(|e| (e.code.to_string(), e.to_string()))?,
+    ))
+    .map_err(|e| (e.code.to_string(), e.to_string()))?;
+
+    let mut archive = HomotopyPathArchive::new();
+    for path in [
+        path_kv_1a,
+        path_kv_1b,
+        path_kv_1c,
+        path_rep_2a,
+        path_rep_2b,
+        path_rep_2c,
+    ] {
+        archive
+            .ingest_path(path)
+            .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    }
+
+    let receipt = archive
+        .emit_receipt()
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    receipt
+        .verify_receipt_blake3()
+        .map_err(|e| (e.code.to_string(), e.to_string()))?;
+    Ok(receipt)
+}
+
+fn run_opt_path_groupoid_cli(rest: &[String]) {
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            println!(
+                "Usage: noble-lower opt-path-groupoid [--repo-root <DIR>] [--json] [--out <FILE>]"
+            );
+            return;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
+            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
+                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--out" || arg.starts_with("--out=") {
+            match parse_flag_value_strict(rest, &mut i, "--out") {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else {
+            emit_subcmd_error(
+                "E_USAGE",
+                &format!(
+                    "unknown argument `{arg}` for opt-path-groupoid (expected [--repo-root <DIR>] [--json] [--out <FILE>])"
+                ),
+                2,
+            );
+        }
+    }
+
+    let repo_root = match resolve_repo_root_for_cli(repo_root_arg) {
+        Ok(r) => r,
+        Err(e) => emit_subcmd_error("E_OPT_PATH_REPO_ROOT", &e, 1),
+    };
+    let receipt = match build_opt_path_groupoid_receipt(&repo_root) {
+        Ok(r) => r,
+        Err((code, detail)) => emit_subcmd_error(&code, &detail, 1),
+    };
+
+    let pretty = match serde_json::to_string_pretty(&receipt) {
+        Ok(s) => s,
+        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
+    };
+    if let Some(ref p) = out_path {
+        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+    if as_json {
+        println!("{pretty}");
+    } else {
+        println!(
+            "opt-path-groupoid (schema={}, trust_role={}, execution_admitted={})\n  homotopy_classes: {}\n  paths_ingested: {} (unique={}, homotopic_dedup={})\n  receipt_blake3: {}",
+            receipt.schema,
+            receipt.trust_role,
+            receipt.execution_admitted,
+            receipt.homotopy_class_count,
+            receipt.total_paths_ingested,
+            receipt.unique_canonical_paths,
+            receipt.homotopic_paths_deduplicated,
+            receipt.receipt_blake3,
+        );
+        for class in &receipt.classes {
+            println!(
+                "  - spec={} trajectories={} dedup={} winner_repr={} cost={}B/{}i/stack={}B",
+                class.spec_id,
+                class.trajectory_count,
+                class.homotopic_dedup_count,
+                class.winner.dst_repr_tag,
+                class.winner.cost.code_bytes,
+                class.winner.cost.insn_count,
+                class.winner.cost.stack_bytes,
+            );
+        }
+    }
+}
+
+fn run_pack_multi_target_cli(rest: &[String]) {
+    let mut ssa_path: Option<PathBuf> = None;
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut out_nfat_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: noble-lower pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]");
+            return;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--ssa" || arg.starts_with("--ssa=") {
+            match parse_flag_value_strict(rest, &mut i, "--ssa") {
+                Ok(v) => ssa_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
+            match parse_flag_value_strict(rest, &mut i, "--repo-root") {
+                Ok(v) => repo_root_arg = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--out" || arg.starts_with("--out=") {
+            match parse_flag_value_strict(rest, &mut i, "--out") {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--out-nfat" || arg.starts_with("--out-nfat=") {
+            match parse_flag_value_strict(rest, &mut i, "--out-nfat") {
+                Ok(v) => out_nfat_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else {
+            emit_subcmd_error(
+                "E_USAGE",
+                &format!(
+                    "unknown argument `{arg}` for pack-multi-target (expected [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>])"
+                ),
+                2,
+            );
+        }
+    }
+
+    let nssa_src = if let Some(ref p) = ssa_path {
+        match std::fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => emit_subcmd_error(
+                "E_MULTI_TARGET_IO",
+                &format!("failed reading `{}`: {e}", p.display()),
+                1,
+            ),
+        }
+    } else if let Some(ref root) = repo_root_arg {
+        let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
+        match std::fs::read_to_string(&default_kernel) {
+            Ok(s) => s,
+            Err(e) => emit_subcmd_error(
+                "E_MULTI_TARGET_IO",
+                &format!("failed reading `{}`: {e}", default_kernel.display()),
+                1,
+            ),
+        }
+    } else if let Ok(root) = resolve_repo_root_for_cli(None) {
+        let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
+        match std::fs::read_to_string(&default_kernel) {
+            Ok(s) => s,
+            Err(_) => DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string(),
+        }
+    } else {
+        DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string()
+    };
+
+    let bundle = match lower_nssa_to_multi_target_npkg_v3(&nssa_src) {
+        Ok(b) => b,
+        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    };
+    if let Err(e) = verify_multi_target_bundle(&bundle) {
+        emit_subcmd_error(e.code, &e.to_string(), 1);
+    }
+    let nfat_bytes = match assemble_nfat_v3_slices(&bundle) {
+        Ok(b) => b,
+        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    };
+    if let Some(ref p) = out_nfat_path {
+        if let Err(e) = write_out_file_strict(p, &nfat_bytes) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+
+    let MultiTargetNpkgBundle {
+        schema,
+        compiler_trust_role,
+        independent_kernel_verified,
+        execution_admitted,
+        fn_name,
+        arity,
+        spec_id,
+        spec_sem_id,
+        nssa_source_blake3,
+        slices,
+        bundle_blake3,
+    } = bundle;
+
+    if independent_kernel_verified || execution_admitted {
+        emit_subcmd_error(
+            "E_MULTI_TARGET_DISHONEST_TRUST_ROLE",
+            "untrusted noble-lower multi-target bundle must never claim verification or admission",
+            1,
+        );
+    }
+
+    let targets: Vec<String> = slices.iter().map(|s| s.target_tag.clone()).collect();
+    let slice_summaries: Vec<PackMultiTargetSliceSummary> = slices
+        .into_iter()
+        .map(|slice| {
+            let MultiTargetSlice {
+                target,
+                target_tag,
+                abi_name,
+                spec_id,
+                fn_name,
+                verification_tier,
+                residual_assumptions,
+                payload_bytes: _,
+                payload_len,
+                payload_blake3,
+                slice_blake3,
+                static_stack_bound_bytes,
+                instruction_or_op_count,
+                lap_roundtrip_verified,
+                rtl_metadata,
+            } = slice;
+            PackMultiTargetSliceSummary {
+                target,
+                target_tag,
+                abi_name,
+                spec_id,
+                fn_name,
+                verification_tier,
+                residual_assumptions,
+                payload_len,
+                payload_blake3,
+                slice_blake3,
+                static_stack_bound_bytes,
+                instruction_or_op_count,
+                lap_roundtrip_verified,
+                rtl_metadata,
+            }
+        })
+        .collect();
+
+    let report = PackMultiTargetCliReport {
+        schema,
+        compiler_trust_role,
+        independent_kernel_verified: false,
+        execution_admitted: false,
+        fn_name,
+        arity,
+        spec_id,
+        spec_sem_id,
+        nssa_source_blake3,
+        slice_count: slice_summaries.len(),
+        targets,
+        nfat_magic: "NFAT".to_string(),
+        nfat_version: MULTI_TARGET_NFAT_VERSION,
+        nfat_bytes_len: nfat_bytes.len(),
+        nfat_blake3: blake3::hash(&nfat_bytes).to_hex().to_string(),
+        bundle_blake3,
+        slices: slice_summaries,
+    };
+
+    let pretty = match serde_json::to_string_pretty(&report) {
+        Ok(s) => s,
+        Err(e) => emit_subcmd_error("E_SERIALIZE", &e.to_string(), 1),
+    };
+    if let Some(ref p) = out_path {
+        if let Err(e) = write_out_file_strict(p, pretty.as_bytes()) {
+            emit_subcmd_error("E_IO", &e, 1);
+        }
+    }
+    if as_json {
+        println!("{pretty}");
+    } else {
+        println!(
+            "pack-multi-target (schema={}, trust_role={}, execution_admitted={})\n  fn_name: {} (arity={})\n  spec_id: {}\n  slices: {} ({})\n  nfat_v{}: {}B (blake3={})\n  bundle_blake3: {}",
+            report.schema,
+            report.compiler_trust_role,
+            report.execution_admitted,
+            report.fn_name,
+            report.arity,
+            report.spec_id,
+            report.slice_count,
+            report.targets.join(", "),
+            report.nfat_version,
+            report.nfat_bytes_len,
+            report.nfat_blake3,
+            report.bundle_blake3,
+        );
+        for s in &report.slices {
+            println!(
+                "  - {:<8} tier={} payload={}B ops={} stack={}B abi={}",
+                s.target_tag,
+                s.verification_tier.canonical_name(),
+                s.payload_len,
+                s.instruction_or_op_count,
+                s.static_stack_bound_bytes,
+                s.abi_name,
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
         println!("noble-lower 0.1.0");
+        return;
+    }
+    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h" | "help") {
+        println!("{}", noble_lower_usage_text());
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("evolve-passes") {
+        run_evolve_passes_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("rep-transport-rsi") {
+        run_rep_transport_rsi_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("opt-path-groupoid") {
+        run_opt_path_groupoid_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("pack-multi-target") {
+        run_pack_multi_target_cli(&args[2..]);
         return;
     }
     if args.get(1).map(String::as_str) == Some("synth-check-nvme") {
