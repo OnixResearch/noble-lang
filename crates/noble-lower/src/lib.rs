@@ -35,6 +35,7 @@ pub mod proof_scope;
 pub mod propagate_hash;
 pub mod pure_noble_os;
 pub mod recipe_runner;
+pub mod self_evolving_passes;
 pub mod shared_ra;
 pub mod store_linked_emit;
 pub mod store_world_emit;
