@@ -275,7 +275,6 @@ mod tests {
             .expect("nld1");
 
         let exec_text = [0xc3u8; 16];
-        let payload = [0u8; 64];
         let syms = [NpkgV3BuildSymbol {
             name: "noble_embed_v3_fn",
             exec_offset: 0,
@@ -294,7 +293,7 @@ mod tests {
             abi_id: [0x33; 32],
             metadata_bytes: b"{}",
             exec_text_bytes: &exec_text,
-            payload_bytes: &payload,
+            payload_bytes: &exec_text,
             witness_bytes: &[],
             approval_bytes: &[],
             symbols: &syms,
@@ -371,14 +370,11 @@ mod tests {
             symbol_bindings: &no_bindings,
             limits: KernelCheckLimits::default_nostd(),
         };
+        let valid_st = verify_npkg_v3_structural_bytes(&valid_v3).expect("structural");
         let valid_pin = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
-            expected_exec_text_blake3: Some(
-                *verify_npkg_v3_structural_bytes(&valid_v3)
-                    .expect("structural")
-                    .exec_text_blake3(),
-            ),
-            expected_artifact_blake3: None,
+            expected_exec_text_blake3: Some(*valid_st.exec_text_blake3()),
+            expected_artifact_blake3: Some(*valid_st.artifact_blake3()),
         };
         let mut stmt_port = SimulatedWxMemoryPort::new(64 * 1024);
         let stmt_err =
@@ -400,7 +396,7 @@ mod tests {
                 abi_id: [0x33; 32],
                 metadata_bytes: b"{}",
                 exec_text_bytes: exec,
-                payload_bytes: &payload,
+                payload_bytes: exec,
                 witness_bytes: &[],
                 approval_bytes: &[],
                 symbols: &[NpkgV3BuildSymbol {
@@ -421,7 +417,7 @@ mod tests {
             NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: None,
                 expected_exec_text_blake3: Some(*st.exec_text_blake3()),
-                expected_artifact_blake3: None,
+                expected_artifact_blake3: Some(*st.artifact_blake3()),
             }
         };
         let (bound_stmts, bindings) = fx.x86_policy_maps(&[(

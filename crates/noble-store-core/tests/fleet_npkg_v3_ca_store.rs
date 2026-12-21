@@ -112,8 +112,9 @@ fn align_up(v: usize, align: usize) -> usize {
     }
 }
 
-fn make_mock_elf64(e_machine: u16, tag: &[u8]) -> Vec<u8> {
-    let mut buf = vec![0u8; 64];
+fn make_mock_elf64(e_machine: u16, code: &[u8], tag: &[u8]) -> Vec<u8> {
+    let text_off = 4096usize;
+    let mut buf = vec![0u8; text_off + code.len()];
     buf[0..4].copy_from_slice(&ELF_MAGIC);
     buf[4] = ELFCLASS64;
     buf[5] = ELFDATA2LSB;
@@ -121,9 +122,35 @@ fn make_mock_elf64(e_machine: u16, tag: &[u8]) -> Vec<u8> {
     buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
     buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
     buf[20..24].copy_from_slice(&u32::from(EV_CURRENT).to_le_bytes());
+    buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff
     buf[52..54].copy_from_slice(&ELF64_EHDR_SIZE.to_le_bytes());
     buf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
-    buf.extend_from_slice(tag);
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+    // PT_LOAD #0: PF_R [0..text_off)
+    let p0 = usize::from(ELF64_EHDR_SIZE);
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    let tag_len = tag.len().min(text_off - 256);
+    buf[256..256 + tag_len].copy_from_slice(&tag[..tag_len]);
+
+    // PT_LOAD #1: PF_R | PF_X [text_off..text_off + code.len())
+    let p1 = p0 + usize::from(ELF64_PHENTSIZE);
+    let clen = code.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
     buf
 }
 
@@ -235,6 +262,7 @@ fn build_fat_fleet_v3_bundle(bundle_name: &'static str, symbols: &[&str]) -> Fat
         let imm = (idx as u32).wrapping_add(1).to_le_bytes();
         exec_text.extend_from_slice(&[0xb8, imm[0], imm[1], imm[2], imm[3], 0x90, 0x90, 0xc3]);
     }
+    let x86_end = exec_text.len();
     let mut arm_offsets = Vec::with_capacity(symbols.len());
     for _sym in symbols {
         let off = exec_text.len() as u32;
@@ -244,9 +272,14 @@ fn build_fat_fleet_v3_bundle(bundle_name: &'static str, symbols: &[&str]) -> Fat
         exec_text.extend_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
     }
 
-    let x86_elf = make_mock_elf64(EM_X86_64, format!("{bundle_name}:x86_64-slice").as_bytes());
+    let x86_elf = make_mock_elf64(
+        EM_X86_64,
+        &exec_text[..x86_end],
+        format!("{bundle_name}:x86_64-slice").as_bytes(),
+    );
     let arm_elf = make_mock_elf64(
         EM_AARCH64,
+        &exec_text[x86_end..],
         format!("{bundle_name}:aarch64-slice").as_bytes(),
     );
     let payload = build_nfat_payload(&[
@@ -385,7 +418,7 @@ fn build_single_isa_npkg_v3() -> Vec<u8> {
     let (_checkpoint, deltas) =
         build_prop_base_and_nld1_deltas(&["FleetSpec.single_x86_only".to_string()]);
     let exec_text = [0x90u8, 0x90, 0x90, 0xc3];
-    let x86_elf = make_mock_elf64(EM_X86_64, b"single-isa-x86");
+    let x86_elf = make_mock_elf64(EM_X86_64, &exec_text, b"single-isa-x86");
     let sym = NpkgV3BuildSymbol {
         name: "single_only_fn",
         exec_offset: 0,
@@ -416,7 +449,7 @@ fn build_fat_x86_only_npkg_v3() -> Vec<u8> {
     let (_checkpoint, deltas) =
         build_prop_base_and_nld1_deltas(&["FleetSpec.fat_missing_arm".to_string()]);
     let exec_text = [0x90u8, 0x90, 0x90, 0xc3];
-    let x86_elf = make_mock_elf64(EM_X86_64, b"fat-x86-only");
+    let x86_elf = make_mock_elf64(EM_X86_64, &exec_text, b"fat-x86-only");
     let payload = build_nfat_payload(&[(NpkgCoreIsaProfile::X86_64Baseline, &x86_elf)]);
     let sym = NpkgV3BuildSymbol {
         name: "fat_missing_arm_fn",
@@ -688,16 +721,13 @@ fn run_fleet_tcb_ca_store_end_to_end_suite(backend: MantleStoreBackend) {
         // Admission takes `NpkgV3AdmissionPolicy`, whose statements and bindings are required
         // fields; a binding map that does not cover these symbols is refused at replay.
         let no_bindings = std::collections::BTreeMap::new();
+        let fetched_st = verify_npkg_v3_structural_bytes(&fetched).expect("structural");
         let refused = verify_npkg_v3_and_admit(
             &fetched,
             &NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: None,
-                expected_exec_text_blake3: Some(
-                    *verify_npkg_v3_structural_bytes(&fetched)
-                        .expect("structural")
-                        .exec_text_blake3(),
-                ),
-                expected_artifact_blake3: None,
+                expected_exec_text_blake3: Some(*fetched_st.exec_text_blake3()),
+                expected_artifact_blake3: Some(*fetched_st.artifact_blake3()),
             },
             &NpkgV3AdmissionPolicy {
                 base_checkpoint: &fixture.checkpoint,
@@ -1182,8 +1212,8 @@ fn fleet_npkg_v3_ca_store_rejects_asymmetric_per_symbol_dual_isa_bundle() {
     let mut exec_text = Vec::new();
     exec_text.extend_from_slice(&[0xb8, 1, 0, 0, 0, 0x90, 0x90, 0xc3]); // sym_a x86_64 (8 B)
     exec_text.extend_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]); // sym_b aarch64 (8 B)
-    let x86_elf = make_mock_elf64(EM_X86_64, b"asym-x86_64-slice");
-    let arm_elf = make_mock_elf64(EM_AARCH64, b"asym-aarch64-slice");
+    let x86_elf = make_mock_elf64(EM_X86_64, &exec_text[..8], b"asym-x86_64-slice");
+    let arm_elf = make_mock_elf64(EM_AARCH64, &exec_text[8..], b"asym-aarch64-slice");
     let payload = build_nfat_payload(&[
         (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
         (NpkgCoreIsaProfile::Aarch64Neon, &arm_elf),

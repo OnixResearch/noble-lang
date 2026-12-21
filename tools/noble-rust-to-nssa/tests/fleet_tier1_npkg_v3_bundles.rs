@@ -1061,9 +1061,25 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
     assert_eq!(code_replay_err.code, E_NPKG_V3_PROOF_TAMPERED);
 
     // 5b: Compromised-key forgery — real trusted production LMS key signs a repacked container
-    // with 1-byte forged machine code and a forged theorem root -> STILL fails CIC replay!
+    // with 1-byte forged machine code (consistently embedded in the NFAT ELF64 slice so it passes
+    // structural ELF64-to-exec_text binding) and a forged theorem root -> STILL fails CIC replay!
     let mut forged_exec = storage_bundle.exec_text.clone();
     forged_exec[0] ^= 0x01;
+    let x86_forged_len: usize = storage_bundle
+        .compiled_kernels
+        .iter()
+        .map(|k| k.x86_bytes.len())
+        .sum();
+    let a64_forged_start = (x86_forged_len + 3) & !3;
+    let forged_x86_elf =
+        build_wx_elf64_dyn_carrier(ELF_MACHINE_X86_64, &forged_exec[..x86_forged_len]);
+    let forged_a64_elf =
+        build_wx_elf64_dyn_carrier(ELF_MACHINE_AARCH64, &forged_exec[a64_forged_start..]);
+    let forged_nfat_payload = build_fat_nfat_payload(&[
+        (IsaProfile::X86_64Avx2, &forged_x86_elf),
+        (IsaProfile::Aarch64Neon, &forged_a64_elf),
+    ])
+    .expect("build forged NFAT payload");
     let forged_syms: Vec<PackV3SymbolInput<'_>> = storage_bundle
         .target_roots
         .iter()
@@ -1093,7 +1109,7 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
         abi_id: storage_bundle.abi_id,
         metadata_bytes: &storage_bundle.metadata_bytes,
         exec_text_bytes: &forged_exec,
-        payload_bytes: &storage_bundle.nfat_payload,
+        payload_bytes: &forged_nfat_payload,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &forged_syms,
