@@ -33,6 +33,180 @@ use noble_prod_stack::{
 use noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile;
 use noble_witness_check::npkg_v3::verify_npkg_v3_with_lms_bound;
 
+/// Test-only Zen 5 `PROT_NONE` memory-mapper & pipe invoker (kept strictly inside `tests/` for Gate 17).
+const PROD_STACK_TRAMPOLINE_C: &str = r#"
+#define _GNU_SOURCE
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define SQL_WORLD_BYTES 262144U
+#define SQL_IO_BYTES     32768U
+#define TLS_WORLD_BYTES   4096U
+#define TLS_IO_BYTES      4096U
+
+typedef struct {
+    void *fn;
+    uint64_t a0;
+    uint64_t a1;
+    uint64_t a2;
+    uint64_t a3;
+    uint64_t clobber;
+} NssaCallArgs;
+
+extern int64_t call_nssa4_abi_checked(NssaCallArgs *args);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *payload;
+    size_t total_sz;
+    size_t payload_sz;
+} GuardBuf;
+
+static GuardBuf guard_alloc(size_t exact_bytes) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t payload_sz = ((exact_bytes + page - 1U) / page) * page;
+    if (payload_sz < page) payload_sz = page;
+    size_t total_sz = payload_sz + 2U * page;
+    uint8_t *base = mmap(NULL, total_sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *payload = base + page;
+    if (mprotect(payload, payload_sz, PROT_READ | PROT_WRITE) != 0) { perror("mprotect RW"); exit(2); }
+    memset(payload, 0, payload_sz);
+    GuardBuf g = { base, payload, total_sz, payload_sz };
+    return g;
+}
+
+static void guard_free(GuardBuf g) {
+    munmap(g.base, g.total_sz);
+}
+
+static GuardBuf load_exec_checked(const char *path, size_t expected_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || (size_t)n != expected_len) {
+        fprintf(stderr, "code size mismatch for %s\n", path);
+        fclose(f);
+        exit(42);
+    }
+    GuardBuf g = guard_alloc(expected_len);
+    if (fread(g.payload, 1, expected_len, f) != expected_len) { perror("fread"); fclose(f); exit(2); }
+    fclose(f);
+    if (mprotect(g.payload, g.payload_sz, PROT_READ | PROT_EXEC) != 0) { perror("mprotect RX"); exit(2); }
+    return g;
+}
+
+static int read_exact_all(uint8_t *dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        size_t r = fread(dst + got, 1, n - got, stdin);
+        if (r == 0) return 0;
+        got += r;
+    }
+    return 1;
+}
+
+static void write_exact_all(const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    if (fwrite(src, 1, n, stdout) != n) { perror("fwrite"); exit(2); }
+}
+
+static uint32_t le32(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static int64_t lei64(const uint8_t *p) {
+    int64_t v = 0;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5) {
+        fprintf(stderr, "usage: %s <sql.bin> <sql_len> <tls.bin> <tls_len>\n", argv[0]);
+        return 2;
+    }
+    size_t sql_len = (size_t)strtoull(argv[2], NULL, 10);
+    size_t tls_len = (size_t)strtoull(argv[4], NULL, 10);
+
+    GuardBuf g_sql_code = load_exec_checked(argv[1], sql_len);
+    GuardBuf g_tls_code = load_exec_checked(argv[3], tls_len);
+
+    GuardBuf worlds[3] = {
+        guard_alloc(SQL_WORLD_BYTES),
+        guard_alloc(TLS_WORLD_BYTES),
+        guard_alloc(TLS_WORLD_BYTES)
+    };
+    GuardBuf ios[3] = {
+        guard_alloc(SQL_IO_BYTES),
+        guard_alloc(TLS_IO_BYTES),
+        guard_alloc(TLS_IO_BYTES)
+    };
+    size_t io_caps[3] = { SQL_IO_BYTES, TLS_IO_BYTES, TLS_IO_BYTES };
+    void *fns[3] = { g_sql_code.payload, g_tls_code.payload, g_tls_code.payload };
+
+    uint8_t hdr[36];
+    while (read_exact_all(hdr, 36)) {
+        uint32_t raw_slot = le32(hdr + 0);
+        uint32_t in_off   = le32(hdr + 4);
+        uint32_t in_len   = le32(hdr + 8);
+        uint32_t out_off  = le32(hdr + 12);
+        uint32_t out_len  = le32(hdr + 16);
+        int64_t  op       = lei64(hdr + 20);
+        int64_t  arg      = lei64(hdr + 28);
+
+        int sentinel_only = ((raw_slot & 0xFFFF0000U) == 0xFFFF0000U);
+        uint32_t slot = raw_slot & 0xFFFFU;
+        if (slot >= 3U) { fprintf(stderr, "invalid slot %u\n", slot); return 4; }
+        size_t cap = io_caps[slot];
+        if ((size_t)in_off + (size_t)in_len > cap || (size_t)out_off + (size_t)out_len > cap) {
+            fprintf(stderr, "io bounds error\n");
+            return 5;
+        }
+        if (in_len > 0U && !read_exact_all(ios[slot].payload + in_off, in_len)) {
+            return 6;
+        }
+
+        uint8_t resp[16];
+        memset(resp, 0, sizeof(resp));
+        if (!sentinel_only) {
+            NssaCallArgs args;
+            args.fn      = fns[slot];
+            args.a0      = (uint64_t)(uintptr_t)worlds[slot].payload;
+            args.a1      = (uint64_t)(uintptr_t)ios[slot].payload;
+            args.a2      = (uint64_t)op;
+            args.a3      = (uint64_t)arg;
+            args.clobber = 0;
+            int64_t rc = call_nssa4_abi_checked(&args);
+            memcpy(resp + 0, &rc, 8);
+            memcpy(resp + 8, &args.clobber, 8);
+        }
+        write_exact_all(resp, 16);
+        if (!sentinel_only && out_len > 0U) {
+            write_exact_all(ios[slot].payload + out_off, out_len);
+        }
+        fflush(stdout);
+    }
+
+    for (int i = 0; i < 3; i++) {
+        guard_free(ios[i]);
+        guard_free(worlds[i]);
+    }
+    guard_free(g_tls_code);
+    guard_free(g_sql_code);
+    return 0;
+}
+"#;
+
 struct SharedVerifiedBundle {
     proof_bundle: ProdStackProofBundle,
     verified_npkg: VerifiedProdStackNpkgV3,
@@ -91,8 +265,11 @@ fn test_npkg_v3_dual_target_build_bun_wasm_and_nostd_cic_admission() {
     let shared = shared_verified();
     let summary = shared.verified_npkg.summary();
 
-    assert!(summary.admitted, "expected .npkg v3 admitted=true");
-    assert!(summary.spec_verified, "expected spec_verified=true");
+    // Audit C1/C2 honesty: `verify_npkg_v3_with_lms_bound` checks consumer statements without
+    // per-symbol `DeltaCodeBinding`, so it reports `statement_bound=true, live_replayed=true`
+    // and honestly reports `admitted=false, spec_verified=false`.
+    assert!(!summary.admitted, "statement-only replay must honestly report admitted=false");
+    assert!(!summary.spec_verified, "statement-only replay must honestly report spec_verified=false");
     assert!(summary.statement_bound, "expected statement_bound=true");
     assert!(summary.live_replayed, "expected live_replayed=true");
     assert!(
@@ -134,7 +311,10 @@ fn test_npkg_v3_dual_target_build_bun_wasm_and_nostd_cic_admission() {
 #[test]
 fn test_sqlite_v1_lockstep_oracle_5000_ops_zen5_prot_none() {
     let shared = shared_verified();
-    let mut host = Zen5GuardedHost::from_verified_npkg_v3(&shared.verified_npkg)
+    let mut host = Zen5GuardedHost::from_verified_npkg_v3_with_trampoline_c(
+        &shared.verified_npkg,
+        PROD_STACK_TRAMPOLINE_C,
+    )
         .expect("launch Zen 5 PROT_NONE guarded host");
 
     // 1. Fail-closed boundary & error-code negative controls on live Zen 5 silicon.
@@ -469,7 +649,10 @@ fn test_sqlite_v1_lockstep_oracle_5000_ops_zen5_prot_none() {
 #[test]
 fn test_pq_tls13_encrypted_sqlite_v1_5000_records_and_attacks_zen5_prot_none() {
     let shared = shared_verified();
-    let mut host = Zen5GuardedHost::from_verified_npkg_v3(&shared.verified_npkg)
+    let mut host = Zen5GuardedHost::from_verified_npkg_v3_with_trampoline_c(
+        &shared.verified_npkg,
+        PROD_STACK_TRAMPOLINE_C,
+    )
         .expect("launch Zen 5 PROT_NONE guarded host");
 
     let mlkem_ss: [u8; 32] = *blake3::hash(b"noble-mlkem1024-shared-secret-v1").as_bytes();

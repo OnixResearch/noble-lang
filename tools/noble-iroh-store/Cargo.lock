@@ -1684,6 +1684,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-ca-fabric"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "noble-store-core",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-code-bind-fixture"
 version = "0.1.0"
 dependencies = [
@@ -1698,6 +1710,7 @@ dependencies = [
  "blake3",
  "hex",
  "iroh",
+ "noble-ca-fabric",
  "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-core",

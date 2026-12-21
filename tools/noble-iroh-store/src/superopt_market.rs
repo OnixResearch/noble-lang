@@ -22,15 +22,24 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 
+use noble_ca_fabric::late_binder::{HardwareLateBinder, HardwareProfile};
+use noble_ca_fabric::pareto_resolver::ParetoCandidate;
+use noble_ca_fabric::revocation::{
+    LmsRevocationFailover, PolicyRevocationPayload, ProvedImplRecord, SignedPolicyRevocation,
+};
+use noble_ca_fabric::{E_NO_ADMITTED_IMPL, E_REVOCATION_SIG_INVALID};
+use noble_store_core::core::IsaTarget;
 use noble_store_core::spec_market::{
     CandidateAdmissionInput, CandidateAuthProof, ConsumerMeasuredPerf, FrozenSpecId,
     MarketRollbackReceipt, MarketSlotKey, MarketTournamentOutcome, SelectionObjective,
     SpecMarketError, SpecMarketIndex, TargetIsa, VerifiedCandidateCert, VerifiedReplayEvidence,
     MAX_MARKET_SLOTS, MAX_ROLLBACK_HISTORY_PER_SLOT,
 };
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3Error,
 };
+use noble_verify_core::pqc_lms::LmsPublicKey;
 use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
 use crate::bao_stream_verify::{
@@ -40,6 +49,12 @@ use crate::bao_stream_verify::{
 /// Hard upper bound on verified `.npkg` v3 blobs cached in [`SuperoptMarketStore`].
 pub const MAX_MARKET_CACHED_ARTIFACTS: usize =
     MAX_MARKET_SLOTS * (MAX_ROLLBACK_HISTORY_PER_SLOT + 1);
+
+/// Hard upper bound on applied SP 800-208 LMS revocations retained by [`SuperoptMarketStore`].
+pub const MAX_MARKET_REVOCATIONS: usize = 256;
+
+/// Canonical checker identity recorded for `NoStdLeanKernel` code-bound market admissions.
+pub const MARKET_CHECKER_ID: &str = "noble-nostd-lean-kernel/v1";
 
 /// Denial code when an artifact referenced by a winning cert is missing from the local cache.
 pub const E_SUPEROPT_ARTIFACT_NOT_CACHED: &str = "E_SUPEROPT_ARTIFACT_NOT_CACHED";
@@ -54,6 +69,8 @@ pub enum SuperoptMarketErrorKind {
     Market(noble_store_core::spec_market::SpecMarketErrorKind),
     ArtifactNotCached,
     CacheFull,
+    RevocationSigInvalid,
+    NoAdmittedImpl,
 }
 
 /// Fail-closed structured error returned by [`SuperoptMarketStore`].
@@ -145,11 +162,113 @@ struct CachedVerifiedArtifact {
     npkg_v3_bytes: Vec<u8>,
 }
 
+/// Code-bound candidate record retained in [`SuperoptMarketStore`] for hardware-profile-aware
+/// Pareto selection (`ParetoResolver` + `HardwareLateBinder`) and LMS revocation failover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdmittedMarketCandidate {
+    cert: VerifiedCandidateCert,
+    isa_profile: NpkgCoreIsaProfile,
+}
+
+/// Hardware-profile-resolved, non-revoked code-bound candidate selected by
+/// [`SuperoptMarketStore::resolve_pareto_for_hardware_profile`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedMarketCandidate {
+    pub profile: HardwareProfile,
+    pub cert: VerifiedCandidateCert,
+    pub isa_profile: NpkgCoreIsaProfile,
+    pub failed_over: bool,
+    pub revoked_candidates_skipped: usize,
+}
+
+fn npkg_profile_to_store_isa(isa: NpkgCoreIsaProfile) -> IsaTarget {
+    match isa {
+        NpkgCoreIsaProfile::X86_64Baseline => IsaTarget::X86_64Baseline,
+        NpkgCoreIsaProfile::X86_64Avx2 => IsaTarget::X86_64Avx2,
+        NpkgCoreIsaProfile::X86_64Avx512Vl => IsaTarget::X86_64Avx512,
+        NpkgCoreIsaProfile::Aarch64Neon => IsaTarget::Aarch64,
+        // Riscv64 is not a supported x86/wasm hardware profile in HostIsaCapability; map conservatively.
+        NpkgCoreIsaProfile::Riscv64 => IsaTarget::Aarch64,
+        NpkgCoreIsaProfile::Wasm32 => IsaTarget::Wasm32,
+    }
+}
+
+fn target_sem_id_for_isa(isa: NpkgCoreIsaProfile) -> &'static str {
+    match isa {
+        NpkgCoreIsaProfile::X86_64Baseline => "x86_64_baseline_target_sem/v1",
+        NpkgCoreIsaProfile::X86_64Avx2 => "x86_64_avx2_target_sem/v1",
+        NpkgCoreIsaProfile::X86_64Avx512Vl => "x86_64_avx512_target_sem/v1",
+        NpkgCoreIsaProfile::Aarch64Neon => "aarch64_neon_target_sem/v1",
+        NpkgCoreIsaProfile::Riscv64 => "riscv64_target_sem/v1",
+        NpkgCoreIsaProfile::Wasm32 => "wasm32_target_sem/v1",
+    }
+}
+
+fn candidate_to_pareto(rec: &AdmittedMarketCandidate) -> ParetoCandidate {
+    let art_hex = hex::encode(rec.cert.artifact_blake3());
+    ParetoCandidate {
+        label: format!("{}:{}", rec.isa_profile.as_str(), &art_hex[..12]),
+        spec_id: rec.cert.spec_id().to_hex(),
+        artifact_blake3: art_hex,
+        isa_required: npkg_profile_to_store_isa(rec.isa_profile),
+        target_sem_id: target_sem_id_for_isa(rec.isa_profile).to_string(),
+        checker_id: MARKET_CHECKER_ID.to_string(),
+        latency_ns: rec.cert.latency_ns(),
+        stack_bound_bytes: rec.cert.peak_stack_bytes(),
+        code_size_bytes: rec.cert.code_bytes(),
+    }
+}
+
+fn is_record_revoked(
+    revocations: &[PolicyRevocationPayload],
+    cert: &VerifiedCandidateCert,
+    isa_profile: NpkgCoreIsaProfile,
+) -> bool {
+    if revocations.is_empty() {
+        return false;
+    }
+    let art_hex = hex::encode(cert.artifact_blake3());
+    let text_hex = hex::encode(cert.exec_text_blake3());
+    let store_isa = npkg_profile_to_store_isa(isa_profile).as_str();
+    let npkg_isa = isa_profile.as_str();
+    let sem_id = target_sem_id_for_isa(isa_profile);
+    for rev in revocations {
+        if rev
+            .revoked_artifact_blake3s
+            .iter()
+            .any(|d| d == &art_hex || d == &text_hex)
+        {
+            return true;
+        }
+        if rev
+            .revoked_isas
+            .iter()
+            .any(|i| i == store_isa || i == npkg_isa)
+        {
+            return true;
+        }
+        if rev.revoked_target_sem_ids.iter().any(|s| s == sem_id) {
+            return true;
+        }
+        if rev
+            .revoked_checker_ids
+            .iter()
+            .any(|c| c == MARKET_CHECKER_ID)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-trust permissionless `spec_id` superoptimization market store.
 #[derive(Clone, Debug)]
 pub struct SuperoptMarketStore {
     index: SpecMarketIndex,
     verified_blobs: BTreeMap<[u8; 32], CachedVerifiedArtifact>,
+    admitted_candidates: BTreeMap<FrozenSpecId, Vec<AdmittedMarketCandidate>>,
+    revocation_authority_pk: Option<LmsPublicKey>,
+    applied_revocations: Vec<PolicyRevocationPayload>,
     max_cached_artifacts: usize,
     rejected_submissions: u64,
     accepted_submissions: u64,
@@ -166,10 +285,64 @@ impl SuperoptMarketStore {
         Self {
             index: SpecMarketIndex::new(),
             verified_blobs: BTreeMap::new(),
+            admitted_candidates: BTreeMap::new(),
+            revocation_authority_pk: None,
+            applied_revocations: Vec::new(),
             max_cached_artifacts: MAX_MARKET_CACHED_ARTIFACTS,
             rejected_submissions: 0,
             accepted_submissions: 0,
         }
+    }
+
+    /// Pin an SP 800-208 LMS revocation authority public key on this market store.
+    pub fn with_revocation_authority(mut self, authority_pk: LmsPublicKey) -> Self {
+        self.revocation_authority_pk = Some(authority_pk);
+        self
+    }
+
+    /// Set/update the pinned SP 800-208 LMS revocation authority public key.
+    pub fn set_revocation_authority(&mut self, authority_pk: LmsPublicKey) {
+        self.revocation_authority_pk = Some(authority_pk);
+    }
+
+    pub fn applied_revocations(&self) -> &[PolicyRevocationPayload] {
+        &self.applied_revocations
+    }
+
+    /// Authenticate and apply an SP 800-208 LMS-signed [`SignedPolicyRevocation`].
+    /// Fails closed with `E_REVOCATION_SIG_INVALID` if no authority is pinned or if the
+    /// signature/key/payload fails verification.
+    pub fn apply_signed_revocation(
+        &mut self,
+        signed: &SignedPolicyRevocation,
+    ) -> Result<PolicyRevocationPayload, SuperoptMarketError> {
+        let Some(ref authority_pk) = self.revocation_authority_pk else {
+            return Err(SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::RevocationSigInvalid,
+                code: E_REVOCATION_SIG_INVALID,
+                message: "no pinned SP 800-208 LMS revocation authority configured on SuperoptMarketStore"
+                    .to_string(),
+                packets_processed_before_reject: 0,
+            });
+        };
+        if self.applied_revocations.len() >= MAX_MARKET_REVOCATIONS {
+            return Err(SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::CacheFull,
+                code: E_SUPEROPT_CACHE_FULL,
+                message: format!(
+                    "market revocation registry reached hard cap {MAX_MARKET_REVOCATIONS}"
+                ),
+                packets_processed_before_reject: 0,
+            });
+        }
+        let payload = signed.verify_against(authority_pk).map_err(|e| SuperoptMarketError {
+            kind: SuperoptMarketErrorKind::RevocationSigInvalid,
+            code: E_REVOCATION_SIG_INVALID,
+            message: format!("{e}"),
+            packets_processed_before_reject: 0,
+        })?;
+        self.applied_revocations.push(payload.clone());
+        Ok(payload)
     }
 
     /// Construct a bounded market store with explicit tighter slot, rollback-history, and
@@ -195,6 +368,9 @@ impl SuperoptMarketStore {
         Ok(Self {
             index,
             verified_blobs: BTreeMap::new(),
+            admitted_candidates: BTreeMap::new(),
+            revocation_authority_pk: None,
+            applied_revocations: Vec::new(),
             max_cached_artifacts,
             rejected_submissions: 0,
             accepted_submissions: 0,
@@ -337,7 +513,55 @@ impl SuperoptMarketStore {
         let replay_evidence = VerifiedReplayEvidence::from_code_bound_replay(&code_bound);
         let replayed_symbol_count = replay_evidence.replayed_symbol_count();
         let artifact_blake3 = *replay_evidence.artifact_blake3();
+        let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
+        let primary_isa_profile = code_bound
+            .view()
+            .structure()
+            .proof_entries()
+            .first()
+            .map(|p| p.isa_profile())
+            .unwrap_or(match target_isa {
+                TargetIsa::X86_64 => NpkgCoreIsaProfile::X86_64Baseline,
+                TargetIsa::Aarch64 => NpkgCoreIsaProfile::Aarch64Neon,
+                TargetIsa::Riscv64 => NpkgCoreIsaProfile::Riscv64,
+                TargetIsa::Wasm32 | TargetIsa::Ecp5Rtl => NpkgCoreIsaProfile::Wasm32,
+            });
         let npkg_blake3 = *blake3::hash(&npkg_bytes).as_bytes();
+
+        // Fail-closed: refuse to admit a candidate whose artifact, exec_text, ISA, target_sem_id,
+        // or checker_id is already revoked by an applied SP 800-208 LMS revocation.
+        if !self.applied_revocations.is_empty() {
+            let art_hex = hex::encode(artifact_blake3);
+            let text_hex = hex::encode(exec_text_blake3);
+            let store_isa = npkg_profile_to_store_isa(primary_isa_profile).as_str();
+            let npkg_isa = primary_isa_profile.as_str();
+            let sem_id = target_sem_id_for_isa(primary_isa_profile);
+            let already_revoked = self.applied_revocations.iter().any(|rev| {
+                rev.revoked_artifact_blake3s
+                    .iter()
+                    .any(|d| d == &art_hex || d == &text_hex)
+                    || rev
+                        .revoked_isas
+                        .iter()
+                        .any(|i| i == store_isa || i == npkg_isa)
+                    || rev.revoked_target_sem_ids.iter().any(|s| s == sem_id)
+                    || rev
+                        .revoked_checker_ids
+                        .iter()
+                        .any(|c| c == MARKET_CHECKER_ID)
+            });
+            if already_revoked {
+                self.rejected_submissions = self.rejected_submissions.saturating_add(1);
+                return Err(SuperoptMarketError {
+                    kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                    code: E_NO_ADMITTED_IMPL,
+                    message: format!(
+                        "candidate `{art_hex}` (isa={npkg_isa}) is disqualified by an active LMS policy revocation"
+                    ),
+                    packets_processed_before_reject: packets_processed,
+                });
+            }
+        }
 
         // Evict any unreferenced blobs BEFORE capacity enforcement so prior rollbacks or
         // evictions can NEVER jam the cache with E_SUPEROPT_CACHE_FULL.
@@ -426,6 +650,26 @@ impl SuperoptMarketStore {
                 npkg_v3_bytes: npkg_bytes,
             },
         );
+        if let Some(winner_cert) = self.index.winner(expected_spec_id, target_isa).cloned() {
+            let list = self
+                .admitted_candidates
+                .entry(expected_spec_id)
+                .or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|c| c.cert.artifact_blake3() == winner_cert.artifact_blake3())
+            {
+                existing.cert = winner_cert;
+                existing.isa_profile = primary_isa_profile;
+            } else {
+                list.push(AdmittedMarketCandidate {
+                    cert: winner_cert,
+                    isa_profile: primary_isa_profile,
+                });
+            }
+            let cached_ref = &self.verified_blobs;
+            list.retain(|c| cached_ref.contains_key(c.cert.artifact_blake3()));
+        }
         self.accepted_submissions = self.accepted_submissions.saturating_add(1);
 
         Ok(SuperoptSubmissionReceipt {
@@ -460,6 +704,34 @@ impl SuperoptMarketStore {
                 0,
             )
         })?;
+        if !self.applied_revocations.is_empty() {
+            let isa_prof = self
+                .admitted_candidates
+                .get(&spec_id)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|c| c.cert.artifact_blake3() == cert.artifact_blake3())
+                        .map(|c| c.isa_profile)
+                })
+                .unwrap_or(match target_isa {
+                    TargetIsa::X86_64 => NpkgCoreIsaProfile::X86_64Baseline,
+                    TargetIsa::Aarch64 => NpkgCoreIsaProfile::Aarch64Neon,
+                    TargetIsa::Riscv64 => NpkgCoreIsaProfile::Riscv64,
+                    TargetIsa::Wasm32 | TargetIsa::Ecp5Rtl => NpkgCoreIsaProfile::Wasm32,
+                });
+            if is_record_revoked(&self.applied_revocations, cert, isa_prof) {
+                return Err(SuperoptMarketError {
+                    kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                    code: E_NO_ADMITTED_IMPL,
+                    message: format!(
+                        "active winner for ({}, {}) is revoked by SP 800-208 LMS policy revocation",
+                        spec_id.to_hex(),
+                        target_isa.as_str()
+                    ),
+                    packets_processed_before_reject: 0,
+                });
+            }
+        }
         let cached = self
             .verified_blobs
             .get(cert.artifact_blake3())
@@ -508,6 +780,164 @@ impl SuperoptMarketStore {
 
     pub fn slot_key(spec_id: FrozenSpecId, target_isa: TargetIsa) -> MarketSlotKey {
         MarketSlotKey::new(spec_id, target_isa)
+    }
+
+    /// Resolve the Pareto-optimal non-revoked code-bound candidate for `(spec_id, profile)` using
+    /// `noble-ca-fabric`'s [`HardwareLateBinder`], [`ParetoResolver`](noble_ca_fabric::pareto_resolver::ParetoResolver),
+    /// and [`LmsRevocationFailover`].
+    ///
+    /// Strictly enforces:
+    /// - Only real `NpkgV3CodeBound`-admitted candidates cached in `self.verified_blobs` are eligible;
+    /// - Strict hardware-profile ISA compatibility (`profile.supports_npkg_isa` & `supports_market_isa`);
+    /// - SP 800-208 LMS policy revocations (`E_NO_ADMITTED_IMPL` fail-closed when none remain);
+    /// - Deterministic Pareto ranking `(latency_ns, peak_stack_bytes, code_bytes)`.
+    pub fn resolve_pareto_for_hardware_profile(
+        &self,
+        spec_id: FrozenSpecId,
+        profile: HardwareProfile,
+    ) -> Result<ResolvedMarketCandidate, SuperoptMarketError> {
+        let Some(records) = self.admitted_candidates.get(&spec_id) else {
+            return Err(SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                code: E_NO_ADMITTED_IMPL,
+                message: format!(
+                    "no code-bound candidates admitted for spec_id `{}`",
+                    spec_id.to_hex()
+                ),
+                packets_processed_before_reject: 0,
+            });
+        };
+
+        let compatible: Vec<&AdmittedMarketCandidate> = records
+            .iter()
+            .filter(|rec| {
+                self.verified_blobs.contains_key(rec.cert.artifact_blake3())
+                    && profile.supports_market_isa(rec.cert.target_isa())
+                    && profile.supports_npkg_isa(rec.isa_profile)
+            })
+            .collect();
+
+        if compatible.is_empty() {
+            return Err(SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                code: E_NO_ADMITTED_IMPL,
+                message: format!(
+                    "no code-bound candidates compatible with profile `{}` for spec_id `{}`",
+                    profile.as_str(),
+                    spec_id.to_hex()
+                ),
+                packets_processed_before_reject: 0,
+            });
+        }
+
+        let revoked_skipped = compatible
+            .iter()
+            .filter(|rec| is_record_revoked(&self.applied_revocations, &rec.cert, rec.isa_profile))
+            .count();
+
+        let pareto_list: Vec<ParetoCandidate> = compatible
+            .iter()
+            .filter(|rec| !is_record_revoked(&self.applied_revocations, &rec.cert, rec.isa_profile))
+            .map(|rec| candidate_to_pareto(rec))
+            .collect();
+
+        // Cross-check through `HardwareLateBinder` (which delegates to `ParetoResolver`) AND
+        // `LmsRevocationFailover` when an authority key is pinned.
+        let spec_hex = spec_id.to_hex();
+        let binder = HardwareLateBinder::new(profile);
+        let selected_pareto = binder
+            .select_best_candidate(&spec_hex, &pareto_list, &self.applied_revocations)
+            .map_err(|e| SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                code: E_NO_ADMITTED_IMPL,
+                message: format!("{e}"),
+                packets_processed_before_reject: 0,
+            })?;
+
+        if let Some(ref authority_pk) = self.revocation_authority_pk {
+            let proved_records: Vec<ProvedImplRecord> = pareto_list
+                .iter()
+                .map(ParetoCandidate::to_proved_impl_record)
+                .collect();
+            let mut failover =
+                LmsRevocationFailover::new(spec_hex.clone(), authority_pk.clone(), proved_records)
+                    .map_err(|e| SuperoptMarketError {
+                        kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                        code: E_NO_ADMITTED_IMPL,
+                        message: format!("{e}"),
+                        packets_processed_before_reject: 0,
+                    })?;
+            for rev in &self.applied_revocations {
+                let _ = failover
+                    .apply_verified_payload(rev.clone())
+                    .map_err(|e| SuperoptMarketError {
+                        kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                        code: E_NO_ADMITTED_IMPL,
+                        message: format!("{e}"),
+                        packets_processed_before_reject: 0,
+                    })?;
+            }
+            if failover.active().is_none() {
+                return Err(SuperoptMarketError {
+                    kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                    code: E_NO_ADMITTED_IMPL,
+                    message: format!(
+                        "all candidates for spec_id `{spec_hex}` on profile `{}` are revoked",
+                        profile.as_str()
+                    ),
+                    packets_processed_before_reject: 0,
+                });
+            }
+        }
+
+        let matched = compatible
+            .iter()
+            .find(|rec| hex::encode(rec.cert.artifact_blake3()) == selected_pareto.artifact_blake3)
+            .ok_or_else(|| SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::NoAdmittedImpl,
+                code: E_NO_ADMITTED_IMPL,
+                message: "selected Pareto candidate missing from compatible set".to_string(),
+                packets_processed_before_reject: 0,
+            })?;
+
+        Ok(ResolvedMarketCandidate {
+            profile,
+            cert: matched.cert.clone(),
+            isa_profile: matched.isa_profile,
+            failed_over: revoked_skipped > 0,
+            revoked_candidates_skipped: revoked_skipped,
+        })
+    }
+
+    /// Resolve the Pareto-optimal non-revoked code-bound candidate for `(spec_id, profile)` and
+    /// stream its verified `.npkg` v3 payload over 4 KiB Bao-verified streaming.
+    pub fn serve_pareto_winner_for_hardware_profile(
+        &self,
+        spec_id: FrozenSpecId,
+        profile: HardwareProfile,
+    ) -> Result<(ResolvedMarketCandidate, BaoEncodedStream), SuperoptMarketError> {
+        let resolved = self.resolve_pareto_for_hardware_profile(spec_id, profile)?;
+        let cached = self
+            .verified_blobs
+            .get(resolved.cert.artifact_blake3())
+            .ok_or_else(|| SuperoptMarketError {
+                kind: SuperoptMarketErrorKind::ArtifactNotCached,
+                code: E_SUPEROPT_ARTIFACT_NOT_CACHED,
+                message: "resolved Pareto candidate artifact is not cached".to_string(),
+                packets_processed_before_reject: 0,
+            })?;
+        let stream = encode_bao_stream(&cached.npkg_v3_bytes)
+            .map_err(|err| SuperoptMarketError::from_bao(err, 0))?;
+        if stream.root_hash != cached.bao_root {
+            return Err(SuperoptMarketError::from_bao(
+                BaoStreamError::new(
+                    crate::bao_stream_verify::BaoStreamErrorKind::RootMismatch,
+                    "cached artifact Bao root diverged from verified submission root",
+                ),
+                0,
+            ));
+        }
+        Ok((resolved, stream))
     }
 }
 

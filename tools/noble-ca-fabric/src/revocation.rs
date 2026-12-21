@@ -11,24 +11,32 @@
 //! - Fails closed with `E_NO_ADMITTED_IMPL` when ALL implementations for a `spec_id` are revoked.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "full-demo")]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(feature = "full-demo")]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(feature = "full-demo")]
 use iroh::endpoint::presets;
+#[cfg(feature = "full-demo")]
 use iroh::{Endpoint, EndpointAddr};
-use noble_iroh_store::core::IsaTarget;
+#[cfg(feature = "full-demo")]
 use noble_sqlite::{
     SqliteLmsSigner, SYM_SQL_BTREE_BSEARCH_X86, SYM_SQL_FILTER_SUM_AVX512,
     SQL_VDBE_ROOT_PEAK_STACK_BYTES,
 };
+#[cfg(feature = "full-demo")]
+use noble_store_core::core::IsaTarget;
 use noble_verify_core::pqc_lms::{
     ct_root_eq, verify_lms_signature, LmsPublicKey, LmsSignature,
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "full-demo")]
+use crate::{CaFabricBootstrap, E_CA_FABRIC_QUIC};
 use crate::{
-    CaFabricBootstrap, CaFabricError, E_CA_FABRIC_INVALID_INPUT, E_CA_FABRIC_QUIC,
-    E_NO_ADMITTED_IMPL, E_REVOCATION_SIG_INVALID,
+    CaFabricError, E_CA_FABRIC_INVALID_INPUT, E_NO_ADMITTED_IMPL, E_REVOCATION_SIG_INVALID,
 };
 
 /// ALPN for authenticated LMS policy revocation broadcasts over Iroh QUIC.
@@ -46,6 +54,8 @@ pub const MAX_REVOCATION_WIRE_BYTES: usize = 64 * 1024;
 pub struct PolicyRevocationPayload {
     pub revocation_id: String,
     pub reason: String,
+    #[serde(default)]
+    pub revoked_artifact_blake3s: Vec<String>,
     pub revoked_isas: Vec<String>,
     pub revoked_target_sem_ids: Vec<String>,
     pub revoked_checker_ids: Vec<String>,
@@ -59,6 +69,7 @@ impl PolicyRevocationPayload {
         let Self {
             revocation_id,
             reason,
+            revoked_artifact_blake3s,
             revoked_isas,
             revoked_target_sem_ids,
             revoked_checker_ids,
@@ -69,6 +80,7 @@ impl PolicyRevocationPayload {
         struct Body<'a> {
             revocation_id: &'a str,
             reason: &'a str,
+            revoked_artifact_blake3s: &'a [String],
             revoked_isas: &'a [String],
             revoked_target_sem_ids: &'a [String],
             revoked_checker_ids: &'a [String],
@@ -77,6 +89,7 @@ impl PolicyRevocationPayload {
         let body_bytes = serde_json::to_vec(&Body {
             revocation_id,
             reason,
+            revoked_artifact_blake3s,
             revoked_isas,
             revoked_target_sem_ids,
             revoked_checker_ids,
@@ -106,7 +119,22 @@ pub struct SignedPolicyRevocation {
 }
 
 impl SignedPolicyRevocation {
+    /// Construct a [`SignedPolicyRevocation`] envelope from an already-signed SP 800-208 LMS
+    /// public key and signature over `payload.canonical_signing_message()`.
+    pub fn from_lms_parts(
+        payload: PolicyRevocationPayload,
+        pubkey: &LmsPublicKey,
+        signature: &LmsSignature,
+    ) -> Self {
+        Self {
+            payload,
+            lms_pubkey_hex: hex::encode(pubkey.to_bytes()),
+            lms_signature_hex: hex::encode(signature.to_bytes()),
+        }
+    }
+
     /// Sign `payload` using NIST SP 800-208 `LMS_SHAKE_M32_H5` at OTS leaf `q`.
+    #[cfg(feature = "full-demo")]
     pub fn sign(
         payload: PolicyRevocationPayload,
         signer: &SqliteLmsSigner,
@@ -118,11 +146,7 @@ impl SignedPolicyRevocation {
         let sig = signer
             .sign(leaf_q, randomizer_c, &msg)
             .map_err(|e| CaFabricError::new(E_REVOCATION_SIG_INVALID, format!("LMS sign: {e}")))?;
-        Ok(Self {
-            payload,
-            lms_pubkey_hex: hex::encode(pk.to_bytes()),
-            lms_signature_hex: hex::encode(sig.to_bytes()),
-        })
+        Ok(Self::from_lms_parts(payload, &pk, &sig))
     }
 
     /// Fail-closed verification against `pinned_authority_pk` via Verus-backed `verify_lms_signature`.
@@ -183,14 +207,17 @@ impl ProvedImplRecord {
         let Self {
             label: _,
             spec_id: _,
-            artifact_blake3: _,
+            artifact_blake3,
             isa_required,
             target_sem_id,
             checker_id,
             latency_ns: _,
             stack_bound_bytes: _,
         } = self;
-        rev.revoked_isas.iter().any(|x| x == isa_required)
+        rev.revoked_artifact_blake3s
+            .iter()
+            .any(|x| x == artifact_blake3)
+            || rev.revoked_isas.iter().any(|x| x == isa_required)
             || rev.revoked_target_sem_ids.iter().any(|x| x == target_sem_id)
             || rev.revoked_checker_ids.iter().any(|x| x == checker_id)
     }
@@ -206,6 +233,9 @@ pub struct RevocationFailoverTable {
     served_calls: AtomicU64,
     dropped_calls: AtomicU64,
 }
+
+/// Canonical alias used by live consumers (`noble-execd`, `noble-iroh-store`).
+pub type LmsRevocationFailover = RevocationFailoverTable;
 
 impl RevocationFailoverTable {
     pub fn new(
@@ -228,6 +258,35 @@ impl RevocationFailoverTable {
 
     pub fn active(&self) -> Option<&ProvedImplRecord> {
         self.active_impl.as_ref()
+    }
+
+    pub fn active_revocations(&self) -> &[PolicyRevocationPayload] {
+        &self.active_revocations
+    }
+
+    pub fn is_record_revoked(&self, rec: &ProvedImplRecord) -> bool {
+        self.active_revocations.iter().any(|r| rec.is_revoked_by(r))
+    }
+
+    /// Re-evaluate the best non-revoked candidate after applying a pre-verified
+    /// [`PolicyRevocationPayload`] (for shared revocation registries).
+    pub fn apply_verified_payload(
+        &mut self,
+        payload: PolicyRevocationPayload,
+    ) -> Result<(ProvedImplRecord, u64), CaFabricError> {
+        let t0 = Instant::now();
+        self.active_revocations.push(payload);
+        match self.select_best_non_revoked() {
+            Ok(next) => {
+                self.active_impl = Some(next.clone());
+                let failover_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                Ok((next, failover_us))
+            }
+            Err(e) => {
+                self.active_impl = None;
+                Err(e)
+            }
+        }
     }
 
     pub fn serve_call(&self) -> Result<u64, CaFabricError> {
@@ -319,6 +378,7 @@ pub struct RevocationQuicReply {
 }
 
 /// Send one `SignedPolicyRevocation` over a real Iroh QUIC bidirectional stream and await reply.
+#[cfg(feature = "full-demo")]
 pub async fn broadcast_revocation_over_quic(
     sender: &Endpoint,
     target_addr: EndpointAddr,
@@ -372,6 +432,7 @@ pub async fn broadcast_revocation_over_quic(
         .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("decode reply JSON: {e}")))
 }
 
+#[cfg(feature = "full-demo")]
 async fn handle_one_revocation_connection(
     incoming: iroh::endpoint::Incoming,
     table: Arc<Mutex<RevocationFailoverTable>>,
@@ -460,6 +521,7 @@ pub struct RevocationDemoReport {
 /// Execute Superpower 5 live over a real 2-node Iroh QUIC channel with SP 800-208 LMS-signed
 /// revocations, forged/tampered negative controls, `< 1 ms` `avx512 -> scalar` auto-failover,
 /// and all-revoked `E_NO_ADMITTED_IMPL` fail-closed verification.
+#[cfg(feature = "full-demo")]
 pub async fn run_revocation_failover_demo(
     boot: &CaFabricBootstrap,
 ) -> Result<RevocationDemoReport, CaFabricError> {
@@ -572,6 +634,7 @@ pub async fn run_revocation_failover_demo(
     let avx512_erratum_payload = PolicyRevocationPayload {
         revocation_id: "REV-CPU-ERRATUM-AVX512-001".to_string(),
         reason: "CPU erratum banning AVX-512 execution".to_string(),
+        revoked_artifact_blake3s: Vec::new(),
         revoked_isas: vec![IsaTarget::X86_64Avx512.as_str().to_string()],
         revoked_target_sem_ids: Vec::new(),
         revoked_checker_ids: Vec::new(),
@@ -653,6 +716,7 @@ pub async fn run_revocation_failover_demo(
     let quarantine_all_payload = PolicyRevocationPayload {
         revocation_id: "REV-CHECKER-QUARANTINE-002".to_string(),
         reason: "Quarantine compromised checker_id across all ISAs".to_string(),
+        revoked_artifact_blake3s: Vec::new(),
         revoked_isas: Vec::new(),
         revoked_target_sem_ids: Vec::new(),
         revoked_checker_ids: vec![checker_id],

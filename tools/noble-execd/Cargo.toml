@@ -17,6 +17,7 @@ unsafe_code = "forbid"
 [features]
 default = ["posix-host"]
 posix-host = [
+    "dep:noble-ca-fabric",
     "dep:noble-witness-check",
     "dep:noble-pcc",
     "blake3/std",
@@ -48,7 +49,13 @@ name = "agent_eval_flagship_e2e"
 path = "tests/agent_eval_flagship_e2e.rs"
 required-features = ["posix-host"]
 
+[[test]]
+name = "ca_fabric_eval_e2e"
+path = "tests/ca_fabric_eval_e2e.rs"
+required-features = ["posix-host"]
+
 [dependencies]
+noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false, optional = true }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }

@@ -1691,7 +1691,6 @@ dependencies = [
  "blake3",
  "hex",
  "iroh",
- "noble-iroh-store",
  "noble-pack",
  "noble-sqlite",
  "noble-sqlite-kernels",
@@ -1699,22 +1698,6 @@ dependencies = [
  "noble-store-core",
  "noble-verify-core",
  "noble-witness-check",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "noble-iroh-store"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "hex",
- "iroh",
- "noble-pcc-core",
- "noble-sqlite",
- "noble-store-core",
- "noble-verify-core",
  "serde",
  "serde_json",
  "tokio",
@@ -1749,6 +1732,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
+ "noble-verify-core",
  "serde",
  "serde_json",
 ]
