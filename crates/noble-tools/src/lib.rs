@@ -20,6 +20,7 @@ pub mod option_b_sketch;
 pub mod release_bundle;
 pub mod self_dogfood_gate;
 pub mod stdlib_ffi_pack;
+pub mod two_level_guard;
 pub mod valence_bridge;
 pub mod view;
 pub mod wasm_uleb_check;

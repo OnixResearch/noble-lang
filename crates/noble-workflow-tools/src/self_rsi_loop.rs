@@ -62,6 +62,8 @@ pub const SELF_RSI_TRUST_ROLE: &str = "untrusted_self_rsi_orchestrator";
 pub const FASTVC_TRUST_ROLE: &str = "fastvc_static_precheck_only";
 /// Honest trust-role label for proof-distillation hints (advisory search guidance only).
 pub const DISTILL_HINTS_TRUST_ROLE: &str = "untrusted_proof_distillation_hints";
+/// Honest trust-role label for Two-Level Equality Discipline spec-purity audits.
+pub const TWO_LEVEL_AUDIT_TRUST_ROLE: &str = "two_level_spec_purity_guard";
 
 /// Schema tag for Stage 0 frozen self-dogfooding spec pins.
 pub const SELF_RSI_FROZEN_SPECS_SCHEMA: &str = "noble-self-rsi-frozen-specs/v1";
@@ -99,6 +101,8 @@ pub const MAX_DISTILLED_MODULES: usize = 256;
 
 /// Fail-closed denial code: candidate mutated frozen `spec_id`.
 pub const E_SPEC_WRITE_FORBIDDEN: &str = "E_SPEC_WRITE_FORBIDDEN";
+/// Fail-closed denial code: Level-0 machine/register/ABI/address/ISA/container token leaked into Level-1 spec contract.
+pub const E_TWO_LEVEL_SPEC_LEAK: &str = "E_TWO_LEVEL_SPEC_LEAK";
 /// Fail-closed denial code: candidate failed `.nssa` parsing or definite assignment.
 pub const E_FASTVC_PARSE_FAILED: &str = "E_FASTVC_PARSE_FAILED";
 /// Fail-closed denial code: candidate contains static out-of-bounds buffer access.
@@ -439,6 +443,8 @@ pub struct FrozenSelfSpecReport {
     pub execution_admitted: bool,
     pub target_count: usize,
     pub all_frozen: bool,
+    pub two_level_purity_verified: bool,
+    pub two_level_leaks_found: usize,
     pub catalog_spec_digest_blake3: String,
     pub specs: Vec<FrozenSelfSpec>,
 }
@@ -452,8 +458,211 @@ pub struct SpecGuardCheckResult {
     pub candidate_canonical_fn_blake3: String,
     pub spec_preserved: bool,
     pub anti_tautology_ok: bool,
+    pub two_level_purity_ok: bool,
     pub denial_code: Option<&'static str>,
     pub detail: String,
+}
+
+const TL_REGISTER_TOKENS: &[&str] = &[
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "rflags", "eflags", "r8", "r9",
+    "r10", "r11", "r12", "r13", "r14", "r15", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp",
+    "esp", "eip", "cr0", "cr2", "cr3", "cr4", "pkru", "efer", "sp_el0", "x29", "x30", "spsr_el1",
+];
+
+const TL_MNEMONIC_TOKENS: &[&str] = &[
+    "vmovdqu", "vmovdqa", "vmovdqu64", "vmovdqu8", "vpxor", "vpxorq", "vpaddq", "vpaddd",
+    "vpshufb", "vpermq", "vzeroupper", "movq", "movabs", "movzx", "movsx", "leaq", "pushq", "popq",
+    "retq", "callq", "jmpq", "cmovz", "cmovnz", "cmove", "cmovne", "syscall", "sysret", "sysretq",
+    "wrpkru", "rdpkru", "rdtsc", "rdtscp", "cpuid", "lfence", "mfence", "sfence", "clflush",
+    "int3", "ud2", "hlt", "iretq", "invlpg", "lgdt", "lidt", "wrmsr", "rdmsr", "stp", "ldp",
+    "eret", "svc", "dsb", "isb", "dmb",
+];
+
+const TL_CALLING_CONV_TOKENS: &[&str] = &[
+    "sysv_amd64",
+    "sysv64",
+    "sysv_amd64_storeworld_4arg",
+    "aapcs64",
+    "win64",
+    "ms_abi",
+    "cdecl",
+    "fastcall",
+    "stdcall",
+    "calling_conv",
+    "calling_convention",
+    "max_stack_bytes",
+    "allowed_clobbers",
+    "callee_saved",
+    "caller_saved",
+    "red_zone",
+    "frame_pointer",
+    "stack_frame_bytes",
+];
+
+const TL_RAW_ADDR_TOKENS: &[&str] = &[
+    "vaddr",
+    "paddr",
+    "p_vaddr",
+    "p_paddr",
+    "p_memsz",
+    "p_filesz",
+    "load_vaddr",
+    "entry_vaddr",
+    "text_vaddr",
+    "base_vaddr",
+    "phys_addr",
+    "mmio_phys_addr",
+    "uintptr_t",
+    "raw_ptr",
+    "virt_addr",
+];
+
+const TL_ISA_FEATURE_TOKENS: &[&str] = &[
+    "x86_64", "amd64", "aarch64", "arm64", "riscv64", "wasm32", "wasm64", "avx2", "avx512",
+    "avx512f", "avx512vl", "avx512bw", "avx512dq", "avx512cd", "avx512vbmi", "sse2", "sse3",
+    "ssse3", "sse4_1", "sse4_2", "bmi1", "bmi2", "adx", "sha_ni", "aesni", "pku", "ospke", "neon",
+    "sve", "sve2", "rvv",
+];
+
+const TL_CONTAINER_TOKENS: &[&str] = &[
+    "npkg",
+    "nfat",
+    "nsto",
+    "unpkg",
+    "nld1",
+    "elf64",
+    "elf32",
+    "pt_load",
+    "pt_dynamic",
+    "pt_interp",
+    "pt_gnu_stack",
+    "et_exec",
+    "et_dyn",
+    "sh_size",
+    "ehdr",
+    "phdr",
+    "macho",
+    "pe32",
+    "0x7f454c46",
+    "7f454c46",
+];
+
+fn is_tl_simd_reg(low: &str) -> bool {
+    let rest = if let Some(r) = low.strip_prefix("xmm") {
+        r
+    } else if let Some(r) = low.strip_prefix("ymm") {
+        r
+    } else if let Some(r) = low.strip_prefix("zmm") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.len() > 2 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    rest.parse::<u8>().is_ok_and(|n| n < 32)
+}
+
+fn is_tl_page_vaddr_hex(low: &str) -> bool {
+    let Some(hex_raw) = low.strip_prefix("0x") else {
+        return false;
+    };
+    let clean: String = hex_raw.chars().filter(|&c| c != '_').collect();
+    if clean.len() < 6 || clean.len() > 16 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(val) = u64::from_str_radix(&clean, 16) else {
+        return false;
+    };
+    if (val & 0xfff) != 0 {
+        return false;
+    }
+    (0x0001_0000u64..=0x0000_7fff_ffff_f000u64).contains(&val) || val >= 0xffff_8000_0000_0000u64
+}
+
+fn classify_nssa_level0_leak(tok: &str) -> Option<&'static str> {
+    let low = tok.to_ascii_lowercase();
+    if TL_REGISTER_TOKENS.contains(&low.as_str()) || is_tl_simd_reg(&low) {
+        return Some("register_name");
+    }
+    if TL_MNEMONIC_TOKENS.contains(&low.as_str()) {
+        return Some("target_mnemonic");
+    }
+    if TL_CALLING_CONV_TOKENS.contains(&low.as_str()) {
+        return Some("calling_convention");
+    }
+    if TL_RAW_ADDR_TOKENS.contains(&low.as_str()) || is_tl_page_vaddr_hex(&low) {
+        return Some("raw_address_or_vaddr");
+    }
+    if TL_ISA_FEATURE_TOKENS.contains(&low.as_str()) {
+        return Some("target_isa_feature");
+    }
+    if TL_CONTAINER_TOKENS.contains(&low.as_str()) {
+        return Some("binary_container_header");
+    }
+    None
+}
+
+fn first_level0_leak_in_line(line: &str) -> Option<(&'static str, String)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            i = i.saturating_add(1);
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i = i.saturating_add(1);
+            }
+            let tok = &line[start..i];
+            if let Some(cls) = classify_nssa_level0_leak(tok) {
+                return Some((cls, tok.to_string()));
+            }
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Audit the frozen Level-1 specification contract lines of a `.nssa` source (`@pre`,
+/// `// @spec`, `// @contract`, and `fn` signature) for Level-0 machine/ABI token leaks.
+///
+/// Fails closed with [`E_TWO_LEVEL_SPEC_LEAK`] on the first leaked token.
+pub fn audit_nssa_spec_contract_two_level_purity(
+    target_id: &str,
+    src: &str,
+) -> Result<usize, SelfRsiError> {
+    let mut audited_lines = 0usize;
+    for (line_idx, raw_line) in src.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        let is_contract_directive = trimmed.starts_with("@pre")
+            || trimmed.starts_with("@spec")
+            || trimmed.starts_with("@contract")
+            || trimmed.starts_with("// @spec")
+            || trimmed.starts_with("//@spec")
+            || trimmed.starts_with("// @contract")
+            || trimmed.starts_with("//@contract");
+        let is_fn_sig = trimmed.starts_with("fn ");
+        if !is_contract_directive && !is_fn_sig {
+            continue;
+        }
+        let scan_slice = if is_fn_sig {
+            trimmed.split('{').next().unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        audited_lines = audited_lines.saturating_add(1);
+        if let Some((leak_class, tok)) = first_level0_leak_in_line(scan_slice) {
+            return Err(SelfRsiError::new(
+                E_TWO_LEVEL_SPEC_LEAK,
+                format!(
+                    "Stage 0 spec-audit rejected `{target_id}` at line {}: Level-0 token `{tok}` ({leak_class}) leaked into frozen Level-1 spec contract",
+                    line_idx.saturating_add(1)
+                ),
+            ));
+        }
+    }
+    Ok(audited_lines)
 }
 
 fn count_memory_ops(stmt: &StoreWorldStmt) -> usize {
@@ -574,6 +783,7 @@ pub fn compute_frozen_spec_pin(
     target: &SelfDogfoodTarget,
     src: &str,
 ) -> Result<FrozenSelfSpec, SelfRsiError> {
+    let _audited_lines = audit_nssa_spec_contract_two_level_purity(target.id, src)?;
     let registry = CalleeRegistry::with_builtin_proved_kernels();
     let prog = parse_store_world_ssa(src, &registry).map_err(|e| {
         SelfRsiError::new(
@@ -621,13 +831,16 @@ pub fn compute_frozen_spec_pin(
     })
 }
 
-/// Enforce frozen `spec_id` immutability (`E_SPEC_WRITE_FORBIDDEN`) and anti-Goodharting
-/// stub detection on a candidate `.nssa` source.
+/// Enforce frozen `spec_id` immutability (`E_SPEC_WRITE_FORBIDDEN`), Two-Level Level-1 spec
+/// purity (`E_TWO_LEVEL_SPEC_LEAK`), and anti-Goodharting stub detection on a candidate `.nssa`
+/// source.
 pub fn enforce_frozen_spec_guard(
     frozen: &FrozenSelfSpec,
     candidate_src: &str,
     declared_spec_id_override: Option<&str>,
 ) -> Result<SpecGuardCheckResult, SelfRsiError> {
+    let _audited_lines =
+        audit_nssa_spec_contract_two_level_purity(&frozen.target_id, candidate_src)?;
     let registry = CalleeRegistry::with_builtin_proved_kernels();
     let prog = parse_store_world_ssa(candidate_src, &registry).map_err(|e| {
         SelfRsiError::new(
@@ -699,8 +912,9 @@ pub fn enforce_frozen_spec_guard(
         candidate_canonical_fn_blake3: merkle.merkle_blake3.as_str().to_string(),
         spec_preserved: true,
         anti_tautology_ok: true,
+        two_level_purity_ok: true,
         denial_code: None,
-        detail: "frozen spec_id preserved and anti-Goodharting check passed".to_string(),
+        detail: "frozen spec_id preserved, two-level spec purity verified, and anti-Goodharting check passed".to_string(),
     })
 }
 
@@ -764,6 +978,11 @@ pub fn run_stage0_freeze_specs(
     }
 
     let all_frozen = !specs.is_empty() && specs.iter().all(|s| s.frozen);
+    let two_level_purity_verified = all_frozen;
+    let two_level_leaks_found = 0usize;
+    digest.update(&[u8::from(two_level_purity_verified)]);
+    digest.update(&(u64::try_from(two_level_leaks_found).unwrap_or(u64::MAX)).to_le_bytes());
+
     Ok(FrozenSelfSpecReport {
         schema: SELF_RSI_FROZEN_SPECS_SCHEMA,
         trust_role: SELF_RSI_TRUST_ROLE,
@@ -771,6 +990,8 @@ pub fn run_stage0_freeze_specs(
         execution_admitted: false,
         target_count: specs.len(),
         all_frozen,
+        two_level_purity_verified,
+        two_level_leaks_found,
         catalog_spec_digest_blake3: digest.finalize().to_hex().to_string(),
         specs,
     })
@@ -2963,6 +3184,75 @@ pub struct SelfRsiCampaignConfig {
     pub noble_lower_bin: Option<PathBuf>,
 }
 
+/// Homotopic multi-route Pareto deduplication summary across Stage 2 lowering routes
+/// sharing the same Level-1 `spec_id` / `ssa_blake3` (`¬StrictByteEq ∧ SpecObsEq`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HomotopicParetoDedupSummary {
+    pub targets_evaluated: usize,
+    pub homotopic_routes_evaluated: usize,
+    pub distinct_level0_byte_variants: usize,
+    pub duplicate_byte_routes_deduped: usize,
+    pub strictly_separated_targets: usize,
+}
+
+/// Two-Level Equality Discipline audit summary embedded in [`SelfRsiCampaignReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TwoLevelCampaignAudit {
+    pub trust_role: &'static str,
+    pub execution_admitted: bool,
+    pub two_level_purity_verified: bool,
+    pub targets_spec_audited: usize,
+    pub level1_leaks_found: usize,
+    pub homotopic_routes_evaluated: usize,
+    pub homotopic_pareto_dedup: HomotopicParetoDedupSummary,
+}
+
+/// Compute homotopic multi-route Pareto deduplication metrics from a Stage 2 report.
+#[must_use]
+pub fn summarize_homotopic_pareto_dedup(
+    stage2: &SelfRsiParetoReport,
+) -> HomotopicParetoDedupSummary {
+    let mut homotopic_routes_evaluated = 0usize;
+    let mut distinct_level0_byte_variants = 0usize;
+    let mut duplicate_byte_routes_deduped = 0usize;
+    let mut strictly_separated_targets = 0usize;
+
+    for target in &stage2.targets {
+        let mut ok_count = 0usize;
+        let mut unique_variants = BTreeSet::new();
+        for route in &target.routes {
+            if !route.ok {
+                continue;
+            }
+            ok_count = ok_count.saturating_add(1);
+            let variant_key = match &route.text_blake3 {
+                Some(b3) if !b3.is_empty() => b3.clone(),
+                _ => format!(
+                    "bytes:{}:stack:{}:frame:{}",
+                    route.text_bytes, route.static_stack_bound_bytes, route.frame_bytes
+                ),
+            };
+            unique_variants.insert(variant_key);
+        }
+        let uniq = unique_variants.len();
+        homotopic_routes_evaluated = homotopic_routes_evaluated.saturating_add(ok_count);
+        distinct_level0_byte_variants = distinct_level0_byte_variants.saturating_add(uniq);
+        duplicate_byte_routes_deduped =
+            duplicate_byte_routes_deduped.saturating_add(ok_count.saturating_sub(uniq));
+        if uniq >= 2 {
+            strictly_separated_targets = strictly_separated_targets.saturating_add(1);
+        }
+    }
+
+    HomotopicParetoDedupSummary {
+        targets_evaluated: stage2.targets.len(),
+        homotopic_routes_evaluated,
+        distinct_level0_byte_variants,
+        duplicate_byte_routes_deduped,
+        strictly_separated_targets,
+    }
+}
+
 /// Complete closed-loop self-RSI campaign receipt (`Serialize`-only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SelfRsiCampaignReceipt {
@@ -2973,6 +3263,9 @@ pub struct SelfRsiCampaignReceipt {
     pub git_commit: String,
     pub round: u32,
     pub all_stages_passed: bool,
+    pub two_level_purity_verified: bool,
+    pub homotopic_routes_evaluated: usize,
+    pub two_level_audit: TwoLevelCampaignAudit,
     pub hints_count_before_round: usize,
     pub hints_count_after_round: usize,
     pub stage0_frozen_specs: FrozenSelfSpecReport,
@@ -3164,7 +3457,22 @@ pub fn run_self_rsi_campaign(
         invariant_hints: distilled.invariant_hints.len(),
     };
 
+    let homotopic_pareto_dedup = summarize_homotopic_pareto_dedup(&stage2);
+    let homotopic_routes_evaluated = homotopic_pareto_dedup.homotopic_routes_evaluated;
+    let two_level_purity_verified =
+        stage0.two_level_purity_verified && stage0.two_level_leaks_found == 0;
+    let two_level_audit = TwoLevelCampaignAudit {
+        trust_role: TWO_LEVEL_AUDIT_TRUST_ROLE,
+        execution_admitted: false,
+        two_level_purity_verified,
+        targets_spec_audited: stage0.target_count,
+        level1_leaks_found: stage0.two_level_leaks_found,
+        homotopic_routes_evaluated,
+        homotopic_pareto_dedup,
+    };
+
     let all_stages_passed = stage0.all_frozen
+        && two_level_purity_verified
         && stage1.rejected_count == 0
         && stage1.all_within_50ms_budget
         && stage2.promoted_count > 0
@@ -3178,6 +3486,9 @@ pub fn run_self_rsi_campaign(
         git_commit: current_git_commit(&cfg.repo_root),
         round: cfg.round,
         all_stages_passed,
+        two_level_purity_verified,
+        homotopic_routes_evaluated,
+        two_level_audit,
         hints_count_before_round: hints_before,
         hints_count_after_round: distilled.total_hints,
         stage0_frozen_specs: stage0,

@@ -67,7 +67,9 @@ use noble_tools::self_dogfood_gate::{
     run_self_dogfood_gate, run_spec_breaker_preflight, AlphaHashStageSummary,
     GatekeeperStageSummary, HygieneStageSummary, SelfDogfoodGateReport,
     SpecBreakerPreflightPolicy, SpecBreakerPreflightReport, SpecBreakerStageSummary,
+    TwoLevelStageSummary,
 };
+use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
 use noble_tools::stdlib_ffi_pack::{
     export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
     FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
@@ -198,8 +200,12 @@ fn print_usage() {
                (noble.build-verified.v1; never fabricates independent_kernel_verified=true or admits execution).\n\
            dogfood-gate [--repo-root <DIR>] [--json]\n\
                Execute Noble's own self-hosted .nssa dogfood & gatekeeper kernels (noble_hygiene_scan,\n\
-               noble_alpha_hash_prep, agent_eval_admit) plus committed Spec-Breaker dossier preflight\n\
-               (noble.dogfood-gate.v1; execution_admitted=false).\n\
+               noble_alpha_hash_prep, agent_eval_admit), committed Spec-Breaker dossier preflight,\n\
+               and Two-Level Equality Discipline guard (noble.dogfood-gate.v1; execution_admitted=false).\n\
+           two-level-guard [--repo-root <DIR>] [--json]\n\
+               Enforce Two-Level Equality Discipline across all committed Dual-Spec Dossiers (Level-1\n\
+               purity + Level-0 strict ABI binding), cross-route ¬StrictByteEq ∧ SpecObsEq kernel\n\
+               separation, and adversarial negative controls (noble.two-level-guard.v1; execution_admitted=false).\n\
            spec-breaker-gate <DOSSIER.json> [--repo-root <DIR>] [--strict-redteam] [--max-score <N>] [--json]\n\
                Mandatory Spec-Breaker anti-Goodharting pre-flight gate for Dual-Spec Dossiers\n\
                (enforces frozen status, canonical integrity, 100% mutation kill rate / E_SPEC_MUTANT_SURVIVED,\n\
@@ -389,6 +395,7 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         "guard-nssa" => cmd_guard_nssa(rest),
         "build-verified" => cmd_build_verified(rest, explicit_bin_dir.as_deref()),
         "dogfood-gate" => cmd_dogfood_gate(rest),
+        "two-level-guard" => cmd_two_level_guard(rest),
         "spec-breaker-gate" => cmd_spec_breaker_gate(rest),
         "valence-export" => {
             cmd_valence_export(rest)?;
@@ -7476,6 +7483,7 @@ fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
                 alpha_hash_prep,
                 agent_eval_admit,
                 spec_breaker_dossiers,
+                two_level,
                 total_elapsed_ms,
             } = report;
             let HygieneStageSummary {
@@ -7524,6 +7532,18 @@ fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
                 failures: s_fail,
                 elapsed_ms: s_ms,
             } = spec_breaker_dossiers;
+            let TwoLevelStageSummary {
+                ok: tl_ok,
+                dossiers_audited: tl_dossiers,
+                level1_leaks_found: tl_leaks,
+                abi_bindings_verified: tl_abi,
+                cross_route_separation_verified: tl_sep,
+                kernels_separated: tl_kernels,
+                adversarial_controls_rejected: tl_controls,
+                report_blake3: _,
+                failures: tl_fail,
+                elapsed_ms: tl_ms,
+            } = two_level;
 
             let status = if all_ok { "PASS" } else { "FAIL" };
             println!(
@@ -7545,12 +7565,114 @@ fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
                 "  [{}] spec_breaker_dossiers     : verified={committed_dossiers_verified}, hardened_v2={hardened_v2_dossiers_passed}, selftest={adversarial_selftest_cases_passed}, kill100={all_mutation_kill_rate_100} ({s_ms:.1} ms)",
                 if s_ok { "PASS" } else { "FAIL" }
             );
+            println!(
+                "  [{}] two_level_guard           : dossiers={tl_dossiers}, leaks={tl_leaks}, abi={tl_abi}, sep={tl_sep} ({tl_kernels} kernels), controls={tl_controls} ({tl_ms:.1} ms)",
+                if tl_ok { "PASS" } else { "FAIL" }
+            );
             for err in h_fail
                 .into_iter()
                 .chain(a_fail)
                 .chain(g_fail)
                 .chain(s_fail)
+                .chain(tl_fail)
             {
+                println!("  FAIL: {err}");
+            }
+        }
+    }
+
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn cmd_two_level_guard(args: &[String]) -> Result<u8, CliError> {
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
+                set_unique_path(
+                    &mut repo_root_arg,
+                    "--repo-root",
+                    val,
+                    "noble two-level-guard",
+                )?;
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: noble two-level-guard [--repo-root <DIR>] [--json]");
+                return Ok(0);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--repo-root=") {
+                    set_unique_path(
+                        &mut repo_root_arg,
+                        "--repo-root",
+                        val,
+                        "noble two-level-guard",
+                    )?;
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble two-level-guard`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let root = resolve_repo_root_for_gate(repo_root_arg.as_deref())?;
+    let report = run_two_level_spec_guard(&root);
+    let ok = report.ok;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            let TwoLevelGuardReport {
+                schema,
+                ok: all_ok,
+                trust_role,
+                execution_admitted,
+                dossiers_audited,
+                level1_leaks_found,
+                abi_bindings_verified,
+                cross_route_separation_verified,
+                kernels_separated,
+                adversarial_controls_rejected,
+                elapsed_ms,
+                report_blake3,
+                dossier_audits: _,
+                kernel_separations: _,
+                adversarial_controls: _,
+                failures,
+            } = report;
+            let status = if all_ok { "PASS" } else { "FAIL" };
+            println!(
+                "NOBLE TWO-LEVEL-GUARD {status} (schema={schema}, trust_role={trust_role}, execution_admitted={execution_admitted}, elapsed={elapsed_ms:.1} ms)"
+            );
+            println!(
+                "  level1_purity        : dossiers={dossiers_audited}, leaks={level1_leaks_found}, abi_bindings={abi_bindings_verified}"
+            );
+            println!(
+                "  cross_route_sep      : verified={cross_route_separation_verified}, kernels_separated={kernels_separated}"
+            );
+            println!(
+                "  adversarial_controls : rejected={adversarial_controls_rejected}"
+            );
+            println!("  report_blake3        : {report_blake3}");
+            for err in failures {
                 println!("  FAIL: {err}");
             }
         }
