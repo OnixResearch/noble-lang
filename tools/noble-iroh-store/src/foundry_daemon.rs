@@ -67,8 +67,11 @@ use serde_json::Value;
 
 use crate::bao_stream_verify::{encode_bao_stream, BaoEncodedStream};
 use crate::superopt_market::{
-    SuperoptCandidateSubmission, SuperoptMarketStore, SuperoptSubmissionReceipt,
+    ResolvedMarketCandidate, SuperoptCandidateSubmission, SuperoptMarketError,
+    SuperoptMarketStore, SuperoptSubmissionReceipt,
 };
+use noble_ca_fabric::late_binder::HardwareProfile;
+use noble_ca_fabric::revocation::{PolicyRevocationPayload, SignedPolicyRevocation};
 
 /// `foundry-run` has no code-bound proofs for the canonical standard kernels: the foundry admits
 /// only theorems about a candidate's exact bytes (audit C1/C2), and none exist for them yet.
@@ -1911,6 +1914,29 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
 
     pub fn store(&self) -> &SuperoptMarketStore {
         &self.store
+    }
+
+    /// Pin an SP 800-208 LMS revocation authority public key on the foundry's market store.
+    pub fn set_revocation_authority(&mut self, authority_pk: LmsPublicKey) {
+        self.store.set_revocation_authority(authority_pk);
+    }
+
+    /// Apply an authenticated SP 800-208 LMS policy revocation to the foundry's market store.
+    pub fn apply_signed_revocation(
+        &mut self,
+        signed: &SignedPolicyRevocation,
+    ) -> Result<PolicyRevocationPayload, SuperoptMarketError> {
+        self.store.apply_signed_revocation(signed)
+    }
+
+    /// Resolve the Pareto-optimal non-revoked code-bound candidate for this foundry's frozen
+    /// `spec_id` and `profile` via `noble-ca-fabric`'s `HardwareLateBinder` + `ParetoResolver`.
+    pub fn resolve_pareto_for_hardware_profile(
+        &self,
+        profile: HardwareProfile,
+    ) -> Result<ResolvedMarketCandidate, SuperoptMarketError> {
+        self.store
+            .resolve_pareto_for_hardware_profile(self.spec.spec_id(), profile)
     }
 
     fn record_audit_entry(

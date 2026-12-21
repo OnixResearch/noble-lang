@@ -16,14 +16,18 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+#[cfg(feature = "full-demo")]
 use noble_ssa::nssa_merkle::hash_nssa_source;
 use noble_verify_core::recipe::{
-    compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff, RecipeLayerIdentity,
-    SemanticCutoffDecision,
+    evaluate_semantic_early_cutoff, RecipeLayerIdentity, SemanticCutoffDecision,
 };
+#[cfg(feature = "full-demo")]
+use noble_verify_core::recipe::compute_alpha_canonical_ssa_blake3;
 use serde::{Deserialize, Serialize};
 
-use crate::{CaFabricBootstrap, CaFabricError, E_CA_FABRIC_INVALID_INPUT};
+#[cfg(feature = "full-demo")]
+use crate::CaFabricBootstrap;
+use crate::{CaFabricError, E_CA_FABRIC_INVALID_INPUT};
 
 /// Alpha-normalized 4-part content-address key for memoized `NLD1` proof deltas and `call_sw` summaries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -90,6 +94,9 @@ pub struct GlobalProofMemoCache {
     cache_misses: u64,
     caller_reproofs: u64,
 }
+
+/// Canonical alias used by live consumers (`noble-execd`, `noble-iroh-store`).
+pub type ProofMemoCache = GlobalProofMemoCache;
 
 impl GlobalProofMemoCache {
     pub fn new(max_entries: usize) -> Self {
@@ -242,9 +249,42 @@ impl GlobalProofMemoCache {
     pub const fn caller_reproofs(&self) -> u64 {
         self.caller_reproofs
     }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Remove a specific memoized entry (e.g., on LMS revocation).
+    pub fn remove_key(&mut self, key: &ProofMemoKey) -> Option<MemoizedProofEntry> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            let ckey = (
+                key.spec_id.clone(),
+                key.contract_id.clone(),
+                key.abi_id.clone(),
+            );
+            self.caller_contract_index.remove(&ckey);
+        }
+        removed
+    }
+
+    /// Purge every memoized entry matching `predicate` (e.g., revoked `spec_id` or `nld1_blake3`).
+    pub fn retain_entries<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&ProofMemoKey, &MemoizedProofEntry) -> bool,
+    {
+        self.entries.retain(|k, v| predicate(k, v));
+        self.caller_contract_index
+            .retain(|_, v| self.entries.contains_key(&v.key));
+    }
 }
 
 /// Compute the alpha-normalized `noble-merkle-ssa/v1` hash for the primary function of an `.nssa` source.
+#[cfg(feature = "full-demo")]
 pub fn alpha_merkle_hash_nssa(nssa_source: &str) -> Result<(String, String), CaFabricError> {
     let report = hash_nssa_source(nssa_source)
         .map_err(|e| CaFabricError::new(E_CA_FABRIC_INVALID_INPUT, format!("hash_nssa_source: {e}")))?;
@@ -282,6 +322,7 @@ pub struct ProofMemoDemoReport {
 
 /// Execute Superpower 2 live using real `noble_ssa::nssa_merkle` alpha-normalized hashing,
 /// real `NLD1` proof deltas from the bootstrapped `.npkg` v3, and `evaluate_semantic_early_cutoff`.
+#[cfg(feature = "full-demo")]
 pub fn run_proof_memo_demo(boot: &CaFabricBootstrap) -> Result<ProofMemoDemoReport, CaFabricError> {
     let nssa_original = "\
 fn score_row(%lhs: i64, %rhs: i64) -> i64 {

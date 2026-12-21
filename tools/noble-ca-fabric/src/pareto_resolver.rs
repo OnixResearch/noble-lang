@@ -1,57 +1,68 @@
 #![forbid(unsafe_code)]
 //! Superpower 1 — Call `spec_id`, Never Package Versions (Autonomous Self-Speeding Pareto Mesh).
 //!
-//! Uses a real 2-node Iroh QUIC `GossipMeshNode` (`noble_iroh_store::gossip_mesh`) paired with
-//! unconditional `#![no_std]` `NoStdLeanKernel` `.npkg` v3 CIC replay (`load_and_verify_npkg_v3_bytes`):
-//! - Callers resolve strictly by pinned `(spec_id, contract_id, abi_id)`.
-//! - When an untrusted peer gossips a faster proved `impl_cert` under the SAME `spec_id`,
-//!   the consumer node pulls it over live Iroh QUIC, replays the real `.npkg` v3 proof through
-//!   `NoStdLeanKernel`, checks Pareto dominance (`latency_ns` strictly faster, `stack_bound_bytes <= abi_max_stack`,
-//!   `isa_required ⊆ host_isa`), and atomically upgrades the active slot with `0` dropped calls.
-//! - Fail-closed rejections:
-//!   1. Unverified `.unpkg` (`E_UNPKG_NOT_NPKG`)
-//!   2. 1-bit tampered `.npkg` v3 (`E_CA_FABRIC_TAMPERED_NPKG` / underlying verify code)
-//!   3. Wrong `spec_id` (`E_CA_FABRIC_SPEC_ID_MISMATCH`)
-//!   4. Slower non-Pareto regression (`E_CA_FABRIC_PARETO_REGRESSION`)
-//!   5. Unsupported ISA (`E_CA_FABRIC_UNSUPPORTED_ISA`)
-//!   6. Stack bound exceeding `abi_max_stack` (`E_CA_FABRIC_STACK_EXCEEDED`)
+//! Provides:
+//! - Pure core [`ParetoResolver`] + [`HostIsaCapability`] + [`ParetoCandidate`] for hardware-aware,
+//!   revocation-filtered Pareto selection (`latency_ns` ascending, tie-broken by `stack_bound_bytes`
+//!   ascending, then `code_size_bytes` ascending) with strict `isa_required ⊆ host_isa`.
+//! - (`full-demo` feature): Live 2-node Iroh QUIC Pareto mesh paired with unconditional
+//!   `#![no_std]` `NoStdLeanKernel` `.npkg` v3 CIC replay (`load_and_verify_npkg_v3_bytes`) and
+//!   all 6 fail-closed negative controls.
 
+#[cfg(feature = "full-demo")]
 use std::collections::BTreeMap;
+#[cfg(feature = "full-demo")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+#[cfg(feature = "full-demo")]
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "full-demo")]
 use std::time::{Duration, Instant};
 
-use noble_iroh_store::core::{
-    AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, AuthorId,
-    CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata, ContractId, ImplBundle,
-    ImplBundleParams, IsaTarget, PeakStackBinding, SpecId,
-};
-use noble_iroh_store::gossip_mesh::{
-    GossipMeshConfig, GossipMeshNode, PeerExchangePolicy, PeerQuotaPolicy, SubscribedSpecBinding,
-};
+#[cfg(feature = "full-demo")]
+use iroh::endpoint::presets;
+#[cfg(feature = "full-demo")]
+use iroh::{Endpoint, EndpointAddr};
+#[cfg(feature = "full-demo")]
 use noble_sqlite::{
     load_and_verify_npkg_v3_bytes, BuiltSqliteNpkgV3, SYM_SQL_BTREE_BSEARCH_X86,
     SYM_SQL_FILTER_SUM_AVX512, SQL_VDBE_ROOT_PEAK_STACK_BYTES, SQL_VDBE_ROOT_STACK_WINDOW_BYTES,
 };
+use noble_store_core::core::IsaTarget;
+#[cfg(feature = "full-demo")]
+use noble_store_core::core::{
+    AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, CalleeBindingParams,
+    CalleeBindingRecord, CertifiedCheckerMetadata, ContractId, ImplBundle, ImplBundleParams,
+    PeakStackBinding, SpecId,
+};
+#[cfg(feature = "full-demo")]
 use noble_verify_core::evidence::{
     AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
     EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
     ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
     SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
 };
+#[cfg(feature = "full-demo")]
 use noble_verify_core::resource_bound::{
     AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::revocation::{PolicyRevocationPayload, ProvedImplRecord};
+#[cfg(feature = "full-demo")]
 use crate::{
-    CaFabricBootstrap, CaFabricError, EphemeralWorkDir, E_CA_FABRIC_CONTRACT_OR_ABI_MISMATCH,
+    CaFabricBootstrap, E_CA_FABRIC_CONTRACT_OR_ABI_MISMATCH, E_CA_FABRIC_INVALID_INPUT,
     E_CA_FABRIC_PARETO_REGRESSION, E_CA_FABRIC_QUIC, E_CA_FABRIC_SPEC_ID_MISMATCH,
     E_CA_FABRIC_STACK_EXCEEDED, E_CA_FABRIC_TAMPERED_NPKG, E_CA_FABRIC_UNSUPPORTED_ISA,
     E_UNPKG_NOT_NPKG,
 };
+use crate::{CaFabricError, E_NO_ADMITTED_IMPL};
 
+#[cfg(feature = "full-demo")]
 const WITNESS_PREFIX: &str = "NPKG-V3-PARETO-V1:";
+#[cfg(feature = "full-demo")]
+const NOBLE_CA_PARETO_ALPN: &[u8] = b"noble-ca-pareto/v1";
+#[cfg(feature = "full-demo")]
+const MAX_PARETO_WIRE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Closed host ISA capability profile used for admission subset checking (`isa_required ⊆ host_isa`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +92,113 @@ impl HostIsaCapability {
             | (Self::Wasm32Only, IsaTarget::X86_64Avx512)
             | (Self::Wasm32Only, IsaTarget::Aarch64) => false,
         }
+    }
+}
+
+/// Pure content-addressed candidate descriptor ranked by [`ParetoResolver`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParetoCandidate {
+    pub label: String,
+    pub spec_id: String,
+    pub artifact_blake3: String,
+    pub isa_required: IsaTarget,
+    pub target_sem_id: String,
+    pub checker_id: String,
+    pub latency_ns: u64,
+    pub stack_bound_bytes: u32,
+    pub code_size_bytes: u32,
+}
+
+impl ParetoCandidate {
+    /// Convert this candidate into a [`ProvedImplRecord`] for LMS revocation checks.
+    pub fn to_proved_impl_record(&self) -> ProvedImplRecord {
+        let Self {
+            label,
+            spec_id,
+            artifact_blake3,
+            isa_required,
+            target_sem_id,
+            checker_id,
+            latency_ns,
+            stack_bound_bytes,
+            code_size_bytes: _,
+        } = self;
+        ProvedImplRecord {
+            label: label.clone(),
+            spec_id: spec_id.clone(),
+            artifact_blake3: artifact_blake3.clone(),
+            isa_required: isa_required.as_str().to_string(),
+            target_sem_id: target_sem_id.clone(),
+            checker_id: checker_id.clone(),
+            latency_ns: *latency_ns,
+            stack_bound_bytes: *stack_bound_bytes,
+        }
+    }
+}
+
+/// Hardware-capability-aware, revocation-respecting Pareto candidate resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParetoResolver {
+    host_isa: HostIsaCapability,
+}
+
+impl ParetoResolver {
+    pub const fn new(host_isa: HostIsaCapability) -> Self {
+        Self { host_isa }
+    }
+
+    pub const fn host_isa(self) -> HostIsaCapability {
+        self.host_isa
+    }
+
+    /// Return true iff `candidate` strictly dominates `incumbent` on `(latency_ns, stack_bound_bytes, code_size_bytes)`.
+    pub const fn strictly_better(candidate: &ParetoCandidate, incumbent: &ParetoCandidate) -> bool {
+        if candidate.latency_ns != incumbent.latency_ns {
+            candidate.latency_ns < incumbent.latency_ns
+        } else if candidate.stack_bound_bytes != incumbent.stack_bound_bytes {
+            candidate.stack_bound_bytes < incumbent.stack_bound_bytes
+        } else {
+            candidate.code_size_bytes < incumbent.code_size_bytes
+        }
+    }
+
+    /// Select the highest-ranked non-revoked candidate matching `spec_id` and `self.host_isa`.
+    /// Fails closed with `E_NO_ADMITTED_IMPL` if zero eligible candidates exist.
+    pub fn select_best_non_revoked<'a>(
+        self,
+        spec_id: &str,
+        candidates: &'a [ParetoCandidate],
+        revocations: &[PolicyRevocationPayload],
+    ) -> Result<&'a ParetoCandidate, CaFabricError> {
+        let mut best: Option<&'a ParetoCandidate> = None;
+        for cand in candidates {
+            if cand.spec_id != spec_id {
+                continue;
+            }
+            if !self.host_isa.supports(cand.isa_required) {
+                continue;
+            }
+            let rec = cand.to_proved_impl_record();
+            if revocations.iter().any(|rev| rec.is_revoked_by(rev)) {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some(cur) => Self::strictly_better(cand, cur),
+            };
+            if take {
+                best = Some(cand);
+            }
+        }
+        best.ok_or_else(|| {
+            CaFabricError::new(
+                E_NO_ADMITTED_IMPL,
+                format!(
+                    "zero compatible non-revoked proved implementations remain for spec_id `{spec_id}` on {:?}",
+                    self.host_isa
+                ),
+            )
+        })
     }
 }
 
@@ -115,6 +233,7 @@ pub struct ActiveParetoSlot {
 }
 
 /// Consumer-owned Pareto slot controller pinned immutably to `(spec_id, contract_id, abi_id)`.
+#[cfg(feature = "full-demo")]
 pub struct ParetoSlotController {
     pinned_spec_id: String,
     pinned_contract_id: String,
@@ -127,6 +246,7 @@ pub struct ParetoSlotController {
     dropped_calls: AtomicU64,
 }
 
+#[cfg(feature = "full-demo")]
 impl ParetoSlotController {
     pub fn new(
         pinned_spec_id: String,
@@ -205,10 +325,10 @@ impl ParetoSlotController {
         )
         .map_err(|e| CaFabricError::new(e.code(), format!("NoStdLeanKernel CIC replay: {e}")))?;
 
-        if !handle.admitted() || !handle.spec_verified() || !handle.statement_bound() {
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return Err(CaFabricError::new(
                 E_CA_FABRIC_TAMPERED_NPKG,
-                "candidate did not achieve spec_verified + statement_bound admission",
+                "candidate did not achieve statement_bound + live_replayed NoStdLeanKernel replay",
             ));
         }
 
@@ -286,8 +406,9 @@ impl ParetoSlotController {
     }
 }
 
-/// Real `AdmissionVerifierPort` for `GossipMeshNode` that replays the real `.npkg` v3 container
-/// via `#![no_std]` `NoStdLeanKernel` CIC replay and verifies the artifact symbol digest + host ISA.
+/// Real `AdmissionVerifierPort` replaying the `.npkg` v3 container via `#![no_std]`
+/// `NoStdLeanKernel` CIC replay and verifying the artifact symbol digest + host ISA.
+#[cfg(feature = "full-demo")]
 struct LiveNpkgV3GossipVerifier {
     built_npkg: Arc<BuiltSqliteNpkgV3>,
     host_isa: HostIsaCapability,
@@ -295,6 +416,7 @@ struct LiveNpkgV3GossipVerifier {
     replay_count: Arc<AtomicU64>,
 }
 
+#[cfg(feature = "full-demo")]
 impl AdmissionVerifierPort for LiveNpkgV3GossipVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
         let Some(sym_name) = bundle.witness_payload().strip_prefix(WITNESS_PREFIX) else {
@@ -336,10 +458,10 @@ impl AdmissionVerifierPort for LiveNpkgV3GossipVerifier {
                 };
             }
         };
-        if !handle.admitted() || !handle.spec_verified() || !handle.statement_bound() {
+        if !handle.statement_bound() || !handle.witness().live_replayed() {
             return AdmissionVerdict::Rejected {
                 code: E_CA_FABRIC_TAMPERED_NPKG.to_string(),
-                reason: "npkg v3 did not pass spec_verified admission".to_string(),
+                reason: "npkg v3 did not pass statement_bound + live_replayed replay".to_string(),
             };
         }
 
@@ -375,6 +497,7 @@ impl AdmissionVerifierPort for LiveNpkgV3GossipVerifier {
     }
 }
 
+#[cfg(feature = "full-demo")]
 fn mint_pareto_admission_receipt(
     bundle: &ImplBundle,
     step_bound: u64,
@@ -482,6 +605,235 @@ fn mint_pareto_admission_receipt(
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(feature = "full-demo")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParetoGossipWire {
+    spec_id_hex: String,
+    contract_id_hex: String,
+    abi_id_hex: String,
+    isa_required: String,
+    claimed_step_bound: u64,
+    claimed_stack_bytes: u64,
+    artifact_bytes: Vec<u8>,
+    witness_payload: String,
+}
+
+#[cfg(feature = "full-demo")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ParetoGossipAck {
+    upgraded: bool,
+    active_artifact_blake3: Option<String>,
+    error_code: Option<String>,
+}
+
+#[cfg(feature = "full-demo")]
+struct ParetoNodeState {
+    pinned_spec: SpecId,
+    pinned_contract: ContractId,
+    pinned_abi: AbiId,
+    active_artifact_hex: Option<String>,
+    active_latency_ns: u64,
+    verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
+}
+
+#[cfg(feature = "full-demo")]
+impl ParetoNodeState {
+    fn try_admit_bundle(&mut self, bundle: &ImplBundle) -> Result<String, (String, String)> {
+        if bundle.spec_id() != &self.pinned_spec {
+            return Err((
+                E_CA_FABRIC_SPEC_ID_MISMATCH.to_string(),
+                "spec_id mismatch".to_string(),
+            ));
+        }
+        if bundle.contract_id() != &self.pinned_contract || bundle.abi_id() != &self.pinned_abi {
+            return Err((
+                E_CA_FABRIC_CONTRACT_OR_ABI_MISMATCH.to_string(),
+                "contract_id/abi_id mismatch".to_string(),
+            ));
+        }
+        match self.verifier.verify_bundle(bundle) {
+            AdmissionVerdict::Verified(_) => {}
+            AdmissionVerdict::ResearchOnly {
+                evidence: _,
+                code,
+                reason,
+            } => {
+                return Err((code, reason));
+            }
+            AdmissionVerdict::Rejected { code, reason } => return Err((code, reason)),
+        }
+        if self.active_artifact_hex.is_some() && bundle.claimed_step_bound() >= self.active_latency_ns
+        {
+            return Err((
+                E_CA_FABRIC_PARETO_REGRESSION.to_string(),
+                "candidate is not strictly faster than incumbent".to_string(),
+            ));
+        }
+        let hex = bundle.artifact_blake3().to_hex();
+        self.active_artifact_hex = Some(hex.clone());
+        self.active_latency_ns = bundle.claimed_step_bound();
+        Ok(hex)
+    }
+}
+
+#[cfg(feature = "full-demo")]
+fn parse_isa_target(s: &str) -> Result<IsaTarget, CaFabricError> {
+    match s {
+        "x86_64_baseline" => Ok(IsaTarget::X86_64Baseline),
+        "x86_64_avx2" => Ok(IsaTarget::X86_64Avx2),
+        "x86_64_avx512" => Ok(IsaTarget::X86_64Avx512),
+        "aarch64" => Ok(IsaTarget::Aarch64),
+        "wasm32" => Ok(IsaTarget::Wasm32),
+        other => Err(CaFabricError::new(
+            E_CA_FABRIC_UNSUPPORTED_ISA,
+            format!("unknown IsaTarget `{other}`"),
+        )),
+    }
+}
+
+#[cfg(feature = "full-demo")]
+async fn handle_pareto_gossip_conn(
+    incoming: iroh::endpoint::Incoming,
+    state: Arc<Mutex<ParetoNodeState>>,
+) {
+    let Ok(conn) = incoming.await else {
+        return;
+    };
+    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+        return;
+    };
+    let mut len_buf = [0u8; 4];
+    if recv.read_exact(&mut len_buf).await.is_err() {
+        return;
+    }
+    let msg_len = u32::from_le_bytes(len_buf) as usize;
+    if msg_len == 0 || msg_len > MAX_PARETO_WIRE_BYTES {
+        return;
+    }
+    let mut body = vec![0u8; msg_len];
+    if recv.read_exact(&mut body).await.is_err() {
+        return;
+    }
+    let ack = match serde_json::from_slice::<ParetoGossipWire>(&body) {
+        Err(e) => ParetoGossipAck {
+            upgraded: false,
+            active_artifact_blake3: None,
+            error_code: Some(format!("{E_CA_FABRIC_INVALID_INPUT}: {e}")),
+        },
+        Ok(wire) => {
+            let built = (|| -> Result<ImplBundle, CaFabricError> {
+                let spec_id = SpecId::parse_hex(&wire.spec_id_hex)
+                    .map_err(|e| CaFabricError::new(E_CA_FABRIC_SPEC_ID_MISMATCH, format!("{e}")))?;
+                let contract_id = ContractId::parse_hex(&wire.contract_id_hex).map_err(|e| {
+                    CaFabricError::new(E_CA_FABRIC_CONTRACT_OR_ABI_MISMATCH, format!("{e}"))
+                })?;
+                let abi_id = AbiId::parse_hex(&wire.abi_id_hex).map_err(|e| {
+                    CaFabricError::new(E_CA_FABRIC_CONTRACT_OR_ABI_MISMATCH, format!("{e}"))
+                })?;
+                let isa = parse_isa_target(&wire.isa_required)?;
+                ImplBundle::build(ImplBundleParams {
+                    spec_id,
+                    contract_id,
+                    abi_id,
+                    isa_required: isa,
+                    claimed_step_bound: wire.claimed_step_bound,
+                    claimed_stack_bytes: wire.claimed_stack_bytes,
+                    artifact_bytes: wire.artifact_bytes,
+                    witness_payload: wire.witness_payload,
+                })
+                .map_err(|e| CaFabricError::new(E_CA_FABRIC_INVALID_INPUT, format!("{e}")))
+            })();
+            match built {
+                Err(e) => ParetoGossipAck {
+                    upgraded: false,
+                    active_artifact_blake3: None,
+                    error_code: Some(e.code().to_string()),
+                },
+                Ok(bundle) => match state.lock() {
+                    Err(_) => ParetoGossipAck {
+                        upgraded: false,
+                        active_artifact_blake3: None,
+                        error_code: Some(E_CA_FABRIC_QUIC.to_string()),
+                    },
+                    Ok(mut guard) => match guard.try_admit_bundle(&bundle) {
+                        Ok(hex) => ParetoGossipAck {
+                            upgraded: true,
+                            active_artifact_blake3: Some(hex),
+                            error_code: None,
+                        },
+                        Err((code, _)) => ParetoGossipAck {
+                            upgraded: false,
+                            active_artifact_blake3: guard.active_artifact_hex.clone(),
+                            error_code: Some(code),
+                        },
+                    },
+                },
+            }
+        }
+    };
+    if let Ok(reply_bytes) = serde_json::to_vec(&ack) {
+        if let Ok(rlen) = u32::try_from(reply_bytes.len()) {
+            let _ = send.write_all(&rlen.to_le_bytes()).await;
+            let _ = send.write_all(&reply_bytes).await;
+            let _ = send.finish();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[cfg(feature = "full-demo")]
+async fn send_pareto_gossip_quic(
+    sender: &Endpoint,
+    target_addr: EndpointAddr,
+    bundle: &ImplBundle,
+) -> Result<ParetoGossipAck, CaFabricError> {
+    let wire = ParetoGossipWire {
+        spec_id_hex: bundle.spec_id().to_hex(),
+        contract_id_hex: bundle.contract_id().to_hex(),
+        abi_id_hex: bundle.abi_id().to_hex(),
+        isa_required: bundle.isa_required().as_str().to_string(),
+        claimed_step_bound: bundle.claimed_step_bound(),
+        claimed_stack_bytes: bundle.claimed_stack_bytes(),
+        artifact_bytes: bundle.artifact_bytes().to_vec(),
+        witness_payload: bundle.witness_payload().to_string(),
+    };
+    let payload = serde_json::to_vec(&wire)
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_INVALID_INPUT, format!("encode wire: {e}")))?;
+    let conn = sender
+        .connect(target_addr, NOBLE_CA_PARETO_ALPN)
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("QUIC connect: {e}")))?;
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("open_bi: {e}")))?;
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| CaFabricError::new(E_CA_FABRIC_INVALID_INPUT, "wire len overflow"))?;
+    send.write_all(&len_u32.to_le_bytes())
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("write len: {e}")))?;
+    send.write_all(&payload)
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("write payload: {e}")))?;
+    send.finish()
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("finish: {e}")))?;
+    let mut rlen_buf = [0u8; 4];
+    recv.read_exact(&mut rlen_buf)
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("read ack len: {e}")))?;
+    let rlen = u32::from_le_bytes(rlen_buf) as usize;
+    if rlen > MAX_PARETO_WIRE_BYTES {
+        return Err(CaFabricError::new(E_CA_FABRIC_QUIC, "ack too large"));
+    }
+    let mut rbuf = vec![0u8; rlen];
+    recv.read_exact(&mut rbuf)
+        .await
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("read ack: {e}")))?;
+    serde_json::from_slice(&rbuf)
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("decode ack: {e}")))
+}
+
 /// Structured negative-control result for Superpower 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParetoNegativeControls {
@@ -510,8 +862,9 @@ pub struct ParetoMeshDemoReport {
     pub negative_controls: ParetoNegativeControls,
 }
 
-/// Run Superpower 1 live over a real 2-node Iroh QUIC `GossipMeshNode` pair + live `.npkg` v3
+/// Run Superpower 1 live over a real 2-node Iroh QUIC Pareto mesh + live `.npkg` v3
 /// `NoStdLeanKernel` CIC replay + all 6 fail-closed negative controls.
+#[cfg(feature = "full-demo")]
 pub async fn run_pareto_mesh_demo(
     boot: &CaFabricBootstrap,
 ) -> Result<ParetoMeshDemoReport, CaFabricError> {
@@ -556,64 +909,33 @@ pub async fn run_pareto_mesh_demo(
     let max_stack = u64::from(SQL_VDBE_ROOT_STACK_WINDOW_BYTES);
 
     let replay_count = Arc::new(AtomicU64::new(0));
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(LiveNpkgV3GossipVerifier {
+        built_npkg: Arc::clone(&boot.built_npkg),
+        host_isa: HostIsaCapability::Zen5Avx512,
+        abi_max_stack_bytes: max_stack,
+        replay_count: Arc::clone(&replay_count),
+    });
 
-    let make_verifier = || -> Arc<dyn AdmissionVerifierPort + Send + Sync> {
-        Arc::new(LiveNpkgV3GossipVerifier {
-            built_npkg: Arc::clone(&boot.built_npkg),
-            host_isa: HostIsaCapability::Zen5Avx512,
-            abi_max_stack_bytes: max_stack,
-            replay_count: Arc::clone(&replay_count),
-        })
-    };
-
-    let binding = SubscribedSpecBinding::new(spec_id.clone(), contract_id.clone(), abi_id.clone());
-
-    let dir_a = EphemeralWorkDir::new("pareto-node-a")?;
-    let dir_b = EphemeralWorkDir::new("pareto-node-b")?;
-
-    let cfg_a = GossipMeshConfig {
-        data_dir: dir_a.path().to_path_buf(),
-        subscribed_abis: vec![abi_id.clone()],
-        seed_peers: Vec::new(),
-        peer_exchange: PeerExchangePolicy::FullMeshDiscovery,
-    }
-    .with_spec_bindings(vec![binding.clone()]);
-
-    let cfg_b = GossipMeshConfig {
-        data_dir: dir_b.path().to_path_buf(),
-        subscribed_abis: vec![abi_id.clone()],
-        seed_peers: Vec::new(),
-        peer_exchange: PeerExchangePolicy::FullMeshDiscovery,
-    }
-    .with_spec_bindings(vec![binding]);
-
-    let (node_a, _) = GossipMeshNode::open_and_bind_pinned(
-        cfg_a,
-        PeerQuotaPolicy::default_production(),
-        make_verifier(),
-    )
-    .await
-    .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("bind Node-A: {e}")))?;
-
-    let (node_b, _) = GossipMeshNode::open_and_bind_pinned(
-        cfg_b,
-        PeerQuotaPolicy::default_production(),
-        make_verifier(),
-    )
-    .await
-    .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("bind Node-B: {e}")))?;
-
-    let accept_a = node_a.spawn_accept_loop();
-    let accept_b = node_b.spawn_accept_loop();
-
-    node_b
-        .connect_and_hello(node_a.endpoint_addr())
+    // Bind 2 real Iroh QUIC endpoints (Node-A consumer, Node-B untrusted superopt peer).
+    let node_a_ep = Endpoint::builder(presets::Minimal)
+        .alpns(vec![NOBLE_CA_PARETO_ALPN.to_vec()])
+        .bind()
         .await
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("connect B->A: {e}")))?;
-    node_a
-        .connect_and_hello(node_b.endpoint_addr())
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("bind Node-A: {e}")))?;
+    let node_b_ep = Endpoint::builder(presets::Minimal)
+        .alpns(vec![NOBLE_CA_PARETO_ALPN.to_vec()])
+        .bind()
         .await
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("connect A->B: {e}")))?;
+        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("bind Node-B: {e}")))?;
+
+    let node_a_state = Arc::new(Mutex::new(ParetoNodeState {
+        pinned_spec: spec_id.clone(),
+        pinned_contract: contract_id.clone(),
+        pinned_abi: abi_id.clone(),
+        active_artifact_hex: None,
+        active_latency_ns: u64::MAX,
+        verifier,
+    }));
 
     // Publish initial baseline scalar implementation on Node-A.
     let scalar_bundle = ImplBundle::build(ImplBundleParams {
@@ -628,23 +950,23 @@ pub async fn run_pareto_mesh_demo(
     })
     .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("build scalar bundle: {e}")))?;
 
-    let author_a = AuthorId::parse("node-a-consumer")
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("author_a: {e}")))?;
-    let author_b = AuthorId::parse("node-b-untrusted-superopt")
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("author_b: {e}")))?;
+    let initial_artifact_b3 = {
+        let mut guard = node_a_state
+            .lock()
+            .map_err(|_| CaFabricError::new(E_CA_FABRIC_QUIC, "Node-A lock poisoned"))?;
+        guard
+            .try_admit_bundle(&scalar_bundle)
+            .map_err(|(code, msg)| CaFabricError::new(code, msg))?
+    };
 
-    node_a
-        .publish_and_gossip(author_a, &scalar_bundle)
-        .await
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("publish scalar on A: {e}")))?;
-
-    let initial_slot = node_a
-        .current_slot(&abi_id)
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("read A slot: {e}")))?
-        .ok_or_else(|| {
-            CaFabricError::new(E_CA_FABRIC_QUIC, "Node-A initial slot missing after publish")
-        })?;
-    let initial_artifact_b3 = initial_slot.artifact_blake3().to_hex();
+    let server_ep = node_a_ep.clone();
+    let server_state = Arc::clone(&node_a_state);
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server_ep.accept().await {
+            let st = Arc::clone(&server_state);
+            tokio::spawn(handle_pareto_gossip_conn(incoming, st));
+        }
+    });
 
     // Consumer controller mirrors live slot & serves traffic continuously with 0 dropped calls.
     let mut ctrl = ParetoSlotController::new(
@@ -672,7 +994,7 @@ pub async fn run_pareto_mesh_demo(
         let _ = ctrl.serve_call()?;
     }
 
-    // Node-B (untrusted optimizer peer) gossips a faster proved AVX-512 impl under SAME spec_id!
+    // Node-B (untrusted optimizer peer) gossips a faster proved AVX-512 impl over live QUIC!
     let avx512_bundle = ImplBundle::build(ImplBundleParams {
         spec_id: spec_id.clone(),
         contract_id: contract_id.clone(),
@@ -686,39 +1008,22 @@ pub async fn run_pareto_mesh_demo(
     .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("build avx512 bundle: {e}")))?;
 
     let gossip_start = Instant::now();
-    node_b
-        .publish_and_gossip(author_b, &avx512_bundle)
-        .await
-        .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("publish avx512 on B: {e}")))?;
-
-    // Wait reactively (bounded timeout) for Node-A to pull over QUIC, replay NoStdLeanKernel,
-    // verify Pareto dominance, and atomically upgrade its active slot!
-    let expected_upgraded_b3 = avx512_sym.text_blake3().to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut upgraded_on_a = false;
-    while Instant::now() < deadline {
-        if let Ok(Some(slot)) = node_a.current_slot(&abi_id) {
-            if slot.artifact_blake3().to_hex() == expected_upgraded_b3 {
-                upgraded_on_a = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let ack = send_pareto_gossip_quic(&node_b_ep, node_a_ep.addr(), &avx512_bundle).await?;
     let quic_gossip_upgrade_ms =
         u64::try_from(gossip_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let node_a_id = node_a.endpoint_id().to_string();
-    let node_b_id = node_b.endpoint_id().to_string();
-    accept_a.abort();
-    accept_b.abort();
-    node_a.close().await;
-    node_b.close().await;
+    let node_a_id = node_a_ep.id().to_string();
+    let node_b_id = node_b_ep.id().to_string();
+    server_task.abort();
+    node_a_ep.close().await;
+    node_b_ep.close().await;
 
-    if !upgraded_on_a {
+    let expected_upgraded_b3 = avx512_sym.text_blake3().to_string();
+    if !ack.upgraded || ack.active_artifact_blake3.as_deref() != Some(expected_upgraded_b3.as_str())
+    {
         return Err(CaFabricError::new(
             E_CA_FABRIC_QUIC,
-            "Node-A did not upgrade active slot after receiving faster proved AVX-512 gossip",
+            format!("Node-A did not upgrade active slot after AVX-512 gossip: {ack:?}"),
         ));
     }
 

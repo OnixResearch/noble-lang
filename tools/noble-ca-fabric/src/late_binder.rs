@@ -10,20 +10,29 @@
 //! - Proves 1-bit stream corruption in chunk #0 is caught IMMEDIATELY on packet #0 with
 //!   `E_BAO_ROOT_MISMATCH` BEFORE buffering remaining packets!
 
+#[cfg(feature = "full-demo")]
 use std::collections::BTreeMap;
 
-use noble_iroh_store::bao_stream_verify::{
-    encode_bao_stream, BaoStreamVerifier, E_BAO_ROOT_MISMATCH,
-};
+#[cfg(feature = "full-demo")]
 use noble_pack::isa::{HostIsaCaps, TargetArch};
+#[cfg(feature = "full-demo")]
 use noble_sqlite::{
     load_and_verify_npkg_v3_bytes, SYM_SQL_BTREE_BSEARCH_X86, SYM_SQL_FILTER_SUM_AVX512,
 };
+use noble_store_core::core::IsaTarget;
+use noble_store_core::spec_market::TargetIsa;
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "full-demo")]
+use crate::bao_stream::{encode_bao_stream, BaoStreamVerifier};
+use crate::pareto_resolver::{HostIsaCapability, ParetoCandidate, ParetoResolver};
+use crate::revocation::PolicyRevocationPayload;
+#[cfg(feature = "full-demo")]
+use crate::{CaFabricBootstrap, E_BAO_ROOT_MISMATCH, E_NO_ADMITTED_IMPL};
 use crate::{
-    CaFabricBootstrap, CaFabricError, E_CA_FABRIC_EMBEDDED_BINARY_FORBIDDEN,
-    E_CA_FABRIC_INVALID_INPUT, E_CA_FABRIC_MANIFEST_OVERSIZED, E_NO_ADMITTED_IMPL,
+    CaFabricError, E_CA_FABRIC_EMBEDDED_BINARY_FORBIDDEN, E_CA_FABRIC_INVALID_INPUT,
+    E_CA_FABRIC_MANIFEST_OVERSIZED,
 };
 
 /// Canonical schema identifier for zero-bloat `spec_id` DAG manifests.
@@ -48,9 +57,112 @@ impl HardwareProfile {
             Self::Wasm32 => "wasm32",
         }
     }
+
+    /// Map this hardware profile to its [`HostIsaCapability`] subset check.
+    pub const fn host_isa_capability(self) -> HostIsaCapability {
+        match self {
+            Self::Zen5Avx512 => HostIsaCapability::Zen5Avx512,
+            Self::X86_64Scalar => HostIsaCapability::ScalarOnly,
+            Self::Wasm32 => HostIsaCapability::Wasm32Only,
+        }
+    }
+
+    /// Strict `isa_required ⊆ profile` check over `noble_store_core::core::IsaTarget`.
+    pub const fn supports_store_isa(self, isa: IsaTarget) -> bool {
+        self.host_isa_capability().supports(isa)
+    }
+
+    /// Strict `isa_required ⊆ profile` check over `noble_verify_core::npkg_core::NpkgCoreIsaProfile`.
+    pub const fn supports_npkg_isa(self, isa: NpkgCoreIsaProfile) -> bool {
+        match (self, isa) {
+            (Self::Zen5Avx512, NpkgCoreIsaProfile::X86_64Baseline)
+            | (Self::Zen5Avx512, NpkgCoreIsaProfile::X86_64Avx2)
+            | (Self::Zen5Avx512, NpkgCoreIsaProfile::X86_64Avx512Vl)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::X86_64Baseline)
+            | (Self::Wasm32, NpkgCoreIsaProfile::Wasm32) => true,
+            (Self::Zen5Avx512, NpkgCoreIsaProfile::Aarch64Neon)
+            | (Self::Zen5Avx512, NpkgCoreIsaProfile::Riscv64)
+            | (Self::Zen5Avx512, NpkgCoreIsaProfile::Wasm32)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::X86_64Avx2)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::X86_64Avx512Vl)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::Aarch64Neon)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::Riscv64)
+            | (Self::X86_64Scalar, NpkgCoreIsaProfile::Wasm32)
+            | (Self::Wasm32, NpkgCoreIsaProfile::X86_64Baseline)
+            | (Self::Wasm32, NpkgCoreIsaProfile::X86_64Avx2)
+            | (Self::Wasm32, NpkgCoreIsaProfile::X86_64Avx512Vl)
+            | (Self::Wasm32, NpkgCoreIsaProfile::Aarch64Neon)
+            | (Self::Wasm32, NpkgCoreIsaProfile::Riscv64) => false,
+        }
+    }
+
+    /// Coarse market `TargetIsa` compatibility check for `SpecMarketIndex` slot enumeration.
+    pub const fn supports_market_isa(self, isa: TargetIsa) -> bool {
+        match (self, isa) {
+            (Self::Zen5Avx512, TargetIsa::X86_64)
+            | (Self::X86_64Scalar, TargetIsa::X86_64)
+            | (Self::Wasm32, TargetIsa::Wasm32) => true,
+            (Self::Zen5Avx512, TargetIsa::Aarch64)
+            | (Self::Zen5Avx512, TargetIsa::Riscv64)
+            | (Self::Zen5Avx512, TargetIsa::Wasm32)
+            | (Self::Zen5Avx512, TargetIsa::Ecp5Rtl)
+            | (Self::X86_64Scalar, TargetIsa::Aarch64)
+            | (Self::X86_64Scalar, TargetIsa::Riscv64)
+            | (Self::X86_64Scalar, TargetIsa::Wasm32)
+            | (Self::X86_64Scalar, TargetIsa::Ecp5Rtl)
+            | (Self::Wasm32, TargetIsa::X86_64)
+            | (Self::Wasm32, TargetIsa::Aarch64)
+            | (Self::Wasm32, TargetIsa::Riscv64)
+            | (Self::Wasm32, TargetIsa::Ecp5Rtl) => false,
+        }
+    }
+
+    /// Coarse market `TargetIsa` slots to inspect for this hardware profile.
+    pub const fn compatible_market_isas(self) -> &'static [TargetIsa] {
+        match self {
+            Self::Zen5Avx512 | Self::X86_64Scalar => &[TargetIsa::X86_64],
+            Self::Wasm32 => &[TargetIsa::Wasm32],
+        }
+    }
 }
 
-/// Probe the live host CPU capabilities via `noble_pack::isa::HostIsaCaps`.
+/// Hardware-adaptive late binder combining [`HardwareProfile`], [`ParetoResolver`], and
+/// active LMS [`PolicyRevocationPayload`] filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareLateBinder {
+    profile: HardwareProfile,
+}
+
+impl HardwareLateBinder {
+    pub const fn new(profile: HardwareProfile) -> Self {
+        Self { profile }
+    }
+
+    pub fn for_current_host() -> Self {
+        Self {
+            profile: detect_host_hardware_profile(),
+        }
+    }
+
+    pub const fn profile(self) -> HardwareProfile {
+        self.profile
+    }
+
+    /// Select the Pareto-optimal non-revoked candidate matching `(spec_id, self.profile)`.
+    /// Fails closed with `E_NO_ADMITTED_IMPL` if zero compatible non-revoked candidates remain.
+    pub fn select_best_candidate<'a>(
+        self,
+        spec_id: &str,
+        candidates: &'a [ParetoCandidate],
+        revocations: &[PolicyRevocationPayload],
+    ) -> Result<&'a ParetoCandidate, CaFabricError> {
+        let resolver = ParetoResolver::new(self.profile.host_isa_capability());
+        resolver.select_best_non_revoked(spec_id, candidates, revocations)
+    }
+}
+
+/// Probe the live host CPU capabilities.
+#[cfg(feature = "full-demo")]
 pub fn detect_host_hardware_profile() -> HardwareProfile {
     let caps = HostIsaCaps::detect_current_host();
     if caps.arch == TargetArch::X86_64 && caps.x86_64_avx512vl {
@@ -58,6 +170,23 @@ pub fn detect_host_hardware_profile() -> HardwareProfile {
     } else if caps.arch == TargetArch::X86_64 {
         HardwareProfile::X86_64Scalar
     } else {
+        HardwareProfile::Wasm32
+    }
+}
+
+/// Probe the live host CPU capabilities without `noble-pack`.
+#[cfg(not(feature = "full-demo"))]
+pub fn detect_host_hardware_profile() -> HardwareProfile {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512vl") {
+            HardwareProfile::Zen5Avx512
+        } else {
+            HardwareProfile::X86_64Scalar
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
         HardwareProfile::Wasm32
     }
 }
@@ -193,6 +322,7 @@ pub struct LateBindOutcome {
 
 /// Bind a validated `< 4 KB` `SpecDagManifest` for `target_profile`, streaming ONLY the
 /// exact optimal proved artifact via 4 KiB Bao-verified streaming!
+#[cfg(feature = "full-demo")]
 pub fn late_bind_for_profile(
     manifest: &SpecDagManifest,
     target_profile: HardwareProfile,
@@ -230,8 +360,7 @@ pub fn late_bind_for_profile(
     })?;
 
     // Stream ONLY the selected artifact via real 4 KiB Bao-verified streaming!
-    let encoded = encode_bao_stream(&chosen.blob_bytes)
-        .map_err(|e| CaFabricError::new(e.code, format!("encode_bao_stream: {e}")))?;
+    let encoded = encode_bao_stream(&chosen.blob_bytes)?;
     if encoded.root_hash != chosen.bao_root {
         return Err(CaFabricError::new(
             E_BAO_ROOT_MISMATCH,
@@ -239,16 +368,11 @@ pub fn late_bind_for_profile(
         ));
     }
 
-    let mut verifier = BaoStreamVerifier::new(chosen.bao_root, encoded.total_len)
-        .map_err(|e| CaFabricError::new(e.code, format!("BaoStreamVerifier::new: {e}")))?;
+    let mut verifier = BaoStreamVerifier::new(chosen.bao_root, encoded.total_len)?;
     for packet in &encoded.packets {
-        verifier
-            .verify_chunk(packet)
-            .map_err(|e| CaFabricError::new(e.code, format!("Bao verify_chunk: {e}")))?;
+        verifier.verify_chunk(packet)?;
     }
-    let reassembled = verifier
-        .finish()
-        .map_err(|e| CaFabricError::new(e.code, format!("Bao finish: {e}")))?;
+    let reassembled = verifier.finish()?;
 
     // For native `.npkg` v3 blobs, unconditionally replay via `#![no_std]` NoStdLeanKernel!
     // For Wasm32 T2 portable bytecode, honestly record `nostd_cic_replayed = false` and verify
@@ -262,7 +386,7 @@ pub fn late_bind_for_profile(
             None,
         )
         .map_err(|e| CaFabricError::new(e.code(), format!("late-bind CIC replay: {e}")))?;
-        let ok = handle.admitted() && handle.spec_verified() && handle.statement_bound();
+        let ok = handle.statement_bound() && handle.witness().live_replayed();
         (ok, ok)
     } else {
         let wasm_ok = reassembled.starts_with(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -283,11 +407,10 @@ pub fn late_bind_for_profile(
 
 /// Prove that a 1-bit corruption in packet #0 of a Bao stream is caught IMMEDIATELY on packet #0
 /// BEFORE buffering the rest of the stream (`E_BAO_ROOT_MISMATCH`).
+#[cfg(feature = "full-demo")]
 pub fn verify_bao_1bit_tamper_caught_on_packet0(blob_bytes: &[u8]) -> Result<String, CaFabricError> {
-    let mut encoded = encode_bao_stream(blob_bytes)
-        .map_err(|e| CaFabricError::new(e.code, format!("encode_bao_stream: {e}")))?;
-    let mut verifier = BaoStreamVerifier::new(encoded.root_hash, encoded.total_len)
-        .map_err(|e| CaFabricError::new(e.code, format!("BaoStreamVerifier::new: {e}")))?;
+    let mut encoded = encode_bao_stream(blob_bytes)?;
+    let mut verifier = BaoStreamVerifier::new(encoded.root_hash, encoded.total_len)?;
     let Some(pkt0) = encoded.packets.first_mut() else {
         return Err(CaFabricError::new(
             E_CA_FABRIC_INVALID_INPUT,
@@ -298,10 +421,10 @@ pub fn verify_bao_1bit_tamper_caught_on_packet0(blob_bytes: &[u8]) -> Result<Str
         *first_byte ^= 0x01;
     }
     match verifier.verify_chunk(pkt0) {
-        Err(e) if e.code == E_BAO_ROOT_MISMATCH => Ok(e.code.to_string()),
+        Err(e) if e.code() == E_BAO_ROOT_MISMATCH => Ok(e.code().to_string()),
         Err(e) => Err(CaFabricError::new(
             E_BAO_ROOT_MISMATCH,
-            format!("expected {E_BAO_ROOT_MISMATCH}, got {}", e.code),
+            format!("expected {E_BAO_ROOT_MISMATCH}, got {}", e.code()),
         )),
         Ok(()) => Err(CaFabricError::new(
             E_BAO_ROOT_MISMATCH,
@@ -311,6 +434,7 @@ pub fn verify_bao_1bit_tamper_caught_on_packet0(blob_bytes: &[u8]) -> Result<Str
 }
 
 /// Measured E2E report for Superpower 3 (Zero-Bloat Hardware-Adaptive Late Binding).
+#[cfg(feature = "full-demo")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LateBinderDemoReport {
     pub manifest_schema: String,
@@ -326,6 +450,7 @@ pub struct LateBinderDemoReport {
 
 /// Execute Superpower 3 live across all 3 hardware profiles (`Zen5Avx512`, `X86_64Scalar`, `Wasm32`)
 /// + Bao packet-0 1-bit tamper control + manifest bloat controls.
+#[cfg(feature = "full-demo")]
 pub fn run_late_binder_demo(boot: &CaFabricBootstrap) -> Result<LateBinderDemoReport, CaFabricError> {
     let spec_id = boot.verified_handle.spec_id().to_string();
     let contract_id = boot.verified_handle.contract_id().to_string();
@@ -344,8 +469,7 @@ pub fn run_late_binder_demo(boot: &CaFabricBootstrap) -> Result<LateBinderDemoRe
     let manifest_wire = manifest.validate_compact_zero_bloat()?;
 
     let npkg_bytes = boot.built_npkg.npkg_bytes.clone();
-    let npkg_bao = encode_bao_stream(&npkg_bytes)
-        .map_err(|e| CaFabricError::new(e.code, format!("bao encode npkg: {e}")))?;
+    let npkg_bao = encode_bao_stream(&npkg_bytes)?;
 
     // Portable WASM32 T2 slice (minimal valid canonical WebAssembly binary module).
     let wasm_bytes = vec![
@@ -356,8 +480,7 @@ pub fn run_late_binder_demo(boot: &CaFabricBootstrap) -> Result<LateBinderDemoRe
         0x07, 0x08, 0x01, 0x04, b'e', b'x', b'e', b'c', 0x00, 0x00, // export "exec"
         0x0a, 0x06, 0x01, 0x04, 0x00, 0x42, 0x00, 0x0b, // body: i64.const 0; end
     ];
-    let wasm_bao = encode_bao_stream(&wasm_bytes)
-        .map_err(|e| CaFabricError::new(e.code, format!("bao encode wasm: {e}")))?;
+    let wasm_bao = encode_bao_stream(&wasm_bytes)?;
 
     let offers = vec![
         ProfileArtifactOffer {

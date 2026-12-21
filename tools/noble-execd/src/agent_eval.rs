@@ -21,6 +21,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
+use noble_ca_fabric::proof_memo::{
+    MemoLookupResult, MemoizedProofEntry, ProofMemoCache, ProofMemoKey,
+};
+use noble_ca_fabric::revocation::{
+    LmsRevocationFailover, PolicyRevocationPayload, ProvedImplRecord, SignedPolicyRevocation,
+};
+use noble_ca_fabric::rx_dedup::SharedRxDedupTable;
 use noble_pcc_core::elf64_loader::{
     parse_elf64_header_for_isa, read_u32_le, TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, PF_W, PF_X,
     PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
@@ -33,19 +40,25 @@ use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding, 
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
     is_dev_ci_hss_pubkey, is_dev_ci_lms_pubkey, reject_legacy_v1_v2_container,
-    verify_npkg_v3_and_admit, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3ErrorKind,
-    ReleaseKeyCustodyProfile,
+    verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    NpkgV3ErrorKind, ReleaseKeyCustodyProfile,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+use noble_verify_core::pqc_lms::{verify_hss_signature, verify_lms_signature, LmsPublicKey};
 
 /// Domain of the admission-policy digest (statements AND code bindings), keyed into the cache.
 pub const AGENT_EVAL_STMT_PIN_DOMAIN: &str = "noble-agent-eval-stmt-pin/v2";
 pub const AGENT_EVAL_AUTH_PIN_DOMAIN: &str = "noble-agent-eval-auth-pin/v1";
+pub const AGENT_EVAL_AUTH_IDENTITY_DOMAIN: &str = "noble-agent-eval-auth-identity/v1";
+pub const AGENT_EVAL_MEMO_SEM_DOMAIN: &str = "noble-agent-eval-memo-sem/v1";
+pub const AGENT_EVAL_CHECKER_ID: &str = "noble-nostd-lean-kernel/v1";
 pub const DEFAULT_EVAL_CACHE_CAPACITY: usize = 64;
 pub const MAX_EVAL_CACHE_CAPACITY: usize = 4_096;
 pub const MAX_EVAL_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVAL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_KERNEL_MIN_STEPS: u64 = 1_024;
+pub const MAX_EVAL_REVOCATIONS: usize = 256;
+pub const MAX_PARETO_CANDIDATES_PER_SPEC: usize = 16;
 
 pub const E_EVAL_INVALID_CONFIG: &str = "E_EVAL_INVALID_CONFIG";
 pub const E_EVAL_DEV_KEY_FORBIDDEN: &str = "E_EVAL_DEV_KEY_FORBIDDEN";
@@ -61,6 +74,8 @@ pub const E_EVAL_LEGACY_UNREPLAYED: &str = "E_EVAL_LEGACY_UNREPLAYED";
 pub const E_EVAL_SYMBOL_NOT_FOUND: &str = "E_EVAL_SYMBOL_NOT_FOUND";
 pub const E_EVAL_REPLAY_FAILED: &str = "E_EVAL_REPLAY_FAILED";
 pub const E_EVAL_LMS_INVALID: &str = "E_EVAL_LMS_INVALID";
+pub const E_EVAL_REVOKED: &str = "E_EVAL_REVOKED";
+pub const E_EVAL_REVOCATION_SIG_INVALID: &str = "E_EVAL_REVOCATION_SIG_INVALID";
 
 /// Consumer-owned admission policy for `eval()`: the expected theorem statement AND the code
 /// binding (exact bytes + pinned meaning) for every exported symbol (audit C1/C2). Both maps
@@ -426,6 +441,36 @@ impl EvalReceipt {
     }
 }
 
+/// Pareto metadata paired with a verified `.npkg` v3 handle registered for LMS revocation failover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParetoCandidateMeta {
+    pub label: String,
+    pub latency_ns: u64,
+    pub stack_bound_bytes: u32,
+    pub target_sem_id: String,
+    pub checker_id: String,
+}
+
+/// Auditable multi-tenant execution receipt binding the tenant to its deduplicated shared RX mapping.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TenantEvalReceipt {
+    pub tenant_id: String,
+    pub rx_mapping_id: u64,
+    pub unique_rx_mappings: usize,
+    pub receipt: EvalReceipt,
+}
+
+/// Auditable receipt emitted by [`AgentEvalRuntime::eval_spec_with_failover`] after Pareto selection
+/// and SP 800-208 LMS revocation enforcement.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EvalFailoverReceipt {
+    pub selected_label: String,
+    pub selected_artifact_blake3: String,
+    pub failed_over: bool,
+    pub revoked_candidates_skipped: usize,
+    pub receipt: EvalReceipt,
+}
+
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, crate::error::Failure> {
     if hex.len() % 2 != 0 {
         return Err(crate::error::Failure::new(
@@ -680,6 +725,144 @@ pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
         }
     }
     *hasher.finalize().as_bytes()
+}
+
+/// Computes canonical domain-separated BLAKE3-256 over the authentication *identity*
+/// (mode tag, custody profile, LMS/HSS public key, and optional pins — excluding ephemeral
+/// per-container OTS signature bytes so repackaged containers signed by the SAME pinned
+/// authority can hit early-cutoff AFTER live signature + structural verification).
+fn compute_auth_identity_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AGENT_EVAL_AUTH_IDENTITY_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        } => {
+            hasher.update(&[0x01]);
+            hash_opt_bytes32(&mut hasher, expected_spec_id);
+            hash_opt_bytes32(&mut hasher, expected_exec_text_blake3);
+            hash_opt_bytes32(&mut hasher, expected_artifact_blake3);
+        }
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => {
+            hasher.update(&[0x02, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+        }
+        NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => {
+            hasher.update(&[0x03, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+        }
+        NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => {
+            hasher.update(&[0x04, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn compute_symbols_memo_digest(symbols: &[VerifiedEvalSymbol]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-agent-eval-syms/v1\0");
+    hasher.update(&(symbols.len() as u64).to_le_bytes());
+    for sym in symbols {
+        let VerifiedEvalSymbol {
+            name,
+            isa,
+            exec_offset,
+            size_bytes,
+            stack_bound_bytes,
+            spec_id,
+            artifact_blake3,
+            nld1_blake3,
+            target_root,
+        } = sym;
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(isa.as_str().as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&exec_offset.to_le_bytes());
+        hasher.update(&size_bytes.to_le_bytes());
+        hasher.update(&stack_bound_bytes.to_le_bytes());
+        hasher.update(spec_id);
+        hasher.update(artifact_blake3);
+        hasher.update(nld1_blake3);
+        hasher.update(&(target_root.len() as u64).to_le_bytes());
+        hasher.update(target_root.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn build_proof_memo_key(
+    spec_id: &[u8; 32],
+    contract_id: &[u8; 32],
+    abi_id: &[u8; 32],
+    stmt_blake3: &[u8; 32],
+    auth_identity_blake3: &[u8; 32],
+    exec_text_blake3: &[u8; 32],
+    symbols_digest: &[u8; 32],
+) -> ProofMemoKey {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AGENT_EVAL_MEMO_SEM_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(stmt_blake3);
+    hasher.update(auth_identity_blake3);
+    hasher.update(exec_text_blake3);
+    hasher.update(symbols_digest);
+    let sem_digest = *hasher.finalize().as_bytes();
+    ProofMemoKey {
+        spec_id: noble_verify_core::encode_hex(spec_id),
+        contract_id: noble_verify_core::encode_hex(contract_id),
+        abi_id: noble_verify_core::encode_hex(abi_id),
+        semantics_blake3: noble_verify_core::encode_hex(&sem_digest),
+    }
+}
+
+fn npkg_isa_matches_revocation_str(isa: NpkgCoreIsaProfile, rev_isa: &str) -> bool {
+    if rev_isa == isa.as_str() {
+        return true;
+    }
+    match isa {
+        NpkgCoreIsaProfile::X86_64Baseline => rev_isa == "x86_64_baseline",
+        NpkgCoreIsaProfile::X86_64Avx2 => rev_isa == "x86_64_avx2",
+        NpkgCoreIsaProfile::X86_64Avx512Vl => {
+            rev_isa == "x86_64_avx512" || rev_isa == "x86_64_avx512vl"
+        }
+        NpkgCoreIsaProfile::Aarch64Neon => rev_isa == "aarch64",
+        NpkgCoreIsaProfile::Riscv64 => rev_isa == "riscv64",
+        NpkgCoreIsaProfile::Wasm32 => rev_isa == "wasm32",
+    }
+}
+
+fn canonical_revocation_isa_label(isa: NpkgCoreIsaProfile) -> &'static str {
+    match isa {
+        NpkgCoreIsaProfile::X86_64Baseline => "x86_64_baseline",
+        NpkgCoreIsaProfile::X86_64Avx2 => "x86_64_avx2",
+        NpkgCoreIsaProfile::X86_64Avx512Vl => "x86_64_avx512",
+        NpkgCoreIsaProfile::Aarch64Neon => "aarch64",
+        NpkgCoreIsaProfile::Riscv64 => "riscv64",
+        NpkgCoreIsaProfile::Wasm32 => "wasm32",
+    }
 }
 
 /// Defense-in-depth re-check of `auth` digest and optional pins on every warm cache hit.
@@ -1124,26 +1307,76 @@ impl BoundedLruHandleCache {
         self.entries.insert(key, handle);
         self.order.push_back(key);
     }
+    fn remove_matching<F>(&mut self, mut predicate: F) -> usize
+    where
+        F: FnMut(&VerifiedEvalHandle) -> bool,
+    {
+        let doomed: Vec<EvalCacheKey> = self
+            .entries
+            .iter()
+            .filter_map(|(k, h)| if predicate(h) { Some(*k) } else { None })
+            .collect();
+        let count = doomed.len();
+        for key in doomed {
+            let _ = self.entries.remove(&key);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                let _ = self.order.remove(pos);
+            }
+        }
+        count
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredParetoCandidate {
+    handle: VerifiedEvalHandle,
+    meta: ParetoCandidateMeta,
 }
 
 /// Sub-2 ms Proof-Carrying AI `eval()` Runtime.
 ///
 /// Replays every `.npkg` v3 payload through `#![no_std]` `NoStdLeanKernel` with strict
 /// consumer-owned statement binding before admission, caches verified handles by
-/// `(npkg_blake3, stmt_blake3)` in a bounded LRU cache, and enforces hard capability grants
-/// on both cold and warm executions.
+/// `(npkg_blake3, stmt_blake3, auth_blake3)` in a bounded LRU cache, and integrates:
+/// - **Early-Cutoff Proof Memoization (`ProofMemoCache`)**: avoids redundant CIC replay for
+///   unchanged verified `(spec_id, contract_id, abi_id, stmt_blake3, auth_identity, exec_text)`
+///   while re-verifying structure, LMS/HSS signatures, W^X, revocation, and capability grants;
+/// - **Multi-Tenant Shared RX Deduplication (`SharedRxDedupTable`)**: maps 1 shared RX entry
+///   keyed by `(spec_id, exec_text_blake3)` across `N` tenants with independent capability checks;
+/// - **SP 800-208 LMS-Signed Revocation & Pareto Failover (`LmsRevocationFailover`)**: enforces
+///   signed revocations on every cold/warm/early-cutoff `eval()` and automatically fails over to
+///   the next highest-ranked verified Pareto candidate for the same `spec_id` (or fails closed
+///   with `E_EVAL_REVOKED`).
 pub struct AgentEvalRuntime {
     cache: BoundedLruHandleCache,
+    proof_memo: ProofMemoCache,
+    memo_handles: BTreeMap<ProofMemoKey, VerifiedEvalHandle>,
+    memo_order: VecDeque<ProofMemoKey>,
+    rx_dedup: SharedRxDedupTable,
+    revocation_authority_pk: Option<LmsPublicKey>,
+    applied_revocations: Vec<PolicyRevocationPayload>,
+    pareto_candidates: BTreeMap<[u8; 32], Vec<RegisteredParetoCandidate>>,
     cold_admissions: u64,
     warm_hits: u64,
+    early_cutoff_hits: u64,
+    revocation_failovers: u64,
 }
 
 impl AgentEvalRuntime {
     pub fn with_capacity(max_cache_entries: usize) -> Result<Self, crate::error::Failure> {
         Ok(Self {
             cache: BoundedLruHandleCache::new(max_cache_entries)?,
+            proof_memo: ProofMemoCache::new(max_cache_entries),
+            memo_handles: BTreeMap::new(),
+            memo_order: VecDeque::with_capacity(max_cache_entries),
+            rx_dedup: SharedRxDedupTable::new(),
+            revocation_authority_pk: None,
+            applied_revocations: Vec::new(),
+            pareto_candidates: BTreeMap::new(),
             cold_admissions: 0,
             warm_hits: 0,
+            early_cutoff_hits: 0,
+            revocation_failovers: 0,
         })
     }
 
@@ -1154,9 +1387,29 @@ impl AgentEvalRuntime {
                 entries: BTreeMap::new(),
                 order: VecDeque::with_capacity(DEFAULT_EVAL_CACHE_CAPACITY),
             },
+            proof_memo: ProofMemoCache::new(DEFAULT_EVAL_CACHE_CAPACITY),
+            memo_handles: BTreeMap::new(),
+            memo_order: VecDeque::with_capacity(DEFAULT_EVAL_CACHE_CAPACITY),
+            rx_dedup: SharedRxDedupTable::new(),
+            revocation_authority_pk: None,
+            applied_revocations: Vec::new(),
+            pareto_candidates: BTreeMap::new(),
             cold_admissions: 0,
             warm_hits: 0,
+            early_cutoff_hits: 0,
+            revocation_failovers: 0,
         }
+    }
+
+    /// Pin the SP 800-208 LMS public key authorized to sign policy revocations.
+    pub fn with_revocation_authority(mut self, authority_pk: LmsPublicKey) -> Self {
+        self.revocation_authority_pk = Some(authority_pk);
+        self
+    }
+
+    /// Update/set the pinned SP 800-208 LMS revocation authority public key.
+    pub fn set_revocation_authority(&mut self, authority_pk: LmsPublicKey) {
+        self.revocation_authority_pk = Some(authority_pk);
     }
 
     pub fn cache_len(&self) -> usize {
@@ -1173,6 +1426,352 @@ impl AgentEvalRuntime {
 
     pub const fn warm_hits(&self) -> u64 {
         self.warm_hits
+    }
+
+    pub const fn early_cutoff_hits(&self) -> u64 {
+        self.early_cutoff_hits
+    }
+
+    pub const fn revocation_failovers(&self) -> u64 {
+        self.revocation_failovers
+    }
+
+    pub fn proof_memo_cache(&self) -> &ProofMemoCache {
+        &self.proof_memo
+    }
+
+    pub fn rx_dedup_table(&self) -> &SharedRxDedupTable {
+        &self.rx_dedup
+    }
+
+    pub fn applied_revocations(&self) -> &[PolicyRevocationPayload] {
+        &self.applied_revocations
+    }
+
+    /// Check whether `handle` matches ANY verified LMS policy revocation (by `artifact_blake3`,
+    /// `exec_text_blake3`, symbol `isa`, or `checker_id`).
+    fn revocation_reason_for_handle(
+        revocations: &[PolicyRevocationPayload],
+        handle: &VerifiedEvalHandle,
+    ) -> Option<String> {
+        if revocations.is_empty() {
+            return None;
+        }
+        let art_hex = noble_verify_core::encode_hex(handle.artifact_blake3());
+        let text_hex = noble_verify_core::encode_hex(handle.exec_text_blake3());
+        for rev in revocations {
+            if rev
+                .revoked_artifact_blake3s
+                .iter()
+                .any(|d| d == &art_hex || d == &text_hex)
+            {
+                return Some(format!(
+                    "artifact/exec_text revoked by `{}` ({})",
+                    rev.revocation_id, rev.reason
+                ));
+            }
+            if rev
+                .revoked_checker_ids
+                .iter()
+                .any(|c| c == AGENT_EVAL_CHECKER_ID)
+            {
+                return Some(format!(
+                    "checker `{AGENT_EVAL_CHECKER_ID}` quarantined by `{}` ({})",
+                    rev.revocation_id, rev.reason
+                ));
+            }
+            for sym in handle.symbols() {
+                let sym_art_hex = noble_verify_core::encode_hex(sym.artifact_blake3());
+                if rev
+                    .revoked_artifact_blake3s
+                    .iter()
+                    .any(|d| d == &sym_art_hex)
+                {
+                    return Some(format!(
+                        "symbol `{}` artifact revoked by `{}` ({})",
+                        sym.name(),
+                        rev.revocation_id,
+                        rev.reason
+                    ));
+                }
+                if rev
+                    .revoked_isas
+                    .iter()
+                    .any(|r_isa| npkg_isa_matches_revocation_str(sym.isa(), r_isa))
+                {
+                    return Some(format!(
+                        "symbol `{}` ISA `{}` revoked by `{}` ({})",
+                        sym.name(),
+                        sym.isa().as_str(),
+                        rev.revocation_id,
+                        rev.reason
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Authenticate and apply an SP 800-208 LMS-signed [`SignedPolicyRevocation`].
+    ///
+    /// Rejects unsigned, unpinned, wrong-key, or 1-bit tampered revocations fail-closed with
+    /// `E_EVAL_REVOCATION_SIG_INVALID` without modifying cache or revocation state.
+    /// Immediately evicts any revoked cached handles, memo entries, and shared RX mappings.
+    pub fn apply_signed_revocation(
+        &mut self,
+        signed: &SignedPolicyRevocation,
+    ) -> Result<PolicyRevocationPayload, crate::error::Failure> {
+        let Some(ref authority_pk) = self.revocation_authority_pk else {
+            return Err(crate::error::Failure::new(
+                E_EVAL_REVOCATION_SIG_INVALID,
+                "no pinned SP 800-208 LMS revocation authority configured on AgentEvalRuntime",
+            ));
+        };
+        if self.applied_revocations.len() >= MAX_EVAL_REVOCATIONS {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("revocation registry reached hard cap {MAX_EVAL_REVOCATIONS}"),
+            ));
+        }
+        let payload = signed.verify_against(authority_pk).map_err(|e| {
+            crate::error::Failure::new(E_EVAL_REVOCATION_SIG_INVALID, format!("{e}"))
+        })?;
+        self.applied_revocations.push(payload.clone());
+
+        let rev_snapshot = self.applied_revocations.clone();
+        let _ = self
+            .cache
+            .remove_matching(|h| Self::revocation_reason_for_handle(&rev_snapshot, h).is_some());
+
+        let doomed_memo_keys: Vec<ProofMemoKey> = self
+            .memo_handles
+            .iter()
+            .filter_map(|(k, h)| {
+                if Self::revocation_reason_for_handle(&rev_snapshot, h).is_some() {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in doomed_memo_keys {
+            let _ = self.memo_handles.remove(&key);
+            let _ = self.proof_memo.remove_key(&key);
+            if let Some(pos) = self.memo_order.iter().position(|k| k == &key) {
+                let _ = self.memo_order.remove(pos);
+            }
+        }
+
+        for art in &payload.revoked_artifact_blake3s {
+            let _ = self.rx_dedup.revoke_artifact(art);
+        }
+        Ok(payload)
+    }
+
+    /// Attempt a fail-closed early-cutoff proof memoization hit for a container whose
+    /// `(npkg_blake3)` missed the exact LRU cache (e.g., repackaged metadata) while preserving
+    /// identical verified `(spec_id, contract_id, abi_id, exec_text, symbols, NLD1, policy, auth)`.
+    ///
+    /// Strictly verifies container structure, SP 800-208 LMS/HSS signature (or optional pins),
+    /// W^X, zero RX gaps, exact symbol & NLD1 hashes, revocation state, and `EvalCapGrant`
+    /// BEFORE returning a memoized handle (ZERO false hits on any tamper or auth change).
+    fn try_early_cutoff_memo_hit(
+        &mut self,
+        npkg_bytes: &[u8],
+        stmt_blake3: &[u8; 32],
+        auth: &NpkgV3Auth<'_>,
+        auth_blake3: &[u8; 32],
+        auth_identity_blake3: &[u8; 32],
+        grant: &EvalCapGrant,
+    ) -> Result<Option<VerifiedEvalHandle>, crate::error::Failure> {
+        if self.memo_handles.is_empty() {
+            return Ok(None);
+        }
+        let Ok(s) = verify_npkg_v3_structural_bytes(npkg_bytes) else {
+            return Ok(None);
+        };
+        let mut syms = Vec::with_capacity(s.symbols().len());
+        for (flat_sym, proof_entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
+            syms.push(VerifiedEvalSymbol {
+                name: flat_sym.name().to_string(),
+                isa: proof_entry.isa_profile(),
+                exec_offset: flat_sym.exec_offset(),
+                size_bytes: flat_sym.size_bytes(),
+                stack_bound_bytes: flat_sym.stack_bound_bytes(),
+                spec_id: *proof_entry.spec_id(),
+                artifact_blake3: *proof_entry.artifact_blake3(),
+                nld1_blake3: *proof_entry.nld1_blake3(),
+                target_root: proof_entry.target_root().to_string(),
+            });
+        }
+        let syms_digest = compute_symbols_memo_digest(&syms);
+        let memo_key = build_proof_memo_key(
+            s.spec_id(),
+            s.contract_id(),
+            s.abi_id(),
+            stmt_blake3,
+            auth_identity_blake3,
+            s.exec_text_blake3(),
+            &syms_digest,
+        );
+        let Some(memo_handle) = self.memo_handles.get(&memo_key).cloned() else {
+            return Ok(None);
+        };
+        if grant.reject_dev_keys && !memo_handle.dev_keys_rejected() {
+            return Ok(None);
+        }
+
+        // Authenticate THIS exact container before allowing an early-cutoff hit.
+        match auth {
+            NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id,
+                expected_exec_text_blake3,
+                expected_artifact_blake3,
+            } => {
+                if expected_exec_text_blake3.is_none() && expected_artifact_blake3.is_none() {
+                    return Ok(None);
+                }
+                if let Some(exp) = expected_spec_id {
+                    if s.spec_id() != exp {
+                        return Ok(None);
+                    }
+                }
+                if let Some(exp) = expected_exec_text_blake3 {
+                    if s.exec_text_blake3() != exp {
+                        return Ok(None);
+                    }
+                }
+                if let Some(exp) = expected_artifact_blake3 {
+                    if s.artifact_blake3() != exp {
+                        return Ok(None);
+                    }
+                }
+            }
+            NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey,
+                signature,
+                custody: _,
+            } => {
+                let msg = s.canonical_lms_signing_message_v3();
+                if verify_lms_signature(pubkey, signature, &msg).is_err() {
+                    return Ok(None);
+                }
+            }
+            NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+                pubkey,
+                signature,
+                custody: _,
+            } => {
+                let msg = s.canonical_lms_signing_message_v3();
+                if verify_lms_signature(pubkey, signature, &msg).is_err() {
+                    return Ok(None);
+                }
+            }
+            NpkgV3Auth::PinnedHssSignatureV3 {
+                pubkey,
+                signature,
+                custody: _,
+            } => {
+                let msg = s.canonical_lms_signing_message_v3();
+                if verify_hss_signature(pubkey, &msg, signature).is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Verify W^X and zero RX gaps on THIS container's payload before early-cutoff reuse.
+        if s.is_fat_multi_isa() {
+            if !s.payload_slice().starts_with(&NFAT_MAGIC) {
+                return Ok(None);
+            }
+            if check_elf_payload_wx(s.payload_slice(), NpkgCoreIsaProfile::X86_64Baseline).is_err()
+            {
+                return Ok(None);
+            }
+        } else if let Some(first_sym) = syms.first() {
+            if check_elf_payload_wx(s.payload_slice(), first_sym.isa()).is_err() {
+                return Ok(None);
+            }
+        }
+        if check_zero_unverified_rx_gaps(s.exec_text_slice(), &syms).is_err() {
+            return Ok(None);
+        }
+
+        // Exact byte-for-byte exec_text & symbol parity with the memoized verified handle.
+        if memo_handle.exec_text_bytes() != s.exec_text_slice() || memo_handle.symbols() != syms {
+            return Ok(None);
+        }
+
+        // Construct the container-bound handle carrying THIS container's exact digests.
+        let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
+        let reused = VerifiedEvalHandle {
+            cache_key: EvalCacheKey::new(npkg_blake3, *stmt_blake3, *auth_blake3),
+            spec_id: *s.spec_id(),
+            contract_id: *s.contract_id(),
+            abi_id: *s.abi_id(),
+            artifact_blake3: *s.artifact_blake3(),
+            exec_text_blake3: *s.exec_text_blake3(),
+            exec_text_bytes: s.exec_text_slice().to_vec(),
+            symbols: syms,
+            cold_replay_us: memo_handle.cold_replay_us(),
+            kernel_steps_used: memo_handle.kernel_steps_used(),
+            replayed_symbol_count: memo_handle.replayed_symbol_count(),
+            dev_keys_rejected: grant.reject_dev_keys,
+            admitted: memo_handle.admitted(),
+            independent_kernel_verified: memo_handle.independent_kernel_verified(),
+        };
+
+        // Fail-closed revocation check on BOTH the memoized handle and this container's artifact.
+        if let Some(reason) = Self::revocation_reason_for_handle(&self.applied_revocations, &reused)
+        {
+            return Err(crate::error::Failure::new(E_EVAL_REVOKED, reason));
+        }
+
+        // Non-widening EvalCapGrant checks on every early-cutoff hit!
+        for sym in reused.symbols() {
+            if !grant.allows_isa(sym.isa()) {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_ISA_FORBIDDEN,
+                    format!(
+                        "symbol `{}` ISA `{}` is forbidden by EvalCapGrant.allowed_isa",
+                        sym.name(),
+                        sym.isa().as_str()
+                    ),
+                ));
+            }
+        }
+        if reused.kernel_steps_used() > grant.max_steps {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_STEPS_EXCEEDED,
+                format!(
+                    "replayed kernel steps {} exceed EvalCapGrant.max_steps {}",
+                    reused.kernel_steps_used(),
+                    grant.max_steps
+                ),
+            ));
+        }
+
+        match self.proof_memo.lookup_exact(&memo_key) {
+            MemoLookupResult::Hit {
+                entry: _,
+                lookup_us: _,
+                caller_reproofs: _,
+            } => {
+                if let Some(pos) = self.memo_order.iter().position(|k| k == &memo_key) {
+                    let _ = self.memo_order.remove(pos);
+                }
+                self.memo_order.push_back(memo_key);
+                self.cache.insert(reused.cache_key(), reused.clone());
+                self.warm_hits = self.warm_hits.saturating_add(1);
+                self.early_cutoff_hits = self.early_cutoff_hits.saturating_add(1);
+                Ok(Some(reused))
+            }
+            MemoLookupResult::Miss {
+                reason: _,
+                lookup_us: _,
+                caller_reproofs: _,
+            } => Ok(None),
+        }
     }
 
     /// Admit a `.npkg` v3 payload via unconditional `NoStdLeanKernel` CIC replay + consumer
@@ -1210,12 +1809,18 @@ impl AgentEvalRuntime {
         let stmt_blake3 =
             compute_expected_statements_blake3(policy, &base_checkpoint.closure_blake3());
         let auth_blake3 = compute_auth_blake3(auth);
+        let auth_identity_blake3 = compute_auth_identity_blake3(auth);
         let cache_key = EvalCacheKey::new(npkg_blake3, stmt_blake3, auth_blake3);
 
-        // Warm hit check: STILL enforces auth pin re-validation + non-widening grant invariants
-        // (allowed_isa, max_steps, dev-key policy). Cache entries are NEVER shared across
-        // different auth modes, pubkeys, signatures, custody profiles, or optional pins.
+        // Warm hit check: STILL enforces revocation + auth pin re-validation + non-widening grant
+        // invariants (allowed_isa, max_steps, dev-key policy). Cache entries are NEVER shared
+        // across different auth modes, pubkeys, signatures, custody profiles, or optional pins.
         if let Some(hit) = self.cache.get(&cache_key) {
+            if let Some(reason) =
+                Self::revocation_reason_for_handle(&self.applied_revocations, &hit)
+            {
+                return Err(crate::error::Failure::new(E_EVAL_REVOKED, reason));
+            }
             if grant.reject_dev_keys && !hit.dev_keys_rejected() {
                 // Never reuse a dev-key-admitted handle under a stricter production grant.
             } else {
@@ -1245,6 +1850,19 @@ impl AgentEvalRuntime {
                 self.warm_hits = self.warm_hits.saturating_add(1);
                 return Ok((hit, true));
             }
+        }
+
+        // Early-cutoff proof memoization check for unchanged verified callee/spec under same
+        // authenticated identity (zero redundant CIC replay while preserving full verification!).
+        if let Some(memo_hit) = self.try_early_cutoff_memo_hit(
+            npkg_bytes,
+            &stmt_blake3,
+            auth,
+            &auth_blake3,
+            &auth_identity_blake3,
+            grant,
+        )? {
+            return Ok((memo_hit, true));
         }
 
         // Cold path: unconditional NoStdLeanKernel CIC replay + structural/W^X/RX-gap verification.
@@ -1347,48 +1965,86 @@ impl AgentEvalRuntime {
             independent_kernel_verified: view.independent_kernel_verified(),
         };
 
+        // Fail-closed revocation check BEFORE caching or returning the admitted handle!
+        if let Some(reason) =
+            Self::revocation_reason_for_handle(&self.applied_revocations, &handle)
+        {
+            return Err(crate::error::Failure::new(E_EVAL_REVOKED, reason));
+        }
+
+        let syms_digest = compute_symbols_memo_digest(handle.symbols());
+        let memo_key = build_proof_memo_key(
+            handle.spec_id(),
+            handle.contract_id(),
+            handle.abi_id(),
+            &stmt_blake3,
+            &auth_identity_blake3,
+            handle.exec_text_blake3(),
+            &syms_digest,
+        );
+        let max_stack = handle
+            .symbols()
+            .iter()
+            .map(VerifiedEvalSymbol::stack_bound_bytes)
+            .max()
+            .unwrap_or(0);
+        if self.memo_handles.contains_key(&memo_key) {
+            if let Some(pos) = self.memo_order.iter().position(|k| k == &memo_key) {
+                let _ = self.memo_order.remove(pos);
+            }
+        } else {
+            while self.memo_handles.len() >= self.cache.capacity() {
+                if let Some(evicted) = self.memo_order.pop_front() {
+                    let _ = self.memo_handles.remove(&evicted);
+                    let _ = self.proof_memo.remove_key(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        let _ = self.proof_memo.insert(MemoizedProofEntry {
+            key: memo_key.clone(),
+            nld1_blake3: noble_verify_core::encode_hex(&syms_digest),
+            nld1_bytes_len: handle.exec_text_bytes().len(),
+            callee_summary_blake3: memo_key.canonical_digest_hex(),
+            proven_stack_bytes: max_stack,
+        });
+        self.memo_handles.insert(memo_key.clone(), handle.clone());
+        self.memo_order.push_back(memo_key);
+
         self.cache.insert(cache_key, handle.clone());
         self.cold_admissions = self.cold_admissions.saturating_add(1);
         Ok((handle, false))
     }
 
-    /// Admit (or hit bounded LRU cache) and execute a verified `.npkg` v3 symbol under
-    /// hard [`EvalCapGrant`] bounds, returning a timed [`EvalReceipt`].
-    pub fn eval_with_executor<E: EvalSandboxExecutor>(
-        &mut self,
-        npkg_bytes: &[u8],
-        base_checkpoint: &BaseEnvCheckpoint,
-        policy: EvalAdmissionPolicy<'_>,
-        auth: &NpkgV3Auth<'_>,
+    fn execute_verified_handle<E: EvalSandboxExecutor>(
+        handle: &VerifiedEvalHandle,
         symbol_name: &str,
         input: &[u8],
         grant: &EvalCapGrant,
         executor: &E,
+        cache_hit: bool,
+        total_t0: Instant,
     ) -> Result<EvalReceipt, crate::error::Failure> {
-        let total_t0 = Instant::now();
-        grant.validate()?;
-        if input.len() > grant.max_input_bytes {
-            return Err(crate::error::Failure::new(
-                E_EVAL_CAP_INPUT_EXCEEDED,
-                format!(
-                    "input length {} B exceeds EvalCapGrant.max_input_bytes {} B",
-                    input.len(),
-                    grant.max_input_bytes
-                ),
-            ));
-        }
-
-        let (handle, cache_hit) =
-            self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
         let sym = handle.symbol(symbol_name).ok_or_else(|| {
             crate::error::Failure::new(
                 E_EVAL_SYMBOL_NOT_FOUND,
                 format!("symbol `{symbol_name}` not found in verified .npkg v3 handle"),
             )
         })?;
+        if !grant.allows_isa(sym.isa()) {
+            return Err(crate::error::Failure::new(
+                E_EVAL_ISA_FORBIDDEN,
+                format!(
+                    "symbol `{}` ISA `{}` is forbidden by EvalCapGrant.allowed_isa",
+                    sym.name(),
+                    sym.isa().as_str()
+                ),
+            ));
+        }
 
         let exec_t0 = Instant::now();
-        let exec_out = executor.execute(&handle, sym, input, grant)?;
+        let exec_out = executor.execute(handle, sym, input, grant)?;
         let warm_exec_us = u64::try_from(exec_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         if exec_out.output.len() > grant.max_output_bytes {
@@ -1433,6 +2089,356 @@ impl AgentEvalRuntime {
             admitted: handle.admitted(),
             independent_kernel_verified: handle.independent_kernel_verified(),
         })
+    }
+
+    /// Admit (or hit bounded LRU / early-cutoff proof memo cache) and execute a verified `.npkg`
+    /// v3 symbol under hard [`EvalCapGrant`] bounds, returning a timed [`EvalReceipt`].
+    pub fn eval_with_executor<E: EvalSandboxExecutor>(
+        &mut self,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        policy: EvalAdmissionPolicy<'_>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+        executor: &E,
+    ) -> Result<EvalReceipt, crate::error::Failure> {
+        let total_t0 = Instant::now();
+        grant.validate()?;
+        if input.len() > grant.max_input_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_INPUT_EXCEEDED,
+                format!(
+                    "input length {} B exceeds EvalCapGrant.max_input_bytes {} B",
+                    input.len(),
+                    grant.max_input_bytes
+                ),
+            ));
+        }
+
+        let (handle, cache_hit) =
+            self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
+        Self::execute_verified_handle(
+            &handle,
+            symbol_name,
+            input,
+            grant,
+            executor,
+            cache_hit,
+            total_t0,
+        )
+    }
+
+    /// Multi-tenant `eval()` sharing ONE physical RX mapping per verified `(spec_id, exec_text_blake3)`
+    /// in [`SharedRxDedupTable`] while independently enforcing each tenant's non-widening
+    /// [`EvalCapGrant`] and SP 800-208 LMS revocations on every invocation.
+    pub fn eval_for_tenant_with_executor<E: EvalSandboxExecutor>(
+        &mut self,
+        tenant_id: &str,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        policy: EvalAdmissionPolicy<'_>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+        executor: &E,
+    ) -> Result<TenantEvalReceipt, crate::error::Failure> {
+        if tenant_id.trim().is_empty() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "tenant_id must be non-empty",
+            ));
+        }
+        let total_t0 = Instant::now();
+        grant.validate()?;
+        if input.len() > grant.max_input_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_INPUT_EXCEEDED,
+                format!(
+                    "input length {} B exceeds EvalCapGrant.max_input_bytes {} B",
+                    input.len(),
+                    grant.max_input_bytes
+                ),
+            ));
+        }
+
+        let (handle, cache_hit) =
+            self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
+        let receipt = Self::execute_verified_handle(
+            &handle,
+            symbol_name,
+            input,
+            grant,
+            executor,
+            cache_hit,
+            total_t0,
+        )?;
+        let spec_hex = noble_verify_core::encode_hex(handle.spec_id());
+        let exec_hex = noble_verify_core::encode_hex(handle.exec_text_blake3());
+        let binding = self.rx_dedup.bind_tenant_idempotent(
+            tenant_id.to_string(),
+            symbol_name.to_string(),
+            spec_hex,
+            exec_hex,
+            handle.exec_text_bytes().len(),
+        );
+        let unique_rx_mappings = self.rx_dedup.unique_rx_mappings();
+        Ok(TenantEvalReceipt {
+            tenant_id: tenant_id.to_string(),
+            rx_mapping_id: binding.mapping_id,
+            unique_rx_mappings,
+            receipt,
+        })
+    }
+
+    /// Convenience multi-tenant `eval()` using [`DeterministicKernelExecutor`].
+    pub fn eval_for_tenant(
+        &mut self,
+        tenant_id: &str,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        policy: EvalAdmissionPolicy<'_>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<TenantEvalReceipt, crate::error::Failure> {
+        self.eval_for_tenant_with_executor(
+            tenant_id,
+            npkg_bytes,
+            base_checkpoint,
+            policy,
+            auth,
+            symbol_name,
+            input,
+            grant,
+            &DeterministicKernelExecutor,
+        )
+    }
+
+    /// Admit a `.npkg` v3 candidate through [`Self::admit_npkg_v3`] and register it in the
+    /// per-`spec_id` Pareto failover table for automatic SP 800-208 LMS revocation failover.
+    pub fn register_verified_pareto_candidate(
+        &mut self,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        policy: EvalAdmissionPolicy<'_>,
+        auth: &NpkgV3Auth<'_>,
+        grant: &EvalCapGrant,
+        meta: ParetoCandidateMeta,
+    ) -> Result<VerifiedEvalHandle, crate::error::Failure> {
+        let (handle, _cache_hit) =
+            self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
+        let entry = self
+            .pareto_candidates
+            .entry(*handle.spec_id())
+            .or_default();
+        if let Some(existing) = entry
+            .iter_mut()
+            .find(|c| c.handle.artifact_blake3() == handle.artifact_blake3())
+        {
+            existing.handle = handle.clone();
+            existing.meta = meta;
+            return Ok(handle);
+        }
+        if entry.len() >= MAX_PARETO_CANDIDATES_PER_SPEC {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!(
+                    "pareto candidate table for spec reached hard cap {MAX_PARETO_CANDIDATES_PER_SPEC}"
+                ),
+            ));
+        }
+        entry.push(RegisteredParetoCandidate {
+            handle: handle.clone(),
+            meta,
+        });
+        Ok(handle)
+    }
+
+    /// Execute the highest-ranked non-revoked verified Pareto candidate registered for `spec_id`,
+    /// automatically failing over across [`LmsRevocationFailover`] when a previously cached/active
+    /// candidate has been revoked via [`Self::apply_signed_revocation`].
+    ///
+    /// Fails closed with `E_EVAL_REVOKED` when zero non-revoked eligible candidates remain.
+    pub fn eval_spec_with_failover_with_executor<E: EvalSandboxExecutor>(
+        &mut self,
+        spec_id: &[u8; 32],
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+        executor: &E,
+    ) -> Result<EvalFailoverReceipt, crate::error::Failure> {
+        let total_t0 = Instant::now();
+        grant.validate()?;
+        if input.len() > grant.max_input_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_INPUT_EXCEEDED,
+                format!(
+                    "input length {} B exceeds EvalCapGrant.max_input_bytes {} B",
+                    input.len(),
+                    grant.max_input_bytes
+                ),
+            ));
+        }
+
+        let Some(registered) = self.pareto_candidates.get(spec_id) else {
+            return Err(crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!(
+                    "no verified Pareto candidates registered for spec_id `{}`",
+                    noble_verify_core::encode_hex(spec_id)
+                ),
+            ));
+        };
+
+        let spec_hex = noble_verify_core::encode_hex(spec_id);
+        let mut eligible: Vec<(&RegisteredParetoCandidate, ProvedImplRecord)> = Vec::new();
+        for cand in registered {
+            if grant.reject_dev_keys && !cand.handle.dev_keys_rejected() {
+                continue;
+            }
+            if cand.handle.kernel_steps_used() > grant.max_steps {
+                continue;
+            }
+            let Some(sym) = cand.handle.symbol(symbol_name) else {
+                continue;
+            };
+            if !grant.allows_isa(sym.isa()) {
+                continue;
+            }
+            eligible.push((
+                cand,
+                ProvedImplRecord {
+                    label: cand.meta.label.clone(),
+                    spec_id: spec_hex.clone(),
+                    artifact_blake3: noble_verify_core::encode_hex(cand.handle.artifact_blake3()),
+                    isa_required: canonical_revocation_isa_label(sym.isa()).to_string(),
+                    target_sem_id: cand.meta.target_sem_id.clone(),
+                    checker_id: cand.meta.checker_id.clone(),
+                    latency_ns: cand.meta.latency_ns,
+                    stack_bound_bytes: cand.meta.stack_bound_bytes,
+                },
+            ));
+        }
+
+        if eligible.is_empty() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!("zero capability-compatible verified candidates remain for spec_id `{spec_hex}`"),
+            ));
+        }
+
+        // Count how many eligible candidates are disqualified by active LMS revocations.
+        let mut revoked_skipped = 0usize;
+        for (cand, rec) in &eligible {
+            let revoked = self.applied_revocations.iter().any(|r| rec.is_revoked_by(r))
+                || Self::revocation_reason_for_handle(&self.applied_revocations, &cand.handle)
+                    .is_some();
+            if revoked {
+                revoked_skipped = revoked_skipped.saturating_add(1);
+            }
+        }
+
+        // Use `LmsRevocationFailover` (`RevocationFailoverTable`) when an authority key is pinned,
+        // or deterministic Pareto filtering over `ProvedImplRecord`s.
+        let chosen_art_hex = if let Some(ref authority_pk) = self.revocation_authority_pk {
+            let records: Vec<ProvedImplRecord> = eligible
+                .iter()
+                .filter(|(cand, _)| {
+                    Self::revocation_reason_for_handle(&self.applied_revocations, &cand.handle)
+                        .is_none()
+                })
+                .map(|(_, r)| r.clone())
+                .collect();
+            let mut table =
+                LmsRevocationFailover::new(spec_hex.clone(), authority_pk.clone(), records)
+                    .map_err(|e| crate::error::Failure::new(E_EVAL_REVOKED, format!("{e}")))?;
+            for rev in &self.applied_revocations {
+                let _ = table
+                    .apply_verified_payload(rev.clone())
+                    .map_err(|e| crate::error::Failure::new(E_EVAL_REVOKED, format!("{e}")))?;
+            }
+            table
+                .active()
+                .map(|r| r.artifact_blake3.clone())
+                .ok_or_else(|| {
+                    crate::error::Failure::new(
+                        E_EVAL_REVOKED,
+                        format!("all verified implementations for spec_id `{spec_hex}` are revoked"),
+                    )
+                })?
+        } else {
+            eligible
+                .iter()
+                .filter(|(cand, rec)| {
+                    !self.applied_revocations.iter().any(|r| rec.is_revoked_by(r))
+                        && Self::revocation_reason_for_handle(
+                            &self.applied_revocations,
+                            &cand.handle,
+                        )
+                        .is_none()
+                })
+                .min_by_key(|(_, rec)| (rec.latency_ns, rec.stack_bound_bytes))
+                .map(|(_, rec)| rec.artifact_blake3.clone())
+                .ok_or_else(|| {
+                    crate::error::Failure::new(
+                        E_EVAL_REVOKED,
+                        format!("all verified implementations for spec_id `{spec_hex}` are revoked"),
+                    )
+                })?
+        };
+
+        let chosen = eligible
+            .iter()
+            .find(|(_, rec)| rec.artifact_blake3 == chosen_art_hex)
+            .map(|(cand, _)| (*cand).clone())
+            .ok_or_else(|| {
+                crate::error::Failure::new(
+                    E_EVAL_REVOKED,
+                    "selected failover candidate missing from registered set",
+                )
+            })?;
+
+        let receipt = Self::execute_verified_handle(
+            &chosen.handle,
+            symbol_name,
+            input,
+            grant,
+            executor,
+            true,
+            total_t0,
+        )?;
+        let failed_over = revoked_skipped > 0;
+        if failed_over {
+            self.revocation_failovers = self.revocation_failovers.saturating_add(1);
+        }
+        Ok(EvalFailoverReceipt {
+            selected_label: chosen.meta.label,
+            selected_artifact_blake3: chosen_art_hex,
+            failed_over,
+            revoked_candidates_skipped: revoked_skipped,
+            receipt,
+        })
+    }
+
+    /// Convenience failover `eval()` using [`DeterministicKernelExecutor`].
+    pub fn eval_spec_with_failover(
+        &mut self,
+        spec_id: &[u8; 32],
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<EvalFailoverReceipt, crate::error::Failure> {
+        self.eval_spec_with_failover_with_executor(
+            spec_id,
+            symbol_name,
+            input,
+            grant,
+            &DeterministicKernelExecutor,
+        )
     }
 
     /// Convenience `eval()` entry point using [`DeterministicKernelExecutor`], which returns a
