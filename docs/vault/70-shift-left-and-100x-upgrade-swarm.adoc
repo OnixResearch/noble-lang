@@ -1,0 +1,52 @@
+= Shift-Left & 100x Upgrade Swarm: Linear `SealPermit`, Canonical Verus Admitter, `<50 ms` FastVC+Valence Loop, Live CA-Fabric Runtime, AArch64 Byte Proofs, 10-Kernel PVH Shrink & 2-Tier Workspace (`2026-12-21`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, shift-left, seal-permit, theorem-ref, verus, fastvc, valence, ca-fabric, aarch64, pvh, multi-target, workspace, cairn
+:updated: 2026-12-21
+
+== 1. Summary
+
+Following the merge of PR `#192` (`ef700d26`, Vault #69 F1–F7 fixes), a 6-worker, 2-wave file-disjoint swarm landed all remaining shift-left type-state closures and 100x architectural multipliers (excluding GitHub hosted CI):
+
+[cols="2,2,5", options="header"]
+|===
+| Track | Commit | Verified Deliverables
+
+| **Track A — Unforgeable Type-State Admission (`w1-types`)**
+| `b9710c7d`
+| Added linear private-constructor `SealPermit` minted solely from `&NpkgV3Admitted` / `&NpkgV3CodeBound`, replay-minted `VerifiedTheoremRef` + `AdmissionCapability::from_verified_replay`, Verus-verified `wx_mark_tlb_flushed_checked` (`2,367` verified / `0` errors / `700/700` obligations), pack-time anti-tautology (`E_NPKG_VACUOUS_THEOREM`), honest F7 `.so` `unverified_text_bytes`, admitted-by-default C/Python/Bun SDK wrappers (`noble_npkg_admit_v3` / `admit_npkg_v3` / `admitNpkgV3`), and 6 new Gate 17 mutation tests (`24` `compile_fail` proofs).
+
+| **Track B — Canonical Verus `#![no_std]` Admitter & TCB Ledger Restoration (`w2-tcb-collapse`)**
+| `719f05c9`
+| Unified `#![no_std]` `canonical_admit_core` across `noble-pcc-self` (`< 1,500` prod LOC, single prod dep `noble-pcc-elf-core`), `noble-verify-core`, and `noble-verify-abi` (with cross-parity & 5,405 Zen 5 `PROT_NONE` 4-way DDC parity); completed `.so` F7 assertions across `noble-witness-check`; slimmed `noble-witness-check` files and restored `noble-ci-gates check-tcb-rule-ledger` from `13` errors to **`0` errors** (`tcb_lock_verified: true`).
+
+| **Track C — Keystroke-Time `<50 ms` FastVC + Valence Proof-Cache & `build-verified` (`w1-keystroke`)**
+| `169d2b8e`
+| Extended `noble guard-nssa` and MCP `noble_guard_nssa` with `<50 ms` FastVC pre-check + Valence proof-cache early-cutoff lookup (`--fastvc`, `--cache`, batch mode); added unified `noble build-verified` (`noble.build-verified.v1`); fixed `release-bundle` / `crypto_so` `E_NPKG_PROOF_REQUIRED` by wiring `--nld1-dir` + two-pass `.npkg` v3 LMS signing (zero proof bypass); added `cargo xtask dev-check` (`~3.2 s`, `46/46` `.nssa` sweep) and `.pre-commit-config.yaml` `.nssa` hook.
+
+| **Track D+F — AArch64 `MachineByteCodeBound` Parity, 10-Kernel PVH Shrink & Multi-Target `.npkg` v3 (`w1-pvh-multiisa`)**
+| `9f244807`
+| Proved **4** exact Fleet TCB AArch64 kernels (`353` emitted ARM64 words + `5` fail-closed 1-bit flip refutations) in `verification/gpu-lower/proofs/NobleAarch64FleetByteProof.lean` (`lean` 4.35 `0 sorryAx`, `nanoda_bin` 8 MiB `4,364` decls, `con-ron --verified --jobs=1` `4,004` decls, `leanchecker-paranoid --fresh` PASS), closing F6's `0`-AArch64 gap; wired `kernels/nssa2/pvh_tcp_arp_tx.nssa` into equal-`-O2` 10-kernel PVH unikernels (**`43,769 B -> 43,257 B`**, **`-512 B`** C `.text`, `wx_segments_count == 0`, stub zero-C-fallback ablation); added `#![forbid(unsafe_code)]` Rust 5-target `.npkg` v3 slice lowerer (`multi_target_npkg.rs`: `x86_64` + `aarch64` + `riscv64` + `wasm32` + IEEE 1364-2005 `rtl`).
+
+| **Track E — Live `noble-ca-fabric` Integration in `noble-execd` & `noble-iroh-store` (`w1-ca-execd`)**
+| `79c4dca7`
+| Removed raw `mprotect(..., PROT_EXEC)` strings from production `noble-ca-fabric` and `noble-prod-stack` (closing Gate 17 cleanly); wired `ProofMemoCache` early-cutoff, `SharedRxDedupTable` multi-tenant RX dedup, `ParetoResolver`, `HardwareLateBinder`, and `LmsRevocationFailover` (`E_EVAL_REVOKED`) directly into live `noble-execd` (`AgentEvalRuntime`, preserving `#![no_std]` core) and `noble-iroh-store` (`SuperoptMarketStore` & `FoundryDaemon`).
+
+| **Track G — 2-Tier Tools Workspace, `noble-pcc-elf-core` Clippy `0` Warnings & Cairn Reconciliation (`w2-workspace-hygiene`)**
+| `b381ab3c`
+| Created offline 2nd-tier `tools/Cargo.toml` + `tools/Cargo.lock` uniting `16` out-of-TCB tool crates while keeping Tier-1 root TCB `Cargo.toml` isolated and `noble-pcc-self` standalone; burned down `noble-pcc-elf-core` clippy `-D warnings` from **`463 -> 0`** (`0` safety-lint suppressions, `0` `#[allow]` in `.rs`); archived `29` completed `.cairn/changes/` (`44 -> 15` active, `cairn doctor` clean).
+|===
+
+== 2. Integrated Final Verification Receipts
+
+All gates executed on integrated `main` after merging all 6 tracks and synchronizing generated docs (`README.md`, `docs/SCOPE_CARD.md`):
+
+* `cargo --offline xtask check-tcb-hygiene`: **`17/17` PASS** (incl. Gate 1 zero `#[allow]`, Gate 6 zero `sorry`/`bv_decide`, Gate 8 zero synthetic verified, Gate 11 zero-POSIX, Gate 13 zero unallowlisted store paths, Gate 15 `258` `.lean` files clean, Gate 16 docs sync clean, Gate 17 `24` `compile_fail` proofs clean).
+* `cargo --offline xtask verify-verus`: **PASS** (`2,367` verified, `0` errors, `700/700` obligations & pins, `654` `spec_fns`, `394` `consts`, `0` truncated pins).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`0` errors, `tcb_lock_verified: true`).
+* `cargo --offline run -p noble-ci-gates -- lean-core-uniqueness`: **PASS** (`258` `.lean` files, `392` unique active core types, `0` violations).
+* `cargo --offline xtask dev-check`: **PASS** (Gate 17 + `46/46` `.nssa` FastVC guard sweep + `readme --check`).
+* `cargo --offline clippy -p noble-pcc-elf-core --all-targets -- -D warnings`: **PASS** (`0` warnings).
+* `cargo --offline check --locked --manifest-path tools/Cargo.toml --workspace`: **PASS** (`16` tool crates offline).
+
+Upstream Friction: none

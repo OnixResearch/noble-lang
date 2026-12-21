@@ -48,7 +48,13 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn find_tool(candidates: &[&str], fallback: &str) -> PathBuf {
+fn find_tool(env_var: &str, candidates: &[&str], fallback: &str) -> PathBuf {
+    if let Ok(val) = std::env::var(env_var) {
+        let p = PathBuf::from(val);
+        if p.exists() {
+            return p;
+        }
+    }
     for c in candidates {
         let p = PathBuf::from(c);
         if p.exists() {
@@ -60,19 +66,13 @@ fn find_tool(candidates: &[&str], fallback: &str) -> PathBuf {
 
 fn find_clang_and_lld() -> (PathBuf, PathBuf) {
     let clang = find_tool(
-        &[
-            "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
-            "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
-            "/run/current-system/sw/bin/clang",
-        ],
+        "NOBLE_FREESTANDING_CLANG",
+        &["/run/current-system/sw/bin/clang"],
         "clang",
     );
     let lld = find_tool(
-        &[
-            "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
-            "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin/ld.lld",
-            "/run/current-system/sw/bin/ld.lld",
-        ],
+        "NOBLE_LLD",
+        &["/run/current-system/sw/bin/ld.lld"],
         "ld.lld",
     );
     (clang, lld)
@@ -382,11 +382,9 @@ fn pvh_tcp_arp_tx_wiring_shrinks_equal_o2_unverified_text_and_proves_zero_c_fall
     // the 10-kernel ELF while `noble_pvh_tcp_arp_tx_verified_rx` & `noble_net_register_tcp_arp_tx_fn`
     // are present!
     let nm_bin = find_tool(
-        &[
-            "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin/llvm-nm",
-            "/run/current-system/sw/bin/nm",
-        ],
-        "nm",
+        "NOBLE_LLVM_NM",
+        &["/run/current-system/sw/bin/llvm-nm", "/run/current-system/sw/bin/nm"],
+        "llvm-nm",
     );
     let out = Command::new(&nm_bin)
         .arg(&elf10_path)

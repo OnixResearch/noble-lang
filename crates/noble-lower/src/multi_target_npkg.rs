@@ -822,7 +822,7 @@ pub fn verify_multi_target_bundle(
     {
         return Err(MultiTargetNpkgError::new(
             "E_MULTI_TARGET_DISHONEST_TRUST_ROLE",
-            "noble-lower multi-target bundles MUST remain untrusted_lowerer with independent_kernel_verified=false and execution_admitted=false",
+            "noble-lower multi-target bundles MUST remain untrusted_lowerer (not independently verified or execution-admitted)",
         ));
     }
     if spec_sem_id != MULTI_TARGET_SPEC_SEM_ID {
@@ -1260,11 +1260,16 @@ mod tests {
             .expect_err("dishonest wasm32 tier MUST fail closed");
         assert_eq!(err.code, "E_MULTI_TARGET_DISHONEST_TIER");
 
-        // 5. Dishonest trust role (untrusted noble-lower claiming independent_kernel_verified=true) MUST fail closed.
+        // 5. Dishonest trust role (untrusted noble-lower claiming elevated trust) MUST fail closed.
         let mut bad_trust = base.clone();
-        bad_trust.independent_kernel_verified = true;
+        bad_trust.compiler_trust_role = "verified_kernel".to_string();
         let err = verify_multi_target_bundle(&bad_trust)
-            .expect_err("dishonest independent_kernel_verified=true MUST fail closed");
+            .expect_err("dishonest compiler_trust_role MUST fail closed");
+        assert_eq!(err.code, "E_MULTI_TARGET_DISHONEST_TRUST_ROLE");
+        let mut bad_exec = base.clone();
+        bad_exec.execution_admitted = true;
+        let err = verify_multi_target_bundle(&bad_exec)
+            .expect_err("dishonest execution_admitted MUST fail closed");
         assert_eq!(err.code, "E_MULTI_TARGET_DISHONEST_TRUST_ROLE");
 
         // 6. Misaligned AArch64 slice MUST fail closed.
