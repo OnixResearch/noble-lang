@@ -306,20 +306,19 @@ pub fn verify_npkg_bytes<'a>(
 /// Rejects legacy unreplayed v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`),
 /// dev CI keys in production custody (`E_RELEASE_DEV_KEY_FORBIDDEN`), and compromised-key
 /// forgeries fail-closed before minting [`VerifiedAdmission`]. A validly signed forgery is
-/// caught because `replay_policy` must carry `symbol_bindings`: each theorem must be about the
-/// symbol's exact bytes under the consumer-pinned meaning closure (audit C1/C2).
+/// caught because `policy` is an `NpkgV3AdmissionPolicy`, whose statements and code bindings are
+/// required fields: each theorem must be about the symbol's exact bytes under the
+/// consumer-pinned meaning closure (audit C1/C2). [`VerifiedAdmission`] is built only from the
+/// resulting `NpkgV3Admitted`.
 pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     npkg_bytes: &'a [u8],
     auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,
-    replay_policy: &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy<'_>,
+    policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
 ) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
-    let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(
-        npkg_bytes,
-        auth,
-        replay_policy,
-    )
-    .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
-    let s = view.structure();
+    let admitted =
+        noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(npkg_bytes, auth, policy)
+            .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
+    let s = admitted.view().structure();
     let payload = s.payload_slice();
     let executable_entry_vaddr = if payload.starts_with(&noble_pcc_core::elf64_loader::ELF_MAGIC) {
         let target_isa = match s
@@ -384,7 +383,7 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
         executable_entry_vaddr,
         is_live_replayed: true,
         // Single-kernel in-process NoStdLeanKernel replay is NOT triple-kernel verified.
-        is_independent_kernel_verified: view.independent_kernel_verified(),
+        is_independent_kernel_verified: admitted.view().independent_kernel_verified(),
         symbols,
         symtab_json,
     };

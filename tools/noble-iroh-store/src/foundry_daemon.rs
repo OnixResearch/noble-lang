@@ -12,7 +12,7 @@
 //!    (`crate::bao_stream_verify::BaoStreamVerifier`), rejecting chunk-#0 tamper on
 //!    packet #1 (`E_BAO_ROOT_MISMATCH`) BEFORE touching the proof kernel.
 //! 3. Enforces unconditional consumer-statement- and code-bound `#![no_std]` `NoStdLeanKernel`
-//!    CIC replay (`verify_npkg_v3_and_replay_nld1`) + non-dev SP 800-208 LMS/HSS canonical
+//!    CIC replay (`verify_npkg_v3_and_replay_code_bound`) + non-dev SP 800-208 LMS/HSS canonical
 //!    `noble-spec-market-candidate-sig/v1` signature checks (rejecting
 //!    `DEV_CI_LMS_PUBKEY_BLAKE3` and signature replay fail-closed).
 //! 4. Runs bounded-capacity [`SpecMarketIndex`] Pareto tournament + monotonic subtype
@@ -45,8 +45,8 @@ use noble_store_core::spec_market::{
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3BuildInputs,
-    NpkgV3BuildSymbol, NpkgV3ReplayPolicy, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    build_npkg_v3_bytes, verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3CodeBound, E_NPKG_V3_CODE_BINDING_MISMATCH,
     E_NPKG_V3_UNBOUND_STATEMENT,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
@@ -1148,13 +1148,24 @@ fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
 }
 
 /// Verified winner parameters passed into [`FoundrySpecHandle::bind_initial`] and
-/// [`FoundrySpecHandle::hotswap_verified_winner`].
+/// [`FoundrySpecHandle::hotswap_verified_winner`]. The code they seal RX is taken from
+/// `code_bound`, which only `verify_npkg_v3_and_replay_code_bound` mints, so raw bytes cannot be
+/// installed (xtask gate 17 keeps this field):
+///
+/// ```compile_fail,E0308
+/// # use noble_iroh_store::foundry_daemon::HandleInstallPayload;
+/// # fn install_raw(payload: HandleInstallPayload<'_>) {
+/// let raw: &[u8] = &[0xc3];
+/// // Raw bytes are not a code-bound replay: E0308 (mismatched types).
+/// let _ = HandleInstallPayload { code_bound: raw, ..payload };
+/// # }
+/// ```
 pub struct HandleInstallPayload<'a> {
     pub spec_id: FrozenSpecId,
     pub contract_id: [u8; 32],
     pub abi_id: [u8; 32],
-    pub exec_code: &'a [u8],
-    pub exec_text_blake3: [u8; 32],
+    /// Code-bound replay of the winner; its `exec_text` is what gets sealed RX.
+    pub code_bound: &'a NpkgV3CodeBound<'a>,
     pub artifact_blake3: [u8; 32],
     pub cert_blake3: [u8; 32],
     pub peak_stack_bytes: u32,
@@ -1170,13 +1181,14 @@ impl FoundrySpecHandle {
             spec_id,
             contract_id,
             abi_id,
-            exec_code,
-            exec_text_blake3,
+            code_bound,
             artifact_blake3,
             cert_blake3,
             peak_stack_bytes,
             fuel_bound,
         } = payload;
+        let exec_code = code_bound.view().structure().exec_text_slice();
+        let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
 
         let num_pages = required_pages_4k(exec_code.len())?;
         let base_vaddr = DEFAULT_FOUNDRY_WX_BASE_VADDR;
@@ -1319,13 +1331,14 @@ impl FoundrySpecHandle {
             spec_id,
             contract_id,
             abi_id,
-            exec_code,
-            exec_text_blake3,
+            code_bound,
             artifact_blake3,
             cert_blake3,
             peak_stack_bytes,
             fuel_bound,
         } = payload;
+        let exec_code = code_bound.view().structure().exec_text_slice();
+        let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
 
         if !ct_root_eq(spec_id.as_bytes(), self.spec_id.as_bytes())
             || !ct_root_eq(&contract_id, &self.contract_id)
@@ -1773,7 +1786,8 @@ pub struct FoundryCandidatePacket<'a> {
     pub stream: &'a BaoEncodedStream,
     pub v3_auth: NpkgV3Auth<'a>,
     /// Set `true` to enforce consumer-owned `expected_statements` and code bindings; `false`
-    /// tests the fail-closed unbound-statement negative control (`E_NPKG_V3_UNBOUND_STATEMENT`).
+    /// passes empty maps, the fail-closed unbound-statement negative control
+    /// (`E_NPKG_V3_UNBOUND_STATEMENT` at replay; omitting the maps does not compile).
     pub bind_consumer_statements: bool,
     pub market_auth: CandidateAuthProof<'a>,
 }
@@ -1986,18 +2000,23 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
             }
         }
 
-        let replay_policy = NpkgV3ReplayPolicy {
-            symbol_bindings: if bind_consumer_statements {
-                Some(self.spec.symbol_bindings())
-            } else {
-                None
-            },
+        // A consumer that binds nothing (the `bind_consumer_statements: false` negative
+        // control) can only pass empty maps: `NpkgV3AdmissionPolicy` has no way to omit them, and
+        // the replay refuses every symbol they do not cover.
+        let no_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+        let no_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
+        let policy = NpkgV3AdmissionPolicy {
             base_checkpoint: checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: if bind_consumer_statements {
-                Some(self.spec.expected_statements())
+                self.spec.expected_statements()
             } else {
-                None
+                &no_statements
+            },
+            symbol_bindings: if bind_consumer_statements {
+                self.spec.symbol_bindings()
+            } else {
+                &no_bindings
             },
             limits: *limits,
         };
@@ -2015,7 +2034,7 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
             expected_bao_root,
             stream,
             v3_auth: v3_auth.clone(),
-            replay_policy: replay_policy.clone(),
+            policy,
             market_auth,
         });
 
@@ -2066,23 +2085,18 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
         for pkt in &winner_stream.packets {
             npkg_bytes.extend_from_slice(&pkt.data);
         }
-        let view = verify_npkg_v3_and_replay_nld1(&npkg_bytes, &v3_auth, &replay_policy).map_err(
-            |e| {
+        let code_bound = verify_npkg_v3_and_replay_code_bound(&npkg_bytes, &v3_auth, &policy)
+            .map_err(|e| {
                 FoundryDaemonError::new(
                     FoundryDaemonErrorKind::HotSwapFailed,
                     format!("winner view extraction failed: {e}"),
                 )
-            },
-        )?;
-        let exec_code = view.structure().exec_text_slice();
-        let exec_text_blake3 = *view.structure().exec_text_blake3();
-
+            })?;
         let install_payload = HandleInstallPayload {
             spec_id: self.spec.spec_id(),
             contract_id: *self.spec.contract_id(),
             abi_id: *self.spec.abi_id(),
-            exec_code,
-            exec_text_blake3,
+            code_bound: &code_bound,
             artifact_blake3: receipt.artifact_blake3,
             cert_blake3: *winner_cert.cert_blake3(),
             peak_stack_bytes: winner_cert.peak_stack_bytes(),
@@ -2547,14 +2561,14 @@ fn build_npkg_v3_and_stream(
             format!("encode_bao_stream failed: {e}"),
         )
     })?;
-    let policy = NpkgV3ReplayPolicy {
-        symbol_bindings: Some(spec.symbol_bindings()),
+    let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: kit.checkpoint,
         expected_symbol_spec_ids: None,
-        expected_statements: Some(spec.expected_statements()),
+        expected_statements: spec.expected_statements(),
+        symbol_bindings: spec.symbol_bindings(),
         limits: kit.limits,
     };
-    let view = verify_npkg_v3_and_replay_nld1(
+    let code_bound = verify_npkg_v3_and_replay_code_bound(
         &npkg,
         &NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some(*spec.spec_id().as_bytes()),
@@ -2569,7 +2583,7 @@ fn build_npkg_v3_and_stream(
             format!("extract replay evidence failed: {e}"),
         )
     })?;
-    let evidence = VerifiedReplayEvidence::from_npkg_v3_view(&view);
+    let evidence = VerifiedReplayEvidence::from_code_bound_replay(&code_bound);
     Ok((npkg, stream, evidence))
 }
 

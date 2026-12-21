@@ -7,7 +7,7 @@
 //!    rejecting any 1-bit chunk-0 (or chunk `k`) tamper immediately on packet #1 BEFORE
 //!    buffering the rest of the stream or touching the proof kernel;
 //! 2. Unconditional `#![no_std]` `NoStdLeanKernel` `.npkg` v3 embedded `NLD1` replay
-//!    (`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1`) with mandatory
+//!    (`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_code_bound`) with mandatory
 //!    consumer-owned `expected_statements` AND per-symbol code bindings, so every admitted
 //!    theorem is about the candidate's exact bytes under the consumer's pinned definitions;
 //! 3. Zero-trust bounded-capacity `SpecMarketIndex` (`noble_store_core::spec_market`) with
@@ -29,8 +29,7 @@ use noble_store_core::spec_market::{
     MAX_MARKET_SLOTS, MAX_ROLLBACK_HISTORY_PER_SLOT,
 };
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
-    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
+    verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3Error,
 };
 use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
@@ -120,7 +119,8 @@ pub struct SuperoptCandidateSubmission<'a> {
     pub expected_bao_root: [u8; 32],
     pub stream: &'a BaoEncodedStream,
     pub v3_auth: NpkgV3Auth<'a>,
-    pub replay_policy: NpkgV3ReplayPolicy<'a>,
+    /// Consumer statements AND code bindings (required by the type, audit C1/C2).
+    pub policy: NpkgV3AdmissionPolicy<'a>,
     pub market_auth: CandidateAuthProof<'a>,
 }
 
@@ -253,8 +253,8 @@ impl SuperoptMarketStore {
     /// 2. Mandatory consumer-owned `expected_statements` guard (`E_NPKG_V3_UNBOUND_STATEMENT`)
     ///    and code-binding guard (`E_NPKG_V3_BINDING_REQUIRED`);
     /// 3. Unconditional `#![no_std]` `NoStdLeanKernel` CIC replay via
-    ///    `verify_npkg_v3_and_replay_nld1` (plus Verus `.npkg` v3 layout & dev-key firewall);
-    /// 4. Sealed [`VerifiedReplayEvidence::from_npkg_v3_view`] admission into [`SpecMarketIndex`]
+    ///    `verify_npkg_v3_and_replay_code_bound` (plus Verus `.npkg` v3 layout & dev-key firewall);
+    /// 4. Sealed [`VerifiedReplayEvidence::from_code_bound_replay`] admission into [`SpecMarketIndex`]
     ///    checking `spec_id`, `contract_id`, `abi_id`, non-dev LMS/HSS or pinned-spec auth,
     ///    monotonic non-widening subtype edges (`nsto_subtype_edges`), and Pareto/objective
     ///    strict improvement!
@@ -274,7 +274,7 @@ impl SuperoptMarketStore {
             expected_bao_root,
             stream,
             v3_auth,
-            replay_policy,
+            policy,
             market_auth,
         } = request;
 
@@ -319,33 +319,13 @@ impl SuperoptMarketStore {
             }
         };
 
-        // Stage 2: Mandatory consumer-owned statement binding BEFORE kernel replay
-        if replay_policy.expected_statements.is_none() {
-            self.rejected_submissions = self.rejected_submissions.saturating_add(1);
-            return Err(SuperoptMarketError {
-                kind: SuperoptMarketErrorKind::NpkgV3(
-                    noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::UnboundStatement,
-                ),
-                code: E_NPKG_V3_UNBOUND_STATEMENT,
-                message: "superopt market refuses unbound .npkg v3 submission without consumer expected_statements".to_string(),
-                packets_processed_before_reject: packets_processed,
-            });
-        }
-        if replay_policy.symbol_bindings.is_none() {
-            self.rejected_submissions = self.rejected_submissions.saturating_add(1);
-            return Err(SuperoptMarketError {
-                kind: SuperoptMarketErrorKind::NpkgV3(
-                    noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::BindingRequired,
-                ),
-                code: E_NPKG_V3_BINDING_REQUIRED,
-                message: "superopt market refuses statement-only .npkg v3 submission without consumer code bindings".to_string(),
-                packets_processed_before_reject: packets_processed,
-            });
-        }
+        // Stage 2: consumer-owned statements AND code bindings are required fields of
+        // `NpkgV3AdmissionPolicy`, so an unbound submission does not compile; maps that miss a
+        // symbol are refused by the replay below.
 
         // Stage 3: Live `#![no_std]` NoStdLeanKernel CIC replay of 100% of embedded NLD1 deltas
         let replay_start = Instant::now();
-        let view = match verify_npkg_v3_and_replay_nld1(&npkg_bytes, &v3_auth, &replay_policy) {
+        let code_bound = match verify_npkg_v3_and_replay_code_bound(&npkg_bytes, &v3_auth, &policy) {
             Ok(v) => v,
             Err(err) => {
                 self.rejected_submissions = self.rejected_submissions.saturating_add(1);
@@ -354,7 +334,7 @@ impl SuperoptMarketStore {
         };
         let replay_latency_us = replay_start.elapsed().as_micros() as u64;
 
-        let replay_evidence = VerifiedReplayEvidence::from_npkg_v3_view(&view);
+        let replay_evidence = VerifiedReplayEvidence::from_code_bound_replay(&code_bound);
         let replayed_symbol_count = replay_evidence.replayed_symbol_count();
         let artifact_blake3 = *replay_evidence.artifact_blake3();
         let npkg_blake3 = *blake3::hash(&npkg_bytes).as_bytes();
@@ -534,6 +514,7 @@ impl SuperoptMarketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noble_verify_core::npkg_v3_core::{E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT};
 
     use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
 
@@ -859,11 +840,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v1_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -909,11 +890,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -925,7 +906,8 @@ mod tests {
         assert_eq!(err_bao.code, E_BAO_ROOT_MISMATCH);
         assert_eq!(err_bao.packets_processed_before_reject, 1);
 
-        // 3. Reject unbound candidate (`expected_statements: None`)
+        // 3. Reject a candidate whose statements the consumer did not supply (omitting the
+        //    statements entirely does not compile).
         let err_unbound = store
             .submit_candidate_bao_stream(SuperoptCandidateSubmission {
                 expected_spec_id: spec_id,
@@ -946,11 +928,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: None,
+                    expected_statements: &BTreeMap::new(),
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -961,8 +943,9 @@ mod tests {
             .expect_err("unbound candidate must be rejected");
         assert_eq!(err_unbound.code, E_NPKG_V3_UNBOUND_STATEMENT);
 
-        // 3b. Reject statement-only candidate (no code binding): the theorem need not mention
-        // the candidate's bytes (audit C1).
+        // 3b. Reject a statement-only candidate (no code binding for its symbol): the theorem
+        // need not mention the candidate's bytes (audit C1). Omitting the bindings entirely does
+        // not compile.
         let err_statement_only = store
             .submit_candidate_bao_stream(SuperoptCandidateSubmission {
                 expected_spec_id: spec_id,
@@ -983,11 +966,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: None,
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &BTreeMap::new(),
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1034,11 +1017,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(swapped_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1081,11 +1064,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(forged_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1120,11 +1103,11 @@ mod tests {
                     signature: &dev_sig,
                     custody: ReleaseKeyCustodyProfile::ProductionRelease,
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedLmsSignature {
@@ -1169,11 +1152,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(wrong_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1208,11 +1191,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1255,11 +1238,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(wide_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1294,11 +1277,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedLmsSignature {
@@ -1330,11 +1313,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(v2_artifact),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1426,11 +1409,11 @@ mod tests {
                     expected_exec_text_blake3: None,
                     expected_artifact_blake3: Some(a1),
                 },
-                replay_policy: NpkgV3ReplayPolicy {
-                    symbol_bindings: Some(&fx.bindings),
+                policy: NpkgV3AdmissionPolicy {
                     base_checkpoint: &fx.checkpoint,
                     expected_symbol_spec_ids: None,
-                    expected_statements: Some(&fx.expected_stmts),
+                    expected_statements: &fx.expected_stmts,
+                    symbol_bindings: &fx.bindings,
                     limits: KernelCheckLimits::default_nostd(),
                 },
                 market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1478,11 +1461,11 @@ mod tests {
                         expected_exec_text_blake3: None,
                         expected_artifact_blake3: Some(art),
                     },
-                    replay_policy: NpkgV3ReplayPolicy {
-                        symbol_bindings: Some(&fx.bindings),
+                    policy: NpkgV3AdmissionPolicy {
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
-                        expected_statements: Some(&fx.expected_stmts),
+                        expected_statements: &fx.expected_stmts,
+                        symbol_bindings: &fx.bindings,
                         limits: KernelCheckLimits::default_nostd(),
                     },
                     market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1555,11 +1538,11 @@ mod tests {
                         expected_exec_text_blake3: None,
                         expected_artifact_blake3: Some(art),
                     },
-                    replay_policy: NpkgV3ReplayPolicy {
-                        symbol_bindings: Some(&fx.bindings),
+                    policy: NpkgV3AdmissionPolicy {
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
-                        expected_statements: Some(&fx.expected_stmts),
+                        expected_statements: &fx.expected_stmts,
+                        symbol_bindings: &fx.bindings,
                         limits: KernelCheckLimits::default_nostd(),
                     },
                     market_auth: CandidateAuthProof::PinnedSpecProofReplay {
@@ -1603,11 +1586,11 @@ mod tests {
                         expected_exec_text_blake3: None,
                         expected_artifact_blake3: Some(art),
                     },
-                    replay_policy: NpkgV3ReplayPolicy {
-                        symbol_bindings: Some(&fx.bindings),
+                    policy: NpkgV3AdmissionPolicy {
                         base_checkpoint: &fx.checkpoint,
                         expected_symbol_spec_ids: None,
-                        expected_statements: Some(&fx.expected_stmts),
+                        expected_statements: &fx.expected_stmts,
+                        symbol_bindings: &fx.bindings,
                         limits: KernelCheckLimits::default_nostd(),
                     },
                     market_auth: CandidateAuthProof::PinnedSpecProofReplay {

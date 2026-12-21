@@ -201,7 +201,7 @@ Across Rounds 15–50 of adversarial GPT-6.2 Astra source audits, every core PCC
 
 == 7. Never-Regress Swarm & Audit Invariant Checklist
 
-Copy-paste or recall this 18-point checklist into every swarm implementation brief and pre-merge audit prompt:
+Copy-paste or recall this 19-point checklist into every swarm implementation brief and pre-merge audit prompt:
 
 1. **Consumer-Owned Statement & Receipt Binding:** `noble-pcc` alone renders theorem statements from parsed inputs and writes receipts. Never allow `noble-lower`, JS harnesses, or ELF notes to author Lean proof statements, `status: "verified"` receipts, or axiom counts.
 2. **In-Memory Pinned `src_snapshot/` (Zero Disk TOCTOU):** Read every `.lean` module in the transitive closure into memory once, hash and compare against a compiled-in `PINNED_*_SEMANTICS_BLAKE3`, write those exact bytes into a private `0o500`/`0o400` `src_snapshot/`, and compile with `-R <src_snapshot>`.
@@ -221,6 +221,7 @@ Copy-paste or recall this 18-point checklist into every swarm implementation bri
 16. **Make Invalid States Unrepresentable (Newtypes, Closed Enums, Zero `..` Wildcards):** Wrap validated/authenticated TCB values in private-constructor newtypes (`VerifiedOleanBytes`, `CanonicalCalleeIdentifiers`, `VerifiedStoreWorldSlice`, `CheckedDefInit`) and closed enums (`StoreWorldExtractionMode`); **forbid `..` struct wildcards** inside TCB digest, binding, serialization-check, and admission functions so adding any field is an immediate compile error.
 17. **Arbitrary `stackMem0`, Definite Assignment & Concrete `peakStackFn`:** Never default initial stack memory to `emptyMem` or hide peak stack behind unconstrained `∃ peakFn`; require `(stackMem0 : Mem)` and concrete `LinkedCallee.peakStackFn`, enforce definite assignment in both Rust parser and Lean safety checker, and poison stack frames (`0xA5A5A5A5DEADBEEF`) in live silicon fuzzing.
 18. **Equal-Flag Unikernel Baselines, `#ifdef` Fallback Removal & Instruction-Derived Traces:** Share compiler optimization flags via a single compile-time `const` across baseline and upgraded builds (`UNIKERNEL_C_OPT_FLAG = "-O2"`), compile out replaced C fallbacks via `#ifdef`, prove zero fallback via live stub ablation, and derive DMA/memory access traces strictly from decoded machine instructions (`execX86MemLogged`) rather than self-reported lists.
+19. **Typed `.npkg` v3 Admission Binds Exact Code & Pinned Meaning (Gate 17):** Admit only through `verify_npkg_v3_and_admit(npkg, auth, &NpkgV3AdmissionPolicy)`, whose consumer statements and `DeltaCodeBinding`s are required fields; only it mints `NpkgV3Admitted`, and only `verify_npkg_v3_and_replay_code_bound` mints `NpkgV3CodeBound` (private fields, no constructors or `From` impls). Seal RX only from `&NpkgV3Admitted` (`noble-embed`) or `&NpkgV3CodeBound` (spec market, foundry `HandleInstallPayload`), never from raw bytes or a replay view. Register every new admission entry point, statement-only replay and `seal_rx_and_flush` site in `xtask/src/admission_gate.rs` with tests for its refusal codes; `compile_fail` doctests and `cargo xtask check-tcb-hygiene` Gate 17 fail otherwise.
 
 == Pure Noble OS Milestones (`OS-2`, `OS-3/OS-4`, `NOS-1`, `NOS-2`)
 

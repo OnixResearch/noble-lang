@@ -516,7 +516,7 @@ impl State {
         npkg_bytes: &[u8],
         kind: crate::admit::AdmissionKind,
         signature: &noble_verify_core::pqc_lms::LmsSignature,
-        replay_policy: &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy<'_>,
+        policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
     ) -> Result<crate::rpc::protocol::AdmitWirePayload, crate::error::Failure> {
         crate::admit::reject_dev_ci_pubkey(&self.pubkey)?;
         let npkg_b3 = *blake3::hash(npkg_bytes).as_bytes();
@@ -541,7 +541,7 @@ impl State {
             guard.verifications_total = guard.verifications_total.saturating_add(1);
         }
         let (admission, payload_slice) =
-            crate::admit::verify_npkg_v3_bytes_for_daemon(npkg_bytes, &auth, replay_policy)?;
+            crate::admit::verify_npkg_v3_bytes_for_daemon(npkg_bytes, &auth, policy)?;
         admission.ensure_executable_if_required(kind)?;
         let cached = self
             .cache

@@ -11,3 +11,12 @@ repos:
         pass_filenames: false
         always_run: true
         args: ["--workspace", "--", "--all-targets", "--all-features"]
+
+      # Hygiene gate 17 alone (sub-second): a new .npkg v3 admission call, statement-only
+      # replay or RX seal site must be on the reviewed ledger in xtask/src/admission_gate.rs.
+      - id: noble-admission-binding
+        name: Noble typed .npkg v3 admission ledger (gate 17)
+        entry: cargo xtask check-admission-binding
+        language: system
+        pass_filenames: false
+        files: '\.rs$'

@@ -551,6 +551,77 @@ pub struct NpkgV3ReplayPolicy<'a> {
     pub limits: KernelCheckLimits,
 }
 
+/// Consumer policy for `.npkg` v3 ADMISSION (audit findings C1/C2, enforced at compile time).
+///
+/// Unlike [`NpkgV3ReplayPolicy`], the statements and the code bindings are required fields, so
+/// code that tries to admit a package without them does not compile:
+///
+/// ```compile_fail,E0063
+/// # use noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy;
+/// # fn f(c: &noble_verify_core::BaseEnvCheckpoint,
+/// #      s: &std::collections::BTreeMap<(String, String), noble_verify_core::OptionBNoStdExprAst>) {
+/// // No `symbol_bindings`: E0063 (missing field).
+/// let _ = NpkgV3AdmissionPolicy {
+///     base_checkpoint: c,
+///     expected_symbol_spec_ids: None,
+///     expected_statements: s,
+///     limits: noble_verify_core::KernelCheckLimits::default_nostd(),
+/// };
+/// # }
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy;
+/// # fn f(c: &noble_verify_core::BaseEnvCheckpoint,
+/// #      s: &std::collections::BTreeMap<(String, String), noble_verify_core::OptionBNoStdExprAst>) {
+/// // `None` is not a binding map: E0308 (mismatched types).
+/// let _ = NpkgV3AdmissionPolicy {
+///     base_checkpoint: c,
+///     expected_symbol_spec_ids: None,
+///     expected_statements: s,
+///     symbol_bindings: None,
+///     limits: noble_verify_core::KernelCheckLimits::default_nostd(),
+/// };
+/// # }
+/// ```
+///
+/// A map that misses a symbol still fails at replay time with [`E_NPKG_V3_BINDING_REQUIRED`]
+/// or a statement error, because the symbols are only known once the package is parsed.
+#[derive(Clone, Copy)]
+pub struct NpkgV3AdmissionPolicy<'a> {
+    /// Pre-verified `#![no_std]` Lean 4.35 base environment checkpoint.
+    pub base_checkpoint: &'a BaseEnvCheckpoint,
+    /// Optional consumer-pinned expected `spec_id` per `(isa, symbol_name)`.
+    pub expected_symbol_spec_ids: Option<&'a BTreeMap<(String, String), [u8; 32]>>,
+    /// Consumer-owned expected theorem statement per `(isa, symbol_name)`; must cover every symbol.
+    pub expected_statements: &'a BTreeMap<(String, String), OptionBNoStdExprAst>,
+    /// Consumer-owned code and meaning binding per `(isa, symbol_name)`; must cover every symbol.
+    pub symbol_bindings: &'a BTreeMap<(String, String), DeltaCodeBinding>,
+    /// Explicit CIC kernel resource budgets applied per symbol.
+    pub limits: KernelCheckLimits,
+}
+
+impl<'a> NpkgV3AdmissionPolicy<'a> {
+    /// The replay policy admission runs: the same checkpoint, pins and limits, with statements
+    /// and code bindings always present.
+    pub const fn replay_policy(&self) -> NpkgV3ReplayPolicy<'a> {
+        let Self {
+            base_checkpoint,
+            expected_symbol_spec_ids,
+            expected_statements,
+            symbol_bindings,
+            limits,
+        } = *self;
+        NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids,
+            expected_statements: Some(expected_statements),
+            symbol_bindings: Some(symbol_bindings),
+            limits,
+        }
+    }
+}
+
 /// Sealed per-symbol `NoStdLeanKernel` replay receipt inside [`NpkgV3SpecVerifiedView`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgV3ReplayedSymbolReceipt {
@@ -1927,7 +1998,7 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
             .and_then(|map| map.get(&key).cloned());
         if replay_policy.expected_statements.is_some() && expected_stmt.is_none() {
             return Err(NpkgV3Error::new(
-                NpkgV3ErrorKind::SpecIdMismatch,
+                NpkgV3ErrorKind::UnboundStatement,
                 format!(
                     "exported symbol `{}@{}` missing from consumer expected_statements map",
                     entry.symbol_name(),
@@ -2091,47 +2162,90 @@ pub const fn npkg_v3_auth_is_unauthenticated(auth: &NpkgV3Auth<'_>) -> bool {
     }
 }
 
-/// Fail-closed admission preconditions shared by every `.npkg` v3 loader entry point: consumer
-/// statements AND code bindings for every symbol, and an authenticated publisher or byte pin.
-pub fn require_npkg_v3_admission_policy(
-    auth: &NpkgV3Auth<'_>,
-    replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<(), NpkgV3Error> {
-    if replay_policy.expected_statements.is_none() {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::UnboundStatement,
-            "refusing .npkg v3 admission without consumer-owned expected_statements binding 100% of symbols",
-        ));
-    }
-    if replay_policy.symbol_bindings.is_none() {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::BindingRequired,
-            "refusing .npkg v3 admission without consumer-owned symbol_bindings tying every theorem to its exact code bytes and pinned definitions",
-        ));
-    }
-    if npkg_v3_auth_is_unauthenticated(auth) {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::Unauthenticated,
-            "refusing .npkg v3 admission in keyless mode without an exec-text or artifact pin",
-        ));
-    }
-    Ok(())
+/// A `.npkg` v3 replay in which every symbol's theorem matched the consumer's statement AND was
+/// bound to that symbol's exact RX bytes under the consumer-pinned meaning closure.
+///
+/// Minted only by [`verify_npkg_v3_and_replay_code_bound`] (and inside
+/// [`verify_npkg_v3_and_admit`]). Its field is private, so no other code can build one, and a
+/// statement-only replay cannot be passed where this type is required:
+///
+/// ```compile_fail,E0451
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3CodeBound, NpkgV3SpecVerifiedView};
+/// # fn forge<'a>(view: NpkgV3SpecVerifiedView<'a>) -> NpkgV3CodeBound<'a> {
+/// // Private field: E0451.
+/// NpkgV3CodeBound { view }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3CodeBound, NpkgV3SpecVerifiedView};
+/// # fn needs_code_bound(_: &NpkgV3CodeBound<'_>) {}
+/// # fn statement_only(view: &NpkgV3SpecVerifiedView<'_>) {
+/// // A plain replay view is not code-bound: E0308 (mismatched types).
+/// needs_code_bound(view);
+/// # }
+/// ```
+///
+/// Publisher authentication is NOT implied; [`NpkgV3Admitted`] adds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgV3CodeBound<'a> {
+    view: NpkgV3SpecVerifiedView<'a>,
 }
 
-/// Fail-closed `.npkg` v3 execution admission gate. On top of structural integrity and
-/// unconditional `NoStdLeanKernel` CIC replay it requires:
-/// - consumer-owned `expected_statements` for 100% of symbols ([`E_NPKG_V3_UNBOUND_STATEMENT`]);
-/// - consumer-owned `symbol_bindings` for 100% of symbols, each verified against the symbol's
-///   exact RX bytes and pinned meaning closure ([`E_NPKG_V3_BINDING_REQUIRED`] and the
-///   `E_NPKG_V3_CODE_*` / [`E_NPKG_V3_MEANING_CLOSURE_MISMATCH`] codes);
-/// - LMS/HSS, or keyless mode with an exec-text or artifact pin ([`E_NPKG_V3_UNAUTHENTICATED`]).
-pub fn verify_npkg_v3_and_admit<'a>(
+impl<'a> NpkgV3CodeBound<'a> {
+    /// The replay view; `statement_bound()` and `code_bound()` are both true.
+    pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { &self.view }
+}
+
+/// A `.npkg` v3 package admitted for execution: code-bound replay of every symbol
+/// ([`NpkgV3CodeBound`]) plus an authenticated publisher or byte pin.
+///
+/// Minted only by [`verify_npkg_v3_and_admit`]. RX sealing in `noble-embed` takes this type
+/// (the spec market and foundry take [`NpkgV3CodeBound`] and authenticate candidates
+/// themselves), so code that skips the statement binding, the code binding or the
+/// authentication does not compile. `cargo xtask check-tcb-hygiene` gate 17 keeps every
+/// admission entry point, statement-only replay and RX seal site on a reviewed ledger:
+///
+/// ```compile_fail,E0451
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3Admitted, NpkgV3CodeBound};
+/// # fn forge<'a>(code_bound: NpkgV3CodeBound<'a>) -> NpkgV3Admitted<'a> {
+/// // Private field: E0451.
+/// NpkgV3Admitted { code_bound }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3Admitted, NpkgV3CodeBound};
+/// # fn needs_admitted(_: &NpkgV3Admitted<'_>) {}
+/// # fn unauthenticated(code_bound: &NpkgV3CodeBound<'_>) {
+/// // Code-bound but not authenticated: E0308 (mismatched types).
+/// needs_admitted(code_bound);
+/// # }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgV3Admitted<'a> {
+    code_bound: NpkgV3CodeBound<'a>,
+}
+
+impl<'a> NpkgV3Admitted<'a> {
+    /// The replay view; `admitted()` is true.
+    pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { self.code_bound.view() }
+    /// The code-bound replay this admission rests on.
+    pub const fn code_bound(&self) -> &NpkgV3CodeBound<'a> { &self.code_bound }
+}
+
+/// Replays every embedded `NLD1` delta against the consumer's statements AND code bindings and
+/// returns proof of both ([`NpkgV3CodeBound`]). Fails with [`E_NPKG_V3_UNBOUND_STATEMENT`],
+/// [`E_NPKG_V3_BINDING_REQUIRED`], the `E_NPKG_V3_CODE_*` codes or
+/// [`E_NPKG_V3_MEANING_CLOSURE_MISMATCH`] when any symbol is not bound. Does not require an
+/// authenticated publisher: use it where the caller authenticates the package itself (for
+/// example the spec market's candidate signatures); use [`verify_npkg_v3_and_admit`] to execute.
+pub fn verify_npkg_v3_and_replay_code_bound<'a>(
     npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
-    replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
-    require_npkg_v3_admission_policy(auth, replay_policy)?;
-    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, replay_policy)?;
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<NpkgV3CodeBound<'a>, NpkgV3Error> {
+    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, &policy.replay_policy())?;
     if !view.statement_bound() {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::UnboundStatement,
@@ -2144,13 +2258,39 @@ pub fn verify_npkg_v3_and_admit<'a>(
             ".npkg v3 replay completed without full consumer code binding",
         ));
     }
-    if !view.authenticated() || !view.admitted() {
+    Ok(NpkgV3CodeBound { view })
+}
+
+/// Fail-closed `.npkg` v3 execution admission. On top of structural integrity and
+/// unconditional `NoStdLeanKernel` CIC replay it requires, for 100% of symbols:
+/// - the consumer's statement ([`E_NPKG_V3_UNBOUND_STATEMENT`]);
+/// - the consumer's code binding, verified against the symbol's exact RX bytes and pinned
+///   meaning closure ([`E_NPKG_V3_BINDING_REQUIRED`], the `E_NPKG_V3_CODE_*` codes and
+///   [`E_NPKG_V3_MEANING_CLOSURE_MISMATCH`]);
+/// - LMS/HSS, or keyless mode with an exec-text or artifact pin ([`E_NPKG_V3_UNAUTHENTICATED`],
+///   checked before any replay work).
+///
+/// Both maps are required by the [`NpkgV3AdmissionPolicy`] type, and the result is the only way
+/// to obtain an [`NpkgV3Admitted`].
+pub fn verify_npkg_v3_and_admit<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
+    if npkg_v3_auth_is_unauthenticated(auth) {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::Unauthenticated,
+            "refusing .npkg v3 admission in keyless mode without an exec-text or artifact pin",
+        ));
+    }
+    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    if !code_bound.view().authenticated() || !code_bound.view().admitted() {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::Unauthenticated,
             ".npkg v3 replay completed without an authenticated publisher or byte pin",
         ));
     }
-    Ok(view)
+    Ok(NpkgV3Admitted { code_bound })
 }
 
 /// Explicit structural + CIC replay inspection helper WITHOUT consumer statement binding.
@@ -2683,6 +2823,10 @@ mod tests {
         assert!(!unbound_view.admitted());
         assert!(!unbound_view.spec_verified());
         assert!(!unbound_view.independent_kernel_verified());
+        // Admission without statements or bindings does not compile (see the
+        // `NpkgV3AdmissionPolicy` docs); maps that miss a symbol fail at replay.
+        let no_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+        let no_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
         let unbound_err = verify_npkg_v3_and_admit(
             &npkg_v3,
             &NpkgV3Auth::PinnedLmsSignatureV3 {
@@ -2690,10 +2834,16 @@ mod tests {
                 signature: &sig,
                 custody: ReleaseKeyCustodyProfile::ProductionRelease,
             },
-            &unbound_policy,
+            &NpkgV3AdmissionPolicy {
+                base_checkpoint: &checkpoint,
+                expected_symbol_spec_ids: None,
+                expected_statements: &no_stmts,
+                symbol_bindings: &no_bindings,
+                limits: KernelCheckLimits::default_nostd(),
+            },
         )
-        .expect_err("verify_npkg_v3_and_admit must reject unbound statements");
-        assert_eq!(unbound_err.code, E_NPKG_V3_UNBOUND_STATEMENT);
+        .expect_err("verify_npkg_v3_and_admit must reject statements that miss a symbol");
+        assert!(unbound_err.message.contains("expected_statements"), "{unbound_err}");
 
         // 1. Statement-bound replay of all 14 symbols + cold-load replay latency. The theorems
         //    never mention the symbols' bytes, so the view is replayed but NOT spec-verified,
@@ -2729,7 +2879,13 @@ mod tests {
                 signature: &sig,
                 custody: ReleaseKeyCustodyProfile::ProductionRelease,
             },
-            &bound_policy,
+            &NpkgV3AdmissionPolicy {
+                base_checkpoint: &checkpoint,
+                expected_symbol_spec_ids: None,
+                expected_statements: &expected_stmts,
+                symbol_bindings: &no_bindings,
+                limits: KernelCheckLimits::default_nostd(),
+            },
         )
         .expect_err("admission must refuse theorems that are not bound to the symbol bytes");
         assert_eq!(not_code_bound.code, E_NPKG_V3_BINDING_REQUIRED);
@@ -2772,7 +2928,13 @@ mod tests {
                 expected_exec_text_blake3: None,
                 expected_artifact_blake3: None,
             },
-            &code_policy,
+            &NpkgV3AdmissionPolicy {
+                base_checkpoint: &checkpoint,
+                expected_symbol_spec_ids: None,
+                expected_statements: &expected_stmts,
+                symbol_bindings: &absent_code,
+                limits: KernelCheckLimits::default_nostd(),
+            },
         )
         .expect_err("unauthenticated keyless admission must fail closed");
         assert_eq!(keyless_err.code, E_NPKG_V3_UNAUTHENTICATED);

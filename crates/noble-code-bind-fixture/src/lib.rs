@@ -82,9 +82,9 @@ const A64_SEMANTICS: &str = "def a64ZeroRet (code : List UInt8) : Option Nat :=
   if code = [0x00, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6] then some 0 else none
 ";
 
-/// Consumer statements keyed `(isa, symbol)`, as `NpkgV3ReplayPolicy::expected_statements` takes them.
+/// Consumer statements keyed `(isa, symbol)`, as `NpkgV3AdmissionPolicy::expected_statements` takes them.
 pub type StatementMap = BTreeMap<(String, String), OptionBNoStdExprAst>;
-/// Consumer code bindings keyed `(isa, symbol)`, as `NpkgV3ReplayPolicy::symbol_bindings` takes them.
+/// Consumer code bindings keyed `(isa, symbol)`, as `NpkgV3AdmissionPolicy::symbol_bindings` takes them.
 pub type BindingMap = BTreeMap<(String, String), DeltaCodeBinding>;
 
 /// One honest proof build: both theorems, with `x86Code` set to one accepted variant.

@@ -33,9 +33,10 @@ use noble_verify_core::npkg_core::{
 use noble_verify_core::npkg_v3_core::{
     build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
     verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
+    NpkgV3AdmissionPolicy, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
+    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
     E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
-    E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
+    E_NPKG_V3_UNAUTHENTICATED,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{
@@ -563,11 +564,11 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
             meaning_closure_blake3: a64_pin,
         },
     );
-    let policy = NpkgV3ReplayPolicy {
+    let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: &fx.checkpoint,
         expected_symbol_spec_ids: None,
-        expected_statements: Some(&stmts),
-        symbol_bindings: Some(&bindings),
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
         limits: limits(),
     };
 
@@ -577,8 +578,9 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     let honest_sig = signer.sign(&honest);
 
     // 1. Positive: both ISAs bound to their exact bytes and pinned meaning.
-    let view = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &policy)
+    let admitted = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &policy)
         .expect("honest code-bound fat package must be admitted");
+    let view = admitted.view();
     assert!(view.statement_bound() && view.code_bound() && view.authenticated());
     assert!(view.spec_verified() && view.admitted());
     assert_eq!(view.replayed_symbol_count(), 2);
@@ -617,15 +619,15 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     let pkg = fat_package(&int3_ret, &A64_CODE, &fx.sabotaged_nld1, &fx.honest_nld1);
     let sig = signer.sign(&pkg);
     // Without the code binding this is exactly the audit's C1 bypass: the replay goes through.
+    // Statement-only replay can only report; `verify_npkg_v3_and_admit` takes an
+    // `NpkgV3AdmissionPolicy`, so passing this policy to it does not compile.
     let stmt_only = NpkgV3ReplayPolicy {
         symbol_bindings: None,
-        ..policy.clone()
+        ..policy.replay_policy()
     };
     let bypass = verify_npkg_v3_and_replay_nld1(&pkg, &lms_auth(&pk, &sig), &stmt_only)
         .expect("statement-only replay accepts the sabotaged definitions");
     assert!(bypass.statement_bound() && !bypass.code_bound() && !bypass.admitted());
-    let err = verify_npkg_v3_and_admit(&pkg, &lms_auth(&pk, &sig), &stmt_only).unwrap_err();
-    assert_eq!(err.code, E_NPKG_V3_BINDING_REQUIRED);
     let err = verify_npkg_v3_and_admit(&pkg, &lms_auth(&pk, &sig), &policy).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_MEANING_CLOSURE_MISMATCH, "{err}");
 
@@ -641,7 +643,7 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     };
     let err = verify_npkg_v3_and_admit(&honest, &keyless, &policy).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_UNAUTHENTICATED);
-    let replayed = verify_npkg_v3_and_replay_nld1(&honest, &keyless, &policy)
+    let replayed = verify_npkg_v3_and_replay_nld1(&honest, &keyless, &policy.replay_policy())
         .expect("replay itself still runs");
     assert_eq!(replayed.auth_verdict(), &NpkgAuthVerdict::Unauthenticated);
     assert!(replayed.spec_verified() && !replayed.authenticated() && !replayed.admitted());
@@ -654,24 +656,27 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
         ),
         expected_artifact_blake3: None,
     };
-    let view = verify_npkg_v3_and_admit(&honest, &pinned, &policy).expect("pinned keyless admits");
-    assert_eq!(view.auth_verdict(), &NpkgAuthVerdict::KeylessBlake3Pin);
+    let admitted =
+        verify_npkg_v3_and_admit(&honest, &pinned, &policy).expect("pinned keyless admits");
+    assert_eq!(admitted.view().auth_verdict(), &NpkgAuthVerdict::KeylessBlake3Pin);
 
     // 5. Every symbol needs a consumer binding and statement.
     let mut partial = bindings.clone();
     partial.remove(&key(NpkgCoreIsaProfile::Aarch64Neon));
-    let partial_policy = NpkgV3ReplayPolicy {
-        symbol_bindings: Some(&partial),
-        ..policy.clone()
+    let partial_policy = NpkgV3AdmissionPolicy {
+        symbol_bindings: &partial,
+        ..policy
     };
     let err = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &partial_policy).unwrap_err();
     assert_eq!(err.code, E_NPKG_V3_BINDING_REQUIRED);
-    let unbound = NpkgV3ReplayPolicy {
-        expected_statements: None,
-        ..policy.clone()
+    let no_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    let unbound = NpkgV3AdmissionPolicy {
+        expected_statements: &no_stmts,
+        ..policy
     };
     let err = verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &unbound).unwrap_err();
-    assert_eq!(err.code, E_NPKG_V3_UNBOUND_STATEMENT);
+    assert_eq!(err.code, E_NPKG_V3_UNBOUND_STATEMENT, "{err}");
+    assert!(err.message.contains("expected_statements"), "{err}");
 
     // 6. Kernel-level: wrong layout, and a statement that never mentions the bound code def.
     let mut x86_policy = DeltaVerifyPolicy::for_target_root(X86_ROOT);
