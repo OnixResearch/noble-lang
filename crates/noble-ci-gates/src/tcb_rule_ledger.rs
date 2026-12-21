@@ -130,7 +130,17 @@ pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> boo
             if match_rust_kw(s) {
                 return true;
             }
-            for qual in ["const", "async", "unsafe"] {
+            for qual in [
+                "const",
+                "async",
+                "unsafe",
+                "proof",
+                "exec",
+                "spec",
+                "open spec",
+                "closed spec",
+                "broadcast proof",
+            ] {
                 if let Some(after) = s.strip_prefix(qual) {
                     if after.starts_with(char::is_whitespace) && match_rust_kw(after.trim_start()) {
                         return true;
@@ -179,29 +189,37 @@ pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> boo
     contains_word_boundary(content, symbol)
 }
 
-/// Check whether `test_name` exists in `content` (exact parity with `check-tcb-rule-ledger.mjs`).
+/// Check whether `test_name` exists in `content` as EITHER a `#[test]` function
+/// OR a verified Verus `proof fn` / `#[cfg(verus_keep_ghost)]` witness function
+/// (verified via `symbol_exists_in_file` + AST zero-bypass & non-vacuity check).
 pub fn test_exists_in_file(rel_path: &str, content: &str, test_name: &str) -> bool {
     if rel_path.ends_with(".rs") {
-        if !content.contains("#[test]") {
-            return false;
-        }
-        for line in content.lines() {
-            let mut s = line.trim_start();
-            if let Some(after_async) = s.strip_prefix("async") {
-                if after_async.starts_with(char::is_whitespace) {
-                    s = after_async.trim_start();
+        if content.contains("#[test]") {
+            for line in content.lines() {
+                let mut s = line.trim_start();
+                if let Some(after_async) = s.strip_prefix("async") {
+                    if after_async.starts_with(char::is_whitespace) {
+                        s = after_async.trim_start();
+                    }
                 }
-            }
-            if let Some(after_fn) = s.strip_prefix("fn") {
-                if after_fn.starts_with(char::is_whitespace) {
-                    let name_part = after_fn.trim_start();
-                    if let Some(after_name) = name_part.strip_prefix(test_name) {
-                        if after_name.trim_start().starts_with('(') {
-                            return true;
+                if let Some(after_fn) = s.strip_prefix("fn") {
+                    if after_fn.starts_with(char::is_whitespace) {
+                        let name_part = after_fn.trim_start();
+                        if let Some(after_name) = name_part.strip_prefix(test_name) {
+                            if after_name.trim_start().starts_with('(') {
+                                return true;
+                            }
                         }
                     }
                 }
             }
+        }
+        if symbol_exists_in_file(rel_path, content, test_name)
+            && crate::proof_attachment_gate::is_verified_verus_witness_in_file(
+                rel_path, content, test_name,
+            )
+        {
+            return true;
         }
         return false;
     }

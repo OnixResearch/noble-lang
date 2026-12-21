@@ -1,0 +1,31 @@
+{
+  "schema": "noble-unit-test-proof-ledger/v1",
+  "max_src_unit_tests": 1228,
+  "verus_crates": [
+    "crates/noble-pcc-core",
+    "crates/noble-pcc-elf-core",
+    "crates/noble-verified-cores"
+  ],
+  "entries": [
+    {
+      "original_crate": "noble-verified-cores",
+      "original_file": "crates/noble-verified-cores/src/ratchet_core.rs",
+      "original_test_name": "downward_ratchet_accepts_and_rejects_boundary",
+      "proof_kind": "VerusAttached",
+      "verus_file": "crates/noble-verified-cores/src/ratchet_core.rs",
+      "verus_prod_fns": [
+        "check_downward_ratchet",
+        "check_ceiling_non_increasing"
+      ],
+      "verus_witness_fns": [
+        "lemma_ratchet_monotone",
+        "lemma_ratchet_zero_ceiling_forces_zero",
+        "witness_ratchet_accepts_and_rejects",
+        "witness_exec_check_downward_ratchet"
+      ],
+      "prod_caller_files": [
+        "crates/noble-ci-gates/src/proof_attachment_gate.rs"
+      ]
+    }
+  ]
+}

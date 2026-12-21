@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 noble-pcc-core = { path = "../noble-pcc-core" }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 blake3.workspace = true

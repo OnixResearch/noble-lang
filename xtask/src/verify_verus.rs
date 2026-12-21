@@ -28,6 +28,7 @@ pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
 pub const MIN_VERIFIED_COUNT: u64 = 2356;
+pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -2131,9 +2132,19 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         run_verus_ast_audit(&opts.repo_root, &pins_path)?;
     }
 
+    // Multi-crate Verus verification: ALSO run the exact same pinned `verus --no-cheating`
+    // closure + static anti-cheat scan on `crates/noble-verified-cores/src/lib.rs`.
+    let verified_cores_count =
+        verify_noble_verified_cores_crate(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
+
+    let vc_suffix = match verified_cores_count {
+        Some(n) => format!(" + noble-verified-cores ({n} verified, 0 errors)"),
+        None => String::new(),
+    };
+
     let banner = if opts.allow_unpinned {
         format!(
-            "PASS [UNPINNED-DIAGNOSTIC]: Verus verified {verified} items (0 errors), all {} named obligations, {} reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins) (UNPINNED — NOT RELEASE ELIGIBLE).",
+            "PASS [UNPINNED-DIAGNOSTIC]: Verus verified {verified} items (0 errors){vc_suffix}, all {} named obligations, {} reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins) (UNPINNED — NOT RELEASE ELIGIBLE).",
             opts.required_funcs.len(),
             opts.required_funcs.len(),
             pin_match.reviewed_spec_fns,
@@ -2141,7 +2152,7 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         )
     } else {
         format!(
-            "PASS [PINNED-CLOSURE]: Verus verified {verified} items (0 errors), {} pinned closure artifacts, all {} named production obligations, {} independent reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins).",
+            "PASS [PINNED-CLOSURE]: Verus verified {verified} items (0 errors){vc_suffix}, {} pinned closure artifacts, all {} named production obligations, {} independent reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins).",
             PINNED_CLOSURE_SHA256.len(),
             opts.required_funcs.len(),
             opts.required_funcs.len(),
@@ -2151,6 +2162,202 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     };
     println!("{banner}");
     Ok(banner)
+}
+
+/// Run the exact same pinned `verus --no-cheating` closure + static anti-cheat scan +
+/// AST hygiene check on `crates/noble-verified-cores/src/lib.rs`.
+fn verify_noble_verified_cores_crate(
+    repo_root: &Path,
+    active_verus_bin: &Path,
+    allow_unpinned: bool,
+) -> Result<Option<u64>, String> {
+    let vc_src_dir = repo_root
+        .join("crates")
+        .join("noble-verified-cores")
+        .join("src");
+    let vc_lib_rs = normalize_path(&vc_src_dir.join("lib.rs"));
+    if !vc_lib_rs.is_file() {
+        if allow_unpinned {
+            return Ok(None);
+        }
+        return Err(format!(
+            "ERROR: missing noble-verified-cores crate root: {}",
+            vc_lib_rs.display()
+        ));
+    }
+
+    let mut all_files = Vec::new();
+    util::walk_files(&vc_src_dir, &mut all_files)?;
+    let mut rs_files: Vec<PathBuf> = all_files
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    rs_files.sort();
+    if rs_files.is_empty() {
+        return Err(format!(
+            "ERROR: no Rust source files found in {}",
+            vc_src_dir.display()
+        ));
+    }
+
+    // 1. Static forbidden token scan (exact same anti-cheat rules as noble-pcc-core)
+    check_forbidden_tokens(&rs_files)?;
+
+    // 2. Recursive #[cfg(...)] / #[path] audit + syn/proc_macro2 AST hygiene audit
+    for path in &rs_files {
+        let norm_path = normalize_path(path);
+        let raw = fs::read_to_string(&norm_path)
+            .map_err(|e| format!("failed to read {}: {e}", norm_path.display()))?;
+        let (src_no_test_s, stripped_s) = verus_pins::strip_test_modules(&raw, None)?;
+        let src_no_test: Vec<char> = src_no_test_s.chars().collect();
+        let stripped: Vec<char> = stripped_s.chars().collect();
+
+        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
+            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
+            return Err(format!(
+                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
+                norm_path.display()
+            ));
+        }
+
+        let is_crate_root = norm_path == vc_lib_rs;
+        let display_path = norm_path.display().to_string();
+        audit_cfg_rules_in_stripped_source(&stripped, is_crate_root, &display_path)?;
+
+        let rel = norm_path
+            .strip_prefix(repo_root)
+            .unwrap_or(&norm_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let hygiene = noble_ci_gates::verus_ast_gate::audit_single_source_hygiene(
+            &rel,
+            &raw,
+            is_crate_root,
+        )?;
+        if !hygiene.forbidden_token_findings.is_empty() || !hygiene.cfg_bypass_findings.is_empty() {
+            return Err(format!(
+                "ERROR [E_VERUS_AST_AUDIT_FAILED]: noble-verified-cores hygiene violation in {rel}: tokens={:?}, cfg={:?}",
+                hygiene.forbidden_token_findings, hygiene.cfg_bypass_findings
+            ));
+        }
+    }
+
+    // 3. Run pinned Verus with `--no-cheating --output-json` in scrubbed environment
+    let out_guard = util::TempDirGuard::new("noble-verus-cores-out")?;
+    let out_dir = out_guard.path();
+
+    let mut cmd = Command::new(active_verus_bin);
+    if !allow_unpinned {
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
+            )
+            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
+            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
+            .env("HOME", out_dir)
+            .env("TMPDIR", out_dir);
+    }
+    let verus_output = cmd
+        .args([
+            "--no-cheating",
+            "--output-json",
+            "--time-expanded",
+            "--crate-type=lib",
+            "--out-dir",
+        ])
+        .arg(out_dir)
+        .arg(&vc_lib_rs)
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to spawn Verus `{}` for noble-verified-cores: {e}",
+                active_verus_bin.display()
+            )
+        })?;
+
+    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
+    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
+    if !verus_output.status.success() {
+        if !verus_stdout.is_empty() {
+            eprintln!("{verus_stdout}");
+        }
+        if !verus_stderr.is_empty() {
+            eprintln!("{verus_stderr}");
+        }
+        return Err(format!(
+            "ERROR: Verus verification of noble-verified-cores exited with status {}",
+            verus_output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+
+    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
+        format!("ERROR: failed to parse noble-verified-cores Verus JSON output: {e}\n{verus_stdout}")
+    })?;
+    let vr = report
+        .get("verification-results")
+        .ok_or_else(|| "ERROR: noble-verified-cores Verus JSON missing `verification-results`".to_string())?;
+    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
+    let success = vr.get("success").and_then(Value::as_bool);
+    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
+    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
+    let error_count = vr.get("errors").and_then(Value::as_u64);
+    let verified_count = vr.get("verified").and_then(Value::as_u64);
+
+    println!(
+        "Verus noble-verified-cores JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
+        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+    );
+
+    if entire_crate != Some(true) {
+        return Err(format!(
+            "ERROR: Verus did not verify entire noble-verified-cores crate (is-verifying-entire-crate={entire_crate:?})"
+        ));
+    }
+    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
+    {
+        return Err(format!(
+            "ERROR: Verus verification of noble-verified-cores did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
+        ));
+    }
+    if error_count != Some(0) {
+        return Err(format!(
+            "ERROR: Verus noble-verified-cores reported {error_count:?} errors (must be 0)"
+        ));
+    }
+    let verified = verified_count.unwrap_or(0);
+    if verified < MIN_VERIFIED_CORES_COUNT {
+        return Err(format!(
+            "ERROR: Verus noble-verified-cores verified {verified} items (expected >= {MIN_VERIFIED_CORES_COUNT})"
+        ));
+    }
+
+    // 4. Confirm zero failed proof notes across all func-details in noble-verified-cores
+    let func_details = report
+        .get("func-details")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "ERROR: noble-verified-cores Verus JSON missing `func-details`".to_string())?;
+    for (fn_name, detail) in func_details {
+        let failed_notes = detail
+            .get("failed_proof_notes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if failed_notes != 0 {
+            return Err(format!(
+                "ERROR: noble-verified-cores Verus obligation '{fn_name}' reported {failed_notes} failed proof note(s)"
+            ));
+        }
+    }
+
+    Ok(Some(verified))
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@
 //! - `lean-core-uniqueness`: Single-definition-per-core-type uniqueness ratchet across Lean proofs.
 //! - `verus-ast-audit`: `syn` + `proc_macro2` AST-based Verus hygiene, module-parity, and
 //!   reviewed-property pin verifier (`noble-verus-ast-audit/v1`).
+//! - `check-proof-attachment`: AST-based proof-attachment, anti-cheat, and unit-test-to-proof
+//!   downward ratchet gate (`noble-proof-attachment-report/v1`).
 
 pub mod baseline_manifest;
 pub mod elf_hash;
@@ -24,6 +26,7 @@ pub mod lean_dup_check;
 pub mod live_dossier_gates;
 pub mod mjs_ratchet;
 pub mod pcc_safety_diagnose;
+pub mod proof_attachment_gate;
 pub mod route_binding;
 pub mod route_coverage;
 pub mod tcb_footprint;

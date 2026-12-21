@@ -88,6 +88,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-spec-dossier",
  "noble-ssa-ast",
+ "noble-verified-cores",
  "proc-macro2",
  "quote",
  "serde",
@@ -226,6 +227,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "noble-verified-cores"
+version = "0.1.0"
 
 [[package]]
 name = "noble-verify-core"
