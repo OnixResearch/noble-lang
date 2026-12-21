@@ -63,17 +63,24 @@ use noble_verify_core::witness_envelope::{
     LayoutWitness, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
     WitnessEnvelopeV1, WITNESS_ENVELOPE_SCHEMA_V1,
 };
+use noble_tools::self_dogfood_gate::{
+    run_self_dogfood_gate, run_spec_breaker_preflight, AlphaHashStageSummary,
+    GatekeeperStageSummary, HygieneStageSummary, SelfDogfoodGateReport,
+    SpecBreakerPreflightPolicy, SpecBreakerPreflightReport, SpecBreakerStageSummary,
+};
 use noble_tools::stdlib_ffi_pack::{
     export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
     FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
     FFI_PACK_SCHEMA_V1,
 };
 use noble_tools::valence_bridge::{
-    export_valence_cache_for_nssa, guard_nssa_with_fastvc_and_cache,
-    parse_and_validate_valence_cache_json, FastVcDiagnostic, FastVcReport, NssaGuardDiagnostic,
-    NssaGuardReport, NssaGuardedFunction, ValenceBridgeError, ValenceCacheFunctionLookup,
-    ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1, MAX_GUARD_NSSA_BYTES,
-    MAX_VALENCE_CACHE_BYTES, MAX_VALENCE_EVIDENCE_BYTES,
+    export_valence_cache_for_nssa, guard_nssa_with_fastvc_cache_and_hints,
+    parse_and_validate_distilled_hints_json, parse_and_validate_valence_cache_json,
+    DistilledHintMatch, DistilledHintStore, DistilledHintsLookupReport, FastVcDiagnostic,
+    FastVcReport, NssaGuardDiagnostic, NssaGuardReport, NssaGuardedFunction, ValenceBridgeError,
+    ValenceCacheFunctionLookup, ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1,
+    MAX_DISTILLED_HINTS_BYTES, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES,
+    MAX_VALENCE_EVIDENCE_BYTES,
 };
 use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Deserialize;
@@ -180,14 +187,23 @@ fn print_usage() {
                Sub-50ms interactive static preflight of an .nssa kernel (full parse, whole-input\n\
                exhaustion, alpha-canonical ssa_blake3, definite assignment, linearity, and CT/loop\n\
                hazard audit; static_preflight_only, execution_admitted=false).\n\
-           guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--json]\n\
+           guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--hints <FILE>] [--json]\n\
                Sub-50ms shift-left .nssa structural guard, canonical BLAKE3 kernel fingerprinter,\n\
-               optional FastVC pre-check, and optional Valence verification cache early-cutoff lookup\n\
-               (noble.guard-nssa.v1; exits 0 on pass, 1 on error; never admits execution).\n\
-           build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]\n\
+               optional FastVC pre-check, optional Valence verification cache early-cutoff lookup,\n\
+               and optional valence.distilled-hints.v1 synthesis hints (exits 0 on pass, 1 on error;\n\
+               never admits execution).\n\
+           build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--json]\n\
                Unified zero-bespoke-Lean build pipeline: guard-nssa + FastVC pre-check (fail-closed),\n\
-               Valence proof-cache early-cutoff, and noble-lower codegen (noble.build-verified.v1;\n\
-               never fabricates independent_kernel_verified=true or admits execution).\n\
+               Valence proof-cache early-cutoff, optional distilled hints, and noble-lower codegen\n\
+               (noble.build-verified.v1; never fabricates independent_kernel_verified=true or admits execution).\n\
+           dogfood-gate [--repo-root <DIR>] [--json]\n\
+               Execute Noble's own self-hosted .nssa dogfood & gatekeeper kernels (noble_hygiene_scan,\n\
+               noble_alpha_hash_prep, agent_eval_admit) plus committed Spec-Breaker dossier preflight\n\
+               (noble.dogfood-gate.v1; execution_admitted=false).\n\
+           spec-breaker-gate <DOSSIER.json> [--repo-root <DIR>] [--strict-redteam] [--max-score <N>] [--json]\n\
+               Mandatory Spec-Breaker anti-Goodharting pre-flight gate for Dual-Spec Dossiers\n\
+               (enforces frozen status, canonical integrity, 100% mutation kill rate / E_SPEC_MUTANT_SURVIVED,\n\
+               zero blocking critical findings, and 6-class red-team telemetry; execution_admitted=false).\n\
            valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]\n\
                Export canonical valence.verification-cache.v1 receipts for .nssa kernels\n\
                (strict TCB: NEVER fabricates verified without real .npkg v3 or evidence verification).\n\
@@ -372,6 +388,8 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "guard-nssa" => cmd_guard_nssa(rest),
         "build-verified" => cmd_build_verified(rest, explicit_bin_dir.as_deref()),
+        "dogfood-gate" => cmd_dogfood_gate(rest),
+        "spec-breaker-gate" => cmd_spec_breaker_gate(rest),
         "valence-export" => {
             cmd_valence_export(rest)?;
             Ok(0)
@@ -6510,6 +6528,23 @@ fn load_validated_valence_cache_file(
         .map_err(|err| CliError::fail(err.code, err.message))
 }
 
+fn load_validated_distilled_hints_file(path: &Path) -> Result<DistilledHintStore, CliError> {
+    let bytes =
+        read_regular_file_bounded(path, MAX_DISTILLED_HINTS_BYTES, "Valence distilled hints JSON")?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        CliError::fail(
+            "E_VALENCE_HINTS_JSON",
+            format!(
+                "Valence distilled hints `{}` is not valid UTF-8: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    reject_duplicate_json_keys(&raw)?;
+    parse_and_validate_distilled_hints_json(&raw)
+        .map_err(|err| CliError::fail(err.code, err.message))
+}
+
 fn print_guard_nssa_text(report: NssaGuardReport) {
     let NssaGuardReport {
         schema,
@@ -6519,6 +6554,7 @@ fn print_guard_nssa_text(report: NssaGuardReport) {
         diagnostics,
         fastvc,
         cache,
+        distilled_hints,
     } = report;
     let status = if report_ok { "PASS" } else { "FAIL" };
     println!("NOBLE GUARD-NSSA {status}: {file} (schema={schema})");
@@ -6602,6 +6638,35 @@ fn print_guard_nssa_text(report: NssaGuardReport) {
             );
         }
     }
+    if let Some(h) = distilled_hints {
+        let DistilledHintsLookupReport {
+            hints_schema,
+            trust_role,
+            execution_admitted,
+            matched_count,
+            matches,
+        } = h;
+        println!(
+            "  distilled_hints: matched={matched_count}, schema={hints_schema}, trust_role={trust_role}, execution_admitted={execution_admitted}"
+        );
+        for m in matches {
+            let DistilledHintMatch {
+                hint_id: _,
+                function_name,
+                match_basis,
+                kind,
+                hint_text,
+                source_proof_hash: _,
+                observed_success_count,
+                trust_role: _,
+                execution_admitted: _,
+            } = m;
+            println!(
+                "    [{match_basis} {} x{observed_success_count}] fn {function_name}: {hint_text}",
+                kind.as_str()
+            );
+        }
+    }
     for diag in diagnostics {
         let NssaGuardDiagnostic {
             code,
@@ -6617,6 +6682,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
     let mut file_paths: Vec<PathBuf> = Vec::new();
     let mut stdin_label: Option<PathBuf> = None;
     let mut cache_path: Option<PathBuf> = None;
+    let mut hints_path: Option<PathBuf> = None;
     let mut use_stdin = false;
     let mut run_fastvc = false;
     let mut format = OutputFormat::Text;
@@ -6657,9 +6723,16 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
                 i += 2;
             }
+            "--hints" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--hints requires a valence.distilled-hints.v1 JSON path")
+                })?;
+                set_unique_path(&mut hints_path, "--hints", val, "noble guard-nssa")?;
+                i += 2;
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: noble guard-nssa (<FILE.nssa>... | --stdin [--file <LABEL>]) [--fastvc] [--cache <FILE>] [--json]"
+                    "usage: noble guard-nssa (<FILE.nssa>... | --stdin [--file <LABEL>]) [--fastvc] [--cache <FILE>] [--hints <FILE>] [--json]"
                 );
                 return Ok(0);
             }
@@ -6677,6 +6750,9 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 } else if let Some(val) = other.strip_prefix("--cache=") {
                     set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
                     i += 1;
+                } else if let Some(val) = other.strip_prefix("--hints=") {
+                    set_unique_path(&mut hints_path, "--hints", val, "noble guard-nssa")?;
+                    i += 1;
                 } else if other.starts_with('-') {
                     return Err(CliError::usage(format!(
                         "unknown argument `{other}` for `noble guard-nssa`"
@@ -6691,6 +6767,10 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
 
     let validated_cache = match &cache_path {
         Some(p) => Some(load_validated_valence_cache_file(p)?),
+        None => None,
+    };
+    let validated_hints = match &hints_path {
+        Some(p) => Some(load_validated_distilled_hints_file(p)?),
         None => None,
     };
 
@@ -6708,9 +6788,14 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         let source = String::from_utf8(bytes).map_err(|e| {
             CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
         })?;
-        let report =
-            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
-                .map_err(|e| CliError::fail(e.code, e.message))?;
+        let report = guard_nssa_with_fastvc_cache_and_hints(
+            &label,
+            &source,
+            run_fastvc,
+            validated_cache.as_ref(),
+            validated_hints.as_ref(),
+        )
+        .map_err(|e| CliError::fail(e.code, e.message))?;
         let ok = report.ok;
         match format {
             OutputFormat::Json => {
@@ -6725,7 +6810,7 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
 
     if file_paths.is_empty() {
         return Err(CliError::usage(
-            "usage: noble guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--json]",
+            "usage: noble guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--hints <FILE>] [--json]",
         ));
     }
 
@@ -6736,9 +6821,14 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         let source = String::from_utf8(bytes).map_err(|e| {
             CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
         })?;
-        let report =
-            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
-                .map_err(|e| CliError::fail(e.code, e.message))?;
+        let report = guard_nssa_with_fastvc_cache_and_hints(
+            &label,
+            &source,
+            run_fastvc,
+            validated_cache.as_ref(),
+            validated_hints.as_ref(),
+        )
+        .map_err(|e| CliError::fail(e.code, e.message))?;
         let ok = report.ok;
         match format {
             OutputFormat::Json => {
@@ -6761,9 +6851,14 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         let source = String::from_utf8(bytes).map_err(|e| {
             CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
         })?;
-        let report =
-            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
-                .map_err(|e| CliError::fail(e.code, e.message))?;
+        let report = guard_nssa_with_fastvc_cache_and_hints(
+            &label,
+            &source,
+            run_fastvc,
+            validated_cache.as_ref(),
+            validated_hints.as_ref(),
+        )
+        .map_err(|e| CliError::fail(e.code, e.message))?;
         if report.ok {
             passed = passed.saturating_add(1);
         } else {
@@ -7022,6 +7117,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     let started = Instant::now();
     let mut nssa_path: Option<PathBuf> = None;
     let mut cache_path: Option<PathBuf> = None;
+    let mut hints_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut format = OutputFormat::Text;
     let mut i = 0usize;
@@ -7033,6 +7129,13 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("--cache requires a valence-cache.json path"))?;
                 set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
+                i += 2;
+            }
+            "--hints" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--hints requires a valence.distilled-hints.v1 JSON path")
+                })?;
+                set_unique_path(&mut hints_path, "--hints", val, "noble build-verified")?;
                 i += 2;
             }
             "--out-dir" => {
@@ -7048,13 +7151,16 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]"
+                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--json]"
                 );
                 return Ok(0);
             }
             other => {
                 if let Some(val) = other.strip_prefix("--cache=") {
                     set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--hints=") {
+                    set_unique_path(&mut hints_path, "--hints", val, "noble build-verified")?;
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--out-dir=") {
                     set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
@@ -7073,7 +7179,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
 
     let path = nssa_path.ok_or_else(|| {
         CliError::usage(
-            "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]",
+            "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--json]",
         )
     })?;
     let label = path.display().to_string();
@@ -7086,11 +7192,20 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         Some(p) => Some(load_validated_valence_cache_file(p)?),
         None => None,
     };
+    let validated_hints = match &hints_path {
+        Some(p) => Some(load_validated_distilled_hints_file(p)?),
+        None => None,
+    };
 
     // Stage 1: <50ms guard-nssa + FastVC pre-check (fail-closed BEFORE codegen!)
-    let guard_report =
-        guard_nssa_with_fastvc_and_cache(&label, &source, true, validated_cache.as_ref())
-            .map_err(|e| CliError::fail(e.code, e.message))?;
+    let guard_report = guard_nssa_with_fastvc_cache_and_hints(
+        &label,
+        &source,
+        true,
+        validated_cache.as_ref(),
+        validated_hints.as_ref(),
+    )
+    .map_err(|e| CliError::fail(e.code, e.message))?;
 
     let primary_fn_name = guard_report
         .functions
@@ -7118,6 +7233,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
             "cache_status": "aborted_precheck_failed",
             "codegen_skipped": true,
             "lowering_size_bytes": Value::Null,
+            "distilled_hints": guard_report.distilled_hints,
             "guard": guard_report,
             "lowering": Value::Null,
             "next_verification_binding": Value::Null,
@@ -7137,6 +7253,12 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                     println!(
                         "  [{} {} line {}] {}",
                         diag.severity, diag.code, diag.line, diag.message
+                    );
+                }
+                if let Some(ref hints) = guard_report.distilled_hints {
+                    println!(
+                        "  distilled_hints           : {} matched (trust_role={}, execution_admitted={})",
+                        hints.matched_count, hints.trust_role, hints.execution_admitted
                     );
                 }
             }
@@ -7230,6 +7352,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         "lowering_size_bytes": lowering_size_bytes,
         "fastvc": guard_report.fastvc,
         "cache": guard_report.cache,
+        "distilled_hints": guard_report.distilled_hints,
         "lowering": lowering_json,
         "next_verification_binding": next_binding_json,
         "elapsed_ms": elapsed_ms,
@@ -7246,6 +7369,12 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 "NOBLE BUILD-VERIFIED PASS: {label} (fn={primary_fn_name}, cache={cache_status}, codegen_skipped={early_cutoff_hit}, {elapsed_ms:.2} ms)"
             );
             println!("  canonical_fn_blake3       : {primary_fn_blake3}");
+            if let Some(ref hints) = guard_report.distilled_hints {
+                println!(
+                    "  distilled_hints           : {} matched (trust_role={}, execution_admitted={})",
+                    hints.matched_count, hints.trust_role, hints.execution_admitted
+                );
+            }
             if let Some(l) = &lowering_opt {
                 println!(
                     "  lowering                  : {} ({} bytes, stack={} B, text_blake3={})",
@@ -7264,6 +7393,338 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     }
 
     Ok(0)
+}
+
+fn resolve_repo_root_for_gate(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(dir) = explicit {
+        return fs::canonicalize(dir).map_err(|e| {
+            CliError::fail(
+                "E_DOGFOOD_REPO_ROOT",
+                format!("failed resolving --repo-root `{}`: {e}", dir.display()),
+            )
+        });
+    }
+    let cwd = env::current_dir().map_err(|e| {
+        CliError::fail("E_DOGFOOD_REPO_ROOT", format!("failed reading cwd: {e}"))
+    })?;
+    let mut cur = cwd.as_path();
+    loop {
+        if cur.join("kernels/dogfood/noble_hygiene_scan.nssa").is_file()
+            && cur.join("tools/noble-spec-dossier/dossiers").is_dir()
+        {
+            return Ok(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => return Ok(cwd),
+        }
+    }
+}
+
+fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
+                set_unique_path(&mut repo_root_arg, "--repo-root", val, "noble dogfood-gate")?;
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: noble dogfood-gate [--repo-root <DIR>] [--json]");
+                return Ok(0);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--repo-root=") {
+                    set_unique_path(&mut repo_root_arg, "--repo-root", val, "noble dogfood-gate")?;
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble dogfood-gate`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let root = resolve_repo_root_for_gate(repo_root_arg.as_deref())?;
+    let report = run_self_dogfood_gate(&root);
+    let ok = report.ok;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            let SelfDogfoodGateReport {
+                schema,
+                ok: all_ok,
+                trust_role,
+                execution_admitted,
+                hygiene_scan,
+                alpha_hash_prep,
+                agent_eval_admit,
+                spec_breaker_dossiers,
+                total_elapsed_ms,
+            } = report;
+            let HygieneStageSummary {
+                ok: h_ok,
+                kernel_path: _,
+                canonical_ssa_blake3: _,
+                regalloc_text_bytes: h_bytes,
+                regalloc_text_blake3: _,
+                scanned_files,
+                total_bytes_scanned,
+                negative_controls_passed: h_neg,
+                failures: h_fail,
+                elapsed_ms: h_ms,
+            } = hygiene_scan;
+            let AlphaHashStageSummary {
+                ok: a_ok,
+                kernel_path: _,
+                canonical_ssa_blake3: _,
+                regalloc_text_bytes: a_bytes,
+                regalloc_text_blake3: _,
+                kernels_checked,
+                parity_100_percent,
+                idempotence_verified,
+                alpha_equivalence_verified,
+                negative_controls_passed: a_neg,
+                failures: a_fail,
+                elapsed_ms: a_ms,
+            } = alpha_hash_prep;
+            let GatekeeperStageSummary {
+                ok: g_ok,
+                kernel_path: _,
+                canonical_ssa_blake3: _,
+                regalloc_text_bytes: g_bytes,
+                regalloc_text_blake3: _,
+                positive_controls_passed,
+                adversarial_denials_passed,
+                failures: g_fail,
+                elapsed_ms: g_ms,
+            } = agent_eval_admit;
+            let SpecBreakerStageSummary {
+                ok: s_ok,
+                committed_dossiers_verified,
+                hardened_v2_dossiers_passed,
+                adversarial_selftest_cases_passed,
+                all_mutation_kill_rate_100,
+                failures: s_fail,
+                elapsed_ms: s_ms,
+            } = spec_breaker_dossiers;
+
+            let status = if all_ok { "PASS" } else { "FAIL" };
+            println!(
+                "NOBLE DOGFOOD-GATE {status} (schema={schema}, trust_role={trust_role}, execution_admitted={execution_admitted}, total={total_elapsed_ms:.1} ms)"
+            );
+            println!(
+                "  [{}] noble_hygiene_scan.nssa   : files={scanned_files} ({total_bytes_scanned} B), controls={h_neg}, x86={h_bytes} B ({h_ms:.1} ms)",
+                if h_ok { "PASS" } else { "FAIL" }
+            );
+            println!(
+                "  [{}] noble_alpha_hash_prep.nssa: kernels={kernels_checked}, parity={parity_100_percent}, idemp={idempotence_verified}, alpha_eq={alpha_equivalence_verified}, controls={a_neg}, x86={a_bytes} B ({a_ms:.1} ms)",
+                if a_ok { "PASS" } else { "FAIL" }
+            );
+            println!(
+                "  [{}] agent_eval_admit.nssa     : allow={positive_controls_passed}, deny={adversarial_denials_passed}, x86={g_bytes} B ({g_ms:.1} ms)",
+                if g_ok { "PASS" } else { "FAIL" }
+            );
+            println!(
+                "  [{}] spec_breaker_dossiers     : verified={committed_dossiers_verified}, hardened_v2={hardened_v2_dossiers_passed}, selftest={adversarial_selftest_cases_passed}, kill100={all_mutation_kill_rate_100} ({s_ms:.1} ms)",
+                if s_ok { "PASS" } else { "FAIL" }
+            );
+            for err in h_fail
+                .into_iter()
+                .chain(a_fail)
+                .chain(g_fail)
+                .chain(s_fail)
+            {
+                println!("  FAIL: {err}");
+            }
+        }
+    }
+
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn cmd_spec_breaker_gate(args: &[String]) -> Result<u8, CliError> {
+    let mut dossier_path: Option<PathBuf> = None;
+    let mut repo_root_arg: Option<PathBuf> = None;
+    let mut strict_redteam = false;
+    let mut max_score: Option<u32> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dossier" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--dossier requires a JSON path"))?;
+                set_unique_path(&mut dossier_path, "--dossier", val, "noble spec-breaker-gate")?;
+                i += 2;
+            }
+            "--repo-root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
+                set_unique_path(
+                    &mut repo_root_arg,
+                    "--repo-root",
+                    val,
+                    "noble spec-breaker-gate",
+                )?;
+                i += 2;
+            }
+            "--strict-redteam" => {
+                strict_redteam = true;
+                i += 1;
+            }
+            "--max-score" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--max-score requires an integer 0..=100"))?;
+                let parsed = val.parse::<u32>().map_err(|_| {
+                    CliError::usage(format!("invalid --max-score `{val}` (expected integer)"))
+                })?;
+                max_score = Some(parsed);
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noble spec-breaker-gate <DOSSIER.json> [--repo-root <DIR>] [--strict-redteam] [--max-score <N>] [--json]"
+                );
+                return Ok(0);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--dossier=") {
+                    set_unique_path(
+                        &mut dossier_path,
+                        "--dossier",
+                        val,
+                        "noble spec-breaker-gate",
+                    )?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--repo-root=") {
+                    set_unique_path(
+                        &mut repo_root_arg,
+                        "--repo-root",
+                        val,
+                        "noble spec-breaker-gate",
+                    )?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--max-score=") {
+                    let parsed = val.parse::<u32>().map_err(|_| {
+                        CliError::usage(format!("invalid --max-score `{val}` (expected integer)"))
+                    })?;
+                    max_score = Some(parsed);
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble spec-breaker-gate`"
+                    )));
+                } else {
+                    set_unique_path(
+                        &mut dossier_path,
+                        "<DOSSIER.json>",
+                        other,
+                        "noble spec-breaker-gate",
+                    )?;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let path = dossier_path.ok_or_else(|| {
+        CliError::usage(
+            "usage: noble spec-breaker-gate <DOSSIER.json> [--repo-root <DIR>] [--strict-redteam] [--max-score <N>] [--json]",
+        )
+    })?;
+    let root = resolve_repo_root_for_gate(repo_root_arg.as_deref())?;
+    let policy = SpecBreakerPreflightPolicy {
+        allow_legacy_v1: true,
+        require_zero_blocking_findings: true,
+        require_zero_redteam_exploits: strict_redteam,
+        max_vulnerability_score: max_score,
+    };
+    let report = run_spec_breaker_preflight(&path, &root, policy);
+    let ok = report.ok;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&report)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            let SpecBreakerPreflightReport {
+                schema,
+                ok: pass,
+                trust_role,
+                execution_admitted,
+                dossier_path: dpath,
+                error_code,
+                error_message,
+                spec_id,
+                contract_id,
+                abi_id: _,
+                dossier_blake3,
+                frozen,
+                integrity_verified,
+                mutation_kill_rate_100,
+                vulnerability_score,
+                risk_grade,
+                blocking_findings_count,
+                blocking_finding_ids: _,
+                redteam_attack_classes_tested,
+                redteam_attack_classes_refuted,
+                redteam_surviving_exploits_count,
+                elapsed_ms,
+            } = report;
+            let status = if pass { "PASS" } else { "FAIL" };
+            println!(
+                "NOBLE SPEC-BREAKER-GATE {status}: {dpath} (schema={schema}, trust_role={trust_role}, execution_admitted={execution_admitted}, {elapsed_ms:.1} ms)"
+            );
+            println!(
+                "  frozen={frozen}, integrity={integrity_verified}, mutation_kill_100={mutation_kill_rate_100}, blocking={blocking_findings_count}, grade={}, score={}",
+                risk_grade.as_deref().unwrap_or("<none>"),
+                vulnerability_score
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "<none>".to_string()),
+            );
+            println!(
+                "  redteam={redteam_attack_classes_refuted}/{redteam_attack_classes_tested} refuted (surviving={redteam_surviving_exploits_count}), spec_id={}, contract_id={}, dossier_blake3={}",
+                spec_id.as_deref().unwrap_or("<none>"),
+                contract_id.as_deref().unwrap_or("<none>"),
+                dossier_blake3.as_deref().unwrap_or("<none>"),
+            );
+            if let Some(code) = error_code {
+                println!(
+                    "  error [{code}]: {}",
+                    error_message.as_deref().unwrap_or("spec-breaker gate failed")
+                );
+            }
+        }
+    }
+
+    Ok(if ok { 0 } else { 1 })
 }
 
 fn set_unique_string(

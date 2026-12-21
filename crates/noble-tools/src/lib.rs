@@ -18,6 +18,7 @@ pub mod lms_signer;
 pub mod mcp_server;
 pub mod option_b_sketch;
 pub mod release_bundle;
+pub mod self_dogfood_gate;
 pub mod stdlib_ffi_pack;
 pub mod valence_bridge;
 pub mod view;
