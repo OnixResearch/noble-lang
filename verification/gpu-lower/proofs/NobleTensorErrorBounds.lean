@@ -739,4 +739,105 @@ theorem neg_wrong_q16_shift_exceeds_bound :
     ∃ x : Int, Int.natAbs (Int.ediv x 32768 * 65536 - x) > 65535 :=
   ⟨65536, by decide⟩
 
+-- ============================================================================
+-- Section 7: Apple AMX v2 Instruction Injectivity, HW 4-bit LUT, & XNOR-1bit
+-- ============================================================================
+
+/-- Fixed Apple Silicon AMX v2 32-bit instruction word encoding:
+    `0x0020_1000 | (op << 5) | reg` for `op < 32`, `reg < 32`. -/
+def amxEncodeWord (op reg : Nat) : Nat :=
+  0x00201000 + op * 32 + reg
+
+/-- Extract the 5-bit AMX opcode field from an encoded word. -/
+def amxDecodeOp (w : Nat) : Nat :=
+  (w / 32) % 32
+
+/-- Extract the 5-bit AMX operand register field from an encoded word. -/
+def amxDecodeReg (w : Nat) : Nat :=
+  w % 32
+
+/-- Universal roundtrip injectivity of Apple AMX v2 instruction encoding for all `op < 32, reg < 32`. -/
+theorem amx_word_encode_decode_roundtrip (op reg : Nat) (hop : op < 32) (hreg : reg < 32) :
+    amxDecodeOp (amxEncodeWord op reg) = op ∧ amxDecodeReg (amxEncodeWord op reg) = reg := by
+  unfold amxDecodeOp amxDecodeReg amxEncodeWord
+  omega
+
+/-- Apple AMX v2 `X7` 16-entry signed symmetric 4-bit quantization codebook (`[-8, 7]`).
+    Hardware `MATINT` `INDEXED_LOAD` indexes `X7[idx & 0xF]` in one cycle at 0.5 B/weight. -/
+def amxSignedInt4Lut (idx : Nat) : Int :=
+  ((idx % 16 : Nat) : Int) - 8
+
+/-- Bijective re-index (`k ↦ (k + 8) % 16`) maps `amxSignedInt4Lut` onto canonical `unpackInt4`. -/
+theorem amx_int4_lut_exact_eq_unpack (k : Nat) :
+    amxSignedInt4Lut (k + 8) = unpackInt4 k := by
+  unfold amxSignedInt4Lut unpackInt4
+  omega
+
+/-- Every AMX v2 4-bit LUT entry lies strictly in `[-8, 7]`, inheriting `dotInt8Int4_no_i64_overflow`. -/
+theorem amx_int4_lut_bounds (idx : Nat) :
+    -8 ≤ amxSignedInt4Lut idx ∧ amxSignedInt4Lut idx ≤ 7 := by
+  unfold amxSignedInt4Lut
+  omega
+
+/-- Overflow-free `i32` accumulation bound for Apple AMX v2 `INT8 x INT4-LUT -> INT32`
+    (`K <= 131,072` = `AMX_INT4_LUT_MAX_K_OCTS * 8` guarantees `|acc| < 2^31`). -/
+theorem amx_int4_lut_i32_no_overflow (xs ys : List Int)
+    (hlen : xs.length ≤ 131072)
+    (hxs : ∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127)
+    (hys : ∀ y ∈ ys, -8 ≤ y ∧ y ≤ 7) :
+    Int.natAbs (dotList xs ys) < 2 ^ 31 := by
+  have hb := dotInt8Int4_abs_bound xs ys hxs hys
+  have h1 : xs.length * 128 * 8 ≤ 131072 * 128 * 8 :=
+    Nat.mul_le_mul_right 8 (Nat.mul_le_mul_right 128 hlen)
+  have h2 : 131072 * 128 * 8 < 2 ^ 31 := by decide
+  omega
+
+/-- Single-bit bipolar sign mapping (`false ↦ -1`, `true ↦ +1`) for XNOR-Net 1-bit GEMM. -/
+def bipolarBit : Bool → Int
+  | true => 1
+  | false => -1
+
+/-- Single-bit XNOR match count (`1` if `a == b`, `0` otherwise). -/
+def xnorMatch : Bool → Bool → Int
+  | true, true => 1
+  | false, false => 1
+  | _, _ => 0
+
+/-- Exact bipolar dot product over boolean bit-vectors (`∑ bipolarBit(a_i) * bipolarBit(b_i)`). -/
+def bipolarDot : List Bool → List Bool → Int
+  | a :: as, b :: bs => bipolarBit a * bipolarBit b + bipolarDot as bs
+  | _, _ => 0
+
+/-- Exact hardware XNOR-popcount sum (`∑ popcnt(¬(a_i ⊕ b_i))`, computed by AMX `MATINT` ALU mode 9). -/
+def xnorPopcount : List Bool → List Bool → Int
+  | a :: as, b :: bs => xnorMatch a b + xnorPopcount as bs
+  | _, _ => 0
+
+/-- Universal XNOR-Net 1-bit exactness: `2 * xnorPopcount a b - len = bipolarDot a b` for all
+    equal-length bit-vectors (`0` approximation error). -/
+theorem amx_xnor_popcount_dot_exact :
+    ∀ (as bs : List Bool), as.length = bs.length →
+      2 * xnorPopcount as bs - (as.length : Int) = bipolarDot as bs := by
+  intro as
+  induction as with
+  | nil =>
+    intro bs hlen
+    cases bs with
+    | nil => rfl
+    | cons _ _ => simp at hlen
+  | cons a as ih =>
+    intro bs hlen
+    cases bs with
+    | nil => simp at hlen
+    | cons b bs =>
+      have hsub : as.length = bs.length := by simpa using hlen
+      have hrec := ih bs hsub
+      have hlen_i : ((a :: as).length : Int) = (as.length : Int) + 1 := by
+        rw [List.length_cons]
+        rfl
+      rw [hlen_i]
+      clear hlen hlen_i
+      simp only [xnorPopcount, bipolarDot]
+      cases a <;> cases b <;> simp only [xnorMatch, bipolarBit] <;> omega
+
 end NobleTensorErrorBounds

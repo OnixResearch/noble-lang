@@ -16,6 +16,7 @@
 pub mod aarch64_lower;
 pub mod aarch64_superopt;
 pub mod aarch64_typed;
+pub mod apple_amx_v2;
 pub mod avx2_emit;
 pub mod bp_o1_dispatch;
 pub mod bridge_audit;
@@ -39,6 +40,7 @@ pub mod recipe_runner;
 pub mod rep_transport_rsi;
 pub mod self_evolving_passes;
 pub mod shared_ra;
+pub mod spirv_coopmat;
 pub mod store_linked_emit;
 pub mod store_world_emit;
 pub mod store_world_locations;
