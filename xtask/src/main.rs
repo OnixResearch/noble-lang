@@ -12,6 +12,7 @@ Pure-Rust automation replacing all repository bash and Python scripts.
 Hygiene, TCB & CLI:
   check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding & docs-sync gates (17/17)
   check-admission-binding      Gate 17 alone: typed .npkg v3 admission ledger (fast; used by pre-commit)
+  dev-check                    Fast (<15s) local gate: Gate 17 + guard-nssa .nssa sweep + readme --check
   check-public-release         Public-release governance, license, private-leak scan & 17/17 hygiene gate
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)
   readme                       Render tree-derived facts into README.md's generated regions (--check, --list)
@@ -56,6 +57,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         // Worker 1 (xt-hygiene)
         "check-tcb-hygiene" => xtask::hygiene::run_check_tcb_hygiene(args),
         "check-admission-binding" => xtask::admission_gate::run(args),
+        "dev-check" => xtask::dev_check::run(args),
         "check-public-release" => xtask::public_release::run(args),
         "test-gate-coverage-controls" => xtask::hygiene::run_test_gate_coverage_controls(args),
         "check-zero-posix" => xtask::zero_posix::run(args),

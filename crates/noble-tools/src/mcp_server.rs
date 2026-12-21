@@ -191,13 +191,22 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "noble_guard_nssa",
-            "description": "Run the <5ms shift-left .nssa structural guard and canonical BLAKE3 kernel fingerprinter on a repo-confined .nssa file (static preflight only; never admits execution or fabricates proofs).",
+            "description": "Run the <50ms shift-left .nssa structural guard, canonical BLAKE3 kernel fingerprinter, optional FastVC pre-check, and optional Valence proof-cache early-cutoff lookup on a repo-confined .nssa file (static preflight only; never admits execution or fabricates proofs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "ssa": {
                         "type": "string",
                         "description": "Repo-confined path to a Noble SSA (.nssa) source file."
+                    },
+                    "fastvc": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run deterministic <50ms FastVC bounds/overflow/CT-taint/invariant pre-check."
+                    },
+                    "cache_path": {
+                        "type": "string",
+                        "description": "Optional repo-confined path to a valence.verification-cache.v1 JSON file for early-cutoff lookup."
                     }
                 },
                 "required": ["ssa"],
@@ -1091,9 +1100,68 @@ impl NobleMcpServer {
     }
 
     fn tool_guard_nssa(&self, args: &Value) -> Result<Value, McpRpcError> {
-        let obj = assert_allowed_keys(args, &["ssa"], "noble_guard_nssa")?;
+        let obj = assert_allowed_keys(args, &["ssa", "fastvc", "cache_path"], "noble_guard_nssa")?;
         let raw_ssa = obj.get("ssa").and_then(Value::as_str).unwrap_or("");
         let confined_ssa = confine_repo_path(raw_ssa, &self.repo_root_real, Some(&[".nssa"]))?;
+
+        let run_fastvc = match obj.get("fastvc") {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return Err(McpRpcError::new(
+                        -32602,
+                        "E_MCP_INVALID_ARGS",
+                        "\"fastvc\" must be a boolean",
+                    ));
+                }
+            },
+        };
+
+        let (cache_rel, parsed_cache) = match obj.get("cache_path") {
+            None => (None, None),
+            Some(v) => {
+                let Some(raw_cache) = v.as_str() else {
+                    return Err(McpRpcError::new(
+                        -32602,
+                        "E_MCP_INVALID_ARGS",
+                        "\"cache_path\" must be a string path",
+                    ));
+                };
+                let confined_cache =
+                    confine_repo_path(raw_cache, &self.repo_root_real, Some(&[".json"]))?;
+                let cmeta = fs::metadata(&confined_cache.abs_path).map_err(|e| {
+                    McpRpcError::new(
+                        -32000,
+                        "E_MCP_IO",
+                        format!("Failed inspecting {}: {e}", confined_cache.rel_path),
+                    )
+                })?;
+                if cmeta.len() > crate::valence_bridge::MAX_VALENCE_CACHE_BYTES {
+                    return Err(McpRpcError::new(
+                        -32602,
+                        "E_MCP_FILE_TOO_LARGE",
+                        format!(
+                            "Cache file {} ({} bytes) exceeds maximum allowed size ({} bytes)",
+                            confined_cache.rel_path,
+                            cmeta.len(),
+                            crate::valence_bridge::MAX_VALENCE_CACHE_BYTES
+                        ),
+                    ));
+                }
+                let raw_cache_json = fs::read_to_string(&confined_cache.abs_path).map_err(|e| {
+                    McpRpcError::new(
+                        -32000,
+                        "E_MCP_IO",
+                        format!("Failed reading {}: {e}", confined_cache.rel_path),
+                    )
+                })?;
+                let validated =
+                    crate::valence_bridge::parse_and_validate_valence_cache_json(&raw_cache_json)
+                        .map_err(|e| McpRpcError::new(-32602, e.code, e.message))?;
+                (Some(confined_cache.rel_path), Some(validated))
+            }
+        };
 
         let meta = fs::metadata(&confined_ssa.abs_path).map_err(|e| {
             McpRpcError::new(
@@ -1122,15 +1190,26 @@ impl NobleMcpServer {
                 format!("Failed reading {}: {e}", confined_ssa.rel_path),
             )
         })?;
-        let report = crate::valence_bridge::guard_nssa_source(&confined_ssa.rel_path, &source);
-        Ok(json!({
-            "trust_role": TRUST_ROLE,
-            "execution_admitted": false,
-            "proof_replayed": false,
-            "ssa": confined_ssa.rel_path,
-            "ok": report.ok,
-            "report": report,
-        }))
+        let report = crate::valence_bridge::guard_nssa_with_fastvc_and_cache(
+            &confined_ssa.rel_path,
+            &source,
+            run_fastvc,
+            parsed_cache.as_ref(),
+        )
+        .map_err(|e| McpRpcError::new(-32602, e.code, e.message))?;
+
+        let mut out = Map::new();
+        out.insert("trust_role".to_string(), json!(TRUST_ROLE));
+        out.insert("execution_admitted".to_string(), json!(false));
+        out.insert("proof_replayed".to_string(), json!(false));
+        out.insert("ssa".to_string(), json!(confined_ssa.rel_path));
+        out.insert("fastvc_enabled".to_string(), json!(run_fastvc));
+        if let Some(cp) = cache_rel {
+            out.insert("cache_path".to_string(), json!(cp));
+        }
+        out.insert("ok".to_string(), json!(report.ok));
+        out.insert("report".to_string(), json!(report));
+        Ok(Value::Object(out))
     }
 
     pub fn handle_json_rpc_message(&self, msg: &Value) -> Option<Value> {
@@ -1749,6 +1828,52 @@ pub fn run_mcp_self_test(repo_root: &Path) -> Result<Value, String> {
             .as_str()
             .is_some_and(|h| h.len() == 64),
         "guard_nssa 64-hex canonical_fn_blake3",
+    )?;
+
+    let guard_fastvc = server
+        .handle_json_rpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 136,
+            "method": "tools/call",
+            "params": {
+                "name": "noble_guard_nssa",
+                "arguments": { "ssa": "kernels/nssa1/unsafe_oob_caller.nssa", "fastvc": true }
+            }
+        }))
+        .ok_or("guard_fastvc None")?;
+    check(guard_fastvc.get("error").is_none(), "guard_nssa fastvc structured")?;
+    let guard_fastvc_payload: Value = serde_json::from_str(
+        guard_fastvc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or(""),
+    )
+    .unwrap_or(Value::Null);
+    check(
+        guard_fastvc_payload["ok"] == false,
+        "guard_nssa fastvc rejects unsafe_oob_caller.nssa",
+    )?;
+    check(
+        guard_fastvc_payload["report"]["fastvc"]["ok"] == false
+            && guard_fastvc_payload["report"]["fastvc"]["execution_admitted"] == false
+            && guard_fastvc_payload["report"]["fastvc"]["spec_verified"] == false,
+        "guard_nssa fastvc reports refuted and unadmitted",
+    )?;
+
+    let guard_bad_cache = server
+        .handle_json_rpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 137,
+            "method": "tools/call",
+            "params": {
+                "name": "noble_guard_nssa",
+                "arguments": { "ssa": "fixtures/pilot/mem_fill.nssa", "cache_path": "../../../etc/passwd" }
+            }
+        }))
+        .ok_or("guard_bad_cache None")?;
+    check(
+        guard_bad_cache["error"]["code"] == -32602
+            && guard_bad_cache["error"]["data"]["error_code"] == "E_MCP_PATH_TRAVERSAL",
+        "guard_nssa cache_path traversal rejected",
     )?;
 
     // 9. Security negative controls

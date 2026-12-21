@@ -17,20 +17,23 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::pqc_lms::{verify_lms_signature, LmsPublicKey, LmsSignature};
 use serde_json::{json, Map, Value};
+
+use crate::valence_bridge::NPKG_MAGIC_V3;
 
 use crate::crypto_so::{
     blake3_domain_parts, blake3_hex, build_elf64_shared_object, build_lib_noble_crypto,
     current_git_commit, extract_lean_chunks, extract_lean_static_stack_bound, make_temp_dir,
-    pack_lib_noble_crypto_npkg, strip_lean_comments, BuildCryptoOptions, ElfKernelInput,
-    KERNEL_SPECS,
+    pack_lib_noble_crypto_npkg_with_nld1, resolve_nld1_proof_dir, strip_lean_comments,
+    BuildCryptoOptions, ElfKernelInput, KERNEL_SPECS,
 };
 use crate::evidence_transport::{
-    assert_authenticated_unreplayed_verdict, build_boundary_package_envelope_v2,
-    build_spec_pins_manifest, load_transport_evidence, ExpectedVerdict, OptionalBoundaryEvidence,
-    AUTHENTICATED_BYTES_TIER,
+    assert_authenticated_unreplayed_verdict, build_spec_pins_manifest, load_transport_evidence,
+    ExpectedVerdict, AUTHENTICATED_BYTES_TIER,
 };
-use crate::lms_signer::{npkg_signing_inputs_from_header, sign_npkg_envelope, TestLmsSigner};
+use crate::lms_signer::TestLmsSigner;
 
 const FREESTANDING_BLAKE3_C: &str = r#"
 typedef unsigned char uint8_t;
@@ -248,6 +251,122 @@ fn compile_nssa_regalloc(
     Ok((meta, bytes))
 }
 
+fn select_library_nld1_dir(root_nld1_dir: &Path, lib_subdir: &str) -> PathBuf {
+    let sub = root_nld1_dir.join(lib_subdir);
+    if sub.is_dir() {
+        sub
+    } else {
+        root_nld1_dir.to_path_buf()
+    }
+}
+
+fn resolve_base_ndjson_path(
+    explicit: Option<&Path>,
+    nld1_dir: &Path,
+    evidence_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return Err(format!(
+                "E_RELEASE_BASE_NDJSON_MISSING: --base-ndjson `{}` does not exist or is not a regular file",
+                p.display()
+            ));
+        }
+        return Ok(Some(p.to_path_buf()));
+    }
+    for cand in [
+        Some(nld1_dir.join("base-checkpoint.ndjson")),
+        evidence_dir.map(|ed| ed.join("base-checkpoint.ndjson")),
+        env::var("NOBLE_BASE_NDJSON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if cand.is_file() {
+            return Ok(Some(cand));
+        }
+    }
+    Ok(None)
+}
+
+fn sign_npkg_v3_envelope(
+    signer: &TestLmsSigner,
+    leaf_q: u32,
+    unsigned_v3_bytes: &[u8],
+) -> Result<Value, String> {
+    let view = verify_npkg_v3_structural_bytes(unsigned_v3_bytes)
+        .map_err(|e| format!("failed inspecting unsigned .npkg v3 before LMS signing: {e}"))?;
+    let msg = view.canonical_embedded_lms_signing_message_v3();
+    let mut nonce = [0u8; 32];
+    for (i, b) in nonce.iter_mut().enumerate() {
+        *b = ((0x42u32 + leaf_q + (i as u32)) & 0xff) as u8;
+    }
+    let sig_hex = signer.sign_hex(leaf_q, &nonce, &msg);
+    Ok(json!({
+        "schema": "noble-lms-npkg-envelope/v3",
+        "signature_kind": "lms_shake_m32_h5_cnsa2",
+        "lms_pubkey_hex": signer.public_key_hex(),
+        "lms_leaf_index_q": leaf_q,
+        "lms_signature_hex": sig_hex,
+        "signature_hex": sig_hex,
+    }))
+}
+
+fn verify_v3_embedded_lms_structural(
+    npkg_path: &Path,
+    pubkey_path: &Path,
+    expected_manifest: &Value,
+    expected_blake3: &str,
+) -> Result<(Value, Value), String> {
+    let npkg_bytes = fs::read(npkg_path).map_err(|e| e.to_string())?;
+    let actual_b3 = blake3_hex(&npkg_bytes);
+    if actual_b3 != expected_blake3 {
+        return Err(format!(
+            "npkg v3 blake3 mismatch for {}: {actual_b3} != {expected_blake3}",
+            npkg_path.display()
+        ));
+    }
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes)
+        .map_err(|e| format!("invalid .npkg v3 structure for {}: {e}", npkg_path.display()))?;
+    let pubkey_val: Value =
+        serde_json::from_slice(&fs::read(pubkey_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let pubkey_hex = pubkey_val["lms_pubkey_hex"]
+        .as_str()
+        .ok_or("pubkey JSON missing lms_pubkey_hex")?;
+    let pk = LmsPublicKey::from_hex(pubkey_hex).map_err(|e| format!("invalid LMS pubkey: {e}"))?;
+    let approval_val: Value = serde_json::from_slice(view.approval_slice())
+        .map_err(|e| format!("invalid .npkg v3 approval JSON: {e}"))?;
+    let sig_hex = approval_val["signature_hex"]
+        .as_str()
+        .or_else(|| approval_val["lms_signature_hex"].as_str())
+        .ok_or(".npkg v3 approval JSON missing signature_hex")?;
+    let sig = LmsSignature::from_hex(sig_hex).map_err(|e| format!("invalid LMS signature: {e}"))?;
+    let msg = view.canonical_embedded_lms_signing_message_v3();
+    verify_lms_signature(&pk, &sig, &msg)
+        .map_err(|e| format!("embedded LMS v3 signature verification failed: {e}"))?;
+    let sym_count = view.symbols().len() as u64;
+    if Some(sym_count) != expected_manifest["kernel_count"].as_u64() {
+        return Err(format!(
+            "exported_symbol_count mismatch in {}: {sym_count} != {:?}",
+            npkg_path.display(),
+            expected_manifest["kernel_count"]
+        ));
+    }
+    let v = json!({
+        "status": "v3_structural_and_lms_authenticated_unreplayed",
+        "auth_mode": "lms_pubkey",
+        "admitted": false,
+        "live_replayed": false,
+        "npkg_blake3": actual_b3,
+        "exported_symbol_count": sym_count,
+    });
+    Ok((v.clone(), v))
+}
+
 fn self_verify_npkg_dual_mode(
     witness_exe: &Path,
     npkg_path: &Path,
@@ -256,15 +375,33 @@ fn self_verify_npkg_dual_mode(
     expected_manifest: &Value,
     expected_blake3: &str,
     witness: &str,
+    base_ndjson: Option<&Path>,
 ) -> Result<(Value, Value), String> {
+    let npkg_bytes = fs::read(npkg_path).map_err(|e| e.to_string())?;
+    let is_v3 =
+        npkg_bytes.len() >= NPKG_MAGIC_V3.len() && npkg_bytes[..NPKG_MAGIC_V3.len()] == NPKG_MAGIC_V3;
+    if is_v3 && base_ndjson.is_none() {
+        return verify_v3_embedded_lms_structural(
+            npkg_path,
+            pubkey_path,
+            expected_manifest,
+            expected_blake3,
+        );
+    }
+
+    let mut lms_args = vec![
+        "verify-npkg".to_string(),
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--pubkey-json".to_string(),
+        pubkey_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(base_p) = base_ndjson {
+        lms_args.push("--base-ndjson".to_string());
+        lms_args.push(base_p.to_string_lossy().into_owned());
+    }
     let v_run = Command::new(witness_exe)
-        .args([
-            "verify-npkg",
-            "--npkg",
-            &npkg_path.to_string_lossy(),
-            "--pubkey-json",
-            &pubkey_path.to_string_lossy(),
-        ])
+        .args(&lms_args)
         .output()
         .map_err(|e| e.to_string())?;
     if !v_run.status.success() {
@@ -281,28 +418,46 @@ fn self_verify_npkg_dual_mode(
         npkg_blake3: Some(expected_blake3),
         exported_symbol_count: expected_manifest["kernel_count"].as_u64(),
     };
-    assert_authenticated_unreplayed_verdict(&verdict, &exp)?;
-    if verdict["wx_clean"].as_bool() != Some(true) {
-        return Err("expected wx_clean=true".to_string());
-    }
-    if witness == "symbol_receipts" {
-        if verdict["symbol_receipts"]["receipt_bound_symbol_count"].as_u64()
-            != expected_manifest["kernel_count"].as_u64()
+    if is_v3 {
+        if verdict["live_replayed"].as_bool() != Some(true)
+            || verdict["admitted"].as_bool() != Some(false)
+            || verdict["npkg_blake3"].as_str() != Some(expected_blake3)
+            || verdict["exported_symbol_count"].as_u64() != expected_manifest["kernel_count"].as_u64()
         {
-            return Err("symbol_receipts receipt_bound_symbol_count mismatch".to_string());
+            return Err(format!(
+                "unexpected .npkg v3 replay verdict for {}: {verdict}",
+                npkg_path.display()
+            ));
         }
-    } else if !verdict["symbol_receipts"].is_null() {
-        return Err("expected symbol_receipts=null when witness=none".to_string());
+    } else {
+        assert_authenticated_unreplayed_verdict(&verdict, &exp)?;
+        if verdict["wx_clean"].as_bool() != Some(true) {
+            return Err("expected wx_clean=true".to_string());
+        }
+        if witness == "symbol_receipts" {
+            if verdict["symbol_receipts"]["receipt_bound_symbol_count"].as_u64()
+                != expected_manifest["kernel_count"].as_u64()
+            {
+                return Err("symbol_receipts receipt_bound_symbol_count mismatch".to_string());
+            }
+        } else if !verdict["symbol_receipts"].is_null() {
+            return Err("expected symbol_receipts=null when witness=none".to_string());
+        }
     }
 
+    let mut keyless_args = vec![
+        "verify-npkg".to_string(),
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--pinned-spec-manifest".to_string(),
+        spec_pins_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(base_p) = base_ndjson {
+        keyless_args.push("--base-ndjson".to_string());
+        keyless_args.push(base_p.to_string_lossy().into_owned());
+    }
     let k_run = Command::new(witness_exe)
-        .args([
-            "verify-npkg",
-            "--npkg",
-            &npkg_path.to_string_lossy(),
-            "--pinned-spec-manifest",
-            &spec_pins_path.to_string_lossy(),
-        ])
+        .args(&keyless_args)
         .output()
         .map_err(|e| e.to_string())?;
     if !k_run.status.success() {
@@ -317,17 +472,29 @@ fn self_verify_npkg_dual_mode(
     if keyless_verdict["auth_mode"].as_str() != Some("pinned_spec_id_zero_key") {
         return Err("expected auth_mode=pinned_spec_id_zero_key".to_string());
     }
-    assert_authenticated_unreplayed_verdict(&keyless_verdict, &exp)?;
-    if witness == "symbol_receipts" {
-        let cnt = keyless_verdict["pinned_spec_ids"]
-            .as_object()
-            .map(Map::len)
-            .unwrap_or(0) as u64;
-        if Some(cnt) != expected_manifest["kernel_count"].as_u64() {
-            return Err("keyless pinned_spec_ids count mismatch".to_string());
+    if is_v3 {
+        if keyless_verdict["live_replayed"].as_bool() != Some(true)
+            || keyless_verdict["admitted"].as_bool() != Some(false)
+            || keyless_verdict["npkg_blake3"].as_str() != Some(expected_blake3)
+        {
+            return Err(format!(
+                "unexpected .npkg v3 keyless replay verdict for {}: {keyless_verdict}",
+                npkg_path.display()
+            ));
         }
-    } else if !keyless_verdict["pinned_spec_ids"].is_null() {
-        return Err("no-witness pins must not claim a spec map".to_string());
+    } else {
+        assert_authenticated_unreplayed_verdict(&keyless_verdict, &exp)?;
+        if witness == "symbol_receipts" {
+            let cnt = keyless_verdict["pinned_spec_ids"]
+                .as_object()
+                .map(Map::len)
+                .unwrap_or(0) as u64;
+            if Some(cnt) != expected_manifest["kernel_count"].as_u64() {
+                return Err("keyless pinned_spec_ids count mismatch".to_string());
+            }
+        } else if !keyless_verdict["pinned_spec_ids"].is_null() {
+            return Err("no-witness pins must not claim a spec map".to_string());
+        }
     }
     Ok((verdict, keyless_verdict))
 }
@@ -387,6 +554,8 @@ pub struct ReleaseBundleArgs {
     pub lower_bin: Option<PathBuf>,
     pub evidence_dir: Option<PathBuf>,
     pub independent_pubkey_json: Option<PathBuf>,
+    pub nld1_dir: Option<PathBuf>,
+    pub base_ndjson: Option<PathBuf>,
 }
 
 /// Deterministic parse-manifest metadata descriptor audited by `noble-ci-gates check-full-parser-refinement`.
@@ -425,6 +594,22 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         return Err("--evidence-dir and --independent-pubkey-json must be supplied together".to_string());
     }
 
+    let root_nld1_dir = resolve_nld1_proof_dir(
+        args.nld1_dir.as_deref(),
+        args.evidence_dir.as_deref(),
+    )?
+    .ok_or_else(|| {
+        "E_NPKG_PROOF_REQUIRED: release-bundle emits proof-carrying .npkg v3 containers which require real per-symbol NLD1 proofs via --nld1-dir <DIR> (or NOBLE_NLD1_DIR / <evidence-dir>/nld1); refusing to pack unproved .npkg or fabricate fake proofs".to_string()
+    })?;
+    let base_ndjson_path = resolve_base_ndjson_path(
+        args.base_ndjson.as_deref(),
+        &root_nld1_dir,
+        args.evidence_dir.as_deref(),
+    )?;
+    let crypto_nld1_dir = select_library_nld1_dir(&root_nld1_dir, "libnoble_crypto");
+    let parse_nld1_dir = select_library_nld1_dir(&root_nld1_dir, "libnoble_parse");
+    let fat_nld1_dir = select_library_nld1_dir(&root_nld1_dir, "libnoble_crypto_fat");
+
     let scratch_dir = make_temp_dir("noble-release-stage")?;
     let result = (|| -> Result<Value, String> {
         let lib_dir = args.stage_dir.join("lib");
@@ -433,6 +618,15 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&pins_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&include_dir).map_err(|e| e.to_string())?;
+        if let Some(ref base_src) = base_ndjson_path {
+            let proofs_dir = args.stage_dir.join("proofs");
+            fs::create_dir_all(&proofs_dir).map_err(|e| e.to_string())?;
+            let dst = proofs_dir.join("base-checkpoint.ndjson");
+            fs::copy(base_src, &dst)
+                .map_err(|e| format!("failed copying {}: {e}", base_src.display()))?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+        }
 
         for hdr in ["noble_npkg_core.h", "noble_npkg_port_baremetal.h", "noble_npkg.h"] {
             let src = repo_root.join("tools/noble-pack/include").join(hdr);
@@ -508,41 +702,55 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             None
         };
 
-        let (crypto_approval_path, crypto_sym_bundle_path, crypto_pubkey_path) =
-            if crypto_evidence.is_some() {
-                let ed = args.evidence_dir.as_deref().expect("checked");
-                let pk = args.independent_pubkey_json.as_deref().expect("checked");
-                (
-                    ed.join("approval.json"),
-                    Some(ed.join("symbol-receipts.json")),
-                    pk.to_path_buf(),
-                )
-            } else {
-                let crypto_env = build_boundary_package_envelope_v2(
-                    &signer,
-                    0,
-                    manifest,
-                    &OptionalBoundaryEvidence::default(),
-                )?;
-                let env_path = scratch_dir.join("crypto-lms-envelope.json");
-                fs::write(
-                    &env_path,
-                    format!("{}\n", serde_json::to_string_pretty(&crypto_env).unwrap_or_default()),
-                )
-                .map_err(|e| e.to_string())?;
-                (env_path, None, pubkey_path.clone())
-            };
-
         let npkg_out_path = lib_dir.join("libnoble_crypto.npkg");
-        let packed_crypto = pack_lib_noble_crypto_npkg(
-            repo_root,
-            &built_crypto.so_path,
-            &built_crypto.manifest_path,
-            &npkg_out_path,
-            crypto_sym_bundle_path.as_deref(),
-            Some(&crypto_approval_path),
-            Some(&args.pack_bin),
-        )?;
+        let (packed_crypto, crypto_pubkey_path) = if crypto_evidence.is_some() {
+            let ed = args.evidence_dir.as_deref().ok_or("missing evidence_dir")?;
+            let pk = args
+                .independent_pubkey_json
+                .as_deref()
+                .ok_or("missing independent_pubkey_json")?;
+            let packed = pack_lib_noble_crypto_npkg_with_nld1(
+                repo_root,
+                &built_crypto.so_path,
+                &built_crypto.manifest_path,
+                &npkg_out_path,
+                Some(&ed.join("symbol-receipts.json")),
+                Some(&ed.join("approval.json")),
+                Some(&args.pack_bin),
+                Some(&crypto_nld1_dir),
+            )?;
+            (packed, pk.to_path_buf())
+        } else {
+            let unsigned_path = scratch_dir.join("libnoble_crypto_unsigned.npkg");
+            let unsigned_packed = pack_lib_noble_crypto_npkg_with_nld1(
+                repo_root,
+                &built_crypto.so_path,
+                &built_crypto.manifest_path,
+                &unsigned_path,
+                None,
+                None,
+                Some(&args.pack_bin),
+                Some(&crypto_nld1_dir),
+            )?;
+            let crypto_env = sign_npkg_v3_envelope(&signer, 0, &unsigned_packed.npkg_bytes)?;
+            let env_path = scratch_dir.join("crypto-lms-envelope-v3.json");
+            fs::write(
+                &env_path,
+                format!("{}\n", serde_json::to_string_pretty(&crypto_env).unwrap_or_default()),
+            )
+            .map_err(|e| e.to_string())?;
+            let packed = pack_lib_noble_crypto_npkg_with_nld1(
+                repo_root,
+                &built_crypto.so_path,
+                &built_crypto.manifest_path,
+                &npkg_out_path,
+                None,
+                Some(&env_path),
+                Some(&args.pack_bin),
+                Some(&crypto_nld1_dir),
+            )?;
+            (packed, pubkey_path.clone())
+        };
 
         let spec_pins_path = pins_dir.join("spec-pins.json");
         let crypto_witness = if crypto_evidence.is_some() {
@@ -569,6 +777,7 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             manifest,
             &packed_crypto.npkg_blake3,
             crypto_witness,
+            base_ndjson_path.as_deref(),
         )?;
 
         // 2. Build 3-symbol libnoble_parse.npkg (UTF-8 AVX2 506 B + HTTP/1.1 + DNS)
@@ -786,21 +995,27 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         )
         .map_err(|e| e.to_string())?;
 
-        let parse_env = build_boundary_package_envelope_v2(
-            &signer,
-            2,
-            &parse_manifest,
-            &OptionalBoundaryEvidence::default(),
+        let parse_npkg_out = lib_dir.join("libnoble_parse.npkg");
+        let parse_unsigned_path = scratch_dir.join("libnoble_parse_unsigned.npkg");
+        let parse_unsigned = pack_lib_noble_crypto_npkg_with_nld1(
+            repo_root,
+            &parse_so_path,
+            &parse_manifest_path,
+            &parse_unsigned_path,
+            None,
+            None,
+            Some(&args.pack_bin),
+            Some(&parse_nld1_dir),
         )?;
-        let parse_env_path = scratch_dir.join("parse-lms-envelope.json");
+        let parse_env = sign_npkg_v3_envelope(&signer, 2, &parse_unsigned.npkg_bytes)?;
+        let parse_env_path = scratch_dir.join("parse-lms-envelope-v3.json");
         fs::write(
             &parse_env_path,
             format!("{}\n", serde_json::to_string_pretty(&parse_env).unwrap_or_default()),
         )
         .map_err(|e| e.to_string())?;
 
-        let parse_npkg_out = lib_dir.join("libnoble_parse.npkg");
-        let packed_parse = pack_lib_noble_crypto_npkg(
+        let packed_parse = pack_lib_noble_crypto_npkg_with_nld1(
             repo_root,
             &parse_so_path,
             &parse_manifest_path,
@@ -808,6 +1023,7 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             None,
             Some(&parse_env_path),
             Some(&args.pack_bin),
+            Some(&parse_nld1_dir),
         )?;
 
         let parse_spec_pins_path = pins_dir.join("parse-spec-pins.json");
@@ -826,6 +1042,7 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             &parse_manifest,
             &packed_parse.npkg_blake3,
             "none",
+            base_ndjson_path.as_deref(),
         )?;
 
         // 3. Build 4-ISA Multi-ISA Fat libnoble_crypto_fat.npkg
@@ -1118,11 +1335,14 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         .map_err(|e| e.to_string())?;
 
         let fat_npkg_out = lib_dir.join("libnoble_crypto_fat.npkg");
+        let fat_nld1_s = fat_nld1_dir.to_string_lossy().into_owned();
         let run_fat_pack = |extra: &[&str]| -> Result<Value, String> {
             let mut cmd_args = vec![
                 "fat-pack".to_string(),
                 "--config".to_string(),
                 fat_cfg_path.to_string_lossy().into_owned(),
+                "--nld1-dir".to_string(),
+                fat_nld1_s.clone(),
             ];
             for e in extra {
                 cmd_args.push((*e).to_string());
@@ -1145,12 +1365,11 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
 
         let _ = run_fat_pack(&[])?;
         let first_fat_bytes = fs::read(&fat_npkg_out).map_err(|e| e.to_string())?;
-        let fat_signing_inputs = npkg_signing_inputs_from_header(&first_fat_bytes)?;
-        if !fat_signing_inputs.is_fat_multi_isa {
-            return Err("expected is_fat_multi_isa=true in fat header".to_string());
-        }
-        let fat_env = sign_npkg_envelope(&signer, 4, &fat_signing_inputs)?;
-        let fat_env_path = scratch_dir.join("fat-lms-envelope.json");
+        let first_fat_view = verify_npkg_v3_structural_bytes(&first_fat_bytes)
+            .map_err(|e| format!("unsigned fat .npkg v3 invalid: {e}"))?;
+        let first_fat_msg = first_fat_view.canonical_embedded_lms_signing_message_v3();
+        let fat_env = sign_npkg_v3_envelope(&signer, 4, &first_fat_bytes)?;
+        let fat_env_path = scratch_dir.join("fat-lms-envelope-v3.json");
         fs::write(
             &fat_env_path,
             format!("{}\n", serde_json::to_string_pretty(&fat_env).unwrap_or_default()),
@@ -1164,8 +1383,10 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
         if fat_pack_info["npkg_blake3"].as_str() != Some(fat_npkg_blake3.as_str()) {
             return Err("fat npkg_blake3 mismatch".to_string());
         }
-        if npkg_signing_inputs_from_header(&fat_npkg_bytes)? != fat_signing_inputs {
-            return Err("fat .npkg section digests changed when its LMS approval was attached".to_string());
+        let signed_fat_view = verify_npkg_v3_structural_bytes(&fat_npkg_bytes)
+            .map_err(|e| format!("signed fat .npkg v3 invalid: {e}"))?;
+        if signed_fat_view.canonical_embedded_lms_signing_message_v3() != first_fat_msg {
+            return Err("fat .npkg v3 signing message changed when LMS approval was attached".to_string());
         }
         let fat_flags = u32::from_le_bytes([
             fat_npkg_bytes[12],
@@ -1301,6 +1522,8 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
     let mut blake3_file: Option<PathBuf> = None;
     let mut evidence_dir: Option<PathBuf> = None;
     let mut independent_pubkey_json: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
+    let mut base_ndjson: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1335,6 +1558,14 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("--independent-pubkey-json needs value")?,
                 ));
             }
+            "--nld1-dir" => {
+                i += 1;
+                nld1_dir = Some(PathBuf::from(args.get(i).ok_or("--nld1-dir needs value")?));
+            }
+            "--base-ndjson" => {
+                i += 1;
+                base_ndjson = Some(PathBuf::from(args.get(i).ok_or("--base-ndjson needs value")?));
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
@@ -1349,7 +1580,7 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
 
     let (Some(sd), Some(wb), Some(pb)) = (stage_dir, witness_bin, pack_bin) else {
         return Err(
-            "Usage: noble-tools release-bundle --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> [--lower-bin <PATH>] [--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>".to_string()
+            "Usage: noble-tools release-bundle --stage-dir <DIR> --witness-bin <PATH> --pack-bin <PATH> --nld1-dir <DIR> [--base-ndjson <PATH>] [--lower-bin <PATH>] [--evidence-dir <DIR> --independent-pubkey-json <PATH>] | --blake3-file <PATH>".to_string()
         );
     };
 
@@ -1362,6 +1593,8 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             lower_bin,
             evidence_dir,
             independent_pubkey_json,
+            nld1_dir,
+            base_ndjson,
         },
     )?;
     println!(

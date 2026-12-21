@@ -69,11 +69,18 @@ use noble_tools::stdlib_ffi_pack::{
     FFI_PACK_SCHEMA_V1,
 };
 use noble_tools::valence_bridge::{
-    export_valence_cache_for_nssa, guard_nssa_source, NssaGuardDiagnostic, NssaGuardReport,
-    NssaGuardedFunction, ValenceBridgeError, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_EVIDENCE_BYTES,
+    export_valence_cache_for_nssa, guard_nssa_with_fastvc_and_cache,
+    parse_and_validate_valence_cache_json, FastVcDiagnostic, FastVcReport, NssaGuardDiagnostic,
+    NssaGuardReport, NssaGuardedFunction, ValenceBridgeError, ValenceCacheFunctionLookup,
+    ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1, MAX_GUARD_NSSA_BYTES,
+    MAX_VALENCE_CACHE_BYTES, MAX_VALENCE_EVIDENCE_BYTES,
 };
+use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+const SCHEMA_BUILD_VERIFIED_V1: &str = "noble.build-verified.v1";
+const BUILD_VERIFIED_BINDING_DOMAIN_V1: &str = "noble.build-verified.binding.v1";
 
 const NOBLE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -173,9 +180,14 @@ fn print_usage() {
                Sub-50ms interactive static preflight of an .nssa kernel (full parse, whole-input\n\
                exhaustion, alpha-canonical ssa_blake3, definite assignment, linearity, and CT/loop\n\
                hazard audit; static_preflight_only, execution_admitted=false).\n\
-           guard-nssa (<FILE.nssa> | --stdin) [--json]\n\
-               Sub-5ms shift-left .nssa structural guard and canonical BLAKE3 kernel fingerprinter\n\
+           guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--json]\n\
+               Sub-50ms shift-left .nssa structural guard, canonical BLAKE3 kernel fingerprinter,\n\
+               optional FastVC pre-check, and optional Valence verification cache early-cutoff lookup\n\
                (noble.guard-nssa.v1; exits 0 on pass, 1 on error; never admits execution).\n\
+           build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]\n\
+               Unified zero-bespoke-Lean build pipeline: guard-nssa + FastVC pre-check (fail-closed),\n\
+               Valence proof-cache early-cutoff, and noble-lower codegen (noble.build-verified.v1;\n\
+               never fabricates independent_kernel_verified=true or admits execution).\n\
            valence-export --nssa <FILE> --spec-id <HEX> --contract-id <HEX> [--npkg <PATH>] [--evidence <PATH>] [--repo <NAME>] [--out <PATH>] [--json]\n\
                Export canonical valence.verification-cache.v1 receipts for .nssa kernels\n\
                (strict TCB: NEVER fabricates verified without real .npkg v3 or evidence verification).\n\
@@ -359,6 +371,7 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             Ok(0)
         }
         "guard-nssa" => cmd_guard_nssa(rest),
+        "build-verified" => cmd_build_verified(rest, explicit_bin_dir.as_deref()),
         "valence-export" => {
             cmd_valence_export(rest)?;
             Ok(0)
@@ -6482,9 +6495,130 @@ fn read_stdin_bounded(max_bytes: u64) -> Result<Vec<u8>, CliError> {
     Ok(buf)
 }
 
+fn load_validated_valence_cache_file(
+    path: &Path,
+) -> Result<noble_tools::valence_bridge::ValenceVerificationCache, CliError> {
+    let bytes = read_regular_file_bounded(path, MAX_VALENCE_CACHE_BYTES, "Valence cache JSON")?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        CliError::fail(
+            "E_VALENCE_CACHE_JSON",
+            format!("Valence cache `{}` is not valid UTF-8: {e}", path.display()),
+        )
+    })?;
+    reject_duplicate_json_keys(&raw)?;
+    parse_and_validate_valence_cache_json(&raw)
+        .map_err(|err| CliError::fail(err.code, err.message))
+}
+
+fn print_guard_nssa_text(report: NssaGuardReport) {
+    let NssaGuardReport {
+        schema,
+        ok: report_ok,
+        file,
+        functions,
+        diagnostics,
+        fastvc,
+        cache,
+    } = report;
+    let status = if report_ok { "PASS" } else { "FAIL" };
+    println!("NOBLE GUARD-NSSA {status}: {file} (schema={schema})");
+    for func in functions {
+        let NssaGuardedFunction {
+            name,
+            canonical_fn_blake3,
+            has_precondition,
+            param_count,
+        } = func;
+        println!(
+            "  fn {name} (params={param_count}, @pre={has_precondition}) blake3={canonical_fn_blake3}"
+        );
+    }
+    if let Some(fvc) = fastvc {
+        let FastVcReport {
+            ok: fvc_ok,
+            trust_role,
+            execution_admitted,
+            spec_verified,
+            solver_status,
+            proved_obligations,
+            verus_checked_certs,
+            bundle_blake3,
+            ct_policy_declared,
+            ct_hazard_count,
+            bounds_error_count,
+            overflow_hazard_count,
+            missing_invariant_count,
+            diagnostics: fvc_diags,
+        } = fvc;
+        println!(
+            "  fastvc: ok={fvc_ok}, status={solver_status}, proved={proved_obligations}, verus_certs={verus_checked_certs}, bounds_err={bounds_error_count}, overflow={overflow_hazard_count}, ct_hazards={ct_hazard_count} (ct_policy={ct_policy_declared}), missing_inv={missing_invariant_count}, trust_role={trust_role}, spec_verified={spec_verified}, execution_admitted={execution_admitted}"
+        );
+        if let Some(b3) = bundle_blake3 {
+            println!("  fastvc_bundle_blake3: {b3}");
+        }
+        for d in fvc_diags {
+            let FastVcDiagnostic {
+                code,
+                severity,
+                function,
+                line,
+                message,
+                hint,
+            } = d;
+            println!("  [fastvc {severity} {code} {function}:{line}] {message} (hint: {hint})");
+        }
+    }
+    if let Some(c) = cache {
+        let ValenceCacheLookupReport {
+            cache_schema,
+            total_functions,
+            hit_count,
+            miss_count,
+            early_cutoff_eligible,
+            execution_admitted,
+            lookups,
+        } = c;
+        println!(
+            "  valence_cache: hits={hit_count}/{total_functions}, misses={miss_count}, early_cutoff_eligible={early_cutoff_eligible}, schema={cache_schema}, execution_admitted={execution_admitted}"
+        );
+        for entry in lookups {
+            let ValenceCacheFunctionLookup {
+                function,
+                canonical_fn_blake3: _,
+                cache_hit,
+                verdict,
+                key_hash,
+                proof_artifact_hash,
+                contract_hash: _,
+                policy_hash: _,
+                provenance_badge,
+            } = entry;
+            let hit_tag = if cache_hit { "HIT" } else { "MISS" };
+            println!(
+                "    [{hit_tag}] fn {function}: verdict={} badge=\"{provenance_badge}\" key_hash={} proof_hash={}",
+                verdict.as_str(),
+                key_hash.as_deref().unwrap_or("<none>"),
+                proof_artifact_hash.as_deref().unwrap_or("<none>"),
+            );
+        }
+    }
+    for diag in diagnostics {
+        let NssaGuardDiagnostic {
+            code,
+            severity,
+            line,
+            message,
+        } = diag;
+        println!("  [{severity} {code} line {line}] {message}");
+    }
+}
+
 fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
-    let mut file_path: Option<PathBuf> = None;
+    let mut file_paths: Vec<PathBuf> = Vec::new();
+    let mut stdin_label: Option<PathBuf> = None;
+    let mut cache_path: Option<PathBuf> = None;
     let mut use_stdin = false;
+    let mut run_fastvc = false;
     let mut format = OutputFormat::Text;
     let mut i = 0usize;
 
@@ -6492,6 +6626,10 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         match args[i].as_str() {
             "--json" => {
                 format = OutputFormat::Json;
+                i += 1;
+            }
+            "--fastvc" => {
+                run_fastvc = true;
                 i += 1;
             }
             "--stdin" => {
@@ -6502,90 +6640,630 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("--file requires a path argument"))?;
-                set_unique_path(&mut file_path, "--file", val, "noble guard-nssa")?;
+                if val.trim().is_empty() {
+                    return Err(CliError::usage("--file requires a non-empty path"));
+                }
+                if use_stdin {
+                    set_unique_path(&mut stdin_label, "--file", val, "noble guard-nssa")?;
+                } else {
+                    file_paths.push(PathBuf::from(val));
+                }
+                i += 2;
+            }
+            "--cache" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--cache requires a valence-cache.json path"))?;
+                set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
                 i += 2;
             }
             "-h" | "--help" => {
-                eprintln!("usage: noble guard-nssa (<FILE.nssa> | --stdin [--file <LABEL>]) [--json]");
+                eprintln!(
+                    "usage: noble guard-nssa (<FILE.nssa>... | --stdin [--file <LABEL>]) [--fastvc] [--cache <FILE>] [--json]"
+                );
                 return Ok(0);
             }
             other => {
                 if let Some(val) = other.strip_prefix("--file=") {
-                    set_unique_path(&mut file_path, "--file", val, "noble guard-nssa")?;
+                    if val.trim().is_empty() {
+                        return Err(CliError::usage("--file= requires a non-empty path"));
+                    }
+                    if use_stdin {
+                        set_unique_path(&mut stdin_label, "--file", val, "noble guard-nssa")?;
+                    } else {
+                        file_paths.push(PathBuf::from(val));
+                    }
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--cache=") {
+                    set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
                     i += 1;
                 } else if other.starts_with('-') {
                     return Err(CliError::usage(format!(
                         "unknown argument `{other}` for `noble guard-nssa`"
                     )));
                 } else {
-                    set_unique_path(&mut file_path, "<FILE>", other, "noble guard-nssa")?;
+                    file_paths.push(PathBuf::from(other));
                     i += 1;
                 }
             }
         }
     }
 
-    let (display_label, bytes) = if use_stdin {
-        let label = file_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<stdin>".to_string());
-        (label, read_stdin_bounded(MAX_GUARD_NSSA_BYTES)?)
-    } else {
-        let path = file_path.ok_or_else(|| {
-            CliError::usage("usage: noble guard-nssa (<FILE.nssa> | --stdin) [--json]")
-        })?;
-        let label = path.display().to_string();
-        let bytes = read_regular_file_bounded(&path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
-        (label, bytes)
+    let validated_cache = match &cache_path {
+        Some(p) => Some(load_validated_valence_cache_file(p)?),
+        None => None,
     };
 
-    let source = String::from_utf8(bytes).map_err(|e| {
-        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
-    })?;
-    let report = guard_nssa_source(&display_label, &source);
-    let ok = report.ok;
+    if use_stdin {
+        if file_paths.len() > 1 || (stdin_label.is_some() && !file_paths.is_empty()) {
+            return Err(CliError::usage(
+                "`noble guard-nssa --stdin` accepts at most one `--file <LABEL>`",
+            ));
+        }
+        let label = stdin_label
+            .or_else(|| file_paths.into_iter().next())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<stdin>".to_string());
+        let bytes = read_stdin_bounded(MAX_GUARD_NSSA_BYTES)?;
+        let source = String::from_utf8(bytes).map_err(|e| {
+            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        })?;
+        let report =
+            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
+                .map_err(|e| CliError::fail(e.code, e.message))?;
+        let ok = report.ok;
+        match format {
+            OutputFormat::Json => {
+                let rendered = serde_json::to_string_pretty(&report)
+                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+                println!("{rendered}");
+            }
+            OutputFormat::Text => print_guard_nssa_text(report),
+        }
+        return Ok(if ok { 0 } else { 1 });
+    }
 
+    if file_paths.is_empty() {
+        return Err(CliError::usage(
+            "usage: noble guard-nssa (<FILE.nssa>... | --stdin) [--fastvc] [--cache <FILE>] [--json]",
+        ));
+    }
+
+    if file_paths.len() == 1 {
+        let path = &file_paths[0];
+        let label = path.display().to_string();
+        let bytes = read_regular_file_bounded(path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
+        let source = String::from_utf8(bytes).map_err(|e| {
+            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        })?;
+        let report =
+            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
+                .map_err(|e| CliError::fail(e.code, e.message))?;
+        let ok = report.ok;
+        match format {
+            OutputFormat::Json => {
+                let rendered = serde_json::to_string_pretty(&report)
+                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+                println!("{rendered}");
+            }
+            OutputFormat::Text => print_guard_nssa_text(report),
+        }
+        return Ok(if ok { 0 } else { 1 });
+    }
+
+    // Batch mode for multiple `.nssa` files (used by pre-commit and `cargo xtask dev-check`).
+    let mut reports = Vec::with_capacity(file_paths.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for path in &file_paths {
+        let label = path.display().to_string();
+        let bytes = read_regular_file_bounded(path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
+        let source = String::from_utf8(bytes).map_err(|e| {
+            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        })?;
+        let report =
+            guard_nssa_with_fastvc_and_cache(&label, &source, run_fastvc, validated_cache.as_ref())
+                .map_err(|e| CliError::fail(e.code, e.message))?;
+        if report.ok {
+            passed = passed.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
+        }
+        reports.push(report);
+    }
+
+    let all_ok = failed == 0;
     match format {
         OutputFormat::Json => {
-            let rendered = serde_json::to_string_pretty(&report)
+            let payload = json!({
+                "schema": GUARD_NSSA_BATCH_SCHEMA_V1,
+                "ok": all_ok,
+                "total": reports.len(),
+                "passed": passed,
+                "failed": failed,
+                "fastvc": run_fastvc,
+                "reports": reports,
+            });
+            let rendered = serde_json::to_string_pretty(&payload)
                 .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
             println!("{rendered}");
         }
         OutputFormat::Text => {
-            let NssaGuardReport {
-                schema,
-                ok: report_ok,
-                file,
-                functions,
-                diagnostics,
-            } = report;
-            let status = if report_ok { "PASS" } else { "FAIL" };
-            println!("NOBLE GUARD-NSSA {status}: {file} (schema={schema})");
-            for func in functions {
-                let NssaGuardedFunction {
-                    name,
-                    canonical_fn_blake3,
-                    has_precondition,
-                    param_count,
-                } = func;
-                println!(
-                    "  fn {name} (params={param_count}, @pre={has_precondition}) blake3={canonical_fn_blake3}"
-                );
+            for report in reports {
+                print_guard_nssa_text(report);
             }
-            for diag in diagnostics {
-                let NssaGuardDiagnostic {
-                    code,
-                    severity,
-                    line,
-                    message,
-                } = diag;
-                println!("  [{severity} {code} line {line}] {message}");
+            let status = if all_ok { "PASS" } else { "FAIL" };
+            println!(
+                "NOBLE GUARD-NSSA BATCH {status}: passed={passed}, failed={failed}, total={}",
+                passed.saturating_add(failed)
+            );
+        }
+    }
+    Ok(if all_ok { 0 } else { 1 })
+}
+
+struct BuildVerifiedLoweringResult {
+    backend: &'static str,
+    fn_name: String,
+    text_len_bytes: usize,
+    text_blake3: String,
+    elf_blake3: Option<String>,
+    static_stack_bound_bytes: usize,
+    out_bin: Option<String>,
+    out_elf: Option<String>,
+}
+
+fn compute_build_verified_binding_digest(
+    canonical_fn_blake3: &str,
+    text_blake3: Option<&str>,
+    elf_blake3: Option<&str>,
+    cached_proof_hash: Option<&str>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(BUILD_VERIFIED_BINDING_DOMAIN_V1.as_bytes());
+    h.update(&[0u8]);
+    for part in [
+        canonical_fn_blake3,
+        text_blake3.unwrap_or(""),
+        elf_blake3.unwrap_or(""),
+        cached_proof_hash.unwrap_or(""),
+    ] {
+        let b = part.as_bytes();
+        let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+        h.update(&len.to_le_bytes());
+        h.update(b);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn lower_for_build_verified(
+    nssa_path: &Path,
+    exec_source: &str,
+    fn_name_hint: &str,
+    out_dir: Option<&Path>,
+    explicit_bin_dir: Option<&Path>,
+) -> Result<BuildVerifiedLoweringResult, CliError> {
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir).map_err(|e| {
+            CliError::fail(
+                "E_BUILD_VERIFIED_IO",
+                format!("failed creating --out-dir `{}`: {e}", dir.display()),
+            )
+        })?;
+    }
+
+    let safe_stem: String = fn_name_hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if safe_stem.is_empty() {
+        "kernel".to_string()
+    } else {
+        safe_stem
+    };
+
+    // Prefer sibling `noble-lower` binary when available (or required when --bin-dir is explicit).
+    let sibling_lower = match resolve_sibling_binary(SiblingBinary::NobleLower, explicit_bin_dir) {
+        Ok(p) => Some(p),
+        Err(err) if explicit_bin_dir.is_some() => return Err(err),
+        Err(_) => None,
+    };
+
+    if let Some(lower_bin) = sibling_lower {
+        let temp_scratch = if out_dir.is_none() {
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("noble-build-verified-{pid}"));
+            fs::create_dir_all(&dir).map_err(|e| {
+                CliError::fail("E_BUILD_VERIFIED_IO", format!("failed creating scratch dir: {e}"))
+            })?;
+            Some(dir)
+        } else {
+            None
+        };
+        let target_dir = out_dir
+            .or(temp_scratch.as_deref())
+            .ok_or_else(|| CliError::fail("E_BUILD_VERIFIED_IO", "missing output dir"))?;
+        let out_bin_path = target_dir.join(format!("{stem}.bin"));
+        let out_elf_path = target_dir.join(format!("{stem}.so"));
+
+        let ssa_arg_path = if exec_source != fs::read_to_string(nssa_path).unwrap_or_default() {
+            let p = target_dir.join(format!("{stem}.exec.nssa"));
+            fs::write(&p, exec_source).map_err(|e| {
+                CliError::fail("E_BUILD_VERIFIED_IO", format!("failed writing exec nssa: {e}"))
+            })?;
+            p
+        } else {
+            nssa_path.to_path_buf()
+        };
+
+        let run = Command::new(&lower_bin)
+            .args([
+                "compile-store-world-regalloc",
+                "--ssa",
+                &ssa_arg_path.to_string_lossy(),
+                "--out-bin",
+                &out_bin_path.to_string_lossy(),
+                "--out-elf",
+                &out_elf_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| {
+                CliError::fail(
+                    "E_BUILD_VERIFIED_LOWER",
+                    format!("failed spawning `{}`: {e}", lower_bin.display()),
+                )
+            })?;
+
+        let parsed = if run.status.success() {
+            serde_json::from_slice::<Value>(&run.stdout).ok()
+        } else {
+            None
+        };
+
+        if let Some(meta) = parsed {
+            if meta["status"].as_str() == Some("ok") {
+                let bin_bytes = fs::read(&out_bin_path).map_err(|e| {
+                    CliError::fail(
+                        "E_BUILD_VERIFIED_IO",
+                        format!("failed reading lowered bin `{}`: {e}", out_bin_path.display()),
+                    )
+                })?;
+                let text_blake3 = encode_hex(blake3::hash(&bin_bytes).as_bytes());
+                let elf_blake3 = fs::read(&out_elf_path)
+                    .ok()
+                    .map(|b| encode_hex(blake3::hash(&b).as_bytes()));
+                let static_stack_bound_bytes = meta["static_stack_bound_bytes"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                let fn_name = meta["fn_name"]
+                    .as_str()
+                    .unwrap_or(fn_name_hint)
+                    .to_string();
+                let res = BuildVerifiedLoweringResult {
+                    backend: "noble-lower:compile-store-world-regalloc",
+                    fn_name,
+                    text_len_bytes: bin_bytes.len(),
+                    text_blake3,
+                    elf_blake3,
+                    static_stack_bound_bytes,
+                    out_bin: out_dir.map(|_| out_bin_path.display().to_string()),
+                    out_elf: out_dir.map(|_| out_elf_path.display().to_string()),
+                };
+                if let Some(s) = temp_scratch {
+                    let _ = fs::remove_dir_all(&s);
+                }
+                return Ok(res);
+            }
+        }
+        if let Some(s) = temp_scratch {
+            let _ = fs::remove_dir_all(&s);
+        }
+        if !run.status.success() {
+            return Err(CliError::fail(
+                "E_BUILD_VERIFIED_LOWER",
+                format!(
+                    "noble-lower compile-store-world-regalloc failed: {}{}",
+                    String::from_utf8_lossy(&run.stdout).trim(),
+                    String::from_utf8_lossy(&run.stderr).trim(),
+                ),
+            ));
+        }
+    }
+
+    // In-process fallback using the same `noble_lower::store_world_regalloc` compiler crate.
+    let art = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(exec_source, None)
+        .map_err(|e| {
+            CliError::fail(
+                "E_BUILD_VERIFIED_LOWER",
+                format!("noble-lower regalloc lowering failed ({}): {}", e.code, e.message),
+            )
+        })?;
+    let mut out_bin_str = None;
+    let mut out_elf_str = None;
+    if let Some(dir) = out_dir {
+        let bin_p = dir.join(format!("{stem}.bin"));
+        let elf_p = dir.join(format!("{stem}.so"));
+        fs::write(&bin_p, &art.text_bytes).map_err(|e| {
+            CliError::fail(
+                "E_BUILD_VERIFIED_IO",
+                format!("failed writing `{}`: {e}", bin_p.display()),
+            )
+        })?;
+        fs::write(&elf_p, &art.elf_bytes).map_err(|e| {
+            CliError::fail(
+                "E_BUILD_VERIFIED_IO",
+                format!("failed writing `{}`: {e}", elf_p.display()),
+            )
+        })?;
+        out_bin_str = Some(bin_p.display().to_string());
+        out_elf_str = Some(elf_p.display().to_string());
+    }
+
+    Ok(BuildVerifiedLoweringResult {
+        backend: "noble-lower-inproc:compile-store-world-regalloc",
+        fn_name: art.fn_name,
+        text_len_bytes: art.text_bytes.len(),
+        text_blake3: art.text_blake3,
+        elf_blake3: Some(art.elf_blake3),
+        static_stack_bound_bytes: art.static_stack_bound_bytes,
+        out_bin: out_bin_str,
+        out_elf: out_elf_str,
+    })
+}
+
+fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Result<u8, CliError> {
+    let started = Instant::now();
+    let mut nssa_path: Option<PathBuf> = None;
+    let mut cache_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cache" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--cache requires a valence-cache.json path"))?;
+                set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
+                i += 2;
+            }
+            "--out-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--out-dir requires a directory path"))?;
+                set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]"
+                );
+                return Ok(0);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--cache=") {
+                    set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--out-dir=") {
+                    set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble build-verified`"
+                    )));
+                } else {
+                    set_unique_path(&mut nssa_path, "<FILE.nssa>", other, "noble build-verified")?;
+                    i += 1;
+                }
             }
         }
     }
 
-    Ok(if ok { 0 } else { 1 })
+    let path = nssa_path.ok_or_else(|| {
+        CliError::usage(
+            "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--out-dir <DIR>] [--json]",
+        )
+    })?;
+    let label = path.display().to_string();
+    let bytes = read_regular_file_bounded(&path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
+    let source = String::from_utf8(bytes).map_err(|e| {
+        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+    })?;
+
+    let validated_cache = match &cache_path {
+        Some(p) => Some(load_validated_valence_cache_file(p)?),
+        None => None,
+    };
+
+    // Stage 1: <50ms guard-nssa + FastVC pre-check (fail-closed BEFORE codegen!)
+    let guard_report =
+        guard_nssa_with_fastvc_and_cache(&label, &source, true, validated_cache.as_ref())
+            .map_err(|e| CliError::fail(e.code, e.message))?;
+
+    let primary_fn_name = guard_report
+        .functions
+        .first()
+        .map(|f| f.name.clone())
+        .unwrap_or_default();
+    let primary_fn_blake3 = guard_report
+        .functions
+        .first()
+        .map(|f| f.canonical_fn_blake3.clone())
+        .unwrap_or_default();
+
+    if !guard_report.ok {
+        let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+        let payload = json!({
+            "schema": SCHEMA_BUILD_VERIFIED_V1,
+            "ok": false,
+            "stage_failed": "guard_fastvc",
+            "trust_role": "untrusted_build_pipeline",
+            "independent_kernel_verified": false,
+            "spec_verified": false,
+            "execution_admitted": false,
+            "file": label,
+            "canonical_fn_blake3": if primary_fn_blake3.is_empty() { Value::Null } else { json!(primary_fn_blake3) },
+            "cache_status": "aborted_precheck_failed",
+            "codegen_skipped": true,
+            "lowering_size_bytes": Value::Null,
+            "guard": guard_report,
+            "lowering": Value::Null,
+            "next_verification_binding": Value::Null,
+            "elapsed_ms": elapsed_ms,
+        });
+        match format {
+            OutputFormat::Json => {
+                let rendered = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+                println!("{rendered}");
+            }
+            OutputFormat::Text => {
+                println!(
+                    "NOBLE BUILD-VERIFIED FAIL (guard_fastvc): {label} ({elapsed_ms:.2} ms)"
+                );
+                for diag in &guard_report.diagnostics {
+                    println!(
+                        "  [{} {} line {}] {}",
+                        diag.severity, diag.code, diag.line, diag.message
+                    );
+                }
+            }
+        }
+        return Ok(1);
+    }
+
+    // Stage 2: Early-cutoff proof-cache check against `--cache`
+    let early_cutoff_hit = guard_report
+        .cache
+        .as_ref()
+        .is_some_and(|c| c.early_cutoff_eligible);
+    let cache_status = if early_cutoff_hit {
+        "early_cutoff_hit"
+    } else if cache_path.is_some() {
+        "miss"
+    } else {
+        "no_cache"
+    };
+
+    let primary_cache_lookup = guard_report
+        .cache
+        .as_ref()
+        .and_then(|c| c.lookups.first());
+    let cached_key_hash = primary_cache_lookup.and_then(|l| l.key_hash.clone());
+    let cached_proof_hash = primary_cache_lookup.and_then(|l| l.proof_artifact_hash.clone());
+
+    // Stage 3: Invoke `noble-lower` when not cut off by a verified Valence cache hit
+    let lowering_opt = if early_cutoff_hit {
+        None
+    } else {
+        let exec_source = AnnotatedNssaSpec::extract_executable_nssa(&source);
+        Some(lower_for_build_verified(
+            &path,
+            &exec_source,
+            &primary_fn_name,
+            out_dir.as_deref(),
+            explicit_bin_dir,
+        )?)
+    };
+
+    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+    let binding_digest = compute_build_verified_binding_digest(
+        &primary_fn_blake3,
+        lowering_opt.as_ref().map(|l| l.text_blake3.as_str()),
+        lowering_opt
+            .as_ref()
+            .and_then(|l| l.elf_blake3.as_deref()),
+        cached_proof_hash.as_deref(),
+    );
+
+    let lowering_size_bytes = lowering_opt.as_ref().map(|l| l.text_len_bytes);
+    let lowering_json = match &lowering_opt {
+        Some(l) => json!({
+            "backend": l.backend,
+            "fn_name": l.fn_name,
+            "text_len_bytes": l.text_len_bytes,
+            "text_blake3": l.text_blake3,
+            "elf_blake3": l.elf_blake3,
+            "static_stack_bound_bytes": l.static_stack_bound_bytes,
+            "out_bin": l.out_bin,
+            "out_elf": l.out_elf,
+        }),
+        None => Value::Null,
+    };
+
+    let next_binding_json = json!({
+        "required_verifier": "noble-pcc / noble-witness-check (triple-kernel Option B or NoStdLeanKernel NLD1 replay)",
+        "canonical_fn_blake3": primary_fn_blake3,
+        "artifact_text_blake3": lowering_opt.as_ref().map(|l| l.text_blake3.as_str()),
+        "artifact_elf_blake3": lowering_opt.as_ref().and_then(|l| l.elf_blake3.as_deref()),
+        "cached_receipt_key_hash": cached_key_hash,
+        "cached_proof_artifact_hash": cached_proof_hash,
+        "binding_digest_blake3": binding_digest,
+        "independent_kernel_verified": false,
+        "execution_admitted": false,
+    });
+
+    let payload = json!({
+        "schema": SCHEMA_BUILD_VERIFIED_V1,
+        "ok": true,
+        "trust_role": "untrusted_build_pipeline",
+        "independent_kernel_verified": false,
+        "spec_verified": false,
+        "execution_admitted": false,
+        "file": label,
+        "canonical_fn_blake3": primary_fn_blake3,
+        "functions": guard_report.functions,
+        "cache_status": cache_status,
+        "codegen_skipped": early_cutoff_hit,
+        "lowering_size_bytes": lowering_size_bytes,
+        "fastvc": guard_report.fastvc,
+        "cache": guard_report.cache,
+        "lowering": lowering_json,
+        "next_verification_binding": next_binding_json,
+        "elapsed_ms": elapsed_ms,
+    });
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&payload)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!(
+                "NOBLE BUILD-VERIFIED PASS: {label} (fn={primary_fn_name}, cache={cache_status}, codegen_skipped={early_cutoff_hit}, {elapsed_ms:.2} ms)"
+            );
+            println!("  canonical_fn_blake3       : {primary_fn_blake3}");
+            if let Some(l) = &lowering_opt {
+                println!(
+                    "  lowering                  : {} ({} bytes, stack={} B, text_blake3={})",
+                    l.backend, l.text_len_bytes, l.static_stack_bound_bytes, l.text_blake3
+                );
+            } else {
+                println!(
+                    "  lowering                  : skipped (early-cutoff verified cache hit; proof_hash={})",
+                    cached_proof_hash.as_deref().unwrap_or("<none>")
+                );
+            }
+            println!(
+                "  verification_status       : independent_kernel_verified=false, execution_admitted=false (next_binding={binding_digest})"
+            );
+        }
+    }
+
+    Ok(0)
 }
 
 fn set_unique_string(

@@ -20,3 +20,11 @@ repos:
         language: system
         pass_filenames: false
         files: '\.rs$'
+
+      # Keystroke-time shift-left .nssa structural + FastVC guard on staged .nssa kernels.
+      - id: noble-guard-nssa
+        name: Noble shift-left .nssa structural & FastVC guard
+        entry: cargo run --offline --quiet -p noble-tools --bin noble -- guard-nssa --fastvc
+        language: system
+        pass_filenames: true
+        files: '\.nssa$'

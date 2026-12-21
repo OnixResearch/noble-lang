@@ -1588,7 +1588,102 @@ pub struct PackedNpkg {
     pub pack_info: Value,
 }
 
-pub fn pack_lib_noble_crypto_npkg(
+/// Resolve a real per-symbol NLD1 proof directory for `noble-pack pack --nld1-dir`.
+///
+/// Precedence: explicit `--nld1-dir` -> `<evidence-dir>/{nld1,proofs}` -> `NOBLE_NLD1_DIR`.
+/// Fails closed if an explicitly supplied directory does not exist, and NEVER fabricates proofs.
+pub fn resolve_nld1_proof_dir(
+    explicit: Option<&Path>,
+    evidence_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = explicit {
+        if !dir.is_dir() {
+            return Err(format!(
+                "E_NPKG_PROOF_REQUIRED: --nld1-dir `{}` does not exist or is not a directory",
+                dir.display()
+            ));
+        }
+        return Ok(Some(dir.to_path_buf()));
+    }
+    if let Some(ed) = evidence_dir {
+        for sub in ["nld1", "proofs"] {
+            let cand = ed.join(sub);
+            if cand.is_dir() {
+                return Ok(Some(cand));
+            }
+        }
+    }
+    if let Ok(raw) = env::var("NOBLE_NLD1_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let dir = PathBuf::from(trimmed);
+            if !dir.is_dir() {
+                return Err(format!(
+                    "E_NPKG_PROOF_REQUIRED: NOBLE_NLD1_DIR `{}` does not exist or is not a directory",
+                    dir.display()
+                ));
+            }
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
+fn is_compatible_subset_isa(sym_isa: &str, container_isa: &str) -> bool {
+    if sym_isa == container_isa {
+        return true;
+    }
+    let sym_is_x86 = sym_isa == "x86_64" || sym_isa.starts_with("x86_64+") || sym_isa.starts_with("x86_64-");
+    let pkg_is_x86 = container_isa == "x86_64"
+        || container_isa.starts_with("x86_64+")
+        || container_isa.starts_with("x86_64-");
+    sym_is_x86 && pkg_is_x86
+}
+
+fn prepare_homogeneous_v3_pack_metadata(
+    manifest_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let raw = fs::read(manifest_path)
+        .map_err(|e| format!("failed reading manifest {}: {e}", manifest_path.display()))?;
+    let mut val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("failed parsing manifest JSON {}: {e}", manifest_path.display()))?;
+    let Some(container_isa) = val["isa_required"].as_str().map(str::to_string) else {
+        return Ok((manifest_path.to_path_buf(), None));
+    };
+    let Some(syms) = val["symbols"].as_array_mut() else {
+        return Ok((manifest_path.to_path_buf(), None));
+    };
+    let mut needs_rewrite = false;
+    for sym in syms.iter() {
+        if let Some(s_isa) = sym["isa_required"].as_str() {
+            if s_isa != container_isa {
+                if !is_compatible_subset_isa(s_isa, &container_isa) {
+                    return Ok((manifest_path.to_path_buf(), None));
+                }
+                needs_rewrite = true;
+            }
+        }
+    }
+    if !needs_rewrite {
+        return Ok((manifest_path.to_path_buf(), None));
+    }
+    for sym in syms.iter_mut() {
+        sym["isa_required"] = json!(container_isa);
+    }
+    let scratch_dir = make_temp_dir("noble-pack-meta")?;
+    let meta_out = scratch_dir.join("homogeneous-manifest.json");
+    fs::write(
+        &meta_out,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        ),
+    )
+    .map_err(|e| format!("failed writing normalized manifest {}: {e}", meta_out.display()))?;
+    Ok((meta_out, Some(scratch_dir)))
+}
+
+pub fn pack_lib_noble_crypto_npkg_with_nld1(
     repo_root: &Path,
     so_path: &Path,
     manifest_path: &Path,
@@ -1596,18 +1691,29 @@ pub fn pack_lib_noble_crypto_npkg(
     witness_path: Option<&Path>,
     approval_path: Option<&Path>,
     noble_pack_bin: Option<&Path>,
+    nld1_dir: Option<&Path>,
 ) -> Result<PackedNpkg, String> {
     let pack_bin = match noble_pack_bin {
         Some(p) => p.to_path_buf(),
         None => find_noble_pack_bin(repo_root)?,
+    };
+    let resolved_nld1_dir = resolve_nld1_proof_dir(nld1_dir, None)?;
+    let (effective_manifest_path, meta_scratch_dir) = if resolved_nld1_dir.is_some() {
+        prepare_homogeneous_v3_pack_metadata(manifest_path)?
+    } else {
+        (manifest_path.to_path_buf(), None)
     };
     let mut args = vec![
         "pack".to_string(),
         "--input".to_string(),
         so_path.to_string_lossy().into_owned(),
         "--metadata".to_string(),
-        manifest_path.to_string_lossy().into_owned(),
+        effective_manifest_path.to_string_lossy().into_owned(),
     ];
+    if let Some(proof_dir) = resolved_nld1_dir {
+        args.push("--nld1-dir".to_string());
+        args.push(proof_dir.to_string_lossy().into_owned());
+    }
     if let Some(w) = witness_path {
         args.push("--witness".to_string());
         args.push(w.to_string_lossy().into_owned());
@@ -1622,7 +1728,11 @@ pub fn pack_lib_noble_crypto_npkg(
     let out = Command::new(&pack_bin)
         .args(&args)
         .output()
-        .map_err(|e| format!("failed spawning noble-pack: {e}"))?;
+        .map_err(|e| format!("failed spawning noble-pack: {e}"));
+    if let Some(sdir) = meta_scratch_dir {
+        let _ = fs::remove_dir_all(&sdir);
+    }
+    let out = out?;
     if !out.status.success() {
         return Err(format!(
             "noble-pack pack failed (exit={:?}): {}\n{}",
@@ -1651,6 +1761,27 @@ pub fn pack_lib_noble_crypto_npkg(
     })
 }
 
+pub fn pack_lib_noble_crypto_npkg(
+    repo_root: &Path,
+    so_path: &Path,
+    manifest_path: &Path,
+    out_path: &Path,
+    witness_path: Option<&Path>,
+    approval_path: Option<&Path>,
+    noble_pack_bin: Option<&Path>,
+) -> Result<PackedNpkg, String> {
+    pack_lib_noble_crypto_npkg_with_nld1(
+        repo_root,
+        so_path,
+        manifest_path,
+        out_path,
+        witness_path,
+        approval_path,
+        noble_pack_bin,
+        None,
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BuildCryptoOptions {
     pub symbol_order: Option<Vec<String>>,
@@ -1658,6 +1789,7 @@ pub struct BuildCryptoOptions {
     pub witness_path: Option<PathBuf>,
     pub approval_path: Option<PathBuf>,
     pub noble_pack_bin: Option<PathBuf>,
+    pub nld1_dir: Option<PathBuf>,
     pub so_filename: Option<String>,
     pub manifest_filename: Option<String>,
     pub npkg_filename: Option<String>,
@@ -1892,7 +2024,7 @@ pub fn build_lib_noble_crypto(
             .npkg_filename
             .as_deref()
             .unwrap_or("libnoble_crypto.npkg");
-        Some(pack_lib_noble_crypto_npkg(
+        Some(pack_lib_noble_crypto_npkg_with_nld1(
             repo_root,
             &so_path,
             &manifest_path,
@@ -1900,6 +2032,7 @@ pub fn build_lib_noble_crypto(
             options.witness_path.as_deref(),
             options.approval_path.as_deref(),
             options.noble_pack_bin.as_deref(),
+            options.nld1_dir.as_deref(),
         )?)
     } else {
         None
@@ -3073,6 +3206,7 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let mut out_dir: Option<PathBuf> = None;
             let mut witness_path: Option<PathBuf> = None;
             let mut approval_path: Option<PathBuf> = None;
+            let mut nld1_dir: Option<PathBuf> = None;
             let mut emit_npkg = true;
             let mut i = 1usize;
             while i < args.len() {
@@ -3089,12 +3223,16 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
                         i += 1;
                         approval_path = Some(PathBuf::from(args.get(i).ok_or("--approval needs value")?));
                     }
+                    "--nld1-dir" => {
+                        i += 1;
+                        nld1_dir = Some(PathBuf::from(args.get(i).ok_or("--nld1-dir needs value")?));
+                    }
                     "--no-npkg" => emit_npkg = false,
                     other => return Err(format!("unknown crypto-so build argument: {other}")),
                 }
                 i += 1;
             }
-            let out_dir = out_dir.ok_or("usage: noble-tools crypto-so build --out-dir <DIR> [--witness <FILE>] [--approval <FILE>] [--no-npkg]")?;
+            let out_dir = out_dir.ok_or("usage: noble-tools crypto-so build --out-dir <DIR> [--nld1-dir <DIR>] [--witness <FILE>] [--approval <FILE>] [--no-npkg]")?;
             let built = build_lib_noble_crypto(
                 repo_root,
                 &out_dir,
@@ -3102,6 +3240,7 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
                     emit_npkg,
                     witness_path,
                     approval_path,
+                    nld1_dir,
                     ..BuildCryptoOptions::default()
                 },
             )?;

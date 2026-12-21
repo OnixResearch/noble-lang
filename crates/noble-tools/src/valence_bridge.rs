@@ -21,13 +21,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use noble_lower::nssa_call_ir::{BuiltinCalleeKind as LowerBuiltinCalleeKind, CalleeRegistry};
 use noble_lower::nssa_merkle::{hash_nssa_source, MerkleFnMeta};
-use noble_ssa_ast::parse_store_world_ssa;
+use noble_lower::vc_cert_solver::{solve_farkas_lia, FarkasLiaProblem, VcSolveOutcome};
+use noble_lower::vcgen_synth::synthesize_and_prove_nssa_fastvc_bundle;
+use noble_ssa_ast::{
+    parse_store_world_ssa, parse_store_world_ssa_with_resolver, AstError, Blake3Hex,
+    BuiltinCalleeKind as AstBuiltinCalleeKind, CalleeLookup, ResolvedBuiltinCallee,
+    ResolvedSwTarget,
+};
 use noble_verify_core::binary_delta_export::decode_binary_delta_export;
 use noble_verify_core::npkg_core::{verify_npkg_structural_bytes, NPKG_MAGIC, NPKG_MAGIC_V2};
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::recipe::validate_blake3_hex64;
+use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,6 +43,15 @@ use crate::workflow_cli::{is_unpkg_magic, verify_unpkg_structural_bytes};
 
 /// Schema identifier for `<5ms` `.nssa` shift-left guard reports.
 pub const GUARD_NSSA_SCHEMA_V1: &str = "noble.guard-nssa.v1";
+
+/// Schema identifier for multi-file batch `guard-nssa` reports.
+pub const GUARD_NSSA_BATCH_SCHEMA_V1: &str = "noble.guard-nssa-batch.v1";
+
+/// Honest trust-role label for FastVC shift-left pre-checks (never admits execution).
+pub const FASTVC_TRUST_ROLE: &str = "fastvc_static_precheck_only";
+
+/// Maximum accepted size for a Valence verification cache JSON file (8 MiB).
+pub const MAX_VALENCE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Domain separator for Valence content-addressed proof-cache keys
 /// (matches `valence-core::proof_cache::PROOF_CACHE_KEY_DOMAIN`).
@@ -108,6 +125,62 @@ pub struct NssaGuardDiagnostic {
     pub message: String,
 }
 
+/// Structured FastVC diagnostic emitted by [`run_fastvc_precheck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastVcDiagnostic {
+    pub code: String,
+    pub severity: String,
+    pub function: String,
+    pub line: usize,
+    pub message: String,
+    pub hint: String,
+}
+
+/// Deterministic `<50 ms` FastVC shift-left pre-check report (strictly preflight; never admits execution).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastVcReport {
+    pub ok: bool,
+    pub trust_role: String,
+    pub execution_admitted: bool,
+    pub spec_verified: bool,
+    pub solver_status: String,
+    pub proved_obligations: usize,
+    pub verus_checked_certs: usize,
+    pub bundle_blake3: Option<String>,
+    pub ct_policy_declared: bool,
+    pub ct_hazard_count: usize,
+    pub bounds_error_count: usize,
+    pub overflow_hazard_count: usize,
+    pub missing_invariant_count: usize,
+    pub diagnostics: Vec<FastVcDiagnostic>,
+}
+
+/// Per-function Valence verification cache lookup result for early-cutoff reporting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValenceCacheFunctionLookup {
+    pub function: String,
+    pub canonical_fn_blake3: String,
+    pub cache_hit: bool,
+    pub verdict: ValenceVerdict,
+    pub key_hash: Option<String>,
+    pub proof_artifact_hash: Option<String>,
+    pub contract_hash: Option<String>,
+    pub policy_hash: Option<String>,
+    pub provenance_badge: String,
+}
+
+/// Aggregate Valence verification cache lookup report attached when `--cache` is supplied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValenceCacheLookupReport {
+    pub cache_schema: String,
+    pub total_functions: usize,
+    pub hit_count: usize,
+    pub miss_count: usize,
+    pub early_cutoff_eligible: bool,
+    pub execution_admitted: bool,
+    pub lookups: Vec<ValenceCacheFunctionLookup>,
+}
+
 /// Canonical `<5ms` shift-left guard report (`noble.guard-nssa.v1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NssaGuardReport {
@@ -116,6 +189,10 @@ pub struct NssaGuardReport {
     pub file: String,
     pub functions: Vec<NssaGuardedFunction>,
     pub diagnostics: Vec<NssaGuardDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastvc: Option<FastVcReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<ValenceCacheLookupReport>,
 }
 
 /// Verification verdict matching `valence-core::proof_cache::VerificationVerdict`.
@@ -439,14 +516,108 @@ fn source_looks_multi_function_or_typed_module(source: &str) -> bool {
     false
 }
 
+fn source_has_vcgen_annotations(source: &str) -> bool {
+    source.lines().any(|raw| {
+        let clean = strip_line_comment(raw).trim();
+        clean.starts_with("@post ")
+            || clean == "@post"
+            || clean.starts_with("@inv ")
+            || clean == "@inv"
+            || clean.starts_with("@decreases ")
+            || clean == "@decreases"
+            || clean.starts_with("@bound ")
+            || clean == "@bound"
+            || clean.starts_with("@requires ")
+            || clean == "@requires"
+    })
+}
+
+struct BuiltinCalleeAdapter<'a>(&'a CalleeRegistry);
+
+impl CalleeLookup for BuiltinCalleeAdapter<'_> {
+    fn resolve_builtin(
+        &self,
+        hash_selector: &str,
+        arity: usize,
+        callee_idx: usize,
+    ) -> Result<ResolvedBuiltinCallee, AstError> {
+        let rec = self
+            .0
+            .resolve_by_name_or_hash(hash_selector)
+            .map_err(|e| AstError::new(e.code, e.message))?;
+        if rec.arity != arity {
+            return Err(AstError::new(
+                "E_CALL_ARITY_MISMATCH",
+                format!(
+                    "built-in callee `{}` expects {} args, got {arity}",
+                    rec.canonical_name, rec.arity
+                ),
+            ));
+        }
+        let kind = match rec.builtin_kind() {
+            Some(LowerBuiltinCalleeKind::Fnv1aHashU8) => AstBuiltinCalleeKind::Fnv1aHashU8,
+            Some(LowerBuiltinCalleeKind::BytesEqAvx512) => AstBuiltinCalleeKind::BytesEqAvx512,
+            Some(LowerBuiltinCalleeKind::Rfc1071CksumU8) => AstBuiltinCalleeKind::Rfc1071CksumU8,
+            Some(LowerBuiltinCalleeKind::RespIndexLfAvx512) => {
+                AstBuiltinCalleeKind::RespIndexLfAvx512
+            }
+            Some(LowerBuiltinCalleeKind::K1BaseScalar) => AstBuiltinCalleeKind::K1BaseScalar,
+            Some(LowerBuiltinCalleeKind::K1FastBitmask) => AstBuiltinCalleeKind::K1FastBitmask,
+            Some(LowerBuiltinCalleeKind::K1Avx2Lut) => AstBuiltinCalleeKind::K1Avx2Lut,
+            None => {
+                return Err(AstError::new(
+                    "E_CALL_UNKNOWN_HASH",
+                    format!("callee `{}` is not a built-in proved kernel", rec.canonical_name),
+                ));
+            }
+        };
+        let ssa_blake3 = Blake3Hex::parse(rec.ssa_blake3.as_str())?;
+        let raw_text_blake3 = Blake3Hex::parse(rec.raw_text_blake3.as_str())?;
+        Ok(ResolvedBuiltinCallee {
+            callee_idx,
+            builtin_kind: kind,
+            canonical_name: rec.canonical_name.clone(),
+            arity: rec.arity,
+            static_stack_bytes: rec.static_stack_bytes,
+            ssa_blake3,
+            raw_text_blake3,
+        })
+    }
+
+    fn resolve_sw(
+        &self,
+        hash_selector: &str,
+        _arity: usize,
+        _callee_idx: usize,
+    ) -> Result<ResolvedSwTarget, AstError> {
+        Err(AstError::new(
+            "E_SW_CALLEE_UNKNOWN_HASH",
+            format!("no StoreWorld callee resolver configured for `#{hash_selector}`"),
+        ))
+    }
+}
+
+fn strip_requires_lines(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for raw in source.lines() {
+        let clean = strip_line_comment(raw).trim();
+        if clean.starts_with("@requires ") || clean == "@requires" {
+            continue;
+        }
+        out.push_str(raw);
+        out.push('\n');
+    }
+    out
+}
+
 /// Run the `<5ms` shift-left structural guard and canonical BLAKE3 kernel fingerprinter on `.nssa`
 /// source text.
 ///
-/// Uses the real Noble SSA parsers (`noble-ssa-ast::parse_store_world_ssa` for single-function
-/// `StoreWorld` kernels and `noble-ssa::nssa_merkle::hash_nssa_source` for multi-function modules).
-/// Fails closed (`ok: false`) on any syntax, validation, or definite-assignment error.
-/// Canonical function hashes are independent of filename, comments, whitespace, variable names,
-/// and function names.
+/// Uses the real Noble SSA parsers (`noble-ssa-ast::parse_store_world_ssa` / built-in proved callee
+/// registry for single-function `StoreWorld` kernels and `noble-ssa::nssa_merkle::hash_nssa_source`
+/// for multi-function modules). Fails closed (`ok: false`) on any syntax, validation, or
+/// definite-assignment error. Canonical function hashes are independent of filename, comments,
+/// whitespace, variable names, and function names.
 #[must_use]
 pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
     let has_code = source
@@ -464,10 +635,19 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 line: 1,
                 message: "empty .nssa source (no function definitions found)".to_string(),
             }],
+            fastvc: None,
+            cache: None,
         };
     }
 
-    let sw_err = match parse_store_world_ssa(source) {
+    let exec_source_owned = if source_has_vcgen_annotations(source) {
+        Some(AnnotatedNssaSpec::extract_executable_nssa(&strip_requires_lines(source)))
+    } else {
+        None
+    };
+    let exec_source = exec_source_owned.as_deref().unwrap_or(source);
+
+    let sw_err = match parse_store_world_ssa(exec_source) {
         Ok(program) => {
             let (fn_line, has_pre, has_buffer_param) = scan_store_world_fn_header(source);
             let mut diagnostics = Vec::new();
@@ -494,12 +674,50 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 file: path.to_string(),
                 functions: vec![guarded_fn],
                 diagnostics,
+                fastvc: None,
+                cache: None,
             };
         }
-        Err(err) => Some(err),
+        Err(err) => {
+            if err.code == "E_CALL_UNKNOWN_HASH" {
+                let registry = CalleeRegistry::with_builtin_proved_kernels();
+                let adapter = BuiltinCalleeAdapter(&registry);
+                if let Ok(program) = parse_store_world_ssa_with_resolver(exec_source, &adapter) {
+                    let (fn_line, has_pre, has_buffer_param) = scan_store_world_fn_header(source);
+                    let mut diagnostics = Vec::new();
+                    if has_buffer_param && !has_pre {
+                        diagnostics.push(NssaGuardDiagnostic {
+                            code: "W_NSSA_MISSING_PRECONDITION".to_string(),
+                            severity: "warning".to_string(),
+                            line: fn_line,
+                            message: format!(
+                                "buffer-parameter kernel `{}` is missing `@pre` bounds preconditions",
+                                program.fn_name()
+                            ),
+                        });
+                    }
+                    let guarded_fn = NssaGuardedFunction {
+                        name: program.fn_name().to_string(),
+                        canonical_fn_blake3: program.ssa_blake3().to_string(),
+                        has_precondition: has_pre,
+                        param_count: program.arity(),
+                    };
+                    return NssaGuardReport {
+                        schema: GUARD_NSSA_SCHEMA_V1.to_string(),
+                        ok: true,
+                        file: path.to_string(),
+                        functions: vec![guarded_fn],
+                        diagnostics,
+                        fastvc: None,
+                        cache: None,
+                    };
+                }
+            }
+            Some(err)
+        }
     };
 
-    let mod_err = match hash_nssa_source(source) {
+    let mod_err = match hash_nssa_source(exec_source) {
         Ok(module_report) if !module_report.functions.is_empty() => {
             let meta_by_name: BTreeMap<&str, &MerkleFnMeta> = module_report
                 .metadata_side_table
@@ -547,6 +765,8 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
                 file: path.to_string(),
                 functions,
                 diagnostics,
+                fastvc: None,
+                cache: None,
             };
         }
         Ok(_empty) => None,
@@ -604,7 +824,1109 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
         file: path.to_string(),
         functions: Vec::new(),
         diagnostics,
+        fastvc: None,
+        cache: None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastVcInterval {
+    lo: u64,
+    hi: u64,
+}
+
+impl FastVcInterval {
+    const fn exact(v: u64) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    const fn range(lo: u64, hi: u64) -> Self {
+        Self { lo, hi }
+    }
+
+    const fn is_const(self) -> Option<u64> {
+        if self.lo == self.hi {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastVcBufCap {
+    cap_bytes: Option<u64>,
+    writable: bool,
+    has_dynamic_bound: bool,
+}
+
+fn parse_nssa_u64_imm(raw: &str) -> Option<u64> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(neg) = t.strip_prefix('-') {
+        neg.parse::<i64>().ok().map(|v| (-v) as u64)
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn parse_access_width_bytes(tok: &str) -> Option<u64> {
+    match tok.trim() {
+        "u8" => Some(1),
+        "u16" => Some(2),
+        "u32" => Some(4),
+        "u64" => Some(8),
+        _ => None,
+    }
+}
+
+fn extract_ct_secret_params(source: &str) -> (bool, BTreeSet<String>) {
+    let mut declared = false;
+    let mut secrets = BTreeSet::new();
+    for raw in source.lines() {
+        let Some(idx) = raw.find("//") else {
+            continue;
+        };
+        let comment = raw[idx.saturating_add(2)..].trim();
+        let Some(rest) = comment
+            .strip_prefix("@contract.ct ")
+            .or_else(|| comment.strip_prefix("@ct "))
+        else {
+            continue;
+        };
+        declared = true;
+        if let Some(sec_pos) = rest.find("secret(") {
+            let after = &rest[sec_pos.saturating_add("secret(".len())..];
+            if let Some(close) = after.find(')') {
+                for item in after[..close].split(',') {
+                    let clean = item.trim();
+                    if !clean.is_empty() {
+                        if clean.starts_with('%') {
+                            secrets.insert(clean.to_string());
+                        } else {
+                            secrets.insert(format!("%{clean}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (declared, secrets)
+}
+
+fn verify_bounds_with_farkas_lia(name: &str, hi_idx: u64, width: u64, cap: u64) -> bool {
+    let hi_i128 = i128::from(hi_idx);
+    let Some(rhs_goal) = i128::from(cap).checked_sub(i128::from(width)) else {
+        return false;
+    };
+    let prob = FarkasLiaProblem {
+        name: name.to_string(),
+        num_vars: 1,
+        hyp_coeffs: vec![1],
+        hyp_rhs: vec![hi_i128],
+        goal_coeffs: vec![1],
+        goal_rhs: rhs_goal,
+    };
+    match solve_farkas_lia(&prob) {
+        VcSolveOutcome::Certified {
+            cert: _,
+            receipt,
+            solve_and_check_us: _,
+        } => !receipt.admitted_for_release && !receipt.spec_verified,
+        VcSolveOutcome::Counterexample {
+            assignment: _,
+            detail: _,
+            solve_us: _,
+        }
+        | VcSolveOutcome::Unknown {
+            reason: _,
+            solve_us: _,
+        } => false,
+    }
+}
+
+fn resolve_fastvc_operand(
+    tok: &str,
+    intervals: &BTreeMap<String, FastVcInterval>,
+    secrets: &BTreeSet<String>,
+    bounded: &BTreeSet<String>,
+) -> (Option<String>, Option<FastVcInterval>, bool, bool) {
+    let t = tok.trim();
+    if t.starts_with('%') {
+        let iv = intervals.get(t).copied();
+        let is_sec = secrets.contains(t);
+        let is_bnd = iv.is_some() || bounded.contains(t);
+        (Some(t.to_string()), iv, is_sec, is_bnd)
+    } else if let Some(imm) = parse_nssa_u64_imm(t) {
+        (None, Some(FastVcInterval::exact(imm)), false, true)
+    } else {
+        (None, None, false, false)
+    }
+}
+
+fn loop_body_contains_store(lines: &[(usize, String)], start_idx: usize) -> bool {
+    let mut depth = 1usize;
+    let mut idx = start_idx;
+    while idx < lines.len() && depth > 0 {
+        let text = lines[idx].1.as_str();
+        if text.contains("buf.store.") || text.contains("buf.store_be.") {
+            return true;
+        }
+        let opens = text.bytes().filter(|&b| b == b'{').count();
+        let closes = text.bytes().filter(|&b| b == b'}').count();
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+/// Run deterministic `<50 ms` FastVC shift-left pre-checks on `.nssa` source:
+/// - buffer bounds & read-only write checks (verified via `vc_cert_solver::solve_farkas_lia`
+///   and `vcgen_synth::synthesize_and_prove_nssa_fastvc_bundle` against Verus `vc_cert_checker_core`),
+/// - shift-width and constant arithmetic overflow checks,
+/// - constant-time (CT) secret-taint checks (`// @contract.ct secret(...)`),
+/// - missing loop-bound / `@inv` invariant checks.
+///
+/// Strictly static preflight (`execution_admitted: false`, `spec_verified: false`).
+#[must_use]
+pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> FastVcReport {
+    let default_fn = functions
+        .first()
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| "<module>".to_string());
+    let (ct_policy_declared, initial_secrets) = extract_ct_secret_params(source);
+
+    let mut diagnostics: Vec<FastVcDiagnostic> = Vec::new();
+    let mut proved_obligations = 0usize;
+    let mut verus_checked_certs = 0usize;
+    let mut ct_hazard_count = 0usize;
+    let mut bounds_error_count = 0usize;
+    let mut overflow_hazard_count = 0usize;
+    let mut missing_invariant_count = 0usize;
+
+    let mut readable_const_by_arg: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut writable_const_by_arg: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut readable_slice_by_arg: BTreeMap<usize, (usize, u64)> = BTreeMap::new();
+    let mut writable_table_by_arg: BTreeMap<usize, (usize, u64, u64)> = BTreeMap::new();
+    let mut arg_bounds_by_arg: BTreeMap<usize, FastVcInterval> = BTreeMap::new();
+
+    let mut clean_lines: Vec<(usize, String)> = Vec::new();
+    for (idx, raw) in source.lines().enumerate() {
+        let text = strip_line_comment(raw).trim();
+        if !text.is_empty() {
+            clean_lines.push((idx.saturating_add(1), text.to_string()));
+        }
+    }
+
+    let mut current_fn = default_fn.clone();
+    let mut buf_caps: BTreeMap<String, FastVcBufCap> = BTreeMap::new();
+    let mut intervals: BTreeMap<String, FastVcInterval> = BTreeMap::new();
+    let mut bounded_vars: BTreeSet<String> = BTreeSet::new();
+    let mut secrets: BTreeSet<String> = initial_secrets.clone();
+    let mut saw_pending_inv = false;
+    let mut in_function = false;
+    let mut brace_depth = 0usize;
+    let mut vc_seq = 0usize;
+
+    for idx in 0..clean_lines.len() {
+        let (line_no, text) = &clean_lines[idx];
+        let line_no = *line_no;
+        let text = text.as_str();
+
+        if let Some(rest) = text.strip_prefix("@pre ") {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            match toks.first().copied() {
+                Some("readable_const") if toks.len() == 3 => {
+                    if let (Ok(arg), Some(bytes)) =
+                        (toks[1].parse::<usize>(), parse_nssa_u64_imm(toks[2]))
+                    {
+                        readable_const_by_arg.insert(arg, bytes);
+                    }
+                }
+                Some("writable_const") if toks.len() == 3 => {
+                    if let (Ok(arg), Some(bytes)) =
+                        (toks[1].parse::<usize>(), parse_nssa_u64_imm(toks[2]))
+                    {
+                        writable_const_by_arg.insert(arg, bytes);
+                    }
+                }
+                Some("readable_slice") if toks.len() == 4 => {
+                    if let (Ok(ptr_arg), Ok(len_arg), Some(max_len)) = (
+                        toks[1].parse::<usize>(),
+                        toks[2].parse::<usize>(),
+                        parse_nssa_u64_imm(toks[3]),
+                    ) {
+                        readable_slice_by_arg.insert(ptr_arg, (len_arg, max_len));
+                        arg_bounds_by_arg.insert(len_arg, FastVcInterval::range(0, max_len));
+                    }
+                }
+                Some("writable_table") if toks.len() == 5 => {
+                    if let (Ok(ptr_arg), Ok(cap_arg), Some(stride), Some(max_cap)) = (
+                        toks[1].parse::<usize>(),
+                        toks[2].parse::<usize>(),
+                        parse_nssa_u64_imm(toks[3]),
+                        parse_nssa_u64_imm(toks[4]),
+                    ) {
+                        writable_table_by_arg.insert(ptr_arg, (cap_arg, stride, max_cap));
+                        arg_bounds_by_arg.insert(cap_arg, FastVcInterval::range(0, max_cap));
+                    }
+                }
+                Some("arg_bounds" | "arg_bound") if toks.len() == 4 => {
+                    if let (Ok(arg), Some(lo), Some(hi)) = (
+                        toks[1].parse::<usize>(),
+                        parse_nssa_u64_imm(toks[2]),
+                        parse_nssa_u64_imm(toks[3]),
+                    ) {
+                        if lo <= hi {
+                            arg_bounds_by_arg.insert(arg, FastVcInterval::range(lo, hi));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if text.starts_with("@inv ") || text == "@inv" {
+            saw_pending_inv = true;
+            continue;
+        }
+        if text.starts_with("@post ")
+            || text == "@post"
+            || text.starts_with("@decreases ")
+            || text == "@decreases"
+            || text.starts_with("@bound ")
+            || text == "@bound"
+            || text.starts_with("@requires ")
+            || text == "@requires"
+        {
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("fn ") {
+            if let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) {
+                if close > open {
+                    current_fn = rest[..open].trim().to_string();
+                    buf_caps.clear();
+                    intervals.clear();
+                    bounded_vars.clear();
+                    secrets = initial_secrets.clone();
+                    saw_pending_inv = false;
+                    in_function = true;
+                    brace_depth = 1;
+
+                    let params = rest[open.saturating_add(1)..close].trim();
+                    for (arg_idx, raw_param) in params.split(',').enumerate() {
+                        let p = raw_param.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        if let Some(v) = p.strip_prefix("buf.u8 ").or_else(|| p.strip_prefix("buf ")) {
+                            let vname = v.trim().to_string();
+                            let w_const = writable_const_by_arg.get(&arg_idx).copied();
+                            let r_const = readable_const_by_arg.get(&arg_idx).copied();
+                            let r_slice = readable_slice_by_arg.get(&arg_idx).copied();
+                            let w_table = writable_table_by_arg.get(&arg_idx).copied();
+                            let (cap_bytes, writable, has_dyn) = if let Some(cap) = w_const {
+                                (Some(cap), true, false)
+                            } else if let Some((_cap_arg, stride, max_cap)) = w_table {
+                                (stride.checked_mul(max_cap), true, true)
+                            } else if let Some(cap) = r_const {
+                                (Some(cap), false, false)
+                            } else if let Some((_len_arg, max_len)) = r_slice {
+                                (Some(max_len), false, true)
+                            } else {
+                                (None, true, false)
+                            };
+                            buf_caps.insert(
+                                vname,
+                                FastVcBufCap {
+                                    cap_bytes,
+                                    writable,
+                                    has_dynamic_bound: has_dyn,
+                                },
+                            );
+                        } else if let Some((v, _ty)) = p.split_once(':') {
+                            let vname = v.trim().to_string();
+                            if let Some(iv) = arg_bounds_by_arg.get(&arg_idx).copied() {
+                                intervals.insert(vname.clone(), iv);
+                                bounded_vars.insert(vname);
+                            }
+                        }
+                    }
+
+                    readable_const_by_arg.clear();
+                    writable_const_by_arg.clear();
+                    readable_slice_by_arg.clear();
+                    writable_table_by_arg.clear();
+                    arg_bounds_by_arg.clear();
+                }
+            }
+            continue;
+        }
+
+        if !in_function {
+            continue;
+        }
+
+        if text == "}" {
+            brace_depth = brace_depth.saturating_sub(1);
+            if brace_depth == 0 {
+                in_function = false;
+            }
+            saw_pending_inv = false;
+            continue;
+        }
+        if text.starts_with('}') {
+            let opens = text.bytes().filter(|&b| b == b'{').count();
+            let closes = text.bytes().filter(|&b| b == b'}').count();
+            brace_depth = brace_depth.saturating_sub(closes).saturating_add(opens);
+            if brace_depth == 0 {
+                in_function = false;
+            }
+            saw_pending_inv = false;
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("for ") {
+            brace_depth = brace_depth.saturating_add(1);
+            let header = rest.strip_suffix('{').unwrap_or(rest).trim();
+            if let Some((iter_raw, range_raw)) = header.split_once(" in ") {
+                let iter_var = iter_raw.trim().to_string();
+                let count_tok = range_raw.trim().strip_prefix("0..").unwrap_or(range_raw.trim());
+                let (_cvar, count_iv, count_sec, count_bnd) =
+                    resolve_fastvc_operand(count_tok, &intervals, &secrets, &bounded_vars);
+                if count_sec {
+                    ct_hazard_count = ct_hazard_count.saturating_add(1);
+                    diagnostics.push(FastVcDiagnostic {
+                        code: "W_FASTVC_CT_SECRET_LOOP".to_string(),
+                        severity: "warning".to_string(),
+                        function: current_fn.clone(),
+                        line: line_no,
+                        message: format!(
+                            "secret-dependent loop bound `0..{}` leaks iteration count",
+                            count_tok.trim()
+                        ),
+                        hint: "iterate over a public upper bound and use branchless masking inside the loop".to_string(),
+                    });
+                } else if !count_bnd {
+                    diagnostics.push(FastVcDiagnostic {
+                        code: "W_FASTVC_UNBOUNDED_LOOP_PARAM".to_string(),
+                        severity: "warning".to_string(),
+                        function: current_fn.clone(),
+                        line: line_no,
+                        message: format!(
+                            "loop trip count `{}` has no static `@pre arg_bounds` / `@pre readable_slice` or `i64.ule` bound",
+                            count_tok.trim()
+                        ),
+                        hint: "add `@pre arg_bounds <arg> 0 <MAX>` or an explicit `i64.ule` upper-bound guard".to_string(),
+                    });
+                }
+                if let Some(iv) = count_iv {
+                    if iv.hi > 0 {
+                        intervals.insert(
+                            iter_var.clone(),
+                            FastVcInterval::range(0, iv.hi.saturating_sub(1)),
+                        );
+                    } else {
+                        intervals.insert(iter_var.clone(), FastVcInterval::exact(0));
+                    }
+                    bounded_vars.insert(iter_var);
+                } else {
+                    bounded_vars.insert(iter_var);
+                }
+                if !saw_pending_inv && loop_body_contains_store(&clean_lines, idx.saturating_add(1))
+                {
+                    missing_invariant_count = missing_invariant_count.saturating_add(1);
+                    diagnostics.push(FastVcDiagnostic {
+                        code: "W_FASTVC_MISSING_LOOP_INV".to_string(),
+                        severity: "warning".to_string(),
+                        function: current_fn.clone(),
+                        line: line_no,
+                        message: format!(
+                            "stateful `for` loop in `{current_fn}` writes memory without an `@inv` loop invariant"
+                        ),
+                        hint: format!(
+                            "add `@inv {} <= {}` (or run `vcgen_synth`) before line {line_no}",
+                            iter_raw.trim(),
+                            count_tok.trim()
+                        ),
+                    });
+                }
+            }
+            saw_pending_inv = false;
+            continue;
+        }
+        saw_pending_inv = false;
+
+        if let Some(rest) = text.strip_prefix("if ") {
+            brace_depth = brace_depth.saturating_add(1);
+            let cond = rest.strip_suffix('{').unwrap_or(rest).trim();
+            let (_cv, _civ, cond_sec, _cb) =
+                resolve_fastvc_operand(cond, &intervals, &secrets, &bounded_vars);
+            if cond_sec {
+                ct_hazard_count = ct_hazard_count.saturating_add(1);
+                diagnostics.push(FastVcDiagnostic {
+                    code: "W_FASTVC_CT_SECRET_BRANCH".to_string(),
+                    severity: "warning".to_string(),
+                    function: current_fn.clone(),
+                    line: line_no,
+                    message: format!(
+                        "secret-dependent branch `if {cond}` violates constant-time discipline"
+                    ),
+                    hint: "replace branch with constant-time mask/select arithmetic (`i64.and`/`i64.or`/`i64.xor`)".to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(cond) = text.strip_prefix("break_if ") {
+            let (_cv, _civ, cond_sec, _cb) =
+                resolve_fastvc_operand(cond, &intervals, &secrets, &bounded_vars);
+            if cond_sec {
+                ct_hazard_count = ct_hazard_count.saturating_add(1);
+                diagnostics.push(FastVcDiagnostic {
+                    code: "W_FASTVC_CT_SECRET_BRANCH".to_string(),
+                    severity: "warning".to_string(),
+                    function: current_fn.clone(),
+                    line: line_no,
+                    message: format!("secret-dependent `break_if {cond}` leaks loop exit timing"),
+                    hint: "remove secret early exit and accumulate a branchless mask".to_string(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = text
+            .strip_prefix("buf.store_be.")
+            .or_else(|| text.strip_prefix("buf.store."))
+        {
+            let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
+            if let Some((width_tok, ops)) = rest.split_once(char::is_whitespace) {
+                let parts: Vec<&str> = ops.split(',').collect();
+                if let (Some(width), 3) = (parse_access_width_bytes(width_tok), parts.len()) {
+                    let base = parts[0].trim();
+                    let idx_tok = parts[1].trim();
+                    let val_tok = parts[2].trim();
+                    let (_iv_var, idx_iv, idx_sec, _idx_bnd) =
+                        resolve_fastvc_operand(idx_tok, &intervals, &secrets, &bounded_vars);
+                    let (_vv, _viv, val_sec, _vb) =
+                        resolve_fastvc_operand(val_tok, &intervals, &secrets, &bounded_vars);
+                    if idx_sec {
+                        ct_hazard_count = ct_hazard_count.saturating_add(1);
+                        diagnostics.push(FastVcDiagnostic {
+                            code: "W_FASTVC_CT_SECRET_INDEX".to_string(),
+                            severity: "warning".to_string(),
+                            function: current_fn.clone(),
+                            line: line_no,
+                            message: format!(
+                                "secret-dependent store index `{idx_tok}` leaks memory access pattern"
+                            ),
+                            hint: "use a public index and branchless masking".to_string(),
+                        });
+                    }
+                    if val_sec {
+                        secrets.insert(base.to_string());
+                    }
+                    if let Some(cap_info) = buf_caps.get(base).copied() {
+                        if !cap_info.writable {
+                            bounds_error_count = bounds_error_count.saturating_add(1);
+                            diagnostics.push(FastVcDiagnostic {
+                                code: "E_FASTVC_WRITE_TO_READONLY".to_string(),
+                                severity: "error".to_string(),
+                                function: current_fn.clone(),
+                                line: line_no,
+                                message: format!(
+                                    "store to read-only buffer `{base}` (declared `readable_const`/`readable_slice` without `writable_*`)"
+                                ),
+                                hint: "declare `@pre writable_const` or `@pre writable_table` for written output buffers".to_string(),
+                            });
+                        } else if let Some(cap) = cap_info.cap_bytes {
+                            if let Some(iv) = idx_iv {
+                                let lo_end = iv.lo.checked_add(width);
+                                let hi_end = iv.hi.checked_add(width);
+                                if lo_end.is_none_or(|e| e > cap) {
+                                    bounds_error_count = bounds_error_count.saturating_add(1);
+                                    diagnostics.push(FastVcDiagnostic {
+                                        code: "E_FASTVC_OOB_ACCESS".to_string(),
+                                        severity: "error".to_string(),
+                                        function: current_fn.clone(),
+                                        line: line_no,
+                                        message: format!(
+                                            "out-of-bounds {width}-byte store to `{base}` at index `[{}, {}]` (capacity {cap} bytes)",
+                                            iv.lo, iv.hi
+                                        ),
+                                        hint: format!(
+                                            "ensure index + {width} <= {cap} or enlarge `@pre writable_const` extent"
+                                        ),
+                                    });
+                                } else if hi_end.is_some_and(|e| e <= cap) {
+                                    vc_seq = vc_seq.saturating_add(1);
+                                    let vc_name = format!("{current_fn}_store_vc_{vc_seq}");
+                                    if verify_bounds_with_farkas_lia(&vc_name, iv.hi, width, cap) {
+                                        proved_obligations = proved_obligations.saturating_add(1);
+                                        verus_checked_certs = verus_checked_certs.saturating_add(1);
+                                    }
+                                } else {
+                                    diagnostics.push(FastVcDiagnostic {
+                                        code: "W_FASTVC_BOUNDS_MAY_EXCEED".to_string(),
+                                        severity: "warning".to_string(),
+                                        function: current_fn.clone(),
+                                        line: line_no,
+                                        message: format!(
+                                            "store to `{base}` at index range `[{}, {}]` (+{width}B) may exceed capacity {cap}B",
+                                            iv.lo, iv.hi
+                                        ),
+                                        hint: format!(
+                                            "tighten index upper bound so index + {width} <= {cap}"
+                                        ),
+                                    });
+                                }
+                            }
+                        } else if !cap_info.has_dynamic_bound {
+                            diagnostics.push(FastVcDiagnostic {
+                                code: "W_FASTVC_UNBOUNDED_BUF_ACCESS".to_string(),
+                                severity: "warning".to_string(),
+                                function: current_fn.clone(),
+                                line: line_no,
+                                message: format!(
+                                    "store to `{base}` has no `@pre writable_const` or `@pre writable_table` extent"
+                                ),
+                                hint: "declare `@pre writable_const <arg> <bytes>` or `@pre writable_table`".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Assignment statement
+        let assign_line = text
+            .strip_prefix("let mut ")
+            .or_else(|| text.strip_prefix("set "))
+            .unwrap_or(text);
+        let Some((lhs_raw, rhs_raw)) = assign_line.split_once('=') else {
+            continue;
+        };
+        let lhs = lhs_raw.trim().to_string();
+        let rhs = rhs_raw.trim();
+
+        if let Some(imm_str) = rhs.strip_prefix("const ") {
+            if let Some(v) = parse_nssa_u64_imm(imm_str) {
+                intervals.insert(lhs.clone(), FastVcInterval::exact(v));
+                bounded_vars.insert(lhs.clone());
+            }
+            secrets.remove(&lhs);
+        } else if let Some(src_str) = rhs.strip_prefix("copy ") {
+            let (_sv, siv, ssec, sbnd) =
+                resolve_fastvc_operand(src_str, &intervals, &secrets, &bounded_vars);
+            if let Some(iv) = siv {
+                intervals.insert(lhs.clone(), iv);
+            } else {
+                intervals.remove(&lhs);
+            }
+            if sbnd {
+                bounded_vars.insert(lhs.clone());
+            }
+            if ssec {
+                secrets.insert(lhs);
+            } else {
+                secrets.remove(&lhs);
+            }
+        } else if let Some(rest) = rhs
+            .strip_prefix("buf.load_be.")
+            .or_else(|| rhs.strip_prefix("buf.load."))
+        {
+            let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
+            if let Some((width_tok, ops)) = rest.split_once(char::is_whitespace) {
+                let parts: Vec<&str> = ops.split(',').collect();
+                if let (Some(width), 2) = (parse_access_width_bytes(width_tok), parts.len()) {
+                    let base = parts[0].trim();
+                    let idx_tok = parts[1].trim();
+                    let (_iv_var, idx_iv, idx_sec, _idx_bnd) =
+                        resolve_fastvc_operand(idx_tok, &intervals, &secrets, &bounded_vars);
+                    if idx_sec {
+                        ct_hazard_count = ct_hazard_count.saturating_add(1);
+                        diagnostics.push(FastVcDiagnostic {
+                            code: "W_FASTVC_CT_SECRET_INDEX".to_string(),
+                            severity: "warning".to_string(),
+                            function: current_fn.clone(),
+                            line: line_no,
+                            message: format!(
+                                "secret-dependent load index `{idx_tok}` leaks cache line access pattern"
+                            ),
+                            hint: "avoid secret-indexed table lookups; use bitsliced or constant-scan logic".to_string(),
+                        });
+                    }
+                    if let Some(cap_info) = buf_caps.get(base).copied() {
+                        if let Some(cap) = cap_info.cap_bytes {
+                            if let Some(iv) = idx_iv {
+                                let lo_end = iv.lo.checked_add(width);
+                                let hi_end = iv.hi.checked_add(width);
+                                if lo_end.is_none_or(|e| e > cap) {
+                                    bounds_error_count = bounds_error_count.saturating_add(1);
+                                    diagnostics.push(FastVcDiagnostic {
+                                        code: "E_FASTVC_OOB_ACCESS".to_string(),
+                                        severity: "error".to_string(),
+                                        function: current_fn.clone(),
+                                        line: line_no,
+                                        message: format!(
+                                            "out-of-bounds {width}-byte load from `{base}` at index `[{}, {}]` (capacity {cap} bytes)",
+                                            iv.lo, iv.hi
+                                        ),
+                                        hint: format!(
+                                            "ensure index + {width} <= {cap} or enlarge `@pre readable_const` extent"
+                                        ),
+                                    });
+                                } else if hi_end.is_some_and(|e| e <= cap) {
+                                    vc_seq = vc_seq.saturating_add(1);
+                                    let vc_name = format!("{current_fn}_load_vc_{vc_seq}");
+                                    if verify_bounds_with_farkas_lia(&vc_name, iv.hi, width, cap) {
+                                        proved_obligations = proved_obligations.saturating_add(1);
+                                        verus_checked_certs = verus_checked_certs.saturating_add(1);
+                                    }
+                                } else {
+                                    diagnostics.push(FastVcDiagnostic {
+                                        code: "W_FASTVC_BOUNDS_MAY_EXCEED".to_string(),
+                                        severity: "warning".to_string(),
+                                        function: current_fn.clone(),
+                                        line: line_no,
+                                        message: format!(
+                                            "load from `{base}` at index range `[{}, {}]` (+{width}B) may exceed capacity {cap}B",
+                                            iv.lo, iv.hi
+                                        ),
+                                        hint: format!(
+                                            "tighten index upper bound so index + {width} <= {cap}"
+                                        ),
+                                    });
+                                }
+                            }
+                        } else if !cap_info.has_dynamic_bound {
+                            diagnostics.push(FastVcDiagnostic {
+                                code: "W_FASTVC_UNBOUNDED_BUF_ACCESS".to_string(),
+                                severity: "warning".to_string(),
+                                function: current_fn.clone(),
+                                line: line_no,
+                                message: format!(
+                                    "load from `{base}` has no `@pre readable_const` / `@pre readable_slice` extent"
+                                ),
+                                hint: "declare `@pre readable_const <arg> <bytes>` or `@pre readable_slice`".to_string(),
+                            });
+                        }
+                    }
+                    let max_val = match width {
+                        1 => u64::from(u8::MAX),
+                        2 => u64::from(u16::MAX),
+                        4 => u64::from(u32::MAX),
+                        _ => u64::MAX,
+                    };
+                    intervals.insert(lhs.clone(), FastVcInterval::range(0, max_val));
+                    if secrets.contains(base) {
+                        secrets.insert(lhs);
+                    } else {
+                        secrets.remove(&lhs);
+                    }
+                }
+            }
+        } else if let Some(rest) = rhs.strip_prefix("i64.") {
+            if let Some((op_name, ops)) = rest.split_once(char::is_whitespace) {
+                let parts: Vec<&str> = ops.split(',').collect();
+                if parts.len() == 2 {
+                    let (lv, liv, lsec, lbnd) =
+                        resolve_fastvc_operand(parts[0], &intervals, &secrets, &bounded_vars);
+                    let (rv, riv, rsec, rbnd) =
+                        resolve_fastvc_operand(parts[1], &intervals, &secrets, &bounded_vars);
+                    let op = op_name.trim();
+                    if matches!(op, "ule" | "ult" | "sle" | "slt") && rbnd {
+                        if let Some(lvar) = lv {
+                            bounded_vars.insert(lvar.clone());
+                            if let Some(r_iv) = riv {
+                                let upper = if matches!(op, "ult" | "slt") {
+                                    r_iv.hi.saturating_sub(1)
+                                } else {
+                                    r_iv.hi
+                                };
+                                intervals
+                                    .entry(lvar)
+                                    .and_modify(|cur| cur.hi = cur.hi.min(upper))
+                                    .or_insert(FastVcInterval::range(0, upper));
+                            }
+                        }
+                    }
+                    if matches!(op, "uge" | "ugt" | "sge" | "sgt") && lbnd {
+                        if let Some(rvar) = rv {
+                            bounded_vars.insert(rvar);
+                        }
+                    }
+
+                    let out_iv = match op {
+                        "shl" | "shr" => {
+                            if let Some(shift_c) = riv.and_then(FastVcInterval::is_const) {
+                                if shift_c >= 64 {
+                                    overflow_hazard_count = overflow_hazard_count.saturating_add(1);
+                                    diagnostics.push(FastVcDiagnostic {
+                                        code: "E_FASTVC_SHIFT_OOB".to_string(),
+                                        severity: "error".to_string(),
+                                        function: current_fn.clone(),
+                                        line: line_no,
+                                        message: format!(
+                                            "`i64.{op}` shift amount {shift_c} is >= 64 bits"
+                                        ),
+                                        hint: "constrain shift amount strictly to 0..=63".to_string(),
+                                    });
+                                    None
+                                } else if op == "shr" {
+                                    let shift_u32 = u32::try_from(shift_c).unwrap_or(63);
+                                    liv.map(|l| {
+                                        FastVcInterval::range(l.lo >> shift_u32, l.hi >> shift_u32)
+                                    })
+                                    .or_else(|| {
+                                        Some(FastVcInterval::range(0, u64::MAX >> shift_u32))
+                                    })
+                                } else {
+                                    let shift_u32 = u32::try_from(shift_c).unwrap_or(63);
+                                    liv.and_then(|l| {
+                                        let lo = l.lo.checked_shl(shift_u32)?;
+                                        let hi = l.hi.checked_shl(shift_u32)?;
+                                        Some(FastVcInterval::range(lo, hi))
+                                    })
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        "and" => match (liv, riv) {
+                            (Some(l), Some(r)) => Some(FastVcInterval::range(0, l.hi.min(r.hi))),
+                            (Some(l), None) => Some(FastVcInterval::range(0, l.hi)),
+                            (None, Some(r)) => Some(FastVcInterval::range(0, r.hi)),
+                            (None, None) => None,
+                        },
+                        "add" => match (liv, riv) {
+                            (Some(l), Some(r)) => match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
+                                (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
+                                _ => {
+                                    if l.is_const().is_some() && r.is_const().is_some() {
+                                        overflow_hazard_count =
+                                            overflow_hazard_count.saturating_add(1);
+                                        diagnostics.push(FastVcDiagnostic {
+                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
+                                            severity: "warning".to_string(),
+                                            function: current_fn.clone(),
+                                            line: line_no,
+                                            message: format!(
+                                                "constant `i64.add` overflows 64-bit unsigned range ({} + {})",
+                                                l.lo, r.lo
+                                            ),
+                                            hint: "verify wrapping arithmetic is intended or narrow operand bounds".to_string(),
+                                        });
+                                    }
+                                    None
+                                }
+                            },
+                            _ => None,
+                        },
+                        "sub" => match (liv, riv) {
+                            (Some(l), Some(r)) => {
+                                if l.lo >= r.hi {
+                                    Some(FastVcInterval::range(
+                                        l.lo.saturating_sub(r.hi),
+                                        l.hi.saturating_sub(r.lo),
+                                    ))
+                                } else {
+                                    if l.is_const().is_some() && r.is_const().is_some() {
+                                        overflow_hazard_count =
+                                            overflow_hazard_count.saturating_add(1);
+                                        diagnostics.push(FastVcDiagnostic {
+                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
+                                            severity: "warning".to_string(),
+                                            function: current_fn.clone(),
+                                            line: line_no,
+                                            message: format!(
+                                                "constant `i64.sub` underflows unsigned 64-bit range ({} - {})",
+                                                l.lo, r.lo
+                                            ),
+                                            hint: "guard subtraction with `i64.uge` or confirm wrapping semantics".to_string(),
+                                        });
+                                    }
+                                    None
+                                }
+                            }
+                            _ => None,
+                        },
+                        "mul" => match (liv, riv) {
+                            (Some(l), Some(r)) => match (l.lo.checked_mul(r.lo), l.hi.checked_mul(r.hi)) {
+                                (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
+                                _ => {
+                                    if l.is_const().is_some() && r.is_const().is_some() {
+                                        overflow_hazard_count =
+                                            overflow_hazard_count.saturating_add(1);
+                                        diagnostics.push(FastVcDiagnostic {
+                                            code: "W_FASTVC_CONST_OVERFLOW".to_string(),
+                                            severity: "warning".to_string(),
+                                            function: current_fn.clone(),
+                                            line: line_no,
+                                            message: format!(
+                                                "constant `i64.mul` overflows 64-bit unsigned range ({} * {})",
+                                                l.lo, r.lo
+                                            ),
+                                            hint: "constrain multiplicands before `i64.mul` to avoid wrapping overflow".to_string(),
+                                        });
+                                    }
+                                    None
+                                }
+                            },
+                            _ => None,
+                        },
+                        "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "lt" | "slt" | "le"
+                        | "sle" | "gt" | "sgt" | "ge" | "sge" => {
+                            Some(FastVcInterval::range(0, 1))
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(iv) = out_iv {
+                        intervals.insert(lhs.clone(), iv);
+                        bounded_vars.insert(lhs.clone());
+                    } else {
+                        intervals.remove(&lhs);
+                    }
+                    if lsec || rsec {
+                        secrets.insert(lhs);
+                    } else {
+                        secrets.remove(&lhs);
+                    }
+                }
+            }
+        } else if let Some(v) = parse_nssa_u64_imm(rhs) {
+            intervals.insert(lhs.clone(), FastVcInterval::exact(v));
+            bounded_vars.insert(lhs.clone());
+            secrets.remove(&lhs);
+        }
+    }
+
+    // Also run the AST-driven Verus-verified FastVC certificate synthesizer when applicable.
+    let mut bundle_blake3: Option<String> = None;
+    let mut solver_status = if verus_checked_certs > 0 {
+        "certified_local_verus".to_string()
+    } else {
+        "static_precheck_only".to_string()
+    };
+
+    if functions.len() == 1 {
+        match synthesize_and_prove_nssa_fastvc_bundle(source, None) {
+            Ok(factory) => {
+                let count = factory.bundle().entries.len();
+                proved_obligations = proved_obligations.saturating_add(count);
+                verus_checked_certs = verus_checked_certs.saturating_add(count);
+                bundle_blake3 = Some(encode_hex(&factory.bundle().bundle_blake3));
+                solver_status = "certified_local_verus".to_string();
+            }
+            Err(err) => {
+                let is_refutation = matches!(
+                    err.code,
+                    "E_SYNTH_OOB"
+                        | "E_SYNTH_LIA_FAILED"
+                        | "E_SYNTH_SLICE_FRAME_FAILED"
+                        | "E_SYNTH_LOOP_INV_FAILED"
+                        | "E_SYNTH_BV_FAILED"
+                );
+                if is_refutation {
+                    let already_reported_oob =
+                        err.code == "E_SYNTH_OOB" && bounds_error_count > 0;
+                    if !already_reported_oob {
+                        bounds_error_count = bounds_error_count.saturating_add(1);
+                        let line = extract_line_number(&err.message).unwrap_or(1);
+                        diagnostics.push(FastVcDiagnostic {
+                            code: format!("E_FASTVC_{}", err.code.trim_start_matches("E_SYNTH_")),
+                            severity: "error".to_string(),
+                            function: default_fn,
+                            line,
+                            message: err.message,
+                            hint: "fix the counterexample condition or tighten `@pre`/`@requires` bounds".to_string(),
+                        });
+                    }
+                    solver_status = "refuted".to_string();
+                }
+            }
+        }
+    }
+
+    let has_blocking_error = diagnostics.iter().any(|d| d.severity == "error");
+    if has_blocking_error {
+        solver_status = "refuted".to_string();
+    }
+
+    FastVcReport {
+        ok: !has_blocking_error,
+        trust_role: FASTVC_TRUST_ROLE.to_string(),
+        execution_admitted: false,
+        spec_verified: false,
+        solver_status,
+        proved_obligations,
+        verus_checked_certs,
+        bundle_blake3,
+        ct_policy_declared,
+        ct_hazard_count,
+        bounds_error_count,
+        overflow_hazard_count,
+        missing_invariant_count,
+        diagnostics,
+    }
+}
+
+/// Strictly parse and validate a serialized `valence.verification-cache.v1` JSON document.
+///
+/// Rejects unknown fields, malformed digests, mismatched `key_hash` values, and any `"verified"`
+/// receipt missing a canonical `proof_artifact_hash`.
+pub fn parse_and_validate_valence_cache_json(
+    raw_json: &str,
+) -> Result<ValenceVerificationCache, ValenceBridgeError> {
+    let cache: ValenceVerificationCache = serde_json::from_str(raw_json).map_err(|err| {
+        ValenceBridgeError::new(
+            "E_VALENCE_CACHE_JSON",
+            format!("invalid Valence verification cache JSON: {err}"),
+        )
+    })?;
+    cache.validate()?;
+    Ok(cache)
+}
+
+/// Look up every guarded function's canonical `fn_blake3` in a validated Valence verification
+/// cache store and report early-cutoff hits vs misses.
+///
+/// Strict TCB invariant: NEVER fabricates `ValenceVerdict::Verified` or `cache_hit: true` for
+/// cache misses, `"unknown"` receipts, `"refuted"` receipts, or receipts lacking a canonical
+/// `proof_artifact_hash`.
+pub fn lookup_functions_in_valence_cache(
+    functions: &[NssaGuardedFunction],
+    guard_ok: bool,
+    cache: &ValenceVerificationCache,
+) -> Result<ValenceCacheLookupReport, ValenceBridgeError> {
+    cache.validate()?;
+
+    let mut lookups = Vec::with_capacity(functions.len());
+    let mut hit_count = 0usize;
+    let mut miss_count = 0usize;
+
+    for func in functions {
+        let mut best_match: Option<&ValenceVerificationReceipt> = None;
+        for receipt in cache.entries.values() {
+            if receipt.canonical_fn_blake3 != func.canonical_fn_blake3 {
+                continue;
+            }
+            match best_match {
+                None => best_match = Some(receipt),
+                Some(prev) => {
+                    let prev_verified =
+                        prev.verdict == ValenceVerdict::Verified && prev.proof_artifact_hash.is_some();
+                    let cur_verified = receipt.verdict == ValenceVerdict::Verified
+                        && receipt.proof_artifact_hash.is_some();
+                    if cur_verified && !prev_verified {
+                        best_match = Some(receipt);
+                    }
+                }
+            }
+        }
+
+        let entry = match best_match {
+            Some(receipt) => {
+                let is_verified_hit = receipt.verdict == ValenceVerdict::Verified
+                    && receipt.proof_artifact_hash.is_some();
+                if is_verified_hit {
+                    hit_count = hit_count.saturating_add(1);
+                } else {
+                    miss_count = miss_count.saturating_add(1);
+                }
+                ValenceCacheFunctionLookup {
+                    function: func.name.clone(),
+                    canonical_fn_blake3: func.canonical_fn_blake3.clone(),
+                    cache_hit: is_verified_hit,
+                    verdict: receipt.verdict,
+                    key_hash: Some(receipt.key_hash.clone()),
+                    proof_artifact_hash: receipt.proof_artifact_hash.clone(),
+                    contract_hash: Some(receipt.contract_hash.clone()),
+                    policy_hash: Some(receipt.policy_hash.clone()),
+                    provenance_badge: receipt.provenance_badge.clone(),
+                }
+            }
+            None => {
+                miss_count = miss_count.saturating_add(1);
+                ValenceCacheFunctionLookup {
+                    function: func.name.clone(),
+                    canonical_fn_blake3: func.canonical_fn_blake3.clone(),
+                    cache_hit: false,
+                    verdict: ValenceVerdict::Unknown,
+                    key_hash: None,
+                    proof_artifact_hash: None,
+                    contract_hash: None,
+                    policy_hash: None,
+                    provenance_badge: BADGE_NOBLE_NPKG_UNKNOWN.to_string(),
+                }
+            }
+        };
+        lookups.push(entry);
+    }
+
+    let total_functions = functions.len();
+    let early_cutoff_eligible = guard_ok && total_functions > 0 && hit_count == total_functions;
+
+    Ok(ValenceCacheLookupReport {
+        cache_schema: cache.schema.clone(),
+        total_functions,
+        hit_count,
+        miss_count,
+        early_cutoff_eligible,
+        execution_admitted: false,
+        lookups,
+    })
+}
+
+/// Run the full keystroke-time `<50 ms` shift-left guard combining:
+/// 1. `<5 ms` AST + canonical alpha-normalized `fn_blake3` structural guard ([`guard_nssa_source`]),
+/// 2. optional deterministic FastVC bounds/overflow/CT-taint/missing-invariant pre-check
+///    ([`run_fastvc_precheck`]), and
+/// 3. optional Valence verification cache early-cutoff lookup ([`lookup_functions_in_valence_cache`]).
+///
+/// Fails closed (`report.ok = false`) on any structural or blocking FastVC error, and NEVER
+/// fabricates `verdict: "verified"` for cache misses or unverified entries.
+pub fn guard_nssa_with_fastvc_and_cache(
+    path: &str,
+    source: &str,
+    run_fastvc: bool,
+    cache: Option<&ValenceVerificationCache>,
+) -> Result<NssaGuardReport, ValenceBridgeError> {
+    if let Some(cache_store) = cache {
+        cache_store.validate()?;
+    }
+
+    let mut report = guard_nssa_source(path, source);
+
+    if run_fastvc && report.ok {
+        let fastvc = run_fastvc_precheck(source, &report.functions);
+        if !fastvc.ok {
+            report.ok = false;
+        }
+        for diag in &fastvc.diagnostics {
+            if diag.severity == "error" {
+                report.diagnostics.push(NssaGuardDiagnostic {
+                    code: diag.code.clone(),
+                    severity: diag.severity.clone(),
+                    line: diag.line,
+                    message: format!("fn `{}`: {} (hint: {})", diag.function, diag.message, diag.hint),
+                });
+            }
+        }
+        report.fastvc = Some(fastvc);
+    }
+
+    if let Some(cache_store) = cache {
+        let lookup = lookup_functions_in_valence_cache(&report.functions, report.ok, cache_store)?;
+        report.cache = Some(lookup);
+    }
+
+    Ok(report)
 }
 
 /// Construct and validate a canonical `valence.verification-receipt.v1` entry.
@@ -1144,5 +2466,200 @@ fn qty_add(%a: i64, %b: i64) -> i64 {
         .expect("corrupt bytes produce refuted receipt");
         assert_eq!(receipt_corrupt.verdict, ValenceVerdict::Refuted);
         assert_eq!(receipt_corrupt.provenance_badge, BADGE_NOBLE_NPKG_REFUTED);
+    }
+
+    #[test]
+    fn fastvc_catches_oob_readonly_shift_overflow_ct_taint_and_proves_safe_bounds() {
+        // 1. Real negative control: unsafe_oob_caller.nssa (readable_const 0 16, loads at 16)
+        let oob_src = include_str!("../../../kernels/nssa1/unsafe_oob_caller.nssa");
+        let rep_oob = guard_nssa_with_fastvc_and_cache(
+            "kernels/nssa1/unsafe_oob_caller.nssa",
+            oob_src,
+            true,
+            None,
+        )
+        .expect("fastvc check runs");
+        assert!(!rep_oob.ok, "OOB caller must fail FastVC: {rep_oob:?}");
+        let fvc_oob = rep_oob.fastvc.as_ref().expect("fastvc report");
+        assert!(!fvc_oob.ok);
+        assert!(!fvc_oob.execution_admitted);
+        assert!(!fvc_oob.spec_verified);
+        assert_eq!(fvc_oob.solver_status, "refuted");
+        assert!(
+            fvc_oob
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E_FASTVC_OOB_ACCESS" && d.line == 8 && d.function == "unsafe_oob_caller"),
+            "expected E_FASTVC_OOB_ACCESS at line 8: {:?}",
+            fvc_oob.diagnostics
+        );
+
+        // 2. Write to read-only buffer + shift >= 64 + CT taint
+        let bad_src = "\
+// @contract.ct public(ro, out) secret(key)
+@pre readable_const 0 16
+@pre writable_const 1 16
+fn bad_kernel(buf.u8 %ro, buf.u8 %out, %key: i64, %n: i64) -> i64 {
+  %c64 = const 64
+  %bad_sh = i64.shl %n, %c64
+  buf.store.u8 %ro, 0, %bad_sh
+  %m15 = const 15
+  %kidx = i64.and %key, %m15
+  %leak = buf.load.u8 %ro, %kidx
+  if %key {
+    buf.store.u8 %out, 0, %leak
+  }
+  ret %leak
+}
+";
+        let rep_bad = guard_nssa_with_fastvc_and_cache("bad.nssa", bad_src, true, None)
+            .expect("fastvc runs");
+        assert!(!rep_bad.ok);
+        let fvc_bad = rep_bad.fastvc.as_ref().expect("fastvc");
+        assert!(fvc_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_FASTVC_WRITE_TO_READONLY" && d.severity == "error"));
+        assert!(fvc_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_FASTVC_SHIFT_OOB" && d.severity == "error"));
+        assert!(fvc_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "W_FASTVC_CT_SECRET_INDEX"));
+        assert!(fvc_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "W_FASTVC_CT_SECRET_BRANCH"));
+        assert!(fvc_bad.ct_policy_declared);
+        assert!(fvc_bad.ct_hazard_count >= 2);
+
+        // 3. Safe bounded kernel discharges Verus-checked Farkas LIA certificates
+        let safe_src = "\
+@pre readable_const 0 16
+@pre writable_const 1 32
+fn safe_copy(buf.u8 %ro, buf.u8 %out, %x: i64, %y: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %v0 = buf.load.u64 %ro, %c0
+  %v1 = buf.load.u64 %ro, %c8
+  buf.store.u64 %out, %c0, %v0
+  buf.store.u64 %out, %c8, %v1
+  ret %v0
+}
+";
+        let rep_safe = guard_nssa_with_fastvc_and_cache("safe.nssa", safe_src, true, None)
+            .expect("safe fastvc runs");
+        assert!(rep_safe.ok, "safe kernel should pass: {rep_safe:?}");
+        let fvc_safe = rep_safe.fastvc.as_ref().expect("fastvc");
+        assert!(fvc_safe.ok);
+        assert!(fvc_safe.proved_obligations >= 4);
+        assert!(fvc_safe.verus_checked_certs >= 4);
+        assert_eq!(fvc_safe.solver_status, "certified_local_verus");
+        assert!(!fvc_safe.execution_admitted);
+        assert!(!fvc_safe.spec_verified);
+    }
+
+    #[test]
+    fn guard_nssa_valence_cache_early_cutoff_hit_vs_miss_never_fabricates_verified() {
+        let mem_fill = include_str!("../../../fixtures/pilot/mem_fill.nssa");
+        let base_rep = guard_nssa_source("fixtures/pilot/mem_fill.nssa", mem_fill);
+        let fn_hash = base_rep.functions[0].canonical_fn_blake3.clone();
+        let contract_h = hex_fill('b');
+        let spec_h = hex_fill('c');
+        let proof_h = hex_fill('e');
+        let repos = BTreeSet::from(["OnixResearch/noble-lang".to_string()]);
+
+        // Verified receipt -> early-cutoff hit
+        let verified_receipt = build_valence_cache_entry(
+            &fn_hash,
+            &contract_h,
+            &spec_h,
+            ValenceVerdict::Verified,
+            Some(proof_h.clone()),
+            repos.clone(),
+        )
+        .expect("verified receipt");
+        let verified_cache =
+            build_valence_cache_store(vec![verified_receipt.clone()]).expect("cache store");
+        let rep_hit = guard_nssa_with_fastvc_and_cache(
+            "fixtures/pilot/mem_fill.nssa",
+            mem_fill,
+            true,
+            Some(&verified_cache),
+        )
+        .expect("guard with verified cache");
+        assert!(rep_hit.ok);
+        let cache_hit = rep_hit.cache.as_ref().expect("cache lookup");
+        assert_eq!(cache_hit.hit_count, 1);
+        assert_eq!(cache_hit.miss_count, 0);
+        assert!(cache_hit.early_cutoff_eligible);
+        assert!(!cache_hit.execution_admitted);
+        assert!(cache_hit.lookups[0].cache_hit);
+        assert_eq!(cache_hit.lookups[0].verdict, ValenceVerdict::Verified);
+        assert_eq!(
+            cache_hit.lookups[0].proof_artifact_hash.as_deref(),
+            Some(proof_h.as_str())
+        );
+        assert_eq!(
+            cache_hit.lookups[0].key_hash.as_deref(),
+            Some(verified_receipt.key_hash.as_str())
+        );
+
+        // Empty cache -> miss, NEVER verified
+        let empty_cache = ValenceVerificationCache::new();
+        let rep_miss = guard_nssa_with_fastvc_and_cache(
+            "fixtures/pilot/mem_fill.nssa",
+            mem_fill,
+            false,
+            Some(&empty_cache),
+        )
+        .expect("guard with empty cache");
+        let cache_miss = rep_miss.cache.as_ref().expect("cache lookup");
+        assert_eq!(cache_miss.hit_count, 0);
+        assert_eq!(cache_miss.miss_count, 1);
+        assert!(!cache_miss.early_cutoff_eligible);
+        assert!(!cache_miss.lookups[0].cache_hit);
+        assert_eq!(cache_miss.lookups[0].verdict, ValenceVerdict::Unknown);
+        assert!(cache_miss.lookups[0].proof_artifact_hash.is_none());
+
+        // Unknown receipt in cache -> NOT a verified cache hit!
+        let unknown_receipt = build_valence_cache_entry(
+            &fn_hash,
+            &contract_h,
+            &spec_h,
+            ValenceVerdict::Unknown,
+            None,
+            repos,
+        )
+        .expect("unknown receipt");
+        let unknown_cache = build_valence_cache_store(vec![unknown_receipt]).expect("cache store");
+        let rep_unk = guard_nssa_with_fastvc_and_cache(
+            "fixtures/pilot/mem_fill.nssa",
+            mem_fill,
+            false,
+            Some(&unknown_cache),
+        )
+        .expect("guard with unknown cache");
+        let cache_unk = rep_unk.cache.as_ref().expect("cache lookup");
+        assert_eq!(cache_unk.hit_count, 0);
+        assert_eq!(cache_unk.miss_count, 1);
+        assert!(!cache_unk.early_cutoff_eligible);
+        assert!(!cache_unk.lookups[0].cache_hit);
+        assert_eq!(cache_unk.lookups[0].verdict, ValenceVerdict::Unknown);
+
+        // Annotated mem_fill produces identical canonical_fn_blake3 and hits the same verified cache!
+        let mem_fill_ann = include_str!("../../../fixtures/pilot/mem_fill_annotated.nssa");
+        let rep_ann = guard_nssa_with_fastvc_and_cache(
+            "fixtures/pilot/mem_fill_annotated.nssa",
+            mem_fill_ann,
+            true,
+            Some(&verified_cache),
+        )
+        .expect("annotated mem_fill");
+        assert!(rep_ann.ok);
+        assert_eq!(rep_ann.functions[0].canonical_fn_blake3, fn_hash);
+        assert!(rep_ann.cache.as_ref().expect("cache").early_cutoff_eligible);
     }
 }
