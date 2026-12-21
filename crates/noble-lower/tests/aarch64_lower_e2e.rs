@@ -661,7 +661,7 @@ fn cli_compile_aarch64_emits_exact_bytes_and_untrusted_report() {
     assert_eq!(parsed["compiler_trust_role"], "untrusted");
     assert_eq!(parsed["isa"], "aarch64");
     assert_eq!(parsed["byte_len"], 132);
-    assert_eq!(parsed["blake3_hex"], expected.blake3_hex);
+    assert_eq!(parsed["blake3_hex"], expected.blake3_hex.as_str());
 
     // --ssa <file.nssa> CLI mode
     let ssa_path = tmp_dir.join("add_mul.nssa");

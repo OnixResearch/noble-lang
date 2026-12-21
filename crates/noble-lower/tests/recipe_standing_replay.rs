@@ -611,7 +611,7 @@ fn tampered_recipe_output_parent_or_toolchain_fails_closed() {
         transform: RecipeTransformKind::LowerAarch64Lap,
         rule_hashes: Vec::new(),
         params_canonical_json: r#"{"kernel":"a64_cap_attenuate"}"#.to_string(),
-        expected_output_blake3: a64.blake3_hex.clone(),
+        expected_output_blake3: a64.blake3_hex.as_str().to_string(),
         expected_canonical_ssa_blake3: parent_canon.clone(),
         expected_contract_id: contract_id.clone(),
         expected_abi_id: abi_a64.clone(),
@@ -631,7 +631,7 @@ fn tampered_recipe_output_parent_or_toolchain_fails_closed() {
     assert_eq!(err.code, E_RECIPE_DIGEST_MISMATCH);
 
     // 2. 1-bit tampered expected_output_blake3 (re-sealed recipe) fails replay output verification!
-    let mut flipped_out_hex: Vec<char> = a64.blake3_hex.chars().collect();
+    let mut flipped_out_hex: Vec<char> = a64.blake3_hex.as_str().chars().collect();
     flipped_out_hex[63] = if flipped_out_hex[63] == 'a' { 'b' } else { 'a' };
     let bad_output_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
         parent_blake3: recipe.parent_blake3.clone(),
@@ -674,7 +674,7 @@ fn tampered_recipe_output_parent_or_toolchain_fails_closed() {
         transform: RecipeTransformKind::SpecializePolicy,
         rule_hashes: Vec::new(),
         params_canonical_json: "{}".to_string(),
-        expected_output_blake3: a64.blake3_hex,
+        expected_output_blake3: a64.blake3_hex.into(),
         expected_canonical_ssa_blake3: parent_canon,
         expected_contract_id: contract_id,
         expected_abi_id: abi_a64,

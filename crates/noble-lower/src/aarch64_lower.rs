@@ -18,8 +18,10 @@ use std::fmt;
 use noble_isa_lap::rewrite_opt::{
     optimize_a64_stream, RewriteTraceLog, DEFAULT_REWRITE_STEP_BUDGET,
 };
-use noble_ssa::nssa_call_ir::{LoadWidth, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{StoreWidth, StoreWorldSsaProgram, StoreWorldStmt};
+use noble_ssa::nssa_call_ir::{Blake3Hex, LoadWidth, ScalarBinOp};
+use noble_ssa::nssa_store_world_ir::{
+    eval_store_world_ssa_args, StoreWidth, StoreWorldSsaProgram, StoreWorldStmt,
+};
 use serde::Serialize;
 
 use crate::aarch64_typed::{
@@ -166,6 +168,7 @@ pub enum Aarch64LowerError {
     UnknownKernel { name: String },
     EmptyInstructionStream,
     RewriteOptFailed { detail: String },
+    TranslationValidationFailed { detail: String },
 }
 
 impl Aarch64LowerError {
@@ -186,6 +189,7 @@ impl Aarch64LowerError {
             Self::UnknownKernel { .. } => "E_A64_LOWER_UNKNOWN_KERNEL",
             Self::EmptyInstructionStream => "E_A64_LOWER_EMPTY_STREAM",
             Self::RewriteOptFailed { .. } => "E_A64_LOWER_REWRITE_OPT",
+            Self::TranslationValidationFailed { .. } => "E_A64_LOWER_TV_FAILED",
         }
     }
 }
@@ -209,7 +213,11 @@ impl fmt::Display for Aarch64LowerError {
                 self.code()
             ),
             Self::UnsupportedStmt { op, detail } => {
-                write!(f, "{}: unsupported StoreWorld op `{op}`: {detail}", self.code())
+                write!(
+                    f,
+                    "{}: unsupported StoreWorld op `{op}`: {detail}",
+                    self.code()
+                )
             }
             Self::UnsupportedArity { arity, max } => write!(
                 f,
@@ -238,19 +246,271 @@ impl fmt::Display for Aarch64LowerError {
                 write!(f, "{}: branch offset overflow for `{label}`", self.code())
             }
             Self::UnknownKernel { name } => {
-                write!(f, "{}: unknown built-in AArch64 kernel `{name}`", self.code())
+                write!(
+                    f,
+                    "{}: unknown built-in AArch64 kernel `{name}`",
+                    self.code()
+                )
             }
             Self::EmptyInstructionStream => {
-                write!(f, "{}: emitted AArch64 instruction stream is empty", self.code())
+                write!(
+                    f,
+                    "{}: emitted AArch64 instruction stream is empty",
+                    self.code()
+                )
             }
             Self::RewriteOptFailed { detail } => {
-                write!(f, "{}: proof-carrying rewrite optimizer failed: {detail}", self.code())
+                write!(
+                    f,
+                    "{}: proof-carrying rewrite optimizer failed: {detail}",
+                    self.code()
+                )
+            }
+            Self::TranslationValidationFailed { detail } => {
+                write!(
+                    f,
+                    "{}: AArch64 translation validation failed: {detail}",
+                    self.code()
+                )
             }
         }
     }
 }
 
 impl std::error::Error for Aarch64LowerError {}
+
+/// Domain separation tag for cryptographically bound [`A64TvWitness`] digests.
+pub const A64_TV_WITNESS_DOMAIN: &str = "noble-aarch64-tv-witness/v1";
+
+/// Translation Validation verification mode recorded in [`A64TvWitness`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A64TvMode {
+    /// Static decoded-stream CFG/SP-16B/callee-saved audit + exact symbolic DAG equivalence +
+    /// differential behavioral TV comparing decoded AArch64 machine code against `.nssa` IR.
+    SymbolicAndDifferential,
+    /// Static decoded-stream CFG/SP-16B/callee-saved audit + differential behavioral TV comparing
+    /// decoded AArch64 machine code against `.nssa` IR (or pre-opt decoded AArch64 stream).
+    DifferentialDecodedStream,
+    /// Static decoded-stream CFG/SP-16B/callee-saved audit + differential behavioral TV comparing
+    /// decoded AArch64 machine code against the kernel's pure Rust reference specification.
+    StaticDecodedAndReference,
+    /// Static decoded-stream CFG/SP-16B/callee-saved audit only (for low-level finalization when
+    /// no source IR or reference spec is supplied).
+    StaticDecodedStream,
+}
+
+impl A64TvMode {
+    const fn tag_byte(self) -> u8 {
+        match self {
+            Self::SymbolicAndDifferential => 1,
+            Self::DifferentialDecodedStream => 2,
+            Self::StaticDecodedAndReference => 3,
+            Self::StaticDecodedStream => 4,
+        }
+    }
+}
+
+/// Cryptographically bound AArch64 Translation Validation witness (mirroring x86-64's
+/// `TextBoundTvWitness` / `FastTvWitnessBundle`).
+///
+/// Binds `blake3(emitted_machine_bytes)`, exact byte/instruction lengths, optional source `.nssa`
+/// IR BLAKE3 digest, static stack bound, CFG/SP-16B-alignment status, symbolic proof flag, and
+/// differential test case count into `witness_blake3`. Mutating 1 bit of the emitted AArch64
+/// machine words invalidates [`A64TvWitness::verify_bytes`] fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct A64TvWitness {
+    pub kernel_name: String,
+    pub mode: A64TvMode,
+    pub byte_len: usize,
+    pub inst_count: usize,
+    pub machine_bytes_blake3: Blake3Hex,
+    pub source_ir_blake3: Option<Blake3Hex>,
+    pub static_stack_bound_bytes: u32,
+    pub differential_cases_passed: usize,
+    pub symbolic_verified: bool,
+    pub static_cfg_verified: bool,
+    pub sp_16b_aligned: bool,
+    pub witness_blake3: Blake3Hex,
+}
+
+/// Inputs hashed into [`A64TvWitness::witness_blake3`] (zero `..` wildcards, zero `#[allow]`).
+struct A64TvWitnessDigestFields<'a> {
+    kernel_name: &'a str,
+    mode: A64TvMode,
+    byte_len: usize,
+    inst_count: usize,
+    machine_bytes_blake3: &'a Blake3Hex,
+    source_ir_blake3: Option<&'a Blake3Hex>,
+    static_stack_bound_bytes: u32,
+    differential_cases_passed: usize,
+    symbolic_verified: bool,
+    static_cfg_verified: bool,
+    sp_16b_aligned: bool,
+}
+
+impl A64TvWitness {
+    fn compute_witness_blake3(f: &A64TvWitnessDigestFields<'_>) -> Blake3Hex {
+        let A64TvWitnessDigestFields {
+            kernel_name,
+            mode,
+            byte_len,
+            inst_count,
+            machine_bytes_blake3,
+            source_ir_blake3,
+            static_stack_bound_bytes,
+            differential_cases_passed,
+            symbolic_verified,
+            static_cfg_verified,
+            sp_16b_aligned,
+        } = *f;
+        let mut h = blake3::Hasher::new();
+        h.update(A64_TV_WITNESS_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(kernel_name.as_bytes());
+        h.update(&[0u8, mode.tag_byte()]);
+        h.update(&(byte_len as u64).to_le_bytes());
+        h.update(&(inst_count as u64).to_le_bytes());
+        h.update(machine_bytes_blake3.as_bytes());
+        h.update(&[0u8]);
+        match source_ir_blake3 {
+            Some(ir) => {
+                h.update(&[1u8]);
+                h.update(ir.as_bytes());
+                h.update(&[0u8]);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        h.update(&static_stack_bound_bytes.to_le_bytes());
+        h.update(&(differential_cases_passed as u64).to_le_bytes());
+        h.update(&[
+            u8::from(symbolic_verified),
+            u8::from(static_cfg_verified),
+            u8::from(sp_16b_aligned),
+        ]);
+        Blake3Hex::from_digest_bytes(h.finalize().as_bytes())
+    }
+
+    /// Construct a new cryptographically bound [`A64TvWitness`] over `emitted_machine_bytes`.
+    pub fn build_bound(
+        kernel_name: String,
+        mode: A64TvMode,
+        emitted_machine_bytes: &[u8],
+        source_ir_blake3: Option<Blake3Hex>,
+        static_stack_bound_bytes: u32,
+        differential_cases_passed: usize,
+        symbolic_verified: bool,
+    ) -> Result<Self, Aarch64LowerError> {
+        if emitted_machine_bytes.is_empty() || emitted_machine_bytes.len() % 4 != 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "emitted AArch64 machine bytes length {} is empty or not 4-byte aligned",
+                    emitted_machine_bytes.len()
+                ),
+            });
+        }
+        if static_stack_bound_bytes % 16 != 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "AArch64 static stack bound {static_stack_bound_bytes} is not 16-byte aligned"
+                ),
+            });
+        }
+        let byte_len = emitted_machine_bytes.len();
+        let inst_count = byte_len / 4;
+        let machine_bytes_blake3 =
+            Blake3Hex::from_digest_bytes(blake3::hash(emitted_machine_bytes).as_bytes());
+        let static_cfg_verified = true;
+        let sp_16b_aligned = true;
+        let witness_blake3 = Self::compute_witness_blake3(&A64TvWitnessDigestFields {
+            kernel_name: &kernel_name,
+            mode,
+            byte_len,
+            inst_count,
+            machine_bytes_blake3: &machine_bytes_blake3,
+            source_ir_blake3: source_ir_blake3.as_ref(),
+            static_stack_bound_bytes,
+            differential_cases_passed,
+            symbolic_verified,
+            static_cfg_verified,
+            sp_16b_aligned,
+        });
+        Ok(Self {
+            kernel_name,
+            mode,
+            byte_len,
+            inst_count,
+            machine_bytes_blake3,
+            source_ir_blake3,
+            static_stack_bound_bytes,
+            differential_cases_passed,
+            symbolic_verified,
+            static_cfg_verified,
+            sp_16b_aligned,
+            witness_blake3,
+        })
+    }
+
+    /// Fail-closed cryptographic verification that this witness binds to the EXACT
+    /// `emitted_machine_bytes` and that no witness metadata or machine word was tampered with.
+    pub fn verify_bytes(&self, emitted_machine_bytes: &[u8]) -> Result<(), Aarch64LowerError> {
+        if emitted_machine_bytes.is_empty() || emitted_machine_bytes.len() % 4 != 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "A64TvWitness cannot bind to invalid machine code length {}",
+                    emitted_machine_bytes.len()
+                ),
+            });
+        }
+        if !self.static_cfg_verified || !self.sp_16b_aligned {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: "A64TvWitness missing mandatory static_cfg_verified / sp_16b_aligned flags"
+                    .to_string(),
+            });
+        }
+        let actual_hash =
+            Blake3Hex::from_digest_bytes(blake3::hash(emitted_machine_bytes).as_bytes());
+        if self.byte_len != emitted_machine_bytes.len()
+            || self.inst_count != emitted_machine_bytes.len() / 4
+            || self.machine_bytes_blake3 != actual_hash
+        {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "A64TvWitness machine-byte binding mismatch for `{}` (witness len={} blake3={}, actual len={} blake3={})",
+                    self.kernel_name,
+                    self.byte_len,
+                    self.machine_bytes_blake3,
+                    emitted_machine_bytes.len(),
+                    actual_hash
+                ),
+            });
+        }
+        let expected_witness_blake3 = Self::compute_witness_blake3(&A64TvWitnessDigestFields {
+            kernel_name: &self.kernel_name,
+            mode: self.mode,
+            byte_len: self.byte_len,
+            inst_count: self.inst_count,
+            machine_bytes_blake3: &self.machine_bytes_blake3,
+            source_ir_blake3: self.source_ir_blake3.as_ref(),
+            static_stack_bound_bytes: self.static_stack_bound_bytes,
+            differential_cases_passed: self.differential_cases_passed,
+            symbolic_verified: self.symbolic_verified,
+            static_cfg_verified: self.static_cfg_verified,
+            sp_16b_aligned: self.sp_16b_aligned,
+        });
+        if self.witness_blake3 != expected_witness_blake3 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "A64TvWitness integrity digest mismatch for `{}` (recorded={}, recomputed={})",
+                    self.kernel_name, self.witness_blake3, expected_witness_blake3
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Fully self-checked AArch64 lowered kernel emitted strictly through [`A64Inst`] + [`encode`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,12 +520,13 @@ pub struct Aarch64LoweredKernel {
     pub words: Vec<u32>,
     pub bytes: Vec<u8>,
     pub byte_len: usize,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub static_stack_bound_bytes: u32,
     pub step_bound: Aarch64StepBound,
     pub lap_roundtrip_verified: bool,
     pub aapcs64_callee_saved_audit_passed: bool,
     pub pure_sem_subset_only: bool,
+    pub tv_witness: A64TvWitness,
 }
 
 /// JSON-serializable untrusted compilation report emitted by `noble-lower compile-aarch64`.
@@ -280,12 +541,13 @@ pub struct Aarch64CompileReport {
     pub kernel_name: String,
     pub inst_count: usize,
     pub byte_len: usize,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub static_stack_bound_bytes: u32,
     pub step_bound: Aarch64StepBound,
     pub lap_roundtrip_verified: bool,
     pub aapcs64_callee_saved_audit_passed: bool,
     pub pure_sem_subset_only: bool,
+    pub tv_witness: A64TvWitness,
     pub words_hex: Vec<String>,
     pub bytes_hex: String,
 }
@@ -313,6 +575,7 @@ impl Aarch64LoweredKernel {
             lap_roundtrip_verified: self.lap_roundtrip_verified,
             aapcs64_callee_saved_audit_passed: self.aapcs64_callee_saved_audit_passed,
             pure_sem_subset_only: self.pure_sem_subset_only,
+            tv_witness: self.tv_witness.clone(),
             words_hex,
             bytes_hex,
         }
@@ -472,11 +735,7 @@ pub fn audit_aapcs64_callee_saved(
                 }
             }
             A64Inst::Ldp {
-                rt1,
-                rt2,
-                rn,
-                mode,
-                ..
+                rt1, rt2, rn, mode, ..
             } => {
                 if is_protected_aapcs64_gpr(rt1) {
                     return Err(Aarch64LowerError::CalleeSavedViolation {
@@ -553,10 +812,263 @@ pub fn audit_aapcs64_callee_saved(
     Ok(())
 }
 
+/// Static decoded-stream CFG, SP-16B-alignment, path-consistent SP-balance, stack-frame-bounds,
+/// and AAPCS64 callee-saved audit over a decoded [`A64Inst`] slice.
+///
+/// Guarantees:
+/// - `expected_frame_bytes` is 16-byte aligned (ARMv8-A hardware SP alignment invariant).
+/// - Zero writes to `x18..=x30` (via [`audit_aapcs64_callee_saved`]).
+/// - Zero indirect jumps (`Br`), calls (`Bl`/`Blr`), or traps/syscalls (`Svc`/`Hvc`/`Brk`) in
+///   verified leaf kernels.
+/// - Every branch target (`B`/`BCond`/`Cbz`/`Cbnz`) is 4-byte aligned and in-bounds (`0..len`).
+/// - Path-consistent `sp_depth` at every reachable PC join point, `sp_depth % 16 == 0` on every
+///   stack access, every `[sp, #off]` load/store stays strictly within `0..sp_depth`, every `Ret`
+///   is reached with `sp_depth == 0`, and no reachable path falls off the end of the instruction stream.
+pub fn verify_a64_static_cfg_and_sp(
+    decoded: &[A64Inst],
+    expected_frame_bytes: u32,
+) -> Result<(), Aarch64LowerError> {
+    if decoded.is_empty() {
+        return Err(Aarch64LowerError::EmptyInstructionStream);
+    }
+    if expected_frame_bytes % 16 != 0 {
+        return Err(Aarch64LowerError::StackPointerViolation {
+            pc_offset: 0,
+            detail: format!("frame size {expected_frame_bytes} B is not 16-byte aligned"),
+        });
+    }
+    audit_aapcs64_callee_saved(decoded, expected_frame_bytes)?;
+
+    let len = decoded.len();
+    let mut sp_at_pc: Vec<Option<i64>> = vec![None; len];
+    let mut worklist: Vec<(usize, i64)> = vec![(0, 0)];
+    let mut saw_reachable_ret = false;
+
+    let resolve_target = |from_idx: usize, byte_offset: i32| -> Result<usize, Aarch64LowerError> {
+        let pc_offset = from_idx.saturating_mul(4);
+        if (byte_offset & 3) != 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!("unaligned branch offset {byte_offset} at byte offset {pc_offset}"),
+            });
+        }
+        let target_bytes = (pc_offset as i64).checked_add(i64::from(byte_offset));
+        let Some(tb) = target_bytes else {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!("branch target overflow at byte offset {pc_offset}"),
+            });
+        };
+        if tb < 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!("negative branch target {tb} at byte offset {pc_offset}"),
+            });
+        }
+        let target_idx = (tb / 4) as usize;
+        if target_idx >= len {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "branch target inst {target_idx} out of bounds (len={len}) at byte offset {pc_offset}"
+                ),
+            });
+        }
+        Ok(target_idx)
+    };
+
+    while let Some((idx, cur_sp)) = worklist.pop() {
+        let pc_offset = idx.saturating_mul(4);
+        if let Some(prev_sp) = sp_at_pc[idx] {
+            if prev_sp != cur_sp {
+                return Err(Aarch64LowerError::StackPointerViolation {
+                    pc_offset,
+                    detail: format!(
+                        "path-dependent SP depth mismatch at join point ({prev_sp} vs {cur_sp})"
+                    ),
+                });
+            }
+            continue;
+        }
+        sp_at_pc[idx] = Some(cur_sp);
+
+        let inst = decoded[idx];
+        let mut next_sp = cur_sp;
+
+        // Validate SP alignment & bounds for any SP-relative load/store or SP adjustment.
+        match inst {
+            A64Inst::SubImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12,
+            } => {
+                if imm12 % 16 != 0 {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!("SP decrement {imm12} breaks 16-byte alignment"),
+                    });
+                }
+                next_sp = cur_sp.saturating_add(i64::from(imm12));
+            }
+            A64Inst::AddImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12,
+            } => {
+                if imm12 % 16 != 0 {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!("SP increment {imm12} breaks 16-byte alignment"),
+                    });
+                }
+                next_sp = cur_sp.saturating_sub(i64::from(imm12));
+                if next_sp < 0 {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!("SP underflow below caller frame ({next_sp})"),
+                    });
+                }
+            }
+            A64Inst::LdrU8 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            }
+            | A64Inst::StrU8 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            } => {
+                if cur_sp % 16 != 0 || i64::from(byte_offset) + 1 > cur_sp {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!(
+                            "u8 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                        ),
+                    });
+                }
+            }
+            A64Inst::LdrU16 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            }
+            | A64Inst::StrU16 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            } => {
+                if cur_sp % 16 != 0 || i64::from(byte_offset) + 2 > cur_sp {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!(
+                            "u16 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                        ),
+                    });
+                }
+            }
+            A64Inst::LdrU32 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            }
+            | A64Inst::StrU32 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            } => {
+                if cur_sp % 16 != 0 || i64::from(byte_offset) + 4 > cur_sp {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!(
+                            "u32 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                        ),
+                    });
+                }
+            }
+            A64Inst::LdrU64 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            }
+            | A64Inst::StrU64 {
+                rn: A64Reg::SP,
+                byte_offset,
+                ..
+            } => {
+                if cur_sp % 16 != 0 || i64::from(byte_offset) + 8 > cur_sp {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!(
+                            "u64 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                        ),
+                    });
+                }
+            }
+            A64Inst::Br { .. }
+            | A64Inst::Svc { .. }
+            | A64Inst::Hvc { .. }
+            | A64Inst::Brk { .. } => {
+                return Err(Aarch64LowerError::TranslationValidationFailed {
+                    detail: format!(
+                        "forbidden indirect branch or trap instruction at byte offset {pc_offset}: {inst:?}"
+                    ),
+                });
+            }
+            _ => {}
+        }
+
+        match inst {
+            A64Inst::Ret { .. } => {
+                if next_sp != 0 {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!("reachable RET with unbalanced SP depth {next_sp}"),
+                    });
+                }
+                saw_reachable_ret = true;
+            }
+            A64Inst::B { byte_offset } => {
+                let tgt = resolve_target(idx, byte_offset)?;
+                worklist.push((tgt, next_sp));
+            }
+            A64Inst::BCond { byte_offset, .. }
+            | A64Inst::Cbz { byte_offset, .. }
+            | A64Inst::Cbnz { byte_offset, .. } => {
+                let tgt = resolve_target(idx, byte_offset)?;
+                worklist.push((tgt, next_sp));
+                if idx + 1 >= len {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "conditional branch fallthrough past end of code at byte offset {pc_offset}"
+                        ),
+                    });
+                }
+                worklist.push((idx + 1, next_sp));
+            }
+            _ => {
+                if idx + 1 >= len {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "instruction stream falls off end without RET/B at byte offset {pc_offset}"
+                        ),
+                    });
+                }
+                worklist.push((idx + 1, next_sp));
+            }
+        }
+    }
+
+    if !saw_reachable_ret {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: "no reachable RET instruction in decoded AArch64 stream".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Shared finalizer for ALL AArch64 kernels (both `.nssa`-lowered and built-in verified kernels).
 ///
 /// Encodes every instruction exclusively via [`encode`], verifies exact bidirectional LAP
-/// roundtrip `decode_stream(&bytes) == Ok(insts)`, and audits AAPCS64 callee-saved invariants.
+/// roundtrip `decode_stream(&bytes) == Ok(insts)`, runs full static decoded-stream CFG /
+/// SP-16B-alignment / path-balanced-SP / AAPCS64 callee-saved audit, and binds an [`A64TvWitness`]
+/// cryptographically to `blake3(&bytes)`.
 pub fn finalize_aarch64_kernel(
     kernel_name: String,
     insts: Vec<A64Inst>,
@@ -566,7 +1078,6 @@ pub fn finalize_aarch64_kernel(
     if insts.is_empty() {
         return Err(Aarch64LowerError::EmptyInstructionStream);
     }
-    audit_aapcs64_callee_saved(&insts, static_stack_bound_bytes)?;
 
     let mut bytes = Vec::with_capacity(insts.len().saturating_mul(4));
     let mut words = Vec::with_capacity(insts.len());
@@ -589,9 +1100,21 @@ pub fn finalize_aarch64_kernel(
         });
     }
 
+    verify_a64_static_cfg_and_sp(&decoded, static_stack_bound_bytes)?;
+
     let byte_len = bytes.len();
-    let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
-    let pure_sem_subset_only = insts.iter().all(is_pure_sem_inst);
+    let blake3_hex = Blake3Hex::from_digest_bytes(blake3::hash(&bytes).as_bytes());
+    let pure_sem_subset_only = decoded.iter().all(is_pure_sem_inst);
+    let tv_witness = A64TvWitness::build_bound(
+        kernel_name.clone(),
+        A64TvMode::StaticDecodedStream,
+        &bytes,
+        None,
+        static_stack_bound_bytes,
+        0,
+        false,
+    )?;
+    tv_witness.verify_bytes(&bytes)?;
 
     Ok(Aarch64LoweredKernel {
         kernel_name,
@@ -605,6 +1128,7 @@ pub fn finalize_aarch64_kernel(
         lap_roundtrip_verified: true,
         aapcs64_callee_saved_audit_passed: true,
         pure_sem_subset_only,
+        tv_witness,
     })
 }
 
@@ -1013,9 +1537,23 @@ pub fn emit_a64_blake3_g() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
             imm: MASK32,
         });
     }
-    push_blake3_g_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, Some(A64Reg::X4), A64Reg::X3, 16);
+    push_blake3_g_micro_step(
+        &mut insts,
+        A64Reg::X0,
+        A64Reg::X1,
+        Some(A64Reg::X4),
+        A64Reg::X3,
+        16,
+    );
     push_blake3_g_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, None, A64Reg::X1, 12);
-    push_blake3_g_micro_step(&mut insts, A64Reg::X0, A64Reg::X1, Some(A64Reg::X5), A64Reg::X3, 8);
+    push_blake3_g_micro_step(
+        &mut insts,
+        A64Reg::X0,
+        A64Reg::X1,
+        Some(A64Reg::X5),
+        A64Reg::X3,
+        8,
+    );
     push_blake3_g_micro_step(&mut insts, A64Reg::X2, A64Reg::X3, None, A64Reg::X1, 7);
     insts.push(A64Inst::ret_lr());
 
@@ -1399,10 +1937,14 @@ pub fn optimize_aarch64_kernel(
     kernel: &Aarch64LoweredKernel,
     secret_regs_for_ct: Option<&[A64Reg]>,
 ) -> Result<(Aarch64LoweredKernel, RewriteTraceLog), Aarch64LowerError> {
-    let opt = optimize_a64_stream(&kernel.insts, DEFAULT_REWRITE_STEP_BUDGET, secret_regs_for_ct)
-        .map_err(|e| Aarch64LowerError::RewriteOptFailed {
-            detail: e.to_string(),
-        })?;
+    let opt = optimize_a64_stream(
+        &kernel.insts,
+        DEFAULT_REWRITE_STEP_BUDGET,
+        secret_regs_for_ct,
+    )
+    .map_err(|e| Aarch64LowerError::RewriteOptFailed {
+        detail: e.to_string(),
+    })?;
     let new_inst_count = opt.insts.len() as u64;
     let new_step_bound = match kernel.step_bound {
         Aarch64StepBound::Exact { steps } => Aarch64StepBound::Exact {
@@ -1417,23 +1959,42 @@ pub fn optimize_aarch64_kernel(
             static_inst_count: new_inst_count,
         },
     };
-    let finalized = finalize_aarch64_kernel(
+    let mut finalized = finalize_aarch64_kernel(
         kernel.kernel_name.clone(),
         opt.insts,
         kernel.static_stack_bound_bytes,
         new_step_bound,
     )?;
+    let tv_witness = verify_a64_stream_differential_tv(
+        &finalized.kernel_name,
+        &kernel.bytes,
+        &finalized.bytes,
+        finalized.static_stack_bound_bytes,
+        kernel.tv_witness.source_ir_blake3.clone(),
+    )?;
+    tv_witness.verify_bytes(&finalized.bytes)?;
+    finalized.tv_witness = tv_witness;
     Ok((finalized, opt.trace))
 }
 
-/// Lower a leaf [`StoreWorldSsaProgram`] to typed AArch64 LAP and run proof-carrying rewrite
-/// optimization + bidirectional LAP roundtrip + AAPCS64 audit + optional CT verification.
+/// Lower a leaf [`StoreWorldSsaProgram`] to typed AArch64 LAP, run proof-carrying rewrite
+/// optimization + bidirectional LAP roundtrip + AAPCS64 audit + mandatory behavioral AArch64
+/// Translation Validation comparing the **decoded** optimized machine words against `prog` +
+/// optional CT verification.
 pub fn lower_nssa_to_aarch64_optimized(
     prog: &StoreWorldSsaProgram,
     secret_regs_for_ct: Option<&[A64Reg]>,
 ) -> Result<(Aarch64LoweredKernel, RewriteTraceLog), Aarch64LowerError> {
     let raw = lower_nssa_to_aarch64(prog)?;
-    optimize_aarch64_kernel(&raw, secret_regs_for_ct)
+    let (mut opt_kernel, trace) = optimize_aarch64_kernel(&raw, secret_regs_for_ct)?;
+    let tv_witness = verify_a64_translation_validation(
+        prog,
+        &opt_kernel.bytes,
+        opt_kernel.static_stack_bound_bytes,
+    )?;
+    tv_witness.verify_bytes(&opt_kernel.bytes)?;
+    opt_kernel.tv_witness = tv_witness;
+    Ok((opt_kernel, trace))
 }
 
 // ============================================================================
@@ -1653,11 +2214,11 @@ fn compute_branch_byte_offset(
         .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
             label: label.to_string(),
         })?;
-    let delta = to_b
-        .checked_sub(from_b)
-        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
-            label: label.to_string(),
-        })?;
+    let delta =
+        to_b.checked_sub(from_b)
+            .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
+                label: label.to_string(),
+            })?;
     i32::try_from(delta).map_err(|_| Aarch64LowerError::BranchOffsetOverflow {
         label: label.to_string(),
     })
@@ -1787,38 +2348,38 @@ fn lower_stmt(
                 ScalarBinOp::Shr => b.emit(A64Inst::LsrReg { rd, rn: rl, rm: rr }),
                 ScalarBinOp::Eq => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Eq)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Eq).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
                 ScalarBinOp::Ne => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Ne)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Ne).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
                 ScalarBinOp::Ult => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Lo)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Lo).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
                 ScalarBinOp::Ule => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Ls)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Ls).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
                 ScalarBinOp::Slt => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Lt)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Lt).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
                 ScalarBinOp::Sle => {
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst = A64Inst::cset(rd, A64Cond::Le)
-                        .map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst =
+                        A64Inst::cset(rd, A64Cond::Le).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
             }
@@ -2099,11 +2660,1085 @@ pub fn lower_nssa_to_aarch64(
         }
     };
 
-    finalize_aarch64_kernel(
+    let mut kernel = finalize_aarch64_kernel(
         prog.fn_name().to_string(),
         insts,
         frame_bytes as u32,
         step_bound,
+    )?;
+    let tv_witness =
+        verify_a64_translation_validation(prog, &kernel.bytes, kernel.static_stack_bound_bytes)?;
+    tv_witness.verify_bytes(&kernel.bytes)?;
+    kernel.tv_witness = tv_witness;
+    Ok(kernel)
+}
+
+// ============================================================================
+// Mandatory AArch64 Translation Validation (`verify_a64_translation_validation`)
+// ============================================================================
+
+const TV_INIT_SP: u64 = 0x7FFF_0000_0000_0000;
+const TV_RET_ADDR: u64 = 0xDEAD_BEEF_CAFE_0000;
+const TV_CTX_BASE: u64 = 0x0100_0000;
+const TV_EVAL_FUEL: u64 = 250_000;
+
+fn sw_stmt_features(stmt: &StoreWorldStmt) -> (bool, bool, bool) {
+    // Returns (has_branch, has_loop, has_mem)
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { .. }
+        | StoreWorldStmt::Copy { .. }
+        | StoreWorldStmt::BinOp { .. } => (false, false, false),
+        StoreWorldStmt::Load { .. }
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::StoreBE { .. } => (false, false, true),
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            let (_, l1, m1) = sw_stmt_features(then_body);
+            let (_, l2, m2) = sw_stmt_features(else_body);
+            (true, l1 || l2, m1 || m2)
+        }
+        StoreWorldStmt::ForLoop { body, .. } => {
+            let (_, _, m) = sw_stmt_features(body);
+            (true, true, m)
+        }
+        StoreWorldStmt::BreakIf { .. } => (true, false, false),
+        StoreWorldStmt::Pair(a, b) => {
+            let (b1, l1, m1) = sw_stmt_features(a);
+            let (b2, l2, m2) = sw_stmt_features(b);
+            (b1 || b2, l1 || l2, m1 || m2)
+        }
+        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => (true, true, true),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SymOp {
+    Add,
+    Sub,
+    Mul,
+    Band,
+    Bor,
+    Bxor,
+    Shl,
+    Shr,
+    Asr,
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Slt,
+    Sle,
+}
+
+impl SymOp {
+    const fn from_scalar(op: ScalarBinOp) -> Self {
+        match op {
+            ScalarBinOp::Add => Self::Add,
+            ScalarBinOp::Sub => Self::Sub,
+            ScalarBinOp::Mul => Self::Mul,
+            ScalarBinOp::Band => Self::Band,
+            ScalarBinOp::Bor => Self::Bor,
+            ScalarBinOp::Bxor => Self::Bxor,
+            ScalarBinOp::Shl => Self::Shl,
+            ScalarBinOp::Shr => Self::Shr,
+            ScalarBinOp::Eq => Self::Eq,
+            ScalarBinOp::Ne => Self::Ne,
+            ScalarBinOp::Ult => Self::Ult,
+            ScalarBinOp::Ule => Self::Ule,
+            ScalarBinOp::Slt => Self::Slt,
+            ScalarBinOp::Sle => Self::Sle,
+        }
+    }
+
+    const fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Mul | Self::Band | Self::Bor | Self::Bxor | Self::Eq | Self::Ne
+        )
+    }
+
+    fn eval_const(self, a: u64, b: u64) -> u64 {
+        match self {
+            Self::Add => a.wrapping_add(b),
+            Self::Sub => a.wrapping_sub(b),
+            Self::Mul => a.wrapping_mul(b),
+            Self::Band => a & b,
+            Self::Bor => a | b,
+            Self::Bxor => a ^ b,
+            Self::Shl => a << ((b & 63) as u32),
+            Self::Shr => a >> ((b & 63) as u32),
+            Self::Asr => ((a as i64) >> ((b & 63) as u32)) as u64,
+            Self::Eq => u64::from(a == b),
+            Self::Ne => u64::from(a != b),
+            Self::Ult => u64::from(a < b),
+            Self::Ule => u64::from(a <= b),
+            Self::Slt => u64::from((a as i64) < (b as i64)),
+            Self::Sle => u64::from((a as i64) <= (b as i64)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SymNode {
+    Arg(u8),
+    Const(u64),
+    Bin(SymOp, usize, usize),
+}
+
+#[derive(Default)]
+struct SymDag {
+    nodes: Vec<SymNode>,
+    intern: BTreeMap<SymNode, usize>,
+}
+
+impl SymDag {
+    fn intern(&mut self, node: SymNode) -> usize {
+        if let Some(&id) = self.intern.get(&node) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        self.intern.insert(node, id);
+        id
+    }
+
+    fn arg(&mut self, idx: u8) -> usize {
+        self.intern(SymNode::Arg(idx))
+    }
+
+    fn c(&mut self, val: u64) -> usize {
+        self.intern(SymNode::Const(val))
+    }
+
+    fn as_const(&self, id: usize) -> Option<u64> {
+        match self.nodes.get(id).copied() {
+            Some(SymNode::Const(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn bin(&mut self, op: SymOp, mut lhs: usize, mut rhs: usize) -> usize {
+        if let (Some(a), Some(b)) = (self.as_const(lhs), self.as_const(rhs)) {
+            return self.c(op.eval_const(a, b));
+        }
+        if op.is_commutative() && lhs > rhs {
+            core::mem::swap(&mut lhs, &mut rhs);
+        }
+        match op {
+            SymOp::Add => {
+                if self.as_const(lhs) == Some(0) {
+                    return rhs;
+                }
+                if self.as_const(rhs) == Some(0) {
+                    return lhs;
+                }
+                if lhs == rhs {
+                    let one = self.c(1);
+                    return self.bin(SymOp::Shl, lhs, one);
+                }
+            }
+            SymOp::Sub => {
+                if self.as_const(rhs) == Some(0) {
+                    return lhs;
+                }
+                if lhs == rhs {
+                    return self.c(0);
+                }
+            }
+            SymOp::Mul => {
+                if self.as_const(lhs) == Some(0) || self.as_const(rhs) == Some(0) {
+                    return self.c(0);
+                }
+                if self.as_const(lhs) == Some(1) {
+                    return rhs;
+                }
+                if self.as_const(rhs) == Some(1) {
+                    return lhs;
+                }
+                if self.as_const(rhs) == Some(2) {
+                    let one = self.c(1);
+                    return self.bin(SymOp::Shl, lhs, one);
+                }
+                if self.as_const(lhs) == Some(2) {
+                    let one = self.c(1);
+                    return self.bin(SymOp::Shl, rhs, one);
+                }
+            }
+            SymOp::Band => {
+                if self.as_const(lhs) == Some(0) || self.as_const(rhs) == Some(0) {
+                    return self.c(0);
+                }
+                if self.as_const(lhs) == Some(u64::MAX) {
+                    return rhs;
+                }
+                if self.as_const(rhs) == Some(u64::MAX) {
+                    return lhs;
+                }
+                if lhs == rhs {
+                    return lhs;
+                }
+            }
+            SymOp::Bor => {
+                if self.as_const(lhs) == Some(0) {
+                    return rhs;
+                }
+                if self.as_const(rhs) == Some(0) {
+                    return lhs;
+                }
+                if self.as_const(lhs) == Some(u64::MAX) || self.as_const(rhs) == Some(u64::MAX) {
+                    return self.c(u64::MAX);
+                }
+                if lhs == rhs {
+                    return lhs;
+                }
+            }
+            SymOp::Bxor => {
+                if self.as_const(lhs) == Some(0) {
+                    return rhs;
+                }
+                if self.as_const(rhs) == Some(0) {
+                    return lhs;
+                }
+                if lhs == rhs {
+                    return self.c(0);
+                }
+            }
+            SymOp::Shl | SymOp::Shr | SymOp::Asr => {
+                if let Some(sh) = self.as_const(rhs) {
+                    let masked = sh & 63;
+                    if masked == 0 {
+                        return lhs;
+                    }
+                    rhs = self.c(masked);
+                }
+            }
+            SymOp::Eq => {
+                if lhs == rhs {
+                    return self.c(1);
+                }
+            }
+            SymOp::Ne => {
+                if lhs == rhs {
+                    return self.c(0);
+                }
+            }
+            SymOp::Ult | SymOp::Slt => {
+                if lhs == rhs {
+                    return self.c(0);
+                }
+            }
+            SymOp::Ule | SymOp::Sle => {
+                if lhs == rhs {
+                    return self.c(1);
+                }
+            }
+        }
+        self.intern(SymNode::Bin(op, lhs, rhs))
+    }
+}
+
+fn sym_eval_sw_stmt(dag: &mut SymDag, stmt: &StoreWorldStmt, slots: &mut [usize]) -> bool {
+    match stmt {
+        StoreWorldStmt::Nop => true,
+        StoreWorldStmt::SetConst { dst, imm } => {
+            if *dst >= slots.len() {
+                return false;
+            }
+            slots[*dst] = dag.c(*imm);
+            true
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            if *dst >= slots.len() || *src >= slots.len() {
+                return false;
+            }
+            slots[*dst] = slots[*src];
+            true
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            if *dst >= slots.len() || *lhs >= slots.len() || *rhs >= slots.len() {
+                return false;
+            }
+            slots[*dst] = dag.bin(SymOp::from_scalar(*op), slots[*lhs], slots[*rhs]);
+            true
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            sym_eval_sw_stmt(dag, a, slots) && sym_eval_sw_stmt(dag, b, slots)
+        }
+        _ => false,
+    }
+}
+
+fn sym_eval_a64_straight_line(
+    dag: &mut SymDag,
+    decoded: &[A64Inst],
+    arity: usize,
+    expected_frame_bytes: u32,
+) -> Option<usize> {
+    let zero = dag.c(0);
+    let mut regs = [zero; 31];
+    for (i, slot) in regs.iter_mut().take(arity.min(8)).enumerate() {
+        *slot = dag.arg(i as u8);
+    }
+    let mut sp_depth: i64 = 0;
+    let mut stack: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut last_cmp: Option<(usize, usize)> = None;
+
+    let read_z = |regs: &[usize; 31], r: A64Reg| -> usize {
+        let e = r.enc() as usize;
+        if e < 31 {
+            regs[e]
+        } else {
+            zero
+        }
+    };
+    let write_z = |regs: &mut [usize; 31], r: A64Reg, v: usize| {
+        let e = r.enc() as usize;
+        if e < 31 {
+            regs[e] = v;
+        }
+    };
+
+    for &inst in decoded {
+        match inst {
+            A64Inst::SubImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12,
+            } => {
+                sp_depth = sp_depth.checked_add(i64::from(imm12))?;
+            }
+            A64Inst::AddImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12,
+            } => {
+                sp_depth = sp_depth.checked_sub(i64::from(imm12))?;
+                if sp_depth < 0 {
+                    return None;
+                }
+            }
+            A64Inst::AddImm { rd, rn, imm12 } => {
+                if rn == A64Reg::SP || rd == A64Reg::SP {
+                    return None;
+                }
+                let imm = dag.c(u64::from(imm12));
+                let v = dag.bin(SymOp::Add, read_z(&regs, rn), imm);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::SubImm { rd, rn, imm12 } => {
+                if rn == A64Reg::SP || rd == A64Reg::SP {
+                    return None;
+                }
+                let imm = dag.c(u64::from(imm12));
+                let v = dag.bin(SymOp::Sub, read_z(&regs, rn), imm);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::SubsImm { rd, rn, imm12 } => {
+                if rn == A64Reg::SP {
+                    return None;
+                }
+                let a = read_z(&regs, rn);
+                let b = dag.c(u64::from(imm12));
+                let v = dag.bin(SymOp::Sub, a, b);
+                write_z(&mut regs, rd, v);
+                last_cmp = Some((a, b));
+            }
+            A64Inst::AddReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Add, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::SubReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Sub, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::SubsReg { rd, rn, rm } => {
+                let a = read_z(&regs, rn);
+                let b = read_z(&regs, rm);
+                let v = dag.bin(SymOp::Sub, a, b);
+                write_z(&mut regs, rd, v);
+                last_cmp = Some((a, b));
+            }
+            A64Inst::Mul { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Mul, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::AndReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Band, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::OrrReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Bor, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::EorReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::AndImm { rd, rn, imm } => {
+                if rd == A64Reg::SP {
+                    return None;
+                }
+                let ic = dag.c(imm);
+                let v = dag.bin(SymOp::Band, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::OrrImm { rd, rn, imm } => {
+                if rd == A64Reg::SP {
+                    return None;
+                }
+                let ic = dag.c(imm);
+                let v = dag.bin(SymOp::Bor, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::EorImm { rd, rn, imm } => {
+                if rd == A64Reg::SP {
+                    return None;
+                }
+                let ic = dag.c(imm);
+                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::LslReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Shl, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::LsrReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Shr, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::AsrReg { rd, rn, rm } => {
+                let v = dag.bin(SymOp::Asr, read_z(&regs, rn), read_z(&regs, rm));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::LslImm { rd, rn, shamt } => {
+                let ic = dag.c(u64::from(shamt & 63));
+                let v = dag.bin(SymOp::Shl, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::LsrImm { rd, rn, shamt } => {
+                let ic = dag.c(u64::from(shamt & 63));
+                let v = dag.bin(SymOp::Shr, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::AsrImm { rd, rn, shamt } => {
+                let ic = dag.c(u64::from(shamt & 63));
+                let v = dag.bin(SymOp::Asr, read_z(&regs, rn), ic);
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::Movz { rd, imm16, hw } => {
+                let v = dag.c(u64::from(imm16) << (u32::from(hw) * 16));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::Movn { rd, imm16, hw } => {
+                let v = dag.c(!(u64::from(imm16) << (u32::from(hw) * 16)));
+                write_z(&mut regs, rd, v);
+            }
+            A64Inst::Movk { rd, imm16, hw } => {
+                let cur = dag.as_const(read_z(&regs, rd))?;
+                let sh = u32::from(hw) * 16;
+                let v = (cur & !(0xFFFFu64 << sh)) | (u64::from(imm16) << sh);
+                let cid = dag.c(v);
+                write_z(&mut regs, rd, cid);
+            }
+            A64Inst::Csinc { rd, rn, rm, cond } => {
+                // `cset rd, c` encodes as `csinc rd, xzr, xzr, c.invert()`!
+                if rn == A64Reg::XZR && rm == A64Reg::XZR {
+                    let (a, b) = last_cmp?;
+                    let sym_op = match cond {
+                        A64Cond::Ne => SymOp::Eq,
+                        A64Cond::Eq => SymOp::Ne,
+                        A64Cond::Hs => SymOp::Ult,
+                        A64Cond::Hi => SymOp::Ule,
+                        A64Cond::Ge => SymOp::Slt,
+                        A64Cond::Gt => SymOp::Sle,
+                        _ => return None,
+                    };
+                    let v = dag.bin(sym_op, a, b);
+                    write_z(&mut regs, rd, v);
+                } else {
+                    return None;
+                }
+            }
+            A64Inst::StrU64 {
+                rt,
+                rn: A64Reg::SP,
+                byte_offset,
+            } => {
+                let slot_key = sp_depth.checked_sub(i64::from(byte_offset))?;
+                if i64::from(byte_offset) + 8 > i64::from(expected_frame_bytes) {
+                    return None;
+                }
+                stack.insert(slot_key, read_z(&regs, rt));
+            }
+            A64Inst::LdrU64 {
+                rt,
+                rn: A64Reg::SP,
+                byte_offset,
+            } => {
+                let slot_key = sp_depth.checked_sub(i64::from(byte_offset))?;
+                let v = *stack.get(&slot_key)?;
+                write_z(&mut regs, rt, v);
+            }
+            A64Inst::Nop => {}
+            A64Inst::Ret { rn } => {
+                if rn != A64Reg::LR || sp_depth != 0 {
+                    return None;
+                }
+                return Some(regs[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn try_verify_a64_symbolic_straight_line(
+    prog: &StoreWorldSsaProgram,
+    decoded: &[A64Inst],
+    expected_frame_bytes: u32,
+) -> bool {
+    let (has_branch, has_loop, has_mem) = sw_stmt_features(prog.body());
+    if has_branch || has_loop || has_mem {
+        return false;
+    }
+    let mut dag = SymDag::default();
+    let zero = dag.c(0);
+    let mut slots = vec![zero; prog.num_slots()];
+    for (i, slot) in slots.iter_mut().take(prog.arity()).enumerate() {
+        *slot = dag.arg(i as u8);
+    }
+    if !sym_eval_sw_stmt(&mut dag, prog.body(), &mut slots) {
+        return false;
+    }
+    let ir_ret = slots[prog.ret_slot()];
+    let Some(a64_ret) =
+        sym_eval_a64_straight_line(&mut dag, decoded, prog.arity(), expected_frame_bytes)
+    else {
+        return false;
+    };
+    ir_ret == a64_ret
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn is_tv_stack_addr(addr: u64, frame_bytes: u32) -> bool {
+    let low = TV_INIT_SP.saturating_sub(u64::from(frame_bytes));
+    addr >= low && addr < TV_INIT_SP
+}
+
+fn run_a64_decoded_checked(
+    decoded: &[A64Inst],
+    args: &[u64],
+    init_mem: &BTreeMap<u64, u8>,
+    frame_bytes: u32,
+    fuel: u64,
+) -> Result<A64EvalState, Aarch64LowerError> {
+    let mut st = A64EvalState::aapcs64_entry(args, TV_INIT_SP, TV_RET_ADDR);
+    st.mem = init_mem.clone();
+    // Poison the leaf stack frame with 0xA5 so uninitialized spill reads fail immediately!
+    for off in 1..=u64::from(frame_bytes) {
+        st.mem.insert(TV_INIT_SP - off, 0xA5);
+    }
+    // Poison AAPCS64 protected registers x18..=x29 with unique non-zero canaries.
+    let mut saved = [0u64; 12];
+    for (idx, reg_num) in (18usize..=29usize).enumerate() {
+        let canary = 0xA5A5_0000_0000_0000u64 | ((reg_num as u64) << 16) | 0xCAFE;
+        st.regs[reg_num] = canary;
+        saved[idx] = canary;
+    }
+
+    let post = eval_a64_insts(decoded, st, fuel).map_err(|e| {
+        Aarch64LowerError::TranslationValidationFailed {
+            detail: format!("decoded AArch64 execution failed for args={args:?}: {e}"),
+        }
+    })?;
+    if !post.halted {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!("decoded AArch64 did not halt via RET for args={args:?}"),
+        });
+    }
+    if post.sp != TV_INIT_SP {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!(
+                "SP imbalance on RET for args={args:?}: expected 0x{TV_INIT_SP:x}, got 0x{:x}",
+                post.sp
+            ),
+        });
+    }
+    if post.regs[30] != TV_RET_ADDR {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!(
+                "LR corrupted on RET for args={args:?}: expected 0x{TV_RET_ADDR:x}, got 0x{:x}",
+                post.regs[30]
+            ),
+        });
+    }
+    for (idx, reg_num) in (18usize..=29usize).enumerate() {
+        if post.regs[reg_num] != saved[idx] {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "AAPCS64 callee-saved register x{reg_num} clobbered for args={args:?}"
+                ),
+            });
+        }
+    }
+    Ok(post)
+}
+
+fn verify_non_stack_memory_parity(
+    ref_mem: &BTreeMap<u64, u8>,
+    a64_mem: &BTreeMap<u64, u8>,
+    frame_bytes: u32,
+    args: &[u64],
+) -> Result<(), Aarch64LowerError> {
+    for (&addr, &ref_b) in ref_mem {
+        if is_tv_stack_addr(addr, frame_bytes) {
+            continue;
+        }
+        let got_b = a64_mem.get(&addr).copied().unwrap_or(0);
+        if got_b != ref_b {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "memory parity mismatch at addr=0x{addr:x} for args={args:?}: ir=0x{ref_b:02x}, a64=0x{got_b:02x}"
+                ),
+            });
+        }
+    }
+    for (&addr, &got_b) in a64_mem {
+        if is_tv_stack_addr(addr, frame_bytes) {
+            continue;
+        }
+        let ref_b = ref_mem.get(&addr).copied().unwrap_or(0);
+        if got_b != ref_b {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "memory parity mismatch at addr=0x{addr:x} for args={args:?}: ir=0x{ref_b:02x}, a64=0x{got_b:02x}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_ptr_arg_mask(stmt: &StoreWorldStmt, arity: usize) -> u8 {
+    let mut mask = 0u8;
+    fn walk(stmt: &StoreWorldStmt, arity: usize, mask: &mut u8) {
+        match stmt {
+            StoreWorldStmt::Load { base, .. }
+            | StoreWorldStmt::Store { base, .. }
+            | StoreWorldStmt::LoadBE { base, .. }
+            | StoreWorldStmt::StoreBE { base, .. } => {
+                if *base < arity && *base < 8 {
+                    *mask |= 1u8 << (*base as u8);
+                }
+            }
+            StoreWorldStmt::IfNz {
+                then_body,
+                else_body,
+                ..
+            } => {
+                walk(then_body, arity, mask);
+                walk(else_body, arity, mask);
+            }
+            StoreWorldStmt::ForLoop { body, .. } => walk(body, arity, mask),
+            StoreWorldStmt::Pair(a, b) => {
+                walk(a, arity, mask);
+                walk(b, arity, mask);
+            }
+            _ => {}
+        }
+    }
+    walk(stmt, arity, &mut mask);
+    mask
+}
+
+fn populate_tv_mem_for_mask(mem: &mut BTreeMap<u64, u8>, ptr_mask: u8, pattern: usize) {
+    for lane in 0..8usize {
+        if (ptr_mask & (1u8 << (lane as u8))) == 0 {
+            continue;
+        }
+        let base = TV_CTX_BASE + (lane as u64) * 0x0010_0000;
+        for off in 0..256u64 {
+            let b = match pattern {
+                0 => 0u8,
+                1 => (off as u8)
+                    .wrapping_mul(17u8.wrapping_add((lane as u8).wrapping_mul(6)))
+                    .wrapping_add(3u8.wrapping_add(lane as u8)),
+                2 => 0x80u8.wrapping_add(((off.wrapping_add(lane as u64 * 13)) & 0x7F) as u8),
+                _ => {
+                    if off < 8 {
+                        8u64.to_le_bytes()[off as usize]
+                    } else {
+                        b'a'.wrapping_add(((off + lane as u64) % 26) as u8)
+                    }
+                }
+            };
+            mem.insert(base + off, b);
+        }
+    }
+}
+
+fn generate_tv_vectors(
+    arity: usize,
+    has_loop: bool,
+    has_mem: bool,
+    ptr_arg_mask: u8,
+) -> Vec<(Vec<u64>, BTreeMap<u64, u8>)> {
+    let mut vectors: Vec<(Vec<u64>, BTreeMap<u64, u8>)> = Vec::new();
+    let n = arity.clamp(1, MAX_AARCH64_SCALAR_ARITY);
+
+    if !has_loop && !has_mem {
+        let corners: [u64; 17] = [
+            0,
+            1,
+            2,
+            3,
+            7,
+            8,
+            15,
+            16,
+            31,
+            32,
+            63,
+            64,
+            0xFF,
+            0xFFFF_FFFF,
+            0x7FFF_FFFF_FFFF_FFFF,
+            0x8000_0000_0000_0000,
+            u64::MAX,
+        ];
+        // Uniform corner vectors
+        for &c in &corners {
+            vectors.push((vec![c; n], BTreeMap::new()));
+        }
+        // Per-lane isolation corners (catches dropped/swapped arg registers & single-flag branches)
+        let lane_vals = [1u64, 2, 0x8000_0000_0000_0000, u64::MAX];
+        for lane in 0..n {
+            for &val in &lane_vals {
+                let mut args = vec![0u64; n];
+                args[lane] = val;
+                vectors.push((args, BTreeMap::new()));
+            }
+        }
+        // Bitmask & power-of-two vectors
+        for mask in [
+            0x5555_5555_5555_5555u64,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0x0000_0000_8000_0000,
+            u64::MAX - 1,
+        ] {
+            let mut args = vec![0u64; n];
+            for (i, slot) in args.iter_mut().enumerate() {
+                *slot = mask.rotate_left((i as u32) * 7);
+            }
+            vectors.push((args, BTreeMap::new()));
+        }
+        // Exhaustive `{0, 1}^arity` boolean hypercube (for arity <= 6 -> <= 64 vectors; strided for 7..=8)
+        // so flag-gated policy/decision kernels (e.g., 6-arg `rising_tide_promotion_gate`) hit EVERY law!
+        let cube_count: usize = if n <= 6 { 1usize << n } else { 64 };
+        for bits in 0..cube_count {
+            let mut args = vec![0u64; n];
+            for (lane, slot) in args.iter_mut().enumerate() {
+                *slot = u64::from(((bits >> (lane % 6)) & 1) != 0);
+            }
+            vectors.push((args, BTreeMap::new()));
+        }
+        // Deterministic SplitMix64 differential fuzz vectors (small flags + full 64-bit)
+        let mut rng = 0x5A17_A640_7700_0001u64;
+        for case_idx in 0..24usize {
+            let mut args = vec![0u64; n];
+            for slot in &mut args {
+                let raw = splitmix64_next(&mut rng);
+                *slot = if case_idx < 8 {
+                    raw & 3
+                } else if case_idx < 14 {
+                    raw & 0xFF
+                } else {
+                    raw
+                };
+            }
+            vectors.push((args, BTreeMap::new()));
+        }
+    } else {
+        // Memory-accessing and/or looped kernels.
+        let small_scalars: [u64; 10] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 32];
+        let boundary_scalars: [u64; 3] = [0x8000_0000_0000_0000, u64::MAX - 1, u64::MAX];
+
+        if has_mem {
+            let eff_mask = if ptr_arg_mask != 0 {
+                ptr_arg_mask
+            } else if n >= 2 {
+                0b0011
+            } else {
+                0b0001
+            };
+            for pat in 0..4usize {
+                let mut base_mem = BTreeMap::new();
+                populate_tv_mem_for_mask(&mut base_mem, eff_mask, pat);
+                for &s in &[0u64, 1, 2, 4, 8, 16] {
+                    let mut args = vec![s; n];
+                    for (lane, slot) in args.iter_mut().enumerate() {
+                        if (eff_mask & (1u8 << (lane as u8))) != 0 {
+                            *slot = TV_CTX_BASE + (lane as u64) * 0x0010_0000;
+                        }
+                    }
+                    vectors.push((args, base_mem.clone()));
+                }
+                for &hi in &boundary_scalars {
+                    let mut args = vec![hi; n];
+                    for (lane, slot) in args.iter_mut().enumerate() {
+                        if (eff_mask & (1u8 << (lane as u8))) != 0 {
+                            *slot = TV_CTX_BASE + (lane as u64) * 0x0010_0000;
+                        }
+                    }
+                    vectors.push((args, base_mem.clone()));
+                }
+            }
+        } else {
+            // Pure-scalar looped kernels (no memory pointers): small trip bounds + high-bit boundaries.
+            for &s in &small_scalars {
+                vectors.push((vec![s; n], BTreeMap::new()));
+            }
+            for lane in 0..n {
+                for &v in &[0u64, 1, 3, 8, 16] {
+                    let mut args = vec![4u64; n];
+                    args[lane] = v;
+                    vectors.push((args, BTreeMap::new()));
+                }
+            }
+            let mut rng = 0x5A17_A640_7700_0002u64;
+            for _ in 0..16 {
+                let mut args = vec![0u64; n];
+                for slot in &mut args {
+                    *slot = splitmix64_next(&mut rng) % 17;
+                }
+                vectors.push((args, BTreeMap::new()));
+            }
+            for &hi in &boundary_scalars {
+                vectors.push((vec![hi; n], BTreeMap::new()));
+            }
+        }
+    }
+    vectors
+}
+
+/// Mandatory AArch64 Translation Validation pass over the **decoded** emitted machine-word stream.
+///
+/// 1. Decodes `emitted_machine_bytes` directly via [`decode_stream`] (never trusts unencoded AST).
+/// 2. Verifies static decoded-stream CFG, SP 16-byte alignment, path-consistent SP balance,
+///    stack-frame bounds, and AAPCS64 callee-saved preservation ([`verify_a64_static_cfg_and_sp`]).
+/// 3. Runs exact symbolic DAG equivalence verification for straight-line pure-scalar kernels.
+/// 4. Runs structured corner-case & deterministic differential behavioral TV comparing
+///    [`eval_a64_insts`] on the decoded machine words against [`eval_store_world_ssa_args`] across
+///    `0`, `1`, `u64::MAX`, powers of two, bitmasks, high-bit `0x8000_0000_0000_0000`, poisoned
+///    stack memory, and poisoned `x18..=x29` callee-saved canaries.
+/// 5. Returns a cryptographically bound [`A64TvWitness`] bound to `blake3(emitted_machine_bytes)`.
+pub fn verify_a64_translation_validation(
+    prog: &StoreWorldSsaProgram,
+    emitted_machine_bytes: &[u8],
+    expected_frame_bytes: u32,
+) -> Result<A64TvWitness, Aarch64LowerError> {
+    let decoded = decode_stream(emitted_machine_bytes).map_err(|err| {
+        Aarch64LowerError::LapRoundtripMismatch {
+            detail: format!("TV decode_stream failed: {err}"),
+        }
+    })?;
+    verify_a64_static_cfg_and_sp(&decoded, expected_frame_bytes)?;
+
+    let symbolic_verified =
+        try_verify_a64_symbolic_straight_line(prog, &decoded, expected_frame_bytes);
+    let (_, has_loop, has_mem) = sw_stmt_features(prog.body());
+    let ptr_arg_mask = collect_ptr_arg_mask(prog.body(), prog.arity());
+    let vectors = generate_tv_vectors(prog.arity(), has_loop, has_mem, ptr_arg_mask);
+
+    let mut cases_passed: usize = 0;
+    for (args, init_mem) in vectors {
+        let mut ref_mem = init_mem.clone();
+        let ref_ret = match eval_store_world_ssa_args(prog, &args, &mut ref_mem) {
+            Ok(v) => v,
+            Err(_) if has_loop => {
+                // Non-terminating / over-cap trip count (e.g. `u64::MAX` on unguarded loop):
+                // skip only when `has_loop`; terminating vectors MUST pass below.
+                continue;
+            }
+            Err(e) => {
+                return Err(Aarch64LowerError::TranslationValidationFailed {
+                    detail: format!("IR reference eval failed for args={args:?}: {e}"),
+                });
+            }
+        };
+
+        let post = run_a64_decoded_checked(
+            &decoded,
+            &args,
+            &init_mem,
+            expected_frame_bytes,
+            TV_EVAL_FUEL,
+        )?;
+        if post.regs[0] != ref_ret {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "semantic return mismatch for `{}` on args={args:?}: ir=0x{ref_ret:016x}, decoded_a64=0x{:016x}",
+                    prog.fn_name(),
+                    post.regs[0]
+                ),
+            });
+        }
+        verify_non_stack_memory_parity(&ref_mem, &post.mem, expected_frame_bytes, &args)?;
+        cases_passed = cases_passed.saturating_add(1);
+    }
+
+    if cases_passed == 0 {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!(
+                "zero terminating differential TV vectors executed for `{}`",
+                prog.fn_name()
+            ),
+        });
+    }
+
+    let mode = if symbolic_verified {
+        A64TvMode::SymbolicAndDifferential
+    } else {
+        A64TvMode::DifferentialDecodedStream
+    };
+    let source_ir_blake3 = Blake3Hex::parse(prog.ssa_blake3()).map_err(|e| {
+        Aarch64LowerError::TranslationValidationFailed {
+            detail: format!("invalid source .nssa ssa_blake3 digest: {e}"),
+        }
+    })?;
+    A64TvWitness::build_bound(
+        prog.fn_name().to_string(),
+        mode,
+        emitted_machine_bytes,
+        Some(source_ir_blake3),
+        expected_frame_bytes,
+        cases_passed,
+        symbolic_verified,
+    )
+}
+
+/// Differential Translation Validation between two decoded AArch64 machine-code streams
+/// (e.g. pre-optimization vs post-`optimize_a64_stream` in [`optimize_aarch64_kernel`]).
+pub fn verify_a64_stream_differential_tv(
+    kernel_name: &str,
+    before_machine_bytes: &[u8],
+    after_machine_bytes: &[u8],
+    expected_frame_bytes: u32,
+    source_ir_blake3: Option<Blake3Hex>,
+) -> Result<A64TvWitness, Aarch64LowerError> {
+    let before_decoded = decode_stream(before_machine_bytes).map_err(|err| {
+        Aarch64LowerError::LapRoundtripMismatch {
+            detail: format!("TV pre-opt decode_stream failed: {err}"),
+        }
+    })?;
+    let after_decoded = decode_stream(after_machine_bytes).map_err(|err| {
+        Aarch64LowerError::LapRoundtripMismatch {
+            detail: format!("TV post-opt decode_stream failed: {err}"),
+        }
+    })?;
+    verify_a64_static_cfg_and_sp(&after_decoded, expected_frame_bytes)?;
+
+    // Check straight-line symbolic equivalence between before and after when both are acyclic pure-scalar.
+    let mut dag = SymDag::default();
+    let symbolic_verified = match (
+        sym_eval_a64_straight_line(&mut dag, &before_decoded, 8, expected_frame_bytes),
+        sym_eval_a64_straight_line(&mut dag, &after_decoded, 8, expected_frame_bytes),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+
+    let has_mem_or_branch = after_decoded.iter().any(|inst| {
+        matches!(
+            inst,
+            A64Inst::B { .. }
+                | A64Inst::BCond { .. }
+                | A64Inst::Cbz { .. }
+                | A64Inst::Cbnz { .. }
+                | A64Inst::LdrU8 { .. }
+                | A64Inst::LdrU16 { .. }
+                | A64Inst::LdrU32 { .. }
+                | A64Inst::LdrU64 { .. }
+                | A64Inst::StrU8 { .. }
+                | A64Inst::StrU16 { .. }
+                | A64Inst::StrU32 { .. }
+                | A64Inst::StrU64 { .. }
+        )
+    });
+    let mut vectors = generate_tv_vectors(6, has_mem_or_branch, has_mem_or_branch, 0b0011);
+    if has_mem_or_branch {
+        vectors.extend(generate_tv_vectors(6, true, true, 0b0001));
+    }
+    let mut cases_passed: usize = 0;
+
+    for (args, init_mem) in vectors {
+        let Ok(before_post) = run_a64_decoded_checked(
+            &before_decoded,
+            &args,
+            &init_mem,
+            expected_frame_bytes,
+            TV_EVAL_FUEL,
+        ) else {
+            continue;
+        };
+        let after_post = run_a64_decoded_checked(
+            &after_decoded,
+            &args,
+            &init_mem,
+            expected_frame_bytes,
+            TV_EVAL_FUEL,
+        )?;
+        if after_post.regs[0] != before_post.regs[0] {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "post-opt return mismatch for `{kernel_name}` on args={args:?}: before=0x{:016x}, after=0x{:016x}",
+                    before_post.regs[0], after_post.regs[0]
+                ),
+            });
+        }
+        verify_non_stack_memory_parity(
+            &before_post.mem,
+            &after_post.mem,
+            expected_frame_bytes,
+            &args,
+        )?;
+        cases_passed = cases_passed.saturating_add(1);
+    }
+
+    if cases_passed == 0 {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: format!(
+                "zero terminating differential TV vectors executed for optimized `{kernel_name}`"
+            ),
+        });
+    }
+
+    let mode = if symbolic_verified {
+        A64TvMode::SymbolicAndDifferential
+    } else {
+        A64TvMode::DifferentialDecodedStream
+    };
+    A64TvWitness::build_bound(
+        kernel_name.to_string(),
+        mode,
+        after_machine_bytes,
+        source_ir_blake3,
+        expected_frame_bytes,
+        cases_passed,
+        symbolic_verified,
     )
 }
 
@@ -2242,10 +3877,9 @@ impl fmt::Display for A64EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnalignedPc { pc } => write!(f, "E_A64_EVAL_UNALIGNED_PC: pc=0x{pc:x}"),
-            Self::PcOutOfBounds { pc, code_bytes } => write!(
-                f,
-                "E_A64_EVAL_PC_OOB: pc=0x{pc:x} outside 0..{code_bytes}"
-            ),
+            Self::PcOutOfBounds { pc, code_bytes } => {
+                write!(f, "E_A64_EVAL_PC_OOB: pc=0x{pc:x} outside 0..{code_bytes}")
+            }
             Self::FuelExhausted { steps } => {
                 write!(f, "E_A64_EVAL_FUEL_EXHAUSTED after {steps} steps")
             }
@@ -2568,6 +4202,58 @@ pub fn eval_a64_insts(
                 let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
                 let v = st.read_reg_z(rt);
                 st.write_mem_le(addr, v, 8);
+            }
+            A64Inst::Stp {
+                rt1,
+                rt2,
+                rn,
+                byte_offset,
+                mode,
+            } => {
+                let base = st.read_reg_sp(rn);
+                let addr = match mode {
+                    A64PairMode::SignedOffset | A64PairMode::PreIndex => {
+                        base.wrapping_add_signed(i64::from(byte_offset))
+                    }
+                    A64PairMode::PostIndex => base,
+                };
+                let v1 = st.read_reg_z(rt1);
+                let v2 = st.read_reg_z(rt2);
+                st.write_mem_le(addr, v1, 8);
+                st.write_mem_le(addr.wrapping_add(8), v2, 8);
+                match mode {
+                    A64PairMode::SignedOffset => {}
+                    A64PairMode::PreIndex => st.write_reg_sp(rn, addr),
+                    A64PairMode::PostIndex => {
+                        st.write_reg_sp(rn, base.wrapping_add_signed(i64::from(byte_offset)));
+                    }
+                }
+            }
+            A64Inst::Ldp {
+                rt1,
+                rt2,
+                rn,
+                byte_offset,
+                mode,
+            } => {
+                let base = st.read_reg_sp(rn);
+                let addr = match mode {
+                    A64PairMode::SignedOffset | A64PairMode::PreIndex => {
+                        base.wrapping_add_signed(i64::from(byte_offset))
+                    }
+                    A64PairMode::PostIndex => base,
+                };
+                let v1 = st.read_mem_le(addr, 8);
+                let v2 = st.read_mem_le(addr.wrapping_add(8), 8);
+                st.write_reg_z(rt1, v1);
+                st.write_reg_z(rt2, v2);
+                match mode {
+                    A64PairMode::SignedOffset => {}
+                    A64PairMode::PreIndex => st.write_reg_sp(rn, addr),
+                    A64PairMode::PostIndex => {
+                        st.write_reg_sp(rn, base.wrapping_add_signed(i64::from(byte_offset)));
+                    }
+                }
             }
             A64Inst::Nop => {}
             other => {

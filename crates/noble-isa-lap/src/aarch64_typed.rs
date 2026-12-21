@@ -1141,8 +1141,7 @@ const UNCOND_BRANCH_IMM_SPECS: [(bool, u32, &str); 2] =
 const UNCOND_BRANCH_IMM_MASK: u32 = 0xFC00_0000;
 
 /// `(is_cbnz, base_word, op_name)` for 64-bit `CBZ` / `CBNZ`.
-const CB_SPECS: [(bool, u32, &str); 2] =
-    [(false, 0xB400_0000, "cbz"), (true, 0xB500_0000, "cbnz")];
+const CB_SPECS: [(bool, u32, &str); 2] = [(false, 0xB400_0000, "cbz"), (true, 0xB500_0000, "cbnz")];
 const CB_MASK: u32 = 0xFF00_0000;
 
 #[derive(Clone, Copy)]
@@ -1455,9 +1454,11 @@ const fn encode_pair_ls(
                 });
             }
             let simm7 = ((byte_offset >> 3) as u32) & 0x7F;
-            return Ok(
-                base | (simm7 << 15) | (rt2.enc_u32() << 10) | (rn.enc_u32() << 5) | rt1.enc_u32(),
-            );
+            return Ok(base
+                | (simm7 << 15)
+                | (rt2.enc_u32() << 10)
+                | (rn.enc_u32() << 5)
+                | rt1.enc_u32());
         }
         i += 1;
     }
@@ -2171,7 +2172,8 @@ impl A64Assembler {
             Ok(bytes) => self.code.extend_from_slice(&bytes),
             Err(err) => {
                 if self.first_error.is_none() {
-                    self.first_error = Some(format!("aarch64 encode error at {}: {err}", self.pos()));
+                    self.first_error =
+                        Some(format!("aarch64 encode error at {}: {err}", self.pos()));
                 }
             }
         }
@@ -2392,24 +2394,117 @@ impl A64Assembler {
     }
 }
 
-/// Emit a complete native AArch64 function for any leaf [`StoreWorldSsaProgram`] onto `asm`.
-pub fn emit_store_world_fn_aarch64(
-    asm: &mut A64Assembler,
-    fn_label: &str,
-    prog: &StoreWorldSsaProgram,
-) -> Result<u32, String> {
-    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() {
+/// Maximum AAPCS64 integer argument registers (`x0..=x7`) supported by [`emit_store_world_fn_aarch64`].
+pub const MAX_AARCH64_AAPCS64_ARG_REGS: usize = 8;
+
+/// Returns `true` iff `stmt` never writes to SSA `slot` (matching `store_world_regalloc::sw_slot_not_written`).
+fn sw_slot_not_written(slot: usize, stmt: &StoreWorldStmt) -> bool {
+    match stmt {
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::StoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | StoreWorldStmt::BreakIf { cond_slot: _ } => true,
+        StoreWorldStmt::SetConst { dst, imm: _ }
+        | StoreWorldStmt::Copy { dst, src: _ }
+        | StoreWorldStmt::BinOp {
+            op: _,
+            dst,
+            lhs: _,
+            rhs: _,
+        }
+        | StoreWorldStmt::Load {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::LoadBE {
+            rc: _,
+            width: _,
+            dst,
+            base: _,
+            idx: _,
+        }
+        | StoreWorldStmt::Call {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        } => *dst != slot,
+        StoreWorldStmt::IfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => sw_slot_not_written(slot, then_body) && sw_slot_not_written(slot, else_body),
+        StoreWorldStmt::ForLoop {
+            count_slot: _,
+            iter_slot,
+            body,
+        } => *iter_slot != slot && sw_slot_not_written(slot, body),
+        StoreWorldStmt::Pair(a, b) => sw_slot_not_written(slot, a) && sw_slot_not_written(slot, b),
+    }
+}
+
+fn checked_slot_byte_offset(slot: usize, num_slots: usize, role: &str) -> Result<u16, String> {
+    if slot >= num_slots {
         return Err(format!(
-            "aarch64 emitter expects leaf StoreWorld kernel, got callees in `{}`",
-            prog.fn_name()
+            "E_A64_TYPED_SLOT_OOB: aarch64 emitter {role} slot {slot} >= num_slots {num_slots}"
         ));
     }
-    asm.label(fn_label);
-    let slot_bytes = align_up(prog.num_slots().saturating_mul(8), 16);
+    let off = slot.checked_mul(8).ok_or_else(|| {
+        format!("E_A64_TYPED_SLOT_OOB: aarch64 emitter {role} slot {slot} byte offset overflow")
+    })?;
+    u16::try_from(off).map_err(|_| {
+        format!("E_A64_TYPED_SLOT_OOB: aarch64 emitter {role} slot offset {off} exceeds u16")
+    })
+}
+
+fn emit_store_world_parts_aarch64(
+    asm: &mut A64Assembler,
+    fn_label: &str,
+    fn_name: &str,
+    arity: usize,
+    num_slots: usize,
+    ret_slot: usize,
+    body: &StoreWorldStmt,
+) -> Result<u32, String> {
+    if arity > MAX_AARCH64_AAPCS64_ARG_REGS {
+        return Err(format!(
+            "E_A64_TYPED_ARITY_EXCEEDED: aarch64 emitter supports at most {MAX_AARCH64_AAPCS64_ARG_REGS} AAPCS64 register arguments, got {arity} in `{fn_name}`"
+        ));
+    }
+    if arity > num_slots {
+        return Err(format!(
+            "E_A64_TYPED_SLOT_OOB: aarch64 emitter arity {arity} exceeds num_slots {num_slots} in `{fn_name}`"
+        ));
+    }
+    let ret_off = checked_slot_byte_offset(ret_slot, num_slots, "ret_slot")?;
+
+    let slot_bytes = align_up(num_slots.saturating_mul(8), 16);
     if slot_bytes > 4080 {
         return Err(format!("aarch64 slot frame too large: {slot_bytes}"));
     }
 
+    asm.label(fn_label);
     asm.emit(A64Inst::Stp {
         rt1: A64Reg::FP,
         rt2: A64Reg::LR,
@@ -2432,22 +2527,33 @@ pub fn emit_store_world_fn_aarch64(
         A64Reg::X3,
         A64Reg::X4,
         A64Reg::X5,
+        A64Reg::X6,
+        A64Reg::X7,
     ];
-    for (idx, &reg) in arg_regs.iter().take(prog.arity()).enumerate() {
+    for (idx, &reg) in arg_regs.iter().take(arity).enumerate() {
         asm.emit(A64Inst::StrU64 {
             rt: reg,
             rn: A64Reg::SP,
             byte_offset: (idx * 8) as u16,
         });
     }
+    // Zero-initialize every non-argument SSA slot so unwritten slots deterministically
+    // equal `0` (matching `eval_store_world_ssa` and preventing stack information leaks).
+    for idx in arity..num_slots {
+        asm.emit(A64Inst::StrU64 {
+            rt: A64Reg::XZR,
+            rn: A64Reg::SP,
+            byte_offset: (idx * 8) as u16,
+        });
+    }
 
     let mut lbl_counter: usize = 0;
-    emit_sw_stmt_aarch64(asm, fn_label, prog.body(), &mut lbl_counter)?;
+    emit_sw_stmt_aarch64(asm, fn_label, body, num_slots, &mut lbl_counter)?;
 
     asm.emit(A64Inst::LdrU64 {
         rt: A64Reg::X0,
         rn: A64Reg::SP,
-        byte_offset: (prog.ret_slot() * 8) as u16,
+        byte_offset: ret_off,
     });
     if slot_bytes > 0 {
         asm.emit(A64Inst::AddImm {
@@ -2468,44 +2574,74 @@ pub fn emit_store_world_fn_aarch64(
     Ok((slot_bytes + 16) as u32)
 }
 
+/// Emit a complete native AArch64 function for any leaf [`StoreWorldSsaProgram`] onto `asm`.
+pub fn emit_store_world_fn_aarch64(
+    asm: &mut A64Assembler,
+    fn_label: &str,
+    prog: &StoreWorldSsaProgram,
+) -> Result<u32, String> {
+    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() {
+        return Err(format!(
+            "aarch64 emitter expects leaf StoreWorld kernel, got callees in `{}`",
+            prog.fn_name()
+        ));
+    }
+    emit_store_world_parts_aarch64(
+        asm,
+        fn_label,
+        prog.fn_name(),
+        prog.arity(),
+        prog.num_slots(),
+        prog.ret_slot(),
+        prog.body(),
+    )
+}
+
 fn emit_sw_stmt_aarch64(
     asm: &mut A64Assembler,
     prefix: &str,
     stmt: &StoreWorldStmt,
+    num_slots: usize,
     lbl_counter: &mut usize,
 ) -> Result<(), String> {
     match stmt {
         StoreWorldStmt::Nop => {}
         StoreWorldStmt::SetConst { dst, imm } => {
+            let dst_off = checked_slot_byte_offset(*dst, num_slots, "set_const.dst")?;
             asm.mov_imm(A64Reg::X9, *imm);
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*dst * 8) as u16,
+                byte_offset: dst_off,
             });
         }
         StoreWorldStmt::Copy { dst, src } => {
+            let src_off = checked_slot_byte_offset(*src, num_slots, "copy.src")?;
+            let dst_off = checked_slot_byte_offset(*dst, num_slots, "copy.dst")?;
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*src * 8) as u16,
+                byte_offset: src_off,
             });
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*dst * 8) as u16,
+                byte_offset: dst_off,
             });
         }
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let lhs_off = checked_slot_byte_offset(*lhs, num_slots, "binop.lhs")?;
+            let rhs_off = checked_slot_byte_offset(*rhs, num_slots, "binop.rhs")?;
+            let dst_off = checked_slot_byte_offset(*dst, num_slots, "binop.dst")?;
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*lhs * 8) as u16,
+                byte_offset: lhs_off,
             });
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X11,
                 rn: A64Reg::SP,
-                byte_offset: (*rhs * 8) as u16,
+                byte_offset: rhs_off,
             });
             match op {
                 ScalarBinOp::Add => asm.emit(A64Inst::AddReg {
@@ -2576,7 +2712,7 @@ fn emit_sw_stmt_aarch64(
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*dst * 8) as u16,
+                byte_offset: dst_off,
             });
         }
         StoreWorldStmt::Load {
@@ -2586,15 +2722,18 @@ fn emit_sw_stmt_aarch64(
             base,
             idx,
         } => {
+            let base_off = checked_slot_byte_offset(*base, num_slots, "load.base")?;
+            let idx_off = checked_slot_byte_offset(*idx, num_slots, "load.idx")?;
+            let dst_off = checked_slot_byte_offset(*dst, num_slots, "load.dst")?;
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*base * 8) as u16,
+                byte_offset: base_off,
             });
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X11,
                 rn: A64Reg::SP,
-                byte_offset: (*idx * 8) as u16,
+                byte_offset: idx_off,
             });
             asm.emit(A64Inst::AddReg {
                 rd: A64Reg::X10,
@@ -2626,7 +2765,7 @@ fn emit_sw_stmt_aarch64(
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*dst * 8) as u16,
+                byte_offset: dst_off,
             });
         }
         StoreWorldStmt::Store {
@@ -2636,20 +2775,23 @@ fn emit_sw_stmt_aarch64(
             idx,
             val,
         } => {
+            let base_off = checked_slot_byte_offset(*base, num_slots, "store.base")?;
+            let idx_off = checked_slot_byte_offset(*idx, num_slots, "store.idx")?;
+            let val_off = checked_slot_byte_offset(*val, num_slots, "store.val")?;
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*base * 8) as u16,
+                byte_offset: base_off,
             });
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X11,
                 rn: A64Reg::SP,
-                byte_offset: (*idx * 8) as u16,
+                byte_offset: idx_off,
             });
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*val * 8) as u16,
+                byte_offset: val_off,
             });
             asm.emit(A64Inst::AddReg {
                 rd: A64Reg::X10,
@@ -2684,6 +2826,7 @@ fn emit_sw_stmt_aarch64(
             then_body,
             else_body,
         } => {
+            let cond_off = checked_slot_byte_offset(*cond, num_slots, "if_nz.cond")?;
             let id = *lbl_counter;
             *lbl_counter += 1;
             let else_lbl = format!("{prefix}_if_else_{id}");
@@ -2691,13 +2834,13 @@ fn emit_sw_stmt_aarch64(
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*cond * 8) as u16,
+                byte_offset: cond_off,
             });
             asm.cbz_far(A64Reg::X9, &else_lbl);
-            emit_sw_stmt_aarch64(asm, prefix, then_body, lbl_counter)?;
+            emit_sw_stmt_aarch64(asm, prefix, then_body, num_slots, lbl_counter)?;
             asm.b(&end_lbl);
             asm.label(&else_lbl);
-            emit_sw_stmt_aarch64(asm, prefix, else_body, lbl_counter)?;
+            emit_sw_stmt_aarch64(asm, prefix, else_body, num_slots, lbl_counter)?;
             asm.label(&end_lbl);
         }
         StoreWorldStmt::ForLoop {
@@ -2705,6 +2848,16 @@ fn emit_sw_stmt_aarch64(
             iter_slot,
             body,
         } => {
+            let count_off = checked_slot_byte_offset(*count_slot, num_slots, "for_loop.count")?;
+            let iter_off = checked_slot_byte_offset(*iter_slot, num_slots, "for_loop.iter")?;
+            if iter_slot == count_slot
+                || !sw_slot_not_written(*count_slot, body)
+                || !sw_slot_not_written(*iter_slot, body)
+            {
+                return Err(format!(
+                    "E_A64_TYPED_FOR_LOOP_INVARIANT: forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                ));
+            }
             let id = *lbl_counter;
             *lbl_counter += 1;
             let head_lbl = format!("{prefix}_for_head_{id}");
@@ -2717,27 +2870,27 @@ fn emit_sw_stmt_aarch64(
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X9,
                 rn: A64Reg::SP,
-                byte_offset: (*iter_slot * 8) as u16,
+                byte_offset: iter_off,
             });
             asm.label(&head_lbl);
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*iter_slot * 8) as u16,
+                byte_offset: iter_off,
             });
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X11,
                 rn: A64Reg::SP,
-                byte_offset: (*count_slot * 8) as u16,
+                byte_offset: count_off,
             });
             asm.emit(A64Inst::cmp_reg(A64Reg::X10, A64Reg::X11));
             asm.cset(A64Reg::X9, A64Cond::Lo);
             asm.cbz_far(A64Reg::X9, &done_lbl);
-            emit_sw_stmt_aarch64(asm, prefix, body, lbl_counter)?;
+            emit_sw_stmt_aarch64(asm, prefix, body, num_slots, lbl_counter)?;
             asm.emit(A64Inst::LdrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*iter_slot * 8) as u16,
+                byte_offset: iter_off,
             });
             asm.emit(A64Inst::AddImm {
                 rd: A64Reg::X10,
@@ -2747,7 +2900,7 @@ fn emit_sw_stmt_aarch64(
             asm.emit(A64Inst::StrU64 {
                 rt: A64Reg::X10,
                 rn: A64Reg::SP,
-                byte_offset: (*iter_slot * 8) as u16,
+                byte_offset: iter_off,
             });
             asm.b(&head_lbl);
             asm.label(&done_lbl);
@@ -2758,8 +2911,8 @@ fn emit_sw_stmt_aarch64(
             ));
         }
         StoreWorldStmt::Pair(a, b) => {
-            emit_sw_stmt_aarch64(asm, prefix, a, lbl_counter)?;
-            emit_sw_stmt_aarch64(asm, prefix, b, lbl_counter)?;
+            emit_sw_stmt_aarch64(asm, prefix, a, num_slots, lbl_counter)?;
+            emit_sw_stmt_aarch64(asm, prefix, b, num_slots, lbl_counter)?;
         }
         StoreWorldStmt::LoadBE {
             rc: _,
@@ -2787,7 +2940,9 @@ fn emit_sw_stmt_aarch64(
             callee_hash: _,
             args: _,
         } => {
-            return Err("aarch64 emitter: unsupported LoadBE/StoreBE/Call in leaf kernel".to_string());
+            return Err(
+                "aarch64 emitter: unsupported LoadBE/StoreBE/Call in leaf kernel".to_string(),
+            );
         }
     }
     Ok(())
@@ -2815,4 +2970,661 @@ pub fn compile_store_world_ssa_to_aarch64(ssa_src: &str) -> Result<A64StoreWorld
         text_bytes,
         stack_bound_bytes,
     })
+}
+
+#[cfg(test)]
+mod l1_c2_aarch64_typed_tests {
+    use super::*;
+    use noble_ssa::nssa_store_world_ir::eval_store_world_ssa_args;
+
+    #[derive(Clone, Copy, Default)]
+    struct TestFlags {
+        n: bool,
+        z: bool,
+        c: bool,
+        v: bool,
+    }
+
+    fn sub_flags(a: u64, b: u64) -> TestFlags {
+        let res = a.wrapping_sub(b);
+        let a_msb = (a >> 63) != 0;
+        let b_msb = (b >> 63) != 0;
+        let r_msb = (res >> 63) != 0;
+        TestFlags {
+            n: r_msb,
+            z: res == 0,
+            c: a >= b,
+            v: (a_msb != b_msb) && (r_msb != a_msb),
+        }
+    }
+
+    fn cond_holds(f: TestFlags, c: A64Cond) -> bool {
+        match c {
+            A64Cond::Eq => f.z,
+            A64Cond::Ne => !f.z,
+            A64Cond::Hs => f.c,
+            A64Cond::Lo => !f.c,
+            A64Cond::Mi => f.n,
+            A64Cond::Pl => !f.n,
+            A64Cond::Vs => f.v,
+            A64Cond::Vc => !f.v,
+            A64Cond::Hi => f.c && !f.z,
+            A64Cond::Ls => !f.c || f.z,
+            A64Cond::Ge => f.n == f.v,
+            A64Cond::Lt => f.n != f.v,
+            A64Cond::Gt => !f.z && (f.n == f.v),
+            A64Cond::Le => f.z || (f.n != f.v),
+            A64Cond::Al => true,
+        }
+    }
+
+    /// Minimal self-contained AArch64 architectural interpreter over decoded [`A64Inst`]s
+    /// with poisoned initial stack memory to validate `aarch64_typed` prologue zero-init,
+    /// full 8-arg `x0..=x7` preservation, and FP/LR/SP balance.
+    fn eval_decoded_a64_with_poisoned_stack(
+        bytes: &[u8],
+        args: &[u64],
+        poison_byte: u8,
+        fuel: usize,
+    ) -> u64 {
+        const INIT_SP: u64 = 0x0008_0000;
+        const INIT_FP: u64 = 0xCAFE_BABE_1111_2222;
+        const RET_ADDR: u64 = 0xDEAD_BEEF_0000_0000;
+
+        let insts = decode_stream(bytes).expect("decode_stream must succeed");
+        let mut regs = [0u64; 31];
+        for (i, &v) in args.iter().take(8).enumerate() {
+            regs[i] = v;
+        }
+        regs[29] = INIT_FP;
+        regs[30] = RET_ADDR;
+        let mut sp = INIT_SP;
+        let mut pc = 0u64;
+        let mut flags = TestFlags::default();
+        let mut mem: BTreeMap<u64, u8> = BTreeMap::new();
+        // Poison 4 KiB below SP so any uninitialized stack slot read returns poison!
+        for off in 1..=4096u64 {
+            mem.insert(INIT_SP - off, poison_byte);
+        }
+
+        let read_z = |regs: &[u64; 31], r: A64Reg| -> u64 {
+            let e = r.enc() as usize;
+            if e < 31 {
+                regs[e]
+            } else {
+                0
+            }
+        };
+        let read_sp = |regs: &[u64; 31], sp: u64, r: A64Reg| -> u64 {
+            let e = r.enc() as usize;
+            if e < 31 {
+                regs[e]
+            } else {
+                sp
+            }
+        };
+        let write_z = |regs: &mut [u64; 31], r: A64Reg, v: u64| {
+            let e = r.enc() as usize;
+            if e < 31 {
+                regs[e] = v;
+            }
+        };
+        let write_sp = |regs: &mut [u64; 31], sp: &mut u64, r: A64Reg, v: u64| {
+            let e = r.enc() as usize;
+            if e < 31 {
+                regs[e] = v;
+            } else {
+                *sp = v;
+            }
+        };
+        let read_mem = |mem: &BTreeMap<u64, u8>, addr: u64, n: usize| -> u64 {
+            let mut acc = 0u64;
+            for i in 0..n {
+                let b = *mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0);
+                acc |= u64::from(b) << (i * 8);
+            }
+            acc
+        };
+        let write_mem = |mem: &mut BTreeMap<u64, u8>, addr: u64, val: u64, n: usize| {
+            for i in 0..n {
+                mem.insert(addr.wrapping_add(i as u64), ((val >> (i * 8)) & 0xff) as u8);
+            }
+        };
+
+        for _ in 0..fuel {
+            assert_eq!(pc & 3, 0, "unaligned pc");
+            let idx = (pc / 4) as usize;
+            let inst = insts[idx];
+            let mut next_pc = pc + 4;
+            match inst {
+                A64Inst::Stp {
+                    rt1,
+                    rt2,
+                    rn,
+                    byte_offset,
+                    mode,
+                } => {
+                    let base = read_sp(&regs, sp, rn);
+                    let eff = match mode {
+                        A64PairMode::SignedOffset | A64PairMode::PreIndex => {
+                            base.wrapping_add_signed(i64::from(byte_offset))
+                        }
+                        A64PairMode::PostIndex => base,
+                    };
+                    write_mem(&mut mem, eff, read_z(&regs, rt1), 8);
+                    write_mem(&mut mem, eff.wrapping_add(8), read_z(&regs, rt2), 8);
+                    match mode {
+                        A64PairMode::SignedOffset => {}
+                        A64PairMode::PreIndex => write_sp(&mut regs, &mut sp, rn, eff),
+                        A64PairMode::PostIndex => write_sp(
+                            &mut regs,
+                            &mut sp,
+                            rn,
+                            base.wrapping_add_signed(i64::from(byte_offset)),
+                        ),
+                    }
+                }
+                A64Inst::Ldp {
+                    rt1,
+                    rt2,
+                    rn,
+                    byte_offset,
+                    mode,
+                } => {
+                    let base = read_sp(&regs, sp, rn);
+                    let eff = match mode {
+                        A64PairMode::SignedOffset | A64PairMode::PreIndex => {
+                            base.wrapping_add_signed(i64::from(byte_offset))
+                        }
+                        A64PairMode::PostIndex => base,
+                    };
+                    let v1 = read_mem(&mem, eff, 8);
+                    let v2 = read_mem(&mem, eff.wrapping_add(8), 8);
+                    write_z(&mut regs, rt1, v1);
+                    write_z(&mut regs, rt2, v2);
+                    match mode {
+                        A64PairMode::SignedOffset => {}
+                        A64PairMode::PreIndex => write_sp(&mut regs, &mut sp, rn, eff),
+                        A64PairMode::PostIndex => write_sp(
+                            &mut regs,
+                            &mut sp,
+                            rn,
+                            base.wrapping_add_signed(i64::from(byte_offset)),
+                        ),
+                    }
+                }
+                A64Inst::AddImm { rd, rn, imm12 } => {
+                    let v = read_sp(&regs, sp, rn).wrapping_add(u64::from(imm12));
+                    write_sp(&mut regs, &mut sp, rd, v);
+                }
+                A64Inst::SubImm { rd, rn, imm12 } => {
+                    let v = read_sp(&regs, sp, rn).wrapping_sub(u64::from(imm12));
+                    write_sp(&mut regs, &mut sp, rd, v);
+                }
+                A64Inst::AddReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn).wrapping_add(read_z(&regs, rm));
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::SubReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn).wrapping_sub(read_z(&regs, rm));
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::SubsReg { rd, rn, rm } => {
+                    let a = read_z(&regs, rn);
+                    let b = read_z(&regs, rm);
+                    write_z(&mut regs, rd, a.wrapping_sub(b));
+                    flags = sub_flags(a, b);
+                }
+                A64Inst::Mul { rd, rn, rm } => {
+                    let v = read_z(&regs, rn).wrapping_mul(read_z(&regs, rm));
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::AndReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn) & read_z(&regs, rm);
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::OrrReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn) | read_z(&regs, rm);
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::EorReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn) ^ read_z(&regs, rm);
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::LslReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn) << ((read_z(&regs, rm) & 63) as u32);
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::LsrReg { rd, rn, rm } => {
+                    let v = read_z(&regs, rn) >> ((read_z(&regs, rm) & 63) as u32);
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::Movz { rd, imm16, hw } => {
+                    write_z(&mut regs, rd, u64::from(imm16) << (u32::from(hw) * 16));
+                }
+                A64Inst::Movn { rd, imm16, hw } => {
+                    write_z(&mut regs, rd, !(u64::from(imm16) << (u32::from(hw) * 16)));
+                }
+                A64Inst::Movk { rd, imm16, hw } => {
+                    let sh = u32::from(hw) * 16;
+                    let cur = read_z(&regs, rd);
+                    write_z(
+                        &mut regs,
+                        rd,
+                        (cur & !(0xFFFFu64 << sh)) | (u64::from(imm16) << sh),
+                    );
+                }
+                A64Inst::Csinc { rd, rn, rm, cond } => {
+                    let v = if cond_holds(flags, cond) {
+                        read_z(&regs, rn)
+                    } else {
+                        read_z(&regs, rm).wrapping_add(1)
+                    };
+                    write_z(&mut regs, rd, v);
+                }
+                A64Inst::StrU64 {
+                    rt,
+                    rn,
+                    byte_offset,
+                } => {
+                    let addr = read_sp(&regs, sp, rn).wrapping_add(u64::from(byte_offset));
+                    write_mem(&mut mem, addr, read_z(&regs, rt), 8);
+                }
+                A64Inst::LdrU64 {
+                    rt,
+                    rn,
+                    byte_offset,
+                } => {
+                    let addr = read_sp(&regs, sp, rn).wrapping_add(u64::from(byte_offset));
+                    write_z(&mut regs, rt, read_mem(&mem, addr, 8));
+                }
+                A64Inst::B { byte_offset } => {
+                    next_pc = pc.wrapping_add_signed(i64::from(byte_offset));
+                }
+                A64Inst::Cbz { rt, byte_offset } => {
+                    if read_z(&regs, rt) == 0 {
+                        next_pc = pc.wrapping_add_signed(i64::from(byte_offset));
+                    }
+                }
+                A64Inst::Cbnz { rt, byte_offset } => {
+                    if read_z(&regs, rt) != 0 {
+                        next_pc = pc.wrapping_add_signed(i64::from(byte_offset));
+                    }
+                }
+                A64Inst::Ret { rn } => {
+                    assert_eq!(read_z(&regs, rn), RET_ADDR, "LR must match return address");
+                    assert_eq!(sp, INIT_SP, "SP must be restored on RET");
+                    assert_eq!(regs[29], INIT_FP, "FP must be preserved on RET");
+                    return regs[0];
+                }
+                other => panic!("unexpected instruction in leaf test eval: {other:?}"),
+            }
+            pc = next_pc;
+        }
+        panic!("test eval exhausted fuel");
+    }
+
+    #[test]
+    fn l1_c2_seven_and_eight_arg_kernels_preserve_x6_x7_with_exact_parity() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // 0. 6-arg `.nssa` parsed & compiled end-to-end vs `eval_store_world_ssa_args`.
+        let src6 = r#"
+fn mix6(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64) -> i64 {
+  %c11 = const 11
+  %p0 = i64.add %a0, %a1
+  %p1 = i64.xor %a2, %a3
+  %p2 = i64.mul %a4, %c11
+  %q0 = i64.add %p0, %p1
+  %q1 = i64.xor %p2, %a5
+  %out = i64.add %q0, %q1
+  ret %out
+}
+"#;
+        let prog6 = parse_store_world_ssa(src6, &reg).expect("parse 6-arg kernel");
+        let art6 = compile_store_world_ssa_to_aarch64(src6).expect("compile 6-arg kernel");
+        for args in [
+            [0u64, 0, 0, 0, 0, 0xCAFE_BABE_0000_0001],
+            [1, 2, 3, 4, 5, 6],
+            [u64::MAX, 0x8000_0000_0000_0000, 1, 2, 3, 0xDEAD_BEEF],
+        ] {
+            let mut mem = BTreeMap::new();
+            let expected =
+                eval_store_world_ssa_args(&prog6, &args, &mut mem).expect("eval 6-arg IR");
+            let got = eval_decoded_a64_with_poisoned_stack(&art6.text_bytes, &args, 0xA5, 4096);
+            assert_eq!(got, expected, "6-arg parity mismatch for args={args:?}");
+        }
+
+        // Helper to chain `StoreWorldStmt`s cleanly.
+        let seq = |stmts: Vec<StoreWorldStmt>| -> StoreWorldStmt {
+            stmts
+                .into_iter()
+                .reduce(|acc, s| StoreWorldStmt::Pair(Box::new(acc), Box::new(s)))
+                .unwrap_or(StoreWorldStmt::Nop)
+        };
+
+        // 1. 7-arg kernel exercising `x6` (slot 6) with non-commutative weighted mixing:
+        //    slots 0..=6 = args a0..=a6; slot 7 = const 7; slots 8..=13 = temps; ret = slot 13.
+        let body7 = seq(vec![
+            StoreWorldStmt::SetConst { dst: 7, imm: 7 },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 8,
+                lhs: 0,
+                rhs: 1,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: 9,
+                lhs: 2,
+                rhs: 3,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 10,
+                lhs: 4,
+                rhs: 5,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst: 11,
+                lhs: 6,
+                rhs: 7,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 12,
+                lhs: 8,
+                rhs: 9,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: 10,
+                lhs: 10,
+                rhs: 11,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 13,
+                lhs: 12,
+                rhs: 10,
+            },
+        ]);
+        let mut asm7 = A64Assembler::default();
+        emit_store_world_parts_aarch64(&mut asm7, "mix7", "mix7", 7, 14, 13, &body7)
+            .expect("emit 7-arg kernel");
+        let (bytes7, _) = asm7.finalize_with_code_len(0).expect("finalize 7-arg");
+        let decoded7 = decode_stream(&bytes7).expect("decode 7-arg");
+        assert!(
+            decoded7.contains(&A64Inst::StrU64 {
+                rt: A64Reg::X6,
+                rn: A64Reg::SP,
+                byte_offset: 48,
+            }),
+            "7-arg prologue MUST save x6 to [sp, #48]"
+        );
+        let cases7: [[u64; 7]; 4] = [
+            [0, 0, 0, 0, 0, 0, 0x1234_5678_9ABC_DEF0],
+            [1, 2, 3, 4, 5, 6, 7],
+            [u64::MAX, 0x8000_0000_0000_0000, 1, 2, 3, 4, 0xDEAD_BEEF],
+            [10, 20, 30, 40, 50, 60, 0],
+        ];
+        for args in cases7 {
+            let expected = (args[0].wrapping_add(args[1]))
+                .wrapping_add(args[2] ^ args[3])
+                .wrapping_add((args[4].wrapping_add(args[5])) ^ args[6].wrapping_mul(7));
+            let got = eval_decoded_a64_with_poisoned_stack(&bytes7, &args, 0xA5, 4096);
+            assert_eq!(got, expected, "7-arg x6 parity mismatch for args={args:?}");
+        }
+
+        // 2. 8-arg kernel exercising BOTH `x6` (slot 6) AND `x7` (slot 7):
+        //    slots 0..=7 = args a0..=a7; slot 8 = 13; slot 9 = 29; slots 10..=17 = temps; ret = 17.
+        let body8 = seq(vec![
+            StoreWorldStmt::SetConst { dst: 8, imm: 13 },
+            StoreWorldStmt::SetConst { dst: 9, imm: 29 },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 10,
+                lhs: 0,
+                rhs: 1,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: 11,
+                lhs: 2,
+                rhs: 3,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 12,
+                lhs: 4,
+                rhs: 5,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst: 13,
+                lhs: 6,
+                rhs: 8,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Mul,
+                dst: 14,
+                lhs: 7,
+                rhs: 9,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 15,
+                lhs: 10,
+                rhs: 11,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: 16,
+                lhs: 12,
+                rhs: 13,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 15,
+                lhs: 15,
+                rhs: 16,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Bxor,
+                dst: 17,
+                lhs: 15,
+                rhs: 14,
+            },
+        ]);
+        let mut asm8 = A64Assembler::default();
+        emit_store_world_parts_aarch64(&mut asm8, "mix8", "mix8", 8, 18, 17, &body8)
+            .expect("emit 8-arg kernel");
+        let (bytes8, _) = asm8.finalize_with_code_len(0).expect("finalize 8-arg");
+        let decoded8 = decode_stream(&bytes8).expect("decode 8-arg");
+        assert!(
+            decoded8.contains(&A64Inst::StrU64 {
+                rt: A64Reg::X6,
+                rn: A64Reg::SP,
+                byte_offset: 48,
+            }) && decoded8.contains(&A64Inst::StrU64 {
+                rt: A64Reg::X7,
+                rn: A64Reg::SP,
+                byte_offset: 56,
+            }),
+            "8-arg prologue MUST save BOTH x6 ([sp, #48]) and x7 ([sp, #56])"
+        );
+        let cases8: [[u64; 8]; 4] = [
+            [0, 0, 0, 0, 0, 0, 0, 0xFEDC_BA98_7654_3210],
+            [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [
+                u64::MAX,
+                1,
+                0x8000_0000_0000_0000,
+                0x7FFF_FFFF_FFFF_FFFF,
+                42,
+                99,
+                0xAAAA_5555,
+                0xFFFF_FFFF_FFFF_FFFE,
+            ],
+        ];
+        for args in cases8 {
+            let expected = (args[0].wrapping_add(args[1]))
+                .wrapping_add(args[2] ^ args[3])
+                .wrapping_add((args[4].wrapping_add(args[5])) ^ args[6].wrapping_mul(13))
+                ^ args[7].wrapping_mul(29);
+            let got = eval_decoded_a64_with_poisoned_stack(&bytes8, &args, 0xCC, 4096);
+            assert_eq!(
+                got, expected,
+                "8-arg x6/x7 parity mismatch for args={args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn l1_c2_nine_arg_kernel_fails_closed() {
+        let mut asm = A64Assembler::default();
+        let err = emit_store_world_parts_aarch64(
+            &mut asm,
+            "nine_arg",
+            "nine_arg",
+            9,
+            10,
+            0,
+            &StoreWorldStmt::Nop,
+        )
+        .expect_err("9-arg kernel MUST fail closed");
+        assert!(
+            err.contains("E_A64_TYPED_ARITY_EXCEEDED"),
+            "expected E_A64_TYPED_ARITY_EXCEEDED, got: {err}"
+        );
+    }
+
+    #[test]
+    fn l1_c2_unwritten_non_arg_slot_is_deterministically_zero_under_poisoned_stack() {
+        // Construct a leaf function with 1 arg (slot 0), 3 total slots (slots 1, 2 unwritten),
+        // returning slot 2 directly without ever writing slot 2 in the body.
+        let mut asm = A64Assembler::default();
+        emit_store_world_parts_aarch64(
+            &mut asm,
+            "read_unwritten_slot",
+            "read_unwritten_slot",
+            1,
+            3,
+            2,
+            &StoreWorldStmt::Nop,
+        )
+        .expect("emit function returning unwritten non-arg slot");
+        let (bytes, _) = asm.finalize_with_code_len(0).expect("finalize");
+        // Poison stack with 0xEE; prologue `str xzr, [sp, #slot_off]` MUST zero slot 2!
+        let got = eval_decoded_a64_with_poisoned_stack(&bytes, &[0x1234_5678], 0xEE, 1024);
+        assert_eq!(
+            got, 0,
+            "unwritten non-arg slot MUST deterministically return 0 even with poisoned stack"
+        );
+    }
+
+    #[test]
+    fn l1_c2_oob_ret_slot_and_for_loop_invariants_fail_closed() {
+        // 1. OOB ret_slot (`ret_slot == num_slots`) MUST fail closed.
+        {
+            let mut asm = A64Assembler::default();
+            let err = emit_store_world_parts_aarch64(
+                &mut asm,
+                "oob_ret",
+                "oob_ret",
+                1,
+                2,
+                2,
+                &StoreWorldStmt::Nop,
+            )
+            .expect_err("OOB ret_slot MUST fail closed");
+            assert!(
+                err.contains("E_A64_TYPED_SLOT_OOB"),
+                "expected E_A64_TYPED_SLOT_OOB, got: {err}"
+            );
+        }
+
+        // 2. `iter_slot == count_slot` MUST fail closed.
+        {
+            let mut asm = A64Assembler::default();
+            let body = StoreWorldStmt::ForLoop {
+                count_slot: 0,
+                iter_slot: 0,
+                body: Box::new(StoreWorldStmt::Nop),
+            };
+            let err = emit_store_world_parts_aarch64(
+                &mut asm,
+                "same_iter_count",
+                "same_iter_count",
+                1,
+                2,
+                0,
+                &body,
+            )
+            .expect_err("iter_slot == count_slot MUST fail closed");
+            assert!(
+                err.contains("E_A64_TYPED_FOR_LOOP_INVARIANT"),
+                "expected E_A64_TYPED_FOR_LOOP_INVARIANT, got: {err}"
+            );
+        }
+
+        // 3. Mutated loop bound (`count_slot` written inside loop body) MUST fail closed.
+        {
+            let mut asm = A64Assembler::default();
+            let body = StoreWorldStmt::ForLoop {
+                count_slot: 0,
+                iter_slot: 1,
+                body: Box::new(StoreWorldStmt::SetConst { dst: 0, imm: 999 }),
+            };
+            let err = emit_store_world_parts_aarch64(
+                &mut asm,
+                "mutated_count",
+                "mutated_count",
+                1,
+                3,
+                0,
+                &body,
+            )
+            .expect_err("mutated count_slot MUST fail closed");
+            assert!(
+                err.contains("E_A64_TYPED_FOR_LOOP_INVARIANT"),
+                "expected E_A64_TYPED_FOR_LOOP_INVARIANT, got: {err}"
+            );
+        }
+
+        // 4. Mutated loop iterator (`iter_slot` written inside loop body) MUST fail closed.
+        {
+            let mut asm = A64Assembler::default();
+            let body = StoreWorldStmt::ForLoop {
+                count_slot: 0,
+                iter_slot: 1,
+                body: Box::new(StoreWorldStmt::SetConst { dst: 1, imm: 0 }),
+            };
+            let err = emit_store_world_parts_aarch64(
+                &mut asm,
+                "mutated_iter",
+                "mutated_iter",
+                1,
+                3,
+                0,
+                &body,
+            )
+            .expect_err("mutated iter_slot MUST fail closed");
+            assert!(
+                err.contains("E_A64_TYPED_FOR_LOOP_INVARIANT"),
+                "expected E_A64_TYPED_FOR_LOOP_INVARIANT, got: {err}"
+            );
+        }
+    }
 }

@@ -964,41 +964,514 @@ fn read_u8_at(buf: &[u8], cur: &mut usize) -> Option<u8> {
     Some(b)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MiniExpr {
     BVar(u64),
     Sort(u32),
-    Forall { ty: u32, body: u32 },
-    Other,
+    Const(u32),
+    App {
+        fn_expr: u32,
+        arg_expr: u32,
+    },
+    Lam {
+        ty: u32,
+        body: u32,
+    },
+    Forall {
+        ty: u32,
+        body: u32,
+    },
+    LetE {
+        ty: u32,
+        val: u32,
+        body: u32,
+    },
+    NatLit(u32),
+    StrLit(u32),
+    Proj {
+        type_name: u32,
+        idx: u64,
+        struct_expr: u32,
+    },
 }
 
-fn is_prop_identity_tautology(exprs: &[MiniExpr], type_expr: u32) -> bool {
-    let Some(MiniExpr::Forall {
-        ty: outer_ty,
-        body: outer_body,
-    }) = exprs.get(type_expr as usize).copied()
-    else {
-        return false;
-    };
-    if !matches!(exprs.get(outer_ty as usize), Some(MiniExpr::Sort(0))) {
+#[derive(Clone, Copy, Debug)]
+enum TautEnvEntry {
+    /// Bound `∀` variable with unique id, whether its type is `Prop` (`Sort 0`),
+    /// and if its type is a previously bound `Prop` variable (`h : P_i`).
+    ForallVar {
+        binder_id: usize,
+        is_prop_var: bool,
+        hyp_of_prop_binder: Option<usize>,
+    },
+    /// `let` binding or beta-reduced `App(Lam, arg)` pointing to `(expr_idx, env_snapshot_len)`.
+    LetBinding {
+        expr_idx: u32,
+        env_snapshot_len: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScopedExpr {
+    expr_idx: u32,
+    env_len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResolvedHead {
+    BoundVar(usize),
+    Sort(u32),
+    Const(u32),
+    App {
+        fn_expr: ScopedExpr,
+        arg_expr: ScopedExpr,
+    },
+    Lam {
+        body: u32,
+        env_len: usize,
+    },
+    Forall {
+        ty: u32,
+        body: u32,
+        env_len: usize,
+    },
+    Atom,
+    Exhausted,
+}
+
+const MAX_TAUT_UNFOLD_FUEL: usize = 128;
+const MAX_TAUT_ENV_DEPTH: usize = 64;
+
+fn resolve_name_str(names: &[String], name_idx: u32) -> Option<&str> {
+    if name_idx == 0 {
+        return None;
+    }
+    names.get((name_idx - 1) as usize).map(String::as_str)
+}
+
+/// Resolve the head of `expr_idx` under `env`, unfolding local delta `Def`s (with bounded fuel),
+/// `LetE` bindings, `BVar` let-aliases, and beta-redexes `App(Lam, arg)` (e.g. parameterized alias defs).
+fn resolve_taut_head(
+    exprs: &[MiniExpr],
+    delta_defs: &BTreeMap<u32, u32>,
+    mut expr_idx: u32,
+    env: &mut Vec<TautEnvEntry>,
+    fuel: &mut usize,
+) -> ResolvedHead {
+    loop {
+        if *fuel == 0 {
+            return ResolvedHead::Exhausted;
+        }
+        let Some(&node) = exprs.get(expr_idx as usize) else {
+            return ResolvedHead::Exhausted;
+        };
+        match node {
+            MiniExpr::BVar(k) => {
+                let Ok(k_usize) = usize::try_from(k) else {
+                    return ResolvedHead::Exhausted;
+                };
+                if k_usize >= env.len() {
+                    return ResolvedHead::Atom;
+                }
+                let entry = env[env.len() - 1 - k_usize];
+                match entry {
+                    TautEnvEntry::ForallVar { binder_id, .. } => {
+                        return ResolvedHead::BoundVar(binder_id);
+                    }
+                    TautEnvEntry::LetBinding {
+                        expr_idx: bound_expr,
+                        env_snapshot_len,
+                    } => {
+                        *fuel -= 1;
+                        env.truncate(env_snapshot_len);
+                        expr_idx = bound_expr;
+                    }
+                }
+            }
+            MiniExpr::Sort(lvl) => return ResolvedHead::Sort(lvl),
+            MiniExpr::Const(name_idx) => {
+                if let Some(&def_val) = delta_defs.get(&name_idx) {
+                    *fuel -= 1;
+                    // Top-level delta definitions are closed terms (no free local BVars).
+                    env.clear();
+                    expr_idx = def_val;
+                } else {
+                    return ResolvedHead::Const(name_idx);
+                }
+            }
+            MiniExpr::LetE { ty: _, val, body } => {
+                if env.len() >= MAX_TAUT_ENV_DEPTH {
+                    return ResolvedHead::Exhausted;
+                }
+                *fuel -= 1;
+                let snapshot = env.len();
+                env.push(TautEnvEntry::LetBinding {
+                    expr_idx: val,
+                    env_snapshot_len: snapshot,
+                });
+                expr_idx = body;
+            }
+            MiniExpr::Lam { ty: _, body } => {
+                return ResolvedHead::Lam {
+                    body,
+                    env_len: env.len(),
+                };
+            }
+            MiniExpr::Forall { ty, body } => {
+                return ResolvedHead::Forall {
+                    ty,
+                    body,
+                    env_len: env.len(),
+                };
+            }
+            MiniExpr::App { fn_expr, arg_expr } => {
+                let cur_env_len = env.len();
+                let mut fn_env = env.clone();
+                let fn_head = resolve_taut_head(exprs, delta_defs, fn_expr, &mut fn_env, fuel);
+                if let ResolvedHead::Lam {
+                    body,
+                    env_len: lam_env_len,
+                } = fn_head
+                {
+                    if lam_env_len >= MAX_TAUT_ENV_DEPTH || *fuel == 0 {
+                        return ResolvedHead::Exhausted;
+                    }
+                    *fuel -= 1;
+                    // Keep the caller environment entries needed by `arg_expr` when `lam_env_len <= cur_env_len`.
+                    // Top-level delta def lambdas have `lam_env_len == 0`; local lambdas have `lam_env_len <= cur_env_len`.
+                    // Because `LetBinding` captures `env_snapshot_len = cur_env_len`, we must not lose
+                    // caller bindings before evaluating `arg_expr`, so only beta-reduce when `lam_env_len == cur_env_len`
+                    // or `lam_env_len == 0` with closed `arg_expr` / preserved prefix.
+                    if lam_env_len == cur_env_len {
+                        env.push(TautEnvEntry::LetBinding {
+                            expr_idx: arg_expr,
+                            env_snapshot_len: cur_env_len,
+                        });
+                        expr_idx = body;
+                        continue;
+                    } else if lam_env_len == 0 && env.len() < MAX_TAUT_ENV_DEPTH {
+                        // Top-level lambda body only references `BVar(0)` (the argument), so keeping the
+                        // current `env` prefix preserves `arg_expr`'s free variables cleanly!
+                        env.push(TautEnvEntry::LetBinding {
+                            expr_idx: arg_expr,
+                            env_snapshot_len: cur_env_len,
+                        });
+                        expr_idx = body;
+                        continue;
+                    }
+                }
+                return ResolvedHead::App {
+                    fn_expr: ScopedExpr {
+                        expr_idx: fn_expr,
+                        env_len: cur_env_len,
+                    },
+                    arg_expr: ScopedExpr {
+                        expr_idx: arg_expr,
+                        env_len: cur_env_len,
+                    },
+                };
+            }
+            MiniExpr::NatLit(_) | MiniExpr::StrLit(_) | MiniExpr::Proj { .. } => {
+                return ResolvedHead::Atom;
+            }
+        }
+    }
+}
+
+/// Resolve `BVar` through `LetBinding` and strip `LetE` wrappers WITHOUT unfolding arbitrary
+/// domain `Def`s, for syntactic equality comparison on `Eq α lhs rhs`.
+fn resolve_syntactic_node(
+    exprs: &[MiniExpr],
+    mut expr_idx: u32,
+    env: &mut Vec<TautEnvEntry>,
+    fuel: &mut usize,
+) -> Option<(MiniExpr, usize)> {
+    loop {
+        if *fuel == 0 {
+            return None;
+        }
+        let node = *exprs.get(expr_idx as usize)?;
+        match node {
+            MiniExpr::BVar(k) => {
+                let k_usize = usize::try_from(k).ok()?;
+                if k_usize >= env.len() {
+                    return Some((node, env.len()));
+                }
+                match env[env.len() - 1 - k_usize] {
+                    TautEnvEntry::ForallVar { binder_id, .. } => {
+                        // Canonicalize bound variable identity to its unique binder id so two
+                        // references under different `let` depths compare equal iff same binder!
+                        return Some((MiniExpr::BVar(binder_id as u64), usize::MAX));
+                    }
+                    TautEnvEntry::LetBinding {
+                        expr_idx: bound_expr,
+                        env_snapshot_len,
+                    } => {
+                        *fuel -= 1;
+                        env.truncate(env_snapshot_len);
+                        expr_idx = bound_expr;
+                    }
+                }
+            }
+            MiniExpr::LetE { ty: _, val, body } => {
+                if env.len() >= MAX_TAUT_ENV_DEPTH {
+                    return None;
+                }
+                *fuel -= 1;
+                let snapshot = env.len();
+                env.push(TautEnvEntry::LetBinding {
+                    expr_idx: val,
+                    env_snapshot_len: snapshot,
+                });
+                expr_idx = body;
+            }
+            other => return Some((other, env.len())),
+        }
+    }
+}
+
+/// Returns `true` iff two scoped expressions are syntactically identical (handling both
+/// hash-consed identical expr indices and structurally identical ASTs / `let` aliases).
+fn scoped_exprs_syntactically_equal(
+    exprs: &[MiniExpr],
+    base_env: &[TautEnvEntry],
+    a: ScopedExpr,
+    b: ScopedExpr,
+    fuel: &mut usize,
+) -> bool {
+    if *fuel == 0 {
         return false;
     }
-    let Some(MiniExpr::Forall {
-        ty: inner_ty,
-        body: inner_body,
-    }) = exprs.get(outer_body as usize).copied()
-    else {
+    if a.expr_idx == b.expr_idx && a.env_len == b.env_len {
+        return true;
+    }
+    *fuel -= 1;
+    let mut env_a = base_env[..a.env_len.min(base_env.len())].to_vec();
+    let mut env_b = base_env[..b.env_len.min(base_env.len())].to_vec();
+    let Some((na, la)) = resolve_syntactic_node(exprs, a.expr_idx, &mut env_a, fuel) else {
         return false;
     };
-    matches!(exprs.get(inner_ty as usize), Some(MiniExpr::BVar(0)))
-        && matches!(exprs.get(inner_body as usize), Some(MiniExpr::BVar(1)))
+    let Some((nb, lb)) = resolve_syntactic_node(exprs, b.expr_idx, &mut env_b, fuel) else {
+        return false;
+    };
+    match (na, nb) {
+        (MiniExpr::BVar(x), MiniExpr::BVar(y)) => x == y && la == lb,
+        (MiniExpr::Sort(x), MiniExpr::Sort(y)) => x == y,
+        (MiniExpr::Const(x), MiniExpr::Const(y)) => x == y,
+        (MiniExpr::NatLit(x), MiniExpr::NatLit(y)) => x == y,
+        (MiniExpr::StrLit(x), MiniExpr::StrLit(y)) => x == y,
+        (
+            MiniExpr::App {
+                fn_expr: fa,
+                arg_expr: aa,
+            },
+            MiniExpr::App {
+                fn_expr: fb,
+                arg_expr: ab,
+            },
+        ) => {
+            scoped_exprs_syntactically_equal(
+                exprs,
+                &env_a,
+                ScopedExpr {
+                    expr_idx: fa,
+                    env_len: la,
+                },
+                ScopedExpr {
+                    expr_idx: fb,
+                    env_len: lb,
+                },
+                fuel,
+            ) && scoped_exprs_syntactically_equal(
+                exprs,
+                &env_a,
+                ScopedExpr {
+                    expr_idx: aa,
+                    env_len: la,
+                },
+                ScopedExpr {
+                    expr_idx: ab,
+                    env_len: lb,
+                },
+                fuel,
+            )
+        }
+        (
+            MiniExpr::Proj {
+                type_name: ta,
+                idx: ia,
+                struct_expr: sa,
+            },
+            MiniExpr::Proj {
+                type_name: tb,
+                idx: ib,
+                struct_expr: sb,
+            },
+        ) => {
+            ta == tb
+                && ia == ib
+                && scoped_exprs_syntactically_equal(
+                    exprs,
+                    &env_a,
+                    ScopedExpr {
+                        expr_idx: sa,
+                        env_len: la,
+                    },
+                    ScopedExpr {
+                        expr_idx: sb,
+                        env_len: lb,
+                    },
+                    fuel,
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a theorem's `type_expr` is a trivial tautology, including through local
+/// delta `def` aliases and `let` bindings:
+/// 1. `∀ P : Prop, P → P` and general K-combinator / projection tautologies
+///    `∀ (P_0 .. P_k : Prop), ... → P_i → ... → P_i`,
+/// 2. Bare `True` (and `∀ ..., True`),
+/// 3. Reflexive equality `Eq α x x` (and `∀ ..., Eq α x x`, e.g. `0 = 0`, `∀ n : Nat, n = n`)
+///    when LHS and RHS are syntactically identical.
+fn classify_trivial_tautology_thm(
+    names: &[String],
+    exprs: &[MiniExpr],
+    delta_defs: &BTreeMap<u32, u32>,
+    type_expr: u32,
+) -> Option<&'static str> {
+    let mut env: Vec<TautEnvEntry> = Vec::new();
+    let mut cur = type_expr;
+    let mut fuel = MAX_TAUT_UNFOLD_FUEL;
+    let mut next_binder_id: usize = 0;
+
+    for _ in 0..MAX_TAUT_ENV_DEPTH {
+        let head = resolve_taut_head(exprs, delta_defs, cur, &mut env, &mut fuel);
+        match head {
+            ResolvedHead::Forall { ty, body, env_len } => {
+                env.truncate(env_len);
+                // Inspect the binder's domain type `ty` in the current environment.
+                let mut ty_env = env.clone();
+                let mut ty_fuel = MAX_TAUT_UNFOLD_FUEL;
+                let ty_head = resolve_taut_head(exprs, delta_defs, ty, &mut ty_env, &mut ty_fuel);
+                let (is_prop_var, hyp_of_prop_binder) = match ty_head {
+                    ResolvedHead::Sort(0) => (true, None),
+                    ResolvedHead::BoundVar(target_id) => {
+                        let is_bound_prop = env.iter().any(|entry| {
+                            matches!(
+                                *entry,
+                                TautEnvEntry::ForallVar {
+                                    binder_id,
+                                    is_prop_var: true,
+                                    ..
+                                } if binder_id == target_id
+                            )
+                        });
+                        if is_bound_prop {
+                            (false, Some(target_id))
+                        } else {
+                            (false, None)
+                        }
+                    }
+                    _ => (false, None),
+                };
+                if env.len() >= MAX_TAUT_ENV_DEPTH {
+                    return None;
+                }
+                let binder_id = next_binder_id;
+                next_binder_id += 1;
+                env.push(TautEnvEntry::ForallVar {
+                    binder_id,
+                    is_prop_var,
+                    hyp_of_prop_binder,
+                });
+                cur = body;
+            }
+            ResolvedHead::Const(name_idx) => {
+                if resolve_name_str(names, name_idx) == Some("True") {
+                    return Some("vacuous `True` tautology theorem in NLD1 delta");
+                }
+                return None;
+            }
+            ResolvedHead::BoundVar(concl_binder_id) => {
+                let has_matching_hyp = env.iter().any(|entry| {
+                    matches!(
+                        *entry,
+                        TautEnvEntry::ForallVar {
+                            hyp_of_prop_binder: Some(id),
+                            ..
+                        } if id == concl_binder_id
+                    )
+                });
+                if has_matching_hyp {
+                    return Some(
+                        "vacuous propositional projection tautology (`∀ P .., P → .. → P`) theorem in NLD1 delta",
+                    );
+                }
+                return None;
+            }
+            ResolvedHead::App { fn_expr, arg_expr } => {
+                // Collect the `App` spine `head a0 a1 a2 ...` to detect `Eq α x x`.
+                let mut args_rev: Vec<ScopedExpr> = vec![arg_expr];
+                let mut spine_fn = fn_expr;
+                let mut spine_head_const: Option<u32> = None;
+                for _ in 0..8 {
+                    let mut fn_env = env[..spine_fn.env_len.min(env.len())].to_vec();
+                    let mut fn_fuel = MAX_TAUT_UNFOLD_FUEL;
+                    match resolve_taut_head(
+                        exprs,
+                        delta_defs,
+                        spine_fn.expr_idx,
+                        &mut fn_env,
+                        &mut fn_fuel,
+                    ) {
+                        ResolvedHead::App {
+                            fn_expr: inner_fn,
+                            arg_expr: inner_arg,
+                        } => {
+                            args_rev.push(inner_arg);
+                            spine_fn = inner_fn;
+                        }
+                        ResolvedHead::Const(name_idx) => {
+                            spine_head_const = Some(name_idx);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(head_name_idx) = spine_head_const {
+                    if resolve_name_str(names, head_name_idx) == Some("Eq") && args_rev.len() == 3 {
+                        // `args_rev` is `[rhs, lhs, alpha]`.
+                        let rhs = args_rev[0];
+                        let lhs = args_rev[1];
+                        let mut eq_fuel = MAX_TAUT_UNFOLD_FUEL;
+                        if scoped_exprs_syntactically_equal(exprs, &env, lhs, rhs, &mut eq_fuel) {
+                            return Some(
+                                "vacuous reflexive equality (`Eq α x x`) tautology theorem in NLD1 delta",
+                            );
+                        }
+                    }
+                }
+                return None;
+            }
+            ResolvedHead::Sort(_)
+            | ResolvedHead::Lam { .. }
+            | ResolvedHead::Atom
+            | ResolvedHead::Exhausted => return None,
+        }
+    }
+    None
 }
 
 /// Inspects an `NLD1` binary Merkle-delta blob and returns `Some(reason)` if it:
 /// 1. Contains a banned tautology placeholder identifier (`NobleBaseId`,
 ///    `NobleFleetMantleBase`, `RisingTideGateStructuralBase`, ...), OR
 /// 2. Contains ANY theorem declaration (`DECL_TAG_THM == 2`) across all `0..delta_decl_count`
-///    entries whose type is structurally the vacuous tautology `∀ P : Prop, P → P`, OR
+///    entries whose type (directly or through local delta `def` / `let` aliases) is a vacuous
+///    tautology (`∀ P : Prop, P → P`, K-combinator / projection `∀ P Q : Prop, P → Q → P`,
+///    bare/quantified `True`, or reflexive equality `Eq α x x` with syntactically identical
+///    LHS and RHS), OR
 /// 3. Has a malformed, truncated, or unparseable NLD1 table (strictly fail-closed!).
 pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
     const E_MALFORMED: &str = "malformed or truncated NLD1 delta table";
@@ -1022,7 +1495,8 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
     };
 
     let mut cur = NLD1_HEADER_BYTES;
-    // 1. string_table — check banned tautology base identifiers directly.
+    // 1. string_table — retain strings and check banned tautology base identifiers directly.
+    let mut strings = Vec::with_capacity(string_table_len.min(4096));
     for _ in 0..string_table_len {
         let Some(slen) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
             return Some(E_MALFORMED);
@@ -1034,31 +1508,58 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
             return Some(E_MALFORMED);
         };
         cur = end;
-        if let Ok(s) = core::str::from_utf8(sbytes) {
-            if BANNED_TAUTOLOGY_BASE_NAMES.contains(&s) {
-                return Some("banned tautology placeholder base name in NLD1 string_table");
-            }
+        let Ok(s) = core::str::from_utf8(sbytes) else {
+            return Some(E_MALFORMED);
+        };
+        if BANNED_TAUTOLOGY_BASE_NAMES.contains(&s) {
+            return Some("banned tautology placeholder base name in NLD1 string_table");
         }
+        strings.push(s.to_string());
     }
-    // 2. name_table
-    for _ in 0..name_table_len {
+    // 2. name_table (1-based DAG order: entry i has 1-based index i+1)
+    let mut names: Vec<String> = Vec::with_capacity(name_table_len.min(4096));
+    for idx_zero in 0..name_table_len {
+        let cur_one_based = (idx_zero as u32).saturating_add(1);
         let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
             return Some(E_MALFORMED);
         };
         match tag {
             1 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                {
+                let Some(parent) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(str_idx) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                if parent >= cur_one_based {
                     return Some(E_MALFORMED);
                 }
+                let Some(seg) = strings.get(str_idx as usize) else {
+                    return Some(E_MALFORMED);
+                };
+                let full = if parent == 0 {
+                    seg.clone()
+                } else {
+                    format!("{}.{seg}", names[(parent - 1) as usize])
+                };
+                names.push(full);
             }
             2 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
-                {
+                let Some(parent) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(num) = read_leb_u64(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                if parent >= cur_one_based {
                     return Some(E_MALFORMED);
                 }
+                let full = if parent == 0 {
+                    num.to_string()
+                } else {
+                    format!("{}.{num}", names[(parent - 1) as usize])
+                };
+                names.push(full);
             }
             _ => return Some(E_MALFORMED),
         }
@@ -1084,7 +1585,7 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
             _ => return Some(E_MALFORMED),
         }
     }
-    // 4. expr_table — retain structure needed to detect `∀ P : Prop, P → P`.
+    // 4. expr_table — retain full CIC AST structure for anti-tautology analysis.
     let mut exprs = Vec::with_capacity(expr_table_len.min(4096));
     for _ in 0..expr_table_len {
         let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
@@ -1104,9 +1605,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 MiniExpr::Sort(lvl)
             }
             2 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                let Some(name_idx) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
-                }
+                };
                 let Some(ucnt) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
                     return Some(E_MALFORMED);
                 };
@@ -1115,25 +1616,30 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                         return Some(E_MALFORMED);
                     }
                 }
-                MiniExpr::Other
+                MiniExpr::Const(name_idx)
             }
             3 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                {
+                let Some(fn_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
-                }
-                MiniExpr::Other
+                };
+                let Some(arg_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::App { fn_expr, arg_expr }
             }
             4 => {
                 if read_leb_u32(nld1_bytes, &mut cur).is_none()
                     || read_u8_at(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
                 {
                     return Some(E_MALFORMED);
                 }
-                MiniExpr::Other
+                let Some(ty) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::Lam { ty, body }
             }
             5 => {
                 if read_leb_u32(nld1_bytes, &mut cur).is_none()
@@ -1152,42 +1658,63 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
             6 => {
                 if read_leb_u32(nld1_bytes, &mut cur).is_none()
                     || read_u8_at(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
                 {
                     return Some(E_MALFORMED);
                 }
-                MiniExpr::Other
-            }
-            7 | 8 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                let Some(ty) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
-                }
-                MiniExpr::Other
+                };
+                let Some(val) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::LetE { ty, val, body }
+            }
+            7 => {
+                let Some(si) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::NatLit(si)
+            }
+            8 => {
+                let Some(si) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::StrLit(si)
             }
             9 => {
-                if read_leb_u32(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u64(nld1_bytes, &mut cur).is_none()
-                    || read_leb_u32(nld1_bytes, &mut cur).is_none()
-                {
+                let Some(type_name) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
+                };
+                let Some(idx) = read_leb_u64(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                let Some(struct_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
+                    return Some(E_MALFORMED);
+                };
+                MiniExpr::Proj {
+                    type_name,
+                    idx,
+                    struct_expr,
                 }
-                MiniExpr::Other
             }
             _ => return Some(E_MALFORMED),
         };
         exprs.push(me);
     }
-    // 5. delta_decls — walk EVERY declaration 0..delta_decl_count across all kinds 0..=7
-    //    so multi-decl NLD1 deltas cannot hide a `∀ P : Prop, P → P` theorem behind helper defs.
+    // 5. delta_decls — walk EVERY declaration 0..delta_decl_count across all kinds 0..=7,
+    //    recording local `Def` bodies for bounded delta-unfolding and scanning EVERY `Thm`.
+    let mut delta_defs: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut thm_types: Vec<u32> = Vec::new();
     for _ in 0..delta_decl_count {
         let Some(kind) = read_u8_at(nld1_bytes, &mut cur) else {
             return Some(E_MALFORMED);
         };
-        if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+        let Some(decl_name) = read_leb_u32(nld1_bytes, &mut cur) else {
             return Some(E_MALFORMED);
-        }
+        };
         let Some(lp_cnt) = read_leb_u32(nld1_bytes, &mut cur).map(|v| v as usize) else {
             return Some(E_MALFORMED);
         };
@@ -1205,9 +1732,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
             }
             1 => {
                 // DECL_TAG_DEF: value_expr + hint tag (0=Opaque, 1=Abbrev, 2=Regular(height))
-                if read_leb_u32(nld1_bytes, &mut cur).is_none() {
+                let Some(val_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
-                }
+                };
                 let Some(hint) = read_u8_at(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
@@ -1220,15 +1747,14 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                     }
                     _ => return Some(E_MALFORMED),
                 }
+                delta_defs.insert(decl_name, val_expr);
             }
             2 => {
-                // DECL_TAG_THM: value_expr + structural tautology check
+                // DECL_TAG_THM: value_expr + structural tautology check (deferred after delta_defs collected)
                 if read_leb_u32(nld1_bytes, &mut cur).is_none() {
                     return Some(E_MALFORMED);
                 }
-                if is_prop_identity_tautology(&exprs, type_expr) {
-                    return Some("vacuous `∀ P : Prop, P → P` tautology theorem in NLD1 delta");
-                }
+                thm_types.push(type_expr);
             }
             3 => {
                 // DECL_TAG_OPAQUE: value_expr
@@ -1328,6 +1854,12 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
     }
     if cur != nld1_bytes.len() {
         return Some(E_MALFORMED);
+    }
+    for type_expr in thm_types {
+        if let Some(reason) = classify_trivial_tautology_thm(&names, &exprs, &delta_defs, type_expr)
+        {
+            return Some(reason);
+        }
     }
     None
 }
@@ -3122,6 +3654,283 @@ mod tests {
             assert_eq!(
                 promote_err.kind,
                 FleetAdmissionErrorKind::TautologyProofForbidden
+            );
+        }
+    }
+
+    fn finalize_test_nld1_wire(
+        salt: u8,
+        delta_decl_count: u32,
+        strings: &[&str],
+        name_count: u32,
+        expr_count: u32,
+        payload: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES];
+        wire[0..4].copy_from_slice(b"NLD1");
+        wire[4..6].copy_from_slice(&1u16.to_le_bytes());
+        wire[8..40].copy_from_slice(&[salt; 32]);
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes()); // base_decl_count
+        wire[44..48].copy_from_slice(&delta_decl_count.to_le_bytes());
+        wire[48..52].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        wire[52..56].copy_from_slice(&name_count.to_le_bytes());
+        wire[56..60].copy_from_slice(&0u32.to_le_bytes()); // level_table_len
+        wire[60..64].copy_from_slice(&expr_count.to_le_bytes());
+        wire.extend_from_slice(&payload);
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-lean-delta-export/v1\0");
+        h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&wire[NLD1_HEADER_BYTES..]);
+        wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        wire
+    }
+
+    #[test]
+    fn l1_h3_anti_tautology_rejects_true_refl_eq_k_comb_and_aliased_defs() {
+        let assert_rejected = |label: &str, wire: &[u8]| {
+            let reason = detect_tautology_nld1_reason(wire);
+            assert!(
+                reason.is_some(),
+                "tautology case `{label}` MUST be detected by detect_tautology_nld1_reason"
+            );
+            let err = assert_non_tautology_for_tier(
+                "rfc8439_ct_verify_exec",
+                wire,
+                ProofProvenanceTier::MachineByteCodeBound,
+            )
+            .expect_err("tautology cannot be tagged MachineByteCodeBound");
+            assert_eq!(
+                err.kind,
+                FleetAdmissionErrorKind::TautologyProofForbidden,
+                "case `{label}` must map to TautologyProofForbidden"
+            );
+            assert_eq!(
+                err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN,
+                "case `{label}` must emit E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN"
+            );
+        };
+
+        // 1. Bare `True`: `theorem fake : True := True.intro`
+        {
+            let strings = ["True", "TrueIntro", "FakeTrueThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..3u8 {
+                p.extend_from_slice(&[1, 0, i]); // NAME_TAG_STR, parent=0
+            }
+            // expr 0: Const(1="True", []), expr 1: Const(2="TrueIntro", [])
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            // decl 0: Thm(name=3, lps=[], type=0, val=1)
+            p.extend_from_slice(&[2, 3, 0, 0, 1]);
+            let wire = finalize_test_nld1_wire(0xA1, 1, &strings, 3, 2, p);
+            assert_rejected("bare True", &wire);
+        }
+
+        // 2. Quantified `∀ n : Nat, True`
+        {
+            let strings = ["Nat", "True", "n", "TrueIntro", "FakeForallTrue"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Nat"), 1: Const(2="True"), 2: Forall(n : Nat, True), 3: Const(4="TrueIntro")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[5, 3, 0, 0, 1]);
+            p.extend_from_slice(&[2, 4, 0]);
+            p.extend_from_slice(&[2, 5, 0, 2, 3]);
+            let wire = finalize_test_nld1_wire(0xA2, 1, &strings, 5, 4, p);
+            assert_rejected("∀ n : Nat, True", &wire);
+        }
+
+        // 3. Reflexive literal equality: `0 = 0` (`Eq Nat 0 0`)
+        {
+            let strings = ["Eq", "Nat", "0", "EqRefl", "FakeZeroEqZero"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: NatLit(str=2="0")
+            // 3: App(0, 1), 4: App(3, 2), 5: App(4, 2)  <-- Eq Nat 0 0
+            // 6: Const(4="EqRefl")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[7, 2]);
+            p.extend_from_slice(&[3, 0, 1]);
+            p.extend_from_slice(&[3, 3, 2]);
+            p.extend_from_slice(&[3, 4, 2]);
+            p.extend_from_slice(&[2, 4, 0]);
+            p.extend_from_slice(&[2, 5, 0, 5, 6]);
+            let wire = finalize_test_nld1_wire(0xA3, 1, &strings, 5, 7, p);
+            assert_rejected("0 = 0", &wire);
+        }
+
+        // 4. Quantified reflexive equality: `∀ n : Nat, n = n`
+        {
+            let strings = ["Eq", "Nat", "n", "EqRefl", "FakeForallEqRefl"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: BVar(0)
+            // 3: App(0, 1), 4: App(3, 2), 5: App(4, 2)  <-- Eq Nat (BVar 0) (BVar 0)
+            // 6: Forall(n : Nat, Eq Nat n n)
+            // 7: Const(4="EqRefl")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 0, 1]);
+            p.extend_from_slice(&[3, 3, 2]);
+            p.extend_from_slice(&[3, 4, 2]);
+            p.extend_from_slice(&[5, 3, 0, 1, 5]);
+            p.extend_from_slice(&[2, 4, 0]);
+            p.extend_from_slice(&[2, 5, 0, 6, 7]);
+            let wire = finalize_test_nld1_wire(0xA4, 1, &strings, 5, 8, p);
+            assert_rejected("∀ n : Nat, n = n", &wire);
+        }
+
+        // 5. K-combinator projection tautology: `∀ (P Q : Prop), P → Q → P`
+        {
+            let strings = ["P", "Q", "hp", "hq", "FakeKProof", "FakeKThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..6u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0) = Prop
+            // 1: BVar(1) (P under P, Q)
+            // 2: BVar(1) (Q under P, Q, hp)
+            // 3: BVar(3) (P under P, Q, hp, hq)
+            // 4: Forall(hq : Q, P)          = Forall(ty=2, body=3)
+            // 5: Forall(hp : P, Q -> P)     = Forall(ty=1, body=4)
+            // 6: Forall(Q : Prop, P->Q->P)  = Forall(ty=0, body=5)
+            // 7: Forall(P : Prop, ...)      = Forall(ty=0, body=6)
+            // 8: Const(5="FakeKProof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[0, 3]);
+            p.extend_from_slice(&[5, 4, 0, 2, 3]);
+            p.extend_from_slice(&[5, 3, 0, 1, 4]);
+            p.extend_from_slice(&[5, 2, 0, 0, 5]);
+            p.extend_from_slice(&[5, 1, 0, 0, 6]);
+            p.extend_from_slice(&[2, 5, 0]);
+            p.extend_from_slice(&[2, 6, 0, 7, 8]);
+            let wire = finalize_test_nld1_wire(0xA5, 1, &strings, 6, 9, p);
+            assert_rejected("∀ P Q : Prop, P → Q → P", &wire);
+        }
+
+        // 6. Local delta `def` alias: `def AliasT : Prop := ∀ P : Prop, P → P; theorem fake : AliasT := ...`
+        {
+            let strings = ["AliasT", "P", "h", "FakeProof", "FakeAliasedThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0)
+            // 1: BVar(0)
+            // 2: BVar(1)
+            // 3: Forall(h : P, P)
+            // 4: Forall(P : Prop, P -> P)
+            // 5: Const(1="AliasT")
+            // 6: Const(4="FakeProof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[5, 3, 0, 1, 2]);
+            p.extend_from_slice(&[5, 2, 0, 0, 3]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 4, 0]);
+            // Decl 0: Def(name=1="AliasT", lps=[], type=0(Prop), val=4(∀ P, P→P), hint=Abbrev(1))
+            p.extend_from_slice(&[1, 1, 0, 0, 4, 1]);
+            // Decl 1: Thm(name=5="FakeAliasedThm", lps=[], type=5(AliasT), val=6)
+            p.extend_from_slice(&[2, 5, 0, 5, 6]);
+            let wire = finalize_test_nld1_wire(0xA6, 2, &strings, 5, 7, p);
+            assert_rejected("def AliasT := ∀ P, P → P; theorem fake : AliasT", &wire);
+        }
+
+        // 7. `let`-bound tautology: `theorem fake : let T : Prop := (∀ P : Prop, P → P); T := ...`
+        {
+            let strings = ["T", "P", "h", "FakeProof", "FakeLetThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0), 1: BVar(0), 2: BVar(1)
+            // 3: Forall(h : P, P), 4: Forall(P : Prop, P -> P)
+            // 5: LetE(name=1="T", nondep=0, ty=0, val=4, body=1(BVar 0))
+            // 6: Const(4="FakeProof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[5, 3, 0, 1, 2]);
+            p.extend_from_slice(&[5, 2, 0, 0, 3]);
+            p.extend_from_slice(&[6, 1, 0, 0, 4, 1]);
+            p.extend_from_slice(&[2, 4, 0]);
+            p.extend_from_slice(&[2, 5, 0, 5, 6]);
+            let wire = finalize_test_nld1_wire(0xA7, 1, &strings, 5, 7, p);
+            assert_rejected("let T := (∀ P, P → P) in T", &wire);
+        }
+
+        // 8. Non-tautology positive control: `∀ n : Nat, gate_fn n = 0` MUST PASS!
+        {
+            let strings = ["Eq", "Nat", "gate_fn", "0", "n", "RealProof", "RealGateThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..7u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: Const(3="gate_fn")
+            // 3: NatLit(str=3="0"), 4: BVar(0), 5: App(2, 4) = gate_fn n
+            // 6: App(0, 1), 7: App(6, 5), 8: App(7, 3) = Eq Nat (gate_fn n) 0
+            // 9: Forall(n : Nat, gate_fn n = 0), 10: Const(6="RealProof")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[7, 3]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 2, 4]);
+            p.extend_from_slice(&[3, 0, 1]);
+            p.extend_from_slice(&[3, 6, 5]);
+            p.extend_from_slice(&[3, 7, 3]);
+            p.extend_from_slice(&[5, 5, 0, 1, 8]);
+            p.extend_from_slice(&[2, 6, 0]);
+            p.extend_from_slice(&[2, 7, 0, 9, 10]);
+            let wire = finalize_test_nld1_wire(0xA8, 1, &strings, 7, 11, p);
+            assert!(
+                detect_tautology_nld1_reason(&wire).is_none(),
+                "non-trivial domain theorem `∀ n, gate_fn n = 0` must NOT be flagged"
             );
         }
     }

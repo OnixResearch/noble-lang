@@ -29,11 +29,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use noble_ssa::nssa_call_ir::Blake3Hex;
 use serde::Serialize;
 
 use crate::aarch64_lower::{
-    audit_aapcs64_callee_saved, eval_a64_insts, finalize_aarch64_kernel, A64EvalError,
-    A64EvalState, Aarch64LowerError, Aarch64LoweredKernel, Aarch64StepBound,
+    audit_aapcs64_callee_saved, eval_a64_insts, finalize_aarch64_kernel,
+    verify_a64_static_cfg_and_sp, A64EvalError, A64EvalState, A64TvMode, A64TvWitness,
+    Aarch64LowerError, Aarch64LoweredKernel, Aarch64StepBound,
 };
 use crate::aarch64_typed::{decode_stream, encode, A64Cond, A64Inst, A64Reg};
 use crate::adler32_avx512::{adler32_reference_checked, ADLER32_MAX_LEN, ADLER32_MOD};
@@ -175,11 +177,13 @@ pub struct Aarch64SuperoptKernelReceipt {
     pub abi: &'static str,
     pub inst_count: usize,
     pub byte_len: usize,
-    pub blake3_hex: String,
+    pub blake3_hex: Blake3Hex,
     pub static_stack_bound_bytes: u32,
     pub step_bound: Aarch64StepBound,
     pub lap_roundtrip_verified: bool,
     pub aapcs64_callee_saved_audit_passed: bool,
+    pub tv_witness_blake3: Blake3Hex,
+    pub tv_differential_cases: usize,
     pub independent_kernel_verified: bool,
 }
 
@@ -198,6 +202,7 @@ impl Aarch64SuperoptKernelReceipt {
             lap_roundtrip_verified,
             aapcs64_callee_saved_audit_passed,
             pure_sem_subset_only: _,
+            tv_witness,
         } = lowered;
         Self {
             kernel,
@@ -211,6 +216,8 @@ impl Aarch64SuperoptKernelReceipt {
             step_bound: *step_bound,
             lap_roundtrip_verified: *lap_roundtrip_verified,
             aapcs64_callee_saved_audit_passed: *aapcs64_callee_saved_audit_passed,
+            tv_witness_blake3: tv_witness.witness_blake3.clone(),
+            tv_differential_cases: tv_witness.differential_cases_passed,
             independent_kernel_verified: false,
         }
     }
@@ -229,6 +236,8 @@ impl Aarch64SuperoptKernelReceipt {
             step_bound,
             lap_roundtrip_verified,
             aapcs64_callee_saved_audit_passed,
+            tv_witness_blake3,
+            tv_differential_cases,
             independent_kernel_verified,
         } = self;
         let mut h = blake3::Hasher::new();
@@ -261,6 +270,9 @@ impl Aarch64SuperoptKernelReceipt {
                 h.update(&static_inst_count.to_le_bytes());
             }
         }
+        h.update(tv_witness_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(&(*tv_differential_cases as u64).to_le_bytes());
         h.update(&[
             u8::from(*lap_roundtrip_verified),
             u8::from(*aapcs64_callee_saved_audit_passed),
@@ -495,11 +507,11 @@ fn branch_delta_bytes(
         .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
             label: label.to_string(),
         })?;
-    let delta = to_b
-        .checked_sub(from_b)
-        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
-            label: label.to_string(),
-        })?;
+    let delta =
+        to_b.checked_sub(from_b)
+            .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
+                label: label.to_string(),
+            })?;
     i32::try_from(delta).map_err(|_| Aarch64LowerError::BranchOffsetOverflow {
         label: label.to_string(),
     })
@@ -865,8 +877,8 @@ pub fn emit_adler32_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
 
     let insts = a.resolve()?;
     let static_inst_count = insts.len() as u64;
-    finalize_aarch64_kernel(
-        SuperoptAarch64Kernel::Adler32A64.as_str().to_string(),
+    finalize_superopt_a64_kernel(
+        SuperoptAarch64Kernel::Adler32A64,
         insts,
         ADLER32_A64_STACK_BYTES,
         Aarch64StepBound::DynamicLoop { static_inst_count },
@@ -940,11 +952,7 @@ fn emit_b3_half_g(
         rn: ra,
         imm: MASK32,
     });
-    a.emit(A64Inst::EorReg {
-        rd,
-        rn: rd,
-        rm: ra,
-    });
+    a.emit(A64Inst::EorReg { rd, rn: rd, rm: ra });
     a.emit(A64Inst::LsrImm {
         rd: t0,
         rn: rd,
@@ -955,11 +963,7 @@ fn emit_b3_half_g(
         rn: rd,
         shamt: 32 - rot1,
     });
-    a.emit(A64Inst::OrrReg {
-        rd,
-        rn: t0,
-        rm: t1,
-    });
+    a.emit(A64Inst::OrrReg { rd, rn: t0, rm: t1 });
     a.emit(A64Inst::AndImm {
         rd,
         rn: rd,
@@ -1247,10 +1251,8 @@ pub fn emit_blake3_compress_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerEr
 
     let insts = a.resolve()?;
     let max_steps = insts.len() as u64;
-    finalize_aarch64_kernel(
-        SuperoptAarch64Kernel::Blake3CompressA64
-            .as_str()
-            .to_string(),
+    finalize_superopt_a64_kernel(
+        SuperoptAarch64Kernel::Blake3CompressA64,
         insts,
         BLAKE3_COMPRESS_A64_STACK_BYTES,
         Aarch64StepBound::Bounded { max_steps },
@@ -2284,8 +2286,8 @@ pub fn emit_levenshtein_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerError>
 
     let insts = a.resolve()?;
     let static_inst_count = insts.len() as u64;
-    finalize_aarch64_kernel(
-        SuperoptAarch64Kernel::LevenshteinA64.as_str().to_string(),
+    finalize_superopt_a64_kernel(
+        SuperoptAarch64Kernel::LevenshteinA64,
         insts,
         LEVENSHTEIN_A64_STACK_BYTES,
         Aarch64StepBound::DynamicLoop { static_inst_count },
@@ -2328,7 +2330,10 @@ pub fn emit_literal_find_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerError
         byte_offset: 0,
     });
     a.emit_cbz(R::X4, "bad_len");
-    a.emit(A64Inst::cmp_imm(R::X4, LITERAL_FIND_A64_MAX_NEEDLE_LEN as u16));
+    a.emit(A64Inst::cmp_imm(
+        R::X4,
+        LITERAL_FIND_A64_MAX_NEEDLE_LEN as u16,
+    ));
     a.emit_bcond(A64Cond::Hi, "bad_len");
 
     // 4. needle_len > len => -2 (not found)
@@ -2690,12 +2695,314 @@ pub fn emit_literal_find_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerError
 
     let insts = a.resolve()?;
     let static_inst_count = insts.len() as u64;
-    finalize_aarch64_kernel(
-        SuperoptAarch64Kernel::LiteralFindA64.as_str().to_string(),
+    finalize_superopt_a64_kernel(
+        SuperoptAarch64Kernel::LiteralFindA64,
         insts,
         LITERAL_FIND_A64_STACK_BYTES,
         Aarch64StepBound::DynamicLoop { static_inst_count },
     )
+}
+
+// ============================================================================
+// Mandatory Superopt AArch64 Translation Validation (`verify_superopt_a64_tv`)
+// ============================================================================
+
+fn run_decoded_superopt_checked(
+    decoded: &[A64Inst],
+    ctx: &[u8],
+    io: &[u8],
+    arg2: u64,
+    arg3: u64,
+    frame_bytes: u32,
+    fuel: u64,
+) -> Result<(i64, Vec<u8>), Aarch64LowerError> {
+    const CTX_BASE: u64 = 0x0010_0000;
+    const IO_BASE: u64 = 0x0100_0000;
+    const SP_INIT: u64 = 0x7FFF_0000_0000_0000;
+    const RET_ADDR: u64 = 0xDEAD_BEEF_0000_0000;
+
+    let mut st = A64EvalState::aapcs64_entry(&[CTX_BASE, IO_BASE, arg2, arg3], SP_INIT, RET_ADDR);
+    for off in 1..=u64::from(frame_bytes) {
+        st.mem.insert(SP_INIT - off, 0xA5);
+    }
+    for r in 18usize..=29usize {
+        st.regs[r] = 0xA5A5_0000_0000_0000u64 | ((r as u64) << 16) | 0xCAFE;
+    }
+    st.write_bytes(CTX_BASE, ctx);
+    st.write_bytes(IO_BASE, io);
+
+    let end = eval_a64_insts(decoded, st, fuel).map_err(|e| {
+        Aarch64LowerError::TranslationValidationFailed {
+            detail: format!("superopt decoded A64 eval failed: {e}"),
+        }
+    })?;
+    if !end.halted || end.sp != SP_INIT || end.regs[30] != RET_ADDR {
+        return Err(Aarch64LowerError::TranslationValidationFailed {
+            detail: "superopt decoded A64 failed halt/SP/LR preservation".to_string(),
+        });
+    }
+    for r in 18usize..=29usize {
+        let expected = 0xA5A5_0000_0000_0000u64 | ((r as u64) << 16) | 0xCAFE;
+        if end.regs[r] != expected {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!("superopt decoded A64 clobbered callee-saved x{r}"),
+            });
+        }
+    }
+    let mut out_io = vec![0u8; io.len()];
+    for (i, slot) in out_io.iter_mut().enumerate() {
+        *slot = *end.mem.get(&(IO_BASE + i as u64)).unwrap_or(&0);
+    }
+    Ok((end.regs[0] as i64, out_io))
+}
+
+/// Mandatory behavioral Translation Validation for any flagship AArch64 superopt kernel over its
+/// **decoded** machine-word stream against its pure Rust reference specification.
+pub fn verify_superopt_a64_tv(
+    kind: SuperoptAarch64Kernel,
+    emitted_machine_bytes: &[u8],
+    expected_frame_bytes: u32,
+) -> Result<A64TvWitness, Aarch64LowerError> {
+    let decoded = decode_stream(emitted_machine_bytes).map_err(|e| {
+        Aarch64LowerError::LapRoundtripMismatch {
+            detail: format!("superopt TV decode_stream failed: {e}"),
+        }
+    })?;
+    verify_a64_static_cfg_and_sp(&decoded, expected_frame_bytes)?;
+
+    let mut cases_passed: usize = 0;
+    match kind {
+        SuperoptAarch64Kernel::Adler32A64 => {
+            let cases: [(i64, Vec<u8>); 7] = [
+                (1, vec![]),
+                (1, vec![0x42]),
+                (1, b"1234567".to_vec()),
+                (1, b"12345678".to_vec()),
+                (1, b"123456789".to_vec()),
+                (0x1234_5678, vec![0xFFu8; 64]),
+                (0, (0u8..33u8).collect()),
+            ];
+            for (init, data) in cases {
+                let len = data.len() as i64;
+                let expected = ref_adler32_a64(init, len, &data);
+                let (got, _) = run_decoded_superopt_checked(
+                    &decoded,
+                    &[],
+                    &data,
+                    init as u64,
+                    len as u64,
+                    expected_frame_bytes,
+                    50_000,
+                )?;
+                if got != expected {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "adler32_a64 TV mismatch (init={init}, len={len}): ref={expected}, a64={got}"
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+            for bad_len in [(ADLER32_MAX_LEN as i64) + 1, i64::MIN, -1] {
+                let expected = ref_adler32_a64(1, bad_len, &[]);
+                let (got, _) = run_decoded_superopt_checked(
+                    &decoded,
+                    &[],
+                    &[],
+                    1,
+                    bad_len as u64,
+                    expected_frame_bytes,
+                    50_000,
+                )?;
+                if got != expected {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "adler32_a64 bad_len={bad_len} TV mismatch: ref={expected}, a64={got}"
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+        }
+        SuperoptAarch64Kernel::Blake3CompressA64 => {
+            let mut ctx = vec![0u8; 48];
+            for (i, w) in BLAKE3_IV.iter().enumerate() {
+                ctx[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            ctx[32..40].copy_from_slice(&7u64.to_le_bytes());
+            ctx[40..44].copy_from_slice(&64u32.to_le_bytes());
+            ctx[44..48].copy_from_slice(&11u32.to_le_bytes());
+            let mut io = vec![0u8; 128];
+            for (i, b) in io.iter_mut().take(64).enumerate() {
+                *b = (i as u8).wrapping_mul(37).wrapping_add(5);
+            }
+            for op in [1i64, 2, 0, 3, -1] {
+                let (exp_rc, exp_io) = ref_blake3_compress_a64(&ctx, &io, op);
+                let (got_rc, got_io) = run_decoded_superopt_checked(
+                    &decoded,
+                    &ctx,
+                    &io,
+                    op as u64,
+                    64,
+                    expected_frame_bytes,
+                    50_000,
+                )?;
+                if got_rc != exp_rc || got_io != exp_io {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "blake3_compress_a64 TV mismatch (op={op}): ref_rc={exp_rc}, a64_rc={got_rc}"
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+        }
+        SuperoptAarch64Kernel::LevenshteinA64 => {
+            let pairs: [(&[u8], &[u8]); 6] = [
+                (b"", b""),
+                (b"", b"hello"),
+                (b"a", b"bcdaef"),
+                (b"z", b"bcdaef"),
+                (b"kitten", b"sitting"),
+                (
+                    b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX",
+                    b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefYZ123",
+                ),
+            ];
+            for (x, y) in pairs {
+                let m = x.len() as i64;
+                let n = y.len() as i64;
+                let mut io = Vec::with_capacity(x.len() + y.len());
+                io.extend_from_slice(x);
+                let y_off = io.len() as u64;
+                io.extend_from_slice(y);
+                let mut ctx = vec![0u8; 16 + 4096];
+                ctx[0..8].copy_from_slice(&0u64.to_le_bytes());
+                ctx[8..16].copy_from_slice(&y_off.to_le_bytes());
+                let expected = ref_levenshtein_a64(m, n, x, y);
+                let (got, _) = run_decoded_superopt_checked(
+                    &decoded,
+                    &ctx,
+                    &io,
+                    m as u64,
+                    n as u64,
+                    expected_frame_bytes,
+                    250_000,
+                )?;
+                if got != expected {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "levenshtein_a64 TV mismatch (m={m}, n={n}): ref={expected}, a64={got}"
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+            for (bad_m, bad_n) in [(5i64, 3i64), (0, i64::MIN), (0, -1)] {
+                let expected = ref_levenshtein_a64(bad_m, bad_n, &[], &[]);
+                let (got, _) = run_decoded_superopt_checked(
+                    &decoded,
+                    &[0u8; 32],
+                    &[],
+                    bad_m as u64,
+                    bad_n as u64,
+                    expected_frame_bytes,
+                    50_000,
+                )?;
+                if got != expected {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "levenshtein_a64 bad_args ({bad_m},{bad_n}) TV mismatch: ref={expected}, a64={got}"
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+        }
+        SuperoptAarch64Kernel::LiteralFindA64 => {
+            let cases: [(i64, &[u8], &[u8]); 8] = [
+                (1, b"a", b"abc"),
+                (1, b"z", b"abc"),
+                (1, b"needle", b"xx_needle_yy"),
+                (1, b"012345678", b"abcdefgh0123456789xyz"),
+                (1, b"too_long_needle", b"short"),
+                (1, b"", b"abc"),
+                (0, b"a", b"abc"),
+                (2, b"a", b"abc"),
+            ];
+            for (op, needle, hay) in cases {
+                let mut ctx = vec![0u8; 8 + needle.len()];
+                ctx[0..8].copy_from_slice(&(needle.len() as u64).to_le_bytes());
+                ctx[8..].copy_from_slice(needle);
+                let expected = ref_literal_find_a64(&ctx, hay, op, hay.len() as i64);
+                let (got, _) = run_decoded_superopt_checked(
+                    &decoded,
+                    &ctx,
+                    hay,
+                    op as u64,
+                    hay.len() as u64,
+                    expected_frame_bytes,
+                    50_000,
+                )?;
+                if got != expected {
+                    return Err(Aarch64LowerError::TranslationValidationFailed {
+                        detail: format!(
+                            "literal_find_a64 TV mismatch (op={op}, nlen={}, hlen={}): ref={expected}, a64={got}",
+                            needle.len(),
+                            hay.len()
+                        ),
+                    });
+                }
+                cases_passed += 1;
+            }
+            // High-bit invalid length admission check
+            let mut ctx = vec![0u8; 16];
+            ctx[0..8].copy_from_slice(&1u64.to_le_bytes());
+            ctx[8] = b'a';
+            let expected = ref_literal_find_a64(&ctx, &[], 1, i64::MIN);
+            let (got, _) = run_decoded_superopt_checked(
+                &decoded,
+                &ctx,
+                &[],
+                1,
+                i64::MIN as u64,
+                expected_frame_bytes,
+                50_000,
+            )?;
+            if got != expected {
+                return Err(Aarch64LowerError::TranslationValidationFailed {
+                    detail: format!(
+                        "literal_find_a64 high-bit len TV mismatch: ref={expected}, a64={got}"
+                    ),
+                });
+            }
+            cases_passed += 1;
+        }
+    }
+
+    A64TvWitness::build_bound(
+        kind.as_str().to_string(),
+        A64TvMode::StaticDecodedAndReference,
+        emitted_machine_bytes,
+        None,
+        expected_frame_bytes,
+        cases_passed,
+        false,
+    )
+}
+
+fn finalize_superopt_a64_kernel(
+    kind: SuperoptAarch64Kernel,
+    insts: Vec<A64Inst>,
+    stack_bytes: u32,
+    step_bound: Aarch64StepBound,
+) -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
+    let mut kernel =
+        finalize_aarch64_kernel(kind.as_str().to_string(), insts, stack_bytes, step_bound)?;
+    let tv_witness = verify_superopt_a64_tv(kind, &kernel.bytes, kernel.static_stack_bound_bytes)?;
+    tv_witness.verify_bytes(&kernel.bytes)?;
+    kernel.tv_witness = tv_witness;
+    Ok(kernel)
 }
 
 // ============================================================================
