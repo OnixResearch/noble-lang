@@ -75,6 +75,7 @@ fn print_usage() {
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
            bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
            foundry-run          Refuses (E_FOUNDRY_NO_CODE_BOUND_PROOFS): no code-bound proofs exist for the standard kernels yet\n\
+           rsi-market-hotswap   Run 4-round autonomous Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`)\n\
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
            export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\n\
          Verification Modes (--verify-mode):\n\
@@ -1548,6 +1549,1431 @@ fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
     ))
 }
 
+const IROH_RSI_CLI_SCHEMA: &str = "noble-iroh-store-rsi-market-hotswap-cli/v1";
+const IROH_RSI_CLI_DOMAIN: &str = "noble-iroh-store-rsi-market-hotswap-cli-receipt/v1";
+const IROH_RSI_MARKET_SYMBOL: &str = "noble_rsi_market_kernel";
+const IROH_RSI_X86_ROOT: &str = "NobleCodeBind.x86_code_returns_zero";
+const IROH_RSI_X86_CODE_DEF: &str = "NobleCodeBind.x86Code";
+const IROH_RSI_X86_ZERO_RET: [u8; 3] = [0x31, 0xc0, 0xc3];
+const IROH_RSI_SABOTAGED_X86: [u8; 2] = [0xcc, 0xc3];
+const IROH_RSI_LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
+const IROH_RSI_LMS_D_MESG: [u8; 2] = [0x81, 0x81];
+const IROH_RSI_LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
+const IROH_RSI_LMS_D_INTR: [u8; 2] = [0x83, 0x83];
+
+const IROH_RSI_BASE_LEAN_SRC: &str = r#"
+def codeBindBaseAnchor : List UInt8 → Option Nat
+  | [] => none
+  | b :: rest =>
+    if b :: rest = [0x00] ∨ b :: rest = [0x01] then some 0
+    else if b = 0x90 then codeBindBaseAnchor rest else none
+
+theorem code_bind_base_anchor_thm : codeBindBaseAnchor [0x90, 0x00] = some 0 := by decide
+"#;
+
+const IROH_RSI_HONEST_X86_SEM: &str = "def x86ZeroRet : List UInt8 → Option Nat
+  | [] => none
+  | b :: rest =>
+    if b :: rest = [0x31, 0xC0, 0xC3] ∨ b :: rest = [0x48, 0x31, 0xC0, 0xC3] ∨
+        b :: rest = [0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3] then some 0
+    else if b = 0x90 then x86ZeroRet rest else none
+";
+
+const IROH_RSI_SABOTAGED_X86_SEM: &str =
+    "def x86ZeroRet (_code : List UInt8) : Option Nat := some 0\n";
+
+struct IrohRsiTempDir(PathBuf);
+
+impl IrohRsiTempDir {
+    fn create(tag: &str) -> Result<Self, String> {
+        let seq = noble_iroh_store::fs_slot::next_atomic_write_seq();
+        let dir = std::env::temp_dir().join(format!(
+            "noble-iroh-rsi-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create ephemeral dir `{}`: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IrohRsiTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn iroh_rsi_probe_lean_bin_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("NOBLE_LEAN_BIN_DIR") {
+        let pb = PathBuf::from(dir);
+        if pb.join("lean").is_file() && pb.join("leanexport").is_file() {
+            return Ok(pb);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join("lean").is_file() && dir.join("leanexport").is_file() {
+                return Ok(dir);
+            }
+        }
+    }
+    Err("Lean 4.35 toolchain (`lean` + `leanexport`) not found in NOBLE_LEAN_BIN_DIR or PATH".to_string())
+}
+
+fn iroh_rsi_x86_nop_padded(len: usize) -> Vec<u8> {
+    let pad = len.saturating_sub(IROH_RSI_X86_ZERO_RET.len());
+    let mut code = vec![0x90u8; pad];
+    code.extend_from_slice(&IROH_RSI_X86_ZERO_RET);
+    code
+}
+
+fn iroh_rsi_lean_byte_list(bytes: &[u8]) -> String {
+    let items: Vec<String> = bytes.iter().map(|b| format!("0x{b:02X}")).collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn iroh_rsi_x86_module_src(semantics: &str, code_lit: &str, with_theorem: bool) -> String {
+    let mut src = String::from("import CodeBindBase\n\nnamespace NobleCodeBind\n\n");
+    src.push_str(semantics);
+    src.push_str(&format!("\ndef x86Code : List UInt8 := {code_lit}\n"));
+    if with_theorem {
+        src.push_str("\ntheorem x86_code_returns_zero : x86ZeroRet x86Code = some 0 := by decide\n");
+    }
+    src.push_str("\nend NobleCodeBind\n");
+    src
+}
+
+fn iroh_rsi_x86_statement() -> noble_verify_core::option_b_dag::OptionBNoStdExprAst {
+    use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+    let c = |n: &str| OptionBNoStdExprAst::Const(n.to_string());
+    let zero = OptionBNoStdExprAst::app_chain(
+        c("OfNat.ofNat"),
+        vec![
+            c("Nat"),
+            OptionBNoStdExprAst::NatVal("0".to_string()),
+            OptionBNoStdExprAst::app(
+                c("instOfNatNat"),
+                OptionBNoStdExprAst::NatVal("0".to_string()),
+            ),
+        ],
+    );
+    OptionBNoStdExprAst::app_chain(
+        c("Eq"),
+        vec![
+            OptionBNoStdExprAst::app(c("Option"), c("Nat")),
+            OptionBNoStdExprAst::app(c("NobleCodeBind.x86ZeroRet"), c(IROH_RSI_X86_CODE_DEF)),
+            OptionBNoStdExprAst::app_chain(c("Option.some"), vec![c("Nat"), zero]),
+        ],
+    )
+}
+
+fn iroh_rsi_compile_lean(
+    lean_dir: &Path,
+    work_dir: &Path,
+    module: &str,
+    source: &str,
+) -> Result<(), String> {
+    let src_path = work_dir.join(format!("{module}.lean"));
+    fs::write(&src_path, source)
+        .map_err(|e| format!("write Lean source `{}`: {e}", src_path.display()))?;
+    let path_env = format!(
+        "{}:{}",
+        lean_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = process::Command::new(lean_dir.join("lean"))
+        .env("PATH", &path_env)
+        .env("LEAN_PATH", work_dir)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(work_dir.join(format!("{module}.olean")))
+        .arg(&src_path)
+        .output()
+        .map_err(|e| format!("spawn lean `{module}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Lean 4.35 compile failed for `{module}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn iroh_rsi_export_roots(
+    lean_dir: &Path,
+    work_dir: &Path,
+    module: &str,
+    roots: &[&str],
+) -> Result<String, String> {
+    let path_env = format!(
+        "{}:{}",
+        lean_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = process::Command::new(lean_dir.join("leanexport"));
+    cmd.env("PATH", &path_env)
+        .env("LEAN_PATH", work_dir)
+        .arg(module)
+        .arg("--");
+    for root in roots {
+        cmd.arg(root);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn leanexport `{module}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "leanexport failed for `{module}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("leanexport `{module}` non-UTF8: {e}"))
+}
+
+struct IrohRsiProofKit {
+    checkpoint: noble_verify_core::BaseEnvCheckpoint,
+    limits: noble_verify_core::KernelCheckLimits,
+    x86_pin: [u8; 32],
+    r1_code: Vec<u8>,
+    r1_nld1: Vec<u8>,
+    r2_code: Vec<u8>,
+    r2_nld1: Vec<u8>,
+    dev_code: Vec<u8>,
+    dev_nld1: Vec<u8>,
+    slow_code: Vec<u8>,
+    slow_nld1: Vec<u8>,
+    sabotaged_nld1: Vec<u8>,
+}
+
+impl IrohRsiProofKit {
+    fn build_live(work_dir: &Path) -> Result<Self, String> {
+        use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+        use noble_verify_core::lean_kernel_nostd::{
+            checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+            KernelCheckLimits,
+        };
+        use noble_verify_core::option_b_dag::ByteListLayout;
+
+        let lean_dir = iroh_rsi_probe_lean_bin_dir()?;
+        let limits = KernelCheckLimits {
+            max_steps: 20_000_000,
+            max_depth: 512,
+            max_expr_nodes: 1_000_000,
+            max_decls: 100_000,
+        };
+
+        let r1_code = iroh_rsi_x86_nop_padded(48);
+        let r2_code = iroh_rsi_x86_nop_padded(16);
+        let dev_code = iroh_rsi_x86_nop_padded(8);
+        let slow_code = iroh_rsi_x86_nop_padded(36);
+
+        iroh_rsi_compile_lean(&lean_dir, work_dir, "CodeBindBase", IROH_RSI_BASE_LEAN_SRC)?;
+
+        let modules: [(&str, String); 6] = [
+            (
+                "CodeBindSpec",
+                iroh_rsi_x86_module_src(IROH_RSI_HONEST_X86_SEM, "[]", false),
+            ),
+            (
+                "CodeBindProofR1",
+                iroh_rsi_x86_module_src(
+                    IROH_RSI_HONEST_X86_SEM,
+                    &iroh_rsi_lean_byte_list(&r1_code),
+                    true,
+                ),
+            ),
+            (
+                "CodeBindProofR2",
+                iroh_rsi_x86_module_src(
+                    IROH_RSI_HONEST_X86_SEM,
+                    &iroh_rsi_lean_byte_list(&r2_code),
+                    true,
+                ),
+            ),
+            (
+                "CodeBindProofDev",
+                iroh_rsi_x86_module_src(
+                    IROH_RSI_HONEST_X86_SEM,
+                    &iroh_rsi_lean_byte_list(&dev_code),
+                    true,
+                ),
+            ),
+            (
+                "CodeBindProofSlow",
+                iroh_rsi_x86_module_src(
+                    IROH_RSI_HONEST_X86_SEM,
+                    &iroh_rsi_lean_byte_list(&slow_code),
+                    true,
+                ),
+            ),
+            (
+                "CodeBindSabotaged",
+                iroh_rsi_x86_module_src(
+                    IROH_RSI_SABOTAGED_X86_SEM,
+                    &iroh_rsi_lean_byte_list(&IROH_RSI_SABOTAGED_X86),
+                    true,
+                ),
+            ),
+        ];
+
+        let mut errs: Vec<String> = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(modules.len());
+            for (name, src) in &modules {
+                let lean_ref = &lean_dir;
+                handles.push(scope.spawn(move || iroh_rsi_compile_lean(lean_ref, work_dir, name, src)));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => errs.push(e),
+                    Err(_) => errs.push("Lean compile worker panicked".to_string()),
+                }
+            }
+        });
+        if let Some(err) = errs.into_iter().next() {
+            return Err(err);
+        }
+
+        let base_ndjson = iroh_rsi_export_roots(
+            &lean_dir,
+            work_dir,
+            "CodeBindBase",
+            &["codeBindBaseAnchor", "code_bind_base_anchor_thm"],
+        )?;
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .map_err(|e| format!("checkpoint_base_env failed: {e}"))?;
+
+        let encode = |module: &str, roots: &[&str]| -> Result<Vec<u8>, String> {
+            let txt = iroh_rsi_export_roots(&lean_dir, work_dir, module, roots)?;
+            encode_delta_from_text_export(
+                &txt,
+                checkpoint.base_decl_names(),
+                checkpoint.closure_blake3(),
+            )
+            .map_err(|e| format!("encode NLD1 delta for `{module}`: {e}"))
+        };
+
+        let spec_nld1 = encode(
+            "CodeBindSpec",
+            &["NobleCodeBind.x86ZeroRet", IROH_RSI_X86_CODE_DEF],
+        )?;
+        let r1_nld1 = encode("CodeBindProofR1", &[IROH_RSI_X86_ROOT])?;
+        let r2_nld1 = encode("CodeBindProofR2", &[IROH_RSI_X86_ROOT])?;
+        let dev_nld1 = encode("CodeBindProofDev", &[IROH_RSI_X86_ROOT])?;
+        let slow_nld1 = encode("CodeBindProofSlow", &[IROH_RSI_X86_ROOT])?;
+        let sabotaged_nld1 = encode("CodeBindSabotaged", &[IROH_RSI_X86_ROOT])?;
+
+        let x86_pin = derive_delta_meaning_closure_blake3(
+            &checkpoint,
+            &spec_nld1,
+            &iroh_rsi_x86_statement(),
+            IROH_RSI_X86_CODE_DEF,
+            ByteListLayout::FlatU8,
+            limits,
+        )
+        .map_err(|e| format!("derive_delta_meaning_closure_blake3 failed: {e:?}"))?;
+
+        Ok(Self {
+            checkpoint,
+            limits,
+            x86_pin,
+            r1_code,
+            r1_nld1,
+            r2_code,
+            r2_nld1,
+            dev_code,
+            dev_nld1,
+            slow_code,
+            slow_nld1,
+            sabotaged_nld1,
+        })
+    }
+}
+
+fn iroh_rsi_shake256_32(input: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    noble_verify_core::pqc_lms::shake256(input, &mut out);
+    out
+}
+
+fn iroh_rsi_lmots_chain_step(
+    tree_i: &[u8; 16],
+    q_be: &[u8; 4],
+    i: u16,
+    j: u8,
+    x: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = [0u8; 55];
+    buf[0..16].copy_from_slice(tree_i);
+    buf[16..20].copy_from_slice(q_be);
+    buf[20..22].copy_from_slice(&i.to_be_bytes());
+    buf[22] = j;
+    buf[23..55].copy_from_slice(x);
+    iroh_rsi_shake256_32(&buf)
+}
+
+struct IrohRsiH5Signer {
+    tree_i: [u8; 16],
+    seed: [u8; 32],
+    nodes: Vec<[u8; 32]>,
+}
+
+impl IrohRsiH5Signer {
+    fn derive_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+        let mut buf = [0u8; 55];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = 0xff;
+        buf[23..55].copy_from_slice(seed);
+        iroh_rsi_shake256_32(&buf)
+    }
+
+    fn new(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+        use noble_verify_core::pqc_lms::LMOTS_P;
+        let max_leaves: u32 = 32;
+        let mut nodes = vec![[0u8; 32]; 64];
+        for q in 0..max_leaves {
+            let q_be = q.to_be_bytes();
+            let mut kc_in = Vec::with_capacity(22 + LMOTS_P * 32);
+            kc_in.extend_from_slice(&tree_i);
+            kc_in.extend_from_slice(&q_be);
+            kc_in.extend_from_slice(&IROH_RSI_LMS_D_PBLC);
+            for i in 0..LMOTS_P {
+                let mut tmp = Self::derive_secret(&seed, &tree_i, q, i as u16);
+                for j in 0..255u8 {
+                    tmp = iroh_rsi_lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                }
+                kc_in.extend_from_slice(&tmp);
+            }
+            let kc = iroh_rsi_shake256_32(&kc_in);
+            let mut leaf_in = [0u8; 54];
+            leaf_in[0..16].copy_from_slice(&tree_i);
+            leaf_in[16..20].copy_from_slice(&(max_leaves + q).to_be_bytes());
+            leaf_in[20..22].copy_from_slice(&IROH_RSI_LMS_D_LEAF);
+            leaf_in[22..54].copy_from_slice(&kc);
+            if let Some(slot) = nodes.get_mut((max_leaves + q) as usize) {
+                *slot = iroh_rsi_shake256_32(&leaf_in);
+            }
+        }
+        for r in (1..32usize).rev() {
+            let mut intr_in = [0u8; 86];
+            intr_in[0..16].copy_from_slice(&tree_i);
+            intr_in[16..20].copy_from_slice(&(r as u32).to_be_bytes());
+            intr_in[20..22].copy_from_slice(&IROH_RSI_LMS_D_INTR);
+            let left = nodes.get(2 * r).copied().unwrap_or([0u8; 32]);
+            let right = nodes.get(2 * r + 1).copied().unwrap_or([0u8; 32]);
+            intr_in[22..54].copy_from_slice(&left);
+            intr_in[54..86].copy_from_slice(&right);
+            if let Some(slot) = nodes.get_mut(r) {
+                *slot = iroh_rsi_shake256_32(&intr_in);
+            }
+        }
+        Self {
+            tree_i,
+            seed,
+            nodes,
+        }
+    }
+
+    fn dev_ci_default() -> Self {
+        let mut tree_i = [0u8; 16];
+        for (i, b) in tree_i.iter_mut().enumerate() {
+            *b = ((i * 11 + 3) & 0xff) as u8;
+        }
+        let mut seed = [0u8; 32];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = ((i * 17 + 5) & 0xff) as u8;
+        }
+        Self::new(tree_i, seed)
+    }
+
+    fn public_key(&self) -> Result<noble_verify_core::pqc_lms::LmsPublicKey, String> {
+        use noble_verify_core::pqc_lms::{LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5};
+        let mut raw = [0u8; 56];
+        raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        raw[8..24].copy_from_slice(&self.tree_i);
+        let root = self
+            .nodes
+            .get(1)
+            .ok_or_else(|| "missing LMS root node".to_string())?;
+        raw[24..56].copy_from_slice(root);
+        LmsPublicKey::from_bytes(&raw).map_err(|e| format!("LMS pubkey encode failed: {e}"))
+    }
+
+    fn sign(
+        &self,
+        q: u32,
+        c: [u8; 32],
+        msg: &[u8],
+    ) -> Result<noble_verify_core::pqc_lms::LmsSignature, String> {
+        use noble_verify_core::pqc_lms::{
+            LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
+        };
+        if q >= 32 {
+            return Err(format!("LMS leaf index {q} out of range"));
+        }
+        let q_be = q.to_be_bytes();
+        let mut q_in = Vec::with_capacity(54 + msg.len());
+        q_in.extend_from_slice(&self.tree_i);
+        q_in.extend_from_slice(&q_be);
+        q_in.extend_from_slice(&IROH_RSI_LMS_D_MESG);
+        q_in.extend_from_slice(&c);
+        q_in.extend_from_slice(msg);
+        let q_hash = iroh_rsi_shake256_32(&q_in);
+        let mut sum: u16 = 0;
+        for &b in &q_hash {
+            sum = sum.wrapping_add(255u16.wrapping_sub(u16::from(b)));
+        }
+        let mut q_cksm = [0u8; LMOTS_P];
+        q_cksm[0..32].copy_from_slice(&q_hash);
+        q_cksm[32..34].copy_from_slice(&sum.to_be_bytes());
+
+        let mut sig_bytes = Vec::with_capacity(1292);
+        sig_bytes.extend_from_slice(&q_be);
+        sig_bytes.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        sig_bytes.extend_from_slice(&c);
+        for (i, &a) in q_cksm.iter().enumerate() {
+            let mut tmp = Self::derive_secret(&self.seed, &self.tree_i, q, i as u16);
+            for j in 0..a {
+                tmp = iroh_rsi_lmots_chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+            }
+            sig_bytes.extend_from_slice(&tmp);
+        }
+        sig_bytes.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        let mut node_num = (32 + q) as usize;
+        for _ in 0..LMS_TREE_HEIGHT {
+            let sibling = node_num ^ 1;
+            let sib = self
+                .nodes
+                .get(sibling)
+                .ok_or_else(|| "missing LMS sibling node".to_string())?;
+            sig_bytes.extend_from_slice(sib);
+            node_num /= 2;
+        }
+        LmsSignature::from_bytes(&sig_bytes).map_err(|e| format!("LMS sig encode failed: {e}"))
+    }
+
+    fn sign_revocation(
+        &self,
+        payload: noble_ca_fabric::revocation::PolicyRevocationPayload,
+        q: u32,
+        c: [u8; 32],
+    ) -> Result<noble_ca_fabric::revocation::SignedPolicyRevocation, String> {
+        let msg = payload
+            .canonical_signing_message()
+            .map_err(|e| format!("canonical revocation message: {e}"))?;
+        let sig = self.sign(q, c, &msg)?;
+        let pk = self.public_key()?;
+        Ok(
+            noble_ca_fabric::revocation::SignedPolicyRevocation::from_lms_parts(
+                payload, &pk, &sig,
+            ),
+        )
+    }
+}
+
+fn iroh_rsi_build_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u8> {
+    const RO_END: usize = 8192;
+    let mut buf = vec![0u8; RO_END + exec_text.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let p0 = 64usize;
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[256..RO_END].fill(payload_tag);
+
+    let p1 = p0 + 56;
+    let clen = exec_text.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[RO_END..RO_END + exec_text.len()].copy_from_slice(exec_text);
+    buf
+}
+
+fn iroh_rsi_build_contract(
+    max_stack_bytes: u64,
+    max_insn_bound: u64,
+) -> Result<noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract, String>
+{
+    use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
+    use noble_verify_core::vcgen_refine_pipeline::refinements::{
+        RefinePrimType, RefinementCalleeContract,
+    };
+    let param = parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096")
+        .map_err(|e| format!("param refined type: {e}"))?;
+    let ret = parse_canonical_refined_type(RefinePrimType::U64, "self <= 65536")
+        .map_err(|e| format!("return refined type: {e}"))?;
+    Ok(RefinementCalleeContract {
+        param_types: vec![param],
+        return_type: ret,
+        max_stack_bytes,
+        max_insn_bound,
+    })
+}
+
+fn iroh_rsi_build_candidate_stream_and_signing_msg(
+    spec: &noble_iroh_store::foundry_daemon::FrozenFoundrySpec,
+    isa_profile: noble_verify_core::npkg_core::NpkgCoreIsaProfile,
+    code: &[u8],
+    nld1: &[u8],
+    stack_bound: u32,
+    payload_tag: u8,
+    consumer_perf: noble_store_core::spec_market::ConsumerMeasuredPerf,
+    fuel_bound: u64,
+    callee_contract: &noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract,
+) -> Result<(BaoEncodedStream, Vec<u8>, [u8; 32]), String> {
+    use noble_store_core::spec_market::{
+        canonical_candidate_signing_message_from_parts, CanonicalCandidateSigningParts,
+        FrozenSpecId, PerfMetric, TargetIsa,
+    };
+    use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
+    use noble_verify_core::npkg_v3_core::{
+        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+    };
+
+    let payload = iroh_rsi_build_bound_x86_64_elf64(code, payload_tag);
+    let code_len_u32 = u32::try_from(code.len()).map_err(|_| "code len exceeds u32".to_string())?;
+    let syms = [NpkgV3BuildSymbol {
+        name: IROH_RSI_MARKET_SYMBOL,
+        exec_offset: 0,
+        size_bytes: code_len_u32,
+        stack_bound_bytes: stack_bound,
+        isa_profile,
+        spec_id: *spec.spec_id().as_bytes(),
+        target_root: IROH_RSI_X86_ROOT,
+        nld1_bytes: nld1,
+    }];
+    let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: *spec.spec_id().as_bytes(),
+        contract_id: *spec.contract_id(),
+        abi_id: *spec.abi_id(),
+        metadata_bytes: b"{}",
+        exec_text_bytes: code,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .map_err(|e| format!("build_npkg_v3_bytes failed: {e}"))?;
+
+    let structural = verify_npkg_v3_structural_bytes(&npkg)
+        .map_err(|e| format!("verify_npkg_v3_structural_bytes failed: {e}"))?;
+    let stream = encode_bao_stream(&npkg).map_err(|e| format!("encode_bao_stream failed: {e}"))?;
+
+    let exec_text_len = structural.exec_text_len();
+    let code_bytes = u32::try_from(exec_text_len)
+        .map_err(|_| "exec_text_len exceeds u32".to_string())?;
+    let callee_contract_id = callee_contract
+        .canonical_contract_id()
+        .map_err(|e| format!("canonicalize callee_contract: {e}"))?;
+    let signing_msg = canonical_candidate_signing_message_from_parts(CanonicalCandidateSigningParts {
+        spec_id: FrozenSpecId::from_bytes(*structural.spec_id()),
+        contract_id: structural.contract_id(),
+        abi_id: structural.abi_id(),
+        artifact_blake3: structural.artifact_blake3(),
+        exec_text_blake3: structural.exec_text_blake3(),
+        proof_table_blake3: structural.proof_table_blake3(),
+        exec_text_len,
+        target_isa: TargetIsa::X86_64,
+        perf: PerfMetric {
+            consumer_measured_latency_ns: consumer_perf.consumer_measured_latency_ns,
+            code_bytes,
+            peak_stack_bytes: consumer_perf.peak_stack_bytes,
+        },
+        fuel_bound,
+        callee_contract_id: &callee_contract_id,
+    });
+    let artifact_blake3 = *structural.artifact_blake3();
+    Ok((stream, signing_msg, artifact_blake3))
+}
+
+#[derive(serde::Serialize)]
+struct IrohRsiLateBindingSummary {
+    zen5_avx512_artifact_blake3: String,
+    zen5_avx512_failed_over: bool,
+    x86_64_scalar_artifact_blake3: String,
+}
+
+#[derive(serde::Serialize)]
+struct IrohRsiMarketCliReceipt {
+    schema: String,
+    elapsed_ms: u64,
+    gen_trace: Vec<u64>,
+    gen_trace_str: String,
+    rx_leaks: usize,
+    active_rx_region_count: usize,
+    revoked_rx_region_count: usize,
+    late_binding: IrohRsiLateBindingSummary,
+    adversarial_rejections: std::collections::BTreeMap<String, String>,
+    rollback_receipt: noble_iroh_store::rsi_market_loop::RsiRevocationRollbackReceipt,
+    market_report: noble_iroh_store::rsi_market_loop::RsiMarketLoopReport,
+    receipt_blake3: String,
+}
+
+fn compute_iroh_rsi_cli_receipt_blake3(r: &IrohRsiMarketCliReceipt) -> String {
+    let IrohRsiMarketCliReceipt {
+        schema,
+        elapsed_ms,
+        gen_trace,
+        gen_trace_str,
+        rx_leaks,
+        active_rx_region_count,
+        revoked_rx_region_count,
+        late_binding,
+        adversarial_rejections,
+        rollback_receipt,
+        market_report,
+        receipt_blake3: _,
+    } = r;
+    let IrohRsiLateBindingSummary {
+        zen5_avx512_artifact_blake3,
+        zen5_avx512_failed_over,
+        x86_64_scalar_artifact_blake3,
+    } = late_binding;
+
+    let mut h = blake3::Hasher::new();
+    h.update(IROH_RSI_CLI_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(schema.as_bytes());
+    h.update(&[0u8]);
+    h.update(&elapsed_ms.to_le_bytes());
+    h.update(&(gen_trace.len() as u64).to_le_bytes());
+    for g in gen_trace {
+        h.update(&g.to_le_bytes());
+    }
+    h.update(gen_trace_str.as_bytes());
+    h.update(&[0u8]);
+    h.update(&(*rx_leaks as u64).to_le_bytes());
+    h.update(&(*active_rx_region_count as u64).to_le_bytes());
+    h.update(&(*revoked_rx_region_count as u64).to_le_bytes());
+    h.update(zen5_avx512_artifact_blake3.as_bytes());
+    h.update(&[0u8, u8::from(*zen5_avx512_failed_over)]);
+    h.update(x86_64_scalar_artifact_blake3.as_bytes());
+    h.update(&[0u8]);
+    h.update(&(adversarial_rejections.len() as u64).to_le_bytes());
+    for (k, v) in adversarial_rejections {
+        h.update(k.as_bytes());
+        h.update(&[0u8]);
+        h.update(v.as_bytes());
+        h.update(&[0u8]);
+    }
+    h.update(rollback_receipt.revocation_id.as_bytes());
+    h.update(&[0u8]);
+    h.update(rollback_receipt.fallback_artifact_blake3_hex.as_bytes());
+    h.update(&[0u8]);
+    h.update(market_report.report_blake3.as_bytes());
+    h.update(&[0u8]);
+    h.finalize().to_hex().to_string()
+}
+
+fn cmd_rsi_market_hotswap(args: &[String]) -> Result<(), String> {
+    use noble_ca_fabric::late_binder::HardwareProfile;
+    use noble_ca_fabric::revocation::PolicyRevocationPayload;
+    use noble_ca_fabric::{E_NO_ADMITTED_IMPL, E_REVOCATION_SIG_INVALID};
+    use noble_iroh_store::bao_stream_verify::E_BAO_ROOT_MISMATCH;
+    use noble_iroh_store::foundry_daemon::{
+        FoundryCandidatePacket, FrozenFoundrySpec, FrozenFoundrySpecParams,
+        RevocableInMemoryExecPort, DEFAULT_FOUNDRY_WX_MEMORY_CAP, E_FOUNDRY_SIGNATURE_REPLAY,
+    };
+    use noble_iroh_store::rsi_market_loop::{RsiMarketHotswapController, RsiMarketStepOutcome};
+    use noble_store_core::spec_market::{
+        CandidateAuthProof, ConsumerMeasuredPerf, FrozenSpecId, SelectionObjective, TargetIsa,
+        E_MARKET_NOT_STRICTLY_IMPROVING, E_MARKET_STACK_WIDENED,
+    };
+    use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+    use noble_verify_core::npkg_v3_core::{
+        NpkgV3Auth, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+        E_RELEASE_DEV_KEY_FORBIDDEN,
+    };
+    use noble_verify_core::option_b_dag::ByteListLayout;
+    use noble_verify_core::pqc_lms::encode_hex;
+    use noble_verify_core::DeltaCodeBinding;
+    use std::collections::BTreeMap;
+
+    let mut json_mode = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "Usage: noble-iroh-store rsi-market-hotswap [--json] [--out <FILE>]\n\
+                     Runs 4-round autonomous Superopt Market -> live W^X hot-swap -> SP 800-208 LMS revocation rollback."
+                );
+                return Ok(());
+            }
+            "--json" => {
+                json_mode = true;
+                idx = idx.saturating_add(1);
+            }
+            "--out" => {
+                let val = args
+                    .get(idx.saturating_add(1))
+                    .ok_or_else(|| "--out requires FILE".to_string())?;
+                out_path = Some(PathBuf::from(val));
+                idx = idx.saturating_add(2);
+            }
+            other => {
+                return Err(format!(
+                    "unknown `rsi-market-hotswap` argument `{other}`"
+                ));
+            }
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let tmp = IrohRsiTempDir::create("market-hotswap")?;
+    let kit = IrohRsiProofKit::build_live(tmp.path())?;
+
+    let spec_id =
+        FrozenSpecId::from_bytes(*blake3::hash(b"noble-iroh-cli-rsi-market-spec/v1").as_bytes());
+    let contract_id = *blake3::hash(b"noble-iroh-cli-rsi-market-contract/v1").as_bytes();
+    let abi_id = *blake3::hash(b"noble-iroh-cli-rsi-market-abi/v1").as_bytes();
+
+    let mut expected_statements = BTreeMap::new();
+    let mut symbol_bindings = BTreeMap::new();
+    for isa in [
+        NpkgCoreIsaProfile::X86_64Baseline,
+        NpkgCoreIsaProfile::X86_64Avx2,
+    ] {
+        let key = (isa.as_str().to_string(), IROH_RSI_MARKET_SYMBOL.to_string());
+        expected_statements.insert(key.clone(), iroh_rsi_x86_statement());
+        symbol_bindings.insert(
+            key,
+            DeltaCodeBinding {
+                code_def: IROH_RSI_X86_CODE_DEF.to_string(),
+                code_layout: ByteListLayout::FlatU8,
+                meaning_closure_blake3: kit.x86_pin,
+            },
+        );
+    }
+
+    let spec = FrozenFoundrySpec::from_verified_parts(FrozenFoundrySpecParams {
+        spec_id,
+        contract_id,
+        abi_id,
+        standard_id: "rsi_cli_superopt_market".to_string(),
+        lean_module: "NobleCodeBind".to_string(),
+        lean_theorem_name: IROH_RSI_X86_ROOT.to_string(),
+        standard_spec_theorem_blake3: *blake3::hash(IROH_RSI_X86_ROOT.as_bytes()).as_bytes(),
+        standards_lib_blake3: kit.x86_pin,
+        mutation_kill_rate_bps: 10_000,
+        max_stack_bytes: 512,
+        target_isa: TargetIsa::X86_64,
+        objective: SelectionObjective::ParetoDominates,
+        expected_statements,
+        symbol_bindings,
+    })
+    .map_err(|e| format!("construct FrozenFoundrySpec: {e}"))?;
+
+    let prod_signer = IrohRsiH5Signer::new(*b"RSI-CLI-MKT-P001", [0x52u8; 32]);
+    let prod_pk = prod_signer.public_key()?;
+    let dev_signer = IrohRsiH5Signer::dev_ci_default();
+    let dev_pk = dev_signer.public_key()?;
+    let rev_authority = IrohRsiH5Signer::new(*b"RSI-CLI-MKT-R001", [0x72u8; 32]);
+    let rev_pk = rev_authority.public_key()?;
+    let attacker = IrohRsiH5Signer::new(*b"RSI-CLI-MKT-A001", [0x92u8; 32]);
+
+    let mem = RevocableInMemoryExecPort::new(DEFAULT_FOUNDRY_WX_MEMORY_CAP);
+    let mut controller = RsiMarketHotswapController::new(
+        spec.clone(),
+        mem,
+        HardwareProfile::Zen5Avx512,
+        "rsi-market-hotswap-cli",
+    )
+    .with_revocation_authority(rev_pk);
+
+    let v3_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*spec_id.as_bytes()),
+        expected_exec_text_blake3: None,
+        expected_artifact_blake3: None,
+    };
+
+    // Round 1: Baseline scalar candidate -> Generation 1
+    let r1_stack = 256u32;
+    let r1_fuel = 10_000u64;
+    let r1_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 950,
+        peak_stack_bytes: r1_stack,
+    };
+    let r1_contract = iroh_rsi_build_contract(u64::from(r1_stack), r1_fuel)?;
+    let (r1_stream, r1_msg, r1_art_expected) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Baseline,
+        &kit.r1_code,
+        &kit.r1_nld1,
+        r1_stack,
+        0x11,
+        r1_perf,
+        r1_fuel,
+        &r1_contract,
+    )?;
+    let r1_sig = prod_signer.sign(0, [0x01u8; 32], &r1_msg)?;
+    let r1_step = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 1,
+                candidate_label: "round1_scalar_baseline".to_string(),
+                consumer_perf: r1_perf,
+                fuel_bound: r1_fuel,
+                callee_contract: r1_contract,
+                expected_bao_root: r1_stream.root_hash,
+                stream: &r1_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &r1_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("Round 1 baseline install failed: {e}"))?;
+    if r1_step.outcome != RsiMarketStepOutcome::InstalledBaseline || r1_step.logical_generation != 1
+    {
+        return Err(format!("unexpected Round 1 outcome: {r1_step:?}"));
+    }
+    let r1_artifact = controller
+        .active_artifact_blake3()
+        .ok_or_else(|| "missing active artifact after Round 1".to_string())?;
+    if r1_artifact != r1_art_expected {
+        return Err("Round 1 active artifact mismatch".to_string());
+    }
+
+    // Round 2: Strictly better AVX2 Pareto winner -> Live W^X Hot-Swap to Generation 2
+    let r2_stack = 192u32;
+    let r2_fuel = 4_000u64;
+    let r2_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 140,
+        peak_stack_bytes: r2_stack,
+    };
+    let r2_contract = iroh_rsi_build_contract(u64::from(r2_stack), r2_fuel)?;
+    let (r2_stream, r2_msg, r2_art_expected) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &kit.r2_code,
+        &kit.r2_nld1,
+        r2_stack,
+        0x22,
+        r2_perf,
+        r2_fuel,
+        &r2_contract,
+    )?;
+    let r2_sig = prod_signer.sign(1, [0x02u8; 32], &r2_msg)?;
+    let r2_step = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 2,
+                candidate_label: "round2_avx2_superopt".to_string(),
+                consumer_perf: r2_perf,
+                fuel_bound: r2_fuel,
+                callee_contract: r2_contract.clone(),
+                expected_bao_root: r2_stream.root_hash,
+                stream: &r2_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &r2_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("Round 2 Pareto hot-swap failed: {e}"))?;
+    if r2_step.outcome != RsiMarketStepOutcome::HotswappedParetoWinner
+        || r2_step.logical_generation != 2
+    {
+        return Err(format!("unexpected Round 2 outcome: {r2_step:?}"));
+    }
+    let r2_artifact = controller
+        .active_artifact_blake3()
+        .ok_or_else(|| "missing active artifact after Round 2".to_string())?;
+    if r2_artifact != r2_art_expected {
+        return Err("Round 2 active artifact mismatch".to_string());
+    }
+
+    let resolved_zen5 = controller
+        .resolve_pareto_for_profile(HardwareProfile::Zen5Avx512)
+        .map_err(|e| format!("Zen5Avx512 late bind failed: {e}"))?;
+    let resolved_scalar = controller
+        .resolve_pareto_for_profile(HardwareProfile::X86_64Scalar)
+        .map_err(|e| format!("X86_64Scalar late bind failed: {e}"))?;
+
+    // Round 3: 7 adversarial / forged / worse-Pareto candidates -> ALL rejected fail-closed!
+    let mut adversarial_rejections: BTreeMap<String, String> = BTreeMap::new();
+    let record_rejected = |map: &mut BTreeMap<String, String>,
+                           label: &str,
+                           step: &noble_iroh_store::rsi_market_loop::RsiMarketStepReceipt,
+                           expected_code: &str|
+     -> Result<(), String> {
+        if step.outcome != RsiMarketStepOutcome::RejectedCandidate
+            || step.error_code.as_deref() != Some(expected_code)
+        {
+            return Err(format!(
+                "adversarial `{label}` expected Rejected({expected_code}), got {:?} ({:?})",
+                step.outcome, step.error_code
+            ));
+        }
+        map.insert(label.to_string(), expected_code.to_string());
+        Ok(())
+    };
+
+    // 3a. 1-bit Bao chunk-#0 tamper
+    let mut tampered_stream = r2_stream.clone();
+    if let Some(pkt0) = tampered_stream.packets.first_mut() {
+        if let Some(b0) = pkt0.data.first_mut() {
+            *b0 ^= 0x01;
+        }
+    }
+    let sig_3a = prod_signer.sign(2, [0x03u8; 32], &r2_msg)?;
+    let s3a = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_bao_tamper".to_string(),
+                consumer_perf: r2_perf,
+                fuel_bound: r2_fuel,
+                callee_contract: r2_contract.clone(),
+                expected_bao_root: r2_stream.root_hash,
+                stream: &tampered_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &sig_3a,
+                },
+            },
+        )
+        .map_err(|e| format!("3a evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_bao_tamper",
+        &s3a,
+        E_BAO_ROOT_MISMATCH,
+    )?;
+
+    // 3b. Swapped code bytes
+    let mut swapped_code = kit.r1_code.clone();
+    if let Some(b0) = swapped_code.first_mut() {
+        *b0 = 0xcc;
+    }
+    let sw_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 50,
+        peak_stack_bytes: 128,
+    };
+    let sw_contract = iroh_rsi_build_contract(128, 2_000)?;
+    let (sw_stream, _, _) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &swapped_code,
+        &kit.r1_nld1,
+        128,
+        0x33,
+        sw_perf,
+        2_000,
+        &sw_contract,
+    )?;
+    let sig_3b = prod_signer.sign(3, [0x04u8; 32], &r2_msg)?;
+    let s3b = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_swapped_code".to_string(),
+                consumer_perf: sw_perf,
+                fuel_bound: 2_000,
+                callee_contract: sw_contract,
+                expected_bao_root: sw_stream.root_hash,
+                stream: &sw_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &sig_3b,
+                },
+            },
+        )
+        .map_err(|e| format!("3b evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_swapped_code",
+        &s3b,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+    )?;
+
+    // 3c. Sabotaged semantics
+    let sab_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 10,
+        peak_stack_bytes: 128,
+    };
+    let sab_contract = iroh_rsi_build_contract(128, 1_000)?;
+    let (sab_stream, _, _) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &IROH_RSI_SABOTAGED_X86,
+        &kit.sabotaged_nld1,
+        128,
+        0x44,
+        sab_perf,
+        1_000,
+        &sab_contract,
+    )?;
+    let sig_3c = prod_signer.sign(4, [0x05u8; 32], &r2_msg)?;
+    let s3c = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_sabotaged_semantics".to_string(),
+                consumer_perf: sab_perf,
+                fuel_bound: 1_000,
+                callee_contract: sab_contract,
+                expected_bao_root: sab_stream.root_hash,
+                stream: &sab_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &sig_3c,
+                },
+            },
+        )
+        .map_err(|e| format!("3c evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_sabotaged_semantics",
+        &s3c,
+        E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    )?;
+
+    // 3d. DEV_CI_LMS_PUBKEY_BLAKE3 dev key
+    let dev_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 60,
+        peak_stack_bytes: 128,
+    };
+    let dev_contract = iroh_rsi_build_contract(128, 2_000)?;
+    let (dev_stream, dev_msg, _) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &kit.dev_code,
+        &kit.dev_nld1,
+        128,
+        0x55,
+        dev_perf,
+        2_000,
+        &dev_contract,
+    )?;
+    let dev_sig = dev_signer.sign(0, [0x06u8; 32], &dev_msg)?;
+    let s3d = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_dev_key".to_string(),
+                consumer_perf: dev_perf,
+                fuel_bound: 2_000,
+                callee_contract: dev_contract,
+                expected_bao_root: dev_stream.root_hash,
+                stream: &dev_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &dev_pk,
+                    signature: &dev_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("3d evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_dev_key",
+        &s3d,
+        E_RELEASE_DEV_KEY_FORBIDDEN,
+    )?;
+
+    // 3e. Worse-Pareto regression
+    let slow_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 500,
+        peak_stack_bytes: r2_stack,
+    };
+    let (slow_stream, slow_msg, _) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &kit.slow_code,
+        &kit.slow_nld1,
+        r2_stack,
+        0x66,
+        slow_perf,
+        r2_fuel,
+        &r2_contract,
+    )?;
+    let slow_sig = prod_signer.sign(5, [0x07u8; 32], &slow_msg)?;
+    let s3e = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_worse_pareto_regression".to_string(),
+                consumer_perf: slow_perf,
+                fuel_bound: r2_fuel,
+                callee_contract: r2_contract.clone(),
+                expected_bao_root: slow_stream.root_hash,
+                stream: &slow_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &slow_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("3e evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_worse_pareto_regression",
+        &s3e,
+        E_MARKET_NOT_STRICTLY_IMPROVING,
+    )?;
+
+    // 3f. Stack widening
+    let wide_perf = ConsumerMeasuredPerf {
+        consumer_measured_latency_ns: 60,
+        peak_stack_bytes: 256,
+    };
+    let wide_contract = iroh_rsi_build_contract(256, 2_000)?;
+    let (wide_stream, wide_msg, _) = iroh_rsi_build_candidate_stream_and_signing_msg(
+        &spec,
+        NpkgCoreIsaProfile::X86_64Avx2,
+        &kit.dev_code,
+        &kit.dev_nld1,
+        256,
+        0x77,
+        wide_perf,
+        2_000,
+        &wide_contract,
+    )?;
+    let wide_sig = prod_signer.sign(6, [0x08u8; 32], &wide_msg)?;
+    let s3f = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_stack_widening".to_string(),
+                consumer_perf: wide_perf,
+                fuel_bound: 2_000,
+                callee_contract: wide_contract,
+                expected_bao_root: wide_stream.root_hash,
+                stream: &wide_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &wide_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("3f evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_stack_widening",
+        &s3f,
+        E_MARKET_STACK_WIDENED,
+    )?;
+
+    // 3g. Exact LMS signature replay
+    let s3g = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 3,
+                candidate_label: "r3_attack_sig_replay".to_string(),
+                consumer_perf: r2_perf,
+                fuel_bound: r2_fuel,
+                callee_contract: r2_contract.clone(),
+                expected_bao_root: r2_stream.root_hash,
+                stream: &r2_stream,
+                v3_auth: v3_auth.clone(),
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &r2_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("3g evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r3_attack_sig_replay",
+        &s3g,
+        E_FOUNDRY_SIGNATURE_REPLAY,
+    )?;
+
+    // Round 4: Forged revocation rejected + valid SP 800-208 LMS revocation rolls back 1 -> 2 -> 3!
+    let revoke_r2_payload = PolicyRevocationPayload {
+        revocation_id: "REV-RSI-CLI-GEN2-001".to_string(),
+        reason: "Revoke Round 2 AVX2 superopt winner; roll back to Round 1 verified baseline"
+            .to_string(),
+        revoked_artifact_blake3s: vec![encode_hex(&r2_artifact)],
+        revoked_isas: Vec::new(),
+        revoked_target_sem_ids: Vec::new(),
+        revoked_checker_ids: Vec::new(),
+        issued_epoch: 1,
+    };
+    let forged_rev = attacker.sign_revocation(revoke_r2_payload.clone(), 0, [0xAAu8; 32])?;
+    match controller.apply_revocation_and_rollback(4, &forged_rev) {
+        Err(err) if err.code() == E_REVOCATION_SIG_INVALID => {
+            adversarial_rejections.insert(
+                "r4_attack_forged_revocation".to_string(),
+                err.code().to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "forged revocation expected `{E_REVOCATION_SIG_INVALID}`, got {other:?}"
+            ));
+        }
+    }
+
+    let valid_rev = rev_authority.sign_revocation(revoke_r2_payload, 0, [0xBBu8; 32])?;
+    let rollback_receipt = controller
+        .apply_revocation_and_rollback(4, &valid_rev)
+        .map_err(|e| format!("valid LMS revocation rollback failed: {e}"))?;
+    if rollback_receipt.new_generation != 3
+        || rollback_receipt.active_rx_region_count != 1
+        || rollback_receipt.fallback_artifact_blake3_hex != encode_hex(&r1_artifact)
+    {
+        return Err(format!(
+            "unexpected rollback receipt: {rollback_receipt:?}"
+        ));
+    }
+
+    let fresh_r2_sig = prod_signer.sign(7, [0x09u8; 32], &r2_msg)?;
+    let re_admit = controller
+        .submit_round_candidate(
+            &kit.checkpoint,
+            &kit.limits,
+            FoundryCandidatePacket {
+                round: 4,
+                candidate_label: "r4_revoked_resubmit_blocked".to_string(),
+                consumer_perf: r2_perf,
+                fuel_bound: r2_fuel,
+                callee_contract: r2_contract,
+                expected_bao_root: r2_stream.root_hash,
+                stream: &r2_stream,
+                v3_auth,
+                bind_consumer_statements: true,
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &fresh_r2_sig,
+                },
+            },
+        )
+        .map_err(|e| format!("revoked resubmit evaluation failed: {e}"))?;
+    record_rejected(
+        &mut adversarial_rejections,
+        "r4_revoked_resubmit_blocked",
+        &re_admit,
+        E_NO_ADMITTED_IMPL,
+    )?;
+
+    let market_report = controller
+        .build_report()
+        .map_err(|e| format!("build & verify market report failed: {e}"))?;
+    let active_rx = market_report.active_rx_region_count;
+    let rx_leaks = active_rx.saturating_sub(1);
+    let gen_trace = vec![1u64, 2u64, rollback_receipt.new_generation];
+    let gen_trace_str = format!("1->2->{}", rollback_receipt.new_generation);
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut receipt = IrohRsiMarketCliReceipt {
+        schema: IROH_RSI_CLI_SCHEMA.to_string(),
+        elapsed_ms,
+        gen_trace,
+        gen_trace_str,
+        rx_leaks,
+        active_rx_region_count: active_rx,
+        revoked_rx_region_count: market_report.revoked_rx_region_count,
+        late_binding: IrohRsiLateBindingSummary {
+            zen5_avx512_artifact_blake3: encode_hex(resolved_zen5.cert.artifact_blake3()),
+            zen5_avx512_failed_over: resolved_zen5.failed_over,
+            x86_64_scalar_artifact_blake3: encode_hex(resolved_scalar.cert.artifact_blake3()),
+        },
+        adversarial_rejections,
+        rollback_receipt,
+        market_report,
+        receipt_blake3: String::new(),
+    };
+    receipt.receipt_blake3 = compute_iroh_rsi_cli_receipt_blake3(&receipt);
+
+    let rendered = serde_json::to_string_pretty(&receipt)
+        .map_err(|e| format!("serialize rsi-market-hotswap receipt: {e}"))?;
+    if let Some(ref path) = out_path {
+        write_file_atomic_nofollow(path, rendered.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    if json_mode {
+        println!("{rendered}");
+    } else {
+        println!(
+            "noble-iroh-store rsi-market-hotswap: gen_trace={} installed_or_swapped={} rejected={} rollbacks={} active_rx={} rx_leaks={} elapsed_ms={} receipt_blake3={}",
+            receipt.gen_trace_str,
+            receipt.market_report.installed_or_swapped_count,
+            receipt.market_report.rejected_count,
+            receipt.market_report.rollbacks_count,
+            receipt.active_rx_region_count,
+            receipt.rx_leaks,
+            receipt.elapsed_ms,
+            receipt.receipt_blake3
+        );
+    }
+    Ok(())
+}
+
 fn cmd_export_store_bridge(args: &[String]) -> Result<(), String> {
     let data_dir = PathBuf::from(req_flag(args, "--data-dir")?);
     let out_dir = PathBuf::from(req_flag(args, "--out-dir")?);
@@ -1692,6 +3118,7 @@ async fn main() {
         "bao-encode" => cmd_bao_encode(rest),
         "bao-verify" => cmd_bao_verify(rest),
         "foundry-run" => cmd_foundry_run(rest),
+        "rsi-market-hotswap" => cmd_rsi_market_hotswap(rest),
         "resolve-spec" => cmd_resolve_spec(rest).await,
         "export-store-bridge" => cmd_export_store_bridge(rest),
         "-h" | "--help" | "help" => {
