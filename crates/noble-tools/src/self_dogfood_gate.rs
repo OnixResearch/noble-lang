@@ -1603,6 +1603,8 @@ pub struct GatekeeperStageSummary {
     pub elapsed_ms: f64,
 }
 
+use crate::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
+
 /// Summary of the committed Spec-Breaker anti-Goodharting dossier preflight stage.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SpecBreakerStageSummary {
@@ -1611,6 +1613,22 @@ pub struct SpecBreakerStageSummary {
     pub hardened_v2_dossiers_passed: usize,
     pub adversarial_selftest_cases_passed: usize,
     pub all_mutation_kill_rate_100: bool,
+    pub failures: Vec<String>,
+    pub elapsed_ms: f64,
+}
+
+/// Summary of the Two-Level Equality Discipline guard stage (`Level-1` spec purity vs.
+/// `Level-0` strict machine/ABI binding & cross-route separation).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TwoLevelStageSummary {
+    pub ok: bool,
+    pub dossiers_audited: usize,
+    pub level1_leaks_found: usize,
+    pub abi_bindings_verified: usize,
+    pub cross_route_separation_verified: bool,
+    pub kernels_separated: usize,
+    pub adversarial_controls_rejected: usize,
+    pub report_blake3: String,
     pub failures: Vec<String>,
     pub elapsed_ms: f64,
 }
@@ -1626,6 +1644,7 @@ pub struct SelfDogfoodGateReport {
     pub alpha_hash_prep: AlphaHashStageSummary,
     pub agent_eval_admit: GatekeeperStageSummary,
     pub spec_breaker_dossiers: SpecBreakerStageSummary,
+    pub two_level: TwoLevelStageSummary,
     pub total_elapsed_ms: f64,
 }
 
@@ -2209,6 +2228,39 @@ fn run_committed_spec_breaker_stage(repo_root: &Path) -> SpecBreakerStageSummary
     }
 }
 
+fn run_two_level_stage(repo_root: &Path) -> TwoLevelStageSummary {
+    let TwoLevelGuardReport {
+        schema: _,
+        ok,
+        trust_role: _,
+        execution_admitted: _,
+        dossiers_audited,
+        level1_leaks_found,
+        abi_bindings_verified,
+        cross_route_separation_verified,
+        kernels_separated,
+        adversarial_controls_rejected,
+        elapsed_ms,
+        report_blake3,
+        dossier_audits: _,
+        kernel_separations: _,
+        adversarial_controls: _,
+        failures,
+    } = run_two_level_spec_guard(repo_root);
+    TwoLevelStageSummary {
+        ok,
+        dossiers_audited,
+        level1_leaks_found,
+        abi_bindings_verified,
+        cross_route_separation_verified,
+        kernels_separated,
+        adversarial_controls_rejected,
+        report_blake3,
+        failures,
+        elapsed_ms,
+    }
+}
+
 /// Execute the full RSI Loop #5 Self-Dogfood Gate (`noble dogfood-gate` / `xtask dev-check` Stage 4).
 #[must_use]
 pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
@@ -2217,10 +2269,12 @@ pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
     let alpha_hash_prep = run_alpha_hash_stage(repo_root);
     let agent_eval_admit = run_gatekeeper_stage(repo_root);
     let spec_breaker_dossiers = run_committed_spec_breaker_stage(repo_root);
+    let two_level = run_two_level_stage(repo_root);
     let ok = hygiene_scan.ok
         && alpha_hash_prep.ok
         && agent_eval_admit.ok
-        && spec_breaker_dossiers.ok;
+        && spec_breaker_dossiers.ok
+        && two_level.ok;
 
     SelfDogfoodGateReport {
         schema: DOGFOOD_GATE_SCHEMA_V1.to_string(),
@@ -2231,6 +2285,7 @@ pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
         alpha_hash_prep,
         agent_eval_admit,
         spec_breaker_dossiers,
+        two_level,
         total_elapsed_ms: (total_t0.elapsed().as_micros() as f64) / 1000.0,
     }
 }
@@ -2264,5 +2319,11 @@ mod tests {
         assert!(report.spec_breaker_dossiers.committed_dossiers_verified >= 15);
         assert!(report.spec_breaker_dossiers.adversarial_selftest_cases_passed >= 9);
         assert!(report.spec_breaker_dossiers.all_mutation_kill_rate_100);
+        assert!(report.two_level.ok);
+        assert_eq!(report.two_level.dossiers_audited, 18);
+        assert_eq!(report.two_level.level1_leaks_found, 0);
+        assert_eq!(report.two_level.abi_bindings_verified, 18);
+        assert!(report.two_level.cross_route_separation_verified);
+        assert!(report.two_level.adversarial_controls_rejected >= 10);
     }
 }

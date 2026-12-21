@@ -9,17 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_workflow_tools::common::blake3_hex;
 use noble_workflow_tools::self_rsi_loop::{
-    compute_frozen_spec_pin, compute_valence_key_hash, enforce_frozen_spec_guard,
-    evaluate_pareto_dominance, find_target, resolve_noble_lower_bin, run_fastvc_prefilter,
-    run_self_rsi_campaign, run_stage0_freeze_specs, run_stage1_prefilter,
+    audit_nssa_spec_contract_two_level_purity, compute_frozen_spec_pin, compute_valence_key_hash,
+    enforce_frozen_spec_guard, evaluate_pareto_dominance, find_target, resolve_noble_lower_bin,
+    run_fastvc_prefilter, run_self_rsi_campaign, run_stage0_freeze_specs, run_stage1_prefilter,
     run_stage3_distill_feedback, DistilledHintsStoreJson, LoweringRoute, ParetoDecision,
     RouteLoweringMetrics, SelfRsiCampaignConfig, ValenceCacheEntryJson, ValenceCacheStoreJson,
     ValenceCacheVerdict, DISTILL_HINTS_TRUST_ROLE, E_FASTVC_FORBIDDEN_TOKEN, E_FASTVC_OOB_ACCESS,
     E_FASTVC_RO_WRITE, E_FASTVC_SHIFT_OOB, E_FASTVC_TAUTOLOGY_STUB, E_PARETO_REGRESSION,
-    E_SPEC_WRITE_FORBIDDEN, E_VALENCE_CACHE_INVALID, SELF_DOGFOOD_TARGETS,
-    SELF_RSI_CAMPAIGN_SCHEMA, SELF_RSI_TRUST_ROLE, VALENCE_DISTILLED_HINTS_SCHEMA,
-    VALENCE_VERIFICATION_CACHE_SCHEMA, VALENCE_VERIFICATION_RECEIPT_SCHEMA,
-    VALENCE_VERIFIER_KIND_NOBLE_NPKG,
+    E_SPEC_WRITE_FORBIDDEN, E_TWO_LEVEL_SPEC_LEAK, E_VALENCE_CACHE_INVALID, SELF_DOGFOOD_TARGETS,
+    SELF_RSI_CAMPAIGN_SCHEMA, SELF_RSI_TRUST_ROLE, TWO_LEVEL_AUDIT_TRUST_ROLE,
+    VALENCE_DISTILLED_HINTS_SCHEMA, VALENCE_VERIFICATION_CACHE_SCHEMA,
+    VALENCE_VERIFICATION_RECEIPT_SCHEMA, VALENCE_VERIFIER_KIND_NOBLE_NPKG,
 };
 
 static E2E_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -78,9 +78,47 @@ fn self_rsi_campaign_promotes_pareto_and_grows_distilled_hints_across_rounds() {
     assert!(!r1.stage2_pareto.independent_kernel_verified);
     assert!(!r1.stage2_pareto.execution_admitted);
 
-    // Stage 0: all 12 self-dogfooding targets frozen.
+    // Stage 0: all 12 self-dogfooding targets frozen & two-level spec purity verified.
     assert_eq!(r1.stage0_frozen_specs.target_count, 12);
     assert!(r1.stage0_frozen_specs.all_frozen);
+    assert!(r1.stage0_frozen_specs.two_level_purity_verified);
+    assert_eq!(r1.stage0_frozen_specs.two_level_leaks_found, 0);
+
+    // Campaign receipt records two_level_purity_verified, homotopic_routes_evaluated, and two_level_audit.
+    assert!(r1.two_level_purity_verified);
+    assert!(
+        r1.homotopic_routes_evaluated >= 24,
+        "expected >= 24 homotopic routes evaluated across 12 targets, got {}",
+        r1.homotopic_routes_evaluated
+    );
+    assert_eq!(r1.two_level_audit.trust_role, TWO_LEVEL_AUDIT_TRUST_ROLE);
+    assert!(!r1.two_level_audit.execution_admitted);
+    assert!(r1.two_level_audit.two_level_purity_verified);
+    assert_eq!(r1.two_level_audit.targets_spec_audited, 12);
+    assert_eq!(r1.two_level_audit.level1_leaks_found, 0);
+    assert_eq!(
+        r1.two_level_audit.homotopic_routes_evaluated,
+        r1.homotopic_routes_evaluated
+    );
+    assert_eq!(
+        r1.two_level_audit.homotopic_pareto_dedup.targets_evaluated,
+        12
+    );
+    assert!(
+        r1.two_level_audit
+            .homotopic_pareto_dedup
+            .strictly_separated_targets
+            >= 10
+    );
+    assert_eq!(
+        r1.two_level_audit
+            .homotopic_pareto_dedup
+            .distinct_level0_byte_variants
+            + r1.two_level_audit
+                .homotopic_pareto_dedup
+                .duplicate_byte_routes_deduped,
+        r1.homotopic_routes_evaluated
+    );
 
     // Stage 1: all 12 targets pass FastVC with 0 rejections; cache records honest Unknown misses.
     assert_eq!(r1.stage1_prefilter.passed_count, 12);
@@ -236,7 +274,41 @@ fn frozen_spec_guard_rejects_mutated_spec_id_and_tautology_stubs_fail_closed() {
         .expect("alpha-renamed body must preserve frozen spec_id");
     assert!(ok.spec_preserved);
     assert!(ok.anti_tautology_ok);
+    assert!(ok.two_level_purity_ok);
     assert_eq!(ok.candidate_spec_id, frozen.spec_id);
+
+    // 1b. Injecting Level-0 tokens into frozen Level-1 spec contract MUST fail closed with E_TWO_LEVEL_SPEC_LEAK!
+    for leaked_clause in [
+        "// @spec return register rax",
+        "// @spec load via vmovdqu",
+        "// @contract abi sysv_amd64",
+        "// @spec load_base 0x401000",
+        "// @contract isa x86_64+avx512f",
+        "// @spec max_stack_bytes 128",
+        "// @contract container NPKG",
+        "// @spec isolation wrpkru",
+    ] {
+        let leaked_src = format!("{leaked_clause}\n{blake3_src}");
+        let err_leak = enforce_frozen_spec_guard(&frozen, &leaked_src, None)
+            .expect_err("Level-0 leak in spec contract must fail closed");
+        assert_eq!(
+            err_leak.code, E_TWO_LEVEL_SPEC_LEAK,
+            "expected E_TWO_LEVEL_SPEC_LEAK for `{leaked_clause}`, got {err_leak:?}"
+        );
+        let err_pin = compute_frozen_spec_pin(&blake3_target, &leaked_src)
+            .expect_err("Stage 0 pin must reject Level-0 leak in spec contract");
+        assert_eq!(err_pin.code, E_TWO_LEVEL_SPEC_LEAK);
+    }
+
+    // Parameter named after x86 register `%rax` in signature also fails closed with E_TWO_LEVEL_SPEC_LEAK.
+    let reg_param_src = blake3_src.replacen(
+        "fn noble_blake3_compress(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {",
+        "fn noble_blake3_compress(buf.u8 %ctx, buf.u8 %io, %rax: i64, %len: i64) -> i64 {",
+        1,
+    );
+    let err_reg = audit_nssa_spec_contract_two_level_purity("blake3_compress", &reg_param_src)
+        .expect_err("register-named parameter must fail closed");
+    assert_eq!(err_reg.code, E_TWO_LEVEL_SPEC_LEAK);
 
     // 2. Mutating frozen `@pre writable_const 0 128` -> `64` MUST fail closed with E_SPEC_WRITE_FORBIDDEN!
     let mutated_pre = blake3_src.replacen(
