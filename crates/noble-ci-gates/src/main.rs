@@ -10,6 +10,7 @@ use noble_ci_gates::lap_constructor_audit::run_lap_constructor_audit_cli;
 use noble_ci_gates::lean_dup_check::run_lean_core_uniqueness_cli;
 use noble_ci_gates::mjs_ratchet::run_mjs_ratchet_cli;
 use noble_ci_gates::pcc_safety_diagnose::run_pcc_safety_diagnose_cli;
+use noble_ci_gates::proof_attachment_gate::run_proof_attachment_gate_cli;
 use noble_ci_gates::route_coverage::run_route_coverage_cli;
 use noble_ci_gates::tcb_footprint::run_tcb_footprint_cli;
 use noble_ci_gates::tcb_rule_ledger::run_tcb_rule_ledger_cli;
@@ -38,7 +39,8 @@ fn print_usage() {
          \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n\
          \x20 lap-constructor-audit [--repo-root <DIR>] [--json]\n\
          \x20 verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] [--ast-pins <PATH>]\n\
-         \x20                 [--write-ast-pins <PATH>] [--strict-pin-tokens] [--allow-legacy-truncated-pins] [--include-inventory]\n"
+         \x20                 [--write-ast-pins <PATH>] [--strict-pin-tokens] [--allow-legacy-truncated-pins] [--include-inventory]\n\
+         \x20 check-proof-attachment [--repo-root <DIR>] [--ledger <PATH>] [--json]\n"
     );
 }
 
@@ -81,6 +83,7 @@ fn main() -> ExitCode {
         "lean-core-uniqueness" => run_lean_core_uniqueness_cli(&repo_root, rest),
         "lap-constructor-audit" => run_lap_constructor_audit_cli(&repo_root, rest),
         "verus-ast-audit" => run_verus_ast_audit_cli(&repo_root, rest),
+        "check-proof-attachment" => run_proof_attachment_gate_cli(&repo_root, rest),
         other => {
             eprintln!("noble-ci-gates: unknown subcommand `{other}`");
             print_usage();

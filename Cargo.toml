@@ -4,6 +4,7 @@ members = [
     "crates/noble-ssa",
     "crates/noble-pcc-elf-core",
     "crates/noble-pcc-core",
+    "crates/noble-verified-cores",
     "crates/noble-verify-core",
     "crates/noble-code-bind-fixture",
     "crates/noble-store-core",

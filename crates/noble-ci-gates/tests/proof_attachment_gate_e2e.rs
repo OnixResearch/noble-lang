@@ -1,0 +1,430 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use noble_ci_gates::proof_attachment_gate::{
+    check_proof_attachment, check_proof_attachment_with_ledger,
+    is_verified_verus_witness_in_file, MigratedTestProofEntry, ProofKind, UnitTestProofLedger,
+    UNIT_TEST_PROOF_LEDGER_SCHEMA,
+};
+use noble_ci_gates::tcb_rule_ledger::{symbol_exists_in_file, test_exists_in_file};
+use noble_ci_gates::{create_private_temp_dir, find_repo_root, remove_dir_all_checked};
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        let root = create_private_temp_dir(prefix).expect("create temp workspace");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&full, content).expect("write fixture file");
+    }
+
+    fn write_ledger(&self, ledger: &UnitTestProofLedger) -> PathBuf {
+        let path = self.root.join("docs/unit-test-proof-ledger.json");
+        let json = serde_json::to_string_pretty(ledger).expect("serialize ledger");
+        self.write("docs/unit-test-proof-ledger.json", &json);
+        path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = remove_dir_all_checked(&self.root);
+    }
+}
+
+const CLEAN_VERUS_CORE_RS: &str = r#"
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool {
+    x <= limit
+}
+
+pub proof fn witness_in_bounds()
+    ensures
+        spec_in_bounds(0u64, 10u64),
+        !spec_in_bounds(11u64, 10u64),
+{
+}
+
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res <==> spec_in_bounds(x, limit),
+    )
+)]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool {
+    x <= limit
+}
+"#;
+
+const CLEAN_PROD_CALLER_RS: &str = r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    check_in_bounds(x, limit)
+}
+"#;
+
+fn make_base_fixture(prefix: &str) -> (TempWorkspace, UnitTestProofLedger) {
+    let ws = TempWorkspace::new(prefix);
+    ws.write("crates/demo-core/src/lib.rs", CLEAN_VERUS_CORE_RS);
+    ws.write("crates/demo-app/src/lib.rs", CLEAN_PROD_CALLER_RS);
+    let ledger = UnitTestProofLedger {
+        schema: UNIT_TEST_PROOF_LEDGER_SCHEMA.to_string(),
+        max_src_unit_tests: 0,
+        verus_crates: vec!["crates/demo-core".to_string()],
+        entries: vec![MigratedTestProofEntry {
+            original_crate: "demo-app".to_string(),
+            original_file: "crates/demo-app/src/lib.rs".to_string(),
+            original_test_name: "bounds_check_works".to_string(),
+            proof_kind: ProofKind::VerusAttached,
+            verus_file: Some("crates/demo-core/src/lib.rs".to_string()),
+            verus_witness_file: None,
+            verus_prod_fns: vec!["check_in_bounds".to_string()],
+            verus_witness_fns: vec!["witness_in_bounds".to_string()],
+            prod_caller_files: vec!["crates/demo-app/src/lib.rs".to_string()],
+            lean_file: None,
+            lean_theorems: vec![],
+            io_integration_file: None,
+            io_integration_test: None,
+        }],
+    };
+    (ws, ledger)
+}
+
+#[test]
+fn positive_real_repo_passes_with_ratchet_core_attached() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = find_repo_root(manifest_dir).expect("locate repo root");
+    let report = check_proof_attachment(&repo_root).expect("run proof-attachment gate on real repo");
+    assert!(
+        report.is_clean(),
+        "real repo proof-attachment gate must pass cleanly, got findings: {:?}",
+        report.findings
+    );
+    assert!(report.actual_src_unit_tests <= report.max_src_unit_tests);
+    assert_eq!(report.verus_crates_audited, 3);
+    assert!(report.verus_files_audited >= 30);
+    assert!(report.ledger_entries_verified >= 1);
+}
+
+#[test]
+fn negative_control_1_ratchet_exceeded_fails_closed() {
+    let (ws, ledger) = make_base_fixture("proof-gate-neg1-ratchet");
+    ws.write(
+        "crates/demo-app/src/lib.rs",
+        r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    check_in_bounds(x, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rogue_unit_test() {
+        assert!(true);
+    }
+}
+"#,
+    );
+    let ledger_path = ws.write_ledger(&ledger);
+    let report = check_proof_attachment_with_ledger(&ws.root, &ledger_path).expect("evaluate");
+    assert!(!report.is_clean());
+    assert_eq!(report.actual_src_unit_tests, 1);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "E_UNIT_TEST_RATCHET_EXCEEDED"),
+        "expected E_UNIT_TEST_RATCHET_EXCEEDED, got: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn negative_control_2_cheat_detected_on_assume_and_external_body() {
+    // 2a: injected `assume(...)`
+    let (ws_a, ledger_a) = make_base_fixture("proof-gate-neg2a-assume");
+    ws_a.write(
+        "crates/demo-core/src/lib.rs",
+        r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+pub proof fn witness_in_bounds()
+    ensures spec_in_bounds(0u64, 10u64),
+{
+    assume(false);
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_in_bounds(x, limit)))]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+"#,
+    );
+    let lp_a = ws_a.write_ledger(&ledger_a);
+    let rep_a = check_proof_attachment_with_ledger(&ws_a.root, &lp_a).expect("evaluate assume");
+    assert!(!rep_a.is_clean());
+    assert!(
+        rep_a
+            .findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_CHEAT_DETECTED"),
+        "expected E_PROOF_CHEAT_DETECTED for assume, got: {:?}",
+        rep_a.findings
+    );
+
+    // 2b: injected `external_body`
+    let (ws_b, ledger_b) = make_base_fixture("proof-gate-neg2b-extbody");
+    ws_b.write(
+        "crates/demo-core/src/lib.rs",
+        r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+#[verifier::external_body]
+pub proof fn witness_in_bounds()
+    ensures spec_in_bounds(0u64, 10u64),
+{}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_in_bounds(x, limit)))]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+"#,
+    );
+    let lp_b = ws_b.write_ledger(&ledger_b);
+    let rep_b =
+        check_proof_attachment_with_ledger(&ws_b.root, &lp_b).expect("evaluate external_body");
+    assert!(!rep_b.is_clean());
+    assert!(
+        rep_b
+            .findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_CHEAT_DETECTED"),
+        "expected E_PROOF_CHEAT_DETECTED for external_body, got: {:?}",
+        rep_b.findings
+    );
+}
+
+#[test]
+fn negative_control_3_vacuous_spec_ensures_true_and_requires_false() {
+    // 3a: `ensures true`
+    let (ws_a, ledger_a) = make_base_fixture("proof-gate-neg3a-ensures-true");
+    ws_a.write(
+        "crates/demo-core/src/lib.rs",
+        r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+pub proof fn witness_in_bounds()
+    ensures spec_in_bounds(0u64, 10u64),
+{}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures true))]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+"#,
+    );
+    let lp_a = ws_a.write_ledger(&ledger_a);
+    let rep_a = check_proof_attachment_with_ledger(&ws_a.root, &lp_a).expect("evaluate");
+    assert!(!rep_a.is_clean());
+    assert!(
+        rep_a
+            .findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_VACUOUS_SPEC"),
+        "expected E_PROOF_VACUOUS_SPEC for ensures true, got: {:?}",
+        rep_a.findings
+    );
+
+    // 3b: `requires false`
+    let (ws_b, ledger_b) = make_base_fixture("proof-gate-neg3b-requires-false");
+    ws_b.write(
+        "crates/demo-core/src/lib.rs",
+        r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+pub proof fn witness_in_bounds()
+    ensures spec_in_bounds(0u64, 10u64),
+{}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(res => requires false, ensures res <==> spec_in_bounds(x, limit)))]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+"#,
+    );
+    let lp_b = ws_b.write_ledger(&ledger_b);
+    let rep_b = check_proof_attachment_with_ledger(&ws_b.root, &lp_b).expect("evaluate");
+    assert!(!rep_b.is_clean());
+    assert!(
+        rep_b
+            .findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_VACUOUS_SPEC"),
+        "expected E_PROOF_VACUOUS_SPEC for requires false, got: {:?}",
+        rep_b.findings
+    );
+}
+
+#[test]
+fn negative_control_4_unattached_witness_not_referencing_prod_or_spec_fn() {
+    let (ws, ledger) = make_base_fixture("proof-gate-neg4-unattached");
+    ws.write(
+        "crates/demo-core/src/lib.rs",
+        r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn spec_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+pub proof fn witness_in_bounds(a: u64, b: u64)
+    ensures a + b == b + a,
+{}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_in_bounds(x, limit)))]
+pub fn check_in_bounds(x: u64, limit: u64) -> bool { x <= limit }
+"#,
+    );
+    let lp = ws.write_ledger(&ledger);
+    let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+    assert!(!rep.is_clean());
+    assert!(
+        rep.findings.iter().any(|f| f.code == "E_PROOF_UNATTACHED"),
+        "expected E_PROOF_UNATTACHED, got: {:?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn negative_control_5_unattached_to_prod_caller_does_not_call_verus_fn() {
+    let (ws, ledger) = make_base_fixture("proof-gate-neg5-prod-caller");
+    // Even an unused `use` or a `#[cfg(test)]` call MUST NOT satisfy production attachment!
+    ws.write(
+        "crates/demo-app/src/lib.rs",
+        r#"
+use demo_core::check_in_bounds;
+
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    x <= limit
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper_only_in_tests() -> bool {
+        check_in_bounds(1, 2)
+    }
+}
+"#,
+    );
+    let lp = ws.write_ledger(&ledger);
+    let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+    assert!(!rep.is_clean());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_UNATTACHED_TO_PROD"),
+        "expected E_PROOF_UNATTACHED_TO_PROD, got: {:?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn negative_control_6_pure_test_smuggled_to_tests_rejected() {
+    let (ws, mut ledger) = make_base_fixture("proof-gate-neg6-smuggled");
+    ws.write(
+        "crates/demo-app/tests/smuggled_pure.rs",
+        r#"
+#[test]
+fn pure_math_pretending_to_be_io() {
+    let sum = 2 + 2;
+    assert_eq!(sum, 4);
+}
+"#,
+    );
+    ledger.entries[0].proof_kind = ProofKind::VerusCorePlusIoIntegration;
+    ledger.entries[0].io_integration_file =
+        Some("crates/demo-app/tests/smuggled_pure.rs".to_string());
+    ledger.entries[0].io_integration_test = Some("pure_math_pretending_to_be_io".to_string());
+
+    let lp = ws.write_ledger(&ledger);
+    let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+    assert!(!rep.is_clean());
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS"),
+        "expected E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS, got: {:?}",
+        rep.findings
+    );
+
+    // Positive control: once the integration test performs genuine FS/serde I/O, it passes!
+    ws.write(
+        "crates/demo-app/tests/smuggled_pure.rs",
+        r#"
+#[test]
+fn genuine_io_boundary_test() {
+    let data = std::fs::read_to_string("/dev/null").unwrap_or_default();
+    assert!(data.is_empty());
+}
+"#,
+    );
+    ledger.entries[0].io_integration_test = Some("genuine_io_boundary_test".to_string());
+    let lp_ok = ws.write_ledger(&ledger);
+    let rep_ok = check_proof_attachment_with_ledger(&ws.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "genuine I/O integration test should pass, got: {:?}",
+        rep_ok.findings
+    );
+}
+
+#[test]
+fn tcb_rule_ledger_accepts_clean_verus_witness_and_rejects_cheated_or_plain_fn() {
+    assert!(symbol_exists_in_file(
+        "crates/noble-verified-cores/src/ratchet_core.rs",
+        CLEAN_VERUS_CORE_RS,
+        "witness_in_bounds"
+    ));
+    assert!(is_verified_verus_witness_in_file(
+        "crates/noble-verified-cores/src/ratchet_core.rs",
+        CLEAN_VERUS_CORE_RS,
+        "witness_in_bounds"
+    ));
+    assert!(test_exists_in_file(
+        "crates/noble-verified-cores/src/ratchet_core.rs",
+        CLEAN_VERUS_CORE_RS,
+        "witness_in_bounds"
+    ));
+
+    // Plain non-#[test] non-Verus helper MUST STILL be rejected!
+    let plain_rs = "pub fn not_a_test() { assert_eq!(1, 1); }\n";
+    assert!(!test_exists_in_file("crates/foo/src/lib.rs", plain_rs, "not_a_test"));
+
+    // Cheated Verus witness containing `assume(...)` MUST be rejected!
+    let cheated_rs = r#"
+#[cfg(verus_keep_ghost)]
+verus! {
+pub proof fn cheated_witness()
+    ensures 1u64 == 1u64,
+{
+    assume(false);
+}
+}
+"#;
+    assert!(!test_exists_in_file(
+        "crates/noble-verified-cores/src/bad.rs",
+        cheated_rs,
+        "cheated_witness"
+    ));
+}

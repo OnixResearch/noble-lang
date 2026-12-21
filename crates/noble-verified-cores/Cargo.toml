@@ -1,0 +1,15 @@
+[package]
+name = "noble-verified-cores"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Verus-verified #![no_std] zero-dependency pure logic cores extracted from Noble crates and tools."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_verified_cores"
+path = "src/lib.rs"
+
+[dependencies]
