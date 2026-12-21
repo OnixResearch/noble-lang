@@ -59,17 +59,17 @@ pub struct R5ComposedRolePolicyBundle {
 /// Default Step 2 Wave 2 `SwImportId` of `kernels/os/os_nvme_queue_v2.nssa` inside
 /// `kernels/os/os_step_root_nvme_auth_v2.nssa`.
 pub const R5C_DEFAULT_NVME_QUEUE_V2_IMPORT_ID_HEX: &str =
-    "3f367437de8a26b389a69c5f8a210a9663f8140f876eb731b4cb451683016c87";
+    "9e58b74d8cf7f87a5086d048ad1252c5d7ab582bb74cbcffe60fd85705c334cb";
 
 /// Fixed caller & child offsets/limits inside the Step 2/3 `--r5-hw-composed` 16 KiB RX kernel window.
 pub const R5C_ROOT_CALLER_LEN: usize = 2_966;
 pub const R5C_CHILD0_BOOT_INIT_OFFSET: usize = 2_976;
 pub const R5C_CHILD0_BOOT_INIT_LEN: usize = 569;
 pub const R5C_CHILD1_CAP_ARENA_OFFSET: usize = 3_552;
-pub const R5C_CHILD1_CAP_ARENA_LEN: usize = 2_727;
-pub const R5C_CHILD2_GPU_AUTH_OFFSET: usize = 6_288;
+pub const R5C_CHILD1_CAP_ARENA_LEN: usize = 3_088;
+pub const R5C_CHILD2_GPU_AUTH_OFFSET: usize = 6_640;
 pub const R5C_CHILD2_GPU_AUTH_LEN: usize = 4_072;
-pub const R5C_CHILD3_NVME_QUEUE_OFFSET: usize = 10_368;
+pub const R5C_CHILD3_NVME_QUEUE_OFFSET: usize = 10_720;
 pub const R5C_CHILD3_NVME_QUEUE_VADDR: u64 =
     R5C_OS_STEP_VADDR + R5C_CHILD3_NVME_QUEUE_OFFSET as u64; // 0x0020_3880
 pub const R5C_CHILD3_MAX_CODE_BYTES: usize = 4_096;

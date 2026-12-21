@@ -66,7 +66,6 @@
 fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
   %c0 = const 0
   %c1 = const 1
-  %c2 = const 2
   %c3 = const 3
   %c4 = const 4
   %c6 = const 6
@@ -76,8 +75,6 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
   %c24 = const 24
   %c32 = const 32
   %c61 = const 61
-  %c64 = const 64
-  %c96 = const 96
   %c512 = const 512
   %c560 = const 560
   %c960 = const 960
@@ -94,18 +91,18 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
 
   // Derived base pointers into %ctx: telemetry [32..64), scratch digest [64..96), expected [96..128).
   %p_st = i64.add %ctx, %c32
-  %p_h = i64.add %ctx, %c64
-  %p_e = i64.add %ctx, %c96
+  %p_h = i64.add %p_st, %c32
+  %p_e = i64.add %p_h, %c32
 
   let mut %rc = -44
   let mut %n_passes = 0
-  let mut %msg_start = 0
-  let mut %msg_len = 0
+  let mut %msg_len = copy %arg
   let mut %tag_off = 0
 
   %is_op1 = i64.eq %op, %c1
   %is_op3 = i64.eq %op, %c3
   %is_op4 = i64.eq %op, %c4
+  %msg_start = i64.shl %is_op3, %c6
   %op_m1 = i64.sub %op, %c1
   %op_ok = i64.ult %op_m1, %c4
 
@@ -114,14 +111,11 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
     if %is_op3 {
       %ok3 = i64.ule %arg, %c960
       if %ok3 {
-        %msg_start = copy %c64
-        %msg_len = copy %arg
         %n_passes = copy %c1
       } else {
         %rc = const -1
       }
     } else {
-      %msg_len = copy %arg
       if %is_op4 {
         %msg_len = buf.load.u32 %pkt, %c16
       } else {
@@ -130,11 +124,7 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
       if %pl_ok {
         %msg_len = i64.add %msg_len, %c24
         %tag_off = copy %msg_len
-        %n_passes = copy %c1
-        if %is_op4 {
-          %n_passes = copy %c2
-        } else {
-        }
+        %n_passes = i64.add %c1, %is_op4
         %rc = copy %c32
       } else {
         if %is_op1 {
@@ -207,8 +197,9 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
       // ---- 3. Unified 4-word Sign (op 1 / op 4 pass 1) or Constant-Time Tag Compare ----
       %is_sign = i64.or %is_op1, %pass
       %op3_sel = buf.load.u64 %pkt, %c32
+      %op3_use_ctx = i64.eq %op3_sel, %c0
+      %use_pe = i64.and %is_op3, %op3_use_ctx
       let mut %diff = 0
-      let mut %ew = 0
       for %w in 0..%c4 {
         %wo = i64.shl %w, %c3
         %wom = i64.and %wo, %c24
@@ -219,15 +210,12 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
           if %is_sign {
             buf.store.u64 %pkt, %po, %hw
           } else {
-            if %is_op3 {
-              if %op3_sel {
-                %ew = buf.load.u64 %pkt, %wom
-              } else {
-                %ew = buf.load.u64 %p_e, %wom
-              }
+            // op == 3 && op3_sel == 0: verify against `%p_e[%wom]`.
+            // op == 3 && op3_sel != 0 (`%tag_off == 0`, so `%po == %wom`) and
+            // op == 2 / op == 4 pass 0 (`%tag_off == msg_len`): verify against `%pkt[%po]`.
+            if %use_pe {
+              %ew = buf.load.u64 %p_e, %wom
             } else {
-              // op == 2 (VERIFY_NMSH_CAP) and op == 4 pass 0 (DELEGATE_SIGNED_CAP):
-              // MUST verify against the packet's 32-byte MAC at `%pkt[%po]`, NEVER `%p_e`!
               %ew = buf.load.u64 %pkt, %po
             }
             %xw = i64.xor %hw, %ew

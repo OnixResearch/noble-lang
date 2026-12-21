@@ -2140,8 +2140,8 @@
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
       ],
-      "declaration": "pub const R5_BLAKE3_AUTH_LEN: u64 = 4_060;",
-      "sha256": "d287670f0a975137adb861d4b0dc8ea4c257e52c9adf6ec62737b27b38cf3d91",
+      "declaration": "pub const R5_BLAKE3_AUTH_LEN: u64 = 4_064;",
+      "sha256": "0231569ce177cd9855eec34e013d49c51defb9c163c97cbb6eac2a9c6085d3d2",
       "source": "crates/noble-pcc-core/src/pvh_pt_audit.rs"
     },
     "lib::pvh_pt_audit::R5_BLAKE3_AUTH_VADDR": {
@@ -2188,8 +2188,8 @@
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
       ],
-      "declaration": "pub const R5_COMPOSED_CAP_ARENA_LEN: u64 = 2_727;",
-      "sha256": "dac1867b15ddd88a43a9aa2e5c4f8ef943da349ff2748fa3073970364bd54898",
+      "declaration": "pub const R5_COMPOSED_CAP_ARENA_LEN: u64 = 3_088;",
+      "sha256": "55faec7665a9df521c1f2f17a6a364597ae219b6159b305e1582ce6a9c92f795",
       "source": "crates/noble-pcc-core/src/pvh_pt_audit.rs"
     },
     "lib::pvh_pt_audit::R5_COMPOSED_CAP_ARENA_VADDR": {
@@ -2212,8 +2212,8 @@
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
       ],
-      "declaration": "pub const R5_COMPOSED_GPU_AUTH_VADDR: u64 = 0x0020_2890;",
-      "sha256": "8a69516e0b2308002b4407f50ca09d8acf0cc1162151cc985254ba9d45e26708",
+      "declaration": "pub const R5_COMPOSED_GPU_AUTH_VADDR: u64 = 0x0020_29f0;",
+      "sha256": "9f8c6feee55d1abd87f008b586a3a641faf3859b906bfa74624b2b3a98ca56cd",
       "source": "crates/noble-pcc-core/src/pvh_pt_audit.rs"
     },
     "lib::pvh_pt_audit::R5_COMPOSED_GUARD_VADDR": {
@@ -2252,8 +2252,8 @@
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
       ],
-      "declaration": "pub const R5_COMPOSED_NVME_QUEUE_V2_VADDR: u64 = 0x0020_3880;",
-      "sha256": "5143012b5b1beff21ac53554e7719476016b2ce89cda16c211bd856075938624",
+      "declaration": "pub const R5_COMPOSED_NVME_QUEUE_V2_VADDR: u64 = 0x0020_39e0;",
+      "sha256": "fad985d2dabb91cd162551b3261de85ea8880be826025415104b3b82ffcbe7ac",
       "source": "crates/noble-pcc-core/src/pvh_pt_audit.rs"
     },
     "lib::pvh_pt_audit::R5_COMPOSED_PML4_VADDR": {
@@ -2340,8 +2340,8 @@
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
       ],
-      "declaration": "pub const R5_PURE_KERNEL_LEN: u64 = 41_219;",
-      "sha256": "108558c2b4e4cdfdad0493d27e293fac7df684c5f806daddb305d6ebdde78453",
+      "declaration": "pub const R5_PURE_KERNEL_LEN: u64 = 41_571;",
+      "sha256": "15968068dc4e39715599a0ed7d81ceb20d0e3bd608f9ad8dd90d8e87f1f2a12c",
       "source": "crates/noble-pcc-core/src/pvh_pt_audit.rs"
     },
     "lib::pvh_pt_audit::R5_PURE_KERNEL_VADDR": {

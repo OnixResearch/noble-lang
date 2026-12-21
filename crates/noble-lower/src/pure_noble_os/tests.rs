@@ -166,7 +166,7 @@ fn builds_and_audits_nos7_crypto_cow_smp_pure_noble_os_pvh_elf() {
     let verified_total =
         img.verified_kernel_bytes.len() + nf.len() + br.len() + auth.len() + pol.len() + smp.len();
     assert_eq!(verified_total, EXPECTED_NOS7_VERIFIED_BYTES);
-    assert_eq!(verified_total, 62_858);
+    assert_eq!(verified_total, 63_344);
     assert_eq!(img.callees.len() + 1, 13);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.crypto_mesh_auth_enabled);
@@ -264,7 +264,7 @@ fn builds_and_audits_nos10_16kernel_pure_noble_os_pvh_elf() {
         + merkle.len()
         + gossip.len();
     assert_eq!(verified_total, EXPECTED_NOS10_VERIFIED_BYTES);
-    assert_eq!(verified_total, 75_075);
+    assert_eq!(verified_total, 76_514);
     assert_eq!(img.callees.len() + 1, 16);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.smp_sched_enabled);
@@ -381,7 +381,7 @@ fn builds_and_audits_r5_hw_live_nvme_gpu_irq_pvh_elf() {
     let verified_total =
         img.verified_kernel_bytes.len() + auth.len() + nvme.len() + gpu.len();
     assert_eq!(verified_total, EXPECTED_R5_HW_VERIFIED_BYTES);
-    assert_eq!(verified_total, 52_652);
+    assert_eq!(verified_total, 53_138);
     assert_eq!(img.callees.len() + 1, 11);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.nvme_driver_enabled);
@@ -1751,49 +1751,49 @@ fn os_bridge_lap_roundtrips_all_8_trampolines_byte_identical() {
             "base_pvh",
             &img_base.trampoline_bytes,
             "52628d9c38b8e8ce5e874ce29d7665d41b658763153b25271c4013d0d8df15e6",
-            "5e8274564ff80e7465405b14c43ba7d9c411814852883483eaa30707c3446380",
+            "bd1bdfd69016c120a683330cb8f1e8001e3462c2e1d669652abffe388680a3bd",
         ),
         (
             "nos4",
             &img_nos4.trampoline_bytes,
             "fc89b747af8b9627af246e474874bec3d1c1fa6376ac290e8f176ea57db399ce",
-            "d9eb91665d9ec5baac96085caaf776e852aed18aac5246a9510b6a597c7164bd",
+            "e82c0406e6a45d1eac6f3ccd11aba00dcb432d28f5c5a4522d6c9eeacf235d87",
         ),
         (
             "nos7",
             &img_nos7.trampoline_bytes,
             "73dbcf216f8ea9ce048de07c4b1d4e3f2d408faaf5e4705a36b97f7ac4bc8d59",
-            "996e41721d1a59f9dbcd122557ac4b84f39877424e01428c25e4db6fb471197e",
+            "35adf8b719a14aa72354f76e7b07fea25d89c07b114a2c59d8110f6ccbbbc70d",
         ),
         (
             "nos10",
             &img_nos10.trampoline_bytes,
-            "0c32c897f80a0f03e22edd4c75e233e8ff710639b206d0f813b3a1a9a5f095c0",
-            "8f0f82df11725dcca9a473b199064fdaf942ecbed99b867aca250495819fd902",
+            "c1282b7464f03aec05368f1480a778e00ef3e09e3133a18330bbac0fb37c0a3e",
+            "02affc2069b9ac5e696f82a3da4097152f8f5f0f7ab9415ba14c7fe638e0109d",
         ),
         (
             "r5_hw",
             &img_r5hw.trampoline_bytes,
             "da7db8cfa04825ac8ed03ab790283826aa38ce8fa73282e0a9b9c9b3bf7ca8c4",
-            "9b3116f4a116af742c5919cebed4e4941fed8c0fa6c3480376c4f4878008dd12",
+            "6dcded02f24aa083a1ee3c59bc98e6da4789bcc9a8536dcd988ea4d85af20478",
         ),
         (
             "uefi",
             &img_uefi.trampoline_bytes,
             "29e800daa6b3295df7673fb35764b5bf609ccdf95eb5cb955d425c3dd99a6280",
-            "a7e28f61245f03469625acefada16e1f18e9890853cd5f4695c1168143aa8e32",
+            "a88815bc7015ea5e833ef048fea385cde3daa622f49db6634d510a8234615a98",
         ),
         (
             "composed_root",
             &img_comp.bridge_bytes,
             "02b82e87df617056a34457a60cf4c8d5aef7ab1b0d6ab7a47020802cefbb4bae",
-            "02429f7fa99ae328ef8b24f4bd99839c8b59ae97f40ce04550e6c95417bc90bd",
+            "92d7518bc01b6af4e89090e31fc7169b249322cbe017eac5987b0ff9980faa10",
         ),
         (
             "r5_composed",
             &img_r5c.bridge_bytes,
             "e28734d207774469d4090d4c5b44b6b8fd5db11613166ac30b2ffeb9373e25f8",
-            "e57608ef93009ce262d46a4a8f647d0b01743b40a76172bd93f560a33ec65fb2",
+            "c78a6ece86eb48620abcb399056476318a709d49dea89bd10c3682f2bb5f6764",
         ),
     ];
     let elf_b3s = [

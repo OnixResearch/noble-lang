@@ -1424,7 +1424,7 @@ pub(super) fn emit_nos10_pvh_elf64(p: &Nos10ElfPayloads<'_>) -> Result<Vec<u8>, 
         || p.cap_policy_kernel.len() > PAGE_SIZE
         || p.smp_sched_kernel.len() > 2 * PAGE_SIZE
         || p.aead_chacha_kernel.len() > PAGE_SIZE
-        || p.merkle_cafs_kernel.len() > PAGE_SIZE
+        || p.merkle_cafs_kernel.len() > 2 * PAGE_SIZE
         || p.gossip_peer_kernel.len() > PAGE_SIZE
     {
         return Err(CallError::new(

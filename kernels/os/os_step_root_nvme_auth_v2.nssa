@@ -8,10 +8,10 @@
 //
 // Binds all 4 certified StoreWorld children strictly by consumer-owned v2 `SwImportId`s
 // derived via `SwImportRolePolicy`:
-//   1. `os_cap_arena_exec`           (#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e)
+//   1. `os_cap_arena_exec`           (#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93)
 //   2. `os_gpu_compositor_auth_exec` (#33c4b15eb15968a6c4cafaa47241f4898e85c85564a5cbc451e6b60da0a6f7ce)
 //   3. `os_nvme_boot_init_exec`      (#b5dfa1b9aec3695efa2fe4786dca79f7faa5b693584b175351a27d6b51cd8b0c)
-//   4. `os_nvme_queue_v2_exec`       (#3f367437de8a26b389a69c5f8a210a9663f8140f876eb731b4cb451683016c87)
+//   4. `os_nvme_queue_v2_exec`       (#9e58b74d8cf7f87a5086d048ad1252c5d7ab582bb74cbcffe60fd85705c334cb)
 //
 // Security Composition Invariants (checked statically by `os_roles::check_os_node` AND
 // formally proven down to exact x86-64 bytes in `NobleComposedNvmeAuthE2E.lean`):
@@ -103,7 +103,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         // 2. Mint boot GPU capability via `os_cap_arena_exec` (op=1 MINT, scheme=1, rights=0x1F).
         buf.store.u64 %p_cap_io, %c0, %c1
         buf.store.u64 %p_cap_io, %c8, %c31
-        %cap_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c1, %c0)
+        %cap_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c1, %c0)
         %gpu_mint_ok = i64.eq %cap_rc, %c0
         if %gpu_mint_ok {
           %g_slot = buf.load.u64 %p_cap_io, %c32
@@ -124,7 +124,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
             // 3. Mint boot NVMe BLK capability via `os_cap_arena_exec` (op=1 MINT, scheme=5 BLK, rights=3 R|W).
             buf.store.u64 %p_cap_io, %c0, %c5
             buf.store.u64 %p_cap_io, %c8, %c3
-            %n_mint_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c1, %c0)
+            %n_mint_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c1, %c0)
             %n_mint_ok = i64.eq %n_mint_rc, %c0
             if %n_mint_ok {
               %n_slot = buf.load.u64 %p_cap_io, %c32
@@ -164,7 +164,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
         if %is_mint {
           buf.store.u64 %p_cap_io, %c0, %c_w0
           buf.store.u64 %p_cap_io, %c8, %c_w1
-          %m_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c1, %c0)
+          %m_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c1, %c0)
           %m_ok = i64.eq %m_rc, %c0
           if %m_ok {
             %m_slot = buf.load.u64 %p_cap_io, %c32
@@ -199,7 +199,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
             buf.store.u64 %p_cap_io, %c8, %c_epoch
             buf.store.u64 %p_cap_io, %c16, %c_w0
             buf.store.u64 %p_cap_io, %c24, %c_w1
-            %ck_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c2, %c0)
+            %ck_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c2, %c0)
             %ret = copy %ck_rc
           } else {
             %is_att = i64.eq %req_sub_op, %c3
@@ -207,7 +207,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
               buf.store.u64 %p_cap_io, %c0, %c_slot
               buf.store.u64 %p_cap_io, %c8, %c_epoch
               buf.store.u64 %p_cap_io, %c16, %c_rights
-              %at_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c3, %c0)
+              %at_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c3, %c0)
               %at_ok = i64.eq %at_rc, %c0
               if %at_ok {
                 %new_rts = buf.load.u64 %p_cap_io, %c32
@@ -220,7 +220,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
               if %is_rev {
                 buf.store.u64 %p_cap_io, %c0, %c_slot
                 buf.store.u64 %p_cap_io, %c8, %c_epoch
-                %rv_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c4, %c0)
+                %rv_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c4, %c0)
                 %rv_ok = i64.eq %rv_rc, %c0
                 %rv_lt16 = i64.ult %c_slot, %c16
                 %rv_sync = i64.and %rv_ok, %rv_lt16
@@ -261,7 +261,7 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
             buf.store.u64 %p_cap_io, %c8, %g_req_epoch
             buf.store.u64 %p_cap_io, %c16, %c1
             buf.store.u64 %p_cap_io, %c24, %gpu_req_right
-            %g_auth_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %p_cap_io, %c2, %c0)
+            %g_auth_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %p_cap_io, %c2, %c0)
             %g_auth_ok = i64.eq %g_auth_rc, %c0
             if %g_auth_ok {
               %gw0 = buf.load.u64 %io, %c32
@@ -326,13 +326,13 @@ fn os_step_root_nvme_auth_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64
               buf.store.u64 %io, %c24, %nvme_req_right
 
               // Mandatory authority check via `os_cap_arena_exec` (op=2 CHECK, scheme=5 BLK).
-              %n_auth_rc = call_sw @os_cap_arena_exec#301aefa79e6999db425878ded15d017d0e5e6e79db74700de4f49f848891334e(%p_cap, %io, %c2, %c0)
+              %n_auth_rc = call_sw @os_cap_arena_exec#cccf176762bbf6bfdd41a313df7375b2d99a43c38aa4fb440b4de5455315ad93(%p_cap, %io, %c2, %c0)
 
               // ZERO writes to `%io` (and ZERO stores anywhere) between CHECK and NVMe sink!
               %n_auth_ok = i64.eq %n_auth_rc, %c0
               if %n_auth_ok {
                 // Consume affine `CapabilityGrant` permit in arg 3 on strictly dominating == 0 branch!
-                %nvme_rc = call_sw @os_nvme_queue_v2_exec#3f367437de8a26b389a69c5f8a210a9663f8140f876eb731b4cb451683016c87(%p_nvme, %io, %req_sub_op, %n_auth_rc)
+                %nvme_rc = call_sw @os_nvme_queue_v2_exec#9e58b74d8cf7f87a5086d048ad1252c5d7ab582bb74cbcffe60fd85705c334cb(%p_nvme, %io, %req_sub_op, %n_auth_rc)
                 %ret = copy %nvme_rc
               } else {
                 %ret = copy %e_denied

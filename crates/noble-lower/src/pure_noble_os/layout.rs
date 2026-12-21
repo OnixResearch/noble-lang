@@ -235,11 +235,11 @@ pub(super) const PURE_OS_CALLEE_SOURCES: [(&str, &str); 7] = [
 ];
 
 /// Exact byte length of the Lean-proved Pure Noble OS linked kernel (`os_pure_kernel_step` + 7 callees).
-pub const EXPECTED_PURE_OS_KERNEL_LEN: usize = 41_219;
+pub const EXPECTED_PURE_OS_KERNEL_LEN: usize = 41_571;
 
-/// Exact BLAKE3 digest of the Lean-proved Pure Noble OS linked `.text` bytes (`NOS-3 Part A`).
+/// Exact BLAKE3 digest of the Pure Noble OS linked `.text` bytes (`NOS-3 Part A`, post-`9beca26d`).
 pub const EXPECTED_PURE_OS_RAW_LINKED_TEXT_BLAKE3: &str =
-    "c1163e6918242dc0a9d29fe628b78fdb4e9d90d790d2c3ce8c301c51a484b191";
+    "189fed32ef6d3ced90c407e4191246b311750a17e77edf818dd846d6c2b35f66";
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_net_frame_exec` (`NOS-2 Part A`).
 pub const EXPECTED_OS_NET_FRAME_LEN: usize = 3_797;
@@ -255,10 +255,10 @@ pub const EXPECTED_OS_VIRTIO_BLK_RING_RAW_TEXT_BLAKE3: &str =
 pub const EXPECTED_NOS4_VERIFIED_BYTES: usize =
     EXPECTED_PURE_OS_KERNEL_LEN + EXPECTED_OS_NET_FRAME_LEN + EXPECTED_OS_VIRTIO_BLK_RING_LEN;
 
-/// Exact byte length and BLAKE3 digest of Lean-proved `os_blake3_auth_exec` (`NOS-5`).
-pub const EXPECTED_OS_BLAKE3_AUTH_LEN: usize = 3_930;
+/// Exact byte length and BLAKE3 digest of `os_blake3_auth_exec` (`NOS-5`, single 4 KiB RX page post-`9beca26d`).
+pub const EXPECTED_OS_BLAKE3_AUTH_LEN: usize = 4_064;
 pub const EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3: &str =
-    "3040e3b8be9ef96f7299168f7e61cb96d43ff073db396ff3804a6b3f10803b91";
+    "7a38f104f6482ac0cb8cb80b6ecd4abbe20f5da655963b4961989bafe00e44f4";
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_cap_policy_exec` (`Noble Core` Track 4).
 pub const EXPECTED_OS_CAP_POLICY_LEN: usize = 3_833;
@@ -281,10 +281,10 @@ pub const EXPECTED_OS_AEAD_CHACHA_LEN: usize = 4_027;
 pub const EXPECTED_OS_AEAD_CHACHA_RAW_TEXT_BLAKE3: &str =
     "47b1240e77365627ab37447d453a6f5b5d14408fed275c285742dd835b436e83";
 
-/// Exact byte length and BLAKE3 digest of Lean-proved `os_merkle_cafs_exec` (`NOS-9` / `NOS-10`).
-pub const EXPECTED_OS_MERKLE_CAFS_LEN: usize = 4_094;
+/// Exact byte length and BLAKE3 digest of `os_merkle_cafs_exec` (`NOS-9` / `NOS-10`, post-`9beca26d`/`5e517441`).
+pub const EXPECTED_OS_MERKLE_CAFS_LEN: usize = 5_047;
 pub const EXPECTED_OS_MERKLE_CAFS_RAW_TEXT_BLAKE3: &str =
-    "4418eea842305fd14c8af5cb70e1a371ae57b83bb725d99ae5a34040bb727c54";
+    "6c35e27f8d0da28b74aa55ef59cc3e189b4412322e052b4227d06a83496b11e0";
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_gossip_peer_exec` (`NOS-8` / `NOS-10`).
 pub const EXPECTED_OS_GOSSIP_PEER_LEN: usize = 4_096;
@@ -636,61 +636,61 @@ pub(super) const NOS7_HW_LAYOUT: HwLayout = HwLayout {
 // NOS-10 Fixed 4 KiB Page-Aligned Hardware W^X Memory Map (16 Kernels = 75,205 B)
 // ============================================================================
 
-/// NOS-10 `PT_LOAD[0]` (`PF_R | PF_X`): 21 pages = 86,016 B (`0x0020_0000..0x0021_5000`).
+/// NOS-10 `PT_LOAD[0]` (`PF_R | PF_X`): 22 pages = 90,112 B (`0x0020_0000..0x0021_6000`).
 /// - Page 0 (`0x0020_0000`): Pure-Rust NOS-10 trampoline (`<= 3,840 B`) + XEN PVH note at `+0x0F00`
-/// - Pages 1..18 (`0x0020_1000..0x0021_2000`): All 13 NOS-7 Lean-proved kernels (`62,988 B`)
-/// - Page 18 (`0x0021_2000..0x0021_3000`): Lean-proved `os_aead_chacha_exec` (`4,027 B`)
-/// - Page 19 (`0x0021_3000..0x0021_4000`): Lean-proved `os_merkle_cafs_exec` (`4,094 B`)
-/// - Page 20 (`0x0021_4000..0x0021_5000`): Lean-proved `os_gossip_peer_exec` (`4,096 B`)
-pub const NOS10_RX_LOAD_PAGES: usize = 21;
-pub const NOS10_RX_LOAD_SIZE: usize = NOS10_RX_LOAD_PAGES * PAGE_SIZE; // 86,016 B
+/// - Pages 1..18 (`0x0020_1000..0x0021_2000`): All 13 NOS-7 kernels
+/// - Page 18 (`0x0021_2000..0x0021_3000`): `os_aead_chacha_exec` (`4,027 B`)
+/// - Pages 19..21 (`0x0021_3000..0x0021_5000`): `os_merkle_cafs_exec` (`5,047 B`, 2 × 4 KiB W^X pages post-`9beca26d`/`5e517441`)
+/// - Page 21 (`0x0021_5000..0x0021_6000`): `os_gossip_peer_exec` (`4,096 B`)
+pub const NOS10_RX_LOAD_PAGES: usize = 22;
+pub const NOS10_RX_LOAD_SIZE: usize = NOS10_RX_LOAD_PAGES * PAGE_SIZE; // 90,112 B
 pub const NOS10_AEAD_CHACHA_VADDR: u64 = 0x0021_2000;
 pub const NOS10_AEAD_CHACHA_OFFSET_IN_RX: usize = 18 * PAGE_SIZE;
 pub const NOS10_MERKLE_CAFS_VADDR: u64 = 0x0021_3000;
 pub const NOS10_MERKLE_CAFS_OFFSET_IN_RX: usize = 19 * PAGE_SIZE;
-pub const NOS10_GOSSIP_PEER_VADDR: u64 = 0x0021_4000;
-pub const NOS10_GOSSIP_PEER_OFFSET_IN_RX: usize = 20 * PAGE_SIZE;
+pub const NOS10_GOSSIP_PEER_VADDR: u64 = 0x0021_5000;
+pub const NOS10_GOSSIP_PEER_OFFSET_IN_RX: usize = 21 * PAGE_SIZE;
 
 /// NOS-10 `PT_LOAD[1]` (`PF_R | PF_W`, strictly `NX`):
-/// `0x0021_5000..0x0022_A000` (21 pages = 86,016 B memsz; 6 file-backed pages = 24,576 B filesz).
-pub const NOS10_RW_LOAD_VADDR: u64 = 0x0021_5000;
-pub const NOS10_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + NOS10_RX_LOAD_SIZE as u64; // 0x0001_6000
+/// `0x0021_6000..0x0022_B000` (21 pages = 86,016 B memsz; 6 file-backed pages = 24,576 B filesz).
+pub const NOS10_RW_LOAD_VADDR: u64 = 0x0021_6000;
+pub const NOS10_RW_LOAD_FILE_OFFSET: u64 = RX_LOAD_FILE_OFFSET + NOS10_RX_LOAD_SIZE as u64; // 0x0001_7000
 pub const NOS10_RW_LOAD_FILE_PAGES: usize = 6; // PML4, PDPT, PD, PT, GDT+IDT, NOS10_CONFIG
 pub const NOS10_RW_LOAD_FILESZ: usize = NOS10_RW_LOAD_FILE_PAGES * PAGE_SIZE; // 24,576 B
-pub const NOS10_RW_LOAD_MEM_PAGES: usize = 21; // pages 21..42 (0x0021_5000..0x0022_A000)
+pub const NOS10_RW_LOAD_MEM_PAGES: usize = 21; // pages 22..43 (0x0021_6000..0x0022_B000)
 pub const NOS10_RW_LOAD_MEMSZ: usize = NOS10_RW_LOAD_MEM_PAGES * PAGE_SIZE; // 86,016 B
 pub const NOS10_ELF_TOTAL_BYTES: usize =
-    RX_LOAD_FILE_OFFSET as usize + NOS10_RX_LOAD_SIZE + NOS10_RW_LOAD_FILESZ; // 114,688 B
+    RX_LOAD_FILE_OFFSET as usize + NOS10_RX_LOAD_SIZE + NOS10_RW_LOAD_FILESZ; // 118,784 B
 
-pub const NOS10_PML4_VADDR: u64 = 0x0021_5000;
-pub const NOS10_PDPT_VADDR: u64 = 0x0021_6000;
-pub const NOS10_PD_VADDR: u64 = 0x0021_7000;
-pub const NOS10_PT_VADDR: u64 = 0x0021_8000;
-pub const NOS10_GDT_VADDR: u64 = 0x0021_9000;
-pub const NOS10_GDTR_VADDR: u64 = 0x0021_9018;
-pub const NOS10_IDTR_VADDR: u64 = 0x0021_9028;
-pub const NOS10_IDT_VADDR: u64 = 0x0021_9100;
-pub const NOS10_CONFIG_VADDR: u64 = 0x0021_A000;
+pub const NOS10_PML4_VADDR: u64 = 0x0021_6000;
+pub const NOS10_PDPT_VADDR: u64 = 0x0021_7000;
+pub const NOS10_PD_VADDR: u64 = 0x0021_8000;
+pub const NOS10_PT_VADDR: u64 = 0x0021_9000;
+pub const NOS10_GDT_VADDR: u64 = 0x0021_A000;
+pub const NOS10_GDTR_VADDR: u64 = 0x0021_A018;
+pub const NOS10_IDTR_VADDR: u64 = 0x0021_A028;
+pub const NOS10_IDT_VADDR: u64 = 0x0021_A100;
+pub const NOS10_CONFIG_VADDR: u64 = 0x0021_B000;
 
-// NOS-10 BSS zeroed at boot (0x0021_B000..0x0022_5000 = 10 pages = 40,960 B = 5,120 qwords)
-pub const NOS10_OS_WORLD_VADDR: u64 = 0x0021_B000; // 16 KiB (pages 27..30)
-pub const NOS10_IO_BUF_VADDR: u64 = 0x0021_F000; // 4 KiB COM1/kernel I/O mailbox (page 31)
-pub const NOS10_AUTH_CTX_VADDR: u64 = 0x0022_0000; // 2048 B `%ctx` for os_blake3_auth_exec
-pub const NOS10_AUTH_PKT_VADDR: u64 = 0x0022_0800; // 1024 B `%pkt` for os_blake3_auth_exec
-pub const NOS10_SMP_IO_VADDR: u64 = 0x0022_0C00; // 64 B `%io` for os_smp_sched_exec
-pub const NOS10_POLICY_IO_VADDR: u64 = 0x0022_0C40; // 64 B `%io` for os_cap_policy_exec
-pub const NOS10_MERKLE_IO_VADDR: u64 = 0x0022_0C80; // 64 B `%io` for os_merkle_cafs_exec
-pub const NOS10_GOSSIP_IO_VADDR: u64 = 0x0022_0CC0; // 64 B `%io` for os_gossip_peer_exec
-pub const NOS10_POLICY_TABLE_VADDR: u64 = 0x0022_1000; // 1024 B `%table` for os_cap_policy_exec
-pub const NOS10_GOSSIP_TBL_VADDR: u64 = 0x0022_1800; // 2048 B `%tbl` for os_gossip_peer_exec
-pub const NOS10_SMP_SCHED_STATE_VADDR: u64 = 0x0022_2000; // 4096 B `%sched` for os_smp_sched_exec
-pub const NOS10_AEAD_CTX_VADDR: u64 = 0x0022_3000; // 2048 B `%ctx` for os_aead_chacha_exec
-pub const NOS10_AEAD_PKT_VADDR: u64 = 0x0022_3800; // 1024 B `%pkt` for os_aead_chacha_exec
-pub const NOS10_AEAD_SAVED_CT_VADDR: u64 = 0x0022_3C00; // 128 B saved ciphertext copy for replay/decrypt
-pub const NOS10_MERKLE_FS_VADDR: u64 = 0x0022_4000; // 4096 B `%fs` for os_merkle_cafs_exec
-pub const NOS10_STACK_GUARD_PAGE_IDX: usize = 37; // 0x0022_5000 UNMAPPED P=0
-pub const NOS10_STACK_GUARD_VADDR: u64 = 0x0022_5000;
-pub const NOS10_STACK_TOP_VADDR: u64 = 0x0022_A000; // 16 KiB stack: 0x0022_6000..0x0022_A000
+// NOS-10 BSS zeroed at boot (0x0021_C000..0x0022_6000 = 10 pages = 40,960 B = 5,120 qwords)
+pub const NOS10_OS_WORLD_VADDR: u64 = 0x0021_C000; // 16 KiB (pages 28..31)
+pub const NOS10_IO_BUF_VADDR: u64 = 0x0022_0000; // 4 KiB COM1/kernel I/O mailbox (page 32)
+pub const NOS10_AUTH_CTX_VADDR: u64 = 0x0022_1000; // 2048 B `%ctx` for os_blake3_auth_exec
+pub const NOS10_AUTH_PKT_VADDR: u64 = 0x0022_1800; // 1024 B `%pkt` for os_blake3_auth_exec
+pub const NOS10_SMP_IO_VADDR: u64 = 0x0022_1C00; // 64 B `%io` for os_smp_sched_exec
+pub const NOS10_POLICY_IO_VADDR: u64 = 0x0022_1C40; // 64 B `%io` for os_cap_policy_exec
+pub const NOS10_MERKLE_IO_VADDR: u64 = 0x0022_1C80; // 64 B `%io` for os_merkle_cafs_exec
+pub const NOS10_GOSSIP_IO_VADDR: u64 = 0x0022_1CC0; // 64 B `%io` for os_gossip_peer_exec
+pub const NOS10_POLICY_TABLE_VADDR: u64 = 0x0022_2000; // 1024 B `%table` for os_cap_policy_exec
+pub const NOS10_GOSSIP_TBL_VADDR: u64 = 0x0022_2800; // 2048 B `%tbl` for os_gossip_peer_exec
+pub const NOS10_SMP_SCHED_STATE_VADDR: u64 = 0x0022_3000; // 4096 B `%sched` for os_smp_sched_exec
+pub const NOS10_AEAD_CTX_VADDR: u64 = 0x0022_4000; // 2048 B `%ctx` for os_aead_chacha_exec
+pub const NOS10_AEAD_PKT_VADDR: u64 = 0x0022_4800; // 1024 B `%pkt` for os_aead_chacha_exec
+pub const NOS10_AEAD_SAVED_CT_VADDR: u64 = 0x0022_4C00; // 128 B saved ciphertext copy for replay/decrypt
+pub const NOS10_MERKLE_FS_VADDR: u64 = 0x0022_5000; // 4096 B `%fs` for os_merkle_cafs_exec
+pub const NOS10_STACK_GUARD_PAGE_IDX: usize = 38; // 0x0022_6000 UNMAPPED P=0
+pub const NOS10_STACK_GUARD_VADDR: u64 = 0x0022_6000;
+pub const NOS10_STACK_TOP_VADDR: u64 = 0x0022_B000; // 16 KiB stack: 0x0022_7000..0x0022_B000
 
 pub(super) const NOS10_CFG_GOSSIP_PEERS_OFF: usize = 0x350; // 3 * 48 B = 144 B (0x350..0x3E0)
 pub(super) const NOS10_CFG_AEAD_PT_OFF: usize = 0x3E0; // 32 B plaintext (0x3E0..0x400)

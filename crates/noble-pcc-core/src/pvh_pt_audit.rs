@@ -55,7 +55,7 @@ pub const R5_PURE_KERNEL_VADDR: u64 = 0x0020_1000;
 
 /// Fixed R5-HW pure-Noble linked kernel byte length (`EXPECTED_PURE_OS_KERNEL_LEN`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const R5_PURE_KERNEL_LEN: u64 = 41_219;
+pub const R5_PURE_KERNEL_LEN: u64 = 41_571;
 
 /// Fixed R5-HW `os_blake3_auth_exec` start VA (`R5_BLAKE3_AUTH_VADDR`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -63,7 +63,7 @@ pub const R5_BLAKE3_AUTH_VADDR: u64 = 0x0020_c000;
 
 /// Fixed R5-HW `os_blake3_auth_exec` byte length (`EXPECTED_OS_BLAKE3_AUTH_LEN`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const R5_BLAKE3_AUTH_LEN: u64 = 4_060;
+pub const R5_BLAKE3_AUTH_LEN: u64 = 4_064;
 
 /// Fixed R5-HW `os_nvme_queue_exec` start VA (`R5_NVME_QUEUE_VADDR`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -123,11 +123,11 @@ pub const R5_COMPOSED_CAP_ARENA_VADDR: u64 = 0x0020_1de0;
 
 /// Fixed `--r5-hw-composed` `os_cap_arena_exec` exact byte length.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const R5_COMPOSED_CAP_ARENA_LEN: u64 = 2_727;
+pub const R5_COMPOSED_CAP_ARENA_LEN: u64 = 3_088;
 
 /// Fixed `--r5-hw-composed` `os_gpu_compositor_auth_exec` VA inside linked root.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const R5_COMPOSED_GPU_AUTH_VADDR: u64 = 0x0020_2890;
+pub const R5_COMPOSED_GPU_AUTH_VADDR: u64 = 0x0020_29f0;
 
 /// Fixed `--r5-hw-composed` `os_gpu_compositor_auth_exec` exact byte length.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -135,7 +135,7 @@ pub const R5_COMPOSED_GPU_AUTH_LEN: u64 = 4_072;
 
 /// Fixed `--r5-hw-composed` `os_nvme_queue_v2_exec` VA inside linked root.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const R5_COMPOSED_NVME_QUEUE_V2_VADDR: u64 = 0x0020_3880;
+pub const R5_COMPOSED_NVME_QUEUE_V2_VADDR: u64 = 0x0020_39e0;
 
 /// Fixed `--r5-hw-composed` `os_nvme_queue_v2_exec` exact byte length.
 #[cfg_attr(verus_keep_ghost, verus_verify)]

@@ -117,7 +117,7 @@ fn os_pure_kernel_step(buf.u8 %world, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
         buf.store.u64 %p_sio, %c0, %c0
         buf.store.u64 %p_sio, %c8, %c31
       }
-      %rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_sio, %c1, %c0)
+      %rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_sio, %c1, %c0)
     }
 
     // 2/3/4/5. Schedule shared ring self-test, CAFS mkfs+validate, SIP 0 spawn, and NMSH v1 self-check.

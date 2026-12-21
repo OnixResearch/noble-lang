@@ -8660,7 +8660,7 @@ mod tests {
         assert_eq!(rec.guest_ip, "172.16.2.54");
         assert_eq!(rec.gateway_ip, "172.16.2.1");
         assert_eq!(rec.verified_kernels_count, 18);
-        assert_eq!(rec.verified_total_text_bytes, 37_876);
+        assert_eq!(rec.verified_total_text_bytes, 38_237);
         assert_eq!(rec.verified_section_bytes, 45_056);
         assert!(
             rec.c_text_section_bytes < 91_762,

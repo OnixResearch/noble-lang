@@ -6,7 +6,7 @@
 //
 // Composes three separately verified Pure Noble OS StoreWorld engines via `call_sw`
 // linked strictly through untrusted `SwLinkInputTable` inputs (zero synthetic proof records):
-//   1. `os_cap_arena_exec`           (#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c)
+//   1. `os_cap_arena_exec`           (#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2)
 //   2. `os_gpu_compositor_auth_exec` (#0831b5144b36eae8ee10bac57e1e9eba047f8f021ef5f6dc49d79e2b8ecd178b)
 //   3. `os_nvme_queue_exec`          (#b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c)
 //
@@ -117,7 +117,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
       // 1. Mint boot GPU capability via `os_cap_arena_exec` (op=1 MINT, scheme=1, rights=0x1F).
       buf.store.u64 %p_cap_io, %c0, %c1
       buf.store.u64 %p_cap_io, %c8, %c31
-      %cap_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+      %cap_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c1, %c0)
       %gpu_mint_ok = i64.eq %cap_rc, %c0
       if %gpu_mint_ok {
         %g_slot = buf.load.u64 %p_cap_io, %c32
@@ -138,7 +138,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
           // 2. Mint boot NVMe capability via `os_cap_arena_exec` (op=1 MINT, scheme=5 BLK, rights=3 R|W).
           buf.store.u64 %p_cap_io, %c0, %c5
           buf.store.u64 %p_cap_io, %c8, %c3
-          %n_mint_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+          %n_mint_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c1, %c0)
           %n_mint_ok = i64.eq %n_mint_rc, %c0
           if %n_mint_ok {
             %n_slot = buf.load.u64 %p_cap_io, %c32
@@ -170,7 +170,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
         if %is_mint {
           buf.store.u64 %p_cap_io, %c0, %req_w0
           buf.store.u64 %p_cap_io, %c8, %req_w1
-          %m_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c1, %c0)
+          %m_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c1, %c0)
           %m_ok = i64.eq %m_rc, %c0
           if %m_ok {
             %m_slot = buf.load.u64 %p_cap_io, %c32
@@ -205,7 +205,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
             buf.store.u64 %p_cap_io, %c8, %req_epoch
             buf.store.u64 %p_cap_io, %c16, %req_w0
             buf.store.u64 %p_cap_io, %c24, %req_w1
-            %ck_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+            %ck_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c2, %c0)
             %ret = copy %ck_rc
           } else {
             %is_att = i64.eq %req_sub_op, %c3
@@ -213,7 +213,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
               buf.store.u64 %p_cap_io, %c0, %req_slot
               buf.store.u64 %p_cap_io, %c8, %req_epoch
               buf.store.u64 %p_cap_io, %c16, %req_rights
-              %at_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c3, %c0)
+              %at_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c3, %c0)
               %at_ok = i64.eq %at_rc, %c0
               if %at_ok {
                 %new_rts = buf.load.u64 %p_cap_io, %c32
@@ -226,7 +226,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
               if %is_rev {
                 buf.store.u64 %p_cap_io, %c0, %req_slot
                 buf.store.u64 %p_cap_io, %c8, %req_epoch
-                %rv_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c4, %c0)
+                %rv_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c4, %c0)
                 %rv_ok = i64.eq %rv_rc, %c0
                 %rv_lt16 = i64.ult %req_slot, %c16
                 %rv_sync = i64.and %rv_ok, %rv_lt16
@@ -265,7 +265,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
             buf.store.u64 %p_cap_io, %c8, %req_epoch
             buf.store.u64 %p_cap_io, %c16, %c1
             buf.store.u64 %p_cap_io, %c24, %gpu_req_right
-            %g_auth_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+            %g_auth_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c2, %c0)
             buf.store.u64 %p_meta, %c16, %g_auth_rc
             buf.store.u64 %io, %c112, %g_auth_rc
             %g_auth_ok = i64.eq %g_auth_rc, %c0
@@ -321,7 +321,7 @@ fn os_step_root_exec(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
               buf.store.u64 %p_cap_io, %c8, %req_epoch
               buf.store.u64 %p_cap_io, %c16, %c5
               buf.store.u64 %p_cap_io, %c24, %nvme_req_right
-              %n_auth_rc = call_sw @os_cap_arena_exec#5415765cbef831462e7d3838cf6491b97d1e65db219ab9689ade11c188ef336c(%world, %p_cap_io, %c2, %c0)
+              %n_auth_rc = call_sw @os_cap_arena_exec#23960642bec7d27bc0f024d54d995beb671e37cde426ff2ad51fe5e9ad51ffe2(%world, %p_cap_io, %c2, %c0)
               buf.store.u64 %p_meta, %c16, %n_auth_rc
               %n_auth_ok = i64.eq %n_auth_rc, %c0
 
