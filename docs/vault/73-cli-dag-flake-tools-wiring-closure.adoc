@@ -1,0 +1,37 @@
+= CLI, Unified RSI Lattice DAG, Flake Triple-Kernel & Anti-Drift Tools Wiring Closure (`2026-12-21`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wiring, cli, lattice, flake, xtask, rsi, hott, pku, hotswap
+:updated: 2026-12-21
+
+== 1. Summary
+
+Following a full repository-wide unused/unwired audit across all `41` crates, `113` `.nssa` kernels, `261` Lean proof modules, and `43` Lattice workflows, a 3-worker strictly file-disjoint swarm wired every built-but-unwired RSI, HoTT, PKU, Snapshot Clone, Multi-ISA, and W^X Market Hot-Swap engine into live CLI subcommands, closed the end-to-end 8-node Lattice Nickel RSI DAG, registered the 3 new HoTT-inspired Lean 4.35 proof modules in `flake.nix` + `REQUIRED_LEAN_FILES`, and added a permanent `cargo xtask check-tools-wiring [--build-tools]` anti-drift gate.
+
+== 2. Deliverables & Live Receipts
+
+[cols="2,2,5", options="header"]
+|===
+| Track | Commit | Wired Entrypoints & Measured Live Receipts
+
+| **`wire-w1-lower-cli`**
+| `22934935`
+| Wired 4 live CLI subcommands onto `crates/noble-lower/src/main.rs` (`--json`, `--out <FILE>`, `--help`): `evolve-passes` (`14,726 B -> 8,962 B`, `39.14%`, `13/13` mutants killed), `rep-transport-rsi` (`465 B -> 212 B`, `6,144` bijectivity + `384` SSA commutation vectors), `opt-path-groupoid` (`2` homotopy classes, `4` homotopic paths deduplicated, packed winner `45 B / 17 i`), and `pack-multi-target` (`5` target slices `x86_64`/`aarch64`/`riscv64`/`wasm32`/`rtl`, NFAT v3 `4,122 B`). Verified by `lower_rsi_hott_cli_e2e` (`6/6` PASS).
+
+| **`wire-w2-tools-clis`**
+| `95e3998e`
+| Wired 4 live CLI subcommands across standalone `tools/` binaries with zero new Gate 17 sites: `noble-exec rsi-eval` (`admitted=3/8`, `rejected=5`, `warm_hits=117`, `rx_mappings=1`, `pku_domains=12`, LMS failover verified), `noble-exec snapshot-clone-probe` (`cloud-hypervisor v54.0.0`, `kvm=true`, `preferred_mode=copyonwrite`), `noble-iroh-store rsi-market-hotswap` (`gen_trace=1->2->3`, `rejected=8`, `rollbacks=1`, `rx_leaks=0`), and `noble-prod-stack rsi-hotswap-demo` (`gen_trace=1->2->3`, `22,343 B -> 20,647 B`, `100%` parity, `31` live Bun WASM calls/gen). Verified by `exec_rsi_cli_e2e`, `iroh_rsi_cli_e2e`, and `prod_stack_rsi_cli_e2e`.
+
+| **`wire-w3-dag-flake-xtask`**
+| `3399022f`
+| Upgraded `workflows/noble-self-dogfood-100x-rsi.ncl` to chain all wired CLIs live (`noble dogfood-gate` + `self-rsi spec-audit` -> `self-rsi prefilter` -> `noble-lower evolve-passes` + `rep-transport-rsi` + `opt-path-groupoid` + `self-rsi lower-pareto` -> `noble-exec rsi-eval` + `noble-iroh-store rsi-market-hotswap` + `check-tcb-hygiene` -> native `Condition` -> `self-rsi distill-feedback` -> native `Merge`). Added `lean-tk-hott-transport-twolevel` to `flake.nix` + `REQUIRED_LEAN_FILES` in `xtask/src/hygiene.rs`. Built `xtask/src/tools_wiring.rs` (`cargo xtask check-tools-wiring [--build-tools] [--json]`).
+|===
+
+== 3. Integrated Final Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **`17/17` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`).
+* `cargo --offline xtask dev-check`: **`4/4` PASS**.
+* `cargo --offline xtask check-tools-wiring --build-tools --json`: **100% PASS** (all CLI hooks, `flake.nix` HoTT triple-kernel registration, `workflows/noble-self-dogfood-100x-rsi.ncl` static + `nickel typecheck`, and 4/4 standalone `tools/` offline `cargo check`).
+* Live end-to-end `lattice run noble-self-dogfood-100x-rsi --allow-local-effects`: **`succeeded`** across all 8 nodes chaining every newly wired CLI live.
+
+Upstream Friction: none
