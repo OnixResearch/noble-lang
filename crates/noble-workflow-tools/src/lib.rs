@@ -17,5 +17,6 @@ pub mod rsi_foundry;
 pub mod rtl;
 pub mod rtl_lap;
 pub mod sandbox;
+pub mod self_rsi_loop;
 pub mod ship;
 pub mod specialize;
