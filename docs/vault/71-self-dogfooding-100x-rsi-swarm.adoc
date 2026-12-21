@@ -1,0 +1,41 @@
+= Self-Dogfooding 100x RSI Swarm: All 6 Closed-Loop Self-Improvement Pillars Live on Zen 5 (`2026-12-21`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, rsi, self-dogfooding, foundry, tv, fastvc, valence, execd, pku, superopt-market, hotswap, lattice
+:updated: 2026-12-21
+
+== 1. Summary
+
+A 4-worker strictly file-disjoint swarm wired all **6 Self-Dogfooding 100x RSI (Recursive Self-Improvement) loops** live end-to-end across Noble, turning Noble's frozen `spec_id` + `SealPermit` + `NoStdLeanKernel` + `kernels/verify/tv_*.nssa` + AMD Zen 5 `PROT_NONE` + PKU stack into an automated zero-regression self-improvement engine orchestrated by a live typed **Lattice Nickel DAG (`workflows/noble-self-dogfood-100x-rsi.ncl`)**.
+
+[cols="2,2,5", options="header"]
+|===
+| Worker / Loops | Commit | Measured Live Receipts
+
+| **`rsi-w1-foundry` (Loops #1, #3 orch, #4 distill)**
+| `98c3ffad`
+| Built `crates/noble-workflow-tools/src/self_rsi_loop.rs` (`noble-workflow-tools self-rsi`) targeting **12** of Noble's own hot `.nssa` kernels (`blake3_compress`, `lms_ct_root_eq`, `rfc8439_ct_verify`, `admitter_npkg_v3`, `admitter_nld1_check`, `tv_cfg_regalloc`, `tv_peephole_equiv`, `tv_autovec_equiv`, `tv_nsto_dag_link`, `noble_alpha_hash_prep`, `noble_hygiene_scan`, `agent_eval_admit`): `12/12` `<50 ms` FastVC pre-filter; multi-route Pareto lowering **`181,726 B -> 109,533 B` (`-72,193 B` / `-39.72%`)** & static stack **`40,256 B -> 19,416 B` (`-51.76%`)** (`-70.39%` / `3.38x` smaller across the 10 multi-route kernels; `blake3_compress` `-84.4%`, `tv_cfg_regalloc` `-74.9%`, `admitter_npkg_v3` `-71.7%`); real `proof_oracle::run_distill` feedback growing `valence.distilled-hints.v1` **`0 -> 200 -> 271`** hints (`1,159` theorems, `131` combinators, `132` invariant patterns); typed Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl` verified via `nickel typecheck` and live `lattice run --allow-local-effects` (`succeeded`).
+
+| **`rsi-w2-compiler` (Loop #2)**
+| `02b18f7f`
+| Built `crates/noble-lower/src/self_evolving_passes.rs` evolving `PeepholeRewrite`, `RegAllocHeuristic`, `AutoVecPattern`, and `NstoDagLinkSchedule` passes gated fail-closed (`E_SELF_TV_REJECTED`) by all **4** self-hosted translation validators (`kernels/verify/tv_*.nssa`): **10** real Noble kernels shrunk **`14,726 B -> 8,962 B` (`-5,764 B` / `-39.14%`; scalar Pareto `-42.01%`)**, **`3,410 -> 2,176` instructions (`-36.19%`)**, `413` `tv_peephole_equiv` rules + `10` `tv_cfg_regalloc` windows + `tv_autovec_equiv` + `tv_nsto_dag_link` verified, **`17/17` (`100%`)** adversarial compiler-pass mutant kill rate, and **`6,014`** live AMD Zen 5 `PROT_NONE` poisoned-stack differential parity calls (`0` mismatches, `0` clobbers, `0` SIGSEGV).
+
+| **`rsi-w3-dogfood-gate` (Loops #4 hints & #5)**
+| `0dcb31f5`
+| Built `crates/noble-tools/src/self_dogfood_gate.rs` executing Noble's own `.nssa` dogfood kernels live: `noble_hygiene_scan.nssa` (`2,712 B`, scans `196,289 B` of real Rust/Lean incl. itself, `9/9` controls, `239.4 ms`), `noble_alpha_hash_prep.nssa` (`462 B`, `100%` byte-for-byte Rust parity, `68.2 ms`), `agent_eval_admit.nssa` (`1,562 B`, `2/2` allow + `8/8` adversarial denials, `7.7 ms`), plus mandatory **Spec-Breaker anti-Goodharting pre-flight** (`18/18` committed dossiers at `100%` mutation kill, `9/9` adversarial self-tests, `536.8 ms`). Added `valence.distilled-hints.v1` (`--hints` on `guard-nssa`/`build-verified`) and Stage **4/4** (`self-dogfood-gate`, `~803 ms`) in `cargo xtask dev-check` (`~4.5 s` total).
+
+| **`rsi-w4-live-hotswap` (Loops #3 runtime & #6)**
+| `86712bd8`
+| Built `tools/noble-execd/src/rsi_eval_runner.rs` (sub-millisecond CA-Fabric + PKU RSI candidate evaluator over reviewed `AgentEvalRuntime`: `--release` registered-spec warm median **`2.275 µs`** = **`1,807.0×`** faster than `4.03 ms` cold, `12` tenants -> **`1`** shared RX page + `12` disjoint PKU domains, `#![no_std]` preserved) and `tools/noble-iroh-store/src/rsi_market_loop.rs` (`RsiMarketHotswapController`: 4-round live `FoundryDaemon` + `SuperoptMarketStore` + `FoundrySpecHandle` W^X hot-swap `gen 1 -> 2 -> 3`, `0` RX leaks, `8` adversarial rejections). Dogfooded live on `tools/noble-prod-stack` (`NobleSQLite v1` + `PQ-Hybrid TLS 1.3`, `22,343 B -> 20,647 B`, `56` Zen 5 `PROT_NONE` calls/gen, `100%` parity across Gen 1/2/3).
+|===
+
+== 2. Integrated Final Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **`17/17` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`).
+* `cargo --offline xtask dev-check`: **`4/4` stages PASS** (Gate 17 + `46/46` `.nssa` guard + `readme --check` + `self-dogfood-gate`).
+* `cargo --offline xtask verify-verus`: **PASS** (`2,367` verified, `0` errors, `700/700` obligations & pins, `0` truncated pins).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`0` errors, `tcb_lock_verified: true`).
+* `nickel typecheck workflows/noble-self-dogfood-100x-rsi.ncl` & live `lattice run`: **PASS**.
+* Full RSI test suites (`noble-workflow-tools`, `noble-lower` `self_evolving_passes_e2e`, `noble-tools`, `noble-execd` `rsi_execd_dogfood_e2e`, `noble-iroh-store` `rsi_market_hotswap_e2e`, `noble-prod-stack` `rsi_prod_stack_hotswap_e2e`): **100% PASS**.
+
+Upstream Friction: noble-lang (`crates/noble-lower/src/store_world_regalloc.rs`): `compile-store-world-regalloc` and `compile-store-world-superopt` reject 2 valid single-branch-if kernels (`noble_hygiene_scan.nssa`, `admitter_nld1_check.nssa`) with `E_SW_PARSE` that `compile-store-world` compiles cleanly -> preserved canonical incumbent fail-closed in `self_rsi_loop.rs` and tracked for follow-up.

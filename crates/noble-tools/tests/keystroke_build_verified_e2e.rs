@@ -75,64 +75,59 @@ fn hex_fill(ch: char) -> String {
     ch.to_string().repeat(64)
 }
 
-const MINIMAL_BASE_NDJSON: &str = concat!(
-    "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-    "{\"il\":1,\"succ\":0}\n",
-    "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleSpecTag\"}}\n",
-    "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"NobleSpecVerified\"}}\n",
-    "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"NobleSpecProof\"}}\n",
-    "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"s\"}}\n",
-    "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"e\"}}\n",
-    "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
-    "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
-    "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"NobleSpecId\"}}\n",
-    "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"NobleExecText\"}}\n",
-    "{\"ie\":0,\"sort\":0}\n",
-    "{\"ie\":1,\"sort\":1}\n",
-    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}\n",
-    "{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n",
-    "{\"ie\":3,\"bvar\":0}\n",
-    "{\"ie\":4,\"bvar\":1}\n",
-    "{\"ie\":5,\"forallE\":{\"binderInfo\":\"default\",\"body\":4,\"name\":7,\"type\":3}}\n",
-    "{\"ie\":6,\"forallE\":{\"binderInfo\":\"default\",\"body\":5,\"name\":6,\"type\":0}}\n",
-    "{\"ie\":7,\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":5,\"type\":2}}\n",
-    "{\"ie\":8,\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":4,\"type\":2}}\n",
-    "{\"ie\":9,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":5,\"type\":2}}\n",
-    "{\"ie\":10,\"lam\":{\"binderInfo\":\"default\",\"body\":9,\"name\":4,\"type\":2}}\n",
-    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":2,\"safety\":\"safe\",\"type\":8,\"value\":10}}\n",
-    "{\"ie\":11,\"lam\":{\"binderInfo\":\"default\",\"body\":3,\"name\":7,\"type\":3}}\n",
-    "{\"ie\":12,\"lam\":{\"binderInfo\":\"default\",\"body\":11,\"name\":6,\"type\":0}}\n",
-    "{\"ie\":13,\"const\":{\"name\":2,\"us\":[]}}\n",
-    "{\"ie\":14,\"app\":{\"arg\":4,\"fn\":13}}\n",
-    "{\"ie\":15,\"app\":{\"arg\":3,\"fn\":14}}\n",
-    "{\"ie\":16,\"forallE\":{\"binderInfo\":\"default\",\"body\":15,\"name\":5,\"type\":2}}\n",
-    "{\"ie\":17,\"forallE\":{\"binderInfo\":\"default\",\"body\":16,\"name\":4,\"type\":2}}\n",
-    "{\"ie\":18,\"lam\":{\"binderInfo\":\"default\",\"body\":12,\"name\":5,\"type\":2}}\n",
-    "{\"ie\":19,\"lam\":{\"binderInfo\":\"default\",\"body\":18,\"name\":4,\"type\":2}}\n",
-    "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":17,\"value\":19}}\n"
-);
-
-fn real_nld1_delta_for_symbol(tmp_dir: &Path, spec_id_hex: &str, exec_hash_hex: &str) -> Vec<u8> {
-    let full = format!(
-        "{MINIMAL_BASE_NDJSON}\
-{{\"in\":10,\"str\":{{\"pre\":8,\"str\":\"{spec_id_hex}\"}}}}\n\
-{{\"in\":11,\"str\":{{\"pre\":9,\"str\":\"{exec_hash_hex}\"}}}}\n\
-{{\"in\":12,\"str\":{{\"pre\":0,\"str\":\"DeltaBoundSpecThm\"}}}}\n\
-{{\"def\":{{\"hints\":\"opaque\",\"levelParams\":[],\"name\":10,\"safety\":\"safe\",\"type\":2,\"value\":6}}}}\n\
-{{\"def\":{{\"hints\":\"opaque\",\"levelParams\":[],\"name\":11,\"safety\":\"safe\",\"type\":2,\"value\":6}}}}\n\
-{{\"ie\":20,\"const\":{{\"name\":10,\"us\":[]}}}}\n\
-{{\"ie\":21,\"const\":{{\"name\":11,\"us\":[]}}}}\n\
-{{\"ie\":22,\"app\":{{\"arg\":20,\"fn\":13}}}}\n\
-{{\"ie\":23,\"app\":{{\"arg\":21,\"fn\":22}}}}\n\
-{{\"ie\":24,\"const\":{{\"name\":3,\"us\":[]}}}}\n\
-{{\"ie\":25,\"app\":{{\"arg\":20,\"fn\":24}}}}\n\
-{{\"ie\":26,\"app\":{{\"arg\":21,\"fn\":25}}}}\n\
-{{\"thm\":{{\"levelParams\":[],\"name\":12,\"type\":23,\"value\":26}}}}\n"
+fn real_nld1_delta_for_symbol(
+    tmp_dir: &Path,
+    target_root: &str,
+    spec_id_hex: &str,
+    exec_hash_hex: &str,
+) -> Vec<u8> {
+    let base = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleSpecPred\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"NobleSpecMk\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":3,\"type\":0}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":3,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":3,\"value\":5}}\n",
+        "{\"ie\":6,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":7,\"app\":{\"arg\":1,\"fn\":6}}\n",
+        "{\"ie\":8,\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":3,\"type\":0}}\n",
+        "{\"ie\":9,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":10,\"lam\":{\"binderInfo\":\"default\",\"body\":9,\"name\":3,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":2,\"safety\":\"safe\",\"type\":8,\"value\":10}}\n"
     );
-    let base_p = tmp_dir.join("base.ndjson");
-    let full_p = tmp_dir.join("full.ndjson");
-    let out_p = tmp_dir.join("delta.nld1");
-    fs::write(&base_p, MINIMAL_BASE_NDJSON).expect("write base");
+    let mut name_lines = String::new();
+    let mut next_name_id = 5usize;
+    let mut pre = 0usize;
+    for seg in target_root.split('.') {
+        name_lines.push_str(&format!(
+            "{{\"in\":{next_name_id},\"str\":{{\"pre\":{pre},\"str\":\"{seg}\"}}}}\n"
+        ));
+        pre = next_name_id;
+        next_name_id += 1;
+    }
+    let thm_name_id = pre;
+    let spec_name_id = next_name_id;
+    let exec_name_id = next_name_id + 1;
+    let full = format!(
+        "{base}{name_lines}\
+{{\"in\":{spec_name_id},\"str\":{{\"pre\":{thm_name_id},\"str\":\"{spec_id_hex}\"}}}}\n\
+{{\"in\":{exec_name_id},\"str\":{{\"pre\":{spec_name_id},\"str\":\"{exec_hash_hex}\"}}}}\n\
+{{\"ie\":11,\"forallE\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":3,\"type\":0}}}}\n\
+{{\"ie\":12,\"app\":{{\"arg\":11,\"fn\":6}}}}\n\
+{{\"ie\":13,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+{{\"ie\":14,\"app\":{{\"arg\":11,\"fn\":13}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":{thm_name_id},\"type\":12,\"value\":14}}}}\n"
+    );
+    let base_p = tmp_dir.join(format!("base_{target_root}.ndjson"));
+    let full_p = tmp_dir.join(format!("full_{target_root}.ndjson"));
+    let out_p = tmp_dir.join(format!("delta_{target_root}.nld1"));
+    fs::write(&base_p, base).expect("write base");
     fs::write(&full_p, &full).expect("write full");
     let enc = Command::new(noble_bin())
         .args(["delta", "encode", "--base"])
@@ -610,9 +605,14 @@ fn release_bundle_and_crypto_so_nld1_dir_regression_and_fail_closed_gate() {
     fs::create_dir_all(&nld1_dir).expect("mkdir nld1_proofs");
     let spec_id_hex = built.manifest["spec_id"].as_str().expect("spec_id");
     let exec_hex = encode_hex(blake3::hash(&built.text_bytes).as_bytes());
-    let sample_delta = real_nld1_delta_for_symbol(tmp.path(), spec_id_hex, &exec_hex);
     for spec in KERNEL_SPECS {
-        fs::write(nld1_dir.join(format!("{}.nld1", spec.symbol)), &sample_delta)
+        let target_root = if !spec.def_name.trim().is_empty() && spec.def_name.len() < 64 {
+            spec.def_name.to_string()
+        } else {
+            format!("Noble.Spec.{}", spec.symbol)
+        };
+        let sym_delta = real_nld1_delta_for_symbol(tmp.path(), &target_root, spec_id_hex, &exec_hex);
+        fs::write(nld1_dir.join(format!("{}.nld1", spec.symbol)), &sym_delta)
             .expect("write symbol nld1");
     }
 
