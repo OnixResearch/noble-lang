@@ -230,9 +230,16 @@ pub struct FleetKernelSpec {
     pub unbound_tier: ProofProvenanceTier,
 }
 
-/// The x86-64 machine-byte proofs of the crypto kernels. No AArch64 byte proof is claimed here:
-/// add an ISA only together with the proof that covers its bytes.
+/// Machine-byte proof coverage per ISA (audit F6 — add an ISA only together with a triple-kernel
+/// verified Lean 4.35 proof over that ISA's exact emitted machine bytes):
+/// - `X86_64_BYTE_PROOF`: x86-64 machine-byte proof only.
+/// - `DUAL_ISA_BYTE_PROOF`: x86-64 proof plus AArch64 proof in
+///   `verification/gpu-lower/proofs/NobleAarch64FleetByteProof.lean`.
+/// - `AARCH64_BYTE_PROOF`: AArch64 machine-byte proof in
+///   `verification/gpu-lower/proofs/NobleAarch64FleetByteProof.lean`.
 const X86_64_BYTE_PROOF: &[TargetArch] = &[TargetArch::X86_64];
+const DUAL_ISA_BYTE_PROOF: &[TargetArch] = &[TargetArch::X86_64, TargetArch::Aarch64];
+const AARCH64_BYTE_PROOF: &[TargetArch] = &[TargetArch::Aarch64];
 const NO_BYTE_PROOF: &[TargetArch] = &[];
 
 impl FleetKernelSpec {
@@ -309,7 +316,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        byte_proof_isas: X86_64_BYTE_PROOF,
+        byte_proof_isas: DUAL_ISA_BYTE_PROOF,
         unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
@@ -337,7 +344,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        byte_proof_isas: X86_64_BYTE_PROOF,
+        byte_proof_isas: DUAL_ISA_BYTE_PROOF,
         unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
@@ -357,7 +364,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        byte_proof_isas: X86_64_BYTE_PROOF,
+        byte_proof_isas: DUAL_ISA_BYTE_PROOF,
         unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
@@ -603,7 +610,7 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        byte_proof_isas: NO_BYTE_PROOF,
+        byte_proof_isas: AARCH64_BYTE_PROOF,
         unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
 ];
@@ -3873,23 +3880,60 @@ mod tests {
         }
 
         // Audit F6: the catalog alone never makes a slice byte-bound. Even a kernel with an
-        // x86-64 byte proof in the repo derives only its unbound tier without a code-bound
-        // replay, and its AArch64 slice has no byte proof at all.
+        // x86-64 or AArch64 byte proof in the repo derives only its unbound tier without a
+        // code-bound replay, and ONLY the 4 Fleet kernels proved in
+        // `verification/gpu-lower/proofs/NobleAarch64FleetByteProof.lean` hold an AArch64 ceiling.
+        const AARCH64_PROVED_FLEET_SYMS: &[&str] = &[
+            "mlkem1024_ct_select_exec",
+            "lms_ct_root_eq_exec",
+            "rfc8439_ct_verify_exec",
+            "rising_tide_promotion_gate",
+        ];
         let byte_proved: Vec<&FleetKernelSpec> = FLEET_TCB_KERNELS
             .iter()
             .filter(|k| k.catalog_tier_ceiling(TargetArch::X86_64) == ProofProvenanceTier::MachineByteCodeBound)
             .collect();
         assert_eq!(byte_proved.len(), 13, "13 kernels have x86-64 machine-byte proofs");
+        let aarch64_proved: Vec<&FleetKernelSpec> = FLEET_TCB_KERNELS
+            .iter()
+            .filter(|k| k.catalog_tier_ceiling(TargetArch::Aarch64) == ProofProvenanceTier::MachineByteCodeBound)
+            .collect();
+        assert_eq!(
+            aarch64_proved.len(),
+            AARCH64_PROVED_FLEET_SYMS.len(),
+            "exactly the 4 kernels proved in NobleAarch64FleetByteProof.lean carry AArch64 byte proofs"
+        );
         for spec in FLEET_TCB_KERNELS {
-            assert_ne!(
-                spec.catalog_tier_ceiling(TargetArch::Aarch64),
-                ProofProvenanceTier::MachineByteCodeBound,
-                "`{}`: no AArch64 byte proof is claimed",
-                spec.symbol
-            );
+            if AARCH64_PROVED_FLEET_SYMS.contains(&spec.symbol) {
+                assert_eq!(
+                    spec.catalog_tier_ceiling(TargetArch::Aarch64),
+                    ProofProvenanceTier::MachineByteCodeBound,
+                    "`{}`: proved in NobleAarch64FleetByteProof.lean",
+                    spec.symbol
+                );
+            } else {
+                assert_ne!(
+                    spec.catalog_tier_ceiling(TargetArch::Aarch64),
+                    ProofProvenanceTier::MachineByteCodeBound,
+                    "`{}`: no AArch64 byte proof is claimed",
+                    spec.symbol
+                );
+            }
             for isa in [IsaProfile::X86_64Avx2, IsaProfile::Aarch64Neon] {
                 assert_eq!(derive_provenance_tier(spec, isa, None), spec.unbound_tier);
             }
+        }
+        for spec in aarch64_proved {
+            assert_eq!(spec.unbound_tier, ProofProvenanceTier::ModelOnlyUnlinked);
+            let err = assert_non_tautology_for_tier(
+                spec.symbol,
+                IsaProfile::Aarch64Neon,
+                &non_taut,
+                ProofProvenanceTier::MachineByteCodeBound,
+                None,
+            )
+            .expect_err("no AArch64 code-bound replay: the catalog cannot certify MachineByteCodeBound");
+            assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);
         }
         for spec in byte_proved {
             assert_eq!(spec.unbound_tier, ProofProvenanceTier::ModelOnlyUnlinked);

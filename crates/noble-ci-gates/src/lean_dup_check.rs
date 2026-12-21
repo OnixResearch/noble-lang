@@ -133,6 +133,7 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleLifecycleMonotonicity.lean",
     "NobleStandardsSpecLib.lean",
     "Aarch64NativeRefine.lean",
+    "NobleAarch64FleetByteProof.lean",
     "Riscv64EncodingDiff.lean",
     "Riscv64LowerRefinement.lean",
     "IsaSailAslCorrespondence.lean",
