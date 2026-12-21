@@ -1,0 +1,43 @@
+= HoTT-Inspired Univalent Proof Transport, Proof-Relevant OptPath Groupoid & Two-Level Spec Discipline (`2026-12-21`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, hott, univalent-transport, opt-path-groupoid, two-level-equality, lean4, rsi, zen5
+:updated: 2026-12-21
+
+== 1. Summary
+
+Implemented all three HoTT-inspired design patterns **strictly inside pure standard Lean 4.35** (zero HoTT/Cubical kernel axioms; max axiom set `⊆ ["propext", "Classical.choice", "Quot.sound"]`) and wired them end-to-end into Noble's RSI compiler, `noble` CLI, `cargo xtask dev-check` Stage 4/4, and `noble-workflow-tools self-rsi` Stage 0 via a 3-worker strictly file-disjoint swarm:
+
+1. **Univalent Proof Transport for Representation-Changing RSI** (`NobleUnivalentTransportSem.lean` + `crates/noble-lower/src/rep_transport_rsi.rs`): explicit `RepEquiv` bijections + univalent transport lemmas enabling RSI to change internal data layouts (`AoS <-> SoA`, `Unpacked2xU32 <-> PackedU64`, `Plain <-> XorMasked64`) under a frozen `spec_id` with exact commutation `inv(exec_B(to(x))) == exec_A(x)`.
+2. **Proof-Relevant `OptPath` Groupoid vs. Mere-Proposition (`Prop`) Spec Receipts** (`NobleOptPathGroupoidSem.lean` + `crates/noble-lower/src/opt_path_groupoid.rs`): composable, invertible, cost-carrying rewrite trajectories gated by `tv_*.nssa` and `RepEquivWitness`, deduplicating homotopic parallel routes to the Pareto winner while collapsing final conformance receipts to proof-irrelevant `Prop`.
+3. **Two-Level Equality Discipline (`StrictByteEq` Level-0 vs. `SpecObsEq` Level-1)** (`NobleTwoLevelSpecSem.lean` + `crates/noble-tools/src/two_level_guard.rs` + `crates/noble-workflow-tools/src/self_rsi_loop.rs`): formally proves strict-to-observational embedding, non-collapse across `T1_NATIVE_BYTES` vs `T2_PORTABLE_BYTECODE`, and non-leakage under `RepEquiv` + `OptPath`, enforced live by `E_TWO_LEVEL_SPEC_LEAK` across all 18 committed Dual-Spec Dossiers.
+
+== 2. Worker Deliverables & Measured Receipts
+
+[cols="2,2,5", options="header"]
+|===
+| Track | Commit | Measured Live Receipts
+
+| **`hott-w1-lean-foundations` (Pure Lean 4.35 Triple-Kernel)**
+| `47e2bc0f`
+| Added `verification/gpu-lower/proofs/NobleUnivalentTransportSem.lean` (23 thms), `NobleOptPathGroupoidSem.lean` (26 thms), `NobleTwoLevelSpecSem.lean` (16 thms): **65 exported theorems** (41 axiom-free, all `⊆ [propext, Classical.choice, Quot.sound]`, `0 sorryAx`, `0 bv_decide`, `0` HoTT axioms). Triple-kernel checked: **`nanoda_bin` (strict 8 MiB stack)** `5,807` decls (`0` errors), **`con-ron --verified --jobs=1`** `5,127` decls accepted, **`leanchecker-paranoid --fresh`** `3/3` fresh replays OK.
+
+| **`hott-w2-groupoid-rep` (Ideas #1 & #2 in `noble-lower`)**
+| `a94b1d0d`
+| Built `rep_transport_rsi.rs` (`AosToSoaPair64` `130B/46i -> 99B/24i`, `Unpacked2xU32ToPackedU64` `241B/79i -> 45B/17i` `-81.3%`, `PlainToXorMasked64` `94B/34i -> 68B/24i`; total **`465B/159i -> 212B/65i` (`-54.4%` bytes / `-59.1%` insns)**; `6,144` bijectivity vectors + `E_REP_EQUIV_NOT_BIJECTIVE` negative controls; **`6,006` live AMD Zen 5 `PROT_NONE` poisoned-stack commutation calls**, `0` mismatches/clobbers/SIGSEGV) and `opt_path_groupoid.rs` (`2` homotopy classes, `7` trajectories, `4` homotopic paths deduplicated, groupoid composition/inversion + fail-closed `E_OPT_PATH_ENDPOINT_MISMATCH` / `E_OPT_PATH_CT_REGRESSION` / `E_SELF_TV_REJECTED`).
+
+| **`hott-w3-two-level-guard` (Idea #3 in `noble-tools` & `noble-workflow-tools`)**
+| `e5bc5fc1`
+| Built `two_level_guard.rs` + `noble two-level-guard [--json]` (`~65 ms`): audits **18/18** committed Dual-Spec Dossiers (`0` Level-0 leaks across 6 classes, `18/18` Level-0 ABI bindings verified), verifies live cross-route `¬StrictByteEq ∧ SpecObsEq` on 3 kernels (`mem_fill` `188B` vs `50B`, `noble_hygiene_scan` `8,359B` vs `2,712B`, `noble_alpha_hash_prep` `1,620B` vs `462B`), and rejects **10/10** adversarial controls (`E_TWO_LEVEL_SPEC_LEAK` / `E_TWO_LEVEL_ABI_UNBOUND` / `E_TWO_LEVEL_OBS_MISMATCH`). Wired into `noble dogfood-gate`, `cargo xtask dev-check` Stage 4/4, and `self-rsi` Stage 0 `spec-audit`.
+|===
+
+== 3. Integrated Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **`17/17` PASS** (`261` `.lean` files, `0` bypasses, `0` `.olean`s in `proofs/`, docs sync clean).
+* `cargo --offline xtask dev-check`: **`4/4` PASS** (Gate 17 + `46/46` `.nssa` guard + `readme --check` + `self-dogfood-gate` incl. `two-level-guard`).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger` & `lean-core-uniqueness`: **PASS**.
+* `cargo --offline test -p noble-lower --test hott_rsi_groupoid_rep_e2e --test self_evolving_passes_e2e`: **5/5 PASS**.
+* `cargo --offline test -p noble-tools --test two_level_spec_guard_e2e --test self_dogfood_rsi_e2e`: **10/10 PASS**.
+* `cargo --offline test -p noble-workflow-tools --test self_rsi_dogfood_e2e`: **4/4 PASS**.
+
+Upstream Friction: none
