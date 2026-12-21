@@ -18,8 +18,10 @@ use noble_pack::unpkg::{
     E_UNPKG_NOT_NPKG, UNPKG_MAGIC, UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
 };
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
-use noble_pcc_core::nld1_nfat_core::{NLD1_HEADER_BYTES, NLD1_HEADER_PREFIX_BYTES};
+use noble_pack::v3::E_NPKG_VACUOUS_THEOREM;
 use noble_pcc_core::npkg_header_core::NPKG_MAGIC_V3;
+use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use std::collections::BTreeSet;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -83,20 +85,42 @@ fn build_synthetic_elf64_x86(code: &[u8]) -> Vec<u8> {
 }
 
 fn minimal_valid_nld1_wire() -> Vec<u8> {
-    let mut wire = vec![0u8; NLD1_HEADER_BYTES + 4];
-    wire[0..4].copy_from_slice(b"NLD1");
-    wire[4..6].copy_from_slice(&1u16.to_le_bytes());
-    wire[6..8].copy_from_slice(&0u16.to_le_bytes());
-    wire[8..40].copy_from_slice(&[0xab; 32]);
-    wire[40..44].copy_from_slice(&1u32.to_le_bytes());
-    wire[44..48].copy_from_slice(&1u32.to_le_bytes());
-    wire[96..100].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
-    let mut h = blake3::Hasher::new();
-    h.update(b"noble-lean-delta-export/v1\0");
-    h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
-    h.update(&wire[NLD1_HEADER_BYTES..]);
-    wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
-    wire
+    let base_names: BTreeSet<String> = ["NobleSpecPred".to_string(), "NobleSpecPred.mk".to_string()]
+        .into_iter()
+        .collect();
+    let ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Spec\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"demo_kernel\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"NobleSpecPred\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":4,\"str\":\"mk\"}}\n",
+        "{\"ie\":0,\"const\":{\"name\":4,\"us\":[]}}\n",
+        "{\"ie\":1,\"natVal\":\"16\"}\n",
+        "{\"ie\":2,\"app\":{\"arg\":1,\"fn\":0}}\n",
+        "{\"ie\":3,\"const\":{\"name\":5,\"us\":[]}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":2,\"value\":3}}\n"
+    );
+    encode_delta_from_text_export(ndjson, &base_names, [0xab; 32])
+        .expect("encode non-vacuous NLD1 wire")
+}
+
+fn vacuous_true_nld1_wire() -> Vec<u8> {
+    let base_names: BTreeSet<String> = ["True".to_string(), "True.intro".to_string()]
+        .into_iter()
+        .collect();
+    let ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Spec\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"demo_kernel\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"True\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":4,\"str\":\"intro\"}}\n",
+        "{\"ie\":0,\"const\":{\"name\":4,\"us\":[]}}\n",
+        "{\"ie\":1,\"const\":{\"name\":5,\"us\":[]}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":0,\"value\":1}}\n"
+    );
+    encode_delta_from_text_export(ndjson, &base_names, [0xab; 32]).expect("encode vacuous True")
 }
 
 fn sample_metadata() -> NpkgMetadata {
@@ -193,6 +217,37 @@ fn npkg_pack_without_nld1_fails_closed_and_with_nld1_emits_v3() {
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains(E_NPKG_PROOF_REQUIRED),
         "expected {E_NPKG_PROOF_REQUIRED} when symbol .nld1 is absent"
+    );
+
+    // 2b. Packing `.npkg` WITH a vacuous `True` NLD1 proof MUST fail closed with
+    //     E_NPKG_VACUOUS_THEOREM BEFORE writing any `.npkg` file to disk!
+    let vacuous_dir = tmp.path.join("vacuous_nld1");
+    fs::create_dir_all(&vacuous_dir).expect("mkdir vacuous_nld1");
+    fs::write(vacuous_dir.join("demo_kernel.nld1"), vacuous_true_nld1_wire())
+        .expect("write vacuous nld1");
+    let vacuous_denied = Command::new(env!("CARGO_BIN_EXE_noble-pack"))
+        .args(["pack", "--elf"])
+        .arg(&elf_path)
+        .args(["--metadata"])
+        .arg(&meta_path)
+        .args(["--nld1-dir"])
+        .arg(&vacuous_dir)
+        .args(["--out"])
+        .arg(&npkg_out)
+        .output()
+        .expect("run pack with vacuous nld1");
+    assert!(
+        !vacuous_denied.status.success(),
+        "packing .npkg with vacuous True NLD1 MUST fail closed"
+    );
+    let vacuous_stderr = String::from_utf8_lossy(&vacuous_denied.stderr);
+    assert!(
+        vacuous_stderr.contains(E_NPKG_VACUOUS_THEOREM),
+        "expected {E_NPKG_VACUOUS_THEOREM}, got: {vacuous_stderr}"
+    );
+    assert!(
+        !npkg_out.exists(),
+        "vacuous pack refusal MUST NOT write an .npkg file to disk"
     );
 
     // 3. Packing `.npkg` WITH valid per-symbol `.nld1` emits canonical `.npkg` v3 (`NPKG\x03`)!

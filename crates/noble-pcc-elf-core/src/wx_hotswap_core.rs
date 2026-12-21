@@ -696,6 +696,138 @@ pub fn wx_mark_tlb_flushed(slot: WxPageSlot) -> Result<WxPageSlot, WxHotswapErro
     })
 }
 
+/// Witness-checked hardware TLB / instruction-cache synchronization transition (`RxClean -> RxClean`
+/// with `tlb_flushed = true`).
+///
+/// Proves `Ok(flushed)` IFF `spec_wx_flush_checked_ok(slot, witness_len, witness_hash_matched)`:
+/// - `slot.perm == PagePermState::RxClean` and valid 4 KiB-aligned geometry,
+/// - `slot.admission_verified && slot.bytes_hash_matched`,
+/// - `witness_len == slot.code_len` and `witness_hash_matched == true`,
+/// yielding a slot proven to satisfy `spec_wx_can_execute(flushed)`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> (
+                spec_wx_perm(slot) == PagePermState::RxClean
+                    && spec_wx_slot_geometry_valid(
+                        spec_wx_base_vaddr(slot),
+                        spec_wx_num_pages(slot),
+                        spec_wx_code_len(slot),
+                    )
+                    && spec_wx_admission_verified(slot)
+                    && spec_wx_bytes_hash_matched(slot)
+                    && witness_len == spec_wx_code_len(slot)
+                    && witness_hash_matched
+            ),
+            match res {
+                Ok(flushed) => {
+                    witness_hash_matched
+                        && witness_len == spec_wx_code_len(slot)
+                        && spec_wx_base_vaddr(flushed) == spec_wx_base_vaddr(slot)
+                        && spec_wx_num_pages(flushed) == spec_wx_num_pages(slot)
+                        && spec_wx_code_len(flushed) == spec_wx_code_len(slot)
+                        && spec_wx_generation(flushed) == spec_wx_generation(slot)
+                        && spec_wx_perm(flushed) == PagePermState::RxClean
+                        && spec_wx_safe(spec_wx_perm(flushed))
+                        && spec_wx_admission_verified(flushed)
+                        && spec_wx_bytes_hash_matched(flushed)
+                        && spec_wx_tlb_flushed(flushed)
+                        && spec_wx_can_execute(flushed)
+                },
+                Err(WxHotswapError::SlotRevoked) => spec_wx_perm(slot) == PagePermState::Revoked,
+                Err(WxHotswapError::InvalidPermissionState) => {
+                    spec_wx_perm(slot) == PagePermState::Unmapped
+                        || spec_wx_perm(slot) == PagePermState::RwNx
+                },
+                Err(WxHotswapError::NullBaseVaddr)
+                | Err(WxHotswapError::UnalignedBaseVaddr)
+                | Err(WxHotswapError::ZeroPages)
+                | Err(WxHotswapError::EmptyCode)
+                | Err(WxHotswapError::RangeSizeOverflow)
+                | Err(WxHotswapError::RangeEndOverflow)
+                | Err(WxHotswapError::CodeExceedsPages) => {
+                    spec_wx_perm(slot) == PagePermState::RxClean
+                        && !spec_wx_slot_geometry_valid(
+                            spec_wx_base_vaddr(slot),
+                            spec_wx_num_pages(slot),
+                            spec_wx_code_len(slot),
+                        )
+                },
+                Err(WxHotswapError::AdmissionNotVerified) => {
+                    spec_wx_perm(slot) == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            spec_wx_base_vaddr(slot),
+                            spec_wx_num_pages(slot),
+                            spec_wx_code_len(slot),
+                        )
+                        && !spec_wx_admission_verified(slot)
+                },
+                Err(WxHotswapError::BytesHashMismatch) => {
+                    spec_wx_perm(slot) == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            spec_wx_base_vaddr(slot),
+                            spec_wx_num_pages(slot),
+                            spec_wx_code_len(slot),
+                        )
+                        && spec_wx_admission_verified(slot)
+                        && (
+                            !spec_wx_bytes_hash_matched(slot)
+                                || witness_len != spec_wx_code_len(slot)
+                                || !witness_hash_matched
+                        )
+                },
+                Err(_) => false,
+            },
+    )
+)]
+pub fn wx_mark_tlb_flushed_checked(
+    slot: WxPageSlot,
+    witness_len: u64,
+    witness_hash_matched: bool,
+) -> Result<WxPageSlot, WxHotswapError> {
+    let WxPageSlot {
+        base_vaddr: _,
+        num_pages: _,
+        code_len: _,
+        generation: _,
+        perm: _,
+        admission_verified: _,
+        bytes_hash_matched: _,
+        tlb_flushed: _,
+    } = slot;
+    match check_perm_is_rx_clean(slot.perm) {
+        Ok(()) => {},
+        Err(e) => return Err(e),
+    }
+    match validate_wx_slot_geometry(slot.base_vaddr, slot.num_pages, slot.code_len) {
+        Ok(_end_vaddr) => {},
+        Err(e) => return Err(e),
+    }
+    if !slot.admission_verified {
+        return Err(WxHotswapError::AdmissionNotVerified);
+    }
+    if !slot.bytes_hash_matched {
+        return Err(WxHotswapError::BytesHashMismatch);
+    }
+    if witness_len != slot.code_len {
+        return Err(WxHotswapError::BytesHashMismatch);
+    }
+    if !witness_hash_matched {
+        return Err(WxHotswapError::BytesHashMismatch);
+    }
+    Ok(WxPageSlot {
+        base_vaddr: slot.base_vaddr,
+        num_pages: slot.num_pages,
+        code_len: slot.code_len,
+        generation: slot.generation,
+        perm: PagePermState::RxClean,
+        admission_verified: true,
+        bytes_hash_matched: true,
+        tlb_flushed: true,
+    })
+}
+
 /// Atomically commits a hot-swap from `active` to `staged`, revoking `active` into a
 /// `PagePermState::Revoked` (`P=0` guard page) slot.
 ///
@@ -967,5 +1099,26 @@ mod tests {
             tlb_flushed: true,
         };
         assert_eq!(wx_can_execute(forged_zero_pages), Err(WxHotswapError::ZeroPages));
+    }
+
+    #[test]
+    fn wx_mark_tlb_flushed_checked_enforces_witness_len_and_hash_parity() {
+        let staged = wx_begin_stage(0x10_0000, 1, 64, 1).expect("stage");
+        assert_eq!(
+            wx_mark_tlb_flushed_checked(staged, 64, true),
+            Err(WxHotswapError::InvalidPermissionState)
+        );
+        let rx = wx_seal_rx_after_verify(staged, true, true).expect("seal");
+        assert_eq!(
+            wx_mark_tlb_flushed_checked(rx, 63, true),
+            Err(WxHotswapError::BytesHashMismatch)
+        );
+        assert_eq!(
+            wx_mark_tlb_flushed_checked(rx, 64, false),
+            Err(WxHotswapError::BytesHashMismatch)
+        );
+        let flushed = wx_mark_tlb_flushed_checked(rx, 64, true).expect("checked flush");
+        assert!(flushed.tlb_flushed());
+        wx_can_execute(flushed).expect("executable after checked flush");
     }
 }

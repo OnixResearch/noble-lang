@@ -1837,6 +1837,40 @@ class VerifiedAbiNpkgSummary:
     lean_proof_replayed: bool = False
 
 
+CODE_LAYOUT_FLAT_U8 = 0
+CODE_LAYOUT_CHUNKED_LIST_U8 = 1
+
+
+class _CExpectedStmtDesc(ctypes.Structure):
+    """Exact 80-byte C ABI mirror of `NobleStdlibExpectedStmtDesc`."""
+
+    _fields_ = [
+        ("isa_ptr", ctypes.c_void_p),
+        ("isa_len", ctypes.c_size_t),
+        ("symbol_ptr", ctypes.c_void_p),
+        ("symbol_len", ctypes.c_size_t),
+        ("stmt_json_ptr", ctypes.c_void_p),
+        ("stmt_json_len", ctypes.c_size_t),
+        ("code_def_ptr", ctypes.c_void_p),
+        ("code_def_len", ctypes.c_size_t),
+        ("code_layout", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("meaning_closure_blake3_32", ctypes.c_void_p),
+    ]
+
+
+@dataclass(frozen=True)
+class ExpectedStatementBinding:
+    """Consumer-owned `(isa, symbol)` expected theorem statement + exact code binding."""
+
+    isa: str
+    symbol: str
+    stmt_json: str
+    code_def: str
+    meaning_closure_blake3: bytes
+    code_layout: int = CODE_LAYOUT_FLAT_U8
+
+
 class _CNpkgNld1VerifyOut(ctypes.Structure):
     _fields_ = [
         ("admitted", ctypes.c_uint32),
@@ -1972,6 +2006,20 @@ class VerifiedAbiBridge:
             ctypes.POINTER(_CNpkgNld1VerifyOut),
         ]
         lib.noble_abi_verify_npkg_v3.restype = ctypes.c_int32
+        lib.noble_stdlib_admit_npkg_v3.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_CExpectedStmtDesc),
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_CNpkgNld1VerifyOut),
+        ]
+        lib.noble_stdlib_admit_npkg_v3.restype = ctypes.c_int32
         ver = lib.noble_verify_abi_version()
         if ver != 1:
             raise NpkgError("E_ABI_VERSION_MISMATCH", f"unsupported noble_verify_abi version {ver}")
@@ -2194,6 +2242,160 @@ class VerifiedAbiBridge:
             delta_payload_blake3=bytes(out.delta_payload_blake3),
             trust_level="spec_verified_nld1" if out.admitted == 1 else "replayed_unbound_unadmitted",
         )
+
+    def admit_npkg_v3(
+        self,
+        npkg_bytes: bytes,
+        base_ndjson: bytes,
+        expected_statements: Sequence[ExpectedStatementBinding],
+        *,
+        lms_pubkey: bytes,
+        lms_signature: bytes,
+    ) -> VerifiedAbiNpkgNld1Summary:
+        """Admitted-by-default `.npkg` v3 verification via `noble_stdlib_admit_npkg_v3`.
+
+        Requires consumer-owned expected theorem statements + exact code bindings + production
+        LMS/HSS signature; zero keyless bypass and rejects CI dev keys fail-closed.
+        """
+        descs, pinned_bufs = _pack_expected_stmt_descs(expected_statements)
+        _validate_admit_auth_inputs(lms_pubkey, lms_signature)
+
+        npkg_buf = ctypes.create_string_buffer(npkg_bytes, len(npkg_bytes)) if npkg_bytes else ctypes.create_string_buffer(1)
+        base_buf = ctypes.create_string_buffer(base_ndjson, len(base_ndjson)) if base_ndjson else ctypes.create_string_buffer(1)
+        pk_buf = ctypes.create_string_buffer(lms_pubkey, len(lms_pubkey))
+        sig_buf = ctypes.create_string_buffer(lms_signature, len(lms_signature))
+        pinned_bufs.extend([npkg_buf, base_buf, pk_buf, sig_buf])
+
+        out = _CNpkgNld1VerifyOut()
+        rc = self.lib.noble_stdlib_admit_npkg_v3(
+            ctypes.addressof(npkg_buf),
+            len(npkg_bytes),
+            ctypes.addressof(base_buf),
+            len(base_ndjson),
+            descs,
+            len(expected_statements),
+            ctypes.addressof(pk_buf),
+            len(lms_pubkey),
+            ctypes.addressof(sig_buf),
+            len(lms_signature),
+            ctypes.byref(out),
+        )
+        # Keep backing buffers pinned until after the FFI call completes.
+        _ = pinned_bufs
+        if rc != 0 or out.admitted != 1 or out.npkg_version != 3:
+            code = self.status_code(rc) if rc != 0 else "E_NPKG_V3_UNBOUND_STATEMENT"
+            raise NpkgError(code, f"noble_stdlib_admit_npkg_v3 rejected .npkg v3 (status={rc})")
+        return VerifiedAbiNpkgNld1Summary(
+            admitted=True,
+            npkg_version=out.npkg_version,
+            npkg_flags=out.npkg_flags,
+            sym_count=out.sym_count,
+            base_decl_count=out.base_decl_count,
+            delta_checked_decls=out.delta_checked_decls,
+            delta_checked_theorems=out.delta_checked_theorems,
+            delta_checked_defs=out.delta_checked_defs,
+            exec_text_off=out.exec_text_off,
+            exec_text_len=out.exec_text_len,
+            steps_used=out.steps_used,
+            delta_wire_bytes=out.delta_wire_bytes,
+            spec_id=bytes(out.spec_id),
+            contract_id=bytes(out.contract_id),
+            abi_id=bytes(out.abi_id),
+            exec_text_blake3=bytes(out.exec_text_blake3),
+            npkg_blake3=bytes(out.npkg_blake3),
+            base_closure_blake3=bytes(out.base_closure_blake3),
+            delta_payload_blake3=bytes(out.delta_payload_blake3),
+            trust_level="spec_verified_nld1",
+            lean_proof_replayed=True,
+        )
+
+
+def _validate_admit_auth_inputs(lms_pubkey: bytes, lms_signature: bytes) -> None:
+    if not lms_pubkey or not lms_signature:
+        raise NpkgError(
+            "E_NPKG_V3_UNAUTHENTICATED",
+            "admit_npkg_v3 requires non-empty production LMS/HSS public key and signature",
+        )
+    if is_dev_ci_lms_pubkey(lms_pubkey):
+        raise NpkgError(
+            "E_RELEASE_DEV_KEY_FORBIDDEN",
+            f"CI dev LMS public key (blake3={DEV_CI_LMS_PUBKEY_BLAKE3_HEX}) is forbidden in production custody",
+        )
+
+
+def _pack_expected_stmt_descs(
+    expected_statements: Sequence[ExpectedStatementBinding],
+) -> Tuple[Any, List[Any]]:
+    if not expected_statements:
+        raise NpkgError(
+            "E_NPKG_V3_UNBOUND_STATEMENT",
+            "admit_npkg_v3 requires at least one consumer-owned ExpectedStatementBinding",
+        )
+    array_ty = _CExpectedStmtDesc * len(expected_statements)
+    descs = array_ty()
+    pinned: List[Any] = []
+    for idx, item in enumerate(expected_statements):
+        if not item.isa or not item.symbol or not item.stmt_json or not item.code_def:
+            raise NpkgError(
+                "E_NPKG_V3_BINDING_REQUIRED",
+                f"expected_statements[{idx}] requires non-empty isa, symbol, stmt_json, and code_def",
+            )
+        if item.code_layout not in (CODE_LAYOUT_FLAT_U8, CODE_LAYOUT_CHUNKED_LIST_U8):
+            raise NpkgError(
+                "E_ABI_INVALID_ARG",
+                f"expected_statements[{idx}] invalid code_layout={item.code_layout}",
+            )
+        if len(item.meaning_closure_blake3) != 32:
+            raise NpkgError(
+                "E_ABI_INVALID_ARG",
+                f"expected_statements[{idx}] meaning_closure_blake3 must be 32 bytes",
+            )
+        isa_b = item.isa.encode("utf-8")
+        sym_b = item.symbol.encode("utf-8")
+        stmt_b = item.stmt_json.encode("utf-8")
+        cdef_b = item.code_def.encode("utf-8")
+        isa_buf = ctypes.create_string_buffer(isa_b, len(isa_b))
+        sym_buf = ctypes.create_string_buffer(sym_b, len(sym_b))
+        stmt_buf = ctypes.create_string_buffer(stmt_b, len(stmt_b))
+        cdef_buf = ctypes.create_string_buffer(cdef_b, len(cdef_b))
+        pin_buf = ctypes.create_string_buffer(item.meaning_closure_blake3, 32)
+        pinned.extend([isa_buf, sym_buf, stmt_buf, cdef_buf, pin_buf])
+        descs[idx] = _CExpectedStmtDesc(
+            isa_ptr=ctypes.addressof(isa_buf),
+            isa_len=len(isa_b),
+            symbol_ptr=ctypes.addressof(sym_buf),
+            symbol_len=len(sym_b),
+            stmt_json_ptr=ctypes.addressof(stmt_buf),
+            stmt_json_len=len(stmt_b),
+            code_def_ptr=ctypes.addressof(cdef_buf),
+            code_def_len=len(cdef_b),
+            code_layout=item.code_layout,
+            reserved0=0,
+            meaning_closure_blake3_32=ctypes.addressof(pin_buf),
+        )
+    return descs, pinned
+
+
+def admit_npkg_v3(
+    npkg_bytes: bytes,
+    base_ndjson: bytes,
+    expected_statements: Sequence[ExpectedStatementBinding],
+    *,
+    lms_pubkey: bytes,
+    lms_signature: bytes,
+    lib_path: Optional[str] = None,
+) -> VerifiedAbiNpkgNld1Summary:
+    """First-class admitted-by-default `.npkg` v3 verification wrapper (`noble_stdlib_admit_npkg_v3`)."""
+    # Validate inputs fail-closed even before loading the shared library.
+    _pack_expected_stmt_descs(expected_statements)
+    _validate_admit_auth_inputs(lms_pubkey, lms_signature)
+    return load_verified_abi_bridge(lib_path).admit_npkg_v3(
+        npkg_bytes,
+        base_ndjson,
+        expected_statements,
+        lms_pubkey=lms_pubkey,
+        lms_signature=lms_signature,
+    )
 
 
 def verify_npkg_v3(

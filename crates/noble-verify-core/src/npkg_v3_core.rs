@@ -2621,6 +2621,18 @@ pub struct NpkgV3CodeBound<'a> {
 impl<'a> NpkgV3CodeBound<'a> {
     /// The replay view; `statement_bound()` and `code_bound()` are both true.
     pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { &self.view }
+
+    /// Mint a linear, non-cloneable [`SealPermit`] binding this code-bound package's exact
+    /// host-native executable image length and BLAKE3 digest for authenticated market/foundry paths.
+    pub fn mint_code_bound_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
+        let image = self.view.structure().native_exec_image()?;
+        let exec_image_blake3 = *blake3::hash(image.as_ref()).as_bytes();
+        Ok(SealPermit {
+            exec_len: image.len(),
+            exec_image_blake3,
+            provenance: SealPermitProvenance::CodeBoundOnly,
+        })
+    }
 }
 
 /// A `.npkg` v3 package admitted for execution: code-bound replay of every symbol
@@ -2658,6 +2670,97 @@ impl<'a> NpkgV3Admitted<'a> {
     pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { self.code_bound.view() }
     /// The code-bound replay this admission rests on.
     pub const fn code_bound(&self) -> &NpkgV3CodeBound<'a> { &self.code_bound }
+
+    /// Mint a linear, non-cloneable [`SealPermit`] binding this admitted package's exact
+    /// host-native executable image length and BLAKE3 digest.
+    pub fn mint_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
+        let image = self.view().structure().native_exec_image()?;
+        let exec_image_blake3 = *blake3::hash(image.as_ref()).as_bytes();
+        Ok(SealPermit {
+            exec_len: image.len(),
+            exec_image_blake3,
+            provenance: SealPermitProvenance::Admitted,
+        })
+    }
+}
+
+/// Closed provenance recording which typed admission proof minted a [`SealPermit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealPermitProvenance {
+    /// Minted by [`NpkgV3Admitted::mint_seal_permit`] (full code-bound CIC replay + authentication).
+    Admitted,
+    /// Minted by [`NpkgV3CodeBound::mint_code_bound_seal_permit`] (code-bound CIC replay only,
+    /// for callers that authenticate candidates separately).
+    CodeBoundOnly,
+}
+
+/// Linear, non-cloneable, private-constructor RX-sealing permit (ZERO `Deserialize`, ZERO
+/// `Default`, ZERO `Clone`, ZERO `Copy`, ZERO `From`, ZERO `..` wildcards).
+///
+/// Minted SOLELY by [`NpkgV3Admitted::mint_seal_permit`] or
+/// [`NpkgV3CodeBound::mint_code_bound_seal_permit`], cryptographically binding the exact
+/// host-native executable image byte length and BLAKE3 digest.
+///
+/// Cannot be forged via struct literal (`E0451`):
+/// ```compile_fail,E0451
+/// # use noble_verify_core::npkg_v3_core::{SealPermit, SealPermitProvenance};
+/// fn forge() -> SealPermit {
+///     SealPermit {
+///         exec_len: 4,
+///         exec_image_blake3: [0u8; 32],
+///         provenance: SealPermitProvenance::Admitted,
+///     }
+/// }
+/// ```
+///
+/// Linear ownership — cannot be cloned (`E0599`):
+/// ```compile_fail,E0599
+/// # use noble_verify_core::npkg_v3_core::SealPermit;
+/// fn dup(permit: SealPermit) -> SealPermit {
+///     permit.clone()
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct SealPermit {
+    exec_len: usize,
+    exec_image_blake3: [u8; 32],
+    provenance: SealPermitProvenance,
+}
+
+impl SealPermit {
+    pub const fn exec_len(&self) -> usize {
+        self.exec_len
+    }
+
+    pub const fn exec_image_blake3(&self) -> &[u8; 32] {
+        &self.exec_image_blake3
+    }
+
+    pub const fn provenance(&self) -> SealPermitProvenance {
+        self.provenance
+    }
+
+    pub const fn is_admitted(&self) -> bool {
+        match self.provenance {
+            SealPermitProvenance::Admitted => true,
+            SealPermitProvenance::CodeBoundOnly => false,
+        }
+    }
+
+    /// Constant-time check that `staged_code` matches the exact length and BLAKE3 digest
+    /// committed when this [`SealPermit`] was minted (exhaustive destructuring, ZERO `..`).
+    pub fn matches_staged_bytes(&self, staged_code: &[u8]) -> bool {
+        let Self {
+            exec_len,
+            exec_image_blake3,
+            provenance: _,
+        } = self;
+        if staged_code.len() != *exec_len {
+            return false;
+        }
+        let observed = *blake3::hash(staged_code).as_bytes();
+        ct_root_eq(&observed, exec_image_blake3)
+    }
 }
 
 /// Replays every embedded `NLD1` delta against the consumer's statements AND code bindings and
@@ -2719,7 +2822,44 @@ pub fn verify_npkg_v3_and_admit<'a>(
     Ok(NpkgV3Admitted { code_bound })
 }
 
-/// Seals a staged Verus W^X slot RX for an ADMITTED package (audit finding F4).
+/// Seals a staged Verus W^X slot RX strictly using a linear [`SealPermit`] minted by
+/// [`NpkgV3Admitted::mint_seal_permit`].
+///
+/// Rejects `SealPermitProvenance::CodeBoundOnly` permits fail-closed (`AdmissionNotVerified`) and
+/// rejects any byte length or BLAKE3 mismatch between `permit` and `staged_code`
+/// (`BytesHashMismatch`). Raw bytes cannot be passed where `&SealPermit` is required:
+///
+/// ```compile_fail,E0308
+/// # use noble_pcc_elf_core::wx_hotswap_core::wx_begin_stage;
+/// # use noble_verify_core::npkg_v3_core::wx_seal_rx_with_permit;
+/// # fn f(code: &[u8]) {
+/// let staged = wx_begin_stage(0x1000, 1, code.len() as u64, 1).unwrap();
+/// // Raw bytes are not a SealPermit: E0308 (mismatched types).
+/// let _ = wx_seal_rx_with_permit(staged, code, code);
+/// # }
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use noble_pcc_elf_core::wx_hotswap_core::wx_begin_stage;
+/// # use noble_verify_core::npkg_v3_core::{wx_seal_rx_with_permit, NpkgV3CodeBound};
+/// # fn f(code_bound: &NpkgV3CodeBound<'_>, code: &[u8]) {
+/// let staged = wx_begin_stage(0x1000, 1, code.len() as u64, 1).unwrap();
+/// // An unminted NpkgV3CodeBound is not a SealPermit: E0308.
+/// let _ = wx_seal_rx_with_permit(staged, code_bound, code);
+/// # }
+/// ```
+pub fn wx_seal_rx_with_permit(
+    staged: WxPageSlot,
+    permit: &SealPermit,
+    staged_code: &[u8],
+) -> Result<WxPageSlot, WxHotswapError> {
+    let admission_ok = permit.is_admitted();
+    let image_matches = permit.matches_staged_bytes(staged_code);
+    wx_seal_rx_after_verify(staged, admission_ok, image_matches)
+}
+
+/// Seals a staged Verus W^X slot RX for an ADMITTED package (audit finding F4) by minting a
+/// linear [`SealPermit`] from `admitted` and delegating to [`wx_seal_rx_with_permit`].
 ///
 /// The Verus core's `wx_seal_rx_after_verify(slot, admission_ok, bytes_hash_matched)` proves
 /// the page-state machine for whatever two booleans it is given. Here neither is typed in:
@@ -2741,12 +2881,10 @@ pub fn wx_seal_rx_for_admitted(
     admitted: &NpkgV3Admitted<'_>,
     staged_code: &[u8],
 ) -> Result<WxPageSlot, WxHotswapError> {
-    let image_matches = admitted
-        .view()
-        .structure()
-        .native_exec_image()
-        .is_ok_and(|image| image.as_ref() == staged_code);
-    wx_seal_rx_after_verify(staged, true, image_matches)
+    let Ok(permit) = admitted.mint_seal_permit() else {
+        return Err(WxHotswapError::BytesHashMismatch);
+    };
+    wx_seal_rx_with_permit(staged, &permit, staged_code)
 }
 
 /// Explicit structural + CIC replay inspection helper WITHOUT consumer statement binding.

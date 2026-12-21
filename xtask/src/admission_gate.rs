@@ -101,6 +101,7 @@ const MISSING_STATEMENT: &str = "E_NPKG_V3_UNBOUND_STATEMENT";
 const UNAUTHENTICATED: &str = "E_NPKG_V3_UNAUTHENTICATED";
 
 const CORE_FILE: &str = "crates/noble-verify-core/src/npkg_v3_core.rs";
+const EVIDENCE_FILE: &str = "crates/noble-verify-core/src/evidence.rs";
 const PORTS_FILE: &str = "crates/noble-verify-core/src/ports.rs";
 const EMBED_FILE: &str = "crates/noble-embed/src/npkg_v3.rs";
 const BAREMETAL_FILE: &str = "crates/noble-embed/src/baremetal_hotswap.rs";
@@ -299,8 +300,8 @@ pub const OS_REGION_MINT_SITES: &[ReviewedSite] = &[ReviewedSite {
 pub const WX_SEAL_SITES: &[ReviewedSite] = &[
     ReviewedSite {
         file: CORE_FILE,
-        function: "wx_seal_rx_for_admitted",
-        reason: "the typed wrapper: admission is &NpkgV3Admitted, and the staged bytes must equal its native exec image",
+        function: "wx_seal_rx_with_permit",
+        reason: "the linear SealPermit wrapper: permit is minted solely by NpkgV3Admitted::mint_seal_permit (Admitted provenance required) and staged bytes must match permit length & BLAKE3",
     },
     ReviewedSite {
         file: BAREMETAL_FILE,
@@ -335,14 +336,9 @@ pub const WX_SEAL_SITES: &[ReviewedSite] = &[
 ];
 
 /// Direct calls of the Verus W^X core's unwitnessed `wx_mark_tlb_flushed` (audit F4). Everything
-/// else uses `wx_mark_tlb_flushed_with_witness`, which needs the `IcacheFlushWitness` of a seal
-/// of exactly the slot's bytes.
+/// else uses `wx_mark_tlb_flushed_with_witness` -> Verus-verified `wx_mark_tlb_flushed_checked`,
+/// which requires the `IcacheFlushWitness` of a seal of exactly the slot's bytes.
 pub const WX_UNWITNESSED_FLUSH_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: PORTS_FILE,
-        function: "wx_mark_tlb_flushed_with_witness",
-        reason: "the witnessed wrapper: checks the seal witness's length and BLAKE3 first",
-    },
     ReviewedSite {
         file: PVH_NSTO_FILE,
         function: "on_flush_tlb",
@@ -456,9 +452,9 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     TypeTripwire {
         file: HOTSWAP_FILE,
         item: "fn seal_verified_code_rx",
-        must_contain: &["admitted: &NpkgV3Admitted<'_>"],
+        must_contain: &["admitted: &NpkgV3Admitted<'_>", "permit: &SealPermit"],
         must_not_contain: &["exec_code: &[u8]"],
-        why: "hot-swap RX sealing must take NpkgV3Admitted, not raw bytes",
+        why: "hot-swap RX sealing must take NpkgV3Admitted and linear SealPermit, not raw bytes",
     },
     TypeTripwire {
         file: MARKET_FILE,
@@ -509,25 +505,83 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &[],
         why: "the typed W^X seal must take NpkgV3Admitted, not an admission boolean (audit F4)",
     },
+    TypeTripwire {
+        file: CORE_FILE,
+        item: "pub struct SealPermit",
+        must_contain: &[
+            "exec_len: usize,",
+            "exec_image_blake3: [u8; 32],",
+            "provenance: SealPermitProvenance,",
+        ],
+        must_not_contain: &["pub "],
+        why: "SealPermit must keep private fields so callers cannot forge an RX seal permit",
+    },
+    TypeTripwire {
+        file: CORE_FILE,
+        item: "pub fn wx_seal_rx_with_permit",
+        must_contain: &["permit: &SealPermit", "staged_code: &[u8]"],
+        must_not_contain: &["admission_ok: bool"],
+        why: "permit-gated W^X RX sealing must take linear &SealPermit, never a boolean or raw bytes",
+    },
+    TypeTripwire {
+        file: BAREMETAL_FILE,
+        item: "pub fn seal_rx_with_permit",
+        must_contain: &["permit: &SealPermit", "capability: &AdmissionCapability"],
+        must_not_contain: &[],
+        why: "bare-metal permit-gated RX sealing must require linear &SealPermit and AdmissionCapability",
+    },
+    TypeTripwire {
+        file: EVIDENCE_FILE,
+        item: "pub struct VerifiedTheoremRef",
+        must_contain: &[
+            "theorem_ref: TheoremRef,",
+            "replay_digest_blake3: [u8; 32],",
+        ],
+        must_not_contain: &["pub "],
+        why: "VerifiedTheoremRef must keep private fields so callers cannot forge replay-backed theorem evidence",
+    },
+    TypeTripwire {
+        file: EVIDENCE_FILE,
+        item: "pub fn from_verified_replay",
+        must_contain: &["verified_theorem: &VerifiedTheoremRef"],
+        must_not_contain: &["theorem_ref: TheoremRef"],
+        why: "replay-backed AdmissionCapability construction must require kernel-minted VerifiedTheoremRef",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: CORE_FILE, code: "E0063", min: 1 },
-    CompileFailProof { file: CORE_FILE, code: "E0451", min: 2 },
-    CompileFailProof { file: CORE_FILE, code: "E0308", min: 4 },
+    CompileFailProof { file: CORE_FILE, code: "E0451", min: 3 },
+    CompileFailProof { file: CORE_FILE, code: "E0308", min: 6 },
+    CompileFailProof { file: CORE_FILE, code: "E0599", min: 1 },
+    CompileFailProof { file: EVIDENCE_FILE, code: "E0451", min: 1 },
+    CompileFailProof { file: EVIDENCE_FILE, code: "E0308", min: 2 },
     CompileFailProof { file: PORTS_FILE, code: "E0451", min: 1 },
     CompileFailProof { file: PORTS_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: PORTS_FILE, code: "E0599", min: 1 },
     CompileFailProof { file: EMBED_FILE, code: "E0308", min: 1 },
-    CompileFailProof { file: BAREMETAL_FILE, code: "E0308", min: 1 },
+    CompileFailProof { file: BAREMETAL_FILE, code: "E0308", min: 2 },
     CompileFailProof { file: BAREMETAL_FILE, code: "E0599", min: 1 },
     CompileFailProof { file: BAREMETAL_FILE, code: "E0061", min: 1 },
     CompileFailProof { file: MARKET_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: FOUNDRY_FILE, code: "E0308", min: 1 },
 ];
 
-/// Proof types and the only function allowed to build each with a struct literal.
-const MINTS: [(&str, &str); 2] = [("NpkgV3CodeBound", CODE_BOUND), ("NpkgV3Admitted", ADMIT)];
+/// Proof/permit types and the ONLY functions allowed to build each with a struct literal.
+const MINTS: &[(&str, &str, &[&str])] = &[
+    (CORE_FILE, "NpkgV3CodeBound", &[CODE_BOUND]),
+    (CORE_FILE, "NpkgV3Admitted", &[ADMIT]),
+    (
+        CORE_FILE,
+        "SealPermit",
+        &["mint_seal_permit", "mint_code_bound_seal_permit"],
+    ),
+    (
+        EVIDENCE_FILE,
+        "VerifiedTheoremRef",
+        &["from_checked_export", "from_binary_delta_report"],
+    ),
+];
 
 /// The full ledger the gate checks against.
 pub struct Ledger<'l> {
@@ -1108,29 +1162,31 @@ pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
         }
     }
 
-    // Only the two minting functions may build the proof types: no struct literal elsewhere,
-    // and no `Self { .. }` in any impl block for them (constructors, `From`, `Default`, ...).
-    if let Some(core) = files.get(CORE_FILE) {
-        let prod = production_text(core);
-        for (ty, minter) in MINTS {
-            for func in ident_sites(&prod, ty)
-                .into_iter()
-                .zip(struct_literal_flags(&prod, ty))
-                .filter_map(|(f, is_literal)| is_literal.then_some(f))
-            {
-                if func != Some(minter) {
-                    hits.push(format!(
-                        "E_ADMISSION_FORGEABLE: {CORE_FILE}: `{}` builds `{ty}`; only `{minter}` may",
-                        func.unwrap_or("<module>")
-                    ));
-                }
+    // Only the reviewed minting functions may build the proof/permit types: no struct literal
+    // elsewhere, and no `Self { .. }` in any impl block for them (constructors, `From`, `Default`, ...).
+    for &(file, ty, minters) in MINTS {
+        let Some(src) = files.get(file) else {
+            continue;
+        };
+        let prod = production_text(src);
+        let allowed = minters.join("` / `");
+        for func in ident_sites(&prod, ty)
+            .into_iter()
+            .zip(struct_literal_flags(&prod, ty))
+            .filter_map(|(f, is_literal)| is_literal.then_some(f))
+        {
+            if !func.is_some_and(|f| minters.contains(&f)) {
+                hits.push(format!(
+                    "E_ADMISSION_FORGEABLE: {file}: `{}` builds `{ty}`; only `{allowed}` may",
+                    func.unwrap_or("<module>")
+                ));
             }
-            for body in impl_bodies_for(&prod, ty) {
-                if body.contains("Self {") || body.contains("Self{") {
-                    hits.push(format!(
-                        "E_ADMISSION_FORGEABLE: {CORE_FILE}: an impl block for `{ty}` builds it with `Self {{ .. }}`; only `{minter}` may"
-                    ));
-                }
+        }
+        for body in impl_bodies_for(&prod, ty) {
+            if struct_literal_flags(body, "Self").into_iter().any(|b| b) {
+                hits.push(format!(
+                    "E_ADMISSION_FORGEABLE: {file}: an impl block for `{ty}` builds it with `Self {{ .. }}`; only `{allowed}` may"
+                ));
             }
         }
     }
@@ -1169,8 +1225,14 @@ pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
     hits
 }
 
+fn ends_with_keyword(before: &str, kw: &str) -> bool {
+    before.ends_with(kw)
+        && (before.len() == kw.len()
+            || !is_ident_byte(before.as_bytes()[before.len() - kw.len() - 1]))
+}
+
 /// For each identifier site of `ty` (same order as [`ident_sites`]), whether it is a struct
-/// literal (`Ty {` or `Ty{`).
+/// literal (`Ty {` or `Ty{`), excluding `struct Ty {`, `impl Ty {`, and `let Ty {` destructuring.
 fn struct_literal_flags(text: &str, ty: &str) -> Vec<bool> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -1185,12 +1247,13 @@ fn struct_literal_flags(text: &str, ty: &str) -> Vec<bool> {
             continue;
         }
         let before = text[..idx].trim_end();
-        if before.ends_with("fn")
-            && (before.len() == 2 || !is_ident_byte(before.as_bytes()[before.len() - 3]))
-        {
+        if ends_with_keyword(before, "fn") {
             continue;
         }
-        let is_literal = !before.ends_with("struct") && text[end..].trim_start().starts_with('{');
+        let is_non_literal_ctx = ends_with_keyword(before, "struct")
+            || ends_with_keyword(before, "impl")
+            || ends_with_keyword(before, "let");
+        let is_literal = !is_non_literal_ctx && text[end..].trim_start().starts_with('{');
         out.push(is_literal);
     }
     out
@@ -2183,6 +2246,76 @@ mod tests {
             replace_once(s, "        sealed: ManagedWxSlot,\n        flush: &IcacheFlushWitness,\n", "        sealed: ManagedWxSlot,\n")
         });
         assert_hit(&hits, "E_ADMISSION_TYPE_WEAKENED", "mark_tlb_flushed");
+    }
+
+    // ---- Track A: SealPermit & replay-minted VerifiedTheoremRef mutation tripwires ----
+
+    #[test]
+    fn track_a_public_seal_permit_field_is_caught() {
+        let hits = mutate(CORE_FILE, |s| {
+            replace_once(
+                s,
+                "    exec_len: usize,\n    exec_image_blake3: [u8; 32],\n    provenance: SealPermitProvenance,\n}",
+                "    pub exec_len: usize,\n    exec_image_blake3: [u8; 32],\n    provenance: SealPermitProvenance,\n}",
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_TYPE_WEAKENED", "SealPermit");
+    }
+
+    #[test]
+    fn track_a_seal_permit_forged_outside_minter_is_caught() {
+        let hits = mutate(CORE_FILE, |s| {
+            format!(
+                "{s}\npub fn forge_permit() -> SealPermit {{\n    SealPermit {{ exec_len: 4, exec_image_blake3: [0u8; 32], provenance: SealPermitProvenance::Admitted }}\n}}\n"
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_FORGEABLE", "forge_permit");
+    }
+
+    #[test]
+    fn track_a_seal_permit_impl_self_constructor_is_caught() {
+        let hits = mutate(CORE_FILE, |s| {
+            replace_once(
+                s,
+                "impl SealPermit {\n",
+                "impl SealPermit {\n    pub fn trust_raw() -> Self { Self { exec_len: 4, exec_image_blake3: [0u8; 32], provenance: SealPermitProvenance::Admitted } }\n",
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_FORGEABLE", "impl block for `SealPermit`");
+    }
+
+    #[test]
+    fn track_a_public_verified_theorem_ref_field_is_caught() {
+        let hits = mutate(EVIDENCE_FILE, |s| {
+            replace_once(
+                s,
+                "    theorem_ref: TheoremRef,\n    replay_digest_blake3: [u8; 32],\n}",
+                "    pub theorem_ref: TheoremRef,\n    replay_digest_blake3: [u8; 32],\n}",
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_TYPE_WEAKENED", "VerifiedTheoremRef");
+    }
+
+    #[test]
+    fn track_a_verified_theorem_ref_forged_outside_replay_minter_is_caught() {
+        let hits = mutate(EVIDENCE_FILE, |s| {
+            format!(
+                "{s}\npub fn forge_vref(theorem_ref: TheoremRef) -> VerifiedTheoremRef {{\n    VerifiedTheoremRef {{ theorem_ref, replay_digest_blake3: [0u8; 32] }}\n}}\n"
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_FORGEABLE", "forge_vref");
+    }
+
+    #[test]
+    fn track_a_weakening_from_verified_replay_to_raw_theorem_ref_is_caught() {
+        let hits = mutate(EVIDENCE_FILE, |s| {
+            replace_once(
+                s,
+                "        verified_theorem: &VerifiedTheoremRef,\n",
+                "        theorem_ref: TheoremRef,\n",
+            )
+        });
+        assert_hit(&hits, "E_ADMISSION_TYPE_WEAKENED", "from_verified_replay");
     }
 
     fn manifests(extra: &[(&str, &str)]) -> BTreeMap<String, String> {

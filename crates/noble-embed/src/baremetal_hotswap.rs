@@ -32,7 +32,7 @@ use noble_pcc_elf_core::wx_hotswap_core::{
 use noble_verify_core::evidence::{AdmissionCapability, AdmissionSlotBinding};
 #[cfg(test)]
 use noble_verify_core::npkg_core::{verify_npkg_container_bytes, NpkgCoreAuth};
-use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
+use noble_verify_core::npkg_v3_core::{wx_seal_rx_with_permit, NpkgV3Admitted, SealPermit};
 use noble_verify_core::ports::{wx_mark_tlb_flushed_with_witness, IcacheFlushWitness};
 use noble_verify_core::pqc_lms::ct_root_eq;
 
@@ -379,13 +379,25 @@ impl BareMetalAdmissionLoader {
             ));
         }
 
+        let permit = admitted.mint_seal_permit().map_err(|e| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::NpkgVerificationFailed,
+                format!("{}: {}", e.code, e.message),
+            )
+        })?;
         let native_image = structure.native_exec_image().map_err(|e| {
             BareMetalHotswapError::new(
                 BareMetalHotswapErrorKind::NpkgVerificationFailed,
                 format!("{}: {}", e.code, e.message),
             )
         })?;
-        let code_b3 = *blake3::hash(&native_image).as_bytes();
+        if !permit.is_admitted() || !permit.matches_staged_bytes(&native_image) {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::BytesHashMismatch,
+                "SealPermit digest/length mismatch for admitted native_exec_image",
+            ));
+        }
+        let code_b3 = *permit.exec_image_blake3();
 
         Ok(VerifiedBareMetalCodeImage {
             code_bytes: native_image.into_owned(),
@@ -823,6 +835,75 @@ impl BareMetalWxDispatcher {
             wx_seal_rx_after_verify(descriptor, admission_ok, bytes_hash_matched).map_err(|e| {
                 BareMetalHotswapError::from_wx_core(e, "wx_seal_rx_after_verify failed")
             })?;
+
+        Ok(ManagedWxSlot {
+            descriptor: sealed_descriptor,
+            page_backing,
+            code_len_usize,
+            expected_code_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
+            slot_binding_blake3,
+            source_kind,
+        })
+    }
+
+    /// Seals a staged `RwNx` bare-metal slot to `RxClean` strictly via a linear [`SealPermit`]
+    /// minted from [`NpkgV3Admitted::mint_seal_permit`] PLUS verified [`AdmissionCapability`]
+    /// binding parity (delegating directly to [`wx_seal_rx_with_permit`]).
+    ///
+    /// Raw bytes cannot be passed in place of `&SealPermit`:
+    /// ```compile_fail,E0308
+    /// use noble_embed::baremetal_hotswap::{BareMetalWxDispatcher, ManagedWxSlot};
+    /// use noble_verify_core::evidence::AdmissionCapability;
+    /// fn raw_bytes_rejected(d: &BareMetalWxDispatcher, staged: ManagedWxSlot, cap: &AdmissionCapability) {
+    ///     let _ = d.seal_rx_with_permit(staged, &[0xc3u8][..], cap);
+    /// }
+    /// ```
+    pub fn seal_rx_with_permit(
+        &self,
+        staged: ManagedWxSlot,
+        permit: &SealPermit,
+        capability: &AdmissionCapability,
+    ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
+        let ManagedWxSlot {
+            descriptor,
+            page_backing,
+            code_len_usize,
+            expected_code_blake3,
+            expected_artifact_blake3,
+            expected_capability_blake3,
+            slot_binding_blake3,
+            source_kind,
+        } = staged;
+
+        let binding = AdmissionSlotBinding::from_capability(capability).map_err(|e| {
+            BareMetalHotswapError::new(
+                BareMetalHotswapErrorKind::AdmissionBindingFailed,
+                format!("AdmissionSlotBinding derivation failed: {e}"),
+            )
+        })?;
+        let cap_matches = ct_root_eq(
+            &capability.identities().artifact_blake3,
+            &expected_artifact_blake3,
+        ) && ct_root_eq(&capability.capability_blake3(), &expected_capability_blake3)
+            && ct_root_eq(&binding.slot_binding_blake3(), &slot_binding_blake3);
+        if !cap_matches {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::AdmissionNotVerified,
+                "seal_rx_with_permit capability binding disagrees with staged slot",
+            ));
+        }
+
+        let staged_code = &page_backing[..code_len_usize];
+        if !ct_root_eq(permit.exec_image_blake3(), &expected_code_blake3) {
+            return Err(BareMetalHotswapError::from_wx_core(
+                WxHotswapError::BytesHashMismatch,
+                "SealPermit exec_image_blake3 disagrees with staged slot expected_code_blake3",
+            ));
+        }
+        let sealed_descriptor = wx_seal_rx_with_permit(descriptor, permit, staged_code)
+            .map_err(|e| BareMetalHotswapError::from_wx_core(e, "wx_seal_rx_with_permit failed"))?;
 
         Ok(ManagedWxSlot {
             descriptor: sealed_descriptor,

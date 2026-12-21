@@ -209,9 +209,33 @@ impl VerifiedPackageSoWitness {
 }
 
 pub(crate) struct AuditedSoExec {
-    pub(crate) verified_text_bytes: usize, pub(crate) trailing_padding_bytes: usize,
-    pub(crate) exec_vaddr: u64, pub(crate) pt_load_count: usize, pub(crate) dt_needed_count: usize,
+    pub(crate) pf_x_len: usize,
+    pub(crate) verified_text_bytes: usize,
+    pub(crate) trailing_padding_bytes: usize,
+    pub(crate) exec_vaddr: u64,
+    pub(crate) pt_load_count: usize,
+    pub(crate) dt_needed_count: usize,
     pub(crate) exported_symbols: BTreeMap<String, ([u8; 32], usize, u64)>,
+}
+
+/// Compute honest F7 `unverified_text_bytes` for an audited `.so` `PF_X` segment.
+///
+/// - When `verified == false` (structural/authentication/replay-only verdict with no
+///   consumer-owned proof obligation discharged), EVERY byte in `PF_X` is unverified
+///   (`pf_x_len as u64`) — never hardcoded to `0`.
+/// - When `verified == true`, returns `pf_x_len.saturating_sub(verified_text_bytes) as u64`.
+#[must_use]
+pub(crate) fn compute_so_unverified_text_bytes(
+    pf_x_len: usize,
+    verified_text_bytes: usize,
+    verified: bool,
+) -> u64 {
+    let raw = if verified {
+        pf_x_len.saturating_sub(verified_text_bytes)
+    } else {
+        pf_x_len
+    };
+    u64::try_from(raw).unwrap_or(u64::MAX)
 }
 
 /// Authenticated package identity needed by every downstream check. Optional Layer-3 fields are
@@ -518,7 +542,15 @@ fn audit_so_exec_zero_unverified(
             }
         }
     };
-    Ok(AuditedSoExec { verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed, exported_symbols })
+    Ok(AuditedSoExec {
+        pf_x_len: exec_slice.len(),
+        verified_text_bytes,
+        trailing_padding_bytes,
+        exec_vaddr,
+        pt_load_count: pt_loads.len(),
+        dt_needed_count: dyn_meta.dt_needed,
+        exported_symbols,
+    })
 }
 
 /// Derive receipt-backed execution metadata ONLY from a bound-committed `ReleaseReceipt`
@@ -537,15 +569,20 @@ pub(crate) fn build_package_verdict(manifest_schema: String, inputs: &VerifiedPa
         (None, _) => (AUTHENTICATED_UNREPLAYED_STATUS, OFFLINE_STRUCTURAL_MODE),
     };
     let exported_symbol_count = audited.exported_symbols.len();
+    // Replay checks an export; it is not a consumer-owned proof obligation (`verified == false`),
+    // so every byte in `PF_X` is honestly accounted as `unverified_text_bytes` (Audit F7).
+    let verified = false;
+    let unverified_text_bytes =
+        compute_so_unverified_text_bytes(audited.pf_x_len, audited.verified_text_bytes, verified);
     Ok(VerifiedPackageSoWitness {
         status, authenticated: true,
         // Replay checks an export; it is not a consumer-owned proof obligation.
-        admitted: false, verified: false,
+        admitted: false, verified,
         verification_mode, live_replayed,
         independent_kernel_verified: live_replayed, static_only_no_dlopen: true,
         manifest_schema, spec_id: encode_hex(&inputs.spec_id), contract_id: encode_hex(&inputs.contract_id),
         abi_id: encode_hex(&inputs.abi_id), so_blake3: encode_hex(&inputs.so_blake3),
-        artifact_blake3: encode_hex(&inputs.symbol_text_blake3), unverified_text_bytes: 0,
+        artifact_blake3: encode_hex(&inputs.symbol_text_blake3), unverified_text_bytes,
         verified_text_bytes: audited.verified_text_bytes, trailing_padding_bytes: audited.trailing_padding_bytes,
         exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
         replayed_symbol_count, verified_symbol_count: 0,
@@ -674,5 +711,55 @@ mod bound_metadata_tests {
             derive_certified_bound_metadata(None, None).expect("no bound returns Ok(None)"),
             (None, None, None, None)
         );
+    }
+
+    #[test]
+    fn f7_honest_so_unverified_text_bytes_counts_full_pf_x_when_unverified() {
+        // When `verified == false`, every PF_X byte is honestly accounted as unverified (never 0).
+        assert_eq!(compute_so_unverified_text_bytes(4096, 3840, false), 4096);
+        assert_eq!(compute_so_unverified_text_bytes(64, 64, false), 64);
+        assert_eq!(compute_so_unverified_text_bytes(0, 0, false), 0);
+
+        // When `verified == true`, unverified bytes = pf_x_len.saturating_sub(verified_text_bytes).
+        assert_eq!(compute_so_unverified_text_bytes(4096, 3840, true), 256);
+        assert_eq!(compute_so_unverified_text_bytes(64, 64, true), 0);
+        assert_eq!(compute_so_unverified_text_bytes(64, 128, true), 0);
+    }
+
+    #[test]
+    fn build_package_verdict_never_hardcodes_zero_unverified_text_bytes_for_unverified_so() {
+        let mut exported_symbols = BTreeMap::new();
+        exported_symbols.insert("demo_fn".to_string(), ([0x11u8; 32], 32usize, 0x1000u64));
+        let audited = AuditedSoExec {
+            pf_x_len: 48,
+            verified_text_bytes: 32,
+            trailing_padding_bytes: 16,
+            exec_vaddr: 0x1000,
+            pt_load_count: 2,
+            dt_needed_count: 0,
+            exported_symbols,
+        };
+        let inputs = VerifiedPackageIdentity {
+            spec_id: [0x22u8; 32],
+            contract_id: [0x33u8; 32],
+            abi_id: [0x44u8; 32],
+            so_blake3: [0x55u8; 32],
+            symbol_text_blake3: [0x66u8; 32],
+            static_stack_bound_bytes: 64,
+        };
+        let verdict = build_package_verdict(
+            BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA.to_string(),
+            &inputs,
+            audited,
+            0,
+            "aa".repeat(32),
+            None,
+            None,
+        )
+        .expect("build_package_verdict succeeds");
+        assert!(!verdict.verified());
+        assert!(!verdict.admitted());
+        assert_eq!(verdict.unverified_text_bytes(), 48);
+        assert_eq!(verdict.verified_text_bytes(), 32);
     }
 }

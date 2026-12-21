@@ -23,7 +23,7 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
-use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
 
 use crate::EmbedError;
 
@@ -190,18 +190,35 @@ pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
     mem: &mut M,
     admitted: &NpkgV3Admitted<'_>,
 ) -> Result<SealedExecRegion, EmbedError> {
+    let permit = admitted.mint_seal_permit().map_err(map_v3_embed_err)?;
     let exec_bytes = admitted
         .view()
         .structure()
         .native_exec_image()
         .map_err(map_v3_embed_err)?;
+    if !permit.is_admitted() || !permit.matches_staged_bytes(&exec_bytes) {
+        return Err(EmbedError::new(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "SealPermit digest/length or provenance mismatch before RX sealing",
+        ));
+    }
     let region = mem
         .alloc_rw_pages(exec_bytes.len())
         .map_err(|e| EmbedError::new(e.code, e.message))?;
     mem.write_code(region, 0, &exec_bytes)
         .map_err(|e| EmbedError::new(e.code, e.message))?;
-    mem.seal_rx_and_flush(region)
-        .map_err(|e| EmbedError::new(e.code, e.message))
+    let sealed = mem
+        .seal_rx_and_flush(region)
+        .map_err(|e| EmbedError::new(e.code, e.message))?;
+    if sealed.byte_len() != permit.exec_len()
+        || !ct_root_eq(&sealed.code_blake3(), permit.exec_image_blake3())
+    {
+        return Err(EmbedError::new(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "sealed RX region digest/length diverged from SealPermit",
+        ));
+    }
+    Ok(sealed)
 }
 
 /// Admits `.npkg` v3 ([`verify_npkg_v3_embed_admitted`]: UNCONDITIONAL embedded `NLD1` replay,

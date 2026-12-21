@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { FFIType } from "bun:ffi";
 import {
+  admitNpkgV3,
   blake3_256,
   blake3_256Hex,
+  CODE_LAYOUT_FLAT_U8,
   computeSymbolReceiptBundleBlake3Hex,
   discoverVerifiedAbiLib,
   HONEST_TRUST_LEVEL,
@@ -12,6 +14,7 @@ import {
   NFAT_PAYLOAD_HEADER_SIZE,
   NFAT_PAYLOAD_MAGIC,
   NFAT_SLICE_RECORD_SIZE,
+  NOBLE_EXPECTED_STMT_DESC_SIZE,
   NPKG_FLAG_ELF_DYN,
   NPKG_FLAG_FAT_MULTI_ISA,
   NPKG_FLAG_HAS_EXEC_TEXT,
@@ -657,5 +660,81 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
       caughtCode = (e as NpkgError).code;
     }
     expect(caughtCode).toBe("E_NPKG_LEGACY_UNREPLAYED_RETIRED");
+  });
+
+  test("admitNpkgV3 enforces 80-byte descriptor layout and fail-closed admission guards", () => {
+    const expectCode = (fn: () => void, code: string) => {
+      let caught = "";
+      try {
+        fn();
+      } catch (e) {
+        expect(e).toBeInstanceOf(NpkgError);
+        caught = (e as NpkgError).code;
+      }
+      expect(caught).toBe(code);
+    };
+    expect(NOBLE_EXPECTED_STMT_DESC_SIZE).toBe(80);
+    const v2 = buildDemoNpkgV2();
+    const baseNdjson = new TextEncoder().encode('{"meta":{"format":{"version":"3.1.0"}}}\n');
+    const pin = new Uint8Array(32).fill(0x42);
+    const stmt = {
+      isa: "x86_64-baseline",
+      symbol: "demo_fn",
+      stmtJson: '{"sort":0}',
+      codeDef: "NobleDemo.x86Code",
+      meaningClosureBlake3: pin,
+      codeLayout: CODE_LAYOUT_FLAT_U8,
+    };
+    const dummyPk = new Uint8Array(56).fill(0x11);
+    const dummySig = new Uint8Array(64).fill(0x22);
+
+    expectCode(
+      () => admitNpkgV3(v2.npkgBytes, baseNdjson, [], { lmsPubkey: dummyPk, lmsSignature: dummySig }),
+      "E_NPKG_V3_UNBOUND_STATEMENT"
+    );
+    expectCode(
+      () =>
+        admitNpkgV3(v2.npkgBytes, baseNdjson, [stmt], {
+          lmsPubkey: new Uint8Array(0),
+          lmsSignature: dummySig,
+        }),
+      "E_NPKG_V3_UNAUTHENTICATED"
+    );
+    expectCode(
+      () =>
+        admitNpkgV3(
+          v2.npkgBytes,
+          baseNdjson,
+          [{ ...stmt, codeDef: "" }],
+          { lmsPubkey: dummyPk, lmsSignature: dummySig }
+        ),
+      "E_NPKG_V3_BINDING_REQUIRED"
+    );
+    expectCode(
+      () =>
+        admitNpkgV3(
+          v2.npkgBytes,
+          baseNdjson,
+          [{ ...stmt, meaningClosureBlake3: new Uint8Array(8) }],
+          { lmsPubkey: dummyPk, lmsSignature: dummySig }
+        ),
+      "E_ABI_INVALID_ARG"
+    );
+
+    const libPath = discoverVerifiedAbiLib();
+    if (libPath) {
+      let caught = false;
+      try {
+        admitNpkgV3(v2.npkgBytes, baseNdjson, [stmt], {
+          lmsPubkey: dummyPk,
+          lmsSignature: dummySig,
+          libPath,
+        });
+      } catch (e) {
+        expect(e).toBeInstanceOf(NpkgError);
+        caught = true;
+      }
+      expect(caught).toBe(true);
+    }
   });
 });

@@ -26,6 +26,9 @@ use noble_pcc_core::npkg_header_core::{
     NPKG_PROOF_ENTRY_BYTES, NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_PROOF_TABLE_MAGIC,
     NPKG_V3_DEPTH_SPEC_VERIFIED, NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
 };
+use noble_verify_core::binary_delta_export::{
+    decode_binary_delta_export_with_limit, BinaryDeltaExport, DeltaDeclDetail, DeltaExpr,
+};
 
 use crate::elf::ElfKind;
 use crate::format::{
@@ -38,6 +41,7 @@ use crate::isa::IsaProfile;
 pub const NPKG_V3_EXT_HEADER_DIGEST_DOMAIN: &str = "noble-npkg-v3-ext-hdr/v1";
 pub const E_NPKG_V3_MISSING_EMBEDDED_NLD1: &str = "E_NPKG_V3_MISSING_EMBEDDED_NLD1";
 pub const E_NPKG_V3_INVALID: &str = "E_NPKG_V3_INVALID";
+pub const E_NPKG_VACUOUS_THEOREM: &str = "E_NPKG_VACUOUS_THEOREM";
 
 /// Fail-closed error returned by `.npkg` v3 packing & structural verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +162,240 @@ fn validate_embedded_nld1_header(sym_name: &str, nld1_bytes: &[u8]) -> Result<()
         ));
     }
     Ok(())
+}
+
+/// Checks whether a decoded NLD1 expression head is an uninhabited proposition (`False`,
+/// `Empty`, `PEmpty`), walking `LetE` wrappers and `App` heads with a strict step bound.
+fn expr_head_is_uninhabited(delta: &BinaryDeltaExport, mut expr_idx: u32) -> bool {
+    const MAX_STEPS: usize = 64;
+    for _ in 0..MAX_STEPS {
+        let Some(expr) = delta.exprs().get(expr_idx as usize) else {
+            return false;
+        };
+        match expr {
+            DeltaExpr::Const { name, us: _ } => {
+                let full = delta.display_name(*name);
+                return matches!(full.as_str(), "False" | "Empty" | "PEmpty");
+            }
+            DeltaExpr::App {
+                fn_expr,
+                arg_expr: _,
+            } => {
+                expr_idx = *fn_expr;
+            }
+            DeltaExpr::LetE {
+                decl_name: _,
+                ty: _,
+                val: _,
+                body,
+                nondep: _,
+            } => {
+                expr_idx = *body;
+            }
+            DeltaExpr::BVar(_)
+            | DeltaExpr::Sort(_)
+            | DeltaExpr::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | DeltaExpr::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | DeltaExpr::NatLit(_)
+            | DeltaExpr::StrLit(_)
+            | DeltaExpr::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            } => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a theorem type is vacuously quantified over an uninhabited antecedent
+/// (`False → ...`, `Empty → ...`, `PEmpty → ...`) or resolves to bare `True` / `PTrue`.
+fn theorem_type_is_vacuous_antecedent(delta: &BinaryDeltaExport, mut expr_idx: u32) -> bool {
+    const MAX_DEPTH: usize = 64;
+    for _ in 0..MAX_DEPTH {
+        let Some(expr) = delta.exprs().get(expr_idx as usize) else {
+            return false;
+        };
+        match expr {
+            DeltaExpr::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty,
+                body,
+            } => {
+                if expr_head_is_uninhabited(delta, *ty) {
+                    return true;
+                }
+                expr_idx = *body;
+            }
+            DeltaExpr::LetE {
+                decl_name: _,
+                ty: _,
+                val: _,
+                body,
+                nondep: _,
+            } => {
+                expr_idx = *body;
+            }
+            DeltaExpr::Const { name, us: _ } => {
+                let full = delta.display_name(*name);
+                return matches!(full.as_str(), "True" | "PTrue");
+            }
+            DeltaExpr::BVar(_)
+            | DeltaExpr::Sort(_)
+            | DeltaExpr::App {
+                fn_expr: _,
+                arg_expr: _,
+            }
+            | DeltaExpr::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty: _,
+                body: _,
+            }
+            | DeltaExpr::NatLit(_)
+            | DeltaExpr::StrLit(_)
+            | DeltaExpr::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr: _,
+            } => return false,
+        }
+    }
+    false
+}
+
+/// Validates an embedded `NLD1` proof delta at pack time BEFORE writing any `.npkg` v3 file.
+///
+/// Rejects fail-closed:
+/// 1. Malformed / truncated / checksum-mismatched `NLD1` wire payloads (`E_NPKG_V3_INVALID`).
+/// 2. Any banned tautology placeholder base name or tautological theorem (`True`, `∀ P, P → P`,
+///    K-combinator `∀ P Q, P → Q → P`, reflexive `Eq α x x`) via
+///    [`crate::fleet_bundles::detect_tautology_nld1_reason`] (`E_NPKG_VACUOUS_THEOREM`).
+/// 3. Any smuggled `Axiom` declaration or vacuous `False → ...` / `Empty → ...` theorem
+///    antecedent (`E_NPKG_VACUOUS_THEOREM`).
+/// 4. Unbound `target_root`: `target_root` MUST match an actual `Thm` declaration inside the
+///    decoded `NLD1` delta (`E_NPKG_VACUOUS_THEOREM`).
+pub fn validate_nld1_non_vacuous(
+    sym_name: &str,
+    target_root: &str,
+    nld1_bytes: &[u8],
+) -> Result<(), PackV3Error> {
+    if nld1_bytes.is_empty() || target_root.trim().is_empty() {
+        return Err(PackV3Error::new(
+            E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+            format!("symbol `{sym_name}` missing embedded NLD1 delta or target_root"),
+        ));
+    }
+    validate_embedded_nld1_header(sym_name, nld1_bytes)?;
+    let decoded = decode_binary_delta_export_with_limit(nld1_bytes, MAX_NLD1_WIRE_BYTES)
+        .map_err(|e| {
+            PackV3Error::new(
+                E_NPKG_V3_INVALID,
+                format!("symbol `{sym_name}` embedded NLD1 decode failed: {e}"),
+            )
+        })?;
+
+    if let Some(reason) = crate::fleet_bundles::detect_tautology_nld1_reason(nld1_bytes) {
+        return Err(PackV3Error::new(
+            E_NPKG_VACUOUS_THEOREM,
+            format!("symbol `{sym_name}` embedded NLD1 rejected by pack-time anti-tautology gate: {reason}"),
+        ));
+    }
+
+    let mut found_target_thm = false;
+    for decl in decoded.decls() {
+        match &decl.detail {
+            DeltaDeclDetail::Axiom => {
+                let ax_name = decoded.display_name(decl.name);
+                return Err(PackV3Error::new(
+                    E_NPKG_VACUOUS_THEOREM,
+                    format!(
+                        "symbol `{sym_name}` embedded NLD1 smuggles Axiom declaration `{ax_name}`"
+                    ),
+                ));
+            }
+            DeltaDeclDetail::Thm => {
+                let thm_name = decoded.display_name(decl.name);
+                if theorem_type_is_vacuous_antecedent(&decoded, decl.type_expr) {
+                    return Err(PackV3Error::new(
+                        E_NPKG_VACUOUS_THEOREM,
+                        format!(
+                            "symbol `{sym_name}` theorem `{thm_name}` has vacuous True or False/Empty antecedent"
+                        ),
+                    ));
+                }
+                if thm_name == target_root {
+                    found_target_thm = true;
+                }
+            }
+            DeltaDeclDetail::Def { hints: _ }
+            | DeltaDeclDetail::Opaque
+            | DeltaDeclDetail::Quot { quot_kind: _ }
+            | DeltaDeclDetail::Ind {
+                num_params: _,
+                num_indices: _,
+                all: _,
+                ctors: _,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: _,
+            }
+            | DeltaDeclDetail::Ctor {
+                induct: _,
+                cidx: _,
+                num_params: _,
+                num_fields: _,
+            }
+            | DeltaDeclDetail::Rec {
+                all: _,
+                num_params: _,
+                num_indices: _,
+                num_motives: _,
+                num_minors: _,
+                rules: _,
+                k: _,
+            } => {}
+        }
+    }
+
+    if !found_target_thm {
+        return Err(PackV3Error::new(
+            E_NPKG_VACUOUS_THEOREM,
+            format!(
+                "symbol `{sym_name}` embedded NLD1 does not bind target_root theorem `{target_root}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Production pack entry point: runs [`validate_nld1_non_vacuous`] on every symbol's embedded
+/// `NLD1` proof delta BEFORE assembling the `.npkg` v3 container, refusing vacuous `True`,
+/// tautologies, smuggled axioms, or unbound `target_root`s with [`E_NPKG_VACUOUS_THEOREM`].
+pub fn pack_npkg_v3_checked(
+    inputs: &PackV3Inputs<'_>,
+) -> Result<(Vec<u8>, PackedNpkgV3Summary), PackV3Error> {
+    if inputs.symbols.is_empty() {
+        return Err(PackV3Error::new(
+            E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+            "cannot pack .npkg v3 with zero symbols",
+        ));
+    }
+    for sym in inputs.symbols {
+        validate_nld1_non_vacuous(sym.name, sym.target_root, sym.nld1_bytes)?;
+    }
+    pack_npkg_v3(inputs)
 }
 
 /// Emits a canonical `.npkg` v3 container with mandatory 1-to-1 `(isa_slice, symbol) -> NLD1`
@@ -650,5 +888,150 @@ mod tests {
         })
         .expect_err("unaligned riscv64 symbol must be rejected");
         assert_eq!(align_err.code, E_NPKG_V3_INVALID);
+    }
+
+    #[test]
+    fn pack_npkg_v3_checked_rejects_vacuous_tautologies_false_antecedents_and_unbound_roots() {
+        use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+
+        let rv_elf = minimal_riscv64_elf();
+        let rv_exec = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00];
+        let base_names: BTreeSet<String> = [
+            "True".to_string(),
+            "True.intro".to_string(),
+            "False".to_string(),
+            "Nat".to_string(),
+            "NoblePred".to_string(),
+            "NoblePred.mk".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let base_b3 = [0x77u8; 32];
+
+        // 1. Honest non-vacuous theorem: `theorem Noble.Rv64.add_spec : NoblePred 0 := NoblePred.mk`
+        let honest_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Rv64\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"add_spec\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"NoblePred\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":4,\"str\":\"mk\"}}\n",
+            "{\"ie\":0,\"const\":{\"name\":4,\"us\":[]}}\n",
+            "{\"ie\":1,\"natVal\":\"0\"}\n",
+            "{\"ie\":2,\"app\":{\"arg\":1,\"fn\":0}}\n",
+            "{\"ie\":3,\"const\":{\"name\":5,\"us\":[]}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":2,\"value\":3}}\n"
+        );
+        let honest_nld1 = encode_delta_from_text_export(honest_ndjson, &base_names, base_b3)
+            .expect("encode honest non-vacuous NLD1");
+
+        // 2. Vacuous `True` theorem: `theorem Noble.Rv64.add_spec : True := True.intro`
+        let true_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Rv64\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"add_spec\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"True\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":4,\"str\":\"intro\"}}\n",
+            "{\"ie\":0,\"const\":{\"name\":4,\"us\":[]}}\n",
+            "{\"ie\":1,\"const\":{\"name\":5,\"us\":[]}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":0,\"value\":1}}\n"
+        );
+        let true_nld1 = encode_delta_from_text_export(true_ndjson, &base_names, base_b3)
+            .expect("encode vacuous True NLD1");
+
+        // 3. Tautology `∀ P : Prop, P → P`
+        let id_taut_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Rv64\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"add_spec\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":5,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":4,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":5,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":4,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":4,\"value\":6}}\n"
+        );
+        let id_taut_nld1 = encode_delta_from_text_export(id_taut_ndjson, &base_names, base_b3)
+            .expect("encode P -> P tautology NLD1");
+
+        // 4. Vacuous `False → NoblePred 0` antecedent
+        let false_ant_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Noble\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"Rv64\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"add_spec\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"NoblePred\"}}\n",
+            "{\"in\":6,\"str\":{\"pre\":5,\"str\":\"mk\"}}\n",
+            "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"const\":{\"name\":4,\"us\":[]}}\n",
+            "{\"ie\":1,\"const\":{\"name\":5,\"us\":[]}}\n",
+            "{\"ie\":2,\"natVal\":\"0\"}\n",
+            "{\"ie\":3,\"app\":{\"arg\":2,\"fn\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":7,\"type\":0}}\n",
+            "{\"ie\":5,\"const\":{\"name\":6,\"us\":[]}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":7,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":4,\"value\":6}}\n"
+        );
+        let false_ant_nld1 = encode_delta_from_text_export(false_ant_ndjson, &base_names, base_b3)
+            .expect("encode False -> ... NLD1");
+
+        let pack_with = |target_root: &str, nld1: &[u8]| {
+            let syms = [PackV3SymbolInput {
+                name: "noble_rv64_add",
+                exec_offset: 0,
+                size_bytes: 8,
+                stack_bound_bytes: 0,
+                isa_profile: IsaProfile::Riscv64,
+                spec_id: [0x11; 32],
+                target_root,
+                nld1_bytes: nld1,
+            }];
+            pack_npkg_v3_checked(&PackV3Inputs {
+                is_fat_multi_isa: false,
+                elf_kind: ElfKind::Dyn,
+                spec_id: [0x11; 32],
+                contract_id: [0x22; 32],
+                abi_id: [0x33; 32],
+                metadata_bytes: b"{}",
+                exec_text_bytes: &rv_exec,
+                payload_bytes: &rv_elf,
+                witness_bytes: &[],
+                approval_bytes: &[],
+                symbols: &syms,
+            })
+        };
+
+        // Positive: honest non-vacuous theorem bound to `target_root` passes pack_npkg_v3_checked.
+        let (bytes, summary) =
+            pack_with("Noble.Rv64.add_spec", &honest_nld1).expect("honest NLD1 passes");
+        assert_eq!(&bytes[0..8], &NPKG_MAGIC_V3);
+        assert_eq!(summary.symbol_count, 1);
+
+        // Negative 1: vacuous `True` rejected with E_NPKG_VACUOUS_THEOREM.
+        let err_true = pack_with("Noble.Rv64.add_spec", &true_nld1)
+            .expect_err("vacuous True theorem must be rejected at pack time");
+        assert_eq!(err_true.code, E_NPKG_VACUOUS_THEOREM);
+
+        // Negative 2: tautology `∀ P, P → P` rejected with E_NPKG_VACUOUS_THEOREM.
+        let err_taut = pack_with("Noble.Rv64.add_spec", &id_taut_nld1)
+            .expect_err("P -> P tautology must be rejected at pack time");
+        assert_eq!(err_taut.code, E_NPKG_VACUOUS_THEOREM);
+
+        // Negative 3: vacuous `False → ...` antecedent rejected with E_NPKG_VACUOUS_THEOREM.
+        let err_false = pack_with("Noble.Rv64.add_spec", &false_ant_nld1)
+            .expect_err("False antecedent must be rejected at pack time");
+        assert_eq!(err_false.code, E_NPKG_VACUOUS_THEOREM);
+
+        // Negative 4: unbound `target_root` rejected with E_NPKG_VACUOUS_THEOREM.
+        let err_unbound = pack_with("Noble.Rv64.other_spec", &honest_nld1)
+            .expect_err("unbound target_root must be rejected at pack time");
+        assert_eq!(err_unbound.code, E_NPKG_VACUOUS_THEOREM);
     }
 }
