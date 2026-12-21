@@ -1,9 +1,13 @@
-// NOS-5 (Track 3): Pure Noble SSA Cryptographic Mesh Authentication & PCC Code-Capsule Verifier.
+// NOS-5 (Track 3): Pure Noble SSA Compact ARX Mesh Authentication & Code-Capsule Verifier Prototype.
+//
+// HONEST CRYPTOGRAPHIC SCOPE NOTICE:
+//   Despite the legacy filename `os_blake3_auth.nssa`, the sponge below is a compact 256-bit
+//   (4 x u64) keyed ARX MAC prototype — NOT standard BLAKE3 (which is implemented separately
+//   in `kernels/crypto/blake3_compress.nssa` and `kernels/crypto/blake3_streaming_tree.nssa`).
+//   This kernel is unproved (`ProofProvenanceTier::Unproved`).
 //
 // Compiled directly to x86-64 ELF64 by `noble-lower compile-store-world` (0 Clang/LLVM,
-// <= 4,096 B `.text` — single 4 KiB W^X RX page) and independently verified down to exact
-// loader-view machine bytes by `noble-pcc verify-store-world-pcc --independent-kernel`
-// (Lean 4.35 `0 sorryAx` + `nanoda_bin` 8 MiB stack + `leanchecker-paranoid --fresh`).
+// <= 4,096 B `.text` — single 4 KiB W^X RX page).
 //
 // ABI (System V AMD64, StoreWorld 4-arg):
 //   fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64
@@ -78,6 +82,7 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
   %c560 = const 560
   %c960 = const 960
   %m1023 = const 1023
+  %u32_max = const 4294967295
   %cap_all = const 0x1F
   // Simultaneous check of magic[0..4]==0x48534D4E, version[4]==1, and (cap_mask[6..8] & !0x1F)==0.
   %hdr_mask = const 0xFFE000FFFFFFFFFF
@@ -201,6 +206,7 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
 
       // ---- 3. Unified 4-word Sign (op 1 / op 4 pass 1) or Constant-Time Tag Compare ----
       %is_sign = i64.or %is_op1, %pass
+      %op3_sel = buf.load.u64 %pkt, %c32
       let mut %diff = 0
       let mut %ew = 0
       for %w in 0..%c4 {
@@ -213,11 +219,23 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
           if %is_sign {
             buf.store.u64 %pkt, %po, %hw
           } else {
-            %ew = buf.load.u64 %p_e, %wom
+            if %is_op3 {
+              if %op3_sel {
+                %ew = buf.load.u64 %pkt, %wom
+              } else {
+                %ew = buf.load.u64 %p_e, %wom
+              }
+            } else {
+              // op == 2 (VERIFY_NMSH_CAP) and op == 4 pass 0 (DELEGATE_SIGNED_CAP):
+              // MUST verify against the packet's 32-byte MAC at `%pkt[%po]`, NEVER `%p_e`!
+              %ew = buf.load.u64 %pkt, %po
+            }
             %xw = i64.xor %hw, %ew
             %diff = i64.or %diff, %xw
           }
         } else {
+          // Fail closed if tag offset somehow fell out of range
+          %diff = i64.or %diff, %c1
         }
       }
 
@@ -252,15 +270,22 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
                 if %has_del {
                   %hop_lt8 = i64.ult %h_hop, %c8
                   if %hop_lt8 {
-                    // h_cap <= 0x1F already holds, so h_cap & arg == h_cap & (arg & 0x1F).
-                    %new_cap = i64.and %h_cap, %arg
-                    %new_hop = i64.add %h_hop, %c1
-                    %new_seq = i64.add %h_seq, %c1
-                    buf.store.u16 %pkt, %c6, %new_cap
-                    buf.store.u16 %pkt, %c8, %new_hop
-                    buf.store.u32 %pkt, %c12, %new_seq
-                    %rc = copy %c0
-                    %run_pass = copy %c1
+                    // Guard against u32 sequence wraparound (0xFFFF_FFFF + 1 -> 0).
+                    %seq_can_inc = i64.ult %h_seq, %u32_max
+                    if %seq_can_inc {
+                      // h_cap <= 0x1F already holds, so h_cap & arg == h_cap & (arg & 0x1F).
+                      %new_cap = i64.and %h_cap, %arg
+                      %new_hop = i64.add %h_hop, %c1
+                      %new_seq = i64.add %h_seq, %c1
+                      buf.store.u16 %pkt, %c6, %new_cap
+                      buf.store.u16 %pkt, %c8, %new_hop
+                      buf.store.u32 %pkt, %c12, %new_seq
+                      %rc = copy %c0
+                      %run_pass = copy %c1
+                    } else {
+                      %stat_off = copy %c24
+                      %rc = const -34
+                    }
                   } else {
                     %rc = const -32
                   }

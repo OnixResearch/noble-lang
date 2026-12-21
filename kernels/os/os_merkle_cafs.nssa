@@ -84,54 +84,108 @@ fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
       %s_sh = i64.shl %a0, 7
       %s_off = i64.and %s_sh, 0x180
       %slive = buf.load.u64 %p_snaps, %s_off
-      // Valid iff a0 < 4 and ((live==0 && op==2) || (live==1 && op==4)), i.e., (live ^ is_op2) == 1.
+      // Strictly validate slive <= 1 AND ((slive==0 && op==2) || (slive==1 && op==4)),
+      // i.e., slive <= 1 && (slive ^ is_op2) == 1 (rejects corrupted slive >= 2 fail-closed!).
+      %slive_bool = i64.ule %slive, %c1
       %st_xor = i64.xor %slive, %is_op2
-      %snap_go = i64.and %s_ok, %st_xor
+      %st_eq1 = i64.eq %st_xor, %c1
+      %st_ok = i64.and %slive_bool, %st_eq1
+      %snap_go = i64.and %s_ok, %st_ok
       if %snap_go {
-        buf.store.u64 %p_snaps, %s_off, %is_op2
-        // delta = +1 for op 2 (3-2), -1 for op 4 (3-4).
-        %delta = i64.sub %c3, %op
-        let mut %ff_snap = buf.load.u64 %fs, %c8
-        for %si in 0..%c8 {
-          %sfo0 = i64.shl %si, %c3
-          %sfo1 = i64.or %s_off, %sfo0
-          %sfo = i64.and %sfo1, 0x1B8
-          let mut %fid = buf.load.u64 %p_sfr, %sfo
-          if %is_op2 {
-            %sio = i64.shl %si, %c4
-            %sim = i64.and %sio, %m_leaf
-            %fid = buf.load.u64 %p_lfid, %sim
-            buf.store.u64 %p_sfr, %sfo, %fid
+        // For FREE_SNAPSHOT (op == 4), pre-validate snapshot_count > 0 and every referenced
+        // frame has refcount > 0 before mutating state (fail-closed -42 on corruption).
+        let mut %free_pre_ok = 1
+        if %is_op2 {
+        } else {
+          %sc_chk = buf.load.u64 %fs, %c16
+          %sc_pos = i64.ult %c0, %sc_chk
+          if %sc_pos {
           } else {
+            %free_pre_ok = copy %c0
           }
-          %fv = i64.ult %fid, %c64
-          if %fv {
-            %rfo = i64.shl %fid, %c3
-            %rfm = i64.and %rfo, %m_ref
-            %rval = buf.load.u64 %p_ref, %rfm
-            %rnew = i64.add %rval, %delta
-            buf.store.u64 %p_ref, %rfm, %rnew
-            if %rnew {
+          for %ci in 0..%c8 {
+            %cfo0 = i64.shl %ci, %c3
+            %cfo1 = i64.or %s_off, %cfo0
+            %cfo = i64.and %cfo1, 0x1B8
+            %cfid = buf.load.u64 %p_sfr, %cfo
+            %cfv = i64.ult %cfid, %c64
+            if %cfv {
+              %crfo = i64.shl %cfid, %c3
+              %crfm = i64.and %crfo, %m_ref
+              %crval = buf.load.u64 %p_ref, %crfm
+              %crpos = i64.ult %c0, %crval
+              if %crpos {
+              } else {
+                %free_pre_ok = copy %c0
+              }
             } else {
-              %ff_snap = i64.add %ff_snap, %c1
             }
-          } else {
           }
         }
-        %sc = buf.load.u64 %fs, %c16
-        %sc_new = i64.add %sc, %delta
-        buf.store.u64 %fs, %c16, %sc_new
-        buf.store.u64 %fs, %c8, %ff_snap
-        if %is_op2 {
-          %cur_rt = buf.load.u64 %fs, %c24
-          buf.store.u64 %p_sroot, %s_off, %cur_rt
-          buf.store.u64 %io, %c32, %cur_rt
-          %cl = buf.load.u64 %fs, %c32
-          %cl1 = i64.add %cl, %c1
-          buf.store.u64 %fs, %c32, %cl1
+        if %free_pre_ok {
+          buf.store.u64 %p_snaps, %s_off, %is_op2
+          let mut %ff_snap = buf.load.u64 %fs, %c8
+          for %si in 0..%c8 {
+            %sfo0 = i64.shl %si, %c3
+            %sfo1 = i64.or %s_off, %sfo0
+            %sfo = i64.and %sfo1, 0x1B8
+            let mut %fid = buf.load.u64 %p_sfr, %sfo
+            if %is_op2 {
+              %sio = i64.shl %si, %c4
+              %sim = i64.and %sio, %m_leaf
+              %fid = buf.load.u64 %p_lfid, %sim
+              buf.store.u64 %p_sfr, %sfo, %fid
+            } else {
+            }
+            %fv = i64.ult %fid, %c64
+            if %fv {
+              %rfo = i64.shl %fid, %c3
+              %rfm = i64.and %rfo, %m_ref
+              %rval = buf.load.u64 %p_ref, %rfm
+              if %is_op2 {
+                %rnew_inc = i64.add %rval, %c1
+                buf.store.u64 %p_ref, %rfm, %rnew_inc
+              } else {
+                // Guard refcount > 0 right before decrement (prevents u64 underflow even on duplicate fids)
+                %rval_pos = i64.ult %c0, %rval
+                if %rval_pos {
+                  %rnew_dec = i64.sub %rval, %c1
+                  buf.store.u64 %p_ref, %rfm, %rnew_dec
+                  if %rnew_dec {
+                  } else {
+                    %ff_snap = i64.add %ff_snap, %c1
+                  }
+                } else {
+                }
+              }
+            } else {
+            }
+          }
+          %sc = buf.load.u64 %fs, %c16
+          if %is_op2 {
+            %sc_inc = i64.add %sc, %c1
+            buf.store.u64 %fs, %c16, %sc_inc
+          } else {
+            %sc_p2 = i64.ult %c0, %sc
+            if %sc_p2 {
+              %sc_dec = i64.sub %sc, %c1
+              buf.store.u64 %fs, %c16, %sc_dec
+            } else {
+            }
+          }
+          buf.store.u64 %fs, %c8, %ff_snap
+          if %is_op2 {
+            %cur_rt = buf.load.u64 %fs, %c24
+            buf.store.u64 %p_sroot, %s_off, %cur_rt
+            buf.store.u64 %io, %c32, %cur_rt
+            %cl = buf.load.u64 %fs, %c32
+            %cl1 = i64.add %cl, %c1
+            buf.store.u64 %fs, %c32, %cl1
+          } else {
+          }
+          %rc = copy %c0
         } else {
         }
-        %rc = copy %c0
       } else {
       }
     } else {
@@ -168,7 +222,10 @@ fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               }
             }
             %has_free = i64.ult %out_fid, %c64
-            if %has_free {
+            %ff = buf.load.u64 %fs, %c8
+            %ff_pos = i64.ult %c0, %ff
+            %alloc_go = i64.and %has_free, %ff_pos
+            if %alloc_go {
               // Inside !reuse (old_rc != 1), old_rc != 0 iff old_rc >= 2 (CoW split!).
               if %old_rc {
                 %orc1 = i64.sub %old_rc, %c1
@@ -181,7 +238,6 @@ fn os_merkle_cafs_exec(buf.u8 %fs, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
               %nfo = i64.shl %out_fid, %c3
               %nfm = i64.and %nfo, %m_ref
               buf.store.u64 %p_ref, %nfm, %c1
-              %ff = buf.load.u64 %fs, %c8
               %ff1 = i64.sub %ff, %c1
               buf.store.u64 %fs, %c8, %ff1
               buf.store.u64 %p_lfid, %l_off, %out_fid

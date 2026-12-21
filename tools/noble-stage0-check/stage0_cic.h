@@ -313,10 +313,28 @@ typedef struct s0_cic_ctx_s {
     s0_u32           nm_nat_zero;
     s0_u32           nm_nat_succ;
     s0_u32           nm_string;
+    s0_u32           nm_string_mk;
+    s0_u32           nm_string_of_byte_array;
+    s0_u32           nm_list;
+    s0_u32           nm_list_nil;
+    s0_u32           nm_list_cons;
+    s0_u32           nm_list_utf8_encode;
+    s0_u32           nm_array;
+    s0_u32           nm_array_mk;
+    s0_u32           nm_uint8;
+    s0_u32           nm_uint8_of_bitvec;
+    s0_u32           nm_char;
+    s0_u32           nm_char_mk;
+    s0_u32           nm_byte_array;
+    s0_u32           nm_byte_array_mk;
+    s0_u32           nm_byte_array_is_valid_utf8;
+    s0_u32           nm_byte_array_is_valid_utf8_intro;
     s0_u32           nm_eq;
     s0_u32           nm_eq_refl;
     s0_u32           nm_iff;
+    s0_u32           nm_iff_intro;
     s0_u32           nm_nonempty;
+    s0_u32           nm_nonempty_intro;
     s0_u32           nm_quot;
     s0_u32           nm_quot_mk;
     s0_u32           nm_quot_lift;
@@ -388,6 +406,15 @@ typedef struct s0_cic_ctx_s {
     s0_u32           spos_param_count;
     s0_u32           spos_ind_lps[S0_CIC_BINDER_CAP];
     s0_u32           spos_ind_lp_count;
+
+    /* Full-DAG mutual-block cycle check & topological verification order */
+    s0_u32           decl_block_rep[S0_CIC_MAX_DECLS];
+    s0_u32           decl_block_head[S0_CIC_MAX_DECLS];
+    s0_u32           decl_block_next[S0_CIC_MAX_DECLS];
+    s0_u8            decl_block_is_ind[S0_CIC_MAX_DECLS];
+    s0_u8            decl_color[S0_CIC_MAX_DECLS];
+    s0_u32           decl_topo_order[S0_CIC_MAX_DECLS];
+    s0_u32           decl_topo_len;
 } s0_cic_ctx;
 
 /* =========================================================================

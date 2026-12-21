@@ -2922,6 +2922,27 @@ impl ExportDag {
         Ok((digest, hit_cycle))
     }
 
+    fn level_matches_ast(&self, id: u64, expected: &OptionBNoStdLevelAst, depth: usize) -> bool {
+        if depth > MAX_NOSTD_EXPR_DEPTH {
+            return false;
+        }
+        match (self.levels.get(&id).map(|r| r.level), expected) {
+            (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true,
+            (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => {
+                self.level_matches_ast(a, e, depth.saturating_add(1))
+            }
+            (Some(ExportLevel::Max(a1, a2)), OptionBNoStdLevelAst::Max(e1, e2))
+            | (Some(ExportLevel::IMax(a1, a2)), OptionBNoStdLevelAst::IMax(e1, e2)) => {
+                self.level_matches_ast(a1, e1, depth.saturating_add(1))
+                    && self.level_matches_ast(a2, e2, depth.saturating_add(1))
+            }
+            (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp_nm)) => {
+                self.names.matches_dotted_str(nm, exp_nm)
+            }
+            _ => false,
+        }
+    }
+
     fn verify_exact_ast(
         &self,
         expr_id: u64,
@@ -2957,6 +2978,32 @@ impl ExportDag {
                         self.names.display(*name)
                     )))
                 }
+            }
+            (
+                ExportExpr::Const { name, us },
+                OptionBNoStdExprAst::ConstLevels(exp_name, exp_us),
+            ) => {
+                if !self.names.matches_dotted_str(*name, exp_name) {
+                    return Err(mis(format!(
+                        "constant mismatch: expected `{exp_name}`, found `{}`",
+                        self.names.display(*name)
+                    )));
+                }
+                if us.len() != exp_us.len() {
+                    return Err(mis(format!(
+                        "constant `{exp_name}` universe arity mismatch: expected {}, found {}",
+                        exp_us.len(),
+                        us.len()
+                    )));
+                }
+                for (&actual_lvl, exp_lvl) in us.iter().zip(exp_us.iter()) {
+                    if !self.level_matches_ast(actual_lvl, exp_lvl, 0) {
+                        return Err(mis(format!(
+                            "constant `{exp_name}` universe level mismatch: expected `{exp_lvl:?}`"
+                        )));
+                    }
+                }
+                Ok(())
             }
             (
                 ExportExpr::App { fn_expr, arg_expr },
@@ -3654,12 +3701,35 @@ impl ExportDag {
 // 4. Consumer-Owned #![no_std] Option B Binding & C1 Audit
 // ============================================================================
 
+/// Consumer-owned exact structural Lean kernel universe level AST (`#![no_std]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionBNoStdLevelAst {
+    Zero,
+    Succ(Box<OptionBNoStdLevelAst>),
+    Max(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>),
+    IMax(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>),
+    Param(String),
+}
+
+impl OptionBNoStdLevelAst {
+    /// Construct a concrete universe level `n` (`Succ^n(Zero)`).
+    pub fn from_nat(n: u64) -> Self {
+        let mut cur = Self::Zero;
+        for _ in 0..n {
+            cur = Self::Succ(Box::new(cur));
+        }
+        cur
+    }
+}
+
 /// Consumer-owned exact structural Lean kernel expression AST (`#![no_std]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionBNoStdExprAst {
     BVar(u64),
     Sort(u64),
     Const(String),
+    /// Constant with consumer-pinned universe level instantiations (rejects level substitution).
+    ConstLevels(String, Vec<OptionBNoStdLevelAst>),
     App(Box<OptionBNoStdExprAst>, Box<OptionBNoStdExprAst>),
     Lam {
         ty: Box<OptionBNoStdExprAst>,
@@ -3684,6 +3754,10 @@ pub enum OptionBNoStdExprAst {
 }
 
 impl OptionBNoStdExprAst {
+    pub fn const_levels(name: impl Into<String>, levels: Vec<OptionBNoStdLevelAst>) -> Self {
+        Self::ConstLevels(name.into(), levels)
+    }
+
     pub fn app(func: Self, arg: Self) -> Self {
         Self::App(Box::new(func), Box::new(arg))
     }

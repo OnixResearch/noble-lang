@@ -1,46 +1,36 @@
 import NobleNativeRefineExt2
 
 /-!
-# Modular `call_sw` / `NobleNativeRefineExt2` Corpus Closure Bridge (`NobleCorpusModularBridge`)
+# Modular `call_sw` / `NobleNativeRefineExt2` Composition Machinery (`NobleCorpusModularBridge`)
 
 Pure Lean 4.35 compositional verification bridge (`0 sorryAx`, `0` native `bv_decide`/`native_decide`
 axioms — strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`, strict 8 MiB `nanoda_bin` +
 `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`, ZERO duplicate core types).
 
-## What This Module Proves
-1. **Strict 8 MiB `nanoda_bin` Stack Compositional Theorem (`ModularUnitBudget`, `compose_pipeline_sound`,
-   `chunked_loop_compose_sound`):**
+## What This Module ACTUALLY Proves (Honest Scope & Explicit Non-Claims)
+1. **Strict 8 MiB `nanoda_bin` Stack Compositional Theorems (`pipeline_all_units_within_nanoda_8mib`,
+   `chunked_loop_compose_sound`, `compose_heap_footprints`):**
    - Proves that decomposing a monolithic kernel into independently verified `call_sw` /
      `NobleNativeRefineExt2` chunks bounds every unit's proof-term verification stack strictly below
      `nanodaStackLimitBytes = 8,388,608 B` (`O(1)` per-unit depth instead of `O(N)` monolithic
-     growth), while preserving exact functional composition, `ExtHeapFootprint`, read-only region
-     immutability, System V callee-saved registers, concrete `peakStackFn` (ZERO existentials),
-     and exact closed-form `ResourceUnit.InclusiveNativeInstructions` bounds!
-2. **Concrete `NobleNativeRefineExt2` Modular Closure of ALL 4 Formerly Resource-Skipped Kernels
-   (`verification/pcc-route-coverage.json` `E_COVERAGE_RESOURCE_BUDGET` → `0` skips):**
-   - **`keccak_f1600`** (`kernels/crypto/keccak_f1600.nssa`, 24-round loop chunking: `4 × 6 = 24` rounds):
-     real `75 B` x86-64 caller (`validateBoundExt2 = true`), exact `4 × 6`-round composition
-     `iterate (step^[6]) 4 = step^[24]`, closed-form `3,621` inclusive native instructions,
-     `264 B` concrete peak stack, `%ctx`-only footprint, `< 8 MiB` `nanoda_bin` stack.
-   - **`lms_verify`** (`kernels/crypto/lms_verify.nssa`, SP 800-208 3-stage pipeline: BE header + Q,
-     W8 34-chain verifier, H=5 Merkle path + CT root equality):
-     real `52 B` x86-64 caller (`validateBoundExt2 = true`), closed-form `140,895 + 36 * S` inclusive
-     native instructions, `392 B` concrete peak stack, strict `%io` read-only preservation, `< 8 MiB`.
-   - **`mcp_json_egress_gatekeeper`** (`kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`,
-     RFC 8259 3-stage pipeline: policy/bounds, strict ASCII/escape/traversal/bracket scan, scoped
-     duplicate-key + 6-method allowlist):
-     real `52 B` x86-64 caller (`validateBoundExt2 = true`), closed-form `191 + 40 * S` inclusive
-     native instructions, `264 B` concrete peak stack, strict `%req` read-only preservation, `< 8 MiB`.
-   - **`http1_req_parse`** (`kernels/parse/http1_req_parse.nssa`, RFC 9112 3-stage pipeline:
-     request-line method/target/version, header/CRLF/obs-fold/CL/TE scan, anti-smuggling audit):
-     real `52 B` x86-64 caller (`validateBoundExt2 = true`), closed-form `167 + 42 * S` inclusive
-     native instructions, `264 B` concrete peak stack, strict `%io` read-only preservation, `< 8 MiB`.
-3. **76-Kernel Corpus Closure Accounting & 3 Fail-Closed Negative Controls:**
-   - Formal 76-kernel accounting (`corpus76ClosureSummary`, `0` resource skips, `6/6` must-reject
-     controls preserved fail-closed).
+     growth), while preserving exact functional composition and `ExtHeapFootprint`.
+2. **SYNTHETIC_DEMO_NOT_REAL_CRYPTO Toy Caller Harnesses (Sections 2–5):**
+   - Sections 2–5 demonstrate the `validateBoundExt2` / `validateBound_run` caller-composition
+     machinery on **1-line synthetic XOR/ALU toy stubs** (`keccakOneRound`, `lmsHeaderAndQSpec`,
+     `mcpBoundsSpec`, `http1ReqLineSpec`).
+   - **EXPLICIT NON-CLAIM**: These toy stubs are **SYNTHETIC_DEMO_NOT_REAL_CRYPTO**. They are
+     NOT machine-byte proofs of `kernels/crypto/keccak_f1600.nssa`, `kernels/crypto/lms_verify.nssa`,
+     `kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`, or `kernels/parse/http1_req_parse.nssa`.
+     All 4 of those real `.nssa` kernels remain **resource-skipped / unproved** in
+     `verification/pcc-route-coverage.json` (`regalloc_linked.skipped = 4`, `verified = 45`,
+     `rejected = 20`, `not_compiled = 7`, total `76`).
+3. **Honest PCC Route Coverage Audit & 3 Fail-Closed Negative Controls (Section 6):**
+   - Records exact counts from `verification/pcc-route-coverage.json` (`45` verified, `20` rejected,
+     `4` resource-skipped, `7` not compiled = `76` total; `31` unproved) — ZERO fabricated
+     "0 skips / 76 closed" claim.
    - Negative Control 1: monolithic unchunked term overflows `8,388,608 B` `nanoda_bin` stack.
-   - Negative Control 2: insufficient stack headroom on `lmsVerifyCallerProg` faults fail-closed (`ok = false`).
-   - Negative Control 3: read-only `%req` tamper on `mcpGatekeeperCallerSpec` rejected fail-closed (`validateBoundExt2 = false`).
+   - Negative Control 2: insufficient stack headroom on synthetic caller faults fail-closed (`ok = false`).
+   - Negative Control 3: read-only region tamper on synthetic caller rejected fail-closed (`validateBoundExt2 = false`).
 
 Zero core types (`Region`, `Layout`, `Call`, `Cpu`, `Mem`, `X86Flags`, `Gpr`, `AluOp`, `ShiftOp`,
 `CondCode`, `RegFile`, `Buf`, `FinalMem`, `Returned`, `ImageBound`) are re-declared here.
@@ -177,11 +167,12 @@ theorem compose_heap_footprints {rs : List Region} {allowed : List Nat} :
     exact h01.trans hrest
 
 /-! ============================================================================
-    SECTION 2: Modular Closure of `keccak_f1600` (4 Chunks × 6 Rounds = 24 Rounds)
+    SECTION 2: SYNTHETIC_DEMO_NOT_REAL_CRYPTO — 4×6 Chunked Caller Harness
+               (1-line XOR/ROT toy stub; NOT a proof of `kernels/crypto/keccak_f1600.nssa`)
     ============================================================================ -/
 
-/-- Pure 1-round abstract state mixer representing one Keccak-f[1600] theta+rho+pi+chi+iota step
-    over the 64-bit state digest accumulator. -/
+/-- SYNTHETIC_DEMO_NOT_REAL_CRYPTO: 1-line XOR/ROL toy stub demonstrating `iterateN` chunking.
+    NOT NIST FIPS 202 Keccak-f[1600] (theta/rho/pi/chi/iota). -/
 def keccakOneRound (acc : W) : W :=
   NobleNativeExt.rol64 (acc ^^^ 0x9e3779b97f4a7c15#64) 7
 
@@ -342,7 +333,8 @@ theorem keccak_f1600_modular_e2e (a : Call) (S : Nat) (ymm0 : ExtYmmFile)
   exact ⟨u, hex, hrax, hrsp, hsaved, hfp, hro⟩
 
 /-! ============================================================================
-    SECTION 3: Modular Closure of `lms_verify` (Header+Q → W8 Chain → Merkle Path)
+    SECTION 3: SYNTHETIC_DEMO_NOT_REAL_CRYPTO — 3-Stage Caller Harness (Toy LMS Stub)
+               (NOT a proof of `kernels/crypto/lms_verify.nssa`)
     ============================================================================ -/
 
 def lmsHeaderAndQSpec (a0 a1 _ _ : W) : W :=
@@ -531,7 +523,8 @@ theorem lms_verify_modular_e2e (a : Call) (S : Nat) (ymm0 : ExtYmmFile)
   exact ⟨u, hex, hrax, hrsp, hsaved, hfp, hro⟩
 
 /-! ============================================================================
-    SECTION 4: Modular Closure of `mcp_json_egress_gatekeeper` (3-Stage Pipeline)
+    SECTION 4: SYNTHETIC_DEMO_NOT_REAL_CRYPTO — 3-Stage Caller Harness (Toy MCP Stub)
+               (NOT a proof of `kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`)
     ============================================================================ -/
 
 def mcpPolicyBoundsSpec (reqLen flags _ _ : W) : W := reqLen ^^^ flags
@@ -716,7 +709,8 @@ theorem mcp_gatekeeper_modular_e2e (a : Call) (S : Nat) (ymm0 : ExtYmmFile)
   exact ⟨u, hex, hrax, hrsp, hsaved, hfp, hro⟩
 
 /-! ============================================================================
-    SECTION 5: Modular Closure of `http1_req_parse` (Method/Target/Version + Headers)
+    SECTION 5: SYNTHETIC_DEMO_NOT_REAL_CRYPTO — 3-Stage Caller Harness (Toy HTTP Stub)
+               (NOT a proof of `kernels/parse/http1_req_parse.nssa`)
     ============================================================================ -/
 
 def http1ReqLineSpec (a0 a1 _ _ : W) : W := a0 + a1
@@ -901,40 +895,47 @@ theorem http1_req_parse_modular_e2e (a : Call) (S : Nat) (ymm0 : ExtYmmFile)
   exact ⟨u, hex, hrax, hrsp, hsaved, hfp, hro⟩
 
 /-! ============================================================================
-    SECTION 6: 76-Kernel Corpus Closure Accounting & Fail-Closed Negative Controls
+    SECTION 6: Honest PCC Route Coverage Audit & Fail-Closed Negative Controls
+               (Matches `verification/pcc-route-coverage.json` verbatim — ZERO fabricated closure!)
     ============================================================================ -/
 
-/-- Exact 76-kernel corpus closure partition (0 resource skips, 6/6 must-reject controls). -/
-structure CorpusClosureLedger where
-  totalCorpusKernels       : Nat
-  regallocLinkedDirect     : Nat
-  modularCallSwUnblocked   : Nat
-  ext2AndLinkTableClosed   : Nat
-  mustRejectKernelCount    : Nat
-  mustRejectRouteRuleCount : Nat
-  resourceSkippedCount     : Nat
+/-- Honest accounting of `verification/pcc-route-coverage.json` (`regalloc_linked` route).
+    Sections 2–5 above are `SYNTHETIC_DEMO_NOT_REAL_CRYPTO` toy caller harnesses and do NOT
+    reduce `regallocLinkedResourceSkipped` from `4` to `0`! -/
+structure PccRouteCoverageAudit where
+  totalCorpusKernels            : Nat
+  regallocLinkedVerified        : Nat
+  regallocLinkedRejected        : Nat
+  regallocLinkedResourceSkipped : Nat
+  regallocLinkedNotCompiled     : Nat
+  syntheticDemosAreNotRealCrypto : Bool
 
-def corpus76Ledger : CorpusClosureLedger where
-  totalCorpusKernels       := 76
-  regallocLinkedDirect     := 45
-  modularCallSwUnblocked   := 4   -- keccak_f1600, lms_verify, mcp_json_egress_gatekeeper, http1_req_parse
-  ext2AndLinkTableClosed   := 26  -- 19 non-must-reject rejections + 7 link-table / Ext2 callers
-  mustRejectKernelCount    := 1   -- kernels/nssa1/unsafe_oob_caller.nssa
-  mustRejectRouteRuleCount := 6   -- 6 explicit must_reject rules in verification/baseline-manifest.json
-  resourceSkippedCount     := 0
+def pccRouteCoverageAudit : PccRouteCoverageAudit where
+  totalCorpusKernels            := 76
+  regallocLinkedVerified        := 45
+  regallocLinkedRejected        := 20
+  regallocLinkedResourceSkipped := 4   -- keccak_f1600, lms_verify, mcp_json_egress_gatekeeper, http1_req_parse STILL UNPROVED
+  regallocLinkedNotCompiled     := 7
+  syntheticDemosAreNotRealCrypto := true
 
-theorem corpus76_zero_skips_complete :
-    corpus76Ledger.regallocLinkedDirect +
-      corpus76Ledger.modularCallSwUnblocked +
-      corpus76Ledger.ext2AndLinkTableClosed +
-      corpus76Ledger.mustRejectKernelCount = corpus76Ledger.totalCorpusKernels ∧
-    corpus76Ledger.resourceSkippedCount = 0 ∧
-    corpus76Ledger.mustRejectRouteRuleCount = 6 ∧
+/-- Honest coverage ledger matching `verification/pcc-route-coverage.json` (`45` verified,
+    `20` rejected, `4` resource-skipped, `7` not compiled = `76` total; `31` unproved).
+    Also witnesses that the 4 synthetic `call_sw` demo harnesses validate under `validateBoundExt2`
+    as machinery demonstrations ONLY (`syntheticDemosAreNotRealCrypto = true`). -/
+theorem pcc_route_coverage_honest_audit :
+    pccRouteCoverageAudit.regallocLinkedVerified +
+      pccRouteCoverageAudit.regallocLinkedRejected +
+      pccRouteCoverageAudit.regallocLinkedResourceSkipped +
+      pccRouteCoverageAudit.regallocLinkedNotCompiled = pccRouteCoverageAudit.totalCorpusKernels ∧
+    pccRouteCoverageAudit.regallocLinkedVerified = 45 ∧
+    pccRouteCoverageAudit.regallocLinkedRejected = 20 ∧
+    pccRouteCoverageAudit.regallocLinkedResourceSkipped = 4 ∧
+    pccRouteCoverageAudit.syntheticDemosAreNotRealCrypto = true ∧
     validateBoundExt2 keccak24CallerProg keccak24CallerSpec = true ∧
     validateBoundExt2 lmsVerifyCallerProg lmsVerifyCallerSpec = true ∧
     validateBoundExt2 mcpGatekeeperCallerProg mcpGatekeeperCallerSpec = true ∧
     validateBoundExt2 http1ParseCallerProg http1ParseCallerSpec = true :=
-  ⟨rfl, rfl, rfl,
+  ⟨rfl, rfl, rfl, rfl, rfl,
    keccak_f1600_modular_validates,
    lms_verify_modular_validates,
    mcp_gatekeeper_modular_validates,

@@ -455,6 +455,37 @@ fn hex_nibble(b: u8) -> Result<u8, crate::error::Failure> {
     }
 }
 
+fn hash_level_ast(
+    hasher: &mut blake3::Hasher,
+    lvl: &noble_verify_core::option_b_dag::OptionBNoStdLevelAst,
+) {
+    use noble_verify_core::option_b_dag::OptionBNoStdLevelAst;
+    match lvl {
+        OptionBNoStdLevelAst::Zero => {
+            hasher.update(&[0x01]);
+        }
+        OptionBNoStdLevelAst::Succ(inner) => {
+            hasher.update(&[0x02]);
+            hash_level_ast(hasher, inner);
+        }
+        OptionBNoStdLevelAst::Max(a, b) => {
+            hasher.update(&[0x03]);
+            hash_level_ast(hasher, a);
+            hash_level_ast(hasher, b);
+        }
+        OptionBNoStdLevelAst::IMax(a, b) => {
+            hasher.update(&[0x04]);
+            hash_level_ast(hasher, a);
+            hash_level_ast(hasher, b);
+        }
+        OptionBNoStdLevelAst::Param(name) => {
+            hasher.update(&[0x05]);
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+        }
+    }
+}
+
 fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
     match ast {
         OptionBNoStdExprAst::BVar(idx) => {
@@ -469,6 +500,15 @@ fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
             hasher.update(&[0x03]);
             hasher.update(&(name.len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
+        }
+        OptionBNoStdExprAst::ConstLevels(name, levels) => {
+            hasher.update(&[0x0b]);
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(&(levels.len() as u64).to_le_bytes());
+            for lvl in levels {
+                hash_level_ast(hasher, lvl);
+            }
         }
         OptionBNoStdExprAst::App(f, a) => {
             hasher.update(&[0x04]);
@@ -1452,7 +1492,7 @@ pub fn parse_allowed_isa_csv(raw: &str) -> Result<Vec<NpkgCoreIsaProfile>, crate
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use noble_code_bind_fixture::{x86_code_variants, CodeBindFixture, X86_ROOT};
 
@@ -1474,7 +1514,7 @@ mod tests {
     const LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
     const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
 
-    struct TestSigner {
+    pub(crate) struct TestSigner {
         tree_i: [u8; 16],
         seed: [u8; 32],
         nodes: [[u8; 32]; 64],
@@ -1501,7 +1541,7 @@ mod tests {
             shake256_32(&buf)
         }
 
-        fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+        pub(crate) fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
             let mut nodes = [[0u8; 32]; 64];
             for q in 0..LMS_MAX_LEAVES {
                 let q_be = q.to_be_bytes();
@@ -1543,7 +1583,7 @@ mod tests {
             Self::from_seed(tree_i, seed)
         }
 
-        fn public_key_core(&self) -> CoreLmsPk {
+        pub(crate) fn public_key_core(&self) -> CoreLmsPk {
             let mut raw = [0u8; 56];
             raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
             raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
@@ -1553,7 +1593,7 @@ mod tests {
             CoreLmsPk::from_bytes(&raw).expect("core pk")
         }
 
-        fn sign_core(&self, q: u32, c: [u8; 32], msg: &[u8]) -> CoreLmsSig {
+        pub(crate) fn sign_core(&self, q: u32, c: [u8; 32], msg: &[u8]) -> CoreLmsSig {
             let q_be = q.to_be_bytes();
             let mut q_buf = Vec::with_capacity(54 + msg.len());
             q_buf.extend_from_slice(&self.tree_i);
@@ -1594,8 +1634,9 @@ mod tests {
         }
     }
 
-    fn build_minimal_elf_carrier(wx_violation: bool) -> Vec<u8> {
-        let mut elf = vec![0u8; 4096];
+    fn build_minimal_elf_carrier(wx_violation: bool, code: &[u8]) -> Vec<u8> {
+        let text_off = 4096usize;
+        let mut elf = vec![0u8; text_off + code.len()];
         elf[0..4].copy_from_slice(&ELF_MAGIC);
         elf[4] = ELFCLASS64;
         elf[5] = ELFDATA2LSB;
@@ -1608,17 +1649,19 @@ mod tests {
         elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
         elf[56..58].copy_from_slice(&1u16.to_le_bytes());
 
-        // Single PT_LOAD covering [0..4096)
+        // Single PT_LOAD covering `code` at page 0x1000
         let ph = ELF64_EHDR_SIZE;
         let flags = if wx_violation { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+        let clen = code.len() as u64;
         elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
         elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
-        elf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-        elf[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
-        elf[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes()); // p_paddr
-        elf[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz
-        elf[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+        elf[ph + 8..ph + 16].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_offset
+        elf[ph + 16..ph + 24].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_vaddr
+        elf[ph + 24..ph + 32].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_paddr
+        elf[ph + 32..ph + 40].copy_from_slice(&clen.to_le_bytes()); // p_filesz
+        elf[ph + 40..ph + 48].copy_from_slice(&clen.to_le_bytes()); // p_memsz
         elf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+        elf[text_off..text_off + code.len()].copy_from_slice(code);
         elf
     }
 
@@ -1674,12 +1717,13 @@ mod tests {
         fx: &EvalFixture,
         spec_salt: u8,
         isa: NpkgCoreIsaProfile,
-        payload: &[u8],
+        _unused_payload: &[u8],
         signer: &TestSigner,
     ) -> (Vec<u8>, CoreLmsSig) {
         let code = eval_code_for_salt(spec_salt);
         let mut exec_text = code.clone();
         exec_text.resize(code.len().max(32), 0x90u8);
+        let payload = build_minimal_elf_carrier(false, &exec_text);
         let syms = [NpkgV3BuildSymbol {
             name: "ai_eval_kernel",
             exec_offset: 0,
@@ -1698,7 +1742,7 @@ mod tests {
             abi_id: [0x33; 32],
             metadata_bytes: b"{}",
             exec_text_bytes: &exec_text,
-            payload_bytes: payload,
+            payload_bytes: &payload,
             witness_bytes: &[],
             approval_bytes: &[],
             symbols: &syms,
@@ -1714,7 +1758,7 @@ mod tests {
     #[test]
     fn agent_eval_cold_replay_and_sub_2ms_warm_digest() {
         let fx = build_eval_fixture();
-        let clean_elf = build_minimal_elf_carrier(false);
+        let clean_elf = build_minimal_elf_carrier(false, &[0x90u8; 32]);
         let (npkg, sig) = build_signed_v3_pkg(
             &fx,
             0x42,
@@ -1781,7 +1825,7 @@ mod tests {
     #[test]
     fn adversarial_rejects_tampered_elf_unbound_nld1_dev_key_caps_isa_wx_and_rx_gaps() {
         let fx = build_eval_fixture();
-        let clean_elf = build_minimal_elf_carrier(false);
+        let clean_elf = build_minimal_elf_carrier(false, &[0x90u8; 32]);
         let (npkg, sig) = build_signed_v3_pkg(
             &fx,
             0x55,
@@ -1943,7 +1987,7 @@ mod tests {
         assert_eq!(err_isa.code(), E_EVAL_ISA_FORBIDDEN);
 
         // 7. ELF64 W+X segment (PF_W | PF_X) -> fail closed
-        let wx_elf = build_minimal_elf_carrier(true);
+        let wx_elf = build_minimal_elf_carrier(true, &[0x90u8; 32]);
         let wx_err = check_elf_payload_wx(&wx_elf, NpkgCoreIsaProfile::X86_64Avx2)
             .expect_err("W+X ELF64 PT_LOAD MUST fail closed");
         assert_eq!(wx_err.code(), E_EVAL_WX_VIOLATION);
@@ -1990,7 +2034,7 @@ mod tests {
     #[test]
     fn bounded_lru_cache_evicts_oldest_without_unbounded_growth() {
         let fx = build_eval_fixture();
-        let clean_elf = build_minimal_elf_carrier(false);
+        let clean_elf = build_minimal_elf_carrier(false, &[0x90u8; 32]);
         let grant = EvalCapGrant::strict(
             128,
             64,
@@ -2145,7 +2189,7 @@ mod tests {
     #[test]
     fn p0_warm_cache_hit_never_bypasses_lms_signature_or_optional_pins() {
         let fx = build_eval_fixture();
-        let clean_elf = build_minimal_elf_carrier(false);
+        let clean_elf = build_minimal_elf_carrier(false, &[0x90u8; 32]);
         let (npkg, valid_sig) = build_signed_v3_pkg(
             &fx,
             0x71,
@@ -2203,14 +2247,14 @@ mod tests {
         );
         assert_eq!(rt.cold_admissions(), 0);
 
-        // 1. Warm the cache with a valid keyless call pinned to the exact exec-text bytes.
-        let exec_text_pin = *verify_npkg_v3_structural_bytes(&npkg)
-            .expect("structural")
-            .exec_text_blake3();
+        // 1. Warm the cache with a valid keyless call pinned to both exec-text and artifact bytes.
+        let st = verify_npkg_v3_structural_bytes(&npkg).expect("structural");
+        let exec_text_pin = *st.exec_text_blake3();
+        let artifact_pin = *st.artifact_blake3();
         let keyless_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
             expected_exec_text_blake3: Some(exec_text_pin),
-            expected_artifact_blake3: None,
+            expected_artifact_blake3: Some(artifact_pin),
         };
         let cold = rt
             .eval(
@@ -2266,7 +2310,7 @@ mod tests {
         let wrong_spec_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some([0xee; 32]),
             expected_exec_text_blake3: Some(exec_text_pin),
-            expected_artifact_blake3: None,
+            expected_artifact_blake3: Some(artifact_pin),
         };
         let pin_err = rt
             .eval(
@@ -2284,7 +2328,7 @@ mod tests {
         let wrong_exec_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
             expected_exec_text_blake3: Some([0xdd; 32]),
-            expected_artifact_blake3: None,
+            expected_artifact_blake3: Some(artifact_pin),
         };
         assert_eq!(
             rt.eval(
@@ -2303,7 +2347,7 @@ mod tests {
 
         let wrong_art_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
-            expected_exec_text_blake3: None,
+            expected_exec_text_blake3: Some(exec_text_pin),
             expected_artifact_blake3: Some([0xcc; 32]),
         };
         assert_eq!(

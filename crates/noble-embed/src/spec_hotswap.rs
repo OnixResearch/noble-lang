@@ -1753,15 +1753,55 @@ mod tests {
         }
     }
 
-    /// Keyless auth pinned to this package's spec_id AND exact exec text (audit H1: only a byte
-    /// pin or a signature authenticates).
+    /// Keyless auth pinned to this package's spec_id AND exact exec text + artifact BLAKE3
+    /// (audit H1 + S1 dual-pin requirement: both code and container payload must be pinned).
     fn pinned_auth(npkg: &[u8]) -> NpkgV3Auth<'static> {
         let s = verify_npkg_v3_structural_bytes(npkg).expect("structural v3");
         NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: Some(*s.spec_id()),
             expected_exec_text_blake3: Some(*s.exec_text_blake3()),
-            expected_artifact_blake3: None,
+            expected_artifact_blake3: Some(*s.artifact_blake3()),
         }
+    }
+
+    fn build_bound_x86_64_elf64(exec_text: &[u8], ro_end: usize, payload_tag: u8) -> Vec<u8> {
+        assert!(ro_end >= 4096 && ro_end % 4096 == 0);
+        let mut buf = vec![0u8; ro_end + exec_text.len()];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[24..32].copy_from_slice(&(ro_end as u64).to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        // PT_LOAD #0: PF_R [0..ro_end)
+        let p0 = 64usize;
+        buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+        buf[p0 + 32..p0 + 40].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        buf[p0 + 40..p0 + 48].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+        buf[256..ro_end].fill(payload_tag);
+
+        // PT_LOAD #1: PF_R | PF_X [ro_end..ro_end + exec_text.len())
+        let p1 = p0 + 56;
+        let clen = exec_text.len() as u64;
+        buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[p1 + 8..p1 + 16].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        buf[p1 + 16..p1 + 24].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        buf[p1 + 24..p1 + 32].copy_from_slice(&(ro_end as u64).to_le_bytes());
+        buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+        buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+        buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+        buf[ro_end..ro_end + exec_text.len()].copy_from_slice(exec_text);
+        buf
     }
 
     fn build_npkg_v3_with_stack(
@@ -1811,9 +1851,7 @@ mod tests {
             contract_id,
             abi_id,
         } = ids;
-        let mut payload = vec![payload_tag; 9216];
-        let exec_hash = *blake3::hash(exec_text).as_bytes();
-        payload[0..32].copy_from_slice(&exec_hash);
+        let payload = build_bound_x86_64_elf64(exec_text, 8192, payload_tag);
         let syms = [NpkgV3BuildSymbol {
             name: HOTSWAP_SYMBOL,
             exec_offset: 0,

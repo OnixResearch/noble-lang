@@ -554,7 +554,9 @@ private theorem natToLeBytes_lt256 (n v : Nat) : ∀ b ∈ natToLeBytes n v, b <
 
 /-- **Flagship Universal Roundtrip Theorem (`aead_seal_open_universal_roundtrip`)**:
 Quantified universally over ALL 32-byte keys, ALL 12-byte nonces, ALL bounded associated data
-(`aad.length < 2^61`), and ALL bounded plaintexts (`pt.length < 2^61`):
+(`aad.length < 2^61`), and ALL RFC 8439 §2.4/§2.8 counter-safe plaintexts
+(`pt.length ≤ NobleRfc8439Sem.maxAeadPtLen = (2^32 - 1) * 64 = 2^38 - 64`, strictly
+preventing 32-bit ChaCha20 block counter wrap back to Block 0 / Poly1305 OTK reuse!):
 1. Exact RFC 8439 §2.8 `Option (List UInt8)` roundtrip: `aeadOpenBytes key nonce aad ct tag = some pt`.
 2. Exact native byte-backed streaming roundtrip: `streamAeadSeal` and `streamAeadOpen` instantiated
    with the constructively discharged native 534 B `chacha20SimdBytes` oracle (`nativeChaCha20BlockFn`)
@@ -565,7 +567,7 @@ theorem aead_seal_open_universal_roundtrip
     (_hkey : key.length = 32)
     (_hnonce : nonce.length = 12)
     (haadBound : aad.length < 2 ^ 61)
-    (hptBound : pt.length < 2 ^ 61) :
+    (hptBound : pt.length ≤ NobleRfc8439Sem.maxAeadPtLen) :
     let sealed := aeadSealBytes key nonce aad pt
     let kN := toNatBytes key
     let nN := toNatBytes nonce
@@ -576,10 +578,11 @@ theorem aead_seal_open_universal_roundtrip
     sStream = aeadSeal kN nN aN pN ∧
     streamAeadOpen nativeChaCha20BlockFn nativePoly1305StepFn kN nN aN sStream.1 sStream.2 = .ok pN := by
   dsimp only
+  have hptLt64 : pt.length < 2 ^ 64 := by unfold NobleRfc8439Sem.maxAeadPtLen at hptBound; omega
   have haadBv : (BitVec.ofNat 64 aad.length).toNat = aad.length :=
     Nat.mod_eq_of_lt (by omega)
   have hptBv : (BitVec.ofNat 64 pt.length).toNat = pt.length :=
-    Nat.mod_eq_of_lt (by omega)
+    Nat.mod_eq_of_lt hptLt64
   have haNLen : (toNatBytes aad).length = (BitVec.ofNat 64 aad.length).toNat := by
     simp [toNatBytes, haadBv]
   have hpNLen : (toNatBytes pt).length = (BitVec.ofNat 64 pt.length).toNat := by
@@ -591,7 +594,7 @@ theorem aead_seal_open_universal_roundtrip
       nativeChaCha20BlockFn_discharges_oracle nativePoly1305StepFn_discharges_oracle
       (toNatBytes key) (toNatBytes nonce) (toNatBytes aad) (toNatBytes pt)
       (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 pt.length)
-      (by omega) (by omega) haNLen hpNLen
+      (by omega) (by rw [hptBv]; exact hptBound) haNLen hpNLen
   have hctLt : ∀ b ∈ (aeadSeal (toNatBytes key) (toNatBytes nonce) (toNatBytes aad) (toNatBytes pt)).1, b < 256 :=
     xorByteLists_lt256 _ _
   have htagLt : ∀ b ∈ (aeadSeal (toNatBytes key) (toNatBytes nonce) (toNatBytes aad) (toNatBytes pt)).2, b < 256 :=
@@ -611,7 +614,7 @@ theorem aead_seal_open_universal_roundtrip
         nativeChaCha20BlockFn_discharges_oracle nativePoly1305StepFn_discharges_oracle
         (toNatBytes key) (toNatBytes nonce) (toNatBytes aad) _ _
         (BitVec.ofNat 64 aad.length) (BitVec.ofNat 64 pt.length)
-        (by omega) (by omega) haNLen hctLen]
+        (by omega) (by rw [hptBv]; exact hptBound) haNLen hctLen]
     exact hround
 
 /-! ============================================================================

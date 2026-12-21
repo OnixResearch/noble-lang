@@ -95,6 +95,7 @@ fn test_base_checkpoint() -> MinimalBaseCheckpoint {
         ind_ctors_strictly_positive: true,
         ctor_parent_ind: 0,
         is_struct_proj_target: false,
+        rec_rules_valid: false,
     };
     // Chronological newest-first
     let base_env = vec![

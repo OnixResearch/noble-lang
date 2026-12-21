@@ -246,6 +246,7 @@ pub struct CicDeclEntry {
     pub ind_ctors_strictly_positive: bool,
     pub ctor_parent_ind: u32,
     pub is_struct_proj_target: bool,
+    pub rec_rules_valid: bool,
 }
 
 /// Environment configuration for literal pins (`Nat`, `String`) in the closed-loop CIC checker.
@@ -1504,14 +1505,19 @@ pub open spec fn spec_cic_decl_wf(
                                 d.type_expr, s,
                             )),
             DriverDeclKind::Rec =>
-                exists|s: u32|
-                    #![trigger spec_cic_has_type(base_levels, delta_levels, exprs, prev_env, cfg, Seq::empty(), d.type_expr, s)]
-                    (s as int) < exprs.len()
-                        && exprs[s as int].kind == CicExprKind::Sort
-                        && spec_cic_has_type(
-                            base_levels, delta_levels, exprs, prev_env, cfg, Seq::empty(),
-                            d.type_expr, s,
-                        ),
+                d.rec_rules_valid
+                    && match spec_env_lookup(prev_env, d.ctor_parent_ind) {
+                        Some(parent) => matches!(parent.kind, DriverDeclKind::Ind),
+                        None => false,
+                    }
+                    && (exists|s: u32|
+                        #![trigger spec_cic_has_type(base_levels, delta_levels, exprs, prev_env, cfg, Seq::empty(), d.type_expr, s)]
+                        (s as int) < exprs.len()
+                            && exprs[s as int].kind == CicExprKind::Sort
+                            && spec_cic_has_type(
+                                base_levels, delta_levels, exprs, prev_env, cfg, Seq::empty(),
+                                d.type_expr, s,
+                            )),
         }
 }
 
@@ -4514,7 +4520,16 @@ pub fn check_decl_fuel_driver(
         return Err(DriverCoreError::NotAType);
     }
     match d.kind {
-        DriverDeclKind::Axiom | DriverDeclKind::Rec => Ok(()),
+        DriverDeclKind::Axiom => Ok(()),
+        DriverDeclKind::Rec => {
+            if !d.rec_rules_valid {
+                return Err(DriverCoreError::InvalidRec);
+            }
+            match env_lookup_exec(prev_env, d.ctor_parent_ind) {
+                Some(parent) if matches!(parent.kind, DriverDeclKind::Ind) => Ok(()),
+                _ => Err(DriverCoreError::InvalidRec),
+            }
+        }
         DriverDeclKind::Def | DriverDeclKind::Opaque => {
             let val = match d.value_expr {
                 Some(v) => v,
@@ -4781,6 +4796,7 @@ mod tests {
             ind_ctors_strictly_positive: true,
             ctor_parent_ind: 0,
             is_struct_proj_target: false,
+            rec_rules_valid: false,
         }
     }
 
@@ -5021,6 +5037,160 @@ mod tests {
                 5,
             ),
             Err(DriverCoreError::DeltaDuplicateDecl)
+        );
+    }
+
+    #[test]
+    fn high2_forged_rec_decl_rejected_unless_rules_verified_and_parent_ind_present() {
+        let levels = [
+            level_node_zero(),  // 0: Prop
+            level_node_succ(0), // 1: Type 0
+            level_node_succ(1), // 2: Type 1
+        ];
+        let delta_levels: [LevelNode; 0] = [];
+        let cfg = test_cfg();
+        let exprs = [
+            CicExprNode {
+                kind: CicExprKind::Sort,
+                a: 0,
+                b: 1,
+                c: 0,
+            }, // 0: Prop
+            CicExprNode {
+                kind: CicExprKind::Sort,
+                a: 1,
+                b: 2,
+                c: 0,
+            }, // 1: Type 0
+            CicExprNode {
+                kind: CicExprKind::Sort,
+                a: 2,
+                b: 2,
+                c: 0,
+            }, // 2: Type 1
+            CicExprNode {
+                kind: CicExprKind::Const,
+                a: 1,
+                b: 0,
+                c: 0,
+            }, // 3: False (ind name=1)
+        ];
+        // Valid base environment containing `False : Prop` (Ind, name=1).
+        let base_env = [CicDeclEntry {
+            name: 1,
+            kind: DriverDeclKind::Ind,
+            level_params_len: 0,
+            type_expr: 0,
+            value_expr: None,
+            axiom_permitted: false,
+            quot_eq_single_ctor: false,
+            ind_mutual_scc_valid: true,
+            ind_ctors_strictly_positive: true,
+            ctor_parent_ind: 0,
+            is_struct_proj_target: false,
+            rec_rules_valid: false,
+        }];
+
+        // Forged Rec { type: False, rec_rules_valid: false } MUST fail closed with InvalidRec!
+        let forged_unverified_rec = CicDeclEntry {
+            name: 2,
+            kind: DriverDeclKind::Rec,
+            level_params_len: 0,
+            type_expr: 3, // False : Prop
+            value_expr: None,
+            axiom_permitted: false,
+            quot_eq_single_ctor: false,
+            ind_mutual_scc_valid: false,
+            ind_ctors_strictly_positive: false,
+            ctor_parent_ind: 1,
+            is_struct_proj_target: false,
+            rec_rules_valid: false,
+        };
+        assert_eq!(
+            check_decl_fuel_driver(
+                &levels,
+                &delta_levels,
+                &exprs,
+                &base_env,
+                cfg,
+                forged_unverified_rec,
+                16,
+            ),
+            Err(DriverCoreError::InvalidRec)
+        );
+
+        // Forged Rec { rec_rules_valid: true, ctor_parent_ind: 999 (missing!) } MUST also fail closed!
+        let forged_orphan_rec = CicDeclEntry {
+            ctor_parent_ind: 999,
+            rec_rules_valid: true,
+            ..forged_unverified_rec
+        };
+        assert_eq!(
+            check_decl_fuel_driver(
+                &levels,
+                &delta_levels,
+                &exprs,
+                &base_env,
+                cfg,
+                forged_orphan_rec,
+                16,
+            ),
+            Err(DriverCoreError::InvalidRec)
+        );
+
+        // Forged Rec { rec_rules_valid: true, ctor_parent_ind: 77 (a non-Ind decl!) } MUST fail closed!
+        let env_with_def = [
+            base_env[0],
+            CicDeclEntry {
+                name: 77,
+                kind: DriverDeclKind::Def,
+                level_params_len: 0,
+                type_expr: 0,
+                value_expr: Some(3),
+                axiom_permitted: false,
+                quot_eq_single_ctor: false,
+                ind_mutual_scc_valid: false,
+                ind_ctors_strictly_positive: false,
+                ctor_parent_ind: 0,
+                is_struct_proj_target: false,
+                rec_rules_valid: false,
+            },
+        ];
+        let forged_non_ind_parent_rec = CicDeclEntry {
+            ctor_parent_ind: 77,
+            rec_rules_valid: true,
+            ..forged_unverified_rec
+        };
+        assert_eq!(
+            check_decl_fuel_driver(
+                &levels,
+                &delta_levels,
+                &exprs,
+                &env_with_def,
+                cfg,
+                forged_non_ind_parent_rec,
+                16,
+            ),
+            Err(DriverCoreError::InvalidRec)
+        );
+
+        // Verified Rec with `rec_rules_valid: true` AND present parent Ind passes!
+        let verified_rec = CicDeclEntry {
+            ctor_parent_ind: 1,
+            rec_rules_valid: true,
+            ..forged_unverified_rec
+        };
+        assert_eq!(
+            check_decl_fuel_driver(
+                &levels,
+                &delta_levels,
+                &exprs,
+                &base_env,
+                cfg,
+                verified_rec,
+                16,
+            ),
+            Ok(())
         );
     }
 }

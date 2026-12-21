@@ -2513,6 +2513,48 @@ fn build_demo_callee_contract(
     })
 }
 
+/// Build a W^X-compliant ET_DYN x86_64 ELF64 whose sole `PF_X` PT_LOAD segment equals `exec_text`
+/// byte-for-byte, with an 8 KiB non-executable `PF_R` segment so the 4 KiB Bao tree spans >= 3 chunks.
+fn build_foundry_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u8> {
+    const RO_END: usize = 8192;
+    let mut buf = vec![0u8; RO_END + exec_text.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    buf[24..32].copy_from_slice(&(RO_END as u64).to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+    // PT_LOAD #0: PF_R [0..RO_END)
+    let p0 = 64usize;
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[256..RO_END].fill(payload_tag);
+
+    // PT_LOAD #1: PF_R | PF_X [RO_END..RO_END + exec_text.len())
+    let p1 = p0 + 56;
+    let clen = exec_text.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(RO_END as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    buf[RO_END..RO_END + exec_text.len()].copy_from_slice(exec_text);
+    buf
+}
+
 fn build_npkg_v3_and_stream(
     kit: &FoundryProofKit<'_>,
     spec: &FrozenFoundrySpec,
@@ -2522,10 +2564,8 @@ fn build_npkg_v3_and_stream(
     payload_tag: u8,
 ) -> Result<(Vec<u8>, BaoEncodedStream, VerifiedReplayEvidence), FoundryDaemonError> {
     let exec_text = candidate.code;
-    // > 8 KiB payload so 4 KiB Bao tree spans >= 3 chunks
-    let mut payload = vec![payload_tag; 9216];
-    let exec_hash = *blake3::hash(exec_text).as_bytes();
-    payload[0..32].copy_from_slice(&exec_hash);
+    // > 8 KiB W^X ELF64 bound to exact exec_text so 4 KiB Bao tree spans >= 3 chunks.
+    let payload = build_foundry_bound_x86_64_elf64(exec_text, payload_tag);
     let syms = [NpkgV3BuildSymbol {
         name: symbol_name,
         exec_offset: 0,
@@ -2597,8 +2637,7 @@ fn build_swapped_npkg_v3(
     nld1: &[u8],
     stack_bound: u32,
 ) -> Result<Vec<u8>, FoundryDaemonError> {
-    let mut payload = vec![0x77u8; 9216];
-    payload[0..32].copy_from_slice(blake3::hash(code).as_bytes());
+    let payload = build_foundry_bound_x86_64_elf64(code, 0x77);
     let syms = [NpkgV3BuildSymbol {
         name: symbol_name,
         exec_offset: 0,

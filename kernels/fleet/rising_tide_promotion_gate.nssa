@@ -5,6 +5,8 @@
 // Compiles directly to native x86_64 (System V AMD64) and aarch64 (AAPCS64) via `noble-lower`.
 //
 // Enforces the fail-closed Rising Tide provenance promotion laws:
+//   Law 0 (Strict Boolean Flags — Fail-Closed on Invalid Enum Values):
+//     - `empty_non_claims >= 2` OR `hardware_override >= 2` -> `-6` (`E_INVALID_FLAG`) ALWAYS.
 //   Law 1 (Non-Claims Mandatory — Even on Break-Glass):
 //     - `empty_non_claims != 0` -> `-4` (`E_EMPTY_NON_CLAIMS`) ALWAYS, even when
 //       `hardware_override == 1`.
@@ -27,45 +29,52 @@
 //   arg1 (`rsi` / `x1`): %verified_mask     : u64 (verified non-stale provenance class bitmask)
 //   arg2 (`rdx` / `x2`): %substituted_mask  : u64 (non-zero if lower provenance filled higher slot)
 //   arg3 (`rcx` / `x3`): %stale_mask        : u64 (non-zero if required receipt has stale gen/rev/TTL)
-//   arg4 (`r8`  / `x4`): %empty_non_claims  : u64 (non-zero if receipt or override lacks non_claims)
-//   arg5 (`r9`  / `x5`): %hardware_override : u64 (1 if valid hardware-signed break-glass, 0 otherwise)
-//   ret  (`rax` / `x0`): decision           : i64 (`0` = ALLOW, `-1`..`-5` = DENY)
+//   arg4 (`r8`  / `x4`): %empty_non_claims  : u64 (strict boolean: 0 or 1; >= 2 -> -6)
+//   arg5 (`r9`  / `x5`): %hardware_override : u64 (strict boolean: 0 or 1; >= 2 -> -6)
+//   ret  (`rax` / `x0`): decision           : i64 (`0` = ALLOW, `-1`..`-6` = DENY)
 fn rising_tide_promotion_gate(%required_mask: i64, %verified_mask: i64, %substituted_mask: i64, %stale_mask: i64, %empty_non_claims: i64, %hardware_override: i64) -> i64 {
   %c0 = const 0
   %c1 = const 1
   let mut %decision = -1
 
-  %has_empty_nc = i64.ne %empty_non_claims, %c0
-  if %has_empty_nc {
-    %decision = const -4
-  } else {
-    %has_sub = i64.ne %substituted_mask, %c0
-    if %has_sub {
-      %decision = const -2
+  %nc_bool = i64.ule %empty_non_claims, %c1
+  %ov_bool = i64.ule %hardware_override, %c1
+  %flags_ok = i64.and %nc_bool, %ov_bool
+  if %flags_ok {
+    %has_empty_nc = i64.ne %empty_non_claims, %c0
+    if %has_empty_nc {
+      %decision = const -4
     } else {
-      %is_override = i64.eq %hardware_override, %c1
-      if %is_override {
-        %decision = const 0
+      %has_sub = i64.ne %substituted_mask, %c0
+      if %has_sub {
+        %decision = const -2
       } else {
-        %has_stale = i64.ne %stale_mask, %c0
-        if %has_stale {
-          %decision = const -3
+        %is_override = i64.eq %hardware_override, %c1
+        if %is_override {
+          %decision = const 0
         } else {
-          %req_empty = i64.eq %required_mask, %c0
-          if %req_empty {
-            %decision = const -5
+          %has_stale = i64.ne %stale_mask, %c0
+          if %has_stale {
+            %decision = const -3
           } else {
-            %covered = i64.and %verified_mask, %required_mask
-            %all_ok = i64.eq %covered, %required_mask
-            if %all_ok {
-              %decision = const 0
+            %req_empty = i64.eq %required_mask, %c0
+            if %req_empty {
+              %decision = const -5
             } else {
-              %decision = const -1
+              %covered = i64.and %verified_mask, %required_mask
+              %all_ok = i64.eq %covered, %required_mask
+              if %all_ok {
+                %decision = const 0
+              } else {
+                %decision = const -1
+              }
             }
           }
         }
       }
     }
+  } else {
+    %decision = const -6
   }
 
   ret %decision

@@ -28,10 +28,11 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::elf64_loader::{
-    parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_dynamic_carrier_header_and_pt_loads,
-    validate_isa_code_slice, validate_isa_entry_point, validate_pt_load_geometry, PtLoadEntry,
-    TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, ET_DYN, ET_EXEC, PF_W, PF_X, PT_GNU_STACK, PT_INTERP,
-    PT_LOAD, PT_TLS,
+    parse_elf64_header_for_isa, read_u32_le, read_u64_le,
+    validate_dynamic_carrier_header_and_pt_loads, validate_isa_code_slice,
+    validate_isa_entry_point, validate_pt_load_geometry, validate_pvh_physical_placement,
+    validate_static_pvh_phdr_and_shdr, PtLoadEntry, TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, ET_DYN,
+    ET_EXEC, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
 };
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
@@ -1256,17 +1257,47 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
     verify_v3_exec_text_coverage_and_padding(exec_text_slice, &symbols, &sym_profiles)?;
 
     // Decode NFAT directory if fat multi-ISA, running full ELF64 header/W^X/PF_X verification
-    // for ALL ELF-backed ISAs (`X86_64`, `Aarch64`, `Riscv64`) in SingleIsa and FatMultiIsa.
+    // and byte-for-byte binding between `exec_text_slice` and `payload_slice` (ELF64 `PF_X`
+    // segments or exact flat-blob equality) so exec_text vs payload split-brain is impossible.
     let fat_slices = match layout {
         NpkgFatLayoutMode::SingleIsa => {
-            if let Some(&single_profile) = sym_profiles.first() {
-                if payload_slice.starts_with(&ELF_MAGIC) {
-                    verify_v3_elf64_payload_for_isa(payload_slice, elf_kind, single_profile)?;
+            let &single_profile = sym_profiles.first().ok_or_else(|| {
+                NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "single-ISA .npkg v3 symtab empty",
+                )
+            })?;
+            if payload_slice.starts_with(&ELF_MAGIC) {
+                let pf_x = verify_v3_elf64_payload_for_isa(payload_slice, elf_kind, single_profile)?;
+                if pf_x.as_slice() != exec_text_slice {
+                    return Err(NpkgV3Error::new(
+                        NpkgV3ErrorKind::ArtifactBindingMismatch,
+                        format!(
+                            "ELF64 PF_X executable bytes ({} B) disagree with verified exec_text ({} B)",
+                            pf_x.len(),
+                            exec_text_slice.len()
+                        ),
+                    ));
                 }
+            } else if payload_slice != exec_text_slice {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::ArtifactBindingMismatch,
+                    format!(
+                        "non-ELF single-ISA payload ({} B) disagrees with verified exec_text ({} B)",
+                        payload_slice.len(),
+                        exec_text_slice.len()
+                    ),
+                ));
             }
             Vec::new()
         }
-        NpkgFatLayoutMode::FatMultiIsa => decode_v3_nfat_directory(payload_slice, elf_kind)?,
+        NpkgFatLayoutMode::FatMultiIsa => decode_v3_nfat_directory(
+            payload_slice,
+            elf_kind,
+            exec_text_slice,
+            &symbols,
+            &sym_profiles,
+        )?,
     };
 
     // Parse & Verus-verify the mandatory 1-to-1 `NPTB` embedded `NLD1` proof table!
@@ -1608,11 +1639,121 @@ fn verify_v3_exec_text_coverage_and_padding(
     Ok(())
 }
 
+fn verify_v3_elf64_pt_dynamic(
+    elf_bytes: &[u8],
+    pt_loads: &[PtLoadEntry],
+    dyn_off: u64,
+    dyn_vaddr: u64,
+    dyn_filesz: u64,
+) -> Result<(), NpkgV3Error> {
+    // TCB Invariant #9: PT_DYNAMIC must lie completely inside a non-executable PT_LOAD segment
+    // and have identical bytes in file view and PT_LOAD mapped view (zero split-view!).
+    let dyn_slice = checked_slice(elf_bytes, dyn_off, dyn_filesz, "elf_pt_dynamic")?;
+    let dyn_vend = dyn_vaddr.checked_add(dyn_filesz).ok_or_else(|| {
+        NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 PT_DYNAMIC vaddr overflow",
+        )
+    })?;
+    let mut mapped_ok = false;
+    for seg in pt_loads {
+        if (seg.p_flags & PF_X) != 0 {
+            continue;
+        }
+        let Some(seg_vend) = seg.p_vaddr.checked_add(seg.p_filesz) else {
+            continue;
+        };
+        if dyn_vaddr >= seg.p_vaddr && dyn_vend <= seg_vend {
+            let delta = dyn_vaddr - seg.p_vaddr;
+            let mapped_off = seg.p_offset.checked_add(delta).ok_or_else(|| {
+                NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 PT_DYNAMIC mapped offset overflow",
+                )
+            })?;
+            let mapped_slice =
+                checked_slice(elf_bytes, mapped_off, dyn_filesz, "elf_pt_dynamic_mapped")?;
+            if mapped_slice != dyn_slice {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 PT_DYNAMIC file bytes disagree with PT_LOAD mapped bytes (split-view)",
+                ));
+            }
+            mapped_ok = true;
+            break;
+        }
+    }
+    if !mapped_ok {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 PT_DYNAMIC is not mapped inside any non-executable PT_LOAD segment",
+        ));
+    }
+
+    // Closed allowlist of strictly inert symbol/hash metadata dynamic tags.
+    // Every loader-actionable, DSO-loading, relocation, init/fini, or versioning tag
+    // (including DT_NEEDED, DT_AUDIT, DT_DEPAUDIT, DT_AUXILIARY, DT_FILTER, DT_RPATH,
+    // DT_RUNPATH, DT_FLAGS, DT_FLAGS_1, DT_VERNEED, DT_INIT*, DT_FINI*, DT_PREINIT*,
+    // DT_REL*, DT_RELA*, DT_RELR*, DT_JMPREL, DT_PLTGOT, DT_TEXTREL, etc.) is rejected.
+    const DT_NULL: i64 = 0;
+    const DT_HASH: i64 = 4;
+    const DT_STRTAB: i64 = 5;
+    const DT_SYMTAB: i64 = 6;
+    const DT_STRSZ: i64 = 10;
+    const DT_SYMENT: i64 = 11;
+    const DT_SONAME: i64 = 14;
+    const DT_GNU_HASH: i64 = 0x6fff_fef5;
+    const ELF64_SYM_SIZE: u64 = 24;
+
+    let mut saw_null = false;
+    let mut off = 0usize;
+    while off + 16 <= dyn_slice.len() {
+        let tag_u64 = read_u64_le(dyn_slice, off).ok_or_else(|| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                "ELF64 Elf64_Dyn tag truncated",
+            )
+        })?;
+        let val_u64 = read_u64_le(dyn_slice, off + 8).ok_or_else(|| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                "ELF64 Elf64_Dyn val truncated",
+            )
+        })?;
+        let d_tag = tag_u64 as i64;
+        if d_tag == DT_NULL {
+            saw_null = true;
+            break;
+        }
+        let allowed = match d_tag {
+            DT_HASH | DT_STRTAB | DT_SYMTAB | DT_STRSZ | DT_SONAME | DT_GNU_HASH => true,
+            DT_SYMENT => val_u64 == ELF64_SYM_SIZE,
+            _ => false,
+        };
+        if !allowed {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!(
+                    "ELF64 PT_DYNAMIC contains non-allowlisted dynamic tag 0x{d_tag:x} ({d_tag}, d_val=0x{val_u64:x})"
+                ),
+            ));
+        }
+        off += 16;
+    }
+    if !saw_null {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 PT_DYNAMIC missing DT_NULL terminator",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_v3_elf64_payload_for_isa(
     elf_bytes: &[u8],
     elf_kind: NpkgElfKind,
     isa_profile: NpkgCoreIsaProfile,
-) -> Result<(), NpkgV3Error> {
+) -> Result<Vec<u8>, NpkgV3Error> {
     let target_isa = match isa_profile {
         NpkgCoreIsaProfile::X86_64Avx512Vl
         | NpkgCoreIsaProfile::X86_64Avx2
@@ -1658,9 +1799,20 @@ fn verify_v3_elf64_payload_for_isa(
             ),
         )
     })?;
+    if matches!(elf_kind, NpkgElfKind::Exec) {
+        validate_static_pvh_phdr_and_shdr(elf_bytes, &hdr).map_err(|e| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!("ELF64 ET_EXEC phdr/shdr audit failed: {e:?}"),
+            )
+        })?;
+    }
 
     if hdr.e_phnum == 0 {
-        return Ok(());
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 payload must have at least one PT_LOAD segment (e_phnum == 0 forbidden)",
+        ));
     }
 
     let phoff = usize::try_from(hdr.e_phoff).map_err(|_| {
@@ -1668,6 +1820,7 @@ fn verify_v3_elf64_payload_for_isa(
     })?;
     let phent = usize::from(ELF64_PHENTSIZE);
     let mut pt_loads: Vec<PtLoadEntry> = Vec::new();
+    let mut pt_dynamic: Option<(u64, u64, u64)> = None;
     let mut entry_in_pf_x = false;
 
     for idx in 0..usize::from(hdr.e_phnum) {
@@ -1694,6 +1847,39 @@ fn verify_v3_elf64_payload_for_isa(
                 NpkgV3ErrorKind::StructuralInvalid,
                 "ELF64 executable PT_GNU_STACK violates W^X",
             ));
+        }
+        if p_type == PT_DYNAMIC {
+            if matches!(elf_kind, NpkgElfKind::Exec) {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 ET_EXEC forbids PT_DYNAMIC",
+                ));
+            }
+            if pt_dynamic.is_some() {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "duplicate ELF64 PT_DYNAMIC phdr",
+                ));
+            }
+            let p_offset = read_u64_le(elf_bytes, base.saturating_add(8)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 PT_DYNAMIC p_offset truncated")
+            })?;
+            let p_vaddr = read_u64_le(elf_bytes, base.saturating_add(16)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 PT_DYNAMIC p_vaddr truncated")
+            })?;
+            let p_filesz = read_u64_le(elf_bytes, base.saturating_add(32)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 PT_DYNAMIC p_filesz truncated")
+            })?;
+            let p_memsz = read_u64_le(elf_bytes, base.saturating_add(40)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 PT_DYNAMIC p_memsz truncated")
+            })?;
+            if p_filesz != p_memsz || p_filesz == 0 || (p_filesz % 16) != 0 {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "invalid ELF64 PT_DYNAMIC size/memsz",
+                ));
+            }
+            pt_dynamic = Some((p_offset, p_vaddr, p_filesz));
         }
         if p_type == PT_LOAD {
             if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
@@ -1739,6 +1925,13 @@ fn verify_v3_elf64_payload_for_isa(
         }
     }
 
+    if pt_loads.is_empty() {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 payload contains zero PT_LOAD segments",
+        ));
+    }
+
     pt_loads.sort_by_key(|s| s.p_vaddr);
     let elf_len_u64 = u64::try_from(elf_bytes.len()).map_err(|_| {
         NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 size overflows u64")
@@ -1749,29 +1942,75 @@ fn verify_v3_elf64_payload_for_isa(
             format!("verus validate_pt_load_geometry failed: {e:?}"),
         )
     })?;
-    if !pt_loads.is_empty() {
-        validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads).map_err(|e| {
+    match elf_kind {
+        NpkgElfKind::Exec => validate_pvh_physical_placement(&pt_loads).map_err(|e| {
             NpkgV3Error::new(
                 NpkgV3ErrorKind::StructuralInvalid,
-                format!("verus ELF64 page congruence failed: {e:?}"),
+                format!("verus ELF64 PVH physical placement failed: {e:?}"),
             )
-        })?;
-        if hdr.e_entry != 0 && !entry_in_pf_x {
-            return Err(NpkgV3Error::new(
-                NpkgV3ErrorKind::StructuralInvalid,
-                format!(
-                    "ELF64 e_entry 0x{:x} does not fall inside any PF_X PT_LOAD",
-                    hdr.e_entry
-                ),
-            ));
+        })?,
+        NpkgElfKind::Dyn => {
+            validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads).map_err(|e| {
+                NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    format!("verus ELF64 page congruence failed: {e:?}"),
+                )
+            })?;
         }
     }
-    Ok(())
+    if hdr.e_entry != 0 && !entry_in_pf_x {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            format!(
+                "ELF64 e_entry 0x{:x} does not fall inside any PF_X PT_LOAD",
+                hdr.e_entry
+            ),
+        ));
+    }
+    if let Some((dyn_off, dyn_vaddr, dyn_filesz)) = pt_dynamic {
+        verify_v3_elf64_pt_dynamic(elf_bytes, &pt_loads, dyn_off, dyn_vaddr, dyn_filesz)?;
+    }
+
+    let mut pf_x = Vec::new();
+    let mut pf_x_count: usize = 0;
+    for seg in &pt_loads {
+        if (seg.p_flags & PF_X) != 0 {
+            pf_x_count = pf_x_count.saturating_add(1);
+            if pf_x_count > 1 {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 payload must contain exactly one PF_X PT_LOAD segment (multiple PF_X segments forbidden)",
+                ));
+            }
+            if seg.p_filesz != seg.p_memsz {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    "ELF64 PF_X PT_LOAD must be 100% file-backed (p_filesz == p_memsz)",
+                ));
+            }
+            pf_x.extend_from_slice(checked_slice(
+                elf_bytes,
+                seg.p_offset,
+                seg.p_filesz,
+                "elf_pf_x",
+            )?);
+        }
+    }
+    if pf_x_count != 1 || pf_x.is_empty() {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "ELF64 payload must contain exactly one non-empty PF_X PT_LOAD segment",
+        ));
+    }
+    Ok(pf_x)
 }
 
 fn decode_v3_nfat_directory<'a>(
     payload: &'a [u8],
     elf_kind: NpkgElfKind,
+    exec_text_slice: &[u8],
+    symbols: &[NpkgFlatSymbolEntry],
+    sym_profiles: &[NpkgCoreIsaProfile],
 ) -> Result<Vec<NpkgFatSliceRecord<'a>>, NpkgV3Error> {
     let nfat_hdr = parse_nfat_header(payload).map_err(|e| {
         NpkgV3Error::new(
@@ -1822,6 +2061,7 @@ fn decode_v3_nfat_directory<'a>(
     })?;
 
     let mut records = Vec::with_capacity(count_usize);
+    let mut covered_isas: BTreeSet<NpkgCoreIsaProfile> = BTreeSet::new();
     for (entry, (isa_profile, rec_b3)) in entries.into_iter().zip(meta.into_iter()) {
         let slice_bytes = checked_slice(payload, entry.offset, entry.len, "fat_payload_slice")?;
         if !ct_root_eq(blake3::hash(slice_bytes).as_bytes(), &rec_b3) {
@@ -1830,9 +2070,55 @@ fn decode_v3_nfat_directory<'a>(
                 format!("fat slice `{}` artifact BLAKE3 mismatch", isa_profile.as_str()),
             ));
         }
-        if slice_bytes.starts_with(&ELF_MAGIC) {
-            verify_v3_elf64_payload_for_isa(slice_bytes, elf_kind, isa_profile)?;
+        let mut span: Option<(usize, usize)> = None;
+        for (sym, &prof) in symbols.iter().zip(sym_profiles.iter()) {
+            if prof == isa_profile {
+                let lo = sym.exec_offset() as usize;
+                let hi = lo.saturating_add(sym.size_bytes() as usize);
+                span = Some(match span {
+                    None => (lo, hi),
+                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                });
+            }
         }
+        let Some((lo, hi)) = span else {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::ArtifactBindingMismatch,
+                format!(
+                    "orphan NFAT payload slice for `{}` has no matching symtab entries",
+                    isa_profile.as_str()
+                ),
+            ));
+        };
+        let bound_code: Vec<u8> = if slice_bytes.starts_with(&ELF_MAGIC) {
+            verify_v3_elf64_payload_for_isa(slice_bytes, elf_kind, isa_profile)?
+        } else {
+            slice_bytes.to_vec()
+        };
+        let end = lo.checked_add(bound_code.len()).ok_or_else(|| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::ArtifactBindingMismatch,
+                "NFAT bound code span overflow",
+            )
+        })?;
+        if end < hi
+            || end > exec_text_slice.len()
+            || bound_code.as_slice() != &exec_text_slice[lo..end]
+            || symbols.iter().zip(sym_profiles.iter()).any(|(sym, &prof)| {
+                let s = sym.exec_offset() as usize;
+                let e = s.saturating_add(sym.size_bytes() as usize);
+                prof != isa_profile && s < end && e > lo
+            })
+        {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::ArtifactBindingMismatch,
+                format!(
+                    "NFAT `{}` executable bytes disagree with verified exec_text span [{lo}..{end})",
+                    isa_profile.as_str()
+                ),
+            ));
+        }
+        covered_isas.insert(isa_profile);
         records.push(make_fat_slice_record(
             isa_profile,
             entry.offset,
@@ -1840,6 +2126,17 @@ fn decode_v3_nfat_directory<'a>(
             rec_b3,
             slice_bytes,
         ));
+    }
+    for &prof in sym_profiles {
+        if !covered_isas.contains(&prof) {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::ArtifactBindingMismatch,
+                format!(
+                    "missing NFAT payload slice covering symtab ISA `{}`",
+                    prof.as_str()
+                ),
+            ));
+        }
     }
     Ok(records)
 }
@@ -2123,13 +2420,14 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
     })
 }
 
-/// Honest verdict for keyless mode: only an exec-text or artifact pin authenticates the bytes.
+/// Honest verdict for keyless mode: BOTH exec-text AND artifact (payload) pins are required so
+/// neither executable bytes nor ELF/NFAT container metadata can be swapped unauthenticated.
 /// A `spec_id` pin names a specification, not code, so on its own it authenticates nothing.
 fn keyless_verdict(
     expected_exec_text_blake3: &Option<[u8; 32]>,
     expected_artifact_blake3: &Option<[u8; 32]>,
 ) -> NpkgAuthVerdict {
-    if expected_exec_text_blake3.is_some() || expected_artifact_blake3.is_some() {
+    if expected_exec_text_blake3.is_some() && expected_artifact_blake3.is_some() {
         NpkgAuthVerdict::KeylessBlake3Pin
     } else {
         NpkgAuthVerdict::Unauthenticated
@@ -2143,7 +2441,7 @@ pub const fn npkg_v3_auth_is_unauthenticated(auth: &NpkgV3Auth<'_>) -> bool {
             expected_spec_id: _,
             expected_exec_text_blake3,
             expected_artifact_blake3,
-        } => expected_exec_text_blake3.is_none() && expected_artifact_blake3.is_none(),
+        } => expected_exec_text_blake3.is_none() || expected_artifact_blake3.is_none(),
         NpkgV3Auth::PinnedLmsSignatureV3 {
             pubkey: _,
             signature: _,
@@ -2267,7 +2565,7 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
 /// - the consumer's code binding, verified against the symbol's exact RX bytes and pinned
 ///   meaning closure ([`E_NPKG_V3_BINDING_REQUIRED`], the `E_NPKG_V3_CODE_*` codes and
 ///   [`E_NPKG_V3_MEANING_CLOSURE_MISMATCH`]);
-/// - LMS/HSS, or keyless mode with an exec-text or artifact pin ([`E_NPKG_V3_UNAUTHENTICATED`],
+/// - LMS/HSS, or keyless mode with both exec-text and artifact BLAKE3 pins ([`E_NPKG_V3_UNAUTHENTICATED`],
 ///   checked before any replay work).
 ///
 /// Both maps are required by the [`NpkgV3AdmissionPolicy`] type, and the result is the only way
@@ -2280,7 +2578,7 @@ pub fn verify_npkg_v3_and_admit<'a>(
     if npkg_v3_auth_is_unauthenticated(auth) {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::Unauthenticated,
-            "refusing .npkg v3 admission in keyless mode without an exec-text or artifact pin",
+            "refusing .npkg v3 admission in keyless mode without both exec-text and artifact BLAKE3 pins",
         ));
     }
     let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
@@ -2685,7 +2983,49 @@ mod tests {
         (checkpoint, deltas)
     }
 
-    fn make_mock_elf64(e_machine: u16) -> Vec<u8> {
+    fn make_mock_elf64_with_code(e_machine: u16, code: &[u8]) -> Vec<u8> {
+        use noble_pcc_elf_core::elf64_loader::PF_R;
+        let text_off = 4096usize;
+        let mut buf = vec![0u8; text_off + code.len()];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = EV_CURRENT;
+        buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+        buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+        // phdr[0]: RO PT_LOAD covering ELF header + phdrs
+        let p0 = ELF64_EHDR_SIZE as usize;
+        let ro_sz = (ELF64_EHDR_SIZE as usize + 2 * usize::from(ELF64_PHENTSIZE)) as u64;
+        buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[p0 + 4..p0 + 8].copy_from_slice(&PF_R.to_le_bytes());
+        buf[p0 + 32..p0 + 40].copy_from_slice(&ro_sz.to_le_bytes());
+        buf[p0 + 40..p0 + 48].copy_from_slice(&ro_sz.to_le_bytes());
+        buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        // phdr[1]: RX PT_LOAD covering `code` at page 0x1000
+        let p1 = p0 + usize::from(ELF64_PHENTSIZE);
+        let clen = code.len() as u64;
+        buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+        buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+        buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+        buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+        buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+        buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        buf[text_off..text_off + code.len()].copy_from_slice(code);
+        buf
+    }
+
+    fn make_mock_elf64_zero_phdr(e_machine: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 64];
         buf[0..4].copy_from_slice(&ELF_MAGIC);
         buf[4] = ELFCLASS64;
@@ -2728,7 +3068,7 @@ mod tests {
         for _ in 0..14 {
             exec_text.extend_from_slice(&[0x90u8, 0x90, 0x90, 0xc3]);
         }
-        let payload = make_mock_elf64(EM_X86_64);
+        let payload = make_mock_elf64_with_code(EM_X86_64, &exec_text);
         let meta = br#"{"schema":"npkg-v3-metadata/v1","symbols":14}"#;
         let spec_id = *blake3::hash(b"noble-crypto-14-spec").as_bytes();
         let contract_id = *blake3::hash(b"noble-crypto-14-contract").as_bytes();
@@ -3052,8 +3392,8 @@ mod tests {
         let (checkpoint, deltas) = build_minimal_prop_base_and_delta(&["NobleSpec.rv64_fnv_sound"]);
         // 4-byte aligned RV64 NOP + RET (`addi x0, x0, 0`; `jalr x0, x1, 0`)
         let rv64_exec = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00];
-        let rv64_elf = make_mock_elf64(EM_RISCV);
-        let x86_elf = make_mock_elf64(EM_X86_64);
+        let rv64_elf = make_mock_elf64_with_code(EM_RISCV, &rv64_exec);
+        let x86_elf = make_mock_elf64_with_code(EM_X86_64, &rv64_exec);
 
         let sym = NpkgV3BuildSymbol {
             name: "noble_fnv1a_rv64",
@@ -3138,15 +3478,15 @@ mod tests {
     }
 
     #[test]
-    fn npkg_v3_rejects_overlapping_symbols_unverified_gaps_heterogeneous_isa_and_elf_wx_violations() {
+    fn npkg_v3_rejects_overlapping_symbols_unverified_gaps_heterogeneous_isa_and_elf_wx_violations()
+    {
         use noble_pcc_elf_core::elf64_loader::{EM_AARCH64, PF_R};
         let (_checkpoint, deltas) =
             build_minimal_prop_base_and_delta(&["NobleSpec.s0", "NobleSpec.s1"]);
-        let x86_elf = make_mock_elf64(EM_X86_64);
-        let a64_elf = make_mock_elf64(EM_AARCH64);
 
         // 1. Overlapping symbol spans MUST fail closed.
         let exec_8 = [0x90u8, 0x90, 0x90, 0xc3, 0x90, 0x90, 0x90, 0xc3];
+        let x86_elf_8 = make_mock_elf64_with_code(EM_X86_64, &exec_8);
         let overlap_syms = [
             NpkgV3BuildSymbol {
                 name: "sym_a",
@@ -3177,7 +3517,7 @@ mod tests {
             abi_id: [0x33; 32],
             metadata_bytes: b"{}",
             exec_text_bytes: &exec_8,
-            payload_bytes: &x86_elf,
+            payload_bytes: &x86_elf_8,
             witness_bytes: &[],
             approval_bytes: &[],
             symbols: &overlap_syms,
@@ -3186,6 +3526,7 @@ mod tests {
 
         // 2. Unverified executable gap byte (0xc3 RET) in x86_64 gap MUST fail closed!
         let dirty_gap_exec = [0x90u8, 0xc3, 0xc3, 0x90, 0x90, 0xc3];
+        let x86_elf_dirty = make_mock_elf64_with_code(EM_X86_64, &dirty_gap_exec);
         let gap_syms = [
             NpkgV3BuildSymbol {
                 name: "sym_a",
@@ -3216,7 +3557,7 @@ mod tests {
             abi_id: [0x33; 32],
             metadata_bytes: b"{}",
             exec_text_bytes: &dirty_gap_exec,
-            payload_bytes: &x86_elf,
+            payload_bytes: &x86_elf_dirty,
             witness_bytes: &[],
             approval_bytes: &[],
             symbols: &gap_syms,
@@ -3226,6 +3567,8 @@ mod tests {
 
         // Clean 0x90/0xCC/0x00 gap on x86_64 passes!
         let clean_gap_exec = [0x90u8, 0xc3, 0xcc, 0x90, 0x90, 0xc3, 0x00, 0xcc];
+        let x86_elf = make_mock_elf64_with_code(EM_X86_64, &clean_gap_exec);
+        let a64_elf = make_mock_elf64_with_code(EM_AARCH64, &clean_gap_exec);
         assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
             elf_kind: NpkgElfKind::Dyn,
@@ -3281,7 +3624,7 @@ mod tests {
         .is_err());
 
         // 5. ELF64 payload with PF_W | PF_X PT_LOAD MUST fail closed (W^X violation)!
-        let mut wx_elf = make_mock_elf64(EM_X86_64);
+        let mut wx_elf = make_mock_elf64_zero_phdr(EM_X86_64);
         wx_elf.resize(64 + 56, 0);
         wx_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
         wx_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
@@ -3308,5 +3651,265 @@ mod tests {
             symbols: &gap_syms,
         })
         .is_err());
+
+        // 6. CRITICAL-1: 0-PHDR ELF64 payload and arbitrary non-ELF payload != exec_text MUST fail!
+        let zero_ph_elf = make_mock_elf64_zero_phdr(EM_X86_64);
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: &zero_ph_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
+        })
+        .is_err());
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: b"unrelated-arbitrary-payload",
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn critical1_npkg_v3_exec_text_vs_elf64_payload_split_brain_rejected_fail_closed() {
+        // Reproduce the exact N2 audit CRITICAL-1 split-brain attack:
+        // Build a completely valid `.npkg v3` with honest `exec_text_slice` + honest `NLD1` proof,
+        // then swap `payload_slice` in-place to a W^X-clean malicious ELF64 with DIFFERENT
+        // executable code (`0xcc; 0xeb; 0xfe; 0xc3`), recompute `payload_blake3`, `artifact_blake3`,
+        // and `header_blake3`, and assert BOTH `verify_npkg_v3_structural_bytes` AND
+        // `verify_npkg_v3_and_replay_nld1` reject it fail-closed!
+        let (checkpoint, deltas) = build_minimal_prop_base_and_delta(&["NobleSpec.split_brain"]);
+        let honest_code = [0x90u8, 0x90, 0x90, 0xc3];
+        let malicious_code = [0xccu8, 0xeb, 0xfe, 0xc3];
+        let honest_elf = make_mock_elf64_with_code(EM_X86_64, &honest_code);
+        let malicious_elf = make_mock_elf64_with_code(EM_X86_64, &malicious_code);
+        assert_eq!(honest_elf.len(), malicious_elf.len());
+
+        let sym = NpkgV3BuildSymbol {
+            name: "noble_split_target",
+            exec_offset: 0,
+            size_bytes: honest_code.len() as u32,
+            stack_bound_bytes: 0,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id: [0xaa; 32],
+            target_root: deltas[0].0.as_str(),
+            nld1_bytes: deltas[0].1.as_slice(),
+        };
+        let mut forged = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0xaa; 32],
+            contract_id: [0xbb; 32],
+            abi_id: [0xcc; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &honest_code,
+            payload_bytes: &honest_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &[sym],
+        })
+        .expect("honest .npkg v3 builds");
+
+        // Perform the exact split-brain swap in-place on `forged`, updating all header hashes.
+        let payload_off = u64::from_le_bytes(forged[176..184].try_into().unwrap()) as usize;
+        let payload_len = u64::from_le_bytes(forged[184..192].try_into().unwrap()) as usize;
+        assert_eq!(payload_len, malicious_elf.len());
+        forged[payload_off..payload_off + payload_len].copy_from_slice(&malicious_elf);
+        let mal_b3 = *blake3::hash(&malicious_elf).as_bytes();
+        forged[112..144].copy_from_slice(&mal_b3); // artifact_blake3
+        forged[320..352].copy_from_slice(&mal_b3); // payload_blake3
+        let new_hdr_b3 = *blake3::hash(&forged[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+        forged[480..512].copy_from_slice(&new_hdr_b3);
+
+        // 1. Structural verifier MUST reject split-brain fail-closed with ArtifactBindingMismatch!
+        let err = verify_npkg_v3_structural_bytes(&forged)
+            .expect_err("split-brain ELF64 payload swap MUST be rejected structurally");
+        assert_eq!(err.kind, NpkgV3ErrorKind::ArtifactBindingMismatch);
+        assert_eq!(err.code, E_NPKG_V3_ARTIFACT_BINDING_MISMATCH);
+
+        // 2. Even if an attacker pins the swapped artifact_blake3 + honest exec_text_blake3,
+        //    replay & admission MUST STILL reject fail-closed!
+        let policy = NpkgV3ReplayPolicy {
+            base_checkpoint: &checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: None,
+            symbol_bindings: None,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+        let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: Some(*blake3::hash(&honest_code).as_bytes()),
+            expected_artifact_blake3: Some(mal_b3),
+        };
+        let replay_err = verify_npkg_v3_and_replay_nld1(&forged, &auth, &policy)
+            .expect_err("split-brain container MUST fail replay");
+        assert_eq!(replay_err.code, E_NPKG_V3_ARTIFACT_BINDING_MISMATCH);
+    }
+
+    #[test]
+    fn blocking3_pt_dynamic_closed_allowlist_rejects_dt_audit_auxiliary_and_multi_pf_x() {
+        const PF_R: u32 = 4;
+        let code = [0x90u8, 0x90, 0x90, 0xc3];
+
+        // Build an ET_DYN ELF64 with 1 RX PT_LOAD (at 0x1000), 1 RW PT_LOAD (at 0x2000)
+        // carrying PT_DYNAMIC entries, and test both allowlisted inert tags and forbidden DSO tags.
+        let build_dyn_elf = |entries: &[(i64, u64)]| -> Vec<u8> {
+            let dyn_len = (entries.len() * 16) as u64;
+            let mut elf = vec![0u8; 0x2000 + dyn_len as usize];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[6] = 1; // EV_CURRENT
+            elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum = 3
+
+            let write_phdr = |buf: &mut [u8],
+                              idx: usize,
+                              p_type: u32,
+                              p_flags: u32,
+                              off: u64,
+                              vaddr: u64,
+                              sz: u64,
+                              align: u64| {
+                let p = 64 + idx * 56;
+                buf[p..p + 4].copy_from_slice(&p_type.to_le_bytes());
+                buf[p + 4..p + 8].copy_from_slice(&p_flags.to_le_bytes());
+                buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+                buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+                buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+                buf[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
+                buf[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes());
+                buf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
+            };
+            write_phdr(
+                &mut elf,
+                0,
+                PT_LOAD,
+                PF_R | PF_X,
+                0x1000,
+                0x1000,
+                code.len() as u64,
+                0x1000,
+            );
+            write_phdr(
+                &mut elf,
+                1,
+                PT_LOAD,
+                PF_R | PF_W,
+                0x2000,
+                0x2000,
+                dyn_len,
+                0x1000,
+            );
+            write_phdr(
+                &mut elf,
+                2,
+                PT_DYNAMIC,
+                PF_R | PF_W,
+                0x2000,
+                0x2000,
+                dyn_len,
+                8,
+            );
+            elf[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+            for (i, &(tag, val)) in entries.iter().enumerate() {
+                let o = 0x2000 + i * 16;
+                elf[o..o + 8].copy_from_slice(&(tag as u64).to_le_bytes());
+                elf[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+            }
+            elf
+        };
+
+        // 1. Strictly inert symbol/hash metadata tags MUST pass.
+        let clean_elf = build_dyn_elf(&[
+            (5, 0x2000),           // DT_STRTAB
+            (6, 0x2000),           // DT_SYMTAB
+            (10, 16),              // DT_STRSZ
+            (11, 24),              // DT_SYMENT == 24
+            (0x6fff_fef5, 0x2000), // DT_GNU_HASH
+            (0, 0),                // DT_NULL
+        ]);
+        let rx = verify_v3_elf64_payload_for_isa(
+            &clean_elf,
+            NpkgElfKind::Dyn,
+            NpkgCoreIsaProfile::X86_64Baseline,
+        )
+        .expect("allowlisted inert PT_DYNAMIC metadata MUST pass");
+        assert_eq!(rx.as_slice(), &code);
+
+        // 2. Every DSO-loading / audit / rpath / flags / version tag MUST fail closed.
+        for &(label, bad_tag, bad_val) in &[
+            ("DT_AUDIT", 0x6fff_fefc_i64, 1u64),
+            ("DT_DEPAUDIT", 0x6fff_fefb_i64, 1u64),
+            ("DT_AUXILIARY", 0x7fff_fffd_i64, 1u64),
+            ("DT_FILTER", 0x7fff_ffff_i64, 1u64),
+            ("DT_RPATH", 15_i64, 1u64),
+            ("DT_RUNPATH", 29_i64, 1u64),
+            ("DT_FLAGS", 30_i64, 0u64),
+            ("DT_FLAGS_1", 0x6fff_fffb_i64, 0u64),
+            ("DT_VERNEED", 0x6fff_fffe_i64, 0x2000u64),
+            ("DT_SYMENT_BAD_SIZE", 11_i64, 16u64),
+        ] {
+            let bad_elf = build_dyn_elf(&[(bad_tag, bad_val), (0, 0)]);
+            let err = verify_v3_elf64_payload_for_isa(
+                &bad_elf,
+                NpkgElfKind::Dyn,
+                NpkgCoreIsaProfile::X86_64Baseline,
+            )
+            .expect_err(&format!("{label} in PT_DYNAMIC MUST fail closed"));
+            assert_eq!(err.kind, NpkgV3ErrorKind::StructuralInvalid);
+        }
+
+        // 3. Multiple PF_X PT_LOAD segments MUST fail closed (pf_x_count == 1 required).
+        let mut multi_rx = vec![0u8; 0x3000 + code.len()];
+        multi_rx[0..4].copy_from_slice(b"\x7fELF");
+        multi_rx[4] = 2;
+        multi_rx[5] = 1;
+        multi_rx[6] = 1;
+        multi_rx[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        multi_rx[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        multi_rx[20..24].copy_from_slice(&1u32.to_le_bytes());
+        multi_rx[32..40].copy_from_slice(&64u64.to_le_bytes());
+        multi_rx[52..54].copy_from_slice(&64u16.to_le_bytes());
+        multi_rx[54..56].copy_from_slice(&56u16.to_le_bytes());
+        multi_rx[56..58].copy_from_slice(&2u16.to_le_bytes());
+        for (idx, addr) in [(0usize, 0x1000u64), (1usize, 0x3000u64)] {
+            let p = 64 + idx * 56;
+            multi_rx[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            multi_rx[p + 4..p + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+            multi_rx[p + 8..p + 16].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 16..p + 24].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 24..p + 32].copy_from_slice(&addr.to_le_bytes());
+            multi_rx[p + 32..p + 40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+            multi_rx[p + 40..p + 48].copy_from_slice(&(code.len() as u64).to_le_bytes());
+            multi_rx[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            multi_rx[addr as usize..addr as usize + code.len()].copy_from_slice(&code);
+        }
+        let err = verify_v3_elf64_payload_for_isa(
+            &multi_rx,
+            NpkgElfKind::Dyn,
+            NpkgCoreIsaProfile::X86_64Baseline,
+        )
+        .expect_err("multiple PF_X PT_LOAD segments MUST fail closed");
+        assert_eq!(err.kind, NpkgV3ErrorKind::StructuralInvalid);
     }
 }

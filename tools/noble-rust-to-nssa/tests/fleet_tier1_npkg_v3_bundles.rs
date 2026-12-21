@@ -22,9 +22,10 @@ use noble_pack::elf::ElfKind;
 use noble_pack::fleet_bundles::{
     build_fat_nfat_payload, compute_fleet_bundle_abi_id, compute_fleet_bundle_contract_id,
     compute_fleet_bundle_spec_id, fleet_kernels_for_bundle, validate_fleet_bundle_admission,
-    FleetAdmissionPolicy, FleetBundleId, FleetKernelSpec, E_FLEET_DEV_KEY_FORBIDDEN,
-    E_FLEET_LEGACY_VERSION_REJECTED, E_FLEET_MISSING_REQUIRED_ISA, E_FLEET_NOT_FAT_MULTI_ISA,
-    E_FLEET_PROOF_TAMPERED, E_FLEET_UNPKG_REJECTED,
+    FleetAdmissionPolicy, FleetBundleId, FleetKernelSpec, ProofProvenanceTier,
+    E_FLEET_DEV_KEY_FORBIDDEN, E_FLEET_LEGACY_VERSION_REJECTED, E_FLEET_MISSING_REQUIRED_ISA,
+    E_FLEET_NOT_FAT_MULTI_ISA, E_FLEET_PROOF_TAMPERED, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN,
+    E_FLEET_UNPKG_REJECTED,
 };
 use noble_pack::format::{pack_npkg, NpkgMetadata, NpkgMetadataSymbol, PackInputs};
 use noble_pack::isa::{IsaProfile, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64};
@@ -45,8 +46,8 @@ use noble_verify_core::{
     KernelCheckLimits, LmsPublicKey, LmsSignature, OptionBNoStdExprAst,
 };
 use noble_witness_check::npkg_v3::{
-    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_REPLAYED_UNBOUND_STATUS,
 };
 
 // Minimal self-contained SP 800-208 H5 (`LMS_SHAKE_M32_H5` / `LMOTS_SHAKE_N32_W8`) test signer
@@ -707,12 +708,25 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
         total_dual_isa_kernels += packed.compiled_kernels.len();
 
         // 1. Validate FleetAdmissionPolicy + deterministic 4-level BLAKE3 pins.
+        //    First assert that `FleetAdmissionPolicy::production` REJECTS the synthetic
+        //    `NobleBaseId` (`∀ P, P → P`) wire-test placeholder fail-closed!
         let req_syms: Vec<String> = packed
             .compiled_kernels
             .iter()
             .map(|k| k.spec.symbol.to_owned())
             .collect();
-        let policy = FleetAdmissionPolicy::production(bundle_id).with_required_symbols(req_syms);
+        let prod_policy =
+            FleetAdmissionPolicy::production(bundle_id).with_required_symbols(req_syms.clone());
+        let taut_err =
+            validate_fleet_bundle_admission(&packed.npkg_bytes, Some(&prod_pk_bytes), &prod_policy)
+                .expect_err(
+                    "FleetAdmissionPolicy::production MUST reject synthetic NobleBaseId tautology",
+                );
+        assert_eq!(taut_err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
+
+        //    Structural wire-framing tests opt out of the tautology check explicitly.
+        let policy = FleetAdmissionPolicy::structural_wire_test_only(bundle_id)
+            .with_required_symbols(req_syms);
         let admission_verdict =
             validate_fleet_bundle_admission(&packed.npkg_bytes, Some(&prod_pk_bytes), &policy)
                 .unwrap_or_else(|e| panic!("FleetAdmissionPolicy failed for `{bundle_id}`: {e}"));
@@ -789,11 +803,37 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
     assert_eq!(tier2_count, 5);
     assert_eq!(total_dual_isa_kernels + tier2_count, 33);
 
+    // Verify honest provenance tier classification on unproved kernels in the catalog.
+    let unproved_expected = [
+        "noble_adler32",
+        "os_bao_stream_exec",
+        "os_merkle_cafs_exec",
+        "os_blake3_auth_exec",
+        "agent_eval_admit",
+        "mcp_egress_filter",
+    ];
+    for sym in unproved_expected {
+        let found = fleet_kernels_for_bundle(FleetBundleId::CryptoPqcTcb)
+            .into_iter()
+            .chain(fleet_kernels_for_bundle(
+                FleetBundleId::GatekeeperCompositorTcb,
+            ))
+            .chain(fleet_kernels_for_bundle(FleetBundleId::StorageCafsTcb))
+            .find(|k| k.symbol == sym)
+            .unwrap_or_else(|| panic!("expected catalog entry for `{sym}`"));
+        assert_eq!(
+            found.provenance_tier,
+            ProofProvenanceTier::Unproved,
+            "unproved kernel `{sym}` must be honestly tagged ProofProvenanceTier::Unproved"
+        );
+    }
+
     // =========================================================================
     // MANDATORY FAIL-CLOSED NEGATIVE CONTROLS ON REAL PACKED TIER 1 BUNDLES
     // =========================================================================
     let (ref storage_bundle, ref storage_sig) = packed_bundles[2];
-    let storage_policy = FleetAdmissionPolicy::production(FleetBundleId::StorageCafsTcb);
+    let storage_policy =
+        FleetAdmissionPolicy::structural_wire_test_only(FleetBundleId::StorageCafsTcb);
     let storage_structural =
         verify_npkg_v3_structural_bytes(&storage_bundle.npkg_bytes).expect("storage structural");
     let storage_sig_msg = storage_structural.canonical_lms_signing_message_v3();
@@ -1021,9 +1061,25 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
     assert_eq!(code_replay_err.code, E_NPKG_V3_PROOF_TAMPERED);
 
     // 5b: Compromised-key forgery — real trusted production LMS key signs a repacked container
-    // with 1-byte forged machine code and a forged theorem root -> STILL fails CIC replay!
+    // with 1-byte forged machine code (consistently embedded in the NFAT ELF64 slice so it passes
+    // structural ELF64-to-exec_text binding) and a forged theorem root -> STILL fails CIC replay!
     let mut forged_exec = storage_bundle.exec_text.clone();
     forged_exec[0] ^= 0x01;
+    let x86_forged_len: usize = storage_bundle
+        .compiled_kernels
+        .iter()
+        .map(|k| k.x86_bytes.len())
+        .sum();
+    let a64_forged_start = (x86_forged_len + 3) & !3;
+    let forged_x86_elf =
+        build_wx_elf64_dyn_carrier(ELF_MACHINE_X86_64, &forged_exec[..x86_forged_len]);
+    let forged_a64_elf =
+        build_wx_elf64_dyn_carrier(ELF_MACHINE_AARCH64, &forged_exec[a64_forged_start..]);
+    let forged_nfat_payload = build_fat_nfat_payload(&[
+        (IsaProfile::X86_64Avx2, &forged_x86_elf),
+        (IsaProfile::Aarch64Neon, &forged_a64_elf),
+    ])
+    .expect("build forged NFAT payload");
     let forged_syms: Vec<PackV3SymbolInput<'_>> = storage_bundle
         .target_roots
         .iter()
@@ -1053,7 +1109,7 @@ fn tier1_fleet_fat_npkg_v3_bundles_compile_pack_replay_and_fail_closed_negative_
         abi_id: storage_bundle.abi_id,
         metadata_bytes: &storage_bundle.metadata_bytes,
         exec_text_bytes: &forged_exec,
-        payload_bytes: &storage_bundle.nfat_payload,
+        payload_bytes: &forged_nfat_payload,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &forged_syms,

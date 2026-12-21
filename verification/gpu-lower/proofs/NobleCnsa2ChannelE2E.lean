@@ -420,12 +420,20 @@ def handshakeVerify (oracles : HandshakeOracles) (st : ChannelState) (b : Handsh
       else
         { state := closeChannel st, sharedSecret := [] }
 
+/-- Maximum permitted CNSA 2.0 record sequence ceiling (`2^64`).
+Strict enforcement of `maxSeq ≤ 2^64` (so every valid sequence number satisfies
+`seq < 2^64`) guarantees `u64ToLeBytes` is strictly injective and prevents 64-bit
+sequence-number wraparound onto an already-used 96-bit ChaCha20-Poly1305 nonce! -/
+def maxCnsa2Seq : Nat := 2 ^ 64
+
 /-- **Stage 2 (`handshakeVerified -> channelOpen | channelClosed`)**:
 Derives directional `SHAKE256` keys (`K_tx`, `K_rx`, `iv_tx`, `iv_rx`) bound to
 `(sharedSecret, transcriptHash)` and opens the channel with `lastSeq = 0` iff
-`phase = handshakeVerified` and `0 < maxSeq`; otherwise fails closed to `channelClosed`. -/
+`phase = handshakeVerified`, `0 < maxSeq`, and `maxSeq ≤ 2^64`; otherwise fails
+closed to `channelClosed` (making 64-bit nonce-wrap collision unrepresentable). -/
 def handshakeFinalize (vh : VerifiedHandshake) : ChannelState :=
-  if vh.state.phase == .handshakeVerified && decide (0 < vh.state.maxSeq) then
+  if vh.state.phase == .handshakeVerified && decide (0 < vh.state.maxSeq) &&
+     decide (vh.state.maxSeq ≤ maxCnsa2Seq) then
     let keys := deriveSessionKeys vh.state.role vh.sharedSecret vh.state.transcriptHash
     { vh.state with phase := .channelOpen, keys := keys, lastSeq := 0 }
   else
@@ -459,6 +467,37 @@ def xorBytes : List UInt8 → List UInt8 → List UInt8
 def deriveRecordNonce (iv : List UInt8) (seq : Nat) : List UInt8 :=
   xorBytes iv ([0, 0, 0, 0] ++ u64ToLeBytes seq)
 
+private theorem uint8_ofNat_mod256_eq {a b : Nat}
+    (h : UInt8.ofNat (a % 256) = UInt8.ofNat (b % 256)) :
+    a % 256 = b % 256 := by
+  have ht := congrArg UInt8.toNat h
+  change (a % 256) % 256 = (b % 256) % 256 at ht
+  have ha : a % 256 < 256 := Nat.mod_lt a (by decide)
+  have hb : b % 256 < 256 := Nat.mod_lt b (by decide)
+  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at ht
+  exact ht
+
+/-- **64-Bit Nonce Injectivity (`u64ToLeBytes_injective`)**:
+For any `seq1 < 2^64` and `seq2 < 2^64`, `u64ToLeBytes seq1 = u64ToLeBytes seq2 → seq1 = seq2`.
+Thus no two sequence numbers within `[0, 2^64)` can ever collide onto the same 96-bit nonce! -/
+theorem u64ToLeBytes_injective (seq1 seq2 : Nat)
+    (h1 : seq1 < maxCnsa2Seq) (h2 : seq2 < maxCnsa2Seq)
+    (heq : u64ToLeBytes seq1 = u64ToLeBytes seq2) :
+    seq1 = seq2 := by
+  unfold u64ToLeBytes at heq
+  simp only [List.cons.injEq, and_true] at heq
+  rcases heq with ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩
+  have h0 := uint8_ofNat_mod256_eq e0
+  have h1' := uint8_ofNat_mod256_eq e1
+  have h2' := uint8_ofNat_mod256_eq e2
+  have h3 := uint8_ofNat_mod256_eq e3
+  have h4 := uint8_ofNat_mod256_eq e4
+  have h5 := uint8_ofNat_mod256_eq e5
+  have h6 := uint8_ofNat_mod256_eq e6
+  have h7 := uint8_ofNat_mod256_eq e7
+  unfold maxCnsa2Seq at h1 h2
+  omega
+
 /-- Sealed AEAD channel record carrying its explicit 64-bit sequence number, ciphertext, and
 16-byte Poly1305 tag. -/
 structure ChannelRecord where
@@ -468,11 +507,14 @@ structure ChannelRecord where
   deriving DecidableEq, Repr
 
 /-- **ChaCha20-Poly1305 Record Seal**:
-Requires `phase = channelOpen`, strict monotone `st.lastSeq < seq`, and `seq < st.maxSeq`.
+Requires `phase = channelOpen`, strict monotone `st.lastSeq < seq`, `seq < st.maxSeq`,
+`seq < 2^64` (preventing 64-bit nonce wrap), and `pt.length ≤ (2^32 - 1) * 64` (preventing
+32-bit ChaCha20 block counter wrap to Block 0 / Poly1305 OTK reuse!).
 Returns `some (record, { st with lastSeq := seq })`, else `none`. -/
 def channelSeal (st : ChannelState) (seq : Nat) (aad pt : List UInt8) :
     Option (ChannelRecord × ChannelState) :=
-  if st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq) then
+  if st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq) &&
+     decide (seq < maxCnsa2Seq) && decide (pt.length ≤ NobleRfc8439Sem.maxAeadPtLen) then
     let nonce := deriveRecordNonce st.keys.ivTx seq
     let sealed := NobleChaCha20Poly1305E2E.aeadSeal st.keys.kTx nonce aad pt
     some ({ seq := seq, ct := sealed.1, tag := sealed.2 }, { st with lastSeq := seq })
@@ -481,14 +523,17 @@ def channelSeal (st : ChannelState) (seq : Nat) (aad pt : List UInt8) :
 
 /-- **ChaCha20-Poly1305 Record Open (with Fail-Closed Anti-Replay, Anti-Exhaustion & Zero-Wipe)**:
 Requires `phase = channelOpen`, strict monotone `st.lastSeq < rec.seq`, `rec.seq < st.maxSeq`,
-and constant-time Poly1305 tag verification (`aeadOpenWithWipe`).
+`rec.seq < 2^64`, `rec.ct.length ≤ (2^32 - 1) * 64`, and constant-time Poly1305 tag
+verification (`aeadOpenWithWipe`).
 - On accept: returns `(true, pt, { st with lastSeq := rec.seq })`.
 - On ANY reject (closed channel, replay `rec.seq ≤ st.lastSeq`, exhaustion `st.maxSeq ≤ rec.seq`,
-  or 1-bit tag tamper): returns `(false, List.replicate rec.ct.length 0, st)` — ZERO leaked
-  plaintext bytes AND channel state strictly unmutated! -/
+  64-bit seq overflow `2^64 ≤ rec.seq`, RFC 8439 length cap overflow, or 1-bit tag tamper):
+  returns `(false, List.replicate rec.ct.length 0, st)` — ZERO leaked plaintext bytes AND
+  channel state strictly unmutated! -/
 def channelOpenRecord (st : ChannelState) (aad : List UInt8) (rec : ChannelRecord) :
     Bool × List UInt8 × ChannelState :=
-  if st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq) then
+  if st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq) &&
+     decide (rec.seq < maxCnsa2Seq) && decide (rec.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen) then
     let nonce := deriveRecordNonce st.keys.ivRx rec.seq
     let res := NobleChaCha20Poly1305E2E.aeadOpenWithWipe st.keys.kRx nonce aad (rec.ct, rec.tag)
     if res.1 then
@@ -525,12 +570,13 @@ theorem cnsa2_channel_keys_complementary_and_lengths (ss trHash : List UInt8) :
 
 /-- **Theorem 2 (`cnsa2_channel_handshake_succeeds_exact`)**:
 Under valid FIPS 203 §7.2 `ek`, valid ML-KEM-1024 FO re-encryption (`ct' = ct`), valid
-FIPS 204 ML-DSA-87 signature & canonical §7.2 `HintBitUnpack` encoding, and `0 < maxSeq`,
+FIPS 204 ML-DSA-87 signature & canonical §7.2 `HintBitUnpack` encoding, and `0 < maxSeq ≤ 2^64`,
 the handshake transitions `handshakeInit -> handshakeVerified -> channelOpen` and installs
 exact `SHAKE256` keys bound to `(K, SHA3-256(transcript))`. -/
 theorem cnsa2_channel_handshake_succeeds_exact
     (oracles : HandshakeOracles) (role : ChannelRole) (maxSeq : Nat) (b : HandshakeBundle)
     (hmax : 0 < maxSeq)
+    (hmaxLe : maxSeq ≤ maxCnsa2Seq)
     (hek : NobleMlKem1024E2E.validateEkCoeffs (oracles.decodeEkCoeffs b.ek) = 0)
     (hfo :
       let mPrime := oracles.kpkeDec b.dkPke b.ct
@@ -582,20 +628,34 @@ theorem cnsa2_channel_handshake_succeeds_exact
     unfold runHandshake
     rw [hvh]
     unfold handshakeFinalize
-    simp [hmax, mkChannelInit]
+    simp [hmax, hmaxLe, mkChannelInit]
   rw [hvh, hopen]
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **Negative Control (`cnsa2_channel_fail_closed_maxSeq_gt_u64`)**:
+Any handshake configured with `maxSeq > 2^64` fails closed to `channelClosed` with zeroed keys,
+preventing 64-bit `u64ToLeBytes` sequence-number wraparound / nonce collision! -/
+theorem cnsa2_channel_fail_closed_maxSeq_gt_u64 (vh : VerifiedHandshake)
+    (hover : maxCnsa2Seq < vh.state.maxSeq) :
+    (handshakeFinalize vh).phase = .channelClosed ∧
+    (handshakeFinalize vh).keys = zeroChannelKeys := by
+  unfold handshakeFinalize
+  have hnot : ¬ (vh.state.maxSeq ≤ maxCnsa2Seq) := by omega
+  simp [hnot, closeChannel]
 
 /-- **Theorem 3 (`cnsa2_channel_handshake_and_record_roundtrip`)**:
 End-to-end CNSA 2.0 PQ authenticated channel roundtrip:
 honest client and server complete the ML-KEM-1024 + ML-DSA-87 + SHAKE256 handshake,
-derive complementary keys, seal ANY application payload `pt : List UInt8` at any valid
-sequence number `0 < seq < maxSeq`, and open it verbatim while advancing both peers'
-sequence counters strictly monotonically to `seq` (both client→server AND server→client!). -/
+derive complementary keys, seal ANY RFC-8439-bounded application payload `pt : List UInt8`
+(`pt.length ≤ (2^32 - 1) * 64`) at any valid sequence number `0 < seq < maxSeq ≤ 2^64`,
+and open it verbatim while advancing both peers' sequence counters strictly monotonically
+to `seq` (both client→server AND server→client!). -/
 theorem cnsa2_channel_handshake_and_record_roundtrip
     (oracles : HandshakeOracles) (maxSeq seq : Nat)
     (bClient bServer : HandshakeBundle) (aad pt : List UInt8)
     (hseqLo : 0 < seq) (hseqHi : seq < maxSeq)
+    (hmaxLe : maxSeq ≤ maxCnsa2Seq)
+    (hptLen : pt.length ≤ NobleRfc8439Sem.maxAeadPtLen)
     (hTr : bClient.transcript = bServer.transcript)
     (hSameK :
       (oracles.G (oracles.kpkeDec bClient.dkPke bClient.ct ++ oracles.H bClient.ek)).1 =
@@ -632,10 +692,11 @@ theorem cnsa2_channel_handshake_and_record_roundtrip
       channelOpenRecord cSt aad rec = (true, pt, { cSt with lastSeq := seq })) := by
   dsimp only
   have hmax : 0 < maxSeq := by omega
+  have hseqU64 : seq < maxCnsa2Seq := by omega
   have hC := cnsa2_channel_handshake_succeeds_exact oracles .client maxSeq bClient
-    hmax hekC hfoC hzC hhwC hhvC hhmC hcC
+    hmax hmaxLe hekC hfoC hzC hhwC hhvC hhmC hcC
   have hS := cnsa2_channel_handshake_succeeds_exact oracles .server maxSeq bServer
-    hmax hekS hfoS hzS hhwS hhvS hhmS hcS
+    hmax hmaxLe hekS hfoS hzS hhwS hhvS hhmS hcS
   rcases hC with ⟨_, _, hCphase, hClast, hCmax, _, hCkeys⟩
   rcases hS with ⟨_, _, hSphase, hSlast, hSmax, _, hSkeys⟩
   let cSt := runHandshake oracles (mkChannelInit .client maxSeq) bClient
@@ -657,18 +718,22 @@ theorem cnsa2_channel_handshake_and_record_roundtrip
     let nonce := deriveRecordNonce cSt.keys.ivTx seq
     let sealed := NobleChaCha20Poly1305E2E.aeadSeal cSt.keys.kTx nonce aad pt
     let record : ChannelRecord := { seq := seq, ct := sealed.1, tag := sealed.2 }
+    have hrecLen : record.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen := by
+      simp only [record, sealed, NobleChaCha20Poly1305E2E.aeadSeal_ct_len]; exact hptLen
     refine ⟨record, { cSt with lastSeq := seq }, ?_, rfl, ?_⟩
     · unfold channelSeal
       change (if (runHandshake oracles (mkChannelInit .client maxSeq) bClient).phase == .channelOpen &&
                  decide ((runHandshake oracles (mkChannelInit .client maxSeq) bClient).lastSeq < seq) &&
-                 decide (seq < (runHandshake oracles (mkChannelInit .client maxSeq) bClient).maxSeq)
+                 decide (seq < (runHandshake oracles (mkChannelInit .client maxSeq) bClient).maxSeq) &&
+                 decide (seq < maxCnsa2Seq) && decide (pt.length ≤ NobleRfc8439Sem.maxAeadPtLen)
               then some (record, { cSt with lastSeq := seq }) else none) = some (record, { cSt with lastSeq := seq })
       rw [hCphase, hClast, hCmax]
-      simp [hseqLo, hseqHi]
+      simp [hseqLo, hseqHi, hseqU64, hptLen]
     · unfold channelOpenRecord
       change (if (runHandshake oracles (mkChannelInit .server maxSeq) bServer).phase == .channelOpen &&
                  decide ((runHandshake oracles (mkChannelInit .server maxSeq) bServer).lastSeq < record.seq) &&
-                 decide (record.seq < (runHandshake oracles (mkChannelInit .server maxSeq) bServer).maxSeq)
+                 decide (record.seq < (runHandshake oracles (mkChannelInit .server maxSeq) bServer).maxSeq) &&
+                 decide (record.seq < maxCnsa2Seq) && decide (record.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen)
               then
                 let n := deriveRecordNonce sSt.keys.ivRx record.seq
                 let r := NobleChaCha20Poly1305E2E.aeadOpenWithWipe sSt.keys.kRx n aad (record.ct, record.tag)
@@ -676,8 +741,12 @@ theorem cnsa2_channel_handshake_and_record_roundtrip
               else (false, List.replicate record.ct.length 0, sSt)) =
              (true, pt, { sSt with lastSeq := seq })
       rw [hSphase, hSlast, hSmax]
-      simp only [beq_self_eq_true, Bool.true_and, decide_eq_true hseqLo, decide_eq_true hseqHi,
-                 ↓reduceIte, record]
+      have hrecSeqLo : 0 < record.seq := hseqLo
+      have hrecSeqHi : record.seq < maxSeq := hseqHi
+      have hrecSeqU64 : record.seq < maxCnsa2Seq := hseqU64
+      simp only [beq_self_eq_true, Bool.true_and, decide_eq_true hrecSeqLo,
+                 decide_eq_true hrecSeqHi, decide_eq_true hrecSeqU64,
+                 decide_eq_true hrecLen, ↓reduceIte, record]
       rw [← hKeq.1, ← hKeq.2.1]
       rw [NobleChaCha20Poly1305E2E.aead_open_with_wipe_roundtrip]
       rfl
@@ -685,18 +754,22 @@ theorem cnsa2_channel_handshake_and_record_roundtrip
     let nonce := deriveRecordNonce sSt.keys.ivTx seq
     let sealed := NobleChaCha20Poly1305E2E.aeadSeal sSt.keys.kTx nonce aad pt
     let record : ChannelRecord := { seq := seq, ct := sealed.1, tag := sealed.2 }
+    have hrecLen : record.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen := by
+      simp only [record, sealed, NobleChaCha20Poly1305E2E.aeadSeal_ct_len]; exact hptLen
     refine ⟨record, { sSt with lastSeq := seq }, ?_, rfl, ?_⟩
     · unfold channelSeal
       change (if (runHandshake oracles (mkChannelInit .server maxSeq) bServer).phase == .channelOpen &&
                  decide ((runHandshake oracles (mkChannelInit .server maxSeq) bServer).lastSeq < seq) &&
-                 decide (seq < (runHandshake oracles (mkChannelInit .server maxSeq) bServer).maxSeq)
+                 decide (seq < (runHandshake oracles (mkChannelInit .server maxSeq) bServer).maxSeq) &&
+                 decide (seq < maxCnsa2Seq) && decide (pt.length ≤ NobleRfc8439Sem.maxAeadPtLen)
               then some (record, { sSt with lastSeq := seq }) else none) = some (record, { sSt with lastSeq := seq })
       rw [hSphase, hSlast, hSmax]
-      simp [hseqLo, hseqHi]
+      simp [hseqLo, hseqHi, hseqU64, hptLen]
     · unfold channelOpenRecord
       change (if (runHandshake oracles (mkChannelInit .client maxSeq) bClient).phase == .channelOpen &&
                  decide ((runHandshake oracles (mkChannelInit .client maxSeq) bClient).lastSeq < record.seq) &&
-                 decide (record.seq < (runHandshake oracles (mkChannelInit .client maxSeq) bClient).maxSeq)
+                 decide (record.seq < (runHandshake oracles (mkChannelInit .client maxSeq) bClient).maxSeq) &&
+                 decide (record.seq < maxCnsa2Seq) && decide (record.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen)
               then
                 let n := deriveRecordNonce cSt.keys.ivRx record.seq
                 let r := NobleChaCha20Poly1305E2E.aeadOpenWithWipe cSt.keys.kRx n aad (record.ct, record.tag)
@@ -704,8 +777,12 @@ theorem cnsa2_channel_handshake_and_record_roundtrip
               else (false, List.replicate record.ct.length 0, cSt)) =
              (true, pt, { cSt with lastSeq := seq })
       rw [hCphase, hClast, hCmax]
-      simp only [beq_self_eq_true, Bool.true_and, decide_eq_true hseqLo, decide_eq_true hseqHi,
-                 ↓reduceIte, record]
+      have hrecSeqLo : 0 < record.seq := hseqLo
+      have hrecSeqHi : record.seq < maxSeq := hseqHi
+      have hrecSeqU64 : record.seq < maxCnsa2Seq := hseqU64
+      simp only [beq_self_eq_true, Bool.true_and, decide_eq_true hrecSeqLo,
+                 decide_eq_true hrecSeqHi, decide_eq_true hrecSeqU64,
+                 decide_eq_true hrecLen, ↓reduceIte, record]
       rw [hKeq.2.2.1, hKeq.2.2.2]
       rw [NobleChaCha20Poly1305E2E.aead_open_with_wipe_roundtrip]
       rfl
@@ -898,15 +975,24 @@ theorem cnsa2_channel_fail_closed_aead_tag_1bit_tamper
     st.keys.kRx (deriveRecordNonce st.keys.ivRx seq) aad pt idx bit hidx hbit
   dsimp only at htamper
   unfold channelOpenRecord
-  by_cases hcond : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq)) = true
+  by_cases hcond : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq) &&
+      decide (seq < maxCnsa2Seq) &&
+      decide ((NobleChaCha20Poly1305E2E.aeadSeal st.keys.kRx (deriveRecordNonce st.keys.ivRx seq) aad pt).1.length ≤
+        NobleRfc8439Sem.maxAeadPtLen)) = true
   · rw [hcond]
     simp only [↓reduceIte]
     rw [htamper.2.1]
     simp only [Bool.false_eq_true, ↓reduceIte, true_and]
     intro b hb
     exact List.eq_of_mem_replicate hb
-  · have hf : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq)) = false := by
-      cases h : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq))
+  · have hf : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq) &&
+        decide (seq < maxCnsa2Seq) &&
+        decide ((NobleChaCha20Poly1305E2E.aeadSeal st.keys.kRx (deriveRecordNonce st.keys.ivRx seq) aad pt).1.length ≤
+          NobleRfc8439Sem.maxAeadPtLen)) = false := by
+      cases h : (st.phase == .channelOpen && decide (st.lastSeq < seq) && decide (seq < st.maxSeq) &&
+          decide (seq < maxCnsa2Seq) &&
+          decide ((NobleChaCha20Poly1305E2E.aeadSeal st.keys.kRx (deriveRecordNonce st.keys.ivRx seq) aad pt).1.length ≤
+            NobleRfc8439Sem.maxAeadPtLen))
       · rfl
       · exact absurd h hcond
     rw [hf]
@@ -947,7 +1033,7 @@ theorem cnsa2_channel_anti_replay_and_anti_exhaustion
     have hf : decide (rec.seq < st.maxSeq) = false := decide_eq_false (by omega)
     unfold channelOpenRecord
     rw [hf]
-    simp only [Bool.and_false, Bool.false_eq_true, ↓reduceIte, true_and]
+    simp only [Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, true_and]
     intro b hb; exact List.eq_of_mem_replicate hb
   · intro hph
     have hf : (st.phase == .channelOpen) = false := beq_false_of_ne hph
@@ -1095,12 +1181,12 @@ theorem cnsa2_channel_e2e_nonvacuous :
       (nonvacOracles.transcriptChall (transcriptDigest nonvacClientBundle.transcript)) = true :=
     (NobleMlDsa87E2E.mldsa87_verify_accept_iff _ _ _ _ _).mpr ⟨hzC, hhwC, hhvC, hhmC, rfl⟩
   have hOpenC := (cnsa2_channel_handshake_succeeds_exact nonvacOracles .client 1024 nonvacClientBundle
-    (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
+    (by decide) (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
   have hOpenS := (cnsa2_channel_handshake_succeeds_exact nonvacOracles .server 1024 nonvacServerBundle
-    (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
+    (by decide) (by decide) nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl).2.2.1
   have hRt := cnsa2_channel_handshake_and_record_roundtrip nonvacOracles 1024 1
     nonvacClientBundle nonvacServerBundle [0x0a, 0x0b] [0xde, 0xad, 0xbe, 0xef]
-    (by decide) (by decide) rfl rfl
+    (by decide) (by decide) (by decide) (by decide) rfl rfl
     nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl
     nonvac_ek_valid rfl hzC hhwC hhvC hhmC rfl
   exact noble_nonvacuous_of_witness
@@ -1803,12 +1889,15 @@ theorem cnsa2_channel_gate_x86_bridges_channelOpenRecord
     rw [hLastNat, hSeqNat, hMaxNat]
     exact ⟨fun ⟨h1, h2, h3, h4⟩ => ⟨h1, h2, hTagIff.mp ⟨h3, h4⟩⟩,
            fun ⟨h1, h2, h3⟩ => let ⟨ha, hb⟩ := hTagIff.mpr h3; ⟨h1, h2, ha, hb⟩⟩
+  have hSeqCap : rec.seq < maxCnsa2Seq := hSeqU64
+  have hCtCap : rec.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen := by rw [hCtLen]; decide
   by_cases hOk : st.lastSeq < rec.seq ∧ rec.seq < st.maxSeq ∧ ctEqBytes compTag rec.tag = true
   · rcases hOk with ⟨hLo, hHi, hTagOk⟩
     have hOpenEq : channelOpenRecord st aad rec = (true, rawPt, { st with lastSeq := rec.seq }) := by
       unfold channelOpenRecord NobleChaCha20Poly1305E2E.aeadOpenWithWipe
-      have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq)) = true := by
-        simp [hOpen, hLo, hHi]
+      have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq) &&
+          decide (rec.seq < maxCnsa2Seq) && decide (rec.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen)) = true := by
+        simp [hOpen, hLo, hHi, hSeqCap, hCtCap]
       rw [hCond]
       simp only [↓reduceIte]
       have hTagT : ctEqBytes (NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx (deriveRecordNonce st.keys.ivRx rec.seq) aad rec.ct) rec.tag = true :=
@@ -1841,8 +1930,9 @@ theorem cnsa2_channel_gate_x86_bridges_channelOpenRecord
           · exact absurd ⟨hSeq.1, hSeq.2, hc⟩ hOk
         have hOpenEq : channelOpenRecord st aad rec = (false, List.replicate rawPt.length 0, st) := by
           unfold channelOpenRecord NobleChaCha20Poly1305E2E.aeadOpenWithWipe
-          have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq)) = true := by
-            simp [hOpen, hSeq.1, hSeq.2]
+          have hCond : (st.phase == .channelOpen && decide (st.lastSeq < rec.seq) && decide (rec.seq < st.maxSeq) &&
+              decide (rec.seq < maxCnsa2Seq) && decide (rec.ct.length ≤ NobleRfc8439Sem.maxAeadPtLen)) = true := by
+            simp [hOpen, hSeq.1, hSeq.2, hSeqCap, hCtCap]
           rw [hCond]
           simp only [↓reduceIte]
           have hTagF : ctEqBytes (NobleChaCha20Poly1305E2E.aeadTag st.keys.kRx (deriveRecordNonce st.keys.ivRx rec.seq) aad rec.ct) rec.tag = false :=
@@ -1858,7 +1948,8 @@ theorem cnsa2_channel_gate_x86_bridges_channelOpenRecord
         have hOpenEq : channelOpenRecord st aad rec = (false, List.replicate rec.ct.length 0, st) := by
           unfold channelOpenRecord
           simp only [hOpen, beq_self_eq_true, Bool.true_and]
-          rw [hCondF]; rfl
+          rw [hCondF]
+          simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
         rw [hOpenEq]
         exact ⟨rfl, by rw [List.length_replicate, hCtLen], rfl, fun k _ => getD_replicate_zero_chan rec.ct.length k⟩
     have ⟨hRax, hWipe, hPres⟩ := hRej (fun hv => hOk (hValidIff.mp hv))

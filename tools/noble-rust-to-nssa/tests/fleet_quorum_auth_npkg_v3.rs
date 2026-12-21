@@ -52,8 +52,8 @@ use noble_verify_core::{
     KernelCheckLimits, NpkgCoreIsaProfile, OptionBNoStdExprAst,
 };
 use noble_witness_check::npkg_v3::{
-    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_REPLAYED_UNBOUND_STATUS,
 };
 use serde_json::json;
 
@@ -739,8 +739,10 @@ fn oracle_aspen_quorum_auth(req: &[u8; REQ_LEN_BYTES], req_len: i64, _flags: i64
     if expires_at <= now_epoch || (expires_at - now_epoch) > max_ttl {
         return deny(E_EXPIRED_OR_TTL_OVERFLOW, 0, 0);
     }
+    let rem_ttl = expires_at - now_epoch;
     if approved_ttl < 1
         || approved_ttl > requested_ttl
+        || approved_ttl > rem_ttl
         || requested_ttl > max_ttl
         || max_ttl > MAX_TTL_DAY_SECS
     {
@@ -802,7 +804,11 @@ fn oracle_aspen_quorum_auth(req: &[u8; REQ_LEN_BYTES], req_len: i64, _flags: i64
         _ => unreachable!(),
     }
 
-    if reserved_zero != 0 {
+    let mut trailing_or = 0u64;
+    for i in (sig_count as usize)..4 {
+        trailing_or |= read_u64_le(req, 88 + i * 8);
+    }
+    if (reserved_zero | trailing_or) != 0 {
         return deny(E_NONZERO_RESERVED, mask, distinct_count);
     }
 
@@ -1390,6 +1396,43 @@ fn build_exhaustive_policy_vectors() -> Vec<TestVector> {
         b.max_ttl_secs = MAX_TTL_DAY_SECS + 1;
         push("tier1_ttl_max_gt_86400_denied", b, 128, E_TTL_ESCALATION);
     }
+    // S3 hardening: approved_ttl > expires_at - now_epoch MUST fail closed (-4 = E_TTL_ESCALATION)
+    {
+        let mut b = QuorumBundle::valid_base(TIER_LEASE_APPROVAL, &[sig(SHARD_IPHONE_SE)]);
+        b.expires_at_secs = b.now_epoch_secs + 1;
+        b.requested_ttl_secs = 3600;
+        b.approved_ttl_secs = 3600;
+        push(
+            "tier1_ttl_approved_gt_remaining_window_denied",
+            b,
+            128,
+            E_TTL_ESCALATION,
+        );
+    }
+    {
+        let mut b = QuorumBundle::valid_base(TIER_LEASE_APPROVAL, &[sig(SHARD_IPHONE_SE)]);
+        b.expires_at_secs = b.now_epoch_secs + 600;
+        b.requested_ttl_secs = 900;
+        b.approved_ttl_secs = 601;
+        push(
+            "tier1_ttl_approved_exceeds_rem_by_1s_denied",
+            b,
+            128,
+            E_TTL_ESCALATION,
+        );
+    }
+    {
+        let mut b = QuorumBundle::valid_base(TIER_LEASE_APPROVAL, &[sig(SHARD_IPHONE_SE)]);
+        b.expires_at_secs = b.now_epoch_secs + 600;
+        b.requested_ttl_secs = 900;
+        b.approved_ttl_secs = 600;
+        push(
+            "tier1_ttl_approved_exact_rem_window_allow",
+            b,
+            128,
+            DECISION_ALLOW,
+        );
+    }
     // Expiry & TTL window overflow negative controls (-3 = E_EXPIRED_OR_TTL_OVERFLOW)
     {
         let mut b = QuorumBundle::valid_base(TIER_LEASE_APPROVAL, &[sig(SHARD_IPHONE_SE)]);
@@ -1608,6 +1651,36 @@ fn build_exhaustive_policy_vectors() -> Vec<TestVector> {
         b.reserved_zero = bad_res;
         push(
             &format!("nonzero_reserved_{bad_res}_denied"),
+            b,
+            128,
+            E_NONZERO_RESERVED,
+        );
+    }
+    // S3 hardening: trailing unused signature slots [sig_count..4) MUST be zeroed (-14)
+    {
+        let mut b = QuorumBundle::valid_base(
+            TIER_ROOT_CRITICAL,
+            &[sig(SHARD_IPHONE_SE), sig(SHARD_YUBIKEY_FIDO2)],
+        );
+        b.slots[2] = SigSlot {
+            shard_id: 1,
+            verified_flag: 0,
+        };
+        push(
+            "nonzero_unused_sig_slot_2_denied",
+            b,
+            128,
+            E_NONZERO_RESERVED,
+        );
+    }
+    {
+        let mut b = QuorumBundle::valid_base(TIER_CONTINUITY, &[sig(SHARD_IPHONE_SE)]);
+        b.slots[3] = SigSlot {
+            shard_id: 0,
+            verified_flag: 1,
+        };
+        push(
+            "nonzero_unused_sig_slot_3_denied",
             b,
             128,
             E_NONZERO_RESERVED,
@@ -2010,19 +2083,23 @@ fn aspen_quorum_auth_deterministic_randomized_4way_differential_fuzz() {
         } else {
             1 + (next_u64() % max_ttl.min(MAX_TTL_DAY_SECS))
         };
-        let approved_ttl = if idx % 13 == 0 {
-            requested_ttl + 1
-        } else if idx % 29 == 0 {
-            0
-        } else {
-            1 + (next_u64() % requested_ttl.max(1))
-        };
         let expires_at = if idx % 11 == 0 {
             now.saturating_sub(next_u64() % 5)
         } else if idx % 31 == 0 {
             now + max_ttl + 1
         } else {
             now + 1 + (next_u64() % max_ttl.max(1))
+        };
+        let rem_ttl = expires_at.saturating_sub(now);
+        let approved_ttl = if idx % 13 == 0 {
+            requested_ttl + 1
+        } else if idx % 29 == 0 {
+            0
+        } else if idx % 35 == 0 {
+            rem_ttl + 1
+        } else {
+            let cap = requested_ttl.min(rem_ttl).max(1);
+            1 + (next_u64() % cap)
         };
         let last_seen = next_u64() % 10_000;
         let nonce_seq = if idx % 15 == 0 {
@@ -2049,7 +2126,8 @@ fn aspen_quorum_auth_deterministic_randomized_4way_differential_fuzz() {
             shard_id: 0,
             verified_flag: 0,
         }; 4];
-        for s in 0..4 {
+        let active_slots = (sig_count as usize).min(4);
+        for s in 0..active_slots {
             let shard_id = if idx % 25 == 0 && s == 0 {
                 4 + (next_u64() % 3) as u32
             } else {
@@ -2059,6 +2137,13 @@ fn aspen_quorum_auth_deterministic_randomized_4way_differential_fuzz() {
             slots[s] = SigSlot {
                 shard_id,
                 verified_flag,
+            };
+        }
+        // Occasionally dirty a trailing unused signature slot to exercise S3 trailing-zero check
+        if idx % 39 == 0 && active_slots < 4 {
+            slots[active_slots] = SigSlot {
+                shard_id: 1,
+                verified_flag: 0,
             };
         }
         let reserved_zero = if idx % 33 == 0 { 1 } else { 0 };

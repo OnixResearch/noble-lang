@@ -573,6 +573,61 @@ impl ClosureHasher<'_> {
     }
 }
 
+/// Push all declaration-detail dependency edges (`Ind.{all,ctors}`, `Ctor.induct`,
+/// `Rec.{all,rules}`) onto the caller's work stacks. Shared by both `compute_meaning_closure`
+/// and `target_axiom_closure` so the two walkers can never diverge.
+fn push_decl_detail_edges(
+    detail: &ExportDeclDetail,
+    pending_decls: &mut Vec<u32>,
+    pending_exprs: &mut Vec<u64>,
+) {
+    match detail {
+        ExportDeclDetail::Ind {
+            num_params: _,
+            num_indices: _,
+            all,
+            ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested: _,
+        } => {
+            pending_decls.extend(all.iter().copied());
+            pending_decls.extend(ctors.iter().copied());
+        }
+        ExportDeclDetail::Ctor {
+            induct,
+            cidx: _,
+            num_params: _,
+            num_fields: _,
+        } => pending_decls.push(*induct),
+        ExportDeclDetail::Rec {
+            all,
+            num_params: _,
+            num_indices: _,
+            num_motives: _,
+            num_minors: _,
+            rules,
+            k: _,
+        } => {
+            pending_decls.extend(all.iter().copied());
+            for rule in rules {
+                let ExportRecRule {
+                    ctor,
+                    nfields: _,
+                    rhs,
+                } = *rule;
+                pending_decls.push(ctor);
+                pending_exprs.push(rhs);
+            }
+        }
+        ExportDeclDetail::Axiom
+        | ExportDeclDetail::Def { hints: _ }
+        | ExportDeclDetail::Thm
+        | ExportDeclDetail::Opaque
+        | ExportDeclDetail::Quot { quot_kind: _ } => {}
+    }
+}
+
 /// Walk every delta declaration reachable from the statement's constants `roots` and hash the
 /// closure. Returns the digest and whether the statement reaches the code def.
 fn compute_meaning_closure(
@@ -631,51 +686,7 @@ fn compute_meaning_closure(
             | ExportDeclKind::Ctor
             | ExportDeclKind::Rec => {}
         }
-        match detail {
-            ExportDeclDetail::Ind {
-                num_params: _,
-                num_indices: _,
-                all,
-                ctors,
-                is_rec: _,
-                is_reflexive: _,
-                num_nested: _,
-            } => {
-                pending_decls.extend(all.iter().copied());
-                pending_decls.extend(ctors.iter().copied());
-            }
-            ExportDeclDetail::Ctor {
-                induct,
-                cidx: _,
-                num_params: _,
-                num_fields: _,
-            } => pending_decls.push(*induct),
-            ExportDeclDetail::Rec {
-                all,
-                num_params: _,
-                num_indices: _,
-                num_motives: _,
-                num_minors: _,
-                rules,
-                k: _,
-            } => {
-                pending_decls.extend(all.iter().copied());
-                for rule in rules {
-                    let ExportRecRule {
-                        ctor,
-                        nfields: _,
-                        rhs,
-                    } = *rule;
-                    pending_decls.push(ctor);
-                    pending_exprs.push(rhs);
-                }
-            }
-            ExportDeclDetail::Axiom
-            | ExportDeclDetail::Def { hints: _ }
-            | ExportDeclDetail::Thm
-            | ExportDeclDetail::Opaque
-            | ExportDeclDetail::Quot { quot_kind: _ } => {}
-        }
+        push_decl_detail_edges(detail, &mut pending_decls, &mut pending_exprs);
     }
 
     let mut hasher = ClosureHasher {
@@ -754,7 +765,7 @@ pub(super) fn verify_code_binding(
 const MAX_STATEMENT_AST_NODES: usize = 1 << 20;
 
 /// Constant names of a consumer statement AST, resolved in `env`.
-fn statement_ast_roots(
+pub(super) fn statement_ast_roots(
     env: KernelEnvSource<'_>,
     statement: &OptionBNoStdExprAst,
 ) -> Result<Vec<u32>, NoStdKernelError> {
@@ -770,7 +781,7 @@ fn statement_ast_roots(
             ));
         }
         match node {
-            OptionBNoStdExprAst::Const(name) => {
+            OptionBNoStdExprAst::Const(name) | OptionBNoStdExprAst::ConstLevels(name, _) => {
                 let id = env.names().lookup_dotted(name).ok_or_else(|| {
                     NoStdKernelError::new(
                         E_KERNEL_UNKNOWN_CONST,
@@ -793,10 +804,21 @@ fn statement_ast_roots(
                 stack.push(body);
             }
             OptionBNoStdExprAst::Proj {
-                type_name: _,
+                type_name,
                 idx: _,
                 struct_expr,
-            } => stack.push(struct_expr),
+            } => {
+                let id = env.names().lookup_dotted(type_name).ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_UNKNOWN_CONST,
+                        format!(
+                            "statement projection type `{type_name}` absent from the specification build"
+                        ),
+                    )
+                })?;
+                roots.insert(id);
+                stack.push(struct_expr);
+            }
             OptionBNoStdExprAst::BVar(_)
             | OptionBNoStdExprAst::Sort(_)
             | OptionBNoStdExprAst::NatVal(_)
@@ -873,57 +895,15 @@ pub(super) fn target_axiom_closure(
         if let Some(v) = decl.value_expr {
             expr_stack.push(v);
         }
+        push_decl_detail_edges(&decl.detail, &mut decl_stack, &mut expr_stack);
         while let Some(e) = expr_stack.pop() {
             let e = strip_mdata(env, e);
             if !seen_exprs.insert(e) {
                 continue;
             }
-            match env.get_expr(e) {
-                Some(ExportExpr::Const { name, us: _ }) => decl_stack.push(*name),
-                Some(ExportExpr::App { fn_expr, arg_expr }) => {
-                    expr_stack.push(*fn_expr);
-                    expr_stack.push(*arg_expr);
-                }
-                Some(ExportExpr::Lam {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                })
-                | Some(ExportExpr::ForallE {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                }) => {
-                    expr_stack.push(*ty);
-                    expr_stack.push(*body);
-                }
-                Some(ExportExpr::LetE {
-                    decl_name: _,
-                    ty,
-                    val,
-                    body,
-                    nondep: _,
-                }) => {
-                    expr_stack.push(*ty);
-                    expr_stack.push(*val);
-                    expr_stack.push(*body);
-                }
-                Some(ExportExpr::Proj {
-                    type_name: _,
-                    idx: _,
-                    struct_expr,
-                }) => expr_stack.push(*struct_expr),
-                Some(ExportExpr::MData { inner }) => expr_stack.push(*inner),
-                Some(ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_)) => {}
-                None => {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_UNKNOWN_CONST,
-                        format!("dangling expression id 0x{e:x} in target axiom closure"),
-                    ))
-                }
-            }
+            let mut deps = BTreeSet::new();
+            env.collect_expr_const_deps(e, &mut deps)?;
+            decl_stack.extend(deps);
         }
     }
     Ok(NOSTD_PERMITTED_AXIOMS

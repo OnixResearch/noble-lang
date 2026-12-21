@@ -612,18 +612,17 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
           %_t1 = i64.eq %err, %c0
           %_t2 = i64.and %_t0, %_t1
           if %_t2 {
+            // Reject control bytes < 0x20 outside \t (9) and \r (13) — rejects NUL (0x00) AND \n (0x0A)!
             %_t0 = i64.ult %cp, %c32
             %_k0 = const 9
             %_t1 = i64.eq %cp, %_k0
-            %_k0 = const 10
-            %_t2 = i64.eq %cp, %_k0
             %_k0 = const 13
             %_t3 = i64.eq %cp, %_k0
-            %_t4 = i64.or %_t1, %_t2
-            %_t1 = i64.or %_t4, %_t3
+            %_t1 = i64.or %_t1, %_t3
             %_t2 = i64.eq %_t1, %c0
             %_t1 = i64.and %_t0, %_t2
 
+            // Reject DEL (0x7F) and shell metacharacters: `;`, `|`, `` ` ``, `$`, `&`, `'`, `(`, `)`, `<`, `>`
             %_k0 = const 127
             %_t0 = i64.eq %cp, %_k0
             %_k0 = const 59
@@ -643,6 +642,20 @@ fn mcp_json_egress_gatekeeper(buf.u8 %req, buf.u8 %policy, %req_len: i64, %flags
             %_t0 = i64.or %_t1, %_t4
             %_t1 = i64.or %_t0, %_t5
             %_t0 = i64.or %_t1, %_t7
+
+            // Reject `&` (38), `'` (39), `(` (40), `)` (41), `<` (60), `>` (62)
+            %_k0 = const 38
+            %_t1 = i64.ule %_k0, %cp
+            %_k0 = const 41
+            %_t2 = i64.ule %cp, %_k0
+            %_t3 = i64.and %_t1, %_t2
+            %_k0 = const 60
+            %_t4 = i64.eq %cp, %_k0
+            %_k0 = const 62
+            %_t5 = i64.eq %cp, %_k0
+            %_t1 = i64.or %_t3, %_t4
+            %_t2 = i64.or %_t1, %_t5
+            %_t0 = i64.or %_t0, %_t2
 
             if %_t0 {
               %_k0 = const -3

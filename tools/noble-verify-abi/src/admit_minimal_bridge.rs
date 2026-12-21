@@ -405,6 +405,7 @@ pub fn encode_minimal_base_checkpoint_wire(cp: &MinimalBaseCheckpoint) -> Result
             ind_ctors_strictly_positive,
             ctor_parent_ind,
             is_struct_proj_target,
+            rec_rules_valid,
         } = *entry;
         let kbyte = match kind {
             DriverDeclKind::Axiom => 0u8,
@@ -431,6 +432,9 @@ pub fn encode_minimal_base_checkpoint_wire(cp: &MinimalBaseCheckpoint) -> Result
         }
         if is_struct_proj_target {
             flags |= 1 << 4;
+        }
+        if rec_rules_valid {
+            flags |= 1 << 5;
         }
         let (has_val, val_expr) = match value_expr {
             Some(v) => (1u8, v),
@@ -608,7 +612,7 @@ pub fn decode_minimal_base_checkpoint_wire(wire: &[u8]) -> Result<MinimalBaseChe
         let name = r.u32_le()?;
         let kbyte = r.u8()?;
         let flags = r.u8()?;
-        if (flags & !0x1f) != 0 {
+        if (flags & !0x3f) != 0 {
             return Err(AbiStatus::Nld1BaseInvalid);
         }
         r.zero_bytes(2)?;
@@ -644,6 +648,7 @@ pub fn decode_minimal_base_checkpoint_wire(wire: &[u8]) -> Result<MinimalBaseChe
             ind_ctors_strictly_positive: (flags & (1 << 3)) != 0,
             ctor_parent_ind,
             is_struct_proj_target: (flags & (1 << 4)) != 0,
+            rec_rules_valid: (flags & (1 << 5)) != 0,
         });
     }
 
@@ -922,6 +927,7 @@ mod tests {
             ind_ctors_strictly_positive: true,
             ctor_parent_ind: 0,
             is_struct_proj_target: false,
+            rec_rules_valid: false,
         };
         let base_env = alloc::vec![mk_ax(4, 3), mk_ax(3, 5), mk_ax(2, 0), mk_ax(1, 0)];
         let mut base_decl_names = BTreeMap::new();

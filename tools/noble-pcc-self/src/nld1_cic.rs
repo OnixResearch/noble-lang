@@ -611,7 +611,7 @@ impl<'a> LowerCtx<'a> {
 pub fn replay_nld1_with_driver(
     base: &MinimalBaseCheckpoint, nld1_wire: &[u8], target_root: &str,
     expected_stmt: &ExpectedStatement, limits: DriverLimits, fuel: u32,
-) -> Result<(VerifiedDeltaReceipt, [u8; 32]), AdmitError> {
+) -> Result<(VerifiedDeltaReceipt, [u8; 32]), AdmitError>{
     if base.base_decl_names.contains_key(target_root) {
         return deny(AdmitErrorKind::MissingEmbeddedNld1, "target_root already in base checkpoint");
     }
@@ -661,6 +661,7 @@ pub fn replay_nld1_with_driver(
         name: 0, kind: DriverDeclKind::Axiom, level_params_len: 0, type_expr: 0, value_expr: None,
         axiom_permitted: false, quot_eq_single_ctor: false, ind_mutual_scc_valid: false,
         ind_ctors_strictly_positive: false, ctor_parent_ind: 0, is_struct_proj_target: false,
+        rec_rules_valid: false,
     });
     env.extend_from_slice(&base.base_env);
 
@@ -678,7 +679,7 @@ pub fn replay_nld1_with_driver(
             name: did, kind: d.kind, level_params_len: d.level_params.len() as u32,
             type_expr: type_id, value_expr: val_id, axiom_permitted: axiom_bit != 0,
             quot_eq_single_ctor: false, ind_mutual_scc_valid: false, ind_ctors_strictly_positive: false,
-            ctor_parent_ind: 0, is_struct_proj_target: false,
+            ctor_parent_ind: 0, is_struct_proj_target: false, rec_rules_valid: false,
         };
         check_decl_fuel_driver(&base.base_levels, &ctx.delta_levels, &ctx.exprs, &env[n - idx..], base.env_cfg, entry, fuel)
             .map_err(|e| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("check_decl_fuel_driver `{}`: {e:?}", d.name_str)))?;

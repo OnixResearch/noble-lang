@@ -33,9 +33,9 @@ use crate::binary_delta_export::{
     E_DELTA_UNPINNED_NESTED_INDUCTIVE,
 };
 use crate::option_b_dag::{
-    BinderInfo, ByteListLayout, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
-    ExportRecRule, OptionBNoStdExprAst, E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH,
-    NOSTD_PERMITTED_AXIOMS,
+    BinderInfo, ByteListLayout, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr,
+    ExportLevel, ExportLit, ExportRecRule, OptionBNoStdExprAst, OptionBNoStdLevelAst,
+    E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS,
 };
 
 use super::code_binding::{
@@ -1037,6 +1037,32 @@ fn env_level_matches_nat(env: KernelEnvSource<'_>, mut id: u64, expected: u64) -
     false
 }
 
+fn env_level_matches_ast(
+    env: KernelEnvSource<'_>,
+    id: u64,
+    expected: &OptionBNoStdLevelAst,
+    depth: usize,
+) -> bool {
+    if depth > MAX_NOSTD_EXPR_DEPTH {
+        return false;
+    }
+    match (env.get_level(id), expected) {
+        (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true,
+        (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => {
+            env_level_matches_ast(env, a, e, depth.saturating_add(1))
+        }
+        (Some(ExportLevel::Max(a1, a2)), OptionBNoStdLevelAst::Max(e1, e2))
+        | (Some(ExportLevel::IMax(a1, a2)), OptionBNoStdLevelAst::IMax(e1, e2)) => {
+            env_level_matches_ast(env, a1, e1, depth.saturating_add(1))
+                && env_level_matches_ast(env, a2, e2, depth.saturating_add(1))
+        }
+        (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp_nm)) => {
+            env.names().matches_dotted_str(nm, exp_nm)
+        }
+        _ => false,
+    }
+}
+
 fn verify_env_exact_ast(
     env: KernelEnvSource<'_>,
     mut expr_id: u64,
@@ -1075,6 +1101,32 @@ fn verify_env_exact_ast(
                     env.names().display(*name)
                 )))
             }
+        }
+        (
+            ExportExpr::Const { name, us },
+            OptionBNoStdExprAst::ConstLevels(exp_name, exp_us),
+        ) => {
+            if !env.names().matches_dotted_str(*name, exp_name) {
+                return Err(mis(format!(
+                    "constant mismatch: expected `{exp_name}`, found `{}`",
+                    env.names().display(*name)
+                )));
+            }
+            if us.len() != exp_us.len() {
+                return Err(mis(format!(
+                    "constant `{exp_name}` universe arity mismatch: expected {}, found {}",
+                    exp_us.len(),
+                    us.len()
+                )));
+            }
+            for (&actual_lvl, exp_lvl) in us.iter().zip(exp_us.iter()) {
+                if !env_level_matches_ast(env, actual_lvl, exp_lvl, 0) {
+                    return Err(mis(format!(
+                        "constant `{exp_name}` universe level mismatch: expected `{exp_lvl:?}`"
+                    )));
+                }
+            }
+            Ok(())
         }
         (ExportExpr::App { fn_expr, arg_expr }, OptionBNoStdExprAst::App(exp_fn, exp_arg)) => {
             verify_env_exact_ast(env, *fn_expr, exp_fn, depth.saturating_add(1))?;
@@ -1681,5 +1733,194 @@ mod target_root_monomorphic_thm_tests {
         )
         .expect_err("base Def target root must fail closed");
         assert_eq!(base_def_err.code, E_NOSTD_OPTB_STMT_MISMATCH);
+    }
+
+    #[test]
+    fn medium2_const_levels_pins_universes_and_rejects_substitution() {
+        // Base defines universe-polymorphic `PolyProp.{u} : Prop := ∀ (P : Prop), P → P`.
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"PolyProp\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"il\":1,\"param\":2}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":4,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":3,\"type\":0}}\n",
+            "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[2],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n"
+        );
+        let ckpt = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint base");
+        let base_names: BTreeSet<String> = ["PolyProp".to_string()].into_iter().collect();
+
+        // Delta proves `ThmU0 : PolyProp.{0}` and `ThmU1 : PolyProp.{1}`.
+        let full_ndjson = alloc::format!(
+            "{base_ndjson}\
+             {{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"ThmU0\"}}}}\n\
+             {{\"in\":11,\"str\":{{\"pre\":0,\"str\":\"ThmU1\"}}}}\n\
+             {{\"il\":2,\"succ\":0}}\n\
+             {{\"ie\":5,\"const\":{{\"name\":1,\"us\":[0]}}}}\n\
+             {{\"ie\":6,\"const\":{{\"name\":1,\"us\":[2]}}}}\n\
+             {{\"ie\":7,\"lam\":{{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1}}}}\n\
+             {{\"ie\":8,\"lam\":{{\"binderInfo\":\"default\",\"body\":7,\"name\":3,\"type\":0}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":5,\"value\":8}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":11,\"type\":6,\"value\":8}}}}\n"
+        );
+        let nld1 = encode_delta_from_text_export(&full_ndjson, &base_names, ckpt.closure_blake3())
+            .expect("encode delta");
+
+        // Pinned `PolyProp.{0}` accepts `ThmU0` and REJECTS `ThmU1` (universe substitution)!
+        let mut pol_u0 = DeltaVerifyPolicy::for_target_root("ThmU0");
+        pol_u0.expected_statement = Some(OptionBNoStdExprAst::const_levels(
+            "PolyProp",
+            alloc::vec![OptionBNoStdLevelAst::from_nat(0)],
+        ));
+        verify_binary_delta_export(&ckpt, &nld1, &pol_u0)
+            .expect("pinned PolyProp.{0} matches ThmU0");
+
+        let mut pol_u1_expect_u0 = DeltaVerifyPolicy::for_target_root("ThmU1");
+        pol_u1_expect_u0.expected_statement = Some(OptionBNoStdExprAst::const_levels(
+            "PolyProp",
+            alloc::vec![OptionBNoStdLevelAst::from_nat(0)],
+        ));
+        let err = verify_binary_delta_export(&ckpt, &nld1, &pol_u1_expect_u0)
+            .expect_err("pinned PolyProp.{0} MUST reject ThmU1 (universe substitution)");
+        assert_eq!(err.code, E_NOSTD_OPTB_STMT_MISMATCH);
+
+        // Wrong arity (`PolyProp.{}`) also rejected!
+        let mut pol_wrong_arity = DeltaVerifyPolicy::for_target_root("ThmU0");
+        pol_wrong_arity.expected_statement =
+            Some(OptionBNoStdExprAst::const_levels("PolyProp", alloc::vec![]));
+        let err_arity = verify_binary_delta_export(&ckpt, &nld1, &pol_wrong_arity)
+            .expect_err("wrong universe arity MUST be rejected");
+        assert_eq!(err_arity.code, E_NOSTD_OPTB_STMT_MISMATCH);
+
+        // Pinned `PolyProp.{1}` accepts `ThmU1`!
+        let mut pol_u1 = DeltaVerifyPolicy::for_target_root("ThmU1");
+        pol_u1.expected_statement = Some(OptionBNoStdExprAst::const_levels(
+            "PolyProp",
+            alloc::vec![OptionBNoStdLevelAst::from_nat(1)],
+        ));
+        verify_binary_delta_export(&ckpt, &nld1, &pol_u1)
+            .expect("pinned PolyProp.{1} matches ThmU1");
+    }
+
+    #[test]
+    fn medium1_proj_type_name_and_decl_detail_edges_covered_in_closure_and_axioms() {
+        // Build a minimal base checkpoint containing `AxAnchor : Prop` (a valid theorem), then
+        // simulate `AxAnchor` having `AXIOM_BIT_PROPEXT` in `base_axiom_masks` so we can test
+        // `target_axiom_closure` reaching it strictly via (a) `Proj.type_name` and (b)
+        // `ExportDeclDetail::Ind.ctors -> Ctor.type_expr`, PLUS verify exact root parity between
+        // `statement_ast_roots` and `env.collect_expr_const_deps` on `Proj`!
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"AxAnchor\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+        );
+        let mut ckpt = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint base");
+        let base_names: BTreeSet<String> = ["AxAnchor".to_string()].into_iter().collect();
+
+        // Mark `AxAnchor` in `ckpt.base_axiom_masks` as carrying `propext` (for axiom-walker unit test).
+        let ax_anchor_id = ckpt
+            .base_dag
+            .names()
+            .lookup_dotted("AxAnchor")
+            .expect("AxAnchor id");
+        ckpt.base_axiom_masks
+            .insert(ax_anchor_id, AXIOM_BIT_PROPEXT);
+
+        // Delta defines:
+        // - `inductive PBox : Type | mk : Prop → PBox`
+        // - `inductive AxWrap : Prop | mk : ((∀ P : Prop, P → P) → AxWrap)` — wait: reference `AxAnchor`
+        //   inside `AxWrap.mk`'s type via `let _ := AxAnchor; ...` or a `PBox` whose ctor mentions `AxAnchor`!
+        //   Let's make `PBox.mk : (let _ := AxAnchor; Prop) → PBox` so `PBox` reaches `AxAnchor`
+        //   ONLY through `Proj.type_name = PBox` -> `Ind(PBox).ctors = [PBox.mk]` -> `AxAnchor`!
+        let full_ndjson = alloc::format!(
+            "{base_ndjson}\
+             {{\"in\":20,\"str\":{{\"pre\":0,\"str\":\"PBox\"}}}}\n\
+             {{\"in\":21,\"str\":{{\"pre\":20,\"str\":\"mk\"}}}}\n\
+             {{\"in\":22,\"str\":{{\"pre\":0,\"str\":\"pboxVal\"}}}}\n\
+             {{\"in\":23,\"str\":{{\"pre\":0,\"str\":\"projThm\"}}}}\n\
+             {{\"il\":1,\"succ\":0}}\n\
+             {{\"ie\":10,\"sort\":1}}\n\
+             {{\"ie\":11,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"ie\":12,\"letE\":{{\"body\":0,\"name\":3,\"nonDep\":false,\"type\":4,\"value\":11}}}}\n\
+             {{\"ie\":13,\"const\":{{\"name\":20,\"us\":[]}}}}\n\
+             {{\"ie\":14,\"forallE\":{{\"binderInfo\":\"default\",\"body\":13,\"name\":2,\"type\":12}}}}\n\
+             {{\"inductive\":{{\"ctors\":[{{\"cidx\":0,\"induct\":20,\"isUnsafe\":false,\"levelParams\":[],\"name\":21,\"numFields\":1,\"numParams\":0,\"type\":14}}],\"recs\":[],\"types\":[{{\"all\":[20],\"ctors\":[21],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":20,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":10}}]}}}}\n\
+             {{\"ie\":15,\"const\":{{\"name\":21,\"us\":[]}}}}\n\
+             {{\"ie\":16,\"app\":{{\"arg\":4,\"fn\":15}}}}\n\
+             {{\"def\":{{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":22,\"safety\":\"safe\",\"type\":13,\"value\":16}}}}\n\
+             {{\"ie\":17,\"const\":{{\"name\":22,\"us\":[]}}}}\n\
+             {{\"ie\":18,\"proj\":{{\"idx\":0,\"struct\":17,\"typeName\":20}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":23,\"type\":18,\"value\":6}}}}\n"
+        );
+        let nld1 = encode_delta_from_text_export(&full_ndjson, &base_names, ckpt.closure_blake3())
+            .expect("encode proj delta");
+        let expected_stmt = OptionBNoStdExprAst::Proj {
+            type_name: "PBox".to_string(),
+            idx: 0,
+            struct_expr: alloc::boxed::Box::new(OptionBNoStdExprAst::Const("pboxVal".to_string())),
+        };
+        let mut pol = DeltaVerifyPolicy::for_target_root("projThm");
+        pol.expected_statement = Some(expected_stmt.clone());
+        let report = verify_binary_delta_export(&ckpt, &nld1, &pol).expect("projThm must verify");
+        // Axiom closure MUST report `propext` reached via `Proj(PBox, 0, pboxVal)` -> `Ind(PBox).ctors` -> `PBox.mk` -> `AxAnchor`!
+        assert_eq!(
+            report.target_axioms_used(),
+            Some(&["propext".to_string()][..]),
+            "target_axioms_used must follow Proj.type_name and Ind.ctors detail edges"
+        );
+
+        // Also verify `statement_ast_roots` matches `env.collect_expr_const_deps` identically for `Proj`!
+        let delta =
+            crate::binary_delta_export::decode_binary_delta_export(&nld1).expect("decode nld1");
+        let overlay = build_delta_overlay(&ckpt, &delta).expect("overlay");
+        let env = KernelEnvSource::DeltaOverlay {
+            checkpoint: &ckpt,
+            overlay: &overlay,
+        };
+        let thm_id = env.names().lookup_dotted("projThm").expect("projThm");
+        let thm_type = overlay.decls.get(&thm_id).expect("projThm decl").type_expr;
+        let mut expr_roots = BTreeSet::new();
+        env.collect_expr_const_deps(thm_type, &mut expr_roots)
+            .expect("collect_expr_const_deps");
+        let ast_roots: BTreeSet<u32> =
+            crate::lean_kernel_nostd::code_binding::statement_ast_roots(env, &expected_stmt)
+                .expect("statement_ast_roots")
+                .into_iter()
+                .collect();
+        assert_eq!(
+            ast_roots, expr_roots,
+            "statement_ast_roots and collect_expr_const_deps must produce identical roots for Proj"
+        );
+        let pbox_id = env.names().lookup_dotted("PBox").expect("PBox");
+        assert!(
+            ast_roots.contains(&pbox_id),
+            "Proj.type_name `PBox` must be in statement_ast_roots"
+        );
     }
 }

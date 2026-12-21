@@ -316,6 +316,17 @@ static int s0_cic_name_eq2(const s0_cic_ctx *ctx, s0_u32 id,
     return s0_cic_name_eq1(ctx, p, s0, l0);
 }
 
+static int s0_cic_name_eq3(const s0_cic_ctx *ctx, s0_u32 id,
+                           const char *s0, s0_u32 l0,
+                           const char *s1, s0_u32 l1,
+                           const char *s2, s0_u32 l2) {
+    s0_u32 p;
+    if (id == 0u || id > ctx->name_count) { return 0; }
+    if (!s0_cic_name_seg_eq(ctx, id, s2, l2)) { return 0; }
+    p = ctx->names[id - 1u].parent;
+    return s0_cic_name_eq2(ctx, p, s0, l0, s1, l1);
+}
+
 /* Check if canon_id == "<ind_canon_id>.rec" */
 static int s0_cic_name_is_dot_rec(const s0_cic_ctx *ctx, s0_u32 rec_id, s0_u32 ind_id) {
     if (rec_id == 0u || rec_id > ctx->name_count) { return 0; }
@@ -1892,10 +1903,279 @@ static int s0_cic_is_canon_nat(s0_cic_ctx *ctx) {
     return 1;
 }
 
+static int s0_cic_is_canon_eq(s0_cic_ctx *ctx) {
+    s0_u32 edi, rdi;
+    const s0_cic_decl *ed, *rd;
+    s0_u32 prop, b0, b1;
+    s0_u32 u_eq, sort_u_eq, t1, t2, exp_eq_ty;
+    s0_u32 u_refl, sort_u_refl, eq_c, eq_app, r1, exp_refl_ty;
+    s0_u32 a3[3];
+    int eq = 0;
+
+    if (ctx->nm_eq == 0u || ctx->nm_eq_refl == 0u) { return 0; }
+    edi = s0_cic_lookup_decl(ctx, ctx->nm_eq);
+    rdi = s0_cic_lookup_decl(ctx, ctx->nm_eq_refl);
+    if (edi == S0_CIC_NONE || rdi == S0_CIC_NONE) { return 0; }
+    ed = &ctx->decls[edi];
+    rd = &ctx->decls[rdi];
+    if (ed->kind != 5u || ed->lp_len != 1u || ed->num_params != 2u || ed->num_indices != 1u
+        || ed->all_len != 1u || ctx->name_list_pool[ed->all_off] != ctx->nm_eq
+        || ed->ctors_len != 1u || ctx->name_list_pool[ed->ctors_off] != ctx->nm_eq_refl
+        || ed->num_nested != 0u || (ed->flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if (rd->kind != 6u || rd->lp_len != 1u || rd->induct_name != ctx->nm_eq
+        || rd->cidx != 0u || rd->num_params != 2u || rd->num_fields != 0u
+        || (rd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, 0u, 0u, 0u, &prop) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+
+    /* Eq : ∀ {α : Sort u} (a : α), α → Prop */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[ed->lp_off], 0u, &u_eq) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_eq, 0u, 0u, &sort_u_eq) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b1, prop, 0u, &t1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b0, t1, 0u, &t2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u_eq, t2, 0u, &exp_eq_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, ed->type_k, exp_eq_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* Eq.refl : ∀ {α : Sort u} (a : α), Eq.{u} α a a */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[rd->lp_off], 0u, &u_refl) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_refl, 0u, 0u, &sort_u_refl) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_eq, &u_refl, 1u, &eq_c) != S0_CIC_OK) { return 0; }
+    a3[0] = b1; a3[1] = b0; a3[2] = b0;
+    if (s0_cic_mk_apps(ctx, eq_c, a3, 3u, &eq_app) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b0, eq_app, 0u, &r1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u_refl, r1, 0u, &exp_refl_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, rd->type_k, exp_refl_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
+static int s0_cic_is_canon_iff(s0_cic_ctx *ctx) {
+    s0_u32 idi, cdi;
+    const s0_cic_decl *id, *cd;
+    s0_u32 prop, b1, b2, b3;
+    s0_u32 iff_t1, exp_iff_ty;
+    s0_u32 iff_c, iff_ab, mp_ty, mpr_ty, c1, c2, c3, exp_intro_ty;
+    s0_u32 a2[2];
+    int eq = 0;
+
+    if (ctx->nm_iff == 0u || ctx->nm_iff_intro == 0u) { return 0; }
+    idi = s0_cic_lookup_decl(ctx, ctx->nm_iff);
+    cdi = s0_cic_lookup_decl(ctx, ctx->nm_iff_intro);
+    if (idi == S0_CIC_NONE || cdi == S0_CIC_NONE) { return 0; }
+    id = &ctx->decls[idi];
+    cd = &ctx->decls[cdi];
+    if (id->kind != 5u || id->lp_len != 0u || id->num_params != 2u || id->num_indices != 0u
+        || id->all_len != 1u || ctx->name_list_pool[id->all_off] != ctx->nm_iff
+        || id->ctors_len != 1u || ctx->name_list_pool[id->ctors_off] != ctx->nm_iff_intro
+        || id->num_nested != 0u || (id->flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if (cd->kind != 6u || cd->lp_len != 0u || cd->induct_name != ctx->nm_iff
+        || cd->cidx != 0u || cd->num_params != 2u || cd->num_fields != 2u
+        || (cd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, 0u, 0u, 0u, &prop) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 2u, 0u, 0u, &b2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 3u, 0u, 0u, &b3) != S0_CIC_OK) { return 0; }
+
+    /* Iff : Prop → Prop → Prop */
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, prop, prop, 0u, &iff_t1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, prop, iff_t1, 0u, &exp_iff_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, id->type_k, exp_iff_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* Iff.intro : ∀ (a b : Prop), (a → b) → (b → a) → Iff a b */
+    if (s0_cic_mk_const(ctx, ctx->nm_iff, 0, 0u, &iff_c) != S0_CIC_OK) { return 0; }
+    a2[0] = b3; a2[1] = b2;
+    if (s0_cic_mk_apps(ctx, iff_c, a2, 2u, &iff_ab) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b1, b1, 0u, &mp_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b1, b3, 0u, &mpr_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, mpr_ty, iff_ab, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, mp_ty, c1, 0u, &c2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, prop, c2, 0u, &c3) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, prop, c3, 0u, &exp_intro_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_intro_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
+static int s0_cic_is_canon_nonempty(s0_cic_ctx *ctx) {
+    s0_u32 ndi, cdi;
+    const s0_cic_decl *nd, *cd;
+    s0_u32 prop, b0, b1;
+    s0_u32 u_ne, sort_u_ne, exp_ne_ty;
+    s0_u32 u_in, sort_u_in, ne_c, ne_a, c1, exp_intro_ty;
+    int eq = 0;
+
+    if (ctx->nm_nonempty == 0u || ctx->nm_nonempty_intro == 0u) { return 0; }
+    ndi = s0_cic_lookup_decl(ctx, ctx->nm_nonempty);
+    cdi = s0_cic_lookup_decl(ctx, ctx->nm_nonempty_intro);
+    if (ndi == S0_CIC_NONE || cdi == S0_CIC_NONE) { return 0; }
+    nd = &ctx->decls[ndi];
+    cd = &ctx->decls[cdi];
+    if (nd->kind != 5u || nd->lp_len != 1u || nd->num_params != 1u || nd->num_indices != 0u
+        || nd->all_len != 1u || ctx->name_list_pool[nd->all_off] != ctx->nm_nonempty
+        || nd->ctors_len != 1u || ctx->name_list_pool[nd->ctors_off] != ctx->nm_nonempty_intro
+        || nd->num_nested != 0u || (nd->flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if (cd->kind != 6u || cd->lp_len != 1u || cd->induct_name != ctx->nm_nonempty
+        || cd->cidx != 0u || cd->num_params != 1u || cd->num_fields != 1u
+        || (cd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, 0u, 0u, 0u, &prop) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+
+    /* Nonempty : Sort u → Prop */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[nd->lp_off], 0u, &u_ne) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ne, 0u, 0u, &sort_u_ne) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u_ne, prop, 0u, &exp_ne_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, nd->type_k, exp_ne_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* Nonempty.intro : ∀ {α : Sort u} (val : α), Nonempty.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[cd->lp_off], 0u, &u_in) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_in, 0u, 0u, &sort_u_in) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_nonempty, &u_in, 1u, &ne_c) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, ne_c, b1, 0u, &ne_a) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b0, ne_a, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u_in, c1, 0u, &exp_intro_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_intro_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
+static int s0_cic_is_canon_list(s0_cic_ctx *ctx) {
+    s0_u32 ldi, nildi, consdi;
+    const s0_cic_decl *ld, *nild, *consd;
+    s0_u32 b0, b1, b2;
+    s0_u32 u_l, u_ls, sort_ls, exp_list_ty;
+    s0_u32 u_n, u_ns, sort_ns, list_nu, list_na, exp_nil_ty;
+    s0_u32 u_c, u_cs, sort_cs, list_cu, list_c1, list_c2, c1, c2, exp_cons_ty;
+    int eq = 0;
+
+    if (ctx->nm_list == 0u || ctx->nm_list_nil == 0u || ctx->nm_list_cons == 0u) {
+        return 0;
+    }
+    ldi = s0_cic_lookup_decl(ctx, ctx->nm_list);
+    nildi = s0_cic_lookup_decl(ctx, ctx->nm_list_nil);
+    consdi = s0_cic_lookup_decl(ctx, ctx->nm_list_cons);
+    if (ldi == S0_CIC_NONE || nildi == S0_CIC_NONE || consdi == S0_CIC_NONE) {
+        return 0;
+    }
+    ld = &ctx->decls[ldi];
+    nild = &ctx->decls[nildi];
+    consd = &ctx->decls[consdi];
+    if (ld->kind != 5u || ld->lp_len != 1u || ld->num_params != 1u || ld->num_indices != 0u
+        || ld->all_len != 1u || ctx->name_list_pool[ld->all_off] != ctx->nm_list
+        || ld->ctors_len != 2u || ctx->name_list_pool[ld->ctors_off] != ctx->nm_list_nil
+        || ctx->name_list_pool[ld->ctors_off + 1u] != ctx->nm_list_cons
+        || ld->num_nested != 0u || (ld->flags & 0x06u) != 0u) {
+        return 0;
+    }
+    if (nild->kind != 6u || nild->lp_len != 1u || nild->induct_name != ctx->nm_list
+        || nild->cidx != 0u || nild->num_params != 1u || nild->num_fields != 0u
+        || (nild->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (consd->kind != 6u || consd->lp_len != 1u || consd->induct_name != ctx->nm_list
+        || consd->cidx != 1u || consd->num_params != 1u || consd->num_fields != 2u
+        || (consd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 2u, 0u, 0u, &b2) != S0_CIC_OK) { return 0; }
+
+    /* List.{u} : Type.{u} → Type.{u} */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[ld->lp_off], 0u, &u_l) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_l, &u_ls) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ls, 0u, 0u, &sort_ls) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ls, sort_ls, 0u, &exp_list_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, ld->type_k, exp_list_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* List.nil.{u} : ∀ (α : Type.{u}), List.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[nild->lp_off], 0u, &u_n) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_n, &u_ns) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ns, 0u, 0u, &sort_ns) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_n, 1u, &list_nu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_nu, b0, 0u, &list_na) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ns, list_na, 0u, &exp_nil_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, nild->type_k, exp_nil_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* List.cons.{u} : ∀ (α : Type.{u}), α → List.{u} α → List.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[consd->lp_off], 0u, &u_c) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_c, &u_cs) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_cs, 0u, 0u, &sort_cs) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_c, 1u, &list_cu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_cu, b1, 0u, &list_c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_cu, b2, 0u, &list_c2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_c1, list_c2, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, b0, c1, 0u, &c2) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_cs, c2, 0u, &exp_cons_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, consd->type_k, exp_cons_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
+static int s0_cic_is_canon_array(s0_cic_ctx *ctx) {
+    s0_u32 adi, amk_di;
+    const s0_cic_decl *ad, *amk;
+    s0_u32 b0, b1;
+    s0_u32 u_a, u_as, sort_as, exp_arr_ty;
+    s0_u32 u_m, u_ms, sort_ms, list_mu, list_ma, arr_mu, arr_ma, c1, exp_mk_ty;
+    int eq = 0;
+
+    if (!s0_cic_is_canon_list(ctx)) { return 0; }
+    if (ctx->nm_array == 0u || ctx->nm_array_mk == 0u) { return 0; }
+    adi = s0_cic_lookup_decl(ctx, ctx->nm_array);
+    amk_di = s0_cic_lookup_decl(ctx, ctx->nm_array_mk);
+    if (adi == S0_CIC_NONE || amk_di == S0_CIC_NONE) { return 0; }
+    ad = &ctx->decls[adi];
+    amk = &ctx->decls[amk_di];
+    if (ad->kind != 5u || ad->lp_len != 1u || ad->num_params != 1u || ad->num_indices != 0u
+        || ad->all_len != 1u || ctx->name_list_pool[ad->all_off] != ctx->nm_array
+        || ad->ctors_len != 1u || ctx->name_list_pool[ad->ctors_off] != ctx->nm_array_mk
+        || ad->num_nested != 0u || (ad->flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if (amk->kind != 6u || amk->lp_len != 1u || amk->induct_name != ctx->nm_array
+        || amk->cidx != 0u || amk->num_params != 1u || amk->num_fields != 1u
+        || (amk->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+
+    /* Array.{u} : Type.{u} → Type.{u} */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[ad->lp_off], 0u, &u_a) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_a, &u_as) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_as, 0u, 0u, &sort_as) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_as, sort_as, 0u, &exp_arr_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, ad->type_k, exp_arr_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+    /* Array.mk.{u} : ∀ (α : Type.{u}), List.{u} α → Array.{u} α */
+    if (s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[amk->lp_off], 0u, &u_m) != S0_CIC_OK) { return 0; }
+    if (s0_cic_lvl_succ(ctx, u_m, &u_ms) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, u_ms, 0u, 0u, &sort_ms) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_list, &u_m, 1u, &list_mu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list_mu, b0, 0u, &list_ma) != S0_CIC_OK) { return 0; }
+    if (s0_cic_mk_const(ctx, ctx->nm_array, &u_m, 1u, &arr_mu) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, arr_mu, b1, 0u, &arr_ma) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_ma, arr_ma, 0u, &c1) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_ms, c1, 0u, &exp_mk_ty) != S0_CIC_OK) { return 0; }
+    if (s0_cic_expr_alpha_eq(ctx, amk->type_k, exp_mk_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+    return 1;
+}
+
 static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
-    s0_u32 di;
-    const s0_cic_decl *sd;
-    s0_u32 lvl1, sort1;
+    s0_u32 di, cdi;
+    const s0_cic_decl *sd, *cd;
+    s0_u32 lvl1, sort1, str_c;
+    s0_u32 ctor_nm;
     int eq = 0;
 
     if (ctx->nm_string == 0u) { return 0; }
@@ -1903,13 +2183,214 @@ static int s0_cic_is_canon_string(s0_cic_ctx *ctx) {
     if (di == S0_CIC_NONE) { return 0; }
     sd = &ctx->decls[di];
     if (sd->kind != 5u || sd->lp_len != 0u || sd->num_params != 0u
-        || sd->num_indices != 0u || sd->num_nested != 0u) {
+        || sd->num_indices != 0u || sd->num_nested != 0u
+        || sd->all_len != 1u || ctx->name_list_pool[sd->all_off] != ctx->nm_string
+        || sd->ctors_len != 1u || (sd->flags & 0x07u) != 0u) {
         return 0;
     }
     if (s0_cic_lvl_succ(ctx, 0u, &lvl1) != S0_CIC_OK) { return 0; }
     if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, lvl1, 0u, 0u, &sort1) != S0_CIC_OK) { return 0; }
     if (s0_cic_expr_alpha_eq(ctx, sd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
-    return 1;
+
+    ctor_nm = ctx->name_list_pool[sd->ctors_off];
+    cdi = s0_cic_lookup_decl(ctx, ctor_nm);
+    if (cdi == S0_CIC_NONE) { return 0; }
+    cd = &ctx->decls[cdi];
+    if (cd->kind != 6u || cd->lp_len != 0u || cd->induct_name != ctx->nm_string
+        || cd->cidx != 0u || cd->num_params != 0u || (cd->flags & 0x04u) != 0u) {
+        return 0;
+    }
+    if (s0_cic_mk_const(ctx, ctx->nm_string, 0, 0u, &str_c) != S0_CIC_OK) { return 0; }
+
+    /* Shape 1 (Lean 4.26+ / Lean 4.35):
+     *   String.ofByteArray : (b : ByteArray) → ByteArray.IsValidUTF8 b → String
+     * Validate the ENTIRE canonical inhabitation chain:
+     *   Array + List, UInt8, Char, ByteArray.mk : Array.{0} UInt8 → ByteArray,
+     *   List.utf8Encode : List.{0} Char → ByteArray (Def/Opaque, NOT Axiom),
+     *   Eq, and inductive ByteArray.IsValidUTF8 with ByteArray.IsValidUTF8.intro :
+     *     ∀ (b : ByteArray) (m : List.{0} Char), Eq.{1} ByteArray b (List.utf8Encode m) → ByteArray.IsValidUTF8 b. */
+    if (ctx->nm_string_of_byte_array != 0u && ctor_nm == ctx->nm_string_of_byte_array) {
+        s0_u32 bdi, bmk_di, u8di, u8mk_di, chdi, chmk_di, utf8_di, vdi, vi_di;
+        const s0_cic_decl *bd, *bmk, *u8d, *u8mk, *chd, *chmk, *utf8d, *vd, *vid;
+        s0_u32 lvl0 = 0u, prop, b0, b1, b2;
+        s0_u32 arr0_c, u8_c, arr_u8, ba_c, exp_bmk_ty;
+        s0_u32 list0_c, char_c, list_char, exp_utf8_ty;
+        s0_u32 valid_c, exp_valid_ty;
+        s0_u32 eq1_c, utf8_c, utf8_m, eq_b_enc, valid_b2, vi_t1, vi_t2, exp_vi_ty;
+        s0_u32 valid_b0, t1, exp_ty;
+        s0_u32 a3[3];
+        if (cd->num_fields != 2u || ctx->nm_byte_array == 0u || ctx->nm_byte_array_mk == 0u
+            || ctx->nm_byte_array_is_valid_utf8 == 0u
+            || ctx->nm_byte_array_is_valid_utf8_intro == 0u
+            || ctx->nm_uint8 == 0u || ctx->nm_uint8_of_bitvec == 0u
+            || ctx->nm_char == 0u || ctx->nm_char_mk == 0u
+            || ctx->nm_list_utf8_encode == 0u) {
+            return 0;
+        }
+        if (!s0_cic_is_canon_array(ctx) || !s0_cic_is_canon_eq(ctx)) { return 0; }
+        bdi = s0_cic_lookup_decl(ctx, ctx->nm_byte_array);
+        bmk_di = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_mk);
+        u8di = s0_cic_lookup_decl(ctx, ctx->nm_uint8);
+        u8mk_di = s0_cic_lookup_decl(ctx, ctx->nm_uint8_of_bitvec);
+        chdi = s0_cic_lookup_decl(ctx, ctx->nm_char);
+        chmk_di = s0_cic_lookup_decl(ctx, ctx->nm_char_mk);
+        utf8_di = s0_cic_lookup_decl(ctx, ctx->nm_list_utf8_encode);
+        vdi = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_is_valid_utf8);
+        vi_di = s0_cic_lookup_decl(ctx, ctx->nm_byte_array_is_valid_utf8_intro);
+        if (bdi == S0_CIC_NONE || bmk_di == S0_CIC_NONE
+            || u8di == S0_CIC_NONE || u8mk_di == S0_CIC_NONE
+            || chdi == S0_CIC_NONE || chmk_di == S0_CIC_NONE
+            || utf8_di == S0_CIC_NONE || vdi == S0_CIC_NONE || vi_di == S0_CIC_NONE) {
+            return 0;
+        }
+        bd = &ctx->decls[bdi];
+        bmk = &ctx->decls[bmk_di];
+        u8d = &ctx->decls[u8di];
+        u8mk = &ctx->decls[u8mk_di];
+        chd = &ctx->decls[chdi];
+        chmk = &ctx->decls[chmk_di];
+        utf8d = &ctx->decls[utf8_di];
+        vd = &ctx->decls[vdi];
+        vid = &ctx->decls[vi_di];
+
+        /* UInt8 : Type, UInt8.ofBitVec (1 field) */
+        if (u8d->kind != 5u || u8d->lp_len != 0u || u8d->num_params != 0u || u8d->num_indices != 0u
+            || u8d->all_len != 1u || ctx->name_list_pool[u8d->all_off] != ctx->nm_uint8
+            || u8d->ctors_len != 1u || ctx->name_list_pool[u8d->ctors_off] != ctx->nm_uint8_of_bitvec
+            || u8d->num_nested != 0u || (u8d->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, u8d->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (u8mk->kind != 6u || u8mk->lp_len != 0u || u8mk->induct_name != ctx->nm_uint8
+            || u8mk->cidx != 0u || u8mk->num_params != 0u || u8mk->num_fields != 1u
+            || (u8mk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+
+        /* Char : Type, Char.mk (2 fields) */
+        if (chd->kind != 5u || chd->lp_len != 0u || chd->num_params != 0u || chd->num_indices != 0u
+            || chd->all_len != 1u || ctx->name_list_pool[chd->all_off] != ctx->nm_char
+            || chd->ctors_len != 1u || ctx->name_list_pool[chd->ctors_off] != ctx->nm_char_mk
+            || chd->num_nested != 0u || (chd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, chd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (chmk->kind != 6u || chmk->lp_len != 0u || chmk->induct_name != ctx->nm_char
+            || chmk->cidx != 0u || chmk->num_params != 0u || chmk->num_fields != 2u
+            || (chmk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+
+        /* ByteArray : Type, ByteArray.mk : Array.{0} UInt8 → ByteArray */
+        if (bd->kind != 5u || bd->lp_len != 0u || bd->num_params != 0u || bd->num_indices != 0u
+            || bd->all_len != 1u || ctx->name_list_pool[bd->all_off] != ctx->nm_byte_array
+            || bd->ctors_len != 1u || ctx->name_list_pool[bd->ctors_off] != ctx->nm_byte_array_mk
+            || bd->num_nested != 0u || (bd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, bd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (bmk->kind != 6u || bmk->lp_len != 0u || bmk->induct_name != ctx->nm_byte_array
+            || bmk->cidx != 0u || bmk->num_params != 0u || bmk->num_fields != 1u
+            || (bmk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_mk_const(ctx, ctx->nm_array, &lvl0, 1u, &arr0_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_uint8, 0, 0u, &u8_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, arr0_c, u8_c, 0u, &arr_u8) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_byte_array, 0, 0u, &ba_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, arr_u8, ba_c, 0u, &exp_bmk_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, bmk->type_k, exp_bmk_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* List.utf8Encode : List.{0} Char → ByteArray (must be Def or Opaque with value, never Axiom) */
+        if ((utf8d->kind != 1u && utf8d->kind != 3u) || utf8d->lp_len != 0u
+            || (utf8d->flags & 0x04u) == 0u) {
+            return 0;
+        }
+        if (s0_cic_mk_const(ctx, ctx->nm_list, &lvl0, 1u, &list0_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_char, 0, 0u, &char_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list0_c, char_c, 0u, &list_char) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_char, ba_c, 0u, &exp_utf8_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, utf8d->type_k, exp_utf8_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* ByteArray.IsValidUTF8 : ByteArray → Prop (canonical inductive, 1 param, 0 indices, 1 ctor) */
+        if (vd->kind != 5u || vd->lp_len != 0u || vd->num_params != 1u || vd->num_indices != 0u
+            || vd->all_len != 1u || ctx->name_list_pool[vd->all_off] != ctx->nm_byte_array_is_valid_utf8
+            || vd->ctors_len != 1u || ctx->name_list_pool[vd->ctors_off] != ctx->nm_byte_array_is_valid_utf8_intro
+            || vd->num_nested != 0u || (vd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, 0u, 0u, 0u, &prop) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, prop, 0u, &exp_valid_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, vd->type_k, exp_valid_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* ByteArray.IsValidUTF8.intro :
+         *   ∀ (b : ByteArray) (m : List.{0} Char),
+         *     Eq.{1} ByteArray b (List.utf8Encode m) → ByteArray.IsValidUTF8 b */
+        if (vid->kind != 6u || vid->lp_len != 0u || vid->induct_name != ctx->nm_byte_array_is_valid_utf8
+            || vid->cidx != 0u || vid->num_params != 1u || vid->num_fields != 2u
+            || (vid->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 0u, 0u, 0u, &b0) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 1u, 0u, 0u, &b1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_BVAR, 0u, 2u, 0u, 0u, &b2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_eq, &lvl1, 1u, &eq1_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_list_utf8_encode, 0, 0u, &utf8_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_byte_array_is_valid_utf8, 0, 0u, &valid_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, utf8_c, b0, 0u, &utf8_m) != S0_CIC_OK) { return 0; }
+        a3[0] = ba_c; a3[1] = b1; a3[2] = utf8_m;
+        if (s0_cic_mk_apps(ctx, eq1_c, a3, 3u, &eq_b_enc) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, valid_c, b2, 0u, &valid_b2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, eq_b_enc, valid_b2, 0u, &vi_t1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_char, vi_t1, 0u, &vi_t2) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, vi_t2, 0u, &exp_vi_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, vid->type_k, exp_vi_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+
+        /* String.ofByteArray : ∀ (b : ByteArray), ByteArray.IsValidUTF8 b → String */
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, valid_c, b0, 0u, &valid_b0) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, valid_b0, str_c, 0u, &t1) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, ba_c, t1, 0u, &exp_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+        return 1;
+    }
+
+    /* Shape 2 (classic Lean 4): String.mk : List.{0} Char → String */
+    if (ctx->nm_string_mk != 0u && ctor_nm == ctx->nm_string_mk) {
+        s0_u32 chdi, chmk_di;
+        const s0_cic_decl *chd, *chmk;
+        s0_u32 lvl0 = 0u, list0_c, char_c, list_char, exp_ty;
+        if (cd->num_fields != 1u || ctx->nm_char == 0u || ctx->nm_char_mk == 0u) {
+            return 0;
+        }
+        if (!s0_cic_is_canon_list(ctx)) { return 0; }
+        chdi = s0_cic_lookup_decl(ctx, ctx->nm_char);
+        chmk_di = s0_cic_lookup_decl(ctx, ctx->nm_char_mk);
+        if (chdi == S0_CIC_NONE || chmk_di == S0_CIC_NONE) {
+            return 0;
+        }
+        chd = &ctx->decls[chdi];
+        chmk = &ctx->decls[chmk_di];
+        if (chd->kind != 5u || chd->lp_len != 0u || chd->num_params != 0u || chd->num_indices != 0u
+            || chd->all_len != 1u || ctx->name_list_pool[chd->all_off] != ctx->nm_char
+            || chd->ctors_len != 1u || ctx->name_list_pool[chd->ctors_off] != ctx->nm_char_mk
+            || chd->num_nested != 0u || (chd->flags & 0x07u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_expr_alpha_eq(ctx, chd->type_k, sort1, &eq) != S0_CIC_OK || !eq) { return 0; }
+        if (chmk->kind != 6u || chmk->lp_len != 0u || chmk->induct_name != ctx->nm_char
+            || chmk->cidx != 0u || chmk->num_params != 0u || chmk->num_fields != 2u
+            || (chmk->flags & 0x04u) != 0u) {
+            return 0;
+        }
+        if (s0_cic_mk_const(ctx, ctx->nm_list, &lvl0, 1u, &list0_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_mk_const(ctx, ctx->nm_char, 0, 0u, &char_c) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_APP, 0u, list0_c, char_c, 0u, &list_char) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, list_char, str_c, 0u, &exp_ty) != S0_CIC_OK) { return 0; }
+        if (s0_cic_expr_alpha_eq(ctx, cd->type_k, exp_ty, &eq) != S0_CIC_OK || !eq) { return 0; }
+        return 1;
+    }
+
+    return 0;
 }
 
 static int s0_cic_expand_nat_lit(s0_cic_ctx *ctx, s0_u32 e, int *did_expand, s0_u32 *out) {
@@ -4006,7 +4487,7 @@ static int s0_cic_check_axiom_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
         /* ∀ {a b : Prop}, Iff a b → Eq.{1} Prop a b */
         s0_u32 lvl1, iff_c, eq_c, iff_ab, eq_ab, t0, t1;
         s0_u32 a2[2], a3[3];
-        if (d->lp_len != 0u || ctx->nm_iff == 0u || ctx->nm_eq == 0u) {
+        if (d->lp_len != 0u || !s0_cic_is_canon_iff(ctx) || !s0_cic_is_canon_eq(ctx)) {
             return S0_ERR_CIC_FORBIDDEN_AXIOM;
         }
         rc = s0_cic_lvl_succ(ctx, 0u, &lvl1); if (rc != S0_CIC_OK) { return rc; }
@@ -4022,7 +4503,7 @@ static int s0_cic_check_axiom_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
     } else if (d->name == ctx->nm_classical_choice && ctx->nm_classical_choice != 0u) {
         /* ∀ {α : Sort u}, Nonempty.{u} α → α */
         s0_u32 u_lvl, sort_u, ne_c, ne_a, t0;
-        if (d->lp_len != 1u || ctx->nm_nonempty == 0u) {
+        if (d->lp_len != 1u || !s0_cic_is_canon_nonempty(ctx)) {
             return S0_ERR_CIC_FORBIDDEN_AXIOM;
         }
         rc = s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[d->lp_off], 0u, &u_lvl);
@@ -4035,10 +4516,20 @@ static int s0_cic_check_axiom_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
     } else if (d->name == ctx->nm_quot_sound && ctx->nm_quot_sound != 0u) {
         /* ∀ {α : Sort u} {r : α → α → Prop} {a b : α},
          *   r a b → Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b) */
+        s0_u32 qdi, qmkdi;
         s0_u32 u_lvl, sort_u, r_in, r_ty, r_ab, q_c, qmk_c, eq_c;
         s0_u32 q_ar, qmk_a, qmk_b, eq_e, t0, t1, t2, t3;
         s0_u32 a2[2], a3[3];
-        if (d->lp_len != 1u || ctx->nm_quot == 0u || ctx->nm_quot_mk == 0u || ctx->nm_eq == 0u) {
+        if (d->lp_len != 1u || ctx->nm_quot == 0u || ctx->nm_quot_mk == 0u
+            || !s0_cic_is_canon_eq(ctx)) {
+            return S0_ERR_CIC_FORBIDDEN_AXIOM;
+        }
+        qdi = s0_cic_lookup_decl(ctx, ctx->nm_quot);
+        qmkdi = s0_cic_lookup_decl(ctx, ctx->nm_quot_mk);
+        if (qdi == S0_CIC_NONE || ctx->decls[qdi].kind != 4u
+            || ctx->decls[qdi].quot_kind != S0_CIC_QUOT_TYPE
+            || qmkdi == S0_CIC_NONE || ctx->decls[qmkdi].kind != 4u
+            || ctx->decls[qmkdi].quot_kind != S0_CIC_QUOT_CTOR) {
             return S0_ERR_CIC_FORBIDDEN_AXIOM;
         }
         rc = s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[d->lp_off], 0u, &u_lvl);
@@ -4129,8 +4620,7 @@ static int s0_cic_check_quot_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
         rc = s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, r_ty, t2, 0u, &t1); if (rc != S0_CIC_OK) { return rc; }
         rc = s0_cic_expr_alloc(ctx, S0_CIC_EXPR_FORALL, 0u, sort_u, t1, 0u, &expected_ty); if (rc != S0_CIC_OK) { return rc; }
     } else if (d->quot_kind == S0_CIC_QUOT_LIFT) {
-        s0_u32 qdi, edi, eq_refl_di;
-        const s0_cic_decl *ed, *rd;
+        s0_u32 qdi;
         s0_u32 v_lvl, sort_v, q_c, eq_c, f_ty, r_ab, fa, fb, eq_fafb, h2, h1, h_ty, q_ty;
         s0_u32 t5, t4, t3, t2, t1;
         s0_u32 a2[2], a3[3];
@@ -4138,21 +4628,7 @@ static int s0_cic_check_quot_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
         if (qdi == S0_CIC_NONE || ctx->decls[qdi].kind != 4u || ctx->decls[qdi].quot_kind != S0_CIC_QUOT_TYPE) {
             return S0_ERR_CIC_INVALID_QUOT;
         }
-        if (ctx->nm_eq == 0u || ctx->nm_eq_refl == 0u) { return S0_ERR_CIC_INVALID_QUOT; }
-        edi = s0_cic_lookup_decl(ctx, ctx->nm_eq);
-        if (edi == S0_CIC_NONE || ctx->decls[edi].kind != 5u) { return S0_ERR_CIC_INVALID_QUOT; }
-        ed = &ctx->decls[edi];
-        if (ed->num_params != 2u || ed->num_indices != 1u || ed->all_len != 1u
-            || ed->ctors_len != 1u || ed->num_nested != 0u
-            || ctx->name_list_pool[ed->ctors_off] != ctx->nm_eq_refl) {
-            return S0_ERR_CIC_INVALID_QUOT;
-        }
-        eq_refl_di = s0_cic_lookup_decl(ctx, ctx->nm_eq_refl);
-        if (eq_refl_di == S0_CIC_NONE || ctx->decls[eq_refl_di].kind != 6u) { return S0_ERR_CIC_INVALID_QUOT; }
-        rd = &ctx->decls[eq_refl_di];
-        if (rd->induct_name != ctx->nm_eq || rd->cidx != 0u || rd->num_params != 2u || rd->num_fields != 0u) {
-            return S0_ERR_CIC_INVALID_QUOT;
-        }
+        if (!s0_cic_is_canon_eq(ctx)) { return S0_ERR_CIC_INVALID_QUOT; }
         rc = s0_cic_lvl_alloc(ctx, S0_CIC_LVL_PARAM, ctx->name_list_pool[d->lp_off + 1u], 0u, &v_lvl);
         if (rc != S0_CIC_OK) { return rc; }
         rc = s0_cic_expr_alloc(ctx, S0_CIC_EXPR_SORT, 0u, v_lvl, 0u, 0u, &sort_v); if (rc != S0_CIC_OK) { return rc; }
@@ -5257,65 +5733,286 @@ static int s0_cic_check_rec_decl(s0_cic_ctx *ctx, const s0_cic_decl *d) {
     return S0_CIC_OK;
 }
 
-static int s0_cic_check_decl_cycles(s0_cic_ctx *ctx) {
-    s0_u32 d;
-    s0_u32 stack_sp;
-    s0_u32 sp;
+static int s0_cic_cycle_visit_edge(
+    s0_cic_ctx *ctx,
+    s0_u32 cur_rep,
+    s0_u32 target_nm,
+    int forbid_self_ind_block,
+    s0_u32 *stack_sp_io
+) {
+    s0_u32 tdi;
+    s0_u32 target_rep;
+    if (target_nm == 0u) { return S0_CIC_OK; }
+    tdi = s0_cic_lookup_decl(ctx, target_nm);
+    if (tdi == S0_CIC_NONE) { return S0_CIC_OK; }
+    target_rep = ctx->decl_block_rep[tdi];
+    if (target_rep == cur_rep) {
+        if (!ctx->decl_block_is_ind[cur_rep] || forbid_self_ind_block) {
+            return S0_ERR_CIC_CYCLIC_DECL;
+        }
+        return S0_CIC_OK;
+    }
+    if (ctx->decl_color[target_rep] == 1u) {
+        return S0_ERR_CIC_CYCLIC_DECL;
+    }
+    if (ctx->decl_color[target_rep] == 0u) {
+        if (*stack_sp_io >= S0_CIC_WORK_CAP) {
+            return S0_ERR_CIC_DEPTH_EXCEEDED;
+        }
+        ctx->work_stack[*stack_sp_io].expr_id = target_rep;
+        ctx->work_stack[*stack_sp_io].offset = 0u;
+        ctx->work_stack[*stack_sp_io].phase = 0u;
+        (*stack_sp_io)++;
+    }
+    return S0_CIC_OK;
+}
 
-    /* Use ctx->work_stack[*].expr_id as the iterative DFS decl stack (zero C stack bloat). */
+static int s0_cic_cycle_walk_expr(
+    s0_cic_ctx *ctx,
+    s0_u32 cur_rep,
+    s0_u32 root_e,
+    int forbid_self_ind_block,
+    s0_u32 *stack_sp_io
+) {
+    s0_u32 sp = 0u;
+    int rc;
+
+    ctx->res_stack[sp++] = root_e;
+    while (sp > 0u) {
+        s0_u32 e = ctx->res_stack[--sp];
+        s0_cic_expr en;
+        if (ctx->visit_mark[e] == ctx->visit_gen) { continue; }
+        ctx->visit_mark[e] = ctx->visit_gen;
+        en = ctx->exprs[e];
+        if (en.tag == S0_CIC_EXPR_CONST) {
+            rc = s0_cic_cycle_visit_edge(ctx, cur_rep, en.c0, forbid_self_ind_block, stack_sp_io);
+            if (rc != S0_CIC_OK) { return rc; }
+        } else if (en.tag == S0_CIC_EXPR_PROJ) {
+            rc = s0_cic_cycle_visit_edge(ctx, cur_rep, en.c0, forbid_self_ind_block, stack_sp_io);
+            if (rc != S0_CIC_OK) { return rc; }
+            if (sp >= S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
+            ctx->res_stack[sp++] = en.c2;
+        } else if (en.tag == S0_CIC_EXPR_NAT_LIT) {
+            rc = s0_cic_cycle_visit_edge(ctx, cur_rep, ctx->nm_nat, forbid_self_ind_block, stack_sp_io);
+            if (rc != S0_CIC_OK) { return rc; }
+        } else if (en.tag == S0_CIC_EXPR_STR_LIT) {
+            rc = s0_cic_cycle_visit_edge(ctx, cur_rep, ctx->nm_string, forbid_self_ind_block, stack_sp_io);
+            if (rc != S0_CIC_OK) { return rc; }
+        } else if (en.tag == S0_CIC_EXPR_APP || en.tag == S0_CIC_EXPR_LAM || en.tag == S0_CIC_EXPR_FORALL) {
+            if (sp + 2u > S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
+            ctx->res_stack[sp++] = en.c0;
+            ctx->res_stack[sp++] = en.c1;
+        } else if (en.tag == S0_CIC_EXPR_LET) {
+            if (sp + 3u > S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
+            ctx->res_stack[sp++] = en.c0;
+            ctx->res_stack[sp++] = en.c1;
+            ctx->res_stack[sp++] = en.c2;
+        } else if (en.tag == S0_CIC_EXPR_MDATA) {
+            if (sp >= S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
+            ctx->res_stack[sp++] = en.c0;
+        }
+    }
+    return S0_CIC_OK;
+}
+
+static int s0_cic_check_decl_cycles(s0_cic_ctx *ctx) {
+    s0_u32 d, k, j, start_rep;
+    s0_u32 stack_sp;
+    int rc;
+
+    /* 1. Partition declarations into mutual-inductive blocks (Ind + Ctors + Recs) vs singletons. */
     for (d = 0u; d < ctx->decl_count; d++) {
-        s0_u8 k = ctx->decls[d].kind;
-        if (k != 1u && k != 2u && k != 3u) { continue; }
-        ctx->visit_gen++;
-        if (ctx->visit_gen == 0u) {
-            s0_u32 z;
-            for (z = 0u; z < ctx->expr_count; z++) { ctx->visit_mark[z] = 0u; }
-            ctx->visit_gen = 1u;
+        ctx->decl_block_rep[d] = d;
+        ctx->decl_block_head[d] = S0_CIC_NONE;
+        ctx->decl_block_next[d] = S0_CIC_NONE;
+        ctx->decl_block_is_ind[d] = 0u;
+        ctx->decl_color[d] = 0u;
+    }
+
+    /* Group mutual `Ind` declarations whose `all` lists agree symmetrically. */
+    for (d = 0u; d < ctx->decl_count; d++) {
+        const s0_cic_decl *id = &ctx->decls[d];
+        s0_u32 min_i = d;
+        int mutual_ok = 1;
+        if (id->kind != 5u) { continue; }
+        if (id->all_len == 0u) {
+            mutual_ok = 0;
+        } else {
+            for (k = 0u; k < id->all_len; k++) {
+                s0_u32 anm = ctx->name_list_pool[id->all_off + k];
+                s0_u32 ai = s0_cic_lookup_decl(ctx, anm);
+                const s0_cic_decl *ad;
+                int back = 0;
+                if (ai == S0_CIC_NONE || ctx->decls[ai].kind != 5u) {
+                    mutual_ok = 0;
+                    break;
+                }
+                ad = &ctx->decls[ai];
+                for (j = 0u; j < ad->all_len; j++) {
+                    if (ctx->name_list_pool[ad->all_off + j] == id->name) {
+                        back = 1;
+                        break;
+                    }
+                }
+                if (!back) {
+                    mutual_ok = 0;
+                    break;
+                }
+                if (ai < min_i) { min_i = ai; }
+            }
+        }
+        if (mutual_ok) {
+            ctx->decl_block_rep[d] = min_i;
+            ctx->decl_block_is_ind[min_i] = 1u;
+        } else {
+            ctx->decl_block_rep[d] = d;
+            ctx->decl_block_is_ind[d] = 1u;
+        }
+    }
+
+    /* Attach each `Ctor` to its parent `Ind` block ONLY if listed in `Ind.ctors`. */
+    for (d = 0u; d < ctx->decl_count; d++) {
+        const s0_cic_decl *cd = &ctx->decls[d];
+        s0_u32 idi;
+        const s0_cic_decl *id;
+        int listed = 0;
+        if (cd->kind != 6u) { continue; }
+        idi = s0_cic_lookup_decl(ctx, cd->induct_name);
+        if (idi == S0_CIC_NONE || ctx->decls[idi].kind != 5u) { continue; }
+        id = &ctx->decls[idi];
+        for (k = 0u; k < id->ctors_len; k++) {
+            if (ctx->name_list_pool[id->ctors_off + k] == cd->name) {
+                listed = 1;
+                break;
+            }
+        }
+        if (listed) {
+            ctx->decl_block_rep[d] = ctx->decl_block_rep[idi];
+        }
+    }
+
+    /* Attach each `<Ind>.rec` to its parent `Ind` block if `rd->name == <all[k]>.rec`
+     * for any mutual inductive member `all[k]` in `rd->all`. */
+    for (d = 0u; d < ctx->decl_count; d++) {
+        const s0_cic_decl *rd = &ctx->decls[d];
+        if (rd->kind != 7u || rd->all_len == 0u) { continue; }
+        for (k = 0u; k < rd->all_len; k++) {
+            s0_u32 idi = s0_cic_lookup_decl(ctx, ctx->name_list_pool[rd->all_off + k]);
+            if (idi != S0_CIC_NONE && ctx->decls[idi].kind == 5u
+                && s0_cic_name_is_dot_rec(ctx, rd->name, ctx->decls[idi].name)) {
+                ctx->decl_block_rep[d] = ctx->decl_block_rep[idi];
+                break;
+            }
+        }
+    }
+
+    /* Build per-block member linked lists in ascending declaration index order. */
+    d = ctx->decl_count;
+    while (d > 0u) {
+        s0_u32 rep;
+        d--;
+        rep = ctx->decl_block_rep[d];
+        ctx->decl_block_next[d] = ctx->decl_block_head[rep];
+        ctx->decl_block_head[rep] = d;
+    }
+
+    /* 2. Full-DAG iterative 3-color DFS across ALL declaration kinds + topological sort. */
+    ctx->decl_topo_len = 0u;
+    for (start_rep = 0u; start_rep < ctx->decl_count; start_rep++) {
+        if (ctx->decl_block_head[start_rep] == S0_CIC_NONE || ctx->decl_color[start_rep] != 0u) {
+            continue;
         }
         stack_sp = 0u;
-        ctx->work_stack[stack_sp++].expr_id = d;
+        ctx->work_stack[stack_sp].expr_id = start_rep;
+        ctx->work_stack[stack_sp].offset = 0u;
+        ctx->work_stack[stack_sp].phase = 0u;
+        stack_sp++;
+
         while (stack_sp > 0u) {
-            s0_u32 cur_d = ctx->work_stack[--stack_sp].expr_id;
-            const s0_cic_decl *cd = &ctx->decls[cur_d];
-            sp = 0u;
-            ctx->res_stack[sp++] = cd->type_k;
-            if ((cd->flags & 0x04u) != 0u) {
-                ctx->res_stack[sp++] = cd->value_k;
+            s0_u32 cur_rep;
+            s0_u8 phase;
+            s0_u32 m;
+
+            stack_sp--;
+            cur_rep = ctx->work_stack[stack_sp].expr_id;
+            phase = ctx->work_stack[stack_sp].phase;
+            if (phase == 1u) {
+                ctx->decl_color[cur_rep] = 2u;
+                ctx->decl_topo_order[ctx->decl_topo_len++] = cur_rep;
+                continue;
             }
-            while (sp > 0u) {
-                s0_u32 e = ctx->res_stack[--sp];
-                s0_cic_expr en;
-                if (ctx->visit_mark[e] == ctx->visit_gen) { continue; }
-                ctx->visit_mark[e] = ctx->visit_gen;
-                en = ctx->exprs[e];
-                if (en.tag == S0_CIC_EXPR_CONST) {
-                    s0_u32 tdi = s0_cic_lookup_decl(ctx, en.c0);
-                    if (tdi != S0_CIC_NONE) {
-                        s0_u8 tk = ctx->decls[tdi].kind;
-                        if (tk == 1u || tk == 2u || tk == 3u) {
-                            if (tdi == d) {
-                                return S0_ERR_CIC_CYCLIC_DECL;
-                            }
-                            if (stack_sp < S0_CIC_WORK_CAP) {
-                                ctx->work_stack[stack_sp++].expr_id = tdi;
-                            }
-                        }
+            if (ctx->decl_color[cur_rep] != 0u) {
+                continue;
+            }
+            ctx->decl_color[cur_rep] = 1u;
+            if (stack_sp >= S0_CIC_WORK_CAP) {
+                return S0_ERR_CIC_DEPTH_EXCEEDED;
+            }
+            ctx->work_stack[stack_sp].expr_id = cur_rep;
+            ctx->work_stack[stack_sp].offset = 0u;
+            ctx->work_stack[stack_sp].phase = 1u;
+            stack_sp++;
+
+            /* First walk all `Ind.type_k` expressions with `forbid_self_ind_block = 1`
+             * so an inductive type header can NEVER reference its own block. */
+            ctx->visit_gen++;
+            if (ctx->visit_gen == 0u) {
+                s0_u32 z;
+                for (z = 0u; z < ctx->expr_count; z++) { ctx->visit_mark[z] = 0u; }
+                ctx->visit_gen = 1u;
+            }
+            for (m = ctx->decl_block_head[cur_rep]; m != S0_CIC_NONE; m = ctx->decl_block_next[m]) {
+                const s0_cic_decl *cd = &ctx->decls[m];
+                if (cd->kind == 5u) {
+                    rc = s0_cic_cycle_walk_expr(ctx, cur_rep, cd->type_k, 1, &stack_sp);
+                    if (rc != S0_CIC_OK) { return rc; }
+                }
+            }
+
+            /* Walk all remaining expressions and structural edges across every member of `cur_rep`. */
+            ctx->visit_gen++;
+            if (ctx->visit_gen == 0u) {
+                s0_u32 z;
+                for (z = 0u; z < ctx->expr_count; z++) { ctx->visit_mark[z] = 0u; }
+                ctx->visit_gen = 1u;
+            }
+            for (m = ctx->decl_block_head[cur_rep]; m != S0_CIC_NONE; m = ctx->decl_block_next[m]) {
+                const s0_cic_decl *cd = &ctx->decls[m];
+                if (cd->kind != 5u) {
+                    rc = s0_cic_cycle_walk_expr(ctx, cur_rep, cd->type_k, 0, &stack_sp);
+                    if (rc != S0_CIC_OK) { return rc; }
+                }
+                if ((cd->flags & 0x04u) != 0u) {
+                    rc = s0_cic_cycle_walk_expr(ctx, cur_rep, cd->value_k, 0, &stack_sp);
+                    if (rc != S0_CIC_OK) { return rc; }
+                }
+                if (cd->kind == 5u) {
+                    for (k = 0u; k < cd->all_len; k++) {
+                        rc = s0_cic_cycle_visit_edge(
+                            ctx, cur_rep, ctx->name_list_pool[cd->all_off + k], 0, &stack_sp);
+                        if (rc != S0_CIC_OK) { return rc; }
                     }
-                } else if (en.tag == S0_CIC_EXPR_APP || en.tag == S0_CIC_EXPR_LAM || en.tag == S0_CIC_EXPR_FORALL) {
-                    if (sp + 2u > S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
-                    ctx->res_stack[sp++] = en.c0;
-                    ctx->res_stack[sp++] = en.c1;
-                } else if (en.tag == S0_CIC_EXPR_LET) {
-                    if (sp + 3u > S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
-                    ctx->res_stack[sp++] = en.c0;
-                    ctx->res_stack[sp++] = en.c1;
-                    ctx->res_stack[sp++] = en.c2;
-                } else if (en.tag == S0_CIC_EXPR_PROJ) {
-                    if (sp >= S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
-                    ctx->res_stack[sp++] = en.c2;
-                } else if (en.tag == S0_CIC_EXPR_MDATA) {
-                    if (sp >= S0_CIC_WORK_CAP) { return S0_ERR_CIC_DEPTH_EXCEEDED; }
-                    ctx->res_stack[sp++] = en.c0;
+                    for (k = 0u; k < cd->ctors_len; k++) {
+                        rc = s0_cic_cycle_visit_edge(
+                            ctx, cur_rep, ctx->name_list_pool[cd->ctors_off + k], 0, &stack_sp);
+                        if (rc != S0_CIC_OK) { return rc; }
+                    }
+                } else if (cd->kind == 6u) {
+                    rc = s0_cic_cycle_visit_edge(ctx, cur_rep, cd->induct_name, 0, &stack_sp);
+                    if (rc != S0_CIC_OK) { return rc; }
+                } else if (cd->kind == 7u) {
+                    for (k = 0u; k < cd->all_len; k++) {
+                        rc = s0_cic_cycle_visit_edge(
+                            ctx, cur_rep, ctx->name_list_pool[cd->all_off + k], 0, &stack_sp);
+                        if (rc != S0_CIC_OK) { return rc; }
+                    }
+                    for (k = 0u; k < cd->rules_len; k++) {
+                        const s0_cic_rec_rule *rr = &ctx->rec_rules[cd->rules_off + k];
+                        rc = s0_cic_cycle_visit_edge(ctx, cur_rep, rr->ctor_name, 0, &stack_sp);
+                        if (rc != S0_CIC_OK) { return rc; }
+                        rc = s0_cic_cycle_walk_expr(ctx, cur_rep, rr->rhs_k, 0, &stack_sp);
+                        if (rc != S0_CIC_OK) { return rc; }
+                    }
                 }
             }
         }
@@ -5431,8 +6128,16 @@ static void s0_cic_ctx_reset(s0_cic_ctx *ctx, const s0_u8 *wire, s0_usize len, c
     for (i = 0u; i <= S0_CIC_MAX_NAMES; i++) { ctx->decl_by_name[i] = S0_CIC_NONE; }
 
     ctx->nm_nat = 0u; ctx->nm_nat_zero = 0u; ctx->nm_nat_succ = 0u;
-    ctx->nm_string = 0u; ctx->nm_eq = 0u; ctx->nm_eq_refl = 0u;
-    ctx->nm_iff = 0u; ctx->nm_nonempty = 0u;
+    ctx->nm_string = 0u; ctx->nm_string_mk = 0u; ctx->nm_string_of_byte_array = 0u;
+    ctx->nm_list = 0u; ctx->nm_list_nil = 0u; ctx->nm_list_cons = 0u; ctx->nm_list_utf8_encode = 0u;
+    ctx->nm_array = 0u; ctx->nm_array_mk = 0u;
+    ctx->nm_uint8 = 0u; ctx->nm_uint8_of_bitvec = 0u;
+    ctx->nm_char = 0u; ctx->nm_char_mk = 0u;
+    ctx->nm_byte_array = 0u; ctx->nm_byte_array_mk = 0u;
+    ctx->nm_byte_array_is_valid_utf8 = 0u; ctx->nm_byte_array_is_valid_utf8_intro = 0u;
+    ctx->nm_eq = 0u; ctx->nm_eq_refl = 0u;
+    ctx->nm_iff = 0u; ctx->nm_iff_intro = 0u;
+    ctx->nm_nonempty = 0u; ctx->nm_nonempty_intro = 0u;
     ctx->nm_quot = 0u; ctx->nm_quot_mk = 0u; ctx->nm_quot_lift = 0u; ctx->nm_quot_ind = 0u;
     ctx->nm_propext = 0u; ctx->nm_classical_choice = 0u; ctx->nm_quot_sound = 0u;
 
@@ -5474,10 +6179,28 @@ static void s0_cic_register_well_known_name(s0_cic_ctx *ctx, s0_u32 cid) {
     else if (s0_cic_name_eq2(ctx, cid, "Nat", 3u, "zero", 4u)) { ctx->nm_nat_zero = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Nat", 3u, "succ", 4u)) { ctx->nm_nat_succ = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "String", 6u)) { ctx->nm_string = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "String", 6u, "mk", 2u)) { ctx->nm_string_mk = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "String", 6u, "ofByteArray", 11u)) { ctx->nm_string_of_byte_array = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "List", 4u)) { ctx->nm_list = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "nil", 3u)) { ctx->nm_list_nil = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "cons", 4u)) { ctx->nm_list_cons = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "List", 4u, "utf8Encode", 10u)) { ctx->nm_list_utf8_encode = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "Array", 5u)) { ctx->nm_array = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "Array", 5u, "mk", 2u)) { ctx->nm_array_mk = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "UInt8", 5u)) { ctx->nm_uint8 = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "UInt8", 5u, "ofBitVec", 8u)) { ctx->nm_uint8_of_bitvec = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "Char", 4u)) { ctx->nm_char = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "Char", 4u, "mk", 2u)) { ctx->nm_char_mk = cid; }
+    else if (s0_cic_name_eq1(ctx, cid, "ByteArray", 9u)) { ctx->nm_byte_array = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "ByteArray", 9u, "mk", 2u)) { ctx->nm_byte_array_mk = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "ByteArray", 9u, "IsValidUTF8", 11u)) { ctx->nm_byte_array_is_valid_utf8 = cid; }
+    else if (s0_cic_name_eq3(ctx, cid, "ByteArray", 9u, "IsValidUTF8", 11u, "intro", 5u)) { ctx->nm_byte_array_is_valid_utf8_intro = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Eq", 2u)) { ctx->nm_eq = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Eq", 2u, "refl", 4u)) { ctx->nm_eq_refl = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Iff", 3u)) { ctx->nm_iff = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "Iff", 3u, "intro", 5u)) { ctx->nm_iff_intro = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Nonempty", 8u)) { ctx->nm_nonempty = cid; }
+    else if (s0_cic_name_eq2(ctx, cid, "Nonempty", 8u, "intro", 5u)) { ctx->nm_nonempty_intro = cid; }
     else if (s0_cic_name_eq1(ctx, cid, "Quot", 4u)) { ctx->nm_quot = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Quot", 4u, "mk", 2u)) { ctx->nm_quot_mk = cid; }
     else if (s0_cic_name_eq2(ctx, cid, "Quot", 4u, "lift", 4u)) { ctx->nm_quot_lift = cid; }
@@ -5932,31 +6655,36 @@ int s0_cic_verify_nld1(
         return rc;
     }
 
-    /* 3-pass verification order so forged Axioms/Inds/Ctors/Quots/Recs are
-     * always caught before any Def/Opaque/Thm reduces through them:
-     *   pass 0: Ind (5), Ctor (6), Quot (4), Axiom (0)
-     *   pass 1: Rec (7)
-     *   pass 2: Def (1), Opaque (3), Thm (2) */
-    for (pass = 0; pass < 3; pass++) {
-        for (d_idx = 0u; d_idx < ctx->decl_count; d_idx++) {
-            s0_u8 k = ctx->decls[d_idx].kind;
-            int run = 0;
-            if (pass == 0 && (k == 5u || k == 6u || k == 4u || k == 0u)) { run = 1; }
-            else if (pass == 1 && k == 7u) { run = 1; }
-            else if (pass == 2 && (k == 1u || k == 2u || k == 3u)) { run = 1; }
-            if (!run) { continue; }
-            rc = s0_cic_check_one_decl(ctx, d_idx, &rep);
-            if (rc != S0_CIC_OK) {
-                rep.failed_decl_idx = d_idx;
-                rep.steps_used = ctx->steps;
-                rep.exprs_allocated = ctx->expr_count;
-                rep.levels_allocated = ctx->level_count;
-                if (out_report != 0) {
-                    s0_cic_memcpy((s0_u8 *)out_report, (const s0_u8 *)&rep, sizeof(rep));
+    /* Verify declarations in strict topological dependency block order so no
+     * declaration is ever unfolded or referenced before its dependencies are verified.
+     * Within each mutual inductive block: Ind (5), then Ctor (6), then Rec (7). */
+    for (d_idx = 0u; d_idx < ctx->decl_topo_len; d_idx++) {
+        s0_u32 blk_rep = ctx->decl_topo_order[d_idx];
+        for (pass = 0; pass < 3; pass++) {
+            s0_u32 m;
+            for (m = ctx->decl_block_head[blk_rep]; m != S0_CIC_NONE; m = ctx->decl_block_next[m]) {
+                s0_u8 k = ctx->decls[m].kind;
+                int run = 0;
+                if (pass == 0 && (k == 5u || k == 4u || k == 0u || k == 1u || k == 2u || k == 3u)) { run = 1; }
+                else if (pass == 1 && k == 6u) { run = 1; }
+                else if (pass == 2 && k == 7u) { run = 1; }
+                if (!run) { continue; }
+                rc = s0_cic_check_one_decl(ctx, m, &rep);
+                if (rc != S0_CIC_OK) {
+                    rep.failed_decl_idx = m;
+                    rep.steps_used = ctx->steps;
+                    rep.exprs_allocated = ctx->expr_count;
+                    rep.levels_allocated = ctx->level_count;
+                    if (out_report != 0) {
+                        s0_cic_memcpy((s0_u8 *)out_report, (const s0_u8 *)&rep, sizeof(rep));
+                    }
+                    return rc;
                 }
-                return rc;
             }
         }
+    }
+    if (rep.checked_decls != ctx->decl_count) {
+        return S0_ERR_CIC_CYCLIC_DECL;
     }
 
     rep.steps_used = ctx->steps;

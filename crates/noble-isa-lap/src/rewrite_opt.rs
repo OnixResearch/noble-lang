@@ -2845,7 +2845,7 @@ struct X86TaintState {
 }
 
 impl X86TaintState {
-    fn from_secrets(secrets: &[Gpr]) -> Self {
+    fn from_secrets(secrets: &[Gpr], mem_is_secret: bool) -> Self {
         let mut regs = [false; 16];
         for &r in secrets {
             regs[r.enc() as usize] = true;
@@ -2853,7 +2853,7 @@ impl X86TaintState {
         Self {
             regs,
             flags: false,
-            mem: false,
+            mem: mem_is_secret,
             spill: false,
         }
     }
@@ -2881,12 +2881,30 @@ impl X86TaintState {
 }
 
 /// Independent forward-fixpoint CT verifier for x86-64 [`RegAllocInst`] streams.
+///
+/// Defaults to `mem_is_secret = true` (fail closed on branches/addresses derived from
+/// memory-loaded values). Use [`verify_x86_ct_no_secret_branch_or_addr_with_mem_taint`]
+/// to specify memory taint explicitly.
 pub fn verify_x86_ct_no_secret_branch_or_addr(
     insts: &[RegAllocInst],
     secret_regs: &[Gpr],
 ) -> Result<(), CtViolation> {
+    verify_x86_ct_no_secret_branch_or_addr_with_mem_taint(insts, secret_regs, true)
+}
+
+/// Independent forward-fixpoint CT verifier for x86-64 [`RegAllocInst`] streams with explicit
+/// initial memory taint (`mem_is_secret`).
+///
+/// When `mem_is_secret` is `true`, every heap/buffer memory load (`LoadMemDisp`, `LoadMemIdx*`)
+/// produces a secret-tainted register, ensuring secret-dependent branches and S-box table
+/// lookups on memory-loaded bytes fail closed.
+pub fn verify_x86_ct_no_secret_branch_or_addr_with_mem_taint(
+    insts: &[RegAllocInst],
+    secret_regs: &[Gpr],
+    mem_is_secret: bool,
+) -> Result<(), CtViolation> {
     let max_iters = insts.len().saturating_mul(2).saturating_add(32);
-    verify_x86_ct_with_max_iters(insts, secret_regs, max_iters)
+    verify_x86_ct_with_max_iters(insts, secret_regs, mem_is_secret, max_iters)
 }
 
 fn apply_x86_flag_taint(st: &mut X86TaintState, spec: &X86InstSpec, op_taint: bool) {
@@ -2900,6 +2918,7 @@ fn apply_x86_flag_taint(st: &mut X86TaintState, spec: &X86InstSpec, op_taint: bo
 fn verify_x86_ct_with_max_iters(
     insts: &[RegAllocInst],
     secret_regs: &[Gpr],
+    mem_is_secret: bool,
     max_iters: usize,
 ) -> Result<(), CtViolation> {
     if insts.is_empty() {
@@ -2917,7 +2936,7 @@ fn verify_x86_ct_with_max_iters(
     };
 
     let mut table: Vec<Option<X86TaintState>> = vec![None; insts.len()];
-    table[0] = Some(X86TaintState::from_secrets(secret_regs));
+    table[0] = Some(X86TaintState::from_secrets(secret_regs, mem_is_secret));
 
     let mut converged = false;
     for _ in 0..max_iters {
@@ -3281,7 +3300,7 @@ struct A64TaintState {
 }
 
 impl A64TaintState {
-    fn from_secrets(secrets: &[A64Reg]) -> Self {
+    fn from_secrets(secrets: &[A64Reg], mem_is_secret: bool) -> Self {
         let mut regs = [false; 31];
         let mut sp = false;
         for &r in secrets {
@@ -3295,7 +3314,7 @@ impl A64TaintState {
             regs,
             sp,
             flags: false,
-            mem: false,
+            mem: mem_is_secret,
         }
     }
 
@@ -3373,12 +3392,30 @@ fn format_a64_reg_for_slot(r: A64Reg, kind: A64Reg31Kind) -> &'static str {
 }
 
 /// Independent forward-fixpoint CT verifier for AArch64 [`A64Inst`] streams.
+///
+/// Defaults to `mem_is_secret = true` (fail closed on branches/addresses derived from
+/// memory-loaded values). Use [`verify_a64_ct_no_secret_branch_or_addr_with_mem_taint`]
+/// to specify memory taint explicitly.
 pub fn verify_a64_ct_no_secret_branch_or_addr(
     insts: &[A64Inst],
     secret_regs: &[A64Reg],
 ) -> Result<(), CtViolation> {
+    verify_a64_ct_no_secret_branch_or_addr_with_mem_taint(insts, secret_regs, true)
+}
+
+/// Independent forward-fixpoint CT verifier for AArch64 [`A64Inst`] streams with explicit
+/// initial memory taint (`mem_is_secret`).
+///
+/// When `mem_is_secret` is `true`, every memory load (`LdrU8..LdrU64`, `Ldp`) produces
+/// secret-tainted register(s), ensuring secret-dependent branches and S-box table lookups
+/// on memory-loaded bytes fail closed.
+pub fn verify_a64_ct_no_secret_branch_or_addr_with_mem_taint(
+    insts: &[A64Inst],
+    secret_regs: &[A64Reg],
+    mem_is_secret: bool,
+) -> Result<(), CtViolation> {
     let max_iters = insts.len().saturating_mul(2).saturating_add(32);
-    verify_a64_ct_with_max_iters(insts, secret_regs, max_iters)
+    verify_a64_ct_with_max_iters(insts, secret_regs, mem_is_secret, max_iters)
 }
 
 fn apply_a64_call_taint_summary(st: &mut A64TaintState) {
@@ -3397,13 +3434,14 @@ fn apply_a64_call_taint_summary(st: &mut A64TaintState) {
 fn verify_a64_ct_with_max_iters(
     insts: &[A64Inst],
     secret_regs: &[A64Reg],
+    mem_is_secret: bool,
     max_iters: usize,
 ) -> Result<(), CtViolation> {
     if insts.is_empty() {
         return Ok(());
     }
     let mut table: Vec<Option<A64TaintState>> = vec![None; insts.len()];
-    table[0] = Some(A64TaintState::from_secrets(secret_regs));
+    table[0] = Some(A64TaintState::from_secrets(secret_regs, mem_is_secret));
 
     let mut converged = false;
     for _ in 0..max_iters {
@@ -4077,7 +4115,7 @@ mod tests {
             },
             RegAllocInst::Ret,
         ];
-        let x86_err = verify_x86_ct_with_max_iters(&x86_prog, &[Gpr::Rdi], 1)
+        let x86_err = verify_x86_ct_with_max_iters(&x86_prog, &[Gpr::Rdi], true, 1)
             .expect_err("non-convergent x86 CT fixpoint must fail closed");
         assert_eq!(x86_err.kind, CtViolationKind::AnalysisNonConvergent);
         assert!(x86_err.to_string().contains("E_CT_ANALYSIS_NON_CONVERGENT"));
@@ -4095,7 +4133,7 @@ mod tests {
             },
             A64Inst::ret_lr(),
         ];
-        let a64_err = verify_a64_ct_with_max_iters(&a64_prog, &[A64Reg::X0], 1)
+        let a64_err = verify_a64_ct_with_max_iters(&a64_prog, &[A64Reg::X0], true, 1)
             .expect_err("non-convergent AArch64 CT fixpoint must fail closed");
         assert_eq!(a64_err.kind, CtViolationKind::AnalysisNonConvergent);
         assert!(a64_err.to_string().contains("E_CT_ANALYSIS_NON_CONVERGENT"));
@@ -4650,5 +4688,131 @@ mod tests {
                 "missing Wave 52 negative control theorem `{neg_thm}` in NobleRewriteTraceExt.lean"
             );
         }
+    }
+
+    #[test]
+    fn ct_verifier_rejects_secret_branch_and_table_lookup_from_memory_loaded_bytes() {
+        use crate::x86_typed::{DispKind, MemWidth};
+        // x86-64: public pointer in `rdi`, secret byte loaded from `[rdi + 0]`, then branched on.
+        let x86_mem_branch = [
+            RegAllocInst::LoadMemDisp {
+                width: MemWidth::U8,
+                dst: Gpr::Rax,
+                base: Gpr::Rdi,
+                disp: DispKind::Zero,
+            },
+            RegAllocInst::TestSelf(Gpr::Rax),
+            RegAllocInst::JccRel32 {
+                cc: CondCode::Ne,
+                rel32: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let e_x86_br = verify_x86_ct_no_secret_branch_or_addr(&x86_mem_branch, &[])
+            .expect_err("default x86 CT verifier must reject branch on memory-loaded secret byte");
+        assert_eq!(e_x86_br.kind, CtViolationKind::SecretDependentBranch);
+        let e_x86_br_explicit = verify_x86_ct_no_secret_branch_or_addr_with_mem_taint(
+            &x86_mem_branch,
+            &[],
+            true,
+        )
+        .expect_err("explicit mem_is_secret=true must reject x86 branch on memory-loaded byte");
+        assert_eq!(
+            e_x86_br_explicit.kind,
+            CtViolationKind::SecretDependentBranch
+        );
+        verify_x86_ct_no_secret_branch_or_addr_with_mem_taint(&x86_mem_branch, &[], false)
+            .expect("explicit mem_is_secret=false permits public memory branch");
+
+        // x86-64: S-box table lookup indexed by byte loaded from `[rdi]` (`[rsi + rax]`).
+        let x86_mem_sbox = [
+            RegAllocInst::LoadMemDisp {
+                width: MemWidth::U8,
+                dst: Gpr::Rax,
+                base: Gpr::Rdi,
+                disp: DispKind::Zero,
+            },
+            RegAllocInst::LoadMemIdx {
+                dst: Gpr::Rax,
+                base: Gpr::Rsi,
+                idx: Gpr::Rax,
+            },
+            RegAllocInst::Ret,
+        ];
+        let e_x86_sbox = verify_x86_ct_no_secret_branch_or_addr(&x86_mem_sbox, &[])
+            .expect_err("default x86 CT verifier must reject S-box lookup on memory-loaded byte");
+        assert_eq!(e_x86_sbox.kind, CtViolationKind::SecretDependentMemAddr);
+        let e_x86_sbox_explicit = verify_x86_ct_no_secret_branch_or_addr_with_mem_taint(
+            &x86_mem_sbox,
+            &[],
+            true,
+        )
+        .expect_err("explicit mem_is_secret=true must reject x86 S-box lookup");
+        assert_eq!(
+            e_x86_sbox_explicit.kind,
+            CtViolationKind::SecretDependentMemAddr
+        );
+
+        // AArch64: public pointer in `x0`, secret byte loaded from `[x0]`, then branched on via CBZ.
+        let a64_mem_branch = [
+            A64Inst::LdrU8 {
+                rt: A64Reg::X2,
+                rn: A64Reg::X0,
+                byte_offset: 0,
+            },
+            A64Inst::Cbnz {
+                rt: A64Reg::X2,
+                byte_offset: 4,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let e_a64_br = verify_a64_ct_no_secret_branch_or_addr(&a64_mem_branch, &[])
+            .expect_err("default AArch64 CT verifier must reject branch on memory-loaded byte");
+        assert_eq!(e_a64_br.kind, CtViolationKind::SecretDependentBranch);
+        let e_a64_br_explicit = verify_a64_ct_no_secret_branch_or_addr_with_mem_taint(
+            &a64_mem_branch,
+            &[],
+            true,
+        )
+        .expect_err("explicit mem_is_secret=true must reject AArch64 branch on memory-loaded byte");
+        assert_eq!(
+            e_a64_br_explicit.kind,
+            CtViolationKind::SecretDependentBranch
+        );
+        verify_a64_ct_no_secret_branch_or_addr_with_mem_taint(&a64_mem_branch, &[], false)
+            .expect("explicit mem_is_secret=false permits public memory branch");
+
+        // AArch64: S-box table lookup indexed by byte loaded from `[x0]` (`ldr x0, [x1 + x2]`).
+        let a64_mem_sbox = [
+            A64Inst::LdrU8 {
+                rt: A64Reg::X2,
+                rn: A64Reg::X0,
+                byte_offset: 0,
+            },
+            A64Inst::AddReg {
+                rd: A64Reg::X3,
+                rn: A64Reg::X1,
+                rm: A64Reg::X2,
+            },
+            A64Inst::LdrU8 {
+                rt: A64Reg::X0,
+                rn: A64Reg::X3,
+                byte_offset: 0,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let e_a64_sbox = verify_a64_ct_no_secret_branch_or_addr(&a64_mem_sbox, &[])
+            .expect_err("default AArch64 CT verifier must reject S-box lookup on memory-loaded byte");
+        assert_eq!(e_a64_sbox.kind, CtViolationKind::SecretDependentMemAddr);
+        let e_a64_sbox_explicit = verify_a64_ct_no_secret_branch_or_addr_with_mem_taint(
+            &a64_mem_sbox,
+            &[],
+            true,
+        )
+        .expect_err("explicit mem_is_secret=true must reject AArch64 S-box lookup");
+        assert_eq!(
+            e_a64_sbox_explicit.kind,
+            CtViolationKind::SecretDependentMemAddr
+        );
     }
 }

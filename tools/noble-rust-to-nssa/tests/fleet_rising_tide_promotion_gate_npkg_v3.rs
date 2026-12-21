@@ -30,9 +30,10 @@ use noble_lower::aarch64_lower::{eval_a64_insts, lower_nssa_to_aarch64, A64EvalS
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_pack::elf::ElfKind;
 use noble_pack::fleet_bundles::{
-    build_fat_nfat_payload, compute_fleet_bundle_abi_id, compute_fleet_bundle_contract_id,
-    compute_fleet_bundle_spec_id, find_fleet_kernel_by_symbol, validate_fleet_bundle_admission,
-    FleetAdmissionPolicy, FleetBundleId,
+    assert_non_tautology_for_tier, build_fat_nfat_payload, compute_fleet_bundle_abi_id,
+    compute_fleet_bundle_contract_id, compute_fleet_bundle_spec_id, find_fleet_kernel_by_symbol,
+    validate_fleet_bundle_admission, FleetAdmissionPolicy, FleetBundleId, ProofProvenanceTier,
+    E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN,
 };
 use noble_pack::isa::{IsaProfile, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64};
 use noble_pack::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
@@ -53,6 +54,7 @@ const E_PROVENANCE_SUBSTITUTION: i64 = -2;
 const E_STALE_RECEIPT: i64 = -3;
 const E_EMPTY_NON_CLAIMS: i64 = -4;
 const E_EMPTY_REQUIRED_MASK: i64 = -5;
+const E_INVALID_FLAG: i64 = -6;
 
 const ELF_TEXT_OFFSET: usize = 4096;
 const ELF_TEXT_VADDR: u64 = 0x1000;
@@ -118,7 +120,9 @@ fn oracle_rising_tide_promotion_gate(
     empty_non_claims: u64,
     hardware_override: u64,
 ) -> i64 {
-    if empty_non_claims != 0 {
+    if empty_non_claims > 1 || hardware_override > 1 {
+        E_INVALID_FLAG
+    } else if empty_non_claims != 0 {
         E_EMPTY_NON_CLAIMS
     } else if substituted_mask != 0 {
         E_PROVENANCE_SUBSTITUTION
@@ -419,7 +423,98 @@ fn build_wx_clean_elf64_dyn(e_machine: u16, exec_code: &[u8]) -> Vec<u8> {
     elf
 }
 
-fn build_structural_nld1(target_root: &str) -> Vec<u8> {
+fn discover_lean_435_toolchain() -> (PathBuf, PathBuf, String) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {
+        if !dir.trim().is_empty() {
+            candidates.push(PathBuf::from(dir).join("lean"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        candidates.push(home_path.join(".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"));
+        candidates.push(home_path.join(".elan/bin/lean"));
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&path_os) {
+            candidates.push(entry.join("lean"));
+        }
+    }
+    let lean_bin = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .expect("locate Lean 4.35 binary");
+    let bin_dir = lean_bin.parent().expect("lean parent dir");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let sysroot_out = Command::new(&lean_bin)
+        .arg("--print-prefix")
+        .env("PATH", &path_env)
+        .output()
+        .expect("lean --print-prefix");
+    assert!(sysroot_out.status.success());
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    (lean_bin, sysroot, path_env)
+}
+
+/// Exports the REAL Lean 4.35 `NLD1` proof delta for
+/// `FleetRisingTideProof.promotion_gate_admitted_sound` via `DirectNld1Export.lean`.
+/// Never fabricates a `∀ P : Prop, P → P` tautology!
+fn export_real_rising_tide_lean_nld1(root: &Path, target_root: &str) -> Vec<u8> {
+    let (lean_bin, sysroot, path_env) = discover_lean_435_toolchain();
+    let proofs_dir = root.join("verification/gpu-lower/proofs");
+    let exporter_lean = root.join("tools/noble-nld1-export/DirectNld1Export.lean");
+    let tmp = TempWorkDir::new("real_lean_nld1");
+    let tmp_str = tmp.path().to_str().expect("utf8 tmp dir");
+
+    let olean_out = tmp.path().join("FleetRisingTideProof.olean");
+    let comp = Command::new(&lean_bin)
+        .arg("-R")
+        .arg(&proofs_dir)
+        .arg("-o")
+        .arg(&olean_out)
+        .arg(proofs_dir.join("FleetRisingTideProof.lean"))
+        .env("PATH", &path_env)
+        .env("LEAN_PATH", tmp_str)
+        .env("LEAN_SYSROOT", &sysroot)
+        .output()
+        .expect("compile FleetRisingTideProof.lean");
+    assert!(
+        comp.status.success(),
+        "compile FleetRisingTideProof.lean failed:\n{}\n{}",
+        String::from_utf8_lossy(&comp.stdout),
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let out_nld1 = tmp.path().join("rising_tide_real.nld1");
+    let exp = Command::new(&lean_bin)
+        .arg("--run")
+        .arg(&exporter_lean)
+        .arg("FleetRisingTideProof")
+        .arg("-o")
+        .arg(&out_nld1)
+        .arg("--")
+        .arg(target_root)
+        .env("PATH", &path_env)
+        .env("LEAN_PATH", tmp_str)
+        .env("LEAN_SYSROOT", &sysroot)
+        .output()
+        .expect("run DirectNld1Export on FleetRisingTideProof");
+    assert!(
+        exp.status.success(),
+        "DirectNld1Export failed:\n{}\n{}",
+        String::from_utf8_lossy(&exp.stdout),
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    fs::read(&out_nld1).expect("read exported real Lean NLD1")
+}
+
+/// Negative-control helper ONLY: constructs a synthetic `∀ P : Prop, P → P` tautology NLD1
+/// labeled with `target_root` so we can assert `FleetAdmissionPolicy::production` REJECTS it!
+fn build_forbidden_tautology_nld1_for_negative_control(target_root: &str) -> Vec<u8> {
     let base_ndjson = concat!(
         "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"RisingTideGateStructuralBase\"}}\n",
@@ -457,7 +552,7 @@ fn build_structural_nld1(target_root: &str) -> Vec<u8> {
         "{{\"thm\":{{\"levelParams\":[],\"name\":{prev_id},\"type\":4,\"value\":7}}}}\n"
     ));
     encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
-        .expect("encode structural NLD1")
+        .expect("encode forbidden tautology NLD1 for negative control")
 }
 
 #[test]
@@ -505,7 +600,28 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             [0x00, 0x00, 0, 0x3F, 0, 1],
             ALLOW,
         ),
-        // E_EMPTY_NON_CLAIMS (-4) — highest precedence, forbidden EVEN ON BREAK-GLASS and substitution!
+        // E_INVALID_FLAG (-6) — S3 hardening: non-boolean empty_non_claims >= 2 or hardware_override >= 2
+        GateVector::new(
+            "deny_invalid_empty_non_claims_2",
+            [0x3F, 0x3F, 0, 0, 2, 0],
+            E_INVALID_FLAG,
+        ),
+        GateVector::new(
+            "deny_invalid_empty_non_claims_msb",
+            [0x00, 0x00, 0xFF, 0xFF, 1u64 << 63, 1],
+            E_INVALID_FLAG,
+        ),
+        GateVector::new(
+            "deny_invalid_hardware_override_2",
+            [0x3F, 0x3F, 0, 0, 0, 2],
+            E_INVALID_FLAG,
+        ),
+        GateVector::new(
+            "deny_invalid_hardware_override_u64_max",
+            [0x3F, 0x3F, 0, 0x01, 0, u64::MAX],
+            E_INVALID_FLAG,
+        ),
+        // E_EMPTY_NON_CLAIMS (-4) — forbidden EVEN ON BREAK-GLASS and substitution!
         GateVector::new(
             "deny_empty_non_claims_normal",
             [0x3F, 0x3F, 0, 0, 1, 0],
@@ -518,7 +634,7 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
         ),
         GateVector::new(
             "deny_empty_non_claims_beats_substitution_and_override",
-            [0x00, 0x00, 0xFF, 0xFF, 1u64 << 63, 1],
+            [0x00, 0x00, 0xFF, 0xFF, 1, 1],
             E_EMPTY_NON_CLAIMS,
         ),
         // E_PROVENANCE_SUBSTITUTION (-2) — second precedence, forbidden EVEN ON BREAK-GLASS!
@@ -537,7 +653,7 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             [0x00, 0x00, 1u64 << 63, 0x3F, 0, 0],
             E_PROVENANCE_SUBSTITUTION,
         ),
-        // E_STALE_RECEIPT (-3) — rejected without override (and when override != 1)
+        // E_STALE_RECEIPT (-3) — rejected without override
         GateVector::new(
             "deny_stale_normal",
             [0x3F, 0x3F, 0, 0x01, 0, 0],
@@ -548,25 +664,10 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             [0x00, 0x00, 0, 1u64 << 63, 0, 0],
             E_STALE_RECEIPT,
         ),
-        GateVector::new(
-            "deny_stale_invalid_override_val_2",
-            [0x3F, 0x3F, 0, 0x01, 0, 2],
-            E_STALE_RECEIPT,
-        ),
-        GateVector::new(
-            "deny_stale_invalid_override_u64_max",
-            [0x3F, 0x3F, 0, 0x01, 0, u64::MAX],
-            E_STALE_RECEIPT,
-        ),
         // E_EMPTY_REQUIRED_MASK (-5) — fail-closed on empty requirement set
         GateVector::new(
             "deny_empty_required_mask",
             [0x00, 0x3F, 0, 0, 0, 0],
-            E_EMPTY_REQUIRED_MASK,
-        ),
-        GateVector::new(
-            "deny_empty_required_mask_invalid_override_2",
-            [0x00, 0x3F, 0, 0, 0, 2],
             E_EMPTY_REQUIRED_MASK,
         ),
         // E_MISSING_REQUIRED_PROVENANCE (-1) — partial or disjoint verified mask
@@ -585,14 +686,9 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             [1u64 << 63, 0x7FFF_FFFF_FFFF_FFFF, 0, 0, 0, 0],
             E_MISSING_REQUIRED_PROVENANCE,
         ),
-        GateVector::new(
-            "deny_missing_with_invalid_override_2",
-            [0x3F, 0x1F, 0, 0, 0, 2],
-            E_MISSING_REQUIRED_PROVENANCE,
-        ),
     ];
 
-    // Confirm all 6 distinct decision codes are explicitly represented.
+    // Confirm all 7 distinct decision codes (-6..=0) are explicitly represented.
     let mut seen_codes = std::collections::BTreeSet::new();
     for v in &named_vectors {
         let oracle = oracle_rising_tide_promotion_gate(
@@ -603,8 +699,8 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
     }
     assert_eq!(
         seen_codes.into_iter().collect::<Vec<_>>(),
-        vec![-5, -4, -3, -2, -1, 0],
-        "must cover all 6 decision codes"
+        vec![-6, -5, -4, -3, -2, -1, 0],
+        "must cover all 7 decision codes (-6..=0)"
     );
 
     // 2. Build full exhaustive vector batch:
@@ -704,8 +800,17 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
     ])
     .expect("build dual-ISA NFAT payload");
 
-    let nld1_x = build_structural_nld1("FleetRisingTideProof.promotion_gate_admitted_sound");
-    let nld1_a = build_structural_nld1("FleetRisingTideProof.promotion_gate_admitted_sound");
+    // Export REAL Lean 4.35 NLD1 proof delta for `FleetRisingTideProof.promotion_gate_admitted_sound`
+    // (NEVER a fabricated `∀ P : Prop, P → P` tautology!).
+    let target_root = "FleetRisingTideProof.promotion_gate_admitted_sound";
+    let real_nld1 = export_real_rising_tide_lean_nld1(&root, target_root);
+    assert_non_tautology_for_tier(
+        target_root,
+        &real_nld1,
+        ProofProvenanceTier::ModelOnlyUnlinked,
+    )
+    .expect("real Lean NLD1 proof delta must pass anti-tautology guard");
+
     let syms = [
         PackV3SymbolInput {
             name: RISING_TIDE_SYM,
@@ -714,8 +819,8 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             stack_bound_bytes: u32::try_from(x86_art.static_stack_bound_bytes).expect("u32"),
             isa_profile: IsaProfile::X86_64Avx2,
             spec_id: sym_spec_id,
-            target_root: "FleetRisingTideProof.promotion_gate_admitted_sound",
-            nld1_bytes: &nld1_x,
+            target_root,
+            nld1_bytes: &real_nld1,
         },
         PackV3SymbolInput {
             name: RISING_TIDE_SYM,
@@ -724,8 +829,8 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
             stack_bound_bytes: a64_art.static_stack_bound_bytes,
             isa_profile: IsaProfile::Aarch64Neon,
             spec_id: sym_spec_id,
-            target_root: "FleetRisingTideProof.promotion_gate_admitted_sound",
-            nld1_bytes: &nld1_a,
+            target_root,
+            nld1_bytes: &real_nld1,
         },
     ];
     let (npkg_bytes, _) = pack_npkg_v3(&PackV3Inputs {
@@ -735,7 +840,7 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
         contract_id,
         abi_id,
         metadata_bytes:
-            br#"{"schema":"npkg-v3-fleet-tcb/v1","symbol":"rising_tide_promotion_gate"}"#,
+            br#"{"schema":"npkg-v3-fleet-tcb/v1","symbol":"rising_tide_promotion_gate","proof":"real-lean-4.35-nld1"}"#,
         exec_text_bytes: &fat_exec,
         payload_bytes: &nfat,
         witness_bytes: &[],
@@ -748,11 +853,63 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
     let policy = FleetAdmissionPolicy::production(FleetBundleId::DecisionAntiLockoutTcb)
         .with_required_symbols([RISING_TIDE_SYM]);
     let verdict = validate_fleet_bundle_admission(&npkg_bytes, Some(&prod_pk), &policy)
-        .expect("fat rising_tide_promotion_gate .npkg v3 passes FleetAdmissionPolicy");
+        .expect("fat rising_tide_promotion_gate .npkg v3 with real Lean NLD1 passes FleetAdmissionPolicy::production");
     assert!(verdict.structural_policy_passed());
     assert!(verdict.live_cic_replay_required());
     assert_eq!(verdict.symbol_count(), 2);
     assert_eq!(verdict.nld1_entry_count(), 2);
+
+    // Negative control (S3 anti-tautology guard): fabricating a `∀ P : Prop, P → P` tautology
+    // labeled `FleetRisingTideProof.promotion_gate_admitted_sound` MUST be rejected fail-closed!
+    let fake_tautology_nld1 = build_forbidden_tautology_nld1_for_negative_control(target_root);
+    let tier_err = assert_non_tautology_for_tier(
+        target_root,
+        &fake_tautology_nld1,
+        ProofProvenanceTier::MachineByteCodeBound,
+    )
+    .expect_err("synthetic ∀ P, P → P tautology MUST NOT be tagged MachineByteCodeBound");
+    assert_eq!(tier_err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
+
+    let fake_syms = [
+        PackV3SymbolInput {
+            name: RISING_TIDE_SYM,
+            exec_offset: 0,
+            size_bytes: x86_art.text_bytes.len() as u32,
+            stack_bound_bytes: u32::try_from(x86_art.static_stack_bound_bytes).expect("u32"),
+            isa_profile: IsaProfile::X86_64Avx2,
+            spec_id: sym_spec_id,
+            target_root,
+            nld1_bytes: &fake_tautology_nld1,
+        },
+        PackV3SymbolInput {
+            name: RISING_TIDE_SYM,
+            exec_offset: a64_offset,
+            size_bytes: a64_art.bytes.len() as u32,
+            stack_bound_bytes: a64_art.static_stack_bound_bytes,
+            isa_profile: IsaProfile::Aarch64Neon,
+            spec_id: sym_spec_id,
+            target_root,
+            nld1_bytes: &fake_tautology_nld1,
+        },
+    ];
+    let (fake_npkg, _) = pack_npkg_v3(&PackV3Inputs {
+        is_fat_multi_isa: true,
+        elf_kind: ElfKind::Dyn,
+        spec_id: bundle_spec_id,
+        contract_id,
+        abi_id,
+        metadata_bytes:
+            br#"{"schema":"npkg-v3-fleet-tcb/v1","symbol":"rising_tide_promotion_gate"}"#,
+        exec_text_bytes: &fat_exec,
+        payload_bytes: &nfat,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &fake_syms,
+    })
+    .expect("pack fake tautology negative-control container");
+    let fake_err = validate_fleet_bundle_admission(&fake_npkg, Some(&prod_pk), &policy)
+        .expect_err("FleetAdmissionPolicy::production MUST reject synthetic tautology NLD1");
+    assert_eq!(fake_err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
 
     let structural = verify_npkg_v3_structural_bytes(&npkg_bytes)
         .expect("verify_npkg_v3_structural_bytes on rising_tide_promotion_gate .npkg v3");

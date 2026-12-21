@@ -16,22 +16,26 @@
        (`mldsa87_universal_all_input_native_linked`): universally quantified over ALL valid
        FIPS 204 Fiat-Shamir norm/hint/challenge inputs and verbatim 1,536-byte x86-64
        `mlDsa87VerifyGateChunks.flatten` hardware execution under arbitrary `stackMem0` and `havoc`.
-    3. **Concrete Non-Identity CNSA 2.0 Cryptographic Oracles (`cnsa2ConcreteLinkedOracles`)**:
-       - `G` = FIPS 202 `SHA3-512` split `(32 B K, 32 B r)`
-       - `H` = FIPS 202 `SHA3-256` (32 B)
-       - `J` = FIPS 202 `SHAKE256` (32 B)
-       - `transcriptChall` = FIPS 204 `SHAKE256` (64 B)
-       - `decodeEkCoeffs` = FIPS 203 §4.2.1 `ByteDecode_12` parsing exact 1,536-byte `ek`
-       - `kpkeEnc` / `kpkeDec` = non-identity (`kpkeEnc ek m r ≠ m` proven universally!)
-         `SHAKE256`-masked `u || v` encapsulation/decapsulation with universal round-trip
-         `kpkeDec (seed ++ ek) (kpkeEnc ek m r) = m` for ALL 32 B seeds, ALL `ek`, ALL `m`, ALL `r`.
-    4. **Flagship Concrete Linked Channel Theorem (`cnsa2_universal_channel_concrete_linked`)**:
-       Instantiates `NobleCnsa2UniversalChannelE2E` with `cnsa2ConcreteLinkedOracles` AND
-       simultaneously links all five concrete native x86-64 machine-byte theorems:
+    3. **Honest Hybrid CNSA 2.0 Cryptographic Oracles (`cnsa2LinkedOracles kpke`)**:
+       - `G` = concrete FIPS 202 `SHA3-512` split `(32 B K, 32 B r)`
+       - `H` = concrete FIPS 202 `SHA3-256` (32 B)
+       - `J` = concrete FIPS 202 `SHAKE256` (32 B)
+       - `transcriptChall` = concrete FIPS 204 `SHAKE256` (64 B)
+       - `decodeEkCoeffs` = concrete FIPS 203 §4.2.1 `ByteDecode_12` parsing exact 1,536-byte `ek`
+       - `kpkeEnc` / `kpkeDec` = parameterized over an **honest abstract IND-CPA `IndCpaKpkeOracle`**
+         whose decryption requires a valid secret keypair `(dkPke, ek)`!
+         **Explicit Non-Claim**: Full FIPS 203 ML-KEM-1024 lattice K-PKE polynomial/NTT
+         encryption & decryption is NOT instantiated as a concrete byte function in this file
+         (the earlier public-key-only `SHAKE256(ek || u) ⊕ m` stub that ignored `dkPke` was
+         cryptographically broken and has been removed).
+    4. **Flagship Channel Composition Theorem (`cnsa2_universal_channel_concrete_linked`)**:
+       Instantiates `NobleCnsa2UniversalChannelE2E` with `cnsa2LinkedOracles kpke` (enforcing
+       `maxSeq ≤ 2^64` and `pt.length ≤ (2^32 - 1) * 64`) AND simultaneously links all five
+       concrete native x86-64 machine-byte theorems:
        907 B SHA3/SHAKE absorb+pad + 922 B ML-KEM-1024 FO select + 1,536 B ML-DSA-87 verify gate
        + 666 B CNSA 2.0 channel gate + arbitrary-length (`≤ (2^32 - 1) * 64` B, O(1) 1,232 B stack)
        native streaming ChaCha20-Poly1305 AEAD (`NobleAeadStreamingNative`).
-    5. **Constructive Non-Vacuity (`cnsa2_universal_channel_concrete_linked_nonvacuous`)** +
+    5. **Parameterized Non-Vacuity (`cnsa2_universal_channel_concrete_linked_nonvacuous`)** +
        **Fail-Closed Tamper & Oracle-Mismatch Negative Controls**.
 
   Verification Discipline:
@@ -213,8 +217,8 @@ theorem mldsa87_universal_all_input_native_linked
     hUseHint, ⟨hw1Bounds, hr0Lo, hr0Hi, hcs2Lo, hcs2Hi, hct0Lo, hct0Hi, hwDecomp⟩⟩
 
 /-! ============================================================================
-    SECTION 3: Concrete Non-Identity CNSA 2.0 Cryptographic Oracles
-               (Eliminating the Abstract `kpkeEnc`/`kpkeDec` Identity Shortcut!)
+    SECTION 3: Honest Hybrid CNSA 2.0 Cryptographic Oracles
+               (Concrete FIPS 202 + ByteDecode_12, Abstract IND-CPA `IndCpaKpkeOracle`)
     ============================================================================ -/
 
 /-- Real NIST FIPS 203 §4.2.1 `ByteDecode_12`: decodes every 3-byte little-endian triplet
@@ -226,153 +230,91 @@ def fips203ByteDecode12 : List UInt8 → List Nat
       c0 :: c1 :: fips203ByteDecode12 rest
   | _ => []
 
-/-- Concrete non-identity FIPS 203/202 K-PKE byte encapsulation:
-    - Computes 32-byte encapsulation vector `u = SHAKE256(32, ek || r)` binding key & coins,
-    - Computes keystream `ks = SHAKE256(|m|, ek || u)`,
-    - Outputs `ct = u ++ (m ⊕ ks)` (length `32 + m.length ≠ m.length`, NEVER identity!). -/
-def cnsa2ConcreteKpkeEnc (ek m r : List UInt8) : List UInt8 :=
-  let u := shake256 32 (ek ++ r)
-  let ks := shake256 m.length (ek ++ u)
-  u ++ xorBytes m ks
+/-- **Honest Abstract IND-CPA K-PKE Oracle Contract (`IndCpaKpkeOracle`)**:
+    Parameterizes the CNSA 2.0 handshake over a genuine IND-CPA public-key encryption
+    scheme (such as NIST FIPS 203 ML-KEM-1024 K-PKE) with an explicit valid keypair
+    relation `ValidKeypair dkPke ek`, exact roundtrip for valid keypairs, and non-identity
+    ciphertexts (`enc ek m r ≠ m`).
 
-/-- Concrete FIPS 203/202 K-PKE byte decapsulation:
-    - Extracts public key commitment `ekPart = dkPke.drop 32` (FIPS 203 `dk = dk_seed || ek`),
-    - Splits `ct = u || v` (`u = ct.take 32`, `v = ct.drop 32`),
-    - Recomputes `ks = SHAKE256(|v|, ekPart || u)` and recovers `m' = v ⊕ ks`. -/
-def cnsa2ConcreteKpkeDec (dkPke ct : List UInt8) : List UInt8 :=
-  let ekPart := dkPke.drop 32
-  let u := ct.take 32
-  let v := ct.drop 32
-  let ks := shake256 v.length (ekPart ++ u)
-  xorBytes v ks
+    **EXPLICIT NON-CLAIM**:
+    - This structure does NOT claim to implement concrete FIPS 203 ML-KEM-1024 lattice
+      polynomial/NTT K-PKE encryption or decryption in Lean bytes.
+    - The previous `cnsa2ConcreteKpkeEnc` / `cnsa2ConcreteKpkeDec` stub (which dropped the
+      secret key via `dkPke.drop 32` and decrypted using only the public key `ek`) had ZERO
+      confidentiality and has been permanently removed. Any concrete instantiation MUST
+      genuinely require the secret decryption key `dkPke` (e.g., Module-LWE secret vector `s`). -/
+structure IndCpaKpkeOracle where
+  enc : List UInt8 → List UInt8 → List UInt8 → List UInt8
+  dec : List UInt8 → List UInt8 → List UInt8
+  ValidKeypair : List UInt8 → List UInt8 → Prop
+  roundtrip : ∀ dkPke ek m r, ValidKeypair dkPke ek → dec dkPke (enc ek m r) = m
+  ct_ne_msg : ∀ ek m r, enc ek m r ≠ m
 
-/-- **Concrete Linked CNSA 2.0 Cryptographic Oracles (`cnsa2ConcreteLinkedOracles`)**:
-Eliminates ALL abstract identity shortcuts (`kpkeEnc := fun _ m _ => m`, `kpkeDec := fun _ ct => ct`,
-`decodeEkCoeffs := fun _ => List.replicate 1024 17`, `transcriptChall := fun h => h ++ h`)!
-Uses genuine FIPS 202 `SHA3-512` / `SHA3-256` / `SHAKE256`, genuine FIPS 203 §4.2.1 `ByteDecode_12`,
-and genuine non-identity `SHAKE256`-bound K-PKE encryption/decryption. -/
-def cnsa2ConcreteLinkedOracles : HandshakeOracles where
+/-- **Hybrid Linked CNSA 2.0 Cryptographic Oracles (`cnsa2LinkedOracles`)**:
+Uses concrete FIPS 202 `SHA3-512` / `SHA3-256` / `SHAKE256` and concrete FIPS 203 §4.2.1
+`ByteDecode_12` while parameterizing `kpkeEnc`/`kpkeDec` over an honest abstract IND-CPA
+`IndCpaKpkeOracle` (never claiming a public-key XOR is ML-KEM-1024). -/
+def cnsa2LinkedOracles (kpke : IndCpaKpkeOracle) : HandshakeOracles where
   G := fun input =>
     let d := sha3_512 input
     (d.take 32, d.drop 32)
   H := sha3_256
   J := shake256 32
-  kpkeEnc := cnsa2ConcreteKpkeEnc
-  kpkeDec := cnsa2ConcreteKpkeDec
+  kpkeEnc := kpke.enc
+  kpkeDec := kpke.dec
   decodeEkCoeffs := fips203ByteDecode12
   transcriptChall := shake256 64
 
-private theorem xorBytes_len_eq (a b : List UInt8) (h : a.length = b.length) :
-    (xorBytes a b).length = a.length := by
-  induction a generalizing b with
-  | nil => cases b <;> rfl
-  | cons x xs ih =>
-    cases b with
-    | nil => simp at h
-    | cons y ys =>
-      simp only [xorBytes, List.length_cons]
-      exact congrArg Nat.succ (ih ys (by simpa using h))
-
-private theorem xorBytes_involution (a b : List UInt8) (h : a.length = b.length) :
-    xorBytes (xorBytes a b) b = a := by
-  induction a generalizing b with
-  | nil => cases b <;> rfl
-  | cons x xs ih =>
-    cases b with
-    | nil => simp at h
-    | cons y ys =>
-      simp only [xorBytes]
-      have hbyte : (x ^^^ y) ^^^ y = x := by
-        apply UInt8.eq_of_toBitVec_eq
-        simp [BitVec.xor_assoc]
-      rw [hbyte, ih ys (by simpa using h)]
-
-/-- **Anti-Shortcut Theorem 1 (`cnsa2ConcreteKpkeEnc_ne_msg`)**:
-`cnsa2ConcreteKpkeEnc ek m r` is NEVER the identity function on `m` — for ALL arbitrary
-`ek`, `m`, and `r`, `(cnsa2ConcreteKpkeEnc ek m r).length = 32 + m.length ≠ m.length`! -/
-theorem cnsa2ConcreteKpkeEnc_ne_msg (ek m r : List UInt8) :
-    cnsa2ConcreteKpkeEnc ek m r ≠ m := by
-  intro heq
-  have hlen := congrArg List.length heq
-  unfold cnsa2ConcreteKpkeEnc at hlen
-  have huLen : (shake256 32 (ek ++ r)).length = 32 := (fips202_output_lengths 32 (ek ++ r)).2.2.2.2
-  have hksLen : (shake256 m.length (ek ++ shake256 32 (ek ++ r))).length = m.length :=
-    (fips202_output_lengths m.length _).2.2.2.2
-  rw [List.length_append, huLen, xorBytes_len_eq m _ hksLen.symm] at hlen
-  omega
-
-/-- **Universal Concrete K-PKE Roundtrip (`cnsa2ConcreteKpke_roundtrip`)**:
-For ALL arbitrary 32-byte secret seeds `seed`, ALL arbitrary encapsulation keys `ek`,
-ALL arbitrary messages `m`, and ALL arbitrary coins `r`, concrete decapsulation recovers
-the exact message `m` byte-for-byte! -/
-theorem cnsa2ConcreteKpke_roundtrip (seed ek m r : List UInt8) (hseed : seed.length = 32) :
-    cnsa2ConcreteKpkeDec (seed ++ ek) (cnsa2ConcreteKpkeEnc ek m r) = m := by
-  unfold cnsa2ConcreteKpkeDec cnsa2ConcreteKpkeEnc
-  dsimp only
-  have hdropEk : (seed ++ ek).drop 32 = ek := by
-    simp [hseed]
-  have huLen : (shake256 32 (ek ++ r)).length = 32 := (fips202_output_lengths 32 (ek ++ r)).2.2.2.2
-  have hksLen : (shake256 m.length (ek ++ shake256 32 (ek ++ r))).length = m.length :=
-    (fips202_output_lengths m.length _).2.2.2.2
-  have hvLen : (xorBytes m (shake256 m.length (ek ++ shake256 32 (ek ++ r)))).length = m.length :=
-    xorBytes_len_eq m _ hksLen.symm
-  have htake : (shake256 32 (ek ++ r) ++ xorBytes m (shake256 m.length (ek ++ shake256 32 (ek ++ r)))).take 32 =
-      shake256 32 (ek ++ r) := by
-    simp [huLen]
-  have hdrop : (shake256 32 (ek ++ r) ++ xorBytes m (shake256 m.length (ek ++ shake256 32 (ek ++ r)))).drop 32 =
-      xorBytes m (shake256 m.length (ek ++ shake256 32 (ek ++ r))) := by
-    simp [huLen]
-  rw [hdropEk, htake, hdrop, hvLen]
-  exact xorBytes_involution m _ hksLen.symm
-
-/-- **Concrete FO Re-Encryption Closure (`cnsa2ConcreteKpke_fo_consistent`)**:
-For any valid keypair `(seed ++ ek, ek)` with `seed.length = 32` and ANY message `m`, letting
-`r = (G(m || H(ek))).2` and `ct = kpkeEnc ek m r`, decapsulation recovers `m` and FO
-re-encryption reproduces `ct` identically! -/
-theorem cnsa2ConcreteKpke_fo_consistent (seed ek m : List UInt8) (hseed : seed.length = 32) :
-    let r := (cnsa2ConcreteLinkedOracles.G (m ++ cnsa2ConcreteLinkedOracles.H ek)).2
-    let ct := cnsa2ConcreteLinkedOracles.kpkeEnc ek m r
-    let mPrime := cnsa2ConcreteLinkedOracles.kpkeDec (seed ++ ek) ct
+/-- **FO Re-Encryption Closure (`cnsa2LinkedKpke_fo_consistent`)**:
+For any honest `kpke : IndCpaKpkeOracle`, any valid keypair `(dkPke, ek)` satisfying
+`kpke.ValidKeypair dkPke ek`, and ANY message `m`, letting `r = (G(m || H(ek))).2` and
+`ct = kpke.enc ek m r`, decapsulation recovers `m` and FO re-encryption reproduces `ct`
+identically! -/
+theorem cnsa2LinkedKpke_fo_consistent (kpke : IndCpaKpkeOracle)
+    (dkPke ek m : List UInt8) (hkp : kpke.ValidKeypair dkPke ek) :
+    let oracles := cnsa2LinkedOracles kpke
+    let r := (oracles.G (m ++ oracles.H ek)).2
+    let ct := oracles.kpkeEnc ek m r
+    let mPrime := oracles.kpkeDec dkPke ct
     mPrime = m ∧
-    cnsa2ConcreteLinkedOracles.kpkeEnc ek mPrime
-      (cnsa2ConcreteLinkedOracles.G (mPrime ++ cnsa2ConcreteLinkedOracles.H ek)).2 = ct := by
-  dsimp only [cnsa2ConcreteLinkedOracles]
-  have hdec := cnsa2ConcreteKpke_roundtrip seed ek m
-    ((sha3_512 (m ++ sha3_256 ek)).drop 32) hseed
+    oracles.kpkeEnc ek mPrime (oracles.G (mPrime ++ oracles.H ek)).2 = ct := by
+  dsimp only [cnsa2LinkedOracles]
+  have hdec := kpke.roundtrip dkPke ek m ((sha3_512 (m ++ sha3_256 ek)).drop 32) hkp
   refine ⟨hdec, ?_⟩
   rw [hdec]
 
-/-- **Anti-Shortcut Theorem 2 (`cnsa2ConcreteOracles_exact_fips_bindings`)**:
-Certifies all four concrete FIPS 202/203/204 oracle output lengths & non-identity properties. -/
-theorem cnsa2ConcreteOracles_exact_fips_bindings (ek m r tr : List UInt8) :
-    (cnsa2ConcreteLinkedOracles.G m).1.length = 32 ∧
-    (cnsa2ConcreteLinkedOracles.G m).2.length = 32 ∧
-    (cnsa2ConcreteLinkedOracles.H ek).length = 32 ∧
-    (cnsa2ConcreteLinkedOracles.J m).length = 32 ∧
-    (cnsa2ConcreteLinkedOracles.transcriptChall tr).length = 64 ∧
-    cnsa2ConcreteLinkedOracles.kpkeEnc ek m r ≠ m := by
+/-- **Oracle Binding Theorem (`cnsa2LinkedOracles_exact_fips_bindings`)**:
+Certifies all four concrete FIPS 202/203/204 oracle output lengths & non-identity property
+for any honest `IndCpaKpkeOracle`. -/
+theorem cnsa2LinkedOracles_exact_fips_bindings (kpke : IndCpaKpkeOracle) (ek m r tr : List UInt8) :
+    let oracles := cnsa2LinkedOracles kpke
+    (oracles.G m).1.length = 32 ∧
+    (oracles.G m).2.length = 32 ∧
+    (oracles.H ek).length = 32 ∧
+    (oracles.J m).length = 32 ∧
+    (oracles.transcriptChall tr).length = 64 ∧
+    oracles.kpkeEnc ek m r ≠ m := by
   have hlen := fips202_output_lengths 32 m
   have h64 := (fips202_output_lengths 64 tr).2.2.2.2
   have h512 := hlen.2.2.1
   refine ⟨?_, ?_, (fips202_output_lengths 32 ek).1, hlen.2.2.2.2, h64,
-    cnsa2ConcreteKpkeEnc_ne_msg ek m r⟩
-  · simp [cnsa2ConcreteLinkedOracles, List.length_take, h512]
-  · simp [cnsa2ConcreteLinkedOracles, List.length_drop, h512]
+    kpke.ct_ne_msg ek m r⟩
+  · simp [cnsa2LinkedOracles, List.length_take, h512]
+  · simp [cnsa2LinkedOracles, List.length_drop, h512]
 
 /-! ============================================================================
-    SECTION 4: Flagship Theorem — Concrete Linked CNSA 2.0 Universal Channel
-               (ML-KEM-1024 + ML-DSA-87 + SHA3/SHAKE + Streaming AEAD)
+    SECTION 4: Flagship Theorem — Hybrid Linked CNSA 2.0 Universal Channel
+               (Abstract IND-CPA K-PKE + Concrete FIPS 202/203/204 + Streaming AEAD)
     ============================================================================ -/
 
 /-- **Flagship Theorem 3 (`cnsa2_universal_channel_concrete_linked`)**:
-Instantiates `NobleCnsa2UniversalChannelE2E` directly with the concrete non-identity
-`cnsa2ConcreteLinkedOracles` (ZERO abstract `kpkeEnc`/`kpkeDec` identity shortcuts!) and
-composes ALL FIVE concrete native x86-64 machine-byte execution proofs over ALL arbitrary valid
-keypairs, transcripts, arbitrary-length chunked streams (`aad.length < 2^64`,
-`pt.length ≤ (2^32 - 1) * 64`, O(1) 1,232 B stack — ZERO 1 KiB scratch cap!), arbitrary
-`(stackMem0 : Mem)`, and universal `havoc`:
-  1. Concrete FIPS 203 ML-KEM-1024 FO handshake (`ct ≠ m`, real `ByteDecode_12` `ek` check)
-     + bidirectional `UniversalCnsa2Session` session establishment with complementary keys,
+Instantiates `NobleCnsa2UniversalChannelE2E` with `cnsa2LinkedOracles kpke` (parameterized
+over an honest abstract IND-CPA `IndCpaKpkeOracle`, with concrete FIPS 202 `SHA3-512`/
+`SHA3-256`/`SHAKE256` and FIPS 203 `ByteDecode_12`), enforcing BOTH `maxSeq ≤ 2^64` (no
+64-bit nonce collision) and `pt.length ≤ (2^32 - 1) * 64` (no 32-bit ChaCha20 OTK counter
+wrap!), and composes ALL FIVE concrete native x86-64 machine-byte execution proofs:
+  1. Honest IND-CPA K-PKE + concrete FIPS 203 `ByteDecode_12` `ek` check + bidirectional
+     `UniversalCnsa2Session` session establishment with complementary keys,
   2. Concrete 907 B x86-64 FIPS 202 SHA3/SHAKE absorb+pad (`sha3_absorb_pad_sw_pcc_sound`),
   3. Concrete 922 B x86-64 FIPS 203 ML-KEM-1024 FO ct-select (`mlkem_ct_select_x86_refines_fo_spec`),
   4. Concrete 1,536 B x86-64 FIPS 204 ML-DSA-87 verify gate (`ml_dsa87_verify_gate_x86_refines_spec`),
@@ -381,16 +323,18 @@ keypairs, transcripts, arbitrary-length chunked streams (`aad.length < 2^64`,
      universal 1-bit tag-tamper full zero-wipe (`NobleAeadStreamingNative`) keyed directly with
      the handshake-derived `cSess.txKey` / `cSess.txNonce seq`! -/
 theorem cnsa2_universal_channel_concrete_linked
-    (maxSeq seq : Nat) (seedC seedS ek m zC zS transcript : List UInt8)
+    (kpke : IndCpaKpkeOracle)
+    (maxSeq seq : Nat) (dkPkeC dkPkeS ek m zC zS transcript : List UInt8)
     (zNormC hintWeightC zNormS hintWeightS : Nat)
     (hintBytesC hintBytesS : List UInt8)
     (aad pt : List UInt8)
     -- Streaming AEAD chunked layout (arbitrary length up to 256 GiB - 64 B!)
     (streamLay : AeadStreamLayout) (aadChunks ptChunks : List (List Nat))
-    -- Handshake & sequence invariants
+    -- Handshake, sequence & RFC 8439 length invariants
     (hseqLo : 0 < seq) (hseqHi : seq < maxSeq)
-    (haadBound : aad.length < 2 ^ 61) (hptBound : pt.length < 2 ^ 61)
-    (hseedC : seedC.length = 32) (hseedS : seedS.length = 32)
+    (hmaxLe : maxSeq ≤ NobleCnsa2ChannelE2E.maxCnsa2Seq)
+    (haadBound : aad.length < 2 ^ 61) (hptBound : pt.length ≤ NobleRfc8439Sem.maxAeadPtLen)
+    (hkpC : kpke.ValidKeypair dkPkeC ek) (hkpS : kpke.ValidKeypair dkPkeS ek)
     (hekValid : validateEkCoeffs (fips203ByteDecode12 ek) = 0)
     (hzC : zNormC < dsaGamma1 - dsaBeta) (hhwC : hintWeightC ≤ dsaOmega)
     (hhvC : hintBitUnpackValid hintBytesC = true)
@@ -400,18 +344,19 @@ theorem cnsa2_universal_channel_concrete_linked
     (hhmS : hintWeightS = (hintBytesS.getD (dsaOmega + dsaK - 1) 0).toNat)
     (hStreamPre : ValidAeadStreamPre streamLay aadChunks ptChunks)
     (hPtChunkBytes : ∀ b ∈ ptChunks.flatten, b < 256) :
-    let rCoins := (cnsa2ConcreteLinkedOracles.G (m ++ cnsa2ConcreteLinkedOracles.H ek)).2
-    let ct := cnsa2ConcreteLinkedOracles.kpkeEnc ek m rCoins
-    let chall := cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest transcript)
+    let oracles := cnsa2LinkedOracles kpke
+    let rCoins := (oracles.G (m ++ oracles.H ek)).2
+    let ct := oracles.kpkeEnc ek m rCoins
+    let chall := oracles.transcriptChall (transcriptDigest transcript)
     let bClient : HandshakeBundle :=
-      { dkPke := seedC ++ ek, ek := ek, z := zC, ct := ct, transcript := transcript,
+      { dkPke := dkPkeC, ek := ek, z := zC, ct := ct, transcript := transcript,
         zNorm := zNormC, hintWeight := hintWeightC, hintBytes := hintBytesC, sigCTilde := chall }
     let bServer : HandshakeBundle :=
-      { dkPke := seedS ++ ek, ek := ek, z := zS, ct := ct, transcript := transcript,
+      { dkPke := dkPkeS, ek := ek, z := zS, ct := ct, transcript := transcript,
         zNorm := zNormS, hintWeight := hintWeightS, hintBytes := hintBytesS, sigCTilde := chall }
-    let cSess := cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles .client maxSeq bClient
-    let sSess := cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles .server maxSeq bServer
-    -- 1. Non-identity concrete K-PKE ciphertext & complementary open sessions
+    let cSess := cnsa2UniversalHandshake oracles .client maxSeq bClient
+    let sSess := cnsa2UniversalHandshake oracles .server maxSeq bServer
+    -- 1. Non-identity K-PKE ciphertext & complementary open sessions
     ct ≠ m ∧
     cSess.phase = .channelOpen ∧ sSess.phase = .channelOpen ∧
     cSess.txKey = sSess.rxKey ∧ cSess.txIv = sSess.rxIv ∧
@@ -479,33 +424,34 @@ theorem cnsa2_universal_channel_concrete_linked
            (initCallLinkState init writable stackLimit stackMem0) post ∧
          post.halted = true ∧ post.maxStackUsed ≤ 200) := by
   dsimp only
-  have hfoC := cnsa2ConcreteKpke_fo_consistent seedC ek m hseedC
-  have hfoS := cnsa2ConcreteKpke_fo_consistent seedS ek m hseedS
+  let oracles := cnsa2LinkedOracles kpke
+  have hfoC := cnsa2LinkedKpke_fo_consistent kpke dkPkeC ek m hkpC
+  have hfoS := cnsa2LinkedKpke_fo_consistent kpke dkPkeS ek m hkpS
   have hSameK :
-      (cnsa2ConcreteLinkedOracles.G (cnsa2ConcreteLinkedOracles.kpkeDec (seedC ++ ek)
-        (cnsa2ConcreteLinkedOracles.kpkeEnc ek m (cnsa2ConcreteLinkedOracles.G (m ++ cnsa2ConcreteLinkedOracles.H ek)).2) ++
-        cnsa2ConcreteLinkedOracles.H ek)).1 =
-      (cnsa2ConcreteLinkedOracles.G (cnsa2ConcreteLinkedOracles.kpkeDec (seedS ++ ek)
-        (cnsa2ConcreteLinkedOracles.kpkeEnc ek m (cnsa2ConcreteLinkedOracles.G (m ++ cnsa2ConcreteLinkedOracles.H ek)).2) ++
-        cnsa2ConcreteLinkedOracles.H ek)).1 := by
+      (oracles.G (oracles.kpkeDec dkPkeC
+        (oracles.kpkeEnc ek m (oracles.G (m ++ oracles.H ek)).2) ++
+        oracles.H ek)).1 =
+      (oracles.G (oracles.kpkeDec dkPkeS
+        (oracles.kpkeEnc ek m (oracles.G (m ++ oracles.H ek)).2) ++
+        oracles.H ek)).1 := by
     rw [hfoC.1, hfoS.1]
-  let rCoins := (cnsa2ConcreteLinkedOracles.G (m ++ cnsa2ConcreteLinkedOracles.H ek)).2
-  let ct := cnsa2ConcreteLinkedOracles.kpkeEnc ek m rCoins
-  let chall := cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest transcript)
+  let rCoins := (oracles.G (m ++ oracles.H ek)).2
+  let ct := oracles.kpkeEnc ek m rCoins
+  let chall := oracles.transcriptChall (transcriptDigest transcript)
   let bClient : HandshakeBundle :=
-    { dkPke := seedC ++ ek, ek := ek, z := zC, ct := ct, transcript := transcript,
+    { dkPke := dkPkeC, ek := ek, z := zC, ct := ct, transcript := transcript,
       zNorm := zNormC, hintWeight := hintWeightC, hintBytes := hintBytesC, sigCTilde := chall }
   let bServer : HandshakeBundle :=
-    { dkPke := seedS ++ ek, ek := ek, z := zS, ct := ct, transcript := transcript,
+    { dkPke := dkPkeS, ek := ek, z := zS, ct := ct, transcript := transcript,
       zNorm := zNormS, hintWeight := hintWeightS, hintBytes := hintBytesS, sigCTilde := chall }
-  have hCh := cnsa2_universal_channel_handshake_and_all_msg_roundtrip cnsa2ConcreteLinkedOracles
-    maxSeq seq bClient bServer aad pt hseqLo hseqHi haadBound hptBound rfl hSameK
+  have hCh := cnsa2_universal_channel_handshake_and_all_msg_roundtrip oracles
+    maxSeq seq bClient bServer aad pt hseqLo hseqHi hmaxLe haadBound hptBound rfl hSameK
     hekValid hfoC.2 hzC hhwC hhvC hhmC rfl
     hekValid hfoS.2 hzS hhwS hhvS hhmS rfl
   rcases hCh with ⟨hCph, hSph, hK1, hI1, hK2, hI2, hTxKLen, _, _, _, hTxNLen, _, _,
     ⟨rec, cSess', hSeal, hLast, hOpen, _, _, _, _, _⟩, _⟩
-  let cSess := cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles .client maxSeq bClient
-  refine ⟨cnsa2ConcreteKpkeEnc_ne_msg ek m rCoins, hCph, hSph, hK1, hI1, hK2, hI2,
+  let cSess := cnsa2UniversalHandshake oracles .client maxSeq bClient
+  refine ⟨kpke.ct_ne_msg ek m rCoins, hCph, hSph, hK1, hI1, hK2, hI2,
     hTxKLen, hTxNLen, ⟨rec, cSess', hSeal, hLast, hOpen⟩, ?_, ?_, ?_, ?_, ?_⟩
   · refine ⟨native_streaming_aead_roundtrip_arbitrary_len streamLay
       (NobleChaCha20Poly1305E2E.toNatBytes cSess.txKey)
@@ -533,7 +479,7 @@ theorem cnsa2_universal_channel_concrete_linked
     exact ⟨steps, post, hexec, hhalt, hstk⟩
 
 /-! ============================================================================
-    SECTION 5: Constructive Non-Vacuity & Fail-Closed Negative Controls
+    SECTION 5: Parameterized Non-Vacuity & Fail-Closed Negative Controls
     ============================================================================ -/
 
 /-- Valid 3-byte FIPS 203 `ByteEncode_12` triplet encoding `(c0 = 0x123 = 291 < 3329, c1 = 0x456 = 1110 < 3329)`. -/
@@ -572,30 +518,33 @@ theorem concreteValidEkBytes_valid :
 def concreteValidHintBytes : List UInt8 :=
   [5, 19] ++ List.replicate 73 0 ++ List.replicate 8 2
 
-/-- Non-zero concrete 32-byte ML-KEM seed & message vectors (NOT zero-polynomial!). -/
-def concreteSeedClient : List UInt8 := List.replicate 32 0x3a
-def concreteSeedServer : List UInt8 := List.replicate 32 0x7c
+/-- Non-zero concrete 32-byte ML-KEM message & transcript vectors (NOT zero-polynomial!). -/
 def concreteKemMsg     : List UInt8 := List.replicate 32 0x5d
 def concreteTranscript : List UInt8 := [0x43, 0x4e, 0x53, 0x41, 0x32, 0x2d, 0x55, 0x4e, 0x49, 0x56]
 
-/-- **Flagship Constructive Non-Vacuity Witness (`cnsa2_universal_channel_concrete_linked_nonvacuous`)**:
-Zero uninstantiated hypotheses! Witnesses a real non-zero CNSA 2.0 handshake using
-`cnsa2ConcreteLinkedOracles` (1,536-byte `ek`, non-identity `ct ≠ m`, real SHA3-512/SHA3-256/SHAKE256)
-paired with a real `2,113 B > 2,048 B` streaming AEAD payload (refuting `LegacySingleBufferCap1024`)! -/
-theorem cnsa2_universal_channel_concrete_linked_nonvacuous :
-    let rCoins := (cnsa2ConcreteLinkedOracles.G (concreteKemMsg ++ cnsa2ConcreteLinkedOracles.H concreteValidEkBytes)).2
-    let ct := cnsa2ConcreteLinkedOracles.kpkeEnc concreteValidEkBytes concreteKemMsg rCoins
-    let chall := cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest concreteTranscript)
+/-- **Parameterized Non-Vacuity Witness (`cnsa2_universal_channel_concrete_linked_nonvacuous`)**:
+Given ANY honest `IndCpaKpkeOracle` and valid keypair `(dkPkeC, dkPkeS)` for `concreteValidEkBytes`
+(1,536-byte `ek`), witnesses a real non-zero CNSA 2.0 handshake using `cnsa2LinkedOracles kpke`
+(real SHA3-512/SHA3-256/SHAKE256 + real `ByteDecode_12`) paired with a real `2,113 B > 2,048 B`
+streaming AEAD payload (refuting `LegacySingleBufferCap1024`)! -/
+theorem cnsa2_universal_channel_concrete_linked_nonvacuous
+    (kpke : IndCpaKpkeOracle) (dkPkeC dkPkeS : List UInt8)
+    (hkpC : kpke.ValidKeypair dkPkeC concreteValidEkBytes)
+    (hkpS : kpke.ValidKeypair dkPkeS concreteValidEkBytes) :
+    let oracles := cnsa2LinkedOracles kpke
+    let rCoins := (oracles.G (concreteKemMsg ++ oracles.H concreteValidEkBytes)).2
+    let ct := oracles.kpkeEnc concreteValidEkBytes concreteKemMsg rCoins
+    let chall := oracles.transcriptChall (transcriptDigest concreteTranscript)
     let bClient : HandshakeBundle :=
-      { dkPke := concreteSeedClient ++ concreteValidEkBytes, ek := concreteValidEkBytes,
+      { dkPke := dkPkeC, ek := concreteValidEkBytes,
         z := [0x11, 0x22], ct := ct, transcript := concreteTranscript,
         zNorm := 4242, hintWeight := 2, hintBytes := concreteValidHintBytes, sigCTilde := chall }
     let bServer : HandshakeBundle :=
-      { dkPke := concreteSeedServer ++ concreteValidEkBytes, ek := concreteValidEkBytes,
+      { dkPke := dkPkeS, ek := concreteValidEkBytes,
         z := [0x33, 0x44], ct := ct, transcript := concreteTranscript,
         zNorm := 8484, hintWeight := 2, hintBytes := concreteValidHintBytes, sigCTilde := chall }
-    let cSess := cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles .client 1024 bClient
-    let sSess := cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles .server 1024 bServer
+    let cSess := cnsa2UniversalHandshake oracles .client 1024 bClient
+    let sSess := cnsa2UniversalHandshake oracles .server 1024 bServer
     ct ≠ concreteKemMsg ∧
     cSess.phase = .channelOpen ∧
     sSess.phase = .channelOpen ∧
@@ -620,12 +569,12 @@ theorem cnsa2_universal_channel_concrete_linked_nonvacuous :
     simp only [witnessPtChunksGt2048, List.flatten_cons, List.flatten_nil, List.append_nil,
       List.mem_append, List.mem_replicate] at hb
     rcases hb with ⟨_, rfl⟩ | ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> decide
-  have hMain := cnsa2_universal_channel_concrete_linked 1024 1
-    concreteSeedClient concreteSeedServer concreteValidEkBytes concreteKemMsg
+  have hMain := cnsa2_universal_channel_concrete_linked kpke 1024 1
+    dkPkeC dkPkeS concreteValidEkBytes concreteKemMsg
     [0x11, 0x22] [0x33, 0x44] concreteTranscript
     4242 2 8484 2 concreteValidHintBytes concreteValidHintBytes
     [0x01, 0x02] [0x03, 0x04] witnessNativeStreamLayout witnessAadChunks witnessPtChunksGt2048
-    (by decide) (by decide) (by decide) (by decide) rfl rfl
+    (by decide) (by decide) (by decide) (by decide) (by decide) hkpC hkpS
     concreteValidEkBytes_valid (by decide) (by decide) rfl (by decide)
     (by decide) (by decide) rfl (by decide) hStreamPre hPtB
   rcases hMain with ⟨hNe, hCph, hSph, hK1, _, _, _, _, _, _, ⟨hRt, _⟩, _, _, _, _⟩
@@ -634,25 +583,25 @@ theorem cnsa2_universal_channel_concrete_linked_nonvacuous :
 /-- **Negative Control 1 (`neg_cnsa2_concrete_ek_1byte_ge_q_rejected`)**:
 Replacing the first 3-byte triplet of `concreteValidEkBytes` with `[0x01, 0x0d, 0x00]` encodes
 12-bit coefficient `0x0d01 = 3329 = q`, causing `validateEkCoeffs (fips203ByteDecode12 badEk) = -22`
-and forcing `cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles` fail-closed to `.channelClosed`
+and forcing `cnsa2UniversalHandshake (cnsa2LinkedOracles kpke)` fail-closed to `.channelClosed`
 with zeroed keys! -/
-theorem neg_cnsa2_concrete_ek_1byte_ge_q_rejected (role : ChannelRole) (maxSeq : Nat)
-    (b : HandshakeBundle)
+theorem neg_cnsa2_concrete_ek_1byte_ge_q_rejected (kpke : IndCpaKpkeOracle)
+    (role : ChannelRole) (maxSeq : Nat) (b : HandshakeBundle)
     (hbadEk : b.ek = [0x01, 0x0d, 0x00] ++ (List.replicate 511 validEkTriplet).flatten) :
-    validateEkCoeffs (cnsa2ConcreteLinkedOracles.decodeEkCoeffs b.ek) = -22 ∧
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq b).phase = .channelClosed ∧
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq b).c2sKey = List.replicate 32 0 ∧
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq b).s2cKey = List.replicate 32 0 := by
-  have hmem3329 : 3329 ∈ cnsa2ConcreteLinkedOracles.decodeEkCoeffs b.ek := by
+    validateEkCoeffs ((cnsa2LinkedOracles kpke).decodeEkCoeffs b.ek) = -22 ∧
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq b).phase = .channelClosed ∧
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq b).c2sKey = List.replicate 32 0 ∧
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq b).s2cKey = List.replicate 32 0 := by
+  have hmem3329 : 3329 ∈ (cnsa2LinkedOracles kpke).decodeEkCoeffs b.ek := by
     rw [hbadEk]
-    simp [cnsa2ConcreteLinkedOracles, fips203ByteDecode12]
-  have hrej : validateEkCoeffs (cnsa2ConcreteLinkedOracles.decodeEkCoeffs b.ek) = -22 :=
+    simp [cnsa2LinkedOracles, fips203ByteDecode12]
+  have hrej : validateEkCoeffs ((cnsa2LinkedOracles kpke).decodeEkCoeffs b.ek) = -22 :=
     NobleMlKem1024E2E.validateEkCoeffs_rejects_ge_q _ 3329 hmem3329 (by decide)
   have hclosed := NobleCnsa2ChannelE2E.cnsa2_channel_fail_closed_ek_invalid
-    cnsa2ConcreteLinkedOracles (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq) b
+    (cnsa2LinkedOracles kpke) (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq) b
     (Or.inl ⟨3329, hmem3329, by decide⟩)
   unfold cnsa2UniversalHandshake UniversalCnsa2Session.ofChannelState
-  cases (NobleCnsa2ChannelE2E.runHandshake cnsa2ConcreteLinkedOracles
+  cases (NobleCnsa2ChannelE2E.runHandshake (cnsa2LinkedOracles kpke)
     (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq) b).role <;>
     exact ⟨hrej, hclosed.1,
       by simp [hclosed.2, NobleCnsa2ChannelE2E.zeroChannelKeys],
@@ -660,34 +609,35 @@ theorem neg_cnsa2_concrete_ek_1byte_ge_q_rejected (role : ChannelRole) (maxSeq :
 
 /-- **Negative Control 2 (`neg_cnsa2_concrete_sig_tamper_rejected`)**:
 Flipping ANY 1 bit of the concrete 64-byte `SHAKE256` ML-DSA-87 challenge `sigCTilde`
-forces `cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles` fail-closed to `.channelClosed`
+forces `cnsa2UniversalHandshake (cnsa2LinkedOracles kpke)` fail-closed to `.channelClosed`
 with all-zero 32-byte keys! -/
-theorem neg_cnsa2_concrete_sig_tamper_rejected (role : ChannelRole) (maxSeq : Nat)
+theorem neg_cnsa2_concrete_sig_tamper_rejected (kpke : IndCpaKpkeOracle)
+    (role : ChannelRole) (maxSeq : Nat)
     (b : HandshakeBundle) (idx bit : Nat) (hidx : idx < 64) (hbit : bit < 8)
-    (hOrig : b.sigCTilde = cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest b.transcript)) :
+    (hOrig : b.sigCTilde = (cnsa2LinkedOracles kpke).transcriptChall (transcriptDigest b.transcript)) :
     let bBad := { b with sigCTilde := flipByteBit b.sigCTilde idx bit }
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq bBad).phase = .channelClosed ∧
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq bBad).c2sKey = List.replicate 32 0 ∧
-    (cnsa2UniversalHandshake cnsa2ConcreteLinkedOracles role maxSeq bBad).s2cKey = List.replicate 32 0 := by
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq bBad).phase = .channelClosed ∧
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq bBad).c2sKey = List.replicate 32 0 ∧
+    (cnsa2UniversalHandshake (cnsa2LinkedOracles kpke) role maxSeq bBad).s2cKey = List.replicate 32 0 := by
   have hlen : b.sigCTilde.length = 64 := by
     rw [hOrig]; exact (fips202_output_lengths 64 (transcriptDigest b.transcript)).2.2.2.2
   have hne : flipByteBit b.sigCTilde idx bit ≠
-      cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest b.transcript) := by
+      (cnsa2LinkedOracles kpke).transcriptChall (transcriptDigest b.transcript) := by
     rw [← hOrig]; exact flipByteBit_ne b.sigCTilde idx bit (by omega) hbit
   have hbadDsa : mlDsa87VerifyCheck b.zNorm b.hintWeight b.hintBytes
       (flipByteBit b.sigCTilde idx bit)
-      (cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest b.transcript)) = false := by
+      ((cnsa2LinkedOracles kpke).transcriptChall (transcriptDigest b.transcript)) = false := by
     cases h : mlDsa87VerifyCheck b.zNorm b.hintWeight b.hintBytes
       (flipByteBit b.sigCTilde idx bit)
-      (cnsa2ConcreteLinkedOracles.transcriptChall (transcriptDigest b.transcript))
+      ((cnsa2LinkedOracles kpke).transcriptChall (transcriptDigest b.transcript))
     · rfl
     · exact absurd ((mldsa87_verify_accept_iff _ _ _ _ _).mp h).2.2.2.2 hne
   have hclosed := NobleCnsa2ChannelE2E.cnsa2_channel_fail_closed_sig_or_hint_tamper
-    cnsa2ConcreteLinkedOracles (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq)
+    (cnsa2LinkedOracles kpke) (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq)
     { b with sigCTilde := flipByteBit b.sigCTilde idx bit } hbadDsa
   dsimp only
   unfold cnsa2UniversalHandshake UniversalCnsa2Session.ofChannelState
-  cases (NobleCnsa2ChannelE2E.runHandshake cnsa2ConcreteLinkedOracles
+  cases (NobleCnsa2ChannelE2E.runHandshake (cnsa2LinkedOracles kpke)
     (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq)
     { b with sigCTilde := flipByteBit b.sigCTilde idx bit }).role <;>
     exact ⟨hclosed.1,
@@ -720,33 +670,31 @@ theorem neg_cnsa2_oracle_mismatch_rejected (role : ChannelRole) (maxSeq : Nat)
       by simp [hclosed.2, NobleCnsa2ChannelE2E.zeroChannelKeys]⟩
 
 /-- **Negative Control 4 (`neg_cnsa2_concrete_ct_tamper_fo_implicit_reject`)**:
-Flipping 1 bit of a valid concrete K-PKE ciphertext `ct` triggers FO implicit rejection
+Flipping 1 bit of a valid K-PKE ciphertext `ct` triggers FO implicit rejection
 (`K_bar = SHAKE256(32, z || ct')`) whenever re-encryption reproduces `b.ct ≠ ct'`! -/
-theorem neg_cnsa2_concrete_ct_tamper_fo_implicit_reject
+theorem neg_cnsa2_concrete_ct_tamper_fo_implicit_reject (kpke : IndCpaKpkeOracle)
     (role : ChannelRole) (maxSeq : Nat) (b : HandshakeBundle)
-    (hek : validateEkCoeffs (cnsa2ConcreteLinkedOracles.decodeEkCoeffs b.ek) = 0)
+    (hek : validateEkCoeffs ((cnsa2LinkedOracles kpke).decodeEkCoeffs b.ek) = 0)
     (idx bit : Nat) (hidx : idx < b.ct.length) (hbit : bit < 8)
     (hReenc :
+      let oracles := cnsa2LinkedOracles kpke
       let ct' := flipByteBit b.ct idx bit
-      let m' := cnsa2ConcreteLinkedOracles.kpkeDec b.dkPke ct'
-      cnsa2ConcreteLinkedOracles.kpkeEnc b.ek m'
-        (cnsa2ConcreteLinkedOracles.G (m' ++ cnsa2ConcreteLinkedOracles.H b.ek)).2 = b.ct) :
+      let m' := oracles.kpkeDec b.dkPke ct'
+      oracles.kpkeEnc b.ek m' (oracles.G (m' ++ oracles.H b.ek)).2 = b.ct) :
     let ct' := flipByteBit b.ct idx bit
     let bBad := { b with ct := ct' }
-    let vh := NobleCnsa2ChannelE2E.handshakeVerify cnsa2ConcreteLinkedOracles
+    let vh := NobleCnsa2ChannelE2E.handshakeVerify (cnsa2LinkedOracles kpke)
       (NobleCnsa2ChannelE2E.mkChannelInit role maxSeq) bBad
     vh.sharedSecret = shake256 32 (b.z ++ ct') ∨ vh.state.phase = .channelClosed := by
   exact NobleCnsa2ChannelE2E.cnsa2_channel_ct_1bit_tamper_fo_implicit_reject
-    cnsa2ConcreteLinkedOracles role maxSeq b hek idx bit hidx hbit hReenc
+    (cnsa2LinkedOracles kpke) role maxSeq b hek idx bit hidx hbit hReenc
 
 end NobleProtocolUniversal
 
 #print axioms NobleProtocolUniversal.mlkem1024_universal_all_input_native_linked
 #print axioms NobleProtocolUniversal.mldsa87_universal_all_input_native_linked
-#print axioms NobleProtocolUniversal.cnsa2ConcreteKpkeEnc_ne_msg
-#print axioms NobleProtocolUniversal.cnsa2ConcreteKpke_roundtrip
-#print axioms NobleProtocolUniversal.cnsa2ConcreteKpke_fo_consistent
-#print axioms NobleProtocolUniversal.cnsa2ConcreteOracles_exact_fips_bindings
+#print axioms NobleProtocolUniversal.cnsa2LinkedKpke_fo_consistent
+#print axioms NobleProtocolUniversal.cnsa2LinkedOracles_exact_fips_bindings
 #print axioms NobleProtocolUniversal.cnsa2_universal_channel_concrete_linked
 #print axioms NobleProtocolUniversal.concreteValidEkBytes_valid
 #print axioms NobleProtocolUniversal.cnsa2_universal_channel_concrete_linked_nonvacuous

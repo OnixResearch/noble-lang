@@ -47,8 +47,8 @@ use noble_verify_core::{
     KernelCheckLimits, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, OptionBNoStdExprAst,
 };
 use noble_witness_check::npkg_v3::{
-    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_UNBOUND_STATUS,
-    NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
+    NPKG_REPLAYED_UNBOUND_STATUS,
 };
 use serde_json::json;
 
@@ -70,9 +70,13 @@ const BIT_LOCAL_TTY: u64 = 1 << 2;
 const BIT_FALLBACK_GRUB: u64 = 1 << 3;
 const BIT_LAST_BLESSED_GEN: u64 = 1 << 4;
 const BIT_OFFLINE_FIDO2_SLOT: u64 = 1 << 5;
-const MANDATORY_ALLOWLIST_MASK: u64 =
-    BIT_SSHD | BIT_RESCUE_IROH | BIT_LOCAL_TTY | BIT_FALLBACK_GRUB | BIT_LAST_BLESSED_GEN;
-const FULL_ALLOWLIST_MASK: u64 = MANDATORY_ALLOWLIST_MASK | BIT_OFFLINE_FIDO2_SLOT;
+const MANDATORY_ALLOWLIST_MASK: u64 = BIT_SSHD
+    | BIT_RESCUE_IROH
+    | BIT_LOCAL_TTY
+    | BIT_FALLBACK_GRUB
+    | BIT_LAST_BLESSED_GEN
+    | BIT_OFFLINE_FIDO2_SLOT;
+const FULL_ALLOWLIST_MASK: u64 = MANDATORY_ALLOWLIST_MASK;
 
 // Decision / error codes
 const ALLOW: i64 = 0;
@@ -215,7 +219,7 @@ struct TestCase {
 }
 
 /// Reference Rust oracle matching `kernels/fleet/onixos_rescue_guard.nssa` 1-to-1.
-fn oracle_onixos_rescue_guard(req: &[u8; REQ_BYTES], req_len: u64, _flags: u64) -> RescueAudit {
+fn oracle_onixos_rescue_guard(req: &[u8; REQ_BYTES], req_len: u64, flags: u64) -> RescueAudit {
     if req_len != REQ_BYTES as u64 {
         return RescueAudit {
             decision_code: E_INVALID_MUTATION,
@@ -246,11 +250,11 @@ fn oracle_onixos_rescue_guard(req: &[u8; REQ_BYTES], req_len: u64, _flags: u64) 
         (E_INSUFFICIENT_RESCUE_CHANNELS, 0)
     } else if gc_prot != 0 {
         (E_GC_PROTECTED_GEN, 0)
-    } else if kind == KIND_DEPLOY_SWITCH && watchdog != 1 {
+    } else if kind != KIND_GC_PLAN && watchdog != 1 {
         (E_NO_ROLLBACK_WATCHDOG, 0)
     } else if quorum != 1 {
         (E_QUORUM_LOCKOUT, 0)
-    } else if rsv != 0 {
+    } else if (rsv | flags) != 0 {
         (E_NONZERO_RESERVED, 0)
     } else {
         (ALLOW, 0)
@@ -797,22 +801,10 @@ fn build_exhaustive_test_cases() -> Vec<TestCase> {
         flags: 0,
     });
     cases.push(TestCase {
-        label: "allow_deploy_switch_min_allowlist_0x1f",
-        req_bytes: RescueMutationDesc {
-            protected_allowlist_mask: MANDATORY_ALLOWLIST_MASK,
-            target_disable_mask: BIT_OFFLINE_FIDO2_SLOT | 0x80,
-            remaining_rescue_channels: 2,
-            ..base
-        }
-        .to_bytes(),
-        req_len: 64,
-        flags: 0,
-    });
-    cases.push(TestCase {
-        label: "allow_containment_action_no_watchdog_needed",
+        label: "allow_containment_action_with_watchdog",
         req_bytes: RescueMutationDesc {
             mutation_kind: KIND_CONTAINMENT_ACTION,
-            has_boot_bless_watchdog: 0,
+            has_boot_bless_watchdog: 1,
             target_disable_mask: 0xFF00,
             remaining_rescue_channels: 2,
             ..base
@@ -822,7 +814,7 @@ fn build_exhaustive_test_cases() -> Vec<TestCase> {
         flags: 0,
     });
     cases.push(TestCase {
-        label: "allow_gc_plan_no_protected_gen",
+        label: "allow_gc_plan_no_watchdog_needed",
         req_bytes: RescueMutationDesc {
             mutation_kind: KIND_GC_PLAN,
             has_boot_bless_watchdog: 0,
@@ -835,10 +827,10 @@ fn build_exhaustive_test_cases() -> Vec<TestCase> {
         flags: 0,
     });
     cases.push(TestCase {
-        label: "allow_firewall_rewrite",
+        label: "allow_firewall_rewrite_with_watchdog",
         req_bytes: RescueMutationDesc {
             mutation_kind: KIND_FIREWALL_REWRITE,
-            has_boot_bless_watchdog: 0,
+            has_boot_bless_watchdog: 1,
             target_disable_mask: 0x0080,
             remaining_rescue_channels: 2,
             ..base
@@ -847,11 +839,46 @@ fn build_exhaustive_test_cases() -> Vec<TestCase> {
         req_len: 64,
         flags: 0,
     });
+    // S3 hardening: nonzero flags MUST fail closed (-8 = E_NONZERO_RESERVED)
     cases.push(TestCase {
-        label: "allow_with_nonzero_flags_ignored_safely",
+        label: "deny_nonzero_flags_fail_closed",
         req_bytes: base.to_bytes(),
         req_len: 64,
         flags: 0xDEAD_BEEF,
+    });
+    // S3 hardening: missing bit 5 (offline-fido2-slot) in Law 1 MUST fail closed (-2)
+    cases.push(TestCase {
+        label: "deny_allowlist_missing_offline_fido2_slot",
+        req_bytes: RescueMutationDesc {
+            protected_allowlist_mask: FULL_ALLOWLIST_MASK ^ BIT_OFFLINE_FIDO2_SLOT,
+            ..base
+        }
+        .to_bytes(),
+        req_len: 64,
+        flags: 0,
+    });
+    // S3 hardening: missing watchdog on CONTAINMENT_ACTION & FIREWALL_REWRITE MUST fail closed (-6)
+    cases.push(TestCase {
+        label: "deny_containment_no_watchdog",
+        req_bytes: RescueMutationDesc {
+            mutation_kind: KIND_CONTAINMENT_ACTION,
+            has_boot_bless_watchdog: 0,
+            ..base
+        }
+        .to_bytes(),
+        req_len: 64,
+        flags: 0,
+    });
+    cases.push(TestCase {
+        label: "deny_firewall_rewrite_no_watchdog",
+        req_bytes: RescueMutationDesc {
+            mutation_kind: KIND_FIREWALL_REWRITE,
+            has_boot_bless_watchdog: 0,
+            ..base
+        }
+        .to_bytes(),
+        req_len: 64,
+        flags: 0,
     });
 
     // --- Negative -1: Bad length (req_len != 64) ---

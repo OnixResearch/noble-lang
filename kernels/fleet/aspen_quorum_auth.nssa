@@ -71,6 +71,7 @@ fn aspen_quorum_auth(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> 
   let mut %mask = 0
   let mut %distinct_count = 0
   let mut %audit_approved_ttl = 0
+  let mut %rem_ttl = 0
 
   // Step 1: Exact 128-byte request length gate (zero reads from %req unless len == 128)
   %len_ok = i64.eq %req_len, %c128
@@ -100,7 +101,8 @@ fn aspen_quorum_auth(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> 
     if %s3_run {
       %not_expired = i64.ult %now_epoch, %expires_at
       if %not_expired {
-        %rem_ttl = i64.sub %expires_at, %now_epoch
+        %rem_calc = i64.sub %expires_at, %now_epoch
+        %rem_ttl = copy %rem_calc
         %rem_le_max = i64.ule %rem_ttl, %max_ttl
         if %rem_le_max {
         } else {
@@ -112,16 +114,19 @@ fn aspen_quorum_auth(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> 
     } else {
     }
 
-    // Step 4: Strict TTL non-escalation (1 <= approved <= requested <= max <= 86400)
+    // Step 4: Strict TTL non-escalation (1 <= approved <= requested <= max <= 86400
+    //         AND approved <= expires_at - now_epoch)
     %s4_run = i64.eq %decision, %c0
     if %s4_run {
       %app_ge1 = i64.ule %c1, %approved_ttl
       %app_le_req = i64.ule %approved_ttl, %requested_ttl
+      %app_le_rem = i64.ule %approved_ttl, %rem_ttl
       %req_le_max = i64.ule %requested_ttl, %max_ttl
       %max_le_day = i64.ule %max_ttl, %c86400
       %t1 = i64.and %app_ge1, %app_le_req
-      %t2 = i64.and %t1, %req_le_max
-      %ttl_ok = i64.and %t2, %max_le_day
+      %t2 = i64.and %t1, %app_le_rem
+      %t3 = i64.and %t2, %req_le_max
+      %ttl_ok = i64.and %t3, %max_le_day
       if %ttl_ok {
       } else {
         %decision = const -4
@@ -253,10 +258,23 @@ fn aspen_quorum_auth(buf.u8 %req, buf.u8 %audit, %req_len: i64, %flags: i64) -> 
     } else {
     }
 
-    // Step 10: Trailing reserved word must be zero -> else -14 (E_NONZERO_RESERVED)
+    // Step 10: Trailing unused signature slots [sig_count..4) AND reserved word must be zero
+    //          -> else -14 (E_NONZERO_RESERVED)
     %s10_run = i64.eq %decision, %c0
     if %s10_run {
-      %res_ok = i64.eq %reserved_zero, %c0
+      let mut %trailing_nz = copy %reserved_zero
+      for %u in 0..%c4 {
+        %is_unused = i64.ule %sig_count, %u
+        if %is_unused {
+          %u_off = i64.shl %u, %c3
+          %uslot_raw = i64.add %c88, %u_off
+          %uslot_off = i64.and %uslot_raw, %c127
+          %uword = buf.load.u64 %req, %uslot_off
+          %trailing_nz = i64.or %trailing_nz, %uword
+        } else {
+        }
+      }
+      %res_ok = i64.eq %trailing_nz, %c0
       if %res_ok {
         %audit_approved_ttl = copy %approved_ttl
       } else {

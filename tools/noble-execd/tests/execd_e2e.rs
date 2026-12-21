@@ -1180,7 +1180,6 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     // 16B verified symbol body + 16B x86_64 NOP (0x90) padding (zero unverified gap bytes).
     let mut exec_text = [0x90u8; 32];
     exec_text[..16].copy_from_slice(&honest);
-    let payload = [0u8; 64];
     let syms = [NpkgV3BuildSymbol {
         name: "execd_v3_sym",
         exec_offset: 0,
@@ -1201,7 +1200,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         abi_id: [0x33; 32],
         metadata_bytes: b"{}",
         exec_text_bytes: &exec_text,
-        payload_bytes: &payload,
+        payload_bytes: &exec_text,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &syms,
@@ -1291,7 +1290,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         abi_id: [0x33; 32],
         metadata_bytes: b"{}",
         exec_text_bytes: &dirty_exec_text,
-        payload_bytes: &payload,
+        payload_bytes: &dirty_exec_text,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &syms,
@@ -1312,7 +1311,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         abi_id: [0x33; 32],
         metadata_bytes: b"{}",
         exec_text_bytes: &exec_text,
-        payload_bytes: &payload,
+        payload_bytes: &exec_text,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &bad_syms,
@@ -1346,7 +1345,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         abi_id: [0x33; 32],
         metadata_bytes: b"{}",
         exec_text_bytes: &swapped_text,
-        payload_bytes: &payload,
+        payload_bytes: &swapped_text,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &syms,
