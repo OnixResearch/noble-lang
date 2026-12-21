@@ -1492,6 +1492,31 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             }
         };
 
+        // Cross-check authenticated `.npkg` v3 envelopes against bare-metal Verus-backed
+        // `noble_pcc_self::canonical_verify_v3_envelope` so C-ABI, bare-metal, and Rust
+        // share ONE canonical structural + PQC + dev-key-firewall semantics.
+        if !lms_pubkey_ptr.is_null() && !lms_sig_ptr.is_null() {
+            let pk_bytes = unsafe {
+                borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
+            }?;
+            let sig_bytes = unsafe {
+                borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
+            }?;
+            let self_auth = if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
+                noble_pcc_self::types::AdmitAuth::HssL2V3 {
+                    pubkey_bytes: pk_bytes,
+                    sig_bytes,
+                }
+            } else {
+                noble_pcc_self::types::AdmitAuth::LmsV3 {
+                    pubkey_bytes: pk_bytes,
+                    sig_bytes,
+                }
+            };
+            noble_pcc_self::canonical_verify_v3_envelope(npkg_bytes, &self_auth)
+                .map_err(|e| crate::admit_minimal_bridge::map_minimal_admit_error_kind(e.kind))?;
+        }
+
         let checkpoint = cached_base_checkpoint(base_ndjson)?;
         let auth = match parsed_pqc.as_ref() {
             Some(ParsedStdlibPqc::Lms(pk, sig)) => {

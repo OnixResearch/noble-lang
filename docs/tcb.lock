@@ -268,6 +268,18 @@
       "role": "transitive_leaf",
       "via": "serde_json",
       "checksum": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+    },
+    {
+      "name": "noble-code-bind-fixture",
+      "version": "0.1.0",
+      "role": "dev_only_workspace_fixture",
+      "via": "noble-witness-check [dev-dependencies] (never in runtime [dependencies])"
+    },
+    {
+      "name": "noble-store-core",
+      "version": "0.1.0",
+      "role": "dev_only_workspace_fixture_transitive",
+      "via": "noble-code-bind-fixture [dev-dependencies]"
     }
   ],
   "pinned_toolchain": {

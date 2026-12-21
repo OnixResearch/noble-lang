@@ -1497,105 +1497,18 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                     verify_pinned_artifacts(&verified_symbols, pinned)?;
                     pinned.check_policy(&container.abi_id, &container.contract_id, symbol_receipts_json.is_some())?;
                 }
-                let live_cfg = match replay_policy {
-                    NpkgReplayPolicy::StaticUnreplayed => None,
-                    NpkgReplayPolicy::RequireLiveReplay(cfg) => Some(*cfg),
-                };
-                let stack_bounds: BTreeMap<String, u64> = verified_symbols.iter().map(|s| (s.name().to_string(), u64::from(s.stack_bound()))).collect();
-                let pkg_witness = verify_package_so_with_live_replay_and_bounds(
-                    slice_payload,
+                return finalize_lms_npkg_witness(LmsNpkgFinalizeArgs {
+                    container: &container,
+                    npkg_blake3,
+                    so_payload: slice_payload,
                     manifest_json,
                     pubkey,
-                    PackageSoBoundsOptions {
-                        symbol_override: None,
-                        symbol_receipts_json,
-                        live_replay: live_cfg,
-                        symbol_stack_bounds: Some(&stack_bounds),
-                        certified_bound: None,
-                    },
-                )?;
-                if !pkg_witness.authenticated() {
-                    return Err(werr("E_NPKG_ADMISSION_INVARIANT", "package verifier did not authenticate the payload"));
-                }
-                if pkg_witness.admitted() || pkg_witness.verified() {
-                    return Err(werr("E_WITNESS_VERDICT_ESCALATION", "package verifier cannot discharge a consumer-owned proof obligation"));
-                }
-                if pkg_witness.unverified_text_bytes() != 0 {
-                    return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", format!("payload has {} unverified RX bytes", pkg_witness.unverified_text_bytes())));
-                }
-                let live_replayed = pkg_witness.live_replayed();
-                if matches!(replay_policy, NpkgReplayPolicy::RequireLiveReplay(_))
-                    && (!live_replayed || !pkg_witness.independent_kernel_verified())
-                {
-                    return Err(werr("E_WITNESS_LIVE_REPLAY_REQUIRED", "live triple-kernel replay did not complete for all exported symbols"));
-                }
-                let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
-                let exported_symbol_count = verified_symbols.len();
-                let symbol_receipts = pkg_witness.symbol_receipts().cloned();
-                let verified_pinned_map = match opt_pinned {
-                    Some(_) if symbol_receipts_json.is_none() => None,
-                    Some(pinned) => {
-                        let sr = symbol_receipts.as_ref().ok_or_else(|| {
-                            werr("E_NPKG_PINNED_SPEC_MISSING", "--pinned-spec-manifest requires embedded `witness` section or --symbol-receipts")
-                        })?;
-                        let raw_wit = symbol_receipts_json.ok_or_else(|| {
-                            werr("E_NPKG_PINNED_SPEC_MISSING", "missing symbol receipts JSON for spec_id binding")
-                        })?;
-                        let val = parse_strict_json(raw_wit, "E_WITNESS_DUPLICATE_JSON_KEY", "E_NPKG_WITNESS_INVALID", "witness symbol receipts")?;
-                        let bundle: UntrustedSymbolReceiptBundle = serde_json::from_value(val)
-                            .map_err(|e| werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", format!("bundle decode failed: {e}")))?;
-                        let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
-                            .map_err(|_| werr("E_NPKG_TOO_MANY_SYMBOLS", "symbol cap overflow"))?;
-                        let mut sym_specs = BTreeMap::new();
-                        for e in bundle.symbols {
-                            if sym_specs.len() >= max_syms {
-                                return Err(werr("E_NPKG_TOO_MANY_SYMBOLS", format!("witness bundle exceeds {NPKG_MAX_SYMBOLS} symbols")));
-                            }
-                            sym_specs.insert(e.symbol_name, decode_strict_hex_32(&e.spec_id, "symbol.spec_id")?);
-                        }
-                        if sr.receipt_bound_symbol_count() != audited.exported_symbols.len() {
-                            return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "not all exported symbols have verified receipts"));
-                        }
-                        pinned.check_bundle(sr.bundle_blake3())?;
-                        Some(verify_pinned_spec_coverage(&audited.exported_symbols, &sym_specs, pinned)?)
-                    }
-                    None => None,
-                };
-                let replayed_symbol_count = pkg_witness.replayed_symbol_count();
-                let replayed_kernel_pins = symbol_receipts.as_ref().and_then(|s| s.pinned_kernel_sha256s().cloned());
-                let auth_mode = if opt_pinned.is_some() { NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC } else { NPKG_AUTH_MODE_LMS_PUBKEY };
-                let proven_execution_bound = crate::bound::verify_optional_bound(pkg_witness.proven_execution_bound())?;
-                return Ok(VerifiedNpkgWitness {
-                    schema: NPKG_WITNESS_SCHEMA,
-                    status,
-                    auth_mode,
-                    authenticated: true,
-                    admitted: false,
-                    verified: false,
-                    live_replayed,
-                    independent_kernel_verified: live_replayed,
-                    // Nothing is verified (`verified: false`), so no byte is (audit F7).
-                    unverified_text_bytes: container.exec_text_len,
-                    uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
-                    wx_clean: true,
-                    npkg_blake3,
-                    header_blake3: encode_hex(&container.header_blake3),
-                    spec_id: encode_hex(&container.spec_id),
-                    contract_id: encode_hex(&container.contract_id),
-                    abi_id: encode_hex(&container.abi_id),
-                    artifact_blake3: encode_hex(&container.artifact_blake3),
-                    so_blake3: encode_hex(&inputs.so_blake3),
-                    exec_text_blake3: encode_hex(&container.exec_text_blake3),
-                    exec_text_off: container.exec_text_off,
-                    exec_text_len: container.exec_text_len,
-                    exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
-                    replayed_symbol_count, verified_symbol_count: 0,
-                    symbols: verified_symbols,
-                    execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
-                    exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
-                    peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
-                    proven_execution_bound,
-                    symbol_receipts, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins,
+                    inputs: &inputs,
+                    audited: &audited,
+                    opt_pinned,
+                    symbol_receipts_json,
+                    replay_policy,
+                    verified_symbols,
                     target_isa: Some(req_isa.to_string()),
                 });
             }
@@ -1751,133 +1664,150 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                 pinned.check_policy(&container.abi_id, &container.contract_id, symbol_receipts_json.is_some())?;
             }
 
-            let live_cfg = match replay_policy {
-                NpkgReplayPolicy::StaticUnreplayed => None,
-                NpkgReplayPolicy::RequireLiveReplay(cfg) => Some(*cfg),
-            };
-            let stack_bounds: BTreeMap<String, u64> = verified_symbols.iter().map(|s| (s.name().to_string(), u64::from(s.stack_bound()))).collect();
-            let pkg_witness = verify_package_so_with_live_replay_and_bounds(container.payload, manifest_json, pubkey, PackageSoBoundsOptions { symbol_override: None, symbol_receipts_json, live_replay: live_cfg, symbol_stack_bounds: Some(&stack_bounds), certified_bound: None })?;
-
-            if !pkg_witness.authenticated() {
-                return Err(werr(
-                    "E_NPKG_ADMISSION_INVARIANT",
-                    "package verifier did not authenticate the payload",
-                ));
-            }
-            if pkg_witness.admitted() || pkg_witness.verified() {
-                return Err(werr(
-                    "E_WITNESS_VERDICT_ESCALATION",
-                    "package verifier cannot discharge a consumer-owned proof obligation",
-                ));
-            }
-            if pkg_witness.unverified_text_bytes() != 0 {
-                return Err(werr(
-                    "E_WITNESS_UNVERIFIED_EXEC_BYTES",
-                    format!("payload has {} unverified RX bytes", pkg_witness.unverified_text_bytes()),
-                ));
-            }
-
-            let live_replayed = pkg_witness.live_replayed();
-            if matches!(replay_policy, NpkgReplayPolicy::RequireLiveReplay(_))
-                && (!live_replayed || !pkg_witness.independent_kernel_verified())
-            {
-                return Err(werr(
-                    "E_WITNESS_LIVE_REPLAY_REQUIRED",
-                    "live triple-kernel replay did not complete for all exported symbols",
-                ));
-            }
-            let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
-
-            let exported_symbol_count = verified_symbols.len();
-            let symbol_receipts = pkg_witness.symbol_receipts().cloned();
-            let verified_pinned_map = match opt_pinned {
-                Some(_) if symbol_receipts_json.is_none() => None,
-                Some(pinned) => {
-                    let sr = symbol_receipts.as_ref().ok_or_else(|| {
-                        werr(
-                            "E_NPKG_PINNED_SPEC_MISSING",
-                            "--pinned-spec-manifest requires embedded `witness` section or --symbol-receipts",
-                        )
-                    })?;
-                    let raw_wit = symbol_receipts_json.ok_or_else(|| {
-                        werr("E_NPKG_PINNED_SPEC_MISSING", "missing symbol receipts JSON for spec_id binding")
-                    })?;
-                    let val = parse_strict_json(
-                        raw_wit,
-                        "E_WITNESS_DUPLICATE_JSON_KEY",
-                        "E_NPKG_WITNESS_INVALID",
-                        "witness symbol receipts",
-                    )?;
-                    let bundle: UntrustedSymbolReceiptBundle = serde_json::from_value(val)
-                        .map_err(|e| werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", format!("bundle decode failed: {e}")))?;
-                    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
-                        .map_err(|_| werr("E_NPKG_TOO_MANY_SYMBOLS", "symbol cap overflow"))?;
-                    let mut sym_specs = BTreeMap::new();
-                    for e in bundle.symbols {
-                        if sym_specs.len() >= max_syms {
-                            return Err(werr("E_NPKG_TOO_MANY_SYMBOLS", format!("witness bundle exceeds {NPKG_MAX_SYMBOLS} symbols")));
-                        }
-                        sym_specs.insert(e.symbol_name, decode_strict_hex_32(&e.spec_id, "symbol.spec_id")?);
-                    }
-                    if sr.receipt_bound_symbol_count() != audited.exported_symbols.len() {
-                        return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "not all exported symbols have verified receipts"));
-                    }
-                    pinned.check_bundle(sr.bundle_blake3())?;
-                    Some(verify_pinned_spec_coverage(
-                        &audited.exported_symbols,
-                        &sym_specs,
-                        pinned,
-                    )?)
-                }
-                None => None,
-            };
-
-            let replayed_symbol_count = pkg_witness.replayed_symbol_count();
-            let replayed_kernel_pins =
-                symbol_receipts.as_ref().and_then(|s| s.pinned_kernel_sha256s().cloned());
-            let auth_mode = if opt_pinned.is_some() {
-                NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
-            } else {
-                NPKG_AUTH_MODE_LMS_PUBKEY
-            };
-
-            let proven_execution_bound = crate::bound::verify_optional_bound(pkg_witness.proven_execution_bound())?;
-            Ok(VerifiedNpkgWitness {
-                schema: NPKG_WITNESS_SCHEMA,
-                status,
-                auth_mode,
-                authenticated: true,
-                // An LMS signature authenticates assertions; it does not discharge a proof.
-                admitted: false,
-                verified: false,
-                live_replayed,
-                independent_kernel_verified: live_replayed,
-                // Nothing is verified (`verified: false`), so no byte is (audit F7).
-                unverified_text_bytes: container.exec_text_len,
-                uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
-                wx_clean: true,
+            finalize_lms_npkg_witness(LmsNpkgFinalizeArgs {
+                container: &container,
                 npkg_blake3,
-                header_blake3: encode_hex(&container.header_blake3),
-                spec_id: encode_hex(&container.spec_id),
-                contract_id: encode_hex(&container.contract_id),
-                abi_id: encode_hex(&container.abi_id),
-                artifact_blake3: encode_hex(&container.artifact_blake3),
-                so_blake3: encode_hex(&inputs.so_blake3),
-                exec_text_blake3: encode_hex(&container.exec_text_blake3),
-                exec_text_off: container.exec_text_off,
-                exec_text_len: container.exec_text_len,
-                exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
-                replayed_symbol_count, verified_symbol_count: 0,
-                symbols: verified_symbols,
-                execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
-                exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
-                peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
-                proven_execution_bound,
-                symbol_receipts, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins,
+                so_payload: container.payload,
+                manifest_json,
+                pubkey,
+                inputs: &inputs,
+                audited: &audited,
+                opt_pinned,
+                symbol_receipts_json,
+                replay_policy,
+                verified_symbols,
                 target_isa: target_isa.map(ToOwned::to_owned),
             })
         }
     }
+}
+
+struct LmsNpkgFinalizeArgs<'a> {
+    container: &'a VerifiedNpkgContainer<'a>,
+    npkg_blake3: String,
+    so_payload: &'a [u8],
+    manifest_json: &'a str,
+    pubkey: &'a LmsPublicKey,
+    inputs: &'a crate::package_so::VerifiedPackageIdentity,
+    audited: &'a crate::package_so::AuditedSoExec,
+    opt_pinned: Option<&'a PinnedSpecPolicy>,
+    symbol_receipts_json: Option<&'a str>,
+    replay_policy: &'a NpkgReplayPolicy<'a>,
+    verified_symbols: Vec<VerifiedNpkgSymbol>,
+    target_isa: Option<String>,
+}
+
+fn finalize_lms_npkg_witness(
+    args: LmsNpkgFinalizeArgs<'_>,
+) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
+    let LmsNpkgFinalizeArgs {
+        container, npkg_blake3, so_payload, manifest_json, pubkey, inputs, audited,
+        opt_pinned, symbol_receipts_json, replay_policy, verified_symbols, target_isa,
+    } = args;
+    let live_cfg = match replay_policy {
+        NpkgReplayPolicy::StaticUnreplayed => None,
+        NpkgReplayPolicy::RequireLiveReplay(cfg) => Some(*cfg),
+    };
+    let stack_bounds: BTreeMap<String, u64> = verified_symbols
+        .iter()
+        .map(|s| (s.name().to_string(), u64::from(s.stack_bound())))
+        .collect();
+    let pkg_witness = verify_package_so_with_live_replay_and_bounds(
+        so_payload,
+        manifest_json,
+        pubkey,
+        PackageSoBoundsOptions {
+            symbol_override: None,
+            symbol_receipts_json,
+            live_replay: live_cfg,
+            symbol_stack_bounds: Some(&stack_bounds),
+            certified_bound: None,
+        },
+    )?;
+    if !pkg_witness.authenticated() {
+        return Err(werr("E_NPKG_ADMISSION_INVARIANT", "package verifier did not authenticate the payload"));
+    }
+    if pkg_witness.admitted() || pkg_witness.verified() {
+        return Err(werr("E_WITNESS_VERDICT_ESCALATION", "package verifier cannot discharge a consumer-owned proof obligation"));
+    }
+    let expected_unverified = u64::try_from(audited.pf_x_len).unwrap_or(u64::MAX);
+    if pkg_witness.unverified_text_bytes() != expected_unverified {
+        return Err(werr(
+            "E_WITNESS_UNVERIFIED_EXEC_BYTES",
+            format!(
+                "payload unverified RX byte count ({}) disagrees with PF_X length ({expected_unverified})",
+                pkg_witness.unverified_text_bytes()
+            ),
+        ));
+    }
+    let live_replayed = pkg_witness.live_replayed();
+    if matches!(replay_policy, NpkgReplayPolicy::RequireLiveReplay(_))
+        && (!live_replayed || !pkg_witness.independent_kernel_verified())
+    {
+        return Err(werr("E_WITNESS_LIVE_REPLAY_REQUIRED", "live triple-kernel replay did not complete for all exported symbols"));
+    }
+    let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
+    let exported_symbol_count = verified_symbols.len();
+    let symbol_receipts = pkg_witness.symbol_receipts().cloned();
+    let verified_pinned_map = match opt_pinned {
+        Some(_) if symbol_receipts_json.is_none() => None,
+        Some(pinned) => {
+            let sr = symbol_receipts.as_ref().ok_or_else(|| {
+                werr("E_NPKG_PINNED_SPEC_MISSING", "--pinned-spec-manifest requires embedded `witness` section or --symbol-receipts")
+            })?;
+            let raw_wit = symbol_receipts_json.ok_or_else(|| {
+                werr("E_NPKG_PINNED_SPEC_MISSING", "missing symbol receipts JSON for spec_id binding")
+            })?;
+            let val = parse_strict_json(raw_wit, "E_WITNESS_DUPLICATE_JSON_KEY", "E_NPKG_WITNESS_INVALID", "witness symbol receipts")?;
+            let bundle: UntrustedSymbolReceiptBundle = serde_json::from_value(val)
+                .map_err(|e| werr("E_WITNESS_SYMBOL_RECEIPT_PARSE", format!("bundle decode failed: {e}")))?;
+            let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
+                .map_err(|_| werr("E_NPKG_TOO_MANY_SYMBOLS", "symbol cap overflow"))?;
+            let mut sym_specs = BTreeMap::new();
+            for e in bundle.symbols {
+                if sym_specs.len() >= max_syms {
+                    return Err(werr("E_NPKG_TOO_MANY_SYMBOLS", format!("witness bundle exceeds {NPKG_MAX_SYMBOLS} symbols")));
+                }
+                sym_specs.insert(e.symbol_name, decode_strict_hex_32(&e.spec_id, "symbol.spec_id")?);
+            }
+            if sr.receipt_bound_symbol_count() != audited.exported_symbols.len() {
+                return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "not all exported symbols have verified receipts"));
+            }
+            pinned.check_bundle(sr.bundle_blake3())?;
+            Some(verify_pinned_spec_coverage(&audited.exported_symbols, &sym_specs, pinned)?)
+        }
+        None => None,
+    };
+    let replayed_symbol_count = pkg_witness.replayed_symbol_count();
+    let replayed_kernel_pins = symbol_receipts.as_ref().and_then(|s| s.pinned_kernel_sha256s().cloned());
+    let auth_mode = if opt_pinned.is_some() { NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC } else { NPKG_AUTH_MODE_LMS_PUBKEY };
+    let proven_execution_bound = crate::bound::verify_optional_bound(pkg_witness.proven_execution_bound())?;
+    Ok(VerifiedNpkgWitness {
+        schema: NPKG_WITNESS_SCHEMA, status, auth_mode,
+        authenticated: true, admitted: false, verified: false,
+        live_replayed, independent_kernel_verified: live_replayed,
+        // Nothing is verified (`verified: false`), so no byte is (audit F7).
+        unverified_text_bytes: container.exec_text_len,
+        uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
+        wx_clean: true, npkg_blake3,
+        header_blake3: encode_hex(&container.header_blake3),
+        spec_id: encode_hex(&container.spec_id),
+        contract_id: encode_hex(&container.contract_id),
+        abi_id: encode_hex(&container.abi_id),
+        artifact_blake3: encode_hex(&container.artifact_blake3),
+        so_blake3: encode_hex(&inputs.so_blake3),
+        exec_text_blake3: encode_hex(&container.exec_text_blake3),
+        exec_text_off: container.exec_text_off,
+        exec_text_len: container.exec_text_len,
+        exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
+        replayed_symbol_count, verified_symbol_count: 0,
+        symbols: verified_symbols,
+        execution_model: pkg_witness.execution_model().map(ToOwned::to_owned),
+        exec_fn: pkg_witness.exec_fn().map(ToOwned::to_owned),
+        peak_stack_fn: pkg_witness.peak_stack_fn().map(ToOwned::to_owned),
+        proven_execution_bound, symbol_receipts,
+        pinned_spec_ids: verified_pinned_map, replayed_kernel_pins, target_isa,
+    })
 }
 
 mod v3_helpers;

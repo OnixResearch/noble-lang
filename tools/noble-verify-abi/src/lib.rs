@@ -29,6 +29,50 @@ pub use admit_minimal_bridge::{
     NOBLE_MINIMAL_AUTH_HSS_L2_V3, NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC,
     NOBLE_MINIMAL_AUTH_LMS_V3,
 };
+pub use noble_pcc_self::{canonical_admit_core, canonical_verify_v3_envelope};
+
+/// Canonical Verus-backed `#![no_std]` `.npkg` v3 admitter C-ABI entry point.
+///
+/// Delegates directly to [`noble_verify_abi_admit_npkg_v3_minimal`] ->
+/// `noble_pcc_self::canonical_admit_core`.
+#[no_mangle]
+pub unsafe extern "C" fn noble_verify_abi_canonical_admit_core(
+    npkg_ptr: *const u8,
+    npkg_len: usize,
+    base_checkpoint_ptr: *const u8,
+    base_checkpoint_len: usize,
+    auth_mode: u32,
+    expected_spec_id_32: *const u8,
+    expected_exec_text_blake3_32: *const u8,
+    expected_artifact_blake3_32: *const u8,
+    pubkey_ptr: *const u8,
+    pubkey_len: usize,
+    sig_ptr: *const u8,
+    sig_len: usize,
+    expected_stmts_ptr: *const NobleMinimalExpectedStmtDesc,
+    expected_stmts_count: usize,
+    out: *mut NobleMinimalAdmitOut,
+) -> i32 {
+    unsafe {
+        noble_verify_abi_admit_npkg_v3_minimal(
+            npkg_ptr,
+            npkg_len,
+            base_checkpoint_ptr,
+            base_checkpoint_len,
+            auth_mode,
+            expected_spec_id_32,
+            expected_exec_text_blake3_32,
+            expected_artifact_blake3_32,
+            pubkey_ptr,
+            pubkey_len,
+            sig_ptr,
+            sig_len,
+            expected_stmts_ptr,
+            expected_stmts_count,
+            out,
+        )
+    }
+}
 
 use core::ffi::c_char;
 use core::mem::size_of;

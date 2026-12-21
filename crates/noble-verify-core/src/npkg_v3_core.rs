@@ -2272,20 +2272,13 @@ fn decode_v3_nfat_directory<'a>(
 /// Complete `#![no_std]` `.npkg` v3 verifier & UNCONDITIONAL embedded `NLD1` CIC replayer
 /// (`r[NPKGV3-LOADER-01]`, `r[RELDEF-DEFAULT-01]`, `r[RELDEF-KEYS-01]`).
 ///
-/// Even when SP 800-208 LMS/HSS authentication succeeds, this function UNCONDITIONALLY
-/// replays every single embedded `NLD1` proof delta for every `(isa_slice, exported_symbol)`
-/// via `#![no_std]` [`NoStdLeanKernel::verify_binary_delta_export`] BEFORE minting the sealed
-/// [`NpkgV3SpecVerifiedView`].
-pub fn verify_npkg_v3_and_replay_nld1<'a>(
-    npkg_bytes: &'a [u8],
+/// Authenticate publisher identity / optional pins + enforce production dev-key firewall
+/// (`DEV_CI_LMS_PUBKEY_BLAKE3`) over a verified [`NpkgV3StructuralView`].
+pub fn verify_npkg_v3_auth(
+    structure: &NpkgV3StructuralView<'_>,
     auth: &NpkgV3Auth<'_>,
-    replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
-    // 1. Structural & Verus-verified 1-to-1 proof bijection check.
-    let structure = verify_npkg_v3_structural_bytes(npkg_bytes)?;
-
-    // 2. Authenticate publisher identity / optional pins + enforce production dev-key firewall.
-    let auth_verdict = match auth {
+) -> Result<NpkgAuthVerdict, NpkgV3Error> {
+    match auth {
         NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id,
             expected_exec_text_blake3,
@@ -2315,7 +2308,10 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
                     ));
                 }
             }
-            keyless_verdict(expected_exec_text_blake3, expected_artifact_blake3)
+            Ok(keyless_verdict(
+                expected_exec_text_blake3,
+                expected_artifact_blake3,
+            ))
         }
         NpkgV3Auth::PinnedLmsSignatureV3 {
             pubkey,
@@ -2330,7 +2326,7 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
                     format!("SP 800-208 LMS v3 verification failed: {e}"),
                 )
             })?;
-            NpkgAuthVerdict::LmsVerified(verified)
+            Ok(NpkgAuthVerdict::LmsVerified(verified))
         }
         NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
             pubkey,
@@ -2351,7 +2347,7 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
                     format!("SP 800-208 embedded LMS v3 verification failed: {e}"),
                 )
             })?;
-            NpkgAuthVerdict::LmsVerified(verified)
+            Ok(NpkgAuthVerdict::LmsVerified(verified))
         }
         NpkgV3Auth::PinnedHssSignatureV3 {
             pubkey,
@@ -2366,9 +2362,25 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
                     format!("SP 800-208 HSS v3 verification failed: {e}"),
                 )
             })?;
-            NpkgAuthVerdict::HssVerified(audit)
+            Ok(NpkgAuthVerdict::HssVerified(audit))
         }
-    };
+    }
+}
+
+/// Even when SP 800-208 LMS/HSS authentication succeeds, this function UNCONDITIONALLY
+/// replays every single embedded `NLD1` proof delta for every `(isa_slice, exported_symbol)`
+/// via `#![no_std]` [`NoStdLeanKernel::verify_binary_delta_export`] BEFORE minting the sealed
+/// [`NpkgV3SpecVerifiedView`].
+pub fn verify_npkg_v3_and_replay_nld1<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    replay_policy: &NpkgV3ReplayPolicy<'_>,
+) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
+    // 1. Structural & Verus-verified 1-to-1 proof bijection check.
+    let structure = verify_npkg_v3_structural_bytes(npkg_bytes)?;
+
+    // 2. Authenticate publisher identity / optional pins + enforce production dev-key firewall.
+    let auth_verdict = verify_npkg_v3_auth(&structure, auth)?;
 
     // 3. UNCONDITIONAL `#![no_std]` NoStdLeanKernel CIC replay of EVERY embedded NLD1 delta!
     //    Compromised signing key CANNOT bypass this check.

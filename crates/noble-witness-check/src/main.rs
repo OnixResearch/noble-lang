@@ -5,15 +5,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
-use noble_pcc::pcc_elf::{resolve_default_lean_bin, ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
-use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
+use noble_pcc::cli::cli_arg_val_checked;
+use noble_pcc::pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
 use noble_witness_check::npkg::run_verify_npkg_cli_with_env;
 use noble_witness_check::{
     escape_audit_text, parse_lms_pubkey_hex, run_certify_native_refine_cli, run_show_export_cli,
-    run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_receipt_json, LiveReplayConfig,
-    OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
+    run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json, verify_receipt_json,
+    ReceiptCheckOptions, WitnessCheckError,
 };
 
 fn capture_toolchain_env() -> ToolchainSearchEnv {
@@ -95,10 +93,6 @@ fn read_text(path: &str, label: &str) -> Result<String, WitnessCheckError> {
     fs::read_to_string(path).map_err(|e| WitnessCheckError::new("E_IO", format!("failed reading {label} `{path}`: {e}")))
 }
 
-fn read_bytes(path: &str, label: &str) -> Result<Vec<u8>, WitnessCheckError> {
-    fs::read(path).map_err(|e| WitnessCheckError::new("E_IO", format!("failed reading {label} `{path}`: {e}")))
-}
-
 fn handle_result(res: Result<(), WitnessCheckError>) {
     if let Err(err) = res {
         let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
@@ -148,142 +142,12 @@ fn run_verify_receipt(rest: &[String]) -> Result<(), WitnessCheckError> {
 }
 
 fn run_verify_option_b_export(rest: &[String]) -> Result<(), WitnessCheckError> {
-    check_flag_allowlist(
-        rest, "verify-option-b-export",
-        &[
-            "--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def",
-            "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3",
-            "--expected-prop-merkle", "--obligation-sexp", "--ssa", "--prog-def",
-            "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms", "--nonvacuous-theorem",
-        ],
-        &["--live-replay", "--artifact-chunked", "--require-spec-verified"],
-    )?;
-    let raw_ndjson = read_bytes(&req_arg(rest, "--ndjson", "verify-option-b-export")?, "ndjson")?;
-    let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-option-b-export")?, "manifest")?;
-    let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-option-b-export")?)?;
-    let target_theorem = req_arg(rest, "--target-theorem", "verify-option-b-export")?;
-    let artifact_def = req_arg(rest, "--artifact-def", "verify-option-b-export")?;
-    let artifact_len_u64 = parse_opt_u64_checked(rest, "--artifact-len")
-        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
-        .ok_or_else(|| WitnessCheckError::new("E_USAGE", "verify-option-b-export requires --artifact-len <VALUE>"))?;
-    let artifact_len = usize::try_from(artifact_len_u64)
-        .map_err(|_| WitnessCheckError::new("E_USAGE", "--artifact-len exceeds usize"))?;
-    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
-    let candidate_ssa = req_arg(rest, "--candidate-ssa-blake3", "verify-option-b-export")?;
-    let artifact_b3 = req_arg(rest, "--artifact-blake3", "verify-option-b-export")?;
-    let expected_prop_merkle = opt_arg(rest, "--expected-prop-merkle")?;
-    let obligation_sexp = match opt_arg(rest, "--obligation-sexp")? {
-        Some(p) => Some(read_text(&p, "obligation-sexp")?),
-        None => None,
-    };
-    let ssa_source = match opt_arg(rest, "--ssa")? {
-        Some(p) => Some(read_text(&p, "ssa")?),
-        None => None,
-    };
-    let prog_def = opt_arg(rest, "--prog-def")?;
-    let entry_pre_def = opt_arg(rest, "--entry-pre-def")?;
-    let spec_def = opt_arg(rest, "--spec-def")?;
-    let spec_ast_b3 = opt_arg(rest, "--spec-ast-blake3")?;
-    let require_spec_verified = cli_has_flag(rest, "--require-spec-verified");
-    let tc_env = capture_toolchain_env();
-    let lean_bin = opt_arg(rest, "--lean-bin")?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_default_lean_bin(&tc_env));
-    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
-        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
-        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let replay_cfg = cli_has_flag(rest, "--live-replay").then_some(LiveReplayConfig { lean_bin, timeout_ms });
-    let request = OptionBStandaloneRequest {
-        raw_ndjson: &raw_ndjson,
-        manifest_json: &raw_manifest,
-        pubkey: &pubkey,
-        resolved_sw_imports: &[],
-        target_theorem: &target_theorem,
-        artifact_def_name: &artifact_def,
-        artifact_len,
-        artifact_chunked,
-        expected_candidate_ssa_blake3: &candidate_ssa,
-        expected_artifact_blake3: &artifact_b3,
-        expected_prop_merkle_blake3: expected_prop_merkle.as_deref(),
-        obligation_sexp: obligation_sexp.as_deref(),
-        ssa_source: ssa_source.as_deref(),
-        prog_def_name: prog_def.as_deref(),
-        entry_pre_def_name: entry_pre_def.as_deref(),
-        spec_def_name: spec_def.as_deref(),
-        spec_ast_blake3: spec_ast_b3.as_deref(),
-        require_spec_verified,
-        live_replay: replay_cfg.as_ref(),
-    };
-    if let Some(name) = opt_arg(rest, "--nonvacuous-theorem")? {
-        emit_ok(&noble_witness_check::option_b::certify_store_world_export(&request, &name)?);
-    } else {
-        emit_ok(&verify_option_b_export_standalone(&request)?);
-    }
+    emit_ok(&noble_witness_check::option_b::run_verify_option_b_export_cli(rest, &capture_toolchain_env())?);
     Ok(())
 }
 
 fn run_export_option_b_ssa(rest: &[String]) -> Result<(), WitnessCheckError> {
-    check_flag_allowlist(
-        rest,
-        "export-option-b-ssa",
-        &[
-            "--ssa", "--lean", "--module", "--artifact-bin", "--spec-id", "--contract-id",
-            "--abi-id", "--max-stack-bytes", "--target-theorem", "--artifact-def", "--prog-def",
-            "--entry-pre-def", "--nonvacuous-theorem", "--proof-dir", "--out-ndjson",
-            "--base-cache-dir", "--lean-bin", "--timeout-ms",
-        ],
-        &["--artifact-chunked"],
-    )?;
-    let ssa_source = read_text(&req_arg(rest, "--ssa", "export-option-b-ssa")?, "ssa")?;
-    let untrusted_lean_source = read_text(&req_arg(rest, "--lean", "export-option-b-ssa")?, "lean")?;
-    let module_name = req_arg(rest, "--module", "export-option-b-ssa")?;
-    let artifact_bytes = read_bytes(&req_arg(rest, "--artifact-bin", "export-option-b-ssa")?, "artifact-bin")?;
-    let spec_id_hex = req_arg(rest, "--spec-id", "export-option-b-ssa")?;
-    let contract_id_hex = req_arg(rest, "--contract-id", "export-option-b-ssa")?;
-    let abi_id_hex = req_arg(rest, "--abi-id", "export-option-b-ssa")?;
-    let max_stack_bytes = parse_opt_u64_checked(rest, "--max-stack-bytes")
-        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
-        .ok_or_else(|| WitnessCheckError::new("E_USAGE", "export-option-b-ssa requires --max-stack-bytes <U64>"))?;
-    let target_theorem = req_arg(rest, "--target-theorem", "export-option-b-ssa")?;
-    let artifact_def_name = req_arg(rest, "--artifact-def", "export-option-b-ssa")?;
-    let prog_def_name = req_arg(rest, "--prog-def", "export-option-b-ssa")?;
-    let entry_pre_def_name = req_arg(rest, "--entry-pre-def", "export-option-b-ssa")?;
-    let nonvacuous_theorem_name = req_arg(rest, "--nonvacuous-theorem", "export-option-b-ssa")?;
-    let proof_dir = PathBuf::from(req_arg(rest, "--proof-dir", "export-option-b-ssa")?);
-    let out_ndjson = PathBuf::from(req_arg(rest, "--out-ndjson", "export-option-b-ssa")?);
-    let base_cache_dir = opt_arg(rest, "--base-cache-dir")?.map(PathBuf::from);
-    let tc_env = capture_toolchain_env();
-    let lean_bin = opt_arg(rest, "--lean-bin")?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_default_lean_bin(&tc_env));
-    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
-        .map_err(|e| WitnessCheckError::new("E_USAGE", e.message))?
-        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
-    let summary = noble_witness_check::option_b::export_store_world_option_b_ssa(
-        &noble_witness_check::option_b::OptionBExportSsaRequest {
-            ssa_source: &ssa_source,
-            untrusted_lean_source: &untrusted_lean_source,
-            module_name: &module_name,
-            artifact_bytes: &artifact_bytes,
-            artifact_chunked,
-            spec_id_hex: &spec_id_hex,
-            contract_id_hex: &contract_id_hex,
-            abi_id_hex: &abi_id_hex,
-            max_stack_bytes,
-            target_theorem: &target_theorem,
-            artifact_def_name: &artifact_def_name,
-            prog_def_name: &prog_def_name,
-            entry_pre_def_name: &entry_pre_def_name,
-            nonvacuous_theorem_name: &nonvacuous_theorem_name,
-            proof_dir: &proof_dir,
-            out_ndjson: &out_ndjson,
-            base_cache_dir: base_cache_dir.as_deref(),
-            lean_bin: &lean_bin,
-            timeout_ms,
-        },
-    )?;
-    emit_ok(&summary);
+    emit_ok(&noble_witness_check::option_b::run_export_option_b_ssa_cli(rest, &capture_toolchain_env())?);
     Ok(())
 }
 

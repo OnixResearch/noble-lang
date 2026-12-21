@@ -31,30 +31,40 @@ use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
 
 use crate::auth::verify_v3_auth;
 use crate::nld1_cic::replay_nld1_with_driver;
-use crate::npkg_v3::verify_npkg_v3_structure;
+use crate::npkg_v3::{verify_npkg_v3_structure, VerifiedV3Structure};
 use crate::types::{
-    AdmitAuth, AdmitDecision, AdmitError, AdmitErrorKind, AdmitPolicy, ReplayedSymbolReceipt,
-    UnboundRejection, E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
+    AdmitAuth, AdmitDecision, AdmitError, AdmitErrorKind, AdmitPolicy, MinimalAuthVerdict,
+    ReplayedSymbolReceipt, UnboundRejection, E_NPKG_V3_BINDING_REQUIRED,
+    E_NPKG_V3_UNBOUND_STATEMENT,
 };
 
-/// Fail-closed `.npkg` v3 admission entry point.
+/// Canonical Verus-backed `#![no_std]` `.npkg` v3 structural + publisher-authentication core.
 ///
-/// Enforces in strict order:
+/// Shared across bare-metal (`noble-pcc-self`) and C-ABI (`noble-verify-abi`) callers:
 /// 1. Full `.npkg` v3 structural + zero-gap + RX-gap + ELF64 W^X + `NPTB` 1-to-1 bijection check.
 /// 2. Publisher authentication (keyless spec pin or SP 800-208 LMS/HSS) + unconditional
 ///    `DEV_CI_LMS_PUBKEY_BLAKE3` firewall.
-/// 3. Mandatory consumer-owned `expected_statements` coverage for 100% of symbols (missing
+pub fn canonical_verify_v3_envelope<'a>(npkg_bytes: &'a [u8], auth: &AdmitAuth<'_>) -> Result<(VerifiedV3Structure<'a>, MinimalAuthVerdict), AdmitError> {
+    let structure = verify_npkg_v3_structure(npkg_bytes)?;
+    let auth_verdict = verify_v3_auth(&structure.signing_inputs, auth)?;
+    Ok((structure, auth_verdict))
+}
+
+/// Canonical Verus-backed `#![no_std]` `.npkg` v3 admission core entry point.
+///
+/// Enforces in strict order:
+/// 1. [`canonical_verify_v3_envelope`] (Verus `elf64_loader`, `nld1_nfat_core`,
+///    `npkg_header_core`, `pqc_lms_core`, `DEV_CI_LMS_PUBKEY_BLAKE3` firewall).
+/// 2. Mandatory consumer-owned `expected_statements` coverage for 100% of symbols (missing
 ///    statements immediately return `AdmitDecision::UnboundRejected` — never `Admitted`).
-/// 4. Unconditional Verus-verified `lean_kernel_driver_core` CIC replay + statement binding.
-/// 5. Refusal: with every theorem replayed, returns `UnboundRejected`
-///    (`E_NPKG_V3_BINDING_REQUIRED`), because nothing here binds a theorem to the symbol's
-///    bytes or to the consumer's pinned definitions (audit C1/C2).
-pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPolicy<'_>) -> AdmitDecision {
-    let structure = match verify_npkg_v3_structure(npkg_bytes) {
-        Ok(s) => s, Err(e) => return AdmitDecision::Denied(e),
-    };
-    let auth_verdict = match verify_v3_auth(&structure.signing_inputs, auth) {
-        Ok(v) => v, Err(e) => return AdmitDecision::Denied(e),
+/// 3. Unconditional Verus-verified `check_decl_fuel_driver` + `check_theorem_fuel_driver` +
+///    `verify_export_delta_driver` CIC replay + statement binding.
+/// 4. Refusal: with every theorem replayed, returns `UnboundRejected`
+///    (`E_NPKG_V3_BINDING_REQUIRED`), because code binding to pinned definitions (audit C1/C2)
+///    is discharged by `noble-verify-core::npkg_v3_core::verify_npkg_v3_and_admit`.
+pub fn canonical_admit_core(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPolicy<'_>) -> AdmitDecision {
+    let (structure, auth_verdict) = match canonical_verify_v3_envelope(npkg_bytes, auth) {
+        Ok(pair) => pair, Err(e) => return AdmitDecision::Denied(e),
     };
     let Some(expected_stmts) = policy.expected_statements else {
         return AdmitDecision::UnboundRejected(UnboundRejection {
@@ -100,10 +110,10 @@ pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPoli
     let _ = auth_verdict;
     AdmitDecision::UnboundRejected(UnboundRejection {
         code: E_NPKG_V3_BINDING_REQUIRED,
-        reason: format!(
-            "{} theorem(s) replayed against the consumer statements, but this minimal admitter cannot bind them to the symbols' bytes or pinned definitions; admit through noble-verify-core's code-bound path",
-            replayed.len()
-        ),
+        reason: format!("{} theorem(s) replayed against consumer statements, but code binding requires noble-verify-core", replayed.len()),
         is_independent_kernel_verified: false,
     })
 }
+
+/// Backwards-compatible alias delegating directly to [`canonical_admit_core`].
+pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPolicy<'_>) -> AdmitDecision { canonical_admit_core(npkg_bytes, auth, policy) }

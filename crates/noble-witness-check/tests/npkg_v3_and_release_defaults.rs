@@ -293,10 +293,11 @@ fn build_base_and_symbol_deltas(
     (checkpoint, out)
 }
 
-fn make_mock_elf64(e_machine: u16, entry: u64) -> Vec<u8> {
-    // Minimal well-formed W^X ELF64 ET_DYN carrier: 1 PF_R|PF_X PT_LOAD covering [entry..entry+0x1000)
+fn make_mock_elf64_with_exec(e_machine: u16, entry: u64, exec_bytes: &[u8]) -> Vec<u8> {
+    // Minimal well-formed W^X ELF64 ET_DYN carrier: 1 PF_R|PF_X PT_LOAD covering [entry..entry+exec_bytes.len())
     // and 1 non-executable PT_GNU_STACK.
-    let mut buf = vec![0u8; 0x2000];
+    let exec_len = exec_bytes.len().max(1);
+    let mut buf = vec![0u8; 0x1000 + exec_len];
     buf[0..4].copy_from_slice(&ELF_MAGIC);
     buf[4] = ELFCLASS64;
     buf[5] = ELFDATA2LSB;
@@ -310,22 +311,28 @@ fn make_mock_elf64(e_machine: u16, entry: u64) -> Vec<u8> {
     buf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
     buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
 
-    // phdr[0]: PT_LOAD (PF_R | PF_X = 5), p_offset = 0x1000, p_vaddr = entry, filesz = memsz = 0x1000
+    // phdr[0]: PT_LOAD (PF_R | PF_X = 5), p_offset = 0x1000, p_vaddr = entry, filesz = memsz = exec_len
     let p0 = ELF64_EHDR_SIZE;
     buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     buf[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
     buf[p0 + 8..p0 + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
     buf[p0 + 16..p0 + 24].copy_from_slice(&entry.to_le_bytes()); // p_vaddr
     buf[p0 + 24..p0 + 32].copy_from_slice(&entry.to_le_bytes()); // p_paddr
-    buf[p0 + 32..p0 + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // p_filesz
-    buf[p0 + 40..p0 + 48].copy_from_slice(&0x1000u64.to_le_bytes()); // p_memsz
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(exec_len as u64).to_le_bytes()); // p_filesz
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(exec_len as u64).to_le_bytes()); // p_memsz
     buf[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
 
     // phdr[1]: PT_GNU_STACK (PF_R | PF_W = 6, non-executable)
     let p1 = ELF64_EHDR_SIZE + usize::from(ELF64_PHENTSIZE);
     buf[p1..p1 + 4].copy_from_slice(&0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK
     buf[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+
+    buf[0x1000..0x1000 + exec_bytes.len()].copy_from_slice(exec_bytes);
     buf
+}
+
+fn make_mock_elf64(e_machine: u16, entry: u64) -> Vec<u8> {
+    make_mock_elf64_with_exec(e_machine, entry, &[0u8; 0x1000])
 }
 
 fn minimal_id_prop_stmt() -> OptionBNoStdExprAst {
@@ -387,7 +394,7 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
         block[15] = 0xc3;
         exec_text.extend_from_slice(&block);
     }
-    let payload = make_mock_elf64(EM_X86_64, 0x1000);
+    let payload = make_mock_elf64_with_exec(EM_X86_64, 0x1000, &exec_text);
     let spec_id = *blake3::hash(b"noble-crypto-v3-spec").as_bytes();
     let contract_id = *blake3::hash(b"noble-crypto-v3-contract").as_bytes();
     let abi_id = *blake3::hash(b"noble-crypto-v3-abi").as_bytes();
@@ -915,6 +922,7 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
     // 2. End-to-end RISC-V 64 `.npkg` v3 build & unconditional NLD1 replay
     let (checkpoint, deltas) = build_base_and_symbol_deltas(&["NobleRv64.add_spec"]);
     let rv_code = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00]; // nop; ret
+    let rv_v3_elf = make_mock_elf64_with_exec(EM_RISCV, 0x1000, &rv_code);
     let syms = [NpkgV3BuildSymbol {
         name: "noble_rv64_add",
         exec_offset: 0,
@@ -933,7 +941,7 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
         abi_id: *blake3::hash(b"rv64-add-abi").as_bytes(),
         metadata_bytes: br#"{"isa":"riscv64"}"#,
         exec_text_bytes: &rv_code,
-        payload_bytes: &rv_elf,
+        payload_bytes: &rv_v3_elf,
         witness_bytes: &[],
         approval_bytes: &[],
         symbols: &syms,
@@ -1066,7 +1074,7 @@ fn live_lean_435_export_to_nld1_npkg_v3_end_to_end_replay() {
         .expect("encode live Lean 4.35 NLD1");
 
     let exec_text = [0x90u8, 0x90, 0x90, 0xc3];
-    let payload = make_mock_elf64(EM_X86_64, 0x1000);
+    let payload = make_mock_elf64_with_exec(EM_X86_64, 0x1000, &exec_text);
     let syms = [NpkgV3BuildSymbol {
         name: "noble_live_lean_kernel",
         exec_offset: 0,
@@ -1159,8 +1167,12 @@ fn code_bound_fat_npkg_v3_is_the_only_spec_verified_witness() {
             nld1_bytes: nld1,
         },
     ];
-    let x86_elf = make_mock_elf64(EM_X86_64, 0x1000);
-    let a64_elf = make_mock_elf64(noble_pcc_elf_core::elf64_loader::EM_AARCH64, 0x1000);
+    let x86_elf = make_mock_elf64_with_exec(EM_X86_64, 0x1000, x86_code);
+    let a64_elf = make_mock_elf64_with_exec(
+        noble_pcc_elf_core::elf64_loader::EM_AARCH64,
+        0x1000,
+        &A64_ZERO_RET,
+    );
     let payload = build_nfat_payload(&[
         (NpkgCoreIsaProfile::X86_64Baseline, &x86_elf),
         (NpkgCoreIsaProfile::Aarch64Neon, &a64_elf),

@@ -912,11 +912,11 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     assert_eq!(w_no_sym.authenticated_symbol_count(), 1);
     assert_eq!(w_no_sym.replayed_symbol_count(), 0);
     assert_eq!(w_no_sym.verified_symbol_count(), 0);
-    assert_eq!(w_no_sym.unverified_text_bytes(), 0);
+    assert_eq!(w_no_sym.unverified_text_bytes(), (code.len() + 4) as u64);
     assert_eq!(w_no_sym.verified_text_bytes(), code.len());
     assert_eq!(w_no_sym.artifact_blake3(), sym_hex);
     let w_sym = verify_package_so_bytes(&so_bytes, &lms_env_json, &pubkey, Some("test_kernel")).expect("valid so + symbol");
-    assert_eq!(w_sym.unverified_text_bytes(), 0);
+    assert_eq!(w_sym.unverified_text_bytes(), (code.len() + 4) as u64);
 
     // 2. Positive full `boundary-package/v1` manifest via CLI
     let full_manifest = serde_json::json!({
@@ -993,7 +993,7 @@ fn verify_package_so_positive_and_tamper_negative_controls() {
     assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
     assert_eq!(j["live_replayed"], false);
     assert_eq!(j["static_only_no_dlopen"], true);
-    assert_eq!(j["unverified_text_bytes"], 0);
+    assert_eq!(j["unverified_text_bytes"], code.len() + 4);
     assert_eq!(j["independent_kernel_verified"], false);
     assert_eq!(j["exported_symbol_count"], 1);
     assert_eq!(j["authenticated_symbol_count"], 1);
@@ -1076,7 +1076,7 @@ fn lms_envelope_v2_optional_fields_authenticate_without_invented_receipts() {
     assert!(!w.admitted());
     assert!(!w.verified());
     assert_eq!(w.status(), AUTHENTICATED_UNREPLAYED_STATUS);
-    assert_eq!(w.unverified_text_bytes(), 0);
+    assert_eq!(w.unverified_text_bytes(), (code.len() + 2) as u64);
     assert_eq!(w.verified_symbol_count(), 0);
     assert_eq!(w.artifact_blake3(), encode_hex(blake3::hash(code).as_bytes()));
 
@@ -1830,12 +1830,12 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     );
     let env_all = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &good_so, &good_text, rcpt, claim, cert)).expect("json");
     let w_all = verify_package_so_bytes(&good_so, &env_all, &pubkey, None).expect("multi-symbol detached pass");
-    assert_eq!(w_all.unverified_text_bytes(), 0);
+    assert_eq!(w_all.unverified_text_bytes(), good_text.len() as u64);
     assert_eq!(w_all.verified_text_bytes(), good_text.len());
 
     let env_b = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert)).expect("json");
     let w_b = verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("sym_b")).expect("multi-symbol --symbol sym_b pass");
-    assert_eq!(w_b.unverified_text_bytes(), 0);
+    assert_eq!(w_b.unverified_text_bytes(), good_text.len() as u64);
     assert_eq!(w_b.verified_text_bytes(), sym_b.len());
 
     // Wrong symbol digest and missing symbol fail closed
@@ -2052,7 +2052,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     assert!(!w.verified());
     assert!(!w.live_replayed());
     assert_eq!(w.verified_symbol_count(), 0);
-    assert_eq!(w.unverified_text_bytes(), 0);
+    assert_eq!(w.unverified_text_bytes(), text_bytes.len() as u64);
     let summary = w.symbol_receipts().expect("symbol_receipts summary present");
     assert_eq!(summary.exported_symbol_count(), 3);
     assert_eq!(summary.receipt_bound_symbol_count(), 3);
@@ -2081,7 +2081,7 @@ fn multisymbol_so_symbol_receipts_positive_and_fail_closed_controls() {
     assert_eq!(j["verification_mode"], OFFLINE_SYMBOL_RECEIPTS_MODE);
     assert_eq!(j["live_replayed"], false);
     assert_eq!(j["independent_kernel_verified"], false);
-    assert_eq!(j["unverified_text_bytes"], 0);
+    assert_eq!(j["unverified_text_bytes"], text_bytes.len());
     assert_eq!(j["symbol_receipts"]["receipt_bound_symbol_count"], 3);
     assert_eq!(j["symbol_receipts"]["replayed_symbol_count"], 0);
     assert_eq!(j["symbol_receipts"]["replay_is_diagnostic_only"], false);
@@ -2605,7 +2605,7 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
     assert_eq!(w.replayed_symbol_count(), 2);
     assert_eq!(w.verified_symbol_count(), 0);
     assert_eq!(w.verification_mode(), LIVE_OPTION_B_DUAL_KERNEL_MODE);
-    assert_eq!(w.unverified_text_bytes(), 0);
+    assert_eq!(w.unverified_text_bytes(), text_bytes.len() as u64);
     let sr = w.symbol_receipts().expect("symbol_receipts present");
     assert!(sr.live_replayed());
     assert!(sr.replay_is_diagnostic_only());
@@ -2650,7 +2650,7 @@ fn live_option_b_replay_multisymbol_so_positive_and_all_tamper_controls() {
     assert_eq!(j["symbol_receipts"]["replay_is_diagnostic_only"], true);
     assert_eq!(j["symbol_receipts"]["replayed_symbol_count"], 2);
     assert_eq!(j["verification_mode"], "live_option_b_dual_kernel_replayed");
-    assert_eq!(j["unverified_text_bytes"], 0);
+    assert_eq!(j["unverified_text_bytes"], text_bytes.len());
     assert_eq!(j["wx_clean"], true);
     assert_eq!(j["dt_needed_count"], 0);
     assert_eq!(j["symbol_receipts"]["nanoda_stack_size_bytes"], 8_388_608);

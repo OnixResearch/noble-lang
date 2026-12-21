@@ -8,11 +8,13 @@
 //! and emits an honest `admitted: false, live_replayed: false` export summary including
 //! the exact consumer-verified `target_theorem_ast_blake3` and `semantics_closure_blake3`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noble_pcc::pcc_elf::LeanTrustOptions;
+use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
+use noble_pcc::pcc_elf::{resolve_default_lean_bin, LeanTrustOptions, ToolchainSearchEnv};
+use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::option_b_sandbox::{
     elaborate_and_export_in_sandbox, verify_option_b_export, OptionBPinnedBaseClosure,
@@ -236,4 +238,188 @@ pub fn export_store_world_option_b_ssa(
         axioms: verified_export.axioms().to_vec(),
         out_ndjson: req.out_ndjson.display().to_string(),
     })
+}
+
+/// CLI entrypoint for `noble-witness-check export-option-b-ssa`.
+pub fn run_export_option_b_ssa_cli(
+    rest: &[String],
+    tc_env: &ToolchainSearchEnv,
+) -> Result<OptionBExportSsaSummary, WitnessCheckError> {
+    let value_flags = [
+        "--ssa", "--lean", "--module", "--artifact-bin", "--spec-id", "--contract-id",
+        "--abi-id", "--max-stack-bytes", "--target-theorem", "--artifact-def", "--prog-def",
+        "--entry-pre-def", "--nonvacuous-theorem", "--proof-dir", "--out-ndjson",
+        "--base-cache-dir", "--lean-bin", "--timeout-ms",
+    ];
+    let mut seen_bools = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if idx + 1 >= rest.len() {
+                return Err(werr("E_USAGE", format!("export-option-b-ssa: flag `{tok}` requires a value")));
+            }
+            idx += 2;
+        } else if tok == "--artifact-chunked" {
+            if !seen_bools.insert(tok) {
+                return Err(werr("E_USAGE", format!("export-option-b-ssa: duplicate flag `{tok}`")));
+            }
+            idx += 1;
+        } else {
+            return Err(werr("E_USAGE", format!("export-option-b-ssa: unknown argument `{tok}`")));
+        }
+    }
+    let opt = |flag: &str| {
+        cli_arg_val_checked(rest, flag).map_err(|e| werr("E_USAGE", e.message))
+    };
+    let req = |flag: &str| {
+        opt(flag)?.ok_or_else(|| werr("E_USAGE", format!("export-option-b-ssa requires {flag} <VALUE>")))
+    };
+    let read_text = |p: &str, lbl: &str| {
+        fs::read_to_string(p).map_err(|e| werr("E_IO", format!("failed reading {lbl} `{p}`: {e}")))
+    };
+    let read_bytes = |p: &str, lbl: &str| {
+        fs::read(p).map_err(|e| werr("E_IO", format!("failed reading {lbl} `{p}`: {e}")))
+    };
+    let ssa_source = read_text(&req("--ssa")?, "ssa")?;
+    let untrusted_lean_source = read_text(&req("--lean")?, "lean")?;
+    let module_name = req("--module")?;
+    let artifact_bytes = read_bytes(&req("--artifact-bin")?, "artifact-bin")?;
+    let spec_id_hex = req("--spec-id")?;
+    let contract_id_hex = req("--contract-id")?;
+    let abi_id_hex = req("--abi-id")?;
+    let max_stack_bytes = parse_opt_u64_checked(rest, "--max-stack-bytes")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .ok_or_else(|| werr("E_USAGE", "export-option-b-ssa requires --max-stack-bytes <U64>"))?;
+    let target_theorem = req("--target-theorem")?;
+    let artifact_def_name = req("--artifact-def")?;
+    let prog_def_name = req("--prog-def")?;
+    let entry_pre_def_name = req("--entry-pre-def")?;
+    let nonvacuous_theorem_name = req("--nonvacuous-theorem")?;
+    let proof_dir = PathBuf::from(req("--proof-dir")?);
+    let out_ndjson = PathBuf::from(req("--out-ndjson")?);
+    let base_cache_dir = opt("--base-cache-dir")?.map(PathBuf::from);
+    let lean_bin = opt("--lean-bin")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_default_lean_bin(tc_env));
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
+    export_store_world_option_b_ssa(&OptionBExportSsaRequest {
+        ssa_source: &ssa_source,
+        untrusted_lean_source: &untrusted_lean_source,
+        module_name: &module_name,
+        artifact_bytes: &artifact_bytes,
+        artifact_chunked,
+        spec_id_hex: &spec_id_hex,
+        contract_id_hex: &contract_id_hex,
+        abi_id_hex: &abi_id_hex,
+        max_stack_bytes,
+        target_theorem: &target_theorem,
+        artifact_def_name: &artifact_def_name,
+        prog_def_name: &prog_def_name,
+        entry_pre_def_name: &entry_pre_def_name,
+        nonvacuous_theorem_name: &nonvacuous_theorem_name,
+        proof_dir: &proof_dir,
+        out_ndjson: &out_ndjson,
+        base_cache_dir: base_cache_dir.as_deref(),
+        lean_bin: &lean_bin,
+        timeout_ms,
+    })
+}
+
+/// CLI entrypoint for `noble-witness-check verify-option-b-export`.
+pub fn run_verify_option_b_export_cli(
+    rest: &[String],
+    tc_env: &ToolchainSearchEnv,
+) -> Result<serde_json::Value, WitnessCheckError> {
+    let value_flags = [
+        "--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def",
+        "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3",
+        "--expected-prop-merkle", "--obligation-sexp", "--ssa", "--prog-def",
+        "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms", "--nonvacuous-theorem",
+    ];
+    let bool_flags = ["--live-replay", "--artifact-chunked", "--require-spec-verified"];
+    let mut seen_bools = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if idx + 1 >= rest.len() {
+                return Err(werr("E_USAGE", format!("verify-option-b-export: flag `{tok}` requires a value")));
+            }
+            idx += 2;
+        } else if bool_flags.contains(&tok) {
+            if !seen_bools.insert(tok) {
+                return Err(werr("E_USAGE", format!("verify-option-b-export: duplicate flag `{tok}`")));
+            }
+            idx += 1;
+        } else {
+            return Err(werr("E_USAGE", format!("verify-option-b-export: unknown argument `{tok}`")));
+        }
+    }
+    let opt = |flag: &str| cli_arg_val_checked(rest, flag).map_err(|e| werr("E_USAGE", e.message));
+    let req = |flag: &str| {
+        opt(flag)?.ok_or_else(|| werr("E_USAGE", format!("verify-option-b-export requires {flag} <VALUE>")))
+    };
+    let read_text = |p: &str, lbl: &str| {
+        fs::read_to_string(p).map_err(|e| werr("E_IO", format!("failed reading {lbl} `{p}`: {e}")))
+    };
+    let read_bytes = |p: &str, lbl: &str| {
+        fs::read(p).map_err(|e| werr("E_IO", format!("failed reading {lbl} `{p}`: {e}")))
+    };
+    let raw_ndjson = read_bytes(&req("--ndjson")?, "ndjson")?;
+    let raw_manifest = read_text(&req("--manifest")?, "manifest")?;
+    let pubkey = crate::parse_lms_pubkey_hex(&req("--lms-pubkey-hex")?)?;
+    let target_theorem = req("--target-theorem")?;
+    let artifact_def = req("--artifact-def")?;
+    let artifact_len_u64 = parse_opt_u64_checked(rest, "--artifact-len")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .ok_or_else(|| werr("E_USAGE", "verify-option-b-export requires --artifact-len <VALUE>"))?;
+    let artifact_len = usize::try_from(artifact_len_u64)
+        .map_err(|_| werr("E_USAGE", "--artifact-len exceeds usize"))?;
+    let artifact_chunked = cli_has_flag(rest, "--artifact-chunked");
+    let candidate_ssa = req("--candidate-ssa-blake3")?;
+    let artifact_b3 = req("--artifact-blake3")?;
+    let expected_prop_merkle = opt("--expected-prop-merkle")?;
+    let obligation_sexp = match opt("--obligation-sexp")? { Some(p) => Some(read_text(&p, "obligation-sexp")?), None => None };
+    let ssa_source = match opt("--ssa")? { Some(p) => Some(read_text(&p, "ssa")?), None => None };
+    let prog_def = opt("--prog-def")?;
+    let entry_pre_def = opt("--entry-pre-def")?;
+    let spec_def = opt("--spec-def")?;
+    let spec_ast_b3 = opt("--spec-ast-blake3")?;
+    let require_spec_verified = cli_has_flag(rest, "--require-spec-verified");
+    let lean_bin = opt("--lean-bin")?.map(PathBuf::from).unwrap_or_else(|| resolve_default_lean_bin(tc_env));
+    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
+    let replay_cfg = cli_has_flag(rest, "--live-replay").then_some(super::LiveReplayConfig { lean_bin, timeout_ms });
+    let request = super::OptionBStandaloneRequest {
+        raw_ndjson: &raw_ndjson,
+        manifest_json: &raw_manifest,
+        pubkey: &pubkey,
+        resolved_sw_imports: &[],
+        target_theorem: &target_theorem,
+        artifact_def_name: &artifact_def,
+        artifact_len,
+        artifact_chunked,
+        expected_candidate_ssa_blake3: &candidate_ssa,
+        expected_artifact_blake3: &artifact_b3,
+        expected_prop_merkle_blake3: expected_prop_merkle.as_deref(),
+        obligation_sexp: obligation_sexp.as_deref(),
+        ssa_source: ssa_source.as_deref(),
+        prog_def_name: prog_def.as_deref(),
+        entry_pre_def_name: entry_pre_def.as_deref(),
+        spec_def_name: spec_def.as_deref(),
+        spec_ast_blake3: spec_ast_b3.as_deref(),
+        require_spec_verified,
+        live_replay: replay_cfg.as_ref(),
+    };
+    if let Some(name) = opt("--nonvacuous-theorem")? {
+        serde_json::to_value(super::certify_store_world_export(&request, &name)?)
+    } else {
+        serde_json::to_value(super::verify_option_b_export_standalone(&request)?)
+    }
+    .map_err(|e| werr("E_INTERNAL", format!("JSON serialize failed: {e}")))
 }

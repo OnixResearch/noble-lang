@@ -11,7 +11,11 @@
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
-pub mod binary_delta_export;
+pub mod binary_delta_export; pub mod canonical_admit_core;
+pub use canonical_admit_core::{
+    canonical_admit_core, compute_canonical_delta_expr_blake3, CanonicalAdmitCoreOutcome,
+    CanonicalAdmitCorePolicy, CanonicalSymbolReplayReceipt, CanonicalVerusBaseCheckpoint,
+};
 pub mod evidence;
 pub mod lean_kernel_nostd;
 pub mod linked_admission;

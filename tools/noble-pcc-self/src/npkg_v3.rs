@@ -5,8 +5,8 @@ use noble_pcc_elf_core::elf64_loader::{
     parse_elf64_header_for_isa, read_u32_le, read_u64_le,
     validate_dynamic_carrier_header_and_pt_loads, validate_isa_code_slice,
     validate_isa_entry_point, validate_pt_load_geometry, validate_pvh_physical_placement,
-    validate_static_pvh_phdr_and_shdr, PtLoadEntry, ELF64_PHENTSIZE, ET_DYN, ET_EXEC,
-    PF_W, PF_X, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
+    validate_static_pvh_phdr_and_shdr, PtLoadEntry, ELF64_PHENTSIZE, ELF_MAGIC, ET_DYN, ET_EXEC,
+    PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
 };
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, parse_nld1_header_envelope,
@@ -166,7 +166,7 @@ fn verify_elf64_payload(elf: &[u8], elf_kind: MinimalElfKind, isa: MinimalIsaPro
         let base = idx.checked_mul(phent).and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "phdr off"))?;
         let (p_type, p_flags) = (hdr_u32(elf, base)?, hdr_u32(elf, base + 4)?);
-        if p_type == PT_INTERP || p_type == PT_TLS { return deny(AdmitErrorKind::ElfWxViolation, "PT_INTERP/PT_TLS"); }
+        if p_type == PT_INTERP || p_type == PT_TLS || (p_type == PT_DYNAMIC && matches!(elf_kind, MinimalElfKind::Exec)) { return deny(AdmitErrorKind::ElfWxViolation, "forbidden PT_INTERP/PT_TLS/ET_EXEC PT_DYNAMIC"); }
         if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 { return deny(AdmitErrorKind::ElfWxViolation, "exec stack"); }
         if p_type == PT_LOAD {
             if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) { return deny(AdmitErrorKind::ElfWxViolation, "W+X PT_LOAD"); }
@@ -405,10 +405,9 @@ pub fn verify_npkg_v3_structure<'a>(bytes: &'a [u8]) -> Result<VerifiedV3Structu
     match layout {
         MinimalFatLayout::SingleIsa => {
             let &(_, _, _, p0) = syms.first().ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "empty symtab"))?;
-            let pfx = verify_elf64_payload(payload, elf_kind, p0)?;
-            if pfx.as_slice() != exec_text {
-                return deny(AdmitErrorKind::ArtifactBindingMismatch, "exec_text != ELF PT_LOAD PF_X");
-            }
+            if payload.starts_with(&ELF_MAGIC) {
+                if verify_elf64_payload(payload, elf_kind, p0)?.as_slice() != exec_text { return deny(AdmitErrorKind::ArtifactBindingMismatch, "exec_text != ELF PT_LOAD PF_X"); }
+            } else if payload != exec_text { return deny(AdmitErrorKind::ArtifactBindingMismatch, "flat payload != exec_text"); }
         }
         MinimalFatLayout::FatMultiIsa => verify_nfat_payload(payload, elf_kind, exec_text, &syms)?,
     }
@@ -440,20 +439,12 @@ pub fn verify_npkg_v3_structure<'a>(bytes: &'a [u8]) -> Result<VerifiedV3Structu
     for ((geom, (e_spec, e_contract, e_abi, e_art, e_nld1, target_root)), (sym_name, sym_off, sym_sz, sym_prof)) in
         geoms.into_iter().zip(metas.into_iter()).zip(syms.into_iter())
     {
-        if !ct_root_eq(&e_spec, &spec_id) {
-            return deny(AdmitErrorKind::SpecIdMismatch, "proof entry spec_id mismatch");
-        }
-        if !ct_root_eq(&e_contract, &contract_id) || !ct_root_eq(&e_abi, &abi_id) {
-            return deny(AdmitErrorKind::ArtifactBindingMismatch, "proof entry contract/abi mismatch");
-        }
+        if !ct_root_eq(&e_spec, &spec_id) { return deny(AdmitErrorKind::SpecIdMismatch, "proof entry spec_id mismatch"); }
+        if !ct_root_eq(&e_contract, &contract_id) || !ct_root_eq(&e_abi, &abi_id) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "proof entry contract/abi mismatch"); }
         let rx_slice = &exec_text[sym_off as usize..(sym_off + sym_sz) as usize];
-        if !ct_root_eq(&blake3_hash_256(rx_slice), &e_art) {
-            return deny(AdmitErrorKind::ArtifactBindingMismatch, "proof entry artifact_blake3 mismatch");
-        }
+        if !ct_root_eq(&blake3_hash_256(rx_slice), &e_art) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "proof entry artifact_blake3 mismatch"); }
         let nld1_slice = checked_slice(proof_table, geom.nld1_off, geom.nld1_len, "nld1")?;
-        if !ct_root_eq(&blake3_hash_256(nld1_slice), &e_nld1) {
-            return deny(AdmitErrorKind::ProofTampered, "embedded NLD1 BLAKE3 mismatch");
-        }
+        if !ct_root_eq(&blake3_hash_256(nld1_slice), &e_nld1) { return deny(AdmitErrorKind::ProofTampered, "embedded NLD1 BLAKE3 mismatch"); }
         parse_nld1_header_envelope(nld1_slice, MAX_NLD1_WIRE_BYTES)
             .map_err(|e| AdmitError::new(AdmitErrorKind::ProofTampered, format!("embedded NLD1 hdr: {e:?}")))?;
         proof_entries.push(ParsedProofEntry {

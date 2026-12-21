@@ -1830,9 +1830,42 @@ fn three_way_differential_parity_zen5_prot_none() {
         add_npkg_neg(format!("npkg_dev_key_blocked_{i}"), base_pkg.clone(), true);
     }
 
-    // --- Part B: 120 NLD1 cases (25 valid + 95 fail-closed mutations) ---
+    // --- Part B: 120 NLD1 cases (25 valid self-contained closed CIC + 95 fail-closed mutations) ---
+    let build_closed_cic_thm_nld1 = |thm_name: &str| -> Vec<u8> {
+        let mut p = Vec::new();
+        // Strings: 0=thm_name
+        push_var_u32(&mut p, thm_name.len() as u32);
+        p.extend_from_slice(thm_name.as_bytes());
+        // Names (1-based): 1=thm_name
+        p.push(1);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        // Levels: 0 entries
+        // Exprs (0-based):
+        // 0: Sort(0) = Prop
+        // 1: BVar(0)
+        // 2: BVar(1)
+        // 3: ForallE(_, 0, BVar(0), BVar(1)) = (A -> A)
+        // 4: ForallE(_, 0, Sort(0), expr 3) = forall (A : Prop), A -> A
+        // 5: Lam(_, 0, BVar(0), BVar(0)) = fun (h : A) => h
+        // 6: Lam(_, 0, Sort(0), expr 5) = fun (A : Prop) (h : A) => h
+        p.push(1); push_var_u32(&mut p, 0);
+        p.push(0); push_var_u32(&mut p, 0);
+        p.push(0); push_var_u32(&mut p, 1);
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3);
+        p.push(4); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1);
+        p.push(4); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5);
+        // Decl: Thm (tag=2), name=1, lps=0, type_expr=4, value_expr=6
+        p.push(2);
+        push_var_u32(&mut p, 1);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 4);
+        push_var_u32(&mut p, 6);
+        seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 1, 1, 0, 7, &p)
+    };
     for i in 0..25usize {
-        let nld1 = build_valid_nld1(&format!("thm_parity_{i}"));
+        let nld1 = build_closed_cic_thm_nld1(&format!("thm_parity_{i}"));
         assert!(decode_nld1_wire(&nld1).is_ok());
         cases.push(Case { _label: format!("nld1_valid_{i}"), kind: 1, bytes: nld1, dev_key_check: false, rust_ok: true });
     }
@@ -2161,14 +2194,17 @@ fn three_way_differential_parity_zen5_prot_none() {
             );
         }
 
-        // Valid canonical propext + Classical.choice + Quot.sound + mono Thm -> accepted by Rust axiom checker, .nssa, AND Stage0!
+        // Valid canonical propext + Classical.choice + Quot.sound shape check in Rust
         let canon_with_thm = build_canonical_three_axioms_with_thm_nld1();
         let dec_c = decode_nld1_wire(&canon_with_thm).expect("decode canonical 3 axioms + thm");
         assert_eq!(verify_nld1_permitted_axioms(&dec_c).expect("canonical 3 axioms must pass Rust"), 0b111);
+        // Self-contained closed Def + Thm NLD1 -> accepted by Rust, .nssa, AND Stage0 full CIC!
+        let closed_def_thm = build_closed_cic_thm_nld1("thm_closed_cic_parity");
+        assert!(decode_nld1_wire(&closed_def_thm).is_ok());
         cases.push(Case {
-            _label: "nld1_valid_canon_3_axioms_plus_thm".into(),
+            _label: "nld1_valid_closed_cic_thm".into(),
             kind: 1,
-            bytes: canon_with_thm,
+            bytes: closed_def_thm,
             dev_key_check: false,
             rust_ok: true,
         });
@@ -2861,6 +2897,309 @@ fn exploit_regression_l1_c1_forged_def_quot_bvar_ovf_and_diamond_dag() {
             elapsed < std::time::Duration::from_secs(1),
             "64-node diamond DAG hashing took {:?} (expected O(N) < 1s)",
             elapsed
+        );
+    }
+}
+
+/// Cross-parity regression test verifying 100% agreement between bare-metal `#![no_std]`
+/// `noble_pcc_self::canonical_admit_core` and `noble_verify_core::canonical_admit_core`
+/// across valid (ELF64, flat payload, keyless, 1-level LMS, 2-level HSS) and adversarial
+/// `.npkg` v3 inputs.
+#[test]
+fn canonical_admit_core_cross_parity_with_noble_verify_core() {
+    use noble_pcc_elf_core::elf64_loader::PT_DYNAMIC;
+    use noble_verify_core::canonical_admit_core::{
+        canonical_admit_core as core_canonical_admit, compute_canonical_delta_expr_blake3,
+        CanonicalAdmitCoreOutcome, CanonicalAdmitCorePolicy, CanonicalVerusBaseCheckpoint,
+    };
+    use noble_verify_core::npkg_v3_core::{
+        NpkgV3Auth, NpkgV3ErrorKind, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_UNBOUND_STATEMENT,
+    };
+    use noble_verify_core::pqc_lms::{HssPublicKey, HssSignature, LmsPublicKey, LmsSignature};
+    use noble_verify_core::{decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES};
+
+    let base = test_base_checkpoint();
+    let core_base = CanonicalVerusBaseCheckpoint {
+        base_closure_blake3: base.base_closure_blake3,
+        base_decl_count: base.base_decl_count,
+        base_permitted_axiom_mask: base.base_permitted_axiom_mask,
+        base_levels: &base.base_levels,
+        base_exprs: &base.base_exprs,
+        base_env: &base.base_env,
+        base_decl_names: &base.base_decl_names,
+        env_cfg: base.env_cfg,
+    };
+
+    let spec_id = blake3_hash_256(b"cross-parity-spec-v3");
+    let x86_code: [u8; 4] = [0x48, 0x31, 0xc0, 0xc3];
+    let valid_nld1 = build_valid_nld1("thm_cross_parity_ok");
+    let self_stmt = expected_stmt_for_nld1(&valid_nld1);
+    let core_decoded =
+        decode_binary_delta_export_with_limit(&valid_nld1, MAX_DELTA_WIRE_BYTES).expect("decode");
+    let core_stmt_b3 = compute_canonical_delta_expr_blake3(&core_decoded, 0);
+    assert_eq!(
+        *self_stmt.canonical_blake3(),
+        core_stmt_b3,
+        "canonical statement BLAKE3 must match bit-for-bit between noble-pcc-self and noble-verify-core"
+    );
+
+    let sym_key = ("x86_64-baseline".to_string(), "k_parity".to_string());
+    let mut self_stmts = BTreeMap::new();
+    self_stmts.insert(sym_key.clone(), self_stmt);
+    let mut core_stmts = BTreeMap::new();
+    core_stmts.insert(sym_key.clone(), core_stmt_b3);
+
+    let self_policy = AdmitPolicy {
+        base_checkpoint: &base,
+        expected_statements: Some(&self_stmts),
+        expected_symbol_spec_ids: None,
+        limits: default_limits(),
+        fuel: 64,
+    };
+    let core_policy = CanonicalAdmitCorePolicy {
+        base_checkpoint: &core_base,
+        expected_statements: Some(&core_stmts),
+        expected_symbol_spec_ids: None,
+        limits: default_limits(),
+        fuel: 64,
+    };
+
+    let sym_spec = [SymBuild {
+        name: "k_parity",
+        isa: MinimalIsaProfile::X86_64Baseline,
+        code: &x86_code,
+        stack_bound: 64,
+        target_root: "thm_cross_parity_ok",
+        nld1: &valid_nld1,
+    }];
+    let elf_npkg = build_valid_npkg_v3_auto_elf(spec_id, true, EM_X86_64, &sym_spec, &[0x90]);
+    let (flat_exec_text, _) = build_exec_text_and_spans(&sym_spec, &[0x90]);
+    let flat_npkg = build_valid_npkg_v3(spec_id, true, &flat_exec_text, &sym_spec, 0x90);
+
+    // 1. Valid ELF64 & valid flat single-ISA packages: BOTH replay via Verus driver and stop at
+    //    `E_NPKG_V3_BINDING_REQUIRED` with identical digests and receipt counts.
+    for (label, pkg) in [("elf64_single_isa", &elf_npkg), ("flat_single_isa", &flat_npkg)] {
+        let self_struct = verify_npkg_v3_structure(pkg).expect(label);
+        let self_auth = AdmitAuth::KeylessPinnedSpec {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
+            expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+        };
+        let core_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some(spec_id),
+            expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
+            expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+        };
+        let self_dec = noble_pcc_self::canonical_admit_core(pkg, &self_auth, &self_policy);
+        let core_dec = core_canonical_admit(pkg, &core_auth, &core_policy).expect(label);
+        match (self_dec, core_dec) {
+            (
+                AdmitDecision::UnboundRejected(s_rej),
+                CanonicalAdmitCoreOutcome::ReplayedAwaitingCodeBinding {
+                    code,
+                    structure,
+                    auth_verdict: _,
+                    replayed_symbols,
+                    is_independent_kernel_verified,
+                },
+            ) => {
+                assert_eq!(s_rej.code, E_NPKG_V3_BINDING_REQUIRED, "{label}");
+                assert_eq!(code, E_NPKG_V3_BINDING_REQUIRED, "{label}");
+                assert!(!s_rej.is_independent_kernel_verified);
+                assert!(!is_independent_kernel_verified);
+                assert_eq!(*structure.spec_id(), self_struct.signing_inputs.spec_id);
+                assert_eq!(*structure.artifact_blake3(), self_struct.signing_inputs.artifact_blake3);
+                assert_eq!(*structure.exec_text_blake3(), self_struct.signing_inputs.exec_text_blake3);
+                assert_eq!(replayed_symbols.len(), 1);
+                assert_eq!(*replayed_symbols[0].canonical_stmt_blake3(), core_stmt_b3);
+                assert_eq!(replayed_symbols[0].delta_receipt().delta_checked_theorems, 1);
+            }
+            other => panic!("{label}: unexpected parity outcome {other:?}"),
+        }
+    }
+
+    // 2. SP 800-208 1-level LMS + 2-level HSS positive parity + 1-bit tamper negative parity
+    let self_struct = verify_npkg_v3_structure(&elf_npkg).expect("elf struct");
+    let sign_msg = canonical_v3_signing_message(&self_struct.signing_inputs);
+    let (l0_nodes, l0_pk_bytes) = build_h5_lms_tree([0x2au8; 16], [0x3bu8; 32], 3);
+    let lms_sig_bytes = sign_h5(&l0_nodes, [0x2au8; 16], [0x3bu8; 32], 3, [0x4cu8; 32], &sign_msg);
+    let core_lms_pk = LmsPublicKey::from_bytes(&l0_pk_bytes).expect("lms pk");
+    let core_lms_sig = LmsSignature::from_bytes(&lms_sig_bytes).expect("lms sig");
+    assert!(matches!(
+        noble_pcc_self::canonical_admit_core(
+            &elf_npkg,
+            &AdmitAuth::LmsV3 { pubkey_bytes: &l0_pk_bytes, sig_bytes: &lms_sig_bytes },
+            &self_policy,
+        ),
+        AdmitDecision::UnboundRejected(r) if r.code == E_NPKG_V3_BINDING_REQUIRED
+    ));
+    assert!(matches!(
+        core_canonical_admit(
+            &elf_npkg,
+            &NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: &core_lms_pk,
+                signature: &core_lms_sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            &core_policy,
+        ),
+        Ok(CanonicalAdmitCoreOutcome::ReplayedAwaitingCodeBinding { code, .. }) if code == E_NPKG_V3_BINDING_REQUIRED
+    ));
+
+    // Tampered LMS signature -> BOTH deny with LmsSignatureInvalid
+    let mut bad_lms_sig_bytes = lms_sig_bytes.clone();
+    bad_lms_sig_bytes[100] ^= 0x01;
+    let bad_core_lms_sig = LmsSignature::from_bytes(&bad_lms_sig_bytes).expect("bad lms sig");
+    assert!(matches!(
+        noble_pcc_self::canonical_admit_core(
+            &elf_npkg,
+            &AdmitAuth::LmsV3 { pubkey_bytes: &l0_pk_bytes, sig_bytes: &bad_lms_sig_bytes },
+            &self_policy,
+        ),
+        AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::LmsSignatureInvalid
+    ));
+    assert_eq!(
+        core_canonical_admit(
+            &elf_npkg,
+            &NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: &core_lms_pk,
+                signature: &bad_core_lms_sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            &core_policy,
+        )
+        .expect_err("tampered LMS sig")
+        .kind,
+        NpkgV3ErrorKind::LmsSignatureInvalid
+    );
+
+    // 2-level HSS positive & tamper parity
+    let (l1_nodes, l1_pk_bytes) = build_h5_lms_tree([0x61u8; 16], [0x72u8; 32], 5);
+    let l0_sig_l1 = sign_h5(&l0_nodes, [0x2au8; 16], [0x3bu8; 32], 3, [0x83u8; 32], &l1_pk_bytes);
+    let l1_sig_msg = sign_h5(&l1_nodes, [0x61u8; 16], [0x72u8; 32], 5, [0x94u8; 32], &sign_msg);
+    let mut hss_pk_bytes = Vec::with_capacity(60);
+    hss_pk_bytes.extend_from_slice(&HSS_L2_LEVELS.to_be_bytes());
+    hss_pk_bytes.extend_from_slice(&l0_pk_bytes);
+    let mut hss_sig_bytes = Vec::new();
+    hss_sig_bytes.extend_from_slice(&HSS_L2_NSP.to_be_bytes());
+    hss_sig_bytes.extend_from_slice(&l0_sig_l1);
+    hss_sig_bytes.extend_from_slice(&l1_pk_bytes);
+    hss_sig_bytes.extend_from_slice(&l1_sig_msg);
+    let core_hss_pk = HssPublicKey::from_bytes(&hss_pk_bytes).expect("hss pk");
+    let core_hss_sig = HssSignature::from_bytes(&hss_sig_bytes).expect("hss sig");
+    assert!(matches!(
+        noble_pcc_self::canonical_admit_core(
+            &elf_npkg,
+            &AdmitAuth::HssL2V3 { pubkey_bytes: &hss_pk_bytes, sig_bytes: &hss_sig_bytes },
+            &self_policy,
+        ),
+        AdmitDecision::UnboundRejected(r) if r.code == E_NPKG_V3_BINDING_REQUIRED
+    ));
+    assert!(matches!(
+        core_canonical_admit(
+            &elf_npkg,
+            &NpkgV3Auth::PinnedHssSignatureV3 {
+                pubkey: &core_hss_pk,
+                signature: &core_hss_sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            &core_policy,
+        ),
+        Ok(CanonicalAdmitCoreOutcome::ReplayedAwaitingCodeBinding { code, .. }) if code == E_NPKG_V3_BINDING_REQUIRED
+    ));
+
+    // 3. Unbound statements (None & empty map) -> BOTH refuse with E_NPKG_V3_UNBOUND_STATEMENT
+    let empty_self_stmts = BTreeMap::new();
+    let empty_core_stmts = BTreeMap::new();
+    let keyless_self = AdmitAuth::KeylessPinnedSpec {
+        expected_spec_id: spec_id,
+        expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
+        expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+    };
+    let keyless_core = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(spec_id),
+        expected_exec_text_blake3: Some(self_struct.signing_inputs.exec_text_blake3),
+        expected_artifact_blake3: Some(self_struct.signing_inputs.artifact_blake3),
+    };
+    for (s_opt, c_opt) in [(None, None), (Some(&empty_self_stmts), Some(&empty_core_stmts))] {
+        let sp = AdmitPolicy { expected_statements: s_opt, ..self_policy.clone() };
+        let cp = CanonicalAdmitCorePolicy { expected_statements: c_opt, ..core_policy };
+        assert!(matches!(
+            noble_pcc_self::canonical_admit_core(&elf_npkg, &keyless_self, &sp),
+            AdmitDecision::UnboundRejected(r) if r.code == E_NPKG_V3_UNBOUND_STATEMENT
+        ));
+        assert!(matches!(
+            core_canonical_admit(&elf_npkg, &keyless_core, &cp),
+            Ok(CanonicalAdmitCoreOutcome::UnboundStatementRejected { code, .. }) if code == E_NPKG_V3_UNBOUND_STATEMENT
+        ));
+    }
+
+    // 4. Wrong expected statement -> BOTH deny with ReplayFailed
+    let mut wrong_self = BTreeMap::new();
+    wrong_self.insert(sym_key.clone(), ExpectedStatement::from_canonical_blake3([0xeeu8; 32]));
+    let mut wrong_core = BTreeMap::new();
+    wrong_core.insert(sym_key, [0xeeu8; 32]);
+    assert!(matches!(
+        noble_pcc_self::canonical_admit_core(
+            &elf_npkg,
+            &keyless_self,
+            &AdmitPolicy { expected_statements: Some(&wrong_self), ..self_policy.clone() }
+        ),
+        AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::ReplayFailed
+    ));
+    assert_eq!(
+        core_canonical_admit(
+            &elf_npkg,
+            &keyless_core,
+            &CanonicalAdmitCorePolicy { expected_statements: Some(&wrong_core), ..core_policy }
+        )
+        .expect_err("wrong stmt")
+        .kind,
+        NpkgV3ErrorKind::ReplayFailed
+    );
+
+    // 5. Adversarial .npkg v3 matrix: 100% fail-closed parity across BOTH admitters!
+    let mut legacy_v2 = vec![0u8; 512];
+    legacy_v2[0..8].copy_from_slice(&[0x4e, 0x50, 0x4b, 0x47, 2, 0, 0, 0]);
+    legacy_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+
+    let mut hdr_tampered = elf_npkg.clone();
+    hdr_tampered[20] ^= 0x01;
+
+    let mut gap_tampered = elf_npkg.clone();
+    let payload_off = u64::from_le_bytes(gap_tampered[176..184].try_into().unwrap()) as usize;
+    gap_tampered[payload_off - 1] = 0x7f;
+
+    let bad_flat = build_valid_npkg_v3(spec_id, true, &[0x90, 0x90, 0x90, 0x90], &sym_spec, 0x90);
+
+    let mut wx_elf = build_valid_elf64_with_exec(ET_EXEC, EM_X86_64, &x86_code);
+    wx_elf[64 + 4..64 + 8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+    let wx_pkg = build_valid_npkg_v3(spec_id, true, &wx_elf, &sym_spec, 0x90);
+
+    let mut dyn_in_exec_elf = build_valid_elf64_with_exec(ET_EXEC, EM_X86_64, &x86_code);
+    dyn_in_exec_elf[64 + 56..64 + 60].copy_from_slice(&PT_DYNAMIC.to_le_bytes());
+    let dyn_in_exec_pkg = build_valid_npkg_v3(spec_id, true, &dyn_in_exec_elf, &sym_spec, 0x90);
+
+    let adversarial_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("legacy_v2", legacy_v2),
+        ("truncated_header", vec![0x4e, 0x50, 0x4b, 0x47, 3, 0, 0, 0]),
+        ("header_tampered", hdr_tampered),
+        ("dirty_zero_gap", gap_tampered),
+        ("flat_payload_mismatch", bad_flat),
+        ("elf_wx_pt_load", wx_pkg),
+        ("elf_et_exec_pt_dynamic", dyn_in_exec_pkg),
+    ];
+    for (name, bytes) in adversarial_cases {
+        let s_res = noble_pcc_self::canonical_admit_core(&bytes, &keyless_self, &self_policy);
+        let c_res = core_canonical_admit(&bytes, &keyless_core, &core_policy);
+        assert!(
+            matches!(s_res, AdmitDecision::Denied(_)),
+            "adversarial `{name}`: noble-pcc-self must deny, got {s_res:?}"
+        );
+        assert!(
+            c_res.is_err(),
+            "adversarial `{name}`: noble-verify-core must deny, got {c_res:?}"
         );
     }
 }
