@@ -2272,6 +2272,22 @@ function openVerifiedAbiLib(libPath: string) {
       ],
       returns: FFIType.i32,
     },
+    noble_stdlib_admit_npkg_v3: {
+      args: [
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
     noble_verify_nsto_v1_abi: {
       args: [
         FFIType.ptr,
@@ -2563,6 +2579,154 @@ export function verifyNpkgV3ViaVerifiedAbi(
     baseClosureBlake3: outBuf.slice(224, 256),
     deltaPayloadBlake3: outBuf.slice(256, 288),
     trustLevel: admitted === 1 ? "spec_verified_nld1" : "replayed_unbound_unadmitted",
+    leanProofReplayed: true,
+  };
+}
+
+export const CODE_LAYOUT_FLAT_U8 = 0 as const;
+export const CODE_LAYOUT_CHUNKED_LIST_U8 = 1 as const;
+export const NOBLE_EXPECTED_STMT_DESC_SIZE = 80;
+
+export interface ExpectedStatementBinding {
+  isa: string;
+  symbol: string;
+  stmtJson: string;
+  codeDef: string;
+  meaningClosureBlake3: Uint8Array;
+  codeLayout?: 0 | 1;
+}
+
+/**
+ * First-class admitted-by-default `.npkg` v3 verification wrapper delegating to
+ * `noble_stdlib_admit_npkg_v3`: requires consumer-owned expected theorem statements,
+ * exact code-byte bindings, and a production LMS/HSS signature. Zero keyless bypass;
+ * rejects CI dev keys fail-closed.
+ */
+export function admitNpkgV3(
+  npkgBytes: Uint8Array,
+  baseNdjson: Uint8Array,
+  expectedStatements: readonly ExpectedStatementBinding[],
+  opts: {
+    lmsPubkey: Uint8Array;
+    lmsSignature: Uint8Array;
+    libPath?: string;
+  }
+): VerifiedAbiNpkgNld1Summary {
+  if (!expectedStatements || expectedStatements.length === 0) {
+    throw new NpkgError(
+      "E_NPKG_V3_UNBOUND_STATEMENT",
+      "admitNpkgV3 requires at least one consumer-owned ExpectedStatementBinding"
+    );
+  }
+  if (!opts.lmsPubkey || opts.lmsPubkey.length === 0 || !opts.lmsSignature || opts.lmsSignature.length === 0) {
+    throw new NpkgError(
+      "E_NPKG_V3_UNAUTHENTICATED",
+      "admitNpkgV3 requires non-empty production LMS/HSS public key and signature"
+    );
+  }
+  if (isDevCiLmsPubkey(opts.lmsPubkey)) {
+    throw new NpkgError(
+      "E_RELEASE_DEV_KEY_FORBIDDEN",
+      `CI dev LMS public key (blake3=${DEV_CI_LMS_PUBKEY_BLAKE3_HEX}) is forbidden in production custody`
+    );
+  }
+
+  const enc = new TextEncoder();
+  const descsBuf = new Uint8Array(expectedStatements.length * NOBLE_EXPECTED_STMT_DESC_SIZE);
+  const descDv = new DataView(descsBuf.buffer, descsBuf.byteOffset, descsBuf.byteLength);
+  const pinned: Uint8Array[] = [];
+
+  for (let idx = 0; idx < expectedStatements.length; idx++) {
+    const item = expectedStatements[idx];
+    if (!item.isa || !item.symbol || !item.stmtJson || !item.codeDef) {
+      throw new NpkgError(
+        "E_NPKG_V3_BINDING_REQUIRED",
+        `expectedStatements[${idx}] requires non-empty isa, symbol, stmtJson, and codeDef`
+      );
+    }
+    const layout = item.codeLayout ?? CODE_LAYOUT_FLAT_U8;
+    if (layout !== CODE_LAYOUT_FLAT_U8 && layout !== CODE_LAYOUT_CHUNKED_LIST_U8) {
+      throw new NpkgError("E_ABI_INVALID_ARG", `expectedStatements[${idx}] invalid codeLayout=${layout}`);
+    }
+    if (item.meaningClosureBlake3.length !== 32) {
+      throw new NpkgError(
+        "E_ABI_INVALID_ARG",
+        `expectedStatements[${idx}] meaningClosureBlake3 must be 32 bytes`
+      );
+    }
+    const isaBuf = enc.encode(item.isa);
+    const symBuf = enc.encode(item.symbol);
+    const stmtBuf = enc.encode(item.stmtJson);
+    const codeDefBuf = enc.encode(item.codeDef);
+    const pinBuf = new Uint8Array(item.meaningClosureBlake3);
+    pinned.push(isaBuf, symBuf, stmtBuf, codeDefBuf, pinBuf);
+
+    const base = idx * NOBLE_EXPECTED_STMT_DESC_SIZE;
+    descDv.setBigUint64(base + 0, BigInt(ptr(isaBuf)), true);
+    descDv.setBigUint64(base + 8, BigInt(isaBuf.length), true);
+    descDv.setBigUint64(base + 16, BigInt(ptr(symBuf)), true);
+    descDv.setBigUint64(base + 24, BigInt(symBuf.length), true);
+    descDv.setBigUint64(base + 32, BigInt(ptr(stmtBuf)), true);
+    descDv.setBigUint64(base + 40, BigInt(stmtBuf.length), true);
+    descDv.setBigUint64(base + 48, BigInt(ptr(codeDefBuf)), true);
+    descDv.setBigUint64(base + 56, BigInt(codeDefBuf.length), true);
+    descDv.setUint32(base + 64, layout, true);
+    descDv.setUint32(base + 68, 0, true);
+    descDv.setBigUint64(base + 72, BigInt(ptr(pinBuf)), true);
+  }
+
+  const lib = getVerifiedAbiLib(opts.libPath);
+  const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
+  const baseBuf = baseNdjson.length > 0 ? baseNdjson : new Uint8Array(1);
+  pinned.push(npkgBuf, baseBuf, descsBuf);
+
+  const outBuf = new Uint8Array(NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_stdlib_admit_npkg_v3(
+    ptr(npkgBuf),
+    BigInt(npkgBytes.length),
+    ptr(baseBuf),
+    BigInt(baseNdjson.length),
+    ptr(descsBuf),
+    BigInt(expectedStatements.length),
+    ptr(opts.lmsPubkey),
+    BigInt(opts.lmsPubkey.length),
+    ptr(opts.lmsSignature),
+    BigInt(opts.lmsSignature.length),
+    ptr(outBuf)
+  ) as number;
+  // Keep backing buffers live across FFI.
+  if (pinned.length === 0) {
+    throw new NpkgError("E_ABI_INVALID_ARG", "unreachable");
+  }
+
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const admitted = dv.getUint32(0, true);
+  const ver = dv.getUint32(4, true);
+  if (rc !== 0 || admitted !== 1 || ver !== 3) {
+    const code = rc !== 0 ? abiStatusCodeString(lib, rc) : "E_NPKG_V3_UNBOUND_STATEMENT";
+    throw new NpkgError(code, `noble_stdlib_admit_npkg_v3 rejected .npkg v3 (status=${rc})`);
+  }
+  return {
+    admitted: true,
+    npkgVersion: ver,
+    npkgFlags: dv.getUint32(8, true),
+    symCount: dv.getUint32(12, true),
+    baseDeclCount: dv.getUint32(16, true),
+    deltaCheckedDecls: dv.getUint32(20, true),
+    deltaCheckedTheorems: dv.getUint32(24, true),
+    deltaCheckedDefs: dv.getUint32(28, true),
+    execTextOff: Number(dv.getBigUint64(32, true)),
+    execTextLen: Number(dv.getBigUint64(40, true)),
+    stepsUsed: Number(dv.getBigUint64(48, true)),
+    deltaWireBytes: Number(dv.getBigUint64(56, true)),
+    specId: outBuf.slice(64, 96),
+    contractId: outBuf.slice(96, 128),
+    abiId: outBuf.slice(128, 160),
+    execTextBlake3: outBuf.slice(160, 192),
+    npkgBlake3: outBuf.slice(192, 224),
+    baseClosureBlake3: outBuf.slice(224, 256),
+    deltaPayloadBlake3: outBuf.slice(256, 288),
+    trustLevel: "spec_verified_nld1",
     leanProofReplayed: true,
   };
 }

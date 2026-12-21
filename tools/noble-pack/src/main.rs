@@ -22,7 +22,7 @@ use noble_pack::unpkg::{
     E_NPKG_PROOF_REQUIRED, E_UNPKG_CORRUPT, E_UNPKG_NOT_NPKG,
     UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
 };
-use noble_pack::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
+use noble_pack::v3::{pack_npkg_v3_checked, PackV3Inputs, PackV3SymbolInput};
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
 use noble_pcc_core::nld1_nfat_core::MAX_NLD1_WIRE_BYTES;
 
@@ -544,7 +544,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    let (v3_bytes, summary) = pack_npkg_v3(&PackV3Inputs {
+    let (v3_bytes, summary) = pack_npkg_v3_checked(&PackV3Inputs {
         is_fat_multi_isa: false,
         elf_kind: verified.elf_kind(),
         spec_id: h.spec_id,
@@ -1303,7 +1303,7 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    let (v3_bytes, summary) = pack_npkg_v3(&PackV3Inputs {
+    let (v3_bytes, summary) = pack_npkg_v3_checked(&PackV3Inputs {
         is_fat_multi_isa: true,
         elf_kind: verified.elf_kind(),
         spec_id: h.spec_id,

@@ -948,6 +948,110 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
     }
     return true;
 }
+
+#ifndef NOBLE_STDLIB_H
+/* Exact C ABI mirror of `NobleStdlibExpectedStmtDesc` (`tools/noble-verify-abi/src/stdlib_cabi.rs`). */
+typedef struct NobleStdlibExpectedStmtDesc {
+    const uint8_t *isa_ptr;
+    size_t isa_len;
+    const uint8_t *symbol_ptr;
+    size_t symbol_len;
+    const uint8_t *stmt_json_ptr;
+    size_t stmt_json_len;
+    const uint8_t *code_def_ptr;
+    size_t code_def_len;
+    uint32_t code_layout;
+    uint32_t reserved0;
+    const uint8_t *meaning_closure_blake3_32;
+} NobleStdlibExpectedStmtDesc;
+
+int32_t noble_stdlib_admit_npkg_v3(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    const uint8_t *base_ndjson_ptr,
+    size_t base_ndjson_len,
+    const NobleStdlibExpectedStmtDesc *expected_stmts_ptr,
+    size_t expected_stmts_count,
+    const uint8_t *lms_pubkey_ptr,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig_ptr,
+    size_t lms_sig_len,
+    noble_npkg_nld1_verify_out_t *out
+);
+#endif
+
+typedef NobleStdlibExpectedStmtDesc noble_npkg_expected_stmt_desc_t;
+
+/* First-class admitted-by-default `.npkg` v3 verification wrapper delegating to
+ * `noble_stdlib_admit_npkg_v3`: requires consumer-owned expected theorem statements,
+ * exact code-byte bindings (`code_def` + `meaning_closure_blake3_32`), and a production
+ * LMS/HSS signature. Zero keyless bypass; rejects CI dev keys fail-closed. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_admit_v3(
+    const uint8_t *npkg_bytes,
+    size_t npkg_len,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const noble_npkg_expected_stmt_desc_t *expected_stmts,
+    size_t expected_stmts_count,
+    const uint8_t *lms_pubkey,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig,
+    size_t lms_sig_len,
+    noble_npkg_nld1_verify_out_t *nld1_out,
+    const char **err_out
+) {
+    if (nld1_out != NULL) {
+        memset(nld1_out, 0, sizeof(*nld1_out));
+    }
+    if (!npkg_bytes || npkg_len == 0u || !base_ndjson || base_ndjson_len == 0u) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return false;
+    }
+    if (!expected_stmts || expected_stmts_count == 0u) {
+        noble_npkg_set_err_(err_out, "E_NPKG_V3_UNBOUND_STATEMENT");
+        return false;
+    }
+    if (!lms_pubkey || lms_pubkey_len == 0u || !lms_sig || lms_sig_len == 0u) {
+        noble_npkg_set_err_(err_out, "E_NPKG_V3_UNAUTHENTICATED");
+        return false;
+    }
+    if (noble_npkg_is_dev_ci_lms_pubkey(lms_pubkey, lms_pubkey_len)) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_DEV_KEY_FORBIDDEN));
+        return false;
+    }
+
+    noble_npkg_nld1_verify_out_t local_v3;
+    memset(&local_v3, 0, sizeof(local_v3));
+    int32_t abi_rc = noble_stdlib_admit_npkg_v3(
+        npkg_bytes,
+        npkg_len,
+        base_ndjson,
+        base_ndjson_len,
+        expected_stmts,
+        expected_stmts_count,
+        lms_pubkey,
+        lms_pubkey_len,
+        lms_sig,
+        lms_sig_len,
+#ifdef NOBLE_STDLIB_H
+        (NobleNpkgNld1VerifyOut *)(void *)&local_v3
+#else
+        &local_v3
+#endif
+    );
+    if (abi_rc != NOBLE_ABI_OK || local_v3.admitted != 1u || local_v3.npkg_version != 3u) {
+        noble_npkg_set_err_(
+            err_out,
+            abi_rc != NOBLE_ABI_OK
+                ? noble_verify_abi_status_code(abi_rc)
+                : "E_NPKG_V3_UNBOUND_STATEMENT");
+        return false;
+    }
+    if (nld1_out != NULL) {
+        *nld1_out = local_v3;
+    }
+    return true;
+}
 #endif
 
 /* =========================================================================

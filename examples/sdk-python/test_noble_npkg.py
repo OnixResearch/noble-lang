@@ -579,6 +579,96 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
             sdk.verify_npkg_v3(npkg_v2_bytes, base_ndjson, lib_path=lib_path)
         self.assertEqual(ctx_leg.exception.code, "E_NPKG_LEGACY_UNREPLAYED_RETIRED")
 
+    def test_admit_npkg_v3_descriptor_layout_and_fail_closed_guards(self) -> None:
+        # Exact 80-byte ABI parity with `NobleStdlibExpectedStmtDesc` on 64-bit platforms.
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(sdk._CExpectedStmtDesc), 80)
+
+        npkg_v2_bytes, _, _ = _build_demo_npkg_v2()
+        base_ndjson = b'{"meta":{"format":{"version":"3.1.0"}}}\n'
+        stmt = sdk.ExpectedStatementBinding(
+            isa="x86_64-baseline",
+            symbol="demo_fn",
+            stmt_json='{"sort":0}',
+            code_def="NobleDemo.x86Code",
+            meaning_closure_blake3=bytes([0x42]) * 32,
+            code_layout=sdk.CODE_LAYOUT_FLAT_U8,
+        )
+        dummy_pk = bytes([0x11]) * 56
+        dummy_sig = bytes([0x22]) * 64
+
+        # 1. Empty expected_statements MUST fail closed with E_NPKG_V3_UNBOUND_STATEMENT.
+        with self.assertRaises(sdk.NpkgError) as ctx_empty:
+            sdk.admit_npkg_v3(
+                npkg_v2_bytes,
+                base_ndjson,
+                [],
+                lms_pubkey=dummy_pk,
+                lms_signature=dummy_sig,
+            )
+        self.assertEqual(ctx_empty.exception.code, "E_NPKG_V3_UNBOUND_STATEMENT")
+
+        # 2. Keyless call (empty LMS key or sig) MUST fail closed with E_NPKG_V3_UNAUTHENTICATED.
+        with self.assertRaises(sdk.NpkgError) as ctx_keyless:
+            sdk.admit_npkg_v3(
+                npkg_v2_bytes,
+                base_ndjson,
+                [stmt],
+                lms_pubkey=b"",
+                lms_signature=dummy_sig,
+            )
+        self.assertEqual(ctx_keyless.exception.code, "E_NPKG_V3_UNAUTHENTICATED")
+
+        # 3. Missing code_def MUST fail closed with E_NPKG_V3_BINDING_REQUIRED.
+        bad_binding = sdk.ExpectedStatementBinding(
+            isa="x86_64-baseline",
+            symbol="demo_fn",
+            stmt_json='{"sort":0}',
+            code_def="",
+            meaning_closure_blake3=bytes([0x42]) * 32,
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_bind:
+            sdk.admit_npkg_v3(
+                npkg_v2_bytes,
+                base_ndjson,
+                [bad_binding],
+                lms_pubkey=dummy_pk,
+                lms_signature=dummy_sig,
+            )
+        self.assertEqual(ctx_bind.exception.code, "E_NPKG_V3_BINDING_REQUIRED")
+
+        # 4. Non-32-byte meaning closure pin MUST fail closed with E_ABI_INVALID_ARG.
+        bad_pin = sdk.ExpectedStatementBinding(
+            isa="x86_64-baseline",
+            symbol="demo_fn",
+            stmt_json='{"sort":0}',
+            code_def="NobleDemo.x86Code",
+            meaning_closure_blake3=b"short",
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_pin:
+            sdk.admit_npkg_v3(
+                npkg_v2_bytes,
+                base_ndjson,
+                [bad_pin],
+                lms_pubkey=dummy_pk,
+                lms_signature=dummy_sig,
+            )
+        self.assertEqual(ctx_pin.exception.code, "E_ABI_INVALID_ARG")
+
+        # 5. Live FFI negative control (when libnoble_verify_abi is built): legacy v2 rejected!
+        lib_path = sdk.discover_verified_abi_lib()
+        if lib_path:
+            with self.assertRaises(sdk.NpkgError) as ctx_live:
+                sdk.admit_npkg_v3(
+                    npkg_v2_bytes,
+                    base_ndjson,
+                    [stmt],
+                    lms_pubkey=dummy_pk,
+                    lms_signature=dummy_sig,
+                    lib_path=lib_path,
+                )
+            self.assertNotEqual(ctx_live.exception.code, "OK")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

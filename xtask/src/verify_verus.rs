@@ -266,6 +266,7 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::wx_hotswap_core::wx_begin_stage",
     "lib::wx_hotswap_core::wx_seal_rx_after_verify",
     "lib::wx_hotswap_core::wx_mark_tlb_flushed",
+    "lib::wx_hotswap_core::wx_mark_tlb_flushed_checked",
     "lib::wx_hotswap_core::wx_commit_hotswap",
     "lib::wx_hotswap_core::wx_can_execute",
     "lib::wx_hotswap_core::lemma_wx_hotswap_monotone_generation",
@@ -2241,7 +2242,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 699);
+        assert_eq!(REQUIRED_FUNCS.len(), 700);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));

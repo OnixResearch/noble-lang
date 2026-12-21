@@ -821,4 +821,74 @@ fn code_bound_fat_package_admits_only_exact_bytes_and_pinned_meaning() {
     )
     .expect("kernel-level code binding accepts the honest x86 theorem");
     assert_eq!(report.meaning_closure_blake3(), Some(x86_pin));
+
+    // 7. Track A: Linear `SealPermit` minted ONLY from `NpkgV3Admitted` / `NpkgV3CodeBound`,
+    //    plus `VerifiedTheoremRef` minted from live `BinaryDeltaKernelReport`.
+    {
+        use noble_pcc_elf_core::wx_hotswap_core::{wx_begin_stage, WxHotswapError};
+        use noble_verify_core::evidence::VerifiedTheoremRef;
+        use noble_verify_core::npkg_v3_core::{
+            verify_npkg_v3_and_replay_code_bound, wx_seal_rx_with_permit, SealPermitProvenance,
+        };
+
+        let admitted_for_permit =
+            verify_npkg_v3_and_admit(&honest, &lms_auth(&pk, &honest_sig), &policy)
+                .expect("honest admitted");
+        let permit = admitted_for_permit
+            .mint_seal_permit()
+            .expect("mint linear SealPermit from NpkgV3Admitted");
+        assert!(permit.is_admitted());
+        assert_eq!(permit.provenance(), SealPermitProvenance::Admitted);
+        let native_img = admitted_for_permit
+            .view()
+            .structure()
+            .native_exec_image()
+            .expect("native exec image");
+        assert!(permit.matches_staged_bytes(&native_img));
+
+        let staged_ok =
+            wx_begin_stage(0x20_0000, 1, native_img.len() as u64, 1).expect("stage writable");
+        let sealed = wx_seal_rx_with_permit(staged_ok, &permit, &native_img)
+            .expect("wx_seal_rx_with_permit succeeds with exact admitted bytes");
+        assert_eq!(sealed.code_len(), native_img.len() as u64);
+
+        // Tampered staged code byte MUST fail closed with BytesHashMismatch.
+        let mut tampered_img = native_img.to_vec();
+        tampered_img[0] ^= 0xff;
+        assert!(!permit.matches_staged_bytes(&tampered_img));
+        let staged_tamper =
+            wx_begin_stage(0x20_0000, 1, tampered_img.len() as u64, 1).expect("stage");
+        assert_eq!(
+            wx_seal_rx_with_permit(staged_tamper, &permit, &tampered_img).unwrap_err(),
+            WxHotswapError::BytesHashMismatch
+        );
+
+        // `CodeBoundOnly` permit (from `verify_npkg_v3_and_replay_code_bound` without consumer admission)
+        // MUST be refused by `wx_seal_rx_with_permit` with `AdmissionNotVerified`!
+        let code_bound =
+            verify_npkg_v3_and_replay_code_bound(&honest, &lms_auth(&pk, &honest_sig), &policy)
+                .expect("code-bound replay succeeds");
+        let cb_permit = code_bound
+            .mint_code_bound_seal_permit()
+            .expect("mint code-bound permit");
+        assert!(!cb_permit.is_admitted());
+        assert_eq!(cb_permit.provenance(), SealPermitProvenance::CodeBoundOnly);
+        let staged_cb = wx_begin_stage(0x20_0000, 1, native_img.len() as u64, 1).expect("stage");
+        assert_eq!(
+            wx_seal_rx_with_permit(staged_cb, &cb_permit, &native_img).unwrap_err(),
+            WxHotswapError::AdmissionNotVerified
+        );
+
+        // Replay-minted `VerifiedTheoremRef` from `BinaryDeltaKernelReport`.
+        let stmt_b3 = *blake3::hash(b"NobleCodeBind.x86ZeroRet").as_bytes();
+        let vref = VerifiedTheoremRef::from_binary_delta_report(
+            &report,
+            "NobleCodeBind",
+            stmt_b3,
+        )
+        .expect("mint VerifiedTheoremRef from code-bound BinaryDeltaKernelReport");
+        assert_eq!(vref.module(), "NobleCodeBind");
+        assert_eq!(vref.theorem_name(), X86_ROOT);
+        assert_eq!(vref.statement_blake3(), stmt_b3);
+    }
 }

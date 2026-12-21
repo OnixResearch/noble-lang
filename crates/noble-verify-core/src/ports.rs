@@ -27,6 +27,7 @@ use crate::lean_kernel_nostd::{
 use crate::npkg_core::{
     verify_npkg_container_bytes, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
 };
+pub use crate::npkg_v3_core::{SealPermit, SealPermitProvenance};
 use crate::option_b_dag::{
     audit_option_b_export_nostd, NoStdOptionBBinding, OptionBNoStdError,
 };
@@ -666,13 +667,15 @@ pub fn wx_mark_tlb_flushed_with_witness(
     noble_pcc_elf_core::wx_hotswap_core::WxPageSlot,
     noble_pcc_elf_core::wx_hotswap_core::WxHotswapError,
 > {
-    if (witness.byte_len() as u64) != rx_slot.code_len() {
-        return Err(noble_pcc_elf_core::wx_hotswap_core::WxHotswapError::BytesHashMismatch);
-    }
-    if !crate::pqc_lms::ct_root_eq(&witness.code_blake3(), expected_code_blake3) {
-        return Err(noble_pcc_elf_core::wx_hotswap_core::WxHotswapError::BytesHashMismatch);
-    }
-    noble_pcc_elf_core::wx_hotswap_core::wx_mark_tlb_flushed(rx_slot)
+    let witness_len = u64::try_from(witness.byte_len())
+        .map_err(|_| noble_pcc_elf_core::wx_hotswap_core::WxHotswapError::BytesHashMismatch)?;
+    let witness_hash_matched =
+        crate::pqc_lms::ct_root_eq(&witness.code_blake3(), expected_code_blake3);
+    noble_pcc_elf_core::wx_hotswap_core::wx_mark_tlb_flushed_checked(
+        rx_slot,
+        witness_len,
+        witness_hash_matched,
+    )
 }
 
 /// Hexagonal port for zero-POSIX W^X executable memory allocation, code staging, and RX sealing.

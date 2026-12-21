@@ -39,6 +39,10 @@ pub const CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN: &str = "noble-callable-callee-w
 pub const KERNEL_PROOF_AUTHORITY_DIGEST_DOMAIN: &str = "noble-kernel-proof-authority-digest/v1";
 /// Domain tag for canonical BLAKE3 digest of [`KernelAuthorityBinding`].
 pub const KERNEL_AUTHORITY_BINDING_DIGEST_DOMAIN: &str = "noble-kernel-authority-binding-digest/v1";
+/// Domain tag for replay-minted [`VerifiedTheoremRef`] derived from [`crate::ports::CheckedExportReceipt`].
+pub const VERIFIED_THEOREM_REF_EXPORT_DOMAIN: &str = "noble-verified-theorem-ref-export/v1";
+/// Domain tag for replay-minted [`VerifiedTheoremRef`] derived from [`crate::lean_kernel_nostd::BinaryDeltaKernelReport`].
+pub const VERIFIED_THEOREM_REF_DELTA_DOMAIN: &str = "noble-verified-theorem-ref-delta/v1";
 
 /// Denial code: adapter assumed zeroed initial stack memory instead of arbitrary `stackMem0`.
 pub const E_ADAPTER_ZEROED_STACK_ASSUMPTION: &str = "E_ADAPTER_ZEROED_STACK_ASSUMPTION";
@@ -86,6 +90,9 @@ pub const E_EVIDENCE_STACK_BOUND_WRONG_UNIT: &str = "E_EVIDENCE_STACK_BOUND_WRON
 pub const E_EVIDENCE_INVALID_IDENTIFIER: &str = "E_EVIDENCE_INVALID_IDENTIFIER";
 /// Denial code: invalid `TheoremRef` (zero digest, empty/whitespace, control, or non-ASCII name).
 pub const E_THEOREM_REF_INVALID: &str = "E_THEOREM_REF_INVALID";
+/// Denial code: `VerifiedTheoremRef` replay witness is missing required kernel replay evidence or
+/// disagrees with the evidence's consumer-owned statement digest.
+pub const E_THEOREM_REF_UNVERIFIED_REPLAY: &str = "E_THEOREM_REF_UNVERIFIED_REPLAY";
 /// Denial code: `BridgedToAdmitted` bridge theorem is not registered in consumer `trusted_bridges`.
 pub const E_ADMISSION_UNTRUSTED_BRIDGE: &str = "E_ADMISSION_UNTRUSTED_BRIDGE";
 /// Denial code: registered bridge rule does not transfer every property required by the profile.
@@ -161,6 +168,25 @@ impl TheoremRef {
         })
     }
 
+    /// Replay-minted [`TheoremRef`] derived strictly from a `#![no_std]` CIC
+    /// [`crate::ports::CheckedExportReceipt`].
+    pub fn from_checked_export(
+        receipt: &crate::ports::CheckedExportReceipt,
+        module: &str,
+    ) -> Result<Self, AdmissionPolicyError> {
+        Ok(VerifiedTheoremRef::from_checked_export(receipt, module)?.theorem_ref)
+    }
+
+    /// Replay-minted [`TheoremRef`] derived strictly from a code-bound `#![no_std]` CIC
+    /// [`crate::lean_kernel_nostd::BinaryDeltaKernelReport`].
+    pub fn from_binary_delta_report(
+        report: &crate::lean_kernel_nostd::BinaryDeltaKernelReport,
+        module: &str,
+        statement_blake3: [u8; 32],
+    ) -> Result<Self, AdmissionPolicyError> {
+        Ok(VerifiedTheoremRef::from_binary_delta_report(report, module, statement_blake3)?.theorem_ref)
+    }
+
     pub fn module(&self) -> &str {
         &self.module
     }
@@ -184,6 +210,143 @@ impl TheoremRef {
         h.update(&(theorem_name.len() as u64).to_le_bytes());
         h.update(theorem_name.as_bytes());
         h.update(statement_blake3);
+    }
+}
+
+/// Replay-minted, unforgeable reference to an independently CIC-checked Lean theorem
+/// (private fields, ZERO `Deserialize`, ZERO `Default`, ZERO public raw constructor).
+///
+/// Can ONLY be minted from an actual `#![no_std]` CIC kernel replay witness via
+/// [`VerifiedTheoremRef::from_checked_export`] or
+/// [`VerifiedTheoremRef::from_binary_delta_report`].
+///
+/// Cannot be forged via struct literal (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_verify_core::evidence::{TheoremRef, VerifiedTheoremRef};
+/// fn forge(tr: TheoremRef) -> VerifiedTheoremRef {
+///     VerifiedTheoremRef {
+///         theorem_ref: tr,
+///         replay_digest_blake3: [0x11u8; 32],
+///     }
+/// }
+/// ```
+///
+/// An unverified [`TheoremRef`] cannot be passed where [`VerifiedTheoremRef`] is required (`E0308`):
+/// ```compile_fail,E0308
+/// use noble_verify_core::evidence::{TheoremRef, VerifiedTheoremRef};
+/// fn needs_verified(_: &VerifiedTheoremRef) {}
+/// fn unverified(t: &TheoremRef) {
+///     needs_verified(t);
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VerifiedTheoremRef {
+    theorem_ref: TheoremRef,
+    replay_digest_blake3: [u8; 32],
+}
+
+impl VerifiedTheoremRef {
+    /// Mint a [`VerifiedTheoremRef`] strictly from a sealed `#![no_std]` CIC
+    /// [`crate::ports::CheckedExportReceipt`].
+    pub fn from_checked_export(
+        receipt: &crate::ports::CheckedExportReceipt,
+        module: &str,
+    ) -> Result<Self, AdmissionPolicyError> {
+        if receipt.checked_decls() == 0 || receipt.checked_theorems() == 0 {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "CheckedExportReceipt proved zero declarations/theorems",
+            ));
+        }
+        if receipt.export_blake3() == [0u8; 32] || receipt.theorem_type_blake3() == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "CheckedExportReceipt carries an all-zero export or theorem-type digest",
+            ));
+        }
+        let theorem_ref =
+            TheoremRef::new(module, receipt.theorem_name(), receipt.theorem_type_blake3())?;
+        let mut h = blake3::Hasher::new();
+        h.update(VERIFIED_THEOREM_REF_EXPORT_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(&receipt.export_blake3());
+        h.update(&receipt.theorem_type_blake3());
+        h.update(&(receipt.checked_decls() as u64).to_le_bytes());
+        h.update(&(receipt.checked_theorems() as u64).to_le_bytes());
+        theorem_ref.hash_into(&mut h);
+        let replay_digest_blake3 = *h.finalize().as_bytes();
+        Ok(VerifiedTheoremRef {
+            theorem_ref,
+            replay_digest_blake3,
+        })
+    }
+
+    /// Mint a [`VerifiedTheoremRef`] strictly from a sealed code-bound `#![no_std]` CIC
+    /// [`crate::lean_kernel_nostd::BinaryDeltaKernelReport`].
+    pub fn from_binary_delta_report(
+        report: &crate::lean_kernel_nostd::BinaryDeltaKernelReport,
+        module: &str,
+        statement_blake3: [u8; 32],
+    ) -> Result<Self, AdmissionPolicyError> {
+        if report.delta_checked_decls() == 0 || report.delta_checked_theorems() == 0 {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "BinaryDeltaKernelReport proved zero delta declarations/theorems",
+            ));
+        }
+        if report.base_closure_blake3() == [0u8; 32] || report.delta_payload_blake3() == [0u8; 32]
+        {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "BinaryDeltaKernelReport carries an all-zero base or delta digest",
+            ));
+        }
+        let Some(target_root) = report.target_root() else {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "BinaryDeltaKernelReport is missing target_root",
+            ));
+        };
+        let Some(meaning_closure) = report.meaning_closure_blake3() else {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "BinaryDeltaKernelReport is not code-bound (missing meaning_closure_blake3)",
+            ));
+        };
+        let theorem_ref = TheoremRef::new(module, target_root, statement_blake3)?;
+        let mut h = blake3::Hasher::new();
+        h.update(VERIFIED_THEOREM_REF_DELTA_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(&report.base_closure_blake3());
+        h.update(&report.delta_payload_blake3());
+        h.update(&meaning_closure);
+        h.update(&statement_blake3);
+        theorem_ref.hash_into(&mut h);
+        let replay_digest_blake3 = *h.finalize().as_bytes();
+        Ok(VerifiedTheoremRef {
+            theorem_ref,
+            replay_digest_blake3,
+        })
+    }
+
+    pub const fn as_theorem_ref(&self) -> &TheoremRef {
+        &self.theorem_ref
+    }
+
+    pub fn module(&self) -> &str {
+        self.theorem_ref.module()
+    }
+
+    pub fn theorem_name(&self) -> &str {
+        self.theorem_ref.theorem_name()
+    }
+
+    pub const fn statement_blake3(&self) -> [u8; 32] {
+        self.theorem_ref.statement_blake3()
+    }
+
+    pub const fn replay_digest_blake3(&self) -> [u8; 32] {
+        self.replay_digest_blake3
     }
 }
 
@@ -1988,6 +2151,55 @@ pub struct AdmissionCapability {
 }
 
 impl AdmissionCapability {
+    /// Authorizes [`ResearchEvidence`] strictly paired with a kernel-replay-minted
+    /// [`VerifiedTheoremRef`], verifying that the replayed theorem's statement digest matches
+    /// the evidence's consumer-owned `statement_authority.statement_blake3()` BEFORE delegating
+    /// to [`ConsumerAdmissionPolicy::authorize`].
+    ///
+    /// An unverified [`TheoremRef`] cannot be passed here (`E0308`):
+    /// ```compile_fail,E0308
+    /// use noble_verify_core::evidence::{
+    ///     AdmissionCapability, ConsumerAdmissionPolicy, ReleaseProfile, ResearchEvidence, TheoremRef,
+    /// };
+    /// fn reject_raw(
+    ///     policy: &ConsumerAdmissionPolicy,
+    ///     evidence: &ResearchEvidence,
+    ///     raw: &TheoremRef,
+    /// ) {
+    ///     let _ = AdmissionCapability::from_verified_replay(
+    ///         policy,
+    ///         evidence,
+    ///         ReleaseProfile::CompilationVerified,
+    ///         raw,
+    ///     );
+    /// }
+    /// ```
+    pub fn from_verified_replay(
+        policy: &ConsumerAdmissionPolicy,
+        evidence: &ResearchEvidence,
+        required_profile: ReleaseProfile,
+        verified_theorem: &VerifiedTheoremRef,
+    ) -> Result<Self, AdmissionPolicyError> {
+        let VerifiedTheoremRef {
+            theorem_ref,
+            replay_digest_blake3,
+        } = verified_theorem;
+        if *replay_digest_blake3 == [0u8; 32] || theorem_ref.statement_blake3() == [0u8; 32] {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "VerifiedTheoremRef carries an all-zero replay or statement digest",
+            ));
+        }
+        let expected_stmt = evidence.identities().statement_authority.statement_blake3();
+        if !crate::pqc_lms::ct_root_eq(&theorem_ref.statement_blake3(), &expected_stmt) {
+            return Err(AdmissionPolicyError::new(
+                E_THEOREM_REF_UNVERIFIED_REPLAY,
+                "VerifiedTheoremRef statement_blake3 disagrees with evidence consumer statement_authority",
+            ));
+        }
+        policy.authorize(evidence, required_profile)
+    }
+
     pub const fn profile(&self) -> ReleaseProfile {
         self.profile
     }
@@ -2880,5 +3092,116 @@ mod tests {
         let downgrade_err = KernelAuthorityBinding::bind(&cap, standalone, hosted)
             .expect_err("KernelAuthorityBinding must fail closed on authority downgrade");
         assert_eq!(downgrade_err.code, E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE);
+    }
+
+    #[test]
+    fn verified_theorem_ref_from_live_nostd_kernel_replay_binds_admission_capability() {
+        use crate::lean_kernel_nostd::KernelCheckLimits;
+        use crate::option_b_dag::{NoStdOptionBBinding, OptionBNoStdExprAst};
+        use crate::ports::NoStdLeanKernel;
+        use alloc::{boxed::Box, collections::BTreeMap};
+
+        let ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleEvidenceThm\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+        );
+        let expected_stmt = OptionBNoStdExprAst::ForallE {
+            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
+            body: Box::new(OptionBNoStdExprAst::ForallE {
+                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
+                body: Box::new(OptionBNoStdExprAst::BVar(1)),
+            }),
+        };
+        let binding = NoStdOptionBBinding {
+            theorem_name: "NobleEvidenceThm".to_string(),
+            expected_statement: expected_stmt,
+            expected_defs: alloc::vec::Vec::new(),
+            pinned_base_decls: BTreeMap::new(),
+            protected_namespaces: alloc::vec::Vec::new(),
+            max_export_bytes: 1024 * 1024,
+        };
+        let receipt = NoStdLeanKernel::new()
+            .verify_option_b_export(ndjson.as_bytes(), &binding, &KernelCheckLimits::default_nostd())
+            .expect("live CIC replay succeeds");
+
+        let vref = VerifiedTheoremRef::from_checked_export(&receipt, "NobleProof")
+            .expect("mint VerifiedTheoremRef from CheckedExportReceipt");
+        assert_eq!(vref.module(), "NobleProof");
+        assert_eq!(vref.theorem_name(), "NobleEvidenceThm");
+        assert_eq!(vref.statement_blake3(), receipt.theorem_type_blake3());
+        assert_ne!(vref.replay_digest_blake3(), [0u8; 32]);
+
+        let tr = TheoremRef::from_checked_export(&receipt, "NobleProof")
+            .expect("TheoremRef::from_checked_export");
+        assert_eq!(&tr, vref.as_theorem_ref());
+
+        let checker = [0x88u8; 32];
+        let spec_id = [0x77u8; 32];
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+
+        let ids_matching = EvidenceIdentities {
+            kernel_name: "replay_bound_kernel".to_string(),
+            artifact_blake3: [0x11u8; 32],
+            source_ssa_blake3: [0x22u8; 32],
+            spec_id: Some(spec_id),
+            checker_digest: checker,
+            statement_authority: policy
+                .mint_verified_authority(vref.statement_blake3())
+                .expect("consumer authority"),
+        };
+        let ev_matching = ResearchEvidence::new(
+            ids_matching,
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            full_props(ExecutionModel::X86_64NativeAdmitted, spec_id),
+        )
+        .expect("evidence");
+        let cap = AdmissionCapability::from_verified_replay(
+            &policy,
+            &ev_matching,
+            ReleaseProfile::CompilationVerified,
+            &vref,
+        )
+        .expect("matching VerifiedTheoremRef authorizes AdmissionCapability");
+        assert_eq!(cap.profile(), ReleaseProfile::CompilationVerified);
+
+        // Mismatched statement_authority MUST fail closed with E_THEOREM_REF_UNVERIFIED_REPLAY.
+        let ids_wrong = EvidenceIdentities {
+            kernel_name: "replay_bound_kernel".to_string(),
+            artifact_blake3: [0x11u8; 32],
+            source_ssa_blake3: [0x22u8; 32],
+            spec_id: Some(spec_id),
+            checker_digest: checker,
+            statement_authority: policy
+                .mint_verified_authority([0xEEu8; 32])
+                .expect("different consumer authority"),
+        };
+        let ev_wrong = ResearchEvidence::new(
+            ids_wrong,
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            full_props(ExecutionModel::X86_64NativeAdmitted, spec_id),
+        )
+        .expect("evidence");
+        let err = AdmissionCapability::from_verified_replay(
+            &policy,
+            &ev_wrong,
+            ReleaseProfile::CompilationVerified,
+            &vref,
+        )
+        .expect_err("mismatched statement_blake3 must fail closed");
+        assert_eq!(err.code, E_THEOREM_REF_UNVERIFIED_REPLAY);
     }
 }
