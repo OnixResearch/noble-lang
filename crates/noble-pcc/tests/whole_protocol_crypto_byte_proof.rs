@@ -648,8 +648,8 @@ int main(int argc, char **argv) {
     /* Open via zero-copy mmap .npkg AND dlopen .so (verify both resolve cleanly!) */
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(npkg_path, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted(npkg_path, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_open_unadmitted failed: %s\n", err ? err : "(null)");
         return 1;
     }
     void *raw_seal = noble_npkg_lookup(&pkg, "noble_aead_chacha20_poly1305_seal");

@@ -988,7 +988,22 @@ fn assert_common_span_fields(verdict: &Value, expected: &ExpectedVerdict<'_>) ->
     if verdict["verified"].as_bool() != Some(false) {
         return Err("generic package/export checking must NOT claim a verified proof".to_string());
     }
-    if verdict["unverified_text_bytes"].as_u64() != Some(0) {
+    // `.npkg` verdicts report, while `verified` is false, every exec_text byte as unverified,
+    // and symbol-span coverage as `uncovered_text_bytes` (audit F7): bytes outside every
+    // symbol span (alignment padding, for example), so the count need not be 0.
+    // `.so` verdicts still carry span coverage under `unverified_text_bytes`.
+    if verdict.get("uncovered_text_bytes").is_some() {
+        let Some(exec_text_len) = verdict["exec_text_len"].as_u64() else {
+            return Err("an .npkg verdict must report exec_text_len".to_string());
+        };
+        let uncovered = verdict["uncovered_text_bytes"].as_u64();
+        if uncovered.is_none_or(|bytes| bytes > exec_text_len) {
+            return Err("uncovered_text_bytes must be a count no larger than exec_text_len".to_string());
+        }
+        if verdict["unverified_text_bytes"].as_u64() != Some(exec_text_len) {
+            return Err("an unverified .npkg verdict must count every exec_text byte as unverified".to_string());
+        }
+    } else if verdict["unverified_text_bytes"].as_u64() != Some(0) {
         return Err("authenticated span coverage must have 0 unverified text bytes".to_string());
     }
     if let Some(abi) = expected.abi_id {

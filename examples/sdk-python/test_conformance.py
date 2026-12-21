@@ -178,7 +178,7 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
                 with self.assertRaises(sdk.NpkgError, msg=f"{vec_id} must reject") as ctx:
                     if lookup_sym is not None:
                         if platform.machine().lower() in ("x86_64", "amd64"):
-                            with sdk.load_verified_npkg(
+                            with sdk.load_unadmitted_npkg(
                                 npkg_bytes, manifest_json, target_isa=target_isa
                             ) as mod:
                                 mod.get_cfunc(lookup_sym, ctypes.c_uint32, [])
@@ -269,17 +269,33 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
             "380616808feeab039756ca68f588ae386f737b4acd3770eabab32ed714a0d540"
         )
 
-        # Positive admission + live execution on x86_64.
-        mod, summary = sdk.load_verified_npkg_nld1(
+        # The ABI pairs a sidecar NLD1 with a package only through the package's witness
+        # commitment or caller pins; without either it fails closed.
+        with self.assertRaises(sdk.NpkgError) as ctx_unbound:
+            sdk.load_unadmitted_npkg_nld1(
+                npkg_bytes, manifest_json, base_ndjson, nld1_wire, "DeltaIdThm", lib_path=lib_path
+            )
+        self.assertEqual(ctx_unbound.exception.code, "E_NLD1_DELTA_PIN_MISMATCH")
+        pins = {
+            "expected_spec_id": npkg_bytes[16:48],
+            "expected_exec_text_blake3": npkg_bytes[352:384],
+            "expected_delta_payload_blake3": nld1_wire[64:96],
+        }
+
+        # Replayed sidecar proof + live execution on x86_64. The proof is bound to no
+        # consumer statement or code bytes, so this is not admission (audit F2).
+        mod, summary = sdk.load_unadmitted_npkg_nld1(
             npkg_bytes,
             manifest_json,
             base_ndjson,
             nld1_wire,
             "DeltaIdThm",
             lib_path=lib_path,
+            **pins,
         )
         try:
-            self.assertTrue(summary.admitted)
+            self.assertFalse(summary.admitted)
+            self.assertEqual(summary.trust_level, "replayed_unbound_unadmitted")
             self.assertTrue(summary.lean_proof_replayed)
             self.assertEqual(summary.delta_checked_theorems, 1)
             self.assertEqual(summary.base_closure_blake3, base_closure)
@@ -303,13 +319,14 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
         sdk._load_libc_mprotect = _spy_mprotect  # type: ignore[assignment]
         try:
             with self.assertRaises(sdk.NpkgError) as ctx:
-                sdk.load_verified_npkg_nld1(
+                sdk.load_unadmitted_npkg_nld1(
                     npkg_bytes,
                     manifest_json,
                     base_ndjson,
                     bytes(bad_nld1),
                     "DeltaIdThm",
                     lib_path=lib_path,
+                    **pins,
                 )
             self.assertEqual(ctx.exception.code, "E_DELTA_PAYLOAD_HASH_MISMATCH")
             self.assertFalse(mprotect_called, "mprotect(RX) MUST NOT be called on tampered NLD1")

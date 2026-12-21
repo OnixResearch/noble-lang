@@ -120,7 +120,7 @@ static bool test_tamper_rejected(const uint8_t *orig, size_t len, size_t flip_of
     uint64_t mmaps_before = noble_npkg_exec_mmap_count();
     noble_npkg_t pkg;
     const char *err = NULL;
-    bool ok = noble_npkg_open_ex(path, open_flags, &pkg, &err);
+    bool ok = noble_npkg_open_unadmitted_ex(path, open_flags, &pkg, &err);
     uint64_t mmaps_after = noble_npkg_exec_mmap_count();
     remove(path);
 
@@ -158,8 +158,8 @@ int main(int argc, char **argv) {
     /* 1. Positive control: full-container zero-copy open + lookup + execute */
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(npkg_path, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted(npkg_path, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_open_unadmitted failed: %s\n", err ? err : "(null)");
         return 1;
     }
     if (!pkg.full_verified || pkg.sym_count < 1 || !verify_chacha20_kat(&pkg)) {
@@ -182,8 +182,8 @@ int main(int argc, char **argv) {
     noble_npkg_close(&pkg);
 
     /* 2. Positive control: fast single-pread PIC open + execute */
-    if (!noble_npkg_open_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_open_unadmitted_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_open_unadmitted_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
         return 1;
     }
     if (!verify_chacha20_kat(&pkg)) {
@@ -253,7 +253,7 @@ int main(int argc, char **argv) {
         if (symlink(npkg_path, sym_path) == 0) {
             noble_npkg_t sym_pkg;
             const char *sym_err = NULL;
-            bool sym_ok = noble_npkg_open(sym_path, &sym_pkg, &sym_err);
+            bool sym_ok = noble_npkg_open_unadmitted(sym_path, &sym_pkg, &sym_err);
             remove(sym_path);
             if (sym_ok) {
                 noble_npkg_close(&sym_pkg);

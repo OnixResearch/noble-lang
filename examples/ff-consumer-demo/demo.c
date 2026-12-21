@@ -1,9 +1,14 @@
 /*
  * demo.c — Zero-Dependency C99 Consumer Demo for Proof-Carrying Noble `.npkg` Bundles
  *
- * Loads verbatim Lean-4.35-proved x86-64 machine code directly via zero-copy
- * mmap(PROT_READ | PROT_EXEC) using noble_npkg.h — ZERO dlopen, ZERO -ldl,
- * ZERO Nix/Rust/Lean runtime dependencies.
+ * By default it only checks each bundle's integrity (`noble_npkg_check_integrity`) and
+ * executes nothing: `noble-witness-check` reports these bundles as replayed but unadmitted
+ * (`admitted=false`), because nothing binds their proofs to the consumer's statements or to
+ * these bytes (audit F2). With `--run-unadmitted` it maps the code read+execute through
+ * `noble_npkg_open_unadmitted` (zero-copy mmap(PROT_READ | PROT_EXEC), ZERO dlopen, ZERO -ldl)
+ * and runs the known-answer tests below, labelled as unadmitted code.
+ *
+ * Usage: demo [--run-unadmitted] [--parse-only <npkg> | --fat-only <npkg> | <crypto> [<parse> [<fat>]]]
  *
  * Explicit fail-closed CPUID feature gating (`noble_npkg_detect_host_isa_caps`):
  *   - Checks required ISA capabilities BEFORE calling any AVX-512VL / AVX2 / BMI1
@@ -232,11 +237,11 @@ static int check_mldsa87(noble_fn_t dsa_pipe) {
 static int run_crypto_bundle(const char *path, uint32_t host_caps, const char *caps_str) {
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(path, &pkg, &err)) {
-        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
+    if (!noble_npkg_open_unadmitted(path, &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_unadmitted(%s): %s\n", path, err ? err : "unknown error");
         return 0;
     }
-    printf("[OK]   Opened %s via zero-copy mmap(PROT_READ|PROT_EXEC): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
+    printf("[UNADMITTED] Mapped %s read+execute (integrity checked, not admitted): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
            path, pkg.sym_count, pkg.exec_map_len);
 
     int ok = 1;
@@ -400,11 +405,11 @@ static int check_dns_parse(noble_fn_t dns_fn) {
 static int run_parse_bundle(const char *path, uint32_t host_caps, const char *caps_str) {
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(path, &pkg, &err)) {
-        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
+    if (!noble_npkg_open_unadmitted(path, &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_unadmitted(%s): %s\n", path, err ? err : "unknown error");
         return 0;
     }
-    printf("[OK]   Opened %s via zero-copy mmap(PROT_READ|PROT_EXEC): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
+    printf("[UNADMITTED] Mapped %s read+execute (integrity checked, not admitted): %zu symbols, %zu B .text (0 dlopen, 0 -ldl)\n",
            path, pkg.sym_count, pkg.exec_map_len);
 
     noble_fn_t utf8_fn = sym_fn(&pkg, "noble_utf8_validate_fast");
@@ -449,8 +454,8 @@ static int run_parse_bundle(const char *path, uint32_t host_caps, const char *ca
 static int run_fat_bundle(const char *path, uint32_t host_caps) {
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open(path, &pkg, &err)) {
-        fprintf(stderr, "[FAIL] noble_npkg_open(%s): %s\n", path, err ? err : "unknown error");
+    if (!noble_npkg_open_unadmitted(path, &pkg, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_open_unadmitted(%s): %s\n", path, err ? err : "unknown error");
         return 0;
     }
     if ((pkg.header.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) == 0u) {
@@ -458,7 +463,7 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
         noble_npkg_close(&pkg);
         return 0;
     }
-    printf("[OK]   Opened Multi-ISA Fat %s: %zu symbol entries across ISA slices, %zu B .text\n",
+    printf("[UNADMITTED] Mapped Multi-ISA Fat %s read+execute (integrity checked, not admitted): %zu symbol entries across ISA slices, %zu B .text\n",
            path, pkg.sym_count, pkg.exec_map_len);
 
     /* 1. Verify deterministic slice selection across x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32 */
@@ -564,22 +569,58 @@ static int run_fat_bundle(const char *path, uint32_t host_caps) {
     return 1;
 }
 
+/* Default mode: container and section digests only; nothing is mapped executable. */
+static int check_integrity_only(const char *path) {
+    const char *err = NULL;
+    if (!noble_npkg_check_integrity(path, &err)) {
+        fprintf(stderr, "[FAIL] noble_npkg_check_integrity(%s): %s\n", path, err ? err : "unknown error");
+        return 0;
+    }
+    printf("[PASS] %s: header, sections, symtab, padding and section BLAKE3 verified; not mapped, not executed\n", path);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     uint32_t host_caps = noble_npkg_detect_host_isa_caps();
     char caps_str[96];
     format_caps(host_caps, caps_str, sizeof(caps_str));
     printf("[INFO] Host CPUID/HWCAP detected: %s (mask=0x%x)\n", caps_str, (unsigned)host_caps);
 
-    if (argc == 3 && strcmp(argv[1], "--parse-only") == 0) {
-        return run_parse_bundle(argv[2], host_caps, caps_str) ? 0 : 1;
+    int argi = 1;
+    int run_unadmitted = 0;
+    if (argc > argi && strcmp(argv[argi], "--run-unadmitted") == 0) {
+        run_unadmitted = 1;
+        ++argi;
     }
-    if (argc == 3 && strcmp(argv[1], "--fat-only") == 0) {
-        return run_fat_bundle(argv[2], host_caps) ? 0 : 1;
+    if (!run_unadmitted) {
+        printf("[INFO] Integrity check only. These bundles are replayed but UNADMITTED (admitted=false):\n"
+               "       nothing binds their proofs to your statements or to these bytes, so nothing is executed.\n"
+               "       Pass --run-unadmitted to map and run them anyway as unadmitted code.\n");
+        if (argc > argi + 1 && (strcmp(argv[argi], "--parse-only") == 0 || strcmp(argv[argi], "--fat-only") == 0)) {
+            ++argi;
+        }
+        if (argc <= argi) {
+            return check_integrity_only("lib/libnoble_crypto.npkg") ? 0 : 1;
+        }
+        for (int i = argi; i < argc; ++i) {
+            if (!check_integrity_only(argv[i])) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    printf("[UNADMITTED] --run-unadmitted: executing integrity-checked code whose proofs are NOT bound to these bytes.\n");
+
+    if (argc == argi + 2 && strcmp(argv[argi], "--parse-only") == 0) {
+        return run_parse_bundle(argv[argi + 1], host_caps, caps_str) ? 0 : 1;
+    }
+    if (argc == argi + 2 && strcmp(argv[argi], "--fat-only") == 0) {
+        return run_fat_bundle(argv[argi + 1], host_caps) ? 0 : 1;
     }
 
-    const char *crypto_path = (argc >= 2) ? argv[1] : "lib/libnoble_crypto.npkg";
-    const char *parse_path  = (argc >= 3) ? argv[2] : NULL;
-    const char *fat_path    = (argc >= 4) ? argv[3] : NULL;
+    const char *crypto_path = (argc > argi) ? argv[argi] : "lib/libnoble_crypto.npkg";
+    const char *parse_path  = (argc > argi + 1) ? argv[argi + 1] : NULL;
+    const char *fat_path    = (argc > argi + 2) ? argv[argi + 2] : NULL;
 
     if (!run_crypto_bundle(crypto_path, host_caps, caps_str)) {
         return 1;

@@ -362,7 +362,10 @@ pub fn verify_npkg_bytes(bytes: &[u8], opts: &VerifyOptions) -> Result<VerifyRep
         || verdict["independent_kernel_verified"] != live
         || verdict["replayed_symbol_count"] != if live { count } else { 0 }
         || verdict["wx_clean"] != true
-        || verdict["unverified_text_bytes"] != 0
+        // Nothing is verified here, so every exec_text byte is (audit F7); span coverage is
+        // `base_report.span_coverage`, recomputed above from the bytes.
+        || verdict["exec_text_len"].as_u64().is_none()
+        || verdict["unverified_text_bytes"] != verdict["exec_text_len"]
         || verdict["verified_symbol_count"] != 0
         || verdict["admitted"] != false
         || verdict["verified"] != false

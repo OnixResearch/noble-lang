@@ -252,13 +252,15 @@ pub fn verify_npkg_bytes<'a>(
 
     // Default daemon policy authorizes signed code, not a theorem. Never substitute
     // successful replay of a package-selected statement for strict proof admission.
+    // Signed code is all unverified text (audit F7); under the proof policy only bytes
+    // outside every symbol span may be.
     if !witness.authenticated()
         || witness.exported_symbol_count() == 0
         || witness.authenticated_symbol_count() != witness.exported_symbol_count()
         || (require_proof && (!witness.admitted() || !witness.verified()
             || !witness.live_replayed() || !witness.independent_kernel_verified()
-            || witness.verified_symbol_count() != witness.exported_symbol_count()))
-        || witness.unverified_text_bytes() != 0
+            || witness.verified_symbol_count() != witness.exported_symbol_count()
+            || witness.unverified_symbol_bytes() != 0))
         || !witness.wx_clean()
     {
         return Err(crate::error::Failure::new(

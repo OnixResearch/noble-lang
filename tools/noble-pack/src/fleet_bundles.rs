@@ -43,6 +43,7 @@ use noble_pcc_core::npkg_header_core::{
     NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_V3_DEPTH_SPEC_VERIFIED, NPKG_V3_HEADER_SIZE,
     NPKG_VERSION_V3,
 };
+use noble_verify_core::npkg_v3_core::NpkgV3CodeBound;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
@@ -100,10 +101,11 @@ pub const KNOWN_V3_FLAGS_MASK: u32 = FLAG_HAS_EXEC_TEXT
     | FLAG_FAT_MULTI_ISA
     | NPKG_FLAG_HAS_PROOF_TABLE;
 
-/// Honest verification provenance tier for every kernel in [`FLEET_TCB_KERNELS`].
+/// Honest verification provenance tier of one `(ISA, symbol)` slice of a Fleet kernel.
 ///
 /// Prevents proof-theater conflation between machine-code-bound Lean proofs, unlinked
-/// hand-written Lean models, and unproved/resource-skipped prototypes.
+/// hand-written Lean models, and unproved/resource-skipped prototypes. A package earns
+/// `MachineByteCodeBound` for a slice only through [`derive_provenance_tier`] (audit F6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProofProvenanceTier {
     /// Exact loader-view machine code bytes are formally proved in Lean to refine the spec.
@@ -212,6 +214,11 @@ impl fmt::Display for FleetBundleId {
 }
 
 /// Canonical specification for one kernel belonging to a Fleet Security TCB `.npkg` v3 bundle.
+///
+/// Provenance is per `(ISA, symbol)` (audit F6). `byte_proof_isas` lists the ISAs for which this
+/// repository holds a Lean proof about the kernel's exact machine bytes, and `unbound_tier` is
+/// what holds for any slice those proofs are not bound to. Neither field certifies a package:
+/// [`derive_provenance_tier`] reports `MachineByteCodeBound` only from a code-bound replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FleetKernelSpec {
     pub symbol: &'static str,
@@ -219,10 +226,26 @@ pub struct FleetKernelSpec {
     pub bundle: FleetBundleId,
     pub required_isas: [TargetArch; 2],
     pub consumer_repos: &'static [&'static str],
-    pub provenance_tier: ProofProvenanceTier,
+    pub byte_proof_isas: &'static [TargetArch],
+    pub unbound_tier: ProofProvenanceTier,
 }
 
+/// The x86-64 machine-byte proofs of the crypto kernels. No AArch64 byte proof is claimed here:
+/// add an ISA only together with the proof that covers its bytes.
+const X86_64_BYTE_PROOF: &[TargetArch] = &[TargetArch::X86_64];
+const NO_BYTE_PROOF: &[TargetArch] = &[];
+
 impl FleetKernelSpec {
+    /// The strongest tier this repository's proofs can support for `arch`: a ceiling, not a
+    /// certification. `MachineByteCodeBound` only for ISAs in `byte_proof_isas`.
+    pub fn catalog_tier_ceiling(&self, arch: TargetArch) -> ProofProvenanceTier {
+        if self.byte_proof_isas.contains(&arch) {
+            ProofProvenanceTier::MachineByteCodeBound
+        } else {
+            self.unbound_tier
+        }
+    }
+
     /// Deterministic Lean theorem target root name (`< 64` ASCII bytes for `NPTB` wire header).
     pub fn lean_target_root(&self, isa: IsaProfile) -> String {
         let isa_tag = match isa.target_arch() {
@@ -277,7 +300,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ct_select_exec",
@@ -285,7 +309,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ntt_fast_exec",
@@ -293,7 +318,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "lms_verify_exec",
@@ -302,7 +328,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "lms_ct_root_eq_exec",
@@ -310,7 +337,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rfc8439_aead_exec",
@@ -320,7 +348,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         consumer_repos: CRYPTO_CONSUMERS,
         // Rejected in verification/pcc-route-coverage.json; Lean proofs cover a separate linked
         // image (`univAeadLinkedImage`), not the loader-view bytes of `chacha20_poly1305_aead.nssa`.
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rfc8439_ct_verify_exec",
@@ -328,7 +357,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "blake3_streaming_tree_exec",
@@ -337,7 +367,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Rejected in verification/pcc-route-coverage.json; model-level proof only, not byte-bound.
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "noble_blake3_compress",
@@ -345,7 +376,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rfc8439_chacha20_exec",
@@ -353,7 +385,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rfc8439_poly1305_exec",
@@ -361,7 +394,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "keccak_f1600_exec",
@@ -370,7 +404,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "noble_adler32",
@@ -379,7 +414,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Unproved non-cryptographic checksum kernel.
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_ntt_exec",
@@ -387,7 +423,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_ntt_fast_exec",
@@ -395,7 +432,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "ml_dsa87_poly_exec",
@@ -403,7 +441,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mldsa87_acvp_codec_exec",
@@ -412,7 +451,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Rejected in verification/pcc-route-coverage.json; `NobleFipsAcvpCodecSem.lean` is model-only.
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_ntt_exec",
@@ -420,7 +460,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_poly_exec",
@@ -428,7 +469,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::CryptoPqcTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::MachineByteCodeBound,
+        byte_proof_isas: X86_64_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mlkem1024_acvp_codec_exec",
@@ -437,7 +479,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: CRYPTO_CONSUMERS,
         // Rejected in verification/pcc-route-coverage.json; `NobleFipsAcvpCodecSem.lean` is model-only.
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     // --- Bundle 2: GatekeeperCompositorTcb (`r[FLTTCB-GATE-01]`) ---
     FleetKernelSpec {
@@ -446,7 +489,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "mcp_egress_filter",
@@ -454,7 +498,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "mcp_json_egress_gatekeeper",
@@ -463,7 +508,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
         // Resource-skipped in verification/pcc-route-coverage.json; no real byte proof yet.
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_gpu_compositor_auth_exec",
@@ -471,7 +517,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_cap_arena_exec",
@@ -479,7 +526,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::GatekeeperCompositorTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: GATEKEEPER_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     // --- Bundle 3: StorageCafsTcb (`r[FLTTCB-STORE-01]`) ---
     // Note: Contains NO SQLite kernel; `os_bao_stream` is a prototype (NOT cryptographic Bao);
@@ -490,7 +538,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_merkle_cafs_exec",
@@ -498,7 +547,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     FleetKernelSpec {
         symbol: "os_blake3_auth_exec",
@@ -506,7 +556,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::StorageCafsTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: STORAGE_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::Unproved,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::Unproved,
     },
     // --- Bundle 4: DecisionAntiLockoutTcb (`r[FLTTCB-DECISION-01]`) ---
     // Hand-written Lean 4.35 models (replayed via real `NLD1`), NOT machine-byte-linked in Lean.
@@ -516,7 +567,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "aspen_quorum_auth",
@@ -524,7 +576,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "mantle_seal_verify",
@@ -532,7 +585,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "onix_mesh_drop_transition",
@@ -540,7 +594,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
     FleetKernelSpec {
         symbol: "rising_tide_promotion_gate",
@@ -548,7 +603,8 @@ pub const FLEET_TCB_KERNELS: &[FleetKernelSpec] = &[
         bundle: FleetBundleId::DecisionAntiLockoutTcb,
         required_isas: FLEET_REQUIRED_ISAS,
         consumer_repos: DECISION_CONSUMERS,
-        provenance_tier: ProofProvenanceTier::ModelOnlyUnlinked,
+        byte_proof_isas: NO_BYTE_PROOF,
+        unbound_tier: ProofProvenanceTier::ModelOnlyUnlinked,
     },
 ];
 
@@ -1991,17 +2047,45 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// The provenance tier a package earns for `spec` on the `isa` slice (audit F6).
+///
+/// `MachineByteCodeBound` needs both: the catalog holds a byte proof for the slice's
+/// architecture, AND `code_bound` (minted only by `verify_npkg_v3_and_replay_code_bound`)
+/// replayed that exact `(isa, symbol)` under a consumer `DeltaCodeBinding`, so the theorem is
+/// about the slice's bytes. Without that evidence the slice gets the catalog's `unbound_tier`.
+pub fn derive_provenance_tier(
+    spec: &FleetKernelSpec,
+    isa: IsaProfile,
+    code_bound: Option<&NpkgV3CodeBound<'_>>,
+) -> ProofProvenanceTier {
+    let byte_bound = code_bound.is_some_and(|cb| {
+        cb.view().code_bound()
+            && cb.view().replayed_symbols().iter().any(|rec| {
+                rec.symbol_name() == spec.symbol
+                    && rec.isa_profile().wire_id() == isa.wire_id()
+                    && rec.kernel_report().meaning_closure_blake3().is_some()
+            })
+    });
+    if byte_bound && spec.byte_proof_isas.contains(&isa.target_arch()) {
+        ProofProvenanceTier::MachineByteCodeBound
+    } else {
+        spec.unbound_tier
+    }
+}
+
 /// Shift-left anti-tautology & provenance-tier assertion for packing and verification:
 /// - Rejects any `NLD1` proof delta containing `∀ P : Prop, P → P` or banned tautology
 ///   placeholder names (`NobleBaseId`, `RisingTideGateStructuralBase`) from ever being
 ///   tagged as [`ProofProvenanceTier::MachineByteCodeBound`] or `verified`.
-/// - Rejects claiming [`ProofProvenanceTier::MachineByteCodeBound`] for any catalog kernel
-///   whose honest provenance tier is [`ProofProvenanceTier::Unproved`] or
-///   [`ProofProvenanceTier::ModelOnlyUnlinked`].
+/// - Rejects claiming [`ProofProvenanceTier::MachineByteCodeBound`] for a catalog kernel's
+///   `isa` slice unless [`derive_provenance_tier`] derives it from `code_bound` (audit F6:
+///   the catalog alone never makes a slice byte-bound).
 pub fn assert_non_tautology_for_tier(
     symbol: &str,
+    isa: IsaProfile,
     nld1_bytes: &[u8],
     claimed_tier: ProofProvenanceTier,
+    code_bound: Option<&NpkgV3CodeBound<'_>>,
 ) -> Result<(), FleetAdmissionError> {
     if claimed_tier != ProofProvenanceTier::Unproved {
         if let Some(reason) = detect_tautology_nld1_reason(nld1_bytes) {
@@ -2012,16 +2096,16 @@ pub fn assert_non_tautology_for_tier(
         }
     }
     if claimed_tier == ProofProvenanceTier::MachineByteCodeBound {
-        if let Some(spec) = find_fleet_kernel_by_symbol(symbol) {
-            if spec.provenance_tier != ProofProvenanceTier::MachineByteCodeBound {
-                return Err(FleetAdmissionError::new(
-                    FleetAdmissionErrorKind::TautologyProofForbidden,
-                    format!(
-                        "symbol `{symbol}` catalog provenance is `{:?}`, cannot promote to MachineByteCodeBound",
-                        spec.provenance_tier
-                    ),
-                ));
-            }
+        let derived = find_fleet_kernel_by_symbol(symbol)
+            .map(|spec| derive_provenance_tier(spec, isa, code_bound));
+        if derived != Some(ProofProvenanceTier::MachineByteCodeBound) {
+            return Err(FleetAdmissionError::new(
+                FleetAdmissionErrorKind::TautologyProofForbidden,
+                format!(
+                    "symbol `{symbol}` on `{}` derives `{derived:?}` from the catalog and replay evidence, cannot claim MachineByteCodeBound",
+                    isa.as_str()
+                ),
+            ));
         }
     }
     Ok(())
@@ -3638,7 +3722,7 @@ mod tests {
         ] {
             let spec = find_fleet_kernel_by_symbol(sym).expect("catalog entry");
             assert_eq!(
-                spec.provenance_tier,
+                spec.unbound_tier,
                 ProofProvenanceTier::Unproved,
                 "unproved kernel `{sym}` must be tagged ProofProvenanceTier::Unproved"
             );
@@ -3656,7 +3740,7 @@ mod tests {
         ] {
             let spec = find_fleet_kernel_by_symbol(sym).expect("catalog entry");
             assert_eq!(
-                spec.provenance_tier,
+                spec.unbound_tier,
                 ProofProvenanceTier::ModelOnlyUnlinked,
                 "model-only kernel `{sym}` must be tagged ProofProvenanceTier::ModelOnlyUnlinked"
             );
@@ -3680,8 +3764,10 @@ mod tests {
             );
             let err = assert_non_tautology_for_tier(
                 "rfc8439_ct_verify_exec",
+                IsaProfile::X86_64Avx2,
                 &nld1,
                 ProofProvenanceTier::MachineByteCodeBound,
+                None,
             )
             .expect_err("tautology cannot be tagged MachineByteCodeBound");
             assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);
@@ -3774,14 +3860,56 @@ mod tests {
         ] {
             let promote_err = assert_non_tautology_for_tier(
                 sym,
+                IsaProfile::X86_64Avx2,
                 &non_taut,
                 ProofProvenanceTier::MachineByteCodeBound,
+                None,
             )
             .expect_err("non-byte-bound kernel cannot be tagged MachineByteCodeBound");
             assert_eq!(
                 promote_err.kind,
                 FleetAdmissionErrorKind::TautologyProofForbidden
             );
+        }
+
+        // Audit F6: the catalog alone never makes a slice byte-bound. Even a kernel with an
+        // x86-64 byte proof in the repo derives only its unbound tier without a code-bound
+        // replay, and its AArch64 slice has no byte proof at all.
+        let byte_proved: Vec<&FleetKernelSpec> = FLEET_TCB_KERNELS
+            .iter()
+            .filter(|k| k.catalog_tier_ceiling(TargetArch::X86_64) == ProofProvenanceTier::MachineByteCodeBound)
+            .collect();
+        assert_eq!(byte_proved.len(), 13, "13 kernels have x86-64 machine-byte proofs");
+        for spec in FLEET_TCB_KERNELS {
+            assert_ne!(
+                spec.catalog_tier_ceiling(TargetArch::Aarch64),
+                ProofProvenanceTier::MachineByteCodeBound,
+                "`{}`: no AArch64 byte proof is claimed",
+                spec.symbol
+            );
+            for isa in [IsaProfile::X86_64Avx2, IsaProfile::Aarch64Neon] {
+                assert_eq!(derive_provenance_tier(spec, isa, None), spec.unbound_tier);
+            }
+        }
+        for spec in byte_proved {
+            assert_eq!(spec.unbound_tier, ProofProvenanceTier::ModelOnlyUnlinked);
+            let err = assert_non_tautology_for_tier(
+                spec.symbol,
+                IsaProfile::X86_64Avx2,
+                &non_taut,
+                ProofProvenanceTier::MachineByteCodeBound,
+                None,
+            )
+            .expect_err("no code-bound replay: the catalog cannot certify MachineByteCodeBound");
+            assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);
+            assert_non_tautology_for_tier(
+                spec.symbol,
+                IsaProfile::X86_64Avx2,
+                &non_taut,
+                ProofProvenanceTier::ModelOnlyUnlinked,
+                None,
+            )
+            .expect("the unbound tier needs no byte binding");
         }
     }
 
@@ -3823,8 +3951,10 @@ mod tests {
             );
             let err = assert_non_tautology_for_tier(
                 "rfc8439_ct_verify_exec",
+                IsaProfile::X86_64Avx2,
                 wire,
                 ProofProvenanceTier::MachineByteCodeBound,
+                None,
             )
             .expect_err("tautology cannot be tagged MachineByteCodeBound");
             assert_eq!(
@@ -4086,8 +4216,10 @@ mod tests {
             );
             let err = assert_non_tautology_for_tier(
                 "rfc8439_ct_verify_exec",
+                IsaProfile::X86_64Avx2,
                 wire,
                 ProofProvenanceTier::MachineByteCodeBound,
+                None,
             )
             .expect_err("case must be rejected for MachineByteCodeBound");
             assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);

@@ -79,6 +79,43 @@ this file.
   --check` fails on a stale, malformed, unknown or missing region and runs as
   its own CI job (`generated-docs-gate`).
 
+### Security & Audits
+- **Shift-left audit fixes F1 to F7 ([Vault 69](docs/vault/69-shift-left-audit-f1-f7-fixes.adoc)):**
+  - *F1:* `BareMetalAdmissionLoader::verify_raw_code_image` is now
+    `verify_unadmitted_raw_code_image`, compiled only in tests and under the
+    new `noble-embed` feature `unadmitted-raw-images` (the zero-trust demo).
+    Default builds stage bare-metal code only from `NpkgV3Admitted`.
+  - *F2:* The C header's integrity-only loaders are `noble_npkg_open_unadmitted`
+    and `noble_npkg_open_nld1_unadmitted`; `noble_npkg_check_integrity` maps
+    nothing. `noble_abi_verify_npkg_nld1` reports `admitted = 0`. The SDKs'
+    `load_verified_npkg*` / `loadVerifiedNpkg*` are now `load_unadmitted_npkg*`
+    / `loadUnadmittedNpkg*`. `verify-and-run.sh` executes nothing unless passed
+    `--run-unadmitted-demo`.
+  - *F3:* Gate 17 reads Rust with a literal-aware lexer, attributes a site to
+    the function whose body contains it, scans examples, ratchets
+    `wx_seal_rx_after_verify`, `wx_mark_tlb_flushed` and `from_audited_os_port`,
+    keeps the two new features out of other manifests, and ledgers every non-Rust
+    source naming `PROT_EXEC`.
+  - *F4:* `SealedExecRegion::from_audited_os_seal` and
+    `ExecRegionId::from_audited_os_port` need the `audited-os-exec-port`
+    feature (only `noble-verify-abi`). The bare-metal and foundry TLB-flushed
+    transitions take a seal's `IcacheFlushWitness`; `wx_seal_rx_for_admitted`
+    replaces the admission boolean with `&NpkgV3Admitted`.
+  - *F5:* Every seal site maps only the host architecture's code
+    (`NpkgV3StructuralView::native_exec_image`); other ISAs' bytes become trap
+    filler and a package without host code is refused
+    (`E_NPKG_V3_EXEC_ARCH_ABSENT`).
+  - *F6:* Fleet provenance is per `(ISA, symbol)`. `MachineByteCodeBound` comes
+    only from `derive_provenance_tier` over an `NpkgV3CodeBound` replay of that
+    slice; the catalog records x86-64 byte proofs as a ceiling.
+  - *F7:* `noble-witness-check` `.npkg` verdicts report `unverified_text_bytes`
+    as the whole `exec_text` while `verified` is false, and symbol coverage as
+    the new `uncovered_text_bytes`. Consumers that read the old 0 as coverage
+    (`noble-execd`, `noble-iroh-store`, `noble-agent-firewall`, `noble-pack
+    verify`, the RSI factory, `evidence_transport`, `verify-and-run.sh`) now
+    check what they mean: proof-requiring paths require
+    `unverified_symbol_bytes() == 0`.
+
 ---
 
 ## [v2.0 Research Preview] — 100x Swarm Pillars, Pass-4 Audit & Post-v2 Extensions (2026-12-17)

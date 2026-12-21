@@ -78,7 +78,9 @@ use noble_verify_core::option_b_dag::{
 };
 #[cfg(not(test))]
 use noble_verify_core::ports::NOSTD_LEAN_KERNEL_ID;
-use noble_verify_core::ports::{NoStdLeanKernel, ProofKernelPort};
+use noble_verify_core::ports::{
+    ExecMemoryPort, NoStdLeanKernel, ProofKernelPort, SimulatedWxMemoryPort,
+};
 use noble_verify_core::pqc_lms::{
     ct_root_eq, encode_hex, shake256_32, LmsPublicKey, LmsSignature, LmsTreeHeight,
     LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
@@ -1262,9 +1264,14 @@ impl ZeroTrustConsumer {
     }
 
     /// Step 6: Pure #![no_std] BareMetalAdmissionLoader + BareMetalWxDispatcher:
-    /// `verify_raw_code_image` -> `stage_verified_image` (`RW+NX`) -> `seal_rx_after_verify`
-    /// (anti-TOCTOU re-hash -> `R+X`) -> `mark_tlb_flushed` -> `install_initial_active` /
-    /// `commit_hotswap` (revoking old page to `P=0` `PagePermState::Revoked`).
+    /// `verify_unadmitted_raw_code_image` -> `stage_verified_image` (`RW+NX`) ->
+    /// `seal_rx_after_verify` (anti-TOCTOU re-hash -> `R+X`) -> simulated port seal + I-cache
+    /// witness -> `mark_tlb_flushed` -> `install_initial_active` / `commit_hotswap` (revoking
+    /// old page to `P=0` `PagePermState::Revoked`).
+    ///
+    /// This demo stages raw bytes matched only against the capability's artifact digest: it
+    /// replays no proof and checks no code binding, so it needs the `unadmitted-raw-images`
+    /// feature (audit F1). Production code stages through `load_admitted_npkg_v3`.
     fn stage_seal_flush_and_activate(
         &mut self,
         exec_slice: &[u8],
@@ -1272,7 +1279,7 @@ impl ZeroTrustConsumer {
         is_hotswap: bool,
     ) -> Result<(WxPageSlot, Option<WxPageSlot>), ConsumerDenial> {
         let verified_img =
-            BareMetalAdmissionLoader::verify_raw_code_image(capability, exec_slice)
+            BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(capability, exec_slice)
                 .map_err(|e| ConsumerDenial::new(e.code, "baremetal_loader", e.message))?;
 
         let page_vaddr = self.next_page_vaddr;
@@ -1302,9 +1309,21 @@ impl ZeroTrustConsumer {
             ));
         }
 
+        // The flush is recorded only against the I-cache witness of a port seal of exactly
+        // these bytes (audit F4); this demo uses the simulated port.
+        let mut exec_port = SimulatedWxMemoryPort::new(DEMO_PAGE_STRIDE_BYTES as usize);
+        let port_region = exec_port
+            .alloc_rw_pages(sealed.code_bytes().len())
+            .map_err(|e| ConsumerDenial::new(e.code, "wx_port_alloc", e.message))?;
+        exec_port
+            .write_code(port_region, 0, sealed.code_bytes())
+            .map_err(|e| ConsumerDenial::new(e.code, "wx_port_write", e.message))?;
+        let port_sealed = exec_port
+            .seal_rx_and_flush(port_region)
+            .map_err(|e| ConsumerDenial::new(e.code, "wx_port_seal", e.message))?;
         let flushed = self
             .dispatcher
-            .mark_tlb_flushed(sealed)
+            .mark_tlb_flushed(sealed, port_sealed.icache_flush_witness())
             .map_err(|e| ConsumerDenial::new(e.code, "wx_tlb_flush", e.message))?;
 
         let (active_desc, revoked_opt) = if is_hotswap {

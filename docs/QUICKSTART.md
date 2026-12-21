@@ -58,7 +58,7 @@ This single script executes four end-to-end checks (~1 second on modern x86-64):
    - **RFC 8439 §2.8.2 "Sunscreen" AEAD ChaCha20-Poly1305** seal, open, and 1-bit ciphertext tamper rejection (`-33`) + 114-byte plaintext zero-wipe.
    - **NIST FIPS 203 ML-KEM-1024 Core Pipeline** (`noble_mlkem1024_core_pipeline`): AVX2 NTT + polynomial arithmetic + constant-time Fujisaki-Okamoto accept (`K'`) & implicit reject (`K_bar`).
    - **NIST FIPS 204 ML-DSA-87 Verification Pipeline** (`noble_mldsa87_verify_pipeline`): AVX2 NTT + polynomial subtraction + Alg. 8 constant-time gate accept (`0`) & norm-bound reject (`-55`).
-4. **Live 1-bit tamper check:** flips 1 bit at `exec_text_off` in a temporary copy and proves **both** `bin/noble-witness-check` (`E_NPKG_SECTION_HASH_MISMATCH`) and `noble_npkg_open()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH`) reject it fail-closed **before** any `PROT_EXEC` mapping is created.
+4. **Live 1-bit tamper check:** flips 1 bit at `exec_text_off` in a temporary copy and proves **both** `bin/noble-witness-check` (`E_NPKG_SECTION_HASH_MISMATCH`) and `noble_npkg_open_unadmitted()` (`E_NPKG_EXEC_TEXT_HASH_MISMATCH`) reject it fail-closed **before** any `PROT_EXEC` mapping is created.
 
 ### 3. Two Consumer Trust Modes (Keyless Exact-Code Pins vs Post-Quantum SP 800-208 LMS/HSS)
 
@@ -84,7 +84,7 @@ This single script executes four end-to-end checks (~1 second on modern x86-64):
 
 ### 4. Inspect & build the C99 demo directly
 
-Open [`examples/ff-consumer-demo/demo.c`](../examples/ff-consumer-demo/demo.c) to see how `noble_npkg_open()`, `noble_npkg_lookup()`, and `noble_npkg_close()` work without `dlopen`, or build via `make`:
+Open [`examples/ff-consumer-demo/demo.c`](../examples/ff-consumer-demo/demo.c) to see how `noble_npkg_open_unadmitted()`, `noble_npkg_lookup()`, and `noble_npkg_close()` work without `dlopen`, or build via `make`:
 
 ```sh
 make -C examples/ff-consumer-demo run

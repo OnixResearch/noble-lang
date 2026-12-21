@@ -2121,7 +2121,12 @@ export class LoadedNpkgModule {
   }
 }
 
-export function loadVerifiedNpkg(
+/**
+ * UNADMITTED: authenticates an `.npkg` against a v2 pinned manifest, then maps its code
+ * read+execute. No proof is replayed or bound to these bytes, so the mapped code is not
+ * admitted (audit F2; this was `loadVerifiedNpkg`).
+ */
+export function loadUnadmittedNpkg(
   npkgBytes: Uint8Array,
   manifestJson: string,
   targetIsa?: string
@@ -2436,12 +2441,14 @@ export function verifyNpkgNld1ViaVerifiedAbi(
 
   const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
   const admitted = dv.getUint32(0, true);
-  if (rc !== 0 || admitted !== 1) {
+  if (rc !== 0) {
     const code = abiStatusCodeString(lib, rc);
     throw new NpkgError(code, `libnoble_verify_abi rejected .npkg+NLD1 (status=${rc})`);
   }
+  // The sidecar NLD1 theorem is checked against no consumer statement and bound to no code
+  // bytes: the ABI reports admitted == 0 (audit F2).
   return {
-    admitted: true,
+    admitted: admitted === 1,
     npkgVersion: dv.getUint32(4, true),
     npkgFlags: dv.getUint32(8, true),
     symCount: dv.getUint32(12, true),
@@ -2460,7 +2467,7 @@ export function verifyNpkgNld1ViaVerifiedAbi(
     npkgBlake3: outBuf.slice(192, 224),
     baseClosureBlake3: outBuf.slice(224, 256),
     deltaPayloadBlake3: outBuf.slice(256, 288),
-    trustLevel: "spec_verified_nld1",
+    trustLevel: admitted === 1 ? "spec_verified_nld1" : "replayed_unbound_unadmitted",
     leanProofReplayed: true,
   };
 }
@@ -2560,16 +2567,33 @@ export function verifyNpkgV3ViaVerifiedAbi(
   };
 }
 
-export function loadVerifiedNpkgNld1(
+/**
+ * UNADMITTED: replays a sidecar NLD1 proof via `libnoble_verify_abi` and checks the pinned
+ * manifest, then maps the code. The proof is checked against no consumer statement and bound
+ * to no code bytes, so the mapped code is not admitted (audit F2; this was
+ * `loadVerifiedNpkgNld1`). The ABI pairs the delta with the package only through the
+ * package's witness commitment or the caller's `pins` (a spec id or exec-text BLAKE3 pin plus
+ * the delta payload pin).
+ */
+export function loadUnadmittedNpkgNld1(
   npkgBytes: Uint8Array,
   manifestJson: string,
   baseNdjson: Uint8Array,
   nld1Bytes: Uint8Array,
   targetRoot: string,
   targetIsa?: string,
-  libPath?: string
+  libPath?: string,
+  pins: {
+    expectedSpecId?: Uint8Array;
+    expectedExecTextBlake3?: Uint8Array;
+    expectedBaseClosureBlake3?: Uint8Array;
+    expectedDeltaPayloadBlake3?: Uint8Array;
+  } = {}
 ): { mod: LoadedNpkgModule; nld1: VerifiedAbiNpkgNld1Summary } {
-  const nld1 = verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Bytes, targetRoot, { libPath });
+  const nld1 = verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Bytes, targetRoot, {
+    ...pins,
+    libPath,
+  });
   const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
   return { mod: new LoadedNpkgModule(auth), nld1 };
 }

@@ -806,8 +806,10 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
     let real_nld1 = export_real_rising_tide_lean_nld1(&root, target_root);
     assert_non_tautology_for_tier(
         target_root,
+        IsaProfile::X86_64Avx2,
         &real_nld1,
         ProofProvenanceTier::ModelOnlyUnlinked,
+        None,
     )
     .expect("real Lean NLD1 proof delta must pass anti-tautology guard");
 
@@ -864,8 +866,10 @@ fn rising_tide_promotion_gate_4way_dual_isa_oracle_parity_and_exhaustive_vectors
     let fake_tautology_nld1 = build_forbidden_tautology_nld1_for_negative_control(target_root);
     let tier_err = assert_non_tautology_for_tier(
         target_root,
+        IsaProfile::X86_64Avx2,
         &fake_tautology_nld1,
         ProofProvenanceTier::MachineByteCodeBound,
+        None,
     )
     .expect_err("synthetic ∀ P, P → P tautology MUST NOT be tagged MachineByteCodeBound");
     assert_eq!(tier_err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);

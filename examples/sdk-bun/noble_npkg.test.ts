@@ -8,7 +8,7 @@ import {
   HONEST_TRUST_LEVEL,
   ISA_NAME_TO_WIRE_ID,
   ISA_WIRE_ID_TO_NAME,
-  loadVerifiedNpkg,
+  loadUnadmittedNpkg,
   NFAT_PAYLOAD_HEADER_SIZE,
   NFAT_PAYLOAD_MAGIC,
   NFAT_SLICE_RECORD_SIZE,
@@ -426,7 +426,7 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     expect(armSlice?.isaProfile).toBe("aarch64-neon");
 
     if (process.arch === "x64") {
-      const mod = loadVerifiedNpkg(npkgBytes, manifestJson, "x86_64-baseline");
+      const mod = loadUnadmittedNpkg(npkgBytes, manifestJson, "x86_64-baseline");
       try {
         expect(mod.trustLevel).toBe("authenticated_pinned_code");
         expect(mod.leanProofReplayed).toBe(false);
@@ -460,35 +460,35 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     // 1. 1-bit flip in header
     const badHdr = new Uint8Array(npkgBytes);
     badHdr[20] ^= 0x01;
-    expectErrCode(() => loadVerifiedNpkg(badHdr, manifestJson, "x86_64-baseline"), "E_NPKG_HEADER_HASH_MISMATCH");
+    expectErrCode(() => loadUnadmittedNpkg(badHdr, manifestJson, "x86_64-baseline"), "E_NPKG_HEADER_HASH_MISMATCH");
 
     // 2. 1-bit flip in exec_text
     const badExec = new Uint8Array(npkgBytes);
     badExec[NPKG_PAGE_SIZE] ^= 0x01;
-    expectErrCode(() => loadVerifiedNpkg(badExec, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
+    expectErrCode(() => loadUnadmittedNpkg(badExec, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
 
     // 3. 1-bit flip in zero-padding gap
     const badPad = new Uint8Array(npkgBytes);
     badPad[NPKG_PAGE_SIZE - 1] ^= 0x01;
-    expectErrCode(() => loadVerifiedNpkg(badPad, manifestJson, "x86_64-baseline"), "E_NPKG_PADDING_TAMPER");
+    expectErrCode(() => loadUnadmittedNpkg(badPad, manifestJson, "x86_64-baseline"), "E_NPKG_PADDING_TAMPER");
 
     // 4. 1-bit flip in NFAT payload
     const badPay = new Uint8Array(npkgBytes);
     badPay[badPay.length - 1] ^= 0x01;
-    expectErrCode(() => loadVerifiedNpkg(badPay, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
+    expectErrCode(() => loadUnadmittedNpkg(badPay, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
 
     // 5. Reject v1 manifest
     const v1Manifest = JSON.stringify({
       schema: SCHEMA_PINNED_SPEC_MANIFEST_V1,
       symbols: { noble_add_u32: toHex(pkg.specId) },
     });
-    expectErrCode(() => loadVerifiedNpkg(npkgBytes, v1Manifest, "x86_64-baseline"), "E_NPKG_PINNED_SPEC_V1_REJECTED");
+    expectErrCode(() => loadUnadmittedNpkg(npkgBytes, v1Manifest, "x86_64-baseline"), "E_NPKG_PINNED_SPEC_V1_REJECTED");
 
     // 6. Displaced exec_offset
     const displaced = JSON.parse(manifestJson);
     displaced.symbols.noble_add_u32.exec_offset = 16;
     expectErrCode(
-      () => loadVerifiedNpkg(npkgBytes, JSON.stringify(displaced), "x86_64-baseline"),
+      () => loadUnadmittedNpkg(npkgBytes, JSON.stringify(displaced), "x86_64-baseline"),
       "E_NPKG_PIN_OFFSET_MISMATCH"
     );
 
@@ -497,13 +497,13 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     const orig = tamperedPin.symbols.noble_add_u32.artifact_blake3 as string;
     tamperedPin.symbols.noble_add_u32.artifact_blake3 = (orig[0] === "0" ? "1" : "0") + orig.slice(1);
     expectErrCode(
-      () => loadVerifiedNpkg(npkgBytes, JSON.stringify(tamperedPin), "x86_64-baseline"),
+      () => loadUnadmittedNpkg(npkgBytes, JSON.stringify(tamperedPin), "x86_64-baseline"),
       "E_NPKG_PIN_MISMATCH"
     );
 
     // 8. Duplicate JSON key
     const dupJson = '{"schema":"noble-pinned-spec-manifest/v2","schema":"noble-pinned-spec-manifest/v2","symbols":{}}';
-    expectErrCode(() => loadVerifiedNpkg(npkgBytes, dupJson, "x86_64-baseline"), "E_NPKG_MANIFEST_DUPLICATE_KEY");
+    expectErrCode(() => loadUnadmittedNpkg(npkgBytes, dupJson, "x86_64-baseline"), "E_NPKG_MANIFEST_DUPLICATE_KEY");
   });
 
   test("enforces symbol-set bijection, pinned-only lookup, and symbol_receipts witness binding", () => {
@@ -527,7 +527,7 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     // 2. LoadedNpkgModule restricts getFunction to pinned symbols & authenticated targetIsa
     const ok = buildDemoNpkgV2();
     if (process.arch === "x64") {
-      const mod = loadVerifiedNpkg(ok.npkgBytes, ok.manifestJson, "x86_64-baseline");
+      const mod = loadUnadmittedNpkg(ok.npkgBytes, ok.manifestJson, "x86_64-baseline");
       try {
         expectErrCode(
           () =>

@@ -29,11 +29,12 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, WxHotswapError,
-    WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, WxHotswapError, WxPageSlot, WX_MAX_PAGES,
+    WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::npkg_v3_core::{
-    NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth, NpkgV3SpecVerifiedView,
+    wx_seal_rx_for_admitted, NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth,
+    NpkgV3SpecVerifiedView,
 };
 use noble_verify_core::ports::{
     wx_mark_tlb_flushed_with_witness, ExecMemoryError, ExecMemoryPort, ExecRegionId,
@@ -860,25 +861,45 @@ fn extract_max_symbol_stack_bound(view: &NpkgV3SpecVerifiedView<'_>) -> u32 {
 fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
     mem: &mut M,
     admitted: &NpkgV3Admitted<'_>,
-    expected_exec_text_blake3: &[u8; 32],
+    expected_image_blake3: &[u8; 32],
 ) -> Result<SealedExecRegion, SpecHotSwapError> {
-    let exec_code = admitted.view().structure().exec_text_slice();
+    // Only this host architecture's code becomes executable (audit F5).
+    let exec_code = admitted
+        .view()
+        .structure()
+        .native_exec_image()
+        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
     let region = mem
         .alloc_rw_pages(exec_code.len())
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-    mem.write_code(region, 0, exec_code)
+    mem.write_code(region, 0, &exec_code)
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
     let sealed = mem
         .seal_rx_and_flush(region)
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-    if !ct_root_eq(&sealed.code_blake3(), expected_exec_text_blake3) {
+    if !ct_root_eq(&sealed.code_blake3(), expected_image_blake3) {
         let _cleanup = mem.revoke_rx_region(sealed);
         return Err(SpecHotSwapError::new(
             SpecHotSwapErrorKind::NotExecutable,
-            "sealed RX region BLAKE3 diverged from verified exec_text_blake3 (region revoked)",
+            "sealed RX region BLAKE3 diverged from the verified native exec image (region revoked)",
         ));
     }
     Ok(sealed)
+}
+
+/// The admitted package's native-architecture exec image (audit F5) and its BLAKE3. When the
+/// package holds only this architecture's code the image is `exec_text` itself.
+fn native_exec_image_and_digest(
+    admitted: &NpkgV3Admitted<'_>,
+) -> Result<(Vec<u8>, [u8; 32]), SpecHotSwapError> {
+    let image = admitted
+        .view()
+        .structure()
+        .native_exec_image()
+        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?
+        .into_owned();
+    let image_blake3 = *blake3::hash(&image).as_bytes();
+    Ok((image, image_blake3))
 }
 
 /// Atomically commit `wx_commit_hotswap` and guarantee ZERO leaked RX regions:
@@ -1018,21 +1039,16 @@ impl SpecHandle {
             ));
         }
 
-        let exec_code = view.structure().exec_text_slice().to_vec();
+        let (exec_code, exec_image_blake3) = native_exec_image_and_digest(&admitted)?;
         let num_pages = required_pages_4k(exec_code.len())?;
 
-        // Stage & verify Verus W^X slot (RwNx -> anti-TOCTOU hash check -> RxClean -> TLB flush)
+        // Stage & verify Verus W^X slot (RwNx -> anti-TOCTOU image check -> RxClean -> TLB
+        // flush). The seal takes the admission itself, not booleans (audit F4).
         let base_vaddr = DEFAULT_SPEC_WX_BASE_VADDR;
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, 1)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
-        let rx_slot = wx_seal_rx_after_verify(
-            staged_slot,
-            binding.admitted() && binding.spec_verified(),
-            bytes_hash_matched,
-        )
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
+        let rx_slot = wx_seal_rx_for_admitted(staged_slot, &admitted, &exec_code)
+            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
         let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             SpecHotSwapError::new(
@@ -1052,12 +1068,12 @@ impl SpecHandle {
             })?;
 
         // Seal RX & flush I-cache through RevocableExecMemoryPort BEFORE marking TLB flushed
-        // (compile-time enforced by IcacheFlushWitness!).
-        let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
+        // (the witnessed transition needs the seal's IcacheFlushWitness).
+        let sealed_region = seal_verified_code_rx(mem, &admitted, &exec_image_blake3)?;
         let flushed_slot = match wx_mark_tlb_flushed_with_witness(
             rx_slot,
             sealed_region.icache_flush_witness(),
-            binding.exec_text_blake3(),
+            &exec_image_blake3,
         ) {
             Ok(slot) => slot,
             Err(e) => {
@@ -1359,7 +1375,13 @@ impl SpecHandle {
             ));
         }
 
-        let exec_code = view.structure().exec_text_slice().to_vec();
+        let (exec_code, exec_image_blake3) = match native_exec_image_and_digest(&admitted) {
+            Ok(image) => image,
+            Err(err) => {
+                self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+                return Err(err);
+            }
+        };
         let num_pages = match required_pages_4k(exec_code.len()) {
             Ok(p) => p,
             Err(err) => {
@@ -1386,19 +1408,12 @@ impl SpecHandle {
         // 5. Verus W^X transition: RwNx -> anti-TOCTOU hash -> RxClean -> TLB flush
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, new_wx_epoch)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
-        let rx_slot = wx_seal_rx_after_verify(
-            staged_slot,
-            binding.admitted() && binding.spec_verified(),
-            bytes_hash_matched,
-        )
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
+        let rx_slot = wx_seal_rx_for_admitted(staged_slot, &admitted, &exec_code)
+            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
         // 6. Seal RX & execute I-cache coherency barrier through RevocableExecMemoryPort
-        //    BEFORE marking TLB flushed (compile-time enforced by IcacheFlushWitness!).
-        let sealed_region = match seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())
-        {
+        //    BEFORE marking TLB flushed (the witnessed transition needs the seal's witness).
+        let sealed_region = match seal_verified_code_rx(mem, &admitted, &exec_image_blake3) {
             Ok(region) => region,
             Err(err) => {
                 self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
@@ -1408,7 +1423,7 @@ impl SpecHandle {
         let flushed_slot = match wx_mark_tlb_flushed_with_witness(
             rx_slot,
             sealed_region.icache_flush_witness(),
-            binding.exec_text_blake3(),
+            &exec_image_blake3,
         ) {
             Ok(slot) => slot,
             Err(e) => {
@@ -1509,7 +1524,6 @@ impl SpecHandle {
             verify_npkg_v3_embed_admitted(&prior.npkg_bytes, auth, policy).map_err(|e| {
                 SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
             })?;
-        let view = admitted.view();
         Self::check_identity_pins(&binding, self.spec_id, &self.contract_id, &self.abi_id)?;
         if !ct_root_eq(binding.artifact_blake3(), &prior.expected_artifact_blake3) {
             return Err(SpecHotSwapError::new(
@@ -1518,7 +1532,7 @@ impl SpecHandle {
             ));
         }
 
-        let exec_code = view.structure().exec_text_slice().to_vec();
+        let (exec_code, exec_image_blake3) = native_exec_image_and_digest(&admitted)?;
         let num_pages = required_pages_4k(exec_code.len())?;
         // Strictly monotonic logical generation on rollback (`2 -> 3`, NEVER backwards!)
         let new_generation = self.active.logical_generation.checked_add(1).ok_or_else(|| {
@@ -1537,20 +1551,14 @@ impl SpecHandle {
 
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, new_wx_epoch)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-        let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
-        let rx_slot = wx_seal_rx_after_verify(
-            staged_slot,
-            binding.admitted() && binding.spec_verified(),
-            bytes_hash_matched,
-        )
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
+        let rx_slot = wx_seal_rx_for_admitted(staged_slot, &admitted, &exec_code)
+            .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
-        let sealed_region = seal_verified_code_rx(mem, &admitted, binding.exec_text_blake3())?;
+        let sealed_region = seal_verified_code_rx(mem, &admitted, &exec_image_blake3)?;
         let flushed_slot = match wx_mark_tlb_flushed_with_witness(
             rx_slot,
             sealed_region.icache_flush_witness(),
-            binding.exec_text_blake3(),
+            &exec_image_blake3,
         ) {
             Ok(slot) => slot,
             Err(e) => {
@@ -1614,7 +1622,7 @@ mod tests {
     use alloc::{collections::BTreeMap, vec};
     use std::time::Instant;
 
-    use noble_pcc_elf_core::wx_hotswap_core::PagePermState;
+    use noble_pcc_elf_core::wx_hotswap_core::{wx_seal_rx_after_verify, PagePermState};
 
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};

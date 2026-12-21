@@ -31,6 +31,11 @@ use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
     BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
 };
+use noble_verify_core::npkg_core::{
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
+    NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+};
+use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 
 /// Target theorem for the x86-64 symbol: `x86ZeroRet x86Code = some 0`.
@@ -86,6 +91,19 @@ const A64_SEMANTICS: &str = "def a64ZeroRet (code : List UInt8) : Option Nat :=
 pub type StatementMap = BTreeMap<(String, String), OptionBNoStdExprAst>;
 /// Consumer code bindings keyed `(isa, symbol)`, as `NpkgV3AdmissionPolicy::symbol_bindings` takes them.
 pub type BindingMap = BTreeMap<(String, String), DeltaCodeBinding>;
+
+/// A fat x86-64 + AArch64 `.npkg` v3 built by [`CodeBindFixture::fat_npkg_v3`], with the
+/// consumer maps that admit it on both architectures.
+pub struct FatCodeBoundPackage {
+    /// The package bytes (`FatMultiIsa`, one NFAT ELF slice per architecture).
+    pub bytes: Vec<u8>,
+    /// Offset of the AArch64 symbol in `exec_text` (the x86-64 symbol is at offset 0).
+    pub a64_offset: usize,
+    /// Consumer statements keyed `(isa, symbol)` for both symbols.
+    pub statements: StatementMap,
+    /// Consumer code bindings keyed `(isa, symbol)` for both symbols.
+    pub bindings: BindingMap,
+}
 
 /// One honest proof build: both theorems, with `x86Code` set to one accepted variant.
 pub struct CodeBoundProof {
@@ -171,6 +189,73 @@ impl CodeBindFixture {
             .unwrap_or_else(|| panic!("no fixture proof for x86 bytes {x86_code:02x?}"))
     }
 
+    /// Fat x86-64 + AArch64 `.npkg` v3 (`FatMultiIsa`): `x86_code` at offset 0 and
+    /// [`A64_ZERO_RET`] after it, both exported as `symbol` and both carrying the honest proof
+    /// build for `x86_code`. The returned maps admit both symbols; with keyless pins over the
+    /// package's own digests it passes `verify_npkg_v3_and_admit`. Gap bytes are zero.
+    pub fn fat_npkg_v3(&self, x86_code: &[u8], symbol: &str) -> FatCodeBoundPackage {
+        let nld1 = &self.proof_for(x86_code).nld1;
+        let a64_offset = x86_code.len().div_ceil(8) * 8;
+        let mut exec_text = vec![0u8; a64_offset + A64_ZERO_RET.len()];
+        exec_text[..x86_code.len()].copy_from_slice(x86_code);
+        exec_text[a64_offset..].copy_from_slice(&A64_ZERO_RET);
+        let payload = nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Baseline, &mock_elf64(EM_X86_64, x86_code)),
+            (NpkgCoreIsaProfile::Aarch64Neon, &mock_elf64(EM_AARCH64, &A64_ZERO_RET)),
+        ]);
+        let symbols = [
+            NpkgV3BuildSymbol {
+                name: symbol,
+                exec_offset: 0,
+                size_bytes: u32::try_from(x86_code.len()).expect("fixture code fits u32"),
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+                spec_id: *blake3::hash(b"noble-code-bind-fat-x86").as_bytes(),
+                target_root: X86_ROOT,
+                nld1_bytes: nld1,
+            },
+            NpkgV3BuildSymbol {
+                name: symbol,
+                exec_offset: u32::try_from(a64_offset).expect("fixture offset fits u32"),
+                size_bytes: A64_ZERO_RET.len() as u32,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::Aarch64Neon,
+                spec_id: *blake3::hash(b"noble-code-bind-fat-a64").as_bytes(),
+                target_root: A64_ROOT,
+                nld1_bytes: nld1,
+            },
+        ];
+        let bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::FatMultiIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: *blake3::hash(b"noble-code-bind-fat-spec").as_bytes(),
+            contract_id: *blake3::hash(b"noble-code-bind-fat-contract").as_bytes(),
+            abi_id: *blake3::hash(b"noble-code-bind-fat-abi").as_bytes(),
+            metadata_bytes: br#"{"schema":"npkg-v3-code-bind-fixture-fat/v1"}"#,
+            exec_text_bytes: &exec_text,
+            payload_bytes: &payload,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &symbols,
+        })
+        .expect("build fat code-bound .npkg v3 fixture");
+
+        let mut statements = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        let x86_key = (NpkgCoreIsaProfile::X86_64Baseline.as_str().to_string(), symbol.to_string());
+        let a64_key = (NpkgCoreIsaProfile::Aarch64Neon.as_str().to_string(), symbol.to_string());
+        statements.insert(x86_key.clone(), Self::x86_statement());
+        statements.insert(a64_key.clone(), Self::a64_statement());
+        bindings.insert(x86_key, self.x86_binding());
+        bindings.insert(a64_key, self.a64_binding());
+        FatCodeBoundPackage {
+            bytes,
+            a64_offset,
+            statements,
+            bindings,
+        }
+    }
+
     /// Statement and binding maps for x86-64 symbols keyed `(isa, symbol)`.
     pub fn x86_policy_maps(&self, keys: &[(&str, &str)]) -> (StatementMap, BindingMap) {
         let mut stmts = BTreeMap::new();
@@ -182,6 +267,74 @@ impl CodeBindFixture {
         }
         (stmts, bindings)
     }
+}
+
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+
+/// Minimal ELF64 `ET_DYN` with a read-only header segment and one `R+X` segment holding `code`
+/// at file offset 4096.
+fn mock_elf64(e_machine: u16, code: &[u8]) -> Vec<u8> {
+    const EHDR: usize = 64;
+    const PHENT: usize = 56;
+    const PT_LOAD: u32 = 1;
+    const PF_X: u32 = 1;
+    const PF_R: u32 = 4;
+    let text_off = 4096usize;
+    let mut buf = vec![0u8; text_off + code.len()];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes()); // e_entry
+    buf[32..40].copy_from_slice(&(EHDR as u64).to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&(EHDR as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(PHENT as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+    let ro_sz = (EHDR + 2 * PHENT) as u64;
+    let p0 = EHDR;
+    buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p0 + 4..p0 + 8].copy_from_slice(&PF_R.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&ro_sz.to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&ro_sz.to_le_bytes());
+    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+    let p1 = p0 + PHENT;
+    let clen = code.len() as u64;
+    buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    buf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
+    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+    buf[text_off..text_off + code.len()].copy_from_slice(code);
+    buf
+}
+
+/// NFAT payload: one 16-byte-aligned ELF slice per ISA profile, with its BLAKE3 in the record.
+fn nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
+    let dir_end = NFAT_PAYLOAD_HEADER_SIZE + slices.len() * NFAT_SLICE_RECORD_SIZE;
+    let mut out = vec![0u8; dir_end];
+    out[0..8].copy_from_slice(&NFAT_PAYLOAD_MAGIC);
+    out[8..12].copy_from_slice(&(slices.len() as u32).to_le_bytes());
+    for (idx, &(profile, bytes)) in slices.iter().enumerate() {
+        let off = out.len().div_ceil(16) * 16;
+        out.resize(off, 0);
+        out.extend_from_slice(bytes);
+        let rec = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
+        out[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
+        out[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out[rec + 32..rec + 64].copy_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    out
 }
 
 fn returns_zero_statement(semantics: &str, code_def: &str) -> OptionBNoStdExprAst {

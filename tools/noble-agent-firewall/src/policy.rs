@@ -963,12 +963,13 @@ fn authenticate_policy_bundle_witness_bytes(
     })
     .map_err(|e| FirewallError::from_witness(&e))?;
 
-    // This path asks for static authentication, never proof admission.
+    // This path asks for static authentication, never proof admission, so every text byte
+    // is unverified (audit F7: the checker used to report 0) and the count is no condition.
+    // Symbol coverage here means every exported symbol is authenticated.
     if !witness.authenticated()
         || witness.exported_symbol_count() == 0
         || witness.authenticated_symbol_count() != witness.exported_symbol_count()
         || !witness.wx_clean()
-        || witness.unverified_text_bytes() != 0
     {
         return Err(FirewallError::new(
             E_NPKG_ADMISSION_FAILED,

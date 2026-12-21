@@ -5,9 +5,12 @@
  * `#![no_std]` cores in `noble-pcc-elf-core` and `noble-verify-core`:
  *   - `noble_verify_npkg_v2_abi`: `.npkg` v1/v2 container + `NFAT` multi-ISA + optional
  *     keyless BLAKE3 pins + optional `noble-pinned-spec-manifest/v2` + ELF64 `PF_X` binding.
- *   - `noble_abi_verify_npkg_nld1`: `#![no_std]` `NoStdLeanKernel` + `npkg_core` `NLD1`
- *     binary Merkle-delta `spec_verified` admission (returns `admitted == 1` ONLY on full
- *     container + CIC kernel replay; fails closed on 1-bit tamper or missing symbol delta).
+ *   - `noble_abi_verify_npkg_nld1`: `.npkg` v1/v2 container check plus `#![no_std]`
+ *     `NoStdLeanKernel` replay of a sidecar `NLD1` delta that must prove a theorem named
+ *     `target_root`, bound to the package by its witness commitment or caller pins. The
+ *     theorem is not checked against a consumer statement and need not mention the code
+ *     bytes, so this is NOT admission: `admitted` is always 0 (audit F2). Fails closed on
+ *     1-bit tamper or a missing symbol delta. Admission: `noble_stdlib_admit_npkg_v3`.
  *   - `noble_verify_nsto_v1_abi`: `NSTO` v1 header, dep/entry tables, 8-byte W^X trampolines,
  *     zero unverified gaps, and constant-time BLAKE3/ISA pins.
  *   - `noble_verify_hotswap_subsumption_abi`: Verus-verified monotone hot-swap subsumption
@@ -213,7 +216,10 @@ typedef struct {
     uint8_t  npkg_blake3[32];
 } noble_npkg_verify_out_t;
 
-/* Output summary written by `noble_abi_verify_npkg_nld1` (zeroed on failure; admitted == 1 ONLY on pass). */
+/* Output summary written by `noble_abi_verify_npkg_nld1`, `noble_abi_verify_npkg_v3` and
+ * `noble_stdlib_admit_npkg_v3` (zeroed on failure). `admitted == 1` only when consumer statements
+ * AND code bindings bound every symbol, which only `noble_stdlib_admit_npkg_v3` checks; the
+ * other two always report 0 (audit F2). */
 typedef struct {
     uint32_t admitted;
     uint32_t npkg_version;
@@ -310,8 +316,9 @@ int32_t noble_abi_verify_npkg_nld1(
     const uint8_t *expected_delta_payload_blake3_32,
     noble_npkg_nld1_verify_out_t *out);
 
-/* Production `.npkg` v3 verifier with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
- * 100% of embedded per-symbol NLD1 proofs before mprotect(PROT_READ | PROT_EXEC).
+/* `.npkg` v3 verifier with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of 100% of
+ * embedded per-symbol NLD1 proofs. It takes no consumer statements or code bindings, so it
+ * reports `admitted == 0`; map code only after `noble_stdlib_admit_npkg_v3` admits it.
  * Rejects legacy unreplayed v1/v2 containers (-127 E_NPKG_LEGACY_UNREPLAYED_RETIRED),
  * CI dev keys when require_prod_key_custody != 0 (-130 E_RELEASE_DEV_KEY_FORBIDDEN),
  * and validly signed compromised-key forgeries fail-closed. */

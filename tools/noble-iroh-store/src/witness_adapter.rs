@@ -263,6 +263,9 @@ struct NpkgStdoutWire {
     live_replayed: bool,
     independent_kernel_verified: bool,
     unverified_text_bytes: u64,
+    /// `exec_text` bytes outside every symbol span (audit F7); absent from older checkers.
+    #[serde(default)]
+    uncovered_text_bytes: u64,
     wx_clean: bool,
     npkg_blake3: String,
     header_blake3: String,
@@ -2032,6 +2035,7 @@ pub fn parse_npkg_witness_output(
         live_replayed,
         independent_kernel_verified,
         unverified_text_bytes,
+        uncovered_text_bytes,
         wx_clean,
         npkg_blake3,
         header_blake3,
@@ -2093,11 +2097,15 @@ pub fn parse_npkg_witness_output(
         };
     }
 
-    if unverified_text_bytes != 0 {
+    // Audit F7: a certified verdict leaves unverified only the bytes outside every symbol
+    // span; a statement-only replay verifies no byte, so all of exec_text stays unverified.
+    let expected_unverified =
+        if is_certified_live_replayed { uncovered_text_bytes } else { exec_text_len };
+    if uncovered_text_bytes > exec_text_len || unverified_text_bytes != expected_unverified {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_UNVERIFIED_TEXT_BYTES".to_string(),
             reason: format!(
-                "verify-npkg reported non-zero unverified_text_bytes={unverified_text_bytes}"
+                "verify-npkg reported unverified_text_bytes={unverified_text_bytes} (uncovered_text_bytes={uncovered_text_bytes}, exec_text_len={exec_text_len}); status `{status}` requires {expected_unverified}"
             ),
         };
     }

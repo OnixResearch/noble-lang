@@ -1020,12 +1020,14 @@ fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> cra
         NpkgV3ErrorKind::LegacyUnreplayedRetired => E_EVAL_LEGACY_UNREPLAYED,
         NpkgV3ErrorKind::DevKeyForbidden => E_EVAL_DEV_KEY_FORBIDDEN,
         NpkgV3ErrorKind::UnboundStatement => E_EVAL_UNBOUND_STATEMENT,
-        // Code-binding and authentication refusals keep their precise `.npkg` v3 code.
+        // Code-binding, authentication and host-architecture refusals keep their precise
+        // `.npkg` v3 code.
         NpkgV3ErrorKind::BindingRequired
         | NpkgV3ErrorKind::CodeBindingMismatch
         | NpkgV3ErrorKind::CodeNotReferenced
         | NpkgV3ErrorKind::MeaningClosureMismatch
-        | NpkgV3ErrorKind::Unauthenticated => err.code,
+        | NpkgV3ErrorKind::Unauthenticated
+        | NpkgV3ErrorKind::ExecArchAbsent => err.code,
         NpkgV3ErrorKind::LmsSignatureInvalid => E_EVAL_LMS_INVALID,
         NpkgV3ErrorKind::ReplayFailed => {
             if err.message.contains("STMT_MISMATCH")

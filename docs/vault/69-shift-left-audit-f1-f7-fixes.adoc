@@ -1,0 +1,133 @@
+= Shift-Left Audit Fixes F1 to F7: Raw Bytes, Unadmitted Loaders, Gate 17 Blind Spots, I-Cache Witnesses, Host-ISA Images, Fleet Provenance, Byte Counts (`2026-12-21`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, npkg-v3, admission, shift-left, hygiene-gate, wx, provenance, audit
+:updated: 2026-12-21
+
+== 1. Summary
+
+A shift-left logical audit of `7485500` checked, for each trust claim, whether its logic holds and where it is enforced. The core admission logic held: on the Rust path through `verify_npkg_v3_and_admit`, nothing is admitted without the consumer's statement, a code binding and authentication. Enforcement stopped at that function. Seven findings, two High:
+
+[cols="1,1,5"]
+|===
+| ID | Severity | Finding
+
+| F1 | High | `BareMetalAdmissionLoader::verify_raw_code_image` made raw bytes executable given an `AdmissionCapability`, which is minted from claims (`TheoremRef::new`, `ResearchEvidence::new`); nothing was replayed.
+| F2 | High | `verify-and-run.sh` required the checker to report `admitted: false`, then ran the demo's kernels through `noble_npkg_open`, which maps after integrity checks only. The SDK loaders did the same.
+| F3 | Medium | Gate 17 read Rust as text: a `//` inside a string hid the rest of a line, a brace in a `#[cfg(test)]` char literal hid the rest of the file, a `macro_rules!` after a reviewed function borrowed its review, the Verus core's `wx_seal_rx_after_verify` was not watched, examples were skipped and non-Rust `PROT_EXEC` was never scanned.
+| F4 | Medium | `SealedExecRegion::from_audited_os_seal` and `ExecRegionId::from_audited_os_port` were public, so anyone could mint a "hardware barrier" witness; the bare-metal dispatcher used the unwitnessed `wx_mark_tlb_flushed`.
+| F5 | Medium | Every seal site mapped the whole `exec_text`, so a fat package's other-ISA code was executable on the host.
+| F6 | Low | Fleet provenance was one hand-typed tier per kernel (13 `MachineByteCodeBound`), though every symbol ships x86-64 and AArch64 slices and nothing derived the label from a code binding.
+| F7 | Low | `noble-witness-check` hard-coded `unverified_text_bytes: 0` beside `verified: false`.
+|===
+
+This change fixes all seven, mostly by moving the rule into types or Cargo features and making Gate 17 the backstop.
+
+Upstream Friction: noble-lang: `cargo xtask build-consumer-bundle` fails on main since `2681df0` (`noble-tools release-bundle` calls `noble-pack pack` without `--nld1-dir`, refused with `E_NPKG_PROOF_REQUIRED`) -> not fixed here; the bundle script changes are checked only up to that step.
+
+== 2. Fixes
+
+=== F1: raw bytes reach no executable slot in default builds
+
+* `verify_raw_code_image` is now `verify_unadmitted_raw_code_image` and exists only under `#[cfg(any(test, feature = "unadmitted-raw-images"))]`, as does the `RawCodeArtifact` image kind. Default builds mint `VerifiedBareMetalCodeImage` only through `load_admitted_npkg_v3(&NpkgV3Admitted, ..)`.
+* The zero-trust demo (`crates/noble-embed/examples/zerotrust_autoopt_hotswap.rs`) and its e2e test declare `required-features = ["std", "unadmitted-raw-images"]`; CI and the Nix check run them with the feature, and CI lints them with it.
+* Proof: a `compile_fail,E0599` doctest (emitted only without the feature) calls the raw path; Gate 17 keeps the `#[cfg]` on the function (`E_ADMISSION_CFG_REMOVED`) and rejects any manifest other than `noble-embed`'s own target declarations that mentions the feature (`E_ADMISSION_FEATURE_ENABLED`).
+* Open: an `AdmissionCapability` still carries claims, not a replay. With the raw path gone it no longer makes anything executable on its own (`load_admitted_npkg_v3` needs `NpkgV3Admitted`), but minting `TheoremRef` only from a kernel replay report remains a follow-up.
+
+=== F2: nothing in the consumer path runs unadmitted code by default
+
+* C header (`tools/noble-pack/include/noble_npkg.h`): `noble_npkg_open` and `noble_npkg_open_ex` are `noble_npkg_open_unadmitted` and `noble_npkg_open_unadmitted_ex`; `noble_npkg_open_nld1` and `noble_npkg_open_nld1_pinned` are `noble_npkg_open_nld1_unadmitted` and `noble_npkg_open_nld1_unadmitted_pinned`. New `noble_npkg_check_integrity` runs the same container checks and maps nothing. The header comment that claimed its verified-ABI branch replays NLD1 proofs now says it delegates container checks only.
+* C ABI: `noble_abi_verify_npkg_nld1` writes `admitted = 0`. Audit correction: the audit called this "the admitted path"; it is not. It replays a sidecar delta that must prove a theorem named `target_root` and binds the delta to the package, but checks the theorem against no consumer statement and no code bytes. `noble_abi_verify_npkg_v3` takes no statements and always reported 0. The admitted C entry point is `noble_stdlib_admit_npkg_v3`.
+* SDKs: `load_verified_npkg` / `load_verified_npkg_nld1` (Python) and `loadVerifiedNpkg` / `loadVerifiedNpkgNld1` (Bun) are `load_unadmitted_npkg*` / `loadUnadmittedNpkg*`. The NLD1 loaders no longer require `admitted == 1` (which the ABI never earned), report `trust_level = replayed_unbound_unadmitted`, and take the pins the ABI needs to pair a sidecar delta with a package.
+* `verify-and-run.sh` checks every bundle with `noble_npkg_check_integrity` and executes nothing unless `--run-unadmitted-demo` is passed; the demo then prints `[UNADMITTED]` banners. Tamper checks run both modes. CI runs the script both ways; the second run is labelled a silicon smoke test of unadmitted code.
+
+=== F3: Gate 17 reads Rust with a lexer and watches every executable-memory primitive
+
+* `xtask/src/hygiene.rs`: `rust_byte_classes` classifies each byte as code, comment or literal (nested block comments, escapes, raw and byte strings, char literals versus lifetimes). `strip_cfg_test_and_line_comments` blanks comments only outside literals, counts only code braces when skipping a test item, handles an item on its attribute's line, and ignores `#[cfg(test)]` text inside literals. Correct brace counting exposed that the old stripper ended `noble-lower`'s `package_so.rs` test module about 2,000 lines before its real end, so the C harness embedded in that test module was reviewed as production code; its `RAW_MPROTECT_EXEC_SITES` entry is removed.
+* `xtask/src/admission_gate.rs`: a site belongs to the innermost function whose body contains it (`fn_spans` over literal-blanked text); code after a function is `<module>` and never reviewed. Examples are scanned. New ratchets with reviewed ledgers: `wx_seal_rx_after_verify` (7 sites), `wx_mark_tlb_flushed` (3 sites), `from_audited_os_port` (1 site). New checks: cfg-gated items (3), feature gates over every `Cargo.toml` (2 features), and a file ledger of the 18 C, header, Python, TypeScript and JavaScript sources that name `PROT_EXEC`.
+* 16 new unit tests. Fourteen apply one audit shape each as a mutation of the real tree: a URL before a seal, `'{'` in a test constant, a test attribute and its item on one line, a macro after a reviewed seal function, a boolean W^X seal, an unwitnessed flush, a region mint, a seal in an example, a removed `#[cfg]`, an unwitnessed bare-metal flush signature, three manifest mutations and an unledgered C loader. One runs the feature gates on the real tree, and one tests the lexer.
+
+=== F4: witnesses come from seals, and the boolean seal takes the admission
+
+* `noble-verify-core` feature `audited-os-exec-port` gates `SealedExecRegion::from_audited_os_seal` and `ExecRegionId::from_audited_os_port`; only `tools/noble-verify-abi` enables it (Gate 17 feature gate). A `compile_fail,E0599` doctest (emitted without the feature) tries to mint a seal. The false "enforces at compile time" doc on `wx_mark_tlb_flushed_with_witness` now says what is enforced where.
+* `BareMetalWxDispatcher::mark_tlb_flushed(sealed, flush: &IcacheFlushWitness)` checks the witness's length and BLAKE3 against the staged bytes through `wx_mark_tlb_flushed_with_witness` (`compile_fail,E0061` doctest; tests refuse a witness of other bytes and of a prefix).
+* `npkg_v3_core::wx_seal_rx_for_admitted(slot, &NpkgV3Admitted, staged_code)` replaces the hand-made `admission_ok` boolean: holding the admission is the token, and the staged bytes must equal its native image. The hot-swap handle uses it for `bind_initial`, `hotswap_from_bao_stream` and `rollback`.
+* The foundry now seals through its port first and marks the Verus slot flushed only against that seal's witness, revoking the region on mismatch.
+* Open: the unwitnessed transition stays public in the Verus core (`noble-pcc-elf-core`), since changing it needs a Verus re-run; its three remaining callers are ledgered. Two are the default TLB hooks of the pin-only NSTO hot-swap paths (`pvh_nsto_hotswap.rs`, `store_linked_port.rs`), which map code checked by structure and BLAKE3 pins without proof replay. They are ledgered as `PIN-ONLY` and left as a follow-up.
+
+=== F5: the host maps only its own ISA's code
+
+* `NpkgExecArch` and `NpkgV3StructuralView::exec_image_for_arch` / `native_exec_image`: when every symbol is the host's architecture the image is `exec_text` itself (no copy); otherwise only the host's symbols are copied at their offsets and every other byte becomes trap filler (`int3` on x86-64, `udf #0` words on AArch64, an illegal all-zero word on RISC-V). A package with no host code fails with `E_NPKG_V3_EXEC_ARCH_ABSENT`.
+* All four seal sites use it: `seal_admitted_npkg_v3_rx`, the hot-swap's `seal_verified_code_rx`, the foundry, and `load_admitted_npkg_v3` (whose image now records `code_blake3` separately from `exec_text_blake3`).
+* Tests: a fat x86-64 + AArch64 package built by the new `CodeBindFixture::fat_npkg_v3` is admitted and sealed; the sealed bytes are the x86-64 symbol plus `int3` filler, the bare-metal image matches, and absent architectures are refused.
+
+=== F6: Fleet provenance is per (ISA, symbol) and derived from a code-bound replay
+
+* `FleetKernelSpec` drops `provenance_tier` for `byte_proof_isas` (ISAs with a machine-byte proof in this repo: x86-64 for the 13 kernels the catalog had labelled `MachineByteCodeBound`, none claimed for AArch64) and `unbound_tier`. `catalog_tier_ceiling(arch)` is a ceiling, not a certificate.
+* `derive_provenance_tier(spec, isa, Option<&NpkgV3CodeBound>)` returns `MachineByteCodeBound` only when the catalog has a byte proof for the slice's architecture and the code-bound replay holds that exact `(isa, symbol)` with a consumer code binding. `assert_non_tautology_for_tier` takes the ISA and the replay and refuses the claim otherwise; the catalog alone no longer certifies anything. `noble-pack` now depends on `noble-verify-core` for the proof type (lockfiles updated).
+* Tests: every catalog kernel derives its unbound tier without a replay; a real Lean code-bound fat package derives `MachineByteCodeBound` for the byte-proved x86-64 slice and the unbound tier for AArch64, a different profile, another symbol or no evidence.
+
+=== F7: byte counts are computed
+
+* `.npkg` verdicts report `unverified_text_bytes = exec_text_len` while `verified` is false. A spec-verified v3 verdict leaves unverified only the bytes outside the spans of the symbols it covers. The new `uncovered_text_bytes` counts the bytes outside every symbol span of every ISA, alignment padding included, so it need not be 0; `unverified_symbol_bytes()` is the difference.
+* Seven consumers had read `unverified_text_bytes == 0` as symbol coverage. Each now checks what it means: the proof-requiring `noble-execd` policy and certified `noble-iroh-store` verdicts require `unverified_symbol_bytes == 0`; statement-only verdicts, `noble-pack verify`, the RSI factory and `evidence_transport` require every byte to be counted unverified; the static `noble-agent-firewall` path and the `noble-execd` signed-code policy no longer test the count; `verify-and-run.sh` reports the measured `uncovered_text_bytes`.
+* Open: `.so` verdicts (`package_so.rs`) still hard-code `unverified_text_bytes: 0` and carry span coverage in `verified_text_bytes`.
+
+== 3. Verification receipts
+
+Branch tip on a 2-core x86_64 Linux host, debug profile, Rust nightly-2026-03-21. Lean-backed tests used the upstream Lean 4.35.0 Linux release, not the Nix build the release policy pins. Its `bin/` ships a `clang` without builtin headers, so Lean went last on `PATH`.
+
+[cols="3,2,3"]
+|===
+| Run | Result | Notes
+
+| `noble-verify-core`
+| lib 105, every integration binary, doctests 10
+| doctests include the new `compile_fail` proofs; 9 with `audited-os-exec-port`, which drops the seal-mint proof by design
+
+| `noble-embed`, default and `unadmitted-raw-images`
+| lib 28, every integration binary, doctests 4 and 3, zero-trust e2e 3
+| the demo runs with the feature and is refused without it
+
+| `noble-verify-abi` unit and conformance
+| 7 and 7
+| the C smoke test compiles the renamed loaders against the header and checks NLD1 `admitted == 0`
+
+| `noble-witness-check`
+| lib, keyless, `npkg_conformance_v1`, release bundle, show-export, store-linked, wasm T2 and native refine pass
+| `npkg_v3_and_release_defaults` (4) fails identically on the base tree; 5 `witness_check_cli` tests refuse a Lean outside the Nix store; `vcgen_nested_synth` overflows the default 2 MiB test stack and passes with a 16 MiB one
+
+| `noble-execd`
+| lib 29, `execd_e2e` 10 and every other binary pass
+| `microvm_flagship_bench_test` (1) and `snapshot_pku_e2e` (1) need `cloud-hypervisor`
+
+| `noble-iroh-store`
+| lib 46 (foundry and adapter included), `foundry_bridge_e2e`, `spec_hotswap_e2e` and the other binaries pass
+| `dogfood_sqlite_npkg_index_e2e` (4) asserts `manifest.admitted` while the builder has reported the honest `false` since #189; `step6_adapter_e2e` (2) needs a NixOS `bwrap`
+
+| `noble-pack`, `noble-agent-firewall`, `noble-workflow-tools`, `noble-tools`
+| all pass
+| the `noble-tools` MCP self-test needs `NOBLE_FREESTANDING_CLANG`
+
+| `noble-rust-to-nssa` Fleet
+| new F6 test and Fleet tier-1 pass
+| `fleet_rising_tide_promotion_gate_npkg_v3` stops where the unchanged anti-tautology check flags the real exported delta as a vacuous `True` theorem
+
+| `xtask`: Gate 17 unit tests, `check-admission-binding`, `check-tcb-hygiene`, `readme --check`
+| 40 passed; pass; 17/17; pass
+| Gate 11 pointed at the host clang 18
+
+| Clippy on the root workspace, with and without `unadmitted-raw-images`
+| no warning on a line this change adds
+| with `-D warnings` the run stops in `noble-pcc-elf-core` (458 lints, untouched here) on this toolchain
+
+| Python and Bun SDK conformance
+| 3/3 and 13/14
+| the Bun failure and one Python error need a `b3sum` binary
+
+| Consumer bundle (`build-consumer-bundle`, `verify-and-run.sh`)
+| not run end to end
+| the build stops at `E_NPKG_PROOF_REQUIRED` on main too (Upstream Friction above); the script passes `bash -n`, and the demo was built with clang and `gcc -Werror` and run against an intact and a tampered package
+|===
+
+Not run: Verus (the Verus core is unchanged), `nix flake check`, triple-kernel replay with the pinned Nix Lean, and Zen 5 silicon fuzzing (no codegen change).

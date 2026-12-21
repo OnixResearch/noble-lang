@@ -790,6 +790,10 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             exec_text_off: s.exec_text_off(),
             exec_text_len: s.exec_text_len(),
             symbols: syms,
+            uncovered_text_bytes: crate::npkg::uncovered_span_bytes(
+                s.exec_text_len(),
+                s.symbols().iter().map(|sym| (sym.exec_offset(), sym.size_bytes())),
+            ),
             pinned_spec_ids: verified_pinned_map,
             target_isa: target_isa.map(ToOwned::to_owned),
         }));
@@ -840,6 +844,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 exec_text_off: base_witness.exec_text_off(),
                 exec_text_len: base_witness.exec_text_len(),
                 symbols: base_witness.symbols().to_vec(),
+                uncovered_text_bytes: base_witness.uncovered_text_bytes(),
                 pinned_spec_ids: base_witness.pinned_spec_ids().cloned(),
                 target_isa: base_witness.target_isa().map(ToOwned::to_owned),
             }));

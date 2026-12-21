@@ -177,7 +177,12 @@ pub struct VerifiedNpkgWitness {
     verified: bool,
     live_replayed: bool,
     independent_kernel_verified: bool,
+    /// `exec_text` bytes that no verified proof covers: all of `exec_text_len` while
+    /// `verified` is false (audit F7; it used to be a hard-coded 0).
     unverified_text_bytes: u64,
+    /// `exec_text` bytes outside every symbol span, across all ISAs: symbol coverage only,
+    /// which says nothing about proofs. Computed from the symbol table.
+    uncovered_text_bytes: u64,
     wx_clean: bool,
     npkg_blake3: String,
     header_blake3: String,
@@ -217,6 +222,12 @@ impl VerifiedNpkgWitness {
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn unverified_text_bytes(&self) -> u64 { self.unverified_text_bytes }
+    pub const fn uncovered_text_bytes(&self) -> u64 { self.uncovered_text_bytes }
+    /// Symbol bytes that no verified proof covers (audit F7): 0 only when the proofs are bound
+    /// to the exact bytes of every symbol; any other unverified bytes lie outside every span.
+    pub const fn unverified_symbol_bytes(&self) -> u64 {
+        self.unverified_text_bytes.saturating_sub(self.uncovered_text_bytes)
+    }
     pub const fn wx_clean(&self) -> bool { self.wx_clean }
     pub fn npkg_blake3(&self) -> &str { &self.npkg_blake3 }
     pub fn header_blake3(&self) -> &str { &self.header_blake3 }
@@ -249,6 +260,36 @@ struct ParsedFlatSymbol {
     size: u32,
     stack_bound: u32,
     isa: String,
+}
+
+/// Bytes of `exec_text` outside every symbol span, across all ISAs (symbol coverage of the
+/// executable text, not proof coverage).
+fn uncovered_exec_text_bytes(exec_text_len: u64, symbols: &[ParsedFlatSymbol]) -> u64 {
+    uncovered_span_bytes(exec_text_len, symbols.iter().map(|s| (s.offset, s.size)))
+}
+
+/// Bytes of `0..exec_text_len` outside every `(offset, size)` span.
+pub(crate) fn uncovered_span_bytes(
+    exec_text_len: u64,
+    spans: impl Iterator<Item = (u32, u32)>,
+) -> u64 {
+    let mut spans: Vec<(u64, u64)> = spans
+        .map(|(offset, size)| {
+            let start = u64::from(offset).min(exec_text_len);
+            (start, start.saturating_add(u64::from(size)).min(exec_text_len))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut covered = 0u64;
+    let mut reached = 0u64;
+    for (start, end) in spans {
+        let start = start.max(reached);
+        if end > start {
+            covered = covered.saturating_add(end - start);
+        }
+        reached = reached.max(end);
+    }
+    exec_text_len.saturating_sub(covered)
 }
 
 struct VerifiedNpkgContainer<'a> {
@@ -1390,7 +1431,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                     verified: false,
                     live_replayed,
                     independent_kernel_verified: live_replayed,
-                    unverified_text_bytes: 0,
+                    // Nothing is verified (`verified: false`), so no byte is (audit F7).
+                    unverified_text_bytes: container.exec_text_len,
+                    uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
                     wx_clean: true,
                     npkg_blake3,
                     header_blake3: encode_hex(&container.header_blake3),
@@ -1531,7 +1574,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                     verified: false,
                     live_replayed,
                     independent_kernel_verified: live_replayed,
-                    unverified_text_bytes: 0,
+                    // Nothing is verified (`verified: false`), so no byte is (audit F7).
+                    unverified_text_bytes: container.exec_text_len,
+                    uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
                     wx_clean: true,
                     npkg_blake3,
                     header_blake3: encode_hex(&container.header_blake3),
@@ -1630,7 +1675,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                 verified: false,
                 live_replayed,
                 independent_kernel_verified: live_replayed,
-                unverified_text_bytes: 0,
+                // Nothing is verified (`verified: false`), so no byte is (audit F7).
+                unverified_text_bytes: container.exec_text_len,
+                uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
                 wx_clean: true,
                 npkg_blake3,
                 header_blake3: encode_hex(&container.header_blake3),
@@ -1805,7 +1852,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                 verified: false,
                 live_replayed,
                 independent_kernel_verified: live_replayed,
-                unverified_text_bytes: 0,
+                // Nothing is verified (`verified: false`), so no byte is (audit F7).
+                unverified_text_bytes: container.exec_text_len,
+                uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
                 wx_clean: true,
                 npkg_blake3,
                 header_blake3: encode_hex(&container.header_blake3),

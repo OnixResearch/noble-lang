@@ -79,7 +79,10 @@ pub(crate) struct V3ReplayedWitnessArgs {
     pub(crate) exec_text_blake3: String,
     pub(crate) exec_text_off: u64,
     pub(crate) exec_text_len: u64,
+    /// Symbols this verdict covers: those of `target_isa` when one is selected.
     pub(crate) symbols: Vec<VerifiedNpkgSymbol>,
+    /// `exec_text` bytes outside every symbol span of every ISA (audit F7).
+    pub(crate) uncovered_text_bytes: u64,
     pub(crate) pinned_spec_ids: Option<BTreeMap<String, String>>,
     pub(crate) target_isa: Option<String>,
 }
@@ -100,10 +103,16 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
         exec_text_off,
         exec_text_len,
         symbols,
+        uncovered_text_bytes,
         pinned_spec_ids,
         target_isa,
     } = args;
     let n = symbols.len();
+    // Bytes outside the spans of the symbols this verdict covers (other ISAs' code included).
+    let outside_covered_symbols = super::uncovered_span_bytes(
+        exec_text_len,
+        symbols.iter().map(|s| (s.offset(), s.size())),
+    );
     // A statement match alone never makes a package `spec_verified`: the theorem must also be
     // about the symbol's exact bytes under the consumer's definitions (audit C1/C2).
     let spec_verified = statement_bound && code_bound;
@@ -121,7 +130,10 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
         verified: spec_verified,
         live_replayed: true,
         independent_kernel_verified,
-        unverified_text_bytes: 0,
+        // Proofs bound to the exact bytes cover the symbols; without that binding no byte is
+        // verified (audit F7: this used to be a hard-coded 0 beside `verified: false`).
+        unverified_text_bytes: if spec_verified { outside_covered_symbols } else { exec_text_len },
+        uncovered_text_bytes,
         wx_clean: true,
         npkg_blake3,
         header_blake3,

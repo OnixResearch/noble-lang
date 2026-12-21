@@ -839,10 +839,15 @@ pub fn run_stage2_verify_and_subsume(
         }
         let wv: Value = serde_json::from_slice(&verify_out.stdout)
             .map_err(|e| format!("Invalid witness-check JSON: {e}"))?;
+        // A static check verifies no byte, so every exec_text byte is unverified (audit F7: the
+        // checker used to report 0 here).
+        let exec_text_len = wv.get("exec_text_len").and_then(Value::as_u64);
         let witness_ok = wv.get("schema").and_then(Value::as_str) == Some("noble-witness-check-npkg/v1")
             && wv.get("authenticated").and_then(Value::as_bool) == Some(true)
             && wv.get("wx_clean").and_then(Value::as_bool) == Some(true)
-            && wv.get("unverified_text_bytes").and_then(Value::as_u64) == Some(0);
+            && wv.get("verified").and_then(Value::as_bool) == Some(false)
+            && exec_text_len.is_some()
+            && wv.get("unverified_text_bytes").and_then(Value::as_u64) == exec_text_len;
         return Ok(json!({
             "schema": "noble-rsi-stage2-verify-subsume/v1",
             "stage": 2,
