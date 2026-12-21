@@ -10,12 +10,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use noble_isa_lap::aarch64_typed::{
-    compile_store_world_ssa_to_aarch64, decode_stream, encode_stream, A64Inst, A64Reg,
+    compile_store_world_ssa_to_aarch64, decode_stream, encode_stream, A64Inst, A64PairMode, A64Reg,
 };
 use noble_lower::aarch64_lower::{
-    eval_a64_insts, lower_nssa_to_aarch64, lower_nssa_to_aarch64_optimized,
-    verify_a64_static_cfg_and_sp, verify_a64_translation_validation, A64EvalState, A64TvMode,
-    Aarch64LowerError,
+    audit_aapcs64_callee_saved, eval_a64_insts, lower_nssa_to_aarch64,
+    lower_nssa_to_aarch64_optimized, verify_a64_static_cfg_and_sp,
+    verify_a64_translation_validation, A64EvalState, A64TvMode, Aarch64LowerError,
 };
 use noble_lower::aarch64_superopt::{
     emit_superopt_aarch64_kernel, verify_superopt_a64_tv, Aarch64SuperoptKernelReceipt,
@@ -307,4 +307,136 @@ fn l1_h2_superopt_all_four_kernels_carry_bound_tv_witnesses_and_reject_one_inst_
             .expect_err("1-instruction semantic bug in superopt kernel MUST fail TV");
         assert_eq!(err.code(), "E_A64_LOWER_TV_FAILED");
     }
+}
+
+#[test]
+fn l1_h2_gate_hardening_rejects_oob_stp_ldp_dead_traps_uninit_caller_reg_and_unaligned_witness() {
+    // (a) OOB and negative-offset `Stp` / `Ldp` on `SP` MUST be rejected by `verify_a64_static_cfg_and_sp`.
+    for bad_pair in [
+        // Negative signed offset accessing below SP frame
+        A64Inst::Stp {
+            rt1: A64Reg::X0,
+            rt2: A64Reg::X1,
+            rn: A64Reg::SP,
+            byte_offset: -16,
+            mode: A64PairMode::SignedOffset,
+        },
+        A64Inst::Ldp {
+            rt1: A64Reg::X0,
+            rt2: A64Reg::X1,
+            rn: A64Reg::SP,
+            byte_offset: -16,
+            mode: A64PairMode::SignedOffset,
+        },
+        // Positive OOB offset (`8 + 16 = 24 > 16 B` frame)
+        A64Inst::Stp {
+            rt1: A64Reg::X0,
+            rt2: A64Reg::X1,
+            rn: A64Reg::SP,
+            byte_offset: 8,
+            mode: A64PairMode::SignedOffset,
+        },
+        A64Inst::Ldp {
+            rt1: A64Reg::X0,
+            rt2: A64Reg::X1,
+            rn: A64Reg::SP,
+            byte_offset: 16,
+            mode: A64PairMode::SignedOffset,
+        },
+    ] {
+        let stream = vec![
+            A64Inst::SubImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12: 16,
+            },
+            bad_pair,
+            A64Inst::AddImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::SP,
+                imm12: 16,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let err = verify_a64_static_cfg_and_sp(&stream, 16)
+            .expect_err("OOB/negative-offset Stp/Ldp on SP MUST fail closed");
+        assert!(
+            matches!(err, Aarch64LowerError::StackPointerViolation { .. }),
+            "expected StackPointerViolation for {bad_pair:?}, got {err:?}"
+        );
+    }
+
+    // (b) Unreachable `Svc` / `Brk` / `Br` hidden after `Ret` MUST be rejected by BOTH
+    //     `audit_aapcs64_callee_saved` AND `verify_a64_static_cfg_and_sp`!
+    for dead_gadget in [
+        A64Inst::Svc { imm16: 0 },
+        A64Inst::Brk { imm16: 1 },
+        A64Inst::Br { rn: A64Reg::X0 },
+    ] {
+        let stream = vec![A64Inst::ret_lr(), dead_gadget];
+        let err_audit = audit_aapcs64_callee_saved(&stream, 0)
+            .expect_err("dead-code gadget after Ret MUST fail audit_aapcs64_callee_saved");
+        assert_eq!(err_audit.code(), "E_A64_LOWER_TV_FAILED");
+
+        let err_cfg = verify_a64_static_cfg_and_sp(&stream, 0)
+            .expect_err("dead-code gadget after Ret MUST fail verify_a64_static_cfg_and_sp");
+        assert_eq!(err_cfg.code(), "E_A64_LOWER_TV_FAILED");
+    }
+
+    // (c) Reading an uninitialized caller-saved register (`x9`) MUST fail BOTH symbolic AND
+    //     differential TV (`x0 + x9` vs IR `x0 + 0 = x0`) because `x9` is `None` symbolically
+    //     and poisoned with non-zero canary `0xDEAD_C0DE_0000_0009` differentially!
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let id_src = r#"
+fn id_one(%a: i64) -> i64 {
+  ret %a
+}
+"#;
+    let id_prog = parse_store_world_ssa(id_src, &reg).expect("parse id_one");
+    let uninit_reg_insts = vec![
+        A64Inst::AddReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X9,
+        },
+        A64Inst::ret_lr(),
+    ];
+    let uninit_bytes = encode_stream(&uninit_reg_insts).expect("encode uninit-x9 stream");
+    let uninit_err = verify_a64_translation_validation(&id_prog, &uninit_bytes, 0)
+        .expect_err("reading uninitialized caller-saved x9 MUST fail closed in TV");
+    assert_eq!(uninit_err.code(), "E_A64_LOWER_TV_FAILED");
+
+    // Even when `eor x9, x9, x9` cancels the runtime canary to 0 (passing differential TV),
+    // symbolic TV MUST independently refuse `symbolic_verified` on uninitialized `x9`!
+    let uninit_sym_only_insts = vec![
+        A64Inst::EorReg {
+            rd: A64Reg::X9,
+            rn: A64Reg::X9,
+            rm: A64Reg::X9,
+        },
+        A64Inst::AddReg {
+            rd: A64Reg::X0,
+            rn: A64Reg::X0,
+            rm: A64Reg::X9,
+        },
+        A64Inst::ret_lr(),
+    ];
+    let uninit_sym_bytes =
+        encode_stream(&uninit_sym_only_insts).expect("encode uninit-x9 eor stream");
+    let sym_witness = verify_a64_translation_validation(&id_prog, &uninit_sym_bytes, 0)
+        .expect("eor x9,x9,x9 still matches runtime semantics differentially");
+    assert!(
+        !sym_witness.symbolic_verified,
+        "symbolic TV MUST NOT certify a stream that reads uninitialized register x9"
+    );
+    assert_eq!(sym_witness.mode, A64TvMode::DifferentialDecodedStream);
+
+    // Also verify `A64TvWitness::verify_bytes` rejects forged non-16B-aligned `static_stack_bound_bytes`.
+    let clean = lower_nssa_to_aarch64(&id_prog).expect("lower id_one");
+    let mut bad_align_witness = clean.tv_witness.clone();
+    bad_align_witness.static_stack_bound_bytes = 8;
+    let align_err = bad_align_witness
+        .verify_bytes(&clean.bytes)
+        .expect_err("non-16B-aligned static_stack_bound_bytes MUST fail verify_bytes");
+    assert_eq!(align_err.code(), "E_A64_LOWER_TV_FAILED");
 }

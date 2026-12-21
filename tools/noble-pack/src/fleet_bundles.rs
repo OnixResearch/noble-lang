@@ -20,6 +20,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -995,29 +996,23 @@ enum MiniExpr {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+type TautEnv = Rc<Vec<TautEnvEntry>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TautEnvEntry {
-    /// Bound `∀` variable with unique id, whether its type is `Prop` (`Sort 0`),
-    /// and if its type is a previously bound `Prop` variable (`h : P_i`).
-    ForallVar {
-        binder_id: usize,
-        is_prop_var: bool,
-        hyp_of_prop_binder: Option<usize>,
-    },
-    /// `let` binding or beta-reduced `App(Lam, arg)` pointing to `(expr_idx, env_snapshot_len)`.
-    LetBinding {
-        expr_idx: u32,
-        env_snapshot_len: usize,
-    },
+    /// Bound `∀` variable with a globally unique binder id.
+    ForallVar { binder_id: usize },
+    /// `let` binding or beta-reduced `App(Lam, arg)` closure carrying its own defining environment.
+    LetBinding { expr_idx: u32, env: TautEnv },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ScopedExpr {
     expr_idx: u32,
-    env_len: usize,
+    env: TautEnv,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum ResolvedHead {
     BoundVar(usize),
     Sort(u32),
@@ -1028,19 +1023,33 @@ enum ResolvedHead {
     },
     Lam {
         body: u32,
-        env_len: usize,
+        env: TautEnv,
     },
     Forall {
         ty: u32,
         body: u32,
-        env_len: usize,
+        env: TautEnv,
     },
     Atom,
     Exhausted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EqCheck {
+    Equal,
+    Distinct,
+    Exhausted,
+}
+
+enum SyntacticNode {
+    BoundVar(usize),
+    Expr(MiniExpr, TautEnv),
+}
+
 const MAX_TAUT_UNFOLD_FUEL: usize = 128;
 const MAX_TAUT_ENV_DEPTH: usize = 64;
+const E_TAUT_EXHAUSTED: &str =
+    "anti-tautology scanner exhausted unfold fuel/binder depth or encountered invalid expr_idx";
 
 fn resolve_name_str(names: &[String], name_idx: u32) -> Option<&str> {
     if name_idx == 0 {
@@ -1049,13 +1058,14 @@ fn resolve_name_str(names: &[String], name_idx: u32) -> Option<&str> {
     names.get((name_idx - 1) as usize).map(String::as_str)
 }
 
-/// Resolve the head of `expr_idx` under `env`, unfolding local delta `Def`s (with bounded fuel),
-/// `LetE` bindings, `BVar` let-aliases, and beta-redexes `App(Lam, arg)` (e.g. parameterized alias defs).
+/// Resolve the head of `expr_idx` under closure environment `env`, unfolding local delta `Def`s
+/// (with bounded fuel), `LetE` bindings, `BVar` let-aliases, and arbitrary curried beta-redexes
+/// `App(Lam, arg)` using explicit closure environments (zero De Bruijn variable capture).
 fn resolve_taut_head(
     exprs: &[MiniExpr],
     delta_defs: &BTreeMap<u32, u32>,
     mut expr_idx: u32,
-    env: &mut Vec<TautEnvEntry>,
+    mut env: TautEnv,
     fuel: &mut usize,
 ) -> ResolvedHead {
     loop {
@@ -1071,20 +1081,21 @@ fn resolve_taut_head(
                     return ResolvedHead::Exhausted;
                 };
                 if k_usize >= env.len() {
-                    return ResolvedHead::Atom;
+                    return ResolvedHead::Exhausted;
                 }
-                let entry = env[env.len() - 1 - k_usize];
-                match entry {
-                    TautEnvEntry::ForallVar { binder_id, .. } => {
-                        return ResolvedHead::BoundVar(binder_id);
+                match &env[env.len() - 1 - k_usize] {
+                    TautEnvEntry::ForallVar { binder_id } => {
+                        return ResolvedHead::BoundVar(*binder_id);
                     }
                     TautEnvEntry::LetBinding {
                         expr_idx: bound_expr,
-                        env_snapshot_len,
+                        env: bound_env,
                     } => {
                         *fuel -= 1;
-                        env.truncate(env_snapshot_len);
-                        expr_idx = bound_expr;
+                        let next_idx = *bound_expr;
+                        let next_env = Rc::clone(bound_env);
+                        expr_idx = next_idx;
+                        env = next_env;
                     }
                 }
             }
@@ -1092,9 +1103,9 @@ fn resolve_taut_head(
             MiniExpr::Const(name_idx) => {
                 if let Some(&def_val) = delta_defs.get(&name_idx) {
                     *fuel -= 1;
-                    // Top-level delta definitions are closed terms (no free local BVars).
-                    env.clear();
+                    // Top-level delta definitions are closed terms (empty lexical environment).
                     expr_idx = def_val;
+                    env = Rc::new(Vec::new());
                 } else {
                     return ResolvedHead::Const(name_idx);
                 }
@@ -1104,72 +1115,56 @@ fn resolve_taut_head(
                     return ResolvedHead::Exhausted;
                 }
                 *fuel -= 1;
-                let snapshot = env.len();
-                env.push(TautEnvEntry::LetBinding {
+                let val_env = Rc::clone(&env);
+                let mut next_env = (*env).clone();
+                next_env.push(TautEnvEntry::LetBinding {
                     expr_idx: val,
-                    env_snapshot_len: snapshot,
+                    env: val_env,
                 });
+                env = Rc::new(next_env);
                 expr_idx = body;
             }
             MiniExpr::Lam { ty: _, body } => {
-                return ResolvedHead::Lam {
-                    body,
-                    env_len: env.len(),
-                };
+                return ResolvedHead::Lam { body, env };
             }
             MiniExpr::Forall { ty, body } => {
-                return ResolvedHead::Forall {
-                    ty,
-                    body,
-                    env_len: env.len(),
-                };
+                return ResolvedHead::Forall { ty, body, env };
             }
             MiniExpr::App { fn_expr, arg_expr } => {
-                let cur_env_len = env.len();
-                let mut fn_env = env.clone();
-                let fn_head = resolve_taut_head(exprs, delta_defs, fn_expr, &mut fn_env, fuel);
-                if let ResolvedHead::Lam {
-                    body,
-                    env_len: lam_env_len,
-                } = fn_head
-                {
-                    if lam_env_len >= MAX_TAUT_ENV_DEPTH || *fuel == 0 {
-                        return ResolvedHead::Exhausted;
+                let caller_env = Rc::clone(&env);
+                let fn_head =
+                    resolve_taut_head(exprs, delta_defs, fn_expr, Rc::clone(&caller_env), fuel);
+                match fn_head {
+                    ResolvedHead::Exhausted => return ResolvedHead::Exhausted,
+                    ResolvedHead::Lam { body, env: lam_env } => {
+                        if lam_env.len() >= MAX_TAUT_ENV_DEPTH || *fuel == 0 {
+                            return ResolvedHead::Exhausted;
+                        }
+                        *fuel -= 1;
+                        // Push argument closure `(arg_expr, caller_env)` onto `lam_env` (NEVER
+                        // onto `caller_env`) to avoid De Bruijn variable capture and support
+                        // arbitrary curried N-arg `def`/`let` aliases!
+                        let mut next_env = (*lam_env).clone();
+                        next_env.push(TautEnvEntry::LetBinding {
+                            expr_idx: arg_expr,
+                            env: caller_env,
+                        });
+                        env = Rc::new(next_env);
+                        expr_idx = body;
                     }
-                    *fuel -= 1;
-                    // Keep the caller environment entries needed by `arg_expr` when `lam_env_len <= cur_env_len`.
-                    // Top-level delta def lambdas have `lam_env_len == 0`; local lambdas have `lam_env_len <= cur_env_len`.
-                    // Because `LetBinding` captures `env_snapshot_len = cur_env_len`, we must not lose
-                    // caller bindings before evaluating `arg_expr`, so only beta-reduce when `lam_env_len == cur_env_len`
-                    // or `lam_env_len == 0` with closed `arg_expr` / preserved prefix.
-                    if lam_env_len == cur_env_len {
-                        env.push(TautEnvEntry::LetBinding {
-                            expr_idx: arg_expr,
-                            env_snapshot_len: cur_env_len,
-                        });
-                        expr_idx = body;
-                        continue;
-                    } else if lam_env_len == 0 && env.len() < MAX_TAUT_ENV_DEPTH {
-                        // Top-level lambda body only references `BVar(0)` (the argument), so keeping the
-                        // current `env` prefix preserves `arg_expr`'s free variables cleanly!
-                        env.push(TautEnvEntry::LetBinding {
-                            expr_idx: arg_expr,
-                            env_snapshot_len: cur_env_len,
-                        });
-                        expr_idx = body;
-                        continue;
+                    _ => {
+                        return ResolvedHead::App {
+                            fn_expr: ScopedExpr {
+                                expr_idx: fn_expr,
+                                env: Rc::clone(&caller_env),
+                            },
+                            arg_expr: ScopedExpr {
+                                expr_idx: arg_expr,
+                                env: caller_env,
+                            },
+                        };
                     }
                 }
-                return ResolvedHead::App {
-                    fn_expr: ScopedExpr {
-                        expr_idx: fn_expr,
-                        env_len: cur_env_len,
-                    },
-                    arg_expr: ScopedExpr {
-                        expr_idx: arg_expr,
-                        env_len: cur_env_len,
-                    },
-                };
             }
             MiniExpr::NatLit(_) | MiniExpr::StrLit(_) | MiniExpr::Proj { .. } => {
                 return ResolvedHead::Atom;
@@ -1178,214 +1173,300 @@ fn resolve_taut_head(
     }
 }
 
-/// Resolve `BVar` through `LetBinding` and strip `LetE` wrappers WITHOUT unfolding arbitrary
-/// domain `Def`s, for syntactic equality comparison on `Eq α lhs rhs`.
+/// Resolve `BVar` through `LetBinding` closures and strip `LetE` wrappers WITHOUT unfolding
+/// arbitrary domain `Def`s, for syntactic equality comparison on `Eq α lhs rhs`.
+/// Returns `Err(())` on fuel/depth exhaustion or invalid/OOB `expr_idx` / `BVar` (fail-closed).
 fn resolve_syntactic_node(
     exprs: &[MiniExpr],
     mut expr_idx: u32,
-    env: &mut Vec<TautEnvEntry>,
+    mut env: TautEnv,
     fuel: &mut usize,
-) -> Option<(MiniExpr, usize)> {
+) -> Result<SyntacticNode, ()> {
     loop {
         if *fuel == 0 {
-            return None;
+            return Err(());
         }
-        let node = *exprs.get(expr_idx as usize)?;
+        let Some(&node) = exprs.get(expr_idx as usize) else {
+            return Err(());
+        };
         match node {
             MiniExpr::BVar(k) => {
-                let k_usize = usize::try_from(k).ok()?;
+                let k_usize = usize::try_from(k).map_err(|_| ())?;
                 if k_usize >= env.len() {
-                    return Some((node, env.len()));
+                    return Err(());
                 }
-                match env[env.len() - 1 - k_usize] {
-                    TautEnvEntry::ForallVar { binder_id, .. } => {
-                        // Canonicalize bound variable identity to its unique binder id so two
-                        // references under different `let` depths compare equal iff same binder!
-                        return Some((MiniExpr::BVar(binder_id as u64), usize::MAX));
+                match &env[env.len() - 1 - k_usize] {
+                    TautEnvEntry::ForallVar { binder_id } => {
+                        return Ok(SyntacticNode::BoundVar(*binder_id));
                     }
                     TautEnvEntry::LetBinding {
                         expr_idx: bound_expr,
-                        env_snapshot_len,
+                        env: bound_env,
                     } => {
                         *fuel -= 1;
-                        env.truncate(env_snapshot_len);
-                        expr_idx = bound_expr;
+                        let next_idx = *bound_expr;
+                        let next_env = Rc::clone(bound_env);
+                        expr_idx = next_idx;
+                        env = next_env;
                     }
                 }
             }
             MiniExpr::LetE { ty: _, val, body } => {
                 if env.len() >= MAX_TAUT_ENV_DEPTH {
-                    return None;
+                    return Err(());
                 }
                 *fuel -= 1;
-                let snapshot = env.len();
-                env.push(TautEnvEntry::LetBinding {
+                let val_env = Rc::clone(&env);
+                let mut next_env = (*env).clone();
+                next_env.push(TautEnvEntry::LetBinding {
                     expr_idx: val,
-                    env_snapshot_len: snapshot,
+                    env: val_env,
                 });
+                env = Rc::new(next_env);
                 expr_idx = body;
             }
-            other => return Some((other, env.len())),
+            other => return Ok(SyntacticNode::Expr(other, env)),
         }
     }
 }
 
-/// Returns `true` iff two scoped expressions are syntactically identical (handling both
-/// hash-consed identical expr indices and structurally identical ASTs / `let` aliases).
+/// Tri-state syntactic equality check over two independent closure expressions `(a, b)`,
+/// preserving separate environments `a.env` and `b.env` and failing closed (`EqCheck::Exhausted`)
+/// on fuel/depth exhaustion or OOB indices.
 fn scoped_exprs_syntactically_equal(
     exprs: &[MiniExpr],
-    base_env: &[TautEnvEntry],
-    a: ScopedExpr,
-    b: ScopedExpr,
+    a: &ScopedExpr,
+    b: &ScopedExpr,
+    next_synth_binder: &mut usize,
     fuel: &mut usize,
-) -> bool {
+) -> EqCheck {
     if *fuel == 0 {
-        return false;
+        return EqCheck::Exhausted;
     }
-    if a.expr_idx == b.expr_idx && a.env_len == b.env_len {
-        return true;
+    if (a.expr_idx as usize) >= exprs.len() || (b.expr_idx as usize) >= exprs.len() {
+        return EqCheck::Exhausted;
+    }
+    if a.expr_idx == b.expr_idx && (Rc::ptr_eq(&a.env, &b.env) || *a.env == *b.env) {
+        return EqCheck::Equal;
     }
     *fuel -= 1;
-    let mut env_a = base_env[..a.env_len.min(base_env.len())].to_vec();
-    let mut env_b = base_env[..b.env_len.min(base_env.len())].to_vec();
-    let Some((na, la)) = resolve_syntactic_node(exprs, a.expr_idx, &mut env_a, fuel) else {
-        return false;
+    let Ok(na) = resolve_syntactic_node(exprs, a.expr_idx, Rc::clone(&a.env), fuel) else {
+        return EqCheck::Exhausted;
     };
-    let Some((nb, lb)) = resolve_syntactic_node(exprs, b.expr_idx, &mut env_b, fuel) else {
-        return false;
+    let Ok(nb) = resolve_syntactic_node(exprs, b.expr_idx, Rc::clone(&b.env), fuel) else {
+        return EqCheck::Exhausted;
     };
     match (na, nb) {
-        (MiniExpr::BVar(x), MiniExpr::BVar(y)) => x == y && la == lb,
-        (MiniExpr::Sort(x), MiniExpr::Sort(y)) => x == y,
-        (MiniExpr::Const(x), MiniExpr::Const(y)) => x == y,
-        (MiniExpr::NatLit(x), MiniExpr::NatLit(y)) => x == y,
-        (MiniExpr::StrLit(x), MiniExpr::StrLit(y)) => x == y,
-        (
-            MiniExpr::App {
-                fn_expr: fa,
-                arg_expr: aa,
-            },
-            MiniExpr::App {
-                fn_expr: fb,
-                arg_expr: ab,
-            },
-        ) => {
-            scoped_exprs_syntactically_equal(
-                exprs,
-                &env_a,
-                ScopedExpr {
-                    expr_idx: fa,
-                    env_len: la,
-                },
-                ScopedExpr {
-                    expr_idx: fb,
-                    env_len: lb,
-                },
-                fuel,
-            ) && scoped_exprs_syntactically_equal(
-                exprs,
-                &env_a,
-                ScopedExpr {
-                    expr_idx: aa,
-                    env_len: la,
-                },
-                ScopedExpr {
-                    expr_idx: ab,
-                    env_len: lb,
-                },
-                fuel,
-            )
+        (SyntacticNode::BoundVar(x), SyntacticNode::BoundVar(y)) => {
+            if x == y {
+                EqCheck::Equal
+            } else {
+                EqCheck::Distinct
+            }
         }
-        (
-            MiniExpr::Proj {
-                type_name: ta,
-                idx: ia,
-                struct_expr: sa,
-            },
-            MiniExpr::Proj {
-                type_name: tb,
-                idx: ib,
-                struct_expr: sb,
-            },
-        ) => {
-            ta == tb
-                && ia == ib
-                && scoped_exprs_syntactically_equal(
+        (SyntacticNode::BoundVar(_), _) | (_, SyntacticNode::BoundVar(_)) => EqCheck::Distinct,
+        (SyntacticNode::Expr(ea, env_a), SyntacticNode::Expr(eb, env_b)) => match (ea, eb) {
+            (MiniExpr::Sort(x), MiniExpr::Sort(y)) => {
+                if x == y {
+                    EqCheck::Equal
+                } else {
+                    EqCheck::Distinct
+                }
+            }
+            (MiniExpr::Const(x), MiniExpr::Const(y)) => {
+                if x == y {
+                    EqCheck::Equal
+                } else {
+                    EqCheck::Distinct
+                }
+            }
+            (MiniExpr::NatLit(x), MiniExpr::NatLit(y)) => {
+                if x == y {
+                    EqCheck::Equal
+                } else {
+                    EqCheck::Distinct
+                }
+            }
+            (MiniExpr::StrLit(x), MiniExpr::StrLit(y)) => {
+                if x == y {
+                    EqCheck::Equal
+                } else {
+                    EqCheck::Distinct
+                }
+            }
+            (
+                MiniExpr::App {
+                    fn_expr: fa,
+                    arg_expr: aa,
+                },
+                MiniExpr::App {
+                    fn_expr: fb,
+                    arg_expr: ab,
+                },
+            ) => {
+                match scoped_exprs_syntactically_equal(
                     exprs,
-                    &env_a,
-                    ScopedExpr {
-                        expr_idx: sa,
-                        env_len: la,
+                    &ScopedExpr {
+                        expr_idx: fa,
+                        env: Rc::clone(&env_a),
                     },
-                    ScopedExpr {
-                        expr_idx: sb,
-                        env_len: lb,
+                    &ScopedExpr {
+                        expr_idx: fb,
+                        env: Rc::clone(&env_b),
                     },
+                    next_synth_binder,
                     fuel,
-                )
-        }
-        _ => false,
+                ) {
+                    EqCheck::Equal => scoped_exprs_syntactically_equal(
+                        exprs,
+                        &ScopedExpr {
+                            expr_idx: aa,
+                            env: env_a,
+                        },
+                        &ScopedExpr {
+                            expr_idx: ab,
+                            env: env_b,
+                        },
+                        next_synth_binder,
+                        fuel,
+                    ),
+                    other => other,
+                }
+            }
+            (
+                MiniExpr::Proj {
+                    type_name: ta,
+                    idx: ia,
+                    struct_expr: sa,
+                },
+                MiniExpr::Proj {
+                    type_name: tb,
+                    idx: ib,
+                    struct_expr: sb,
+                },
+            ) => {
+                if ta != tb || ia != ib {
+                    EqCheck::Distinct
+                } else {
+                    scoped_exprs_syntactically_equal(
+                        exprs,
+                        &ScopedExpr {
+                            expr_idx: sa,
+                            env: env_a,
+                        },
+                        &ScopedExpr {
+                            expr_idx: sb,
+                            env: env_b,
+                        },
+                        next_synth_binder,
+                        fuel,
+                    )
+                }
+            }
+            (MiniExpr::Lam { ty: tya, body: ba }, MiniExpr::Lam { ty: tyb, body: bb })
+            | (MiniExpr::Forall { ty: tya, body: ba }, MiniExpr::Forall { ty: tyb, body: bb }) => {
+                match scoped_exprs_syntactically_equal(
+                    exprs,
+                    &ScopedExpr {
+                        expr_idx: tya,
+                        env: Rc::clone(&env_a),
+                    },
+                    &ScopedExpr {
+                        expr_idx: tyb,
+                        env: Rc::clone(&env_b),
+                    },
+                    next_synth_binder,
+                    fuel,
+                ) {
+                    EqCheck::Equal => {
+                        if env_a.len() >= MAX_TAUT_ENV_DEPTH || env_b.len() >= MAX_TAUT_ENV_DEPTH {
+                            return EqCheck::Exhausted;
+                        }
+                        let synth_id = *next_synth_binder;
+                        *next_synth_binder = next_synth_binder.saturating_add(1);
+                        let mut next_a = (*env_a).clone();
+                        next_a.push(TautEnvEntry::ForallVar {
+                            binder_id: synth_id,
+                        });
+                        let mut next_b = (*env_b).clone();
+                        next_b.push(TautEnvEntry::ForallVar {
+                            binder_id: synth_id,
+                        });
+                        scoped_exprs_syntactically_equal(
+                            exprs,
+                            &ScopedExpr {
+                                expr_idx: ba,
+                                env: Rc::new(next_a),
+                            },
+                            &ScopedExpr {
+                                expr_idx: bb,
+                                env: Rc::new(next_b),
+                            },
+                            next_synth_binder,
+                            fuel,
+                        )
+                    }
+                    other => other,
+                }
+            }
+            _ => EqCheck::Distinct,
+        },
     }
 }
 
-/// Checks whether a theorem's `type_expr` is a trivial tautology, including through local
-/// delta `def` aliases and `let` bindings:
+/// Checks whether a theorem's `type_expr` is a trivial tautology, including through arbitrary
+/// curried local delta `def` aliases and `let` bindings (strictly fail-closed on fuel/depth
+/// exhaustion or OOB indices):
 /// 1. `∀ P : Prop, P → P` and general K-combinator / projection tautologies
 ///    `∀ (P_0 .. P_k : Prop), ... → P_i → ... → P_i`,
 /// 2. Bare `True` (and `∀ ..., True`),
 /// 3. Reflexive equality `Eq α x x` (and `∀ ..., Eq α x x`, e.g. `0 = 0`, `∀ n : Nat, n = n`)
-///    when LHS and RHS are syntactically identical.
+///    when LHS and RHS are syntactically identical under their closure environments.
 fn classify_trivial_tautology_thm(
     names: &[String],
     exprs: &[MiniExpr],
     delta_defs: &BTreeMap<u32, u32>,
     type_expr: u32,
 ) -> Option<&'static str> {
-    let mut env: Vec<TautEnvEntry> = Vec::new();
+    let mut env: TautEnv = Rc::new(Vec::new());
     let mut cur = type_expr;
     let mut fuel = MAX_TAUT_UNFOLD_FUEL;
     let mut next_binder_id: usize = 0;
+    let mut prop_binders: BTreeSet<usize> = BTreeSet::new();
+    let mut prop_hyps: BTreeSet<usize> = BTreeSet::new();
 
     for _ in 0..MAX_TAUT_ENV_DEPTH {
-        let head = resolve_taut_head(exprs, delta_defs, cur, &mut env, &mut fuel);
+        let head = resolve_taut_head(exprs, delta_defs, cur, Rc::clone(&env), &mut fuel);
         match head {
-            ResolvedHead::Forall { ty, body, env_len } => {
-                env.truncate(env_len);
-                // Inspect the binder's domain type `ty` in the current environment.
-                let mut ty_env = env.clone();
+            ResolvedHead::Forall {
+                ty,
+                body,
+                env: forall_env,
+            } => {
+                // Inspect the binder's domain type `ty` in its closure environment `forall_env`.
                 let mut ty_fuel = MAX_TAUT_UNFOLD_FUEL;
-                let ty_head = resolve_taut_head(exprs, delta_defs, ty, &mut ty_env, &mut ty_fuel);
-                let (is_prop_var, hyp_of_prop_binder) = match ty_head {
-                    ResolvedHead::Sort(0) => (true, None),
+                let ty_head =
+                    resolve_taut_head(exprs, delta_defs, ty, Rc::clone(&forall_env), &mut ty_fuel);
+                let binder_id = next_binder_id;
+                next_binder_id = next_binder_id.saturating_add(1);
+                match ty_head {
+                    ResolvedHead::Exhausted => return Some(E_TAUT_EXHAUSTED),
+                    ResolvedHead::Sort(0) => {
+                        prop_binders.insert(binder_id);
+                    }
                     ResolvedHead::BoundVar(target_id) => {
-                        let is_bound_prop = env.iter().any(|entry| {
-                            matches!(
-                                *entry,
-                                TautEnvEntry::ForallVar {
-                                    binder_id,
-                                    is_prop_var: true,
-                                    ..
-                                } if binder_id == target_id
-                            )
-                        });
-                        if is_bound_prop {
-                            (false, Some(target_id))
-                        } else {
-                            (false, None)
+                        if prop_binders.contains(&target_id) {
+                            prop_hyps.insert(target_id);
                         }
                     }
-                    _ => (false, None),
-                };
-                if env.len() >= MAX_TAUT_ENV_DEPTH {
-                    return None;
+                    _ => {}
                 }
-                let binder_id = next_binder_id;
-                next_binder_id += 1;
-                env.push(TautEnvEntry::ForallVar {
-                    binder_id,
-                    is_prop_var,
-                    hyp_of_prop_binder,
-                });
+                if forall_env.len() >= MAX_TAUT_ENV_DEPTH {
+                    return Some(E_TAUT_EXHAUSTED);
+                }
+                let mut next_env = (*forall_env).clone();
+                next_env.push(TautEnvEntry::ForallVar { binder_id });
+                env = Rc::new(next_env);
                 cur = body;
             }
             ResolvedHead::Const(name_idx) => {
@@ -1395,16 +1476,7 @@ fn classify_trivial_tautology_thm(
                 return None;
             }
             ResolvedHead::BoundVar(concl_binder_id) => {
-                let has_matching_hyp = env.iter().any(|entry| {
-                    matches!(
-                        *entry,
-                        TautEnvEntry::ForallVar {
-                            hyp_of_prop_binder: Some(id),
-                            ..
-                        } if id == concl_binder_id
-                    )
-                });
-                if has_matching_hyp {
+                if prop_hyps.contains(&concl_binder_id) {
                     return Some(
                         "vacuous propositional projection tautology (`∀ P .., P → .. → P`) theorem in NLD1 delta",
                     );
@@ -1412,18 +1484,19 @@ fn classify_trivial_tautology_thm(
                 return None;
             }
             ResolvedHead::App { fn_expr, arg_expr } => {
-                // Collect the `App` spine `head a0 a1 a2 ...` to detect `Eq α x x`.
+                // Collect the `App` spine `head a0 a1 a2 ...` preserving each operand's own
+                // closure environment `ScopedExpr { expr_idx, env }` across local `Def` unfolding!
                 let mut args_rev: Vec<ScopedExpr> = vec![arg_expr];
                 let mut spine_fn = fn_expr;
                 let mut spine_head_const: Option<u32> = None;
-                for _ in 0..8 {
-                    let mut fn_env = env[..spine_fn.env_len.min(env.len())].to_vec();
+                let mut spine_done = false;
+                for _ in 0..MAX_TAUT_ENV_DEPTH {
                     let mut fn_fuel = MAX_TAUT_UNFOLD_FUEL;
                     match resolve_taut_head(
                         exprs,
                         delta_defs,
                         spine_fn.expr_idx,
-                        &mut fn_env,
+                        Rc::clone(&spine_fn.env),
                         &mut fn_fuel,
                     ) {
                         ResolvedHead::App {
@@ -1435,33 +1508,49 @@ fn classify_trivial_tautology_thm(
                         }
                         ResolvedHead::Const(name_idx) => {
                             spine_head_const = Some(name_idx);
+                            spine_done = true;
                             break;
                         }
-                        _ => break,
+                        ResolvedHead::Exhausted => return Some(E_TAUT_EXHAUSTED),
+                        _ => {
+                            spine_done = true;
+                            break;
+                        }
                     }
+                }
+                if !spine_done {
+                    return Some(E_TAUT_EXHAUSTED);
                 }
                 if let Some(head_name_idx) = spine_head_const {
                     if resolve_name_str(names, head_name_idx) == Some("Eq") && args_rev.len() == 3 {
-                        // `args_rev` is `[rhs, lhs, alpha]`.
-                        let rhs = args_rev[0];
-                        let lhs = args_rev[1];
+                        // `args_rev` is `[rhs, lhs, alpha]`, each carrying its own closure `env`.
+                        let rhs = &args_rev[0];
+                        let lhs = &args_rev[1];
                         let mut eq_fuel = MAX_TAUT_UNFOLD_FUEL;
-                        if scoped_exprs_syntactically_equal(exprs, &env, lhs, rhs, &mut eq_fuel) {
-                            return Some(
-                                "vacuous reflexive equality (`Eq α x x`) tautology theorem in NLD1 delta",
-                            );
+                        match scoped_exprs_syntactically_equal(
+                            exprs,
+                            lhs,
+                            rhs,
+                            &mut next_binder_id,
+                            &mut eq_fuel,
+                        ) {
+                            EqCheck::Equal => {
+                                return Some(
+                                    "vacuous reflexive equality (`Eq α x x`) tautology theorem in NLD1 delta",
+                                );
+                            }
+                            EqCheck::Exhausted => return Some(E_TAUT_EXHAUSTED),
+                            EqCheck::Distinct => {}
                         }
                     }
                 }
                 return None;
             }
-            ResolvedHead::Sort(_)
-            | ResolvedHead::Lam { .. }
-            | ResolvedHead::Atom
-            | ResolvedHead::Exhausted => return None,
+            ResolvedHead::Exhausted => return Some(E_TAUT_EXHAUSTED),
+            ResolvedHead::Sort(_) | ResolvedHead::Lam { .. } | ResolvedHead::Atom => return None,
         }
     }
-    None
+    Some(E_TAUT_EXHAUSTED)
 }
 
 /// Inspects an `NLD1` binary Merkle-delta blob and returns `Some(reason)` if it:
@@ -3931,6 +4020,389 @@ mod tests {
             assert!(
                 detect_tautology_nld1_reason(&wire).is_none(),
                 "non-trivial domain theorem `∀ n, gate_fn n = 0` must NOT be flagged"
+            );
+        }
+    }
+
+    fn push_leb_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn l1_h3_closure_env_curried_defs_eq_let_and_exhaustion_fail_closed() {
+        let assert_rejected = |label: &str, wire: &[u8]| {
+            let reason = detect_tautology_nld1_reason(wire);
+            assert!(
+                reason.is_some(),
+                "tautology/exhaustion case `{label}` MUST be rejected fail-closed"
+            );
+            let err = assert_non_tautology_for_tier(
+                "rfc8439_ct_verify_exec",
+                wire,
+                ProofProvenanceTier::MachineByteCodeBound,
+            )
+            .expect_err("case must be rejected for MachineByteCodeBound");
+            assert_eq!(err.kind, FleetAdmissionErrorKind::TautologyProofForbidden);
+            assert_eq!(err.code, E_FLEET_TAUTOLOGY_PROOF_FORBIDDEN);
+        };
+
+        // (a1) Curried 2-arg `def MyK (P Q : Prop) := P → Q → P; theorem fake : ∀ P Q : Prop, MyK P Q`
+        {
+            let strings = ["MyK", "P", "Q", "hp", "hq", "Proof", "FakeMyK"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..7u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0) = Prop
+            // 1: BVar(1)
+            // 2: BVar(3)
+            // 3: Forall(hq : BVar(1), BVar(3))         -- Q -> P under [P, Q, hp]
+            // 4: Forall(hp : BVar(1), expr 3)          -- P -> Q -> P under [P, Q]
+            // 5: Lam(Q : Prop, expr 4)
+            // 6: Lam(P : Prop, expr 5)                 -- MyK body
+            // 7: Const(1="MyK")
+            // 8: BVar(0)
+            // 9: App(7, 1)                             -- MyK P under [P, Q]
+            // 10: App(9, 8)                            -- MyK P Q under [P, Q]
+            // 11: Forall(Q : Prop, expr 10)
+            // 12: Forall(P : Prop, expr 11)            -- ∀ P Q : Prop, MyK P Q
+            // 13: Const(6="Proof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[0, 3]);
+            p.extend_from_slice(&[5, 5, 0, 1, 2]);
+            p.extend_from_slice(&[5, 4, 0, 1, 3]);
+            p.extend_from_slice(&[4, 3, 0, 0, 4]);
+            p.extend_from_slice(&[4, 2, 0, 0, 5]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 7, 1]);
+            p.extend_from_slice(&[3, 9, 8]);
+            p.extend_from_slice(&[5, 3, 0, 0, 10]);
+            p.extend_from_slice(&[5, 2, 0, 0, 11]);
+            p.extend_from_slice(&[2, 6, 0]);
+            // Decl 0: Def(MyK, type=0, val=6, Abbrev)
+            p.extend_from_slice(&[1, 1, 0, 0, 6, 1]);
+            // Decl 1: Thm(FakeMyK, type=12, val=13)
+            p.extend_from_slice(&[2, 7, 0, 12, 13]);
+            let wire = finalize_test_nld1_wire(0xB1, 2, &strings, 7, 14, p);
+            assert_rejected("curried 2-arg def MyK", &wire);
+        }
+
+        // (a2) Curried 2-arg `def MyRefl (α : Type) (x : α) := @Eq α x x; theorem fake : ∀ n : Nat, MyRefl Nat n`
+        {
+            let strings = ["MyRefl", "Eq", "Nat", "a", "x", "n", "Proof", "FakeMyRefl"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..8u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0)
+            // 1: Const(2="Eq")
+            // 2: Const(3="Nat")
+            // 3: BVar(0)
+            // 4: BVar(1)
+            // 5: App(1, 4)        -- Eq α (under [α, x])
+            // 6: App(5, 3)        -- Eq α x
+            // 7: App(6, 3)        -- Eq α x x
+            // 8: Lam(x : BVar(0), expr 7)
+            // 9: Lam(a : Sort(0), expr 8)
+            // 10: Const(1="MyRefl")
+            // 11: App(10, 2)      -- MyRefl Nat
+            // 12: App(11, 3)      -- MyRefl Nat n (under [n])
+            // 13: Forall(n : Nat, expr 12)
+            // 14: Const(7="Proof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[3, 1, 4]);
+            p.extend_from_slice(&[3, 5, 3]);
+            p.extend_from_slice(&[3, 6, 3]);
+            p.extend_from_slice(&[4, 5, 0, 3, 7]);
+            p.extend_from_slice(&[4, 4, 0, 0, 8]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[3, 10, 2]);
+            p.extend_from_slice(&[3, 11, 3]);
+            p.extend_from_slice(&[5, 6, 0, 2, 12]);
+            p.extend_from_slice(&[2, 7, 0]);
+            p.extend_from_slice(&[1, 1, 0, 0, 9, 1]);
+            p.extend_from_slice(&[2, 8, 0, 13, 14]);
+            let wire = finalize_test_nld1_wire(0xB2, 2, &strings, 8, 15, p);
+            assert_rejected("curried 2-arg def MyRefl", &wire);
+        }
+
+        // (b) Closure capture guard: `def F := let alias := True in fun _ : Nat => alias; theorem fake : ∀ n : Nat, F n`
+        {
+            let strings = [
+                "F",
+                "True",
+                "Nat",
+                "alias",
+                "u",
+                "n",
+                "Proof",
+                "FakeCapture",
+            ];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..8u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0), 1: Const(2="True"), 2: Const(3="Nat"), 3: BVar(0), 4: BVar(1)
+            // 5: Lam(u : Nat, BVar(1))            -- returns `alias` (outer let)
+            // 6: LetE(alias : Prop := True, expr 5)
+            // 7: Const(1="F")
+            // 8: App(7, 3)                        -- F n under [n]
+            // 9: Forall(n : Nat, expr 8)
+            // 10: Const(7="Proof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(&[4, 5, 0, 2, 4]);
+            p.extend_from_slice(&[6, 4, 0, 0, 1, 5]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[3, 7, 3]);
+            p.extend_from_slice(&[5, 6, 0, 2, 8]);
+            p.extend_from_slice(&[2, 7, 0]);
+            p.extend_from_slice(&[1, 1, 0, 0, 6, 1]);
+            p.extend_from_slice(&[2, 8, 0, 9, 10]);
+            let wire = finalize_test_nld1_wire(0xB3, 2, &strings, 8, 11, p);
+            assert_rejected("def F := let a := True in fun _ => a; ∀ n, F n", &wire);
+        }
+
+        // (c1) Asymmetric let in Eq: `Eq Nat (f 0) (let y := 0 in f y)` MUST be rejected!
+        {
+            let strings = ["Eq", "Nat", "f", "0", "y", "Proof", "FakeAsymLetEq"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..7u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: Const(3="f"), 3: NatLit(3="0"), 4: BVar(0)
+            // 5: App(2, 3)                    -- f 0
+            // 6: App(2, 4)                    -- f y (under [y := 0])
+            // 7: LetE(y : Nat := 0, expr 6)   -- let y := 0 in f y
+            // 8: App(0, 1), 9: App(8, 5), 10: App(9, 7) -- Eq Nat (f 0) (let y := 0 in f y)
+            // 11: Const(6="Proof")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[7, 3]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 2, 3]);
+            p.extend_from_slice(&[3, 2, 4]);
+            p.extend_from_slice(&[6, 5, 0, 1, 3, 6]);
+            p.extend_from_slice(&[3, 0, 1]);
+            p.extend_from_slice(&[3, 8, 5]);
+            p.extend_from_slice(&[3, 9, 7]);
+            p.extend_from_slice(&[2, 6, 0]);
+            p.extend_from_slice(&[2, 7, 0, 10, 11]);
+            let wire = finalize_test_nld1_wire(0xB4, 1, &strings, 7, 12, p);
+            assert_rejected("Eq Nat (f 0) (let y := 0 in f y)", &wire);
+        }
+
+        // (c2) Partially-applied Eq def with local let:
+        //      `def EqZero := let z := 0 in @Eq Nat z; theorem fake : EqZero 0`
+        {
+            let strings = ["EqZero", "Eq", "Nat", "0", "z", "Proof", "FakeEqZero"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..7u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Sort(0), 1: Const(2="Eq"), 2: Const(3="Nat"), 3: NatLit(3="0"), 4: BVar(0)
+            // 5: App(1, 2), 6: App(5, 4)      -- @Eq Nat z
+            // 7: LetE(z : Nat := 0, expr 6)   -- EqZero body
+            // 8: Const(1="EqZero")
+            // 9: App(8, 3)                    -- EqZero 0
+            // 10: Const(6="Proof")
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[7, 3]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 1, 2]);
+            p.extend_from_slice(&[3, 5, 4]);
+            p.extend_from_slice(&[6, 5, 0, 2, 3, 6]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[3, 8, 3]);
+            p.extend_from_slice(&[2, 6, 0]);
+            p.extend_from_slice(&[1, 1, 0, 0, 7, 1]);
+            p.extend_from_slice(&[2, 7, 0, 9, 10]);
+            let wire = finalize_test_nld1_wire(0xB5, 2, &strings, 7, 11, p);
+            assert_rejected("def EqZero := let z := 0 in @Eq Nat z; EqZero 0", &wire);
+        }
+
+        // (d1) 65-binder `∀ (_ : Nat) ... (_ : Nat), True` MUST fail closed on depth exhaustion!
+        {
+            let strings = ["Nat", "True", "n", "Proof", "DeepForall65"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..5u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Nat"), 1: Const(2="True"), 2..=66: 65 nested Foralls, 67: Const(4="Proof")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            let mut prev: u32 = 1;
+            for _ in 0..65u32 {
+                p.push(5); // ForallE
+                push_leb_u32(&mut p, 3); // name "n"
+                p.push(0); // binder_info
+                push_leb_u32(&mut p, 0); // ty = Nat
+                push_leb_u32(&mut p, prev);
+                prev += 1;
+            }
+            let proof_idx = prev + 1;
+            p.extend_from_slice(&[2, 4, 0]);
+            // Thm(name=5, lps=[], type=prev, val=proof_idx)
+            p.push(2);
+            push_leb_u32(&mut p, 5);
+            push_leb_u32(&mut p, 0);
+            push_leb_u32(&mut p, prev);
+            push_leb_u32(&mut p, proof_idx);
+            let wire = finalize_test_nld1_wire(0xB6, 1, &strings, 5, proof_idx + 1, p);
+            assert_rejected("65-binder ∀ ..., True depth exhaustion", &wire);
+        }
+
+        // (d2) 130-step `def` chain MUST fail closed on fuel exhaustion!
+        {
+            let chain_len: u32 = 130;
+            let mut str_owned: Vec<String> = Vec::new();
+            str_owned.push("True".to_string());
+            str_owned.push("Proof".to_string());
+            str_owned.push("DeepDefThm".to_string());
+            for i in 0..chain_len {
+                str_owned.push(format!("D{i}"));
+            }
+            let str_refs: Vec<&str> = str_owned.iter().map(String::as_str).collect();
+            let mut p = Vec::new();
+            for s in &str_refs {
+                push_leb_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            let name_count = str_refs.len() as u32;
+            // 1-based names: 1="True", 2="Proof", 3="DeepDefThm", 4..=4+chain_len-1 = D0..D129
+            for i in 0..name_count {
+                p.push(1);
+                push_leb_u32(&mut p, 0);
+                push_leb_u32(&mut p, i);
+            }
+            // exprs:
+            //   0: Sort(0)
+            //   1: Const(1="True")
+            //   2: Const(2="Proof")
+            //   3 + i: Const(4 + i = "D{i}") for i in 0..chain_len
+            p.extend_from_slice(&[1, 0]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            for i in 0..chain_len {
+                p.push(2);
+                push_leb_u32(&mut p, 4 + i);
+                push_leb_u32(&mut p, 0);
+            }
+            let expr_count = 3 + chain_len;
+            // Def D0 := True (expr 1); Def D{i} := D{i-1} (expr 3 + i - 1)
+            for i in 0..chain_len {
+                let val_expr = if i == 0 { 1 } else { 3 + i - 1 };
+                p.push(1); // DECL_TAG_DEF
+                push_leb_u32(&mut p, 4 + i);
+                push_leb_u32(&mut p, 0); // lps
+                push_leb_u32(&mut p, 0); // ty = Prop
+                push_leb_u32(&mut p, val_expr);
+                p.push(1); // Abbrev
+            }
+            // Thm DeepDefThm : D129 := Proof
+            p.push(2);
+            push_leb_u32(&mut p, 3);
+            push_leb_u32(&mut p, 0);
+            push_leb_u32(&mut p, 3 + chain_len - 1);
+            push_leb_u32(&mut p, 2);
+            let wire =
+                finalize_test_nld1_wire(0xB7, chain_len + 1, &str_refs, name_count, expr_count, p);
+            assert_rejected("130-step def chain fuel exhaustion", &wire);
+        }
+
+        // (e) Positive non-rejection: `Eq Nat (let x := 0 in f x) (let y := 1 in f y)`
+        //     with `f (BVar 0)` hash-consed to the SAME expr index under BOTH `let`s MUST NOT be rejected!
+        {
+            let strings = [
+                "Eq",
+                "Nat",
+                "f",
+                "0",
+                "1",
+                "x",
+                "y",
+                "Proof",
+                "DistinctLetEq",
+            ];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..9u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: Const(3="f")
+            // 3: NatLit(3="0"), 4: NatLit(4="1"), 5: BVar(0)
+            // 6: App(2, 5)                         -- SHARED hash-consed `f (BVar 0)`!
+            // 7: LetE(x : Nat := 0, expr 6)        -- let x := 0 in f x
+            // 8: LetE(y : Nat := 1, expr 6)        -- let y := 1 in f y
+            // 9: App(0, 1), 10: App(9, 7), 11: App(10, 8) -- Eq Nat (let x := 0 in f x) (let y := 1 in f y)
+            // 12: Const(8="Proof")
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[7, 3]);
+            p.extend_from_slice(&[7, 4]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 2, 5]);
+            p.extend_from_slice(&[6, 6, 0, 1, 3, 6]);
+            p.extend_from_slice(&[6, 7, 0, 1, 4, 6]);
+            p.extend_from_slice(&[3, 0, 1]);
+            p.extend_from_slice(&[3, 9, 7]);
+            p.extend_from_slice(&[3, 10, 8]);
+            p.extend_from_slice(&[2, 8, 0]);
+            p.extend_from_slice(&[2, 9, 0, 11, 12]);
+            let wire = finalize_test_nld1_wire(0xB8, 1, &strings, 9, 13, p);
+            assert!(
+                detect_tautology_nld1_reason(&wire).is_none(),
+                "distinct `Eq Nat (let x := 0 in f x) (let y := 1 in f y)` MUST NOT be falsely rejected"
             );
         }
     }

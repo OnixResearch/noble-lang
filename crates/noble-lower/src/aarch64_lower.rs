@@ -470,6 +470,14 @@ impl A64TvWitness {
                     .to_string(),
             });
         }
+        if self.static_stack_bound_bytes % 16 != 0 {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "A64TvWitness static_stack_bound_bytes {} is not 16-byte aligned",
+                    self.static_stack_bound_bytes
+                ),
+            });
+        }
         let actual_hash =
             Blake3Hex::from_digest_bytes(blake3::hash(emitted_machine_bytes).as_bytes());
         if self.byte_len != emitted_machine_bytes.len()
@@ -782,18 +790,24 @@ pub fn audit_aapcs64_callee_saved(
                 }
                 saw_ret = true;
             }
+            A64Inst::Br { .. }
+            | A64Inst::Svc { .. }
+            | A64Inst::Hvc { .. }
+            | A64Inst::Brk { .. } => {
+                return Err(Aarch64LowerError::TranslationValidationFailed {
+                    detail: format!(
+                        "forbidden indirect branch or trap instruction at byte offset {pc_offset}: {inst:?}"
+                    ),
+                });
+            }
             A64Inst::B { .. }
             | A64Inst::BCond { .. }
             | A64Inst::Cbz { .. }
             | A64Inst::Cbnz { .. }
-            | A64Inst::Br { .. }
             | A64Inst::StrU8 { .. }
             | A64Inst::StrU16 { .. }
             | A64Inst::StrU32 { .. }
             | A64Inst::StrU64 { .. }
-            | A64Inst::Svc { .. }
-            | A64Inst::Hvc { .. }
-            | A64Inst::Brk { .. }
             | A64Inst::Nop
             | A64Inst::Wfe
             | A64Inst::Wfi
@@ -838,6 +852,22 @@ pub fn verify_a64_static_cfg_and_sp(
         });
     }
     audit_aapcs64_callee_saved(decoded, expected_frame_bytes)?;
+
+    // Whole-slice upfront scan: forbid indirect branches and traps even in unreachable dead code
+    // (e.g. after `Ret`) so unanalyzable gadgets cannot hide past an early return.
+    for (idx, inst) in decoded.iter().enumerate() {
+        if matches!(
+            inst,
+            A64Inst::Br { .. } | A64Inst::Svc { .. } | A64Inst::Hvc { .. } | A64Inst::Brk { .. }
+        ) {
+            return Err(Aarch64LowerError::TranslationValidationFailed {
+                detail: format!(
+                    "forbidden indirect branch or trap instruction at byte offset {}: {inst:?}",
+                    idx.saturating_mul(4)
+                ),
+            });
+        }
+    }
 
     let len = decoded.len();
     let mut sp_at_pc: Vec<Option<i64>> = vec![None; len];
@@ -997,6 +1027,31 @@ pub fn verify_a64_static_cfg_and_sp(
                         pc_offset,
                         detail: format!(
                             "u64 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                        ),
+                    });
+                }
+            }
+            A64Inst::Ldp {
+                rn: A64Reg::SP,
+                byte_offset,
+                mode,
+                ..
+            }
+            | A64Inst::Stp {
+                rn: A64Reg::SP,
+                byte_offset,
+                mode,
+                ..
+            } => {
+                if mode != A64PairMode::SignedOffset
+                    || cur_sp % 16 != 0
+                    || byte_offset < 0
+                    || i64::from(byte_offset) + 16 > cur_sp
+                {
+                    return Err(Aarch64LowerError::StackPointerViolation {
+                        pc_offset,
+                        detail: format!(
+                            "pair stack access [sp, #{byte_offset}] (mode={mode:?}) outside frame {cur_sp} B"
                         ),
                     });
                 }
@@ -2980,26 +3035,28 @@ fn sym_eval_a64_straight_line(
     expected_frame_bytes: u32,
 ) -> Option<usize> {
     let zero = dag.c(0);
-    let mut regs = [zero; 31];
+    // Track initialized registers explicitly as `Option<usize>` so reading ANY uninitialized
+    // register `x{arity}..=x30` fails symbolic proof (`None`) rather than silently reading `0`.
+    let mut regs: [Option<usize>; 31] = [None; 31];
     for (i, slot) in regs.iter_mut().take(arity.min(8)).enumerate() {
-        *slot = dag.arg(i as u8);
+        *slot = Some(dag.arg(i as u8));
     }
     let mut sp_depth: i64 = 0;
     let mut stack: BTreeMap<i64, usize> = BTreeMap::new();
     let mut last_cmp: Option<(usize, usize)> = None;
 
-    let read_z = |regs: &[usize; 31], r: A64Reg| -> usize {
+    let read_z = |regs: &[Option<usize>; 31], r: A64Reg| -> Option<usize> {
         let e = r.enc() as usize;
         if e < 31 {
             regs[e]
         } else {
-            zero
+            Some(zero)
         }
     };
-    let write_z = |regs: &mut [usize; 31], r: A64Reg, v: usize| {
+    let write_z = |regs: &mut [Option<usize>; 31], r: A64Reg, v: usize| {
         let e = r.enc() as usize;
         if e < 31 {
-            regs[e] = v;
+            regs[e] = Some(v);
         }
     };
 
@@ -3026,108 +3083,116 @@ fn sym_eval_a64_straight_line(
                 if rn == A64Reg::SP || rd == A64Reg::SP {
                     return None;
                 }
+                let a = read_z(&regs, rn)?;
                 let imm = dag.c(u64::from(imm12));
-                let v = dag.bin(SymOp::Add, read_z(&regs, rn), imm);
+                let v = dag.bin(SymOp::Add, a, imm);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubImm { rd, rn, imm12 } => {
                 if rn == A64Reg::SP || rd == A64Reg::SP {
                     return None;
                 }
+                let a = read_z(&regs, rn)?;
                 let imm = dag.c(u64::from(imm12));
-                let v = dag.bin(SymOp::Sub, read_z(&regs, rn), imm);
+                let v = dag.bin(SymOp::Sub, a, imm);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubsImm { rd, rn, imm12 } => {
                 if rn == A64Reg::SP {
                     return None;
                 }
-                let a = read_z(&regs, rn);
+                let a = read_z(&regs, rn)?;
                 let b = dag.c(u64::from(imm12));
                 let v = dag.bin(SymOp::Sub, a, b);
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
             A64Inst::AddReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Add, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Add, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Sub, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Sub, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubsReg { rd, rn, rm } => {
-                let a = read_z(&regs, rn);
-                let b = read_z(&regs, rm);
+                let a = read_z(&regs, rn)?;
+                let b = read_z(&regs, rm)?;
                 let v = dag.bin(SymOp::Sub, a, b);
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
             A64Inst::Mul { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Mul, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Mul, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::AndReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Band, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Band, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::OrrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Bor, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Bor, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::EorReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::AndImm { rd, rn, imm } => {
                 if rd == A64Reg::SP {
                     return None;
                 }
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Band, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Band, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::OrrImm { rd, rn, imm } => {
                 if rd == A64Reg::SP {
                     return None;
                 }
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Bor, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Bor, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::EorImm { rd, rn, imm } => {
                 if rd == A64Reg::SP {
                     return None;
                 }
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Bxor, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::LslReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Shl, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Shl, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::LsrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Shr, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Shr, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::AsrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Asr, read_z(&regs, rn), read_z(&regs, rm));
+                let v = dag.bin(SymOp::Asr, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::LslImm { rd, rn, shamt } => {
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Shl, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Shl, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::LsrImm { rd, rn, shamt } => {
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Shr, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Shr, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::AsrImm { rd, rn, shamt } => {
+                let a = read_z(&regs, rn)?;
                 let ic = dag.c(u64::from(shamt & 63));
-                let v = dag.bin(SymOp::Asr, read_z(&regs, rn), ic);
+                let v = dag.bin(SymOp::Asr, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::Movz { rd, imm16, hw } => {
@@ -3139,7 +3204,7 @@ fn sym_eval_a64_straight_line(
                 write_z(&mut regs, rd, v);
             }
             A64Inst::Movk { rd, imm16, hw } => {
-                let cur = dag.as_const(read_z(&regs, rd))?;
+                let cur = dag.as_const(read_z(&regs, rd)?)?;
                 let sh = u32::from(hw) * 16;
                 let v = (cur & !(0xFFFFu64 << sh)) | (u64::from(imm16) << sh);
                 let cid = dag.c(v);
@@ -3173,7 +3238,7 @@ fn sym_eval_a64_straight_line(
                 if i64::from(byte_offset) + 8 > i64::from(expected_frame_bytes) {
                     return None;
                 }
-                stack.insert(slot_key, read_z(&regs, rt));
+                stack.insert(slot_key, read_z(&regs, rt)?);
             }
             A64Inst::LdrU64 {
                 rt,
@@ -3189,7 +3254,7 @@ fn sym_eval_a64_straight_line(
                 if rn != A64Reg::LR || sp_depth != 0 {
                     return None;
                 }
-                return Some(regs[0]);
+                return regs[0];
             }
             _ => return None,
         }
@@ -3249,6 +3314,11 @@ fn run_a64_decoded_checked(
     // Poison the leaf stack frame with 0xA5 so uninitialized spill reads fail immediately!
     for off in 1..=u64::from(frame_bytes) {
         st.mem.insert(TV_INIT_SP - off, 0xA5);
+    }
+    // Poison unused/uninitialized caller-saved registers x{arity}..=x17 with distinct non-zero
+    // canaries so any uninitialized register read immediately fails differential TV!
+    for reg_num in args.len().min(8)..18usize {
+        st.regs[reg_num] = 0xDEAD_C0DE_0000_0000u64 | (reg_num as u64);
     }
     // Poison AAPCS64 protected registers x18..=x29 with unique non-zero canaries.
     let mut saved = [0u64; 12];
@@ -3678,9 +3748,9 @@ pub fn verify_a64_stream_differential_tv(
                 | A64Inst::StrU64 { .. }
         )
     });
-    let mut vectors = generate_tv_vectors(6, has_mem_or_branch, has_mem_or_branch, 0b0011);
+    let mut vectors = generate_tv_vectors(8, has_mem_or_branch, has_mem_or_branch, 0b0011);
     if has_mem_or_branch {
-        vectors.extend(generate_tv_vectors(6, true, true, 0b0001));
+        vectors.extend(generate_tv_vectors(8, true, true, 0b0001));
     }
     let mut cases_passed: usize = 0;
 

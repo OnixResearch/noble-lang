@@ -2478,6 +2478,10 @@ fn checked_slot_byte_offset(slot: usize, num_slots: usize, role: &str) -> Result
     })
 }
 
+/// Maximum number of 8-byte SSA stack slots supported in a single `SubImm sp, sp, #imm12` frame
+/// (`510 * 8 == 4080`, 16-byte aligned).
+pub const MAX_AARCH64_TYPED_SLOTS: usize = 510;
+
 fn emit_store_world_parts_aarch64(
     asm: &mut A64Assembler,
     fn_label: &str,
@@ -2497,11 +2501,24 @@ fn emit_store_world_parts_aarch64(
             "E_A64_TYPED_SLOT_OOB: aarch64 emitter arity {arity} exceeds num_slots {num_slots} in `{fn_name}`"
         ));
     }
+    if num_slots > MAX_AARCH64_TYPED_SLOTS {
+        return Err(format!(
+            "E_A64_TYPED_FRAME_TOO_LARGE: aarch64 slot count {num_slots} exceeds max {MAX_AARCH64_TYPED_SLOTS} in `{fn_name}`"
+        ));
+    }
     let ret_off = checked_slot_byte_offset(ret_slot, num_slots, "ret_slot")?;
 
-    let slot_bytes = align_up(num_slots.saturating_mul(8), 16);
+    let slot_bytes = num_slots
+        .checked_mul(8)
+        .and_then(|b| b.checked_add(15))
+        .map(|b| b & !15)
+        .ok_or_else(|| {
+            format!("E_A64_TYPED_FRAME_TOO_LARGE: slot frame overflow in `{fn_name}`")
+        })?;
     if slot_bytes > 4080 {
-        return Err(format!("aarch64 slot frame too large: {slot_bytes}"));
+        return Err(format!(
+            "E_A64_TYPED_FRAME_TOO_LARGE: aarch64 slot frame too large: {slot_bytes}"
+        ));
     }
 
     asm.label(fn_label);
@@ -3624,6 +3641,25 @@ fn mix6(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64) -> i64 {
             assert!(
                 err.contains("E_A64_TYPED_FOR_LOOP_INVARIANT"),
                 "expected E_A64_TYPED_FOR_LOOP_INVARIANT, got: {err}"
+            );
+        }
+
+        // 5. Extreme `num_slots` (> 510 and `usize::MAX`) MUST fail closed without wrapping `align_up`!
+        for bad_slots in [MAX_AARCH64_TYPED_SLOTS + 1, usize::MAX] {
+            let mut asm = A64Assembler::default();
+            let err = emit_store_world_parts_aarch64(
+                &mut asm,
+                "huge_slots",
+                "huge_slots",
+                1,
+                bad_slots,
+                0,
+                &StoreWorldStmt::Nop,
+            )
+            .expect_err("excessive num_slots MUST fail closed");
+            assert!(
+                err.contains("E_A64_TYPED_FRAME_TOO_LARGE"),
+                "expected E_A64_TYPED_FRAME_TOO_LARGE for num_slots={bad_slots}, got: {err}"
             );
         }
     }

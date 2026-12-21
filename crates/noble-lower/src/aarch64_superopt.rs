@@ -2725,6 +2725,10 @@ fn run_decoded_superopt_checked(
     for off in 1..=u64::from(frame_bytes) {
         st.mem.insert(SP_INIT - off, 0xA5);
     }
+    // Poison unused caller-saved registers x4..=x17 with non-zero canaries to catch uninitialized reads.
+    for r in 4usize..18usize {
+        st.regs[r] = 0xDEAD_C0DE_0000_0000u64 | ((r as u64) << 8) | 0x5A;
+    }
     for r in 18usize..=29usize {
         st.regs[r] = 0xA5A5_0000_0000_0000u64 | ((r as u64) << 16) | 0xCAFE;
     }
