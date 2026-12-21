@@ -658,7 +658,7 @@ jobs:
           fi
 
   stage0-c89-cic-gate:
-    name: Freestanding zero-libc ISO C89 CIC verifier (nm -u == 0 & 150/150 ASAN/UBSAN parity)
+    name: Freestanding zero-libc ISO C89 CIC verifier (nm -u == 0 & 157/157 ASAN/UBSAN parity)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -695,7 +695,7 @@ jobs:
           size "$TMP_OUT/stage0_cic.o" "$TMP_OUT/nld1_stage0_check.o"
           echo "PASS: freestanding stage0_cic.o and nld1_stage0_check.o have 0 undefined symbols"
 
-      - name: Build and run Clang C89 ASAN/UBSAN test_stage0_parity (150/150 PASS)
+      - name: Build and run Clang C89 ASAN/UBSAN test_stage0_parity (157/157 PASS)
         run: |
           set -euo pipefail
           TMP_OUT="$(mktemp -d)"
@@ -705,11 +705,11 @@ jobs:
             tools/noble-stage0-check/nld1_stage0_check.c \
             tools/noble-stage0-check/test_stage0_parity.c -o "$TMP_OUT/test_stage0_parity"
           out="$("$TMP_OUT/test_stage0_parity" tests/npkg-conformance-v1 2>&1 | tee /dev/stderr)"
-          if ! printf '%s\n' "$out" | grep -qE 'STAGE0_PARITY_PASSED: passed=150 failed=0'; then
-            echo "ERROR: test_stage0_parity did not report STAGE0_PARITY_PASSED: passed=150 failed=0" >&2
+          if ! printf '%s\n' "$out" | grep -qE 'STAGE0_PARITY_PASSED: passed=157 failed=0'; then
+            echo "ERROR: test_stage0_parity did not report STAGE0_PARITY_PASSED: passed=157 failed=0" >&2
             exit 1
           fi
-          echo "PASS: stage0 C89 CIC parity suite 150/150 under ASAN+UBSAN"
+          echo "PASS: stage0 C89 CIC parity suite 157/157 under ASAN+UBSAN"
 
   verified-c11-stdlib-gate:
     name: Verified C11 stdlib C-ABI static archive (libnoble_verify_abi.a + test_stdlib.c)
