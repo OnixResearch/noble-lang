@@ -4,10 +4,10 @@
 #
 # Topology (8 nodes: 6 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
 #
-#   freeze_self_specs (Node 0) --------------------------------------------------+
+#   freeze_self_specs_and_dogfood_gate (Node 0) ---------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) ----------------------------------+
-#     -> compiler_tv_evolve_and_lower (Node 2) ----------------------------------+
-#     -> execd_pku_pareto_eval (Node 3)                                          |
+#     -> compiler_tv_evolve_hott_and_lower (Node 2) -----------------------------+
+#     -> execd_pku_eval_and_market_hotswap (Node 3)                              |
 #     -> condition_pareto_and_soundness (Node 4)                                 |
 #          |                              |                                      |
 #       [passed]                       [denied]                                  |
@@ -19,9 +19,10 @@
 #          +-----------------------------> merge_self_rsi_receipt (Node 7) <-----+
 #
 # Soundness & Trust Boundary Invariant:
-#   - Every stage executes real fail-closed Rust commands (ZERO permissive `:-pass` defaults
+#   - Every stage executes real fail-closed Rust commands (ZERO permissive defaults
 #     and ZERO synthetic `"verified": true` fallback stubs).
-#   - NEVER mutates a frozen `spec_id` (`E_SPEC_WRITE_FORBIDDEN`), NEVER fabricates
+#   - NEVER mutates a frozen `spec_id` (`E_SPEC_WRITE_FORBIDDEN`), NEVER leaks Level-0
+#     target/ABI tokens into Level-1 specs (`E_TWO_LEVEL_SPEC_LEAK`), NEVER fabricates
 #     `independent_kernel_verified: true` or `execution_admitted: true`, and NEVER fabricates
 #     `verdict: "verified"` in `valence.verification-cache.v1`.
 #   - Cryptographic execution admission remains exclusively in consumer-owned `noble-pcc` /
@@ -150,6 +151,14 @@ let prologue =
   ++ "  done; "
   ++ "  return 1; "
   ++ "}; "
+  ++ "resolve_tool_bin() { "
+  ++ "  ENV_VAL=\"$1\"; NAME=\"$2\"; TOOL_DIR=\"$3\"; "
+  ++ "  if [ -n \"$ENV_VAL\" ] && [ -x \"$ENV_VAL\" ]; then printf '%s' \"$ENV_VAL\"; return 0; fi; "
+  ++ "  for P in \"$TGT_DIR/release/$NAME\" \"$TGT_DIR/debug/$NAME\" \"$TOOL_DIR/target/release/$NAME\" \"$TOOL_DIR/target/debug/$NAME\" \"target/release/$NAME\" \"target/debug/$NAME\"; do "
+  ++ "    if [ -x \"$P\" ]; then printf '%s' \"$P\"; return 0; fi; "
+  ++ "  done; "
+  ++ "  return 1; "
+  ++ "}; "
   ++ "WF_BIN=\"$(resolve_bin \"${NOBLE_WORKFLOW_TOOLS_BIN:-}\" noble-workflow-tools || true)\"; "
   ++ "if [ -z \"$WF_BIN\" ]; then "
   ++ "  \"$CARGO\" build --offline -p noble-workflow-tools --bin noble-workflow-tools >/dev/null; "
@@ -157,23 +166,40 @@ let prologue =
   ++ "fi; "
 in
 
-let freeze_self_specs_cmd =
+let freeze_self_specs_and_dogfood_gate_cmd =
   prologue
+  ++ "NOBLE_BIN=\"$(resolve_bin \"${NOBLE_BIN:-}\" noble || true)\"; "
+  ++ "if [ -z \"$NOBLE_BIN\" ]; then "
+  ++ "  \"$CARGO\" build --offline -p noble-tools --bin noble >/dev/null; "
+  ++ "  NOBLE_BIN=\"$(resolve_bin \"\" noble)\"; "
+  ++ "fi; "
+  ++ "\"$NOBLE_BIN\" dogfood-gate --repo-root \"$REPO\" --json > \"$OUT_ROOT/dogfood-gate.json\"; "
   ++ "\"$WF_BIN\" self-rsi spec-audit --root \"$REPO\" --out \"$OUT_ROOT/frozen-self-specs.json\" > /dev/null; "
   ++ "\"$PYTHON\" -c 'import json, sys; "
-  ++ "d = json.load(open(sys.argv[1])); "
-  ++ "ok = (d.get(\"schema\") == \"noble-self-rsi-frozen-specs/v1\" "
+  ++ "g = json.load(open(sys.argv[1])); "
+  ++ "d = json.load(open(sys.argv[2])); "
+  ++ "gate_ok = (g.get(\"schema\") == \"noble.dogfood-gate.v1\" "
+  ++ "  and g.get(\"ok\") is True "
+  ++ "  and g.get(\"execution_admitted\") is False "
+  ++ "  and g.get(\"spec_breaker_dossiers\", {}).get(\"ok\") is True "
+  ++ "  and g.get(\"spec_breaker_dossiers\", {}).get(\"committed_dossiers_verified\", 0) >= 18 "
+  ++ "  and g.get(\"two_level\", {}).get(\"ok\") is True "
+  ++ "  and g.get(\"two_level\", {}).get(\"level1_leaks_found\") == 0); "
+  ++ "spec_ok = (d.get(\"schema\") == \"noble-self-rsi-frozen-specs/v1\" "
   ++ "  and d.get(\"trust_role\") == \"untrusted_self_rsi_orchestrator\" "
   ++ "  and d.get(\"independent_kernel_verified\") is False "
   ++ "  and d.get(\"execution_admitted\") is False "
   ++ "  and d.get(\"all_frozen\") is True "
+  ++ "  and d.get(\"two_level_purity_verified\") is True "
+  ++ "  and d.get(\"two_level_leaks_found\") == 0 "
   ++ "  and d.get(\"target_count\", 0) >= 12); "
-  ++ "sys.exit(0 if ok else 1)' \"$OUT_ROOT/frozen-self-specs.json\"; "
-  ++ "echo \"self-rsi:freeze_self_specs:frozen\""
+  ++ "sys.exit(0 if (gate_ok and spec_ok) else 1)' \"$OUT_ROOT/dogfood-gate.json\" \"$OUT_ROOT/frozen-self-specs.json\"; "
+  ++ "echo \"self-rsi:freeze_self_specs_and_dogfood_gate:frozen\""
 in
 
 let fastvc_and_valence_prefilter_cmd =
   prologue
+  ++ "test -f \"$OUT_ROOT/dogfood-gate.json\"; "
   ++ "test -f \"$OUT_ROOT/frozen-self-specs.json\"; "
   ++ "\"$WF_BIN\" self-rsi prefilter --root \"$REPO\" --out-dir \"$OUT_ROOT\" "
   ++ "  --cache \"$OUT_ROOT/valence.verification-cache.v1.json\" "
@@ -195,7 +221,7 @@ let fastvc_and_valence_prefilter_cmd =
   ++ "echo \"self-rsi:fastvc_and_valence_prefilter:passed\""
 in
 
-let compiler_tv_evolve_and_lower_cmd =
+let compiler_tv_evolve_hott_and_lower_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/fastvc-prefilter.json\"; "
   ++ "LOWER_BIN=\"$(resolve_bin \"${NOBLE_LOWER_BIN:-}\" noble-lower || true)\"; "
@@ -203,27 +229,63 @@ let compiler_tv_evolve_and_lower_cmd =
   ++ "  \"$CARGO\" build --offline -p noble-lower --bin noble-lower >/dev/null; "
   ++ "  LOWER_BIN=\"$(resolve_bin \"\" noble-lower)\"; "
   ++ "fi; "
+  ++ "\"$LOWER_BIN\" evolve-passes --repo-root \"$REPO\" --json > \"$OUT_ROOT/evolve-passes.json\"; "
+  ++ "\"$LOWER_BIN\" rep-transport-rsi --json > \"$OUT_ROOT/rep-transport-rsi.json\"; "
+  ++ "\"$LOWER_BIN\" opt-path-groupoid --repo-root \"$REPO\" --json > \"$OUT_ROOT/opt-path-groupoid.json\"; "
   ++ "\"$WF_BIN\" self-rsi lower-pareto --root \"$REPO\" --noble-lower \"$LOWER_BIN\" "
   ++ "  --scratch-dir \"$OUT_ROOT/lower-scratch\" "
   ++ "  --out \"$OUT_ROOT/pareto-lowering.json\" > /dev/null; "
   ++ "\"$PYTHON\" -c 'import json, sys; "
-  ++ "p = json.load(open(sys.argv[1])); "
-  ++ "ok = (p.get(\"schema\") == \"noble-self-rsi-pareto/v1\" "
+  ++ "ev = json.load(open(sys.argv[1])); "
+  ++ "rt = json.load(open(sys.argv[2])); "
+  ++ "gp = json.load(open(sys.argv[3])); "
+  ++ "p = json.load(open(sys.argv[4])); "
+  ++ "ev_ok = (ev.get(\"schema\") == \"noble.self-evolving-passes.v1\" and ev.get(\"execution_admitted\") is False); "
+  ++ "rt_ok = (rt.get(\"schema\") == \"noble.rep-transport-rsi.v1\" and rt.get(\"execution_admitted\") is False); "
+  ++ "gp_ok = (gp.get(\"schema\") == \"noble.opt-path-groupoid.v1\" and gp.get(\"execution_admitted\") is False); "
+  ++ "p_ok = (p.get(\"schema\") == \"noble-self-rsi-pareto/v1\" "
   ++ "  and p.get(\"independent_kernel_verified\") is False "
   ++ "  and p.get(\"execution_admitted\") is False "
   ++ "  and p.get(\"promoted_count\", 0) >= 10 "
   ++ "  and p.get(\"total_text_bytes_saved\", 0) > 0 "
   ++ "  and p.get(\"total_stack_bytes_saved\", 0) > 0); "
-  ++ "sys.exit(0 if ok else 1)' \"$OUT_ROOT/pareto-lowering.json\"; "
-  ++ "echo \"self-rsi:compiler_tv_evolve_and_lower:lowered\""
+  ++ "sys.exit(0 if (ev_ok and rt_ok and gp_ok and p_ok) else 1)' "
+  ++ "  \"$OUT_ROOT/evolve-passes.json\" \"$OUT_ROOT/rep-transport-rsi.json\" \"$OUT_ROOT/opt-path-groupoid.json\" \"$OUT_ROOT/pareto-lowering.json\"; "
+  ++ "echo \"self-rsi:compiler_tv_evolve_hott_and_lower:lowered\""
 in
 
-let execd_pku_pareto_eval_cmd =
+let execd_pku_eval_and_market_hotswap_cmd =
   prologue
+  ++ "test -f \"$OUT_ROOT/dogfood-gate.json\"; "
   ++ "test -f \"$OUT_ROOT/frozen-self-specs.json\"; "
   ++ "test -f \"$OUT_ROOT/fastvc-prefilter.json\"; "
+  ++ "test -f \"$OUT_ROOT/evolve-passes.json\"; "
+  ++ "test -f \"$OUT_ROOT/rep-transport-rsi.json\"; "
+  ++ "test -f \"$OUT_ROOT/opt-path-groupoid.json\"; "
   ++ "test -f \"$OUT_ROOT/pareto-lowering.json\"; "
+  ++ "EXEC_BIN=\"$(resolve_tool_bin \"${NOBLE_EXEC_BIN:-}\" noble-exec tools/noble-execd || true)\"; "
+  ++ "if [ -z \"$EXEC_BIN\" ]; then "
+  ++ "  \"$CARGO\" --offline build --manifest-path tools/noble-execd/Cargo.toml --bin noble-exec >/dev/null; "
+  ++ "  EXEC_BIN=\"$(resolve_tool_bin \"\" noble-exec tools/noble-execd)\"; "
+  ++ "fi; "
+  ++ "IROH_STORE_BIN=\"$(resolve_tool_bin \"${NOBLE_IROH_STORE_BIN:-}\" noble-iroh-store tools/noble-iroh-store || true)\"; "
+  ++ "if [ -z \"$IROH_STORE_BIN\" ]; then "
+  ++ "  \"$CARGO\" --offline build --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store >/dev/null; "
+  ++ "  IROH_STORE_BIN=\"$(resolve_tool_bin \"\" noble-iroh-store tools/noble-iroh-store)\"; "
+  ++ "fi; "
   ++ "EVAL_OK=1; "
+  ++ "if \"$EXEC_BIN\" rsi-eval --json > \"$OUT_ROOT/execd-rsi-eval.json\" "
+  ++ "   && \"$PYTHON\" -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if (isinstance(d, dict) and bool(d)) else 1)' \"$OUT_ROOT/execd-rsi-eval.json\"; then "
+  ++ "  EXECD_STATUS=\"pass\"; "
+  ++ "else "
+  ++ "  EXECD_STATUS=\"fail\"; EVAL_OK=0; "
+  ++ "fi; "
+  ++ "if \"$IROH_STORE_BIN\" rsi-market-hotswap --json > \"$OUT_ROOT/iroh-market-hotswap.json\" "
+  ++ "   && \"$PYTHON\" -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if (isinstance(d, dict) and bool(d)) else 1)' \"$OUT_ROOT/iroh-market-hotswap.json\"; then "
+  ++ "  HOTSWAP_STATUS=\"pass\"; "
+  ++ "else "
+  ++ "  HOTSWAP_STATUS=\"fail\"; EVAL_OK=0; "
+  ++ "fi; "
   ++ "if \"$CARGO\" --offline xtask check-tcb-hygiene > \"$OUT_ROOT/tcb-hygiene.log\" 2>&1 "
   ++ "   && grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; then "
   ++ "  HYGIENE_STATUS=\"pass\"; "
@@ -231,20 +293,21 @@ let execd_pku_pareto_eval_cmd =
   ++ "  HYGIENE_STATUS=\"fail\"; EVAL_OK=0; "
   ++ "fi; "
   ++ "if \"$PYTHON\" -c 'import json, sys; "
-  ++ "s0 = json.load(open(sys.argv[1])); "
-  ++ "s1 = json.load(open(sys.argv[2])); "
-  ++ "s2 = json.load(open(sys.argv[3])); "
+  ++ "g = json.load(open(sys.argv[1])); "
+  ++ "s0 = json.load(open(sys.argv[2])); "
+  ++ "s1 = json.load(open(sys.argv[3])); "
+  ++ "s2 = json.load(open(sys.argv[4])); "
   ++ "monotonic = all(t[\"best_text_bytes\"] <= t[\"baseline_text_bytes\"] and t[\"best_stack_bytes\"] <= t[\"baseline_stack_bytes\"] for t in s2[\"targets\"]); "
-  ++ "honest = (s0[\"independent_kernel_verified\"] is False and s1[\"independent_kernel_verified\"] is False and s2[\"independent_kernel_verified\"] is False and s0[\"execution_admitted\"] is False and s1[\"execution_admitted\"] is False and s2[\"execution_admitted\"] is False); "
-  ++ "ok = (s0[\"all_frozen\"] is True and s1[\"rejected_count\"] == 0 and s1[\"all_within_50ms_budget\"] is True and s2[\"promoted_count\"] >= 10 and monotonic and honest); "
+  ++ "honest = (g[\"execution_admitted\"] is False and s0[\"independent_kernel_verified\"] is False and s1[\"independent_kernel_verified\"] is False and s2[\"independent_kernel_verified\"] is False and s0[\"execution_admitted\"] is False and s1[\"execution_admitted\"] is False and s2[\"execution_admitted\"] is False); "
+  ++ "ok = (g[\"ok\"] is True and s0[\"all_frozen\"] is True and s1[\"rejected_count\"] == 0 and s1[\"all_within_50ms_budget\"] is True and s2[\"promoted_count\"] >= 10 and monotonic and honest); "
   ++ "sys.exit(0 if ok else 1)' "
-  ++ "  \"$OUT_ROOT/frozen-self-specs.json\" \"$OUT_ROOT/fastvc-prefilter.json\" \"$OUT_ROOT/pareto-lowering.json\"; then "
+  ++ "  \"$OUT_ROOT/dogfood-gate.json\" \"$OUT_ROOT/frozen-self-specs.json\" \"$OUT_ROOT/fastvc-prefilter.json\" \"$OUT_ROOT/pareto-lowering.json\"; then "
   ++ "  PARETO_STATUS=\"pass\"; "
   ++ "else "
   ++ "  PARETO_STATUS=\"fail\"; EVAL_OK=0; "
   ++ "fi; "
-  ++ "printf '{\"schema\":\"noble-self-rsi-pareto-eval/v1\",\"trust_role\":\"untrusted_self_rsi_orchestrator\",\"independent_kernel_verified\":false,\"execution_admitted\":false,\"tcb_hygiene_gate\":\"%s\",\"pareto_monotonicity_gate\":\"%s\",\"all_passed\":%s}\\n' "
-  ++ "  \"$HYGIENE_STATUS\" \"$PARETO_STATUS\" \"$([ \"$EVAL_OK\" -eq 1 ] && echo true || echo false)\" > \"$OUT_ROOT/execd-pku-pareto-eval.json\"; "
+  ++ "printf '{\"schema\":\"noble-self-rsi-pareto-eval/v1\",\"trust_role\":\"untrusted_self_rsi_orchestrator\",\"independent_kernel_verified\":false,\"execution_admitted\":false,\"execd_pku_eval_gate\":\"%s\",\"market_hotswap_gate\":\"%s\",\"tcb_hygiene_gate\":\"%s\",\"pareto_monotonicity_gate\":\"%s\",\"all_passed\":%s}\\n' "
+  ++ "  \"$EXECD_STATUS\" \"$HOTSWAP_STATUS\" \"$HYGIENE_STATUS\" \"$PARETO_STATUS\" \"$([ \"$EVAL_OK\" -eq 1 ] && echo true || echo false)\" > \"$OUT_ROOT/execd-pku-pareto-eval.json\"; "
   ++ "if [ \"$EVAL_OK\" -eq 1 ]; then "
   ++ "  echo \"self-rsi-pareto-eval:passed\"; "
   ++ "else "
@@ -286,22 +349,22 @@ in
 {
   meta = {
     name = "noble-self-dogfood-100x-rsi",
-    description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs (12-target canonical spec_id freeze + E_SPEC_WRITE_FORBIDDEN guard) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_and_lower (multi-route canonical/regalloc/superopt lowering + strict Pareto gate) -> execd_pku_pareto_eval (17/17 TCB hygiene + Pareto monotonicity check) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill | fail_closed_rsi_denied) -> native Merge.",
+    description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs_and_dogfood_gate (noble dogfood-gate incl. two-level-guard + 18/18 Spec-Breaker dossiers + 12-target canonical spec_id freeze) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_hott_and_lower (noble-lower evolve-passes + rep-transport-rsi + opt-path-groupoid + multi-route Pareto lowering) -> execd_pku_eval_and_market_hotswap (noble-exec rsi-eval PKU/CA-Fabric + noble-iroh-store rsi-market-hotswap 4-round W^X hot-swap + 17/17 TCB hygiene + Pareto monotonicity) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill | fail_closed_rsi_denied) -> native Merge.",
     created = "2026-12-21T18:20:00Z",
-    modified = "2026-12-21T18:20:00Z",
+    modified = "2026-12-21T19:50:00Z",
   },
   nodes = [
-    shell_node     0 "freeze_self_specs"                 0  0 0,
-    shell_node     1 "fastvc_and_valence_prefilter"      4  1 0,
-    shell_node     2 "compiler_tv_evolve_and_lower"      8  2 0,
-    shell_node     3 "execd_pku_pareto_eval"             12 3 0,
-    condition_node 4 "condition_pareto_and_soundness"    16 ["passed", "denied"] 4 0,
-    shell_node     5 "promote_hotswap_and_distill_hints" 19 5 0,
-    shell_node     6 "fail_closed_rsi_denied"            23 5 1,
-    merge_node     7 "merge_self_rsi_receipt"            27 [
-      "freeze_self_specs",
+    shell_node     0 "freeze_self_specs_and_dogfood_gate" 0  0 0,
+    shell_node     1 "fastvc_and_valence_prefilter"       4  1 0,
+    shell_node     2 "compiler_tv_evolve_hott_and_lower"  8  2 0,
+    shell_node     3 "execd_pku_eval_and_market_hotswap"  12 3 0,
+    condition_node 4 "condition_pareto_and_soundness"     16 ["passed", "denied"] 4 0,
+    shell_node     5 "promote_hotswap_and_distill_hints"  19 5 0,
+    shell_node     6 "fail_closed_rsi_denied"             23 5 1,
+    merge_node     7 "merge_self_rsi_receipt"             27 [
+      "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
-      "compiler_tv_evolve_and_lower",
+      "compiler_tv_evolve_hott_and_lower",
       "promote_hotswap_and_distill_hints",
     ] 6 0,
   ],
@@ -318,10 +381,10 @@ in
     { source = 20, target = 30 },
   ],
   configs = [
-    shell     0 120 freeze_self_specs_cmd,
+    shell     0 180 freeze_self_specs_and_dogfood_gate_cmd,
     shell     1 120 fastvc_and_valence_prefilter_cmd,
-    shell     2 240 compiler_tv_evolve_and_lower_cmd,
-    shell     3 300 execd_pku_pareto_eval_cmd,
+    shell     2 300 compiler_tv_evolve_hott_and_lower_cmd,
+    shell     3 360 execd_pku_eval_and_market_hotswap_cmd,
     condition 4 [
       { label = "passed", predicate = "contains:self-rsi-pareto-eval:passed" },
       { label = "denied", predicate = "contains:self-rsi-pareto-eval:denied" },
@@ -329,9 +392,9 @@ in
     shell     5 240 promote_hotswap_and_distill_hints_cmd,
     shell     6 15  fail_closed_rsi_denied_cmd,
     merge     7 "collect" [
-      "freeze_self_specs",
+      "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
-      "compiler_tv_evolve_and_lower",
+      "compiler_tv_evolve_hott_and_lower",
       "promote_hotswap_and_distill_hints",
     ],
   ],

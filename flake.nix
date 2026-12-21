@@ -3897,6 +3897,75 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-hott-transport-twolevel = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-hott-transport-twolevel";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleBaseDefs, NobleUnivalentTransportSem, NobleOptPathGroupoidSem, and NobleTwoLevelSpecSem";
+        receiptName = "lean-tk-hott-transport-twolevel.log";
+        passBanner = "TRIPLE_KERNEL_HOTT_TRANSPORT_TWOLEVEL_PASS";
+        modules = [
+          {
+            name = "NobleUnivalentTransportSem";
+            minDecls = 2000;
+            theorems = [
+              "NobleUnivalentTransportSem.repEquiv_toFun_injective"
+              "NobleUnivalentTransportSem.transportSpec_sound"
+              "NobleUnivalentTransportSem.transportOp_commutes"
+              "NobleUnivalentTransportSem.transport_refinement_sound"
+              "NobleUnivalentTransportSem.transport_memFrame_preserved"
+              "NobleUnivalentTransportSem.transport_memFrame_preserved_localMem"
+              "NobleUnivalentTransportSem.aosSoa_involution"
+              "NobleUnivalentTransportSem.aosSoa_dot2_transport_exact"
+              "NobleUnivalentTransportSem.packedU64_xor_transport_exact"
+              "NobleUnivalentTransportSem.xorMask_involution"
+              "NobleUnivalentTransportSem.xorMask_xor_transport_exact"
+              "NobleUnivalentTransportSem.u16ByteLeEquiv_readU16_exact"
+              "NobleUnivalentTransportSem.wordByteLeEquiv_readU64_exact"
+              "NobleUnivalentTransportSem.neg_lossy_trunc64_to_32_no_equiv"
+            ];
+          }
+          {
+            name = "NobleOptPathGroupoidSem";
+            minDecls = 1600;
+            theorems = [
+              "NobleOptPathGroupoidSem.pathCost_paretoLeB_iff"
+              "NobleOptPathGroupoidSem.paretoLe_trans"
+              "NobleOptPathGroupoidSem.paretoStrictlyBetter_irrefl"
+              "NobleOptPathGroupoidSem.specRefinesProp_proof_irrel"
+              "NobleOptPathGroupoidSem.OptPath.sem_preserved"
+              "NobleOptPathGroupoidSem.optPath_trans_refl_sem"
+              "NobleOptPathGroupoidSem.optPath_refl_trans_sem"
+              "NobleOptPathGroupoidSem.optPath_trans_assoc_sem"
+              "NobleOptPathGroupoidSem.optPath_trans_symm_sem"
+              "NobleOptPathGroupoidSem.optPath_symm_trans_sem"
+              "NobleOptPathGroupoidSem.selectParetoBest_sound"
+              "NobleOptPathGroupoidSem.selectParetoBest_cost_le"
+              "NobleOptPathGroupoidSem.selectParetoBestList_sound"
+              "NobleOptPathGroupoidSem.optPath_of_repEquiv_cost"
+              "NobleOptPathGroupoidSem.distinct_homotopic_paths_different_cost"
+            ];
+          }
+          {
+            name = "NobleTwoLevelSpecSem";
+            minDecls = 950;
+            theorems = [
+              "NobleTwoLevelSpecSem.strictByteEq_iff_eq"
+              "NobleTwoLevelSpecSem.specObsEq_refl"
+              "NobleTwoLevelSpecSem.specObsEq_symm"
+              "NobleTwoLevelSpecSem.specObsEq_trans"
+              "NobleTwoLevelSpecSem.strict_embeds_into_obs"
+              "NobleTwoLevelSpecSem.witness_x86_wasm_specObsEq"
+              "NobleTwoLevelSpecSem.witness_x86_wasm_not_strictByteEq"
+              "NobleTwoLevelSpecSem.obs_does_not_collapse_strict"
+              "NobleTwoLevelSpecSem.optPath_preserves_specObsEq"
+              "NobleTwoLevelSpecSem.twoLevel_nonleakage_under_optPath_and_repEquiv"
+              "NobleTwoLevelSpecSem.neg_level0_byteLen_predicate_leaks"
+              "NobleTwoLevelSpecSem.neg_level0_tier_predicate_leaks"
+              "NobleTwoLevelSpecSem.neg_level0_stack_predicate_leaks"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -4012,6 +4081,7 @@ ${verifyModuleCalls}
           lean-tk-sqlite-behavioral-refine-proof
           lean-tk-dogfood-self-scan-proof
           lean-tk-fleet-security-tcb
+          lean-tk-hott-transport-twolevel
           ;
       };
 

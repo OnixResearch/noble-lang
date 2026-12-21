@@ -515,14 +515,21 @@ fn valence_cache_rejects_forged_verified_and_dag_has_zero_host_paths() {
     assert!(!dag_src.contains("/Users/"));
     assert!(!dag_src.contains("/nix/store/"));
     assert!(!dag_code_lines.contains(":-pass"));
-    assert!(dag_src.contains("freeze_self_specs"));
+    assert!(dag_src.contains("freeze_self_specs_and_dogfood_gate"));
     assert!(dag_src.contains("fastvc_and_valence_prefilter"));
-    assert!(dag_src.contains("compiler_tv_evolve_and_lower"));
-    assert!(dag_src.contains("execd_pku_pareto_eval"));
+    assert!(dag_src.contains("compiler_tv_evolve_hott_and_lower"));
+    assert!(dag_src.contains("execd_pku_eval_and_market_hotswap"));
     assert!(dag_src.contains("condition_pareto_and_soundness"));
     assert!(dag_src.contains("promote_hotswap_and_distill_hints"));
     assert!(dag_src.contains("fail_closed_rsi_denied"));
     assert!(dag_src.contains("merge_self_rsi_receipt"));
+    assert!(dag_code_lines.contains("dogfood-gate"));
+    assert!(dag_code_lines.contains("evolve-passes"));
+    assert!(dag_code_lines.contains("rep-transport-rsi"));
+    assert!(dag_code_lines.contains("opt-path-groupoid"));
+    assert!(dag_code_lines.contains("rsi-eval"));
+    assert!(dag_code_lines.contains("rsi-market-hotswap"));
+    assert!(dag_code_lines.contains("distill-feedback"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
