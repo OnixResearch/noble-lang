@@ -998,7 +998,7 @@ enum MiniExpr {
 
 type TautEnv = Rc<Vec<TautEnvEntry>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum TautEnvEntry {
     /// Bound `∀` variable with a globally unique binder id.
     ForallVar { binder_id: usize },
@@ -1059,15 +1059,20 @@ fn resolve_name_str(names: &[String], name_idx: u32) -> Option<&str> {
 }
 
 /// Resolve the head of `expr_idx` under closure environment `env`, unfolding local delta `Def`s
-/// (with bounded fuel), `LetE` bindings, `BVar` let-aliases, and arbitrary curried beta-redexes
-/// `App(Lam, arg)` using explicit closure environments (zero De Bruijn variable capture).
+/// (with bounded fuel & explicit recursion depth), `LetE` bindings, `BVar` let-aliases, and
+/// arbitrary curried beta-redexes `App(Lam, arg)` using explicit closure environments (zero
+/// De Bruijn variable capture and zero unbounded recursion on cyclic `App` nodes).
 fn resolve_taut_head(
     exprs: &[MiniExpr],
     delta_defs: &BTreeMap<u32, u32>,
     mut expr_idx: u32,
     mut env: TautEnv,
+    depth: usize,
     fuel: &mut usize,
 ) -> ResolvedHead {
+    if depth >= MAX_TAUT_ENV_DEPTH {
+        return ResolvedHead::Exhausted;
+    }
     loop {
         if *fuel == 0 {
             return ResolvedHead::Exhausted;
@@ -1131,9 +1136,19 @@ fn resolve_taut_head(
                 return ResolvedHead::Forall { ty, body, env };
             }
             MiniExpr::App { fn_expr, arg_expr } => {
+                if depth + 1 >= MAX_TAUT_ENV_DEPTH || *fuel == 0 {
+                    return ResolvedHead::Exhausted;
+                }
+                *fuel -= 1;
                 let caller_env = Rc::clone(&env);
-                let fn_head =
-                    resolve_taut_head(exprs, delta_defs, fn_expr, Rc::clone(&caller_env), fuel);
+                let fn_head = resolve_taut_head(
+                    exprs,
+                    delta_defs,
+                    fn_expr,
+                    Rc::clone(&caller_env),
+                    depth + 1,
+                    fuel,
+                );
                 match fn_head {
                     ResolvedHead::Exhausted => return ResolvedHead::Exhausted,
                     ResolvedHead::Lam { body, env: lam_env } => {
@@ -1246,7 +1261,7 @@ fn scoped_exprs_syntactically_equal(
     if (a.expr_idx as usize) >= exprs.len() || (b.expr_idx as usize) >= exprs.len() {
         return EqCheck::Exhausted;
     }
-    if a.expr_idx == b.expr_idx && (Rc::ptr_eq(&a.env, &b.env) || *a.env == *b.env) {
+    if a.expr_idx == b.expr_idx && Rc::ptr_eq(&a.env, &b.env) {
         return EqCheck::Equal;
     }
     *fuel -= 1;
@@ -1436,7 +1451,7 @@ fn classify_trivial_tautology_thm(
     let mut prop_hyps: BTreeSet<usize> = BTreeSet::new();
 
     for _ in 0..MAX_TAUT_ENV_DEPTH {
-        let head = resolve_taut_head(exprs, delta_defs, cur, Rc::clone(&env), &mut fuel);
+        let head = resolve_taut_head(exprs, delta_defs, cur, Rc::clone(&env), 0, &mut fuel);
         match head {
             ResolvedHead::Forall {
                 ty,
@@ -1445,8 +1460,14 @@ fn classify_trivial_tautology_thm(
             } => {
                 // Inspect the binder's domain type `ty` in its closure environment `forall_env`.
                 let mut ty_fuel = MAX_TAUT_UNFOLD_FUEL;
-                let ty_head =
-                    resolve_taut_head(exprs, delta_defs, ty, Rc::clone(&forall_env), &mut ty_fuel);
+                let ty_head = resolve_taut_head(
+                    exprs,
+                    delta_defs,
+                    ty,
+                    Rc::clone(&forall_env),
+                    0,
+                    &mut ty_fuel,
+                );
                 let binder_id = next_binder_id;
                 next_binder_id = next_binder_id.saturating_add(1);
                 match ty_head {
@@ -1497,6 +1518,7 @@ fn classify_trivial_tautology_thm(
                         delta_defs,
                         spine_fn.expr_idx,
                         Rc::clone(&spine_fn.env),
+                        0,
                         &mut fn_fuel,
                     ) {
                         ResolvedHead::App {
@@ -1674,9 +1696,10 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
             _ => return Some(E_MALFORMED),
         }
     }
-    // 4. expr_table — retain full CIC AST structure for anti-tautology analysis.
+    // 4. expr_table — retain full CIC AST structure and enforce strict DAG child < cur_idx order.
     let mut exprs = Vec::with_capacity(expr_table_len.min(4096));
-    for _ in 0..expr_table_len {
+    for expr_pos in 0..expr_table_len {
+        let cur_expr_idx = expr_pos as u32;
         let Some(tag) = read_u8_at(nld1_bytes, &mut cur) else {
             return Some(E_MALFORMED);
         };
@@ -1714,6 +1737,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 let Some(arg_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
+                if fn_expr >= cur_expr_idx || arg_expr >= cur_expr_idx {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::App { fn_expr, arg_expr }
             }
             4 => {
@@ -1728,6 +1754,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
+                if ty >= cur_expr_idx || body >= cur_expr_idx {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Lam { ty, body }
             }
             5 => {
@@ -1742,6 +1771,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
+                if ty >= cur_expr_idx || body >= cur_expr_idx {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Forall { ty, body }
             }
             6 => {
@@ -1759,6 +1791,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 let Some(body) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
+                if ty >= cur_expr_idx || val >= cur_expr_idx || body >= cur_expr_idx {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::LetE { ty, val, body }
             }
             7 => {
@@ -1783,6 +1818,9 @@ pub fn detect_tautology_nld1_reason(nld1_bytes: &[u8]) -> Option<&'static str> {
                 let Some(struct_expr) = read_leb_u32(nld1_bytes, &mut cur) else {
                     return Some(E_MALFORMED);
                 };
+                if struct_expr >= cur_expr_idx {
+                    return Some(E_MALFORMED);
+                }
                 MiniExpr::Proj {
                     type_name,
                     idx,
@@ -4404,6 +4442,115 @@ mod tests {
                 detect_tautology_nld1_reason(&wire).is_none(),
                 "distinct `Eq Nat (let x := 0 in f x) (let y := 1 in f y)` MUST NOT be falsely rejected"
             );
+        }
+
+        // (f) Cyclic `App { fn_expr: 0, arg_expr: 0 }` MUST fail closed with ZERO stack overflow
+        //     at BOTH the `classify_trivial_tautology_thm` layer (depth+fuel bound) AND the
+        //     `detect_tautology_nld1_reason` wire layer (strict DAG child < cur_idx)!
+        {
+            let cyclic_exprs = [MiniExpr::App {
+                fn_expr: 0,
+                arg_expr: 0,
+            }];
+            let empty_defs = BTreeMap::new();
+            let reason = classify_trivial_tautology_thm(&[], &cyclic_exprs, &empty_defs, 0);
+            assert_eq!(
+                reason,
+                Some(E_TAUT_EXHAUSTED),
+                "cyclic App must fail closed via depth+fuel without stack overflow"
+            );
+
+            let strings = ["Proof", "CyclicAppThm"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..2u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // expr 0: cyclic App(0, 0); expr 1: Const(1="Proof")
+            p.extend_from_slice(&[3, 0, 0]);
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0, 0, 1]);
+            let wire = finalize_test_nld1_wire(0xB9, 1, &strings, 2, 2, p);
+            assert_rejected("cyclic App(0, 0) NLD1 wire", &wire);
+        }
+
+        // (g) Nested `LetE` chain (k = 45) on BOTH sides of `Eq Nat lhs rhs` sharing the same
+        //     inner hash-consed `App(f, BVar(0))` MUST terminate instantaneously (O(fuel), NEVER
+        //     2^45 structural env equality!) and reject as reflexive equality!
+        {
+            let k: u32 = 45;
+            let strings = ["Eq", "Nat", "f", "0", "x", "y", "Proof", "NestedLet45Eq"];
+            let mut p = Vec::new();
+            for s in strings {
+                p.push(s.len() as u8);
+                p.extend_from_slice(s.as_bytes());
+            }
+            for i in 0u8..8u8 {
+                p.extend_from_slice(&[1, 0, i]);
+            }
+            // 0: Const(1="Eq"), 1: Const(2="Nat"), 2: Const(3="f")
+            // 3: NatLit(3="0"), 4: BVar(0), 5: App(2, 4) -- shared `f (BVar 0)`
+            p.extend_from_slice(&[2, 1, 0]);
+            p.extend_from_slice(&[2, 2, 0]);
+            p.extend_from_slice(&[2, 3, 0]);
+            p.extend_from_slice(&[7, 3]);
+            p.extend_from_slice(&[0, 0]);
+            p.extend_from_slice(&[3, 2, 4]);
+            let mut next_idx: u32 = 6;
+            // Left chain: 45 nested `let x := 0 in ...` wrapping expr 5 (`f (BVar 0)`)
+            let mut lhs_cur: u32 = 5;
+            for _ in 0..k {
+                p.push(6); // LetE
+                push_leb_u32(&mut p, 5); // name "x"
+                p.push(0); // nondep
+                push_leb_u32(&mut p, 1); // ty = Nat
+                push_leb_u32(&mut p, 3); // val = 0
+                push_leb_u32(&mut p, lhs_cur);
+                lhs_cur = next_idx;
+                next_idx += 1;
+            }
+            // Right chain: 45 nested `let y := 0 in ...` wrapping the SAME expr 5 (`f (BVar 0)`)
+            let mut rhs_cur: u32 = 5;
+            for _ in 0..k {
+                p.push(6); // LetE
+                push_leb_u32(&mut p, 6); // name "y"
+                p.push(0); // nondep
+                push_leb_u32(&mut p, 1); // ty = Nat
+                push_leb_u32(&mut p, 3); // val = 0
+                push_leb_u32(&mut p, rhs_cur);
+                rhs_cur = next_idx;
+                next_idx += 1;
+            }
+            // Eq Nat lhs_cur rhs_cur
+            let eq_nat = next_idx;
+            p.push(3);
+            push_leb_u32(&mut p, 0);
+            push_leb_u32(&mut p, 1);
+            next_idx += 1;
+            let eq_lhs = next_idx;
+            p.push(3);
+            push_leb_u32(&mut p, eq_nat);
+            push_leb_u32(&mut p, lhs_cur);
+            next_idx += 1;
+            let eq_full = next_idx;
+            p.push(3);
+            push_leb_u32(&mut p, eq_lhs);
+            push_leb_u32(&mut p, rhs_cur);
+            next_idx += 1;
+            let proof_idx = next_idx;
+            p.extend_from_slice(&[2, 7, 0]);
+            next_idx += 1;
+            // Thm(name=8, lps=[], type=eq_full, val=proof_idx)
+            p.push(2);
+            push_leb_u32(&mut p, 8);
+            push_leb_u32(&mut p, 0);
+            push_leb_u32(&mut p, eq_full);
+            push_leb_u32(&mut p, proof_idx);
+            let wire = finalize_test_nld1_wire(0xBA, 1, &strings, 8, next_idx, p);
+            assert_rejected("nested k=45 LetE reflexive equality (no 2^k hang)", &wire);
         }
     }
 }

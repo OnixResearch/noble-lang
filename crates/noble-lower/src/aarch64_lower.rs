@@ -757,19 +757,29 @@ pub fn audit_aapcs64_callee_saved(
                         reg: rt2,
                     });
                 }
-                if rn == A64Reg::SP && mode != A64PairMode::SignedOffset {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: "writeback LDP on SP not permitted in leaf audit".to_string(),
-                    });
+                if mode != A64PairMode::SignedOffset {
+                    if rn == A64Reg::SP {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: "writeback LDP on SP not permitted in leaf audit".to_string(),
+                        });
+                    }
+                    if is_protected_aapcs64_gpr(rn) {
+                        return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
+                    }
                 }
             }
             A64Inst::Stp { rn, mode, .. } => {
-                if rn == A64Reg::SP && mode != A64PairMode::SignedOffset {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: "writeback STP on SP not permitted in leaf audit".to_string(),
-                    });
+                if mode != A64PairMode::SignedOffset {
+                    if rn == A64Reg::SP {
+                        return Err(Aarch64LowerError::StackPointerViolation {
+                            pc_offset,
+                            detail: "writeback STP on SP not permitted in leaf audit".to_string(),
+                        });
+                    }
+                    if is_protected_aapcs64_gpr(rn) {
+                        return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
+                    }
                 }
             }
             A64Inst::Bl { .. } | A64Inst::Blr { .. } => {

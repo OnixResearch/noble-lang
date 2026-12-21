@@ -439,4 +439,70 @@ fn id_one(%a: i64) -> i64 {
         .verify_bytes(&clean.bytes)
         .expect_err("non-16B-aligned static_stack_bound_bytes MUST fail verify_bytes");
     assert_eq!(align_err.code(), "E_A64_LOWER_TV_FAILED");
+
+    // (d) `Stp`/`Ldp` pre-index and post-index writeback on protected AAPCS64 base registers
+    //     (`x19`, `x29`/FP) MUST be rejected with `CalleeSavedViolation` by BOTH
+    //     `audit_aapcs64_callee_saved` AND `verify_a64_static_cfg_and_sp`!
+    for (bad_inst, expected_reg) in [
+        (
+            A64Inst::Stp {
+                rt1: A64Reg::X0,
+                rt2: A64Reg::X1,
+                rn: A64Reg::X19,
+                byte_offset: 16,
+                mode: A64PairMode::PreIndex,
+            },
+            A64Reg::X19,
+        ),
+        (
+            A64Inst::Ldp {
+                rt1: A64Reg::X0,
+                rt2: A64Reg::X1,
+                rn: A64Reg::FP,
+                byte_offset: 16,
+                mode: A64PairMode::PostIndex,
+            },
+            A64Reg::FP,
+        ),
+        (
+            A64Inst::Stp {
+                rt1: A64Reg::X0,
+                rt2: A64Reg::X1,
+                rn: A64Reg::FP,
+                byte_offset: -16,
+                mode: A64PairMode::PostIndex,
+            },
+            A64Reg::FP,
+        ),
+        (
+            A64Inst::Ldp {
+                rt1: A64Reg::X0,
+                rt2: A64Reg::X1,
+                rn: A64Reg::X19,
+                byte_offset: -16,
+                mode: A64PairMode::PreIndex,
+            },
+            A64Reg::X19,
+        ),
+    ] {
+        let stream = vec![bad_inst, A64Inst::ret_lr()];
+        let err_audit = audit_aapcs64_callee_saved(&stream, 0)
+            .expect_err("writeback Ldp/Stp on protected base reg MUST fail audit");
+        assert_eq!(
+            err_audit,
+            Aarch64LowerError::CalleeSavedViolation {
+                pc_offset: 0,
+                reg: expected_reg,
+            }
+        );
+        let err_cfg = verify_a64_static_cfg_and_sp(&stream, 0)
+            .expect_err("writeback Ldp/Stp on protected base reg MUST fail CFG/SP audit");
+        assert_eq!(
+            err_cfg,
+            Aarch64LowerError::CalleeSavedViolation {
+                pc_offset: 0,
+                reg: expected_reg,
+            }
+        );
+    }
 }
