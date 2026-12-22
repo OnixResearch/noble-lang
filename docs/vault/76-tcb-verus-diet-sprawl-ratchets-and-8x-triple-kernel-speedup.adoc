@@ -1,0 +1,44 @@
+= Unverified TCB Verus Diet (`-1,754` LOC), Sprawl/TCB Downward Ratchets (Gate 19/19) & 8x Triple-Kernel Speedup
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, verus, tcb, diet, ratchets, flake, triple-kernel, leanchecker-paranoid, speedup
+:updated: 2026-12-22
+
+== 1. Summary
+
+Attacked the three highest-ROI structural weaknesses identified in the post-Vault-75 self-audit via a 3-worker strictly file-disjoint swarm:
+
+1. **Unverified Rust TCB Diet & Verus CIC/ExportDag Verification (`34980c20`):**
+   * Moved 10 core CIC typing, WHNF/def-eq, delta-shadowing, and `OptionBExportDag` topological-acyclicity/kind-binding/axiom-whitelist algorithms into Verus-verified `crates/noble-pcc-elf-core/src/` (`--no-cheating`, `2,653` verified, `0` errors; **`805/805`** pinned obligations, `658` `spec_fns`, `394` `pub const`s):
+     ** `lean_kernel_level_core::{check_sort_typing_level_bound, check_delta_decl_no_shadowing_and_budget}`
+     ** `lean_kernel_whnf_core::{check_whnf_step_budget_and_depth, check_def_eq_fuel_and_structural_match}`
+     ** `lean_kernel_ind_core::{check_inductive_recursor_major_bounds, check_quot_decl_header_and_arity}`
+     ** `tcb_parsers::export_dag_parse_core::{check_export_dag_node_acyclic_ref, check_export_dag_decl_kind_and_binding, check_export_dag_level_param_count_and_unique, check_export_dag_axiom_whitelist_complete}`
+   * Wired all 10 live on real runtime data into `crates/noble-verify-core/src/{lean_kernel_nostd.rs,lean_kernel_nostd/delta_verify.rs,option_b_dag.rs}` while removing duplicated unverified validation boilerplate:
+     ** `lean_kernel_nostd.rs`: `9,057 -> 8,446` (`-611` LOC)
+     ** `delta_verify.rs`: `1,652 -> 1,270` (`-382` LOC)
+     ** `option_b_dag.rs`: `4,572 -> 3,811` (`-761` LOC)
+     ** Total unverified Rust TCB prod LOC: **`93,180 -> 91,426` (`-1,754` LOC)**; net Option B Rust TCB: **`140,043 -> 138,823` (`-1,220` net LOC)**; `check-tcb-rule-ledger` `bedrock_total_prod_loc`: **`79,644 -> 78,272` (`-1,372` LOC)**.
+2. **Permanent Downward Ceiling Ratchets (`a0192390`, tightened in integration):**
+   * **Gate 10 extension (`xtask/src/hygiene.rs`):** Added `UNVERIFIED_TCB_PROD_LOC_CEILING = 91_426` across `noble-verify-core + noble-ssa-ast + noble-witness-check + noble-pcc` alongside `noble-pcc <= 16,396`, failing closed with `E_UNVERIFIED_TCB_LOC_REGRESSION` if any PR grows unverified TCB code.
+   * **Gate 19/19 (`xtask/src/hygiene.rs`):** Added `gate19_tools_sprawl_ratchet` (`TOOLS_DIR_CEILING = 37`, `TOOLS_CRATE_MANIFEST_CEILING = 23`), rejecting symlinks, vacuous scans, or sprawl growth with `E_TOOLS_SPRAWL_REGRESSION` (verified live with a negative sprawl probe). Full audit of all `37` `tools/` directories confirmed zero dead unreferenced directories (`tools/noble-core` receipt is live-checked by `verify-dashboard.mjs` in GitHub CI; `tools/noble-ebpf` is live-tested by `workflow_tools_integration.rs`).
+   * **Honest diagnosis of the 2 remaining `parity_and_controls.rs` failures (`6/8` pass):** Both are genuine proof-to-code drift (regalloc shrinking `http1_req_parse.nssa` `3,682 B -> 2,831 B` / `-96 B` stack ahead of `NobleFullParserRefinement.lean`, and `d41136a7` hardening `os_cap_arena.nssa` ahead of `NobleComposedNvmeAuthE2E.lean`), intentionally NOT papered over without regenerating the Lean byte proofs.
+3. **7.4x–6,000x Triple-Kernel Verification Speedup (`818ac61c`):**
+   * Cut all **57** `mkLeanTripleKernelCheck` derivations in `flake.nix` over to `( unset LEAN_PATH; exec "${lean}/bin/leanchecker-paranoid" --fresh --from-export --verbose "$export_file" )` matching production `crates/noble-pcc/src/release/option_b_sandbox.rs:4455`, with exact fail-closed sentinel (`Lean default kernel accepts the solution`) and forbidden-diagnostic checks.
+   * **Live `aspen3` benchmarks:**
+     ** `NobleLiteralFindAvx2ByteProof` (`21.23 MB` NDJSON, `4,372` decls, 31 theorems): `leanchecker-paranoid` dropped **`228,613 ms -> 28,825 ms` (`7.93x` faster)**; full parallel `[4/4]` triple-kernel wall-clock (`nanoda_bin` 8 MiB `20.6 s` + `con-ron --verified --jobs=1` `13.8 s` + `leanchecker-paranoid` `28.8 s`) dropped **`228.6 s -> 30.9 s` (`7.39x` faster)**.
+     ** `NobleUnivalentTransportSem`: `leanchecker-paranoid` dropped **`60,336 ms -> 10 ms` (`6,033x` faster)**.
+   * **Live fail-closed negative controls (3/3 REJECTED):** truncated NDJSON export (`rc=1`), forged `False` theorem in valid NDJSON (`rc=1` across `leanchecker-paranoid`, `nanoda_bin`, `con-ron`), and unpermitted `evil_backdoor` / `sorryAx` axioms (`nanoda_bin` `rc=1`, `con-ron` `rc=2`).
+
+== 2. Integrated Final Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** (`2,653` + `113` verified, `0` errors, **`805/805`** pinned obligations, `658` `spec_fns`, `394` `pub const`s, `verus-ast-audit`: `0` findings).
+* `cargo --offline run -p noble-ci-gates -- check-proof-attachment --json`: **PASS** (`actual_src_unit_tests: 0/0`, `1,236` ledger entries, `0` findings).
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: **`11/11` PASS**.
+* `cargo --offline test -p noble-verify-core` & `cargo --offline test -p noble-ssa-ast --test golden_parity`: **ALL PASS**.
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `80` symbols, `110` tests, `bedrock_total_prod_loc: 78,272`, `tcb_lock_verified: true`).
+* `cargo --offline xtask check-tcb-hygiene`: **`19/19` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`).
+* `cargo --offline xtask dev-check`: **`4/4` PASS**.
+* `cargo --offline check --workspace --all-targets` & `cargo --offline xtask check-tools-wiring --build-tools`: **PASS**.
+
+Upstream Friction: none

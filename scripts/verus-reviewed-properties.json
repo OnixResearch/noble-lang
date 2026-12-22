@@ -6298,6 +6298,19 @@
       "signature": "pub const fn check_const_universe_arity( expected_level_params: usize, actual_us: usize, ) -> Result<(), IndCoreError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
     },
+    "lib::lean_kernel_ind_core::check_inductive_recursor_major_bounds": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(major_idx) => (major_idx as int) == (num_params as int) + (num_motives as int) + (num_minors as int) + (num_indices as int) && major_idx < args_len, Err(IndCoreError::InvalidRec) => (num_params as int) + (num_motives as int) + (num_minors as int) + (num_indices as int) >= (args_len as int), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "349cfbd9188aeb091225aaabd16983e28166cc8e2a8ec1b6132d567345faed8c",
+      "signature": "pub fn check_inductive_recursor_major_bounds( num_params: u64, num_motives: u64, num_minors: u64, num_indices: u64, args_len: usize, ) -> Result<usize, IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
     "lib::lean_kernel_ind_core::check_let_typing": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (!check_mode || (ty_is_sort && val_ty_def_eq_ty)), ))]"
@@ -6361,6 +6374,19 @@
       "requires": [],
       "sha256": "d043f86fc985a4c9d597e1b87384830efe93f59ddc019b7be914c21f4f376782",
       "signature": "pub const fn check_proj_prop_field_guard( struct_is_prop: bool, field_is_prop: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_quot_decl_header_and_arity": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( !has_value_expr && name_matches_expected && quot_kind_tag <= 3u8 && (if quot_kind_tag == 2u8 { level_params_len == 2usize } else { level_params_len == 1usize }) ), res.is_err() ==> (res == Err(IndCoreError::InvalidInd) || res == Err(IndCoreError::LevelArityMismatch)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "41293953034bc7cb6b31c40a932dcb0c86708dc14bfcfa160682e4cc1b5ed119",
+      "signature": "pub fn check_quot_decl_header_and_arity( quot_kind_tag: u8, name_matches_expected: bool, level_params_len: usize, has_value_expr: bool, ) -> Result<(), IndCoreError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
     },
     "lib::lean_kernel_ind_core::check_strictly_positive_step": {
@@ -7029,6 +7055,19 @@
       "signature": "pub fn verify_pinned_string_digest(structural_ok: bool, actual_digest: &[u8; 32]) -> bool",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
     },
+    "lib::lean_kernel_level_core::check_delta_decl_no_shadowing_and_budget": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next_count) => !name_in_base && !id_in_base && !already_in_delta && current_delta_decls < max_decls && current_delta_decls < usize::MAX && next_count == current_delta_decls + 1usize, Err(LeanKernelLevelError::DeltaShadowsBaseDecl) => name_in_base || id_in_base, Err(LeanKernelLevelError::DeltaDuplicateDecl) => !name_in_base && !id_in_base && already_in_delta, Err(LeanKernelLevelError::FuelExhausted) => !name_in_base && !id_in_base && !already_in_delta && (current_delta_decls >= max_decls || current_delta_decls == usize::MAX), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "11e56e1a7c082f8d15fb6b35a91a9dc5f817513e00925f5999f199d527842b99",
+      "signature": "pub fn check_delta_decl_no_shadowing_and_budget( name_in_base: bool, id_in_base: bool, already_in_delta: bool, current_delta_decls: usize, max_decls: usize, ) -> Result<usize, LeanKernelLevelError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
+    },
     "lib::lean_kernel_level_core::check_depth_bound": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> depth <= max_depth, depth > max_depth ==> res == Err(LeanKernelLevelError::DepthExceeded), ))]"
@@ -7040,6 +7079,19 @@
       "requires": [],
       "sha256": "38f3f170c6ce762ffcaeaeca7cd83a33fa408db269e023117af2e459bb10678e",
       "signature": "pub fn check_depth_bound(depth: usize, max_depth: usize) -> Result<(), LeanKernelLevelError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
+    },
+    "lib::lean_kernel_level_core::check_sort_typing_level_bound": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next_delta_len) => (base_len as int) + (delta_len as int) <= (usize::MAX as int) && (level_id as int) < (base_len as int) + (delta_len as int) && delta_len < max_level_nodes && delta_len < usize::MAX && next_delta_len == delta_len + 1usize, Err(LeanKernelLevelError::InvalidLevelId) => (base_len as int) + (delta_len as int) > (usize::MAX as int) || (level_id as int) >= (base_len as int) + (delta_len as int), Err(LeanKernelLevelError::OffsetOverflow) => (base_len as int) + (delta_len as int) <= (usize::MAX as int) && (level_id as int) < (base_len as int) + (delta_len as int) && (delta_len >= max_level_nodes || delta_len == usize::MAX), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8152017207707fd6df7b8b0110d0193e538a871dfb1b4378b0f3e9e5d448b06a",
+      "signature": "pub fn check_sort_typing_level_bound( level_id: u32, base_len: usize, delta_len: usize, max_level_nodes: usize, ) -> Result<usize, LeanKernelLevelError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
     },
     "lib::lean_kernel_level_core::classify_imax_rule": {
@@ -7307,6 +7359,32 @@
       "sha256": "2f1713fdaa8f0b3b46c029f09783d6ede0a054f5410b6834285c8a5a67295aae",
       "signature": "pub fn validate_level_dag_wf( base_nodes: &[LevelNode], delta_nodes: &[LevelNode], ) -> Result<(), LeanKernelLevelError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::check_def_eq_fuel_and_structural_match": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok((next_steps, matched)) => steps < max_steps && steps < u64::MAX && next_steps == steps + 1u64 && (matched <==> (lhs_id == rhs_id || (heads_equal && lhs_args_len == rhs_args_len))), Err(WhnfCoreError::FuelExhausted) => steps >= max_steps || steps == u64::MAX, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "753a2d1721cf799a79075e6c1b0fcd9b38586e7434fd75c8a84b12af7cf3353f",
+      "signature": "pub fn check_def_eq_fuel_and_structural_match( steps: u64, max_steps: u64, lhs_id: u32, rhs_id: u32, lhs_args_len: usize, rhs_args_len: usize, heads_equal: bool, ) -> Result<(u64, bool), WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::check_whnf_step_budget_and_depth": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok((next_steps, next_depth)) => depth <= max_depth && depth < usize::MAX && steps < max_steps && steps < u64::MAX && next_steps == steps + 1u64 && next_depth == depth + 1usize, Err(WhnfCoreError::DepthExceeded) => depth > max_depth || depth == usize::MAX, Err(WhnfCoreError::FuelExhausted) => depth <= max_depth && depth < usize::MAX && (steps >= max_steps || steps == u64::MAX), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "37271d0469d6acc63634eb6d668b6dd0468d6d87207d7a2a0b17987064f19e06",
+      "signature": "pub fn check_whnf_step_budget_and_depth( steps: u64, max_steps: u64, depth: usize, max_depth: usize, ) -> Result<(u64, usize), WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
     },
     "lib::lean_kernel_whnf_core::checked_pow_u128": {
       "attributes": [
@@ -11042,6 +11120,58 @@
       "sha256": "347107c95af0e0ac60a903d9c7123a62b968607f2acc13b11d249fd6931c069e",
       "signature": "pub fn validate_staged_lean_path_order( entries: &[LeanPathEntryKind], ) -> Result<(), BaseOleanStageCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::check_export_dag_axiom_whitelist_complete": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(bit) => spec_export_axiom_bit(axiom_name_bytes@) != 0u8 && bit == spec_export_axiom_bit(axiom_name_bytes@) && spec_digest32_eq(actual_digest@, pinned_digest@), Err(ExportDagParseCoreError::InvalidRecordEnvelope) => spec_export_axiom_bit(axiom_name_bytes@) == 0u8, Err(ExportDagParseCoreError::InvalidHexDigest) => spec_export_axiom_bit(axiom_name_bytes@) != 0u8 && !spec_digest32_eq(actual_digest@, pinned_digest@), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "58499ab5f54ef1e27d487bce5d6fce8cdea3338cb64202096a246edfdc0c2401",
+      "signature": "pub fn check_export_dag_axiom_whitelist_complete( axiom_name_bytes: &[u8], actual_digest: &[u8; 32], pinned_digest: &[u8; 32], ) -> Result<u8, ExportDagParseCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::check_export_dag_decl_kind_and_binding": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_export_decl_kind_binding_ok( decl_kind_tag, is_unsafe, safety_is_safe, has_value_expr, level_params_len, require_monomorphic, ), res.is_err() ==> res == Err(ExportDagParseCoreError::InvalidRecordEnvelope), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1814f5ccf07b929e19427be0c749558310c5d047853a02f84f3d168a797f65e0",
+      "signature": "pub fn check_export_dag_decl_kind_and_binding( decl_kind_tag: u8, is_unsafe: bool, safety_is_safe: bool, has_value_expr: bool, level_params_len: usize, require_monomorphic: bool, ) -> Result<(), ExportDagParseCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::check_export_dag_level_param_count_and_unique": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(count) => level_params@.len() <= max_level_params && spec_level_params_unique(level_params@) && count == level_params@.len(), Err(ExportDagParseCoreError::JsonDepthExceeded) => level_params@.len() > max_level_params, Err(ExportDagParseCoreError::DuplicateId) => level_params@.len() <= max_level_params && !spec_level_params_unique(level_params@), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5ea848ec53949622281e31cfc436680df8d84018af89592a654949ae16da1dac",
+      "signature": "pub fn check_export_dag_level_param_count_and_unique( level_params: &[u32], max_level_params: usize, ) -> Result<usize, ExportDagParseCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::check_export_dag_node_acyclic_ref": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (child_defined && !(node_id != 0u64 && child_ref_id == node_id)), res.is_err() ==> res == Err(ExportDagParseCoreError::OutOfOrderParentRef), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "736764ec45ef5effafc9b3b44e2583f4c767a5e28cba365935933cfbb97f5350",
+      "signature": "pub fn check_export_dag_node_acyclic_ref( node_id: u64, child_ref_id: u64, child_defined: bool, ) -> Result<(), ExportDagParseCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
     },
     "lib::tcb_parsers::export_dag_parse_core::check_export_id_insert": {
       "attributes": [
@@ -16995,6 +17125,24 @@
       "sha256": "96c80afe9097d65c02183e82d64eddc8c34ab3da9ff6489a9fcca0c80b72b624",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
     },
+    "lib::tcb_parsers::export_dag_parse_core::spec_digest32_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest32_eq(a: Seq<u8>, b: Seq<u8>) -> bool { a.len() == 32 && b.len() == 32 && (forall|i: int| 0 <= i < 32 ==> #[trigger] a[i] == b[i]) }",
+      "sha256": "e3b27bec0d18a1baec2eda932b99c2b630f4e70aec6d84b6511aecd95f7a6b87",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::spec_export_axiom_bit": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_export_axiom_bit(name: Seq<u8>) -> u8 { if name == seq![0x70u8, 0x72u8, 0x6fu8, 0x70u8, 0x65u8, 0x78u8, 0x74u8] { 1u8 } else if name == seq![ 0x43u8, 0x6cu8, 0x61u8, 0x73u8, 0x73u8, 0x69u8, 0x63u8, 0x61u8, 0x6cu8, 0x2eu8, 0x63u8, 0x68u8, 0x6fu8, 0x69u8, 0x63u8, 0x65u8, ] { 2u8 } else if name == seq![ 0x51u8, 0x75u8, 0x6fu8, 0x74u8, 0x2eu8, 0x73u8, 0x6fu8, 0x75u8, 0x6eu8, 0x64u8, ] { 4u8 } else { 0u8 } }",
+      "sha256": "0b60c7b63bc0a59ccf371e64af2a7a96003321bb05cfd12fa4a2c7b8c5299709",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::spec_export_decl_kind_binding_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_export_decl_kind_binding_ok( decl_kind_tag: u8, is_unsafe: bool, safety_is_safe: bool, has_value_expr: bool, level_params_len: usize, require_monomorphic: bool, ) -> bool { !is_unsafe && decl_kind_tag <= 7u8 && (!require_monomorphic || level_params_len == 0usize) && if decl_kind_tag == 1u8 { safety_is_safe && has_value_expr } else if decl_kind_tag == 2u8 || decl_kind_tag == 3u8 { has_value_expr } else { !has_value_expr } }",
+      "sha256": "0481b759e15a1ea88763080c12d553c21a3d1e7a044e9a108047eb043e9834fd",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
     "lib::tcb_parsers::export_dag_parse_core::spec_is_canonical_nat_val": {
       "attributes": [],
       "definition": "pub open spec fn spec_is_canonical_nat_val(bytes: Seq<u8>) -> bool { bytes.len() > 0 && (forall|i: int| 0 <= i < bytes.len() ==> (0x30u8 <= #[trigger] bytes[i] && bytes[i] <= 0x39u8)) && !(bytes.len() > 1 && bytes[0] == 0x30u8) }",
@@ -17011,6 +17159,12 @@
       "attributes": [],
       "definition": "pub open spec fn spec_is_valid_export_str_segment(bytes: Seq<u8>) -> bool { bytes.len() > 0 && (forall|i: int| 0 <= i < bytes.len() ==> { let b = #[trigger] bytes[i]; b >= 0x20u8 && b != 0x7fu8 && b != 0x2eu8 }) && !spec_is_hash_digits_collision(bytes) }",
       "sha256": "b01bf78ecc4f5a9cdf6b8c8f0b319617fa0d64d37b25f9ba58b73e624abbe58e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
+    },
+    "lib::tcb_parsers::export_dag_parse_core::spec_level_params_unique": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_level_params_unique(lps: Seq<u32>) -> bool { forall|a: int, b: int| 0 <= a < b && b < lps.len() ==> lps[a] != lps[b] }",
+      "sha256": "3d556d35599b381d690ecd4979b4c49c33c68f15c8db009c6ba5c82f8be2a7ad",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/export_dag_parse_core.rs"
     },
     "lib::tcb_parsers::export_dag_parse_core::spec_valid_export_id_order": {
