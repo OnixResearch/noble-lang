@@ -101,11 +101,11 @@ const COMPOSED_APPROVAL_BLAKE3: &str =
     "6a36014a76e731c328929cf02eecca562e2d2d06c05bff2f787404acb79009f7";
 const COMPOSED_ROOT_VADDR_STR: &str = "0x00201000";
 const COMPOSED_ROOT_FILE_OFFSET: usize = 8192;
-const COMPOSED_ROOT_PROVEN_BODY_UNION: u64 = 13857;
-const COMPOSED_ROOT_PADDING_BYTES: u64 = 34;
+const COMPOSED_ROOT_PROVEN_BODY_UNION: u64 = 14218;
+const COMPOSED_ROOT_PADDING_BYTES: u64 = 25;
 const COMPOSED_ROOT_LEN: u64 = COMPOSED_ROOT_PROVEN_BODY_UNION + COMPOSED_ROOT_PADDING_BYTES;
 const COMPOSED_ROOT_ARTIFACT_BLAKE3: &str =
-    "9b009dccdce94dd159413b9f3f9ee94bf67ae81e750ae7cc2349de9e38c887dd";
+    "32f846674d7f7cf69585648007dcac0704216280068030b1e709b6e7c8350a7e";
 const COMPOSED_THEOREM: &str = "NobleComposedNvmeAuthE2E.composed_nvme_auth_e2e_closed_certified";
 
 const NVME_SYMBOL: &str = "os_nvme_queue_exec";
@@ -1520,7 +1520,7 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         8192,
     )?;
     assert_eq_u64("1G.total_exec_rx_bytes", composed_static.get("total_exec_rx_bytes").and_then(Value::as_u64), 20480)?;
-    assert_eq_u64("1G.unverified_rx_bytes", composed_static.get("unverified_rx_bytes").and_then(Value::as_u64), 6623)?;
+    assert_eq_u64("1G.unverified_rx_bytes", composed_static.get("unverified_rx_bytes").and_then(Value::as_u64), 6262)?;
     let composed_entry_res = run_cmd(
         root,
         ctx.noble_pcc_bin,
@@ -1625,7 +1625,7 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     step3_b_intervals[0] = R5_COMPOSED_BOOT_LAYOUT.exec_intervals[0];
     step3_b_intervals[1] = ExecInterval {
         start_vaddr: 0x0020_1000,
-        end_vaddr: 0x0020_1000 + 14312,
+        end_vaddr: 0x0020_1000 + 14664,
     };
     let step3_b_layout = StaticPvhBootLayout {
         entry_vaddr: R5_COMPOSED_BOOT_LAYOUT.entry_vaddr,
@@ -1638,7 +1638,7 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "r5-hw-authorized-nvme-submit",
         &step3_b_bytes,
         &step3_b_layout,
-        14278,
+        14639,
         8192,
     )?;
     if step3_static_a["image_blake3"] == step3_static_b["image_blake3"] {
@@ -2181,7 +2181,7 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
             "unverified_rx_bytes": composed_static["unverified_rx_bytes"],
             "max_unverified_rx_bytes": composed_static["max_unverified_rx_bytes"],
             "predecessor_unverified_rx_bytes": 58007,
-            "delta_vs_predecessor": -51384,
+            "delta_vs_predecessor": -51745,
             "tamper_neg_control": "E_LOADER_RANGE_BLAKE3_MISMATCH",
             "live_replay": Value::Null,
         },
@@ -2197,7 +2197,7 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
             },
             "candidate_b_blind_ai": {
                 "image_blake3": step3_static_b["image_blake3"],
-                "root_len": 14312,
+                "root_len": 14664,
                 "unverified_rx_bytes": step3_static_b["unverified_rx_bytes"],
             },
         },

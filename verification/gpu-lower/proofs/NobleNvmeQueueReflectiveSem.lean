@@ -6117,7 +6117,7 @@ theorem candNvmeStack_lt_2_20 {candNvmeProg : StoreWorldProg} {candNvmeStack : N
   omega
 
 /-- Construct the concrete `StoreWorldCallee` for ANY candidate NVMe queue program & machine code
-at fixed Child-3 link offset `10368`, using REAL `execSWLinkedCalleeInclusiveFn` and
+at fixed Child-3 link offset `10720`, using REAL `execSWLinkedCalleeInclusiveFn` and
 `peakStackSWLinkedCalleeInclusiveFn` (ZERO mock executor!). -/
 noncomputable def mkCandNvmeSWCallee
     (candNvmeHash : String)
@@ -6128,7 +6128,7 @@ noncomputable def mkCandNvmeSWCallee
     (h_safe : checkStoreWorldSafeWithCallees candNvmeProg [] childPre_3 [] = true)
     (h_stack_lt : swStaticStackBound candNvmeProg (([] : List LinkedCallee).map LinkedCallee.toLinkEntry) < 2 ^ 20) :
     StoreWorldCallee :=
-  store_world_to_callee_contract candNvmeHash 4 10368 candNvmeProg []
+  store_world_to_callee_contract candNvmeHash 4 10720 candNvmeProg []
     candNvmeBytesChunks candNvmeBytesChunks childPre_3 []
     h_arity h_val h_safe (SWPreMapSound.nil [])
     (fun _ h => by cases h) (fun _ h => by cases h) child3_nonvac h_stack_lt
@@ -6172,9 +6172,9 @@ def mkParamMetaCallee (targetOff stackBytes : Nat) (fnHash : String)
 def mkParametricMetaCallees (candNvmeHash : String) (candNvmeStack : Nat)
     (candNvmeBytesChunks : List (List UInt8)) : List RALinkedCallee :=
   [ mkParamMetaCallee 2976  136           hashBootInit childBytesChunks_0,
-    mkParamMetaCallee 3552  632           hashCapArena childBytesChunks_1,
-    mkParamMetaCallee 6288  952           hashGpuAuth  childBytesChunks_2,
-    mkParamMetaCallee 10368 candNvmeStack candNvmeHash candNvmeBytesChunks ]
+    mkParamMetaCallee 3552  728           hashCapArena childBytesChunks_1,
+    mkParamMetaCallee 6640  952           hashGpuAuth  childBytesChunks_2,
+    mkParamMetaCallee 10720 candNvmeStack candNvmeHash candNvmeBytesChunks ]
 
 private theorem candNvmeCallee_satisfies_interface
     (candNvmeHash : String)
@@ -6233,7 +6233,7 @@ private theorem p_realBootInit_stack_eq : realBootInitCallee.contract.calleeStac
     store_world_to_callee_contract, storeWorldToCalleeContract, List.map_nil]
   exact child0_stack_eq
 
-private theorem p_realCapArena_stack_eq : realCapArenaCallee.contract.calleeStackBytes = 632 := by
+private theorem p_realCapArena_stack_eq : realCapArenaCallee.contract.calleeStackBytes = 728 := by
   simp only [realCapArenaCallee, realCapArenaSWCallee, RALinkedCallee.ofLinkedCallee,
     store_world_to_callee_contract, storeWorldToCalleeContract, List.map_nil]
   exact child1_stack_eq
@@ -7155,7 +7155,7 @@ private theorem checkImageEndP_sound (cur : List UInt8) (rest : List (List UInt8
   simp [hfl]
 
 /-- Executable shipping-image layout checker for ANY candidate NVMe queue child placed at fixed
-offset `10368` (`≤ 4096 B`), verifying all `0xCC` inter-child pads and exact placements of
+offset `10720` (`≤ 4096 B`), verifying all `0xCC` inter-child pads and exact placements of
 children `0..2` + `candNvmeBytesChunks` with zero trailing bytes! -/
 def checkParametricShippingLayout
     (candCallerLen : Nat)
@@ -7177,7 +7177,7 @@ def checkParametricShippingLayout
             match matchExactChunksP childBytesChunks_1 c3 r3 with
             | none => false
             | some (c4, r4) =>
-              match matchCCBytesP 9 c4 r4 with
+              match matchCCBytesP 0 c4 r4 with
               | none => false
               | some (c5, r5) =>
                 match matchExactChunksP childBytesChunks_2 c5 r5 with
@@ -7195,7 +7195,7 @@ theorem checkParametricShippingLayout_candA :
 
 private theorem p_child0_bytes_len : childBytesChunks_0.flatten.length = 569 := by
   rw [← chunksByteLen_eq_flatten_length]; rfl
-private theorem p_child1_bytes_len : childBytesChunks_1.flatten.length = 2727 := by
+private theorem p_child1_bytes_len : childBytesChunks_1.flatten.length = 3088 := by
   rw [← chunksByteLen_eq_flatten_length]; rfl
 private theorem p_child2_bytes_len : childBytesChunks_2.flatten.length = 4072 := by
   rw [← chunksByteLen_eq_flatten_length]; rfl
@@ -7216,15 +7216,15 @@ private theorem checkParametricShippingLayout_sound
     let linkedBytes := candLinkedImageChunks.flatten
     let candNvmeBytes := candNvmeBytesChunks.flatten
     candNvmeBytes.length ≤ 4096 ∧
-    linkedBytes.length = 10368 + candNvmeBytes.length ∧
+    linkedBytes.length = 10720 + candNvmeBytes.length ∧
     hasBytesAt linkedBytes candCallerLen (List.replicate (2976 - candCallerLen) (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten ∧
     hasBytesAt linkedBytes 3545 (List.replicate 7 (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten ∧
-    hasBytesAt linkedBytes 6279 (List.replicate 9 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten ∧
-    hasBytesAt linkedBytes 10360 (List.replicate 8 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 10368 candNvmeBytes := by
+    hasBytesAt linkedBytes 6640 (List.replicate 0 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten ∧
+    hasBytesAt linkedBytes 10712 (List.replicate 8 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 10720 candNvmeBytes := by
   unfold checkParametricShippingLayout at h
   by_cases hbounds : (candCallerLen ≤ 2976 && chunksByteLen candNvmeBytesChunks ≤ 4096) = true
   · simp only [hbounds, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
@@ -7256,7 +7256,7 @@ private theorem checkParametricShippingLayout_sound
             | some p4 =>
               rcases p4 with ⟨c4, r4⟩
               rw [h4] at h; dsimp only at h
-              cases h5 : matchCCBytesP 9 c4 r4 with
+              cases h5 : matchCCBytesP 0 c4 r4 with
               | none => rw [h5] at h; cases h
               | some p5 =>
                 rcases p5 with ⟨c5, r5⟩
@@ -7281,7 +7281,7 @@ private theorem checkParametricShippingLayout_sound
                       have he2 := matchExactChunksP_sound childBytesChunks_0 c1 r1 c2 r2 h2
                       have he3 := matchCCBytesP_sound 7 c2 r2 c3 r3 h3
                       have he4 := matchExactChunksP_sound childBytesChunks_1 c3 r3 c4 r4 h4
-                      have he5 := matchCCBytesP_sound 9 c4 r4 c5 r5 h5
+                      have he5 := matchCCBytesP_sound 0 c4 r4 c5 r5 h5
                       have he6 := matchExactChunksP_sound childBytesChunks_2 c5 r5 c6 r6 h6
                       have he7 := matchCCBytesP_sound 8 c6 r6 c7 r7 h7
                       have he8 := matchExactChunksP_sound candNvmeBytesChunks c7 r7 c8 r8 h8
@@ -7290,14 +7290,14 @@ private theorem checkParametricShippingLayout_sound
                       let b0 := childBytesChunks_0.flatten
                       let pad1 := List.replicate 7 (0xcc : UInt8)
                       let b1 := childBytesChunks_1.flatten
-                      let pad2 := List.replicate 9 (0xcc : UInt8)
+                      let pad2 := List.replicate 0 (0xcc : UInt8)
                       let b2 := childBytesChunks_2.flatten
                       let pad3 := List.replicate 8 (0xcc : UInt8)
                       let b3 := candNvmeBytesChunks.flatten
                       have hfull : candLinkedImageChunks.flatten =
                           sk ++ (pad0 ++ (b0 ++ (pad1 ++ (b1 ++ (pad2 ++ (b2 ++ (pad3 ++ (b3 ++ [])))))))) := by
                         rw [he0, he1, he2, he3, he4, he5, he6, he7, he8, he9]
-                      have hlen : candLinkedImageChunks.flatten.length = 10368 + b3.length := by
+                      have hlen : candLinkedImageChunks.flatten.length = 10720 + b3.length := by
                         rw [hfull]
                         simp only [List.length_append, List.length_replicate, List.length_nil,
                           hskLen, p_child0_bytes_len, p_child1_bytes_len, p_child2_bytes_len,
@@ -9446,7 +9446,7 @@ ZERO per-candidate Lean proofs and ZERO untrusted producer tactics!
 
 Flat, deterministic right-nested `And` conclusion for crisp Wave 2 `ExportDag` AST binding,
 covering EVERY in-scope dossier row:
-1. Shipping linked image layout (`≤ 4096 B` Child 3 at `10368`, exact `0xCC` padding, exact children `0..2`)
+1. Shipping linked image layout (`≤ 4096 B` Child 3 at `10720`, exact `0xCC` padding, exact children `0..2`)
    and dynamic static peak stack `candRootStack ≤ 1536`,
 2. Universal authorization (`EventTraceAuthorized`, `SinkPrecededByMatchingCheck`) over ALL logged AND
    unlogged executions (halted AND partial prefixes, unconditional — zero `h_phase` needed!),
@@ -9510,17 +9510,17 @@ theorem composed_nvme_auth_e2e_parametric_certified
     let checkOk       := ((evalStoreWorldProg childProg_1 [] (init.rdi + 0#64) init.rsi 2#64 0#64 mPre).1 == 0#64)
     let policy        := nvmeAuthPolicy init.rdi capGen reqR checkOk
     let s0            := mkInitialRAState init stackLimit stackMem0
-    -- (1) Shipping linked image layout, Child-3 placement at 10368 (≤ 4096 B), and dynamic static stack bound
+    -- (1) Shipping linked image layout, Child-3 placement at 10720 (≤ 4096 B), and dynamic static stack bound
     candNvmeBytes.length ≤ 4096 ∧
-    linkedBytes.length = 10368 + candNvmeBytes.length ∧
+    linkedBytes.length = 10720 + candNvmeBytes.length ∧
     hasBytesAt linkedBytes candCallerLen (List.replicate (2976 - candCallerLen) (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten ∧
     hasBytesAt linkedBytes 3545 (List.replicate 7 (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten ∧
-    hasBytesAt linkedBytes 6279 (List.replicate 9 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten ∧
-    hasBytesAt linkedBytes 10360 (List.replicate 8 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 10368 candNvmeBytes ∧
+    hasBytesAt linkedBytes 6640 (List.replicate 0 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten ∧
+    hasBytesAt linkedBytes 10712 (List.replicate 8 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 10720 candNvmeBytes ∧
     raStaticStackBound candRootPlan candRootProg (callees.map RALinkedCallee.toLinkEntry) = candRootStack ∧
     candRootStack ≤ 1536 ∧
     -- (2a) ALL logged executions (halted AND partial) authorized (UNCONDITIONAL)
@@ -9743,15 +9743,15 @@ theorem composed_nvme_auth_e2e_parametric_certified_budget1536
     let policy        := nvmeAuthPolicy init.rdi capGen reqR checkOk
     let s0            := mkInitialRAState init stackLimit stackMem0
     candNvmeBytes.length ≤ 4096 ∧
-    linkedBytes.length = 10368 + candNvmeBytes.length ∧
+    linkedBytes.length = 10720 + candNvmeBytes.length ∧
     hasBytesAt linkedBytes candCallerLen (List.replicate (2976 - candCallerLen) (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten ∧
     hasBytesAt linkedBytes 3545 (List.replicate 7 (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten ∧
-    hasBytesAt linkedBytes 6279 (List.replicate 9 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten ∧
-    hasBytesAt linkedBytes 10360 (List.replicate 8 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 10368 candNvmeBytes ∧
+    hasBytesAt linkedBytes 6640 (List.replicate 0 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten ∧
+    hasBytesAt linkedBytes 10712 (List.replicate 8 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 10720 candNvmeBytes ∧
     raStaticStackBound candRootPlan candRootProg (callees.map RALinkedCallee.toLinkEntry) = candRootStack ∧
     candRootStack ≤ 1536 ∧
     (∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),
@@ -9924,15 +9924,15 @@ theorem candidateA_parametric_e2e_certified
     let policy        := nvmeAuthPolicy init.rdi capGen reqR checkOk
     let s0            := mkInitialRAState init stackLimit stackMem0
     candNvmeBytes.length ≤ 4096 ∧
-    linkedBytes.length = 10368 + candNvmeBytes.length ∧
+    linkedBytes.length = 10720 + candNvmeBytes.length ∧
     hasBytesAt linkedBytes 2966 (List.replicate (2976 - 2966) (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 2976 childBytesChunks_0.flatten ∧
     hasBytesAt linkedBytes 3545 (List.replicate 7 (0xcc : UInt8)) ∧
     hasBytesAt linkedBytes 3552 childBytesChunks_1.flatten ∧
-    hasBytesAt linkedBytes 6279 (List.replicate 9 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 6288 childBytesChunks_2.flatten ∧
-    hasBytesAt linkedBytes 10360 (List.replicate 8 (0xcc : UInt8)) ∧
-    hasBytesAt linkedBytes 10368 candNvmeBytes ∧
+    hasBytesAt linkedBytes 6640 (List.replicate 0 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten ∧
+    hasBytesAt linkedBytes 10712 (List.replicate 8 (0xcc : UInt8)) ∧
+    hasBytesAt linkedBytes 10720 candNvmeBytes ∧
     raStaticStackBound osStepRootNvmeAuthPlan osStepRootNvmeAuthProg (callees.map RALinkedCallee.toLinkEntry) = 1112 ∧
     1112 ≤ 1536 ∧
     (∀ (steps : Nat) (machEvs : List ProtectedEvent) (st : RALinkedState),

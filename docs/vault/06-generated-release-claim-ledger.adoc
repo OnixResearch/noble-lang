@@ -34,8 +34,8 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 
 |===
 | Entry Symbol | Virtual Address | Length (B) | File Offset | Range BLAKE3 | Loader Image BLAKE3 | W^X & File-Backed
-| `os_nvme_queue_exec` | `0x20d000` | 3433 | 57344 | `b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c` | `a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243` | `wx_enforced=true, file_backed=true`
-| `os_gpu_compositor_exec` | `0x20e000` | 4070 | 61440 | `f538faa64e03f46d82b658e5f4bc0c7a42e6fa91a14c5e92b32cc0f251ff4010` | `a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243` | `wx_enforced=true, file_backed=true`
+| `os_nvme_queue_exec` | `0x20d000` | 3433 | 57344 | `b9d99c816340bf449765849a1f5cbdc52d58bc3d18d6dd8b896f65e09cb61c2c` | `6dcded02f24aa083a1ee3c59bc98e6da4789bcc9a8536dcd988ea4d85af20478` | `wx_enforced=true, file_backed=true`
+| `os_gpu_compositor_exec` | `0x20e000` | 4070 | 61440 | `f538faa64e03f46d82b658e5f4bc0c7a42e6fa91a14c5e92b32cc0f251ff4010` | `6dcded02f24aa083a1ee3c59bc98e6da4789bcc9a8536dcd988ea4d85af20478` | `wx_enforced=true, file_backed=true`
 |===
 
 == Stage 2: Closed ClaimRegistry Summary (`noble-pcc check-claim-registry`)
@@ -83,7 +83,7 @@ mint `ReplayedKernelClaim` or `AdmittedOsImage`. Do not edit by hand; regenerate
 
 |===
 | Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions
-| `1f9b96910ee1a2c5` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
+| `69756a2bf71044c9` | `r5_hw_pure_noble_os_pvh_elf` | `elf64-loader-view-static-pvh` | `noble_pcc_core::pvh_pt_audit::audit_r5_boot_image` | `declarative-display-only` | R5-HW Pure-Noble PVH ELF (90112 B, 0 C lines, Verus audit_r5_boot_image PASS, uncovered RX 58007 B <= 58007 B) | `noble-pcc:verify-release-profile+Verus-audit_r5_boot_image+LoaderImage<StaticPvh>` | pvh-loader-honors-pt-load; wx-4kib-pvh-loader; initial-embedded-mappings-only
 |===
 
 === ObservedRun
