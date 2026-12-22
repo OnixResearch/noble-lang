@@ -1208,4 +1208,16 @@ theorem compiler_mixed_q4_q2_moe_storage_saving (groups : Nat) :
     (groups * 20) * 9 = (groups * 36) * 5 ∧ groups * 20 ≤ groups * 36 := by
   omega
 
+/-- True 16-token batched Q4 GEMM (`arch_id = 48`) conflict-free threadgroup accumulator layout:
+    `shared_acc[t * 64 + tid]` for `t < 16`, `tid < 64` stays strictly within `1024` floats (4 KB),
+    is injective across `(t, tid)` (zero inter-thread aliasing, zero barriers required), and
+    covers every token `tok < B` via `wg_z = tok / 16 < (B + 15) / 16`. -/
+theorem compiler_batched16_shared_acc_bijection (t1 t2 tid1 tid2 tok B : Nat)
+    (ht1 : t1 < 16) (ht2 : t2 < 16) (hd1 : tid1 < 64) (hd2 : tid2 < 64) (htok : tok < B) :
+    t1 * 64 + tid1 < 1024 ∧
+    t2 * 64 + tid2 < 1024 ∧
+    (t1 * 64 + tid1 = t2 * 64 + tid2 → t1 = t2 ∧ tid1 = tid2) ∧
+    (tok / 16) < (B + 15) / 16 ∧ (tok / 16) * 16 + (tok % 16) = tok := by
+  omega
+
 end NobleTensorErrorBounds
