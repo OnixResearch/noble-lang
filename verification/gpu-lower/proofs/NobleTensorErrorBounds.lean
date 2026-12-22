@@ -1004,4 +1004,30 @@ theorem q4_uvec4_512_exact_div :
     1024 % 16 = 0 ∧ 2560 % 16 = 0 ∧ 4096 % 16 = 0 ∧ 9728 % 16 = 0 ∧ 151936 % 16 = 0 := by
   decide
 
+/-!
+## Section 11: Wave 2 Profile-Guided FlashDecoding, `vec4` Argmax & Single-Pass RMSNorm (`arch_id = 22..=26`)
+-/
+
+/-- Complete partition & disjointness of 8-SIMDgroup strided FlashDecoding (`t = sg + 8 * iter`):
+    every KV token position `t` belongs to a unique subgroup `t % 8 < 8` and local step `t / 8`. -/
+theorem flash8_kv_stride_partition_exact (t : Nat) :
+    (t % 8) < 8 ∧ (t / 8) * 8 + (t % 8) = t := by
+  omega
+
+/-- Exact `vec4` 128-bit coverage of Qwen3 `head_dim = 128` across 32 lanes (`32 * 4 = 128`),
+    `vocab_size = 151936` (`37984 * 4`), and single-pass `LocalSize = 128` RMSNorm (`128 * 5 * 4 = 2560`). -/
+theorem wave2_vec4_exact_geometry :
+    32 * 4 = 128 ∧ 151936 % 4 = 0 ∧ 128 * 5 * 4 = 2560 ∧ 4096 % 1024 = 0 ∧
+    2560 % 256 = 0 ∧ 4096 % 256 = 0 ∧ 9728 % 256 = 0 := by
+  decide
+
+/-- Quarter-warp closure of 8-lane `OpGroupNonUniformShuffleXor` (`masks 4, 2, 1`): for every
+    lane `l < 32` and every mask `m < 8`, `l ^^^ m` stays strictly inside the same 8-lane
+    quarter-warp (`(l ^^^ m) / 8 = l / 8`), matching Apple M2 Ultra's exact 128-byte cache line
+    (`8 lanes × 16 B uvec4 = 128 B`) with 4 independent rows reduced per 32-lane SIMDgroup. -/
+theorem quarterwarp_shuffle_xor_closed (l m : Nat) (hl : l < 32) (hm : m < 8) :
+    (l ^^^ m) / 8 = l / 8 := by
+  have : ∀ a < 32, ∀ b < 8, (a ^^^ b) / 8 = a / 8 := by decide
+  exact this l hl m hm
+
 end NobleTensorErrorBounds

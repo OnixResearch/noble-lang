@@ -45,39 +45,39 @@ pub const BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID: u32 = 20;
 pub const BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID: u32 = 21;
 
 #[derive(Clone, Copy)]
-struct Uvec4DotCtx {
-    id_u32: u32,
-    id_f32: u32,
-    id_uvec4: u32,
-    id_ptr_sb_uvec4: u32,
-    id_glsl: u32,
-    bf16: Bf16LoadCtx,
-    c0: u32,
-    c15: u32,
-    cf0: u32,
-    shifts: [u32; 7], // 4, 8, 12, 16, 20, 24, 28
+pub(crate) struct Uvec4DotCtx {
+    pub(crate) id_u32: u32,
+    pub(crate) id_f32: u32,
+    pub(crate) id_uvec4: u32,
+    pub(crate) id_ptr_sb_uvec4: u32,
+    pub(crate) id_glsl: u32,
+    pub(crate) bf16: Bf16LoadCtx,
+    pub(crate) c0: u32,
+    pub(crate) c15: u32,
+    pub(crate) cf0: u32,
+    pub(crate) shifts: [u32; 7], // 4, 8, 12, 16, 20, 24, 28
 }
 
 #[derive(Clone, Copy)]
-struct WeightBufs {
-    var_w: u32,
-    var_s: u32,
-    var_b: u32,
+pub(crate) struct WeightBufs {
+    pub(crate) var_w: u32,
+    pub(crate) var_s: u32,
+    pub(crate) var_b: u32,
 }
 
 #[derive(Clone, Copy)]
-struct ShuffleCtx {
-    id_f32: u32,
-    c_scope_sg: u32,
-    c8: u32,
-    c4: u32,
-    c2: u32,
-    c1: u32,
+pub(crate) struct ShuffleCtx {
+    pub(crate) id_f32: u32,
+    pub(crate) c_scope_sg: u32,
+    pub(crate) c8: u32,
+    pub(crate) c4: u32,
+    pub(crate) c2: u32,
+    pub(crate) c1: u32,
 }
 
 /// Emit 4-cycle 16-lane half-warp sum reduction using `OpGroupNonUniformShuffleXor(8, 4, 2, 1)`.
 /// Never crosses bit 4, so lanes `[0..15]` and `[16..31]` reduce independently in parallel.
-fn emit_halfwarp_shuffle_xor_reduce(
+pub(crate) fn emit_halfwarp_shuffle_xor_reduce(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     sc: ShuffleCtx,
@@ -107,19 +107,19 @@ fn emit_halfwarp_shuffle_xor_reduce(
 }
 
 #[derive(Clone, Copy)]
-struct XLoadCtx {
-    id_u32: u32,
-    id_f32: u32,
-    id_vec4: u32,
-    id_ptr_sb_vec4: u32,
-    var_x: u32,
-    c0: u32,
-    offs_1_to_7: [u32; 7],
+pub(crate) struct XLoadCtx {
+    pub(crate) id_u32: u32,
+    pub(crate) id_f32: u32,
+    pub(crate) id_vec4: u32,
+    pub(crate) id_ptr_sb_vec4: u32,
+    pub(crate) var_x: u32,
+    pub(crate) c0: u32,
+    pub(crate) offs_1_to_7: [u32; 7],
 }
 
 /// Load 8 `vec4` activations (`32` FP32 elements) starting at `x_v4_base` and return both the
 /// 32 scalar SSA IDs and their exact vector-reduced sum `xsum = sum(x[0..31])`.
-fn emit_load_8x_vec4_x_and_sum(
+pub(crate) fn emit_load_8x_vec4_x_and_sum(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     ctx: XLoadCtx,
@@ -208,17 +208,17 @@ fn emit_load_8x_vec4_x_and_sum(
 }
 
 #[derive(Clone, Copy)]
-struct DotRowStep {
-    bufs: WeightBufs,
-    w_idx: u32,
-    g_idx: u32,
-    xsum: u32,
-    acc: u32,
+pub(crate) struct DotRowStep {
+    pub(crate) bufs: WeightBufs,
+    pub(crate) w_idx: u32,
+    pub(crate) g_idx: u32,
+    pub(crate) xsum: u32,
+    pub(crate) acc: u32,
 }
 
 /// Emit one 128-bit `uvec4` (`32` Q4 nibbles) load + 1 BF16 scale + 1 BF16 bias + 32 FMAs
 /// against preloaded `x_floats[0..32]` and shared `xsum`, returning updated `acc`.
-fn emit_uvec4_q4_dot_with_x(
+pub(crate) fn emit_uvec4_q4_dot_with_x(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     ctx: Uvec4DotCtx,

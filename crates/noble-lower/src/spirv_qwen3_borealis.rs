@@ -44,6 +44,24 @@ use crate::spirv_qwen3_superopt::{
     BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID,
     BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID,
 };
+use crate::spirv_qwen3_superopt_v2::{
+    emit_spirv15_borealis_argmax_vec4_f32,
+    emit_spirv15_borealis_gqa_attn_flash8_vec4,
+    emit_spirv15_borealis_q4_fused_gate_up_swiglu_1row_uvec4_bf16,
+    emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_32lane_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16,
+    emit_spirv15_borealis_rmsnorm_reg_vec4_bf16,
+    BOREALIS_ARGMAX_VEC4_F32_ARCH_ID,
+    BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID,
+    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4_ARCH_ID,
+    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID,
+    BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID,
+};
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
@@ -2655,6 +2673,14 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_vec4_bf16()?),
         (BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16()?),
         (BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16()?),
+        (BOREALIS_GQA_ATTN_FLASH8_VEC4_ARCH_ID, emit_spirv15_borealis_gqa_attn_flash8_vec4()?),
+        (BOREALIS_ARGMAX_VEC4_F32_ARCH_ID, emit_spirv15_borealis_argmax_vec4_f32()?),
+        (BOREALIS_Q4_GEMV_UVEC4_32LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_32lane_bf16()?),
+        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_1ROW_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_1row_uvec4_bf16()?),
+        (BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_reg_vec4_bf16()?),
+        (BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16()?),
+        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16()?),
+        (BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16()?),
     ];
 
     let count = items.len();
