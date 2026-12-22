@@ -5496,11 +5496,12 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             if sdecl.level_params != decl.level_params
                 || s_np != num_params
                 || s_all != all
+                || s_is_rec != is_rec
                 || s_nested != num_nested
                 || !sib_nested_ok
             {
                 return Err(inv(format!(
-                    "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all",
+                    "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all/isRec",
                     self.dag.names().display(decl.name),
                     self.dag.names().display(sib)
                 )));
@@ -5619,42 +5620,42 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let mut seen_ctors: BTreeSet<u32> = BTreeSet::new();
         for (expected_cidx, &ctor_nm) in ctors.iter().enumerate() {
             if !seen_ctors.insert(ctor_nm) {
-                return Err(inv(format!(
-                    "inductive `{}` lists duplicate constructor `{}`",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(ctor_nm)
-                )));
+                return Err(inv(format!("inductive `{}` lists duplicate constructor `{}`", self.dag.names().display(decl.name), self.dag.names().display(ctor_nm))));
             }
-            let cdecl = self.dag.get_decl(ctor_nm).ok_or_else(|| {
-                inv(format!(
-                    "inductive `{}` references missing constructor `{}`",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(ctor_nm)
-                ))
-            })?;
-            let ExportDeclDetail::Ctor {
-                induct,
-                cidx,
-                num_params: c_np,
-                num_fields: _,
-            } = cdecl.detail
-            else {
-                return Err(inv(format!(
-                    "inductive `{}` constructor `{}` is not a Ctor declaration",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(ctor_nm)
-                )));
+            let cdecl = self.dag.get_decl(ctor_nm).ok_or_else(|| inv(format!("inductive `{}` references missing constructor `{}`", self.dag.names().display(decl.name), self.dag.names().display(ctor_nm))))?;
+            let ExportDeclDetail::Ctor { induct, cidx, num_params: c_np, num_fields: _ } = cdecl.detail else {
+                return Err(inv(format!("inductive `{}` constructor `{}` is not a Ctor declaration", self.dag.names().display(decl.name), self.dag.names().display(ctor_nm))));
             };
-            if induct != decl.name
-                || cidx != expected_cidx as u64
-                || c_np != num_params
-                || cdecl.level_params != decl.level_params
-            {
-                return Err(inv(format!(
-                    "inductive `{}` constructor `{}` metadata disagrees (induct/cidx/numParams/levelParams)",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(ctor_nm)
-                )));
+            if induct != decl.name || cidx != expected_cidx as u64 || c_np != num_params || cdecl.level_params != decl.level_params {
+                return Err(inv(format!("inductive `{}` constructor `{}` metadata disagrees (induct/cidx/numParams/levelParams)", self.dag.names().display(decl.name), self.dag.names().display(ctor_nm))));
+            }
+        }
+        // Exact Lean 4 `isRec` invariant: non-nested `isRec=true` requires >=1 recursive ctor field in `all`.
+        if is_rec && num_nested == 0 {
+            let ind_all_set: BTreeSet<u32> = all.iter().copied().collect();
+            let mut has_rec_field = false;
+            'scan_rec: for &sib in all {
+                let Some(ExportDecl { detail: ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors: ref s_ctors, is_rec: _, is_reflexive: _, num_nested: _ }, name: _, kind: _, level_params: _, type_expr: _, value_expr: _ }) = self.dag.get_decl(sib) else { continue };
+                for &ctor_nm in s_ctors {
+                    let Some(cdecl) = self.dag.get_decl(ctor_nm) else { continue };
+                    let ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: c_np, num_fields: c_nf } = cdecl.detail else { continue };
+                    let found = self.with_saved_lctx(|checker| {
+                        let np_u = usize::try_from(c_np).unwrap_or(0).min(checker.limits.max_depth);
+                        let nf_u = usize::try_from(c_nf).unwrap_or(0).min(checker.limits.max_depth);
+                        let cur = checker.import_expr(cdecl.type_expr, 0)?;
+                        let (_, _, cur) = match checker.open_n_forall_binders(cur, np_u, "ctor params") { Ok(v) => v, Err(_) => return Ok(false) };
+                        let (fields, _, _) = match checker.open_n_forall_binders(cur, nf_u, "ctor fields") { Ok(v) => v, Err(_) => return Ok(false) };
+                        for &(_, _, fty) in &fields {
+                            let w_fty = checker.whnf(fty, 0)?;
+                            if checker.expr_mentions_any(w_fty, &ind_all_set, 0)? { return Ok(true); }
+                        }
+                        Ok(false)
+                    })?;
+                    if found { has_rec_field = true; break 'scan_rec; }
+                }
+            }
+            if !has_rec_field {
+                return Err(inv(format!("non-recursive inductive `{}` falsely declares isRec=true", self.dag.names().display(decl.name))));
             }
         }
         let (next_budget, summary) = check_decl_driver(
@@ -6451,50 +6452,22 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let can_large_elim =
             ind_def_nonzero || self.ind_supports_subsingleton_elim(target_ind_decl)?;
         let k_single_ctor_zero_fields = target_ctors.len() == 1
-            && self.dag.get_decl(target_ctors[0]).is_some_and(|cd| {
-                matches!(
-                    cd.detail,
-                    ExportDeclDetail::Ctor {
-                        induct: _,
-                        cidx: _,
-                        num_params: _,
-                        num_fields: 0,
-                    }
-                )
-            });
+            && self.dag.get_decl(target_ctors[0]).is_some_and(|cd| matches!(cd.detail, ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: 0 }));
         let rec_telescope_inp = RecTelescopeInput {
-            has_value_expr: decl.value_expr.is_some(),
-            all_len: all.len(),
-            num_params,
-            ind_num_params: ind_np,
-            num_indices,
-            ind_num_indices: ind_ni,
-            num_motives,
-            num_minors,
-            total_minors,
-            rules_len: rules.len(),
-            target_ctors_len: target_ctors.len(),
-            ind_is_prop,
-            can_large_elim,
-            k_flag: k,
-            k_single_ctor_zero_fields,
+            has_value_expr: decl.value_expr.is_some(), all_len: all.len(), num_params, ind_num_params: ind_np,
+            num_indices, ind_num_indices: ind_ni, num_motives, num_minors, total_minors,
+            rules_len: rules.len(), target_ctors_len: target_ctors.len(),
+            ind_is_prop, can_large_elim, k_flag: k, k_single_ctor_zero_fields,
         };
-        let elim_mode = validate_rec_telescope_and_elim(
-            rec_telescope_inp,
-            &decl.level_params,
-            &target_ind_decl.level_params,
-        )
-        .map_err(|err| match err {
-            IndCoreError::IllegalPropElim => NoStdKernelError::new(
-                E_KERNEL_ILLEGAL_PROP_ELIM,
-                format!(
-                    "recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u"
-                ),
-            ),
-            _ => inv(format!(
-                "recursor `{rec_name_str}` failed Verus validate_rec_telescope_and_elim ({err:?})"
-            )),
-        })?;
+        let elim_mode = validate_rec_telescope_and_elim(rec_telescope_inp, &decl.level_params, &target_ind_decl.level_params)
+            .map_err(|err| match err {
+                IndCoreError::IllegalPropElim => NoStdKernelError::new(E_KERNEL_ILLEGAL_PROP_ELIM, format!("recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u")),
+                _ => inv(format!("recursor `{rec_name_str}` failed Verus validate_rec_telescope_and_elim ({err:?})")),
+            })?;
+        let expected_k = ind_is_prop && all.len() == 1 && target_ctors.len() == 1 && k_single_ctor_zero_fields;
+        if k != expected_k {
+            return Err(inv(format!("recursor `{rec_name_str}` k-reduction flag ({k}) disagrees with canonical Lean 4 K-target invariant ({expected_k})")));
+        }
         let elim_level = match elim_mode {
             RecElimMode::LargeElimParam => self.levels.alloc(KLevel::Param(decl.level_params[0]))?,
             RecElimMode::PropOnly => self.levels.zero(),
