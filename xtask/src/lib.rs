@@ -11,6 +11,7 @@ pub mod dev_check;
 pub mod hygiene;
 pub mod mneme_vault;
 pub mod noble_cli;
+pub mod proof_sync;
 pub mod public_release;
 pub mod readme;
 pub mod tools_wiring;

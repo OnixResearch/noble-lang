@@ -502,7 +502,7 @@ Options:
         failures.push(format!("readme --check: {e}"));
     }
 
-    // [4/4] Live self-hosted `.nssa` dogfood & Spec-Breaker anti-Goodharting preflight
+    // [4/5] Live self-hosted `.nssa` dogfood & Spec-Breaker anti-Goodharting preflight
     let t4 = Instant::now();
     let dogfood_res = run_self_dogfood_gate_stage(&root);
     let dogfood_ms = t4.elapsed().as_secs_f64() * 1000.0;
@@ -510,30 +510,38 @@ Options:
         failures.push(format!("self-dogfood-gate: {e}"));
     }
 
+    // [5/5] Gate 20: fast (<50 ms) cross-file cryptographic proof-sync drift gate
+    let t5 = Instant::now();
+    let proof_sync_res = crate::proof_sync::check_proof_sync_gate(&root);
+    let proof_sync_ms = t5.elapsed().as_secs_f64() * 1000.0;
+    if let Err(ref e) = proof_sync_res {
+        failures.push(format!("check-proof-sync: {e}"));
+    }
+
     let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
     println!();
     println!("=== Noble Dev-Check Summary ===");
     println!(
-        "  [{}] 1/4 check-admission-binding (Gate 17)         : {gate17_ms:.0} ms",
+        "  [{}] 1/5 check-admission-binding (Gate 17)         : {gate17_ms:.0} ms",
         if gate17_res.is_ok() { "PASS" } else { "FAIL" }
     );
     match &sweep_res {
         Ok(sweep) => println!(
-            "  [PASS] 2/4 guard-nssa ({}, {}/{} ok, fastvc={}) : {guard_ms:.0} ms",
+            "  [PASS] 2/5 guard-nssa ({}, {}/{} ok, fastvc={}) : {guard_ms:.0} ms",
             sweep.scope, sweep.passed, sweep.total, opts.fastvc
         ),
         Err(_) => println!(
-            "  [FAIL] 2/4 guard-nssa (fastvc={})                : {guard_ms:.0} ms",
+            "  [FAIL] 2/5 guard-nssa (fastvc={})                : {guard_ms:.0} ms",
             opts.fastvc
         ),
     }
     println!(
-        "  [{}] 3/4 readme --check                            : {readme_ms:.0} ms",
+        "  [{}] 3/5 readme --check                            : {readme_ms:.0} ms",
         if readme_res.is_ok() { "PASS" } else { "FAIL" }
     );
     match &dogfood_res {
         Ok(df) => println!(
-            "  [PASS] 4/4 self-dogfood-gate (hygiene={}, alpha={}, deny={}, dossiers={}, selftest={}) : {dogfood_ms:.0} ms",
+            "  [PASS] 4/5 self-dogfood-gate (hygiene={}, alpha={}, deny={}, dossiers={}, selftest={}) : {dogfood_ms:.0} ms",
             df.hygiene_files,
             df.alpha_kernels,
             df.gatekeeper_denials,
@@ -541,7 +549,19 @@ Options:
             df.selftest_cases
         ),
         Err(_) => println!(
-            "  [FAIL] 4/4 self-dogfood-gate                       : {dogfood_ms:.0} ms"
+            "  [FAIL] 4/5 self-dogfood-gate                       : {dogfood_ms:.0} ms"
+        ),
+    }
+    match &proof_sync_res {
+        Ok(ps) => println!(
+            "  [PASS] 5/5 check-proof-sync (Gate 20, {} invariants, http1={} B, dns={} B, r5={} B) : {proof_sync_ms:.0} ms",
+            ps.checked_invariants,
+            ps.http1_len,
+            ps.dns_len,
+            ps.composed_root_len
+        ),
+        Err(_) => println!(
+            "  [FAIL] 5/5 check-proof-sync (Gate 20)              : {proof_sync_ms:.0} ms"
         ),
     }
 

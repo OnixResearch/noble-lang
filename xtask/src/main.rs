@@ -10,7 +10,8 @@ Usage: cargo xtask <command> [args...]
 Pure-Rust automation replacing all repository bash and Python scripts.
 
 Hygiene, TCB & CLI:
-  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding & docs-sync gates (17/17)
+  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding, proof-attachment, sprawl & proof-sync gates (20/20)
+  check-proof-sync             Gate 20 alone: fast (<50 ms) cross-file cryptographic proof-sync drift gate
   check-tools-wiring           Static anti-drift audit of flake.nix HoTT checks, self-RSI DAG, CLIs & optional --build-tools
   check-admission-binding      Gate 17 alone: typed .npkg v3 admission ledger (fast; used by pre-commit)
   dev-check                    Fast (<15s) local gate: Gate 17 + guard-nssa .nssa sweep + readme --check
@@ -57,6 +58,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
     match cmd {
         // Worker 1 (xt-hygiene)
         "check-tcb-hygiene" => xtask::hygiene::run_check_tcb_hygiene(args),
+        "check-proof-sync" => xtask::proof_sync::run(args),
         "check-tools-wiring" => xtask::tools_wiring::run(args),
         "check-admission-binding" => xtask::admission_gate::run(args),
         "dev-check" => xtask::dev_check::run(args),
