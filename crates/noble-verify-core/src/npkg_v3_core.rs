@@ -41,7 +41,8 @@ use noble_pcc_elf_core::nld1_nfat_core::{
 use noble_pcc_elf_core::npkg_header_core::{
     parse_npkg_v3_proof_table_header, validate_npkg_header_geometry,
     validate_npkg_v3_proof_bijection, validate_npkg_v3_proof_table_zero_gaps,
-    validate_npkg_v3_section_layout, NpkgV3CoreError, NpkgV3ProofEntryGeom,
+    validate_npkg_v3_section_layout, verify_npkg_v3_custody_and_binding_counts,
+    CoreNpkgCustodyProfile, NpkgV3CoreError, NpkgV3CustodyBindingError, NpkgV3ProofEntryGeom,
     NPKG_FLAG_HAS_PROOF_TABLE, NPKG_MAGIC_V3, NPKG_MAX_V3_PROOF_ENTRIES, NPKG_PROOF_ALIGN_8,
     NPKG_PROOF_ENTRY_BYTES, NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_PROOF_TABLE_MAGIC,
     NPKG_V3_DEPTH_SPEC_VERIFIED, NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
@@ -208,10 +209,16 @@ pub enum ReleaseAdmissionMode {
     AllowUnreplayedAuthOnly,
 }
 
-/// Checks whether a 56-byte raw SP 800-208 LMS public key matches the forbidden dev/CI test key.
+/// Checks whether a 56-byte raw SP 800-208 LMS public key matches the forbidden dev/CI test key
+/// via the Verus-verified constant-time digest firewall (`pqc_lms_core::is_dev_ci_digest_ct`).
 pub fn is_dev_ci_lms_pubkey_bytes(pubkey_bytes_56: &[u8]) -> bool {
-    let digest = *blake3::hash(pubkey_bytes_56).as_bytes();
-    ct_root_eq(&digest, &DEV_CI_LMS_PUBKEY_BLAKE3)
+    crate::pqc_lms::is_dev_ci_lms_pubkey_bytes(pubkey_bytes_56)
+}
+
+/// Checks whether a 60-byte raw SP 800-208 2-level HSS public key matches the forbidden dev/CI
+/// test key via the Verus-verified HSS header & constant-time digest firewall.
+pub fn is_dev_ci_hss_pubkey_bytes(pubkey_bytes_60: &[u8]) -> bool {
+    crate::pqc_lms::is_dev_ci_hss_pubkey_bytes(pubkey_bytes_60)
 }
 
 /// Checks whether an [`LmsPublicKey`] matches the forbidden dev/CI test key.
@@ -221,10 +228,72 @@ pub fn is_dev_ci_lms_pubkey(pubkey: &LmsPublicKey) -> bool {
 
 /// Checks whether an [`HssPublicKey`] root matches the forbidden dev/CI test key.
 pub fn is_dev_ci_hss_pubkey(pubkey: &HssPublicKey) -> bool {
-    is_dev_ci_lms_pubkey(pubkey.top_pk())
+    is_dev_ci_hss_pubkey_bytes(&pubkey.to_bytes())
 }
 
-/// Enforces the production dev-key firewall (`E_RELEASE_DEV_KEY_FORBIDDEN`).
+fn custody_profile_to_core(profile: ReleaseKeyCustodyProfile) -> CoreNpkgCustodyProfile {
+    match profile {
+        ReleaseKeyCustodyProfile::ProductionRelease => CoreNpkgCustodyProfile::Production,
+        ReleaseKeyCustodyProfile::DevTestOnly => CoreNpkgCustodyProfile::DevTestOnly,
+    }
+}
+
+fn auth_custody_and_dev_key(auth: &NpkgV3Auth<'_>) -> (CoreNpkgCustodyProfile, bool) {
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: _,
+            expected_exec_text_blake3: _,
+            expected_artifact_blake3: _,
+        } => (CoreNpkgCustodyProfile::Production, false),
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        }
+        | NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => (custody_profile_to_core(*custody), is_dev_ci_lms_pubkey(pubkey)),
+        NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => (custody_profile_to_core(*custody), is_dev_ci_hss_pubkey(pubkey)),
+    }
+}
+
+fn map_custody_binding_err(err: NpkgV3CustodyBindingError) -> NpkgV3Error {
+    match err {
+        NpkgV3CustodyBindingError::LegacyContainerRetired => NpkgV3Error::new(
+            NpkgV3ErrorKind::LegacyUnreplayedRetired,
+            "legacy .npkg v1/v2 container is retired in production v3 admission",
+        ),
+        NpkgV3CustodyBindingError::UnsupportedFutureVersion => NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "unsupported .npkg container version (expected v3)",
+        ),
+        NpkgV3CustodyBindingError::DevKeyForbiddenInProduction => NpkgV3Error::new(
+            NpkgV3ErrorKind::DevKeyForbidden,
+            "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in production release profiles; use an air-gapped SP 800-208 H10xH10 root or keyless noble-pinned-spec-manifest/v2 pins",
+        ),
+        NpkgV3CustodyBindingError::EmptyExecSymbols => NpkgV3Error::new(
+            NpkgV3ErrorKind::MissingEmbeddedNld1,
+            ".npkg v3 admission requires at least one exported executable symbol",
+        ),
+        NpkgV3CustodyBindingError::InsufficientStatements => NpkgV3Error::new(
+            NpkgV3ErrorKind::UnboundStatement,
+            ".npkg v3 admission requires consumer expected_statements covering every exported symbol",
+        ),
+        NpkgV3CustodyBindingError::InsufficientCodeBindings => NpkgV3Error::new(
+            NpkgV3ErrorKind::BindingRequired,
+            ".npkg v3 admission requires consumer symbol_bindings covering every exported symbol",
+        ),
+    }
+}
+
+/// Enforces the production dev-key firewall (`E_RELEASE_DEV_KEY_FORBIDDEN`) via the Verus-verified
+/// constant-time digest firewall (`pqc_lms_core::is_dev_ci_digest_ct`).
 pub fn enforce_release_lms_key_custody(
     pubkey: &LmsPublicKey,
     profile: ReleaseKeyCustodyProfile,
@@ -232,9 +301,8 @@ pub fn enforce_release_lms_key_custody(
     match profile {
         ReleaseKeyCustodyProfile::ProductionRelease => {
             if is_dev_ci_lms_pubkey(pubkey) {
-                return Err(NpkgV3Error::new(
-                    NpkgV3ErrorKind::DevKeyForbidden,
-                    "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in production release profiles; use an air-gapped SP 800-208 H10xH10 root or keyless noble-pinned-spec-manifest/v2 pins",
+                return Err(map_custody_binding_err(
+                    NpkgV3CustodyBindingError::DevKeyForbiddenInProduction,
                 ));
             }
             Ok(())
@@ -2787,6 +2855,16 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<NpkgV3CodeBound<'a>, NpkgV3Error> {
     let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, &policy.replay_policy())?;
+    let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
+    verify_npkg_v3_custody_and_binding_counts(
+        view.structure().version(),
+        custody,
+        is_dev_key,
+        view.structure().symbols().len(),
+        policy.expected_statements.len(),
+        policy.symbol_bindings.len(),
+    )
+    .map_err(map_custody_binding_err)?;
     if !view.statement_bound() {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::UnboundStatement,
@@ -2825,6 +2903,16 @@ pub fn verify_npkg_v3_and_admit<'a>(
         ));
     }
     let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
+    verify_npkg_v3_custody_and_binding_counts(
+        code_bound.view().structure().version(),
+        custody,
+        is_dev_key,
+        code_bound.view().structure().symbols().len(),
+        policy.expected_statements.len(),
+        policy.symbol_bindings.len(),
+    )
+    .map_err(map_custody_binding_err)?;
     if !code_bound.view().authenticated() || !code_bound.view().admitted() {
         return Err(NpkgV3Error::new(
             NpkgV3ErrorKind::Unauthenticated,

@@ -974,3 +974,99 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
     }
     Ok(code_lines)
 }
+
+/// Verus-verified combined `.nssa` identifier lexical safety (`[A-Za-z_][A-Za-z0-9_]*`),
+/// control-flow nesting depth ceiling (`<= 64`), and zero trailing non-whitespace garbage check.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (
+            spec_is_valid_ident(ident@)
+                && nesting_depth <= NSSA_PARSER_MAX_NESTING
+                && (forall|k: int| 0 <= k < trailing@.len() ==> spec_is_ascii_ws(#[trigger] trailing@[k]))
+        ),
+        match res {
+            Ok(()) => spec_is_valid_ident(ident@)
+                && nesting_depth <= NSSA_PARSER_MAX_NESTING
+                && (forall|k: int| 0 <= k < trailing@.len() ==> spec_is_ascii_ws(#[trigger] trailing@[k])),
+            Err(NssaParserCoreError::EmptyIdent) => ident@.len() == 0,
+            Err(NssaParserCoreError::InvalidIdent) => ident@.len() > 0 && !spec_is_valid_ident(ident@),
+            Err(NssaParserCoreError::NestingDepthExceeded) =>
+                spec_is_valid_ident(ident@) && nesting_depth > NSSA_PARSER_MAX_NESTING,
+            Err(NssaParserCoreError::TrailingSource) =>
+                spec_is_valid_ident(ident@)
+                    && nesting_depth <= NSSA_PARSER_MAX_NESTING
+                    && !(forall|k: int| 0 <= k < trailing@.len() ==> spec_is_ascii_ws(#[trigger] trailing@[k])),
+            Err(_) => false,
+        }
+))]
+pub fn check_nssa_ident_and_nesting_depth(
+    ident: &[u8],
+    nesting_depth: usize,
+    trailing: &[u8],
+) -> Result<(), NssaParserCoreError> {
+    validate_nssa_ident(ident)?;
+    if nesting_depth > NSSA_PARSER_MAX_NESTING {
+        return Err(NssaParserCoreError::NestingDepthExceeded);
+    }
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_is_valid_ident(ident@),
+            nesting_depth <= NSSA_PARSER_MAX_NESTING,
+            0 <= i <= trailing@.len(),
+            forall|k: int| 0 <= k < i as int ==> spec_is_ascii_ws(#[trigger] trailing@[k]),
+        decreases trailing@.len() - i,
+    ))]
+    while i < trailing.len() {
+        if !is_ascii_ws(trailing[i]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let witness: int = i as int;
+                assert(0 <= witness < trailing@.len() && !spec_is_ascii_ws(trailing@[witness]));
+                assert(!(forall|k: int| 0 <= k < trailing@.len() ==> spec_is_ascii_ws(#[trigger] trailing@[k]))) by {
+                    if (forall|k: int| 0 <= k < trailing@.len() ==> spec_is_ascii_ws(#[trigger] trailing@[k])) {
+                        assert(spec_is_ascii_ws(trailing@[witness]));
+                    }
+                };
+            }
+            return Err(NssaParserCoreError::TrailingSource);
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+/// Verus-verified `.nssa` function / block parameter cardinality (`1..=4`) and nesting depth
+/// ceiling (`<= 64`) check.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (
+            param_count >= 1
+                && param_count <= NSSA_PARSER_MAX_ARGS
+                && nesting_depth <= NSSA_PARSER_MAX_NESTING
+        ),
+        match res {
+            Ok(()) => param_count >= 1
+                && param_count <= NSSA_PARSER_MAX_ARGS
+                && nesting_depth <= NSSA_PARSER_MAX_NESTING,
+            Err(NssaParserCoreError::TooManyArgs) =>
+                param_count == 0 || param_count > NSSA_PARSER_MAX_ARGS,
+            Err(NssaParserCoreError::NestingDepthExceeded) =>
+                param_count >= 1
+                    && param_count <= NSSA_PARSER_MAX_ARGS
+                    && nesting_depth > NSSA_PARSER_MAX_NESTING,
+            Err(_) => false,
+        }
+))]
+pub fn check_nssa_block_param_bounds(
+    param_count: usize,
+    nesting_depth: usize,
+) -> Result<(), NssaParserCoreError> {
+    if param_count == 0 || param_count > NSSA_PARSER_MAX_ARGS {
+        return Err(NssaParserCoreError::TooManyArgs);
+    }
+    if nesting_depth > NSSA_PARSER_MAX_NESTING {
+        return Err(NssaParserCoreError::NestingDepthExceeded);
+    }
+    Ok(())
+}

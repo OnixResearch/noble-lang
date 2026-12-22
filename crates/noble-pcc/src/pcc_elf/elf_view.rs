@@ -38,108 +38,43 @@ pub(super) const ELF64_REL_SIZE: usize = 16;
 pub(super) const ELF64_DYN_SIZE: usize = 16;
 const ELF_PAGE_MASK: u64 = ELF_PAGE_SIZE - 1;
 
-pub(super) const PT_NULL: u32 = 0;
-pub(super) const PT_LOAD: u32 = 1;
-pub(super) const PT_DYNAMIC: u32 = 2;
-pub(super) const PT_INTERP: u32 = 3;
-pub(super) const PT_NOTE: u32 = 4;
-pub(super) const PT_PHDR: u32 = 6;
-pub(super) const PT_TLS: u32 = 7;
-pub(super) const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
-pub(super) const PT_GNU_STACK: u32 = 0x6474_e551;
-pub(super) const PT_GNU_RELRO: u32 = 0x6474_e552;
-pub(super) const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+pub(super) const PT_NULL: u32 = 0; pub(super) const PT_LOAD: u32 = 1; pub(super) const PT_DYNAMIC: u32 = 2; pub(super) const PT_INTERP: u32 = 3;
+pub(super) const PT_NOTE: u32 = 4; pub(super) const PT_PHDR: u32 = 6; pub(super) const PT_TLS: u32 = 7;
+pub(super) const PT_GNU_EH_FRAME: u32 = 0x6474_e550; pub(super) const PT_GNU_STACK: u32 = 0x6474_e551;
+pub(super) const PT_GNU_RELRO: u32 = 0x6474_e552; pub(super) const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 
-pub(super) const SHT_SYMTAB: u32 = 2;
-pub(super) const SHT_STRTAB: u32 = 3;
-pub(super) const SHT_RELA: u32 = 4;
-pub(super) const SHT_DYNAMIC: u32 = 6;
-pub const SHT_NOTE: u32 = 7;
-const SHT_NOBITS: u32 = 8;
-pub(super) const SHT_REL: u32 = 9;
-pub(super) const SHT_DYNSYM: u32 = 11;
-pub(super) const SHT_INIT_ARRAY: u32 = 14;
-pub(super) const SHT_FINI_ARRAY: u32 = 15;
-pub(super) const SHT_PREINIT_ARRAY: u32 = 16;
-pub(super) const SHT_SYMTAB_SHNDX: u32 = 18;
-pub(super) const SHT_RELR: u32 = 19;
-pub(super) const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
-pub(super) const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
-pub(super) const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
-pub(super) const SHF_ALLOC: u64 = 0x2;
-pub(super) const SHF_EXECINSTR: u64 = 0x4;
-pub(super) const SHN_UNDEF: u16 = 0;
-pub const SHN_LORESERVE: u16 = 0xff00;
-pub const SHN_XINDEX: u16 = 0xffff;
+pub(super) const SHT_SYMTAB: u32 = 2; pub(super) const SHT_STRTAB: u32 = 3; pub(super) const SHT_RELA: u32 = 4; pub(super) const SHT_DYNAMIC: u32 = 6;
+pub const SHT_NOTE: u32 = 7; const SHT_NOBITS: u32 = 8; pub(super) const SHT_REL: u32 = 9; pub(super) const SHT_DYNSYM: u32 = 11;
+pub(super) const SHT_INIT_ARRAY: u32 = 14; pub(super) const SHT_FINI_ARRAY: u32 = 15; pub(super) const SHT_PREINIT_ARRAY: u32 = 16;
+pub(super) const SHT_SYMTAB_SHNDX: u32 = 18; pub(super) const SHT_RELR: u32 = 19;
+pub(super) const SHT_GNU_VERDEF: u32 = 0x6fff_fffd; pub(super) const SHT_GNU_VERNEED: u32 = 0x6fff_fffe; pub(super) const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
+pub(super) const SHF_ALLOC: u64 = 0x2; pub(super) const SHF_EXECINSTR: u64 = 0x4;
+pub(super) const SHN_UNDEF: u16 = 0; pub const SHN_LORESERVE: u16 = 0xff00; pub const SHN_XINDEX: u16 = 0xffff;
 
-pub(super) const STB_GLOBAL: u8 = 1;
-pub(super) const STB_WEAK: u8 = 2;
-pub(super) const STT_FUNC: u8 = 2;
-pub(super) const STT_GNU_IFUNC: u8 = 10;
-pub(super) const STV_DEFAULT: u8 = 0;
-pub(super) const STV_PROTECTED: u8 = 3;
+pub(super) const STB_GLOBAL: u8 = 1; pub(super) const STB_WEAK: u8 = 2;
+pub(super) const STT_FUNC: u8 = 2; pub(super) const STT_GNU_IFUNC: u8 = 10;
+pub(super) const STV_DEFAULT: u8 = 0; pub(super) const STV_PROTECTED: u8 = 3;
 
-pub(super) const DT_NULL: i64 = 0;
-pub(super) const DT_NEEDED: i64 = 1;
-pub(super) const DT_PLTRELSZ: i64 = 2;
-pub(super) const DT_PLTGOT: i64 = 3;
-pub(super) const DT_HASH: i64 = 4;
-pub(super) const DT_STRTAB: i64 = 5;
-pub(super) const DT_SYMTAB: i64 = 6;
-pub(super) const DT_RELA: i64 = 7;
-pub(super) const DT_RELASZ: i64 = 8;
-pub(super) const DT_RELAENT: i64 = 9;
-pub(super) const DT_STRSZ: i64 = 10;
-pub(super) const DT_SYMENT: i64 = 11;
-pub(super) const DT_INIT: i64 = 12;
-pub(super) const DT_FINI: i64 = 13;
-pub(super) const DT_REL: i64 = 17;
-pub(super) const DT_RELSZ: i64 = 18;
-pub(super) const DT_RELENT: i64 = 19;
-pub(super) const DT_PLTREL: i64 = 20;
-pub(super) const DT_TEXTREL: i64 = 22;
-pub(super) const DT_JMPREL: i64 = 23;
-pub(super) const DT_BIND_NOW: i64 = 24;
-pub(super) const DT_INIT_ARRAY: i64 = 25;
-pub(super) const DT_FINI_ARRAY: i64 = 26;
-pub(super) const DT_INIT_ARRAYSZ: i64 = 27;
-pub(super) const DT_FINI_ARRAYSZ: i64 = 28;
-pub(super) const DT_FLAGS: i64 = 30;
-pub(super) const DT_PREINIT_ARRAY: i64 = 32;
-pub(super) const DT_PREINIT_ARRAYSZ: i64 = 33;
-pub(super) const DT_RELRSZ: i64 = 35;
-pub(super) const DT_RELR: i64 = 36;
-pub(super) const DT_RELRENT: i64 = 37;
-pub(super) const DT_GNU_HASH: i64 = 0x6fff_fef5;
-pub(super) const DT_DEPAUDIT: i64 = 0x6fff_fefb;
-pub(super) const DT_AUDIT: i64 = 0x6fff_fefc;
-pub(super) const DT_VERSYM: i64 = 0x6fff_fff0;
-pub(super) const DT_RELACOUNT: i64 = 0x6fff_fff9;
-pub(super) const DT_RELCOUNT: i64 = 0x6fff_fffa;
-pub(super) const DT_FLAGS_1: i64 = 0x6fff_fffb;
-pub(super) const DT_VERDEF: i64 = 0x6fff_fffc;
-pub(super) const DT_VERDEFNUM: i64 = 0x6fff_fffd;
-pub(super) const DT_VERNEED: i64 = 0x6fff_fffe;
-pub(super) const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
-pub(super) const DT_AUXILIARY: i64 = 0x7fff_fffd;
-pub(super) const DT_FILTER: i64 = 0x7fff_ffff;
-pub(super) const DF_TEXTREL: u64 = 0x4;
+pub(super) const DT_NULL: i64 = 0; pub(super) const DT_NEEDED: i64 = 1; pub(super) const DT_PLTRELSZ: i64 = 2; pub(super) const DT_PLTGOT: i64 = 3;
+pub(super) const DT_HASH: i64 = 4; pub(super) const DT_STRTAB: i64 = 5; pub(super) const DT_SYMTAB: i64 = 6; pub(super) const DT_RELA: i64 = 7;
+pub(super) const DT_RELASZ: i64 = 8; pub(super) const DT_RELAENT: i64 = 9; pub(super) const DT_STRSZ: i64 = 10; pub(super) const DT_SYMENT: i64 = 11;
+pub(super) const DT_INIT: i64 = 12; pub(super) const DT_FINI: i64 = 13; pub(super) const DT_REL: i64 = 17; pub(super) const DT_RELSZ: i64 = 18;
+pub(super) const DT_RELENT: i64 = 19; pub(super) const DT_PLTREL: i64 = 20; pub(super) const DT_TEXTREL: i64 = 22; pub(super) const DT_JMPREL: i64 = 23;
+pub(super) const DT_BIND_NOW: i64 = 24; pub(super) const DT_INIT_ARRAY: i64 = 25; pub(super) const DT_FINI_ARRAY: i64 = 26;
+pub(super) const DT_INIT_ARRAYSZ: i64 = 27; pub(super) const DT_FINI_ARRAYSZ: i64 = 28; pub(super) const DT_FLAGS: i64 = 30;
+pub(super) const DT_PREINIT_ARRAY: i64 = 32; pub(super) const DT_PREINIT_ARRAYSZ: i64 = 33;
+pub(super) const DT_RELRSZ: i64 = 35; pub(super) const DT_RELR: i64 = 36; pub(super) const DT_RELRENT: i64 = 37;
+pub(super) const DT_GNU_HASH: i64 = 0x6fff_fef5; pub(super) const DT_DEPAUDIT: i64 = 0x6fff_fefb; pub(super) const DT_AUDIT: i64 = 0x6fff_fefc;
+pub(super) const DT_VERSYM: i64 = 0x6fff_fff0; pub(super) const DT_RELACOUNT: i64 = 0x6fff_fff9; pub(super) const DT_RELCOUNT: i64 = 0x6fff_fffa;
+pub(super) const DT_FLAGS_1: i64 = 0x6fff_fffb; pub(super) const DT_VERDEF: i64 = 0x6fff_fffc; pub(super) const DT_VERDEFNUM: i64 = 0x6fff_fffd;
+pub(super) const DT_VERNEED: i64 = 0x6fff_fffe; pub(super) const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
+pub(super) const DT_AUXILIARY: i64 = 0x7fff_fffd; pub(super) const DT_FILTER: i64 = 0x7fff_ffff; pub(super) const DF_TEXTREL: u64 = 0x4;
 
-pub(super) const R_X86_64_NONE: u32 = 0;
-pub(super) const R_X86_64_64: u32 = 1;
-pub(super) const R_X86_64_PC32: u32 = 2;
-pub(super) const R_X86_64_GOT32: u32 = 3;
-pub(super) const R_X86_64_PLT32: u32 = 4;
-pub(super) const R_X86_64_GLOB_DAT: u32 = 6;
-pub(super) const R_X86_64_JUMP_SLOT: u32 = 7;
-pub(super) const R_X86_64_RELATIVE: u32 = 8;
-pub(super) const R_X86_64_GOTPCREL: u32 = 9;
-pub(super) const R_X86_64_32: u32 = 10;
-pub(super) const R_X86_64_32S: u32 = 11;
-pub(super) const R_X86_64_PC64: u32 = 24;
-pub(super) const R_X86_64_IRELATIVE: u32 = 37;
-const R_X86_64_GOTPCRELX: u32 = 41;
-const R_X86_64_REX_GOTPCRELX: u32 = 42;
+pub(super) const R_X86_64_NONE: u32 = 0; pub(super) const R_X86_64_64: u32 = 1; pub(super) const R_X86_64_PC32: u32 = 2;
+pub(super) const R_X86_64_GOT32: u32 = 3; pub(super) const R_X86_64_PLT32: u32 = 4; pub(super) const R_X86_64_GLOB_DAT: u32 = 6;
+pub(super) const R_X86_64_JUMP_SLOT: u32 = 7; pub(super) const R_X86_64_RELATIVE: u32 = 8; pub(super) const R_X86_64_GOTPCREL: u32 = 9;
+pub(super) const R_X86_64_32: u32 = 10; pub(super) const R_X86_64_32S: u32 = 11; pub(super) const R_X86_64_PC64: u32 = 24;
+pub(super) const R_X86_64_IRELATIVE: u32 = 37; const R_X86_64_GOTPCRELX: u32 = 41; const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
 fn checked_word_off(base: usize, idx: usize, stride: usize, code: &str, msg: &str) -> Result<usize, PccElfError> {
     idx.checked_mul(stride)
@@ -391,8 +326,6 @@ pub(super) struct StrtabIndexCache<'a> {
     by_physical_span: BTreeMap<StrtabPhysicalSpan, IndexedStrtab<'a>>,
     cumulative_indexed_bytes: usize,
     max_indexed_bytes: usize,
-    #[cfg(test)]
-    build_count: usize,
 }
 
 impl<'a> StrtabIndexCache<'a> {
@@ -401,8 +334,6 @@ impl<'a> StrtabIndexCache<'a> {
             by_physical_span: BTreeMap::new(),
             cumulative_indexed_bytes: 0,
             max_indexed_bytes,
-            #[cfg(test)]
-            build_count: 0,
         }
     }
 
@@ -443,8 +374,6 @@ impl<'a> StrtabIndexCache<'a> {
             Entry::Occupied(occ) => occ.into_mut(),
             Entry::Vacant(vac) => {
                 Self::charge_span(&mut self.cumulative_indexed_bytes, self.max_indexed_bytes, span.byte_len, span, strtab.name, "indexing")?;
-                #[cfg(test)]
-                { self.build_count += 1; }
                 vac.insert(IndexedStrtab::new(data))
             }
         };
@@ -454,13 +383,6 @@ impl<'a> StrtabIndexCache<'a> {
     pub(super) fn get_or_build_optional(&mut self, elf: &Elf64Parsed<'a>, strtab_idx: usize) -> Option<&IndexedStrtab<'a>> {
         self.get_or_build_required(elf, strtab_idx, "").ok()
     }
-
-    #[cfg(test)]
-    pub(super) fn build_count(&self) -> usize { self.build_count }
-    #[cfg(test)]
-    pub(super) fn cached_strtab_count(&self) -> usize { self.by_physical_span.len() }
-    #[cfg(test)]
-    pub(super) fn cumulative_indexed_bytes(&self) -> usize { self.cumulative_indexed_bytes }
 }
 
 /// Cumulative logical symbol-row scan budget (`max_sym_rows = file_len / ELF64_SYM_SIZE`).
@@ -478,11 +400,6 @@ impl SymtabScanBudget {
         self.cumulative_sym_rows = next;
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(super) fn cumulative_sym_rows(&self) -> usize { self.cumulative_sym_rows }
-    #[cfg(test)]
-    pub(super) fn max_sym_rows(&self) -> usize { self.max_sym_rows }
 }
 
 /// Cumulative relocation-byte scan budget (`max_reloc_bytes = file_len.saturating_mul(2)`).
@@ -503,11 +420,6 @@ impl RelocScanBudget {
         self.cumulative_reloc_bytes = next;
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(super) fn cumulative_reloc_bytes(&self) -> usize { self.cumulative_reloc_bytes }
-    #[cfg(test)]
-    pub(super) fn max_reloc_bytes(&self) -> usize { self.max_reloc_bytes }
 }
 
 /// Validates `e_version == EV_CURRENT (1)` at bytes `[20..24]` (`E_PCC_ELF_BAD_VERSION`).

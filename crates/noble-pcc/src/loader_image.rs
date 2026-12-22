@@ -430,22 +430,6 @@ impl RxRange {
     }
 }
 
-/// Test-only binding fixture used strictly by `#[cfg(test)] ReplayedKernelClaim::for_unit_test`.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReplayedClaimBinding {
-    pub(crate) entry_symbol: String,
-    pub(crate) slot_vaddr: Option<u64>,
-    pub(crate) spec_id: [u8; 32],
-    pub(crate) contract_id: [u8; 32],
-    pub(crate) abi_id: [u8; 32],
-    pub(crate) canonical_ssa_blake3: [u8; 32],
-    pub(crate) source_observation_model: String,
-    pub(crate) target_observation_model: String,
-    pub(crate) composition_theorem_name: String,
-    pub(crate) assumptions: Vec<String>,
-}
-
 /// Sealed checker-replayed kernel claim binding a live [`ReleaseEvidence`] (or live
 /// [`ReleaseReceipt`] minted strictly from `ReleaseEvidence`) to a concrete connected
 /// 4-layer identity and checked composition theorem.
@@ -477,87 +461,7 @@ fn update_len_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(s.as_bytes());
 }
 
-#[cfg(test)]
-fn validate_replayed_binding(binding: &ReplayedClaimBinding) -> Result<(), LoaderImageError> {
-    let ReplayedClaimBinding {
-        entry_symbol,
-        slot_vaddr: _,
-        spec_id: _,
-        contract_id: _,
-        abi_id: _,
-        canonical_ssa_blake3,
-        source_observation_model,
-        target_observation_model,
-        composition_theorem_name,
-        assumptions: _,
-    } = binding;
-
-    if entry_symbol.trim().is_empty() {
-        return Err(LoaderImageError::new(
-            E_LOADER_INVALID_REPLAYED_CLAIM,
-            "ReplayedKernelClaim entry_symbol must be non-empty",
-        ));
-    }
-    if *canonical_ssa_blake3 == [0u8; 32] {
-        return Err(LoaderImageError::new(
-            E_LOADER_INVALID_REPLAYED_CLAIM,
-            "ReplayedKernelClaim canonical_ssa_blake3 must be non-zero",
-        ));
-    }
-    if source_observation_model.trim().is_empty() || target_observation_model.trim().is_empty() {
-        return Err(LoaderImageError::new(
-            E_LOADER_INVALID_REPLAYED_CLAIM,
-            "ReplayedKernelClaim source/target observation models must be non-empty",
-        ));
-    }
-    if composition_theorem_name.trim().is_empty() {
-        return Err(LoaderImageError::new(
-            E_LOADER_INVALID_REPLAYED_CLAIM,
-            "ReplayedKernelClaim composition_theorem_name must be non-empty",
-        ));
-    }
-    Ok(())
-}
-
 impl ReplayedKernelClaim {
-
-    #[cfg(test)]
-    pub(crate) fn for_unit_test(
-        artifact_blake3: [u8; 32],
-        release_claim_id: [u8; 32],
-        release_receipt_blake3: [u8; 32],
-        binding: ReplayedClaimBinding,
-    ) -> Result<Self, LoaderImageError> {
-        validate_replayed_binding(&binding)?;
-        let ReplayedClaimBinding {
-            entry_symbol,
-            slot_vaddr,
-            spec_id,
-            contract_id,
-            abi_id,
-            canonical_ssa_blake3,
-            source_observation_model,
-            target_observation_model,
-            composition_theorem_name,
-            assumptions,
-        } = binding;
-        Ok(Self {
-            entry_symbol,
-            slot_vaddr,
-            spec_id,
-            contract_id,
-            abi_id,
-            canonical_ssa_blake3,
-            artifact_blake3,
-            source_observation_model,
-            target_observation_model,
-            composition_theorem_name,
-            assumptions,
-            release_claim_id,
-            release_receipt_blake3,
-        })
-    }
-
     pub fn entry_symbol(&self) -> &str {
         &self.entry_symbol
     }

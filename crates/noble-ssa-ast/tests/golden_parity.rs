@@ -35,9 +35,9 @@ const GOLDEN_KERNELS: &[(&str, &str, &str)] = &[
     ("kernels/crypto/rfc8439_ct_verify.nssa", "9d146e19f9f7855c56e6cff52c548c3f31cc6181abd42fd683378e56d4845a37", "771cf7e9314481ed32c9065c1d63360286337075594e5c4a6af1c3ee55f0112f"),
     ("kernels/os/os_aead_chacha.nssa", "b2574118e25822f8ef021f3d83bde6ae80c1037a564b1fffaf4eff52ef6136d6", "93bdbfc7f45cdca067064199dc4ca845a1783320c89201456a47f0966f27213d"),
     ("kernels/os/os_bao_stream.nssa", "5f136a45d8355303c7a28c177e5e4751af21018f83af52d85a18f336ddb6505e", "31d069d5a1286cb71eaba312e65128a34d7570ccec04324a8edee351579f6187"),
-    ("kernels/os/os_blake3_auth.nssa", "9d56f4a44925eb4c48629760f34f073402fd363f08091db361fbd58ea61b8665", "54800d5a3a94c0da85eec11398e12675a610cb733d020cd50c11cd13fc6aa58b"),
+    ("kernels/os/os_blake3_auth.nssa", "7a3d4ed30d84faee8d69b860c213ef9224902071f3cceeb989b6beb2849757bf", "2a667e5bcfea8e03f3fe49acf9600e81f858972bb379cbf741d108389c9fa0a2"),
     ("kernels/os/os_cafs_engine.nssa", "0ca4ca8e6521ea6519b844341acbff9d991d62fe7877082c682b05941b55b73e", "26604988568771a88969cab7e5553fde54fb171330f44066b0ba7008e84c8841"),
-    ("kernels/os/os_cap_arena.nssa", "056cf61cec5852e2796f523ec3e7994741e2410ff6a7a54545669b0330ed0ad7", "baed2dae6e0ff365ee4286587104d4c032cf52394f2f06cefa36022ff4910d1d"),
+    ("kernels/os/os_cap_arena.nssa", "8d17960fd0d1fb3276e37d6cde59e11190df2e8b2a4871358204e5dba329faef", "7c510112f2ad275376eec796c35f2a0d1032ba78fb42bc82978994fd73c3fe16"),
     ("kernels/os/os_cont_suspend.nssa", "36cb99c08643f61ad5764e00bb0dd50a42165e9efb1521fa89fbf3a29ccda753", "0c70b1c01d845507c82221afb3ee243d2c1189caa0491d06fb5d772a068c4748"),
     ("kernels/os/os_curve25519_id.nssa", "a34557ae85cf069d92e19da146701423e39f6305abdbdbf19f5759ac9ad536cc", "ddaf1e07eb2464d5adc836619f24c0e6cff0f91aff4bd9b3a324a54d4c8e1d2e"),
     ("kernels/os/os_gossip_peer.nssa", "d160ae62254955e39f067f82157ffbc2eea1204b7019094ce0379e754bb16ca0", "c20c1dc950edec4b6f0dd9e3ccbc6ac3398526e372632d1e31ea312eba42c58d"),
@@ -46,7 +46,7 @@ const GOLDEN_KERNELS: &[(&str, &str, &str)] = &[
     ("kernels/os/os_http1_router.nssa", "ab3fbbd135a00d91ac1740e0390d1ae8ed5c56b470b9f44a38a9c6f0c0bba3cb", "97c995b4792c8525ce4639253d0bc8b9bed05516da6894da315a0cd804ab2ca9"),
     ("kernels/os/os_kv_engine.nssa", "f004195eebaae2685e5ab5d3b29a8ac9f0106c6a8017e88988fa5aed65ccd385", "5e97b398023674afe0a94a84367bcc267bbe0e071fa6e6f67bcbcb0d7364d1eb"),
     ("kernels/os/os_linear_ring.nssa", "d868989b90381c69b07fff82d0b4fa173b17a8c99dddacae47cc002c00a0e556", "c8373c345dcbb8913ee1150b97ed7086e0c0a1de00cf7ed7e9323df4d79ab8ac"),
-    ("kernels/os/os_merkle_cafs.nssa", "6d3090ea8afc777af8bbb7a2650980b2d9122d1a5bdfb7aadb2a226d4c0ea7d0", "89ab548b1dbc59301102fd3c3e6dc7f30ee36a1e9f2be3ebe5bbd220eda2b8e5"),
+    ("kernels/os/os_merkle_cafs.nssa", "90f5ba42eb511578779ade1f30007ec643360362c3cf522b65d62d209e2edf5a", "98f521f787eb278c45340e952c6befd3b0cc8fa5b909730ff38c4f71603d42a8"),
     ("kernels/os/os_mesh_proto.nssa", "f722349c59519563296d9f6efa98b06f00df8504211947b929958a89c359bd2c", "b61418710589797429aefc999aee2fc75180cb314285793001ecb56072c2fb26"),
     ("kernels/os/os_napi_dma_ring.nssa", "e1e0185be5f76c744fc9d72fc165c06efbaf55c69ebae935ecbe0f45a48ab964", "723e1ea8d0544c7b679706ff32edd717f86e423f908d2ea34358ae178c93a580"),
     ("kernels/os/os_net_frame.nssa", "79ad560fb0464774f0e8320e85869932d1be8ae3e9a02cb65f423e6298d48591", "f0756a48ed057b5aa0a74aa0225ef9ab8bc14a653d24c7531cae60cb97c3996b"),
@@ -329,7 +329,7 @@ fn source_hygiene_zero_unsafe_allow_command_or_bool_params() {
             }
         }
     }
-    assert_eq!(file_count, 8);
+    assert_eq!(file_count, 9);
 }
 
 #[test]
