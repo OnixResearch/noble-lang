@@ -1,0 +1,88 @@
+= Repo-Wide Unit-Test-to-Attached-Verus-Proof Closure (`1,228 -> 0`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, verus, proofs, anti-cheat, tcb, hygiene, ratchet, gate-18
+:updated: 2026-12-22
+
+== 1. Summary
+
+Every Rust `src/` unit test across the entire repository (`crates/*/src/`, `tools/*/src/`, and `xtask/src/` — `556` source files scanned) has been migrated from example-based `#[test]` cases into formally verified, production-attached, non-cheated Verus proofs (`actual_src_unit_tests = 0`, `max_src_unit_tests = 0`), enforced permanently by Gate 18/18 (`noble-ci-gates check-proof-attachment`) inside `cargo xtask check-tcb-hygiene`.
+
+Genuine I/O, filesystem, subprocess, Lean 4.35 `CodeBindFixture`, SP 800-208 LMS, Bao streaming, and Gate 17 RX-sealing refusal suites remain explicitly tracked as `VerusCorePlusIoIntegration` integration suites under `tests/`, while pure logic/invariant unit tests are banned from `src/` and blocked from being smuggled into `tests/`.
+
+== 2. Enforcement Architecture (Gate 18/18)
+
+* **AST Anti-Cheat & Attachment Verifier (`crates/noble-ci-gates/src/proof_attachment.rs`):**
+  * Parses every `src/` Rust file with `syn` to count `#[test]` / `#[cfg(test)]` unit tests against the monotonic ratchet in `docs/unit-test-proof-ledger.json` (`max_src_unit_tests: 0`).
+  * Audits all 3 Verus crates (`crates/noble-pcc-core`, `crates/noble-pcc-elf-core`, `crates/noble-verified-cores` — `68` Verus files) for zero proof-cheating constructs (`assume`, `admit`, `external_body`, `assume_specification`, `verifier::external`, `verifier::axiom`, `axiom fn`, `unsafe`, `#[allow(...)]`) and zero vacuous specifications (`ensures true`, `requires false`, or bare `verus_spec` without `ensures`).
+  * Verifies AST-level **production attachment**: every `VerifiedProof` / `VerusCorePlusIoIntegration` ledger entry MUST prove that its referenced Verus function is invoked in non-`#[cfg(test)]` production code of the owning crate (so proofs cannot sit unattached beside duplicate runtime logic).
+  * Enforces anti-smuggling: rejects pure unit tests moved into `tests/` without a verified production-attached Verus core and genuine I/O integration boundary.
+  * Self-tested by `crates/noble-ci-gates/tests/proof_attachment_gate_e2e.rs` (`8/8` PASS, covering all 6 negative anti-cheat/attachment/vacuity/smuggling controls, TCB rule-ledger Verus witness validation, and positive full-repo verification).
+* **Zero-Dependency `#![no_std]` Verus Core Crate (`crates/noble-verified-cores`):**
+  * `#![no_std]`, `#![forbid(unsafe_code)]`, zero external crate dependencies, verified via `cargo xtask verify-verus` with `--no-cheating` (`113 verified, 0 errors` alongside `noble-pcc-core`'s `2,623 verified, 0 errors`, `784/784` obligations/pins, `verus-ast-audit` 0 findings).
+  * Strictly outside the Option B TCB crates (`noble-pcc-core`, `noble-pcc-elf-core`, `noble-ssa-ast`, `noble-verify-core`, `noble-pcc`, `noble-witness-check`), which attach directly to existing Verus-verified `noble-pcc-core` / `noble-pcc-elf-core` functions with zero new TCB dependencies and `noble-pcc` prod LOC reduced from `16,394 -> 16,392` (`<= 16,396` ceiling).
+
+== 3. Wave-by-Wave Migration Ledger (`1,228 -> 0`)
+
+[cols="1,2,2,5", options="header"]
+|===
+| Wave | Commit | Ratchet Drop | Scope & Attached Verus Cores
+
+| **Wave 0**
+| `906cc7af`
+| `1,228` (baseline)
+| Built `noble-ci-gates check-proof-attachment` (Gate 18/18), `docs/unit-test-proof-ledger.json`, `crates/noble-verified-cores` (`ratchet_core.rs`), and `proof_attachment_gate_e2e` (`8/8` negative + positive controls).
+
+| **Wave 1**
+| `6972554b`
+| `1,228 -> 1,145` (`-83`)
+| Eliminated all `83` `src/` unit tests in `noble-pcc-core` (`44`) and `noble-pcc-elf-core` (`39`) -> Verus witnesses in `unit_proofs_{pcc,pvh,elf}.rs`.
+
+| **Wave 2A**
+| `dce87e51`, `1ac96937`
+| `1,145 -> 1,065` (`-80`)
+| Added `isa_lap_core.rs`, `store_core.rs`, `dossier_core.rs`, `embed_core.rs`; attached across `noble-isa-lap` (`22`), `noble-store-core` (`23`), `noble-spec-dossier` (`6`), `noble-embed` (`28`), `noble-code-bind-fixture` (`1`); preserved live Lean/RX-seal Gate 17 suite in `crates/noble-embed/tests/npkg_v3_admission_e2e.rs`.
+
+| **Wave 2B**
+| `89d0407a`
+| `1,065 -> 944` (`-121`)
+| Attached all `24` files of TCB crates `noble-verify-core` (`106`) and `noble-ssa-ast` (`15`) to existing Verus-verified `noble-pcc-elf-core` functions (`0` new TCB deps, `-4` TCB prod LOC); updated `docs/tcb-rule-ledger.json` witness refs.
+
+| **Wave 3A**
+| `16157cb0`
+| `944 -> 778` (`-169` + `3` upstream)
+| Added `ssa_core.rs` + `ci_gates_core.rs`; attached across `noble-ssa` (`113`) and `noble-ci-gates` (`56`); updated `docs/tcb-rule-ledger.json`.
+
+| **Wave 3B**
+| `9e351e01`
+| `778 -> 618` (`-160`)
+| Migrated all `160` `src/` tests in TCB crates `noble-pcc` (`145`, removing 7,871-line `pcc_elf/tests.rs`) and `noble-witness-check` (`15`) to attached Verus `noble-pcc-elf-core` functions & `unit_proofs_elf.rs` witnesses (`0` new TCB deps; **100% of all 6 TCB crates at `0` `src/` unit tests**).
+
+| **Wave 4A**
+| `11f47c88`
+| `618 -> 389` (`-229`)
+| Added `lower_core.rs` + `research_core.rs`; attached across `noble-lower` (`204`, including `apple_amx_v2.rs` and `spirv_coopmat.rs`) and `noble-research` (`25`).
+
+| **Wave 4B**
+| `221b6531`
+| `389 -> 207` (`-182`)
+| Added `workflow_xtask_core.rs`; attached across `noble-tools` (`15`), `noble-workflow-tools` (`15`), and `xtask` (`152`). **100% of `crates/` and `xtask/` at `0` `src/` unit tests.**
+
+| **Wave 5**
+| `b94881b5`
+| `207 -> 0` (`-207`)
+| Added `tools_runtime_core.rs` + `tools_dev_core.rs`; attached across all `15` standalone `tools/*` crates; migrated the `3` Gate 17 live Lean-fixture refusal suites into `tools/{noble-execd,noble-verify-abi,noble-iroh-store}/tests/*_refusal_e2e.rs` and updated `xtask/src/admission_gate.rs`. **100% of repository at `0/0` `src/` unit tests.**
+|===
+
+== 4. Final Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** (`noble-pcc-core`: `2,623 verified, 0 errors`; `noble-verified-cores`: `113 verified, 0 errors`; `784/784` obligations/pins; `verus-ast-audit` `0` findings).
+* `cargo --offline run -p noble-ci-gates -- check-proof-attachment --json`: **PASS** (`actual_src_unit_tests: 0`, `max_src_unit_tests: 0`, `src_files_scanned: 556`, `verus_crates_audited: 3`, `verus_files_audited: 68`, `ledger_entries_verified: 1236`, `findings: []`).
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: **`8/8` PASS**.
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `80` symbols, `110` tests, `tcb_lock_verified: true`).
+* `cargo --offline xtask check-tcb-hygiene`: **`18/18` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`).
+* `cargo --offline xtask dev-check`: **`4/4` PASS** (`3,869 ms`).
+* `cargo --offline check --workspace --all-targets` & `cargo --offline xtask check-tools-wiring --build-tools`: **PASS**.
+* Migrated Gate 17 `tools/*` refusal e2e suites (`stdlib_cabi_refusal_e2e`, `agent_eval_refusal_e2e`, `superopt_market_refusal_e2e`): **`3/3` PASS**.
+
+Upstream Friction: none
