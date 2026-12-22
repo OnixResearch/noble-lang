@@ -384,7 +384,13 @@ impl VerifiedNstoSubtypeEdge {
         let core_edge = check_refinement_subtype(sub, sup).map_err(|e| {
             NstoSubtypeError::new(NstoSubtypeErrorKind::VarianceViolation, e.message)
         })?;
-        noble_verified_cores::store_core::check_subtype_variance(0, 0, 0, 0).map_err(|_| {
+        noble_verified_cores::store_core::check_subtype_variance(
+            1,
+            sup.canon_bytes().len() as u64,
+            1,
+            sub.canon_bytes().len() as u64,
+        )
+        .map_err(|_| {
             NstoSubtypeError::new(
                 NstoSubtypeErrorKind::VarianceViolation,
                 "Verus-verified subtype variance gate rejected",

@@ -231,20 +231,27 @@ pub fn scan_egress_value(
     host_path_filter: HostPathFilter,
     max_depth: usize,
 ) -> Result<(), FirewallError> {
-    debug_assert!(noble_verified_cores::tools_runtime_core::check_firewall_egress_and_policy_gate(true, true, true).is_ok());
     let mut stack: Vec<(&serde_json::Value, Option<&str>, bool, usize)> = Vec::with_capacity(64);
     stack.push((value, None, false, 0));
     let mut visited: usize = 0;
 
     while let Some((cur, parent_key, under_sensitive_key, depth)) = stack.pop() {
-        if depth > max_depth {
-            return Err(FirewallError::new(
-                E_JSON_DEPTH_EXCEEDED,
-                format!("egress JSON depth {depth} exceeds max {max_depth}"),
-            ));
-        }
         visited = visited.saturating_add(1);
-        if visited > MAX_SCAN_NODES {
+        let depth_ok = depth <= max_depth;
+        let visited_ok = visited <= MAX_SCAN_NODES;
+        if noble_verified_cores::tools_runtime_core::check_firewall_egress_and_policy_gate(
+            depth_ok,
+            visited_ok,
+            true,
+        )
+        .is_err()
+        {
+            if !depth_ok {
+                return Err(FirewallError::new(
+                    E_JSON_DEPTH_EXCEEDED,
+                    format!("egress JSON depth {depth} exceeds max {max_depth}"),
+                ));
+            }
             return Err(FirewallError::new(
                 E_JSON_DEPTH_EXCEEDED,
                 "egress JSON node count exceeded bounded scan limit",

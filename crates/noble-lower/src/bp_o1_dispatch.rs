@@ -327,13 +327,26 @@ fn assign_stack_slots(flat: &FlatLoweredFn) -> (BTreeMap<String, i32>, u32) {
 pub fn lower_bp_fn_to_x86_64(
     validated: &ValidatedBlockParamFn,
 ) -> Result<CompiledBpX86Fn, BpDispatchError> {
-    if noble_verified_cores::lower_core::check_dispatch_and_propagate_hash(0, u32::MAX, true, true).is_err() { return Err(BpDispatchError { code: "E_BP_DISPATCH".to_string(), message: "Verus dispatch check failed".to_string() }); }
     let flat = lower_block_params_to_parallel_copies(validated.func()).map_err(|e| {
         BpDispatchError {
             code: e.code,
             message: e.message,
         }
     })?;
+    let param_count = u32::try_from(flat.params.len()).unwrap_or(u32::MAX);
+    if noble_verified_cores::lower_core::check_dispatch_and_propagate_hash(
+        param_count,
+        u32::MAX,
+        !flat.name.is_empty(),
+        !flat.blocks.is_empty(),
+    )
+    .is_err()
+    {
+        return Err(BpDispatchError {
+            code: "E_BP_DISPATCH".to_string(),
+            message: "Verus dispatch check failed".to_string(),
+        });
+    }
     lower_flat_fn_to_x86_64(&flat)
 }
 

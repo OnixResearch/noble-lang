@@ -71,22 +71,22 @@ const FORBIDDEN_CLASSICAL_TOKENS: [&str; 12] = [
 
 /// Reject any classical (non-SP-800-208) algorithm label fail-closed.
 pub fn reject_classical_algorithm(field: &str, value: &str) -> Result<(), SignerError> {
-    if noble_verified_cores::tools_runtime_core::check_human_signer_ceremony_gate(0, 1, true, true)
-        .is_err()
+    let lower = value.trim().to_ascii_lowercase();
+    let is_classical = FORBIDDEN_CLASSICAL_TOKENS
+        .iter()
+        .any(|token| lower.contains(token));
+    if noble_verified_cores::tools_runtime_core::check_human_signer_ceremony_gate(
+        u32::from(is_classical),
+        1,
+        !is_classical,
+        !is_classical,
+    )
+    .is_err()
     {
         return Err(SignerError::new(
-            E_CEREMONY_VERIFY_FAILED,
-            "Verus ceremony gate failed",
+            E_CEREMONY_CLASSICAL_KEY_FORBIDDEN,
+            format!("classical algorithm `{value}` in `{field}` is forbidden; NIST SP 800-208 LMS/HSS-SHAKE256 required"),
         ));
-    }
-    let lower = value.trim().to_ascii_lowercase();
-    for token in FORBIDDEN_CLASSICAL_TOKENS {
-        if lower.contains(token) {
-            return Err(SignerError::new(
-                E_CEREMONY_CLASSICAL_KEY_FORBIDDEN,
-                format!("classical algorithm `{value}` in `{field}` is forbidden; NIST SP 800-208 LMS/HSS-SHAKE256 required"),
-            ));
-        }
     }
     Ok(())
 }

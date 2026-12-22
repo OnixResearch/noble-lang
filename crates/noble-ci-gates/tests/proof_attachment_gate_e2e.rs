@@ -428,3 +428,193 @@ pub proof fn cheated_witness()
         "cheated_witness"
     ));
 }
+
+#[test]
+fn negative_control_7_debug_assert_verus_call_rejected() {
+    for (label, body) in [
+        (
+            "debug_assert",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    debug_assert!(check_in_bounds(x, limit));
+    x <= limit
+}
+"#,
+        ),
+        (
+            "debug_assert_eq",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    debug_assert_eq!(check_in_bounds(x, limit), true);
+    x <= limit
+}
+"#,
+        ),
+        (
+            "debug_assert_ne",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    debug_assert_ne!(check_in_bounds(x, limit), false);
+    x <= limit
+}
+"#,
+        ),
+    ] {
+        let (ws, ledger) = make_base_fixture(&format!("proof-gate-neg7-{label}"));
+        ws.write("crates/demo-app/src/lib.rs", body);
+        let lp = ws.write_ledger(&ledger);
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+        assert!(!rep.is_clean(), "{label} must fail");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_ATTACHMENT_DEBUG_ASSERT"),
+            "expected E_PROOF_ATTACHMENT_DEBUG_ASSERT for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // Positive control: release-enforced `assert!` with runtime args passes!
+    let (ws_ok, ledger_ok) = make_base_fixture("proof-gate-neg7-pos-assert");
+    ws_ok.write(
+        "crates/demo-app/src/lib.rs",
+        r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    assert!(check_in_bounds(x, limit));
+    true
+}
+"#,
+    );
+    let lp_ok = ws_ok.write_ledger(&ledger_ok);
+    let rep_ok = check_proof_attachment_with_ledger(&ws_ok.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "release assert! with runtime args should pass, got: {:?}",
+        rep_ok.findings
+    );
+}
+
+#[test]
+fn negative_control_8_constant_only_args_verus_call_rejected() {
+    for (label, body) in [
+        (
+            "literals",
+            r#"
+pub fn enforce_limit(_x: u64, _limit: u64) -> bool {
+    check_in_bounds(0, 10)
+}
+"#,
+        ),
+        (
+            "u64_max",
+            r#"
+pub fn enforce_limit(_x: u64, _limit: u64) -> bool {
+    if !check_in_bounds(0, u64::MAX) {
+        return false;
+    }
+    true
+}
+"#,
+        ),
+        (
+            "all_caps_const",
+            r#"
+const MAX_LIMIT: u64 = 100;
+pub fn enforce_limit(_x: u64, _limit: u64) -> bool {
+    check_in_bounds(0, MAX_LIMIT)
+}
+"#,
+        ),
+        (
+            "mixed_valid_and_constant",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    if !check_in_bounds(0, u64::MAX) {
+        return false;
+    }
+    check_in_bounds(x, limit)
+}
+"#,
+        ),
+    ] {
+        let (ws, ledger) = make_base_fixture(&format!("proof-gate-neg8-{label}"));
+        ws.write("crates/demo-app/src/lib.rs", body);
+        let lp = ws.write_ledger(&ledger);
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+        assert!(!rep.is_clean(), "{label} must fail");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_ATTACHMENT_CONSTANT_ARGS"),
+            "expected E_PROOF_ATTACHMENT_CONSTANT_ARGS for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+}
+
+#[test]
+fn negative_control_9_ignored_result_verus_call_rejected() {
+    for (label, body) in [
+        (
+            "let_wildcard",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    let _ = check_in_bounds(x, limit);
+    x <= limit
+}
+"#,
+        ),
+        (
+            "bare_stmt",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    check_in_bounds(x, limit);
+    x <= limit
+}
+"#,
+        ),
+        (
+            "unused_binding",
+            r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    let _unused = check_in_bounds(x, limit);
+    x <= limit
+}
+"#,
+        ),
+    ] {
+        let (ws, ledger) = make_base_fixture(&format!("proof-gate-neg9-{label}"));
+        ws.write("crates/demo-app/src/lib.rs", body);
+        let lp = ws.write_ledger(&ledger);
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate");
+        assert!(!rep.is_clean(), "{label} must fail");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_ATTACHMENT_IGNORED_RESULT"),
+            "expected E_PROOF_ATTACHMENT_IGNORED_RESULT for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // Positive control: fail-closed control flow checking the return value passes!
+    let (ws_ok, ledger_ok) = make_base_fixture("proof-gate-neg9-pos-if");
+    ws_ok.write(
+        "crates/demo-app/src/lib.rs",
+        r#"
+pub fn enforce_limit(x: u64, limit: u64) -> bool {
+    if !check_in_bounds(x, limit) {
+        return false;
+    }
+    true
+}
+"#,
+    );
+    let lp_ok = ws_ok.write_ledger(&ledger_ok);
+    let rep_ok = check_proof_attachment_with_ledger(&ws_ok.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "control-flow-enforced Verus call should pass, got: {:?}",
+        rep_ok.findings
+    );
+}

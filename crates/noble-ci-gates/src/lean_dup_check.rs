@@ -513,7 +513,6 @@ pub fn check_lean_core_uniqueness(
 
 /// CLI entrypoint for `noble-ci-gates lean-core-uniqueness [--proof-dir <DIR>] [--json]`.
 pub fn run_lean_core_uniqueness_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let mut proof_dir_override: Option<PathBuf> = None;
     let mut json_mode = false;
     let mut i = 0usize;
@@ -554,7 +553,10 @@ pub fn run_lean_core_uniqueness_cli(repo_root: &Path, args: &[String]) -> Result
         println!("{rendered}");
     }
 
-    if !report.violations.is_empty() {
+    let dup_u32 = u32::try_from(report.violations.len()).unwrap_or(u32::MAX);
+    if noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(dup_u32, 0, 0)
+        .is_err()
+    {
         let summary: Vec<String> = report
             .violations
             .iter()

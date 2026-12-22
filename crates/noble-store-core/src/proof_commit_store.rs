@@ -675,7 +675,11 @@ impl ProofCommitStore {
                 detail: err.message,
             })?;
         if noble_verified_cores::store_core::check_triple_kernel_publication_ready(
-            true, true, true, true, false,
+            !verdict.leanexport_blake3().is_empty(),
+            !verdict.verified_tree_id().is_empty(),
+            !verdict.derivation_id().is_empty(),
+            verdict.leanexport_blake3().len() == 64,
+            false,
         )
         .is_err()
         {

@@ -1742,7 +1742,6 @@ pub fn diff_manifests(
 }
 
 pub fn run_baseline_manifest_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_baseline_manifest_parity(1, 1, true).map_err(|e| format!("{e:?}"))?;
     let check = cli_has_flag(args, "--check");
     let out_path = cli_arg_val(args, "--out")
         .or_else(|| cli_arg_val(args, "--manifest"))
@@ -1786,7 +1785,12 @@ pub fn run_baseline_manifest_cli(repo_root: &Path, args: &[String]) -> Result<()
             )
         })?;
         let diffs = diff_manifests(&committed, &manifest);
-        if !diffs.is_empty() || committed_raw != rendered {
+        let parity_res = noble_verified_cores::ci_gates_core::check_baseline_manifest_parity(
+            u32::try_from(committed.outcomes.len()).unwrap_or(u32::MAX),
+            u32::try_from(manifest.outcomes.len()).unwrap_or(u32::MAX),
+            diffs.is_empty() && committed_raw == rendered,
+        );
+        if parity_res.is_err() {
             for d in diffs.iter().take(40) {
                 eprintln!("  {d}");
             }

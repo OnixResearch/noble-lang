@@ -3471,12 +3471,14 @@ pub fn run_self_rsi_campaign(
         homotopic_pareto_dedup,
     };
 
-    let all_stages_passed = stage0.all_frozen
-        && two_level_purity_verified
-        && stage1.rejected_count == 0
-        && stage1.all_within_50ms_budget
-        && stage2.promoted_count > 0
-        && distilled.total_hints > 0;
+    let all_stages_passed =
+        noble_verified_cores::workflow_xtask_core::check_rtl_foundry_and_rsi_loop_gate(
+            stage0.all_frozen && two_level_purity_verified,
+            stage1.rejected_count == 0 && stage1.all_within_50ms_budget,
+            stage2.promoted_count > 0,
+            distilled.total_hints > 0,
+        )
+        .is_ok();
 
     let receipt = SelfRsiCampaignReceipt {
         schema: SELF_RSI_CAMPAIGN_SCHEMA,
@@ -3522,7 +3524,6 @@ Subcommands:\n\
 }
 
 pub fn run_self_rsi_cli(args: &[String]) -> Result<(), String> {
-    noble_verified_cores::workflow_xtask_core::check_rtl_foundry_and_rsi_loop_gate(true, true, true, true).map_err(|e| format!("{e:?}"))?;
     let Some(subcmd) = args.first().map(String::as_str) else {
         println!("{}", self_rsi_usage());
         return Ok(());

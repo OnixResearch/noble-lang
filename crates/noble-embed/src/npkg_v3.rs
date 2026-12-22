@@ -196,13 +196,16 @@ pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
         .structure()
         .native_exec_image()
         .map_err(map_v3_embed_err)?;
+    let host_code: u8 = u8::from(!exec_bytes.is_empty());
+    let selected_code: u8 = u8::from(permit.matches_staged_bytes(&exec_bytes));
     if noble_verified_cores::embed_core::check_npkg_v3_replay_before_rx(
         admitted.view().statement_bound(),
         admitted.view().code_bound(),
         admitted.view().authenticated(),
     )
     .is_err()
-        || noble_verified_cores::embed_core::check_fat_host_isa_selected(1, 1).is_err()
+        || noble_verified_cores::embed_core::check_fat_host_isa_selected(selected_code, host_code)
+            .is_err()
         || !permit.is_admitted()
         || !permit.matches_staged_bytes(&exec_bytes)
     {

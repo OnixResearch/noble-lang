@@ -57,7 +57,6 @@ pub fn require_route_binding(
     verified: &Value,
     map_digest: &str,
 ) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let linked = matches!(route, CoverageRouteId::RegallocLinked);
     let route_name = route.as_str();
 
@@ -93,13 +92,21 @@ pub fn require_route_binding(
         return Err(format!("incomplete {route_name} diagnostic evidence"));
     };
 
-    if caller_text_len > length
-        || !axioms_ok
-        || !is_lower_hex_64(Some(raw))
-        || !is_lower_hex_64(Some(ssa_blake3))
-        || !is_lower_hex_64(Some(map_digest))
-        || !is_lower_hex_64(stmt_blake3)
-        || !is_lower_hex_64(semantics_blake3)
+    let missing_bindings = u32::from(
+        caller_text_len > length
+            || !axioms_ok
+            || !is_lower_hex_64(Some(raw))
+            || !is_lower_hex_64(Some(ssa_blake3))
+            || !is_lower_hex_64(Some(map_digest))
+            || !is_lower_hex_64(stmt_blake3)
+            || !is_lower_hex_64(semantics_blake3),
+    );
+    if noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(
+        0,
+        missing_bindings,
+        0,
+    )
+    .is_err()
     {
         return Err(format!("incomplete {route_name} diagnostic evidence"));
     }

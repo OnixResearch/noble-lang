@@ -3202,9 +3202,15 @@ fn verify_x86_ct_with_max_iters(
                     base,
                     disp: _,
                 } => {
-                    if spec.is_secret_timing_hazard_op
+                    let is_secret_load_addr = spec.is_secret_timing_hazard_op
                         && spec.ct_hazard_kind == CtHazardKind::MemAddr
-                        && st.get(base)
+                        && st.get(base);
+                    if noble_verified_cores::isa_lap_core::check_ct_step_safe(
+                        false,
+                        is_secret_load_addr,
+                        false,
+                    )
+                    .is_err()
                     {
                         return Err(CtViolation {
                             pc_index: pc,
@@ -3223,9 +3229,15 @@ fn verify_x86_ct_with_max_iters(
                     disp: _,
                     src,
                 } => {
-                    if spec.is_secret_timing_hazard_op
+                    let is_secret_store_addr = spec.is_secret_timing_hazard_op
                         && spec.ct_hazard_kind == CtHazardKind::MemAddr
-                        && st.get(base)
+                        && st.get(base);
+                    if noble_verified_cores::isa_lap_core::check_ct_step_safe(
+                        false,
+                        is_secret_store_addr,
+                        false,
+                    )
+                    .is_err()
                     {
                         return Err(CtViolation {
                             pc_index: pc,
@@ -3240,10 +3252,16 @@ fn verify_x86_ct_with_max_iters(
                 }
                 RegAllocInst::JccRel32 { cc: _, rel32: _ }
                 | RegAllocInst::JccRel8 { cc: _, rel8: _ } => {
-                    if spec.is_secret_timing_hazard_op
+                    let is_secret_branch = spec.is_secret_timing_hazard_op
                         && spec.ct_hazard_kind == CtHazardKind::BranchOnFlags
                         && spec.reads_cond_flags()
-                        && st.flags
+                        && st.flags;
+                    if noble_verified_cores::isa_lap_core::check_ct_step_safe(
+                        is_secret_branch,
+                        false,
+                        false,
+                    )
+                    .is_err()
                     {
                         return Err(CtViolation {
                             pc_index: pc,
@@ -3324,7 +3342,6 @@ fn verify_x86_ct_with_max_iters(
         !converged,
     )
     .is_err()
-        || noble_verified_cores::isa_lap_core::check_ct_step_safe(false, false, false).is_err()
     {
         return Err(CtViolation {
             pc_index: 0,

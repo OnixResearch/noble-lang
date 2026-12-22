@@ -22,7 +22,6 @@ fn dispatch(req: &Request) -> Response {
 }
 
 fn main() {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_egglog_and_codebase_gate(0, 1, true).is_ok());
     let args: Vec<String> = std::env::args().collect();
     let input = if args.len() == 3 && args[1] == "--request" {
         match std::fs::read_to_string(&args[2]) {
@@ -53,6 +52,23 @@ fn main() {
         }
         buf
     };
+
+    const MAX_EGGLOG_REQ_BYTES: u64 = 64 * 1024 * 1024;
+    if noble_verified_cores::tools_dev_core::check_egglog_and_codebase_gate(
+        input.len() as u64,
+        MAX_EGGLOG_REQ_BYTES,
+        !input.trim().is_empty(),
+    )
+    .is_err()
+    {
+        let resp = Response::unknown(
+            "producer-internal",
+            format!("invalid request payload length {}", input.len()),
+            ProducerStats::default(),
+        );
+        println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+        std::process::exit(2);
+    }
 
     let req: Request = match serde_json::from_str(&input) {
         Ok(r) => r,

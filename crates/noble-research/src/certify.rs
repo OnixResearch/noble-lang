@@ -105,7 +105,6 @@ pub struct CertifyArgs {
 }
 
 pub fn env_or(key: &str, default: &str) -> String {
-    if noble_verified_cores::research_core::check_certify_and_equiv_gate(true, true, 0).is_err() { return default.to_string(); }
     std::env::var(key)
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -289,7 +288,14 @@ pub fn validate_lean_axioms_output(decl_name: &str, stdout: &str) -> Result<Stri
     let line = matching[0];
     let allowed_none = format!("'{decl_name}' does not depend on any axioms");
     let allowed_propext = format!("'{decl_name}' depends on axioms: [propext]");
-    if line == allowed_none || line == allowed_propext {
+    let axioms_clean = line == allowed_none || line == allowed_propext;
+    if noble_verified_cores::research_core::check_certify_and_equiv_gate(
+        !decl_name.is_empty(),
+        axioms_clean,
+        0,
+    )
+    .is_ok()
+    {
         Ok(line.to_string())
     } else {
         Err(format!(

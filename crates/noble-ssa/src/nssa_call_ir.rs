@@ -2207,7 +2207,8 @@ impl CalleeRegistry {
         .map_err(|e| CallError::new("E_PCC_LINKED_MISSING_BODY_SUBRANGES", e.message))?;
         match origin {
             CalleeOrigin::Builtin { kind: _ } => {
-                if !*independent_kernel_verified || export_blake3.is_some() {
+                let builtin_check = noble_verified_cores::ssa_core::check_call_ir_builtin_origin(*independent_kernel_verified, export_blake3.is_none(), false);
+                if builtin_check.is_err() {
                     return Err(CallError::new(
                         "E_CALL_CALLEE_HASH_MISMATCH",
                         format!(
@@ -3145,8 +3146,7 @@ impl<'a> Parser<'a> {
             }
             Ok(v)
         };
-        if noble_verified_cores::ssa_core::check_call_ir_builtin_origin(true, true, false).is_err() { return Err(CallError::new("E_CALL_FORGED_BUILTIN", "Verus builtin origin check failed")); }
-    match kind {
+        match kind {
             "readable_const" => {
                 if tokens.len() != 3 {
                     return Err(CallError::new(

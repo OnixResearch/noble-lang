@@ -176,7 +176,24 @@ pub enum AmxA64Inst {
 
 /// Encode a single [`AmxA64Inst`] into its exact 32-bit little-endian AArch64 instruction word.
 pub fn encode_amx_a64_word(inst: AmxA64Inst) -> Result<u32, AmxV2Error> {
-    noble_verified_cores::lower_core::check_npkg_so_and_accel_container(true, true, true, true).map_err(|e| AmxV2Error::Encode(format!("{e:?}")))?;
+    let (op_valid, reg_valid) = match inst {
+        AmxA64Inst::A64(_) | AmxA64Inst::AmxSet | AmxA64Inst::AmxClr => (true, true),
+        AmxA64Inst::Amx { op, reg } => (op != AmxOp::SetClr, (reg as u32) < 31),
+    };
+    if noble_verified_cores::lower_core::check_npkg_so_and_accel_container(
+        op_valid, reg_valid, true, true,
+    )
+    .is_err()
+    {
+        if !op_valid {
+            return Err(AmxV2Error::Encode(
+                "use AmxA64Inst::AmxSet or AmxClr for op=17".into(),
+            ));
+        }
+        return Err(AmxV2Error::Encode(
+            "AMX operand register must be x0..=x30 (not sp/xzr)".into(),
+        ));
+    }
     match inst {
         AmxA64Inst::A64(base) => {
             encode_a64_word(&base).map_err(|e| AmxV2Error::Encode(format!("{e:?}")))

@@ -1037,7 +1037,6 @@ pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
 
 /// Execute `noble-ci-gates tcb-footprint-report`.
 pub fn run_tcb_footprint_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(0, u64::MAX, 0, true).map_err(|e| format!("{e:?}"))?;
     let mut json_only = false;
     let mut markdown_only = false;
     let mut effective_root = repo_root.to_path_buf();
@@ -1067,6 +1066,21 @@ pub fn run_tcb_footprint_cli(repo_root: &Path, args: &[String]) -> Result<(), St
     }
 
     let report = build_tcb_footprint_report(&effective_root)?;
+    let live_loc = report
+        .option_b_receipt_dependencies
+        .totals
+        .option_b_live_rust_tcb_prod_loc as u64;
+    let full_loc = report
+        .option_b_receipt_dependencies
+        .totals
+        .option_b_full_including_pvh_os_rust_tcb_prod_loc as u64;
+    noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(
+        live_loc,
+        full_loc,
+        0,
+        live_loc > 0,
+    )
+    .map_err(|e| format!("TCB footprint Verus invariant failed: {e:?}"))?;
     let pretty_json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("failed serializing TCB footprint report: {e}"))?;
 

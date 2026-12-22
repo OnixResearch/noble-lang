@@ -90,9 +90,16 @@ pub const PURE_NOBLE_OS_SESSION_STEPS: &[(&str, &str)] = &[
 
 /// Audit a 72 KiB Pure Noble OS Static-PVH ELF64 using Verus-verified `noble-pcc-core`.
 pub fn audit_pure_noble_os_pvh_elf(elf: &[u8]) -> Result<R5BootFacts, String> {
-    noble_verified_cores::tools_dev_core::check_chaos_dst_seed_and_slot_gate(0, 1, true, true).map_err(|e| format!("{e:?}"))?;
-    audit_static_pvh_boot_image(elf, &PURE_NOBLE_OS_BOOT_LAYOUT)
-        .map_err(|e| format!("Verus static PVH audit rejected ELF: {e:?}"))
+    let facts = audit_static_pvh_boot_image(elf, &PURE_NOBLE_OS_BOOT_LAYOUT)
+        .map_err(|e| format!("Verus static PVH audit rejected ELF: {e:?}"))?;
+    noble_verified_cores::tools_dev_core::check_chaos_dst_seed_and_slot_gate(
+        elf.len() as u64,
+        u64::MAX,
+        !elf.is_empty(),
+        elf.len() >= 64,
+    )
+    .map_err(|e| format!("Verus chaos DST boot invariant failed: {e:?}"))?;
+    Ok(facts)
 }
 
 /// Flip a single bit at `file_offset` (strictly inside the verified kernel RX range).

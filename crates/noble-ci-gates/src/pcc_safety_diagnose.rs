@@ -58,7 +58,6 @@ pub fn build_diagnostic_lean_source(consumer_src: &str) -> Option<String> {
 
 /// Execute `noble-ci-gates pcc-safety-diagnose`.
 pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let mut lean_bin: Option<PathBuf> = None;
     let mut olean_dir: Option<PathBuf> = None;
     let mut noble_lower_opt: Option<PathBuf> = None;
@@ -211,7 +210,14 @@ fn run_diagnose_consumer_file(
     for line in cleaned.split('\n') {
         println!("   {line}");
     }
-    if run.status.success() {
+    let exit_failures = u32::from(!run.status.success());
+    if noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(
+        exit_failures,
+        0,
+        0,
+    )
+    .is_ok()
+    {
         Ok(())
     } else {
         Err("diagnostic Lean evaluation exited non-zero".to_string())

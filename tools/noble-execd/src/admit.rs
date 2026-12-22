@@ -197,7 +197,17 @@ fn inspect_executable_entry(payload: &[u8]) -> Result<Option<u64>, crate::error:
 pub fn reject_dev_ci_pubkey(
     pubkey: &noble_pcc::pqc_lms::LmsPublicKey,
 ) -> Result<(), crate::error::Failure> {
-    if noble_verified_cores::tools_runtime_core::check_execd_sandbox_and_rpc_gate(true, true, 0, u64::MAX).is_err() || noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey_bytes(&pubkey.to_bytes()) {
+    let pubkey_bytes = pubkey.to_bytes();
+    let is_non_dev_key =
+        !noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey_bytes(&pubkey_bytes);
+    if noble_verified_cores::tools_runtime_core::check_execd_sandbox_and_rpc_gate(
+        is_non_dev_key,
+        true,
+        pubkey_bytes.len() as u64,
+        u64::MAX,
+    )
+    .is_err()
+    {
         return Err(crate::error::Failure::new(
             noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
             format!(

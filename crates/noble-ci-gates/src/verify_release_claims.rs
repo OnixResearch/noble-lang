@@ -1134,7 +1134,6 @@ fn write_admitted_composed_json(path: &Path, report: &Value) -> Result<(), Strin
 
 /// Execute `noble-ci-gates verify-release-claims`.
 pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(true, true, true).map_err(|e| format!("{e:?}"))?;
     let mut opts = VerifyReleaseClaimsOpts {
         check_only: false,
         live_replay: false,
@@ -1226,6 +1225,12 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
     )?;
 
     let stage0 = verify_stage0_behavioral_identities(root, &nx_nvme, &p2b_gpu)?;
+    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(
+        !stage0.nvme.dossier_blake3.is_empty() && !stage0.composed.dossier_blake3.is_empty(),
+        !stage0.composed_approval_blake3.is_empty(),
+        stage0.nvme.dual_spec_cases > 0 && stage0.composed.dual_spec_cases > 0,
+    )
+    .map_err(|e| format!("release claims Verus dossier gate failed: {e:?}"))?;
 
     let tmp_dir = crate::create_private_temp_dir("noble-release-claims")?;
 

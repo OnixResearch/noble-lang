@@ -2093,7 +2093,6 @@ struct FullParserOpts {
 
 /// Execute `noble-ci-gates check-full-parser-refinement`.
 pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_parser_refinement_and_lap_audit(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let mut opts = FullParserOpts {
         noble_lower: None,
         check: false,
@@ -2628,7 +2627,10 @@ fn run_full_parser_inner(
         }
     }
 
-    if fatal_count > 0 {
+    let fatal_u32 = u32::try_from(fatal_count).unwrap_or(u32::MAX);
+    if noble_verified_cores::ci_gates_core::check_parser_refinement_and_lap_audit(fatal_u32, 0, 0)
+        .is_err()
+    {
         Err(format!(
             "full-parser refinement gate failed with {fatal_count} fatal failure(s)"
         ))
