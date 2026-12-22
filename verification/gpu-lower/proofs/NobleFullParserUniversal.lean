@@ -1,7 +1,7 @@
 /-
   NobleFullParserUniversal.lean
   =============================
-  Universal All-Input Refinement Proofs for the Shipped Full HTTP/1.1 (`3,682 B`)
+  Universal All-Input Refinement Proofs for the Shipped Full HTTP/1.1 (`2,831 B`)
   and DNS (`1,180 B`) Native x86-64 Parsers (`NobleFullParserExecution.Universal`).
 
   Discharges BOTH:
@@ -89,7 +89,7 @@ theorem univPath_append_exec {p : Parser} {rr : List MemRange} {m n : Nat} {s0 s
   | cons hl hs _ ih => rw [Nat.succ_add]; exact .cons hl hs (ih he)
 
 /-- Unified decoded body instruction covering all non-prologue/non-epilogue instructions
-of `dnsShippedBytes` (`1,180 B`) and `http1ShippedBytes` (`3,682 B`). -/
+of `dnsShippedBytes` (`1,180 B`) and `http1ShippedBytes` (`2,831 B`). -/
 inductive UnivParserInst where
   | movRR         (dst src : Gpr) (len : Nat)
   | movImm        (dst : Gpr) (imm : BitVec 64) (len : Nat)
@@ -396,7 +396,7 @@ def runUnivBlock (localsSize : Nat) (rd : Nat → UInt8) (len : Nat) :
 /-! ### Exact State Abstraction Relation (`UnivParserStateMatches`) -/
 
 def parserLocalsSize : Parser → Nat
-  | .http => 304
+  | .http => 208
   | .dns  => 112
 
 /-- Concrete state correspondence between `UnivParserFrame` and `RALinkedState`. -/
@@ -1484,7 +1484,7 @@ def parserBodyStartPc : Parser → Nat
   | .dns  => 0x11
 
 def parserEpiStartPc : Parser → Nat
-  | .http => 0xe50
+  | .http => 0xafd
   | .dns  => 0x48d
 
 /-- Initial abstract frame immediately after the 8-instruction System V prologue. -/
@@ -1524,7 +1524,7 @@ private theorem prologue_decode_http :
     decodeLinkedAt http1ShippedBytes 7 = some (.base (.pushReg .r15), 9) ∧
     decodeLinkedAt http1ShippedBytes 9 = some (.base (.pushReg .rbp), 10) ∧
     decodeLinkedAt http1ShippedBytes 10 = some (.base (.movRR .rbp .rsp), 13) ∧
-    decodeLinkedAt http1ShippedBytes 13 = some (.base (.aluRI32 .sub .rsp 0x130#32), 20) :=
+    decodeLinkedAt http1ShippedBytes 13 = some (.base (.aluRI32 .sub .rsp 0xd0#32), 20) :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem decodeLinkedAt_shift {code tail : List UInt8} {base off : Nat}
@@ -1574,17 +1574,17 @@ private theorem epilogue_decode_dns :
     (decodeLinkedAt_shift (off := 14) hd).trans rfl⟩
 
 private theorem epilogue_decode_http :
-    decodeLinkedAt http1ShippedBytes 0xe50 = some (.base (.aluRI32 .add .rsp 0x130#32), 0xe57) ∧
-    decodeLinkedAt http1ShippedBytes 0xe57 = some (.base (.popReg .rbp), 0xe58) ∧
-    decodeLinkedAt http1ShippedBytes 0xe58 = some (.base (.popReg .r15), 0xe5a) ∧
-    decodeLinkedAt http1ShippedBytes 0xe5a = some (.base (.popReg .r14), 0xe5c) ∧
-    decodeLinkedAt http1ShippedBytes 0xe5c = some (.base (.popReg .r13), 0xe5e) ∧
-    decodeLinkedAt http1ShippedBytes 0xe5e = some (.base (.popReg .r12), 0xe60) ∧
-    decodeLinkedAt http1ShippedBytes 0xe60 = some (.base (.popReg .rbx), 0xe61) ∧
-    decodeLinkedAt http1ShippedBytes 0xe61 = some (.base .ret, 0xe62) := by
-  have hd : http1ShippedBytes.drop 0xe50 =
-      [0x48, 0x81, 0xc4, 0x30, 0x01, 0x00, 0x00, 0x5d, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3] :=
-    drop_via_dropN64 57 16 http1ShippedBytes _ rfl
+    decodeLinkedAt http1ShippedBytes 0xafd = some (.base (.aluRI32 .add .rsp 0xd0#32), 0xb04) ∧
+    decodeLinkedAt http1ShippedBytes 0xb04 = some (.base (.popReg .rbp), 0xb05) ∧
+    decodeLinkedAt http1ShippedBytes 0xb05 = some (.base (.popReg .r15), 0xb07) ∧
+    decodeLinkedAt http1ShippedBytes 0xb07 = some (.base (.popReg .r14), 0xb09) ∧
+    decodeLinkedAt http1ShippedBytes 0xb09 = some (.base (.popReg .r13), 0xb0b) ∧
+    decodeLinkedAt http1ShippedBytes 0xb0b = some (.base (.popReg .r12), 0xb0d) ∧
+    decodeLinkedAt http1ShippedBytes 0xb0d = some (.base (.popReg .rbx), 0xb0e) ∧
+    decodeLinkedAt http1ShippedBytes 0xb0e = some (.base .ret, 0xb0f) := by
+  have hd : http1ShippedBytes.drop 0xafd =
+      [0x48, 0x81, 0xc4, 0xd0, 0x00, 0x00, 0x00, 0x5d, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3] :=
+    drop_via_dropN64 43 61 http1ShippedBytes _ rfl
   exact ⟨
     (decodeLinkedAt_shift (off := 0) hd).trans rfl,
     (decodeLinkedAt_shift (off := 7) hd).trans rfl,
@@ -1636,7 +1636,7 @@ private theorem mkUnifiedMem_outside_parser (p : Parser) (op : BitVec 64) (input
     omega
   | http =>
     simp only [Parser.stack] at hoff hnat
-    have hbase : (0x80008#64 - BitVec.ofNat 64 352).toNat = 0x7fea8 := by decide
+    have hbase : (0x80008#64 - BitVec.ofNat 64 256).toNat = 0x7ff08 := by decide
     rw [BitVec.toNat_add, hbase, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show off < 2 ^ 64 by omega),
         Nat.mod_eq_of_lt (by omega)] at hnat
     omega
@@ -1822,8 +1822,8 @@ theorem parser_prologue_sound (p : Parser) (op : BitVec 64) (input : List UInt8)
     intro r; cases r <;> rfl
   | http =>
     obtain ⟨d0, d1, d2, d3, d4, d5, d6, d7⟩ := prologue_decode_http
-    let r8 := updateReg r7 .rsp 0x7fea8#64
-    let s8 : RALinkedState := { s0 with regs := r8, mem := m6, pc := 20, stackDepth := 352, peakStack := 352 }
+    let r8 := updateReg r7 .rsp 0x7ff08#64
+    let s8 : RALinkedState := { s0 with regs := r8, mem := m6, pc := 20, stackDepth := 256, peakStack := 256 }
     have h0_pc : s0.pc = 0 := rfl
     have h0 : step .http (entry op input).readable s0 = some s1 := by
       simp only [step, Parser.code, h0_pc, d0, stepRANonCall, hr0_rsp, hr0_rbx]; rfl
@@ -1925,14 +1925,14 @@ theorem parser_epilogue_sound (p : Parser) (op : BitVec 64) (input : List UInt8)
     · simp only [words, s8, hm.ctx0_eq, hm.ctx1_eq, hm.ctx2_eq, hm.ctx3_eq]
   | http =>
     obtain ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩ := epilogue_decode_http
-    let s1 : RALinkedState := { s0 with regs := r1, pc := 0xe57, stackDepth := 48 }
-    let s2 : RALinkedState := { s0 with regs := r2, pc := 0xe58, stackDepth := 40 }
-    let s3 : RALinkedState := { s0 with regs := r3, pc := 0xe5a, stackDepth := 32 }
-    let s4 : RALinkedState := { s0 with regs := r4, pc := 0xe5c, stackDepth := 24 }
-    let s5 : RALinkedState := { s0 with regs := r5, pc := 0xe5e, stackDepth := 16 }
-    let s6 : RALinkedState := { s0 with regs := r6, pc := 0xe60, stackDepth := 8 }
-    let s7 : RALinkedState := { s0 with regs := r7, pc := 0xe61, stackDepth := 0 }
-    let s8 : RALinkedState := { s0 with regs := r8, pc := 0xe62, stackDepth := 0, halted := true, retPc := 0x90000#64 }
+    let s1 : RALinkedState := { s0 with regs := r1, pc := 0xb04, stackDepth := 48 }
+    let s2 : RALinkedState := { s0 with regs := r2, pc := 0xb05, stackDepth := 40 }
+    let s3 : RALinkedState := { s0 with regs := r3, pc := 0xb07, stackDepth := 32 }
+    let s4 : RALinkedState := { s0 with regs := r4, pc := 0xb09, stackDepth := 24 }
+    let s5 : RALinkedState := { s0 with regs := r5, pc := 0xb0b, stackDepth := 16 }
+    let s6 : RALinkedState := { s0 with regs := r6, pc := 0xb0d, stackDepth := 8 }
+    let s7 : RALinkedState := { s0 with regs := r7, pc := 0xb0e, stackDepth := 0 }
+    let s8 : RALinkedState := { s0 with regs := r8, pc := 0xb0f, stackDepth := 0, halted := true, retPc := 0x90000#64 }
     have h0 : step .http (entry op input).readable s0 = some s1 := by
       simp only [step, Parser.code, hs_pc, parserEpiStartPc, e0, stepRANonCall,
         hm.depth_eq, Parser.stack, hs_rsp, evalAluOp]; rfl
@@ -2586,19 +2586,19 @@ private def dnsBodyBlocks : List (Nat × List UnivParserInst) := [
   -- #41 @ 0x360 (6 insns)
   (0x360, [.loadSpill .rax 0x10 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x40 4, .loadSpill .rcx 0x48 4, .cmpRR .rax .rcx 3, .jcc .uge 0x39f 6]),
   -- #42 @ 0x379 (4 insns)
-  (0x379, [.loadSpill .r11 0x38 4, .aluRI .add .r11 0x4#64 4, .cmpRR .r11 .r13 3, .jcc .ugt 0x393 6]),
+  (0x379, [.loadSpill .r8 0x38 4, .aluRI .add .r8 0x4#64 4, .cmpRR .r8 .r13 3, .jcc .ugt 0x393 6]),
   -- #43 @ 0x38a (2 insns)
-  (0x38a, [.storeSpill 0x38 .r11 4, .jmp 0x39a 5]),
+  (0x38a, [.storeSpill 0x38 .r8 4, .jmp 0x39a 5]),
   -- #44 @ 0x393 (1 insns)
   (0x393, [.movImm .r9 0xfffffffffffffffe#64 7]),
   -- #45 @ 0x39a (1 insns)
   (0x39a, [.jmp 0x41e 5]),
   -- #46 @ 0x39f (4 insns)
-  (0x39f, [.loadSpill .r11 0x38 4, .aluRI .add .r11 0xa#64 4, .cmpRR .r11 .r13 3, .jcc .ugt 0x417 6]),
+  (0x39f, [.loadSpill .r8 0x38 4, .aluRI .add .r8 0xa#64 4, .cmpRR .r8 .r13 3, .jcc .ugt 0x417 6]),
   -- #47 @ 0x3b0 (20 insns)
-  (0x3b0, [.loadSpill .rbx 0x38 4, .aluRI .add .rbx 0x8#64 4, .loadSpill .r12 0x38 4, .aluRI .add .r12 0x9#64 4, .movRR .r15 .rbx 3, .aluRI .band .r15 0x1ff#64 7, .movRR .rbx .r12 3, .aluRI .band .rbx 0x1ff#64 7, .loadSpill .rdi 0x8 4, .loadU8Idx .r12 .rdi .r15 5, .loadSpill .rdi 0x8 4, .loadU8Idx .r15 .rdi .rbx 5, .movRR .rbx .r12 3, .shiftImm .shl .rbx 8 4, .movRR .r12 .rbx 3, .aluRR .bor .r12 .r15 3, .movRR .rbx .r11 3, .aluRR .add .rbx .r12 3, .cmpRR .rbx .r13 3, .jcc .ugt 0x40b 6]),
+  (0x3b0, [.loadSpill .r10 0x38 4, .aluRI .add .r10 0x8#64 4, .loadSpill .r11 0x38 4, .aluRI .add .r11 0x9#64 4, .movRR .rbx .r10 3, .aluRI .band .rbx 0x1ff#64 7, .movRR .r10 .r11 3, .aluRI .band .r10 0x1ff#64 7, .loadSpill .rdi 0x8 4, .loadU8Idx .r11 .rdi .rbx 5, .loadSpill .rdi 0x8 4, .loadU8Idx .rbx .rdi .r10 5, .movRR .r10 .r11 3, .shiftImm .shl .r10 8 4, .movRR .r11 .r10 3, .aluRR .bor .r11 .rbx 3, .movRR .r10 .r8 3, .aluRR .add .r10 .r11 3, .cmpRR .r10 .r13 3, .jcc .ugt 0x40b 6]),
   -- #48 @ 0x402 (2 insns)
-  (0x402, [.storeSpill 0x38 .rbx 4, .jmp 0x412 5]),
+  (0x402, [.storeSpill 0x38 .r10 4, .jmp 0x412 5]),
   -- #49 @ 0x40b (1 insns)
   (0x40b, [.movImm .r9 0xfffffffffffffffe#64 7]),
   -- #50 @ 0x412 (1 insns)
@@ -3863,7 +3863,7 @@ private theorem dns_rec_loop_run {op : BitVec 64} {input : List UInt8}
               exact decide_eq_false hq4
             have h42 : ∃ fs43, UnivReach .dns op input fs42 fs43 ∧
                 fs43.pc = 0x38a ∧ fs43.regs.r13 = BitVec.ofNat 64 input.length ∧
-                fs43.regs.r9 = 0#64 ∧ fs43.regs.r11 = BitVec.ofNat 64 (nextOff + 4) ∧
+                fs43.regs.r9 = 0#64 ∧ fs43.regs.r8 = BitVec.ofNat 64 (nextOff + 4) ∧
                 fs43.slots = fs42.slots := by
               apply dnsStep_ex hLen4097 42 rfl hpc42
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -3927,7 +3927,7 @@ private theorem dns_rec_loop_run {op : BitVec 64} {input : List UInt8}
               exact decide_eq_false hrr10
             have h46 : ∃ fs47, UnivReach .dns op input fs46 fs47 ∧
                 fs47.pc = 0x3b0 ∧ fs47.regs.r13 = BitVec.ofNat 64 input.length ∧
-                fs47.regs.r9 = 0#64 ∧ fs47.regs.r11 = BitVec.ofNat 64 (nextOff + 10) ∧
+                fs47.regs.r9 = 0#64 ∧ fs47.regs.r8 = BitVec.ofNat 64 (nextOff + 10) ∧
                 fs47.slots = fs46.slots := by
               apply dnsStep_ex hLen4097 46 rfl hpc46
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -3996,7 +3996,7 @@ private theorem dns_rec_loop_run {op : BitVec 64} {input : List UInt8}
                 exact decide_eq_false hrrEnd
               have h47 : ∃ fs48, UnivReach .dns op input fs47 fs48 ∧
                   fs48.pc = 0x402 ∧ fs48.regs.r13 = BitVec.ofNat 64 input.length ∧
-                  fs48.regs.r9 = 0#64 ∧ fs48.regs.rbx = BitVec.ofNat 64 (nextOff + 10 + rdLen) ∧
+                  fs48.regs.r9 = 0#64 ∧ fs48.regs.r10 = BitVec.ofNat 64 (nextOff + 10 + rdLen) ∧
                   fs48.slots = fs46.slots := by
                 apply dnsStep_ex hLen4097 47 rfl hpc47
                 simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -4288,320 +4288,320 @@ theorem dns_universal : NobleFullParserExecution.Universal .dns := by
 
 private def httpBodyChunk0 : List (Nat × List UnivParserInst) := [
   -- idx 0 (#0) @ 0x14 (8 insns)
-  (0x14, [.storeSpill 0x128 .rdi 7, .storeSpill 0x18 .rsi 4, .movRR .r8 .rdx 3, .storeSpill 0x110 .rcx 7, .movImm .rax 0xffffffffffffffd4#64 7, .storeSpill 0x118 .rax 7, .cmpRI .r8 0x1#64 4, .jcc .ne 0xe49 6]),
+  (0x14, [.storeSpill 0xd0 .rdi 7, .storeSpill 0x18 .rsi 4, .movRR .r8 .rdx 3, .storeSpill 0xb8 .rcx 7, .movImm .rax 0xffffffffffffffd4#64 7, .storeSpill 0xc0 .rax 7, .cmpRI .r8 0x1#64 4, .jcc .ne 0xaf6 6]),
   -- idx 1 (#1) @ 0x41 (12 insns)
-  (0x41, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0x110 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r8 4, .cmpStack 0x110 0x1000#64 11, .setccAl .ule 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0xe3b 6]),
+  (0x41, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0xb8 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r8 4, .cmpStack 0xb8 0x1000#64 11, .setccAl .ule 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0xae8 6]),
   -- idx 2 (#2) @ 0x78 (28 insns)
-  (0x78, [.xorZero .rax 2, .storeSpill 0x30 .rax 4, .xorZero .rax 2, .storeSpill 0xd0 .rax 7, .xorZero .rax 2, .storeSpill 0x60 .rax 4, .xorZero .rax 2, .storeSpill 0x20 .rax 4, .xorZero .rax 2, .storeSpill 0xc0 .rax 7, .xorZero .rax 2, .storeSpill 0xc8 .rax 7, .xorZero .rax 2, .storeSpill 0x120 .rax 7, .xorZero .rax 2, .storeSpill 0x88 .rax 7, .xorZero .rax 2, .storeSpill 0x58 .rax 4, .xorZero .rax 2, .storeSpill 0x90 .rax 7, .xorZero .rax 2, .storeSpill 0x98 .rax 7, .xorZero .rax 2, .storeSpill 0x68 .rax 4, .xorZero .rax 2, .storeSpill 0x70 .rax 4, .xorZero .rax 2, .storeSpill 0x28 .rax 4]),
-  -- idx 3 (#3) @ 0xe1 (4 insns)
-  (0xe1, [.loadSpill .rax 0x28 4, .loadSpill .rcx 0x110 7, .cmpRR .rax .rcx 3, .jcc .uge 0xd13 6]),
-  -- idx 4 (#4) @ 0xf5 (15 insns)
-  (0xf5, [.cmpStack 0x30 0x0#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x38 .rax 4, .cmpStack 0xd0 0x0#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x50 .rax 4, .loadSpill .rax 0x38 4, .loadSpill .rcx 0x50 4, .aluRR .band .rax .rcx 3, .storeSpill 0x78 .rax 4, .loadSpill .rax 0x78 4, .testSelf .rax 3, .jcc .eq 0xd03 6]),
-  -- idx 5 (#5) @ 0x132 (50 insns)
-  (0x132, [.loadSpill .rax 0x28 4, .aluRI .band .rax 0xfff#64 7, .storeSpill 0x38 .rax 4, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0x38 4, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0x50 .rax 4, .cmpStack 0x50 0x20#64 5, .setccAl .ult 3, .movzxAl .rax 3, .storeSpill 0x38 .rax 4, .cmpStack 0x50 0x9#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xa0 .rax 7, .cmpStack 0x50 0xa#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x78 .rax 4, .cmpStack 0x50 0xd#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xa8 .rax 7, .cmpStack 0x50 0x7f#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xa0 7, .loadSpill .rcx 0x78 4, .aluRR .bor .rax .rcx 3, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .loadSpill .rcx 0xa8 7, .aluRR .bor .rax .rcx 3, .storeSpill 0xd8 .rax 7, .cmpStack 0xd8 0x0#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0x38 4, .loadSpill .rcx 0xb8 7, .aluRR .band .rax .rcx 3, .storeSpill 0xd8 .rax 7, .loadSpill .rax 0xd8 7, .loadSpill .rcx 0xb0 7, .aluRR .bor .rax .rcx 3, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .testSelf .rax 3, .jcc .eq 0x22e 6]),
-  -- idx 6 (#6) @ 0x21e (3 insns)
-  (0x21e, [.movImm .rax 0xfffffffffffffffd#64 7, .storeSpill 0x30 .rax 4, .jmp 0xd03 5]),
-  -- idx 7 (#7) @ 0x22e (2 insns)
-  (0x22e, [.cmpStack 0x88 0x1#64 8, .jcc .ne 0xbbf 6]),
-  -- idx 8 (#8) @ 0x23c (3 insns)
-  (0x23c, [.loadSpill .rax 0x78 4, .testSelf .rax 3, .jcc .eq 0xbaf 6]),
-  -- idx 9 (#9) @ 0x249 (11 insns)
-  (0x249, [.xorZero .rax 2, .storeSpill 0x88 .rax 7, .loadSpill .rax 0x28 4, .aluRI .sub .rax 0x1#64 4, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .storeSpill 0xd8 .rax 7, .cmpStack 0x60 0x0#64 5, .jcc .ne 0x6d6 6]),
-  -- idx 10 (#10) @ 0x281 (2 insns)
-  (0x281, [.cmpStack 0x58 0x2#64 5, .jcc .ne 0x6c6 6]),
-  -- idx 11 (#11) @ 0x28c (53 insns)
-  (0x28c, [.loadSpill .rax 0x90 7, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .storeSpill 0xe0 .rax 7, .loadSpill .rax 0x90 7, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x98 7, .loadSpill .rcx 0x38 4, .aluRR .sub .rax .rcx 3, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0x98 7, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0x38 4, .aluRR .sub .rax .rcx 3, .storeSpill 0xe8 .rax 7, .movImm .rax 0x1#64 5, .loadSpill .rcx 0xe0 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .rax 3, .storeSpill 0xb0 .rax 7, .movImm .rax 0x1#64 5, .loadSpill .rcx 0xb8 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .rax 3, .storeSpill 0xe0 .rax 7, .cmpStack 0xb8 0x400#64 11, .setccAl .ule 3, .movzxAl .rax 3, .storeSpill 0xf0 .rax 7, .cmpStack 0xe8 0x8#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0xe0 7, .aluRR .band .rax .rcx 3, .storeSpill 0xe8 .rax 7, .loadSpill .rax 0xe8 7, .loadSpill .rcx 0xf0 7, .aluRR .band .rax .rcx 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0xb8 7, .aluRR .band .rax .rcx 3, .storeSpill 0xe0 .rax 7, .loadSpill .rax 0xe0 7, .testSelf .rax 3, .jcc .eq 0x6b6 6]),
-  -- idx 12 (#12.0) @ 0x3a6 (45 insns)
-  (0x3a6, [.loadSpill .rax 0x38 4, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x1#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xe0 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x2#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xe8 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x3#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xf0 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x4#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xf8 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x5#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0x100 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x6#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0x108 .rax 7, .loadSpill .rax 0x38 4, .aluRI .add .rax 0x7#64 4, .storeSpill 0xb8 .rax 7, .loadSpill .rax 0xb8 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0x38 .rax 4]),
-  -- idx 13 (#12.1) @ 0x4b1 (32 insns)
-  (0x4b1, [.loadSpill .rdi 0x18 4, .loadSpill .rcx 0xb0 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xb8 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0xe0 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xb0 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0xe8 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xe0 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0xf0 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xe8 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0xf8 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xf0 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0x100 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xf8 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0x108 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0x100 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0x38 4, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0x108 .rax 7]),
-  -- idx 14 (#12.2) @ 0x55e (32 insns)
-  (0x55e, [.cmpStack 0xb8 0x48#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x38 .rax 4, .cmpStack 0xb0 0x54#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb8 .rax 7, .cmpStack 0xe0 0x54#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb0 .rax 7, .cmpStack 0xe8 0x50#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xe0 .rax 7, .cmpStack 0xf0 0x2f#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xe8 .rax 7, .cmpStack 0xf8 0x31#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xf0 .rax 7, .cmpStack 0x100 0x2e#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xf8 .rax 7, .cmpStack 0x108 0x31#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x100 .rax 7]),
-  -- idx 15 (#12.3) @ 0x603 (31 insns)
-  (0x603, [.loadSpill .rax 0x38 4, .loadSpill .rcx 0xb8 7, .aluRR .band .rax .rcx 3, .storeSpill 0x108 .rax 7, .loadSpill .rax 0x108 7, .loadSpill .rcx 0xb0 7, .aluRR .band .rax .rcx 3, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .loadSpill .rcx 0xe0 7, .aluRR .band .rax .rcx 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0xe8 7, .aluRR .band .rax .rcx 3, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .loadSpill .rcx 0xf0 7, .aluRR .band .rax .rcx 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .loadSpill .rcx 0xf8 7, .aluRR .band .rax .rcx 3, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .loadSpill .rcx 0x100 7, .aluRR .band .rax .rcx 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .testSelf .rax 3, .jcc .ne 0x6b1 6]),
-  -- idx 16 (#13) @ 0x6a6 (2 insns)
-  (0x6a6, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 17 (#14) @ 0x6b1 (1 insns)
-  (0x6b1, [.jmp 0x6c1 5]),
-  -- idx 18 (#15) @ 0x6b6 (2 insns)
-  (0x6b6, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 19 (#16) @ 0x6c1 (1 insns)
-  (0x6c1, [.jmp 0x6d1 5]),
-  -- idx 20 (#17) @ 0x6c6 (2 insns)
-  (0x6c6, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 21 (#18) @ 0x6d1 (1 insns)
-  (0x6d1, [.jmp 0xb76 5]),
-  -- idx 22 (#19) @ 0x6d6 (2 insns)
-  (0x6d6, [.cmpStack 0xd8 0x0#64 8, .jcc .ne 0x70c 6]),
-  -- idx 23 (#20) @ 0x6e4 (8 insns)
-  (0x6e4, [.movImm .rax 0x1#64 5, .storeSpill 0xd0 .rax 7, .loadSpill .rax 0x28 4, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0x120 .rax 7, .jmp 0xb76 5]),
-  -- idx 24 (#21) @ 0x70c (2 insns)
-  (0x70c, [.cmpStack 0x68 0x1#64 5, .jcc .ne 0xb6b 6])
+  (0x78, [.xorZero .rax 2, .storeSpill 0x30 .rax 4, .xorZero .rax 2, .storeSpill 0xb0 .rax 7, .xorZero .rax 2, .storeSpill 0x50 .rax 4, .xorZero .rax 2, .storeSpill 0x20 .rax 4, .xorZero .rax 2, .storeSpill 0xa0 .rax 7, .xorZero .rax 2, .storeSpill 0xa8 .rax 7, .xorZero .rax 2, .storeSpill 0xc8 .rax 7, .xorZero .rax 2, .storeSpill 0x78 .rax 4, .xorZero .rax 2, .storeSpill 0x48 .rax 4, .xorZero .rax 2, .storeSpill 0x80 .rax 4, .xorZero .rax 2, .storeSpill 0x88 .rax 7, .xorZero .rax 2, .storeSpill 0x58 .rax 4, .xorZero .rax 2, .storeSpill 0x60 .rax 4, .xorZero .rax 2, .storeSpill 0x28 .rax 4]),
+  -- idx 3 (#3) @ 0xdb (4 insns)
+  (0xdb, [.loadSpill .rax 0x28 4, .loadSpill .rcx 0xb8 7, .cmpRR .rax .rcx 3, .jcc .uge 0x9c3 6]),
+  -- idx 4 (#4) @ 0xef (10 insns)
+  (0xef, [.cmpStack 0x30 0x0#64 5, .setccAl .eq 3, .movzxAl .r8 4, .cmpStack 0xb0 0x0#64 8, .setccAl .eq 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0x9b3 6]),
+  -- idx 5 (#5) @ 0x119 (40 insns)
+  (0x119, [.loadSpill .r8 0x28 4, .aluRI .band .r8 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .rax .rdi .r8 5, .storeSpill 0x40 .rax 4, .cmpStack 0x40 0x20#64 5, .setccAl .ult 3, .movzxAl .r8 4, .cmpStack 0x40 0x9#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x90 .rax 7, .cmpStack 0x40 0xa#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x68 .rax 4, .cmpStack 0x40 0xd#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x98 .rax 7, .cmpStack 0x40 0x7f#64 5, .setccAl .eq 3, .movzxAl .r9 4, .loadSpill .rax 0x90 7, .loadSpill .rcx 0x68 4, .aluRR .bor .rax .rcx 3, .movRR .r10 .rax 3, .movRR .rax .r10 3, .loadSpill .rcx 0x98 7, .aluRR .bor .rax .rcx 3, .movRR .r11 .rax 3, .cmpRI .r11 0x0#64 4, .setccAl .eq 3, .movzxAl .r10 4, .movRR .r11 .r8 3, .aluRR .band .r11 .r10 3, .movRR .r8 .r11 3, .aluRR .bor .r8 .r9 3, .testSelf .r8 3, .jcc .eq 0x1cd 6]),
+  -- idx 6 (#6) @ 0x1bd (3 insns)
+  (0x1bd, [.movImm .rax 0xfffffffffffffffd#64 7, .storeSpill 0x30 .rax 4, .jmp 0x9b3 5]),
+  -- idx 7 (#7) @ 0x1cd (2 insns)
+  (0x1cd, [.cmpStack 0x78 0x1#64 5, .jcc .ne 0x8a0 6]),
+  -- idx 8 (#8) @ 0x1d8 (3 insns)
+  (0x1d8, [.loadSpill .rax 0x68 4, .testSelf .rax 3, .jcc .eq 0x890 6]),
+  -- idx 9 (#9) @ 0x1e5 (10 insns)
+  (0x1e5, [.xorZero .rax 2, .storeSpill 0x78 .rax 4, .loadSpill .r9 0x28 4, .aluRI .sub .r9 0x1#64 4, .movRR .rax .r9 3, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .movRR .r11 .rax 3, .cmpStack 0x50 0x0#64 5, .jcc .ne 0x42d 6]),
+  -- idx 10 (#10) @ 0x20b (2 insns)
+  (0x20b, [.cmpStack 0x48 0x2#64 5, .jcc .ne 0x41d 6]),
+  -- idx 11 (#11) @ 0x216 (34 insns)
+  (0x216, [.loadSpill .rax 0x80 4, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .movRR .rbx .rax 3, .loadSpill .r8 0x80 4, .aluRI .add .r8 0x1#64 4, .loadSpill .r10 0x88 7, .aluRR .sub .r10 .r8 3, .loadSpill .r8 0x88 7, .aluRI .add .r8 0x1#64 4, .movRR .r12 .r9 3, .aluRR .sub .r12 .r8 3, .movImm .rax 0x1#64 5, .cmpRR .rax .rbx 3, .setccAl .ule 3, .movzxAl .r9 4, .movImm .rax 0x1#64 5, .cmpRR .rax .r10 3, .setccAl .ule 3, .movzxAl .rbx 3, .cmpRI .r10 0x400#64 7, .setccAl .ule 3, .movzxAl .r13 4, .cmpRI .r12 0x8#64 4, .setccAl .eq 3, .movzxAl .r10 4, .movRR .r12 .r9 3, .aluRR .band .r12 .rbx 3, .movRR .r9 .r12 3, .aluRR .band .r9 .r13 3, .movRR .rbx .r9 3, .aluRR .band .rbx .r10 3, .testSelf .rbx 3, .jcc .eq 0x40d 6]),
+  -- idx 12 (#12.0) @ 0x298 (31 insns)
+  (0x298, [.movRR .r9 .r8 3, .aluRI .band .r9 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x1#64 4, .movRR .rbx .r10 3, .aluRI .band .rbx 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x2#64 4, .movRR .r12 .r10 3, .aluRI .band .r12 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x3#64 4, .movRR .r13 .r10 3, .aluRI .band .r13 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x4#64 4, .movRR .r14 .r10 3, .aluRI .band .r14 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x5#64 4, .movRR .r15 .r10 3, .aluRI .band .r15 0xfff#64 7, .movRR .r10 .r8 3, .aluRI .add .r10 0x6#64 4, .movRR .rax .r10 3, .aluRI .band .rax 0xfff#64 7, .storeSpill 0x8 .rax 4, .movRR .r10 .r8 3, .aluRI .add .r10 0x7#64 4, .movRR .r8 .r10 3, .aluRI .band .r8 0xfff#64 7]),
+  -- idx 13 (#12.1) @ 0x31d (18 insns)
+  (0x31d, [.loadSpill .rdi 0x18 4, .loadU8Idx .r10 .rdi .r9 5, .loadSpill .rdi 0x18 4, .loadU8Idx .r9 .rdi .rbx 5, .loadSpill .rdi 0x18 4, .loadU8Idx .rbx .rdi .r12 5, .loadSpill .rdi 0x18 4, .loadU8Idx .r12 .rdi .r13 5, .loadSpill .rdi 0x18 4, .loadU8Idx .r13 .rdi .r14 5, .loadSpill .rdi 0x18 4, .loadU8Idx .r14 .rdi .r15 5, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0x8 4, .loadU8Idx .r15 .rdi .rcx 5, .loadSpill .rdi 0x18 4, .loadU8Idx .rax .rdi .r8 5, .storeSpill 0x8 .rax 4]),
+  -- idx 14 (#12.2) @ 0x36d (24 insns)
+  (0x36d, [.cmpRI .r10 0x48#64 4, .setccAl .eq 3, .movzxAl .r8 4, .cmpRI .r9 0x54#64 4, .setccAl .eq 3, .movzxAl .r10 4, .cmpRI .rbx 0x54#64 4, .setccAl .eq 3, .movzxAl .r9 4, .cmpRI .r12 0x50#64 4, .setccAl .eq 3, .movzxAl .rbx 3, .cmpRI .r13 0x2f#64 4, .setccAl .eq 3, .movzxAl .r12 4, .cmpRI .r14 0x31#64 4, .setccAl .eq 3, .movzxAl .r13 4, .cmpRI .r15 0x2e#64 4, .setccAl .eq 3, .movzxAl .r14 4, .cmpStack 0x8 0x31#64 5, .setccAl .eq 3, .movzxAl .r15 4]),
+  -- idx 15 (#12.3) @ 0x3c5 (17 insns)
+  (0x3c5, [.movRR .rax .r8 3, .aluRR .band .rax .r10 3, .storeSpill 0x8 .rax 4, .loadSpill .r8 0x8 4, .aluRR .band .r8 .r9 3, .movRR .r9 .r8 3, .aluRR .band .r9 .rbx 3, .movRR .r8 .r9 3, .aluRR .band .r8 .r12 3, .movRR .r9 .r8 3, .aluRR .band .r9 .r13 3, .movRR .r8 .r9 3, .aluRR .band .r8 .r14 3, .movRR .r9 .r8 3, .aluRR .band .r9 .r15 3, .testSelf .r9 3, .jcc .ne 0x408 6]),
+  -- idx 16 (#13) @ 0x3fd (2 insns)
+  (0x3fd, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 17 (#14) @ 0x408 (1 insns)
+  (0x408, [.jmp 0x418 5]),
+  -- idx 18 (#15) @ 0x40d (2 insns)
+  (0x40d, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 19 (#16) @ 0x418 (1 insns)
+  (0x418, [.jmp 0x428 5]),
+  -- idx 20 (#17) @ 0x41d (2 insns)
+  (0x41d, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 21 (#18) @ 0x428 (1 insns)
+  (0x428, [.jmp 0x867 5]),
+  -- idx 22 (#19) @ 0x42d (2 insns)
+  (0x42d, [.cmpRI .r11 0x0#64 4, .jcc .ne 0x457 6]),
+  -- idx 23 (#20) @ 0x437 (6 insns)
+  (0x437, [.movImm .rax 0x1#64 5, .storeSpill 0xb0 .rax 7, .loadSpill .r8 0x28 4, .aluRI .add .r8 0x1#64 4, .storeSpill 0xc8 .r8 7, .jmp 0x867 5]),
+  -- idx 24 (#21) @ 0x457 (2 insns)
+  (0x457, [.cmpStack 0x58 0x1#64 5, .jcc .ne 0x85c 6])
 ]
 
 private def httpBodyChunk1 : List (Nat × List UnivParserInst) := [
-  -- idx 25 (#22) @ 0x717 (8 insns)
-  (0x717, [.loadSpill .rax 0x70 4, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .storeSpill 0x38 .rax 4, .movImm .rax 0x1#64 5, .loadSpill .rcx 0x38 4, .cmpRR .rax .rcx 3, .jcc .ugt 0xb5b 6]),
-  -- idx 26 (#23) @ 0x738 (25 insns)
-  (0x738, [.loadSpill .rax 0x70 4, .aluRI .sub .rax 0x1#64 4, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .aluRI .band .rax 0xfff#64 7, .storeSpill 0xb8 .rax 7, .loadSpill .rdi 0x18 4, .loadSpill .rcx 0xb8 7, .loadU8Idx .rax .rdi .rcx 4, .storeSpill 0xb0 .rax 7, .cmpStack 0xb0 0x20#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xb8 .rax 7, .cmpStack 0xb0 0x9#64 8, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0xd8 .rax 7, .loadSpill .rax 0xb8 7, .loadSpill .rcx 0xd8 7, .aluRR .bor .rax .rcx 3, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .testSelf .rax 3, .jcc .eq 0x7d4 6]),
-  -- idx 27 (#24) @ 0x7c4 (3 insns)
-  (0x7c4, [.movImm .rax 0xfffffffffffffffc#64 7, .storeSpill 0x30 .rax 4, .jmp 0xb56 5]),
-  -- idx 28 (#25) @ 0x7d4 (2 insns)
-  (0x7d4, [.cmpStack 0x38 0xe#64 5, .jcc .ne 0x980 6]),
-  -- idx 29 (#26) @ 0x7df (3 insns)
-  (0x7df, [.movImm .rax 0x1#64 5, .storeSpill 0x40 .rax 4, .xorZero .r8 3]),
-  -- idx 30 (#27) @ 0x7eb (2 insns)
-  (0x7eb, [.cmpRI .r8 0xe#64 4, .jcc .uge 0x955 6]),
-  -- idx 31 (#28) @ 0x7f5 (18 insns)
-  (0x7f5, [.loadSpill .rbx 0x20 4, .aluRR .add .rbx .r8 3, .movRR .r12 .rbx 3, .aluRI .band .r12 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .r10 .rdi .r12 5, .movImm .rax 0x41#64 5, .cmpRR .rax .r10 3, .setccAl .ule 3, .movzxAl .r13 4, .cmpRI .r10 0x5a#64 4, .setccAl .ule 3, .movzxAl .r14 4, .movRR .r15 .r13 3, .aluRR .band .r15 .r14 3, .movRR .r11 .r10 3, .testSelf .r15 3, .jcc .eq 0x84a 6]),
-  -- idx 32 (#29) @ 0x83b (4 insns)
-  (0x83b, [.movRR .rax .r10 3, .aluRI .add .rax 0x20#64 4, .storeSpill 0x8 .rax 4, .loadSpill .r11 0x8 4]),
-  -- idx 33 (#30) @ 0x84a (3 insns)
-  (0x84a, [.xorZero .r9 3, .cmpRI .r8 0x0#64 4, .jcc .ne 0x85d 6]),
-  -- idx 34 (#31) @ 0x857 (1 insns)
-  (0x857, [.movImm .r9 0x63#64 6]),
-  -- idx 35 (#32) @ 0x85d (2 insns)
-  (0x85d, [.cmpRI .r8 0x1#64 4, .jcc .ne 0x86d 6]),
-  -- idx 36 (#33) @ 0x867 (1 insns)
-  (0x867, [.movImm .r9 0x6f#64 6]),
-  -- idx 37 (#34) @ 0x86d (2 insns)
-  (0x86d, [.cmpRI .r8 0x2#64 4, .jcc .ne 0x87d 6]),
-  -- idx 38 (#35) @ 0x877 (1 insns)
-  (0x877, [.movImm .r9 0x6e#64 6]),
-  -- idx 39 (#36) @ 0x87d (2 insns)
-  (0x87d, [.cmpRI .r8 0x3#64 4, .jcc .ne 0x88d 6]),
-  -- idx 40 (#37) @ 0x887 (1 insns)
-  (0x887, [.movImm .r9 0x74#64 6]),
-  -- idx 41 (#38) @ 0x88d (2 insns)
-  (0x88d, [.cmpRI .r8 0x4#64 4, .jcc .ne 0x89d 6]),
-  -- idx 42 (#39) @ 0x897 (1 insns)
-  (0x897, [.movImm .r9 0x65#64 6]),
-  -- idx 43 (#40) @ 0x89d (2 insns)
-  (0x89d, [.cmpRI .r8 0x5#64 4, .jcc .ne 0x8ad 6]),
-  -- idx 44 (#41) @ 0x8a7 (1 insns)
-  (0x8a7, [.movImm .r9 0x6e#64 6]),
-  -- idx 45 (#42) @ 0x8ad (2 insns)
-  (0x8ad, [.cmpRI .r8 0x6#64 4, .jcc .ne 0x8bd 6]),
-  -- idx 46 (#43) @ 0x8b7 (1 insns)
-  (0x8b7, [.movImm .r9 0x74#64 6]),
-  -- idx 47 (#44) @ 0x8bd (2 insns)
-  (0x8bd, [.cmpRI .r8 0x7#64 4, .jcc .ne 0x8cd 6]),
-  -- idx 48 (#45) @ 0x8c7 (1 insns)
-  (0x8c7, [.movImm .r9 0x2d#64 6]),
-  -- idx 49 (#46) @ 0x8cd (2 insns)
-  (0x8cd, [.cmpRI .r8 0x8#64 4, .jcc .ne 0x8dd 6])
+  -- idx 25 (#22) @ 0x462 (8 insns)
+  (0x462, [.loadSpill .rax 0x60 4, .loadSpill .rcx 0x20 4, .aluRR .sub .rax .rcx 3, .storeSpill 0x70 .rax 4, .movImm .rax 0x1#64 5, .loadSpill .rcx 0x70 4, .cmpRR .rax .rcx 3, .jcc .ugt 0x84c 6]),
+  -- idx 26 (#23) @ 0x483 (16 insns)
+  (0x483, [.loadSpill .r8 0x60 4, .aluRI .sub .r8 0x1#64 4, .movRR .r9 .r8 3, .aluRI .band .r9 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .r8 .rdi .r9 5, .cmpRI .r8 0x20#64 4, .setccAl .eq 3, .movzxAl .r9 4, .cmpRI .r8 0x9#64 4, .setccAl .eq 3, .movzxAl .r10 4, .movRR .r8 .r9 3, .aluRR .bor .r8 .r10 3, .testSelf .r8 3, .jcc .eq 0x4d3 6]),
+  -- idx 27 (#24) @ 0x4c3 (3 insns)
+  (0x4c3, [.movImm .rax 0xfffffffffffffffc#64 7, .storeSpill 0x30 .rax 4, .jmp 0x847 5]),
+  -- idx 28 (#25) @ 0x4d3 (2 insns)
+  (0x4d3, [.cmpStack 0x70 0xe#64 5, .jcc .ne 0x679 6]),
+  -- idx 29 (#26) @ 0x4de (3 insns)
+  (0x4de, [.movImm .rax 0x1#64 5, .storeSpill 0x38 .rax 4, .xorZero .r8 3]),
+  -- idx 30 (#27) @ 0x4ea (2 insns)
+  (0x4ea, [.cmpRI .r8 0xe#64 4, .jcc .uge 0x654 6]),
+  -- idx 31 (#28) @ 0x4f4 (18 insns)
+  (0x4f4, [.loadSpill .rbx 0x20 4, .aluRR .add .rbx .r8 3, .movRR .r12 .rbx 3, .aluRI .band .r12 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .r10 .rdi .r12 5, .movImm .rax 0x41#64 5, .cmpRR .rax .r10 3, .setccAl .ule 3, .movzxAl .r13 4, .cmpRI .r10 0x5a#64 4, .setccAl .ule 3, .movzxAl .r14 4, .movRR .r15 .r13 3, .aluRR .band .r15 .r14 3, .movRR .r11 .r10 3, .testSelf .r15 3, .jcc .eq 0x549 6]),
+  -- idx 32 (#29) @ 0x53a (4 insns)
+  (0x53a, [.movRR .rax .r10 3, .aluRI .add .rax 0x20#64 4, .storeSpill 0x8 .rax 4, .loadSpill .r11 0x8 4]),
+  -- idx 33 (#30) @ 0x549 (3 insns)
+  (0x549, [.xorZero .r9 3, .cmpRI .r8 0x0#64 4, .jcc .ne 0x55c 6]),
+  -- idx 34 (#31) @ 0x556 (1 insns)
+  (0x556, [.movImm .r9 0x63#64 6]),
+  -- idx 35 (#32) @ 0x55c (2 insns)
+  (0x55c, [.cmpRI .r8 0x1#64 4, .jcc .ne 0x56c 6]),
+  -- idx 36 (#33) @ 0x566 (1 insns)
+  (0x566, [.movImm .r9 0x6f#64 6]),
+  -- idx 37 (#34) @ 0x56c (2 insns)
+  (0x56c, [.cmpRI .r8 0x2#64 4, .jcc .ne 0x57c 6]),
+  -- idx 38 (#35) @ 0x576 (1 insns)
+  (0x576, [.movImm .r9 0x6e#64 6]),
+  -- idx 39 (#36) @ 0x57c (2 insns)
+  (0x57c, [.cmpRI .r8 0x3#64 4, .jcc .ne 0x58c 6]),
+  -- idx 40 (#37) @ 0x586 (1 insns)
+  (0x586, [.movImm .r9 0x74#64 6]),
+  -- idx 41 (#38) @ 0x58c (2 insns)
+  (0x58c, [.cmpRI .r8 0x4#64 4, .jcc .ne 0x59c 6]),
+  -- idx 42 (#39) @ 0x596 (1 insns)
+  (0x596, [.movImm .r9 0x65#64 6]),
+  -- idx 43 (#40) @ 0x59c (2 insns)
+  (0x59c, [.cmpRI .r8 0x5#64 4, .jcc .ne 0x5ac 6]),
+  -- idx 44 (#41) @ 0x5a6 (1 insns)
+  (0x5a6, [.movImm .r9 0x6e#64 6]),
+  -- idx 45 (#42) @ 0x5ac (2 insns)
+  (0x5ac, [.cmpRI .r8 0x6#64 4, .jcc .ne 0x5bc 6]),
+  -- idx 46 (#43) @ 0x5b6 (1 insns)
+  (0x5b6, [.movImm .r9 0x74#64 6]),
+  -- idx 47 (#44) @ 0x5bc (2 insns)
+  (0x5bc, [.cmpRI .r8 0x7#64 4, .jcc .ne 0x5cc 6]),
+  -- idx 48 (#45) @ 0x5c6 (1 insns)
+  (0x5c6, [.movImm .r9 0x2d#64 6]),
+  -- idx 49 (#46) @ 0x5cc (2 insns)
+  (0x5cc, [.cmpRI .r8 0x8#64 4, .jcc .ne 0x5dc 6])
 ]
 
 private def httpBodyChunk2 : List (Nat × List UnivParserInst) := [
-  -- idx 50 (#47) @ 0x8d7 (1 insns)
-  (0x8d7, [.movImm .r9 0x6c#64 6]),
-  -- idx 51 (#48) @ 0x8dd (2 insns)
-  (0x8dd, [.cmpRI .r8 0x9#64 4, .jcc .ne 0x8ed 6]),
-  -- idx 52 (#49) @ 0x8e7 (1 insns)
-  (0x8e7, [.movImm .r9 0x65#64 6]),
-  -- idx 53 (#50) @ 0x8ed (2 insns)
-  (0x8ed, [.cmpRI .r8 0xa#64 4, .jcc .ne 0x8fd 6]),
-  -- idx 54 (#51) @ 0x8f7 (1 insns)
-  (0x8f7, [.movImm .r9 0x6e#64 6]),
-  -- idx 55 (#52) @ 0x8fd (2 insns)
-  (0x8fd, [.cmpRI .r8 0xb#64 4, .jcc .ne 0x90d 6]),
-  -- idx 56 (#53) @ 0x907 (1 insns)
-  (0x907, [.movImm .r9 0x67#64 6]),
-  -- idx 57 (#54) @ 0x90d (2 insns)
-  (0x90d, [.cmpRI .r8 0xc#64 4, .jcc .ne 0x91d 6]),
-  -- idx 58 (#55) @ 0x917 (1 insns)
-  (0x917, [.movImm .r9 0x74#64 6]),
-  -- idx 59 (#56) @ 0x91d (2 insns)
-  (0x91d, [.cmpRI .r8 0xd#64 4, .jcc .ne 0x92d 6]),
-  -- idx 60 (#57) @ 0x927 (1 insns)
-  (0x927, [.movImm .r9 0x68#64 6]),
-  -- idx 61 (#58) @ 0x92d (7 insns)
-  (0x92d, [.cmpRR .r11 .r9 3, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x10 .rax 4, .loadSpill .rax 0x10 4, .testSelf .rax 3, .jcc .ne 0x94d 6]),
-  -- idx 62 (#59) @ 0x947 (2 insns)
-  (0x947, [.xorZero .rax 2, .storeSpill 0x40 .rax 4]),
-  -- idx 63 (#60) @ 0x94d (2 insns)
-  (0x94d, [.incReg .r8 3, .jmp 0x7eb 5]),
-  -- idx 64 (#61) @ 0x955 (2 insns)
-  (0x955, [.cmpStack 0x40 0x1#64 5, .jcc .ne 0x980 6]),
-  -- idx 65 (#62) @ 0x960 (5 insns)
-  (0x960, [.loadSpill .rax 0xc0 7, .aluRI .add .rax 0x1#64 4, .storeSpill 0xb0 .rax 7, .loadSpill .rax 0xb0 7, .storeSpill 0xc0 .rax 7]),
-  -- idx 66 (#63) @ 0x980 (2 insns)
-  (0x980, [.cmpStack 0x38 0x11#64 5, .jcc .ne 0xb56 6]),
-  -- idx 67 (#64) @ 0x98b (3 insns)
-  (0x98b, [.movImm .rax 0x1#64 5, .storeSpill 0x48 .rax 4, .xorZero .r8 3]),
-  -- idx 68 (#65) @ 0x997 (2 insns)
-  (0x997, [.cmpRI .r8 0x11#64 4, .jcc .uge 0xb31 6]),
-  -- idx 69 (#66) @ 0x9a1 (18 insns)
-  (0x9a1, [.loadSpill .rbx 0x20 4, .aluRR .add .rbx .r8 3, .movRR .r12 .rbx 3, .aluRI .band .r12 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .r10 .rdi .r12 5, .movImm .rax 0x41#64 5, .cmpRR .rax .r10 3, .setccAl .ule 3, .movzxAl .r13 4, .cmpRI .r10 0x5a#64 4, .setccAl .ule 3, .movzxAl .r14 4, .movRR .r15 .r13 3, .aluRR .band .r15 .r14 3, .movRR .r11 .r10 3, .testSelf .r15 3, .jcc .eq 0x9f6 6]),
-  -- idx 70 (#67) @ 0x9e7 (4 insns)
-  (0x9e7, [.movRR .rax .r10 3, .aluRI .add .rax 0x20#64 4, .storeSpill 0x8 .rax 4, .loadSpill .r11 0x8 4]),
-  -- idx 71 (#68) @ 0x9f6 (3 insns)
-  (0x9f6, [.xorZero .r9 3, .cmpRI .r8 0x0#64 4, .jcc .ne 0xa09 6]),
-  -- idx 72 (#69) @ 0xa03 (1 insns)
-  (0xa03, [.movImm .r9 0x74#64 6]),
-  -- idx 73 (#70) @ 0xa09 (2 insns)
-  (0xa09, [.cmpRI .r8 0x1#64 4, .jcc .ne 0xa19 6]),
-  -- idx 74 (#71) @ 0xa13 (1 insns)
-  (0xa13, [.movImm .r9 0x72#64 6])
+  -- idx 50 (#47) @ 0x5d6 (1 insns)
+  (0x5d6, [.movImm .r9 0x6c#64 6]),
+  -- idx 51 (#48) @ 0x5dc (2 insns)
+  (0x5dc, [.cmpRI .r8 0x9#64 4, .jcc .ne 0x5ec 6]),
+  -- idx 52 (#49) @ 0x5e6 (1 insns)
+  (0x5e6, [.movImm .r9 0x65#64 6]),
+  -- idx 53 (#50) @ 0x5ec (2 insns)
+  (0x5ec, [.cmpRI .r8 0xa#64 4, .jcc .ne 0x5fc 6]),
+  -- idx 54 (#51) @ 0x5f6 (1 insns)
+  (0x5f6, [.movImm .r9 0x6e#64 6]),
+  -- idx 55 (#52) @ 0x5fc (2 insns)
+  (0x5fc, [.cmpRI .r8 0xb#64 4, .jcc .ne 0x60c 6]),
+  -- idx 56 (#53) @ 0x606 (1 insns)
+  (0x606, [.movImm .r9 0x67#64 6]),
+  -- idx 57 (#54) @ 0x60c (2 insns)
+  (0x60c, [.cmpRI .r8 0xc#64 4, .jcc .ne 0x61c 6]),
+  -- idx 58 (#55) @ 0x616 (1 insns)
+  (0x616, [.movImm .r9 0x74#64 6]),
+  -- idx 59 (#56) @ 0x61c (2 insns)
+  (0x61c, [.cmpRI .r8 0xd#64 4, .jcc .ne 0x62c 6]),
+  -- idx 60 (#57) @ 0x626 (1 insns)
+  (0x626, [.movImm .r9 0x68#64 6]),
+  -- idx 61 (#58) @ 0x62c (7 insns)
+  (0x62c, [.cmpRR .r11 .r9 3, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x10 .rax 4, .loadSpill .rax 0x10 4, .testSelf .rax 3, .jcc .ne 0x64c 6]),
+  -- idx 62 (#59) @ 0x646 (2 insns)
+  (0x646, [.xorZero .rax 2, .storeSpill 0x38 .rax 4]),
+  -- idx 63 (#60) @ 0x64c (2 insns)
+  (0x64c, [.incReg .r8 3, .jmp 0x4ea 5]),
+  -- idx 64 (#61) @ 0x654 (2 insns)
+  (0x654, [.cmpStack 0x38 0x1#64 5, .jcc .ne 0x679 6]),
+  -- idx 65 (#62) @ 0x65f (5 insns)
+  (0x65f, [.loadSpill .rax 0xa0 7, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0xa0 .rax 7]),
+  -- idx 66 (#63) @ 0x679 (2 insns)
+  (0x679, [.cmpStack 0x70 0x11#64 5, .jcc .ne 0x847 6]),
+  -- idx 67 (#64) @ 0x684 (3 insns)
+  (0x684, [.movImm .rax 0x1#64 5, .storeSpill 0x38 .rax 4, .xorZero .r8 3]),
+  -- idx 68 (#65) @ 0x690 (2 insns)
+  (0x690, [.cmpRI .r8 0x11#64 4, .jcc .uge 0x82a 6]),
+  -- idx 69 (#66) @ 0x69a (18 insns)
+  (0x69a, [.loadSpill .rbx 0x20 4, .aluRR .add .rbx .r8 3, .movRR .r12 .rbx 3, .aluRI .band .r12 0xfff#64 7, .loadSpill .rdi 0x18 4, .loadU8Idx .r10 .rdi .r12 5, .movImm .rax 0x41#64 5, .cmpRR .rax .r10 3, .setccAl .ule 3, .movzxAl .r13 4, .cmpRI .r10 0x5a#64 4, .setccAl .ule 3, .movzxAl .r14 4, .movRR .r15 .r13 3, .aluRR .band .r15 .r14 3, .movRR .r11 .r10 3, .testSelf .r15 3, .jcc .eq 0x6ef 6]),
+  -- idx 70 (#67) @ 0x6e0 (4 insns)
+  (0x6e0, [.movRR .rax .r10 3, .aluRI .add .rax 0x20#64 4, .storeSpill 0x8 .rax 4, .loadSpill .r11 0x8 4]),
+  -- idx 71 (#68) @ 0x6ef (3 insns)
+  (0x6ef, [.xorZero .r9 3, .cmpRI .r8 0x0#64 4, .jcc .ne 0x702 6]),
+  -- idx 72 (#69) @ 0x6fc (1 insns)
+  (0x6fc, [.movImm .r9 0x74#64 6]),
+  -- idx 73 (#70) @ 0x702 (2 insns)
+  (0x702, [.cmpRI .r8 0x1#64 4, .jcc .ne 0x712 6]),
+  -- idx 74 (#71) @ 0x70c (1 insns)
+  (0x70c, [.movImm .r9 0x72#64 6])
 ]
 
 private def httpBodyChunk3 : List (Nat × List UnivParserInst) := [
-  -- idx 75 (#72) @ 0xa19 (2 insns)
-  (0xa19, [.cmpRI .r8 0x2#64 4, .jcc .ne 0xa29 6]),
-  -- idx 76 (#73) @ 0xa23 (1 insns)
-  (0xa23, [.movImm .r9 0x61#64 6]),
-  -- idx 77 (#74) @ 0xa29 (2 insns)
-  (0xa29, [.cmpRI .r8 0x3#64 4, .jcc .ne 0xa39 6]),
-  -- idx 78 (#75) @ 0xa33 (1 insns)
-  (0xa33, [.movImm .r9 0x6e#64 6]),
-  -- idx 79 (#76) @ 0xa39 (2 insns)
-  (0xa39, [.cmpRI .r8 0x4#64 4, .jcc .ne 0xa49 6]),
-  -- idx 80 (#77) @ 0xa43 (1 insns)
-  (0xa43, [.movImm .r9 0x73#64 6]),
-  -- idx 81 (#78) @ 0xa49 (2 insns)
-  (0xa49, [.cmpRI .r8 0x5#64 4, .jcc .ne 0xa59 6]),
-  -- idx 82 (#79) @ 0xa53 (1 insns)
-  (0xa53, [.movImm .r9 0x66#64 6]),
-  -- idx 83 (#80) @ 0xa59 (2 insns)
-  (0xa59, [.cmpRI .r8 0x6#64 4, .jcc .ne 0xa69 6]),
-  -- idx 84 (#81) @ 0xa63 (1 insns)
-  (0xa63, [.movImm .r9 0x65#64 6]),
-  -- idx 85 (#82) @ 0xa69 (2 insns)
-  (0xa69, [.cmpRI .r8 0x7#64 4, .jcc .ne 0xa79 6]),
-  -- idx 86 (#83) @ 0xa73 (1 insns)
-  (0xa73, [.movImm .r9 0x72#64 6]),
-  -- idx 87 (#84) @ 0xa79 (2 insns)
-  (0xa79, [.cmpRI .r8 0x8#64 4, .jcc .ne 0xa89 6]),
-  -- idx 88 (#85) @ 0xa83 (1 insns)
-  (0xa83, [.movImm .r9 0x2d#64 6]),
-  -- idx 89 (#86) @ 0xa89 (2 insns)
-  (0xa89, [.cmpRI .r8 0x9#64 4, .jcc .ne 0xa99 6]),
-  -- idx 90 (#87) @ 0xa93 (1 insns)
-  (0xa93, [.movImm .r9 0x65#64 6]),
-  -- idx 91 (#88) @ 0xa99 (2 insns)
-  (0xa99, [.cmpRI .r8 0xa#64 4, .jcc .ne 0xaa9 6]),
-  -- idx 92 (#89) @ 0xaa3 (1 insns)
-  (0xaa3, [.movImm .r9 0x6e#64 6]),
-  -- idx 93 (#90) @ 0xaa9 (2 insns)
-  (0xaa9, [.cmpRI .r8 0xb#64 4, .jcc .ne 0xab9 6]),
-  -- idx 94 (#91) @ 0xab3 (1 insns)
-  (0xab3, [.movImm .r9 0x63#64 6]),
-  -- idx 95 (#92) @ 0xab9 (2 insns)
-  (0xab9, [.cmpRI .r8 0xc#64 4, .jcc .ne 0xac9 6]),
-  -- idx 96 (#93) @ 0xac3 (1 insns)
-  (0xac3, [.movImm .r9 0x6f#64 6]),
-  -- idx 97 (#94) @ 0xac9 (2 insns)
-  (0xac9, [.cmpRI .r8 0xd#64 4, .jcc .ne 0xad9 6]),
-  -- idx 98 (#95) @ 0xad3 (1 insns)
-  (0xad3, [.movImm .r9 0x64#64 6]),
-  -- idx 99 (#96) @ 0xad9 (2 insns)
-  (0xad9, [.cmpRI .r8 0xe#64 4, .jcc .ne 0xae9 6])
+  -- idx 75 (#72) @ 0x712 (2 insns)
+  (0x712, [.cmpRI .r8 0x2#64 4, .jcc .ne 0x722 6]),
+  -- idx 76 (#73) @ 0x71c (1 insns)
+  (0x71c, [.movImm .r9 0x61#64 6]),
+  -- idx 77 (#74) @ 0x722 (2 insns)
+  (0x722, [.cmpRI .r8 0x3#64 4, .jcc .ne 0x732 6]),
+  -- idx 78 (#75) @ 0x72c (1 insns)
+  (0x72c, [.movImm .r9 0x6e#64 6]),
+  -- idx 79 (#76) @ 0x732 (2 insns)
+  (0x732, [.cmpRI .r8 0x4#64 4, .jcc .ne 0x742 6]),
+  -- idx 80 (#77) @ 0x73c (1 insns)
+  (0x73c, [.movImm .r9 0x73#64 6]),
+  -- idx 81 (#78) @ 0x742 (2 insns)
+  (0x742, [.cmpRI .r8 0x5#64 4, .jcc .ne 0x752 6]),
+  -- idx 82 (#79) @ 0x74c (1 insns)
+  (0x74c, [.movImm .r9 0x66#64 6]),
+  -- idx 83 (#80) @ 0x752 (2 insns)
+  (0x752, [.cmpRI .r8 0x6#64 4, .jcc .ne 0x762 6]),
+  -- idx 84 (#81) @ 0x75c (1 insns)
+  (0x75c, [.movImm .r9 0x65#64 6]),
+  -- idx 85 (#82) @ 0x762 (2 insns)
+  (0x762, [.cmpRI .r8 0x7#64 4, .jcc .ne 0x772 6]),
+  -- idx 86 (#83) @ 0x76c (1 insns)
+  (0x76c, [.movImm .r9 0x72#64 6]),
+  -- idx 87 (#84) @ 0x772 (2 insns)
+  (0x772, [.cmpRI .r8 0x8#64 4, .jcc .ne 0x782 6]),
+  -- idx 88 (#85) @ 0x77c (1 insns)
+  (0x77c, [.movImm .r9 0x2d#64 6]),
+  -- idx 89 (#86) @ 0x782 (2 insns)
+  (0x782, [.cmpRI .r8 0x9#64 4, .jcc .ne 0x792 6]),
+  -- idx 90 (#87) @ 0x78c (1 insns)
+  (0x78c, [.movImm .r9 0x65#64 6]),
+  -- idx 91 (#88) @ 0x792 (2 insns)
+  (0x792, [.cmpRI .r8 0xa#64 4, .jcc .ne 0x7a2 6]),
+  -- idx 92 (#89) @ 0x79c (1 insns)
+  (0x79c, [.movImm .r9 0x6e#64 6]),
+  -- idx 93 (#90) @ 0x7a2 (2 insns)
+  (0x7a2, [.cmpRI .r8 0xb#64 4, .jcc .ne 0x7b2 6]),
+  -- idx 94 (#91) @ 0x7ac (1 insns)
+  (0x7ac, [.movImm .r9 0x63#64 6]),
+  -- idx 95 (#92) @ 0x7b2 (2 insns)
+  (0x7b2, [.cmpRI .r8 0xc#64 4, .jcc .ne 0x7c2 6]),
+  -- idx 96 (#93) @ 0x7bc (1 insns)
+  (0x7bc, [.movImm .r9 0x6f#64 6]),
+  -- idx 97 (#94) @ 0x7c2 (2 insns)
+  (0x7c2, [.cmpRI .r8 0xd#64 4, .jcc .ne 0x7d2 6]),
+  -- idx 98 (#95) @ 0x7cc (1 insns)
+  (0x7cc, [.movImm .r9 0x64#64 6]),
+  -- idx 99 (#96) @ 0x7d2 (2 insns)
+  (0x7d2, [.cmpRI .r8 0xe#64 4, .jcc .ne 0x7e2 6])
 ]
 
 private def httpBodyChunk4 : List (Nat × List UnivParserInst) := [
-  -- idx 100 (#97) @ 0xae3 (1 insns)
-  (0xae3, [.movImm .r9 0x69#64 6]),
-  -- idx 101 (#98) @ 0xae9 (2 insns)
-  (0xae9, [.cmpRI .r8 0xf#64 4, .jcc .ne 0xaf9 6]),
-  -- idx 102 (#99) @ 0xaf3 (1 insns)
-  (0xaf3, [.movImm .r9 0x6e#64 6]),
-  -- idx 103 (#100) @ 0xaf9 (2 insns)
-  (0xaf9, [.cmpRI .r8 0x10#64 4, .jcc .ne 0xb09 6]),
-  -- idx 104 (#101) @ 0xb03 (1 insns)
-  (0xb03, [.movImm .r9 0x67#64 6]),
-  -- idx 105 (#102) @ 0xb09 (7 insns)
-  (0xb09, [.cmpRR .r11 .r9 3, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x10 .rax 4, .loadSpill .rax 0x10 4, .testSelf .rax 3, .jcc .ne 0xb29 6]),
-  -- idx 106 (#103) @ 0xb23 (2 insns)
-  (0xb23, [.xorZero .rax 2, .storeSpill 0x48 .rax 4]),
-  -- idx 107 (#104) @ 0xb29 (2 insns)
-  (0xb29, [.incReg .r8 3, .jmp 0x997 5]),
-  -- idx 108 (#105) @ 0xb31 (2 insns)
-  (0xb31, [.cmpStack 0x48 0x1#64 5, .jcc .ne 0xb56 6]),
-  -- idx 109 (#106) @ 0xb3c (5 insns)
-  (0xb3c, [.loadSpill .rax 0xc8 7, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0xc8 .rax 7]),
-  -- idx 110 (#107) @ 0xb56 (1 insns)
-  (0xb56, [.jmp 0xb66 5]),
-  -- idx 111 (#108) @ 0xb5b (2 insns)
-  (0xb5b, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 112 (#109) @ 0xb66 (1 insns)
-  (0xb66, [.jmp 0xb76 5]),
-  -- idx 113 (#110) @ 0xb6b (2 insns)
-  (0xb6b, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 114 (#111) @ 0xb76 (15 insns)
-  (0xb76, [.loadSpill .rax 0x60 4, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0x60 .rax 4, .loadSpill .rax 0x28 4, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0x20 .rax 4, .xorZero .rax 2, .storeSpill 0x68 .rax 4, .xorZero .rax 2, .storeSpill 0x70 .rax 4, .jmp 0xbba 5]),
-  -- idx 115 (#112) @ 0xbaf (2 insns)
-  (0xbaf, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 116 (#113) @ 0xbba (1 insns)
-  (0xbba, [.jmp 0xd03 5]),
-  -- idx 117 (#114) @ 0xbbf (3 insns)
-  (0xbbf, [.loadSpill .rax 0xa8 7, .testSelf .rax 3, .jcc .eq 0xbe0 6]),
-  -- idx 118 (#115) @ 0xbcf (3 insns)
-  (0xbcf, [.movImm .rax 0x1#64 5, .storeSpill 0x88 .rax 7, .jmp 0xd03 5]),
-  -- idx 119 (#116) @ 0xbe0 (3 insns)
-  (0xbe0, [.loadSpill .rax 0x78 4, .testSelf .rax 3, .jcc .eq 0xbfd 6]),
-  -- idx 120 (#117) @ 0xbed (3 insns)
-  (0xbed, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0x30 .rax 4, .jmp 0xd03 5]),
-  -- idx 121 (#118) @ 0xbfd (2 insns)
-  (0xbfd, [.cmpStack 0x60 0x0#64 5, .jcc .ne 0xc6e 6]),
-  -- idx 122 (#119) @ 0xc08 (7 insns)
-  (0xc08, [.cmpStack 0x50 0x20#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x80 .rax 4, .loadSpill .rax 0x80 4, .testSelf .rax 3, .jcc .eq 0xc69 6]),
-  -- idx 123 (#120) @ 0xc24 (7 insns)
-  (0xc24, [.loadSpill .rax 0x58 4, .aluRI .add .rax 0x1#64 4, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .storeSpill 0x58 .rax 4, .cmpStack 0x58 0x1#64 5, .jcc .ne 0xc53 6]),
-  -- idx 124 (#121) @ 0xc43 (3 insns)
-  (0xc43, [.loadSpill .rax 0x28 4, .storeSpill 0x90 .rax 7, .jmp 0xc69 5])
+  -- idx 100 (#97) @ 0x7dc (1 insns)
+  (0x7dc, [.movImm .r9 0x69#64 6]),
+  -- idx 101 (#98) @ 0x7e2 (2 insns)
+  (0x7e2, [.cmpRI .r8 0xf#64 4, .jcc .ne 0x7f2 6]),
+  -- idx 102 (#99) @ 0x7ec (1 insns)
+  (0x7ec, [.movImm .r9 0x6e#64 6]),
+  -- idx 103 (#100) @ 0x7f2 (2 insns)
+  (0x7f2, [.cmpRI .r8 0x10#64 4, .jcc .ne 0x802 6]),
+  -- idx 104 (#101) @ 0x7fc (1 insns)
+  (0x7fc, [.movImm .r9 0x67#64 6]),
+  -- idx 105 (#102) @ 0x802 (7 insns)
+  (0x802, [.cmpRR .r11 .r9 3, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x10 .rax 4, .loadSpill .rax 0x10 4, .testSelf .rax 3, .jcc .ne 0x822 6]),
+  -- idx 106 (#103) @ 0x81c (2 insns)
+  (0x81c, [.xorZero .rax 2, .storeSpill 0x38 .rax 4]),
+  -- idx 107 (#104) @ 0x822 (2 insns)
+  (0x822, [.incReg .r8 3, .jmp 0x690 5]),
+  -- idx 108 (#105) @ 0x82a (2 insns)
+  (0x82a, [.cmpStack 0x38 0x1#64 5, .jcc .ne 0x847 6]),
+  -- idx 109 (#106) @ 0x835 (3 insns)
+  (0x835, [.loadSpill .r8 0xa8 7, .aluRI .add .r8 0x1#64 4, .storeSpill 0xa8 .r8 7]),
+  -- idx 110 (#107) @ 0x847 (1 insns)
+  (0x847, [.jmp 0x857 5]),
+  -- idx 111 (#108) @ 0x84c (2 insns)
+  (0x84c, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 112 (#109) @ 0x857 (1 insns)
+  (0x857, [.jmp 0x867 5]),
+  -- idx 113 (#110) @ 0x85c (2 insns)
+  (0x85c, [.movImm .rax 0xfffffffffffffffb#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 114 (#111) @ 0x867 (11 insns)
+  (0x867, [.loadSpill .r8 0x50 4, .aluRI .add .r8 0x1#64 4, .storeSpill 0x50 .r8 4, .loadSpill .r8 0x28 4, .aluRI .add .r8 0x1#64 4, .storeSpill 0x20 .r8 4, .xorZero .rax 2, .storeSpill 0x58 .rax 4, .xorZero .rax 2, .storeSpill 0x60 .rax 4, .jmp 0x89b 5]),
+  -- idx 115 (#112) @ 0x890 (2 insns)
+  (0x890, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 116 (#113) @ 0x89b (1 insns)
+  (0x89b, [.jmp 0x9b3 5]),
+  -- idx 117 (#114) @ 0x8a0 (3 insns)
+  (0x8a0, [.loadSpill .rax 0x98 7, .testSelf .rax 3, .jcc .eq 0x8be 6]),
+  -- idx 118 (#115) @ 0x8b0 (3 insns)
+  (0x8b0, [.movImm .rax 0x1#64 5, .storeSpill 0x78 .rax 4, .jmp 0x9b3 5]),
+  -- idx 119 (#116) @ 0x8be (3 insns)
+  (0x8be, [.loadSpill .rax 0x68 4, .testSelf .rax 3, .jcc .eq 0x8db 6]),
+  -- idx 120 (#117) @ 0x8cb (3 insns)
+  (0x8cb, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0x30 .rax 4, .jmp 0x9b3 5]),
+  -- idx 121 (#118) @ 0x8db (2 insns)
+  (0x8db, [.cmpStack 0x50 0x0#64 5, .jcc .ne 0x93a 6]),
+  -- idx 122 (#119) @ 0x8e6 (5 insns)
+  (0x8e6, [.cmpStack 0x40 0x20#64 5, .setccAl .eq 3, .movzxAl .r8 4, .testSelf .r8 3, .jcc .eq 0x935 6]),
+  -- idx 123 (#120) @ 0x8fb (5 insns)
+  (0x8fb, [.loadSpill .r9 0x48 4, .aluRI .add .r9 0x1#64 4, .storeSpill 0x48 .r9 4, .cmpStack 0x48 0x1#64 5, .jcc .ne 0x91f 6]),
+  -- idx 124 (#121) @ 0x912 (3 insns)
+  (0x912, [.loadSpill .rax 0x28 4, .storeSpill 0x80 .rax 4, .jmp 0x935 5])
 ]
 
 private def httpBodyChunk5 : List (Nat × List UnivParserInst) := [
-  -- idx 125 (#122) @ 0xc53 (2 insns)
-  (0xc53, [.cmpStack 0x58 0x2#64 5, .jcc .ne 0xc69 6]),
-  -- idx 126 (#123) @ 0xc5e (2 insns)
-  (0xc5e, [.loadSpill .rax 0x28 4, .storeSpill 0x98 .rax 7]),
-  -- idx 127 (#124) @ 0xc69 (1 insns)
-  (0xc69, [.jmp 0xd03 5]),
-  -- idx 128 (#125) @ 0xc6e (4 insns)
-  (0xc6e, [.loadSpill .rax 0x28 4, .loadSpill .rcx 0x20 4, .cmpRR .rax .rcx 3, .jcc .ne 0xcb8 6]),
-  -- idx 129 (#126) @ 0xc7f (11 insns)
-  (0xc7f, [.cmpStack 0x50 0x20#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x80 .rax 4, .loadSpill .rax 0x80 4, .loadSpill .rcx 0xa0 7, .aluRR .bor .rax .rcx 3, .storeSpill 0x38 .rax 4, .loadSpill .rax 0x38 4, .testSelf .rax 3, .jcc .eq 0xcb8 6]),
-  -- idx 130 (#127) @ 0xcad (2 insns)
-  (0xcad, [.movImm .rax 0xfffffffffffffffc#64 7, .storeSpill 0x30 .rax 4]),
-  -- idx 131 (#128) @ 0xcb8 (15 insns)
-  (0xcb8, [.cmpStack 0x68 0x0#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x38 .rax 4, .cmpStack 0x50 0x3a#64 5, .setccAl .eq 3, .movzxAl .rax 3, .storeSpill 0x78 .rax 4, .loadSpill .rax 0x38 4, .loadSpill .rcx 0x78 4, .aluRR .band .rax .rcx 3, .storeSpill 0x50 .rax 4, .loadSpill .rax 0x50 4, .testSelf .rax 3, .jcc .eq 0xd03 6]),
-  -- idx 132 (#129) @ 0xcf2 (4 insns)
-  (0xcf2, [.movImm .rax 0x1#64 5, .storeSpill 0x68 .rax 4, .loadSpill .rax 0x28 4, .storeSpill 0x70 .rax 4]),
-  -- idx 133 (#130) @ 0xd03 (4 insns)
-  (0xd03, [.loadSpill .rax 0x28 4, .incReg .rax 3, .storeSpill 0x28 .rax 4, .jmp 0xe1 5]),
-  -- idx 134 (#131) @ 0xd13 (2 insns)
-  (0xd13, [.cmpStack 0x30 0x0#64 5, .jcc .ne 0xde4 6]),
-  -- idx 135 (#132) @ 0xd1e (2 insns)
-  (0xd1e, [.cmpStack 0xd0 0x1#64 8, .jcc .ne 0xdb0 6]),
-  -- idx 136 (#133) @ 0xd2c (4 insns)
-  (0xd2c, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0xc0 7, .cmpRR .rax .rcx 3, .jcc .uge 0xd54 6]),
-  -- idx 137 (#134) @ 0xd41 (3 insns)
-  (0xd41, [.movImm .rax 0xfffffffffffffffa#64 7, .storeSpill 0x118 .rax 7, .jmp 0xdab 5]),
-  -- idx 138 (#135) @ 0xd54 (14 insns)
-  (0xd54, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0xc0 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r8 4, .movImm .rax 0x1#64 5, .loadSpill .rcx 0xc8 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0xda2 6]),
-  -- idx 139 (#136) @ 0xd8f (3 insns)
-  (0xd8f, [.movImm .rax 0xfffffffffffffff9#64 7, .storeSpill 0x118 .rax 7, .jmp 0xdab 5]),
-  -- idx 140 (#137) @ 0xda2 (2 insns)
-  (0xda2, [.xorZero .rax 2, .storeSpill 0x118 .rax 7]),
-  -- idx 141 (#138) @ 0xdab (1 insns)
-  (0xdab, [.jmp 0xddf 5]),
-  -- idx 142 (#139) @ 0xdb0 (2 insns)
-  (0xdb0, [.cmpStack 0x88 0x1#64 8, .jcc .ne 0xdd1 6]),
-  -- idx 143 (#140) @ 0xdbe (3 insns)
-  (0xdbe, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0x118 .rax 7, .jmp 0xddf 5]),
-  -- idx 144 (#141) @ 0xdd1 (2 insns)
-  (0xdd1, [.movImm .rax 0xfffffffffffffff8#64 7, .storeSpill 0x118 .rax 7]),
-  -- idx 145 (#142) @ 0xddf (1 insns)
-  (0xddf, [.jmp 0xdef 5]),
-  -- idx 146 (#143) @ 0xde4 (2 insns)
-  (0xde4, [.loadSpill .rax 0x30 4, .storeSpill 0x118 .rax 7]),
-  -- idx 147 (#144) @ 0xdef (13 insns)
-  (0xdef, [.loadSpill .rdi 0x128 7, .loadSpill .rax 0x118 7, .storeCtx 0 3, .loadSpill .rdi 0x128 7, .loadSpill .rax 0xc0 7, .storeCtx 8 4, .loadSpill .rdi 0x128 7, .loadSpill .rax 0xc8 7, .storeCtx 16 4, .loadSpill .rdi 0x128 7, .loadSpill .rax 0x120 7, .storeCtx 24 4, .jmp 0xe49 5]),
-  -- idx 148 (#145) @ 0xe3b (2 insns)
-  (0xe3b, [.movImm .rax 0xffffffffffffffff#64 7, .storeSpill 0x118 .rax 7]),
-  -- idx 149 (#146) @ 0xe49 (1 insns)
-  (0xe49, [.loadSpill .rax 0x118 7])
+  -- idx 125 (#122) @ 0x91f (2 insns)
+  (0x91f, [.cmpStack 0x48 0x2#64 5, .jcc .ne 0x935 6]),
+  -- idx 126 (#123) @ 0x92a (2 insns)
+  (0x92a, [.loadSpill .rax 0x28 4, .storeSpill 0x88 .rax 7]),
+  -- idx 127 (#124) @ 0x935 (1 insns)
+  (0x935, [.jmp 0x9b3 5]),
+  -- idx 128 (#125) @ 0x93a (4 insns)
+  (0x93a, [.loadSpill .rax 0x28 4, .loadSpill .rcx 0x20 4, .cmpRR .rax .rcx 3, .jcc .ne 0x97b 6]),
+  -- idx 129 (#126) @ 0x94b (9 insns)
+  (0x94b, [.cmpStack 0x40 0x20#64 5, .setccAl .eq 3, .movzxAl .r8 4, .movRR .rax .r8 3, .loadSpill .rcx 0x90 7, .aluRR .bor .rax .rcx 3, .movRR .r9 .rax 3, .testSelf .r9 3, .jcc .eq 0x97b 6]),
+  -- idx 130 (#127) @ 0x970 (2 insns)
+  (0x970, [.movImm .rax 0xfffffffffffffffc#64 7, .storeSpill 0x30 .rax 4]),
+  -- idx 131 (#128) @ 0x97b (10 insns)
+  (0x97b, [.cmpStack 0x58 0x0#64 5, .setccAl .eq 3, .movzxAl .r8 4, .cmpStack 0x40 0x3a#64 5, .setccAl .eq 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0x9b3 6]),
+  -- idx 132 (#129) @ 0x9a2 (4 insns)
+  (0x9a2, [.movImm .rax 0x1#64 5, .storeSpill 0x58 .rax 4, .loadSpill .rax 0x28 4, .storeSpill 0x60 .rax 4]),
+  -- idx 133 (#130) @ 0x9b3 (4 insns)
+  (0x9b3, [.loadSpill .rax 0x28 4, .incReg .rax 3, .storeSpill 0x28 .rax 4, .jmp 0xdb 5]),
+  -- idx 134 (#131) @ 0x9c3 (2 insns)
+  (0x9c3, [.cmpStack 0x30 0x0#64 5, .jcc .ne 0xa91 6]),
+  -- idx 135 (#132) @ 0x9ce (2 insns)
+  (0x9ce, [.cmpStack 0xb0 0x1#64 8, .jcc .ne 0xa60 6]),
+  -- idx 136 (#133) @ 0x9dc (4 insns)
+  (0x9dc, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0xa0 7, .cmpRR .rax .rcx 3, .jcc .uge 0xa04 6]),
+  -- idx 137 (#134) @ 0x9f1 (3 insns)
+  (0x9f1, [.movImm .rax 0xfffffffffffffffa#64 7, .storeSpill 0xc0 .rax 7, .jmp 0xa5b 5]),
+  -- idx 138 (#135) @ 0xa04 (14 insns)
+  (0xa04, [.movImm .rax 0x1#64 5, .loadSpill .rcx 0xa0 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r8 4, .movImm .rax 0x1#64 5, .loadSpill .rcx 0xa8 7, .cmpRR .rax .rcx 3, .setccAl .ule 3, .movzxAl .r9 4, .movRR .r10 .r8 3, .aluRR .band .r10 .r9 3, .testSelf .r10 3, .jcc .eq 0xa52 6]),
+  -- idx 139 (#136) @ 0xa3f (3 insns)
+  (0xa3f, [.movImm .rax 0xfffffffffffffff9#64 7, .storeSpill 0xc0 .rax 7, .jmp 0xa5b 5]),
+  -- idx 140 (#137) @ 0xa52 (2 insns)
+  (0xa52, [.xorZero .rax 2, .storeSpill 0xc0 .rax 7]),
+  -- idx 141 (#138) @ 0xa5b (1 insns)
+  (0xa5b, [.jmp 0xa8c 5]),
+  -- idx 142 (#139) @ 0xa60 (2 insns)
+  (0xa60, [.cmpStack 0x78 0x1#64 5, .jcc .ne 0xa7e 6]),
+  -- idx 143 (#140) @ 0xa6b (3 insns)
+  (0xa6b, [.movImm .rax 0xfffffffffffffffe#64 7, .storeSpill 0xc0 .rax 7, .jmp 0xa8c 5]),
+  -- idx 144 (#141) @ 0xa7e (2 insns)
+  (0xa7e, [.movImm .rax 0xfffffffffffffff8#64 7, .storeSpill 0xc0 .rax 7]),
+  -- idx 145 (#142) @ 0xa8c (1 insns)
+  (0xa8c, [.jmp 0xa9c 5]),
+  -- idx 146 (#143) @ 0xa91 (2 insns)
+  (0xa91, [.loadSpill .rax 0x30 4, .storeSpill 0xc0 .rax 7]),
+  -- idx 147 (#144) @ 0xa9c (13 insns)
+  (0xa9c, [.loadSpill .rdi 0xd0 7, .loadSpill .rax 0xc0 7, .storeCtx 0 3, .loadSpill .rdi 0xd0 7, .loadSpill .rax 0xa0 7, .storeCtx 8 4, .loadSpill .rdi 0xd0 7, .loadSpill .rax 0xa8 7, .storeCtx 16 4, .loadSpill .rdi 0xd0 7, .loadSpill .rax 0xc8 7, .storeCtx 24 4, .jmp 0xaf6 5]),
+  -- idx 148 (#145) @ 0xae8 (2 insns)
+  (0xae8, [.movImm .rax 0xffffffffffffffff#64 7, .storeSpill 0xc0 .rax 7]),
+  -- idx 149 (#146) @ 0xaf6 (1 insns)
+  (0xaf6, [.loadSpill .rax 0xc0 7])
 ]
 
 private def httpBodyBlocks : List (Nat × List UnivParserInst) :=
@@ -4617,17 +4617,17 @@ private theorem checkBlockListPc_sound (p : Parser) (blks : List (Nat × List Un
   | some res => exact (checkBlockListEnd_sound p blks pc cs res hcs hres).1
 
 private theorem httpChunk0_chk :
-    (checkBlockListEnd 304 0x14 ((dropN64 0 http1ShippedBytes).drop 20) httpBodyChunk0).map Prod.fst = some 0x717 := rfl
+    (checkBlockListEnd 208 0x14 ((dropN64 0 http1ShippedBytes).drop 20) httpBodyChunk0).map Prod.fst = some 0x462 := rfl
 private theorem httpChunk1_chk :
-    (checkBlockListEnd 304 0x717 ((dropN64 28 http1ShippedBytes).drop 23) httpBodyChunk1).map Prod.fst = some 0x8d7 := rfl
+    (checkBlockListEnd 208 0x462 ((dropN64 17 http1ShippedBytes).drop 34) httpBodyChunk1).map Prod.fst = some 0x5d6 := rfl
 private theorem httpChunk2_chk :
-    (checkBlockListEnd 304 0x8d7 ((dropN64 35 http1ShippedBytes).drop 23) httpBodyChunk2).map Prod.fst = some 0xa19 := rfl
+    (checkBlockListEnd 208 0x5d6 ((dropN64 23 http1ShippedBytes).drop 22) httpBodyChunk2).map Prod.fst = some 0x712 := rfl
 private theorem httpChunk3_chk :
-    (checkBlockListEnd 304 0xa19 ((dropN64 40 http1ShippedBytes).drop 25) httpBodyChunk3).map Prod.fst = some 0xae3 := rfl
+    (checkBlockListEnd 208 0x712 ((dropN64 28 http1ShippedBytes).drop 18) httpBodyChunk3).map Prod.fst = some 0x7dc := rfl
 private theorem httpChunk4_chk :
-    (checkBlockListEnd 304 0xae3 ((dropN64 43 http1ShippedBytes).drop 35) httpBodyChunk4).map Prod.fst = some 0xc53 := rfl
+    (checkBlockListEnd 208 0x7dc ((dropN64 31 http1ShippedBytes).drop 28) httpBodyChunk4).map Prod.fst = some 0x91f := rfl
 private theorem httpChunk5_chk :
-    (checkBlockListEnd 304 0xc53 ((dropN64 49 http1ShippedBytes).drop 19) httpBodyChunk5).map Prod.fst = some 0xe50 := rfl
+    (checkBlockListEnd 208 0x91f ((dropN64 36 http1ShippedBytes).drop 31) httpBodyChunk5).map Prod.fst = some 0xafd := rfl
 
 private theorem httpChunk0_nb : httpBodyChunk0.all (fun b => b.2.dropLast.all isNonBranching) = true := rfl
 private theorem httpChunk1_nb : httpBodyChunk1.all (fun b => b.2.dropLast.all isNonBranching) = true := rfl
@@ -4638,12 +4638,12 @@ private theorem httpChunk5_nb : httpBodyChunk5.all (fun b => b.2.dropLast.all is
 
 private theorem httpBodyBlocks_valid :
     ∀ bpc blk, (bpc, blk) ∈ httpBodyBlocks → UnivBlockValid .http bpc blk := by
-  have h0 := checkBlockListPc_sound .http httpBodyChunk0 0x14 0x717 _ (drop_via_dropN64 0 20 http1ShippedBytes _ rfl).symm httpChunk0_chk
-  have h1 := checkBlockListPc_sound .http httpBodyChunk1 0x717 0x8d7 _ (drop_via_dropN64 28 23 http1ShippedBytes _ rfl).symm httpChunk1_chk
-  have h2 := checkBlockListPc_sound .http httpBodyChunk2 0x8d7 0xa19 _ (drop_via_dropN64 35 23 http1ShippedBytes _ rfl).symm httpChunk2_chk
-  have h3 := checkBlockListPc_sound .http httpBodyChunk3 0xa19 0xae3 _ (drop_via_dropN64 40 25 http1ShippedBytes _ rfl).symm httpChunk3_chk
-  have h4 := checkBlockListPc_sound .http httpBodyChunk4 0xae3 0xc53 _ (drop_via_dropN64 43 35 http1ShippedBytes _ rfl).symm httpChunk4_chk
-  have h5 := checkBlockListPc_sound .http httpBodyChunk5 0xc53 0xe50 _ (drop_via_dropN64 49 19 http1ShippedBytes _ rfl).symm httpChunk5_chk
+  have h0 := checkBlockListPc_sound .http httpBodyChunk0 0x14 0x462 _ (drop_via_dropN64 0 20 http1ShippedBytes _ rfl).symm httpChunk0_chk
+  have h1 := checkBlockListPc_sound .http httpBodyChunk1 0x462 0x5d6 _ (drop_via_dropN64 17 34 http1ShippedBytes _ rfl).symm httpChunk1_chk
+  have h2 := checkBlockListPc_sound .http httpBodyChunk2 0x5d6 0x712 _ (drop_via_dropN64 23 22 http1ShippedBytes _ rfl).symm httpChunk2_chk
+  have h3 := checkBlockListPc_sound .http httpBodyChunk3 0x712 0x7dc _ (drop_via_dropN64 28 18 http1ShippedBytes _ rfl).symm httpChunk3_chk
+  have h4 := checkBlockListPc_sound .http httpBodyChunk4 0x7dc 0x91f _ (drop_via_dropN64 31 28 http1ShippedBytes _ rfl).symm httpChunk4_chk
+  have h5 := checkBlockListPc_sound .http httpBodyChunk5 0x91f 0xafd _ (drop_via_dropN64 36 31 http1ShippedBytes _ rfl).symm httpChunk5_chk
   intro bpc blk hmem
   unfold httpBodyBlocks at hmem
   simp only [List.mem_append] at hmem
@@ -4665,7 +4665,7 @@ private theorem httpStepBlk {op : BitVec 64} {input : List UInt8} (hLen : input.
     (hget : httpBodyBlocks[idx]? = some (bpc, blk))
     {fs0 fs1 : UnivParserFrame}
     (hpc : fs0.pc = bpc)
-    (hrun : runUnivBlock 304 (fun i => input.getD i 0) input.length blk fs0 = some fs1) :
+    (hrun : runUnivBlock 208 (fun i => input.getD i 0) input.length blk fs0 = some fs1) :
     UnivReach .http op input fs0 fs1 :=
   univReach_of_block hLen httpBodyBlocks_valid httpBodyBlocks_nb idx hget hpc hrun
 
@@ -4673,50 +4673,50 @@ private theorem httpStep_ex {op : BitVec 64} {input : List UInt8} (hLen : input.
     (idx : Nat) {bpc : Nat} {blk : List UnivParserInst}
     (hget : httpBodyBlocks[idx]? = some (bpc, blk))
     {fs0 : UnivParserFrame} (hpc : fs0.pc = bpc) {P : UnivParserFrame → Prop}
-    (hP : match runUnivBlock 304 (fun i => input.getD i 0) input.length blk fs0 with | some fs1 => P fs1 | none => False) :
+    (hP : match runUnivBlock 208 (fun i => input.getD i 0) input.length blk fs0 with | some fs1 => P fs1 | none => False) :
     ∃ fs1, UnivReach .http op input fs0 fs1 ∧ P fs1 :=
   univStep_ex hLen httpBodyBlocks_valid httpBodyBlocks_nb idx hget hpc hP
 
 /-- Loop invariant at the HTTP/1.1 outer byte loop header (`pc = 0xe1`).
 All 17 live state variables reside in stack slots disjoint from scratch slots. -/
 private structure UnivHttpInv (len i : Nat) (st : Http1State) (fs : UnivParserFrame) : Prop where
-  pc_eq     : fs.pc = 0xe1
-  slot_ctx  : fs.slots 0x128 = 0x10000#64
+  pc_eq     : fs.pc = 0xdb
+  slot_ctx  : fs.slots 0xd0 = 0x10000#64
   slot_io   : fs.slots 0x18  = 0x20000#64
-  slot_len  : fs.slots 0x110 = BitVec.ofNat 64 len
+  slot_len  : fs.slots 0xb8 = BitVec.ofNat 64 len
   slot_err  : fs.slots 0x30  = BitVec.ofInt 64 st.err
-  slot_done : fs.slots 0xd0  = (if st.done then 1#64 else 0#64)
-  slot_lidx : fs.slots 0x60  = BitVec.ofNat 64 st.lineIdx
+  slot_done : fs.slots 0xb0  = (if st.done then 1#64 else 0#64)
+  slot_lidx : fs.slots 0x50  = BitVec.ofNat 64 st.lineIdx
   slot_ls   : fs.slots 0x20  = BitVec.ofNat 64 st.lineStart
-  slot_cl   : fs.slots 0xc0  = BitVec.ofNat 64 st.clCount
-  slot_te   : fs.slots 0xc8  = BitVec.ofNat 64 st.teCount
-  slot_bo   : fs.slots 0x120 = BitVec.ofNat 64 st.bodyOff
-  slot_elf  : fs.slots 0x88  = (if st.expectLf then 1#64 else 0#64)
-  slot_rsp  : fs.slots 0x58  = BitVec.ofNat 64 st.reqSpCount
-  slot_sp1  : fs.slots 0x90  = BitVec.ofNat 64 st.sp1Off
-  slot_sp2  : fs.slots 0x98  = BitVec.ofNat 64 st.sp2Off
-  slot_scol : fs.slots 0x68  = (if st.seenColon then 1#64 else 0#64)
-  slot_coff : fs.slots 0x70  = BitVec.ofNat 64 st.colonOff
+  slot_cl   : fs.slots 0xa0  = BitVec.ofNat 64 st.clCount
+  slot_te   : fs.slots 0xa8  = BitVec.ofNat 64 st.teCount
+  slot_bo   : fs.slots 0xc8 = BitVec.ofNat 64 st.bodyOff
+  slot_elf  : fs.slots 0x78  = (if st.expectLf then 1#64 else 0#64)
+  slot_rsp  : fs.slots 0x48  = BitVec.ofNat 64 st.reqSpCount
+  slot_sp1  : fs.slots 0x80  = BitVec.ofNat 64 st.sp1Off
+  slot_sp2  : fs.slots 0x88  = BitVec.ofNat 64 st.sp2Off
+  slot_scol : fs.slots 0x58  = (if st.seenColon then 1#64 else 0#64)
+  slot_coff : fs.slots 0x60  = BitVec.ofNat 64 st.colonOff
   slot_i    : fs.slots 0x28  = BitVec.ofNat 64 i
 
 /-- Convenience predicate: all 17 live HTTP slots match `(len, i, st)` regardless of `pc`. -/
 private structure UnivHttpSlots (len i : Nat) (st : Http1State) (slots : Nat → BitVec 64) : Prop where
-  slot_ctx  : slots 0x128 = 0x10000#64
+  slot_ctx  : slots 0xd0 = 0x10000#64
   slot_io   : slots 0x18  = 0x20000#64
-  slot_len  : slots 0x110 = BitVec.ofNat 64 len
+  slot_len  : slots 0xb8 = BitVec.ofNat 64 len
   slot_err  : slots 0x30  = BitVec.ofInt 64 st.err
-  slot_done : slots 0xd0  = (if st.done then 1#64 else 0#64)
-  slot_lidx : slots 0x60  = BitVec.ofNat 64 st.lineIdx
+  slot_done : slots 0xb0  = (if st.done then 1#64 else 0#64)
+  slot_lidx : slots 0x50  = BitVec.ofNat 64 st.lineIdx
   slot_ls   : slots 0x20  = BitVec.ofNat 64 st.lineStart
-  slot_cl   : slots 0xc0  = BitVec.ofNat 64 st.clCount
-  slot_te   : slots 0xc8  = BitVec.ofNat 64 st.teCount
-  slot_bo   : slots 0x120 = BitVec.ofNat 64 st.bodyOff
-  slot_elf  : slots 0x88  = (if st.expectLf then 1#64 else 0#64)
-  slot_rsp  : slots 0x58  = BitVec.ofNat 64 st.reqSpCount
-  slot_sp1  : slots 0x90  = BitVec.ofNat 64 st.sp1Off
-  slot_sp2  : slots 0x98  = BitVec.ofNat 64 st.sp2Off
-  slot_scol : slots 0x68  = (if st.seenColon then 1#64 else 0#64)
-  slot_coff : slots 0x70  = BitVec.ofNat 64 st.colonOff
+  slot_cl   : slots 0xa0  = BitVec.ofNat 64 st.clCount
+  slot_te   : slots 0xa8  = BitVec.ofNat 64 st.teCount
+  slot_bo   : slots 0xc8 = BitVec.ofNat 64 st.bodyOff
+  slot_elf  : slots 0x78  = (if st.expectLf then 1#64 else 0#64)
+  slot_rsp  : slots 0x48  = BitVec.ofNat 64 st.reqSpCount
+  slot_sp1  : slots 0x80  = BitVec.ofNat 64 st.sp1Off
+  slot_sp2  : slots 0x88  = BitVec.ofNat 64 st.sp2Off
+  slot_scol : slots 0x58  = (if st.seenColon then 1#64 else 0#64)
+  slot_coff : slots 0x60  = BitVec.ofNat 64 st.colonOff
   slot_i    : slots 0x28  = BitVec.ofNat 64 i
 
 private theorem UnivHttpInv.toSlots {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
@@ -4726,16 +4726,16 @@ private theorem UnivHttpInv.toSlots {len i : Nat} {st : Http1State} {fs : UnivPa
    h.slot_scol, h.slot_coff, h.slot_i⟩
 
 private theorem UnivHttpSlots.toInv {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xe1) (h : UnivHttpSlots len i st fs.slots) : UnivHttpInv len i st fs :=
+    (hpc : fs.pc = 0xdb) (h : UnivHttpSlots len i st fs.slots) : UnivHttpInv len i st fs :=
   ⟨hpc, h.slot_ctx, h.slot_io, h.slot_len, h.slot_err, h.slot_done, h.slot_lidx, h.slot_ls,
    h.slot_cl, h.slot_te, h.slot_bo, h.slot_elf, h.slot_rsp, h.slot_sp1, h.slot_sp2,
    h.slot_scol, h.slot_coff, h.slot_i⟩
 
 private theorem UnivHttpSlots.set_scratch {len i : Nat} {st : Http1State} {s : Nat → BitVec 64}
     (h : UnivHttpSlots len i st s) (d : Nat) (v : BitVec 64)
-    (hd : d ≠ 0x128 ∧ d ≠ 0x18 ∧ d ≠ 0x110 ∧ d ≠ 0x30 ∧ d ≠ 0xd0 ∧ d ≠ 0x60 ∧ d ≠ 0x20 ∧
-          d ≠ 0xc0 ∧ d ≠ 0xc8 ∧ d ≠ 0x120 ∧ d ≠ 0x88 ∧ d ≠ 0x58 ∧ d ≠ 0x90 ∧ d ≠ 0x98 ∧
-          d ≠ 0x68 ∧ d ≠ 0x70 ∧ d ≠ 0x28) :
+    (hd : d ≠ 0xd0 ∧ d ≠ 0x18 ∧ d ≠ 0xb8 ∧ d ≠ 0x30 ∧ d ≠ 0xb0 ∧ d ≠ 0x50 ∧ d ≠ 0x20 ∧
+          d ≠ 0xa0 ∧ d ≠ 0xa8 ∧ d ≠ 0xc8 ∧ d ≠ 0x78 ∧ d ≠ 0x48 ∧ d ≠ 0x80 ∧ d ≠ 0x88 ∧
+          d ≠ 0x58 ∧ d ≠ 0x60 ∧ d ≠ 0x28) :
     UnivHttpSlots len i st (setUnivSlot s d v) := by
   have neq : ∀ x, d ≠ x → setUnivSlot s d v x = s x := fun x hne => by
     simp [setUnivSlot, beq_eq_false_iff_ne.mpr (Ne.symm hne)]
@@ -4760,7 +4760,7 @@ private theorem UnivHttpSlots.set_scratch {len i : Nat} {st : Http1State} {s : N
 /-- Reusable tail: idx 133 @ `0xd03` increments `i` and jumps back to `0xe1`. -/
 private theorem http_tail_d03 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xd03) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x9b3) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧ UnivHttpInv len (i + 1) st fs' := by
   apply httpStep_ex hLen 133 rfl hpc
   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -4777,31 +4777,31 @@ private theorem http_tail_d03 {op : BitVec 64} {input : List UInt8} (hLen : inpu
 
 private theorem http_tail_bba {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xbba) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x89b) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧ UnivHttpInv len (i + 1) st fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0xd03 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x9b3 } :=
     httpStepBlk hLen 116 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', h2, hinv⟩ := http_tail_d03 hLen (fs := { fs with pc := 0xd03 }) rfl hs
+  obtain ⟨fs', h2, hinv⟩ := http_tail_d03 hLen (fs := { fs with pc := 0x9b3 }) rfl hs
   exact ⟨fs', h1.trans h2, hinv⟩
 
 private theorem http_tail_c69 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xc69) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x935) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧ UnivHttpInv len (i + 1) st fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0xd03 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x9b3 } :=
     httpStepBlk hLen 127 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', h2, hinv⟩ := http_tail_d03 hLen (fs := { fs with pc := 0xd03 }) rfl hs
+  obtain ⟨fs', h2, hinv⟩ := http_tail_d03 hLen (fs := { fs with pc := 0x9b3 }) rfl hs
   exact ⟨fs', h1.trans h2, hinv⟩
 
 /-- End-of-line commit block idx 114 @ `0xb76`: advances `lineIdx`, `lineStart := i + 1`,
 clears `seenColon := false`, `colonOff := 0`, then jumps to `0xbba → 0xd03 → 0xe1`. -/
 private theorem http_tail_b76 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xb76) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x867) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0xbba ∧
+  have h1 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x89b ∧
       UnivHttpSlots len i
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs1.slots := by
     apply httpStep_ex hLen 114 rfl hpc
@@ -4823,57 +4823,57 @@ private theorem http_tail_b76 {op : BitVec 64} {input : List UInt8} (hLen : inpu
 
 private theorem http_tail_b66 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xb66) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x857) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0xb76 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x867 } :=
     httpStepBlk hLen 112 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', hr2, hinv⟩ := http_tail_b76 hLen (fs := { fs with pc := 0xb76 }) rfl hs
+  obtain ⟨fs', hr2, hinv⟩ := http_tail_b76 hLen (fs := { fs with pc := 0x867 }) rfl hs
   exact ⟨fs', h1.trans hr2, hinv⟩
 
 private theorem http_tail_b56 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0xb56) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x847) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0xb66 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x857 } :=
     httpStepBlk hLen 110 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', hr2, hinv⟩ := http_tail_b66 hLen (fs := { fs with pc := 0xb66 }) rfl hs
+  obtain ⟨fs', hr2, hinv⟩ := http_tail_b66 hLen (fs := { fs with pc := 0x857 }) rfl hs
   exact ⟨fs', h1.trans hr2, hinv⟩
 
 private theorem http_tail_6d1 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0x6d1) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x428) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0xb76 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x867 } :=
     httpStepBlk hLen 21 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', hr2, hinv⟩ := http_tail_b76 hLen (fs := { fs with pc := 0xb76 }) rfl hs
+  obtain ⟨fs', hr2, hinv⟩ := http_tail_b76 hLen (fs := { fs with pc := 0x867 }) rfl hs
   exact ⟨fs', h1.trans hr2, hinv⟩
 
 private theorem http_tail_6c1 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0x6c1) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x418) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0x6d1 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x428 } :=
     httpStepBlk hLen 19 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', hr2, hinv⟩ := http_tail_6d1 hLen (fs := { fs with pc := 0x6d1 }) rfl hs
+  obtain ⟨fs', hr2, hinv⟩ := http_tail_6d1 hLen (fs := { fs with pc := 0x428 }) rfl hs
   exact ⟨fs', h1.trans hr2, hinv⟩
 
 private theorem http_tail_6b1 {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {len i : Nat} {st : Http1State} {fs : UnivParserFrame}
-    (hpc : fs.pc = 0x6b1) (hs : UnivHttpSlots len i st fs.slots) :
+    (hpc : fs.pc = 0x408) (hs : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
       UnivHttpInv len (i + 1)
         { st with lineIdx := st.lineIdx + 1, lineStart := i + 1, seenColon := false, colonOff := 0 } fs' := by
-  have h1 : UnivReach .http op input fs { fs with pc := 0x6c1 } :=
+  have h1 : UnivReach .http op input fs { fs with pc := 0x418 } :=
     httpStepBlk hLen 17 rfl hpc (by simp [runUnivBlock, fastStep])
-  obtain ⟨fs', hr2, hinv⟩ := http_tail_6c1 hLen (fs := { fs with pc := 0x6c1 }) rfl hs
+  obtain ⟨fs', hr2, hinv⟩ := http_tail_6c1 hLen (fs := { fs with pc := 0x418 }) rfl hs
   exact ⟨fs', h1.trans hr2, hinv⟩
 
 /-- Accumulator-style version of `matchBytesCI` matching the non-short-circuiting x86 loop. -/
@@ -4934,23 +4934,23 @@ private theorem http_char_dispatch_step {op : BitVec 64} {input : List UInt8} (h
 /-- 14-character dispatch table for `"content-length"` (`0x84a → 0x92d`). -/
 private theorem http_cl_char_dispatch {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {k : Nat} (hk : k < 14) {fs : UnivParserFrame}
-    (hpc : fs.pc = 0x84a) (hr8 : fs.regs.r8 = BitVec.ofNat 64 k) :
+    (hpc : fs.pc = 0x549) (hr8 : fs.regs.r8 = BitVec.ofNat 64 k) :
     ∃ fs', UnivReach .http op input fs fs' ∧
-      fs'.pc = 0x92d ∧ fs'.regs.r8 = BitVec.ofNat 64 k ∧ fs'.regs.r11 = fs.regs.r11 ∧
+      fs'.pc = 0x62c ∧ fs'.regs.r8 = BitVec.ofNat 64 k ∧ fs'.regs.r11 = fs.regs.r11 ∧
       fs'.regs.r9 = BitVec.ofNat 64 (http1ClBytes.getD k 0) ∧ fs'.slots = fs.slots := by
   -- Step 0: idx 33 @ 0x84a (xorZero r9; cmpRI r8 0; jne 0x85d) + idx 34 @ 0x857 (movImm r9 0x63)
-  have h0 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x85d ∧
+  have h0 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x55c ∧
       fs1.regs.r8 = BitVec.ofNat 64 k ∧ fs1.regs.r11 = fs.regs.r11 ∧
       fs1.regs.r9 = (if k = 0 then 0x63#64 else 0#64) ∧ fs1.slots = fs.slots := by
     by_cases hk0 : k = 0
     · subst hk0
-      have ha : ∃ fsa, UnivReach .http op input fs fsa ∧ fsa.pc = 0x857 ∧
+      have ha : ∃ fsa, UnivReach .http op input fs fsa ∧ fsa.pc = 0x556 ∧
           fsa.regs.r8 = 0#64 ∧ fsa.regs.r11 = fs.regs.r11 ∧ fsa.slots = fs.slots := by
         apply httpStep_ex hLen 33 rfl hpc
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
           UnivParserInst.byteLen, hpc, hr8, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
       obtain ⟨fsa, hra, hpca, hr8a, hr11a, hslota⟩ := ha
-      have hb : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x85d ∧
+      have hb : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x55c ∧
           fsb.regs.r8 = 0#64 ∧ fsb.regs.r11 = fs.regs.r11 ∧ fsb.regs.r9 = 0x63#64 ∧ fsb.slots = fs.slots := by
         apply httpStep_ex hLen 34 rfl hpca
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.set, UnivParserInst.byteLen,
@@ -4963,19 +4963,19 @@ private theorem http_cl_char_dispatch {op : BitVec 64} {input : List UInt8} (hLe
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
         UnivParserInst.byteLen, hr8, hne, hk0, ↓reduceIte, true_and, and_true]
   obtain ⟨f1, r0, pc1, r8_1, r11_1, r9_1, s1⟩ := h0
-  obtain ⟨f2, r1, pc2, r8_2, r11_2, r9_2, s2⟩ := http_char_dispatch_step hLen 35 36 0x85d 0x867 0x86d 1 0x6f rfl rfl rfl rfl (by omega) (by decide) pc1 r8_1 r9_1
-  obtain ⟨f3, r2, pc3, r8_3, r11_3, r9_3, s3⟩ := http_char_dispatch_step hLen 37 38 0x86d 0x877 0x87d 2 0x6e rfl rfl rfl rfl (by omega) (by decide) pc2 r8_2 r9_2
-  obtain ⟨f4, r3, pc4, r8_4, r11_4, r9_4, s4⟩ := http_char_dispatch_step hLen 39 40 0x87d 0x887 0x88d 3 0x74 rfl rfl rfl rfl (by omega) (by decide) pc3 r8_3 r9_3
-  obtain ⟨f5, r4, pc5, r8_5, r11_5, r9_5, s5⟩ := http_char_dispatch_step hLen 41 42 0x88d 0x897 0x89d 4 0x65 rfl rfl rfl rfl (by omega) (by decide) pc4 r8_4 r9_4
-  obtain ⟨f6, r5, pc6, r8_6, r11_6, r9_6, s6⟩ := http_char_dispatch_step hLen 43 44 0x89d 0x8a7 0x8ad 5 0x6e rfl rfl rfl rfl (by omega) (by decide) pc5 r8_5 r9_5
-  obtain ⟨f7, r6, pc7, r8_7, r11_7, r9_7, s7⟩ := http_char_dispatch_step hLen 45 46 0x8ad 0x8b7 0x8bd 6 0x74 rfl rfl rfl rfl (by omega) (by decide) pc6 r8_6 r9_6
-  obtain ⟨f8, r7, pc8, r8_8, r11_8, r9_8, s8⟩ := http_char_dispatch_step hLen 47 48 0x8bd 0x8c7 0x8cd 7 0x2d rfl rfl rfl rfl (by omega) (by decide) pc7 r8_7 r9_7
-  obtain ⟨f9, r8, pc9, r8_9, r11_9, r9_9, s9⟩ := http_char_dispatch_step hLen 49 50 0x8cd 0x8d7 0x8dd 8 0x6c rfl rfl rfl rfl (by omega) (by decide) pc8 r8_8 r9_8
-  obtain ⟨f10, r9, pc10, r8_10, r11_10, r9_10, s10⟩ := http_char_dispatch_step hLen 51 52 0x8dd 0x8e7 0x8ed 9 0x65 rfl rfl rfl rfl (by omega) (by decide) pc9 r8_9 r9_9
-  obtain ⟨f11, r10, pc11, r8_11, r11_11, r9_11, s11⟩ := http_char_dispatch_step hLen 53 54 0x8ed 0x8f7 0x8fd 10 0x6e rfl rfl rfl rfl (by omega) (by decide) pc10 r8_10 r9_10
-  obtain ⟨f12, r11, pc12, r8_12, r11_12, r9_12, s12⟩ := http_char_dispatch_step hLen 55 56 0x8fd 0x907 0x90d 11 0x67 rfl rfl rfl rfl (by omega) (by decide) pc11 r8_11 r9_11
-  obtain ⟨f13, r12, pc13, r8_13, r11_13, r9_13, s13⟩ := http_char_dispatch_step hLen 57 58 0x90d 0x917 0x91d 12 0x74 rfl rfl rfl rfl (by omega) (by decide) pc12 r8_12 r9_12
-  obtain ⟨f14, r13, pc14, r8_14, r11_14, r9_14, s14⟩ := http_char_dispatch_step hLen 59 60 0x91d 0x927 0x92d 13 0x68 rfl rfl rfl rfl (by omega) (by decide) pc13 r8_13 r9_13
+  obtain ⟨f2, r1, pc2, r8_2, r11_2, r9_2, s2⟩ := http_char_dispatch_step hLen 35 36 0x55c 0x566 0x56c 1 0x6f rfl rfl rfl rfl (by omega) (by decide) pc1 r8_1 r9_1
+  obtain ⟨f3, r2, pc3, r8_3, r11_3, r9_3, s3⟩ := http_char_dispatch_step hLen 37 38 0x56c 0x576 0x57c 2 0x6e rfl rfl rfl rfl (by omega) (by decide) pc2 r8_2 r9_2
+  obtain ⟨f4, r3, pc4, r8_4, r11_4, r9_4, s4⟩ := http_char_dispatch_step hLen 39 40 0x57c 0x586 0x58c 3 0x74 rfl rfl rfl rfl (by omega) (by decide) pc3 r8_3 r9_3
+  obtain ⟨f5, r4, pc5, r8_5, r11_5, r9_5, s5⟩ := http_char_dispatch_step hLen 41 42 0x58c 0x596 0x59c 4 0x65 rfl rfl rfl rfl (by omega) (by decide) pc4 r8_4 r9_4
+  obtain ⟨f6, r5, pc6, r8_6, r11_6, r9_6, s6⟩ := http_char_dispatch_step hLen 43 44 0x59c 0x5a6 0x5ac 5 0x6e rfl rfl rfl rfl (by omega) (by decide) pc5 r8_5 r9_5
+  obtain ⟨f7, r6, pc7, r8_7, r11_7, r9_7, s7⟩ := http_char_dispatch_step hLen 45 46 0x5ac 0x5b6 0x5bc 6 0x74 rfl rfl rfl rfl (by omega) (by decide) pc6 r8_6 r9_6
+  obtain ⟨f8, r7, pc8, r8_8, r11_8, r9_8, s8⟩ := http_char_dispatch_step hLen 47 48 0x5bc 0x5c6 0x5cc 7 0x2d rfl rfl rfl rfl (by omega) (by decide) pc7 r8_7 r9_7
+  obtain ⟨f9, r8, pc9, r8_9, r11_9, r9_9, s9⟩ := http_char_dispatch_step hLen 49 50 0x5cc 0x5d6 0x5dc 8 0x6c rfl rfl rfl rfl (by omega) (by decide) pc8 r8_8 r9_8
+  obtain ⟨f10, r9, pc10, r8_10, r11_10, r9_10, s10⟩ := http_char_dispatch_step hLen 51 52 0x5dc 0x5e6 0x5ec 9 0x65 rfl rfl rfl rfl (by omega) (by decide) pc9 r8_9 r9_9
+  obtain ⟨f11, r10, pc11, r8_11, r11_11, r9_11, s11⟩ := http_char_dispatch_step hLen 53 54 0x5ec 0x5f6 0x5fc 10 0x6e rfl rfl rfl rfl (by omega) (by decide) pc10 r8_10 r9_10
+  obtain ⟨f12, r11, pc12, r8_12, r11_12, r9_12, s12⟩ := http_char_dispatch_step hLen 55 56 0x5fc 0x606 0x60c 11 0x67 rfl rfl rfl rfl (by omega) (by decide) pc11 r8_11 r9_11
+  obtain ⟨f13, r12, pc13, r8_13, r11_13, r9_13, s13⟩ := http_char_dispatch_step hLen 57 58 0x60c 0x616 0x61c 12 0x74 rfl rfl rfl rfl (by omega) (by decide) pc12 r8_12 r9_12
+  obtain ⟨f14, r13, pc14, r8_14, r11_14, r9_14, s14⟩ := http_char_dispatch_step hLen 59 60 0x61c 0x626 0x62c 13 0x68 rfl rfl rfl rfl (by omega) (by decide) pc13 r8_13 r9_13
   refine ⟨f14, (((((((((((((r0.trans r1).trans r2).trans r3).trans r4).trans r5).trans r6).trans r7).trans r8).trans r9).trans r10).trans r11).trans r12).trans r13),
     pc14, r8_14, by rw [r11_14, r11_13, r11_12, r11_11, r11_10, r11_9, r11_8, r11_7, r11_6, r11_5, r11_4, r11_3, r11_2, r11_1], ?_,
     by rw [s14, s13, s12, s11, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1]⟩
@@ -4987,22 +4987,22 @@ private theorem http_cl_char_dispatch {op : BitVec 64} {input : List UInt8} (hLe
 /-- 17-character dispatch table for `"transfer-encoding"` (`0x9f6 → 0xb09`). -/
 private theorem http_te_char_dispatch {op : BitVec 64} {input : List UInt8} (hLen : input.length ≤ 4097)
     {k : Nat} (hk : k < 17) {fs : UnivParserFrame}
-    (hpc : fs.pc = 0x9f6) (hr8 : fs.regs.r8 = BitVec.ofNat 64 k) :
+    (hpc : fs.pc = 0x6ef) (hr8 : fs.regs.r8 = BitVec.ofNat 64 k) :
     ∃ fs', UnivReach .http op input fs fs' ∧
-      fs'.pc = 0xb09 ∧ fs'.regs.r8 = BitVec.ofNat 64 k ∧ fs'.regs.r11 = fs.regs.r11 ∧
+      fs'.pc = 0x802 ∧ fs'.regs.r8 = BitVec.ofNat 64 k ∧ fs'.regs.r11 = fs.regs.r11 ∧
       fs'.regs.r9 = BitVec.ofNat 64 (http1TeBytes.getD k 0) ∧ fs'.slots = fs.slots := by
-  have h0 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0xa09 ∧
+  have h0 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x702 ∧
       fs1.regs.r8 = BitVec.ofNat 64 k ∧ fs1.regs.r11 = fs.regs.r11 ∧
       fs1.regs.r9 = (if k = 0 then 0x74#64 else 0#64) ∧ fs1.slots = fs.slots := by
     by_cases hk0 : k = 0
     · subst hk0
-      have ha : ∃ fsa, UnivReach .http op input fs fsa ∧ fsa.pc = 0xa03 ∧
+      have ha : ∃ fsa, UnivReach .http op input fs fsa ∧ fsa.pc = 0x6fc ∧
           fsa.regs.r8 = 0#64 ∧ fsa.regs.r11 = fs.regs.r11 ∧ fsa.slots = fs.slots := by
         apply httpStep_ex hLen 71 rfl hpc
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
           UnivParserInst.byteLen, hpc, hr8, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
       obtain ⟨fsa, hra, hpca, hr8a, hr11a, hslota⟩ := ha
-      have hb : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0xa09 ∧
+      have hb : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x702 ∧
           fsb.regs.r8 = 0#64 ∧ fsb.regs.r11 = fs.regs.r11 ∧ fsb.regs.r9 = 0x74#64 ∧ fsb.slots = fs.slots := by
         apply httpStep_ex hLen 72 rfl hpca
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.set, UnivParserInst.byteLen,
@@ -5015,22 +5015,22 @@ private theorem http_te_char_dispatch {op : BitVec 64} {input : List UInt8} (hLe
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
         UnivParserInst.byteLen, hr8, hne, hk0, ↓reduceIte, true_and, and_true]
   obtain ⟨f1, r0, pc1, r8_1, r11_1, r9_1, s1⟩ := h0
-  obtain ⟨f2, r1, pc2, r8_2, r11_2, r9_2, s2⟩ := http_char_dispatch_step hLen 73 74 0xa09 0xa13 0xa19 1 0x72 rfl rfl rfl rfl (by omega) (by decide) pc1 r8_1 r9_1
-  obtain ⟨f3, r2, pc3, r8_3, r11_3, r9_3, s3⟩ := http_char_dispatch_step hLen 75 76 0xa19 0xa23 0xa29 2 0x61 rfl rfl rfl rfl (by omega) (by decide) pc2 r8_2 r9_2
-  obtain ⟨f4, r3, pc4, r8_4, r11_4, r9_4, s4⟩ := http_char_dispatch_step hLen 77 78 0xa29 0xa33 0xa39 3 0x6e rfl rfl rfl rfl (by omega) (by decide) pc3 r8_3 r9_3
-  obtain ⟨f5, r4, pc5, r8_5, r11_5, r9_5, s5⟩ := http_char_dispatch_step hLen 79 80 0xa39 0xa43 0xa49 4 0x73 rfl rfl rfl rfl (by omega) (by decide) pc4 r8_4 r9_4
-  obtain ⟨f6, r5, pc6, r8_6, r11_6, r9_6, s6⟩ := http_char_dispatch_step hLen 81 82 0xa49 0xa53 0xa59 5 0x66 rfl rfl rfl rfl (by omega) (by decide) pc5 r8_5 r9_5
-  obtain ⟨f7, r6, pc7, r8_7, r11_7, r9_7, s7⟩ := http_char_dispatch_step hLen 83 84 0xa59 0xa63 0xa69 6 0x65 rfl rfl rfl rfl (by omega) (by decide) pc6 r8_6 r9_6
-  obtain ⟨f8, r7, pc8, r8_8, r11_8, r9_8, s8⟩ := http_char_dispatch_step hLen 85 86 0xa69 0xa73 0xa79 7 0x72 rfl rfl rfl rfl (by omega) (by decide) pc7 r8_7 r9_7
-  obtain ⟨f9, r8, pc9, r8_9, r11_9, r9_9, s9⟩ := http_char_dispatch_step hLen 87 88 0xa79 0xa83 0xa89 8 0x2d rfl rfl rfl rfl (by omega) (by decide) pc8 r8_8 r9_8
-  obtain ⟨f10, r9, pc10, r8_10, r11_10, r9_10, s10⟩ := http_char_dispatch_step hLen 89 90 0xa89 0xa93 0xa99 9 0x65 rfl rfl rfl rfl (by omega) (by decide) pc9 r8_9 r9_9
-  obtain ⟨f11, r10, pc11, r8_11, r11_11, r9_11, s11⟩ := http_char_dispatch_step hLen 91 92 0xa99 0xaa3 0xaa9 10 0x6e rfl rfl rfl rfl (by omega) (by decide) pc10 r8_10 r9_10
-  obtain ⟨f12, r11, pc12, r8_12, r11_12, r9_12, s12⟩ := http_char_dispatch_step hLen 93 94 0xaa9 0xab3 0xab9 11 0x63 rfl rfl rfl rfl (by omega) (by decide) pc11 r8_11 r9_11
-  obtain ⟨f13, r12, pc13, r8_13, r11_13, r9_13, s13⟩ := http_char_dispatch_step hLen 95 96 0xab9 0xac3 0xac9 12 0x6f rfl rfl rfl rfl (by omega) (by decide) pc12 r8_12 r9_12
-  obtain ⟨f14, r13, pc14, r8_14, r11_14, r9_14, s14⟩ := http_char_dispatch_step hLen 97 98 0xac9 0xad3 0xad9 13 0x64 rfl rfl rfl rfl (by omega) (by decide) pc13 r8_13 r9_13
-  obtain ⟨f15, r14, pc15, r8_15, r11_15, r9_15, s15⟩ := http_char_dispatch_step hLen 99 100 0xad9 0xae3 0xae9 14 0x69 rfl rfl rfl rfl (by omega) (by decide) pc14 r8_14 r9_14
-  obtain ⟨f16, r15, pc16, r8_16, r11_16, r9_16, s16⟩ := http_char_dispatch_step hLen 101 102 0xae9 0xaf3 0xaf9 15 0x6e rfl rfl rfl rfl (by omega) (by decide) pc15 r8_15 r9_15
-  obtain ⟨f17, r16, pc17, r8_17, r11_17, r9_17, s17⟩ := http_char_dispatch_step hLen 103 104 0xaf9 0xb03 0xb09 16 0x67 rfl rfl rfl rfl (by omega) (by decide) pc16 r8_16 r9_16
+  obtain ⟨f2, r1, pc2, r8_2, r11_2, r9_2, s2⟩ := http_char_dispatch_step hLen 73 74 0x702 0x70c 0x712 1 0x72 rfl rfl rfl rfl (by omega) (by decide) pc1 r8_1 r9_1
+  obtain ⟨f3, r2, pc3, r8_3, r11_3, r9_3, s3⟩ := http_char_dispatch_step hLen 75 76 0x712 0x71c 0x722 2 0x61 rfl rfl rfl rfl (by omega) (by decide) pc2 r8_2 r9_2
+  obtain ⟨f4, r3, pc4, r8_4, r11_4, r9_4, s4⟩ := http_char_dispatch_step hLen 77 78 0x722 0x72c 0x732 3 0x6e rfl rfl rfl rfl (by omega) (by decide) pc3 r8_3 r9_3
+  obtain ⟨f5, r4, pc5, r8_5, r11_5, r9_5, s5⟩ := http_char_dispatch_step hLen 79 80 0x732 0x73c 0x742 4 0x73 rfl rfl rfl rfl (by omega) (by decide) pc4 r8_4 r9_4
+  obtain ⟨f6, r5, pc6, r8_6, r11_6, r9_6, s6⟩ := http_char_dispatch_step hLen 81 82 0x742 0x74c 0x752 5 0x66 rfl rfl rfl rfl (by omega) (by decide) pc5 r8_5 r9_5
+  obtain ⟨f7, r6, pc7, r8_7, r11_7, r9_7, s7⟩ := http_char_dispatch_step hLen 83 84 0x752 0x75c 0x762 6 0x65 rfl rfl rfl rfl (by omega) (by decide) pc6 r8_6 r9_6
+  obtain ⟨f8, r7, pc8, r8_8, r11_8, r9_8, s8⟩ := http_char_dispatch_step hLen 85 86 0x762 0x76c 0x772 7 0x72 rfl rfl rfl rfl (by omega) (by decide) pc7 r8_7 r9_7
+  obtain ⟨f9, r8, pc9, r8_9, r11_9, r9_9, s9⟩ := http_char_dispatch_step hLen 87 88 0x772 0x77c 0x782 8 0x2d rfl rfl rfl rfl (by omega) (by decide) pc8 r8_8 r9_8
+  obtain ⟨f10, r9, pc10, r8_10, r11_10, r9_10, s10⟩ := http_char_dispatch_step hLen 89 90 0x782 0x78c 0x792 9 0x65 rfl rfl rfl rfl (by omega) (by decide) pc9 r8_9 r9_9
+  obtain ⟨f11, r10, pc11, r8_11, r11_11, r9_11, s11⟩ := http_char_dispatch_step hLen 91 92 0x792 0x79c 0x7a2 10 0x6e rfl rfl rfl rfl (by omega) (by decide) pc10 r8_10 r9_10
+  obtain ⟨f12, r11, pc12, r8_12, r11_12, r9_12, s12⟩ := http_char_dispatch_step hLen 93 94 0x7a2 0x7ac 0x7b2 11 0x63 rfl rfl rfl rfl (by omega) (by decide) pc11 r8_11 r9_11
+  obtain ⟨f13, r12, pc13, r8_13, r11_13, r9_13, s13⟩ := http_char_dispatch_step hLen 95 96 0x7b2 0x7bc 0x7c2 12 0x6f rfl rfl rfl rfl (by omega) (by decide) pc12 r8_12 r9_12
+  obtain ⟨f14, r13, pc14, r8_14, r11_14, r9_14, s14⟩ := http_char_dispatch_step hLen 97 98 0x7c2 0x7cc 0x7d2 13 0x64 rfl rfl rfl rfl (by omega) (by decide) pc13 r8_13 r9_13
+  obtain ⟨f15, r14, pc15, r8_15, r11_15, r9_15, s15⟩ := http_char_dispatch_step hLen 99 100 0x7d2 0x7dc 0x7e2 14 0x69 rfl rfl rfl rfl (by omega) (by decide) pc14 r8_14 r9_14
+  obtain ⟨f16, r15, pc16, r8_16, r11_16, r9_16, s16⟩ := http_char_dispatch_step hLen 101 102 0x7e2 0x7ec 0x7f2 15 0x6e rfl rfl rfl rfl (by omega) (by decide) pc15 r8_15 r9_15
+  obtain ⟨f17, r16, pc17, r8_17, r11_17, r9_17, s17⟩ := http_char_dispatch_step hLen 103 104 0x7f2 0x7fc 0x802 16 0x67 rfl rfl rfl rfl (by omega) (by decide) pc16 r8_16 r9_16
   refine ⟨f17, ((((((((((((((((r0.trans r1).trans r2).trans r3).trans r4).trans r5).trans r6).trans r7).trans r8).trans r9).trans r10).trans r11).trans r12).trans r13).trans r14).trans r15).trans r16),
     pc17, r8_17, by rw [r11_17, r11_16, r11_15, r11_14, r11_13, r11_12, r11_11, r11_10, r11_9, r11_8, r11_7, r11_6, r11_5, r11_4, r11_3, r11_2, r11_1], ?_,
     by rw [s17, s16, s15, s14, s13, s12, s11, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1]⟩
@@ -5047,15 +5047,15 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
     (hRange : st.lineStart + 14 ≤ input.length) :
     ∀ (rem k : Nat) (acc : Bool) (fs : UnivParserFrame),
       k + rem = 14 →
-      fs.pc = 0x7eb →
+      fs.pc = 0x4ea →
       fs.regs.r8 = BitVec.ofNat 64 k →
-      fs.slots 0x40 = (if acc then 1#64 else 0#64) →
-      fs.slots 0x38 = 0xe#64 →
+      fs.slots 0x38 = (if acc then 1#64 else 0#64) →
+      fs.slots 0x70 = 0xe#64 →
       UnivHttpSlots len i st fs.slots →
       ∃ fs', UnivReach .http op input fs fs' ∧
-        fs'.pc = 0x955 ∧
-        fs'.slots 0x40 = (if matchBytesCIAcc (input.map UInt8.toNat) st.lineStart acc k (http1ClBytes.drop k) then 1#64 else 0#64) ∧
-        fs'.slots 0x38 = 0xe#64 ∧
+        fs'.pc = 0x654 ∧
+        fs'.slots 0x38 = (if matchBytesCIAcc (input.map UInt8.toNat) st.lineStart acc k (http1ClBytes.drop k) then 1#64 else 0#64) ∧
+        fs'.slots 0x70 = 0xe#64 ∧
         UnivHttpSlots len i st fs'.slots
   | 0, k, acc, fs, hsum, hpc, hr8, hacc, h38, hslots => by
     have hk : k = 14 := by omega
@@ -5071,7 +5071,7 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
     have h27c : evalCond .uge (flagsOfSub (BitVec.ofNat 64 k) 0xe#64) = false := by
       rw [evalCond_uge_sub, bv64_ofNat_ule (by decide) (by omega)]
       exact decide_eq_false (by omega)
-    have h27 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x7f5 ∧ fs1.regs = fs.regs ∧ fs1.slots = fs.slots := by
+    have h27 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x4f4 ∧ fs1.regs = fs.regs ∧ fs1.slots = fs.slots := by
       apply httpStep_ex hLen4097 30 rfl hpc
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserInst.byteLen,
         hpc, hr8, h27c, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
@@ -5089,14 +5089,14 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
       rw [evalCond_ule_sub, bv64_ofNat_ule (by decide) (by omega)]
     have hleZ : evalCond .ule (flagsOfSub (BitVec.ofNat 64 b) 0x5a#64) = decide (b ≤ 90) := by
       rw [evalCond_ule_sub, bv64_ofNat_ule (by omega) (by decide)]
-    have h28_to_30 : ∃ fs2, UnivReach .http op input fs1 fs2 ∧ fs2.pc = 0x84a ∧
+    have h28_to_30 : ∃ fs2, UnivReach .http op input fs1 fs2 ∧ fs2.pc = 0x549 ∧
         fs2.regs.r8 = BitVec.ofNat 64 k ∧ fs2.regs.r11 = BitVec.ofNat 64 (asciiLowerByte b) ∧
-        fs2.slots 0x40 = (if acc then 1#64 else 0#64) ∧ fs2.slots 0x38 = 0xe#64 ∧
+        fs2.slots 0x38 = (if acc then 1#64 else 0#64) ∧ fs2.slots 0x70 = 0xe#64 ∧
         UnivHttpSlots len i st fs2.slots := by
       by_cases hup : (decide (65 ≤ b) && decide (b ≤ 90)) = true
       · have hup_a : decide (65 ≤ b) = true := (Bool.and_eq_true _ _ ▸ hup).1
         have hup_z : decide (b ≤ 90) = true := (Bool.and_eq_true _ _ ▸ hup).2
-        have h28 : ∃ fsa, UnivReach .http op input fs1 fsa ∧ fsa.pc = 0x83b ∧
+        have h28 : ∃ fsa, UnivReach .http op input fs1 fsa ∧ fsa.pc = 0x53a ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧ fsa.regs.r10 = BitVec.ofNat 64 b ∧ fsa.slots = fs.slots := by
           apply httpStep_ex hLen4097 31 rfl hpc1
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5104,9 +5104,9 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
             hadd_bv, hmask, htn, hltIn, input_u8_to_bv64, b, hgeA, hleZ, hup_a, hup_z,
             setcc_clear_or_1, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
         obtain ⟨fsa, hra, hpca, hr8a, hr10a, hslota⟩ := h28
-        have h29 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x84a ∧
+        have h29 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x549 ∧
             fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.regs.r11 = BitVec.ofNat 64 (asciiLowerByte b) ∧
-            fsb.slots 0x40 = (if acc then 1#64 else 0#64) ∧ fsb.slots 0x38 = 0xe#64 ∧
+            fsb.slots 0x38 = (if acc then 1#64 else 0#64) ∧ fsb.slots 0x70 = 0xe#64 ∧
             UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 32 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5158,14 +5158,14 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
       | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ | 12, _ | 13, _ => rfl
     have heq_bv : (BitVec.ofNat 64 (asciiLowerByte b) == BitVec.ofNat 64 t) = (asciiLowerByte b == t) :=
       bv64_ofNat_beq (by omega) (by omega)
-    have h58_to_60 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x7eb ∧
+    have h58_to_60 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x4ea ∧
         fs4.regs.r8 = BitVec.ofNat 64 (k + 1) ∧
-        fs4.slots 0x40 = (if (acc && (asciiLowerByte b == t)) then 1#64 else 0#64) ∧
-        fs4.slots 0x38 = 0xe#64 ∧ UnivHttpSlots len i st fs4.slots := by
+        fs4.slots 0x38 = (if (acc && (asciiLowerByte b == t)) then 1#64 else 0#64) ∧
+        fs4.slots 0x70 = 0xe#64 ∧ UnivHttpSlots len i st fs4.slots := by
       by_cases hm : (asciiLowerByte b == t) = true
-      · have h58 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x94d ∧
+      · have h58 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x64c ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧
-            fsa.slots 0x40 = (if acc then 1#64 else 0#64) ∧ fsa.slots 0x38 = 0xe#64 ∧
+            fsa.slots 0x38 = (if acc then 1#64 else 0#64) ∧ fsa.slots 0x70 = 0xe#64 ∧
             UnivHttpSlots len i st fsa.slots := by
           apply httpStep_ex hLen4097 61 rfl hpc3
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5173,9 +5173,9 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
             evalCond_eq_sub, t, heq_bv, hm, setcc_clear_or_1, evalCond_ne_test, ↓reduceIte, true_and, and_true]
           exact ⟨hacc2, h38_2, hslots2.set_scratch 0x10 _ (by decide)⟩
         obtain ⟨fsa, hra, hpca, hr8a, hacca, h38a, hslotsa⟩ := h58
-        have h60 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x7eb ∧
+        have h60 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x4ea ∧
             fsb.regs.r8 = BitVec.ofNat 64 (k + 1) ∧
-            fsb.slots 0x40 = (if acc then 1#64 else 0#64) ∧ fsb.slots 0x38 = 0xe#64 ∧
+            fsb.slots 0x38 = (if acc then 1#64 else 0#64) ∧ fsb.slots 0x70 = 0xe#64 ∧
             UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 63 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5184,26 +5184,26 @@ private theorem http_cl_loop_run {op : BitVec 64} {input : List UInt8}
         obtain ⟨fsb, hrb, hres⟩ := h60
         exact ⟨fsb, hra.trans hrb, by simpa [hm] using hres⟩
       · have hmF : (asciiLowerByte b == t) = false := Bool.eq_false_iff.mpr hm
-        have h58 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x947 ∧
+        have h58 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x646 ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧
-            fsa.slots 0x38 = 0xe#64 ∧ UnivHttpSlots len i st fsa.slots := by
+            fsa.slots 0x70 = 0xe#64 ∧ UnivHttpSlots len i st fsa.slots := by
           apply httpStep_ex hLen4097 61 rfl hpc3
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, setUnivSlot, hpc3, hr8_3, hr11_3, hr11_2, hr9_3, hslot3,
             evalCond_eq_sub, t, heq_bv, hmF, Bool.false_eq_true, setcc_clear_or_0, evalCond_ne_test, ↓reduceIte, true_and, and_true]
           exact ⟨h38_2, hslots2.set_scratch 0x10 _ (by decide)⟩
         obtain ⟨fsa, hra, hpca, hr8a, h38a, hslotsa⟩ := h58
-        have h59 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x94d ∧
-            fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.slots 0x40 = 0#64 ∧
-            fsb.slots 0x38 = 0xe#64 ∧ UnivHttpSlots len i st fsb.slots := by
+        have h59 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x64c ∧
+            fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.slots 0x38 = 0#64 ∧
+            fsb.slots 0x70 = 0xe#64 ∧ UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 62 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set, UnivParserInst.byteLen,
             setUnivSlot, hpca, hr8a, ↓reduceIte, true_and, and_true]
-          exact ⟨h38a, hslotsa.set_scratch 0x40 _ (by decide)⟩
+          exact ⟨h38a, hslotsa.set_scratch 0x38 _ (by decide)⟩
         obtain ⟨fsb, hrb, hpcb, hr8b, haccb, h38b, hslotsb⟩ := h59
-        have h60 : ∃ fsc, UnivReach .http op input fsb fsc ∧ fsc.pc = 0x7eb ∧
-            fsc.regs.r8 = BitVec.ofNat 64 (k + 1) ∧ fsc.slots 0x40 = 0#64 ∧
-            fsc.slots 0x38 = 0xe#64 ∧ UnivHttpSlots len i st fsc.slots := by
+        have h60 : ∃ fsc, UnivReach .http op input fsb fsc ∧ fsc.pc = 0x4ea ∧
+            fsc.regs.r8 = BitVec.ofNat 64 (k + 1) ∧ fsc.slots 0x38 = 0#64 ∧
+            fsc.slots 0x70 = 0xe#64 ∧ UnivHttpSlots len i st fsc.slots := by
           apply httpStep_ex hLen4097 63 rfl hpcb
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, hr8b, bv64_ofNat_add, ↓reduceIte, true_and, and_true]
@@ -5224,13 +5224,13 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
     (hRange : st.lineStart + 17 ≤ input.length) :
     ∀ (rem k : Nat) (acc : Bool) (fs : UnivParserFrame),
       k + rem = 17 →
-      fs.pc = 0x997 →
+      fs.pc = 0x690 →
       fs.regs.r8 = BitVec.ofNat 64 k →
-      fs.slots 0x48 = (if acc then 1#64 else 0#64) →
+      fs.slots 0x38 = (if acc then 1#64 else 0#64) →
       UnivHttpSlots len i st fs.slots →
       ∃ fs', UnivReach .http op input fs fs' ∧
-        fs'.pc = 0xb31 ∧
-        fs'.slots 0x48 = (if matchBytesCIAcc (input.map UInt8.toNat) st.lineStart acc k (http1TeBytes.drop k) then 1#64 else 0#64) ∧
+        fs'.pc = 0x82a ∧
+        fs'.slots 0x38 = (if matchBytesCIAcc (input.map UInt8.toNat) st.lineStart acc k (http1TeBytes.drop k) then 1#64 else 0#64) ∧
         UnivHttpSlots len i st fs'.slots
   | 0, k, acc, fs, hsum, hpc, hr8, hacc, hslots => by
     have hk : k = 17 := by omega
@@ -5246,7 +5246,7 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
     have h65c : evalCond .uge (flagsOfSub (BitVec.ofNat 64 k) 0x11#64) = false := by
       rw [evalCond_uge_sub, bv64_ofNat_ule (by decide) (by omega)]
       exact decide_eq_false (by omega)
-    have h65 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x9a1 ∧ fs1.regs = fs.regs ∧ fs1.slots = fs.slots := by
+    have h65 : ∃ fs1, UnivReach .http op input fs fs1 ∧ fs1.pc = 0x69a ∧ fs1.regs = fs.regs ∧ fs1.slots = fs.slots := by
       apply httpStep_ex hLen4097 68 rfl hpc
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserInst.byteLen,
         hpc, hr8, h65c, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
@@ -5264,13 +5264,13 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
       rw [evalCond_ule_sub, bv64_ofNat_ule (by decide) (by omega)]
     have hleZ : evalCond .ule (flagsOfSub (BitVec.ofNat 64 b) 0x5a#64) = decide (b ≤ 90) := by
       rw [evalCond_ule_sub, bv64_ofNat_ule (by omega) (by decide)]
-    have h66_to_68 : ∃ fs2, UnivReach .http op input fs1 fs2 ∧ fs2.pc = 0x9f6 ∧
+    have h66_to_68 : ∃ fs2, UnivReach .http op input fs1 fs2 ∧ fs2.pc = 0x6ef ∧
         fs2.regs.r8 = BitVec.ofNat 64 k ∧ fs2.regs.r11 = BitVec.ofNat 64 (asciiLowerByte b) ∧
-        fs2.slots 0x48 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fs2.slots := by
+        fs2.slots 0x38 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fs2.slots := by
       by_cases hup : (decide (65 ≤ b) && decide (b ≤ 90)) = true
       · have hup_a : decide (65 ≤ b) = true := (Bool.and_eq_true _ _ ▸ hup).1
         have hup_z : decide (b ≤ 90) = true := (Bool.and_eq_true _ _ ▸ hup).2
-        have h66 : ∃ fsa, UnivReach .http op input fs1 fsa ∧ fsa.pc = 0x9e7 ∧
+        have h66 : ∃ fsa, UnivReach .http op input fs1 fsa ∧ fsa.pc = 0x6e0 ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧ fsa.regs.r10 = BitVec.ofNat 64 b ∧ fsa.slots = fs.slots := by
           apply httpStep_ex hLen4097 69 rfl hpc1
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5278,9 +5278,9 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
             hadd_bv, hmask, htn, hltIn, input_u8_to_bv64, b, hgeA, hleZ, hup_a, hup_z,
             setcc_clear_or_1, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
         obtain ⟨fsa, hra, hpca, hr8a, hr10a, hslota⟩ := h66
-        have h67 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x9f6 ∧
+        have h67 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x6ef ∧
             fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.regs.r11 = BitVec.ofNat 64 (asciiLowerByte b) ∧
-            fsb.slots 0x48 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsb.slots := by
+            fsb.slots 0x38 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 70 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpca, hr8a, hr10a, hslota,
@@ -5333,23 +5333,23 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
       | _ + 17, h => exact absurd h (by omega)
     have heq_bv : (BitVec.ofNat 64 (asciiLowerByte b) == BitVec.ofNat 64 t) = (asciiLowerByte b == t) :=
       bv64_ofNat_beq (by omega) (by omega)
-    have h102_to_104 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x997 ∧
+    have h102_to_104 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x690 ∧
         fs4.regs.r8 = BitVec.ofNat 64 (k + 1) ∧
-        fs4.slots 0x48 = (if (acc && (asciiLowerByte b == t)) then 1#64 else 0#64) ∧
+        fs4.slots 0x38 = (if (acc && (asciiLowerByte b == t)) then 1#64 else 0#64) ∧
         UnivHttpSlots len i st fs4.slots := by
       by_cases hm : (asciiLowerByte b == t) = true
-      · have h102 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0xb29 ∧
+      · have h102 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x822 ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧
-            fsa.slots 0x48 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsa.slots := by
+            fsa.slots 0x38 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsa.slots := by
           apply httpStep_ex hLen4097 105 rfl hpc3
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, setUnivSlot, hpc3, hr8_3, hr11_3, hr11_2, hr9_3, hslot3,
             evalCond_eq_sub, t, heq_bv, hm, setcc_clear_or_1, evalCond_ne_test, ↓reduceIte, true_and, and_true]
           exact ⟨hacc2, hslots2.set_scratch 0x10 _ (by decide)⟩
         obtain ⟨fsa, hra, hpca, hr8a, hacca, hslotsa⟩ := h102
-        have h104 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x997 ∧
+        have h104 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x690 ∧
             fsb.regs.r8 = BitVec.ofNat 64 (k + 1) ∧
-            fsb.slots 0x48 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsb.slots := by
+            fsb.slots 0x38 = (if acc then 1#64 else 0#64) ∧ UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 107 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, hr8a, bv64_ofNat_add, ↓reduceIte, true_and, and_true]
@@ -5357,7 +5357,7 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
         obtain ⟨fsb, hrb, hres⟩ := h104
         exact ⟨fsb, hra.trans hrb, by simpa [hm] using hres⟩
       · have hmF : (asciiLowerByte b == t) = false := Bool.eq_false_iff.mpr hm
-        have h102 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0xb23 ∧
+        have h102 : ∃ fsa, UnivReach .http op input fs3 fsa ∧ fsa.pc = 0x81c ∧
             fsa.regs.r8 = BitVec.ofNat 64 k ∧ UnivHttpSlots len i st fsa.slots := by
           apply httpStep_ex hLen4097 105 rfl hpc3
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5365,15 +5365,15 @@ private theorem http_te_loop_run {op : BitVec 64} {input : List UInt8}
             evalCond_eq_sub, t, heq_bv, hmF, Bool.false_eq_true, setcc_clear_or_0, evalCond_ne_test, ↓reduceIte, true_and, and_true]
           exact hslots2.set_scratch 0x10 _ (by decide)
         obtain ⟨fsa, hra, hpca, hr8a, hslotsa⟩ := h102
-        have h103 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0xb29 ∧
-            fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.slots 0x48 = 0#64 ∧ UnivHttpSlots len i st fsb.slots := by
+        have h103 : ∃ fsb, UnivReach .http op input fsa fsb ∧ fsb.pc = 0x822 ∧
+            fsb.regs.r8 = BitVec.ofNat 64 k ∧ fsb.slots 0x38 = 0#64 ∧ UnivHttpSlots len i st fsb.slots := by
           apply httpStep_ex hLen4097 106 rfl hpca
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set, UnivParserInst.byteLen,
             setUnivSlot, hpca, hr8a, ↓reduceIte, true_and, and_true]
-          exact hslotsa.set_scratch 0x48 _ (by decide)
+          exact hslotsa.set_scratch 0x38 _ (by decide)
         obtain ⟨fsb, hrb, hpcb, hr8b, haccb, hslotsb⟩ := h103
-        have h104 : ∃ fsc, UnivReach .http op input fsb fsc ∧ fsc.pc = 0x997 ∧
-            fsc.regs.r8 = BitVec.ofNat 64 (k + 1) ∧ fsc.slots 0x48 = 0#64 ∧ UnivHttpSlots len i st fsc.slots := by
+        have h104 : ∃ fsc, UnivReach .http op input fsb fsc ∧ fsc.pc = 0x690 ∧
+            fsc.regs.r8 = BitVec.ofNat 64 (k + 1) ∧ fsc.slots 0x38 = 0#64 ∧ UnivHttpSlots len i st fsc.slots := by
           apply httpStep_ex hLen4097 107 rfl hpcb
           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, hr8b, bv64_ofNat_add, ↓reduceIte, true_and, and_true]
@@ -5406,20 +5406,20 @@ private theorem matchBytesExact_http1Ver (bs : List Nat) (v : Nat) :
   cases h7 : (bs.getD (v + 7) 0 == 49) <;>
   simp_all [beq_iff_eq]
 
-/-- Split 4-subblock `"HTTP/1.1"` version check (`0x3a6 → 0x4b1 → 0x55e → 0x603 → {0x6b1, 0x6a6}`). -/
+/-- Split 4-subblock `"HTTP/1.1"` version check (`0x298 → 0x31d → 0x36d → 0x3c5 → {0x408, 0x3fd}`). -/
 private theorem http_ver_match_run {op : BitVec 64} {input : List UInt8}
     (hLenHi : input.length ≤ 4096)
     {len i vStart : Nat} {st : Http1State} {fs : UnivParserFrame}
     (hvRange : vStart + 8 ≤ input.length)
-    (hpc : fs.pc = 0x3a6)
-    (h38 : fs.slots 0x38 = BitVec.ofNat 64 vStart)
+    (hpc : fs.pc = 0x298)
+    (hr8 : fs.regs.r8 = BitVec.ofNat 64 vStart)
     (hslots : UnivHttpSlots len i st fs.slots) :
     ∃ fs', UnivReach .http op input fs fs' ∧
-      fs'.pc = (if matchBytesExact (input.map UInt8.toNat) vStart http1VerBytes then 0x6b1 else 0x6a6) ∧
+      fs'.pc = (if matchBytesExact (input.map UInt8.toNat) vStart http1VerBytes then 0x408 else 0x3fd) ∧
       UnivHttpSlots len i st fs'.slots := by
   have hLen4097 : input.length ≤ 4097 := by omega
   let pkt := input.map UInt8.toNat
-  -- Sub-block 12.0 @ 0x3a6 -> 0x4b1: compute 8 masked offsets into b0,e0,e8,f0,f8,100,108,38
+  -- Sub-block 12.0 @ 0x298 -> 0x31d: compute 8 masked offsets into r9,rbx,r12,r13,r14,r15,slots[0x8],r8
   have ha0 : BitVec.ofNat 64 vStart &&& 0xfff#64 = BitVec.ofNat 64 vStart :=
     bv64_ofNat_and_mask (Or.inr rfl) (by omega)
   have ha1 : BitVec.ofNat 64 vStart + 1#64 = BitVec.ofNat 64 (vStart + 1) := bv64_ofNat_add vStart 1
@@ -5436,19 +5436,19 @@ private theorem http_ver_match_run {op : BitVec 64} {input : List UInt8}
   have hm5 : BitVec.ofNat 64 (vStart + 5) &&& 0xfff#64 = BitVec.ofNat 64 (vStart + 5) := bv64_ofNat_and_mask (Or.inr rfl) (by omega)
   have hm6 : BitVec.ofNat 64 (vStart + 6) &&& 0xfff#64 = BitVec.ofNat 64 (vStart + 6) := bv64_ofNat_and_mask (Or.inr rfl) (by omega)
   have hm7 : BitVec.ofNat 64 (vStart + 7) &&& 0xfff#64 = BitVec.ofNat 64 (vStart + 7) := bv64_ofNat_and_mask (Or.inr rfl) (by omega)
-  have h12_0 : ∃ f1, UnivReach .http op input fs f1 ∧ f1.pc = 0x4b1 ∧
-      f1.slots 0xb0 = BitVec.ofNat 64 vStart ∧ f1.slots 0xe0 = BitVec.ofNat 64 (vStart + 1) ∧
-      f1.slots 0xe8 = BitVec.ofNat 64 (vStart + 2) ∧ f1.slots 0xf0 = BitVec.ofNat 64 (vStart + 3) ∧
-      f1.slots 0xf8 = BitVec.ofNat 64 (vStart + 4) ∧ f1.slots 0x100 = BitVec.ofNat 64 (vStart + 5) ∧
-      f1.slots 0x108 = BitVec.ofNat 64 (vStart + 6) ∧ f1.slots 0x38 = BitVec.ofNat 64 (vStart + 7) ∧
+  have h12_0 : ∃ f1, UnivReach .http op input fs f1 ∧ f1.pc = 0x31d ∧
+      f1.regs.r9 = BitVec.ofNat 64 vStart ∧ f1.regs.rbx = BitVec.ofNat 64 (vStart + 1) ∧
+      f1.regs.r12 = BitVec.ofNat 64 (vStart + 2) ∧ f1.regs.r13 = BitVec.ofNat 64 (vStart + 3) ∧
+      f1.regs.r14 = BitVec.ofNat 64 (vStart + 4) ∧ f1.regs.r15 = BitVec.ofNat 64 (vStart + 5) ∧
+      f1.slots 0x8 = BitVec.ofNat 64 (vStart + 6) ∧ f1.regs.r8 = BitVec.ofNat 64 (vStart + 7) ∧
       UnivHttpSlots len i st f1.slots := by
     apply httpStep_ex hLen4097 12 rfl hpc
     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
-      UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc, h38,
+      UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc, hr8,
       ha0, ha1, ha2, ha3, ha4, ha5, ha6, ha7, hm1, hm2, hm3, hm4, hm5, hm6, hm7, ↓reduceIte, true_and, and_true]
-    exact       ((((((((((((((hslots.set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xe0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xe8 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xf0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xf8 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0x100 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0x108 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0x38 _ (by decide)
-  obtain ⟨f1, hr1, pc1, s_b0, s_e0, s_e8, s_f0, s_f8, s_100, s_108, s_38, hs1⟩ := h12_0
-  -- Sub-block 12.1 @ 0x4b1 -> 0x55e: load 8 bytes into b8,b0,e0,e8,f0,f8,100,108
+    exact hslots.set_scratch 0x8 _ (by decide)
+  obtain ⟨f1, hr1, pc1, r_0, r_1, r_2, r_3, r_4, r_5, s_6, r_7, hs1⟩ := h12_0
+  -- Sub-block 12.1 @ 0x31d -> 0x36d: load 8 bytes into r10,r9,rbx,r12,r13,r14,r15,slots[0x8]
   have tn0 : (BitVec.ofNat 64 vStart).toNat = vStart := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   have tn1 : (BitVec.ofNat 64 (vStart + 1)).toNat = vStart + 1 := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   have tn2 : (BitVec.ofNat 64 (vStart + 2)).toNat = vStart + 2 := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
@@ -5465,25 +5465,25 @@ private theorem http_ver_match_run {op : BitVec 64} {input : List UInt8}
   have lt5 : vStart + 5 < input.length := by omega
   have lt6 : vStart + 6 < input.length := by omega
   have lt7 : vStart + 7 < input.length := by omega
-  have h12_1 : ∃ f2, UnivReach .http op input f1 f2 ∧ f2.pc = 0x55e ∧
-      f2.slots 0xb8 = BitVec.ofNat 64 (pkt.getD vStart 0) ∧
-      f2.slots 0xb0 = BitVec.ofNat 64 (pkt.getD (vStart + 1) 0) ∧
-      f2.slots 0xe0 = BitVec.ofNat 64 (pkt.getD (vStart + 2) 0) ∧
-      f2.slots 0xe8 = BitVec.ofNat 64 (pkt.getD (vStart + 3) 0) ∧
-      f2.slots 0xf0 = BitVec.ofNat 64 (pkt.getD (vStart + 4) 0) ∧
-      f2.slots 0xf8 = BitVec.ofNat 64 (pkt.getD (vStart + 5) 0) ∧
-      f2.slots 0x100 = BitVec.ofNat 64 (pkt.getD (vStart + 6) 0) ∧
-      f2.slots 0x108 = BitVec.ofNat 64 (pkt.getD (vStart + 7) 0) ∧
+  have h12_1 : ∃ f2, UnivReach .http op input f1 f2 ∧ f2.pc = 0x36d ∧
+      f2.regs.r10 = BitVec.ofNat 64 (pkt.getD vStart 0) ∧
+      f2.regs.r9 = BitVec.ofNat 64 (pkt.getD (vStart + 1) 0) ∧
+      f2.regs.rbx = BitVec.ofNat 64 (pkt.getD (vStart + 2) 0) ∧
+      f2.regs.r12 = BitVec.ofNat 64 (pkt.getD (vStart + 3) 0) ∧
+      f2.regs.r13 = BitVec.ofNat 64 (pkt.getD (vStart + 4) 0) ∧
+      f2.regs.r14 = BitVec.ofNat 64 (pkt.getD (vStart + 5) 0) ∧
+      f2.regs.r15 = BitVec.ofNat 64 (pkt.getD (vStart + 6) 0) ∧
+      f2.slots 0x8 = BitVec.ofNat 64 (pkt.getD (vStart + 7) 0) ∧
       UnivHttpSlots len i st f2.slots := by
     apply httpStep_ex hLen4097 13 rfl pc1
     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
       UnivParserInst.byteLen, setUnivSlot, pc1, hs1.slot_io,
-      s_b0, s_e0, s_e8, s_f0, s_f8, s_100, s_108, s_38,
+      r_0, r_1, r_2, r_3, r_4, r_5, s_6, r_7,
       tn0, tn1, tn2, tn3, tn4, tn5, tn6, tn7, lt0, lt1, lt2, lt3, lt4, lt5, lt6, lt7,
       input_u8_to_bv64, pkt, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
-    exact       ((((((((hs1.set_scratch 0xb8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xe0 _ (by decide)).set_scratch 0xe8 _ (by decide)).set_scratch 0xf0 _ (by decide)).set_scratch 0xf8 _ (by decide)).set_scratch 0x100 _ (by decide)).set_scratch 0x108 _ (by decide))
+    exact hs1.set_scratch 0x8 _ (by decide)
   obtain ⟨f2, hr2, pc2, vb0, vb1, vb2, vb3, vb4, vb5, vb6, vb7, hs2⟩ := h12_1
-  -- Sub-block 12.2 @ 0x55e -> 0x603: compare each byte against "HTTP/1.1"
+  -- Sub-block 12.2 @ 0x36d -> 0x3c5: compare each byte against "HTTP/1.1"
   let c0 := decide (pkt.getD vStart 0 = 0x48)
   let c1 := decide (pkt.getD (vStart + 1) 0 = 0x54)
   let c2 := decide (pkt.getD (vStart + 2) 0 = 0x54)
@@ -5508,27 +5508,27 @@ private theorem http_ver_match_run {op : BitVec 64} {input : List UInt8}
     rw [bv64_ofNat_beq (Nat.lt_trans (map_toNat_getD_lt input (vStart + 6)) (by decide)) (by decide)]; rfl
   have heq7 : (BitVec.ofNat 64 (pkt.getD (vStart + 7) 0) == 0x31#64) = c7 := by
     rw [bv64_ofNat_beq (Nat.lt_trans (map_toNat_getD_lt input (vStart + 7)) (by decide)) (by decide)]; rfl
-  have h12_2 : ∃ f3, UnivReach .http op input f2 f3 ∧ f3.pc = 0x603 ∧
-      f3.slots 0x38 = (if c0 then 1#64 else 0#64) ∧ f3.slots 0xb8 = (if c1 then 1#64 else 0#64) ∧
-      f3.slots 0xb0 = (if c2 then 1#64 else 0#64) ∧ f3.slots 0xe0 = (if c3 then 1#64 else 0#64) ∧
-      f3.slots 0xe8 = (if c4 then 1#64 else 0#64) ∧ f3.slots 0xf0 = (if c5 then 1#64 else 0#64) ∧
-      f3.slots 0xf8 = (if c6 then 1#64 else 0#64) ∧ f3.slots 0x100 = (if c7 then 1#64 else 0#64) ∧
+  have h12_2 : ∃ f3, UnivReach .http op input f2 f3 ∧ f3.pc = 0x3c5 ∧
+      f3.regs.r8 = (if c0 then 1#64 else 0#64) ∧ f3.regs.r10 = (if c1 then 1#64 else 0#64) ∧
+      f3.regs.r9 = (if c2 then 1#64 else 0#64) ∧ f3.regs.rbx = (if c3 then 1#64 else 0#64) ∧
+      f3.regs.r12 = (if c4 then 1#64 else 0#64) ∧ f3.regs.r13 = (if c5 then 1#64 else 0#64) ∧
+      f3.regs.r14 = (if c6 then 1#64 else 0#64) ∧ f3.regs.r15 = (if c7 then 1#64 else 0#64) ∧
       UnivHttpSlots len i st f3.slots := by
     apply httpStep_ex hLen4097 14 rfl pc2
     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
-      UnivParserInst.byteLen, setUnivSlot, pc2, vb0, vb1, vb2, vb3, vb4, vb5, vb6, vb7,
+      UnivParserInst.byteLen, pc2, vb0, vb1, vb2, vb3, vb4, vb5, vb6, vb7,
       evalCond_eq_sub, heq0, heq1, heq2, heq3, heq4, heq5, heq6, heq7, setcc_clear_or, ↓reduceIte, true_and, and_true]
-    exact       ((((((((hs2.set_scratch 0x38 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xe0 _ (by decide)).set_scratch 0xe8 _ (by decide)).set_scratch 0xf0 _ (by decide)).set_scratch 0xf8 _ (by decide)).set_scratch 0x100 _ (by decide))
+    exact hs2
   obtain ⟨f3, hr3, pc3, sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, hs3⟩ := h12_2
-  -- Sub-block 12.3 @ 0x603 -> {0x6b1, 0x6a6}: AND all 8 booleans and branch
+  -- Sub-block 12.3 @ 0x3c5 -> {0x408, 0x3fd}: AND all 8 booleans and branch
   have h12_3 : ∃ f4, UnivReach .http op input f3 f4 ∧
-      f4.pc = (if (c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7) then 0x6b1 else 0x6a6) ∧
+      f4.pc = (if (c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7) then 0x408 else 0x3fd) ∧
       UnivHttpSlots len i st f4.slots := by
     apply httpStep_ex hLen4097 15 rfl pc3
     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
       UnivParserInst.byteLen, evalAluOp, setUnivSlot, pc3, sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7,
       bv64_ite_and, evalCond_ne_test, ↓reduceIte, true_and, and_true]
-    refine ⟨?_, (((((((hs3.set_scratch 0x108 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xb0 _ (by decide))⟩
+    refine ⟨?_, hs3.set_scratch 0x8 _ (by decide)⟩
     cases (c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7) <;> rfl
   obtain ⟨f4, hr4, pc4, hs4⟩ := h12_3
   refine ⟨f4, ((hr1.trans hr2).trans hr3).trans hr4, ?_, hs4⟩
@@ -5560,7 +5560,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
   have h3c : evalCond .uge (flagsOfSub (BitVec.ofNat 64 i) (BitVec.ofNat 64 input.length)) = false := by
     rw [evalCond_uge_sub, bv64_ofNat_ule (by omega) (by omega)]
     exact decide_eq_false (by omega)
-  have h3 : ∃ fs3, UnivReach .http op input fs fs3 ∧ fs3.pc = 0xf5 ∧ fs3.slots = fs.slots := by
+  have h3 : ∃ fs3, UnivReach .http op input fs fs3 ∧ fs3.pc = 0xef ∧ fs3.slots = fs.slots := by
     apply httpStep_ex hLen4097 3 rfl hinv.pc_eq
     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
       UnivParserInst.byteLen, hinv.pc_eq, hinv.slot_i, hinv.slot_len, h3c, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
@@ -5568,24 +5568,24 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
   have hs3 : UnivHttpSlots input.length i st fs3.slots := by rwa [hslot3]
   -- Block #4 @ 0xf5: check err == 0 && done == 0
   by_cases hstop : (st.err != 0 || st.done) = true
-  · have h4 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0xd03 ∧ UnivHttpSlots input.length i st fs4.slots := by
+  · have h4 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x9b3 ∧ UnivHttpSlots input.length i st fs4.slots := by
       apply httpStep_ex hLen4097 4 rfl hpc3
       have herr_rng := hwf.err_range
       simp only [Bool.or_eq_true, bne_iff_ne, ne_eq] at hstop
       rcases hstop with herr_ne | hdone
       · have he : (fs3.slots 0x30 == 0#64) = false := by
           rw [hs3.slot_err]; exact bv64_ofInt_ne_zero (by omega) (by omega) herr_ne
-        cases hd : (fs3.slots 0xd0 == 0#64) <;>
+        cases hd : (fs3.slots 0xb0 == 0#64) <;>
           (simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, evalAluOp, setUnivSlot, evalCond_eq_sub, he, hd,
             setcc_clear_or_0, setcc_clear_or_1, Bool.false_eq_true, ↓reduceIte, true_and, and_true];
-           exact ((hs3.set_scratch 0x38 _ (by decide)).set_scratch 0x50 _ (by decide)).set_scratch 0x78 _ (by decide))
-      · have hd : (fs3.slots 0xd0 == 0#64) = false := by rw [hs3.slot_done, hdone]; rfl
+           exact hs3)
+      · have hd : (fs3.slots 0xb0 == 0#64) = false := by rw [hs3.slot_done, hdone]; rfl
         cases he : (fs3.slots 0x30 == 0#64) <;>
           (simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
             UnivParserInst.byteLen, evalAluOp, setUnivSlot, evalCond_eq_sub, he, hd,
             setcc_clear_or_0, setcc_clear_or_1, Bool.false_eq_true, ↓reduceIte, true_and, and_true];
-           exact ((hs3.set_scratch 0x38 _ (by decide)).set_scratch 0x50 _ (by decide)).set_scratch 0x78 _ (by decide))
+           exact hs3)
     obtain ⟨fs4, hr4, hpc4, hs4⟩ := h4
     obtain ⟨fsEnd, hrEnd, hinvEnd⟩ := http_tail_d03 hLen4097 hpc4 hs4
     have hstep_eq : http1StepByte pkt st i = st := by unfold http1StepByte; simp only [hstop, ↓reduceIte, true_and, and_true]
@@ -5593,14 +5593,14 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
   · -- Active branch: st.err = 0 ∧ st.done = false
     have herr0 : st.err = 0 := Classical.byContradiction fun hne => hstop (by simp [hne])
     have hdone0 : st.done = false := by cases h : st.done <;> simp_all
-    have h4 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x132 ∧ UnivHttpSlots input.length i st fs4.slots := by
+    have h4 : ∃ fs4, UnivReach .http op input fs3 fs4 ∧ fs4.pc = 0x119 ∧ UnivHttpSlots input.length i st fs4.slots := by
       apply httpStep_ex hLen4097 4 rfl hpc3
       have he0 : fs3.slots 0x30 = 0#64 := by rw [hs3.slot_err, herr0]; rfl
-      have hd0 : fs3.slots 0xd0 = 0#64 := by rw [hs3.slot_done, hdone0]; rfl
+      have hd0 : fs3.slots 0xb0 = 0#64 := by rw [hs3.slot_done, hdone0]; rfl
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
         UnivParserInst.byteLen, evalAluOp, setUnivSlot, evalCond_eq_sub, hpc3, he0, hd0,
         setcc_clear_or_1, ↓reduceIte, true_and, and_true]
-      exact ((hs3.set_scratch 0x38 _ (by decide)).set_scratch 0x50 _ (by decide)).set_scratch 0x78 _ (by decide)
+      exact hs3
     obtain ⟨fs4, hr4, hpc4, hs4⟩ := h4
     -- Block #5 @ 0x132: load b := pkt.getD i 0, classify isTab/isLf/isCr/isDel/badCtrl
     let b := pkt.getD i 0
@@ -5619,11 +5619,11 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
     let isCr  := (b == 13)
     let badCtrl := ((decide (b < 32) && !(isTab || isLf || isCr)) || (b == 127))
     have h5 : ∃ fs5, UnivReach .http op input fs4 fs5 ∧
-        fs5.pc = (if badCtrl then 0x21e else 0x22e) ∧
-        fs5.slots 0x50 = BitVec.ofNat 64 b ∧
-        fs5.slots 0xa0 = (if isTab then 1#64 else 0#64) ∧
-        fs5.slots 0x78 = (if isLf then 1#64 else 0#64) ∧
-        fs5.slots 0xa8 = (if isCr then 1#64 else 0#64) ∧
+        fs5.pc = (if badCtrl then 0x1bd else 0x1cd) ∧
+        fs5.slots 0x40 = BitVec.ofNat 64 b ∧
+        fs5.slots 0x90 = (if isTab then 1#64 else 0#64) ∧
+        fs5.slots 0x68 = (if isLf then 1#64 else 0#64) ∧
+        fs5.slots 0x98 = (if isCr then 1#64 else 0#64) ∧
         UnivHttpSlots input.length i st fs5.slots := by
       apply httpStep_ex hLen4097 5 rfl hpc4
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5631,8 +5631,8 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
         hmask, hitn, hiLt, input_u8_to_bv64, b, pkt, isTab, isLf, isCr, badCtrl, hlt20, evalCond_eq_sub,
         heq9, heqA, heqD, heq7F, setcc_clear_or, bv64_ite_or, bv64_ite_and, bv64_ite_bool_beq0,
         evalCond_eq_test, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
-      refine ⟨?_,         (((((((((((hs4.set_scratch 0x38 _ (by decide)).set_scratch 0x50 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xa0 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0xa8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xd8 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xd8 _ (by decide)).set_scratch 0x38 _ (by decide)⟩
-      have hsw : ∀ (c : Bool), (if (!c) = true then 0x22e else 0x21e) = (if c = true then 0x21e else 0x22e) := by
+      refine ⟨?_, (((hs4.set_scratch 0x40 _ (by decide)).set_scratch 0x90 _ (by decide)).set_scratch 0x68 _ (by decide)).set_scratch 0x98 _ (by decide)⟩
+      have hsw : ∀ (c : Bool), (if (!c) = true then 0x1cd else 0x1bd) = (if c = true then 0x1bd else 0x1cd) := by
         intro c; cases c <;> rfl
       exact hsw _
     obtain ⟨fs5, hr5, hpc5, sb5, stab5, slf5, scr5, hs5⟩ := h5
@@ -5640,7 +5640,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
     by_cases hbad : badCtrl = true
     · -- badCtrl = true -> idx 6 @ 0x21e sets err := -3, jumps to 0xd03
       simp only [hbad, ↓reduceIte, true_and, and_true] at hpc5
-      have h6 : ∃ fs6, UnivReach .http op input fs5 fs6 ∧ fs6.pc = 0xd03 ∧
+      have h6 : ∃ fs6, UnivReach .http op input fs5 fs6 ∧ fs6.pc = 0x9b3 ∧
           UnivHttpSlots input.length i { st with err := -3 } fs6.slots := by
         apply httpStep_ex hLen4097 6 rfl hpc5
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5658,7 +5658,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
       simp only [hbadF, Bool.false_eq_true, ↓reduceIte, true_and, and_true] at hpc5
       cases helf : st.expectLf
       · -- expectLf = false -> #7 jumps to 0xbbf (idx 117)
-        have h7 : ∃ fs7, UnivReach .http op input fs5 fs7 ∧ fs7.pc = 0xbbf ∧ fs7.slots = fs5.slots := by
+        have h7 : ∃ fs7, UnivReach .http op input fs5 fs7 ∧ fs7.pc = 0x8a0 ∧ fs7.slots = fs5.slots := by
           apply httpStep_ex hLen4097 7 rfl hpc5
           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
             hs5.slot_elf, helf, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
@@ -5668,7 +5668,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
         -- idx 117 @ 0xbbf: test isCr
         cases hcr : isCr
         · have hcrExp : (pkt.getD i 0 == 13) = false := hcr -- isCr = false -> jump to 0xbe0 (idx 119)
-          have h117 : ∃ fs119, UnivReach .http op input fs7 fs119 ∧ fs119.pc = 0xbe0 ∧ fs119.slots = fs5.slots := by
+          have h117 : ∃ fs119, UnivReach .http op input fs7 fs119 ∧ fs119.pc = 0x8be ∧ fs119.slots = fs5.slots := by
             apply httpStep_ex hLen4097 117 rfl hpc7
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hslot7, scr5, hcr, evalCond_eq_test, ↓reduceIte, true_and, and_true]
@@ -5676,7 +5676,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
           -- idx 119 @ 0xbe0: test isLf
           cases hlf : isLf
           · have hlfExp : (pkt.getD i 0 == 10) = false := hlf -- isLf = false -> jump to 0xbfd (idx 121)
-            have h119 : ∃ fs121, UnivReach .http op input fs119 fs121 ∧ fs121.pc = 0xbfd ∧ fs121.slots = fs5.slots := by
+            have h119 : ∃ fs121, UnivReach .http op input fs119 fs121 ∧ fs121.pc = 0x8db ∧ fs121.slots = fs5.slots := by
               apply httpStep_ex hLen4097 119 rfl hpc119
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                 UnivParserInst.byteLen, hslot119, slf5, hlf, evalCond_eq_test, ↓reduceIte, true_and, and_true]
@@ -5686,7 +5686,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
             -- idx 121 @ 0xbfd: cmp lineIdx, 0
             by_cases hli0 : st.lineIdx = 0
             · -- Request line byte
-              have h121 : ∃ fs122, UnivReach .http op input fs121 fs122 ∧ fs122.pc = 0xc08 ∧ fs122.slots = fs5.slots := by
+              have h121 : ∃ fs122, UnivReach .http op input fs121 fs122 ∧ fs122.pc = 0x8e6 ∧ fs122.slots = fs5.slots := by
                 apply httpStep_ex hLen4097 121 rfl hpc121
                 simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                   hpc121, hs121.slot_lidx, hli0, evalCond_ne_sub, ↓reduceIte, hslot121]
@@ -5696,13 +5696,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
               by_cases hsp : b = 32
               · have hspT : (b == 32) = true := beq_iff_eq.mpr hsp
                 have hspTExp : (pkt.getD i 0 == 32) = true := hspT
-                have h122 : ∃ fs123, UnivReach .http op input fs122 fs123 ∧ fs123.pc = 0xc24 ∧
+                have h122 : ∃ fs123, UnivReach .http op input fs122 fs123 ∧ fs123.pc = 0x8fb ∧
                     UnivHttpSlots input.length i st fs123.slots := by
                   apply httpStep_ex hLen4097 122 rfl hpc122
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                     UnivParserInst.byteLen, setUnivSlot, hpc122, hslot122, sb5, evalCond_eq_sub,
                     hsp_eq, hspT, setcc_clear_or_1, evalCond_eq_test, ↓reduceIte, true_and, and_true]
-                  exact hs5.set_scratch 0x80 _ (by decide)
+                  exact hs5
                 obtain ⟨fs123, hr122, hpc123, hs123⟩ := h122
                 have hcnt_bv : BitVec.ofNat 64 st.reqSpCount + 1#64 = BitVec.ofNat 64 (st.reqSpCount + 1) :=
                   bv64_ofNat_add st.reqSpCount 1
@@ -5710,7 +5710,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 have hne1_eq : (BitVec.ofNat 64 (st.reqSpCount + 1) == 1#64) = (st.reqSpCount + 1 == 1) :=
                   bv64_ofNat_beq (by omega) (by decide)
                 by_cases hcnt1 : st.reqSpCount + 1 = 1
-                · have h123 : ∃ fs124, UnivReach .http op input fs123 fs124 ∧ fs124.pc = 0xc43 ∧
+                · have h123 : ∃ fs124, UnivReach .http op input fs123 fs124 ∧ fs124.pc = 0x912 ∧
                       UnivHttpSlots input.length i { st with reqSpCount := st.reqSpCount + 1 } fs124.slots := by
                     apply httpStep_ex hLen4097 123 rfl hpc123
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5726,7 +5726,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                       by simp [setUnivSlot, hs123.slot_scol], by simp [setUnivSlot, hs123.slot_coff],
                       by simp [setUnivSlot, hs123.slot_i]⟩
                   obtain ⟨fs124, hr123, hpc124, hs124⟩ := h123
-                  have h124 : ∃ fs127, UnivReach .http op input fs124 fs127 ∧ fs127.pc = 0xc69 ∧
+                  have h124 : ∃ fs127, UnivReach .http op input fs124 fs127 ∧ fs127.pc = 0x935 ∧
                       UnivHttpSlots input.length i { st with reqSpCount := st.reqSpCount + 1, sp1Off := i } fs127.slots := by
                     apply httpStep_ex hLen4097 124 rfl hpc124
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5748,7 +5748,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, hlfExp, hli0, beq_self_eq_true, hspTExp, hcnt1, h1ne2, Bool.false_eq_true, ↓reduceIte]; rfl
                   exact ⟨fsEnd, ((((hrPref121.trans hr121).trans hr122).trans hr123).trans hr124).trans hrEnd, by rwa [hstep_eq]⟩
                 · have hne1F : (st.reqSpCount + 1 == 1) = false := beq_eq_false_iff_ne.mpr hcnt1
-                  have h123 : ∃ fs125, UnivReach .http op input fs123 fs125 ∧ fs125.pc = 0xc53 ∧
+                  have h123 : ∃ fs125, UnivReach .http op input fs123 fs125 ∧ fs125.pc = 0x91f ∧
                       UnivHttpSlots input.length i { st with reqSpCount := st.reqSpCount + 1 } fs125.slots := by
                     apply httpStep_ex hLen4097 123 rfl hpc123
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5767,13 +5767,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   have hne2_eq : (BitVec.ofNat 64 (st.reqSpCount + 1) == 2#64) = (st.reqSpCount + 1 == 2) :=
                     bv64_ofNat_beq (by omega) (by decide)
                   by_cases hcnt2 : st.reqSpCount + 1 = 2
-                  · have h125 : ∃ fs126, UnivReach .http op input fs125 fs126 ∧ fs126.pc = 0xc5e ∧ fs126.slots = fs125.slots := by
+                  · have h125 : ∃ fs126, UnivReach .http op input fs125 fs126 ∧ fs126.pc = 0x92a ∧ fs126.slots = fs125.slots := by
                       apply httpStep_ex hLen4097 125 rfl hpc125
                       simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                         hpc125, hs125.slot_rsp, evalCond_ne_sub, hne2_eq, hcnt2, ↓reduceIte, true_and, and_true]
                     obtain ⟨fs126, hr125, hpc126, hslot126⟩ := h125
                     have hs126 : UnivHttpSlots input.length i { st with reqSpCount := st.reqSpCount + 1 } fs126.slots := by rwa [hslot126]
-                    have h126 : ∃ fs127, UnivReach .http op input fs126 fs127 ∧ fs127.pc = 0xc69 ∧
+                    have h126 : ∃ fs127, UnivReach .http op input fs126 fs127 ∧ fs127.pc = 0x935 ∧
                         UnivHttpSlots input.length i { st with reqSpCount := st.reqSpCount + 1, sp2Off := i } fs127.slots := by
                       apply httpStep_ex hLen4097 126 rfl hpc126
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5794,7 +5794,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                       simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, hlfExp, hli0, beq_self_eq_true, hspTExp, hne1F, hcnt2, Bool.false_eq_true, ↓reduceIte]; rfl
                     exact ⟨fsEnd, (((((hrPref121.trans hr121).trans hr122).trans hr123).trans hr125).trans hr126).trans hrEnd, by rwa [hstep_eq]⟩
                   · have hne2F : (st.reqSpCount + 1 == 2) = false := beq_eq_false_iff_ne.mpr hcnt2
-                    have h125 : ∃ fs127, UnivReach .http op input fs125 fs127 ∧ fs127.pc = 0xc69 ∧ fs127.slots = fs125.slots := by
+                    have h125 : ∃ fs127, UnivReach .http op input fs125 fs127 ∧ fs127.pc = 0x935 ∧ fs127.slots = fs125.slots := by
                       apply httpStep_ex hLen4097 125 rfl hpc125
                       simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                         hs125.slot_rsp, evalCond_ne_sub, hne2_eq, hne2F, ↓reduceIte, true_and, and_true]
@@ -5806,13 +5806,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     exact ⟨fsEnd, ((((hrPref121.trans hr121).trans hr122).trans hr123).trans hr125).trans hrEnd, by rwa [hstep_eq]⟩
               · have hspF : (b == 32) = false := beq_eq_false_iff_ne.mpr hsp
                 have hspFExp : (pkt.getD i 0 == 32) = false := hspF
-                have h122 : ∃ fs127, UnivReach .http op input fs122 fs127 ∧ fs127.pc = 0xc69 ∧
+                have h122 : ∃ fs127, UnivReach .http op input fs122 fs127 ∧ fs127.pc = 0x935 ∧
                     UnivHttpSlots input.length i st fs127.slots := by
                   apply httpStep_ex hLen4097 122 rfl hpc122
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                     UnivParserInst.byteLen, setUnivSlot, hslot122, sb5, evalCond_eq_sub,
                     hsp_eq, hspF, Bool.false_eq_true, setcc_clear_or_0, evalCond_eq_test, ↓reduceIte, true_and, and_true]
-                  exact hs5.set_scratch 0x80 _ (by decide)
+                  exact hs5
                 obtain ⟨fs127, hr122, hpc127, hs127⟩ := h122
                 obtain ⟨fsEnd, hrEnd, hinvEnd⟩ := http_tail_c69 hLen4097 hpc127 hs127
                 have hstep_eq : http1StepByte pkt st i = st := by
@@ -5824,7 +5824,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
               have hli_bv : (BitVec.ofNat 64 st.lineIdx == 0#64) = false := by
                 have := hwf.lineIdx_le
                 rw [bv64_ofNat_beq (by omega) (by decide), hliNe]
-              have h121 : ∃ fs128, UnivReach .http op input fs121 fs128 ∧ fs128.pc = 0xc6e ∧ fs128.slots = fs5.slots := by
+              have h121 : ∃ fs128, UnivReach .http op input fs121 fs128 ∧ fs128.pc = 0x93a ∧ fs128.slots = fs5.slots := by
                 apply httpStep_ex hLen4097 121 rfl hpc121
                 simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                   hs121.slot_lidx, evalCond_ne_sub, hli_bv, ↓reduceIte, hslot121]
@@ -5842,24 +5842,24 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 have hb_ne_col : (b == 58) = false := by
                   simp only [Bool.or_eq_true, beq_iff_eq, isTab] at hb_sp_tab
                   rcases hb_sp_tab with h | h <;> simp [h]
-                have h128 : ∃ fs129, UnivReach .http op input fs128 fs129 ∧ fs129.pc = 0xc7f ∧ fs129.slots = fs5.slots := by
+                have h128 : ∃ fs129, UnivReach .http op input fs128 fs129 ∧ fs129.pc = 0x94b ∧ fs129.slots = fs5.slots := by
                   apply httpStep_ex hLen4097 128 rfl hpc128
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                     UnivParserInst.byteLen, hpc128, hs5.slot_i, hs5.slot_ls, hi_eq_ls,
                     evalCond_ne_sub, beq_self_eq_true, ↓reduceIte, hslot128]
                 obtain ⟨fs129, hr128, hpc129, hslot129⟩ := h128
                 have hsp_bv : (BitVec.ofNat 64 b == 0x20#64) = (b == 32) := bv64_ofNat_beq (by omega) (by decide)
-                have h129 : ∃ fs130, UnivReach .http op input fs129 fs130 ∧ fs130.pc = 0xcad ∧
-                    fs130.slots 0x50 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs130.slots := by
+                have h129 : ∃ fs130, UnivReach .http op input fs129 fs130 ∧ fs130.pc = 0x970 ∧
+                    fs130.slots 0x40 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs130.slots := by
                   apply httpStep_ex hLen4097 129 rfl hpc129
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                     UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc129, hslot129, sb5, stab5,
                     evalCond_eq_sub, hsp_bv, setcc_clear_or, bv64_ite_or, hb_sp_tab,
                     evalCond_eq_test, ↓reduceIte, true_and, and_true]
-                  exact (hs5.set_scratch 0x80 _ (by decide)).set_scratch 0x38 _ (by decide)
+                  exact hs5
                 obtain ⟨fs130, hr129, hpc130, sb130, hs130⟩ := h129
-                have h130 : ∃ fs131, UnivReach .http op input fs130 fs131 ∧ fs131.pc = 0xcb8 ∧
-                    fs131.slots 0x50 = BitVec.ofNat 64 b ∧
+                have h130 : ∃ fs131, UnivReach .http op input fs130 fs131 ∧ fs131.pc = 0x97b ∧
+                    fs131.slots 0x40 = BitVec.ofNat 64 b ∧
                     UnivHttpSlots input.length i { st with err := -4 } fs131.slots := by
                   apply httpStep_ex hLen4097 130 rfl hpc130
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5868,23 +5868,23 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 obtain ⟨fs131, hr130, hpc131, sb131, hs131⟩ := h130
                 have hcol_bv : (BitVec.ofNat 64 b == 0x3a#64) = false := by
                   rw [bv64_ofNat_beq (by omega) (by decide), hb_ne_col]
-                have h131 : ∃ fs133, UnivReach .http op input fs131 fs133 ∧ fs133.pc = 0xd03 ∧
+                have h131 : ∃ fs133, UnivReach .http op input fs131 fs133 ∧ fs133.pc = 0x9b3 ∧
                     UnivHttpSlots input.length i { st with err := -4 } fs133.slots := by
                   apply httpStep_ex hLen4097 131 rfl hpc131
                   by_cases hsc : st.seenColon = true
-                  · have hsc131 : fs131.slots 0x68 = 1#64 := by have := hs131.slot_scol; dsimp only at this; rw [this, hsc]; rfl
+                  · have hsc131 : fs131.slots 0x58 = 1#64 := by have := hs131.slot_scol; dsimp only at this; rw [this, hsc]; rfl
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                       UnivParserInst.byteLen, evalAluOp, setUnivSlot, hsc131, sb131,
                       evalCond_eq_sub, hcol_bv, setcc_clear_or_0, setcc_clear_or_1, evalCond_eq_test,
                       Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                    exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                    exact hs131
                   · have hscF : st.seenColon = false := Bool.eq_false_iff.mpr hsc
-                    have hsc131 : fs131.slots 0x68 = 0#64 := by have := hs131.slot_scol; dsimp only at this; rw [this, hscF]; rfl
+                    have hsc131 : fs131.slots 0x58 = 0#64 := by have := hs131.slot_scol; dsimp only at this; rw [this, hscF]; rfl
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                       UnivParserInst.byteLen, evalAluOp, setUnivSlot, hsc131, sb131,
                       evalCond_eq_sub, hcol_bv, setcc_clear_or_0, setcc_clear_or_1, evalCond_eq_test,
                       Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                    exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                    exact hs131
                 obtain ⟨fs133, hr131, hpc133, hs133⟩ := h131
                 obtain ⟨fsEnd, hrEnd, hinvEnd⟩ := http_tail_d03 hLen4097 hpc133 hs133
                 have hstep_eq : http1StepByte pkt st i = { st with err := -4 } := by
@@ -5893,26 +5893,26 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 exact ⟨fsEnd, (((((hrPref121.trans hr121).trans hr128).trans hr129).trans hr130).trans hr131).trans hrEnd, by rwa [hstep_eq]⟩
               · -- Not obs-fold -> reaches 0xcb8 with unchanged live slots & sb = b
                 have hobsF : (i == st.lineStart && (b == 32 || isTab)) = false := Bool.eq_false_iff.mpr hobs
-                have hto_131 : ∃ fs131, UnivReach .http op input fs128 fs131 ∧ fs131.pc = 0xcb8 ∧
-                    fs131.slots 0x50 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs131.slots := by
+                have hto_131 : ∃ fs131, UnivReach .http op input fs128 fs131 ∧ fs131.pc = 0x97b ∧
+                    fs131.slots 0x40 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs131.slots := by
                   by_cases hi_ls : i = st.lineStart
                   · have hne_sp_tab : (b == 32 || isTab) = false := by
                       have := hobsF; rw [beq_iff_eq.mpr hi_ls] at this; simpa using this
-                    have h128 : ∃ fs129, UnivReach .http op input fs128 fs129 ∧ fs129.pc = 0xc7f ∧ fs129.slots = fs5.slots := by
+                    have h128 : ∃ fs129, UnivReach .http op input fs128 fs129 ∧ fs129.pc = 0x94b ∧ fs129.slots = fs5.slots := by
                       apply httpStep_ex hLen4097 128 rfl hpc128
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                         UnivParserInst.byteLen, hpc128, hs5.slot_i, hs5.slot_ls, hi_ls,
                         evalCond_ne_sub, beq_self_eq_true, ↓reduceIte, hslot128]
                     obtain ⟨fs129, hr128, hpc129, hslot129⟩ := h128
                     have hsp_bv : (BitVec.ofNat 64 b == 0x20#64) = (b == 32) := bv64_ofNat_beq (by omega) (by decide)
-                    have h129 : ∃ fs131, UnivReach .http op input fs129 fs131 ∧ fs131.pc = 0xcb8 ∧
-                        fs131.slots 0x50 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs131.slots := by
+                    have h129 : ∃ fs131, UnivReach .http op input fs129 fs131 ∧ fs131.pc = 0x97b ∧
+                        fs131.slots 0x40 = BitVec.ofNat 64 b ∧ UnivHttpSlots input.length i st fs131.slots := by
                       apply httpStep_ex hLen4097 129 rfl hpc129
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                         UnivParserInst.byteLen, evalAluOp, setUnivSlot, hslot129, sb5, stab5,
                         evalCond_eq_sub, hsp_bv, setcc_clear_or, bv64_ite_or, hne_sp_tab,
                         Bool.false_eq_true, evalCond_eq_test, ↓reduceIte, true_and, and_true]
-                      exact (hs5.set_scratch 0x80 _ (by decide)).set_scratch 0x38 _ (by decide)
+                      exact hs5
                     obtain ⟨fs131, hr129, hres⟩ := h129
                     exact ⟨fs131, hr128.trans hr129, hres⟩
                   · have hne_ls : (i == st.lineStart) = false := beq_eq_false_iff_ne.mpr hi_ls
@@ -5927,15 +5927,15 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 · have hscF : st.seenColon = false := by
                     have := (Bool.and_eq_true _ _ ▸ hcolon).1; cases h : st.seenColon <;> simp_all
                   have hb58 : (b == 58) = true := (Bool.and_eq_true _ _ ▸ hcolon).2
-                  have h131 : ∃ fs132, UnivReach .http op input fs131 fs132 ∧ fs132.pc = 0xcf2 ∧
+                  have h131 : ∃ fs132, UnivReach .http op input fs131 fs132 ∧ fs132.pc = 0x9a2 ∧
                       UnivHttpSlots input.length i st fs132.slots := by
                     apply httpStep_ex hLen4097 131 rfl hpc131
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                       UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc131, hs131.slot_scol, hscF,
                       sb131, evalCond_eq_sub, hcol_bv, hb58, setcc_clear_or_1, evalCond_eq_test, ↓reduceIte, true_and, and_true]
-                    exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                    exact hs131
                   obtain ⟨fs132, hr131b, hpc132, hs132⟩ := h131
-                  have h132 : ∃ fs133, UnivReach .http op input fs132 fs133 ∧ fs133.pc = 0xd03 ∧
+                  have h132 : ∃ fs133, UnivReach .http op input fs132 fs133 ∧ fs133.pc = 0x9b3 ∧
                       UnivHttpSlots input.length i { st with seenColon := true, colonOff := i } fs133.slots := by
                     apply httpStep_ex hLen4097 132 rfl hpc132
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -5956,7 +5956,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, hlfExp, hliNe, hobsF, hcolon, Bool.false_eq_true, ↓reduceIte]
                   exact ⟨fsEnd, ((((hrPref121.trans hr121).trans hr131a).trans hr131b).trans hr132).trans hrEnd, by rwa [hstep_eq]⟩
                 · have hcolonF : (!st.seenColon && (b == 58)) = false := Bool.eq_false_iff.mpr hcolon
-                  have h131 : ∃ fs133, UnivReach .http op input fs131 fs133 ∧ fs133.pc = 0xd03 ∧
+                  have h131 : ∃ fs133, UnivReach .http op input fs131 fs133 ∧ fs133.pc = 0x9b3 ∧
                       UnivHttpSlots input.length i st fs133.slots := by
                     apply httpStep_ex hLen4097 131 rfl hpc131
                     cases hsc : st.seenColon <;> cases hb58 : (b == 58)
@@ -5964,18 +5964,18 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                         UnivParserInst.byteLen, evalAluOp, setUnivSlot, hs131.slot_scol, hsc,
                         sb131, evalCond_eq_sub, hcol_bv, hb58, setcc_clear_or_0, setcc_clear_or_1,
                         evalCond_eq_test, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                      exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                      exact hs131
                     · simp [hsc, hb58] at hcolonF
                     · simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                         UnivParserInst.byteLen, evalAluOp, setUnivSlot, hs131.slot_scol, hsc,
                         sb131, evalCond_eq_sub, hcol_bv, hb58, setcc_clear_or_0, setcc_clear_or_1,
                         evalCond_eq_test, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                      exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                      exact hs131
                     · simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                         UnivParserInst.byteLen, evalAluOp, setUnivSlot, hs131.slot_scol, hsc,
                         sb131, evalCond_eq_sub, hcol_bv, hb58, setcc_clear_or_0, setcc_clear_or_1,
                         evalCond_eq_test, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                      exact ((hs131.set_scratch 0x38 _ (by decide)).set_scratch 0x78 _ (by decide)).set_scratch 0x50 _ (by decide)
+                      exact hs131
                   obtain ⟨fs133, hr131b, hpc133, hs133⟩ := h131
                   obtain ⟨fsEnd, hrEnd, hinvEnd⟩ := http_tail_d03 hLen4097 hpc133 hs133
                   have hstep_eq : http1StepByte pkt st i = st := by
@@ -5983,13 +5983,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, hlfExp, hliNe, hobsF, hcolonF, Bool.false_eq_true, ↓reduceIte]
                   exact ⟨fsEnd, (((hrPref121.trans hr121).trans hr131a).trans hr131b).trans hrEnd, by rwa [hstep_eq]⟩
           · have hlfExp : (pkt.getD i 0 == 10) = true := hlf -- isLf = true (bare LF!) -> idx 120 @ 0xbed sets err := -2, jumps to 0xd03
-            have h119 : ∃ fs120, UnivReach .http op input fs119 fs120 ∧ fs120.pc = 0xbed ∧ fs120.slots = fs5.slots := by
+            have h119 : ∃ fs120, UnivReach .http op input fs119 fs120 ∧ fs120.pc = 0x8cb ∧ fs120.slots = fs5.slots := by
               apply httpStep_ex hLen4097 119 rfl hpc119
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                 UnivParserInst.byteLen, hpc119, hslot119, slf5, hlf, evalCond_eq_test, ↓reduceIte, true_and, and_true]
             obtain ⟨fs120, hr119, hpc120, hslot120⟩ := h119
             have hs120 : UnivHttpSlots input.length i st fs120.slots := by rwa [hslot120]
-            have h120 : ∃ fs133, UnivReach .http op input fs120 fs133 ∧ fs133.pc = 0xd03 ∧
+            have h120 : ∃ fs133, UnivReach .http op input fs120 fs133 ∧ fs133.pc = 0x9b3 ∧
                 UnivHttpSlots input.length i { st with err := -2 } fs133.slots := by
               apply httpStep_ex hLen4097 120 rfl hpc120
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6002,13 +6002,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
               simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, hlfExp, Bool.false_eq_true, ↓reduceIte]
             exact ⟨fsEnd, (((hrPref7.trans hr117).trans hr119).trans hr120).trans hrEnd, by rwa [hstep_eq]⟩
         · have hcrExp : (pkt.getD i 0 == 13) = true := hcr -- isCr = true -> idx 118 @ 0xbcf sets expectLf := 1, jumps to 0xd03
-          have h117 : ∃ fs118, UnivReach .http op input fs7 fs118 ∧ fs118.pc = 0xbcf ∧ fs118.slots = fs5.slots := by
+          have h117 : ∃ fs118, UnivReach .http op input fs7 fs118 ∧ fs118.pc = 0x8b0 ∧ fs118.slots = fs5.slots := by
             apply httpStep_ex hLen4097 117 rfl hpc7
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hpc7, hslot7, scr5, hcr, evalCond_eq_test, ↓reduceIte, true_and, and_true]
           obtain ⟨fs118, hr117, hpc118, hslot118⟩ := h117
           have hs118 : UnivHttpSlots input.length i st fs118.slots := by rwa [hslot118]
-          have h118 : ∃ fs133, UnivReach .http op input fs118 fs133 ∧ fs133.pc = 0xd03 ∧
+          have h118 : ∃ fs133, UnivReach .http op input fs118 fs133 ∧ fs133.pc = 0x9b3 ∧
               UnivHttpSlots input.length i { st with expectLf := true } fs133.slots := by
             apply httpStep_ex hLen4097 118 rfl hpc118
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6029,7 +6029,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
             simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hcrExp, Bool.false_eq_true, ↓reduceIte]
           exact ⟨fsEnd, ((hrPref7.trans hr117).trans hr118).trans hrEnd, by rwa [hstep_eq]⟩
       · -- expectLf = true -> #7 falls through to #8 @ 0x23c
-        have h7 : ∃ fs8, UnivReach .http op input fs5 fs8 ∧ fs8.pc = 0x23c ∧ fs8.slots = fs5.slots := by
+        have h7 : ∃ fs8, UnivReach .http op input fs5 fs8 ∧ fs8.pc = 0x1d8 ∧ fs8.slots = fs5.slots := by
           apply httpStep_ex hLen4097 7 rfl hpc5
           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
             hpc5, hs5.slot_elf, helf, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
@@ -6038,13 +6038,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
         have hrPref8 : UnivReach .http op input fs fs8 := hrPref5.trans hr7
         cases hlf : isLf
         · have hlfExp : (pkt.getD i 0 == 10) = false := hlf -- Not LF after CR (bare CR!) -> #8 jumps to #115 @ 0xbaf, sets err := -2, -> 0xbba -> 0xd03
-          have h8 : ∃ fs115, UnivReach .http op input fs8 fs115 ∧ fs115.pc = 0xbaf ∧ fs115.slots = fs5.slots := by
+          have h8 : ∃ fs115, UnivReach .http op input fs8 fs115 ∧ fs115.pc = 0x890 ∧ fs115.slots = fs5.slots := by
             apply httpStep_ex hLen4097 8 rfl hpc8
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hslot8, slf5, hlf, evalCond_eq_test, ↓reduceIte, true_and, and_true]
           obtain ⟨fs115, hr8, hpc115, hslot115⟩ := h8
           have hs115 : UnivHttpSlots input.length i st fs115.slots := by rwa [hslot115]
-          have h115 : ∃ fs116, UnivReach .http op input fs115 fs116 ∧ fs116.pc = 0xbba ∧
+          have h115 : ∃ fs116, UnivReach .http op input fs115 fs116 ∧ fs116.pc = 0x89b ∧
               UnivHttpSlots input.length i { st with err := -2 } fs116.slots := by
             apply httpStep_ex hLen4097 115 rfl hpc115
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6057,7 +6057,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
             simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hlfExp, Bool.false_eq_true, ↓reduceIte]
           exact ⟨fsEnd, ((hrPref8.trans hr8).trans hr115).trans hrEnd, by rwa [hstep_eq]⟩
         · have hlfExp : (pkt.getD i 0 == 10) = true := hlf -- CRLF completed! #8 falls through to #9 @ 0x249
-          have h8 : ∃ fs9, UnivReach .http op input fs8 fs9 ∧ fs9.pc = 0x249 ∧ fs9.slots = fs5.slots := by
+          have h8 : ∃ fs9, UnivReach .http op input fs8 fs9 ∧ fs9.pc = 0x1e5 ∧ fs9.slots = fs5.slots := by
             apply httpStep_ex hLen4097 8 rfl hpc8
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hpc8, hslot8, slf5, hlf, evalCond_eq_test, ↓reduceIte, true_and, and_true]
@@ -6075,8 +6075,8 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
           by_cases hli0 : st.lineIdx = 0
           · -- Request line completion: #9 falls through to #10 @ 0x281
             have hls0 : st.lineStart = 0 := hwf.reqLine_ls hli0
-            have h9 : ∃ fs10, UnivReach .http op input fs9 fs10 ∧ fs10.pc = 0x281 ∧
-                fs10.slots 0xb0 = BitVec.ofNat 64 crOff ∧
+            have h9 : ∃ fs10, UnivReach .http op input fs9 fs10 ∧ fs10.pc = 0x20b ∧
+                fs10.regs.r9 = BitVec.ofNat 64 crOff ∧
                 UnivHttpSlots input.length i stBase fs10.slots := by
               apply httpStep_ex hLen4097 9 rfl hpc9
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6091,17 +6091,17 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 by simp [setUnivSlot, hs9.slot_sp1], by simp [setUnivSlot, hs9.slot_sp2],
                 by simp [setUnivSlot, hs9.slot_scol], by simp [setUnivSlot, hs9.slot_coff],
                 by simp [setUnivSlot, hs9.slot_i]⟩
-            obtain ⟨fs10, hr9, hpc10, sb0_10, hs10⟩ := h9
+            obtain ⟨fs10, hr9, hpc10, hr9_10, hs10⟩ := h9
             have hrspLe := hwf.reqSp_le
             have hrsp_bv : (BitVec.ofNat 64 st.reqSpCount == 2#64) = (st.reqSpCount == 2) :=
               bv64_ofNat_beq (by omega) (by decide)
             by_cases hrsp2 : st.reqSpCount = 2
-            · -- Exactly 2 spaces in request line -> #10 falls through to #11 @ 0x28c
-              have h10 : ∃ fs11, UnivReach .http op input fs10 fs11 ∧ fs11.pc = 0x28c ∧ fs11.slots = fs10.slots := by
+            · -- Exactly 2 spaces in request line -> #10 falls through to #11 @ 0x216
+              have h10 : ∃ fs11, UnivReach .http op input fs10 fs11 ∧ fs11.pc = 0x216 ∧ fs11.regs = fs10.regs ∧ fs11.slots = fs10.slots := by
                 apply httpStep_ex hLen4097 10 rfl hpc10
                 simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                   hpc10, hs10.slot_rsp, stBase, evalCond_ne_sub, hrsp_bv, hrsp2, ↓reduceIte, true_and, and_true]
-              obtain ⟨fs11, hr10, hpc11, hslot11⟩ := h10
+              obtain ⟨fs11, hr10, hpc11, hreg11, hslot11⟩ := h10
               have hs11 : UnivHttpSlots input.length i stBase fs11.slots := by rwa [hslot11]
               have hsp2 := hwf.sp2_lt (by omega)
               have hsp2_cr : st.sp2Off + 1 ≤ crOff := by have := hsp2.2.2 helf; omega
@@ -6130,24 +6130,24 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 bv64_ofNat_beq (by omega) (by decide)
               let lenOk := (decide (1 ≤ methodLen) && decide (1 ≤ targetLen) && decide (targetLen ≤ 1024) && (verLen == 8))
               have h11 : ∃ fs12, UnivReach .http op input fs11 fs12 ∧
-                  fs12.pc = (if lenOk then 0x3a6 else 0x6b6) ∧
-                  fs12.slots 0x38 = BitVec.ofNat 64 verStart ∧
+                  fs12.pc = (if lenOk then 0x298 else 0x40d) ∧
+                  fs12.regs.r8 = BitVec.ofNat 64 verStart ∧
                   UnivHttpSlots input.length i stBase fs12.slots := by
                 apply httpStep_ex hLen4097 11 rfl hpc11
                 simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
-                  UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc11, hslot11, sb0_10,
+                  UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc11, hreg11, hslot11, hr9_10,
                   hs10.slot_sp1, hs10.slot_ls, hs10.slot_sp2, stBase, hml_bv, hts_bv, htl_bv, hvs_bv, hvl_bv,
                   hc1, hc2, hc3, evalCond_eq_sub, hc4, setcc_clear_or, bv64_ite_and, evalCond_eq_test, bv64_ite_bool_beq0, ↓reduceIte, true_and, and_true]
-                refine ⟨?_, (((((((((((hs10.set_scratch 0xe0 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0x38 _ (by decide)).set_scratch 0xe8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xe0 _ (by decide)).set_scratch 0xf0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xe8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xe0 _ (by decide)⟩
-                have hsw : ∀ (c : Bool), (if (!c) = true then 0x6b6 else 0x3a6) = (if c = true then 0x3a6 else 0x6b6) := by
+                refine ⟨?_, hs10⟩
+                have hsw : ∀ (c : Bool), (if (!c) = true then 0x40d else 0x298) = (if c = true then 0x298 else 0x40d) := by
                   intro c; cases c <;> rfl
                 exact hsw _
-              obtain ⟨fs12, hr11, hpc12, s38_12, hs12⟩ := h11
+              obtain ⟨fs12, hr11, hpc12, hr8_12, hs12⟩ := h11
               by_cases hlenOk : lenOk = true
               · simp only [hlenOk, ↓reduceIte, true_and, and_true] at hpc12
                 have hvl8 : verLen = 8 := beq_iff_eq.mp (Bool.and_eq_true _ _ ▸ hlenOk).2
                 have hvRange : verStart + 8 ≤ input.length := by omega
-                obtain ⟨fsV, hrV, hpcV, hsV⟩ := http_ver_match_run hLenHi hvRange hpc12 s38_12 hs12
+                obtain ⟨fsV, hrV, hpcV, hsV⟩ := http_ver_match_run hLenHi hvRange hpc12 hr8_12 hs12
                 by_cases hvm : matchBytesExact pkt verStart http1VerBytes = true
                 · dsimp only [pkt] at hvm; simp only [hvm, ↓reduceIte] at hpcV
                   obtain ⟨fsEnd, hrEnd, hinvEnd⟩ := http_tail_6b1 hLen4097 hpcV hsV
@@ -6163,7 +6163,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   exact ⟨fsEnd, ((((hrPref9.trans hr9).trans hr10).trans hr11).trans hrV).trans hrEnd, by rwa [hstep_eq]⟩
                 · have hvmF : matchBytesExact pkt verStart http1VerBytes = false := Bool.eq_false_iff.mpr hvm
                   dsimp only [pkt] at hvmF; simp only [hvmF, Bool.false_eq_true, ↓reduceIte] at hpcV
-                  have h16 : ∃ fs17, UnivReach .http op input fsV fs17 ∧ fs17.pc = 0x6b1 ∧
+                  have h16 : ∃ fs17, UnivReach .http op input fsV fs17 ∧ fs17.pc = 0x408 ∧
                       UnivHttpSlots input.length i { stBase with err := -5 } fs17.slots := by
                     apply httpStep_ex hLen4097 16 rfl hpcV
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6183,7 +6183,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   exact ⟨fsEnd, (((((hrPref9.trans hr9).trans hr10).trans hr11).trans hrV).trans hr16).trans hrEnd, by rwa [hstep_eq]⟩
               · have hlenOkF : lenOk = false := Bool.eq_false_iff.mpr hlenOk
                 simp only [hlenOkF, Bool.false_eq_true, ↓reduceIte, true_and, and_true] at hpc12
-                have h18 : ∃ fs19, UnivReach .http op input fs12 fs19 ∧ fs19.pc = 0x6c1 ∧
+                have h18 : ∃ fs19, UnivReach .http op input fs12 fs19 ∧ fs19.pc = 0x418 ∧
                     UnivHttpSlots input.length i { stBase with err := -5 } fs19.slots := by
                   apply httpStep_ex hLen4097 18 rfl hpc12
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6203,13 +6203,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 exact ⟨fsEnd, ((((hrPref9.trans hr9).trans hr10).trans hr11).trans hr18).trans hrEnd, by rwa [hstep_eq]⟩
             · -- reqSpCount ≠ 2 -> #10 jumps to #20 @ 0x6c6, sets err := -5, -> 0x6d1 -> 0xb76
               have hrspNe : (st.reqSpCount == 2) = false := beq_eq_false_iff_ne.mpr hrsp2
-              have h10 : ∃ fs20, UnivReach .http op input fs10 fs20 ∧ fs20.pc = 0x6c6 ∧ fs20.slots = fs10.slots := by
+              have h10 : ∃ fs20, UnivReach .http op input fs10 fs20 ∧ fs20.pc = 0x41d ∧ fs20.slots = fs10.slots := by
                 apply httpStep_ex hLen4097 10 rfl hpc10
                 simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                   hs10.slot_rsp, stBase, evalCond_ne_sub, hrsp_bv, hrspNe, ↓reduceIte, true_and, and_true]
               obtain ⟨fs20, hr10, hpc20, hslot20⟩ := h10
               have hs20 : UnivHttpSlots input.length i stBase fs20.slots := by rwa [hslot20]
-              have h20 : ∃ fs21, UnivReach .http op input fs20 fs21 ∧ fs21.pc = 0x6d1 ∧
+              have h20 : ∃ fs21, UnivReach .http op input fs20 fs21 ∧ fs21.pc = 0x428 ∧
                   UnivHttpSlots input.length i { stBase with err := -5 } fs21.slots := by
                 apply httpStep_ex hLen4097 20 rfl hpc20
                 simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6226,8 +6226,8 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
             have hliNe : (st.lineIdx == 0) = false := beq_eq_false_iff_ne.mpr hli0
             have hli_bv : (BitVec.ofNat 64 st.lineIdx == 0#64) = false := by
               have := hwf.lineIdx_le; rw [bv64_ofNat_beq (by omega) (by decide), hliNe]
-            have h9 : ∃ fs22, UnivReach .http op input fs9 fs22 ∧ fs22.pc = 0x6d6 ∧
-                fs22.slots 0xd8 = BitVec.ofNat 64 contentLen ∧
+            have h9 : ∃ fs22, UnivReach .http op input fs9 fs22 ∧ fs22.pc = 0x42d ∧
+                fs22.regs.r11 = BitVec.ofNat 64 contentLen ∧
                 UnivHttpSlots input.length i stBase fs22.slots := by
               apply httpStep_ex hLen4097 9 rfl hpc9
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6242,16 +6242,16 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 by simp [setUnivSlot, hs9.slot_sp1], by simp [setUnivSlot, hs9.slot_sp2],
                 by simp [setUnivSlot, hs9.slot_scol], by simp [setUnivSlot, hs9.slot_coff],
                 by simp [setUnivSlot, hs9.slot_i]⟩
-            obtain ⟨fs22, hr9, hpc22, sd8_22, hs22⟩ := h9
+            obtain ⟨fs22, hr9, hpc22, hr11_22, hs22⟩ := h9
             by_cases hcl0 : contentLen = 0
-            · -- Blank line -> end of headers! #22 -> #23 @ 0x6e4 -> 0xb76
-              have h22 : ∃ fs23, UnivReach .http op input fs22 fs23 ∧ fs23.pc = 0x6e4 ∧ fs23.slots = fs22.slots := by
+            · -- Blank line -> end of headers! #22 -> #23 @ 0x437 -> 0x867
+              have h22 : ∃ fs23, UnivReach .http op input fs22 fs23 ∧ fs23.pc = 0x437 ∧ fs23.slots = fs22.slots := by
                 apply httpStep_ex hLen4097 22 rfl hpc22
-                simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
-                  hpc22, sd8_22, hcl0, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
+                simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserInst.byteLen,
+                  hpc22, hr11_22, hcl0, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
               obtain ⟨fs23, hr22, hpc23, hslot23⟩ := h22
               have hs23 : UnivHttpSlots input.length i stBase fs23.slots := by rwa [hslot23]
-              have h23 : ∃ fs114, UnivReach .http op input fs23 fs114 ∧ fs114.pc = 0xb76 ∧
+              have h23 : ∃ fs114, UnivReach .http op input fs23 fs114 ∧ fs114.pc = 0x867 ∧
                   UnivHttpSlots input.length i { stBase with done := true, bodyOff := i + 1 } fs114.slots := by
                 apply httpStep_ex hLen4097 23 rfl hpc23
                 simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6275,25 +6275,25 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                 have hc0 : (i - 1 - st.lineStart == 0) = true := beq_iff_eq.mpr hcl0
                 simp only [hc0, ↓reduceIte, true_and, and_true]; rfl
               exact ⟨fsEnd, (((hrPref9.trans hr9).trans hr22).trans hr23).trans hrEnd, by rwa [hstep_eq]⟩
-            · -- Non-empty header line -> #22 jumps to #24 @ 0x70c
+            · -- Non-empty header line -> #22 jumps to #24 @ 0x457
               have hclNe : (contentLen == 0) = false := beq_eq_false_iff_ne.mpr hcl0
               have hcl_ne_bv : (BitVec.ofNat 64 contentLen == 0#64) = false := by
                 rw [bv64_ofNat_beq (by omega) (by decide), hclNe]
-              have h22 : ∃ fs24, UnivReach .http op input fs22 fs24 ∧ fs24.pc = 0x70c ∧ fs24.slots = fs22.slots := by
+              have h22 : ∃ fs24, UnivReach .http op input fs22 fs24 ∧ fs24.pc = 0x457 ∧ fs24.slots = fs22.slots := by
                 apply httpStep_ex hLen4097 22 rfl hpc22
-                simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
-                  sd8_22, evalCond_ne_sub, hcl_ne_bv, ↓reduceIte, true_and, and_true]
+                simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserInst.byteLen,
+                  hr11_22, evalCond_ne_sub, hcl_ne_bv, ↓reduceIte, true_and, and_true]
               obtain ⟨fs24, hr22, hpc24, hslot24⟩ := h22
               have hs24 : UnivHttpSlots input.length i stBase fs24.slots := by rwa [hslot24]
               cases hsc : st.seenColon
               · -- seenColon = false -> #24 jumps to #113 @ 0xb6b, sets err := -5 -> 0xb76
-                have h24 : ∃ fs113, UnivReach .http op input fs24 fs113 ∧ fs113.pc = 0xb6b ∧ fs113.slots = fs22.slots := by
+                have h24 : ∃ fs113, UnivReach .http op input fs24 fs113 ∧ fs113.pc = 0x85c ∧ fs113.slots = fs22.slots := by
                   apply httpStep_ex hLen4097 24 rfl hpc24
                   simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                     hs24.slot_scol, stBase, hsc, evalCond_ne_sub, ↓reduceIte, hslot24]
                 obtain ⟨fs113, hr24, hpc113, hslot113⟩ := h24
                 have hs113 : UnivHttpSlots input.length i stBase fs113.slots := by rwa [hslot113]
-                have h113 : ∃ fs114, UnivReach .http op input fs113 fs114 ∧ fs114.pc = 0xb76 ∧
+                have h113 : ∃ fs114, UnivReach .http op input fs113 fs114 ∧ fs114.pc = 0x867 ∧
                     UnivHttpSlots input.length i { stBase with err := -5 } fs114.slots := by
                   apply httpStep_ex hLen4097 113 rfl hpc113
                   simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6308,7 +6308,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   simp only [hstop, Bool.false_eq_true, ↓reduceIte, hbadExp]; simp only [helf, hlfExp, hliNe, hcn, hsc, Bool.false_and, Bool.false_eq_true, ↓reduceIte]; rfl
                 exact ⟨fsEnd, ((((hrPref9.trans hr9).trans hr22).trans hr24).trans hr113).trans hrEnd, by rwa [hstep_eq]⟩
               · -- seenColon = true -> #24 falls through to #25 @ 0x717
-                have h24 : ∃ fs25, UnivReach .http op input fs24 fs25 ∧ fs25.pc = 0x717 ∧ fs25.slots = fs22.slots := by
+                have h24 : ∃ fs25, UnivReach .http op input fs24 fs25 ∧ fs25.pc = 0x462 ∧ fs25.slots = fs22.slots := by
                   apply httpStep_ex hLen4097 24 rfl hpc24
                   simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                     hpc24, hs24.slot_scol, stBase, hsc, evalCond_ne_sub, ↓reduceIte, hslot24]
@@ -6323,13 +6323,13 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   have h25c : evalCond .ugt (flagsOfSub 1#64 (BitVec.ofNat 64 nameLen)) = false := by
                     rw [evalCond_ugt_sub, bv64_ofNat_ult (by omega) (by decide)]
                     exact decide_eq_false (by omega)
-                  have h25 : ∃ fs26, UnivReach .http op input fs25 fs26 ∧ fs26.pc = 0x738 ∧
-                      fs26.slots 0x38 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stBase fs26.slots := by
+                  have h25 : ∃ fs26, UnivReach .http op input fs25 fs26 ∧ fs26.pc = 0x483 ∧
+                      fs26.slots 0x70 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stBase fs26.slots := by
                     apply httpStep_ex hLen4097 25 rfl hpc25
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                       UnivParserInst.byteLen, evalAluOp, setUnivSlot, hpc25, hs25.slot_coff,
                       hs25.slot_ls, stBase, hnl_bv, h25c, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
-                    exact hs25.set_scratch 0x38 _ (by decide)
+                    exact hs25.set_scratch 0x70 _ (by decide)
                   obtain ⟨fs26, hr25, hpc26, s38_26, hs26⟩ := h25
                   -- #26 @ 0x738: load preCol := pkt.getD (colonOff - 1) 0, check == 0x20 || == 0x9
                   let preCol := pkt.getD (st.colonOff - 1) 0
@@ -6345,7 +6345,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                   have hpc09 : (BitVec.ofNat 64 preCol == 0x9#64) = (preCol == 9) := bv64_ofNat_beq (by omega) (by decide)
                   by_cases hpreWs : (preCol == 32 || preCol == 9) = true
                   · -- Pre-colon whitespace -> #26 falls through to #27 @ 0x7c4, err := -4 -> 0xb56
-                    have h26 : ∃ fs27, UnivReach .http op input fs26 fs27 ∧ fs27.pc = 0x7c4 ∧
+                    have h26 : ∃ fs27, UnivReach .http op input fs26 fs27 ∧ fs27.pc = 0x4c3 ∧
                         UnivHttpSlots input.length i stBase fs27.slots := by
                       apply httpStep_ex hLen4097 26 rfl hpc26
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6353,9 +6353,9 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                         hc1_bv, hm_pc, htn_pc, hlt_pc, input_u8_to_bv64, preCol, pkt,
                         evalCond_eq_sub, hpc20, hpc09, setcc_clear_or, bv64_ite_or, hpreWs,
                         evalCond_eq_test, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
-                      exact (((((hs26.set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xd8 _ (by decide)).set_scratch 0xb0 _ (by decide)
+                      exact hs26
                     obtain ⟨fs27, hr26, hpc27, hs27⟩ := h26
-                    have h27 : ∃ fs110, UnivReach .http op input fs27 fs110 ∧ fs110.pc = 0xb56 ∧
+                    have h27 : ∃ fs110, UnivReach .http op input fs27 fs110 ∧ fs110.pc = 0x847 ∧
                         UnivHttpSlots input.length i { stBase with err := -4 } fs110.slots := by
                       apply httpStep_ex hLen4097 27 rfl hpc27
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6371,35 +6371,35 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     exact ⟨fsEnd, (((((hrPref9.trans hr9).trans hr22).trans hr24).trans hr25).trans (hr26.trans hr27)).trans hrEnd, by rwa [hstep_eq]⟩
                   · -- Valid header name -> #26 jumps to #28 @ 0x7d4: check CL (len 14), then TE (len 17)
                     have hpreWsF : (preCol == 32 || preCol == 9) = false := Bool.eq_false_iff.mpr hpreWs
-                    have h26 : ∃ fs28, UnivReach .http op input fs26 fs28 ∧ fs28.pc = 0x7d4 ∧
-                        fs28.slots 0x38 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stBase fs28.slots := by
+                    have h26 : ∃ fs28, UnivReach .http op input fs26 fs28 ∧ fs28.pc = 0x4d3 ∧
+                        fs28.slots 0x70 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stBase fs28.slots := by
                       apply httpStep_ex hLen4097 26 rfl hpc26
                       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                         UnivParserInst.byteLen, evalAluOp, setUnivSlot, hs26.slot_coff, hs26.slot_io, stBase,
                         hc1_bv, hm_pc, htn_pc, hlt_pc, input_u8_to_bv64, preCol, pkt,
                         evalCond_eq_sub, hpc20, hpc09, setcc_clear_or, bv64_ite_or, hpreWsF,
                         Bool.false_eq_true, evalCond_eq_test, ↓reduceIte, beq_self_eq_true, Bool.and_self, decide_true, true_and, and_true]
-                      exact ⟨s38_26, (((((hs26.set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xb0 _ (by decide)).set_scratch 0xb8 _ (by decide)).set_scratch 0xd8 _ (by decide)).set_scratch 0xb0 _ (by decide)⟩
+                      exact ⟨s38_26, hs26⟩
                     obtain ⟨fs28, hr26, hpc28, s38_28, hs28⟩ := h26
                     -- Phase A: CL check (0x7d4 -> 0x980)
                     let cl' := if (nameLen == 14 && matchBytesCI pkt st.lineStart http1ClBytes) then st.clCount + 1 else st.clCount
                     let stAfterCl : Http1State := { stBase with clCount := cl' }
-                    have hcl_phase : ∃ fs66, UnivReach .http op input fs28 fs66 ∧ fs66.pc = 0x980 ∧
-                        fs66.slots 0x38 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stAfterCl fs66.slots := by
+                    have hcl_phase : ∃ fs66, UnivReach .http op input fs28 fs66 ∧ fs66.pc = 0x679 ∧
+                        fs66.slots 0x70 = BitVec.ofNat 64 nameLen ∧ UnivHttpSlots input.length i stAfterCl fs66.slots := by
                       by_cases hnl14 : nameLen = 14
-                      · have h28 : ∃ fs29, UnivReach .http op input fs28 fs29 ∧ fs29.pc = 0x7df ∧ fs29.slots = fs28.slots := by
+                      · have h28 : ∃ fs29, UnivReach .http op input fs28 fs29 ∧ fs29.pc = 0x4de ∧ fs29.slots = fs28.slots := by
                           apply httpStep_ex hLen4097 28 rfl hpc28
                           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                             hpc28, s38_28, hnl14, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
                         obtain ⟨fs29, hr28, hpc29, hslot29⟩ := h28
                         have hs29 : UnivHttpSlots input.length i stBase fs29.slots := by rwa [hslot29]
-                        have h29 : ∃ fs30, UnivReach .http op input fs29 fs30 ∧ fs30.pc = 0x7eb ∧
-                            fs30.regs.r8 = 0#64 ∧ fs30.slots 0x40 = 1#64 ∧ fs30.slots 0x38 = 0xe#64 ∧
+                        have h29 : ∃ fs30, UnivReach .http op input fs29 fs30 ∧ fs30.pc = 0x4ea ∧
+                            fs30.regs.r8 = 0#64 ∧ fs30.slots 0x38 = 1#64 ∧ fs30.slots 0x70 = 0xe#64 ∧
                             UnivHttpSlots input.length i stBase fs30.slots := by
                           apply httpStep_ex hLen4097 29 rfl hpc29
                           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                             UnivParserInst.byteLen, setUnivSlot, hpc29, hslot29, s38_28, hnl14, ↓reduceIte, true_and, and_true]
-                          exact hs28.set_scratch 0x40 _ (by decide)
+                          exact hs28.set_scratch 0x38 _ (by decide)
                         obtain ⟨fs30, hr29, hpc30, hr8_30, s40_30, s38_30, hs30⟩ := h29
                         have hR14 : stBase.lineStart + 14 ≤ input.length := by dsimp only [stBase]; omega
                         obtain ⟨fs64, hrLoop, hpc64, s40_64, s38_64, hs64⟩ :=
@@ -6409,7 +6409,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                           matchBytesCIAcc_eq_go pkt st.lineStart 0 http1ClBytes
                         rw [hm_eq] at s40_64
                         cases hmcl : matchBytesCI pkt st.lineStart http1ClBytes
-                        · have h64 : ∃ fs66, UnivReach .http op input fs64 fs66 ∧ fs66.pc = 0x980 ∧ fs66.slots = fs64.slots := by
+                        · have h64 : ∃ fs66, UnivReach .http op input fs64 fs66 ∧ fs66.pc = 0x679 ∧ fs66.slots = fs64.slots := by
                             apply httpStep_ex hLen4097 64 rfl hpc64
                             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                               s40_64, hmcl, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
@@ -6419,14 +6419,14 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                           have hst_eq : stAfterCl = stBase := by
                             dsimp only [stAfterCl, cl', stBase]; simp [hmcl]
                           rw [hst_eq, hslot66]; exact hs64
-                        · have h64 : ∃ fs65, UnivReach .http op input fs64 fs65 ∧ fs65.pc = 0x960 ∧ fs65.slots = fs64.slots := by
+                        · have h64 : ∃ fs65, UnivReach .http op input fs64 fs65 ∧ fs65.pc = 0x65f ∧ fs65.slots = fs64.slots := by
                             apply httpStep_ex hLen4097 64 rfl hpc64
                             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                               hpc64, s40_64, hmcl, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
                           obtain ⟨fs65, hr64, hpc65, hslot65⟩ := h64
                           have hs65 : UnivHttpSlots input.length i stBase fs65.slots := by rwa [hslot65]
-                          have h65 : ∃ fs66, UnivReach .http op input fs65 fs66 ∧ fs66.pc = 0x980 ∧
-                              fs66.slots 0x38 = BitVec.ofNat 64 nameLen ∧
+                          have h65 : ∃ fs66, UnivReach .http op input fs65 fs66 ∧ fs66.pc = 0x679 ∧
+                              fs66.slots 0x70 = BitVec.ofNat 64 nameLen ∧
                               UnivHttpSlots input.length i stAfterCl fs66.slots := by
                             apply httpStep_ex hLen4097 65 rfl hpc65
                             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6447,7 +6447,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                       · have hnl14_ne : (nameLen == 14) = false := beq_eq_false_iff_ne.mpr hnl14
                         have hnl14_bv : (BitVec.ofNat 64 nameLen == 0xe#64) = false := by
                           rw [bv64_ofNat_beq (by omega) (by decide), hnl14_ne]
-                        have h28 : ∃ fs66, UnivReach .http op input fs28 fs66 ∧ fs66.pc = 0x980 ∧ fs66.slots = fs28.slots := by
+                        have h28 : ∃ fs66, UnivReach .http op input fs28 fs66 ∧ fs66.pc = 0x679 ∧ fs66.slots = fs28.slots := by
                           apply httpStep_ex hLen4097 28 rfl hpc28
                           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                             s38_28, evalCond_ne_sub, hnl14_bv, ↓reduceIte, true_and, and_true]
@@ -6458,22 +6458,22 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     -- Phase B: TE check (0x980 -> 0xb56)
                     let te' := if (nameLen == 17 && matchBytesCI pkt st.lineStart http1TeBytes) then st.teCount + 1 else st.teCount
                     let stAfterTe : Http1State := { stAfterCl with teCount := te' }
-                    have hte_phase : ∃ fs110, UnivReach .http op input fs66 fs110 ∧ fs110.pc = 0xb56 ∧
+                    have hte_phase : ∃ fs110, UnivReach .http op input fs66 fs110 ∧ fs110.pc = 0x847 ∧
                         UnivHttpSlots input.length i stAfterTe fs110.slots := by
                       by_cases hnl17 : nameLen = 17
-                      · have h66 : ∃ fs67, UnivReach .http op input fs66 fs67 ∧ fs67.pc = 0x98b ∧ fs67.slots = fs66.slots := by
+                      · have h66 : ∃ fs67, UnivReach .http op input fs66 fs67 ∧ fs67.pc = 0x684 ∧ fs67.slots = fs66.slots := by
                           apply httpStep_ex hLen4097 66 rfl hpc66
                           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                             hpc66, s38_66, hnl17, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
                         obtain ⟨fs67, hr66, hpc67, hslot67⟩ := h66
                         have hs67 : UnivHttpSlots input.length i stAfterCl fs67.slots := by rwa [hslot67]
-                        have h67 : ∃ fs68, UnivReach .http op input fs67 fs68 ∧ fs68.pc = 0x997 ∧
-                            fs68.regs.r8 = 0#64 ∧ fs68.slots 0x48 = 1#64 ∧
+                        have h67 : ∃ fs68, UnivReach .http op input fs67 fs68 ∧ fs68.pc = 0x690 ∧
+                            fs68.regs.r8 = 0#64 ∧ fs68.slots 0x38 = 1#64 ∧
                             UnivHttpSlots input.length i stAfterCl fs68.slots := by
                           apply httpStep_ex hLen4097 67 rfl hpc67
                           simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                             UnivParserInst.byteLen, setUnivSlot, hpc67, ↓reduceIte, true_and, and_true]
-                          exact hs67.set_scratch 0x48 _ (by decide)
+                          exact hs67.set_scratch 0x38 _ (by decide)
                         obtain ⟨fs68, hr67, hpc68, hr8_68, s48_68, hs68⟩ := h67
                         have hR17 : stAfterCl.lineStart + 17 ≤ input.length := by dsimp only [stAfterCl, stBase]; omega
                         obtain ⟨fs108, hrLoop, hpc108, s48_108, hs108⟩ :=
@@ -6483,20 +6483,20 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                           matchBytesCIAcc_eq_go pkt st.lineStart 0 http1TeBytes
                         rw [hm_eq] at s48_108
                         cases hmte : matchBytesCI pkt st.lineStart http1TeBytes
-                        · have h108 : ∃ fs110, UnivReach .http op input fs108 fs110 ∧ fs110.pc = 0xb56 ∧ fs110.slots = fs108.slots := by
+                        · have h108 : ∃ fs110, UnivReach .http op input fs108 fs110 ∧ fs110.pc = 0x847 ∧ fs110.slots = fs108.slots := by
                             apply httpStep_ex hLen4097 108 rfl hpc108
                             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                               s48_108, hmte, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
                           obtain ⟨fs110, hr108, hpc110, hslot110⟩ := h108
                           have hst_eq : stAfterTe = stAfterCl := by dsimp only [stAfterTe, te', stAfterCl, stBase]; simp [hmte]
                           exact ⟨fs110, ((hr66.trans hr67).trans hrLoop).trans hr108, hpc110, by rw [hst_eq, hslot110]; exact hs108⟩
-                        · have h108 : ∃ fs109, UnivReach .http op input fs108 fs109 ∧ fs109.pc = 0xb3c ∧ fs109.slots = fs108.slots := by
+                        · have h108 : ∃ fs109, UnivReach .http op input fs108 fs109 ∧ fs109.pc = 0x835 ∧ fs109.slots = fs108.slots := by
                             apply httpStep_ex hLen4097 108 rfl hpc108
                             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                               hpc108, s48_108, hmte, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
                           obtain ⟨fs109, hr108, hpc109, hslot109⟩ := h108
                           have hs109 : UnivHttpSlots input.length i stAfterCl fs109.slots := by rwa [hslot109]
-                          have h109 : ∃ fs110, UnivReach .http op input fs109 fs110 ∧ fs110.pc = 0xb56 ∧
+                          have h109 : ∃ fs110, UnivReach .http op input fs109 fs110 ∧ fs110.pc = 0x847 ∧
                               UnivHttpSlots input.length i stAfterTe fs110.slots := by
                             apply httpStep_ex hLen4097 109 rfl hpc109
                             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6516,7 +6516,7 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                       · have hnl17_ne : (nameLen == 17) = false := beq_eq_false_iff_ne.mpr hnl17
                         have hnl17_bv : (BitVec.ofNat 64 nameLen == 0x11#64) = false := by
                           rw [bv64_ofNat_beq (by omega) (by decide), hnl17_ne]
-                        have h66 : ∃ fs110, UnivReach .http op input fs66 fs110 ∧ fs110.pc = 0xb56 ∧ fs110.slots = fs66.slots := by
+                        have h66 : ∃ fs110, UnivReach .http op input fs66 fs110 ∧ fs110.pc = 0x847 ∧ fs110.slots = fs66.slots := by
                           apply httpStep_ex hLen4097 66 rfl hpc66
                           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
                             s38_66, evalCond_ne_sub, hnl17_bv, ↓reduceIte, true_and, and_true]
@@ -6533,15 +6533,15 @@ private theorem http_byte_step_run {op : BitVec 64} {input : List UInt8}
                     exact ⟨fsEnd, ((((((hrPref9.trans hr9).trans hr22).trans hr24).trans hr25).trans hr26).trans (hrCl.trans hrTe)).trans hrEnd, by rwa [hstep_eq]⟩
                 · -- Empty header name (colonOff == lineStart, nameLen == 0) -> #25 jumps to #111 @ 0xb5b, err := -5 -> 0xb66
                   have hnl0 : nameLen = 0 := by omega
-                  have h25 : ∃ fs111, UnivReach .http op input fs25 fs111 ∧ fs111.pc = 0xb5b ∧
+                  have h25 : ∃ fs111, UnivReach .http op input fs25 fs111 ∧ fs111.pc = 0x84c ∧
                       UnivHttpSlots input.length i stBase fs111.slots := by
                     apply httpStep_ex hLen4097 25 rfl hpc25
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                       UnivParserInst.byteLen, evalAluOp, setUnivSlot, hs25.slot_coff, hs25.slot_ls, stBase,
                       hnl_bv, hnl0, evalCond_ugt_sub, ↓reduceIte, true_and, and_true]
-                    exact hs25.set_scratch 0x38 _ (by decide)
+                    exact hs25.set_scratch 0x70 _ (by decide)
                   obtain ⟨fs111, hr25, hpc111, hs111⟩ := h25
-                  have h111 : ∃ fs112, UnivReach .http op input fs111 fs112 ∧ fs112.pc = 0xb66 ∧
+                  have h111 : ∃ fs112, UnivReach .http op input fs111 fs112 ∧ fs112.pc = 0x857 ∧
                       UnivHttpSlots input.length i { stBase with err := -5 } fs112.slots := by
                     apply httpStep_ex hLen4097 111 rfl hpc111
                     simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6575,10 +6575,10 @@ private theorem http_byte_loop_run {op : BitVec 64} {input : List UInt8}
 /-- HTTP/1.1 finalize + output store + epilogue entry (`0xd13 → 0xe50`). -/
 private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
     (hLenHi : input.length ≤ 4096) {st : Http1State} (hwf : UnivHttpStateWF input.length st)
-    {fs : UnivParserFrame} (hpc : fs.pc = 0xd13)
+    {fs : UnivParserFrame} (hpc : fs.pc = 0x9c3)
     (hs : UnivHttpSlots input.length input.length st fs.slots) :
     ∃ fsEnd, UnivReach .http op input fs fsEnd ∧
-      fsEnd.pc = 0xe50 ∧
+      fsEnd.pc = 0xafd ∧
       fsEnd.regs.rax = BitVec.ofInt 64 (http1Finalize st) ∧
       [fsEnd.ctx0, fsEnd.ctx1, fsEnd.ctx2, fsEnd.ctx3] =
         [BitVec.ofInt 64 (http1Finalize st), BitVec.ofNat 64 st.clCount,
@@ -6588,23 +6588,23 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
   have hclLe := hwf.clCount_le
   have hteLe := hwf.teCount_le
   -- First reach 0xdef with [rbp-0x118] = BitVec.ofInt 64 (http1Finalize st) and live slots preserved
-  have hto_def : ∃ fsDef, UnivReach .http op input fs fsDef ∧ fsDef.pc = 0xdef ∧
-      fsDef.slots 0x118 = BitVec.ofInt 64 (http1Finalize st) ∧
-      fsDef.slots 0x128 = 0x10000#64 ∧ fsDef.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-      fsDef.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fsDef.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+  have hto_def : ∃ fsDef, UnivReach .http op input fs fsDef ∧ fsDef.pc = 0xa9c ∧
+      fsDef.slots 0xc0 = BitVec.ofInt 64 (http1Finalize st) ∧
+      fsDef.slots 0xd0 = 0x10000#64 ∧ fsDef.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+      fsDef.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fsDef.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
     by_cases herrNe : st.err ≠ 0
     · have herr_bv : (BitVec.ofInt 64 st.err == 0#64) = false := bv64_ofInt_ne_zero (by omega) (by omega) herrNe
-      have h134 : ∃ fs146, UnivReach .http op input fs fs146 ∧ fs146.pc = 0xde4 ∧ fs146.slots = fs.slots := by
+      have h134 : ∃ fs146, UnivReach .http op input fs fs146 ∧ fs146.pc = 0xa91 ∧ fs146.slots = fs.slots := by
         apply httpStep_ex hLen4097 134 rfl hpc
         simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
           hs.slot_err, evalCond_ne_sub, herr_bv, ↓reduceIte, true_and, and_true]
       obtain ⟨fs146, hr134, hpc146, hslot146⟩ := h134
       have hfin : http1Finalize st = st.err := by
         unfold http1Finalize; simp [bne_iff_ne.mpr herrNe]
-      have h146 : ∃ fsDef, UnivReach .http op input fs146 fsDef ∧ fsDef.pc = 0xdef ∧
-          fsDef.slots 0x118 = BitVec.ofInt 64 (http1Finalize st) ∧
-          fsDef.slots 0x128 = 0x10000#64 ∧ fsDef.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-          fsDef.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fsDef.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+      have h146 : ∃ fsDef, UnivReach .http op input fs146 fsDef ∧ fsDef.pc = 0xa9c ∧
+          fsDef.slots 0xc0 = BitVec.ofInt 64 (http1Finalize st) ∧
+          fsDef.slots 0xd0 = 0x10000#64 ∧ fsDef.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+          fsDef.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fsDef.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
         apply httpStep_ex hLen4097 146 rfl hpc146
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
           UnivParserInst.byteLen, setUnivSlot, hpc146, hslot146, hs.slot_err, hs.slot_ctx,
@@ -6612,57 +6612,57 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
       obtain ⟨fsDef, hr146, hres⟩ := h146
       exact ⟨fsDef, hr134.trans hr146, hres⟩
     · have herr0 : st.err = 0 := Classical.not_not.mp herrNe
-      have h134 : ∃ fs135, UnivReach .http op input fs fs135 ∧ fs135.pc = 0xd1e ∧ fs135.slots = fs.slots := by
+      have h134 : ∃ fs135, UnivReach .http op input fs fs135 ∧ fs135.pc = 0x9ce ∧ fs135.slots = fs.slots := by
         apply httpStep_ex hLen4097 134 rfl hpc
         simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
           hpc, hs.slot_err, herr0, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
       obtain ⟨fs135, hr134, hpc135, hslot135⟩ := h134
       cases hdone : st.done
       · -- Not done -> #135 jumps to #142 @ 0xdb0
-        have h135 : ∃ fs142, UnivReach .http op input fs135 fs142 ∧ fs142.pc = 0xdb0 ∧ fs142.slots = fs.slots := by
+        have h135 : ∃ fs142, UnivReach .http op input fs135 fs142 ∧ fs142.pc = 0xa60 ∧ fs142.slots = fs.slots := by
           apply httpStep_ex hLen4097 135 rfl hpc135
           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
             hslot135, hs.slot_done, hdone, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
         obtain ⟨fs142, hr135, hpc142, hslot142⟩ := h135
         cases helf : st.expectLf
-        · have h142 : ∃ fs144, UnivReach .http op input fs142 fs144 ∧ fs144.pc = 0xdd1 ∧ fs144.slots = fs.slots := by
+        · have h142 : ∃ fs144, UnivReach .http op input fs142 fs144 ∧ fs144.pc = 0xa7e ∧ fs144.slots = fs.slots := by
             apply httpStep_ex hLen4097 142 rfl hpc142
             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
               hslot142, hs.slot_elf, helf, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
           obtain ⟨fs144, hr142, hpc144, hslot144⟩ := h142
-          have h144 : ∃ fs145, UnivReach .http op input fs144 fs145 ∧ fs145.pc = 0xddf ∧
-              fs145.slots 0x118 = BitVec.ofInt 64 (-8) ∧
-              fs145.slots 0x128 = 0x10000#64 ∧ fs145.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-              fs145.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fs145.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+          have h144 : ∃ fs145, UnivReach .http op input fs144 fs145 ∧ fs145.pc = 0xa8c ∧
+              fs145.slots 0xc0 = BitVec.ofInt 64 (-8) ∧
+              fs145.slots 0xd0 = 0x10000#64 ∧ fs145.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+              fs145.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fs145.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
             apply httpStep_ex hLen4097 144 rfl hpc144
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, setUnivSlot, hpc144, hslot144, hs.slot_ctx,
               hs.slot_cl, hs.slot_te, hs.slot_bo, ↓reduceIte, true_and, and_true]
           obtain ⟨fs145, hr144, hpc145, hrc, hc, hcl, hte, hbo⟩ := h144
-          have h145 : UnivReach .http op input fs145 { fs145 with pc := 0xdef } :=
+          have h145 : UnivReach .http op input fs145 { fs145 with pc := 0xa9c } :=
             httpStepBlk hLen4097 145 rfl hpc145 (by simp [runUnivBlock, fastStep])
           have hfin : http1Finalize st = -8 := by unfold http1Finalize; simp [herr0, hdone, helf]
           exact ⟨_, (((hr134.trans hr135).trans hr142).trans hr144).trans h145, rfl, by rwa [hfin], hc, hcl, hte, hbo⟩
-        · have h142 : ∃ fs143, UnivReach .http op input fs142 fs143 ∧ fs143.pc = 0xdbe ∧ fs143.slots = fs.slots := by
+        · have h142 : ∃ fs143, UnivReach .http op input fs142 fs143 ∧ fs143.pc = 0xa6b ∧ fs143.slots = fs.slots := by
             apply httpStep_ex hLen4097 142 rfl hpc142
             simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
               hpc142, hslot142, hs.slot_elf, helf, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
           obtain ⟨fs143, hr142, hpc143, hslot143⟩ := h142
-          have h143 : ∃ fs145, UnivReach .http op input fs143 fs145 ∧ fs145.pc = 0xddf ∧
-              fs145.slots 0x118 = BitVec.ofInt 64 (-2) ∧
-              fs145.slots 0x128 = 0x10000#64 ∧ fs145.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-              fs145.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fs145.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+          have h143 : ∃ fs145, UnivReach .http op input fs143 fs145 ∧ fs145.pc = 0xa8c ∧
+              fs145.slots 0xc0 = BitVec.ofInt 64 (-2) ∧
+              fs145.slots 0xd0 = 0x10000#64 ∧ fs145.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+              fs145.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fs145.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
             apply httpStep_ex hLen4097 143 rfl hpc143
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, setUnivSlot, hslot143, hs.slot_ctx,
               hs.slot_cl, hs.slot_te, hs.slot_bo, ↓reduceIte, true_and, and_true]
           obtain ⟨fs145, hr143, hpc145, hrc, hc, hcl, hte, hbo⟩ := h143
-          have h145 : UnivReach .http op input fs145 { fs145 with pc := 0xdef } :=
+          have h145 : UnivReach .http op input fs145 { fs145 with pc := 0xa9c } :=
             httpStepBlk hLen4097 145 rfl hpc145 (by simp [runUnivBlock, fastStep])
           have hfin : http1Finalize st = -2 := by unfold http1Finalize; simp [herr0, hdone, helf]
           exact ⟨_, (((hr134.trans hr135).trans hr142).trans hr143).trans h145, rfl, by rwa [hfin], hc, hcl, hte, hbo⟩
       · -- Done -> #135 falls through to #136 @ 0xd2c (check clCount > 1, then clCount ≥ 1 && teCount ≥ 1)
-        have h135 : ∃ fs136, UnivReach .http op input fs135 fs136 ∧ fs136.pc = 0xd2c ∧ fs136.slots = fs.slots := by
+        have h135 : ∃ fs136, UnivReach .http op input fs135 fs136 ∧ fs136.pc = 0x9dc ∧ fs136.slots = fs.slots := by
           apply httpStep_ex hLen4097 135 rfl hpc135
           simp +decide only [runUnivBlock, fastStep, UnivParserInst.byteLen,
             hpc135, hslot135, hs.slot_done, hdone, evalCond_ne_sub, ↓reduceIte, true_and, and_true]
@@ -6671,30 +6671,30 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
         · have h136c : evalCond .uge (flagsOfSub 1#64 (BitVec.ofNat 64 st.clCount)) = false := by
             rw [evalCond_uge_sub, bv64_ofNat_ule (by omega) (by decide)]
             exact decide_eq_false (by omega)
-          have h136 : ∃ fs137, UnivReach .http op input fs136 fs137 ∧ fs137.pc = 0xd41 ∧ fs137.slots = fs.slots := by
+          have h136 : ∃ fs137, UnivReach .http op input fs136 fs137 ∧ fs137.pc = 0x9f1 ∧ fs137.slots = fs.slots := by
             apply httpStep_ex hLen4097 136 rfl hpc136
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hpc136, hslot136, hs.slot_cl, h136c, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
           obtain ⟨fs137, hr136, hpc137, hslot137⟩ := h136
-          have h137 : ∃ fs141, UnivReach .http op input fs137 fs141 ∧ fs141.pc = 0xdab ∧
-              fs141.slots 0x118 = BitVec.ofInt 64 (-6) ∧
-              fs141.slots 0x128 = 0x10000#64 ∧ fs141.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-              fs141.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+          have h137 : ∃ fs141, UnivReach .http op input fs137 fs141 ∧ fs141.pc = 0xa5b ∧
+              fs141.slots 0xc0 = BitVec.ofInt 64 (-6) ∧
+              fs141.slots 0xd0 = 0x10000#64 ∧ fs141.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+              fs141.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
             apply httpStep_ex hLen4097 137 rfl hpc137
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, setUnivSlot, hslot137, hs.slot_ctx,
               hs.slot_cl, hs.slot_te, hs.slot_bo, ↓reduceIte, true_and, and_true]
           obtain ⟨fs141, hr137, hpc141, hrc, hc, hcl, hte, hbo⟩ := h137
-          have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xddf } :=
+          have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xa8c } :=
             httpStepBlk hLen4097 141 rfl hpc141 (by simp [runUnivBlock, fastStep])
-          have h145 : UnivReach .http op input { fs141 with pc := 0xddf } { fs141 with pc := 0xdef } :=
+          have h145 : UnivReach .http op input { fs141 with pc := 0xa8c } { fs141 with pc := 0xa9c } :=
             httpStepBlk hLen4097 145 rfl rfl (by simp [runUnivBlock, fastStep])
           have hfin : http1Finalize st = -6 := by unfold http1Finalize; simp [herr0, hdone, hclGt1]
           exact ⟨_, ((((hr134.trans hr135).trans hr136).trans hr137).trans h141).trans h145, rfl, by rwa [hfin], hc, hcl, hte, hbo⟩
         · have h136c : evalCond .uge (flagsOfSub 1#64 (BitVec.ofNat 64 st.clCount)) = true := by
             rw [evalCond_uge_sub, bv64_ofNat_ule (by omega) (by decide)]
             exact decide_eq_true (by omega)
-          have h136 : ∃ fs138, UnivReach .http op input fs136 fs138 ∧ fs138.pc = 0xd54 ∧ fs138.slots = fs.slots := by
+          have h136 : ∃ fs138, UnivReach .http op input fs136 fs138 ∧ fs138.pc = 0xa04 ∧ fs138.slots = fs.slots := by
             apply httpStep_ex hLen4097 136 rfl hpc136
             simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
               UnivParserInst.byteLen, hslot136, hs.slot_cl, h136c, ↓reduceIte, true_and, and_true]
@@ -6706,24 +6706,24 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
           by_cases hclte : (decide (1 ≤ st.clCount) && decide (1 ≤ st.teCount)) = true
           · have hcl1 : decide (1 ≤ st.clCount) = true := (Bool.and_eq_true _ _ ▸ hclte).1
             have hte1 : decide (1 ≤ st.teCount) = true := (Bool.and_eq_true _ _ ▸ hclte).2
-            have h138 : ∃ fs139, UnivReach .http op input fs138 fs139 ∧ fs139.pc = 0xd8f ∧ fs139.slots = fs.slots := by
+            have h138 : ∃ fs139, UnivReach .http op input fs138 fs139 ∧ fs139.pc = 0xa3f ∧ fs139.slots = fs.slots := by
               apply httpStep_ex hLen4097 138 rfl hpc138
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                 UnivParserInst.byteLen, evalAluOp, hpc138, hslot138, hs.slot_cl, hs.slot_te,
                 hcl1_c, hte1_c, hcl1, hte1, setcc_clear_or_1, evalCond_eq_test, ↓reduceIte, true_and, and_true]
             obtain ⟨fs139, hr138, hpc139, hslot139⟩ := h138
-            have h139 : ∃ fs141, UnivReach .http op input fs139 fs141 ∧ fs141.pc = 0xdab ∧
-                fs141.slots 0x118 = BitVec.ofInt 64 (-7) ∧
-                fs141.slots 0x128 = 0x10000#64 ∧ fs141.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-                fs141.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+            have h139 : ∃ fs141, UnivReach .http op input fs139 fs141 ∧ fs141.pc = 0xa5b ∧
+                fs141.slots 0xc0 = BitVec.ofInt 64 (-7) ∧
+                fs141.slots 0xd0 = 0x10000#64 ∧ fs141.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+                fs141.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
               apply httpStep_ex hLen4097 139 rfl hpc139
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                 UnivParserInst.byteLen, setUnivSlot, hslot139, hs.slot_ctx,
                 hs.slot_cl, hs.slot_te, hs.slot_bo, ↓reduceIte, true_and, and_true]
             obtain ⟨fs141, hr139, hpc141, hrc, hc, hcl, hte, hbo⟩ := h139
-            have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xddf } :=
+            have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xa8c } :=
               httpStepBlk hLen4097 141 rfl hpc141 (by simp [runUnivBlock, fastStep])
-            have h145 : UnivReach .http op input { fs141 with pc := 0xddf } { fs141 with pc := 0xdef } :=
+            have h145 : UnivReach .http op input { fs141 with pc := 0xa8c } { fs141 with pc := 0xa9c } :=
               httpStepBlk hLen4097 145 rfl rfl (by simp [runUnivBlock, fastStep])
             have hfin : http1Finalize st = -7 := by
               unfold http1Finalize
@@ -6733,7 +6733,7 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
               simp [hc1, ht1]
             exact ⟨_, (((((hr134.trans hr135).trans hr136).trans hr138).trans hr139).trans h141).trans h145, rfl, by rwa [hfin], hc, hcl, hte, hbo⟩
           · have hclteF : (decide (1 ≤ st.clCount) && decide (1 ≤ st.teCount)) = false := Bool.eq_false_iff.mpr hclte
-            have h138 : ∃ fs140, UnivReach .http op input fs138 fs140 ∧ fs140.pc = 0xda2 ∧ fs140.slots = fs.slots := by
+            have h138 : ∃ fs140, UnivReach .http op input fs138 fs140 ∧ fs140.pc = 0xa52 ∧ fs140.slots = fs.slots := by
               apply httpStep_ex hLen4097 138 rfl hpc138
               cases ha : decide (1 ≤ st.clCount) <;> cases hb : decide (1 ≤ st.teCount)
               · simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
@@ -6747,18 +6747,18 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
                   hcl1_c, hte1_c, ha, hb, setcc_clear_or_0, setcc_clear_or_1, evalCond_eq_test, Bool.false_eq_true, ↓reduceIte, true_and, and_true]
               · simp [ha, hb] at hclteF
             obtain ⟨fs140, hr138, hpc140, hslot140⟩ := h138
-            have h140 : ∃ fs141, UnivReach .http op input fs140 fs141 ∧ fs141.pc = 0xdab ∧
-                fs141.slots 0x118 = 0#64 ∧
-                fs141.slots 0x128 = 0x10000#64 ∧ fs141.slots 0xc0 = BitVec.ofNat 64 st.clCount ∧
-                fs141.slots 0xc8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0x120 = BitVec.ofNat 64 st.bodyOff := by
+            have h140 : ∃ fs141, UnivReach .http op input fs140 fs141 ∧ fs141.pc = 0xa5b ∧
+                fs141.slots 0xc0 = 0#64 ∧
+                fs141.slots 0xd0 = 0x10000#64 ∧ fs141.slots 0xa0 = BitVec.ofNat 64 st.clCount ∧
+                fs141.slots 0xa8 = BitVec.ofNat 64 st.teCount ∧ fs141.slots 0xc8 = BitVec.ofNat 64 st.bodyOff := by
               apply httpStep_ex hLen4097 140 rfl hpc140
               simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
                 UnivParserInst.byteLen, setUnivSlot, hpc140, hslot140, hs.slot_ctx,
                 hs.slot_cl, hs.slot_te, hs.slot_bo, ↓reduceIte, true_and, and_true]
             obtain ⟨fs141, hr140, hpc141, hrc, hc, hcl, hte, hbo⟩ := h140
-            have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xddf } :=
+            have h141 : UnivReach .http op input fs141 { fs141 with pc := 0xa8c } :=
               httpStepBlk hLen4097 141 rfl hpc141 (by simp [runUnivBlock, fastStep])
-            have h145 : UnivReach .http op input { fs141 with pc := 0xddf } { fs141 with pc := 0xdef } :=
+            have h145 : UnivReach .http op input { fs141 with pc := 0xa8c } { fs141 with pc := 0xa9c } :=
               httpStepBlk hLen4097 145 rfl rfl (by simp [runUnivBlock, fastStep])
             have hfin : http1Finalize st = 0 := by
               unfold http1Finalize
@@ -6769,8 +6769,8 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
               by rw [hfin]; exact hrc, hc, hcl, hte, hbo⟩
   obtain ⟨fsDef, hrDef, hpcDef, hrcDef, hctxDef, hclDef, hteDef, hboDef⟩ := hto_def
   -- idx 147 @ 0xdef: store 4 output words to ctx[0..24], jump to 0xe49
-  have h147 : ∃ fs149, UnivReach .http op input fsDef fs149 ∧ fs149.pc = 0xe49 ∧
-      fs149.slots 0x118 = BitVec.ofInt 64 (http1Finalize st) ∧
+  have h147 : ∃ fs149, UnivReach .http op input fsDef fs149 ∧ fs149.pc = 0xaf6 ∧
+      fs149.slots 0xc0 = BitVec.ofInt 64 (http1Finalize st) ∧
       fs149.ctx0 = BitVec.ofInt 64 (http1Finalize st) ∧
       fs149.ctx1 = BitVec.ofNat 64 st.clCount ∧
       fs149.ctx2 = BitVec.ofNat 64 st.teCount ∧
@@ -6780,7 +6780,7 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
       UnivParserInst.byteLen, hctxDef, hrcDef, hclDef, hteDef, hboDef, ↓reduceIte, beq_self_eq_true, true_and, and_true]
   obtain ⟨fs149, hr147, hpc149, hrc149, hc0, hc1, hc2, hc3⟩ := h147
   -- idx 149 @ 0xe49: load rax := [rbp-0x118], land at 0xe50
-  have h149 : ∃ fsEnd, UnivReach .http op input fs149 fsEnd ∧ fsEnd.pc = 0xe50 ∧
+  have h149 : ∃ fsEnd, UnivReach .http op input fs149 fsEnd ∧ fsEnd.pc = 0xafd ∧
       fsEnd.regs.rax = BitVec.ofInt 64 (http1Finalize st) ∧
       [fsEnd.ctx0, fsEnd.ctx1, fsEnd.ctx2, fsEnd.ctx3] =
         [BitVec.ofInt 64 (http1Finalize st), BitVec.ofNat 64 st.clCount,
@@ -6793,9 +6793,9 @@ private theorem http_finalize_outputs {op : BitVec 64} {input : List UInt8}
 
 /-- **Universal All-Input Full HTTP/1.1 Parser Refinement (`NobleFullParserExecution.Universal .http`):**
 For EVERY `op : BitVec 64`, EVERY `input : List UInt8` with `input.length ≤ 4097`, and EVERY
-arbitrary caller stack memory `stack : Mem`, executing the exact shipped `3,682`-byte x86-64
-HTTP/1.1 parser image (`http1ShippedBytes`) halts cleanly at `0xe61` (`ret`), restores all
-6 SysV callee-saved registers and `rsp` within the `352`-byte static stack budget, returns
+arbitrary caller stack memory `stack : Mem`, executing the exact shipped `2,831`-byte x86-64
+HTTP/1.1 parser image (`http1ShippedBytes`) halts cleanly at `0xb0e` (`ret`), restores all
+6 SysV callee-saved registers and `rsp` within the `256`-byte static stack budget, returns
 `http1ReqParseSpec op.toInt (input.map UInt8.toNat)` in `RAX`, and writes the exact 4-word
 output buffer (or preserves all four `0xaa..aa` canaries untouched on `op ≠ 1` / `len ∉ [1, 4096]`). -/
 theorem http_universal : NobleFullParserExecution.Universal .http := by
@@ -6806,8 +6806,8 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
   by_cases hop : op = 1#64
   · have hopInt : op.toInt = 1 := by rw [hop]; rfl
     have h0 : ∃ fs1, UnivReach .http op input fs0 fs1 ∧
-        fs1.pc = 0x41 ∧ fs1.slots 0x128 = 0x10000#64 ∧ fs1.slots 0x18 = 0x20000#64 ∧
-        fs1.slots 0x110 = BitVec.ofNat 64 input.length ∧
+        fs1.pc = 0x41 ∧ fs1.slots 0xd0 = 0x10000#64 ∧ fs1.slots 0x18 = 0x20000#64 ∧
+        fs1.slots 0xb8 = BitVec.ofNat 64 input.length ∧
         fs1.ctx0 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs1.ctx1 = 0xaaaaaaaaaaaaaaaa#64 ∧
         fs1.ctx2 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs1.ctx3 = 0xaaaaaaaaaaaaaaaa#64 := by
       apply httpStep_ex hLen 0 rfl (rfl : fs0.pc = 0x14)
@@ -6823,8 +6823,8 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
       have hloT : decide (1 ≤ input.length) = true := decide_eq_true hLenLo
       have hhiT : decide (input.length ≤ 4096) = true := decide_eq_true hLenHi
       have h1 : ∃ fs2, UnivReach .http op input fs1 fs2 ∧
-          fs2.pc = 0x78 ∧ fs2.slots 0x128 = 0x10000#64 ∧ fs2.slots 0x18 = 0x20000#64 ∧
-          fs2.slots 0x110 = BitVec.ofNat 64 input.length := by
+          fs2.pc = 0x78 ∧ fs2.slots 0xd0 = 0x10000#64 ∧ fs2.slots 0x18 = 0x20000#64 ∧
+          fs2.slots 0xb8 = BitVec.ofNat 64 input.length := by
         apply httpStep_ex hLen 1 rfl hpc1
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
           UnivParserInst.byteLen, evalAluOp, hpc1, hslen1, hlo_c, hhi_c, hloT, hhiT,
@@ -6846,7 +6846,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
       obtain ⟨fsLoop, hrLoop, hinvLoop⟩ :=
         http_byte_loop_run hLenLo hLenHi input.length fs3 (Nat.le_refl _) hinv3
       -- Exit outer loop: idx 3 @ 0xe1 jumps to 0xd13 (i == len)
-      have h3exit : ∃ fsFin, UnivReach .http op input fsLoop fsFin ∧ fsFin.pc = 0xd13 ∧ fsFin.slots = fsLoop.slots := by
+      have h3exit : ∃ fsFin, UnivReach .http op input fsLoop fsFin ∧ fsFin.pc = 0x9c3 ∧ fsFin.slots = fsLoop.slots := by
         apply httpStep_ex hLen 3 rfl hinvLoop.pc_eq
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.get, UnivParserRegs.set,
           UnivParserInst.byteLen, hinvLoop.slot_i, hinvLoop.slot_len, evalCond_uge_sub,
@@ -6877,7 +6877,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
         · simp [show ¬(1 ≤ input.length) by omega]
         · simp [show ¬(input.length ≤ 4096) by omega]
       have h1 : ∃ fs148, UnivReach .http op input fs1 fs148 ∧
-          fs148.pc = 0xe3b ∧ fs148.ctx0 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs148.ctx1 = 0xaaaaaaaaaaaaaaaa#64 ∧
+          fs148.pc = 0xae8 ∧ fs148.ctx0 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs148.ctx1 = 0xaaaaaaaaaaaaaaaa#64 ∧
           fs148.ctx2 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs148.ctx3 = 0xaaaaaaaaaaaaaaaa#64 := by
         apply httpStep_ex hLen 1 rfl hpc1
         cases ha : decide (1 ≤ input.length) <;> cases hb : decide (input.length ≤ 4096)
@@ -6893,7 +6893,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
         · simp [ha, hb] at hbadBool
       obtain ⟨fs148, hr1, hpc148, hc0_148, hc1_148, hc2_148, hc3_148⟩ := h1
       have h148 : ∃ fs149, UnivReach .http op input fs148 fs149 ∧
-          fs149.pc = 0xe49 ∧ fs149.slots 0x118 = BitVec.ofInt 64 (-1) ∧
+          fs149.pc = 0xaf6 ∧ fs149.slots 0xc0 = BitVec.ofInt 64 (-1) ∧
           fs149.ctx0 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs149.ctx1 = 0xaaaaaaaaaaaaaaaa#64 ∧
           fs149.ctx2 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs149.ctx3 = 0xaaaaaaaaaaaaaaaa#64 := by
         apply httpStep_ex hLen 148 rfl hpc148
@@ -6901,7 +6901,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
           UnivParserInst.byteLen, setUnivSlot, hpc148, ↓reduceIte, hc0_148, hc1_148, hc2_148, hc3_148]
       obtain ⟨fs149, hr148, hpc149, hrc149, hc0_149, hc1_149, hc2_149, hc3_149⟩ := h148
       have h149 : ∃ fsEnd, UnivReach .http op input fs149 fsEnd ∧
-          fsEnd.pc = 0xe50 ∧ fsEnd.regs.rax = BitVec.ofInt 64 (-1) ∧
+          fsEnd.pc = 0xafd ∧ fsEnd.regs.rax = BitVec.ofInt 64 (-1) ∧
           [fsEnd.ctx0, fsEnd.ctx1, fsEnd.ctx2, fsEnd.ctx3] = List.replicate 4 0xaaaaaaaaaaaaaaaa#64 := by
         apply httpStep_ex hLen 149 rfl hpc149
         simp +decide only [runUnivBlock, fastStep, UnivParserRegs.set, UnivParserInst.byteLen,
@@ -6924,7 +6924,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
     have h0c : evalCond .ne (flagsOfSub op 1#64) = true := by
       rw [evalCond_ne_sub, beq_eq_false_iff_ne.mpr hop]; rfl
     have h0 : ∃ fs149, UnivReach .http op input fs0 fs149 ∧
-        fs149.pc = 0xe49 ∧ fs149.slots 0x118 = BitVec.ofInt 64 (-44) ∧
+        fs149.pc = 0xaf6 ∧ fs149.slots 0xc0 = BitVec.ofInt 64 (-44) ∧
         fs149.ctx0 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs149.ctx1 = 0xaaaaaaaaaaaaaaaa#64 ∧
         fs149.ctx2 = 0xaaaaaaaaaaaaaaaa#64 ∧ fs149.ctx3 = 0xaaaaaaaaaaaaaaaa#64 := by
       apply httpStep_ex hLen 0 rfl (rfl : fs0.pc = 0x14)
@@ -6932,7 +6932,7 @@ theorem http_universal : NobleFullParserExecution.Universal .http := by
         UnivParserInst.byteLen, setUnivSlot, fs0, initUnivFrame, h0c, ↓reduceIte, true_and, and_true]
     obtain ⟨fs149, hr0, hpc149, hrc149, hc0_149, hc1_149, hc2_149, hc3_149⟩ := h0
     have h149 : ∃ fsEnd, UnivReach .http op input fs149 fsEnd ∧
-        fsEnd.pc = 0xe50 ∧ fsEnd.regs.rax = BitVec.ofInt 64 (-44) ∧
+        fsEnd.pc = 0xafd ∧ fsEnd.regs.rax = BitVec.ofInt 64 (-44) ∧
         [fsEnd.ctx0, fsEnd.ctx1, fsEnd.ctx2, fsEnd.ctx3] = List.replicate 4 0xaaaaaaaaaaaaaaaa#64 := by
       apply httpStep_ex hLen 149 rfl hpc149
       simp +decide only [runUnivBlock, fastStep, UnivParserRegs.set, UnivParserInst.byteLen,
@@ -6983,7 +6983,7 @@ private theorem bv64_ofInt_ne_zero_of_range {e : Int} (hlo : -64 ≤ e) (hhi : e
 
 /-- **Fail-Closed Native HTTP/1.1 Rejection (Wrong Opcode + Canary Preservation):**
 For EVERY `op ≠ 1#64`, EVERY `input` (`len ≤ 4097`), and EVERY `stack : Mem`, native execution
-of the exact `3,682`-byte HTTP/1.1 image halts, restores SysV ABI within `352` B stack, returns
+of the exact `2,831`-byte HTTP/1.1 image halts, restores SysV ABI within `256` B stack, returns
 `-44`, and leaves all four `0xaa..aa` output buffer canaries untouched. -/
 theorem http_native_reject_bad_op_canary (op : BitVec 64) (hop : op ≠ 1#64)
     (input : List UInt8) (hLen : input.length ≤ 4097) (stack : Mem) :
