@@ -1326,3 +1326,91 @@ pub fn validate_delta_dag_acyclic_with_ranks(
     }
     Ok(())
 }
+
+/// Verus-verified `Sort(u) : Sort(Succ(u))` level-index and arena-capacity bound check.
+///
+/// Guarantees that `level_id` addresses an existing node in the layered level arena
+/// (`base_len + delta_len`) and that allocating the successor level node `Succ(level_id)`
+/// stays strictly within `max_level_nodes` without `usize` overflow.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(next_delta_len) =>
+                (base_len as int) + (delta_len as int) <= (usize::MAX as int)
+                && (level_id as int) < (base_len as int) + (delta_len as int)
+                && delta_len < max_level_nodes
+                && delta_len < usize::MAX
+                && next_delta_len == delta_len + 1usize,
+            Err(LeanKernelLevelError::InvalidLevelId) =>
+                (base_len as int) + (delta_len as int) > (usize::MAX as int)
+                || (level_id as int) >= (base_len as int) + (delta_len as int),
+            Err(LeanKernelLevelError::OffsetOverflow) =>
+                (base_len as int) + (delta_len as int) <= (usize::MAX as int)
+                && (level_id as int) < (base_len as int) + (delta_len as int)
+                && (delta_len >= max_level_nodes || delta_len == usize::MAX),
+            Err(_) => false,
+        },
+))]
+pub fn check_sort_typing_level_bound(
+    level_id: u32,
+    base_len: usize,
+    delta_len: usize,
+    max_level_nodes: usize,
+) -> Result<usize, LeanKernelLevelError> {
+    if delta_len > usize::MAX - base_len {
+        return Err(LeanKernelLevelError::InvalidLevelId);
+    }
+    let total_len: usize = base_len + delta_len;
+    if (level_id as usize) >= total_len {
+        return Err(LeanKernelLevelError::InvalidLevelId);
+    }
+    if delta_len >= max_level_nodes || delta_len == usize::MAX {
+        return Err(LeanKernelLevelError::OffsetOverflow);
+    }
+    Ok(delta_len + 1usize)
+}
+
+/// Verus-verified per-declaration delta non-shadowing, non-duplication, and declaration
+/// budget gate (`build_delta_overlay`).
+///
+/// Guarantees that a delta declaration neither shadows a base checkpoint declaration (by
+/// display name or canonical ID), nor duplicates an earlier delta declaration, nor exceeds
+/// `max_decls`, returning the exact next delta declaration count `current_delta_decls + 1`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(next_count) =>
+                !name_in_base
+                && !id_in_base
+                && !already_in_delta
+                && current_delta_decls < max_decls
+                && current_delta_decls < usize::MAX
+                && next_count == current_delta_decls + 1usize,
+            Err(LeanKernelLevelError::DeltaShadowsBaseDecl) => name_in_base || id_in_base,
+            Err(LeanKernelLevelError::DeltaDuplicateDecl) => !name_in_base && !id_in_base && already_in_delta,
+            Err(LeanKernelLevelError::FuelExhausted) =>
+                !name_in_base
+                && !id_in_base
+                && !already_in_delta
+                && (current_delta_decls >= max_decls || current_delta_decls == usize::MAX),
+            Err(_) => false,
+        },
+))]
+pub fn check_delta_decl_no_shadowing_and_budget(
+    name_in_base: bool,
+    id_in_base: bool,
+    already_in_delta: bool,
+    current_delta_decls: usize,
+    max_decls: usize,
+) -> Result<usize, LeanKernelLevelError> {
+    if name_in_base || id_in_base {
+        return Err(LeanKernelLevelError::DeltaShadowsBaseDecl);
+    }
+    if already_in_delta {
+        return Err(LeanKernelLevelError::DeltaDuplicateDecl);
+    }
+    if current_delta_decls >= max_decls || current_delta_decls == usize::MAX {
+        return Err(LeanKernelLevelError::FuelExhausted);
+    }
+    Ok(current_delta_decls + 1usize)
+}

@@ -48,36 +48,40 @@ use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
     WhnfStepInput, AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::{
-    check_app_typing, check_const_universe_arity, check_let_typing, check_nat_literal_typing,
-    check_pi_typing, check_proj_header_typing, check_proj_prop_field_guard,
-    check_strictly_positive_step, check_string_literal_typing, is_canonical_decimal_nat_bytes,
+    check_app_typing, check_const_universe_arity, check_inductive_recursor_major_bounds,
+    check_let_typing, check_nat_literal_typing, check_pi_typing, check_proj_header_typing,
+    check_proj_prop_field_guard, check_quot_decl_header_and_arity, check_strictly_positive_step,
+    check_string_literal_typing, is_canonical_decimal_nat_bytes,
     validate_ctor_telescope_and_metadata, validate_ind_all_mutual_scc,
     validate_rec_telescope_and_elim, verify_nested_inductive_admission, verify_pinned_nat_digest,
     verify_pinned_nat_op_digest, verify_pinned_string_digest, IndCoreError, ProjTypingInput,
     RecElimMode, RecTelescopeInput, StrictPosOccurrence,
 };
 use noble_pcc_elf_core::lean_kernel_level_core::{
-    check_depth_bound, classify_imax_rule, classify_max_rule, consume_fuel,
-    is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
+    check_depth_bound, check_sort_typing_level_bound, classify_imax_rule, classify_max_rule,
+    consume_fuel, is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
     level_leq as verus_level_leq, level_node_imax, level_node_max, level_node_param,
     level_node_succ, level_node_zero, IMaxReduction, LeanKernelLevelError, LevelNode,
     LevelNodeKind, MaxReduction,
 };
 use noble_pcc_elf_core::lean_kernel_whnf_core::{
+    check_def_eq_fuel_and_structural_match, check_whnf_step_budget_and_depth,
     compute_rec_reduction_layout, eval_pinned_nat_builtin, guard_delta_unfold,
     guard_k_like_reduction, guard_nat_lit_expand, guard_proj_reduction, guard_quot_reduction,
     guard_struct_eta_def_eq, guard_struct_eta_expand, validate_iota_ctor_args, CoreNatBuiltinOp,
     CoreQuotKind, CoreReducibilityHint, NatBuiltinOutcome, QuotReductionLayout, RecReductionLayout,
     WhnfCoreError,
 };
+use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::check_export_dag_level_param_count_and_unique;
 
 use crate::binary_delta_export::{
     compute_base_closure_blake3, E_DELTA_FORBIDDEN_AXIOM, MAX_DELTA_WIRE_BYTES,
 };
 use crate::option_b_dag::{
-    ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
-    ExportRecRule, OptionBNoStdError, OptionBNoStdExprAst, QuotKind, ReducibilityHint,
-    MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS, OPTB_BASE_DECL_DIGEST_DOMAIN,
+    collect_expr_deps_in_env, AstEnvView, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
+    ExportExpr, ExportLevel, ExportLit, ExportRecRule, OptionBNoStdError, OptionBNoStdExprAst,
+    QuotKind, ReducibilityHint, MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS,
+    OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 
 /// Denial code: reachable declaration references an unknown/undeclared constant.
@@ -1764,103 +1768,32 @@ impl<'a> KernelEnvSource<'a> {
                 self.hash_name_into(*name, &mut h);
                 h.update(&(us.len() as u64).to_le_bytes());
                 for &u in us {
-                    let ld = self.compute_level_merkle_digest(u, level_memo, 0)?;
-                    h.update(&ld);
+                    h.update(&self.compute_level_merkle_digest(u, level_memo, 0)?);
                 }
                 *h.finalize().as_bytes()
             }
-            ExportExpr::App { fn_expr, arg_expr } => {
-                let fh = self.compute_expr_merkle_digest(
-                    *fn_expr,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let ah = self.compute_expr_merkle_digest(
-                    *arg_expr,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
+            ExportExpr::App { fn_expr: a, arg_expr: b }
+            | ExportExpr::Lam { binder_name: _, binder_info: _, ty: a, body: b }
+            | ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a, body: b } => {
+                let tag: &[u8] = match expr {
+                    ExportExpr::App { fn_expr: _, arg_expr: _ } => b"noble-pcc-optb-expr/v2\0app:",
+                    ExportExpr::Lam { binder_name: _, binder_info: _, ty: _, body: _ } => b"noble-pcc-optb-expr/v2\0lam:",
+                    _ => b"noble-pcc-optb-expr/v2\0forall:",
+                };
+                let next_d = depth.saturating_add(1);
+                let ah = self.compute_expr_merkle_digest(*a, level_memo, expr_memo, next_d)?;
+                let bh = self.compute_expr_merkle_digest(*b, level_memo, expr_memo, next_d)?;
                 let mut h = blake3::Hasher::new();
-                h.update(b"noble-pcc-optb-expr/v2\0app:");
-                h.update(&fh);
+                h.update(tag);
                 h.update(&ah);
-                *h.finalize().as_bytes()
-            }
-            ExportExpr::Lam {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            } => {
-                let th = self.compute_expr_merkle_digest(
-                    *ty,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let bh = self.compute_expr_merkle_digest(
-                    *body,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let mut h = blake3::Hasher::new();
-                h.update(b"noble-pcc-optb-expr/v2\0lam:");
-                h.update(&th);
                 h.update(&bh);
                 *h.finalize().as_bytes()
             }
-            ExportExpr::ForallE {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            } => {
-                let th = self.compute_expr_merkle_digest(
-                    *ty,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let bh = self.compute_expr_merkle_digest(
-                    *body,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let mut h = blake3::Hasher::new();
-                h.update(b"noble-pcc-optb-expr/v2\0forall:");
-                h.update(&th);
-                h.update(&bh);
-                *h.finalize().as_bytes()
-            }
-            ExportExpr::LetE {
-                decl_name: _,
-                ty,
-                val,
-                body,
-                nondep: _,
-            } => {
-                let th = self.compute_expr_merkle_digest(
-                    *ty,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let vh = self.compute_expr_merkle_digest(
-                    *val,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
-                let bh = self.compute_expr_merkle_digest(
-                    *body,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
+            ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ } => {
+                let next_d = depth.saturating_add(1);
+                let th = self.compute_expr_merkle_digest(*ty, level_memo, expr_memo, next_d)?;
+                let vh = self.compute_expr_merkle_digest(*val, level_memo, expr_memo, next_d)?;
+                let bh = self.compute_expr_merkle_digest(*body, level_memo, expr_memo, next_d)?;
                 let mut h = blake3::Hasher::new();
                 h.update(b"noble-pcc-optb-expr/v2\0let:");
                 h.update(&th);
@@ -1868,17 +1801,8 @@ impl<'a> KernelEnvSource<'a> {
                 h.update(&bh);
                 *h.finalize().as_bytes()
             }
-            ExportExpr::Proj {
-                type_name,
-                idx,
-                struct_expr,
-            } => {
-                let sh = self.compute_expr_merkle_digest(
-                    *struct_expr,
-                    level_memo,
-                    expr_memo,
-                    depth.saturating_add(1),
-                )?;
+            ExportExpr::Proj { type_name, idx, struct_expr } => {
+                let sh = self.compute_expr_merkle_digest(*struct_expr, level_memo, expr_memo, depth.saturating_add(1))?;
                 let mut h = blake3::Hasher::new();
                 h.update(b"noble-pcc-optb-expr/v2\0proj:");
                 self.hash_name_into(*type_name, &mut h);
@@ -1886,16 +1810,13 @@ impl<'a> KernelEnvSource<'a> {
                 h.update(&sh);
                 *h.finalize().as_bytes()
             }
-            ExportExpr::Lit(ExportLit::NatVal(s)) => {
+            ExportExpr::Lit(ExportLit::NatVal(s)) | ExportExpr::Lit(ExportLit::StrVal(s)) => {
+                let tag: &[u8] = match expr {
+                    ExportExpr::Lit(ExportLit::NatVal(_)) => b"noble-pcc-optb-expr/v2\0nat:",
+                    _ => b"noble-pcc-optb-expr/v2\0str:",
+                };
                 let mut h = blake3::Hasher::new();
-                h.update(b"noble-pcc-optb-expr/v2\0nat:");
-                h.update(&(s.len() as u64).to_le_bytes());
-                h.update(s.as_bytes());
-                *h.finalize().as_bytes()
-            }
-            ExportExpr::Lit(ExportLit::StrVal(s)) => {
-                let mut h = blake3::Hasher::new();
-                h.update(b"noble-pcc-optb-expr/v2\0str:");
+                h.update(tag);
                 h.update(&(s.len() as u64).to_le_bytes());
                 h.update(s.as_bytes());
                 *h.finalize().as_bytes()
@@ -1910,74 +1831,8 @@ impl<'a> KernelEnvSource<'a> {
         root_id: u64,
         deps: &mut BTreeSet<u32>,
     ) -> Result<(), NoStdKernelError> {
-        let mut stack: Vec<u64> = vec![root_id];
-        let mut visited: BTreeSet<u64> = BTreeSet::new();
-        while let Some(mut id) = stack.pop() {
-            for _ in 0..64 {
-                if let Some(ExportExpr::MData { inner }) = self.get_expr(id) {
-                    id = *inner;
-                } else {
-                    break;
-                }
-            }
-            if !visited.insert(id) {
-                continue;
-            }
-            let expr = self.get_expr(id).ok_or_else(|| {
-                NoStdKernelError::new(
-                    E_KERNEL_UNKNOWN_CONST,
-                    format!("dangling expression reference id 0x{id:x}"),
-                )
-            })?;
-            match expr {
-                ExportExpr::Const { name, us: _ } => {
-                    deps.insert(*name);
-                }
-                ExportExpr::App { fn_expr, arg_expr } => {
-                    stack.push(*fn_expr);
-                    stack.push(*arg_expr);
-                }
-                ExportExpr::Lam {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                }
-                | ExportExpr::ForallE {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                } => {
-                    stack.push(*ty);
-                    stack.push(*body);
-                }
-                ExportExpr::LetE {
-                    decl_name: _,
-                    ty,
-                    val,
-                    body,
-                    nondep: _,
-                } => {
-                    stack.push(*ty);
-                    stack.push(*val);
-                    stack.push(*body);
-                }
-                ExportExpr::Proj {
-                    type_name,
-                    idx: _,
-                    struct_expr,
-                } => {
-                    deps.insert(*type_name);
-                    stack.push(*struct_expr);
-                }
-                ExportExpr::MData { inner } => {
-                    stack.push(*inner);
-                }
-                ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
-            }
-        }
-        Ok(())
+        collect_expr_deps_in_env(self, root_id, false, deps)
+            .map_err(|e| NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, e.message))
     }
 
     fn compute_transitive_decl_digest_inner(
@@ -2165,6 +2020,24 @@ impl<'a> KernelEnvSource<'a> {
         };
         self.compute_transitive_decl_digest_by_id(id)
             .map_err(|e| OptionBNoStdError::new(e.code, e.message))
+    }
+}
+
+impl AstEnvView for KernelEnvSource<'_> {
+    fn get_level_view(&self, id: u64) -> Option<ExportLevel> {
+        self.get_level(id)
+    }
+    fn get_expr_view(&self, id: u64) -> Option<&ExportExpr> {
+        self.get_expr(id)
+    }
+    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool {
+        self.names().matches_dotted_str(name, expected)
+    }
+    fn display_name_view(&self, name: u32) -> String {
+        self.names().display(name)
+    }
+    fn lookup_dotted_view(&self, dotted: &str) -> Option<u32> {
+        self.names().lookup_dotted(dotted)
     }
 }
 
@@ -3536,7 +3409,31 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         else {
             return Ok(None);
         };
-        let major_raw = args[major_idx];
+        let verified_major_idx = check_inductive_recursor_major_bounds(
+            num_params,
+            num_motives,
+            num_minors,
+            num_indices,
+            args.len(),
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
+                E_KERNEL_INVALID_REC,
+                format!(
+                    "recursor `{}` major-premise index out of bounds (args={})",
+                    self.dag.names().display(rec_decl.name),
+                    args.len()
+                ),
+            )
+        })?;
+        let major_raw = args[if verified_major_idx == major_idx {
+            verified_major_idx
+        } else {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_INVALID_REC,
+                "recursor major index invariant mismatch",
+            ));
+        }];
 
         // K-like reduction (e.g. Eq.rec) when major is any proof of `I params indices`
         if k && rules.len() == 1 && rules[0].nfields == 0 && all.len() == 1 {
@@ -4015,7 +3912,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
 
     /// Full WHNF reduction including δ-unfolding of `Def`s (with fuel-monotone closed-term memoization).
     fn whnf(&mut self, orig: KExprId, depth: usize) -> Result<KExprId, NoStdKernelError> {
-        self.check_depth(depth)?;
+        let (next_steps, next_depth) = check_whnf_step_budget_and_depth(
+            self.steps,
+            self.limits.max_steps,
+            depth,
+            self.limits.max_depth,
+        )
+        .map_err(|err| match err {
+            WhnfCoreError::DepthExceeded => NoStdKernelError::new(
+                E_KERNEL_DEPTH_EXCEEDED,
+                format!("kernel logical depth exceeded ({})", self.limits.max_depth),
+            ),
+            _ => NoStdKernelError::new(
+                E_KERNEL_FUEL_EXHAUSTED,
+                format!("kernel step fuel exhausted ({})", self.limits.max_steps),
+            ),
+        })?;
+        self.steps = next_steps;
         if let Some(cached) = self.lookup_closed_memo(orig, MemoCacheKind::ClosedWhnf) {
             return Ok(cached);
         }
@@ -4023,9 +3936,9 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let orig_has_fv = self.exprs.has_fvar(orig);
         let mut e = orig;
         loop {
-            e = self.whnf_core(e, depth.saturating_add(1))?;
+            e = self.whnf_core(e, next_depth)?;
             if let Some(unfolded) =
-                self.try_unfold_def(e, DeltaUnfoldContext::Whnf, depth.saturating_add(1))?
+                self.try_unfold_def(e, DeltaUnfoldContext::Whnf, next_depth)?
             {
                 e = unfolded;
                 continue;
@@ -4124,7 +4037,20 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 ld.ty
             }
             KExpr::Sort(u) => {
+                let next_delta = check_sort_typing_level_bound(
+                    u.0,
+                    self.levels.base_len(),
+                    self.levels.nodes.len(),
+                    self.levels.max_nodes,
+                )
+                .map_err(map_level_core_err)?;
                 let su = self.levels.succ(u)?;
+                if self.levels.nodes.len() > next_delta {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "universe level arena exceeded verified Sort successor bound",
+                    ));
+                }
                 self.exprs.alloc(KExpr::Sort(su))?
             }
             KExpr::Lit(KLiteral::Nat(s)) => {
@@ -4741,8 +4667,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let mut s = self.whnf_core(s_in, depth.saturating_add(1))?;
 
         loop {
-            self.consume_step()?;
-            if t == s {
+            let (next_steps, fast_eq) = check_def_eq_fuel_and_structural_match(
+                self.steps,
+                self.limits.max_steps,
+                t.0,
+                s.0,
+                0,
+                0,
+                false,
+            )
+            .map_err(|_| {
+                NoStdKernelError::new(
+                    E_KERNEL_FUEL_EXHAUSTED,
+                    format!("kernel step fuel exhausted ({})", self.limits.max_steps),
+                )
+            })?;
+            self.steps = next_steps;
+            if fast_eq {
                 return Ok(true);
             }
             if let Some(irrel) = self.try_proof_irrel(t, s, depth.saturating_add(1))? {
@@ -4765,106 +4706,47 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                         continue;
                     }
                 }
-                (
-                    KExpr::Lam {
-                        name: _,
-                        ty: ty1,
-                        body: b1,
-                    },
-                    KExpr::Lam {
-                        name: _,
-                        ty: ty2,
-                        body: b2,
-                    },
-                ) => {
-                    if !self.is_def_eq_core(ty1, ty2, depth.saturating_add(1))? {
+                (KExpr::Lam { name: _, ty: ty1, body: b1 }, KExpr::Lam { name: _, ty: ty2, body: b2 })
+                | (KExpr::ForallE { name: _, ty: ty1, body: b1 }, KExpr::ForallE { name: _, ty: ty2, body: b2 }) => {
+                    let next_d = depth.saturating_add(1);
+                    if !self.is_def_eq_core(ty1, ty2, next_d)? {
                         return Ok(false);
                     }
-                    let (_, fv) = self.push_local(ty1, None)?;
-                    let ob1 = self.instantiate1(b1, fv)?;
-                    let ob2 = self.instantiate1(b2, fv)?;
-                    let res = self.is_def_eq_core(ob1, ob2, depth.saturating_add(1));
-                    self.lctx.pop();
-                    return res;
-                }
-                (
-                    KExpr::ForallE {
-                        name: _,
-                        ty: ty1,
-                        body: b1,
-                    },
-                    KExpr::ForallE {
-                        name: _,
-                        ty: ty2,
-                        body: b2,
-                    },
-                ) => {
-                    if !self.is_def_eq_core(ty1, ty2, depth.saturating_add(1))? {
-                        return Ok(false);
-                    }
-                    let (_, fv) = self.push_local(ty1, None)?;
-                    let ob1 = self.instantiate1(b1, fv)?;
-                    let ob2 = self.instantiate1(b2, fv)?;
-                    let res = self.is_def_eq_core(ob1, ob2, depth.saturating_add(1));
-                    self.lctx.pop();
-                    return res;
+                    return self.with_saved_lctx(|c| {
+                        let (_, fv) = c.push_local(ty1, None)?;
+                        let ob1 = c.instantiate1(b1, fv)?;
+                        let ob2 = c.instantiate1(b2, fv)?;
+                        c.is_def_eq_core(ob1, ob2, next_d)
+                    });
                 }
                 // Function eta-conversion (guarded on non-Lam actually having a ForallE type)
-                (
-                    KExpr::Lam {
-                        name: _,
-                        ty,
-                        body,
-                    },
-                    _,
-                ) => {
-                    let s_ty = self.infer_type_core(s, false, depth.saturating_add(1))?;
-                    let s_ty_w = self.whnf(s_ty, depth.saturating_add(1))?;
-                    let KExpr::ForallE {
-                        name: _,
-                        ty: s_dom,
-                        body: _,
-                    } = *self.exprs.get(s_ty_w)
-                    else {
+                (KExpr::Lam { name: _, ty, body }, _) | (_, KExpr::Lam { name: _, ty, body }) => {
+                    let lam_on_left = matches!(self.exprs.get(t), KExpr::Lam { name: _, ty: _, body: _ });
+                    let other = if lam_on_left { s } else { t };
+                    let next_d = depth.saturating_add(1);
+                    let other_ty = self.infer_type_core(other, false, next_d)?;
+                    let other_ty_w = self.whnf(other_ty, next_d)?;
+                    let KExpr::ForallE { name: _, ty: other_dom, body: _ } = *self.exprs.get(other_ty_w) else {
                         return Ok(false);
                     };
-                    if !self.is_def_eq_core(ty, s_dom, depth.saturating_add(1))? {
-                        return Ok(false);
-                    }
-                    let (_, fv) = self.push_local(ty, None)?;
-                    let ob = self.instantiate1(body, fv)?;
-                    let s_app = self.exprs.alloc(KExpr::App(s, fv))?;
-                    let res = self.is_def_eq_core(ob, s_app, depth.saturating_add(1));
-                    self.lctx.pop();
-                    return res;
-                }
-                (
-                    _,
-                    KExpr::Lam {
-                        name: _,
-                        ty,
-                        body,
-                    },
-                ) => {
-                    let t_ty = self.infer_type_core(t, false, depth.saturating_add(1))?;
-                    let t_ty_w = self.whnf(t_ty, depth.saturating_add(1))?;
-                    let KExpr::ForallE {
-                        name: _,
-                        ty: t_dom,
-                        body: _,
-                    } = *self.exprs.get(t_ty_w)
-                    else {
-                        return Ok(false);
+                    let dom_ok = if lam_on_left {
+                        self.is_def_eq_core(ty, other_dom, next_d)?
+                    } else {
+                        self.is_def_eq_core(other_dom, ty, next_d)?
                     };
-                    if !self.is_def_eq_core(t_dom, ty, depth.saturating_add(1))? {
+                    if !dom_ok {
                         return Ok(false);
                     }
-                    let (_, fv) = self.push_local(ty, None)?;
-                    let ob = self.instantiate1(body, fv)?;
-                    let t_app = self.exprs.alloc(KExpr::App(t, fv))?;
-                    let res = self.is_def_eq_core(t_app, ob, depth.saturating_add(1));
-                    self.lctx.pop();
-                    return res;
+                    return self.with_saved_lctx(|c| {
+                        let (_, fv) = c.push_local(ty, None)?;
+                        let ob = c.instantiate1(body, fv)?;
+                        let other_app = c.exprs.alloc(KExpr::App(other, fv))?;
+                        if lam_on_left {
+                            c.is_def_eq_core(ob, other_app, next_d)
+                        } else {
+                            c.is_def_eq_core(other_app, ob, next_d)
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -4964,34 +4846,44 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         // Neutral structural equality (FVar, Const+args, Proj)
         let (th, targs) = self.exprs.decompose_app(t);
         let (sh, sargs) = self.exprs.decompose_app(s);
-        if targs.len() == sargs.len() {
-            let heads_eq = match (self.exprs.get(th).clone(), self.exprs.get(sh).clone()) {
+        let heads_eq = if targs.len() == sargs.len() {
+            match (self.exprs.get(th).clone(), self.exprs.get(sh).clone()) {
                 (KExpr::FVar(a), KExpr::FVar(b)) => a == b,
                 (KExpr::BVar(a), KExpr::BVar(b)) => a == b,
                 (KExpr::Const { name: n1, us: u1 }, KExpr::Const { name: n2, us: u2 }) => {
                     n1 == n2 && self.level_list_eq(&u1, &u2)?
                 }
                 (
-                    KExpr::Proj {
-                        type_name: tn1,
-                        idx: i1,
-                        struct_expr: e1,
-                    },
-                    KExpr::Proj {
-                        type_name: tn2,
-                        idx: i2,
-                        struct_expr: e2,
-                    },
+                    KExpr::Proj { type_name: tn1, idx: i1, struct_expr: e1 },
+                    KExpr::Proj { type_name: tn2, idx: i2, struct_expr: e2 },
                 ) => {
                     tn1 == tn2
                         && i1 == i2
                         && self.is_def_eq_core(e1, e2, depth.saturating_add(1))?
                 }
                 _ => false,
-            };
-            if heads_eq && self.is_def_eq_args(&targs, &sargs, depth.saturating_add(1))? {
-                return Ok(true);
             }
+        } else {
+            false
+        };
+        let (next_steps, head_and_arity_match) = check_def_eq_fuel_and_structural_match(
+            self.steps,
+            self.limits.max_steps,
+            t.0,
+            s.0,
+            targs.len(),
+            sargs.len(),
+            heads_eq,
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
+                E_KERNEL_FUEL_EXHAUSTED,
+                format!("kernel step fuel exhausted ({})", self.limits.max_steps),
+            )
+        })?;
+        self.steps = next_steps;
+        if head_and_arity_match && self.is_def_eq_args(&targs, &sargs, depth.saturating_add(1))? {
+            return Ok(true);
         }
 
         // Structure eta-conversion
@@ -5260,6 +5152,17 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         Ok(body)
     }
 
+    fn mk_forall(&mut self, ty: KExprId, body: KExprId) -> Result<KExprId, NoStdKernelError> {
+        self.exprs.alloc(KExpr::ForallE { name: 0, ty, body })
+    }
+
+    fn mk_foralls(&mut self, tys: &[KExprId], mut body: KExprId) -> Result<KExprId, NoStdKernelError> {
+        for &ty in tys.iter().rev() {
+            body = self.mk_forall(ty, body)?;
+        }
+        Ok(body)
+    }
+
     fn check_quot_decl(
         &mut self,
         decl: &ExportDecl,
@@ -5267,149 +5170,84 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         ty_k: KExprId,
     ) -> Result<(), NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_QUOT, msg);
-        if decl.value_expr.is_some() {
-            return Err(inv(format!(
-                "quot declaration `{}` unexpectedly carries a value expression",
-                self.dag.names().display(decl.name)
-            )));
-        }
-        let (expected_name, expected_lps) = match quot_kind {
-            QuotKind::Type => ("Quot", 1usize),
-            QuotKind::Ctor => ("Quot.mk", 1usize),
-            QuotKind::Lift => ("Quot.lift", 2usize),
-            QuotKind::Ind => ("Quot.ind", 1usize),
-        };
-        if !self.dag.names().matches_dotted_str(decl.name, expected_name)
-            || decl.level_params.len() != expected_lps
-        {
-            return Err(inv(format!(
-                "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, expected `{expected_name}` with {expected_lps} levelParams, got {})",
+        let expected_name = quot_kind.expected_name();
+        let name_ok = self.dag.names().matches_dotted_str(decl.name, expected_name);
+        check_quot_decl_header_and_arity(
+            quot_kind.tag(),
+            name_ok,
+            decl.level_params.len(),
+            decl.value_expr.is_some(),
+        )
+        .map_err(|_| {
+            inv(format!(
+                "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, expected `{expected_name}`, levelParams={})",
                 self.dag.names().display(decl.name),
                 decl.level_params.len()
-            )));
-        }
+            ))
+        })?;
         let _ = self.ensure_sort(ty_k, 0)?;
 
         let zero_lvl = self.levels.zero();
         let prop = self.exprs.alloc(KExpr::Sort(zero_lvl))?;
         let u_lvl = self.levels.alloc(KLevel::Param(decl.level_params[0]))?;
         let sort_u = self.exprs.alloc(KExpr::Sort(u_lvl))?;
-        let b0 = self.exprs.alloc(KExpr::BVar(0))?;
-        let b1 = self.exprs.alloc(KExpr::BVar(1))?;
-        let b2 = self.exprs.alloc(KExpr::BVar(2))?;
-        let b3 = self.exprs.alloc(KExpr::BVar(3))?;
-        let b4 = self.exprs.alloc(KExpr::BVar(4))?;
+        let [b0, b1, b2, b3, b4] = [
+            self.exprs.alloc(KExpr::BVar(0))?,
+            self.exprs.alloc(KExpr::BVar(1))?,
+            self.exprs.alloc(KExpr::BVar(2))?,
+            self.exprs.alloc(KExpr::BVar(3))?,
+            self.exprs.alloc(KExpr::BVar(4))?,
+        ];
 
         // r : α → α → Prop  (at depth 1 under α : Sort u)
-        let r_inner = self.exprs.alloc(KExpr::ForallE {
-            name: 0,
-            ty: b1,
-            body: prop,
-        })?;
-        let r_ty = self.exprs.alloc(KExpr::ForallE {
-            name: 0,
-            ty: b0,
-            body: r_inner,
-        })?;
+        let r_ty = self.mk_foralls(&[b0, b1], prop)?;
 
-        let require_quot_type = |checker: &Self| -> Result<u32, NoStdKernelError> {
-            let qnm = checker.dag.names().lookup_dotted("Quot").ok_or_else(|| {
-                NoStdKernelError::new(E_KERNEL_INVALID_QUOT, "`Quot` declaration missing from DAG")
-            })?;
-            let qdecl = checker.dag.get_decl(qnm).ok_or_else(|| {
-                NoStdKernelError::new(E_KERNEL_INVALID_QUOT, "`Quot` declaration missing from DAG")
-            })?;
-            if !matches!(
-                qdecl.detail,
-                ExportDeclDetail::Quot {
-                    quot_kind: QuotKind::Type
-                }
-            ) {
-                return Err(NoStdKernelError::new(
-                    E_KERNEL_INVALID_QUOT,
-                    "`Quot` is not a QuotKind::Type declaration",
-                ));
+        let require_quot_decl = |checker: &Self, name: &str, expected_qk: QuotKind| -> Result<u32, NoStdKernelError> {
+            let qnm = checker
+                .dag
+                .names()
+                .lookup_dotted(name)
+                .ok_or_else(|| inv(format!("`{name}` declaration missing from DAG")))?;
+            let qdecl = checker
+                .dag
+                .get_decl(qnm)
+                .ok_or_else(|| inv(format!("`{name}` declaration missing from DAG")))?;
+            if !matches!(qdecl.detail, ExportDeclDetail::Quot { quot_kind: qk } if qk == expected_qk) {
+                return Err(inv(format!("`{name}` is not a QuotKind::{expected_qk:?} declaration")));
             }
             Ok(qnm)
         };
 
         let expected_ty = match quot_kind {
-            QuotKind::Type => {
-                // ∀ (α : Sort u) (r : α → α → Prop), Sort u
-                let body = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: r_ty,
-                    body: sort_u,
-                })?;
-                self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u,
-                    body,
-                })?
-            }
+            QuotKind::Type => self.mk_foralls(&[sort_u, r_ty], sort_u)?,
             QuotKind::Ctor => {
-                // ∀ (α : Sort u) (r : α → α → Prop) (a : α), Quot.{u} α r
-                let quot_nm = require_quot_type(self)?;
-                let quot_c = self.exprs.alloc(KExpr::Const {
-                    name: quot_nm,
-                    us: vec![u_lvl],
-                })?;
+                let quot_nm = require_quot_decl(self, "Quot", QuotKind::Type)?;
+                let quot_c = self.exprs.alloc(KExpr::Const { name: quot_nm, us: vec![u_lvl] })?;
                 let ret = self.exprs.mk_apps(quot_c, &[b2, b1])?;
-                let body2 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b1,
-                    body: ret,
-                })?;
-                let body1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: r_ty,
-                    body: body2,
-                })?;
-                self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u,
-                    body: body1,
-                })?
+                self.mk_foralls(&[sort_u, r_ty, b1], ret)?
             }
             QuotKind::Lift => {
-                // ∀ {α : Sort u} {r : α → α → Prop} {β : Sort v} (f : α → β),
-                //   (∀ a b, r a b → Eq.{v} β (f a) (f b)) → Quot.{u} α r → β
-                let quot_nm = require_quot_type(self)?;
-                let eq_nm = self.dag.names().lookup_dotted("Eq").ok_or_else(|| {
-                    inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string())
-                })?;
-                let eq_decl = self.dag.get_decl(eq_nm).ok_or_else(|| {
-                    inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string())
-                })?;
+                let quot_nm = require_quot_decl(self, "Quot", QuotKind::Type)?;
+                let eq_nm = self.dag.names().lookup_dotted("Eq")
+                    .ok_or_else(|| inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string()))?;
+                let eq_decl = self.dag.get_decl(eq_nm)
+                    .ok_or_else(|| inv("`Eq` declaration missing from DAG for `Quot.lift`".to_string()))?;
                 let ExportDeclDetail::Ind {
-                    num_params: eq_np,
-                    num_indices: eq_ni,
-                    all: ref eq_all,
-                    ctors: ref eq_ctors,
-                    is_rec: eq_is_rec,
-                    is_reflexive: eq_is_reflexive,
-                    num_nested: eq_nested,
-                } = eq_decl.detail
-                else {
+                    num_params: eq_np, num_indices: eq_ni, all: ref eq_all, ctors: ref eq_ctors,
+                    is_rec: eq_is_rec, is_reflexive: eq_is_reflexive, num_nested: eq_nested,
+                } = eq_decl.detail else {
                     return Err(inv("`Eq` in `Quot.lift` is not an inductive type".to_string()));
                 };
-                let eq_refl_nm = validate_quot_eq_single_ctor(eq_ctors).map_err(|_| {
-                    inv("`Eq` in `Quot.lift` must have exactly 1 constructor".to_string())
-                })?;
-                let eq_refl_decl = self.dag.get_decl(eq_refl_nm).ok_or_else(|| {
-                    inv("`Eq.refl` declaration missing from DAG for `Quot.lift`".to_string())
-                })?;
+                let eq_refl_nm = validate_quot_eq_single_ctor(eq_ctors)
+                    .map_err(|_| inv("`Eq` in `Quot.lift` must have exactly 1 constructor".to_string()))?;
+                let eq_refl_decl = self.dag.get_decl(eq_refl_nm)
+                    .ok_or_else(|| inv("`Eq.refl` declaration missing from DAG for `Quot.lift`".to_string()))?;
                 let eq_refl_meta_ok = self.dag.names().matches_dotted_str(eq_refl_nm, "Eq.refl")
                     && eq_refl_decl.value_expr.is_none()
                     && eq_refl_decl.level_params.len() == 1
                     && matches!(
                         eq_refl_decl.detail,
-                        ExportDeclDetail::Ctor {
-                            induct,
-                            cidx: 0,
-                            num_params: 2,
-                            num_fields: 0,
-                        } if induct == eq_nm
+                        ExportDeclDetail::Ctor { induct, cidx: 0, num_params: 2, num_fields: 0 } if induct == eq_nm
                     );
                 if eq_decl.value_expr.is_some()
                     || eq_decl.level_params.len() != 1
@@ -5422,209 +5260,50 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     || eq_nested != 0
                     || !eq_refl_meta_ok
                 {
-                    return Err(inv(
-                        "`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` inductive"
-                            .to_string(),
-                    ));
+                    return Err(inv("`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` inductive".to_string()));
                 }
-                // Parity with stage0_cic.c: verify exact canonical `Eq` and `Eq.refl` type signatures.
-                let eq_lp = eq_decl.level_params[0];
-                let eq_type_expr = eq_decl.type_expr;
-                let refl_lp = eq_refl_decl.level_params[0];
-                let refl_type_expr = eq_refl_decl.type_expr;
-
-                // Canonical `Eq.{u} : ∀ {α : Sort u} (a : α), α → Prop`
-                let eq_ty_k = self.import_expr(eq_type_expr, 0)?;
-                let u_eq = self.levels.alloc(KLevel::Param(eq_lp))?;
+                let eq_ty_k = self.import_expr(eq_decl.type_expr, 0)?;
+                let u_eq = self.levels.alloc(KLevel::Param(eq_decl.level_params[0]))?;
                 let sort_u_eq = self.exprs.alloc(KExpr::Sort(u_eq))?;
-                let eq_t1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b1,
-                    body: prop,
-                })?;
-                let eq_t2 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b0,
-                    body: eq_t1,
-                })?;
-                let exp_eq_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u_eq,
-                    body: eq_t2,
-                })?;
+                let exp_eq_ty = self.mk_foralls(&[sort_u_eq, b0, b1], prop)?;
                 if !self.expr_alpha_eq(eq_ty_k, exp_eq_ty, 0)? {
-                    return Err(inv(
-                        "`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` type signature"
-                            .to_string(),
-                    ));
+                    return Err(inv("`Eq` in `Quot.lift` does not match canonical Lean 4 `Eq` type signature".to_string()));
                 }
-
-                // Canonical `Eq.refl.{u} : ∀ {α : Sort u} (a : α), Eq.{u} α a a`
-                let refl_ty_k = self.import_expr(refl_type_expr, 0)?;
-                let u_refl = self.levels.alloc(KLevel::Param(refl_lp))?;
+                let refl_ty_k = self.import_expr(eq_refl_decl.type_expr, 0)?;
+                let u_refl = self.levels.alloc(KLevel::Param(eq_refl_decl.level_params[0]))?;
                 let sort_u_refl = self.exprs.alloc(KExpr::Sort(u_refl))?;
-                let eq_refl_head = self.exprs.alloc(KExpr::Const {
-                    name: eq_nm,
-                    us: vec![u_refl],
-                })?;
+                let eq_refl_head = self.exprs.alloc(KExpr::Const { name: eq_nm, us: vec![u_refl] })?;
                 let eq_refl_app = self.exprs.mk_apps(eq_refl_head, &[b1, b0, b0])?;
-                let refl_t1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b0,
-                    body: eq_refl_app,
-                })?;
-                let exp_refl_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u_refl,
-                    body: refl_t1,
-                })?;
+                let exp_refl_ty = self.mk_foralls(&[sort_u_refl, b0], eq_refl_app)?;
                 if !self.expr_alpha_eq(refl_ty_k, exp_refl_ty, 0)? {
-                    return Err(inv(
-                        "`Eq.refl` in `Quot.lift` does not match canonical Lean 4 `Eq.refl` type signature"
-                            .to_string(),
-                    ));
+                    return Err(inv("`Eq.refl` in `Quot.lift` does not match canonical Lean 4 `Eq.refl` type signature".to_string()));
                 }
                 let v_lvl = self.levels.alloc(KLevel::Param(decl.level_params[1]))?;
                 let sort_v = self.exprs.alloc(KExpr::Sort(v_lvl))?;
-                let quot_c = self.exprs.alloc(KExpr::Const {
-                    name: quot_nm,
-                    us: vec![u_lvl],
-                })?;
-                let eq_c = self.exprs.alloc(KExpr::Const {
-                    name: eq_nm,
-                    us: vec![v_lvl],
-                })?;
-
-                // f : α → β  (depth 3: α=#2, r=#1, β=#0; under a:α: β=#1)
-                let f_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b2,
-                    body: b1,
-                })?;
-                // h : ∀ (a : #3) (b : #4) (_ : #4 #1 #0), Eq.{v} #4 (#3 #2) (#3 #1)
+                let quot_c = self.exprs.alloc(KExpr::Const { name: quot_nm, us: vec![u_lvl] })?;
+                let eq_c = self.exprs.alloc(KExpr::Const { name: eq_nm, us: vec![v_lvl] })?;
+                let f_ty = self.mk_forall(b2, b1)?;
                 let r_ab = self.exprs.mk_apps(b4, &[b1, b0])?;
                 let fa = self.exprs.alloc(KExpr::App(b3, b2))?;
                 let fb = self.exprs.alloc(KExpr::App(b3, b1))?;
                 let eq_fa_fb = self.exprs.mk_apps(eq_c, &[b4, fa, fb])?;
-                let h_body2 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: r_ab,
-                    body: eq_fa_fb,
-                })?;
-                let h_body1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b4,
-                    body: h_body2,
-                })?;
-                let h_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b3,
-                    body: h_body1,
-                })?;
-                // q : Quot.{u} #4 #3 -> #3
+                let h_ty = self.mk_foralls(&[b3, b4, r_ab], eq_fa_fb)?;
                 let q_ty = self.exprs.mk_apps(quot_c, &[b4, b3])?;
-                let t5 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: q_ty,
-                    body: b3,
-                })?;
-                let t4 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: h_ty,
-                    body: t5,
-                })?;
-                let t3 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: f_ty,
-                    body: t4,
-                })?;
-                let t2 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_v,
-                    body: t3,
-                })?;
-                let t1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: r_ty,
-                    body: t2,
-                })?;
-                self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u,
-                    body: t1,
-                })?
+                self.mk_foralls(&[sort_u, r_ty, sort_v, f_ty, h_ty, q_ty], b3)?
             }
             QuotKind::Ind => {
-                // ∀ {α : Sort u} {r : α → α → Prop} {β : Quot.{u} α r → Prop},
-                //   (∀ a, β (Quot.mk.{u} α r a)) → ∀ q, β q
-                let quot_nm = require_quot_type(self)?;
-                let qmk_nm = self.dag.names().lookup_dotted("Quot.mk").ok_or_else(|| {
-                    inv("`Quot.mk` declaration missing from DAG for `Quot.ind`".to_string())
-                })?;
-                let qmk_decl = self.dag.get_decl(qmk_nm).ok_or_else(|| {
-                    inv("`Quot.mk` declaration missing from DAG for `Quot.ind`".to_string())
-                })?;
-                if !matches!(
-                    qmk_decl.detail,
-                    ExportDeclDetail::Quot {
-                        quot_kind: QuotKind::Ctor
-                    }
-                ) {
-                    return Err(inv(
-                        "`Quot.mk` is not a QuotKind::Ctor declaration".to_string(),
-                    ));
-                }
-                let quot_c = self.exprs.alloc(KExpr::Const {
-                    name: quot_nm,
-                    us: vec![u_lvl],
-                })?;
-                let qmk_c = self.exprs.alloc(KExpr::Const {
-                    name: qmk_nm,
-                    us: vec![u_lvl],
-                })?;
-                // β : Quot.{u} #1 #0 → Prop
+                let quot_nm = require_quot_decl(self, "Quot", QuotKind::Type)?;
+                let qmk_nm = require_quot_decl(self, "Quot.mk", QuotKind::Ctor)?;
+                let quot_c = self.exprs.alloc(KExpr::Const { name: quot_nm, us: vec![u_lvl] })?;
+                let qmk_c = self.exprs.alloc(KExpr::Const { name: qmk_nm, us: vec![u_lvl] })?;
                 let q_10 = self.exprs.mk_apps(quot_c, &[b1, b0])?;
-                let beta_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: q_10,
-                    body: prop,
-                })?;
-                // mk : ∀ (a : #2), #1 (Quot.mk.{u} #3 #2 #0)
+                let beta_ty = self.mk_forall(q_10, prop)?;
                 let qmk_app = self.exprs.mk_apps(qmk_c, &[b3, b2, b0])?;
                 let beta_qmk = self.exprs.alloc(KExpr::App(b1, qmk_app))?;
-                let mk_ty = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: b2,
-                    body: beta_qmk,
-                })?;
-                // q : Quot.{u} #3 #2 -> #2 #0
+                let mk_ty = self.mk_forall(b2, beta_qmk)?;
                 let q_32 = self.exprs.mk_apps(quot_c, &[b3, b2])?;
                 let beta_q = self.exprs.alloc(KExpr::App(b2, b0))?;
-                let t4 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: q_32,
-                    body: beta_q,
-                })?;
-                let t3 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: mk_ty,
-                    body: t4,
-                })?;
-                let t2 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: beta_ty,
-                    body: t3,
-                })?;
-                let t1 = self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: r_ty,
-                    body: t2,
-                })?;
-                self.exprs.alloc(KExpr::ForallE {
-                    name: 0,
-                    ty: sort_u,
-                    body: t1,
-                })?
+                self.mk_foralls(&[sort_u, r_ty, beta_ty, mk_ty, q_32], beta_q)?
             }
         };
 
@@ -6560,6 +6239,62 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         })
     }
 
+    fn peel_param_binders(
+        &mut self,
+        mut cur: KExprId,
+        param_fvs: &[KExprId],
+        err_msg: &'static str,
+    ) -> Result<KExprId, NoStdKernelError> {
+        for &p_fv in param_fvs {
+            cur = self.whnf(cur, 0)?;
+            let KExpr::ForallE { name: _, ty: _, body } = *self.exprs.get(cur) else {
+                return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, err_msg));
+            };
+            cur = self.instantiate1(body, p_fv)?;
+        }
+        Ok(cur)
+    }
+
+    fn open_n_forall_binders(
+        &mut self,
+        mut cur: KExprId,
+        count: usize,
+        err_msg: &'static str,
+    ) -> Result<(Vec<(u32, KExprId, KExprId)>, Vec<KExprId>, KExprId), NoStdKernelError> {
+        let mut binders = Vec::with_capacity(count);
+        let mut fvs = Vec::with_capacity(count);
+        for _ in 0..count {
+            cur = self.whnf(cur, 0)?;
+            let KExpr::ForallE { name: _, ty: dom, body } = *self.exprs.get(cur) else {
+                return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, err_msg));
+            };
+            let (fv_id, fv_expr) = self.push_local(dom, None)?;
+            binders.push((fv_id, fv_expr, dom));
+            fvs.push(fv_expr);
+            cur = self.instantiate1(body, fv_expr)?;
+        }
+        Ok((binders, fvs, cur))
+    }
+
+    fn open_all_forall_binders(
+        &mut self,
+        mut cur: KExprId,
+    ) -> Result<(Vec<(u32, KExprId, KExprId)>, Vec<KExprId>, KExprId), NoStdKernelError> {
+        let mut binders = Vec::new();
+        let mut fvs = Vec::new();
+        loop {
+            cur = self.whnf(cur, 0)?;
+            if let KExpr::ForallE { name: _, ty: dom, body } = *self.exprs.get(cur) {
+                let (fv_id, fv_expr) = self.push_local(dom, None)?;
+                binders.push((fv_id, fv_expr, dom));
+                fvs.push(fv_expr);
+                cur = self.instantiate1(body, fv_expr)?;
+            } else {
+                return Ok((binders, fvs, cur));
+            }
+        }
+    }
+
     fn check_rec_decl(
         &mut self,
         decl: &ExportDecl,
@@ -6852,54 +6587,17 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     ));
                 };
                 let motive_ty = checker.with_saved_lctx(|c2| {
-                    let mut scur = c2.import_expr(sdecl.type_expr, 0)?;
-                    for &p_fv in &param_fvs {
-                        scur = c2.whnf(scur, 0)?;
-                        let KExpr::ForallE {
-                            name: _,
-                            ty: _,
-                            body,
-                        } = *c2.exprs.get(scur)
-                        else {
-                            return Err(NoStdKernelError::new(
-                                E_KERNEL_INVALID_REC,
-                                "malformed sibling parameter telescope",
-                            ));
-                        };
-                        scur = c2.instantiate1(body, p_fv)?;
-                    }
+                    let scur = c2.import_expr(sdecl.type_expr, 0)?;
+                    let scur = c2.peel_param_binders(scur, &param_fvs, "malformed sibling parameter telescope")?;
                     let s_ni_usize = usize::try_from(s_ni).map_err(|_| {
                         NoStdKernelError::new(E_KERNEL_INVALID_REC, "num_indices overflow")
                     })?;
-                    let mut idx_binders: Vec<(u32, KExprId, KExprId)> =
-                        Vec::with_capacity(s_ni_usize);
-                    let mut idx_fvs: Vec<KExprId> = Vec::with_capacity(s_ni_usize);
-                    for _ in 0..s_ni_usize {
-                        scur = c2.whnf(scur, 0)?;
-                        let KExpr::ForallE {
-                            name: _,
-                            ty: dom,
-                            body,
-                        } = *c2.exprs.get(scur)
-                        else {
-                            return Err(NoStdKernelError::new(
-                                E_KERNEL_INVALID_REC,
-                                "malformed sibling index telescope",
-                            ));
-                        };
-                        let (fv_id, fv_expr) = c2.push_local(dom, None)?;
-                        idx_binders.push((fv_id, fv_expr, dom));
-                        idx_fvs.push(fv_expr);
-                        scur = c2.instantiate1(body, fv_expr)?;
-                    }
-                    let sib_c = c2.exprs.alloc(KExpr::Const {
-                        name: sib_nm,
-                        us: ind_lps_k.clone(),
-                    })?;
+                    let (mut all_m_binders, idx_fvs, _) =
+                        c2.open_n_forall_binders(scur, s_ni_usize, "malformed sibling index telescope")?;
+                    let sib_c = c2.exprs.alloc(KExpr::Const { name: sib_nm, us: ind_lps_k.clone() })?;
                     let sib_p = c2.exprs.mk_apps(sib_c, &param_fvs)?;
                     let major_ty = c2.exprs.mk_apps(sib_p, &idx_fvs)?;
                     let (m_fv_id, _) = c2.push_local(major_ty, None)?;
-                    let mut all_m_binders = idx_binders;
                     all_m_binders.push((m_fv_id, major_ty, major_ty));
                     c2.mk_forall_binders(&all_m_binders, elim_sort)
                 })?;
@@ -6922,156 +6620,60 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let sdecl = checker.dag.get_decl(sib_nm).ok_or_else(|| {
                     NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing sibling inductive")
                 })?;
-                let ExportDeclDetail::Ind {
-                    num_params: _,
-                    num_indices: _,
-                    all: _,
-                    ctors: ref s_ctors,
-                    is_rec: _,
-                    is_reflexive: _,
-                    num_nested: _,
-                } = sdecl.detail
-                else {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_REC,
-                        "sibling not Ind",
-                    ));
+                let ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors: ref s_ctors, is_rec: _, is_reflexive: _, num_nested: _ } = sdecl.detail else {
+                    return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, "sibling not Ind"));
                 };
                 for &ctor_nm in s_ctors {
                     let cdecl = checker.dag.get_decl(ctor_nm).ok_or_else(|| {
                         NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing ctor in minor synth")
                     })?;
-                    let ExportDeclDetail::Ctor {
-                        induct: _,
-                        cidx: _,
-                        num_params: _,
-                        num_fields: c_nf,
-                    } = cdecl.detail
-                    else {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_REC,
-                            "ctor decl not Ctor",
-                        ));
+                    let ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: c_nf } = cdecl.detail else {
+                        return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor decl not Ctor"));
                     };
                     let nf = usize::try_from(c_nf).map_err(|_| {
                         NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor num_fields overflow")
                     })?;
 
                     let minor_ty = checker.with_saved_lctx(|c2| {
-                        let mut ccur = c2.import_expr(cdecl.type_expr, 0)?;
-                        for &p_fv in &param_fvs {
-                            ccur = c2.whnf(ccur, 0)?;
-                            let KExpr::ForallE {
-                                name: _,
-                                ty: _,
-                                body,
-                            } = *c2.exprs.get(ccur)
-                            else {
-                                return Err(NoStdKernelError::new(
-                                    E_KERNEL_INVALID_REC,
-                                    "ctor param telescope malformed",
-                                ));
-                            };
-                            ccur = c2.instantiate1(body, p_fv)?;
-                        }
-                        let mut field_binders: Vec<(u32, KExprId, KExprId)> =
-                            Vec::with_capacity(nf);
-                        let mut field_fvs: Vec<KExprId> = Vec::with_capacity(nf);
+                        let ccur = c2.import_expr(cdecl.type_expr, 0)?;
+                        let ccur = c2.peel_param_binders(ccur, &param_fvs, "ctor param telescope malformed")?;
+                        let (field_binders, field_fvs, ccur) =
+                            c2.open_n_forall_binders(ccur, nf, "ctor field telescope malformed")?;
                         let mut ih_tys: Vec<KExprId> = Vec::new();
-                        for _ in 0..nf {
-                            ccur = c2.whnf(ccur, 0)?;
-                            let KExpr::ForallE {
-                                name: _,
-                                ty: f_ty,
-                                body,
-                            } = *c2.exprs.get(ccur)
-                            else {
-                                return Err(NoStdKernelError::new(
-                                    E_KERNEL_INVALID_REC,
-                                    "ctor field telescope malformed",
-                                ));
-                            };
-                            let (fv_id, fv_expr) = c2.push_local(f_ty, None)?;
-                            field_binders.push((fv_id, fv_expr, f_ty));
-                            field_fvs.push(fv_expr);
+                        for &(_, fv_expr, f_ty) in &field_binders {
                             if c2.expr_mentions_any(f_ty, &ind_block, 0)? {
                                 let ih_ty = c2.with_saved_lctx(|c3| {
-                                    let mut fcur = f_ty;
-                                    let mut extra_binders: Vec<(u32, KExprId, KExprId)> =
-                                        Vec::new();
-                                    let mut extra_fvs: Vec<KExprId> = Vec::new();
-                                    loop {
-                                        fcur = c3.whnf(fcur, 0)?;
-                                        if let KExpr::ForallE {
-                                            name: _,
-                                            ty: x_dom,
-                                            body: x_body,
-                                        } = *c3.exprs.get(fcur)
-                                        {
-                                            let (x_id, x_fv) = c3.push_local(x_dom, None)?;
-                                            extra_binders.push((x_id, x_fv, x_dom));
-                                            extra_fvs.push(x_fv);
-                                            fcur = c3.instantiate1(x_body, x_fv)?;
-                                        } else {
-                                            break;
-                                        }
-                                    }
+                                    let (extra_binders, extra_fvs, fcur) = c3.open_all_forall_binders(f_ty)?;
                                     let (fhead, fargs) = c3.exprs.decompose_app(fcur);
-                                    let KExpr::Const {
-                                        name: rec_ind_nm,
-                                        us: _,
-                                    } = *c3.exprs.get(fhead)
-                                    else {
-                                        return Err(NoStdKernelError::new(
-                                            E_KERNEL_INVALID_REC,
-                                            "non-inductive recursive field in minor premise",
-                                        ));
+                                    let KExpr::Const { name: rec_ind_nm, us: _ } = *c3.exprs.get(fhead) else {
+                                        return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, "non-inductive recursive field in minor premise"));
                                     };
-                                    let rec_m_idx = all
-                                        .iter()
-                                        .position(|&a| a == rec_ind_nm)
-                                        .ok_or_else(|| {
-                                            NoStdKernelError::new(
-                                                E_KERNEL_INVALID_REC,
-                                                "recursive field head outside inductive block",
-                                            )
-                                        })?;
-                                    let rec_indices =
-                                        fargs.get(param_fvs.len()..).ok_or_else(|| {
-                                            NoStdKernelError::new(
-                                                E_KERNEL_INVALID_REC,
-                                                "recursive field missing parameter args",
-                                            )
-                                        })?;
+                                    let rec_m_idx = all.iter().position(|&a| a == rec_ind_nm).ok_or_else(|| {
+                                        NoStdKernelError::new(E_KERNEL_INVALID_REC, "recursive field head outside inductive block")
+                                    })?;
+                                    let rec_indices = fargs.get(param_fvs.len()..).ok_or_else(|| {
+                                        NoStdKernelError::new(E_KERNEL_INVALID_REC, "recursive field missing parameter args")
+                                    })?;
                                     let applied_f = c3.exprs.mk_apps(fv_expr, &extra_fvs)?;
-                                    let mut ih_body =
-                                        c3.exprs.mk_apps(motive_fvs[rec_m_idx], rec_indices)?;
-                                    ih_body = c3.exprs.alloc(KExpr::App(ih_body, applied_f))?;
+                                    let ih_body = c3.exprs.mk_apps(motive_fvs[rec_m_idx], rec_indices)?;
+                                    let ih_body = c3.exprs.alloc(KExpr::App(ih_body, applied_f))?;
                                     c3.mk_forall_binders(&extra_binders, ih_body)
                                 })?;
                                 ih_tys.push(ih_ty);
                             }
-                            ccur = c2.instantiate1(body, fv_expr)?;
                         }
                         let ret = c2.whnf(ccur, 0)?;
                         let (_, ret_args) = c2.exprs.decompose_app(ret);
                         let ret_indices = ret_args.get(param_fvs.len()..).ok_or_else(|| {
-                            NoStdKernelError::new(
-                                E_KERNEL_INVALID_REC,
-                                "ctor return type missing params",
-                            )
+                            NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor return type missing params")
                         })?;
-                        let ctor_c = c2.exprs.alloc(KExpr::Const {
-                            name: ctor_nm,
-                            us: ind_lps_k.clone(),
-                        })?;
+                        let ctor_c = c2.exprs.alloc(KExpr::Const { name: ctor_nm, us: ind_lps_k.clone() })?;
                         let ctor_p = c2.exprs.mk_apps(ctor_c, &param_fvs)?;
                         let ctor_app = c2.exprs.mk_apps(ctor_p, &field_fvs)?;
-                        let mut minor_ret = c2.exprs.mk_apps(motive_fvs[sib_idx], ret_indices)?;
-                        minor_ret = c2.exprs.alloc(KExpr::App(minor_ret, ctor_app))?;
+                        let minor_ret = c2.exprs.mk_apps(motive_fvs[sib_idx], ret_indices)?;
+                        let minor_ret = c2.exprs.alloc(KExpr::App(minor_ret, ctor_app))?;
 
-                        let mut ih_binders: Vec<(u32, KExprId, KExprId)> =
-                            Vec::with_capacity(ih_tys.len());
+                        let mut ih_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(ih_tys.len());
                         for ih_ty in ih_tys {
                             let (ih_id, ih_fv) = c2.push_local(ih_ty, None)?;
                             ih_binders.push((ih_id, ih_fv, ih_ty));
@@ -7084,74 +6686,32 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     minor_binders.push((fv_id, fv_expr, minor_ty));
                     minor_fvs.push(fv_expr);
                     if sib_idx == target_idx {
-                        target_rule_specs.push(TargetCtorRuleSpec {
-                            minor_fv: fv_expr,
-                            ctor_decl_idx: ctor_nm,
-                        });
+                        target_rule_specs.push(TargetCtorRuleSpec { minor_fv: fv_expr, ctor_decl_idx: ctor_nm });
                     }
                 }
             }
 
             // 4. Major indices + Major premise + Return type for `target_ind_decl`
             let target_suffix = checker.with_saved_lctx(|c2| {
-                let mut tcur = c2.import_expr(target_ind_decl.type_expr, 0)?;
-                for &p_fv in &param_fvs {
-                    tcur = c2.whnf(tcur, 0)?;
-                    let KExpr::ForallE {
-                        name: _,
-                        ty: _,
-                        body,
-                    } = *c2.exprs.get(tcur)
-                    else {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_REC,
-                            "target ind param telescope malformed",
-                        ));
-                    };
-                    tcur = c2.instantiate1(body, p_fv)?;
-                }
+                let tcur = c2.import_expr(target_ind_decl.type_expr, 0)?;
+                let tcur = c2.peel_param_binders(tcur, &param_fvs, "target ind param telescope malformed")?;
                 let ni_usize = usize::try_from(ind_ni).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_INVALID_REC, "target num_indices overflow")
                 })?;
-                let mut idx_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(ni_usize);
-                let mut idx_fvs: Vec<KExprId> = Vec::with_capacity(ni_usize);
-                for _ in 0..ni_usize {
-                    tcur = c2.whnf(tcur, 0)?;
-                    let KExpr::ForallE {
-                        name: _,
-                        ty: dom,
-                        body,
-                    } = *c2.exprs.get(tcur)
-                    else {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_REC,
-                            "target ind index telescope malformed",
-                        ));
-                    };
-                    let (fv_id, fv_expr) = c2.push_local(dom, None)?;
-                    idx_binders.push((fv_id, fv_expr, dom));
-                    idx_fvs.push(fv_expr);
-                    tcur = c2.instantiate1(body, fv_expr)?;
-                }
-                let ind_c = c2.exprs.alloc(KExpr::Const {
-                    name: target_ind_nm,
-                    us: ind_lps_k.clone(),
-                })?;
+                let (mut all_tail, idx_fvs, _) =
+                    c2.open_n_forall_binders(tcur, ni_usize, "target ind index telescope malformed")?;
+                let ind_c = c2.exprs.alloc(KExpr::Const { name: target_ind_nm, us: ind_lps_k.clone() })?;
                 let ind_p = c2.exprs.mk_apps(ind_c, &param_fvs)?;
                 let major_ty = c2.exprs.mk_apps(ind_p, &idx_fvs)?;
                 let (maj_id, maj_fv) = c2.push_local(major_ty, None)?;
-                let mut ret = c2.exprs.mk_apps(motive_fvs[target_idx], &idx_fvs)?;
-                ret = c2.exprs.alloc(KExpr::App(ret, maj_fv))?;
-                let mut all_tail = idx_binders;
+                let ret = c2.exprs.mk_apps(motive_fvs[target_idx], &idx_fvs)?;
+                let ret = c2.exprs.alloc(KExpr::App(ret, maj_fv))?;
                 all_tail.push((maj_id, maj_fv, major_ty));
                 c2.mk_forall_binders(&all_tail, ret)
             })?;
 
             let mut prefix_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(
-                param_binders
-                    .len()
-                    .saturating_add(motive_binders.len())
-                    .saturating_add(minor_binders.len()),
+                param_binders.len().saturating_add(motive_binders.len()).saturating_add(minor_binders.len()),
             );
             prefix_binders.extend_from_slice(&param_binders);
             prefix_binders.extend_from_slice(&motive_binders);
@@ -7165,115 +6725,39 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let cdecl = checker.dag.get_decl(spec.ctor_decl_idx).ok_or_else(|| {
                     NoStdKernelError::new(E_KERNEL_INVALID_REC, "missing ctor in rhs synth")
                 })?;
-                let ExportDeclDetail::Ctor {
-                    induct: _,
-                    cidx: _,
-                    num_params: _,
-                    num_fields: c_nf,
-                } = cdecl.detail
-                else {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_REC,
-                        "ctor decl not Ctor",
-                    ));
+                let ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: c_nf } = cdecl.detail else {
+                    return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor decl not Ctor"));
                 };
                 let nf = usize::try_from(c_nf).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_INVALID_REC, "ctor num_fields overflow")
                 })?;
                 let rule_inner = checker.with_saved_lctx(|c2| {
-                    let mut ccur = c2.import_expr(cdecl.type_expr, 0)?;
-                    for &p_fv in &param_fvs {
-                        ccur = c2.whnf(ccur, 0)?;
-                        let KExpr::ForallE {
-                            name: _,
-                            ty: _,
-                            body,
-                        } = *c2.exprs.get(ccur)
-                        else {
-                            return Err(NoStdKernelError::new(
-                                E_KERNEL_INVALID_REC,
-                                "ctor param telescope malformed in rhs synth",
-                            ));
-                        };
-                        ccur = c2.instantiate1(body, p_fv)?;
-                    }
-                    let mut field_binders: Vec<(u32, KExprId, KExprId)> = Vec::with_capacity(nf);
-                    let mut field_fvs: Vec<KExprId> = Vec::with_capacity(nf);
+                    let ccur = c2.import_expr(cdecl.type_expr, 0)?;
+                    let ccur = c2.peel_param_binders(ccur, &param_fvs, "ctor param telescope malformed in rhs synth")?;
+                    let (field_binders, field_fvs, _) =
+                        c2.open_n_forall_binders(ccur, nf, "ctor field telescope malformed in rhs synth")?;
                     let mut ih_terms: Vec<KExprId> = Vec::new();
-                    for _ in 0..nf {
-                        ccur = c2.whnf(ccur, 0)?;
-                        let KExpr::ForallE {
-                            name: _,
-                            ty: f_ty,
-                            body,
-                        } = *c2.exprs.get(ccur)
-                        else {
-                            return Err(NoStdKernelError::new(
-                                E_KERNEL_INVALID_REC,
-                                "ctor field telescope malformed in rhs synth",
-                            ));
-                        };
-                        let (fv_id, fv_expr) = c2.push_local(f_ty, None)?;
-                        field_binders.push((fv_id, fv_expr, f_ty));
-                        field_fvs.push(fv_expr);
+                    for &(_, fv_expr, f_ty) in &field_binders {
                         if c2.expr_mentions_any(f_ty, &ind_block, 0)? {
                             let ih_term = c2.with_saved_lctx(|c3| {
-                                let mut fcur = f_ty;
-                                let mut extra_binders: Vec<(u32, KExprId, KExprId)> = Vec::new();
-                                let mut extra_fvs: Vec<KExprId> = Vec::new();
-                                loop {
-                                    fcur = c3.whnf(fcur, 0)?;
-                                    if let KExpr::ForallE {
-                                        name: _,
-                                        ty: x_dom,
-                                        body: x_body,
-                                    } = *c3.exprs.get(fcur)
-                                    {
-                                        let (x_id, x_fv) = c3.push_local(x_dom, None)?;
-                                        extra_binders.push((x_id, x_fv, x_dom));
-                                        extra_fvs.push(x_fv);
-                                        fcur = c3.instantiate1(x_body, x_fv)?;
-                                    } else {
-                                        break;
-                                    }
-                                }
+                                let (extra_binders, extra_fvs, fcur) = c3.open_all_forall_binders(f_ty)?;
                                 let (fhead, fargs) = c3.exprs.decompose_app(fcur);
-                                let KExpr::Const {
-                                    name: rec_ind_nm,
-                                    us: _,
-                                } = *c3.exprs.get(fhead)
-                                else {
-                                    return Err(NoStdKernelError::new(
-                                        E_KERNEL_INVALID_REC,
-                                        "non-inductive recursive field in rhs synth",
-                                    ));
+                                let KExpr::Const { name: rec_ind_nm, us: _ } = *c3.exprs.get(fhead) else {
+                                    return Err(NoStdKernelError::new(E_KERNEL_INVALID_REC, "non-inductive recursive field in rhs synth"));
                                 };
                                 let rec_const_nm = if rec_ind_nm == target_ind_nm {
                                     decl.name
                                 } else {
-                                    let sib_rec_str =
-                                        format!("{}.rec", c3.dag.names().display(rec_ind_nm));
+                                    let sib_rec_str = format!("{}.rec", c3.dag.names().display(rec_ind_nm));
                                     c3.dag.names().lookup_dotted(&sib_rec_str).ok_or_else(|| {
-                                        NoStdKernelError::new(
-                                            E_KERNEL_INVALID_REC,
-                                            format!(
-                                                "missing mutual recursor `{sib_rec_str}` in export DAG"
-                                            ),
-                                        )
+                                        NoStdKernelError::new(E_KERNEL_INVALID_REC, format!("missing mutual recursor `{sib_rec_str}` in export DAG"))
                                     })?
                                 };
-                                let rec_indices =
-                                    fargs.get(param_fvs.len()..).ok_or_else(|| {
-                                        NoStdKernelError::new(
-                                            E_KERNEL_INVALID_REC,
-                                            "recursive field missing parameter args in rhs",
-                                        )
-                                    })?;
-                                let applied_f = c3.exprs.mk_apps(fv_expr, &extra_fvs)?;
-                                let mut rec_call = c3.exprs.alloc(KExpr::Const {
-                                    name: rec_const_nm,
-                                    us: rec_lps_k.clone(),
+                                let rec_indices = fargs.get(param_fvs.len()..).ok_or_else(|| {
+                                    NoStdKernelError::new(E_KERNEL_INVALID_REC, "recursive field missing parameter args in rhs")
                                 })?;
+                                let applied_f = c3.exprs.mk_apps(fv_expr, &extra_fvs)?;
+                                let mut rec_call = c3.exprs.alloc(KExpr::Const { name: rec_const_nm, us: rec_lps_k.clone() })?;
                                 rec_call = c3.exprs.mk_apps(rec_call, &param_fvs)?;
                                 rec_call = c3.exprs.mk_apps(rec_call, &motive_fvs)?;
                                 rec_call = c3.exprs.mk_apps(rec_call, &minor_fvs)?;
@@ -7283,14 +6767,12 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                             })?;
                             ih_terms.push(ih_term);
                         }
-                        ccur = c2.instantiate1(body, fv_expr)?;
                     }
-                    let mut body_app = c2.exprs.mk_apps(spec.minor_fv, &field_fvs)?;
-                    body_app = c2.exprs.mk_apps(body_app, &ih_terms)?;
+                    let body_app = c2.exprs.mk_apps(spec.minor_fv, &field_fvs)?;
+                    let body_app = c2.exprs.mk_apps(body_app, &ih_terms)?;
                     c2.mk_lam_binders(&field_binders, body_app)
                 })?;
-                let rhs_full = checker.mk_lam_binders(&prefix_binders, rule_inner)?;
-                expected_rhss.push(rhs_full);
+                expected_rhss.push(checker.mk_lam_binders(&prefix_binders, rule_inner)?);
             }
 
             Ok((expected_rec_ty, expected_rhss))
@@ -7382,18 +6864,22 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     }
 
     fn check_decl(&mut self, decl: &ExportDecl) -> Result<VerifiedDeclSummary, NoStdKernelError> {
+        let lp_count = check_export_dag_level_param_count_and_unique(
+            &decl.level_params,
+            self.limits.max_depth.max(MAX_NOSTD_EXPR_DEPTH),
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
+                E_KERNEL_UNBOUND_LEVEL_PARAM,
+                format!(
+                    "duplicate or excessive universe level parameters in declaration `{}`",
+                    self.dag.names().display(decl.name)
+                ),
+            )
+        })?;
         let mut allowed_lps: BTreeSet<u32> = BTreeSet::new();
-        for &lp in &decl.level_params {
-            if !allowed_lps.insert(lp) {
-                return Err(NoStdKernelError::new(
-                    E_KERNEL_UNBOUND_LEVEL_PARAM,
-                    format!(
-                        "duplicate universe level parameter `{}` in declaration `{}`",
-                        self.dag.names().display(lp),
-                        self.dag.names().display(decl.name)
-                    ),
-                ));
-            }
+        for &lp in &decl.level_params[..lp_count] {
+            allowed_lps.insert(lp);
         }
 
         self.validate_expr_level_params(decl.type_expr, &allowed_lps)?;
@@ -7652,78 +7138,106 @@ enum VisitState {
     Visited,
 }
 
-fn collect_expr_lit_deps(dag: &ExportDag, root_id: u64, deps: &mut BTreeSet<u32>) -> Result<(), NoStdKernelError> {
-    let mut stack = vec![root_id];
-    let mut seen = BTreeSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
+pub(super) fn collect_decl_detail_deps<E: AstEnvView + ?Sized>(
+    env: &E,
+    decl: &ExportDecl,
+    raw_deps: &mut BTreeSet<u32>,
+) -> Result<(), NoStdKernelError> {
+    collect_expr_deps_in_env(env, decl.type_expr, true, raw_deps)
+        .map_err(|e| NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, e.message))?;
+    if let Some(v) = decl.value_expr {
+        collect_expr_deps_in_env(env, v, true, raw_deps)
+            .map_err(|e| NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, e.message))?;
+    }
+    match &decl.detail {
+        ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors, is_rec: _, is_reflexive: _, num_nested: _ } => {
+            raw_deps.extend(all.iter().copied());
+            raw_deps.extend(ctors.iter().copied());
         }
-        let expr = dag.get_expr(id).ok_or_else(|| {
-            NoStdKernelError::new(
-                E_KERNEL_UNKNOWN_CONST,
-                format!("dangling expression reference id {id}"),
-            )
-        })?;
-        match expr {
-            ExportExpr::Const { name, us: _ } => {
-                deps.insert(*name);
-            }
-            ExportExpr::App { fn_expr, arg_expr } => {
-                stack.push(*fn_expr);
-                stack.push(*arg_expr);
-            }
-            ExportExpr::Lam {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            }
-            | ExportExpr::ForallE {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            } => {
-                stack.push(*ty);
-                stack.push(*body);
-            }
-            ExportExpr::LetE {
-                decl_name: _,
-                ty,
-                val,
-                body,
-                nondep: _,
-            } => {
-                stack.push(*ty);
-                stack.push(*val);
-                stack.push(*body);
-            }
-            ExportExpr::Proj {
-                type_name,
-                idx: _,
-                struct_expr,
-            } => {
-                deps.insert(*type_name);
-                stack.push(*struct_expr);
-            }
-            ExportExpr::MData { inner } => {
-                stack.push(*inner);
-            }
-            ExportExpr::Lit(ExportLit::NatVal(_)) => {
-                if let Some(nm) = dag.names().lookup_dotted("Nat") {
-                    deps.insert(nm);
-                }
-            }
-            ExportExpr::Lit(ExportLit::StrVal(_)) => {
-                if let Some(nm) = dag.names().lookup_dotted("String") {
-                    deps.insert(nm);
-                }
-            }
-            ExportExpr::BVar(_) | ExportExpr::Sort(_) => {}
+        ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => {
+            raw_deps.insert(*induct);
         }
+        ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules, k: _ } => {
+            raw_deps.extend(all.iter().copied());
+            for r in rules {
+                raw_deps.insert(r.ctor);
+                collect_expr_deps_in_env(env, r.rhs, true, raw_deps)
+                    .map_err(|e| NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, e.message))?;
+            }
+        }
+        ExportDeclDetail::Axiom
+        | ExportDeclDetail::Def { hints: _ }
+        | ExportDeclDetail::Thm
+        | ExportDeclDetail::Opaque
+        | ExportDeclDetail::Quot { quot_kind: _ } => {}
     }
     Ok(())
+}
+
+pub(super) fn run_topo_dfs<F, D>(
+    roots: &[u32],
+    rep_of: &BTreeMap<u32, u32>,
+    block_members: &BTreeMap<u32, Vec<u32>>,
+    max_decls: usize,
+    mut collect_deps: F,
+    display_name: D,
+) -> Result<Vec<Vec<u32>>, NoStdKernelError>
+where
+    F: FnMut(u32) -> Result<Vec<u32>, NoStdKernelError>,
+    D: Fn(u32) -> String,
+{
+    struct Frame {
+        rep: u32,
+        deps: Vec<u32>,
+        next_idx: usize,
+    }
+    let mut state: BTreeMap<u32, VisitState> = BTreeMap::new();
+    let mut topo_blocks: Vec<Vec<u32>> = Vec::new();
+    let mut total_decls: usize = 0;
+
+    for &root_name in roots {
+        let root_rep = *rep_of.get(&root_name).unwrap_or(&root_name);
+        if state.get(&root_rep).copied().unwrap_or(VisitState::Unvisited) == VisitState::Visited {
+            continue;
+        }
+        let root_deps = collect_deps(root_rep)?;
+        state.insert(root_rep, VisitState::Visiting);
+        let mut stack: Vec<Frame> = vec![Frame { rep: root_rep, deps: root_deps, next_idx: 0 }];
+        while let Some(frame) = stack.last_mut() {
+            if frame.next_idx < frame.deps.len() {
+                let next_rep = frame.deps[frame.next_idx];
+                frame.next_idx = frame.next_idx.saturating_add(1);
+                match state.get(&next_rep).copied().unwrap_or(VisitState::Unvisited) {
+                    VisitState::Visited => continue,
+                    VisitState::Visiting => {
+                        return Err(NoStdKernelError::new(
+                            E_KERNEL_CYCLIC_DECL,
+                            format!("cyclic declaration dependency involving `{}` detected", display_name(next_rep)),
+                        ));
+                    }
+                    VisitState::Unvisited => {
+                        let ndeps = collect_deps(next_rep)?;
+                        state.insert(next_rep, VisitState::Visiting);
+                        stack.push(Frame { rep: next_rep, deps: ndeps, next_idx: 0 });
+                    }
+                }
+            } else {
+                let done_rep = frame.rep;
+                stack.pop();
+                state.insert(done_rep, VisitState::Visited);
+                let members = block_members.get(&done_rep).cloned().unwrap_or_else(|| vec![done_rep]);
+                total_decls = total_decls.saturating_add(members.len());
+                if total_decls > max_decls {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_DECL_LIMIT_EXCEEDED,
+                        format!("reachable declarations ({total_decls}) exceed limit ({max_decls})"),
+                    ));
+                }
+                topo_blocks.push(members);
+            }
+        }
+    }
+    Ok(topo_blocks)
 }
 
 fn build_reachable_topo_order(
@@ -7951,25 +7465,11 @@ fn build_reachable_topo_order_multi(
         block_members.insert(nm, vec![nm]);
     }
 
-    let mut state: BTreeMap<u32, VisitState> = BTreeMap::new();
-    let mut topo_blocks: Vec<Vec<u32>> = Vec::new();
-    let mut total_decls: usize = 0;
-
-    // Iterative explicit-stack 3-color DFS (zero native-stack recursion!)
-    struct Frame {
-        rep: u32,
-        deps: Vec<u32>,
-        next_idx: usize,
-    }
-
-    let collect_block_deps = |rep: u32| -> Result<(Vec<u32>, bool), NoStdKernelError> {
+    let collect_block_deps = |rep: u32| -> Result<Vec<u32>, NoStdKernelError> {
         let members = block_members.get(&rep).cloned().unwrap_or_else(|| vec![rep]);
         let is_ind_block = members.iter().any(|&m| {
             dag.get_decl(m).is_some_and(|d| {
-                matches!(
-                    d.kind,
-                    ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec
-                )
+                matches!(d.kind, ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec)
             })
         });
         let mut raw_deps: BTreeSet<u32> = BTreeSet::new();
@@ -7977,64 +7477,10 @@ fn build_reachable_topo_order_multi(
             let decl = dag.get_decl(m).ok_or_else(|| {
                 NoStdKernelError::new(
                     E_KERNEL_UNKNOWN_CONST,
-                    format!(
-                        "declaration `{}` missing from export DAG",
-                        dag.names().display(m)
-                    ),
+                    format!("declaration `{}` missing from export DAG", dag.names().display(m)),
                 )
             })?;
-            collect_expr_lit_deps(dag, decl.type_expr, &mut raw_deps)?;
-            if let Some(v) = decl.value_expr {
-                collect_expr_lit_deps(dag, v, &mut raw_deps)?;
-            }
-            match &decl.detail {
-                ExportDeclDetail::Ind {
-                    num_params: _,
-                    num_indices: _,
-                    all,
-                    ctors,
-                    is_rec: _,
-                    is_reflexive: _,
-                    num_nested: _,
-                } => {
-                    for &a in all {
-                        raw_deps.insert(a);
-                    }
-                    for &c in ctors {
-                        raw_deps.insert(c);
-                    }
-                }
-                ExportDeclDetail::Ctor {
-                    induct,
-                    cidx: _,
-                    num_params: _,
-                    num_fields: _,
-                } => {
-                    raw_deps.insert(*induct);
-                }
-                ExportDeclDetail::Rec {
-                    all,
-                    num_params: _,
-                    num_indices: _,
-                    num_motives: _,
-                    num_minors: _,
-                    rules,
-                    k: _,
-                } => {
-                    for &a in all {
-                        raw_deps.insert(a);
-                    }
-                    for r in rules {
-                        raw_deps.insert(r.ctor);
-                        collect_expr_lit_deps(dag, r.rhs, &mut raw_deps)?;
-                    }
-                }
-                ExportDeclDetail::Axiom
-                | ExportDeclDetail::Def { hints: _ }
-                | ExportDeclDetail::Thm
-                | ExportDeclDetail::Opaque
-                | ExportDeclDetail::Quot { quot_kind: _ } => {}
-            }
+            collect_decl_detail_deps(dag, decl, &mut raw_deps)?;
         }
         let mut dep_reps: Vec<u32> = Vec::with_capacity(raw_deps.len());
         let mut seen_reps: BTreeSet<u32> = BTreeSet::new();
@@ -8054,10 +7500,7 @@ fn build_reachable_topo_order_multi(
                 if !is_ind_block {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_CYCLIC_DECL,
-                        format!(
-                            "self-cyclic declaration `{}` detected in export DAG",
-                            dag.names().display(rep)
-                        ),
+                        format!("self-cyclic declaration `{}` detected in export DAG", dag.names().display(rep)),
                     ));
                 }
                 continue;
@@ -8066,71 +7509,17 @@ fn build_reachable_topo_order_multi(
                 dep_reps.push(drep);
             }
         }
-        Ok((dep_reps, is_ind_block))
+        Ok(dep_reps)
     };
 
-    for &root_name in root_names {
-        let root_rep = *rep_of.get(&root_name).unwrap_or(&root_name);
-        if state.get(&root_rep).copied().unwrap_or(VisitState::Unvisited) == VisitState::Visited {
-            continue;
-        }
-        let (root_deps, _) = collect_block_deps(root_rep)?;
-        state.insert(root_rep, VisitState::Visiting);
-        let mut stack: Vec<Frame> = vec![Frame {
-            rep: root_rep,
-            deps: root_deps,
-            next_idx: 0,
-        }];
-
-        while let Some(frame) = stack.last_mut() {
-            if frame.next_idx < frame.deps.len() {
-                let next_rep = frame.deps[frame.next_idx];
-                frame.next_idx = frame.next_idx.saturating_add(1);
-                match state.get(&next_rep).copied().unwrap_or(VisitState::Unvisited) {
-                    VisitState::Visited => continue,
-                    VisitState::Visiting => {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_CYCLIC_DECL,
-                            format!(
-                                "cyclic declaration dependency involving `{}` detected",
-                                dag.names().display(next_rep)
-                            ),
-                        ));
-                    }
-                    VisitState::Unvisited => {
-                        let (ndeps, _) = collect_block_deps(next_rep)?;
-                        state.insert(next_rep, VisitState::Visiting);
-                        stack.push(Frame {
-                            rep: next_rep,
-                            deps: ndeps,
-                            next_idx: 0,
-                        });
-                    }
-                }
-            } else {
-                let done_rep = frame.rep;
-                stack.pop();
-                state.insert(done_rep, VisitState::Visited);
-                let members = block_members
-                    .get(&done_rep)
-                    .cloned()
-                    .unwrap_or_else(|| vec![done_rep]);
-                total_decls = total_decls.saturating_add(members.len());
-                if total_decls > limits.max_decls {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_DECL_LIMIT_EXCEEDED,
-                        format!(
-                            "reachable declarations ({total_decls}) exceed limit ({})",
-                            limits.max_decls
-                        ),
-                    ));
-                }
-                topo_blocks.push(members);
-            }
-        }
-    }
-
-    Ok(topo_blocks)
+    run_topo_dfs(
+        root_names,
+        &rep_of,
+        &block_members,
+        limits.max_decls,
+        collect_block_deps,
+        |id| dag.names().display(id),
+    )
 }
 
 /// Independently typecheck `target_root` and its entire transitive declaration closure inside

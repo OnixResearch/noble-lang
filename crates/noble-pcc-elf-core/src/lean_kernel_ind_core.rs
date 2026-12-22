@@ -1333,3 +1333,84 @@ pub fn validate_rec_telescope_and_elim(
     }
     Ok(elim_mode)
 }
+
+/// Verus-verified recursor major-premise argument index bounds check (`try_reduce_rec`).
+///
+/// Computes `major_idx = num_params + num_motives + num_minors + num_indices` with zero
+/// integer overflow and proves `major_idx < args_len`, failing closed with `InvalidRec`
+/// whenever any sum overflows or the application spine lacks a major premise.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(major_idx) =>
+                (major_idx as int)
+                    == (num_params as int)
+                        + (num_motives as int)
+                        + (num_minors as int)
+                        + (num_indices as int)
+                && major_idx < args_len,
+            Err(IndCoreError::InvalidRec) =>
+                (num_params as int)
+                    + (num_motives as int)
+                    + (num_minors as int)
+                    + (num_indices as int)
+                    >= (args_len as int),
+            Err(_) => false,
+        },
+))]
+pub fn check_inductive_recursor_major_bounds(
+    num_params: u64,
+    num_motives: u64,
+    num_minors: u64,
+    num_indices: u64,
+    args_len: usize,
+) -> Result<usize, IndCoreError> {
+    let cap: u64 = args_len as u64;
+    if num_params >= cap {
+        return Err(IndCoreError::InvalidRec);
+    }
+    let rem1: u64 = cap - num_params;
+    if num_motives >= rem1 {
+        return Err(IndCoreError::InvalidRec);
+    }
+    let rem2: u64 = rem1 - num_motives;
+    if num_minors >= rem2 {
+        return Err(IndCoreError::InvalidRec);
+    }
+    let rem3: u64 = rem2 - num_minors;
+    if num_indices >= rem3 {
+        return Err(IndCoreError::InvalidRec);
+    }
+    let major_u64: u64 = num_params + num_motives + num_minors + num_indices;
+    Ok(major_u64 as usize)
+}
+
+/// Verus-verified Lean 4 `Quot` declaration header and universe-parameter arity check.
+///
+/// Tag encoding: `0 = Quot` (1 lp), `1 = Quot.mk` (1 lp), `2 = Quot.lift` (2 lps), `3 = Quot.ind` (1 lp).
+/// Rejects any `value_expr`, unknown tag `> 3`, mismatched canonical name, or wrong `level_params_len`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (
+            !has_value_expr
+            && name_matches_expected
+            && quot_kind_tag <= 3u8
+            && (if quot_kind_tag == 2u8 { level_params_len == 2usize } else { level_params_len == 1usize })
+        ),
+        res.is_err() ==> (res == Err(IndCoreError::InvalidInd) || res == Err(IndCoreError::LevelArityMismatch)),
+))]
+pub fn check_quot_decl_header_and_arity(
+    quot_kind_tag: u8,
+    name_matches_expected: bool,
+    level_params_len: usize,
+    has_value_expr: bool,
+) -> Result<(), IndCoreError> {
+    if has_value_expr || !name_matches_expected || quot_kind_tag > 3u8 {
+        return Err(IndCoreError::InvalidInd);
+    }
+    let expected_lps: usize = if quot_kind_tag == 2u8 { 2usize } else { 1usize };
+    if level_params_len != expected_lps {
+        return Err(IndCoreError::LevelArityMismatch);
+    }
+    Ok(())
+}
