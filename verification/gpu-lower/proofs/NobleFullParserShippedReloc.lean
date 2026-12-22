@@ -6,7 +6,7 @@
   Specs with Relocatable Native Parser Soundness and Negative Malformed-Input Refutations.
 
   Core Deliverables:
-  1. **Shipped HTTP/1.1 (`3,682 B`, `352 B` stack) & DNS (`1,180 B`, `160 B` stack) Relocation
+  1. **Shipped HTTP/1.1 (`2,831 B`, `256 B` stack) & DNS (`1,180 B`, `160 B` stack) Relocation
      Bridge**:
      - Connects `NobleFullParserRelocatable` (`RelocatableLayout`, `ValidRelocatablePre`,
        `canonicalFixedLayout`, `pic_x86_bytes_relocation_bridge`) directly to the shipped
@@ -353,7 +353,7 @@ def ShippedParserKind.bytes : ShippedParserKind → List UInt8
   | .dns   => dnsShippedBytes
 
 def ShippedParserKind.stackBound : ShippedParserKind → Nat
-  | .http1 => 352
+  | .http1 => 256
   | .dns   => 160
 
 def ShippedParserKind.spec : ShippedParserKind → Int → List Nat → Int
@@ -364,10 +364,10 @@ def ShippedParserKind.outputs : ShippedParserKind → Int → List Nat → Optio
   | .http1 => http1ReqParseOutputs
   | .dns   => dnsWireParseOutputs
 
-/-- Verified artifact metadata for shipped HTTP/1.1 (`3,682 B`, `352 B` stack) and
+/-- Verified artifact metadata for shipped HTTP/1.1 (`2,831 B`, `256 B` stack) and
     DNS (`1,180 B`, `160 B` stack). -/
 theorem shipped_parsers_artifact_metadata :
-    ShippedParserKind.http1.bytes.length = 3682 ∧
+    ShippedParserKind.http1.bytes.length = 2831 ∧
     ShippedParserKind.dns.bytes.length = 1180 ∧
     ShippedParserKind.http1.bytes.length ≠ 89 ∧
     ShippedParserKind.dns.bytes.length ≠ 85 ∧
@@ -1236,7 +1236,7 @@ theorem shipped_http1_dns_two_layouts_nonvacuous :
   · let inp := http1OkReqBytes.map UInt8.ofNat
     obtain ⟨s, hE, _, hRax, hOut, _, _, _, _, _, _⟩ :=
       shipped_parser_reloc_universal_sound .http1 1#64 inp.length inp
-        (highRelocatedLayout inp) (highRelocatedLayout_valid inp 352 (by decide) (by decide) (by decide) rfl)
+        (highRelocatedLayout inp) (highRelocatedLayout_valid inp 256 (by decide) (by decide) (by decide) rfl)
     have hMap : inp.map UInt8.toNat = http1OkReqBytes := rfl
     have hKat := NobleFullParserRefinement.http1_kat_ok_get
     dsimp only [ShippedParserKind.spec, ShippedParserKind.outputs] at hRax hOut
@@ -1246,7 +1246,7 @@ theorem shipped_http1_dns_two_layouts_nonvacuous :
   · let inp := http1ClTeBytes.map UInt8.ofNat
     obtain ⟨s, hE, _, hRax, _, _, _, _, _, _, _⟩ :=
       shipped_parser_reloc_universal_sound .http1 1#64 inp.length inp
-        (highRelocatedLayout inp) (highRelocatedLayout_valid inp 352 (by decide) (by decide) (by decide) rfl)
+        (highRelocatedLayout inp) (highRelocatedLayout_valid inp 256 (by decide) (by decide) (by decide) rfl)
     have hMap : inp.map UInt8.toNat = http1ClTeBytes := rfl
     have hKat := NobleFullParserRefinement.http1_kat_reject_cl_te
     dsimp only [ShippedParserKind.spec] at hRax

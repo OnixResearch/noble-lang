@@ -33,7 +33,7 @@ def Parser.code : Parser → List UInt8
 
 -- Frame below entry RSP, excluding the caller-provided return address.
 def Parser.stack : Parser → Nat
-  | .http => 352
+  | .http => 256
   | .dns => 160
 
 def Parser.spec : Parser → Int → List Nat → Int

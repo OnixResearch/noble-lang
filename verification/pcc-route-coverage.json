@@ -1042,14 +1042,14 @@
     "kernels/parse/http1_req_parse.nssa": {
       "regalloc_leaf": {
         "compile": "ok",
-        "text_len": 3682,
+        "text_len": 2831,
         "baseline_text_len": 9061,
         "verify": "rejected",
         "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
       },
       "regalloc_linked": {
         "compile": "ok",
-        "text_len": 5587,
+        "text_len": 5521,
         "baseline_text_len": 9061,
         "verify": "skipped",
         "error_code": "E_COVERAGE_RESOURCE_BUDGET"

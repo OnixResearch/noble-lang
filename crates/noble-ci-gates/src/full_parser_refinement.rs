@@ -41,9 +41,9 @@ const HTTP1_PIN: ParserPin = ParserPin {
     symbol: "noble_http1_req_parse",
     lean_def: "http1ReqParseSpec",
     ssa_blake3: "ed4bc2f68d4c8d5c92f87e5b61e32239b24c1e3105c16459001d4634cfc3f8a1",
-    raw_text_blake3: "6fcbedc6d0bdb41e91a5fd112b455c6a111bbe07d55c6fa8ecf8f81919aa54c3",
-    text_len: 3682,
-    stack_bound: 352,
+    raw_text_blake3: "d0129ac81574e511da15d3d80d3707b649aa6a29357f7c8df74548b0a67a0401",
+    text_len: 2831,
+    stack_bound: 256,
     gate_bytes: 89,
 };
 
@@ -53,7 +53,7 @@ const DNS_PIN: ParserPin = ParserPin {
     symbol: "noble_dns_wire_parse",
     lean_def: "dnsWireParseSpec",
     ssa_blake3: "52ee8efd809d8791c8cbdda93b252bcdc87c84bee3e785107193c4eea51e55a3",
-    raw_text_blake3: "32b7b3e57081eeed84ad83fb0ad25eaefe275a560551e5dc1209c7ca938237ce",
+    raw_text_blake3: "87b56ab54a6326fa94b6e97c8639d542841677f93ef4aaf79c281d447df37448",
     text_len: 1180,
     stack_bound: 160,
     gate_bytes: 85,
@@ -1869,7 +1869,7 @@ fn check_route_ledger(
                     route: "regalloc_leaf",
                     fields: vec![
                         ("compile", json!("ok")),
-                        ("text_len", json!(3682)),
+                        ("text_len", json!(2831)),
                         ("verify", json!("rejected")),
                         ("error_code", json!("E_PCC_REGALLOC_ALLOC_MAP_INVALID")),
                     ],
@@ -1878,7 +1878,7 @@ fn check_route_ledger(
                     route: "regalloc_linked",
                     fields: vec![
                         ("compile", json!("ok")),
-                        ("text_len", json!(5587)),
+                        ("text_len", json!(5521)),
                         ("verify", json!("skipped")),
                         ("error_code", json!("E_COVERAGE_RESOURCE_BUDGET")),
                     ],
@@ -2512,7 +2512,7 @@ fn run_full_parser_inner(
     ) {
         Ok((rc_json, unsupported)) => {
             if unsupported {
-                let message = "release metadata overstates the HTTP/DNS parser evidence: the module records observedBytesKAT and the route ledger has no certificate for the shipped leaf bytes (http1 leaf rejected E_PCC_REGALLOC_ALLOC_MAP_INVALID, linked skipped E_COVERAGE_RESOURCE_BUDGET; dns leaf rejected E_PCC_REGALLOC_UNSUPPORTED_OP, linked verified only for the 1,992-byte lowering). Expected per-symbol tier AUTHENTICATED_BYTES with evidence_scope spec_only_no_compiled_byte_refinement and manifest semantic_admission:false; otherwise require universal executable refinement of the 3,682/1,180-byte artifacts.";
+                let message = "release metadata overstates the HTTP/DNS parser evidence: the module records observedBytesKAT and the route ledger has no certificate for the shipped leaf bytes (http1 leaf rejected E_PCC_REGALLOC_ALLOC_MAP_INVALID, linked skipped E_COVERAGE_RESOURCE_BUDGET; dns leaf rejected E_PCC_REGALLOC_UNSUPPORTED_OP, linked verified only for the 1,992-byte lowering). Expected per-symbol tier AUTHENTICATED_BYTES with evidence_scope spec_only_no_compiled_byte_refinement and manifest semantic_admission:false; otherwise require universal executable refinement of the 2,831/1,180-byte artifacts.";
                 log(&format!(
                     "[full-parser] {}: {message}",
                     if opts.strict_release_claim || opts.check {
