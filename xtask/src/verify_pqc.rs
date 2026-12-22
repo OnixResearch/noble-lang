@@ -1849,26 +1849,33 @@ fn run_lean_triple_kernel(
         }
         println!("  [con-ron --verified OK] {}", stdout_lines[0]);
 
-        // 6. Kernel 3: `leanchecker-paranoid --fresh --verbose <Mod>`.
-        let par_out = Command::new(&paranoid_bin)
-            .args(["--fresh", "--verbose", module])
+        // 6. Kernel 3: `leanchecker-paranoid --fresh --from-export --verbose <export_file>`
+        // (matching `option_b_sandbox.rs` and `flake.nix` so all 3 kernels check the exact same
+        // exported NDJSON DAG without replaying unrelated Init/Std `.olean`s).
+        let mut par_cmd = Command::new(&paranoid_bin);
+        par_cmd
+            .args(["--fresh", "--from-export", "--verbose"])
+            .arg(&export_file)
             .envs(&lean_env)
+            .env_remove("LEAN_PATH");
+        let par_out = par_cmd
             .output()
             .map_err(|e| format!("failed to spawn leanchecker-paranoid for {module}: {e}"))?;
-        let par_combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&par_out.stdout),
-            String::from_utf8_lossy(&par_out.stderr)
-        );
+        let par_stdout = String::from_utf8_lossy(&par_out.stdout);
+        let par_stderr = String::from_utf8_lossy(&par_out.stderr);
+        let par_combined = format!("{par_stdout}{par_stderr}");
         if !par_out.status.success() {
             return Err(format!(
-                "leanchecker-paranoid --fresh failed for {module}:\n{par_combined}"
+                "leanchecker-paranoid --fresh --from-export failed for {module}:\n{par_combined}"
             ));
         }
-        let expected_sentinel = format!("replaying {module} with --fresh");
-        if !par_combined.contains(&expected_sentinel) {
+        let expected_sentinel = "Lean default kernel accepts the solution";
+        if !par_stdout
+            .lines()
+            .any(|line| line.trim() == expected_sentinel)
+        {
             return Err(format!(
-                "leanchecker-paranoid missing expected replay sentinel for {module}:\n{par_combined}"
+                "leanchecker-paranoid --fresh --from-export missing expected sentinel `{expected_sentinel}` for {module}:\n{par_combined}"
             ));
         }
         let par_lower = par_combined.to_ascii_lowercase();
@@ -1885,7 +1892,7 @@ fn run_lean_triple_kernel(
                 ));
             }
         }
-        println!("  [leanchecker-paranoid --fresh OK] {module} verified");
+        println!("  [leanchecker-paranoid --fresh --from-export OK] {module} verified");
 
         // 7. Module-specific interpreter/regeneration/corpus checks.
         run_module_post_checks(root, work_dir, &proofs_dir, &lean_bin, &lean_env, module)?;

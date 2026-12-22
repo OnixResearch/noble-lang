@@ -61,6 +61,57 @@ pub const COMPOSED_ROOT_LEN: usize = 14243;
 pub const COMPOSED_ROOT_BLAKE3: &str =
     "32f846674d7f7cf69585648007dcac0704216280068030b1e709b6e7c8350a7e";
 
+/// Cryptographic binding between an x86_64/AVX2/AVX-512/SWAR Rust emitter and
+/// its embedded machine-byte array inside the Lean 4.35 byte-level proof.
+pub struct EmbeddedByteProofPin {
+    pub label: &'static str,
+    pub emitter_rel: &'static str,
+    pub emitter_blake3: &'static str,
+    pub lean_rel: &'static str,
+    pub lean_marker: &'static str,
+    pub expected_len: usize,
+    pub expected_blake3: &'static str,
+}
+
+pub const EMBEDDED_BYTE_PROOF_PINS: &[EmbeddedByteProofPin] = &[
+    EmbeddedByteProofPin {
+        label: "literal_find_avx2",
+        emitter_rel: "crates/noble-lower/src/literal_find_avx2.rs",
+        emitter_blake3: "732681daf02d58a2ff162dd82aa4e141e7416e8f46e4b0500aeb86ef27e4e168",
+        lean_rel: "verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean",
+        lean_marker: "def literalFindAvx2Bytes : List UInt8 :=",
+        expected_len: 412,
+        expected_blake3: "9b4f325f81efc1088b9c385e41b51e9e9bdf28584bf36d511d89e9fed41f8886",
+    },
+    EmbeddedByteProofPin {
+        label: "literal_find_avx512",
+        emitter_rel: "crates/noble-lower/src/literal_find_avx512.rs",
+        emitter_blake3: "5c437b17484dda015d53043b3e136f68b024c5b28fc3d35d499e2fecf09ecd03",
+        lean_rel: "verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean",
+        lean_marker: "def literalFindAvx512Bytes : List UInt8 :=",
+        expected_len: 947,
+        expected_blake3: "58086d158917d9cf49b6f601f35a04a58a8ab431004d3ad7a2ccc90b922f7746",
+    },
+    EmbeddedByteProofPin {
+        label: "literal_find_swar_fast",
+        emitter_rel: "crates/noble-lower/src/literal_find_avx512.rs",
+        emitter_blake3: "5c437b17484dda015d53043b3e136f68b024c5b28fc3d35d499e2fecf09ecd03",
+        lean_rel: "verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean",
+        lean_marker: "def literalFindSwarFastBytes : List UInt8 :=",
+        expected_len: 658,
+        expected_blake3: "d173dd3d28dfb2047cd03e5095f749a963aec9670235c479c2dbbe9283b67e1b",
+    },
+    EmbeddedByteProofPin {
+        label: "adler32_avx512",
+        emitter_rel: "crates/noble-lower/src/adler32_avx512.rs",
+        emitter_blake3: "ca361881cb6b61586f9de632fdf33d2e72c727502e0c505a84a7cab68582a1da",
+        lean_rel: "verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean",
+        lean_marker: "def adler32Avx512Bytes : List UInt8 :=",
+        expected_len: 987,
+        expected_blake3: "8cbb8504e9380a7d28aacd88880b67f00e0e41f94f6ade73890927994129dced",
+    },
+];
+
 /// Summary returned on successful proof-sync verification (ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofSyncSummary {
@@ -81,7 +132,7 @@ fn hash_file_blake3(root: &Path, rel: &str) -> Result<String, String> {
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-fn parse_lean_hex_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>, String> {
+fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>, String> {
     let start = text.find(marker).ok_or_else(|| {
         format!("E_PROOF_SYNC_DRIFT: `{label}` missing marker `{marker}`")
     })?;
@@ -96,6 +147,12 @@ fn parse_lean_hex_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec
     let bytes = body.as_bytes();
     while i < bytes.len() && depth > 0 {
         match bytes[i] {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
             b'[' => {
                 depth += 1;
                 i += 1;
@@ -104,7 +161,7 @@ fn parse_lean_hex_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec
                 depth -= 1;
                 i += 1;
             }
-            b'0' if i + 3 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') => {
+            b'0' if i + 2 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') => {
                 let mut j = i + 2;
                 while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
                     j += 1;
@@ -112,6 +169,18 @@ fn parse_lean_hex_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec
                 let hex_str = &body[i + 2..j];
                 let val = u8::from_str_radix(hex_str, 16).map_err(|e| {
                     format!("E_PROOF_SYNC_DRIFT: `{label}` invalid hex byte `0x{hex_str}`: {e}")
+                })?;
+                out.push(val);
+                i = j;
+            }
+            b'0'..=b'9' => {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let dec_str = &body[i..j];
+                let val = dec_str.parse::<u8>().map_err(|e| {
+                    format!("E_PROOF_SYNC_DRIFT: `{label}` invalid decimal byte `{dec_str}`: {e}")
                 })?;
                 out.push(val);
                 i = j;
@@ -167,7 +236,7 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     match read_text(root, parser_lean_rel) {
         Ok(parser_lean) => {
             checked = checked.saturating_add(2);
-            match parse_lean_hex_byte_list(
+            match parse_lean_byte_list(
                 &parser_lean,
                 "def http1ShippedBytes : List UInt8 :=",
                 "http1ShippedBytes",
@@ -184,7 +253,7 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
                 }
                 Err(e) => failures.push(e),
             }
-            match parse_lean_hex_byte_list(
+            match parse_lean_byte_list(
                 &parser_lean,
                 "def dnsShippedBytes : List UInt8 :=",
                 "dnsShippedBytes",
@@ -286,7 +355,7 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
             let mut chunk_ok = true;
             for part in 0..9usize {
                 let marker = format!("private def osStepRootNvmeAuthImageChunks_p{part} : List (List UInt8) :=");
-                match parse_lean_hex_byte_list(&composed_lean, &marker, &format!("osStepRootNvmeAuthImageChunks_p{part}")) {
+                match parse_lean_byte_list(&composed_lean, &marker, &format!("osStepRootNvmeAuthImageChunks_p{part}")) {
                     Ok(mut chunk) => full_bytes.append(&mut chunk),
                     Err(e) => {
                         failures.push(e);
@@ -345,6 +414,34 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
             require_contains(&t, ledger_rel, "69756a2bf71044c9", &mut failures);
         }
         Err(e) => failures.push(e),
+    }
+
+    // 6. Flagship embedded-byte SIMD/SWAR Lean proofs bound to Rust emitters
+    for pin in EMBEDDED_BYTE_PROOF_PINS {
+        checked = checked.saturating_add(2);
+        match hash_file_blake3(root, pin.emitter_rel) {
+            Ok(actual) if actual == pin.emitter_blake3 => {}
+            Ok(actual) => failures.push(format!(
+                "E_PROOF_SYNC_DRIFT: `{}` emitter `{}` BLAKE3 `{actual}` != pinned `{}` (re-prove `{}` & update pins)",
+                pin.label, pin.emitter_rel, pin.emitter_blake3, pin.lean_rel
+            )),
+            Err(e) => failures.push(e),
+        }
+        match read_text(root, pin.lean_rel) {
+            Ok(lean_src) => match parse_lean_byte_list(&lean_src, pin.lean_marker, pin.label) {
+                Ok(b) => {
+                    let h = blake3::hash(&b).to_hex().to_string();
+                    if b.len() != pin.expected_len || h != pin.expected_blake3 {
+                        failures.push(format!(
+                            "E_PROOF_SYNC_DRIFT: `{}` in `{}` len={} blake3={h} != expected len={} blake3={}",
+                            pin.label, pin.lean_rel, b.len(), pin.expected_len, pin.expected_blake3
+                        ));
+                    }
+                }
+                Err(e) => failures.push(e),
+            },
+            Err(e) => failures.push(e),
+        }
     }
 
     let failed_u32 = u32::try_from(failures.len()).unwrap_or(u32::MAX);

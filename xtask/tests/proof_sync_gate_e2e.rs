@@ -23,6 +23,12 @@ const REQUIRED_SYNC_FILES: &[&str] = &[
     "crates/noble-ci-gates/src/full_parser_refinement.rs",
     "crates/noble-ci-gates/src/verify_release_claims.rs",
     "docs/vault/06-generated-release-claim-ledger.adoc",
+    "verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean",
+    "crates/noble-lower/src/literal_find_avx2.rs",
+    "verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean",
+    "crates/noble-lower/src/literal_find_avx512.rs",
+    "verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean",
+    "crates/noble-lower/src/adler32_avx512.rs",
 ];
 
 fn repo_root() -> PathBuf {
@@ -61,7 +67,7 @@ fn positive_real_repo_passes_proof_sync_under_250ms() {
     let t0 = Instant::now();
     let summary = check_proof_sync_gate(&repo_root()).expect("real repo must pass proof-sync");
     let elapsed_ms = t0.elapsed().as_millis();
-    assert!(summary.checked_invariants >= 16);
+    assert!(summary.checked_invariants >= 24);
     assert_eq!(summary.http1_len, 2831);
     assert_eq!(summary.dns_len, 1180);
     assert_eq!(summary.composed_root_len, 14243);
@@ -121,6 +127,23 @@ fn negative_control_3_tampered_nssa_kernel_source_rejected() {
     cleanup(&dir);
     assert!(
         err.contains("E_PROOF_SYNC_DRIFT") && err.contains("http1_req_parse.nssa"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn negative_control_4_tampered_avx2_lean_byte_rejected() {
+    let dir = clone_sync_sandbox("tamper-avx2-lean");
+    let path = dir.join("verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean");
+    let orig = fs::read_to_string(&path).expect("read");
+    let mutated = orig.replacen("72, 184, 212,", "72, 184, 213,", 1);
+    assert_ne!(orig, mutated);
+    fs::write(&path, mutated).expect("write");
+
+    let err = check_proof_sync_gate(&dir).expect_err("1-byte AVX2 Lean tamper must fail closed");
+    cleanup(&dir);
+    assert!(
+        err.contains("E_PROOF_SYNC_DRIFT") && err.contains("literal_find_avx2"),
         "unexpected error: {err}"
     );
 }
