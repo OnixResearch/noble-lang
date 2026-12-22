@@ -2458,24 +2458,6 @@ impl ExportDag {
         self.exprs.get(&id).map(|r| &r.expr)
     }
 
-    #[cfg(test)]
-    pub(crate) fn debug_override_nat_lit(&mut self, expr_id: u64, raw: String) -> bool {
-        if let Some(rec) = self.exprs.get_mut(&expr_id) {
-            rec.expr = ExportExpr::Lit(ExportLit::NatVal(raw));
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn debug_find_first_nat_lit_expr_id(&self) -> Option<u64> {
-        self.exprs.iter().find_map(|(&id, rec)| match rec.expr {
-            ExportExpr::Lit(ExportLit::NatVal(_)) => Some(id),
-            _ => None,
-        })
-    }
-
     pub fn expr_merkle_digest(&self, id: u64) -> Result<[u8; 32], OptionBNoStdError> {
         self.exprs.get(&id).map(|r| r.digest).ok_or_else(|| {
             OptionBNoStdError::new(

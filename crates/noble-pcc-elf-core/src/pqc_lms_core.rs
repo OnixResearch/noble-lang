@@ -1322,3 +1322,218 @@ pub fn verify_hss_l2_signature_wire(
         level1_q: lvl1.q,
     })
 }
+
+/// Pinned BLAKE3-256 digest of the forbidden dev/CI LMS public key (`pins/dev-ci-lms-pubkey.json`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const CORE_DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [
+    0x68, 0xb0, 0x37, 0xbd, 0x70, 0xad, 0xb2, 0xf7,
+    0x5b, 0x65, 0x67, 0x68, 0x00, 0xf5, 0xb6, 0xb3,
+    0x62, 0x38, 0x52, 0xfc, 0x83, 0x98, 0x41, 0x52,
+    0x76, 0x36, 0x8c, 0xce, 0x70, 0xf5, 0x4a, 0xd8,
+];
+
+/// Validated SP 800-208 / RFC 8554 2-level HSS signature wire layout (`L = 2`, `nsp = 1`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreHssL2SigWireLayout {
+    pub height: CoreLmsTreeHeight,
+    pub sig0_end: usize,
+    pub child_pk_end: usize,
+    pub level0_q: u32,
+    pub level1_q: u32,
+}
+
+/// Constant-time 32-byte digest comparison (`res <==> a@ == b@`) via branchless XOR-OR
+/// accumulator with zero secret-dependent early exit.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> (a@ == b@),
+))]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let eq = ct_root_eq(a, b);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(eq <==> (a@ =~= b@));
+        assert((a@ =~= b@) <==> (a@ == b@));
+    }
+    eq
+}
+
+/// Constant-time dev/CI LMS public-key BLAKE3-256 firewall check
+/// (`res <==> digest@ == CORE_DEV_CI_LMS_PUBKEY_BLAKE3@`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> (digest@ == [
+            0x68u8, 0xb0u8, 0x37u8, 0xbdu8, 0x70u8, 0xadu8, 0xb2u8, 0xf7u8,
+            0x5bu8, 0x65u8, 0x67u8, 0x68u8, 0x00u8, 0xf5u8, 0xb6u8, 0xb3u8,
+            0x62u8, 0x38u8, 0x52u8, 0xfcu8, 0x83u8, 0x98u8, 0x41u8, 0x52u8,
+            0x76u8, 0x36u8, 0x8cu8, 0xceu8, 0x70u8, 0xf5u8, 0x4au8, 0xd8u8,
+        ]@),
+))]
+pub fn is_dev_ci_digest_ct(digest: &[u8; 32]) -> bool {
+    ct_eq_32(digest, &CORE_DEV_CI_LMS_PUBKEY_BLAKE3)
+}
+
+/// Compute the `LMOTS_SHAKE_N32_W8` Winternitz checksum `sum_{k=0..31} (255 - q_hash[k])`
+/// with a Verus-proved strict `<= 8160` (`32 * 255`) non-overflow upper bound.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <= 8160u16,
+))]
+pub fn lmots_checksum_u16_bounded(q_hash: &[u8; 32]) -> u16 {
+    let mut sum: u16 = 0;
+    let mut k: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= k <= 32,
+            (sum as int) <= (k as int) * 255,
+        decreases 32 - k,
+    ))]
+    while k < 32 {
+        let diff: u16 = 255u16 - (q_hash[k] as u16);
+        sum = sum + diff;
+        k = k + 1;
+    }
+    sum
+}
+
+/// Parse and validate a 60-byte SP 800-208 / RFC 8554 2-level HSS public key
+/// (`u32be(L = 2) || top_pk[56]`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(pk) => {
+                bytes@.len() == HSS_PUBKEY_BYTES
+                    && spec_u32_be(bytes@, 0) == HSS_L2_LEVELS
+                    && spec_height_from_typecode(spec_u32_be(bytes@, 4)) == Some(pk.height)
+                    && pk.lmots_type == LMOTS_SHAKE_N32_W8
+                    && spec_u32_be(bytes@, 8) == LMOTS_SHAKE_N32_W8
+                    && (forall|k: int| 0 <= k < 16 ==> #[trigger] pk.tree_i@[k] == bytes@[12 + k])
+                    && (forall|k: int| 0 <= k < 32 ==> #[trigger] pk.root@[k] == bytes@[28 + k])
+            },
+            Err(PqcLmsCoreError::BadHssPubkeyLen) => bytes@.len() != HSS_PUBKEY_BYTES,
+            Err(PqcLmsCoreError::BadHssLevels) => {
+                bytes@.len() == HSS_PUBKEY_BYTES
+                    && spec_u32_be(bytes@, 0) != HSS_L2_LEVELS
+            },
+            Err(PqcLmsCoreError::BadPubkeyType) => {
+                bytes@.len() == HSS_PUBKEY_BYTES
+                    && spec_u32_be(bytes@, 0) == HSS_L2_LEVELS
+                    && (spec_height_from_typecode(spec_u32_be(bytes@, 4)).is_none()
+                        || spec_u32_be(bytes@, 8) != LMOTS_SHAKE_N32_W8)
+            },
+            Err(_) => false,
+        }
+))]
+pub fn parse_hss_l2_pubkey_wire(bytes: &[u8]) -> Result<CoreLmsPubkey, PqcLmsCoreError> {
+    if bytes.len() != HSS_PUBKEY_BYTES {
+        return Err(PqcLmsCoreError::BadHssPubkeyLen);
+    }
+    let levels = match read_u32_be(bytes, 0) {
+        Some(v) => v,
+        None => return Err(PqcLmsCoreError::BadHssPubkeyLen),
+    };
+    if levels != HSS_L2_LEVELS {
+        return Err(PqcLmsCoreError::BadHssLevels);
+    }
+    let (_, top_pk_slice) = bytes.split_at(4);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(top_pk_slice@.len() == LMS_PUBKEY_BYTES);
+        assert(forall|k: int| 0 <= k < LMS_PUBKEY_BYTES as int ==> top_pk_slice@[k] == bytes@[4 + k]);
+        assert(spec_u32_be(top_pk_slice@, 0) == spec_u32_be(bytes@, 4));
+        assert(spec_u32_be(top_pk_slice@, 4) == spec_u32_be(bytes@, 8));
+    }
+    match parse_lms_pubkey_wire(top_pk_slice) {
+        Ok(pk) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|k: int| 0 <= k < 16 implies pk.tree_i@[k] == bytes@[12 + k] by {
+                    assert(pk.tree_i@[k] == top_pk_slice@[8 + k]);
+                    assert(top_pk_slice@[8 + k] == bytes@[4 + (8 + k)]);
+                };
+                assert forall|k: int| 0 <= k < 32 implies pk.root@[k] == bytes@[28 + k] by {
+                    assert(pk.root@[k] == top_pk_slice@[24 + k]);
+                    assert(top_pk_slice@[24 + k] == bytes@[4 + (24 + k)]);
+                };
+            }
+            Ok(pk)
+        }
+        Err(PqcLmsCoreError::BadPubkeyType) => Err(PqcLmsCoreError::BadPubkeyType),
+        Err(_) => Err(PqcLmsCoreError::BadHssPubkeyLen),
+    }
+}
+
+/// Validate SP 800-208 / RFC 8554 2-level HSS signature wire framing (`nsp == 1`, exact
+/// `sig_0 || child_pk || sig_1` bounds, equal tree heights, and leaf indices `q0, q1 < 2^H`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(lay) => {
+                bytes@.len() == spec_hss_l2_sig_bytes(lay.height)
+                    && spec_u32_be(bytes@, 0) == HSS_L2_NSP
+                    && lay.sig0_end == 4 + spec_lms_sig_bytes(lay.height)
+                    && lay.child_pk_end == lay.sig0_end + LMS_PUBKEY_BYTES
+                    && lay.child_pk_end + spec_lms_sig_bytes(lay.height) == bytes@.len()
+                    && lay.level0_q < spec_lms_max_leaves(lay.height)
+                    && lay.level1_q < spec_lms_max_leaves(lay.height)
+            },
+            Err(_) => true,
+        }
+))]
+pub fn validate_hss_l2_signature_wire(bytes: &[u8]) -> Result<CoreHssL2SigWireLayout, PqcLmsCoreError> {
+    if bytes.len() < 4 + LMS_SIG_PREFIX_BYTES {
+        return Err(PqcLmsCoreError::BadHssSigLen);
+    }
+    let nsp = match read_u32_be(bytes, 0) {
+        Some(v) => v,
+        None => return Err(PqcLmsCoreError::BadHssSigLen),
+    };
+    if nsp != HSS_L2_NSP {
+        return Err(PqcLmsCoreError::BadHssNsp);
+    }
+    let sig0_lms_type = match read_u32_be(bytes, 4 + 1128) {
+        Some(v) => v,
+        None => return Err(PqcLmsCoreError::BadHssSigLen),
+    };
+    let sig0_height = match tree_height_from_typecode(sig0_lms_type) {
+        Some(h) => h,
+        None => return Err(PqcLmsCoreError::BadSigType),
+    };
+    let sig0_len = lms_signature_wire_bytes(sig0_height);
+    let sig0_end = 4 + sig0_len;
+    let child_pk_end = sig0_end + LMS_PUBKEY_BYTES;
+    let expected_total = child_pk_end + sig0_len;
+    if bytes.len() != expected_total {
+        return Err(PqcLmsCoreError::BadHssSigLen);
+    }
+    let (_, after_nsp) = bytes.split_at(4);
+    let (sig0_slice, after_sig0) = after_nsp.split_at(sig0_len);
+    let (child_pk_slice, sig1_slice) = after_sig0.split_at(LMS_PUBKEY_BYTES);
+
+    let sig0_hdr = match validate_lms_signature_wire(sig0_slice) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let child_pk = match parse_lms_pubkey_wire(child_pk_slice) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let sig1_hdr = match validate_lms_signature_wire(sig1_slice) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    if !tree_height_eq(sig0_hdr.height, sig0_height)
+        || !tree_height_eq(child_pk.height, sig0_height)
+        || !tree_height_eq(sig1_hdr.height, sig0_height)
+    {
+        return Err(PqcLmsCoreError::HssHeightMismatch);
+    }
+    Ok(CoreHssL2SigWireLayout {
+        height: sig0_height,
+        sig0_end,
+        child_pk_end,
+        level0_q: sig0_hdr.q,
+        level1_q: sig1_hdr.q,
+    })
+}

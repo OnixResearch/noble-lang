@@ -1191,3 +1191,77 @@ pub fn open_addr_probe_slot(
 
     OpenAddrProbeOutcome::ProbeCapExceeded
 }
+
+/// Verus-verified layered checkpoint total-length check proving overflow-free
+/// `base_len <= total_len` and `total_len == base_len + delta_len`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> ((base_len as int) + (delta_len as int) <= usize::MAX as int),
+        match res {
+            Ok(total_len) =>
+                base_len <= total_len
+                    && (total_len as int) == spec_arena_total_len(base_len as int, delta_len as int),
+            Err(ArenaCoreError::ArenaIdOverflow) =>
+                (base_len as int) + (delta_len as int) > usize::MAX as int,
+            Err(_) => false,
+        },
+))]
+pub fn check_checkpoint_base_le_total(
+    base_len: usize,
+    delta_len: usize,
+) -> Result<usize, ArenaCoreError> {
+    match base_len.checked_add(delta_len) {
+        Some(total_len) => Ok(total_len),
+        None => Err(ArenaCoreError::ArenaIdOverflow),
+    }
+}
+
+/// Verus-verified layered checkpoint & expression/level index bounds check proving
+/// `base_len <= total_len == base_len + delta_len` and `(expr_id as usize) < total_len`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (
+            (base_len as int) + (delta_len as int) <= usize::MAX as int
+                && (expr_id as int) < (base_len as int) + (delta_len as int)
+        ),
+        match res {
+            Ok(total_len) =>
+                base_len <= total_len
+                    && (total_len as int) == spec_arena_total_len(base_len as int, delta_len as int)
+                    && (expr_id as usize) < total_len,
+            Err(ArenaCoreError::ArenaIdOverflow) =>
+                (base_len as int) + (delta_len as int) > usize::MAX as int,
+            Err(ArenaCoreError::ExprIdOutOfBounds) =>
+                (base_len as int) + (delta_len as int) <= usize::MAX as int
+                    && (expr_id as int) >= (base_len as int) + (delta_len as int),
+            Err(_) => false,
+        },
+))]
+pub fn check_checkpoint_and_expr_bounds(
+    base_len: usize,
+    delta_len: usize,
+    expr_id: u32,
+) -> Result<usize, ArenaCoreError> {
+    let total_len = check_checkpoint_base_le_total(base_len, delta_len)?;
+    if (expr_id as usize) >= total_len {
+        return Err(ArenaCoreError::ExprIdOutOfBounds);
+    }
+    Ok(total_len)
+}
+
+/// Verus-verified de Bruijn bound-variable scope check proving `bvar_idx < binder_depth`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> bvar_idx < binder_depth,
+        match res {
+            Ok(()) => bvar_idx < binder_depth,
+            Err(ArenaCoreError::BVarIndexOverflow) => bvar_idx >= binder_depth,
+            Err(_) => false,
+        },
+))]
+pub fn check_bvar_within_depth(bvar_idx: u32, binder_depth: u32) -> Result<(), ArenaCoreError> {
+    if bvar_idx >= binder_depth {
+        return Err(ArenaCoreError::BVarIndexOverflow);
+    }
+    Ok(())
+}

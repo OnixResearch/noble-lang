@@ -622,7 +622,7 @@ fn mjs_ratchet_enforces_website_closure_ceiling() {
         .expect_err("must reject non-website .mjs outside closure");
     assert!(err_closure.contains("E_MJS_OUTSIDE_WEBSITE_CLOSURE"));
 
-    // Live repository check: exact 29-file audited website closure
+    // Live repository check: exact 28-file audited website closure (under ceiling 29)
     let out = run_gates(&["mjs-ratchet"]);
     assert!(
         out.status.success(),
@@ -630,9 +630,9 @@ fn mjs_ratchet_enforces_website_closure_ceiling() {
         String::from_utf8_lossy(&out.stderr)
     );
     let live: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(live["tracked_mjs_count"], 29);
+    assert_eq!(live["tracked_mjs_count"], 28);
     assert_eq!(live["ceiling"], 29);
-    assert_eq!(live["headroom"], 0);
+    assert_eq!(live["headroom"], 1);
     assert_eq!(live["website_closure_verified"], true);
-    assert_eq!(live["website_closure_size"], 29);
+    assert_eq!(live["website_closure_size"], 28);
 }

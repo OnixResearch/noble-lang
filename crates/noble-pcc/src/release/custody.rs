@@ -200,46 +200,6 @@ impl PinnedToolchain {
         Ok(CustodyMode::PinnedRelease(Self::verify_with_env(lean_bin, trust, env)?))
     }
 
-    #[cfg(test)]
-    pub(crate) fn pinned_for_test() -> Self {
-        let env = ToolchainSearchEnv {
-            toolchain_dir: std::env::var_os(crate::pcc_elf::NOBLE_TOOLCHAIN_DIR_ENV)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
-            path_dirs: std::env::var_os("PATH")
-                .map(|v| std::env::split_paths(&v).filter(|d| !d.as_os_str().is_empty()).collect())
-                .unwrap_or_default(),
-        };
-        let lean_bin = resolve_default_lean_bin(&env);
-        let tool = |name: &str| {
-            crate::pcc_elf::resolve_portable_tool_path(name, None, Some(&lean_bin), &env)
-        };
-        Self {
-            inner: Box::new(PinnedToolchainInner {
-                leanexport_bin: tool("leanexport"),
-                nanoda_bin: tool("nanoda_bin"),
-                con_ron_bin: tool("con-ron"),
-                leanchecker_paranoid_bin: tool("leanchecker-paranoid"),
-                lean_bin,
-                lean_binary_blake3: PINNED_LEAN_435_BINARY_BLAKE3.to_string(),
-                lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.to_string(),
-                libleanshared_blake3: PINNED_LIBLEANSHARED_435_BLAKE3.to_string(),
-                libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.to_string(),
-                libinit_shared_blake3: PINNED_LIBINIT_SHARED_435_BLAKE3.to_string(),
-                libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256.to_string(),
-                leanexport_blake3: PINNED_LEANEXPORT_435_BLAKE3.to_string(),
-                leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.to_string(),
-                nanoda_blake3: PINNED_NANODA_435_BLAKE3.to_string(),
-                nanoda_sha256: PINNED_NANODA_435_SHA256.to_string(),
-                nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES,
-                con_ron_blake3: PINNED_CON_RON_435_BLAKE3.to_string(),
-                con_ron_sha256: PINNED_CON_RON_435_SHA256.to_string(),
-                leanchecker_paranoid_blake3: PINNED_LEANCHECKER_PARANOID_435_BLAKE3.to_string(),
-                leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.to_string(),
-            }),
-        }
-    }
-
     pub fn lean_bin(&self) -> &Path { &self.inner.lean_bin }
     pub fn lean_binary_blake3(&self) -> &str { &self.inner.lean_binary_blake3 }
     pub fn lean_binary_sha256(&self) -> &str { &self.inner.lean_binary_sha256 }

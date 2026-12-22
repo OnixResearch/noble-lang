@@ -794,3 +794,101 @@ pub fn validate_riscv64_npkg_slice_entry(
     }
     Ok(span)
 }
+
+/// Closed release key custody profile for `.npkg` v3 admission verification.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreNpkgCustodyProfile {
+    Production,
+    DevTestOnly,
+}
+
+/// Closed fail-closed error enum for [`verify_npkg_v3_custody_and_binding_counts`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpkgV3CustodyBindingError {
+    LegacyContainerRetired,
+    UnsupportedFutureVersion,
+    DevKeyForbiddenInProduction,
+    EmptyExecSymbols,
+    InsufficientStatements,
+    InsufficientCodeBindings,
+}
+
+/// Verus-verified `.npkg` v3 custody policy, legacy v1/v2 container refusal, and consumer
+/// statement/code-binding cardinality completeness check.
+///
+/// Proves bidirectionally:
+/// - `container_version == 3` (all legacy `< 3` and unknown `> 3` container versions rejected),
+/// - `Production` custody unconditionally forbids dev-CI keys,
+/// - `exec_symbol_count > 0`, `stmt_count >= exec_symbol_count`, and
+///   `code_binding_count >= exec_symbol_count`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (
+            container_version == NPKG_VERSION_V3
+                && (custody == CoreNpkgCustodyProfile::Production ==> !is_dev_ci_key)
+                && exec_symbol_count > 0
+                && stmt_count >= exec_symbol_count
+                && code_binding_count >= exec_symbol_count
+        ),
+        match res {
+            Ok(()) =>
+                container_version == NPKG_VERSION_V3
+                    && (custody == CoreNpkgCustodyProfile::Production ==> !is_dev_ci_key)
+                    && exec_symbol_count > 0
+                    && stmt_count >= exec_symbol_count
+                    && code_binding_count >= exec_symbol_count,
+            Err(NpkgV3CustodyBindingError::LegacyContainerRetired) =>
+                container_version < NPKG_VERSION_V3,
+            Err(NpkgV3CustodyBindingError::UnsupportedFutureVersion) =>
+                container_version > NPKG_VERSION_V3,
+            Err(NpkgV3CustodyBindingError::DevKeyForbiddenInProduction) =>
+                container_version == NPKG_VERSION_V3
+                    && custody == CoreNpkgCustodyProfile::Production
+                    && is_dev_ci_key,
+            Err(NpkgV3CustodyBindingError::EmptyExecSymbols) =>
+                container_version == NPKG_VERSION_V3
+                    && (custody == CoreNpkgCustodyProfile::Production ==> !is_dev_ci_key)
+                    && exec_symbol_count == 0,
+            Err(NpkgV3CustodyBindingError::InsufficientStatements) =>
+                container_version == NPKG_VERSION_V3
+                    && (custody == CoreNpkgCustodyProfile::Production ==> !is_dev_ci_key)
+                    && exec_symbol_count > 0
+                    && stmt_count < exec_symbol_count,
+            Err(NpkgV3CustodyBindingError::InsufficientCodeBindings) =>
+                container_version == NPKG_VERSION_V3
+                    && (custody == CoreNpkgCustodyProfile::Production ==> !is_dev_ci_key)
+                    && exec_symbol_count > 0
+                    && stmt_count >= exec_symbol_count
+                    && code_binding_count < exec_symbol_count,
+        },
+))]
+pub fn verify_npkg_v3_custody_and_binding_counts(
+    container_version: u32,
+    custody: CoreNpkgCustodyProfile,
+    is_dev_ci_key: bool,
+    exec_symbol_count: usize,
+    stmt_count: usize,
+    code_binding_count: usize,
+) -> Result<(), NpkgV3CustodyBindingError> {
+    if container_version < NPKG_VERSION_V3 {
+        return Err(NpkgV3CustodyBindingError::LegacyContainerRetired);
+    }
+    if container_version > NPKG_VERSION_V3 {
+        return Err(NpkgV3CustodyBindingError::UnsupportedFutureVersion);
+    }
+    if matches!(custody, CoreNpkgCustodyProfile::Production) && is_dev_ci_key {
+        return Err(NpkgV3CustodyBindingError::DevKeyForbiddenInProduction);
+    }
+    if exec_symbol_count == 0 {
+        return Err(NpkgV3CustodyBindingError::EmptyExecSymbols);
+    }
+    if stmt_count < exec_symbol_count {
+        return Err(NpkgV3CustodyBindingError::InsufficientStatements);
+    }
+    if code_binding_count < exec_symbol_count {
+        return Err(NpkgV3CustodyBindingError::InsufficientCodeBindings);
+    }
+    Ok(())
+}

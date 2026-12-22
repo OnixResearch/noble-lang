@@ -1272,19 +1272,6 @@ pub fn elaborate_and_export_in_sandbox(
     sealed_to_sandbox_export_bytes(elaborate_and_export_in_sandbox_sealed(policy, toolchain, mod_name, untrusted_lean_source, export_roots, read_only_base_olean_dir)?)
 }
 
-#[cfg(test)]
-fn elaborate_and_export_in_sandbox_bypass_preflight_for_test(
-    policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
-    untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
-) -> Result<SandboxExportBytes, ReleaseDenial> {
-    let digest = compute_preflight_blake3(untrusted_lean_source);
-    let synthetic = PreflightReport {
-        checked_bytes: untrusted_lean_source.len(), line_count: untrusted_lean_source.lines().count(),
-        preflight_blake3: encode_hex32(&digest), preflight_blake3_bytes: digest,
-    };
-    sealed_to_sandbox_export_bytes(elaborate_and_export_in_sandbox_inner(policy, toolchain, mod_name, untrusted_lean_source, export_roots, read_only_base_olean_dir, synthetic)?)
-}
-
 fn elaborate_and_export_in_sandbox_inner(
     policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
     untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
@@ -1812,13 +1799,6 @@ impl OptionBPinnedBaseClosure {
     pub fn required_decl_count(&self) -> usize { self.required_decl_digests.len() }
     pub fn allowed_base_decl_count(&self) -> usize { self.allowed_base_decl_digests.len() }
     pub fn protected_namespace_prefixes(&self) -> &[String] { &self.protected_namespace_prefixes }
-
-    #[cfg(test)]
-    pub(super) fn for_test_custom(
-        required_decl_digests: BTreeMap<String, [u8; 32]>, allowed_base_decl_digests: BTreeMap<String, [u8; 32]>, protected_namespace_prefixes: Vec<String>,
-    ) -> Self {
-        Self { closure_id: "test-custom", required_decl_digests, allowed_base_decl_digests, protected_namespace_prefixes }
-    }
 }
 
 /// Sealed, consumer-verified Option B export DAG backed by a `0o400` [`SealedExportFile`]

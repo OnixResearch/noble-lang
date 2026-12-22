@@ -32,6 +32,7 @@ use core::fmt;
 use noble_pcc_elf_core::dag_scc_core::{is_valid_struct_proj_target, validate_quot_eq_single_ctor};
 use noble_pcc_elf_core::lean_kernel_arena_core::{
     can_skip_abstract_fvar, can_skip_instantiate, check_arena_alloc_capacity,
+    check_bvar_within_depth, check_checkpoint_and_expr_bounds, check_checkpoint_base_le_total,
     checked_next_binder_offset, classify_instantiate_rev_bvar, compute_expr_meta,
     is_expr_closed_for_memo, open_addr_advance_slot, open_addr_initial_slot, open_addr_should_grow,
     resolve_layered_expr_slot, shift_bvar_up_for_abstract, ArenaCoreError, ArenaSlotLocation,
@@ -532,40 +533,25 @@ impl<'base> KLevelArena<'base> {
     }
 
     fn get(&self, id: KLevelId) -> KLevel {
-        let idx = id.0 as usize;
-        let node = if let Some(base) = self.base {
-            if idx < base.nodes.len() {
-                base.nodes[idx]
-            } else {
-                self.nodes[idx.saturating_sub(base.nodes.len())]
-            }
-        } else {
-            self.nodes[idx]
+        let base_len = self.base_len();
+        let slot = check_checkpoint_and_expr_bounds(base_len, self.nodes.len(), id.0)
+            .and_then(|total_len| resolve_layered_expr_slot(id.0, base_len, total_len.saturating_sub(base_len)));
+        let node = match slot {
+            Ok(ArenaSlotLocation::Base(i)) => self.base.map_or_else(|| self.nodes[i], |b| b.nodes[i]),
+            Ok(ArenaSlotLocation::Delta(i)) => self.nodes[i],
+            Err(_) => self.nodes[id.0 as usize],
         };
         node_to_klevel(node)
     }
 
     fn alloc(&mut self, lvl: KLevel) -> Result<KLevelId, NoStdKernelError> {
         let node = klevel_to_node(lvl);
-        if let Some(base) = self.base {
-            if let Some(&id) = base.intern.get(&node) {
-                return Ok(id);
-            }
-        }
-        if let Some(&id) = self.intern.get(&node) {
+        if let Some(&id) = self.base.and_then(|b| b.intern.get(&node)).or_else(|| self.intern.get(&node)) {
             return Ok(id);
         }
-        if self.nodes.len() >= self.max_nodes {
-            return Err(NoStdKernelError::new(
-                E_KERNEL_ALLOC_EXCEEDED,
-                "universe level arena capacity exceeded",
-            ));
-        }
-        let total = self.base_len().checked_add(self.nodes.len()).ok_or_else(|| {
-            NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level id overflow")
-        })?;
-        let id = u32::try_from(total).map_err(|_| {
-            NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level id overflow")
+        let id = check_arena_alloc_capacity(self.base_len(), self.nodes.len(), self.max_nodes).map_err(|err| match err {
+            ArenaCoreError::ArenaCapacityExceeded => NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level arena capacity exceeded"),
+            ArenaCoreError::ArenaIdOverflow | ArenaCoreError::ExprIdOutOfBounds | ArenaCoreError::BVarIndexOverflow | ArenaCoreError::SubstLenOverflow | ArenaCoreError::BinderOffsetOverflow => NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level id overflow"),
         })?;
         let kid = KLevelId(id);
         self.nodes.push(node);
@@ -1169,19 +1155,15 @@ impl<'base> KExprArena<'base> {
     }
 
     fn len(&self) -> usize {
-        self.base_len().saturating_add(self.nodes.len())
+        check_checkpoint_base_le_total(self.base_len(), self.nodes.len()).unwrap_or_else(|_| self.base_len().saturating_add(self.nodes.len()))
     }
 
     fn node(&self, id: KExprId) -> &KExprNode {
         let base_len = self.base_len();
-        match resolve_layered_expr_slot(id.0, base_len, self.nodes.len()) {
-            Ok(ArenaSlotLocation::Base(i)) => {
-                if let Some(base) = self.base {
-                    &base.nodes[i]
-                } else {
-                    &self.nodes[i]
-                }
-            }
+        let slot = check_checkpoint_and_expr_bounds(base_len, self.nodes.len(), id.0)
+            .and_then(|total_len| resolve_layered_expr_slot(id.0, base_len, total_len.saturating_sub(base_len)));
+        match slot {
+            Ok(ArenaSlotLocation::Base(i)) => self.base.map_or_else(|| &self.nodes[i], |b| &b.nodes[i]),
             Ok(ArenaSlotLocation::Delta(i)) => &self.nodes[i],
             Err(_) => &self.nodes[id.0 as usize],
         }
@@ -2936,7 +2918,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     },
                 )?;
                 match action {
-                    SubstBVarAction::KeepBound => Ok(e),
+                    SubstBVarAction::KeepBound => {
+                        check_bvar_within_depth(idx, offset).map_err(|_| NoStdKernelError::new(E_KERNEL_UNBOUND_BVAR, format!("BVar({idx}) exceeds binder offset {offset}")))?;
+                        Ok(e)
+                    }
                     SubstBVarAction::ReplaceWithSubst { subst_pos } => Ok(subst[subst_pos]),
                     SubstBVarAction::ShiftDown { new_idx } => {
                         self.exprs.alloc(KExpr::BVar(new_idx))

@@ -60,15 +60,6 @@ fn strip_comment(line: &str) -> &str {
     &line[..end]
 }
 
-fn validate_ident(name: &str, line_no: usize) -> Result<String, AstError> {
-    let trimmed = name.trim();
-    match nssa_parser_core::validate_nssa_ident(trimmed.as_bytes()) {
-        Ok(()) => Ok(trimmed.to_string()),
-        Err(NssaParserCoreError::EmptyIdent) => Err(parse_err(line_no, "empty function identifier")),
-        Err(_) => Err(parse_err(line_no, format!("invalid function identifier `{trimmed}`"))),
-    }
-}
-
 pub(crate) fn validate_var_name(name: &str, line_no: usize) -> Result<String, AstError> {
     let trimmed = name.trim();
     match nssa_parser_core::validate_nssa_var_name(trimmed.as_bytes()) {
@@ -369,9 +360,18 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         if close_paren < open_paren {
             return Err(parse_err(line_no, "malformed parameter list in fn header"));
         }
-        let fn_name = validate_ident(&rest[..open_paren], line_no)?;
-        let ret_part = rest[close_paren.saturating_add(1)..].trim().strip_suffix('{')
+        let raw_fn_name = rest[..open_paren].trim();
+        let after_close = rest[close_paren.saturating_add(1)..].trim();
+        let (ret_part, trailing_after_brace) = after_close.find('{')
+            .map(|i| (&after_close[..i], &after_close[i.saturating_add(1)..]))
             .ok_or_else(|| parse_err(line_no, "function header must end with `{`"))?;
+        nssa_parser_core::check_nssa_ident_and_nesting_depth(raw_fn_name.as_bytes(), self.nesting_depth, trailing_after_brace.as_bytes()).map_err(|err| match err {
+            NssaParserCoreError::EmptyIdent => parse_err(line_no, "empty function identifier"),
+            NssaParserCoreError::NestingDepthExceeded => coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}")),
+            NssaParserCoreError::TrailingSource => parse_err(line_no, "function header must end with `{`"),
+            _ => parse_err(line_no, format!("invalid function identifier `{raw_fn_name}`")),
+        })?;
+        let fn_name = raw_fn_name.to_string();
         let ret_ty = ret_part.trim().strip_prefix("->").map(str::trim)
             .ok_or_else(|| parse_err(line_no, "function header must specify `-> i64 {`"))?;
         if ret_ty != "i64" {
@@ -405,6 +405,8 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             }
             self.defined.insert(vname);
         }
+        nssa_parser_core::check_nssa_block_param_bounds(arity, self.nesting_depth)
+            .map_err(|_| parse_err(line_no, "function must declare 1..4 parameters"))?;
         self.def_init_bits = nssa_merkle_core::def_init_from_arity(arity)
             .map_err(|_| parse_err(line_no, "function must declare 1..4 parameters"))?;
         Ok((fn_name, arity))
