@@ -27,7 +27,10 @@ use noble_lower::apple_amx_v2::{
     AMX_V2_LUT_LEAN_ROOT, AMX_V2_XNOR_CODE_DEF, AMX_V2_XNOR_LEAN_ROOT,
 };
 use noble_lower::spirv_coopmat::{
-    pack_borealis_coopmat_nfat_v3, unpack_and_verify_borealis_coopmat_nfat_v3,
+    pack_borealis_coopmat_32x32_nfat_v3, pack_borealis_coopmat_nfat_v3,
+    pack_borealis_coopmat_q4_nfat_v3, unpack_and_verify_borealis_coopmat_nfat_v3,
+    unpack_and_verify_nfat_v3_spirv_slice, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
+    BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
 };
 use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
@@ -470,7 +473,7 @@ fn apple_m2_ultra_amx_v2_and_coopmat_npkg_v3_end_to_end_code_bound_admission() {
         &xnor_raw.code_bytes[..]
     );
 
-    // Verify LMS-authenticated metadata pin matches Borealis CoopMat NFAT v3 slice!
+    // Verify LMS-authenticated metadata pin matches Borealis CoopMat NFAT v3 slices (8x8, 32x32, Q4)!
     let meta_str = std::str::from_utf8(view.structure().metadata_slice()).expect("utf8 meta");
     assert!(meta_str.contains(&coopmat_nfat.spirv_blake3));
     let pin_hash = blake3::Hash::from_hex(&coopmat_nfat.spirv_blake3).expect("valid hex");
@@ -480,13 +483,39 @@ fn apple_m2_ultra_amx_v2_and_coopmat_npkg_v3_end_to_end_code_bound_admission() {
     assert_eq!(spv_bytes.len(), 1752);
     assert!(spv_rep.has_coopmat_muladd);
 
-    // Optional export for live physical Apple M2 Ultra .npkg v3 execution harness
+    let coopmat32_nfat =
+        pack_borealis_coopmat_32x32_nfat_v3().expect("pack borealis coopmat 32x32 nfat v3");
+    let pin32 = blake3::Hash::from_hex(&coopmat32_nfat.spirv_blake3).expect("hex32");
+    let (spv32_bytes, spv32_rep) = unpack_and_verify_nfat_v3_spirv_slice(
+        &coopmat32_nfat.nfat_bytes,
+        BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
+        Some(*pin32.as_bytes()),
+    )
+    .expect("nfat v3 32x32 verify");
+    assert!(spv32_bytes.len() > 2000 && spv32_rep.has_coopmat_muladd);
+
+    let coopmat_q4_nfat =
+        pack_borealis_coopmat_q4_nfat_v3().expect("pack borealis coopmat q4 nfat v3");
+    let pin_q4 = blake3::Hash::from_hex(&coopmat_q4_nfat.spirv_blake3).expect("hexq4");
+    let (spv_q4_bytes, spv_q4_rep) = unpack_and_verify_nfat_v3_spirv_slice(
+        &coopmat_q4_nfat.nfat_bytes,
+        BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
+        Some(*pin_q4.as_bytes()),
+    )
+    .expect("nfat v3 q4 verify");
+    assert!(spv_q4_bytes.len() > 2000 && spv_q4_rep.has_coopmat_muladd);
+
+    // Optional export for live physical Apple M2 Ultra .npkg v3 + NFAT v3 execution harness
     if let Ok(export_dir) = std::env::var("NOBLE_EXPORT_M2_ULTRA_NPKG_DIR") {
         let out = Path::new(&export_dir);
         std::fs::create_dir_all(out).expect("create export dir");
         std::fs::write(out.join("apple_m2_ultra_amx_v2.npkg"), &pkg.npkg_bytes).expect("write npkg");
         std::fs::write(out.join("borealis_coopmat_fp16_f32.nfat3"), &coopmat_nfat.nfat_bytes)
-            .expect("write nfat3");
+            .expect("write nfat3 8x8");
+        std::fs::write(out.join("borealis_coopmat_32x32_fp16_f32.nfat3"), &coopmat32_nfat.nfat_bytes)
+            .expect("write nfat3 32x32");
+        std::fs::write(out.join("borealis_coopmat_q4_f32.nfat3"), &coopmat_q4_nfat.nfat_bytes)
+            .expect("write nfat3 q4");
         std::fs::write(out.join("base_checkpoint.ndjson"), base_ndjson.as_bytes())
             .expect("write base");
         std::fs::write(out.join("lms_pubkey.bin"), signer.public_key_bytes()).expect("write pk");

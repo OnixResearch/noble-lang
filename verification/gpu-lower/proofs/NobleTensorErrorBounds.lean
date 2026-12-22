@@ -840,4 +840,105 @@ theorem amx_xnor_popcount_dot_exact :
       simp only [xnorPopcount, bipolarDot]
       cases a <;> cases b <;> simp only [xnorMatch, bipolarBit] <;> omega
 
+/-!
+## Section 8: Operational AMX v2 Loop Refinement, Fused MLX Q4 Affine Algebraic Exactness,
+    and 32x32 4x4 Cooperative-Matrix Tile Partition Bijection
+-/
+
+/-- Operational AMX v2 Z-accumulator state after 4-cycle `FMA32` zeroing (`acc = 0`). -/
+def amxRunLutSteps : List (Int × Nat) → (Nat → Int) → Int → Int
+  | [], _, acc => acc
+  | (a, idx) :: rest, lut, acc => amxRunLutSteps rest lut (acc + a * lut (idx % 16))
+
+/-- Reference unpacked inner product for `INT8 × LUT[u4]`. -/
+def amxRefLutDot : List (Int × Nat) → (Nat → Int) → Int
+  | [], _ => 0
+  | (a, idx) :: rest, lut => a * lut (idx % 16) + amxRefLutDot rest lut
+
+private theorem amxRunLutSteps_shift (xs : List (Int × Nat)) (lut : Nat → Int) (acc : Int) :
+    amxRunLutSteps xs lut acc = acc + amxRefLutDot xs lut := by
+  induction xs generalizing acc with
+  | nil => simp [amxRunLutSteps, amxRefLutDot]
+  | cons hd tl ih =>
+    rcases hd with ⟨a, idx⟩
+    simp only [amxRunLutSteps, amxRefLutDot]
+    rw [ih (acc + a * lut (idx % 16))]
+    omega
+
+/-- Operational loop refinement: executing the AMX v2 `MATINT` `INDEXED_LOAD` loop from
+    4-cycle zeroed `Z = 0` produces the bit-exact unpacked inner product (`0` error). -/
+theorem amx_v2_lut_loop_accum_exact (xs : List (Int × Nat)) (lut : Nat → Int) :
+    amxRunLutSteps xs lut 0 = amxRefLutDot xs lut := by
+  rw [amxRunLutSteps_shift]
+  omega
+
+/-- Operational XNOR-1bit accumulator loop (`Z += xnorMatch a b`). -/
+def amxRunXnorSteps : List (Bool × Bool) → Int → Int
+  | [], acc => acc
+  | (a, b) :: rest, acc => amxRunXnorSteps rest (acc + xnorMatch a b)
+
+/-- Reference XNOR popcount over zipped bit pairs. -/
+def amxRefXnorPairs : List (Bool × Bool) → Int
+  | [] => 0
+  | (a, b) :: rest => xnorMatch a b + amxRefXnorPairs rest
+
+private theorem amxRunXnorSteps_shift (xs : List (Bool × Bool)) (acc : Int) :
+    amxRunXnorSteps xs acc = acc + amxRefXnorPairs xs := by
+  induction xs generalizing acc with
+  | nil => simp [amxRunXnorSteps, amxRefXnorPairs]
+  | cons hd tl ih =>
+    rcases hd with ⟨a, b⟩
+    simp only [amxRunXnorSteps, amxRefXnorPairs]
+    rw [ih (acc + xnorMatch a b)]
+    omega
+
+/-- Operational loop refinement for XNOR-1bit `MATINT` ALU mode 9 from zeroed `Z = 0`. -/
+theorem amx_v2_xnor_loop_accum_exact (xs : List (Bool × Bool)) :
+    amxRunXnorSteps xs 0 = amxRefXnorPairs xs := by
+  rw [amxRunXnorSteps_shift]
+  omega
+
+/-- Fused MLX affine Q4 dequantization inner product over a `group_size = 64` block:
+    `∑ a_i * (q_i * scale + bias)`. -/
+def fusedQ4AffineDot (scale bias : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (a, q) :: rest => a * (q * scale + bias) + fusedQ4AffineDot scale bias rest
+
+/-- Factored form `scale * (∑ a_i * q_i) + bias * (∑ a_i)`. -/
+def rawQ4Dot : List (Int × Int) → Int
+  | [] => 0
+  | (a, q) :: rest => a * q + rawQ4Dot rest
+
+def sumAct : List (Int × Int) → Int
+  | [] => 0
+  | (a, _) :: rest => a + sumAct rest
+
+/-- Exact algebraic equivalence of fused MLX affine Q4 dequantization (`q * scale + bias`)
+    inside Borealis `SPV_KHR_cooperative_matrix` (`noble_coopmat_q4_f32_gemm`). -/
+theorem borealis_coopmat_q4_affine_exact (scale bias : Int) (xs : List (Int × Int)) :
+    fusedQ4AffineDot scale bias xs = scale * rawQ4Dot xs + bias * sumAct xs := by
+  induction xs with
+  | nil => simp [fusedQ4AffineDot, rawQ4Dot, sumAct]
+  | cons hd tl ih =>
+    rcases hd with ⟨a, q⟩
+    simp only [fusedQ4AffineDot, rawQ4Dot, sumAct]
+    rw [ih]
+    have h1 : a * (q * scale + bias) = scale * (a * q) + bias * a := by
+      rw [Int.mul_add, Int.mul_comm a bias]
+      have hm : a * (q * scale) = scale * (a * q) := by
+        rw [Int.mul_comm q scale, ← Int.mul_assoc, Int.mul_comm a scale, Int.mul_assoc]
+      rw [hm]
+    have h2 : scale * (a * q + rawQ4Dot tl) = scale * (a * q) + scale * rawQ4Dot tl :=
+      Int.mul_add scale (a * q) (rawQ4Dot tl)
+    have h3 : bias * (a + sumAct tl) = bias * a + bias * sumAct tl :=
+      Int.mul_add bias a (sumAct tl)
+    omega
+
+/-- Bijection & complete coverage of the `32×32` (`4×4` grid of `8×8`) register-blocked
+    Borealis `SPV_KHR_cooperative_matrix` tile partition (`noble_coopmat_32x32_fp16_f32_gemm`). -/
+theorem borealis_coopmat_32x32_tile_partition_exact (r c : Nat) (hr : r < 32) (hc : c < 32) :
+    (r / 8) < 4 ∧ (c / 8) < 4 ∧ (r % 8) < 8 ∧ (c % 8) < 8 ∧
+    (r / 8) * 8 + (r % 8) = r ∧ (c / 8) * 8 + (c % 8) = c := by
+  omega
+
 end NobleTensorErrorBounds
