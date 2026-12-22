@@ -88,6 +88,22 @@ use crate::tensor_spirv_v6_ext::{
     BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID,
     BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID,
 };
+use crate::tensor_spirv_v7_100x::{
+    compile_borealis_gqa_attn_flash8_q4kv_batch_d128,
+    compile_borealis_moe_fused_down_reduce_q2_uvec4_bf16,
+    compile_borealis_moe_fused_down_reduce_q4_uvec4_bf16,
+    compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16,
+    compile_borealis_moe_fused_gate_up_swiglu_q4_uvec4_bf16,
+    compile_borealis_q4_gemm_batch_uvec4_bf16,
+    compile_borealis_rmsnorm_batch_vec4_bf16,
+    BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID,
+    BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID,
+    BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID,
+    BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID,
+    BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID,
+    BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID,
+    BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID,
+};
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
@@ -2730,6 +2746,13 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_d128()?),
         (BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID, compile_borealis_spec_verify_argmax_batch4_f32()?),
         (BOREALIS_Q8_GEMV_BF16_ARCH_ID, compile_borealis_q8_gemv_bf16()?),
+        (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q4_uvec4_bf16()?),
+        (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_ARCH_ID, compile_borealis_moe_fused_down_reduce_q4_uvec4_bf16()?),
+        (BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID, compile_borealis_q4_gemm_batch_uvec4_bf16()?),
+        (BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID, compile_borealis_rmsnorm_batch_vec4_bf16()?),
+        (BOREALIS_GQA_ATTN_FLASH8_Q4KV_BATCH_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_batch_d128()?),
+        (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16()?),
+        (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID, compile_borealis_moe_fused_down_reduce_q2_uvec4_bf16()?),
     ];
 
     let count = items.len();
