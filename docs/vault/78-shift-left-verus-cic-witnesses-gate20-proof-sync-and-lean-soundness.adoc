@@ -1,0 +1,38 @@
+= Shift-Left Soundness: Verus CIC Rules + Witness Newtypes, Gate 20 Proof-Sync & Lean CIC Soundness Proofs
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, shift-left, verus, lean, cic, soundness, witness-newtypes, gate-20, proof-sync, triple-kernel
+:updated: 2026-12-22
+
+== 1. Summary
+
+Shifted the entire classes of CIC kernel bugs (caught post-hoc in Vault 77) and proof-to-code drift ALL THE WAY LEFT into Verus proofs, private-constructor Rust witness newtypes, sub-10 ms pre-commit cryptographic proof-sync enforcement, and triple-kernel-verified pure Lean 4.35 soundness proofs — so these failure classes are proven impossible at compile/proof time instead of discovered after the fact in tests:
+
+1. **Verus CIC Soundness Rules, Universal Refutation Lemmas & Private Witness Newtypes (`5fe17572`):**
+   * Added **6 Verus-verified `pub const fn`s**, **5 universal Verus `pub proof fn` refutation lemmas**, and **6 `pub open spec fn`s** in `crates/noble-pcc-elf-core/src/` (`--no-cheating`, **`2,664` + `113` verified, `0` errors**, **`816/816`** pinned obligations, **`664`** `spec_fns`, `394` `pub const`s):
+     ** `lean_kernel_ind_core::{check_rec_k_flag_exact, check_ind_is_rec_and_siblings_exact, check_prop_large_elim_sound}` + universal refutation lemmas `lemma_refutation_rec_k_flag_forgeries`, `lemma_refutation_ind_is_rec_forgeries`, `lemma_refutation_prop_large_elim_bool_and_data_fields`.
+     ** `lean_kernel_level_core::{check_pi_sort_predicativity_sound, check_sort_no_girard_self_typing}` + `lemma_refutation_girard_self_typing_and_pi_prop_collapse`.
+     ** `tcb_parsers::export_dag_parse_core::check_axiom_name_and_type_pin_sound` + `lemma_refutation_forged_permitted_axiom_type`.
+   * Wrapped all 6 Verus gates in **private-constructor witness newtypes** (ZERO `Deserialize`, ZERO `Default`, ZERO `..` wildcards) inside `crates/noble-verify-core/src/{lean_kernel_nostd.rs,option_b_dag.rs}`: `VerifiedRecKFlag`, `VerifiedIndRecMetadata`, `VerifiedLargeElimProof`, `VerifiedPiSortTyping`, `VerifiedSortTyping`, and `VerifiedPinnedAxiom` — making unchecked recursor, inductive, large-elimination, `Pi`/`Sort`, or axiom installation a Rust compile error while cutting unverified Rust TCB prod LOC another `-58` LOC (`91,399 -> 91,341`, locked in Gate 10).
+2. **Sub-10 ms Cryptographic Proof-Sync Drift Gate — Gate 20/20 & `dev-check` Step 5/5 (`11d7ec06`):**
+   * Built `xtask/src/proof_sync.rs` (`cargo xtask check-proof-sync`, **`7 ms`** runtime), wired into BOTH `cargo xtask check-tcb-hygiene` (**Gate 20/20**) and `cargo xtask dev-check` (**Step 5/5**).
+   * Cross-checks `16` cryptographic invariants bit-for-bit across live `.nssa` kernel sources (`kernels/parse/{http1_req_parse,dns_wire_parse}.nssa`, `kernels/os/{os_cap_arena,os_nvme_queue,os_gpu_compositor,os_blake3_auth}.nssa`), embedded shipped machine-byte arrays parsed directly from `NobleFullParserRefinement.lean` (`2,831 B` / `1,180 B`) and `NobleComposedNvmeAuthE2E.lean` (`14,243 B`), downstream Lean importers (`NobleFullParserExecution.lean`, `NobleFullParserShippedReloc.lean`, `NobleNvmeQueueReflectiveSem.lean`), `verification/pcc-route-coverage.json`, `full_parser_refinement.rs`, `verify_release_claims.rs`, and `docs/vault/06-generated-release-claim-ledger.adoc`.
+   * Verified by `xtask/tests/proof_sync_gate_e2e.rs` (`4/4` PASS in `10 ms`: positive repo check + 3 live 1-byte tamper negative controls returning `E_PROOF_SYNC_DRIFT`).
+3. **Pure Lean 4.35 CIC Kernel Checking Soundness Proofs (`45b3f15e`):**
+   * Created standalone `verification/gpu-lower/proofs/NobleKernelCheckRulesSound.lean` (`743` LOC, `61` exported flagship theorems, `328` checked declarations, `0` warnings, axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`) proving semantic soundness and explicit constructive refutations (`PropBool`/`PropBox -> False`, Curry/Russell `Bad : (Bad -> False) -> Bad`, Girard `Sort u : Sort u`, forged `propext : False` against compiled-in `lean_kernel_ind_core.rs` digests, and master `all_six_kernel_check_rules_sound`).
+   * Verified under the full pinned triple-kernel pipeline: Lean 4.35 (`180 ms`), `nanoda_bin` strict 8 MiB (`4,045` decls, `2.47 s`), `con-ron --verified --jobs=1` (`3,740` decls, `2.37 s`), and `leanchecker-paranoid --fresh --from-export` (`4.75 s`).
+   * Registered `lean-tk-kernel-check-rules-sound` in `flake.nix` and `NobleKernelCheckRulesSound.lean` in `REQUIRED_LEAN_FILES` (`xtask/src/hygiene.rs`, `262` `.lean` files total).
+
+== 2. Integrated Final Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** (`2,664` + `113` verified, `0` errors, **`816/816`** pinned obligations, **`664`** `spec_fns`, `394` `pub const`s, `verus-ast-audit`: `0` findings).
+* `cargo --offline test -p xtask --test proof_sync_gate_e2e`: **`4/4` PASS** (`10 ms`).
+* `cargo --offline test -p noble-witness-check --test hostile_redteam_kernel_diff`: **`5/5` PASS** (all 4 kernels live, `0` false accepts).
+* `cargo --offline test -p noble-ci-gates --test parity_and_controls`: **`8/8` PASS**.
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: **`11/11` PASS**.
+* `cargo --offline run -p noble-ci-gates -- check-proof-attachment --json`: **PASS** (`0/0`, `1,236` entries, `0` findings).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `tcb_lock_verified: true`).
+* `cargo --offline xtask check-tcb-hygiene`: **`20/20` PASS** (`unverified_tcb_prod_loc=91,341 <= 91,341`, Gate 20 `16` invariants clean).
+* `cargo --offline xtask dev-check`: **`5/5` PASS** (Gate 20 `7 ms`).
+
+Upstream Friction: none
