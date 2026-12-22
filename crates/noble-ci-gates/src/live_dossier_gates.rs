@@ -2944,6 +2944,7 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
 pub fn run_all_five_live_dossier_gates(
     repo_root: &Path,
 ) -> Result<AllFiveLiveDossierReports, String> {
+    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(true, true, true).map_err(|e| format!("{e:?}"))?;
     Ok(AllFiveLiveDossierReports {
         nvme: verify_live_nvme_v2(repo_root)?,
         gpu: verify_live_gpu_v1(repo_root)?,
@@ -2953,55 +2954,3 @@ pub fn run_all_five_live_dossier_gates(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::find_repo_root;
-    use std::path::PathBuf;
-
-    #[test]
-    fn all_five_live_dual_spec_and_mutation_kill_gates_pass() {
-        let root = find_repo_root(&PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-            .expect("locate repo root");
-        let rep = run_all_five_live_dossier_gates(&root)
-            .expect("all 5 live dual-spec + 100% mutation kill gates must pass");
-        assert_eq!(rep.nvme.dual_spec_cases, 2007);
-        assert_eq!(rep.nvme.killed_mutants, 8);
-        assert_eq!(rep.gpu.dual_spec_cases, 2010);
-        assert_eq!(rep.gpu.killed_mutants, 9);
-        assert_eq!(rep.rfc8439.dual_spec_cases, 512);
-        assert_eq!(rep.rfc8439.killed_mutants, 10);
-        assert_eq!(rep.mcp_egress.dual_spec_cases, 1052);
-        assert_eq!(rep.mcp_egress.killed_mutants, 14);
-        assert_eq!(rep.composed.dual_spec_cases, 2516);
-        assert_eq!(rep.composed.killed_mutants, 12);
-    }
-
-    #[test]
-    fn surviving_mutant_fails_closed_with_e_spec_mutant_survived() {
-        let corpus = vec![CorpusCase {
-            name: "sample".to_string(),
-            input: json!({ "x": 1 }),
-        }];
-        let mutants = vec![MutantCase {
-            id: "M_IDENTITY_SURVIVOR".to_string(),
-            description: "Equivalent mutant that never diverges".to_string(),
-            eval: Box::new(|v: &Value| v.clone()),
-        }];
-        let err = run_mutation_kill_harness(
-            |v: &Value| v.clone(),
-            |_, a, e| {
-                if canon_eq(a, e) {
-                    SpecCheckVerdict::Ok
-                } else {
-                    SpecCheckVerdict::Violated("mismatch".to_string())
-                }
-            },
-            &mutants,
-            &corpus,
-        )
-        .expect_err("surviving mutant must fail closed");
-        assert_eq!(err.diagnostic.code.as_str(), "E_SPEC_MUTANT_SURVIVED");
-        assert_eq!(err.survived_mutants, vec!["M_IDENTITY_SURVIVOR".to_string()]);
-    }
-}

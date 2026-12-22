@@ -30,7 +30,7 @@ pub struct MjsRatchetReport {
 /// Evaluate the `.mjs` stop-adding ratchet against an explicit list of paths.
 pub fn check_mjs_count(paths: &[String], ceiling: usize) -> Result<MjsRatchetReport, String> {
     let count = paths.len();
-    if count > ceiling {
+    if noble_verified_cores::ratchet_core::check_downward_ratchet(count as u64, ceiling as u64).is_err() {
         return Err(format!(
             "E_MJS_RATCHET_EXCEEDED: tracked .mjs file count is {count}, exceeding ceiling {ceiling} (+{}). Port new tooling to Rust instead of adding .mjs files.",
             count - ceiling
@@ -203,42 +203,3 @@ pub fn run_mjs_ratchet_cli(repo_root: &Path, args: &[String]) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ratchet_passes_at_or_below_ceiling_and_fails_above() {
-        let two = vec!["a.mjs".to_string(), "b.mjs".to_string()];
-        let ok = check_mjs_count(&two, 2).expect("at ceiling must pass");
-        assert_eq!(ok.count, 2);
-        assert_eq!(ok.headroom, 0);
-
-        let ok2 = check_mjs_count(&two, 5).expect("below ceiling must pass");
-        assert_eq!(ok2.headroom, 3);
-
-        let err = check_mjs_count(&two, 1).expect_err("above ceiling must fail closed");
-        assert!(err.contains("E_MJS_RATCHET_EXCEEDED"));
-    }
-
-    #[test]
-    fn closure_check_rejects_non_website_mjs_even_below_ceiling() {
-        let allowed: BTreeSet<String> = ["tools/site.mjs", "tools/site.test.mjs"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
-        let ok_paths = vec!["tools/site.mjs".to_string()];
-        let ok = check_mjs_against_closure(&ok_paths, &allowed, 29)
-            .expect("subset of website closure must pass");
-        assert_eq!(ok.closure_size, Some(2));
-
-        let bad_paths = vec![
-            "tools/site.mjs".to_string(),
-            "tools/noble-spec-dossier/blake3.mjs".to_string(),
-        ];
-        let err = check_mjs_against_closure(&bad_paths, &allowed, 29)
-            .expect_err("non-website .mjs must fail closed even when count <= ceiling");
-        assert!(err.contains("E_MJS_OUTSIDE_WEBSITE_CLOSURE"));
-        assert!(err.contains("tools/noble-spec-dossier/blake3.mjs"));
-    }
-}

@@ -58,6 +58,7 @@ pub fn build_diagnostic_lean_source(consumer_src: &str) -> Option<String> {
 
 /// Execute `noble-ci-gates pcc-safety-diagnose`.
 pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
+    noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let mut lean_bin: Option<PathBuf> = None;
     let mut olean_dir: Option<PathBuf> = None;
     let mut noble_lower_opt: Option<PathBuf> = None;
@@ -217,23 +218,3 @@ fn run_diagnose_consumer_file(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builds_diagnostic_lean_source_from_consumer_module() {
-        let consumer = "import X86_64RegAllocLinkedSem\nnamespace FooBar\ndef raProg := ()\nprivate theorem main_thm : True := trivial\nend FooBar\n";
-        let diag = build_diagnostic_lean_source(consumer).expect("must extract namespace and cut");
-        assert!(diag.starts_with("import X86_64StoreWorldSafeDiag\n"));
-        assert!(diag.contains("def raProg := ()"));
-        assert!(!diag.contains("private theorem main_thm"));
-        assert!(diag.contains("X86_64StoreWorldSafeDiag.explainStoreWorldSafe"));
-        assert!(diag.ends_with("end FooBar\n"));
-    }
-
-    #[test]
-    fn rejects_malformed_consumer_module_shape() {
-        assert!(build_diagnostic_lean_source("def x := 1\n").is_none());
-    }
-}

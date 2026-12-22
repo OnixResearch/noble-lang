@@ -18,6 +18,7 @@ experimental-vcgen-annotations = ["noble-ssa-ast/experimental-vcgen-annotations"
 
 [dependencies]
 noble-ssa-ast = { path = "../noble-ssa-ast" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

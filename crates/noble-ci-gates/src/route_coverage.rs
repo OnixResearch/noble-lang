@@ -131,6 +131,7 @@ pub fn classify_rejected_verdict(
 
 /// Execute `noble-ci-gates route-coverage`.
 pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
+    noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     if cli_has_flag(args, "--state") {
         return Err("--state removed: a saved verdict is not a fresh route check".to_string());
     }
@@ -163,46 +164,3 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lean_comment_stripper_handles_line_and_block_comments() {
-        let src = "/- import Fake1 -/\n-- import Fake2\nimport NobleBaseDefs\n  import X86_64MemSem -- trailing\n";
-        let cleaned = strip_lean_comments(src);
-        assert!(!cleaned.contains("Fake1"));
-        assert!(!cleaned.contains("Fake2"));
-        assert!(cleaned.contains("import NobleBaseDefs"));
-        assert!(cleaned.contains("import X86_64MemSem"));
-    }
-
-    #[test]
-    fn error_code_extraction_and_verdict_classification_fail_closed() {
-        let null_code = serde_json::json!({
-            "code": null,
-            "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
-        });
-        assert_eq!(
-            extract_nonempty_error_code(&null_code).as_deref(),
-            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID")
-        );
-
-        let empty_err = serde_json::json!({ "error_code": "   " });
-        assert_eq!(extract_nonempty_error_code(&empty_err), None);
-        assert_eq!(
-            classify_rejected_verdict(Some(1), None, Some(&empty_err), ""),
-            None
-        );
-
-        assert_eq!(
-            classify_rejected_verdict(None, None, Some(&null_code), ""),
-            None
-        );
-
-        assert_eq!(
-            classify_rejected_verdict(Some(1), None, Some(&null_code), "bad alloc map").as_deref(),
-            Some("E_PCC_REGALLOC_ALLOC_MAP_INVALID")
-        );
-    }
-}

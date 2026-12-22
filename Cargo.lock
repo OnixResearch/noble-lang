@@ -197,6 +197,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-ssa-ast",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]

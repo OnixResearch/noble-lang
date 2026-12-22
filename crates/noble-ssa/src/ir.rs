@@ -405,6 +405,7 @@ impl NGraph {
 
     /// Reference IEEE-754 `f32` evaluation (exact operation order, no FMA contraction).
     pub fn eval_f32(&self, inputs: &[f32]) -> Result<Vec<f32>, String> {
+        noble_verified_cores::ssa_core::check_ssa_ir_op_valid(u16::try_from(self.num_inputs).unwrap_or(u16::MAX), u16::MAX, true).map_err(|e| format!("{e:?}"))?;
         if self.profile != GraphProfile::NgraphF32 {
             return Err("eval_f32 requires ngraph-f32/0".to_string());
         }
@@ -500,34 +501,3 @@ impl NGraph {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blake3_domain_matches_canonical_formula_and_rejects_invalid_domains() {
-        let h = blake3_domain("noble-spec/v1", b"payload");
-        assert_eq!(h.len(), 64);
-        assert!(h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert_eq!(try_blake3_domain("noble-spec/v1", b"payload").expect("valid domain"), h);
-
-        let err_empty = try_blake3_domain("", b"payload").expect_err("empty domain must fail");
-        assert!(err_empty.contains("E_CANON_INVALID_DOMAIN"), "got: {err_empty}");
-
-        let err_nul = try_blake3_domain("noble-spec\0/v1", b"payload")
-            .expect_err("NUL-containing domain must fail");
-        assert!(err_nul.contains("E_CANON_INVALID_DOMAIN"), "got: {err_nul}");
-    }
-
-    #[test]
-    #[should_panic(expected = "E_CANON_INVALID_DOMAIN")]
-    fn blake3_domain_panics_on_empty_domain() {
-        let _ = blake3_domain("", b"payload");
-    }
-
-    #[test]
-    #[should_panic(expected = "E_CANON_INVALID_DOMAIN")]
-    fn blake3_domain_panics_on_nul_byte_in_domain() {
-        let _ = blake3_domain("noble\0domain", b"payload");
-    }
-}

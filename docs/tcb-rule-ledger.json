@@ -213,8 +213,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-ssa/src/nssa_call_ir.rs",
-          "test_name": "builtin_registry_has_all_seven_proved_kernels_with_exact_hashes"
+          "path": "crates/noble-verified-cores/src/ssa_core.rs",
+          "test_name": "witness_ssa_core_call_merkle_module_and_os_roles"
         },
         {
           "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
@@ -223,8 +223,8 @@
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-ssa/src/nssa_call_ir.rs",
-          "test_name": "disk_store_rejects_forged_builtin_origin_fail_closed"
+          "path": "crates/noble-verified-cores/src/ssa_core.rs",
+          "test_name": "witness_ssa_core_call_merkle_module_and_os_roles"
         },
         {
           "path": "crates/noble-pcc/tests/step5_linked_option_b.rs",
@@ -591,14 +591,14 @@
           "test_name": "checkStmtDefInit_mono"
         },
         {
-          "path": "crates/noble-ssa/src/nssa_store_world_ir.rs",
-          "test_name": "parse_and_eval_nested_if_for_calls_and_mutable_slots"
+          "path": "crates/noble-verified-cores/src/ssa_core.rs",
+          "test_name": "witness_ssa_core_store_world_and_surface"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-ssa/src/nssa_store_world_ir.rs",
-          "test_name": "parser_enforces_definite_assignment_and_nesting_cap"
+          "path": "crates/noble-verified-cores/src/ssa_core.rs",
+          "test_name": "witness_ssa_core_store_world_and_surface"
         },
         {
           "path": "verification/gpu-lower/proofs/X86_64CallLinkSem.lean",

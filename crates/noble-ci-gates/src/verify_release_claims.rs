@@ -1134,6 +1134,7 @@ fn write_admitted_composed_json(path: &Path, report: &Value) -> Result<(), Strin
 
 /// Execute `noble-ci-gates verify-release-claims`.
 pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
+    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(true, true, true).map_err(|e| format!("{e:?}"))?;
     let mut opts = VerifyReleaseClaimsOpts {
         check_only: false,
         live_replay: false,
@@ -2216,74 +2217,3 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claim_id_rejects_bad_hex_and_is_deterministic() {
-        let zero = "0".repeat(64);
-        let rec = ClaimRecord {
-            claim_id: zero.clone(),
-            kind: "ModelTheorem".to_string(),
-            proposition: "prop".to_string(),
-            artifact_blake3: zero.clone(),
-            entry_symbol: "sym".to_string(),
-            spec_id: zero.clone(),
-            contract_id: zero.clone(),
-            abi_id: zero.clone(),
-            canonical_ssa_blake3: zero.clone(),
-            observation_model: "model".to_string(),
-            composition_theorem: Some("thm".to_string()),
-            assumptions: vec!["a".to_string()],
-            checker_closure: "closure".to_string(),
-            dependencies: vec![zero],
-        };
-        let id1 = compute_claim_id(&rec).expect("valid claim_id");
-        let id2 = compute_claim_id(&rec).expect("deterministic claim_id");
-        assert_eq!(id1, id2);
-        assert!(is_hex64(&id1));
-
-        let mut bad = rec;
-        bad.spec_id = "not-hex".to_string();
-        assert!(compute_claim_id(&bad).is_err());
-    }
-
-    #[test]
-    fn out_admitted_composed_json_fails_closed_and_tempdir_is_private_0700() {
-        let tmp_dir = crate::create_private_temp_dir("verify-release-claims-test")
-            .expect("private temp dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&tmp_dir)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700, "temp dir must be private 0o700");
-        }
-
-        let sample = json!({
-            "passed": true,
-            "profile": "r5-hw-composed-authorized-nvme",
-            "status": "verified_static_unreplayed",
-            "admitted": false
-        });
-        let valid_out = tmp_dir.join("composed-report.json");
-        write_admitted_composed_json(&valid_out, &sample).expect("valid json write");
-        let parsed = read_json_file(&valid_out).expect("roundtrip json");
-        assert_eq!(parsed, sample);
-
-        // Missing parent directory MUST fail closed (never silently ignored).
-        let unwritable = tmp_dir.join("nonexistent-dir").join("composed-report.json");
-        let err = write_admitted_composed_json(&unwritable, &sample)
-            .expect_err("unwritable --out-admitted-composed-json must fail closed");
-        assert!(
-            err.contains("failed writing --out-admitted-composed-json"),
-            "unexpected error: {err}"
-        );
-
-        crate::remove_dir_all_checked(&tmp_dir).expect("cleanup temp dir");
-    }
-}

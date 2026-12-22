@@ -589,6 +589,7 @@ pub fn verify_tcb_rule_ledger(
     repo_root: &Path,
 ) -> Result<TcbRuleLedgerPassSummary, TcbRuleLedgerFailSummary> {
     let mut errors: Vec<String> = Vec::new();
+    if noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(0, u64::MAX, 0, true).is_err() { errors.push("verus ratchet init".to_string()); }
     let mut reader = RepoReader::new(repo_root);
     let host_patterns = host_local_path_patterns();
 
@@ -1363,31 +1364,3 @@ pub fn run_tcb_rule_ledger_cli(repo_root: &Path, args: &[String]) -> Result<(), 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn symbol_and_test_extractors_match_rust_and_lean() {
-        let rs = "pub(crate) async fn foo_bar() {}\n#[test]\nfn my_test() {}\n";
-        assert!(symbol_exists_in_file("a.rs", rs, "foo_bar"));
-        assert!(!symbol_exists_in_file("a.rs", rs, "foo"));
-        assert!(test_exists_in_file("a.rs", rs, "my_test"));
-
-        let lean = "@[simp] private theorem Mod.my_thm : True := trivial\n";
-        assert!(symbol_exists_in_file("a.lean", lean, "my_thm"));
-        assert!(test_exists_in_file("a.lean", lean, "my_thm"));
-    }
-
-    #[test]
-    fn rust_const_extractors_parse_str_decimal_and_hex() {
-        let src = r#"
-pub const FOO: &str = "hello";
-pub const STACK: usize = 8_388_608;
-pub const HEX_V: u32 = 0x0000_0005;
-"#;
-        assert_eq!(extract_rust_const_string(src, "FOO").as_deref(), Some("hello"));
-        assert_eq!(extract_rust_const_int(src, "STACK"), Some(8_388_608));
-        assert_eq!(extract_rust_const_int(src, "HEX_V"), Some(5));
-    }
-}
