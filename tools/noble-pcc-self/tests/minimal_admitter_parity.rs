@@ -2902,13 +2902,13 @@ fn exploit_regression_l1_c1_forged_def_quot_bvar_ovf_and_diamond_dag() {
 }
 
 /// Cross-parity regression test verifying 100% agreement between bare-metal `#![no_std]`
-/// `noble_pcc_self::canonical_admit_core` and `noble_verify_core::canonical_admit_core`
+/// `noble_pcc_self::canonical_admit_core` and `noble_verify_ext::canonical_admit_core`
 /// across valid (ELF64, flat payload, keyless, 1-level LMS, 2-level HSS) and adversarial
 /// `.npkg` v3 inputs.
 #[test]
 fn canonical_admit_core_cross_parity_with_noble_verify_core() {
     use noble_pcc_elf_core::elf64_loader::PT_DYNAMIC;
-    use noble_verify_core::canonical_admit_core::{
+    use noble_verify_ext::canonical_admit_core::{
         canonical_admit_core as core_canonical_admit, compute_canonical_delta_expr_blake3,
         CanonicalAdmitCoreOutcome, CanonicalAdmitCorePolicy, CanonicalVerusBaseCheckpoint,
     };

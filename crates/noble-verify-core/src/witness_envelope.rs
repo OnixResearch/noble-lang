@@ -64,7 +64,7 @@ impl fmt::Display for WitnessEnvelopeError {
 /// - Distinguishes integer overflow / negative integers (`MiniJsonError::IntegerOverflow`)
 ///   from general syntax errors so checked arithmetic callers can emit `E_BOUND_OVERFLOW`.
 /// - Enforces bounded recursion depth (`MAX_STRICT_JSON_DEPTH`) and whole-input EOF exhaustion.
-pub(crate) mod mini_json {
+pub mod mini_json {
     use alloc::{
         collections::BTreeMap,
         format,
@@ -80,7 +80,7 @@ pub(crate) mod mini_json {
     use super::MAX_STRICT_JSON_DEPTH;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) enum MiniJsonError {
+    pub enum MiniJsonError {
         Syntax(String),
         DuplicateKey(String),
         IntegerOverflow(String),
@@ -88,7 +88,7 @@ pub(crate) mod mini_json {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) enum JsonValue {
+    pub enum JsonValue {
         Null,
         Bool(bool),
         /// Raw integer token preserved exactly so callers can detect negative or > `u64::MAX`.
@@ -99,28 +99,28 @@ pub(crate) mod mini_json {
     }
 
     impl JsonValue {
-        pub(crate) fn as_object(&self) -> Result<&BTreeMap<String, JsonValue>, MiniJsonError> {
+        pub fn as_object(&self) -> Result<&BTreeMap<String, JsonValue>, MiniJsonError> {
             match self {
                 Self::Object(map) => Ok(map),
                 _ => Err(MiniJsonError::Syntax("expected JSON object".to_string())),
             }
         }
 
-        pub(crate) fn as_array(&self) -> Result<&[JsonValue], MiniJsonError> {
+        pub fn as_array(&self) -> Result<&[JsonValue], MiniJsonError> {
             match self {
                 Self::Array(items) => Ok(items),
                 _ => Err(MiniJsonError::Syntax("expected JSON array".to_string())),
             }
         }
 
-        pub(crate) fn as_str(&self) -> Result<&str, MiniJsonError> {
+        pub fn as_str(&self) -> Result<&str, MiniJsonError> {
             match self {
                 Self::Str(s) => Ok(s.as_str()),
                 _ => Err(MiniJsonError::Syntax("expected JSON string".to_string())),
             }
         }
 
-        pub(crate) fn as_u64_strict(&self) -> Result<u64, MiniJsonError> {
+        pub fn as_u64_strict(&self) -> Result<u64, MiniJsonError> {
             let raw = match self {
                 Self::IntRaw(s) => s.as_str(),
                 Self::Str(s) => s.as_str(),
@@ -133,14 +133,14 @@ pub(crate) mod mini_json {
             parse_u64_decimal_strict(raw)
         }
 
-        pub(crate) fn as_u32_strict(&self) -> Result<u32, MiniJsonError> {
+        pub fn as_u32_strict(&self) -> Result<u32, MiniJsonError> {
             let v = self.as_u64_strict()?;
             u32::try_from(v)
                 .map_err(|_| MiniJsonError::IntegerOverflow(format!("value `{v}` exceeds u32::MAX")))
         }
     }
 
-    pub(crate) fn parse_u64_decimal_strict(raw: &str) -> Result<u64, MiniJsonError> {
+    pub fn parse_u64_decimal_strict(raw: &str) -> Result<u64, MiniJsonError> {
         parse_strict_u64_decimal(raw.as_bytes()).map_err(|err| match err {
             StrictJsonCoreError::EmptyNumber => {
                 MiniJsonError::Syntax("empty integer literal".to_string())
@@ -158,7 +158,7 @@ pub(crate) mod mini_json {
         })
     }
 
-    pub(crate) fn escape_json_string(s: &str) -> String {
+    pub fn escape_json_string(s: &str) -> String {
         let mut out = String::with_capacity(s.len().saturating_add(2));
         out.push('"');
         for ch in s.chars() {
@@ -423,7 +423,7 @@ pub(crate) mod mini_json {
         }
     }
 
-    pub(crate) fn parse_strict_json(input: &str) -> Result<JsonValue, MiniJsonError> {
+    pub fn parse_strict_json(input: &str) -> Result<JsonValue, MiniJsonError> {
         let verus_gate = validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH);
         let mut saw_verus_dup = false;
         match verus_gate {

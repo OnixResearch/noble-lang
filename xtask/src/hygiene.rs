@@ -13,7 +13,7 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_396;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 91_341;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 87_056;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -58,6 +58,7 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-pcc-core/src",
     "crates/noble-verified-cores/src",
     "crates/noble-verify-core/src",
+    "crates/noble-verify-ext/src",
     "crates/noble-ssa-ast/src",
     "crates/noble-witness-check/src",
     "crates/noble-ssa/src/block_params.rs",
@@ -97,6 +98,7 @@ const GATE2_CRATE_ROOTS: &[&str] = &[
     "crates/noble-lower/src/main.rs",
     "crates/noble-isa-lap/src/lib.rs",
     "crates/noble-verify-core/src/lib.rs",
+    "crates/noble-verify-ext/src/lib.rs",
     "crates/noble-pcc-elf-core/src/lib.rs",
     "crates/noble-pcc-core/src/lib.rs",
     "crates/noble-verified-cores/src/lib.rs",
@@ -257,6 +259,36 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleOptPathGroupoidSem.lean",
     "verification/gpu-lower/proofs/NobleTwoLevelSpecSem.lean",
     "verification/gpu-lower/proofs/NobleKernelCheckRulesSound.lean",
+    "verification/gpu-lower/proofs/AffineNoAliasSound.lean",
+    "verification/gpu-lower/proofs/AsyncGpuRaceFreedom.lean",
+    "verification/gpu-lower/proofs/EbpfXdpSem.lean",
+    "verification/gpu-lower/proofs/NobleAarch64FleetByteProof.lean",
+    "verification/gpu-lower/proofs/NobleAccBoundsSem.lean",
+    "verification/gpu-lower/proofs/NobleAsn1DerByteProof.lean",
+    "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    "verification/gpu-lower/proofs/NobleBlocksComplete.lean",
+    "verification/gpu-lower/proofs/NobleCaFabricSound.lean",
+    "verification/gpu-lower/proofs/NobleCborCanonByteProof.lean",
+    "verification/gpu-lower/proofs/NobleCheckFreeCsrBfsE2E.lean",
+    "verification/gpu-lower/proofs/NobleHintCutSem.lean",
+    "verification/gpu-lower/proofs/NobleJsonPortableSem.lean",
+    "verification/gpu-lower/proofs/NobleLinksetSem.lean",
+    "verification/gpu-lower/proofs/NobleMyersComplete.lean",
+    "verification/gpu-lower/proofs/NobleNativeBlocksBridge.lean",
+    "verification/gpu-lower/proofs/NobleNttFastRegAllocByteProof.lean",
+    "verification/gpu-lower/proofs/NobleOmniActorsSem.lean",
+    "verification/gpu-lower/proofs/NobleOptionBDeltaDemo.lean",
+    "verification/gpu-lower/proofs/NobleOsAstRefinementSem.lean",
+    "verification/gpu-lower/proofs/NoblePackedRelPtrE2E.lean",
+    "verification/gpu-lower/proofs/NobleProdStackV1Proof.lean",
+    "verification/gpu-lower/proofs/NobleProtocolComplete.lean",
+    "verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean",
+    "verification/gpu-lower/proofs/NobleStandardsE2eBridge.lean",
+    "verification/gpu-lower/proofs/NobleTensorErrorBounds.lean",
+    "verification/gpu-lower/proofs/X86_64CheckEnvSem.lean",
+    "verification/gpu-lower/proofs/X86_64EncodingDiff.lean",
+    "verification/gpu-lower/proofs/X86_64StoreWorldSafeDiag.lean",
+    "verification/gpu-lower/proofs/X86_64VirtioTxSem.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
@@ -264,6 +296,7 @@ const ZERO_POSIX_RUST_DIRS: &[&str] = &[
     "crates/noble-pcc-core/src",
     "crates/noble-ssa-ast/src",
     "crates/noble-verify-core/src",
+    "crates/noble-verify-ext/src",
 ];
 
 const ZERO_POSIX_RUST_FILES: &[&str] = &[
@@ -3127,6 +3160,11 @@ fn gate15_lean_anti_bypass_and_import_graph(root: &Path) -> Result<String, Strin
         errors.push(format!(
             "E_LEAN_IMPORT_CYCLE: cyclic Lean import detected: {}",
             cycle.join(" -> ")
+        ));
+    }
+    for unreg in &graph.unregistered_unimported_modules {
+        errors.push(format!(
+            "E_LEAN_UNREGISTERED_ROOT: unimported Lean module `{unreg}` is not registered in REQUIRED_LEAN_FILES (register after Lean 4.35 verification or remove orphan proof)"
         ));
     }
 

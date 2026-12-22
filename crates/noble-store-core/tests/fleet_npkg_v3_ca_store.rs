@@ -41,7 +41,7 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
-use noble_verify_core::{
+use noble_verify_ext::{
     KernelReplayReceipt, OfflineKernelName, PackageLmsAuthDigest, PinnedKernelBinaries,
     ProofCommitBuildInputs, ProofCommitDerivationV1, TripleKernelBundle, UntrustedAutomationKind,
     UntrustedAutomationProvenance, E_PROOF_COMMIT_SORRY_FORBIDDEN,

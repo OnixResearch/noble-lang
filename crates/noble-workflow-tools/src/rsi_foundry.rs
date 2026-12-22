@@ -31,7 +31,7 @@ use noble_verify_core::npkg_core::{
     NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
     NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
 };
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,
     NpkgSemanticDiff, NpkgSliceRecipeEntry, NpkgUpgradeDecision, E_NPKG_RECIPE_MISSING_FIELD,
@@ -2136,7 +2136,7 @@ pub fn pack_foundry_fat_npkg_v2(spec: &FoundryFatNpkgSpec<'_>) -> Result<Vec<u8>
         prov.to_canonical_json()
     } else {
         let mut raw_prov = NpkgRecipeProvenanceV1 {
-            schema: noble_verify_core::npkg_recipe::NPKG_RECIPE_PROVENANCE_SCHEMA_V1.to_string(),
+            schema: noble_verify_ext::npkg_recipe::NPKG_RECIPE_PROVENANCE_SCHEMA_V1.to_string(),
             package_recipe,
             slice_recipes: vec![x86_entry, a64_entry],
             provenance_blake3: String::new(),
@@ -2177,7 +2177,7 @@ pub fn pack_foundry_fat_npkg_v2(spec: &FoundryFatNpkgSpec<'_>) -> Result<Vec<u8>
     } else {
         // Adversarial negative control: compact witness with ct_checked_final_program=false.
         let mut raw_cw = NpkgCompactWitnessV1 {
-            schema: noble_verify_core::npkg_recipe::NPKG_COMPACT_WITNESS_SCHEMA_V1.to_string(),
+            schema: noble_verify_ext::npkg_recipe::NPKG_COMPACT_WITNESS_SCHEMA_V1.to_string(),
             witness_kind: NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
                 base_slice_blake3,
                 optimized_slice_blake3: x86_slice_b3,

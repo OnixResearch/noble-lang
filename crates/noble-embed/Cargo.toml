@@ -24,6 +24,7 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-pcc = { path = "../noble-pcc", optional = true }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verify-ext = { path = "../noble-verify-ext" }
 noble-verified-cores = { path = "../noble-verified-cores" }
 
 [dev-dependencies]

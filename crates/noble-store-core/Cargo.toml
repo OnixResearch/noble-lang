@@ -17,6 +17,7 @@ blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verify-ext = { path = "../noble-verify-ext" }
 noble-verified-cores = { path = "../noble-verified-cores" }
 
 [[test]]

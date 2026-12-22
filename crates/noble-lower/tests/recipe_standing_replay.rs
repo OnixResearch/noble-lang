@@ -15,7 +15,7 @@ use noble_verify_core::npkg_core::{
     verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgContainerFormat, NpkgCoreAuth,
     NpkgCoreIsaProfile,
 };
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind, NpkgCompactWitnessTrustRole,
     NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgUpgradeDecision,
 };

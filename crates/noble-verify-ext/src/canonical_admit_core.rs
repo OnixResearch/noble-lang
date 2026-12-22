@@ -10,11 +10,11 @@
 //!
 //! Security & Gate 17 invariants:
 //! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` wildcards.
-//! - Never mints [`crate::npkg_v3_core::NpkgV3Admitted`] or [`crate::npkg_v3_core::SealPermit`]:
+//! - Never mints [`noble_verify_core::npkg_v3_core::NpkgV3Admitted`] or [`noble_verify_core::npkg_v3_core::SealPermit`]:
 //!   after completing Verus-driver replay + statement binding, returns
 //!   [`CanonicalAdmitCoreOutcome::ReplayedAwaitingCodeBinding`] (`E_NPKG_V3_BINDING_REQUIRED`)
 //!   matching `noble-pcc-self::canonical_admit_core` 1-to-1; code-bound execution admission
-//!   flows exclusively through [`crate::npkg_v3_core::verify_npkg_v3_and_admit`].
+//!   flows exclusively through [`noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit`].
 
 use alloc::{
     borrow::ToOwned,
@@ -37,17 +37,17 @@ use noble_pcc_elf_core::lean_kernel_level_core::{
 };
 use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
 
-use crate::binary_delta_export::{
+use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export_with_limit, BinaryDeltaExport, DeltaDecl, DeltaExpr, DeltaLevel,
     MAX_DELTA_WIRE_BYTES,
 };
-use crate::npkg_core::{NpkgAuthVerdict, NpkgCoreIsaProfile};
-use crate::npkg_v3_core::{
+use noble_verify_core::npkg_core::{NpkgAuthVerdict, NpkgCoreIsaProfile};
+use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_auth, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3Error,
     NpkgV3ErrorKind, NpkgV3StructuralView, E_NPKG_V3_BINDING_REQUIRED,
     E_NPKG_V3_UNBOUND_STATEMENT,
 };
-use crate::option_b_dag::ExportDeclKind;
+use noble_verify_core::option_b_dag::ExportDeclKind;
 
 const CANONICAL_LVL_DIGEST_DOMAIN: &[u8] = b"noble-pcc-self-lvl/v1\0";
 const CANONICAL_STMT_DIGEST_DOMAIN: &[u8] = b"noble-pcc-self-stmt/v1";

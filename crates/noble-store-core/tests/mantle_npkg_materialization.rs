@@ -16,7 +16,7 @@ use noble_verify_core::npkg_core::{
     NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
     NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_VERSION_V2,
 };
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry,
     MANTLE_CASTORE_ROOT_PREFIX,
 };

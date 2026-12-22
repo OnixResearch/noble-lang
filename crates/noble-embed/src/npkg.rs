@@ -49,7 +49,7 @@ pub use noble_verify_core::npkg_core::{
     NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatSliceRecord, NpkgFlatSymbolEntry,
     NpkgStructuralView,
 };
-pub use noble_verify_core::npkg_recipe::{
+pub use noble_verify_ext::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,
     NpkgSemanticDiff, NpkgSliceRecipeEntry, NpkgSliceSemanticDiff, NpkgUpgradeDecision,

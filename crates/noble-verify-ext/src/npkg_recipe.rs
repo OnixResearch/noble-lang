@@ -6,7 +6,7 @@
 //! Security & TCB Trust Boundary:
 //! - Both [`NpkgRecipeProvenanceV1`] and [`NpkgCompactWitnessV1`] derive ZERO `Deserialize`
 //!   and ZERO `Default` traits. Every wire decode flows through the zero-dependency `#![no_std]`
-//!   strict JSON parser (`crate::witness_envelope::mini_json`), rejecting duplicate keys,
+//!   strict JSON parser (`noble_verify_core::witness_envelope::mini_json`), rejecting duplicate keys,
 //!   unknown fields, invalid 64-hex digests, out-of-range counts/lengths, and tampered
 //!   domain-separated BLAKE3 commitments fail-closed.
 //! - [`NpkgCompactWitnessV1`] is strictly a **compact transport pointer or proved rewrite trace**
@@ -25,19 +25,19 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::npkg_core::{
+use noble_verify_core::npkg_core::{
     NpkgContainerFormat, NpkgContainerView, NpkgCoreIsaProfile, NPKG_HEADER_HASH_COVERED,
     NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES, NPKG_SYM_ISA_MAX,
 };
-use crate::pqc_lms::encode_hex;
-use crate::recipe::{
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     NobleRecipeV1, RecipeError, RecipeTransformKind, SemanticCutoffDecision,
     E_RECIPE_DIGEST_MISMATCH, E_RECIPE_DUPLICATE_KEY, E_RECIPE_INVALID_DIGEST,
     E_RECIPE_JSON_SYNTAX, E_RECIPE_MISSING_FIELD, E_RECIPE_STALE_CALLER_CONTRACT,
     E_RECIPE_UNKNOWN_FIELD, E_RECIPE_UNSUPPORTED_SCHEMA, E_RECIPE_UTF8, MAX_RECIPE_RULE_HASHES,
 };
-use crate::witness_envelope::mini_json::{
+use noble_verify_core::witness_envelope::mini_json::{
     escape_json_string, parse_strict_json, JsonValue, MiniJsonError,
 };
 

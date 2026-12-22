@@ -37,7 +37,7 @@ use noble_verify_core::npkg_v3_core::{
     E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_SPEC_ID_MISMATCH, E_RELEASE_DEV_KEY_FORBIDDEN,
 };
 use noble_verify_core::pqc_lms::ct_root_eq;
-use noble_verify_core::ProofCommitDerivationV1;
+use noble_verify_ext::ProofCommitDerivationV1;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{

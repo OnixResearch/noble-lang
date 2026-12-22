@@ -18,7 +18,7 @@ use noble_verify_core::npkg_core::{
     NPKG_VERSION_V2,
 };
 use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry,
     MANTLE_CASTORE_ROOT_PREFIX,
 };

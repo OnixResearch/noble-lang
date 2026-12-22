@@ -22,6 +22,7 @@ path = "src/lib.rs"
 noble-pcc-elf-core = { path = "../../crates/noble-pcc-elf-core" }
 
 [dev-dependencies]
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-lower = { path = "../../crates/noble-lower" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 

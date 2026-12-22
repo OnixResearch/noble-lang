@@ -37,7 +37,7 @@ use noble_verify_core::npkg_core::{
     verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgContainerFormat,
     NpkgContainerView, NpkgCoreAuth, NPKG_MAX_ISA_SLICES,
 };
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1,
     NPKG_COMPACT_WITNESS_SCHEMA_V1,
 };

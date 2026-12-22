@@ -38,9 +38,9 @@ use noble_witness_check::npkg::{
 };
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "posix-host")]
-use crate::error::E_NPKG_ADMISSION_FAILED;
-use crate::error::{FirewallError, E_POLICY_INVALID, E_POLICY_UNVERIFIED};
+use crate::error::{
+    FirewallError, E_NPKG_ADMISSION_FAILED, E_POLICY_INVALID, E_POLICY_UNVERIFIED,
+};
 #[cfg(feature = "posix-host")]
 use crate::io::read_regular_file_bounded;
 use crate::strict_json::parse_strict_json_object_bounded;

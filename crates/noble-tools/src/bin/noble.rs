@@ -37,7 +37,7 @@ use noble_verify_core::npkg_core::{
     NPKG_MAX_FILE_BYTES, NPKG_MAX_SYMBOLS, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE,
     NPKG_SYM_NAME_MAX, NPKG_VERSION_V2,
 };
-use noble_verify_core::npkg_recipe::{
+use noble_verify_ext::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSemanticDiff,
     NpkgSliceRecipeEntry, NpkgSliceSemanticDiff, NpkgUpgradeDecision,

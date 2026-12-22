@@ -30,9 +30,12 @@ use alloc::{
 use core::fmt;
 
 use noble_verify_core::{
-    evaluate_floating_npkg_cutoff, verify_proof_commit_derivation_pinned, CutoffChangeReason,
-    FloatingNpkgEarlyCutoff, PinnedKernelBinaries, ProofCommitDerivationV1, ProofCommitVerdict,
+    evaluate_floating_npkg_cutoff, CutoffChangeReason, FloatingNpkgEarlyCutoff,
     TextEarlyCutoffError, TextManifestDigestV1,
+};
+use noble_verify_ext::{
+    verify_proof_commit_derivation_pinned, PinnedKernelBinaries, ProofCommitDerivationV1,
+    ProofCommitVerdict,
 };
 use serde::{Deserialize, Serialize};
 

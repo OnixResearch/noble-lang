@@ -27,7 +27,7 @@ use noble_pcc_elf_core::admission_core::{
     validate_proof_commit_offline_gate, ProofCommitGateError, ProofCommitKernelGateInput,
     ProofCommitOfflineGateInput,
 };
-use crate::pqc_lms::encode_hex;
+use noble_verify_core::pqc_lms::encode_hex;
 
 /// Canonical schema identifier for `mantle-vcs` Proof-Carrying Commit derivations.
 pub const PROOF_COMMIT_SCHEMA_V1: &str = "mantle.vcs.proof-commit.v1";

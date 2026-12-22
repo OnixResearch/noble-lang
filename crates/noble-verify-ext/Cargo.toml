@@ -1,0 +1,18 @@
+[package]
+name = "noble-verify-ext"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Out-of-TCB #![no_std] + alloc verification extensions (npkg_recipe provenance/upgrade gates, canonical_admit_core parity wrapper, proof_commit offline derivation checker) carved out of minimal Option B TCB crate noble-verify-core."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_verify_ext"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-verify-core = { path = "../noble-verify-core" }
