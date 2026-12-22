@@ -131,7 +131,6 @@ pub fn classify_rejected_verdict(
 
 /// Execute `noble-ci-gates route-coverage`.
 pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
-    noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     if cli_has_flag(args, "--state") {
         return Err("--state removed: a saved verdict is not a fresh route check".to_string());
     }
@@ -143,10 +142,18 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
     let (Some(lean_bin), Some(_olean_dir)) = (lean_bin, olean_dir) else {
         return Err("--lean-bin <lean> and --olean-dir <cache dir> are required".to_string());
     };
-    if !lean_bin.is_file() {
-        return Err(format!("missing binary {}", lean_bin.display()));
-    }
-    if only.is_some() && check {
+    let missing_lean = u32::from(!lean_bin.is_file());
+    let partial_check = u32::from(only.is_some() && check);
+    if noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(
+        0,
+        missing_lean,
+        partial_check,
+    )
+    .is_err()
+    {
+        if missing_lean != 0 {
+            return Err(format!("missing binary {}", lean_bin.display()));
+        }
         return Err(
             "--only cannot be combined with --check (the ledger covers every kernel)".to_string(),
         );

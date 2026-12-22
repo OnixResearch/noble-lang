@@ -37,7 +37,9 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::{self, Visit};
-use syn::{Attribute, ExprMethodCall, ExprPath, File, ImplItem, Item, ItemFn, Macro, Meta, Type};
+use syn::{
+    Attribute, Block, Expr, File, ImplItem, Item, ItemFn, Macro, Meta, Pat, ReturnType, Stmt, Type,
+};
 
 use crate::verus_ast_gate::audit_single_source_hygiene;
 use crate::{cli_arg_val, cli_has_flag, rel_slash_path};
@@ -606,10 +608,42 @@ struct ExtractedVerusFn {
     is_proof_fn: bool,
     is_spec_fn: bool,
     is_verus_ghost_gated: bool,
+    returns_unit: bool,
     requires_clauses: Vec<Vec<FlatTok>>,
     ensures_clauses: Vec<Vec<FlatTok>>,
     referenced_idents: BTreeSet<String>,
     body_has_nontrivial_assert: bool,
+}
+
+fn return_type_is_unit(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => matches!(ty.as_ref(), Type::Tuple(t) if t.elems.is_empty()),
+    }
+}
+
+fn verus_header_returns_unit(header_flat: &[FlatTok]) -> bool {
+    // Find the first `->` before any Verus clause keyword or `where`.
+    let mut i = 0usize;
+    while i < header_flat.len() {
+        if let FlatTok::Ident(s) = &header_flat[i] {
+            if s == "where" || VERUS_CLAUSE_KEYWORDS.contains(&s.as_str()) {
+                return true;
+            }
+        }
+        if matches!(header_flat[i], FlatTok::Punct('-'))
+            && matches!(header_flat.get(i + 1), Some(FlatTok::Punct('>')))
+        {
+            if let Some(FlatTok::Group(Delimiter::Parenthesis, inner)) = header_flat.get(i + 2) {
+                if inner.is_empty() {
+                    return true;
+                }
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn parse_verus_clauses_from_flat(tokens: &[FlatTok]) -> (Vec<Vec<FlatTok>>, Vec<Vec<FlatTok>>) {
@@ -848,6 +882,7 @@ fn extract_fns_from_verus_macro_tokens(
                                     }
                                 }
                                 let header_flat = flatten_tokens(header_ts.clone());
+                                let returns_unit = verus_header_returns_unit(&header_flat);
                                 let (mut reqs, mut enss) = parse_verus_clauses_from_flat(&header_flat);
                                 reqs.extend(attr_reqs);
                                 enss.extend(attr_enss);
@@ -866,6 +901,7 @@ fn extract_fns_from_verus_macro_tokens(
                                     is_proof_fn: is_proof,
                                     is_spec_fn: is_spec,
                                     is_verus_ghost_gated: item_ghost || is_proof,
+                                    returns_unit,
                                     requires_clauses: reqs,
                                     ensures_clauses: enss,
                                     referenced_idents,
@@ -968,6 +1004,7 @@ fn extract_fns_from_items(
                     is_proof_fn: false,
                     is_spec_fn: false,
                     is_verus_ghost_gated: is_ghost,
+                    returns_unit: return_type_is_unit(&item_fn.sig.output),
                     requires_clauses: reqs,
                     ensures_clauses: enss,
                     referenced_idents,
@@ -1007,6 +1044,7 @@ fn extract_fns_from_items(
                             is_proof_fn: false,
                             is_spec_fn: false,
                             is_verus_ghost_gated: is_ghost,
+                            returns_unit: return_type_is_unit(&m.sig.output),
                             requires_clauses: reqs,
                             ensures_clauses: enss,
                             referenced_idents,
@@ -1116,16 +1154,261 @@ pub fn is_verified_verus_witness_in_file(rel_path: &str, content: &str, fn_name:
 }
 
 // ============================================================================
-// Pillar C: Non-Test Production Caller AST Reference Collector
+// Pillar C: Non-Test Production Caller AST Call-Site Analyzer
 // ============================================================================
 
-struct ProdExprIdentCollector {
-    idents: BTreeSet<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProdCallSite {
+    fn_name: String,
+    in_debug_assert: bool,
+    all_args_constant: bool,
+    result_ignored: bool,
 }
 
-impl<'ast> Visit<'ast> for ProdExprIdentCollector {
-    fn visit_item(&mut self, node: &'ast Item) {
-        match node {
+fn strip_raw_ident(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+fn ident_is_all_caps_const(ident: &str) -> bool {
+    let s = strip_raw_ident(ident);
+    !s.is_empty()
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn path_is_const_or_unit_variant(path: &syn::Path) -> bool {
+    let Some(last) = path.segments.last() else {
+        return false;
+    };
+    let last_str = last.ident.to_string();
+    let clean = strip_raw_ident(&last_str);
+    if ident_is_all_caps_const(clean) {
+        return true;
+    }
+    if path.segments.len() == 1 && clean == "None" {
+        return true;
+    }
+    false
+}
+
+fn is_const_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Paren(p) => is_const_expr(&p.expr),
+        Expr::Group(g) => is_const_expr(&g.expr),
+        Expr::Unary(u) => is_const_expr(&u.expr),
+        Expr::Cast(c) => is_const_expr(&c.expr),
+        Expr::Reference(r) => is_const_expr(&r.expr),
+        Expr::Binary(b) => is_const_expr(&b.left) && is_const_expr(&b.right),
+        Expr::Array(a) => a.elems.iter().all(is_const_expr),
+        Expr::Repeat(r) => is_const_expr(&r.expr) && is_const_expr(&r.len),
+        Expr::Tuple(t) => t.elems.iter().all(is_const_expr),
+        Expr::Range(r) => {
+            r.start.as_deref().is_none_or(is_const_expr)
+                && r.end.as_deref().is_none_or(is_const_expr)
+        }
+        Expr::Path(ep) => path_is_const_or_unit_variant(&ep.path),
+        Expr::Struct(st) => {
+            st.rest.is_none() && st.fields.iter().all(|f| is_const_expr(&f.expr))
+        }
+        Expr::Call(call) => {
+            let is_ctor = match call.func.as_ref() {
+                Expr::Path(ep) => ep.path.segments.last().is_some_and(|seg| {
+                    let s = seg.ident.to_string();
+                    strip_raw_ident(&s)
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                }),
+                _ => false,
+            };
+            is_ctor && call.args.iter().all(is_const_expr)
+        }
+        Expr::Block(b) => {
+            if b.block.stmts.len() == 1 {
+                if let Stmt::Expr(inner, None) = &b.block.stmts[0] {
+                    return is_const_expr(inner);
+                }
+            }
+            false
+        }
+        Expr::Macro(em) => {
+            let mac_name = em
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default();
+            if mac_name == "vec" {
+                let parts = split_top_level_commas(em.mac.tokens.clone());
+                if parts.is_empty() {
+                    return true;
+                }
+                parts.into_iter().all(|part| {
+                    let mut ts = TokenStream::new();
+                    ts.extend(part);
+                    syn::parse2::<Expr>(ts).is_ok_and(|e| is_const_expr(&e))
+                })
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn callee_short_name(func: &Expr) -> Option<String> {
+    match func {
+        Expr::Paren(p) => callee_short_name(&p.expr),
+        Expr::Group(g) => callee_short_name(&g.expr),
+        Expr::Path(ep) => ep
+            .path
+            .segments
+            .last()
+            .map(|seg| strip_raw_ident(&seg.ident.to_string()).to_string()),
+        _ => None,
+    }
+}
+
+fn callee_is_drop(func: &Expr) -> bool {
+    match func {
+        Expr::Paren(p) => callee_is_drop(&p.expr),
+        Expr::Group(g) => callee_is_drop(&g.expr),
+        Expr::Path(ep) => {
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| strip_raw_ident(&s.ident.to_string()).to_string())
+                .collect();
+            segs.as_slice() == ["drop"]
+                || segs.as_slice() == ["mem", "drop"]
+                || segs.as_slice() == ["std", "mem", "drop"]
+                || segs.as_slice() == ["core", "mem", "drop"]
+        }
+        _ => false,
+    }
+}
+
+fn pat_is_wildcard(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) => true,
+        Pat::Type(pt) => pat_is_wildcard(&pt.pat),
+        Pat::Paren(pp) => pat_is_wildcard(&pp.pat),
+        Pat::Reference(pr) => pat_is_wildcard(&pr.pat),
+        Pat::Tuple(pt) => pt.elems.iter().all(pat_is_wildcard),
+        _ => false,
+    }
+}
+
+fn collect_pat_bound_idents(pat: &Pat, out: &mut BTreeSet<String>) {
+    match pat {
+        Pat::Ident(pi) => {
+            out.insert(strip_raw_ident(&pi.ident.to_string()).to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_bound_idents(sub, out);
+            }
+        }
+        Pat::Type(pt) => collect_pat_bound_idents(&pt.pat, out),
+        Pat::Paren(pp) => collect_pat_bound_idents(&pp.pat, out),
+        Pat::Reference(pr) => collect_pat_bound_idents(&pr.pat, out),
+        Pat::Tuple(pt) => {
+            for elem in &pt.elems {
+                collect_pat_bound_idents(elem, out);
+            }
+        }
+        Pat::TupleStruct(pts) => {
+            for elem in &pts.elems {
+                collect_pat_bound_idents(elem, out);
+            }
+        }
+        Pat::Struct(ps) => {
+            for fp in &ps.fields {
+                collect_pat_bound_idents(&fp.pat, out);
+            }
+        }
+        Pat::Slice(ps) => {
+            for elem in &ps.elems {
+                collect_pat_bound_idents(elem, out);
+            }
+        }
+        Pat::Or(po) => {
+            for case in &po.cases {
+                collect_pat_bound_idents(case, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn method_enforces_result(name: &str) -> bool {
+    matches!(name, "unwrap" | "expect" | "unwrap_err" | "expect_err")
+}
+
+fn method_is_pure_observer_or_combinator(name: &str) -> bool {
+    matches!(
+        name,
+        "is_ok"
+            | "is_err"
+            | "is_some"
+            | "is_none"
+            | "ok"
+            | "err"
+            | "map"
+            | "map_err"
+            | "and_then"
+            | "or_else"
+            | "as_ref"
+            | "as_mut"
+            | "as_deref"
+            | "cloned"
+            | "copied"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "into"
+            | "to_owned"
+            | "to_string"
+            | "inspect"
+            | "inspect_err"
+    )
+}
+
+fn collect_debug_assert_fallback_calls(stream: TokenStream, out: &mut BTreeSet<String>) {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    for i in 0..tts.len() {
+        match &tts[i] {
+            TokenTree::Ident(id) => {
+                if let Some(TokenTree::Group(g)) = tts.get(i + 1) {
+                    if g.delimiter() == Delimiter::Parenthesis {
+                        let raw = id.to_string();
+                        out.insert(strip_raw_ident(&raw).to_string());
+                    }
+                }
+            }
+            TokenTree::Group(g) => {
+                collect_debug_assert_fallback_calls(g.stream(), out);
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+struct ProdCallCollector {
+    calls: Vec<ProdCallSite>,
+}
+
+impl ProdCallCollector {
+    fn walk_items(&mut self, items: &[Item]) {
+        for item in items {
+            self.walk_item(item);
+        }
+    }
+
+    fn walk_item(&mut self, item: &Item) {
+        match item {
             Item::Use(_) => {
                 // Deliberately ignore `use` statements: an unused import MUST NOT satisfy
                 // production attachment (`E_PROOF_UNATTACHED_TO_PROD`).
@@ -1134,77 +1417,518 @@ impl<'ast> Visit<'ast> for ProdExprIdentCollector {
                 if attrs_is_cfg_test(&m.attrs) {
                     return;
                 }
-                visit::visit_item_mod(self, m);
+                if let Some((_, sub_items)) = &m.content {
+                    self.walk_items(sub_items);
+                }
             }
             Item::Fn(f) => {
                 if attrs_is_cfg_test(&f.attrs) || fn_has_test_attr(&f.attrs) {
                     return;
                 }
-                visit::visit_item_fn(self, f);
+                let returns_value = !matches!(f.sig.output, ReturnType::Default);
+                self.walk_block(&f.block, returns_value, false);
             }
             Item::Impl(imp) => {
                 if attrs_is_cfg_test(&imp.attrs) {
                     return;
                 }
-                visit::visit_item_impl(self, imp);
+                for impl_item in &imp.items {
+                    match impl_item {
+                        ImplItem::Fn(m) => {
+                            if attrs_is_cfg_test(&m.attrs) || fn_has_test_attr(&m.attrs) {
+                                continue;
+                            }
+                            let returns_value = !matches!(m.sig.output, ReturnType::Default);
+                            self.walk_block(&m.block, returns_value, false);
+                        }
+                        ImplItem::Const(c) => {
+                            if attrs_is_cfg_test(&c.attrs) {
+                                continue;
+                            }
+                            self.walk_expr(&c.expr, true, false);
+                        }
+                        ImplItem::Macro(m) => {
+                            if attrs_is_cfg_test(&m.attrs) {
+                                continue;
+                            }
+                            self.walk_macro(&m.mac, false, false);
+                        }
+                        ImplItem::Type(_) | ImplItem::Verbatim(_) => {}
+                        _ => {}
+                    }
+                }
+            }
+            Item::Trait(tr) => {
+                if attrs_is_cfg_test(&tr.attrs) {
+                    return;
+                }
+                for ti in &tr.items {
+                    if let syn::TraitItem::Fn(m) = ti {
+                        if attrs_is_cfg_test(&m.attrs) || fn_has_test_attr(&m.attrs) {
+                            continue;
+                        }
+                        if let Some(block) = &m.default {
+                            let returns_value = !matches!(m.sig.output, ReturnType::Default);
+                            self.walk_block(block, returns_value, false);
+                        }
+                    }
+                }
             }
             Item::Const(c) => {
                 if attrs_is_cfg_test(&c.attrs) {
                     return;
                 }
-                visit::visit_item_const(self, c);
+                self.walk_expr(&c.expr, true, false);
             }
             Item::Static(s) => {
                 if attrs_is_cfg_test(&s.attrs) {
                     return;
                 }
-                visit::visit_item_static(self, s);
+                self.walk_expr(&s.expr, true, false);
             }
             Item::Macro(m) => {
                 if attrs_is_cfg_test(&m.attrs) {
                     return;
                 }
-                collect_idents_from_stream(m.mac.tokens.clone(), &mut self.idents);
+                self.walk_macro(&m.mac, false, false);
             }
-            other => visit::visit_item(self, other),
+            _ => {}
         }
     }
 
-    fn visit_impl_item(&mut self, node: &'ast ImplItem) {
-        if let ImplItem::Fn(m) = node {
-            if attrs_is_cfg_test(&m.attrs) || fn_has_test_attr(&m.attrs) {
-                return;
+    fn walk_block(&mut self, block: &Block, block_value_used: bool, in_debug_assert: bool) {
+        let stmts = &block.stmts;
+        for (idx, stmt) in stmts.iter().enumerate() {
+            match stmt {
+                Stmt::Local(local) => {
+                    if attrs_is_cfg_test(&local.attrs) {
+                        continue;
+                    }
+                    if let Some(init) = &local.init {
+                        let init_used = if init.diverge.is_some() {
+                            // `let Ok(v) = call(x) else { return ...; };` enforces Result in control flow
+                            true
+                        } else if pat_is_wildcard(&local.pat) {
+                            // `let _ = call(x);` discards result unless `?` wraps the call
+                            false
+                        } else {
+                            let mut bound = BTreeSet::new();
+                            collect_pat_bound_idents(&local.pat, &mut bound);
+                            if bound.is_empty() {
+                                false
+                            } else {
+                                let mut rest_idents = BTreeSet::new();
+                                for later in &stmts[idx + 1..] {
+                                    collect_idents_from_stream(
+                                        later.to_token_stream(),
+                                        &mut rest_idents,
+                                    );
+                                }
+                                bound.iter().any(|b| rest_idents.contains(b))
+                            }
+                        };
+                        self.walk_expr(&init.expr, init_used, in_debug_assert);
+                        if let Some((_, diverge_expr)) = &init.diverge {
+                            self.walk_expr(diverge_expr, false, in_debug_assert);
+                        }
+                    }
+                }
+                Stmt::Item(item) => {
+                    self.walk_item(item);
+                }
+                Stmt::Expr(expr, semi) => {
+                    let expr_used = if semi.is_some() {
+                        false
+                    } else {
+                        block_value_used
+                    };
+                    self.walk_expr(expr, expr_used, in_debug_assert);
+                }
+                Stmt::Macro(sm) => {
+                    if attrs_is_cfg_test(&sm.attrs) {
+                        continue;
+                    }
+                    let expr_used = if sm.semi_token.is_some() {
+                        false
+                    } else {
+                        block_value_used
+                    };
+                    self.walk_macro(&sm.mac, expr_used, in_debug_assert);
+                }
             }
         }
-        visit::visit_impl_item(self, node);
     }
 
-    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
-        for seg in &node.path.segments {
-            self.idents.insert(seg.ident.to_string());
+    fn walk_macro(&mut self, mac: &Macro, value_used: bool, enclosing_debug_assert: bool) {
+        let mac_name = mac
+            .path
+            .segments
+            .last()
+            .map(|seg| strip_raw_ident(&seg.ident.to_string()).to_string())
+            .unwrap_or_default();
+
+        let is_debug_assert = enclosing_debug_assert
+            || matches!(
+                mac_name.as_str(),
+                "debug_assert" | "debug_assert_eq" | "debug_assert_ne"
+            );
+
+        let macro_arg_used = if is_debug_assert {
+            true
+        } else if matches!(
+            mac_name.as_str(),
+            "assert" | "assert_eq" | "assert_ne" | "ensure"
+        ) {
+            true
+        } else if matches!(
+            mac_name.as_str(),
+            "println"
+                | "eprintln"
+                | "print"
+                | "eprint"
+                | "dbg"
+                | "trace"
+                | "debug"
+                | "info"
+                | "warn"
+                | "error"
+        ) {
+            false
+        } else {
+            value_used
+        };
+
+        let calls_before = self.calls.len();
+        let parts = split_top_level_commas(mac.tokens.clone());
+        for part in parts {
+            let mut ts = TokenStream::new();
+            ts.extend(part);
+            if let Ok(expr) = syn::parse2::<Expr>(ts.clone()) {
+                self.walk_expr(&expr, macro_arg_used, is_debug_assert);
+            } else if let Ok(block) = syn::parse2::<Block>(ts) {
+                self.walk_block(&block, macro_arg_used, is_debug_assert);
+            }
         }
-        visit::visit_expr_path(self, node);
+
+        if is_debug_assert {
+            // Uncheatable fallback: ensure any call-shaped `<ident>(...)` inside `debug_assert*!`
+            // is flagged even if custom macro syntax did not parse as a standard `syn::Expr`.
+            let captured: BTreeSet<String> = self.calls[calls_before..]
+                .iter()
+                .map(|c| c.fn_name.clone())
+                .collect();
+            let mut fallback_calls = BTreeSet::new();
+            collect_debug_assert_fallback_calls(mac.tokens.clone(), &mut fallback_calls);
+            for fn_name in fallback_calls {
+                if !captured.contains(&fn_name) {
+                    self.calls.push(ProdCallSite {
+                        fn_name,
+                        in_debug_assert: true,
+                        all_args_constant: false,
+                        result_ignored: false,
+                    });
+                }
+            }
+        }
     }
 
-    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        self.idents.insert(node.method.to_string());
-        visit::visit_expr_method_call(self, node);
-    }
-
-    fn visit_macro(&mut self, node: &'ast Macro) {
-        collect_idents_from_stream(node.tokens.clone(), &mut self.idents);
-        visit::visit_macro(self, node);
+    fn walk_expr(&mut self, expr: &Expr, value_used: bool, in_debug_assert: bool) {
+        match expr {
+            Expr::Call(call) => {
+                if attrs_is_cfg_test(&call.attrs) {
+                    return;
+                }
+                if callee_is_drop(&call.func) {
+                    for arg in &call.args {
+                        self.walk_expr(arg, false, in_debug_assert);
+                    }
+                    return;
+                }
+                if let Some(fn_name) = callee_short_name(&call.func) {
+                    let all_args_constant = call.args.iter().all(is_const_expr);
+                    self.calls.push(ProdCallSite {
+                        fn_name,
+                        in_debug_assert,
+                        all_args_constant,
+                        result_ignored: !value_used,
+                    });
+                }
+                self.walk_expr(&call.func, true, in_debug_assert);
+                for arg in &call.args {
+                    self.walk_expr(arg, true, in_debug_assert);
+                }
+            }
+            Expr::MethodCall(mc) => {
+                if attrs_is_cfg_test(&mc.attrs) {
+                    return;
+                }
+                let method_name = strip_raw_ident(&mc.method.to_string()).to_string();
+                let all_args_constant =
+                    is_const_expr(&mc.receiver) && mc.args.iter().all(is_const_expr);
+                let enforces = method_enforces_result(&method_name);
+                self.calls.push(ProdCallSite {
+                    fn_name: method_name.clone(),
+                    in_debug_assert,
+                    all_args_constant,
+                    result_ignored: !value_used && !enforces,
+                });
+                let receiver_used = if enforces {
+                    true
+                } else if method_is_pure_observer_or_combinator(&method_name) {
+                    value_used
+                } else {
+                    true
+                };
+                self.walk_expr(&mc.receiver, receiver_used, in_debug_assert);
+                for arg in &mc.args {
+                    self.walk_expr(arg, true, in_debug_assert);
+                }
+            }
+            Expr::Try(t) => {
+                if attrs_is_cfg_test(&t.attrs) {
+                    return;
+                }
+                // `?` enforces `Err` / `None` in fail-closed control flow!
+                self.walk_expr(&t.expr, true, in_debug_assert);
+            }
+            Expr::Macro(em) => {
+                if attrs_is_cfg_test(&em.attrs) {
+                    return;
+                }
+                self.walk_macro(&em.mac, value_used, in_debug_assert);
+            }
+            Expr::Block(b) => {
+                if attrs_is_cfg_test(&b.attrs) {
+                    return;
+                }
+                self.walk_block(&b.block, value_used, in_debug_assert);
+            }
+            Expr::Unsafe(u) => {
+                if attrs_is_cfg_test(&u.attrs) {
+                    return;
+                }
+                self.walk_block(&u.block, value_used, in_debug_assert);
+            }
+            Expr::Async(a) => {
+                if attrs_is_cfg_test(&a.attrs) {
+                    return;
+                }
+                self.walk_block(&a.block, value_used, in_debug_assert);
+            }
+            Expr::TryBlock(tb) => {
+                if attrs_is_cfg_test(&tb.attrs) {
+                    return;
+                }
+                self.walk_block(&tb.block, value_used, in_debug_assert);
+            }
+            Expr::If(eif) => {
+                if attrs_is_cfg_test(&eif.attrs) {
+                    return;
+                }
+                self.walk_expr(&eif.cond, true, in_debug_assert);
+                self.walk_block(&eif.then_branch, value_used, in_debug_assert);
+                if let Some((_, else_expr)) = &eif.else_branch {
+                    self.walk_expr(else_expr, value_used, in_debug_assert);
+                }
+            }
+            Expr::Let(elet) => {
+                if attrs_is_cfg_test(&elet.attrs) {
+                    return;
+                }
+                let scrutinee_used = !pat_is_wildcard(&elet.pat);
+                self.walk_expr(&elet.expr, scrutinee_used, in_debug_assert);
+            }
+            Expr::Match(m) => {
+                if attrs_is_cfg_test(&m.attrs) {
+                    return;
+                }
+                let ignores_scrutinee =
+                    m.arms.len() == 1 && pat_is_wildcard(&m.arms[0].pat);
+                self.walk_expr(&m.expr, !ignores_scrutinee, in_debug_assert);
+                for arm in &m.arms {
+                    if attrs_is_cfg_test(&arm.attrs) {
+                        continue;
+                    }
+                    self.walk_expr(&arm.body, value_used, in_debug_assert);
+                }
+            }
+            Expr::While(w) => {
+                if attrs_is_cfg_test(&w.attrs) {
+                    return;
+                }
+                self.walk_expr(&w.cond, true, in_debug_assert);
+                self.walk_block(&w.body, false, in_debug_assert);
+            }
+            Expr::ForLoop(fl) => {
+                if attrs_is_cfg_test(&fl.attrs) {
+                    return;
+                }
+                self.walk_expr(&fl.expr, true, in_debug_assert);
+                self.walk_block(&fl.body, false, in_debug_assert);
+            }
+            Expr::Loop(lp) => {
+                if attrs_is_cfg_test(&lp.attrs) {
+                    return;
+                }
+                self.walk_block(&lp.body, false, in_debug_assert);
+            }
+            Expr::Return(ret) => {
+                if attrs_is_cfg_test(&ret.attrs) {
+                    return;
+                }
+                if let Some(e) = &ret.expr {
+                    self.walk_expr(e, true, in_debug_assert);
+                }
+            }
+            Expr::Break(brk) => {
+                if attrs_is_cfg_test(&brk.attrs) {
+                    return;
+                }
+                if let Some(e) = &brk.expr {
+                    self.walk_expr(e, true, in_debug_assert);
+                }
+            }
+            Expr::Closure(cl) => {
+                if attrs_is_cfg_test(&cl.attrs) {
+                    return;
+                }
+                self.walk_expr(&cl.body, true, in_debug_assert);
+            }
+            Expr::Paren(p) => {
+                if attrs_is_cfg_test(&p.attrs) {
+                    return;
+                }
+                self.walk_expr(&p.expr, value_used, in_debug_assert);
+            }
+            Expr::Group(g) => {
+                if attrs_is_cfg_test(&g.attrs) {
+                    return;
+                }
+                self.walk_expr(&g.expr, value_used, in_debug_assert);
+            }
+            Expr::Cast(c) => {
+                if attrs_is_cfg_test(&c.attrs) {
+                    return;
+                }
+                self.walk_expr(&c.expr, value_used, in_debug_assert);
+            }
+            Expr::Unary(u) => {
+                if attrs_is_cfg_test(&u.attrs) {
+                    return;
+                }
+                self.walk_expr(&u.expr, value_used, in_debug_assert);
+            }
+            Expr::Reference(r) => {
+                if attrs_is_cfg_test(&r.attrs) {
+                    return;
+                }
+                self.walk_expr(&r.expr, value_used, in_debug_assert);
+            }
+            Expr::Binary(b) => {
+                if attrs_is_cfg_test(&b.attrs) {
+                    return;
+                }
+                self.walk_expr(&b.left, value_used, in_debug_assert);
+                self.walk_expr(&b.right, value_used, in_debug_assert);
+            }
+            Expr::Assign(a) => {
+                if attrs_is_cfg_test(&a.attrs) {
+                    return;
+                }
+                self.walk_expr(&a.left, true, in_debug_assert);
+                self.walk_expr(&a.right, true, in_debug_assert);
+            }
+            Expr::Field(f) => {
+                if attrs_is_cfg_test(&f.attrs) {
+                    return;
+                }
+                self.walk_expr(&f.base, value_used, in_debug_assert);
+            }
+            Expr::Index(idx) => {
+                if attrs_is_cfg_test(&idx.attrs) {
+                    return;
+                }
+                self.walk_expr(&idx.expr, value_used, in_debug_assert);
+                self.walk_expr(&idx.index, true, in_debug_assert);
+            }
+            Expr::Await(aw) => {
+                if attrs_is_cfg_test(&aw.attrs) {
+                    return;
+                }
+                self.walk_expr(&aw.base, value_used, in_debug_assert);
+            }
+            Expr::Array(a) => {
+                if attrs_is_cfg_test(&a.attrs) {
+                    return;
+                }
+                for elem in &a.elems {
+                    self.walk_expr(elem, value_used, in_debug_assert);
+                }
+            }
+            Expr::Repeat(r) => {
+                if attrs_is_cfg_test(&r.attrs) {
+                    return;
+                }
+                self.walk_expr(&r.expr, value_used, in_debug_assert);
+                self.walk_expr(&r.len, true, in_debug_assert);
+            }
+            Expr::Tuple(t) => {
+                if attrs_is_cfg_test(&t.attrs) {
+                    return;
+                }
+                for elem in &t.elems {
+                    self.walk_expr(elem, value_used, in_debug_assert);
+                }
+            }
+            Expr::Struct(st) => {
+                if attrs_is_cfg_test(&st.attrs) {
+                    return;
+                }
+                for field in &st.fields {
+                    self.walk_expr(&field.expr, value_used, in_debug_assert);
+                }
+                if let Some(rest) = &st.rest {
+                    self.walk_expr(rest, value_used, in_debug_assert);
+                }
+            }
+            Expr::Range(r) => {
+                if attrs_is_cfg_test(&r.attrs) {
+                    return;
+                }
+                if let Some(start) = &r.start {
+                    self.walk_expr(start, value_used, in_debug_assert);
+                }
+                if let Some(end) = &r.end {
+                    self.walk_expr(end, value_used, in_debug_assert);
+                }
+            }
+            Expr::Yield(y) => {
+                if attrs_is_cfg_test(&y.attrs) {
+                    return;
+                }
+                if let Some(e) = &y.expr {
+                    self.walk_expr(e, true, in_debug_assert);
+                }
+            }
+            Expr::Const(c) => {
+                if attrs_is_cfg_test(&c.attrs) {
+                    return;
+                }
+                self.walk_block(&c.block, value_used, in_debug_assert);
+            }
+            Expr::Continue(_) | Expr::Infer(_) | Expr::Lit(_) | Expr::Path(_)
+            | Expr::Verbatim(_) => {}
+            _ => {}
+        }
     }
 }
 
-fn collect_prod_expr_idents(rel_path: &str, source: &str) -> Result<BTreeSet<String>, String> {
+fn collect_prod_call_sites(rel_path: &str, source: &str) -> Result<Vec<ProdCallSite>, String> {
     let parsed: File = syn::parse_file(source)
         .map_err(|e| format!("E_PROOF_RUST_PARSE_ERROR: failed parsing {rel_path}: {e}"))?;
-    let mut collector = ProdExprIdentCollector {
-        idents: BTreeSet::new(),
-    };
-    collector.visit_file(&parsed);
-    Ok(collector.idents)
+    let mut collector = ProdCallCollector { calls: Vec::new() };
+    collector.walk_items(&parsed.items);
+    Ok(collector.calls)
 }
 
 // ============================================================================
@@ -1531,6 +2255,7 @@ fn verify_verus_attachment_for_entry(
     repo_root: &Path,
     verus_crates: &[String],
     verus_fn_cache: &mut BTreeMap<String, Vec<ExtractedVerusFn>>,
+    prod_caller_cache: &mut BTreeMap<String, Result<Vec<ProdCallSite>, String>>,
     verus_file_opt: &Option<String>,
     verus_witness_file_opt: &Option<String>,
     verus_prod_fns: &[String],
@@ -1687,6 +2412,7 @@ fn verify_verus_attachment_for_entry(
     }
 
     let mut prod_short_names = BTreeSet::new();
+    let mut unit_return_prod_names = BTreeSet::new();
     for prod_fn_name in verus_prod_fns {
         let short = prod_fn_name
             .rsplit("::")
@@ -1705,6 +2431,9 @@ fn verify_verus_attachment_for_entry(
             });
             continue;
         };
+        if rec.returns_unit {
+            unit_return_prod_names.insert(short.to_string());
+        }
 
         if rec
             .requires_clauses
@@ -1851,37 +2580,89 @@ fn verify_verus_attachment_for_entry(
             });
             continue;
         }
-        let abs = repo_root.join(caller_rel);
-        let src = match fs::read_to_string(&abs) {
-            Ok(s) => s,
-            Err(e) => {
+        if !prod_caller_cache.contains_key(caller_rel) {
+            let abs = repo_root.join(caller_rel);
+            let parsed_calls = match fs::read_to_string(&abs) {
+                Ok(s) => collect_prod_call_sites(caller_rel, &s),
+                Err(e) => Err(format!(
+                    "READ_ERR:failed reading prod_caller_file `{caller_rel}`: {e}"
+                )),
+            };
+            prod_caller_cache.insert(caller_rel.clone(), parsed_calls);
+        }
+        let call_sites = match prod_caller_cache.get(caller_rel) {
+            Some(Ok(sites)) => sites,
+            Some(Err(err)) => {
+                let (code, detail) = if let Some(msg) = err.strip_prefix("READ_ERR:") {
+                    ("E_PROOF_UNATTACHED_TO_PROD", format!("{entry_label}: {msg}"))
+                } else {
+                    ("E_PROOF_RUST_PARSE_ERROR", format!("{entry_label}: {err}"))
+                };
                 findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_UNATTACHED_TO_PROD".to_string(),
+                    code: code.to_string(),
+                    path: caller_rel.clone(),
+                    detail,
+                });
+                continue;
+            }
+            None => continue,
+        };
+
+        let mut valid_call_count = 0usize;
+        let mut any_call_found = false;
+        for site in call_sites {
+            if !prod_short_names.contains(&site.fn_name) {
+                continue;
+            }
+            any_call_found = true;
+            if site.in_debug_assert {
+                findings.push(ProofAttachmentFinding {
+                    code: "E_PROOF_ATTACHMENT_DEBUG_ASSERT".to_string(),
                     path: caller_rel.clone(),
                     detail: format!(
-                        "{entry_label}: failed reading prod_caller_file `{caller_rel}`: {e}"
+                        "{entry_label}: Verus function `{}` in `{caller_rel}` is called inside `debug_assert*!` (compiled out in release builds)",
+                        site.fn_name
                     ),
                 });
-                continue;
             }
-        };
-        let prod_idents = match collect_prod_expr_idents(caller_rel, &src) {
-            Ok(ids) => ids,
-            Err(e) => {
+            if site.all_args_constant {
                 findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_RUST_PARSE_ERROR".to_string(),
+                    code: "E_PROOF_ATTACHMENT_CONSTANT_ARGS".to_string(),
                     path: caller_rel.clone(),
-                    detail: format!("{entry_label}: {e}"),
+                    detail: format!(
+                        "{entry_label}: Verus function `{}` in `{caller_rel}` is called with compile-time constant-only arguments (requires at least one genuine runtime argument)",
+                        site.fn_name
+                    ),
                 });
-                continue;
             }
-        };
-        if !prod_short_names.iter().any(|name| prod_idents.contains(name)) {
+            let effective_result_ignored =
+                site.result_ignored && !unit_return_prod_names.contains(&site.fn_name);
+            if effective_result_ignored {
+                findings.push(ProofAttachmentFinding {
+                    code: "E_PROOF_ATTACHMENT_IGNORED_RESULT".to_string(),
+                    path: caller_rel.clone(),
+                    detail: format!(
+                        "{entry_label}: return value of Verus function `{}` in `{caller_rel}` is discarded instead of enforced in control flow",
+                        site.fn_name
+                    ),
+                });
+            }
+            if !site.in_debug_assert && !site.all_args_constant && !effective_result_ignored {
+                valid_call_count += 1;
+            }
+        }
+
+        if valid_call_count == 0 {
+            let suffix = if any_call_found {
+                "has no valid runtime, non-debug_assert, result-enforced call"
+            } else {
+                "does not call any function"
+            };
             findings.push(ProofAttachmentFinding {
                 code: "E_PROOF_UNATTACHED_TO_PROD".to_string(),
                 path: caller_rel.clone(),
                 detail: format!(
-                    "{entry_label}: production AST (outside `#[cfg(test)]`) in `{caller_rel}` does not call/reference any function in `verus_prod_fns` ({verus_prod_fns:?})"
+                    "{entry_label}: production AST (outside `#[cfg(test)]`) in `{caller_rel}` {suffix} in `verus_prod_fns` ({verus_prod_fns:?})"
                 ),
             });
         }
@@ -2037,6 +2818,7 @@ pub fn check_proof_attachment_with_ledger(
     // (c) & (d) Non-Vacuity, Attachment, and Duplicate Entry Checks
     let mut seen_entries: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut verus_fn_cache: BTreeMap<String, Vec<ExtractedVerusFn>> = BTreeMap::new();
+    let mut prod_caller_cache: BTreeMap<String, Result<Vec<ProdCallSite>, String>> = BTreeMap::new();
     let mut ledger_entries_verified = 0usize;
 
     for entry in &entries {
@@ -2092,6 +2874,7 @@ pub fn check_proof_attachment_with_ledger(
                     repo_root,
                     &verus_crates,
                     &mut verus_fn_cache,
+                    &mut prod_caller_cache,
                     verus_file,
                     verus_witness_file,
                     verus_prod_fns,
@@ -2193,6 +2976,7 @@ pub fn check_proof_attachment_with_ledger(
                     repo_root,
                     &verus_crates,
                     &mut verus_fn_cache,
+                    &mut prod_caller_cache,
                     verus_file,
                     verus_witness_file,
                     verus_prod_fns,

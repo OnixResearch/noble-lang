@@ -568,8 +568,15 @@ impl SqliteCompatReport {
                 ),
             });
         }
-        if *unsupported_features_total < MIN_UNSUPPORTED_FEATURES
-            || *unsupported_features_rejected != *unsupported_features_total
+        let total_u32 = u32::try_from(*unsupported_features_total).unwrap_or(u32::MAX);
+        let fail_closed_ok = *unsupported_features_total >= MIN_UNSUPPORTED_FEATURES
+            && *unsupported_features_rejected == *unsupported_features_total;
+        if noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(
+            total_u32,
+            fail_closed_ok,
+            true,
+        )
+        .is_err()
         {
             return Err(SqliteCompatReportError::GateViolation {
                 code: "E_SQLITE_COMPAT_FAIL_CLOSED_GATE",
@@ -592,7 +599,6 @@ impl SqliteCompatReport {
 /// Resolve the `sqlite3` CLI executable path from `NOBLE_SQLITE3_BIN` or `PATH`
 /// (ZERO hardcoded Nix store paths — Gate 13).
 pub fn probe_sqlite3_bin() -> String {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(1, true, true).is_ok());
     if let Ok(val) = std::env::var("NOBLE_SQLITE3_BIN") {
         let trimmed = val.trim();
         if !trimmed.is_empty() && Path::new(trimmed).exists() {

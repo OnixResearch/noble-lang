@@ -76,7 +76,6 @@ impl std::error::Error for WasmEmitError {}
 /// Encode an unsigned 32-bit integer in canonical WebAssembly ULEB128 (1..=5 bytes;
 /// when 5 bytes are emitted, the 5th byte is strictly `<= 0x0f`).
 pub fn encode_uleb128_u32(mut value: u32, out: &mut Vec<u8>) {
-    debug_assert!(noble_verified_cores::lower_core::check_wasm_and_vcgen_bounds(0, u32::MAX, 0, u64::MAX).is_ok());
     loop {
         let mut byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -393,24 +392,39 @@ impl WasmMemLimits {
     /// Construct validated linear-memory limits enforcing `min_pages <= 65536` and
     /// `min_pages <= max_pages <= 65536` (4 GiB `wasm32` ceiling).
     pub fn new(min_pages: u32, max_pages: Option<u32>) -> Result<Self, WasmEmitError> {
-        if min_pages > WASM_MAX_PAGES {
+        let max_p = max_pages.unwrap_or(WASM_MAX_PAGES);
+        if noble_verified_cores::lower_core::check_wasm_and_vcgen_bounds(
+            min_pages,
+            WASM_MAX_PAGES,
+            u64::from(max_p),
+            u64::from(WASM_MAX_PAGES),
+        )
+        .is_err()
+        {
+            if min_pages > WASM_MAX_PAGES {
+                return Err(WasmEmitError::new(
+                    "E_WASM_MEMORY_PAGES_EXCEEDED",
+                    format!(
+                        "memory min_pages {min_pages} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"
+                    ),
+                ));
+            }
             return Err(WasmEmitError::new(
                 "E_WASM_MEMORY_PAGES_EXCEEDED",
                 format!(
-                    "memory min_pages {min_pages} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"
+                    "memory max_pages {max_p} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"
                 ),
             ));
         }
         if let Some(mx) = max_pages {
-            if mx > WASM_MAX_PAGES {
-                return Err(WasmEmitError::new(
-                    "E_WASM_MEMORY_PAGES_EXCEEDED",
-                    format!(
-                        "memory max_pages {mx} exceeds WASM 1.0 4 GiB ceiling {WASM_MAX_PAGES}"
-                    ),
-                ));
-            }
-            if min_pages > mx {
+            if noble_verified_cores::lower_core::check_wasm_and_vcgen_bounds(
+                min_pages,
+                mx,
+                u64::from(mx),
+                u64::from(WASM_MAX_PAGES),
+            )
+            .is_err()
+            {
                 return Err(WasmEmitError::new(
                     "E_WASM_INVALID_MEMORY_LIMITS",
                     format!("memory min_pages {min_pages} exceeds max_pages {mx}"),

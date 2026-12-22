@@ -705,7 +705,6 @@ pub fn audit_repo_tools_wiring(root: &Path, build_tools: bool) -> ToolsWiringRep
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    noble_verified_cores::workflow_xtask_core::check_xtask_release_vault_and_wiring_gate(true, true, true, true).map_err(|e| format!("{e:?}"))?;
     let parsed = parse_args(args)?;
     if parsed.help {
         print!("{}", usage());
@@ -732,7 +731,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if report.ok {
+    let all_checks_ok = report.checks.iter().all(|c| c.ok);
+    if noble_verified_cores::workflow_xtask_core::check_xtask_release_vault_and_wiring_gate(
+        report.ok,
+        report.failures.is_empty(),
+        all_checks_ok,
+        !report.checks.is_empty(),
+    )
+    .is_ok()
+    {
         Ok(())
     } else {
         Err(format!(

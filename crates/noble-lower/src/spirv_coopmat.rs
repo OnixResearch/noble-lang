@@ -1171,7 +1171,7 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
 pub fn validate_coopmat_spirv15_binary(
     bytes: &[u8],
 ) -> Result<CoopMatSpirvValidationReport, TensorKernelError> {
-    if noble_verified_cores::lower_core::check_npkg_so_and_accel_container(true, true, true, true).is_err() || bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return Err(TensorKernelError::SpirvValidation(format!(
             "invalid SPIR-V byte length {}",
             bytes.len()
@@ -1184,7 +1184,14 @@ pub fn validate_coopmat_spirv15_binary(
     let magic = words[0];
     let version_word = words[1];
     let id_bound = words[3];
-    if magic != SPIRV_MAGIC_NUMBER || version_word != SPIRV_VERSION_1_5 || id_bound == 0 || words[4] != 0 {
+    if noble_verified_cores::lower_core::check_npkg_so_and_accel_container(
+        magic == SPIRV_MAGIC_NUMBER,
+        words[4] == 0,
+        version_word == SPIRV_VERSION_1_5,
+        id_bound != 0,
+    )
+    .is_err()
+    {
         return Err(TensorKernelError::SpirvValidation(
             "invalid SPIR-V 1.5 header".into(),
         ));

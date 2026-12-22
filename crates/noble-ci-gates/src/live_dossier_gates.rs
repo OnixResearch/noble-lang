@@ -2944,13 +2944,36 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
 pub fn run_all_five_live_dossier_gates(
     repo_root: &Path,
 ) -> Result<AllFiveLiveDossierReports, String> {
-    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(true, true, true).map_err(|e| format!("{e:?}"))?;
+    let nvme = verify_live_nvme_v2(repo_root)?;
+    let gpu = verify_live_gpu_v1(repo_root)?;
+    let rfc8439 = verify_live_rfc8439_v1(repo_root)?;
+    let mcp_egress = verify_live_mcp_egress_v1(repo_root)?;
+    let composed = verify_live_composed_auth_nvme_v1(repo_root)?;
+    let all_killed = [&nvme, &gpu, &rfc8439, &mcp_egress, &composed]
+        .iter()
+        .all(|r| r.total_mutants > 0 && r.killed_mutants == r.total_mutants);
+    let all_dual = nvme.dual_spec_cases > 0
+        && gpu.dual_spec_cases > 0
+        && rfc8439.dual_spec_cases > 0
+        && mcp_egress.dual_spec_cases > 0
+        && composed.dual_spec_cases > 0;
+    let all_oracles = nvme.oracle_vectors_verified > 0
+        && gpu.oracle_vectors_verified > 0
+        && rfc8439.oracle_vectors_verified > 0
+        && mcp_egress.oracle_vectors_verified > 0
+        && composed.oracle_vectors_verified > 0;
+    noble_verified_cores::ci_gates_core::check_dossier_and_release_claims_gate(
+        all_killed,
+        all_dual,
+        all_oracles,
+    )
+    .map_err(|e| format!("live dossier gate Verus invariant failed: {e:?}"))?;
     Ok(AllFiveLiveDossierReports {
-        nvme: verify_live_nvme_v2(repo_root)?,
-        gpu: verify_live_gpu_v1(repo_root)?,
-        rfc8439: verify_live_rfc8439_v1(repo_root)?,
-        mcp_egress: verify_live_mcp_egress_v1(repo_root)?,
-        composed: verify_live_composed_auth_nvme_v1(repo_root)?,
+        nvme,
+        gpu,
+        rfc8439,
+        mcp_egress,
+        composed,
     })
 }
 

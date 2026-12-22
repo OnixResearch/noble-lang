@@ -5663,11 +5663,12 @@ fn eval_store_world_ssa_depth(
     sw_store: Option<&StoreWorldCalleeStore>,
     call_depth: usize,
 ) -> Result<u64, CallError> {
-    if prog.num_slots < prog.arity.max(4) || prog.ret_slot >= prog.num_slots {
+    let slots_ok = prog.num_slots >= prog.arity.max(4) && prog.ret_slot < prog.num_slots;
+    if noble_verified_cores::ssa_core::check_store_world_def_init_and_nesting(u32::try_from(call_depth).unwrap_or(u32::MAX), 64, slots_ok).is_err() {
         return Err(CallError::new(
             "E_SW_EVAL",
             format!(
-                "invalid slot layout (arity={}, num_slots={}, ret_slot={})",
+                "invalid slot layout or call depth {call_depth} (arity={}, num_slots={}, ret_slot={})",
                 prog.arity, prog.num_slots, prog.ret_slot
             ),
         ));
@@ -5723,7 +5724,6 @@ pub fn eval_store_world_ssa(
     args: [u64; 4],
     mem: &mut BTreeMap<u64, u8>,
 ) -> Result<u64, CallError> {
-    if noble_verified_cores::ssa_core::check_store_world_def_init_and_nesting(0, 64, true).is_err() { return Err(CallError::new("E_SW_DEF_INIT", "Verus StoreWorld def-init check failed")); }
     eval_store_world_ssa_with_store(prog, args, mem, None)
 }
 

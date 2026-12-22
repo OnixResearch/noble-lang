@@ -193,7 +193,6 @@ pub struct EvaluatedGooseSummary {
 }
 
 pub fn evaluate_goose_bench(build_manifest: &Value, raw_receipt: &Value) -> EvaluatedGooseSummary {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(1, true, true).is_ok());
     let bench = raw_receipt.get("benchmark");
 
     let equiv_ok = raw_receipt.get("passed").and_then(Value::as_bool) == Some(true)
@@ -220,12 +219,17 @@ pub fn evaluate_goose_bench(build_manifest: &Value, raw_receipt: &Value) -> Eval
         .and_then(|b| b.get("tamper_rejected"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let tamper_ok = bench
-        .and_then(|b| b.get("all_tamper_rejected"))
-        .and_then(Value::as_bool)
-        == Some(true)
-        && tamper_checks >= 50
-        && tamper_rejected == tamper_checks;
+    let tamper_checks_u32 = u32::try_from(tamper_checks).unwrap_or(u32::MAX);
+    let tamper_ok = noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(
+        tamper_checks_u32,
+        bench
+            .and_then(|b| b.get("all_tamper_rejected"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            && tamper_checks >= 50,
+        tamper_rejected == tamper_checks,
+    )
+    .is_ok();
 
     let mut parsed_entries: BTreeMap<String, ParsedEntry> = BTreeMap::new();
     if let Some(arr) = bench.and_then(|b| b.get("entries")).and_then(Value::as_array) {

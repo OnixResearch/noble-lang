@@ -195,8 +195,14 @@ fn count_ssa_metrics(stmt: &StoreWorldStmt) -> (usize, usize) {
 /// `eval_nssa_program` pipeline and returns a deterministic structured receipt.
 #[must_use]
 pub fn evaluate_json_request(req: &EvalJsonRequest) -> EvalJsonResponse {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_rust_to_nssa_lowering_gate(true, true, 0).is_ok());
-    if req.cases.len() > MAX_EVAL_JSON_CASES {
+    let excess_cases = req.cases.len().saturating_sub(MAX_EVAL_JSON_CASES) as u64;
+    if noble_verified_cores::tools_dev_core::check_rust_to_nssa_lowering_gate(
+        true,
+        true,
+        excess_cases,
+    )
+    .is_err()
+    {
         return EvalJsonResponse::base_error(
             "E_EVAL_TOO_MANY_CASES",
             format!(

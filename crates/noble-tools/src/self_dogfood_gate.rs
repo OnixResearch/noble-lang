@@ -2264,18 +2264,19 @@ fn run_two_level_stage(repo_root: &Path) -> TwoLevelStageSummary {
 /// Execute the full RSI Loop #5 Self-Dogfood Gate (`noble dogfood-gate` / `xtask dev-check` Stage 4).
 #[must_use]
 pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
-    debug_assert!(noble_verified_cores::workflow_xtask_core::check_tools_linkset_and_dogfood_gate(true, true, true, true).is_ok());
     let total_t0 = Instant::now();
     let hygiene_scan = run_hygiene_stage(repo_root);
     let alpha_hash_prep = run_alpha_hash_stage(repo_root);
     let agent_eval_admit = run_gatekeeper_stage(repo_root);
     let spec_breaker_dossiers = run_committed_spec_breaker_stage(repo_root);
     let two_level = run_two_level_stage(repo_root);
-    let ok = hygiene_scan.ok
-        && alpha_hash_prep.ok
-        && agent_eval_admit.ok
-        && spec_breaker_dossiers.ok
-        && two_level.ok;
+    let ok = noble_verified_cores::workflow_xtask_core::check_tools_linkset_and_dogfood_gate(
+        hygiene_scan.ok && alpha_hash_prep.ok,
+        two_level.ok,
+        agent_eval_admit.ok,
+        spec_breaker_dossiers.ok,
+    )
+    .is_ok();
 
     SelfDogfoodGateReport {
         schema: DOGFOOD_GATE_SCHEMA_V1.to_string(),

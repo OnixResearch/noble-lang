@@ -86,14 +86,21 @@ impl PrefixStepper {
 
     /// Checks whether `token` is a statically legal next Noble token from the current stack state.
     pub fn can_accept(&self, token: &str) -> bool {
-        debug_assert!(noble_verified_cores::tools_dev_core::check_stepper_eval_and_rwkv_gate(1, 1, 0, 1).is_ok());
         if self.finished {
             return false;
         }
         if token == "<EOS>" {
             return self.stack == self.target_out;
         }
-        if self.steps_taken >= self.max_steps {
+        if self.max_steps == 0
+            || noble_verified_cores::tools_dev_core::check_stepper_eval_and_rwkv_gate(
+                1,
+                1,
+                self.steps_taken as u64,
+                (self.max_steps - 1) as u64,
+            )
+            .is_err()
+        {
             return false;
         }
         let len = self.stack.len();

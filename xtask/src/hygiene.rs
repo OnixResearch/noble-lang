@@ -3167,7 +3167,6 @@ fn gate18_proof_attachment_and_ratchet(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
-    noble_verified_cores::workflow_xtask_core::check_xtask_hygiene_and_admission_gate(18, 18, 0, 0).map_err(|e| format!("{e:?}"))?;
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
             println!(
@@ -3212,7 +3211,14 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if failed != 0 {
+    let total_u32 = u32::try_from(gates.len()).unwrap_or(u32::MAX);
+    let failed_u32 = u32::try_from(failed).unwrap_or(u32::MAX);
+    let passed_u32 = total_u32.saturating_sub(failed_u32);
+    if noble_verified_cores::workflow_xtask_core::check_xtask_hygiene_and_admission_gate(
+        passed_u32, total_u32, failed_u32, 0,
+    )
+    .is_err()
+    {
         return Err(format!("{failed} TCB hygiene gate(s) failed"));
     }
 

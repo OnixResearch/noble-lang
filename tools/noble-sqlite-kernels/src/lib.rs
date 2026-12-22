@@ -40,7 +40,6 @@ pub const SQLITE_WAL_MAGIC_BE: u32 = 0x377f_0683;
 
 /// Encode a `u64` into the exact SQLite3 1..=9-byte big-endian varint representation.
 pub fn ref_varint_encode(val: u64) -> Vec<u8> {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(1, true, true).is_ok());
     if val <= 0x7F {
         return vec![val as u8];
     }
@@ -71,6 +70,16 @@ pub fn ref_varint_encode(val: u64) -> Vec<u8> {
 /// Decode a single SQLite3 1..=9-byte big-endian varint from `src`.
 /// Returns `Some((value, bytes_consumed))` on success, or `None` on empty/truncated input.
 pub fn ref_varint_decode_one(src: &[u8]) -> Option<(u64, usize)> {
+    let src_len_u32 = u32::try_from(src.len()).unwrap_or(u32::MAX);
+    if noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(
+        src_len_u32,
+        true,
+        true,
+    )
+    .is_err()
+    {
+        return None;
+    }
     let mut val: u64 = 0;
     for k in 0..8usize {
         let &b = src.get(k)?;

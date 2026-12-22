@@ -745,8 +745,14 @@ impl BareMetalNstoDagDispatcher {
         if let Some(ref contract) = req.callee_contract {
             validate_callee_contract_binding(&artifact, req.local_insn_bound, contract)?;
         }
-        if noble_verified_cores::embed_core::check_pvh_nsto_tail_padding_zero(0, false, false)
-            .is_err()
+        let contract_poisoned = artifact.artifact_blake3() != req.expected_artifact_blake3;
+        let empty_image_bytes = u64::from(req.nsto_bytes.is_empty());
+        if noble_verified_cores::embed_core::check_pvh_nsto_tail_padding_zero(
+            empty_image_bytes,
+            false,
+            contract_poisoned,
+        )
+        .is_err()
         {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::ContractIdMismatch,

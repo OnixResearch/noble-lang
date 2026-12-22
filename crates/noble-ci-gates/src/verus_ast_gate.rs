@@ -3250,7 +3250,6 @@ pub fn audit_repo_verus_ast_with_options(
     strict_pin_tokens: bool,
     ast_pins_path: Option<&Path>,
 ) -> Result<VerusAstAuditReport, String> {
-    noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let core_src_dir = repo_root.join("crates/noble-pcc-core/src");
     let elf_core_src_dir = repo_root.join("crates/noble-pcc-elf-core/src");
     let core_lib_rs = core_src_dir.join("lib.rs");
@@ -3473,7 +3472,23 @@ pub fn run_verus_ast_audit_cli(repo_root: &Path, args: &[String]) -> Result<(), 
         .map_err(|e| format!("failed serializing verus-ast-audit JSON report: {e}"))?;
     println!("{rendered}");
 
-    if report.is_clean() {
+    let cheat_tokens = u32::try_from(report.forbidden_token_findings.len()).unwrap_or(u32::MAX);
+    let cfg_bypasses = u32::try_from(report.cfg_bypass_findings.len()).unwrap_or(u32::MAX);
+    let other_findings = u32::try_from(
+        report
+            .module_parity_findings
+            .len()
+            .saturating_add(report.roster_and_drift_findings.len()),
+    )
+    .unwrap_or(u32::MAX);
+    if noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(
+        cheat_tokens,
+        cfg_bypasses,
+        other_findings,
+    )
+    .is_ok()
+        && report.is_clean()
+    {
         Ok(())
     } else {
         Err(format!(

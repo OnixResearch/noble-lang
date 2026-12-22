@@ -596,7 +596,23 @@ pub fn verify_pre_call_rsp_alignment(
     frame_bytes: usize,
     has_calls: bool,
 ) -> Result<usize, CallError> {
-    if noble_verified_cores::lower_core::check_codegen_frame_and_isa_align(0, u64::MAX, frame_bytes as u64, 8).is_err() || noble_verified_cores::lower_core::check_regalloc_and_superopt_budget(0, u32::MAX, 0, 0, true).is_err() || !frame_bytes.is_multiple_of(8) {
+    let saved_u32 = u32::try_from(saved_callee_regs_len).unwrap_or(u32::MAX);
+    if noble_verified_cores::lower_core::check_codegen_frame_and_isa_align(
+        0,
+        u64::MAX,
+        frame_bytes as u64,
+        8,
+    )
+    .is_err()
+        || noble_verified_cores::lower_core::check_regalloc_and_superopt_budget(
+            saved_u32,
+            u32::MAX,
+            saved_u32,
+            saved_u32,
+            frame_bytes.is_multiple_of(8),
+        )
+        .is_err()
+    {
         return Err(CallError::new(
             "E_REGALLOC_STACK_ALIGNMENT",
             format!("frame_bytes ({frame_bytes}) must be a multiple of 8"),

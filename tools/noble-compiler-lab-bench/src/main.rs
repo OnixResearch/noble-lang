@@ -1171,7 +1171,13 @@ fn cmd_summarize_and_gate(args: &[String]) -> Result<(), String> {
     fs::write(&out_json, format!("{rendered}\n"))
         .map_err(|e| format!("failed to write {}: {e}", out_json.display()))?;
 
-    if all_passed {
+    let verdict_ok = noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(
+        1,
+        all_passed,
+        !rendered.is_empty(),
+    )
+    .is_ok();
+    if verdict_ok {
         println!("noble-compiler-lab-bench:all-passed");
     } else {
         println!("noble-compiler-lab-bench:denied");
@@ -1180,7 +1186,6 @@ fn cmd_summarize_and_gate(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    debug_assert!(noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(1, true, true).is_ok());
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
         Some("run-compiler-lab-nssa") => cmd_run_compiler_lab_nssa(&args[2..]),

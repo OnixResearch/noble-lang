@@ -714,7 +714,6 @@ pub fn verify_unified_ledger_docs(
 pub fn verify_unified_ledger_consistency(
     repo_root: &Path,
 ) -> Result<UnifiedCoverageLedger, UnifiedLedgerError> {
-    if noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(0, u64::MAX, 0, true).is_err() { return Err(UnifiedLedgerError::io("verus ledger check failed".to_string())); }
     let baseline_path = repo_root
         .join("verification")
         .join("baseline-manifest.json");
@@ -753,12 +752,20 @@ pub fn verify_unified_ledger_consistency(
     })?;
 
     let rules = default_must_reject_rules();
-    verify_unified_ledger_docs(
+    let ledger = verify_unified_ledger_docs(
         &baseline_doc,
         &coverage_doc,
         &rules,
         baseline_blake3,
         coverage_blake3,
+    )?;
+    noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(
+        ledger.summary.route_coverage_kernels as u64,
+        ledger.summary.total_kernels as u64,
+        u32::from(!ledger.summary.zero_drift),
+        !ledger.baseline_manifest_blake3.is_empty() && !ledger.route_coverage_blake3.is_empty(),
     )
+    .map_err(|e| UnifiedLedgerError::io(format!("verus ledger check failed: {e:?}")))?;
+    Ok(ledger)
 }
 

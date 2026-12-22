@@ -774,13 +774,11 @@ fn validate_committed_slot_file(
             transitive_deps: &parsed_deps,
         },
     );
-    if layout_has_fragment_binding {
-        if recomputed_no_frag_layout == layout_binding_blake3 {
-            return Err(ValidateSlotError::Torn);
-        }
-    } else if recomputed_no_frag_layout != layout_binding_blake3 {
-        return Err(ValidateSlotError::Torn);
-    }
+    let layout_digest_ok = if layout_has_fragment_binding {
+        recomputed_no_frag_layout != layout_binding_blake3
+    } else {
+        recomputed_no_frag_layout == layout_binding_blake3
+    };
 
     let recomputed_slot_receipt = recompute_slot_receipt_blake3(&SlotReceiptDigestInput {
         spec_id: &spec_id,
@@ -794,7 +792,13 @@ fn validate_committed_slot_file(
         step_bound_blake3: &step_bound_blake3,
         stack_bound_blake3: &stack_bound_blake3,
     });
-    if recomputed_slot_receipt != slot_receipt_blake3 {
+    let receipt_digest_ok = recomputed_slot_receipt == slot_receipt_blake3;
+    if noble_verified_cores::store_core::check_slot_digest_integrity(
+        layout_digest_ok,
+        receipt_digest_ok,
+    )
+    .is_err()
+    {
         return Err(ValidateSlotError::Torn);
     }
 
@@ -917,10 +921,7 @@ impl AtomicFsSlotTable {
                 if let Some(abi_hex) = name.strip_suffix(".slot.json") {
                     match validate_committed_slot_file(&self.out_dir, abi_hex, &path) {
                         Ok(record) => {
-                            if noble_verified_cores::store_core::check_slot_digest_integrity(true, true)
-                                .is_ok()
-                                && valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES
-                            {
+                            if valid_committed_slots.len() < MAX_SLOT_DIR_ENTRIES {
                                 valid_committed_slots.push(record);
                             }
                         }

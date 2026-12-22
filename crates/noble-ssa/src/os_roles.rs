@@ -4529,7 +4529,7 @@ pub fn check_os_node(
     role: &ProfileNodeRule,
     imports: &ExactImportCatalog,
 ) -> Result<CheckedOsNode, OsTypeError> {
-    if noble_verified_cores::ssa_core::check_os_role_capability_rights(0, 0, true).is_err() || role.node_name.trim().is_empty() {
+    if noble_verified_cores::ssa_core::check_os_role_capability_rights(1, u64::from(!role.node_name.trim().is_empty()), !role.node_name.trim().is_empty()).is_err() {
         return Err(OsTypeError::InvalidRoleRule(
             "ProfileNodeRule.node_name must be non-empty".to_string(),
         ));

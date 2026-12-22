@@ -155,9 +155,15 @@ pub const fn chunk_count_for_len(total_len: u64) -> u64 {
 
 /// Exact expected byte length of `chunk_index` in a stream of `total_len` bytes.
 pub fn expected_chunk_len(total_len: u64, chunk_index: u64) -> Result<usize, BaoStreamError> {
-    if noble_verified_cores::tools_runtime_core::check_iroh_bao_and_gossip_gate(true, true, 0, u64::MAX).is_err() { return Err(BaoStreamError::new(BaoStreamErrorKind::LengthMismatch, "Verus bao gate failed")); }
     let total_chunks = chunk_count_for_len(total_len);
-    if chunk_index >= total_chunks {
+    if noble_verified_cores::tools_runtime_core::check_iroh_bao_and_gossip_gate(
+        chunk_index < total_chunks,
+        true,
+        chunk_index,
+        total_chunks,
+    )
+    .is_err()
+    {
         return Err(BaoStreamError::new(
             BaoStreamErrorKind::ChunkOob,
             format!("chunk index {chunk_index} out of bounds for total_chunks={total_chunks}"),

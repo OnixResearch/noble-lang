@@ -548,7 +548,6 @@ pub fn check_noble_buffer_linearity(
     noble_source: &str,
 ) -> Result<AffineProofCertificate, String> {
     let seq = tokenize_affine(noble_source)?;
-    noble_verified_cores::ssa_core::check_affine_use_count(1).map_err(|e| format!("{e:?}"))?;
     let mut checker = AffineChecker::new(num_buffers);
     let mut stack: Vec<TyVal> = (0..num_inputs).map(|_| TyVal::Data).collect();
     checker.check_seq(&seq, &mut stack)?;
@@ -557,7 +556,8 @@ pub fn check_noble_buffer_linearity(
     let mut seen_handles = BTreeSet::new();
     for v in &stack {
         if let TyVal::LinearBuf(id) = v {
-            if !seen_handles.insert(*id) {
+            let uses = u32::from(!seen_handles.insert(*id)) + 1;
+            if noble_verified_cores::ssa_core::check_affine_use_count(uses).is_err() {
                 return Err(format!(
                     "E_AFFINE_ALIAS_VIOLATION: duplicate live LinearBuf `buf{id}` on exit stack"
                 ));

@@ -153,7 +153,6 @@ pub fn encode_recipe_bin(decl: &DeclRecord, reflect_escapes: bool) -> (Vec<u8>, 
 /// Fails closed on bad magic, unsupported version, unknown flags, truncation, trailing bytes,
 /// or 1-bit BLAKE3 checksum tamper.
 pub fn decode_recipe_bin(bytes: &[u8]) -> Result<BinaryRecipe, String> {
-    noble_verified_cores::tools_dev_core::check_egglog_and_codebase_gate(0, 1, true).map_err(|e| format!("{e:?}"))?;
     if bytes.len() < 4 + 2 + 2 + 32 {
         return Err("noble-recipe-bin/v1 buffer too short".to_string());
     }
@@ -165,7 +164,14 @@ pub fn decode_recipe_bin(bytes: &[u8]) -> Result<BinaryRecipe, String> {
     h.update(b"noble-recipe-bin/v1\0");
     h.update(payload);
     let actual = h.finalize();
-    if actual.as_bytes() != trailing_digest {
+    let checksum_ok = actual.as_bytes() == trailing_digest;
+    if noble_verified_cores::tools_dev_core::check_egglog_and_codebase_gate(
+        payload_len as u64,
+        bytes.len() as u64,
+        checksum_ok,
+    )
+    .is_err()
+    {
         return Err("noble-recipe-bin/v1 checksum mismatch (tampered binary refused)".to_string());
     }
 

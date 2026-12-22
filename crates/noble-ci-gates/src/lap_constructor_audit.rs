@@ -403,7 +403,6 @@ fn contains_standalone_word(cleaned_no_comments_no_strings: &str, word: &str) ->
 
 /// Run the full 1-to-1 Rust LAP ↔ Lean 4.35 symbolic roundtrip constructor audit.
 pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAuditReport, String> {
-    noble_verified_cores::ci_gates_core::check_parser_refinement_and_lap_audit(0, 0, 0).map_err(|e| format!("{e:?}"))?;
     let x86_rs_path = repo_root.join("crates/noble-isa-lap/src/x86_typed.rs");
     let a64_rs_path = repo_root.join("crates/noble-isa-lap/src/aarch64_typed.rs");
     let roundtrip_lean_path =
@@ -629,7 +628,14 @@ pub fn run_lap_constructor_audit_cli(repo_root: &Path, args: &[String]) -> Resul
         );
     }
 
-    if !report.violations.is_empty() {
+    let violations_u32 = u32::try_from(report.violations.len()).unwrap_or(u32::MAX);
+    if noble_verified_cores::ci_gates_core::check_parser_refinement_and_lap_audit(
+        violations_u32,
+        0,
+        0,
+    )
+    .is_err()
+    {
         let mut summary = String::new();
         for v in &report.violations {
             summary.push_str(&format!("\n  - [{}] {}: {}", v.code, v.subject, v.detail));

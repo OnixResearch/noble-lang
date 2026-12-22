@@ -589,7 +589,6 @@ pub fn verify_tcb_rule_ledger(
     repo_root: &Path,
 ) -> Result<TcbRuleLedgerPassSummary, TcbRuleLedgerFailSummary> {
     let mut errors: Vec<String> = Vec::new();
-    if noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(0, u64::MAX, 0, true).is_err() { errors.push("verus ratchet init".to_string()); }
     let mut reader = RepoReader::new(repo_root);
     let host_patterns = host_local_path_patterns();
 
@@ -1305,7 +1304,15 @@ pub fn verify_tcb_rule_ledger(
         tcb_lock_verified = errors.len() == tcb_lock_errors_before;
     }
 
-    if !errors.is_empty() {
+    let rules_failed_u32 = u32::try_from(errors.len()).unwrap_or(u32::MAX);
+    if noble_verified_cores::ci_gates_core::check_tcb_footprint_and_ledger_ratchet(
+        bedrock_total_prod_loc as u64,
+        u64::MAX,
+        rules_failed_u32,
+        tcb_lock_verified,
+    )
+    .is_err()
+    {
         return Err(TcbRuleLedgerFailSummary {
             status: "failed".to_string(),
             error_count: errors.len(),
