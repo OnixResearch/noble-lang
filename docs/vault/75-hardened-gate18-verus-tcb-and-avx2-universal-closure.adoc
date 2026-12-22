@@ -1,0 +1,42 @@
+= Hardened Gate 18 Deep Attachment, Verus TCB Deepening & Universal AVX2 Proof Closure
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, verus, lean, avx2, gate-18, tcb, anti-cheat, triple-kernel
+:updated: 2026-12-22
+
+== 1. Summary
+
+Following the post-Vault-74 honesty audit of remaining unproven surfaces, a 3-worker strictly file-disjoint swarm closed three concrete verification gaps across Gate 18 anti-cheat enforcement, Rust TCB Verus verification, and universally quantified AVX2 machine-code soundness:
+
+1. **Hardened Gate 18 (`check-proof-attachment`) & Real Runtime Attachment (`84df2160`):**
+   * Upgraded `crates/noble-ci-gates/src/proof_attachment_gate.rs` from identifier matching to a context-aware `syn` AST `ProdCallCollector` that fail-closed rejects:
+     ** `E_PROOF_ATTACHMENT_DEBUG_ASSERT`: any call to a ledger Verus function inside `debug_assert!`, `debug_assert_eq!`, or `debug_assert_ne!` (compiled out in release builds).
+     ** `E_PROOF_ATTACHMENT_CONSTANT_ARGS`: any call whose arguments are all compile-time constants/literals (`true`, `0`, `u64::MAX`, ALL_CAPS consts, constant arrays/slices) with zero runtime inputs.
+     ** `E_PROOF_ATTACHMENT_IGNORED_RESULT`: any non-unit call whose return value is discarded (`let _ =`, bare statement, unused binding, `drop(...)`, discarded observer chains, wildcard-only `match`/`if let _`).
+   * Added 3 new negative control tests (`negative_control_7_debug_assert_verus_call_rejected`, `negative_control_8_constant_only_args_verus_call_rejected`, `negative_control_9_ignored_result_verus_call_rejected`) in `crates/noble-ci-gates/tests/proof_attachment_gate_e2e.rs` (`11/11` PASS).
+   * Upgraded all `46` constant-arg + `10` `debug_assert!` `noble_verified_cores::*` call sites across `crates/`, `xtask/src/`, and `tools/*/src/` (`48` files) to pass genuine runtime inputs and enforce results in fail-closed production control flow.
+2. **Deepened Verus Verification of the Live Rust TCB (`9c5eb619`):**
+   * Added **11 new Verus-verified `pub fn`s** in `crates/noble-pcc-elf-core/src/` (`--no-cheating`, `verified=2,640`, `errors=0`, `795/795` pinned obligations in `scripts/verus-reviewed-properties.json` + `xtask/src/verify_verus.rs`, `0` forbidden tokens/bypasses):
+     ** SP 800-208 LMS/HSS (`pqc_lms_core.rs`): `ct_eq_32`, `is_dev_ci_digest_ct`, `lmots_checksum_u16_bounded`, `parse_hss_l2_pubkey_wire`, `validate_hss_l2_signature_wire` — wired live into `crates/noble-verify-core/src/pqc_lms.rs` and `npkg_v3_core.rs`.
+     ** `.npkg` v3 Custody & Cardinality (`npkg_header_core/v3.rs`): `verify_npkg_v3_custody_and_binding_counts` — wired live into `verify_npkg_v3_and_admit` and `verify_npkg_v3_and_replay_code_bound`.
+     ** `NoStdLeanKernel` Arena & de Bruijn Safety (`lean_kernel_arena_core.rs`): `check_checkpoint_base_le_total`, `check_checkpoint_and_expr_bounds`, `check_bvar_within_depth` — wired live into `KExprArena`, `KLevelArena`, and `KernelChecker::instantiate_rev`.
+     ** `.nssa` Parser Structural Bounds (`tcb_parsers/nssa_parser_core.rs`): `check_nssa_ident_and_nesting_depth`, `check_nssa_block_param_bounds` — wired live into `crates/noble-ssa-ast/src/parser.rs`.
+   * Removed all `15` dead `#[cfg(test)]` helpers across `crates/noble-pcc/src/` (`10`) and `crates/noble-verify-core/src/` (`5`), bringing all 5 TCB crates to **`0` compiler warnings** and cutting `noble-pcc` prod LOC to `16,374 <= 16,396` (`total_loc=16,382`).
+   * Repaired drifted `crates/noble-ssa-ast/tests/golden_parity.rs` (`6/6` PASS) and `mjs_ratchet_enforces_website_closure_ceiling` in `crates/noble-ci-gates/tests/parity_and_controls.rs`.
+3. **Universally Quantified Pure Lean 4.35 AVX2 Byte Proof (`04829eef`):**
+   * Upgraded `verification/gpu-lower/proofs/NobleLiteralFindAvx2ByteProof.lean` (exact 412-byte `LITERAL_FIND_AVX2_TEXT`, 107 decoded instructions) from witnesses-only to universally quantified pure Lean 4.35 theorems: `literalFindAvx2_zero_writes_static`, `avx2_zero_writes`, `literalFindAvx2_callee_saved_static`, `avx2_abi_preserved`, `avx2_refuse_bad_op`, `avx2_refuse_bad_len`, `avx2_refuse_invalid_needle_len`, `avx2_32B_window_reads_in_bounds`, `avx2Mask2_getLsbD`, `avx2_2byte_filter_complete`, `avx2_inner_verify_iff_matchAt`, `popcnt32_ctz_and_clear_lowest_bit`, `avx2_window_first_match_sound`, and `avx2_first_match_sound`.
+   * Verified under the full pinned triple-kernel pipeline: Lean 4.35 (`22,197 ms`, `0` warnings, `COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=524`, all 31 exported theorems `⊆ ["propext", "Classical.choice", "Quot.sound"]`), `nanoda_bin` strict 8 MiB stack (`4,372` decls, `19,724 ms`), `con-ron --verified --jobs=1` (`3,913` decls, `13,234 ms`), and `leanchecker-paranoid --fresh --verbose` (`228,613 ms`).
+   * Registered `lean-tk-literal-find-avx2` in `flake.nix` and `NobleLiteralFindAvx2ByteProof.lean` in `REQUIRED_LEAN_FILES` (`xtask/src/hygiene.rs`).
+
+== 2. Integrated Final Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** (`noble-pcc-core` + `noble-pcc-elf-core`: `2,640 verified, 0 errors`; `noble-verified-cores`: `113 verified, 0 errors`; **`795/795`** pinned obligations, `654` `spec_fns`, `394` `pub const`s; `verus-ast-audit`: `0` findings).
+* `cargo --offline run -p noble-ci-gates -- check-proof-attachment --json`: **PASS** (`actual_src_unit_tests: 0/0`, `findings: []`, `1,236` ledger entries verified under hardened anti-`debug_assert!`/anti-constant/anti-ignored-Result Gate 18).
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: **`11/11` PASS**.
+* `cargo --offline test -p noble-ssa-ast --test golden_parity`: **`6/6` PASS**.
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `80` symbols, `110` tests, `bedrock_total_prod_loc: 79,644`, `tcb_lock_verified: true`).
+* `cargo --offline xtask check-tcb-hygiene`: **`18/18` PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`).
+* `cargo --offline xtask dev-check`: **`4/4` PASS** (`3,825 ms`).
+* `cargo --offline check --workspace --all-targets` & `cargo --offline xtask check-tools-wiring --build-tools`: **PASS**.
+
+Upstream Friction: none
