@@ -13,7 +13,7 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_396;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 87_056;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 87_002;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",

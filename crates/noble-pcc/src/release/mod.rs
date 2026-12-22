@@ -91,7 +91,7 @@ pub use receipt::{
 };
 
 pub use noble_verify_core::{
-    evidence, linked_admission, pilot_binding, proof_index, resource_bound, witness_envelope,
+    evidence, linked_admission, pilot_binding, resource_bound, witness_envelope,
 };
 
 /// Consumer `.nssa` parser adapter backed by minimal trusted `noble-ssa-ast`.

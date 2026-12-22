@@ -195,6 +195,14 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         )],
     },
     AdmissionEntryPoint {
+        file: "crates/noble-witness-check/src/con_ron_backstop.rs",
+        function: "verify_npkg_v3_with_con_ron_backstop",
+        tests: &[tests_in(
+            "crates/noble-witness-check/tests/con_ron_online_backstop_e2e.rs",
+            &[SWAP, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+        )],
+    },
+    AdmissionEntryPoint {
         file: FOUNDRY_FILE,
         function: "evaluate_candidate",
         tests: &[AttackTests {

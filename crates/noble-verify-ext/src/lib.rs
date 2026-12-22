@@ -13,6 +13,7 @@ extern crate std;
 pub mod canonical_admit_core;
 pub mod npkg_recipe;
 pub mod proof_commit;
+pub mod proof_index;
 
 pub use canonical_admit_core::{
     canonical_admit_core, compute_canonical_delta_expr_blake3, CanonicalAdmitCoreOutcome,
@@ -56,4 +57,10 @@ pub use proof_commit::{
     PROOF_COMMIT_DERIVATION_DIGEST_DOMAIN_V1, PROOF_COMMIT_LEAN_TOOLCHAIN_PIN,
     PROOF_COMMIT_NANODA_STACK_SIZE_BYTES, PROOF_COMMIT_SCHEMA_V1,
     PROOF_COMMIT_TREE_ID_DOMAIN_V1,
+};
+
+pub use proof_index::{
+    ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,
+    E_PROOF_INDEX_CONFLICTING_ENTRY, E_PROOF_INDEX_INVALID_VARIANT, PROOF_INDEX_DIGEST_DOMAIN,
+    PROOF_INDEX_SCHEMA_V1,
 };

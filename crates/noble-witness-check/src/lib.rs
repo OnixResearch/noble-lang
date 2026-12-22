@@ -5,7 +5,7 @@
 //! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
 //! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
-pub mod bound;
+pub mod bound; pub mod con_ron_backstop;
 pub mod live_replay_so;
 pub mod multisym_so;
 pub mod native_refine_cli;

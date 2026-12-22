@@ -1392,11 +1392,6 @@
       "tier": "verify_core_bedrock"
     },
     {
-      "path": "crates/noble-verify-core/src/proof_index.rs",
-      "max_prod_loc": 425,
-      "tier": "verify_core_bedrock"
-    },
-    {
       "path": "crates/noble-verify-core/src/recipe.rs",
       "max_prod_loc": 1170,
       "tier": "verify_core_bedrock"

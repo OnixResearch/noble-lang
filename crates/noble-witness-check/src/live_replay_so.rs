@@ -195,7 +195,7 @@ pub(crate) struct SymbolReplayTarget<'a> {
     pub(crate) expected_export_b3: [u8; 32],
 }
 
-fn verify_explicit_kernel_bin(
+pub(crate) fn verify_explicit_kernel_bin(
     path: &Path,
     expected_sha256: &str,
     label: &str,
@@ -1415,18 +1415,18 @@ pub fn compute_optb_theorem_ast_blake3_from_ndjson(
 // Pinned Live Subprocess Execution (`nanoda_bin` 8 MiB + `con-ron` + `paranoid`)
 // ============================================================================
 
-struct PrivateSandboxDir {
+pub(crate) struct PrivateSandboxDir {
     path: PathBuf,
 }
 
 impl PrivateSandboxDir {
-    fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
+    pub(crate) fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
         let base = Path::new("/tmp");
         let path = create_unique_private_sandbox_root(base, prefix)
             .map_err(|e| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("failed creating private replay sandbox: {e}")))?;
         Ok(Self { path })
     }
-    fn path(&self) -> &Path { &self.path }
+    pub(crate) fn path(&self) -> &Path { &self.path }
 }
 
 impl Drop for PrivateSandboxDir {
@@ -1435,10 +1435,10 @@ impl Drop for PrivateSandboxDir {
     }
 }
 
-struct CmdOutcome {
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CmdOutcome {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 fn read_bounded<R: std::io::Read>(mut r: R, limit: usize) -> Vec<u8> {
@@ -1451,7 +1451,7 @@ fn read_bounded<R: std::io::Read>(mut r: R, limit: usize) -> Vec<u8> {
     buf
 }
 
-fn run_pinned_subprocess(
+pub(crate) fn run_pinned_subprocess(
     mut cmd: Command,
     timeout_ms: u64,
     label: &str,
@@ -1505,7 +1505,7 @@ fn parse_nanoda_count(stdout: &str) -> Option<usize> {
     None
 }
 
-fn parse_con_ron_count(stdout: &str, stderr: &str) -> Result<usize, WitnessCheckError> {
+pub(crate) fn parse_con_ron_count(stdout: &str, stderr: &str) -> Result<usize, WitnessCheckError> {
     if !stderr.is_empty() {
         return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("con-ron --verified emitted non-empty stderr: {stderr:?}")));
     }

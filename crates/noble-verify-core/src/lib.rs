@@ -20,7 +20,7 @@ pub mod option_b_dag;
 pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
-pub mod proof_index; pub mod recipe;
+pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod store_linked;
@@ -87,11 +87,6 @@ pub use noble_pcc_elf_core::text_early_cutoff::{
     blake3_hash_nostd, evaluate_floating_npkg_cutoff, evaluate_floating_npkg_cutoff_from_bytes,
     Blake3HasherNoStd, CutoffChangeReason, FloatingNpkgEarlyCutoff, TextEarlyCutoffError,
     TextManifestDigestV1, PINNED_SPEC_MANIFEST_SCHEMA_V2, TEXT_MANIFEST_CUTOFF_DOMAIN_V1,
-};
-pub use proof_index::{
-    ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,
-    E_PROOF_INDEX_CONFLICTING_ENTRY, E_PROOF_INDEX_INVALID_VARIANT, PROOF_INDEX_DIGEST_DOMAIN,
-    PROOF_INDEX_SCHEMA_V1,
 };
 pub use recipe::{
     alpha_normalize_nssa_source, alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3,

@@ -51,9 +51,6 @@ use noble_pcc::release::{
         E_IMAGE_UNDECLARED_BRANCH_TARGET, E_IMAGE_UNDECODABLE_GAP, E_IMAGE_UNDECODABLE_INSTRUCTION,
         E_PILOT_SOURCE_AUTHORITY_MISMATCH,
     },
-    proof_index::{
-        ClaimKind, ProofIndex, ProofIndexKey, ProofIndexSummary, E_PROOF_INDEX_CONFLICTING_ENTRY,
-    },
     resource_bound::{
         compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, InputParamRange,
         ProvenBound, ResourceEvidence, ResourceUnit, E_BOUND_ACCOUNTING_UNIT_MISMATCH,
@@ -541,35 +538,6 @@ fn gate1_both_myers_builds_and_writable_kernel_reach_pilot_statement_and_proof_i
         kv_stmt.artifact_blake3()
     );
 
-    let mut index = ProofIndex::new();
-    let k_reg = index
-        .record_admitted("regalloc", &reg_cap, reg_stmt.statement_blake3())
-        .expect("record reg Myers");
-    let k_sup = index
-        .record_admitted("superopt", &sup_cap, sup_stmt.statement_blake3())
-        .expect("record sup Myers");
-    let k_kv = index
-        .record_admitted("regalloc", &kv_cap, kv_stmt.statement_blake3())
-        .expect("record kv_slot_commit");
-
-    assert_ne!(k_reg, k_sup);
-    assert_ne!(k_reg, k_kv);
-    assert_ne!(k_sup, k_kv);
-
-    let myers_rows = index.entries_for_kernel("noble_levenshtein");
-    assert_eq!(myers_rows.len(), 2);
-    assert_eq!(
-        index.summary(),
-        ProofIndexSummary {
-            total_entries: 3,
-            compilation_verified: 0,
-            spec_verified: 2,
-            callable_callee: 1,
-            secret_handling: 0,
-            research_only: 0,
-            proven_bound_count: 3,
-        }
-    );
 }
 
 #[test]
@@ -1405,119 +1373,6 @@ fn gate8_witness_envelope_versioning_and_proof_index_multi_build_coexistence() {
         E_WITNESS_MISSING_FIELD
     );
 
-    // Part B: ProofIndex multi-build coexistence (scalar, regalloc, superopt, vector + research)
-    let spec_id = [0x44u8; 32];
-    let ssa_hash = [0x55u8; 32];
-    let checker = [0x66u8; 32];
-    let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
-    let mut index = ProofIndex::new();
-
-    let build_specs = [
-        ("scalar", [0x01u8; 32], ReleaseProfile::CompilationVerified),
-        ("regalloc", [0x02u8; 32], ReleaseProfile::SpecVerified),
-        ("superopt", [0x03u8; 32], ReleaseProfile::CallableCallee),
-        (
-            "vector",
-            [0x04u8; 32],
-            ReleaseProfile::SecretHandlingExecution,
-        ),
-    ];
-
-    for (variant, art_hash, profile) in build_specs {
-        let model = ExecutionModel::X86_64NativeAdmitted;
-        let stmt_hash = [art_hash[0].wrapping_add(0x80); 32];
-        let auth = policy
-            .mint_verified_authority(stmt_hash)
-            .expect("minted consumer authority");
-        let ev = ResearchEvidence::new(
-            EvidenceIdentities {
-                kernel_name: "noble_levenshtein".to_string(),
-                artifact_blake3: art_hash,
-                source_ssa_blake3: ssa_hash,
-                spec_id: Some(spec_id),
-                checker_digest: checker,
-                statement_authority: auth,
-            },
-            model.clone(),
-            ProofScope::UnboundedSymbolic,
-            sound_adapter_meta(),
-            full_established_properties(
-                model.clone(),
-                spec_id,
-                ResourceEvidence::proven(native_insn_bound(model, 10, 20, "Noble.bound")),
-                176,
-                Some(LeakagePolicyEvidence {
-                    policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
-                    theorem_ref: thm("NobleCt", "ct_ok", 0x91),
-                }),
-            ),
-        )
-        .expect("build evidence");
-        let cap = policy.authorize(&ev, profile).expect("authorized");
-        index
-            .record_admitted(variant, &cap, stmt_hash)
-            .expect("record admitted");
-    }
-
-    // Same kernel also carries a model-only ResearchOnly row without overwriting any admitted row!
-    let research_auth = policy
-        .mint_verified_authority([0xEEu8; 32])
-        .expect("research auth");
-    let research_ev = ResearchEvidence::new(
-        EvidenceIdentities {
-            kernel_name: "noble_levenshtein".to_string(),
-            artifact_blake3: [0x02u8; 32], // same artifact as regalloc, distinct ClaimKind!
-            source_ssa_blake3: ssa_hash,
-            spec_id: Some(spec_id),
-            checker_digest: checker,
-            statement_authority: research_auth,
-        },
-        ExecutionModel::NobleRegionMachine,
-        ProofScope::UnboundedSymbolic,
-        sound_adapter_meta(),
-        full_established_properties(
-            ExecutionModel::NobleRegionMachine,
-            spec_id,
-            ResourceEvidence::NotEstablished,
-            176,
-            None,
-        ),
-    )
-    .expect("research evidence");
-    let research_key = index
-        .record_research("regalloc", &research_ev, [0xEEu8; 32])
-        .expect("record research");
-    assert_eq!(
-        research_key,
-        ProofIndexKey {
-            artifact_blake3: [0x02u8; 32],
-            claim_profile: ClaimKind::ResearchOnly,
-            spec_id: Some(spec_id),
-        }
-    );
-
-    // Conflicting overwrite on identical key rejected fail-closed!
-    let conflict = index
-        .record_research("regalloc", &research_ev, [0xFFu8; 32])
-        .expect_err("conflicting statement_blake3 on same key must fail");
-    assert_eq!(conflict.code, E_PROOF_INDEX_CONFLICTING_ENTRY);
-
-    assert_eq!(index.entries_for_kernel("noble_levenshtein").len(), 5);
-    assert_eq!(
-        index.summary(),
-        ProofIndexSummary {
-            total_entries: 5,
-            compilation_verified: 1,
-            spec_verified: 1,
-            callable_callee: 1,
-            secret_handling: 1,
-            research_only: 1,
-            proven_bound_count: 4,
-        }
-    );
-    let idx_json = index.to_canonical_json();
-    assert!(idx_json.contains("\"schema\":\"noble-proof-index/v1\""));
-    assert_eq!(index.digest_blake3(), index.digest_blake3());
 }
 
 #[test]

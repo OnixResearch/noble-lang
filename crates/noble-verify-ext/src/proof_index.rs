@@ -17,10 +17,10 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::evidence::{AdmissionCapability, ReleaseProfile, ResearchEvidence};
-use crate::pqc_lms::encode_hex;
-use crate::resource_bound::ResourceUnit;
-use crate::witness_envelope::mini_json::escape_json_string;
+use noble_verify_core::evidence::{AdmissionCapability, ReleaseProfile, ResearchEvidence};
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::resource_bound::ResourceUnit;
+use noble_verify_core::witness_envelope::mini_json::escape_json_string;
 
 /// Canonical schema tag for v1 artifact × claim proof indexes.
 pub const PROOF_INDEX_SCHEMA_V1: &str = "noble-proof-index/v1";
