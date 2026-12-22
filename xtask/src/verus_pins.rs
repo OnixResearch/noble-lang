@@ -1005,6 +1005,30 @@ fn col_on_line(chars: &[char], idx: usize) -> usize {
     col
 }
 
+fn find_inline_mod_block_spans(chars: &[char], mod_name: &str) -> Result<Vec<(usize, usize)>, String> {
+    let mut spans = Vec::new();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(after_mod) = match_word_at(chars, i, "mod") {
+            let name_s = skip_ws(chars, after_mod);
+            if name_s > after_mod {
+                if let Some(after_name) = match_word_at(chars, name_s, mod_name) {
+                    let brace = skip_ws(chars, after_name);
+                    if brace < n && chars[brace] == '{' {
+                        let close = find_matching_delim(chars, brace, '{', '}')?;
+                        spans.push((brace, close));
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(spans)
+}
+
 pub fn extract_function(
     repo_root: &Path,
     module_files: &BTreeMap<String, PathBuf>,
@@ -1042,12 +1066,15 @@ pub fn extract_function(
     let lines = split_lines_python(&source);
 
     let matches = if let Some(type_name) = impl_type {
-        let impl_spans = find_impl_block_spans_for_type(&stripped_chars, type_name)?;
-        if impl_spans.is_empty() {
-            return Err(format!("impl `{type_name}` not found in {rel}"));
+        let mut block_spans = find_impl_block_spans_for_type(&stripped_chars, type_name)?;
+        if block_spans.is_empty() {
+            block_spans = find_inline_mod_block_spans(&stripped_chars, type_name)?;
+        }
+        if block_spans.is_empty() {
+            return Err(format!("impl or inline mod `{type_name}` not found in {rel}"));
         }
         let mut collected = Vec::new();
-        for (lo, hi) in impl_spans {
+        for (lo, hi) in block_spans {
             collected.extend(find_fn_decls_in_range(
                 &stripped_chars,
                 lo + 1,
@@ -1380,9 +1407,12 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
         i += 1;
     }
 
-    // 2. Find `^\s*pub\s+mod\s+(\w+)\s*;`
+    // 2. Find `^\s*(?:#\[cfg\(verus_keep_ghost\)\]\s*)?pub\s+mod\s+(\w+)\s*;`
     for line in text.lines() {
-        let trimmed = line.trim();
+        let mut trimmed = line.trim();
+        if let Some(after_cfg) = trimmed.strip_prefix("#[cfg(verus_keep_ghost)]") {
+            trimmed = after_cfg.trim_start();
+        }
         if let Some(rest) = trimmed.strip_prefix("pub") {
             let after_ws = rest.trim_start();
             if after_ws.len() < rest.len() {

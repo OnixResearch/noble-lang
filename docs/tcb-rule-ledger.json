@@ -248,14 +248,14 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc-elf-core/src/lib.rs",
-          "test_name": "elf64_pt_load_geometry_pvh_containment_and_hashes"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_pt_load_geometry_pvh_containment_and_hashes"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
-          "test_name": "negative_writable_aliases_4k_and_2m_and_wx_leaf_rejected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pvh.rs",
+          "test_name": "witness_negative_writable_aliases_4k_and_2m_and_wx_leaf_rejected"
         },
         {
           "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
@@ -314,8 +314,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc-elf-core/src/lib.rs",
-          "test_name": "interval_math_merge_canonical_containment_and_monotonic_gate"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_interval_math_merge_canonical_containment_and_monotonic_gate"
         },
         {
           "path": "crates/noble-pcc/src/loader_image.rs",
@@ -1054,22 +1054,22 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc-elf-core/src/lib.rs",
-          "test_name": "extent_math_loop_extents_stack_arena_and_three_region_geometry"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_extent_math_loop_extents_stack_arena_and_three_region_geometry"
         },
         {
-          "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
-          "test_name": "positive_r5_fixture_passes_with_exact_facts"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pvh.rs",
+          "test_name": "witness_positive_r5_fixture_passes_with_exact_facts"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
-          "test_name": "negative_guard_page_mapped_4k_and_2m_rejected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pvh.rs",
+          "test_name": "witness_negative_guard_page_mapped_4k_and_2m_rejected"
         },
         {
-          "path": "crates/noble-pcc-core/src/pvh_pt_audit.rs",
-          "test_name": "negative_cross_pml4_alias_note_malformed_bss_rx_and_rela_section_rejected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pvh.rs",
+          "test_name": "witness_negative_cross_pml4_alias_note_malformed_bss_rx_and_rela_section_rejected"
         }
       ]
     },

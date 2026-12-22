@@ -47,6 +47,7 @@ pub mod sip_loader;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/tcb_parsers/mod.rs"] pub mod tcb_parsers;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/text_early_cutoff.rs"] pub mod text_early_cutoff;
+#[cfg(verus_keep_ghost)] pub mod unit_proofs_elf;
 #[cfg(verus_keep_ghost)] pub mod unit_proofs_pcc;
 #[cfg(verus_keep_ghost)] pub mod unit_proofs_pvh;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/vc_cert_checker_core.rs"] pub mod vc_cert_checker_core;

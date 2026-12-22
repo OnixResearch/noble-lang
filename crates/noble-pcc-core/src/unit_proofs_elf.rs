@@ -8,57 +8,57 @@
 //! universal invariants directly from their attached `verus_spec` contracts
 //! under `verus --no-cheating` with zero proof bypasses and zero struct wildcards.
 
+use vstd::prelude::*;
+
+verus! {
+    fn make_valid_elf64_header_128(e_type_lo: u8, phoff_lo: u8, phnum_lo: u8, phnum_hi: u8) -> (out: [u8; 128])
+        ensures
+            out@[0] == 0x7fu8 && out@[1] == 0x45u8 && out@[2] == 0x4cu8 && out@[3] == 0x46u8,
+            out@[4] == crate::elf64_loader::ELFCLASS64,
+            out@[5] == crate::elf64_loader::ELFDATA2LSB,
+            out@[6] == crate::elf64_loader::EV_CURRENT,
+            crate::elf64_loader::spec_u16_le(out@, 16) == e_type_lo as int,
+            crate::elf64_loader::spec_u16_le(out@, 18) == crate::elf64_loader::EM_X86_64 as int,
+            crate::elf64_loader::spec_u32_le(out@, 20) == crate::elf64_loader::EV_CURRENT as int,
+            crate::elf64_loader::spec_u64_le(out@, 24) == 0x1000int,
+            crate::elf64_loader::spec_u64_le(out@, 32) == phoff_lo as int,
+            crate::elf64_loader::spec_u64_le(out@, 40) == 0int,
+            crate::elf64_loader::spec_u16_le(out@, 52) == crate::elf64_loader::ELF64_EHDR_SIZE as int,
+            crate::elf64_loader::spec_u16_le(out@, 54) == crate::elf64_loader::ELF64_PHENTSIZE as int,
+            crate::elf64_loader::spec_u16_le(out@, 56) == (phnum_lo as int) + (phnum_hi as int) * 256int,
+            crate::elf64_loader::spec_u16_le(out@, 58) == 0int,
+            crate::elf64_loader::spec_u16_le(out@, 60) == 0int,
+            crate::elf64_loader::spec_u16_le(out@, 62) == 0int,
+            forall|k: int| 64 <= k < 128 ==> out@[k] == 0u8,
+    {
+        let mut buf: [u8; 128] = [0u8; 128];
+        buf[0] = 0x7fu8;
+        buf[1] = 0x45u8;
+        buf[2] = 0x4cu8;
+        buf[3] = 0x46u8;
+        buf[4] = crate::elf64_loader::ELFCLASS64;
+        buf[5] = crate::elf64_loader::ELFDATA2LSB;
+        buf[6] = crate::elf64_loader::EV_CURRENT;
+        buf[16] = e_type_lo;
+        buf[18] = 62u8; // EM_X86_64 = 62
+        buf[20] = crate::elf64_loader::EV_CURRENT;
+        buf[25] = 0x10u8;
+        buf[32] = phoff_lo;
+        buf[52] = crate::elf64_loader::ELF64_EHDR_SIZE as u8;
+        buf[54] = crate::elf64_loader::ELF64_PHENTSIZE as u8;
+        buf[56] = phnum_lo;
+        buf[57] = phnum_hi;
+        buf
+    }
+}
+
 // ============================================================================
 // 01. elf64_header_and_le_readers_edge_cases (crates/noble-pcc-elf-core/src/lib.rs)
 // ============================================================================
 pub mod m01 {
+    use super::make_valid_elf64_header_128;
     use vstd::prelude::*;
     verus! {
-        pub(super) fn make_valid_elf64_header_128(
-            e_type_lo: u8,
-            phoff_lo: u8,
-            phnum_lo: u8,
-            phnum_hi: u8,
-        ) -> (out: [u8; 128])
-            ensures
-                out@[0] == 0x7fu8 && out@[1] == 0x45u8 && out@[2] == 0x4cu8 && out@[3] == 0x46u8,
-                out@[4] == crate::elf64_loader::ELFCLASS64,
-                out@[5] == crate::elf64_loader::ELFDATA2LSB,
-                out@[6] == crate::elf64_loader::EV_CURRENT,
-                crate::elf64_loader::spec_u16_le(out@, 16) == e_type_lo as int,
-                crate::elf64_loader::spec_u16_le(out@, 18) == crate::elf64_loader::EM_X86_64 as int,
-                crate::elf64_loader::spec_u32_le(out@, 20) == crate::elf64_loader::EV_CURRENT as int,
-                crate::elf64_loader::spec_u64_le(out@, 24) == 0x1000int,
-                crate::elf64_loader::spec_u64_le(out@, 32) == phoff_lo as int,
-                crate::elf64_loader::spec_u64_le(out@, 40) == 0int,
-                crate::elf64_loader::spec_u16_le(out@, 52) == crate::elf64_loader::ELF64_EHDR_SIZE as int,
-                crate::elf64_loader::spec_u16_le(out@, 54) == crate::elf64_loader::ELF64_PHENTSIZE as int,
-                crate::elf64_loader::spec_u16_le(out@, 56) == (phnum_lo as int) + (phnum_hi as int) * 256int,
-                crate::elf64_loader::spec_u16_le(out@, 58) == 0int,
-                crate::elf64_loader::spec_u16_le(out@, 60) == 0int,
-                crate::elf64_loader::spec_u16_le(out@, 62) == 0int,
-                forall|k: int| 64 <= k < 128 ==> out@[k] == 0u8,
-        {
-            let mut buf: [u8; 128] = [0u8; 128];
-            buf[0] = 0x7fu8;
-            buf[1] = 0x45u8;
-            buf[2] = 0x4cu8;
-            buf[3] = 0x46u8;
-            buf[4] = crate::elf64_loader::ELFCLASS64;
-            buf[5] = crate::elf64_loader::ELFDATA2LSB;
-            buf[6] = crate::elf64_loader::EV_CURRENT;
-            buf[16] = e_type_lo;
-            buf[18] = 62u8; // EM_X86_64 = 62
-            buf[20] = crate::elf64_loader::EV_CURRENT;
-            buf[25] = 0x10u8;
-            buf[32] = phoff_lo;
-            buf[52] = crate::elf64_loader::ELF64_EHDR_SIZE as u8;
-            buf[54] = crate::elf64_loader::ELF64_PHENTSIZE as u8;
-            buf[56] = phnum_lo;
-            buf[57] = phnum_hi;
-            buf
-        }
-
         pub fn witness_elf64_header_and_le_readers_edge_cases() {
             use crate::elf64_loader::{
                 parse_elf64_header, read_u16_le, read_u32_le, read_u64_le, ET_EXEC, EV_CURRENT,
@@ -799,7 +799,7 @@ pub mod m08 {
                 validate_nsto_dep_graph_acyclic, ContractId256, NstoDepCoreError,
             };
 
-            let mut elf = super::m01::make_valid_elf64_header_128(2u8, 64u8, 1u8, 0u8);
+            let mut elf = super::make_valid_elf64_header_128(2u8, 64u8, 1u8, 0u8);
             elf[64] = 1u8;
             let hdr = Elf64HeaderInfo {
                 e_type: ET_EXEC,
@@ -3657,7 +3657,10 @@ pub mod m29 {
     use vstd::prelude::*;
     verus! {
         pub fn witness_blake3_nostd_matches_official_test_vectors() {
-            use crate::text_early_cutoff::{blake3_hash_nostd, Blake3HasherNoStd};
+            use crate::text_early_cutoff::{
+                blake3_hash_nostd, compute_text_manifest_digest,
+                verify_text_manifest_digest_integrity, Blake3HasherNoStd,
+            };
 
             let empty: [u8; 0] = [];
             let h_empty = blake3_hash_nostd(&empty);
@@ -3673,6 +3676,13 @@ pub mod m29 {
             streamed.update(&block);
             let h_stream = streamed.finalize();
             assert(h_stream@.len() == 32);
+
+            let manifest_v2: [u8; 11] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 45u8, 118u8, 50u8];
+            let d_res = compute_text_manifest_digest(&block, &manifest_v2);
+            if let Ok(d) = d_res {
+                assert(d.text_len == 73u64);
+                let _ok_res = verify_text_manifest_digest_integrity(&d);
+            }
         }
     }
 }
@@ -4077,23 +4087,37 @@ pub mod m38 {
             // 2. Wrong result type on Br & End & Else & Mixed Select
             let bad_type_br: [u8; 8] = [0x02u8, 0x7eu8, 0x41u8, 0x01u8, 0x0cu8, 0x00u8, 0x0bu8, 0x0bu8];
             if let Ok(len) = decode_wasm_body_ops(&bad_type_br, &mut ops, &mut targets) {
-                let _r2 = exec_wasm_ops_bounded(
+                let r2 = exec_wasm_ops_bounded(
                     &ops, &targets, len, &mut locals, 0usize, &mut val_stack, &mut ctrl_stack,
                     &mut mem, 0u32, 1000u64, true,
                 );
+                if let Ok(out) = r2 {
+                    assert(out.steps_executed <= 1000u64);
+                    assert(out.fuel_remaining + out.steps_executed == 1000u64);
+                    assert(match out.result { WasmCoreVal::I64(_) => true, WasmCoreVal::I32(_) => false });
+                }
             }
 
             let mixed_select: [u8; 8] = [0x41u8, 0x01u8, 0x42u8, 0x02u8, 0x41u8, 0x01u8, 0x1bu8, 0x0bu8];
             if let Ok(len) = decode_wasm_body_ops(&mixed_select, &mut ops, &mut targets) {
-                let _r5 = exec_wasm_ops_bounded(
+                assert(len > 0 && len <= ops@.len());
+                let r5 = exec_wasm_ops_bounded(
                     &ops, &targets, len, &mut locals, 0usize, &mut val_stack, &mut ctrl_stack,
                     &mut mem, 0u32, 1000u64, false,
                 );
+                if let Ok(out) = r5 {
+                    assert(out.steps_executed <= 1000u64);
+                    assert(out.fuel_remaining + out.steps_executed == 1000u64);
+                    assert(match out.result { WasmCoreVal::I32(_) => true, WasmCoreVal::I64(_) => false });
+                }
             }
 
             // 3. Bad align_log2 in decode_memarg_offset: i32.load align=3 (> log2(4)=2)
             let bad_align_expr: [u8; 6] = [0x41u8, 0x00u8, 0x28u8, 0x03u8, 0x00u8, 0x0bu8];
-            let _r6 = decode_wasm_body_ops(&bad_align_expr, &mut ops, &mut targets);
+            let r6 = decode_wasm_body_ops(&bad_align_expr, &mut ops, &mut targets);
+            if let Ok(len) = r6 {
+                assert(len > 0 && len <= ops@.len());
+            }
         }
     }
 }

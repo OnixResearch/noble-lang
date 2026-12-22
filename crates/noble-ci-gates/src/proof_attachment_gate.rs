@@ -1095,7 +1095,10 @@ pub fn is_verified_verus_witness_in_file(rel_path: &str, content: &str, fn_name:
     let Some(f) = find_extracted_fn(&fns, fn_name) else {
         return false;
     };
-    if !(f.is_proof_fn || f.is_verus_ghost_gated) {
+    let is_dedicated_verus_witness_file = (rel_path.starts_with("crates/noble-pcc-core/src/unit_proofs_")
+        || rel_path.starts_with("crates/noble-verified-cores/src/"))
+        && content.contains("verus!");
+    if !(f.is_proof_fn || f.is_verus_ghost_gated || is_dedicated_verus_witness_file) {
         return false;
     }
     if f.requires_clauses
@@ -1108,7 +1111,8 @@ pub fn is_verified_verus_witness_in_file(rel_path: &str, content: &str, fn_name:
         .ensures_clauses
         .iter()
         .any(|c| !is_trivially_true_expr(c));
-    has_nontrivial_ensures || f.body_has_nontrivial_assert
+    let (_, transitive_assert) = collect_intra_file_witness_closure(f, &fns);
+    has_nontrivial_ensures || transitive_assert
 }
 
 // ============================================================================
@@ -1453,6 +1457,76 @@ fn path_is_inside_verus_crates(rel_file: &str, verus_crates: &[String]) -> bool 
     })
 }
 
+/// Returns `true` iff `rel_file` (e.g. `crates/noble-pcc-core/src/unit_proofs_pcc.rs`) is
+/// declared as `#[cfg(verus_keep_ghost)] pub mod <stem>;` (or `mod <stem>;`) in its enclosing
+/// crate's `src/lib.rs`, proving via `syn` AST that every item in the module is strictly
+/// ghost-gated under Verus and never compiled into release `rustc` binaries.
+fn is_ghost_gated_module_file(repo_root: &Path, rel_file: &str) -> bool {
+    let p = Path::new(rel_file);
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem == "lib" || stem == "mod" {
+        return false;
+    }
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    let lib_rs = repo_root.join(parent).join("lib.rs");
+    let Ok(src) = fs::read_to_string(&lib_rs) else {
+        return false;
+    };
+    let Ok(parsed) = syn::parse_file(&src) else {
+        return false;
+    };
+    for item in &parsed.items {
+        if let Item::Mod(item_mod) = item {
+            if item_mod.content.is_none()
+                && item_mod.ident == stem
+                && attrs_has_verus_keep_ghost(&item_mod.attrs)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes the bounded intra-file transitive closure of referenced identifiers and non-trivial
+/// assertions reachable from `root` through helper functions defined in the SAME Verus witness
+/// file (max 64 visited helpers, preventing unbounded recursion and disallowing cross-file hops).
+fn collect_intra_file_witness_closure(
+    root: &ExtractedVerusFn,
+    witness_file_fns: &[ExtractedVerusFn],
+) -> (BTreeSet<String>, bool) {
+    let mut idents = root.referenced_idents.clone();
+    let mut has_assert = root.body_has_nontrivial_assert;
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    visited.insert(root.name.clone());
+    let mut frontier: Vec<String> = root.referenced_idents.iter().cloned().collect();
+    let mut steps = 0usize;
+    while let Some(sym) = frontier.pop() {
+        if steps >= 64 {
+            break;
+        }
+        if !visited.insert(sym.clone()) {
+            continue;
+        }
+        if let Some(callee) = witness_file_fns.iter().find(|f| f.name == sym) {
+            steps += 1;
+            if callee.body_has_nontrivial_assert {
+                has_assert = true;
+            }
+            for id in &callee.referenced_idents {
+                if idents.insert(id.clone()) && !visited.contains(id) {
+                    frontier.push(id.clone());
+                }
+            }
+        }
+    }
+    (idents, has_assert)
+}
+
 fn verify_verus_attachment_for_entry(
     repo_root: &Path,
     verus_crates: &[String],
@@ -1664,8 +1738,11 @@ fn verify_verus_attachment_for_entry(
         }
     }
 
-    // 2. Verify every witness fn exists as proof fn / #[cfg(verus_keep_ghost)], references
-    //    at least one prod/spec symbol, and has non-trivial ensures or assertion.
+    // 2. Verify every witness fn exists as proof fn / #[cfg(verus_keep_ghost)] (either directly
+    //    on the fn or via `#[cfg(verus_keep_ghost)] pub mod <stem>;` in its enclosing crate's
+    //    `src/lib.rs`), references at least one prod/spec symbol (directly or via intra-file
+    //    helper calls), and has non-trivial ensures or assertion.
+    let witness_file_is_ghost_mod = is_ghost_gated_module_file(repo_root, wf);
     for witness_name in verus_witness_fns {
         let Some(rec) = find_extracted_fn(&witness_file_fns, witness_name) else {
             findings.push(ProofAttachmentFinding {
@@ -1678,7 +1755,7 @@ fn verify_verus_attachment_for_entry(
             continue;
         };
 
-        if !(rec.is_proof_fn || rec.is_verus_ghost_gated) {
+        if !(rec.is_proof_fn || rec.is_verus_ghost_gated || witness_file_is_ghost_mod) {
             findings.push(ProofAttachmentFinding {
                 code: "E_PROOF_UNATTACHED".to_string(),
                 path: wf.to_string(),
@@ -1702,8 +1779,10 @@ fn verify_verus_attachment_for_entry(
             });
         }
 
-        let refs_target = rec
-            .referenced_idents
+        let (transitive_idents, transitive_has_nontrivial_assert) =
+            collect_intra_file_witness_closure(rec, &witness_file_fns);
+
+        let refs_target = transitive_idents
             .iter()
             .any(|id| target_symbols.contains(id));
         if !refs_target {
@@ -1721,7 +1800,7 @@ fn verify_verus_attachment_for_entry(
             .iter()
             .any(|c| !is_trivially_true_expr(c));
         let has_only_vacuous_ensures = !rec.ensures_clauses.is_empty() && !has_nontrivial_ensures;
-        if has_only_vacuous_ensures && !rec.body_has_nontrivial_assert {
+        if has_only_vacuous_ensures && !transitive_has_nontrivial_assert {
             findings.push(ProofAttachmentFinding {
                 code: "E_PROOF_VACUOUS_SPEC".to_string(),
                 path: wf.to_string(),
@@ -1729,7 +1808,7 @@ fn verify_verus_attachment_for_entry(
                     "{entry_label}: verus_witness_fn `{witness_name}` has only vacuous `ensures true` and no non-trivial assertion"
                 ),
             });
-        } else if !has_nontrivial_ensures && !rec.body_has_nontrivial_assert {
+        } else if !has_nontrivial_ensures && !transitive_has_nontrivial_assert {
             findings.push(ProofAttachmentFinding {
                 code: "E_PROOF_UNATTACHED".to_string(),
                 path: wf.to_string(),
