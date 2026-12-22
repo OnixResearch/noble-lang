@@ -20,6 +20,7 @@ use noble_lower::tensor_spirv_compiler::{
     compile_model_plan, compile_tensor_op, BorealisTarget, GemvSchedule, ModelGraphSpec,
     NobleTensorOp, QuantScaleDtype, QuantSpec,
 };
+use noble_lower::tensor_spirv_v6_ext::compile_sub4bit_gemv_impl;
 use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
@@ -56,10 +57,10 @@ fn find_lean_bin_dir() -> Option<String> {
 }
 
 #[test]
-fn all_29_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
-    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 29-shader Borealis NFAT v3");
-    assert_eq!(bundle.slice_count, 29);
-    assert_eq!(bundle.slices.len(), 29);
+fn all_35_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
+    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 35-shader Borealis NFAT v3");
+    assert_eq!(bundle.slice_count, 35);
+    assert_eq!(bundle.slices.len(), 35);
 
     let spirv_val = find_spirv_val();
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-spvval-{}", std::process::id()));
@@ -103,7 +104,7 @@ fn all_29_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
     assert!(
-        unpack_multi_nfat_v3_slice(&bad, 34, None).is_err(),
+        unpack_multi_nfat_v3_slice(&bad, 40, None).is_err(),
         "tampered NFAT v3 slice must fail closed"
     );
 
@@ -229,6 +230,16 @@ fn noble_tensor_compiler_parametric_matrix_passes_khronos_spirv_val() {
                 NobleTensorOp::RmsNormRegVec4 { weight_dtype: dt, specialized_n: n },
             )
             .expect("compile RmsNormRegVec4");
+            validate(&tag, &art.binary_bytes);
+            compiled_count += 1;
+        }
+    }
+
+    // 4b. Sub-4-bit Q2 + BitNet 1.58-bit Ternary matrix (gs ∈ {64, 128})
+    for gs in [64u32, 128] {
+        for ternary in [false, true] {
+            let tag = format!("sub4bit_g{gs}_t{}", u8::from(ternary));
+            let art = compile_sub4bit_gemv_impl(&tag, gs, ternary).expect("compile sub4bit");
             validate(&tag, &art.binary_bytes);
             compiled_count += 1;
         }

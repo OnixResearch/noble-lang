@@ -1093,4 +1093,83 @@ theorem compiler_rmsnorm_reg_vec4_512_exact (n : Nat) (h : n % 512 = 0) :
     128 * (n / 512) * 4 = n := by
   omega
 
+/-!
+## Section 13: Wave 6 Sub-4-Bit (`Q2` / `1.58-bit`), `Q4-KV` Compression & Exact Speculative Verification (`arch_id = 35..=39`)
+-/
+
+/-- Parametric 2-bit / 1.58-bit `uvec4` group-invariance (`64` 2-bit codes per `uvec4`):
+    for every group size `gs = 64 * 2^s` (`gs ∈ {64, 128}`), all 64 weights `j < 64` inside
+    `uvec4` index `kVec` map to the exact same quantization group `kVec / 2^s`. -/
+theorem compiler_sub4bit_uvec4_group_invariant (kVec j s : Nat) (hj : j < 64) :
+    (kVec * 64 + j) / (64 * 2 ^ s) = kVec / (2 ^ s) := by
+  have hpow : 0 < 2 ^ s := Nat.pow_pos (by omega : 0 < 2)
+  have hmul : kVec * 64 + j = (kVec / 2 ^ s) * (64 * 2 ^ s) + ((kVec % 2 ^ s) * 64 + j) := by
+    have hdiv := Nat.div_add_mod kVec (2 ^ s)
+    calc
+      kVec * 64 + j = ((2 ^ s) * (kVec / 2 ^ s) + kVec % 2 ^ s) * 64 + j := by rw [hdiv]
+      _ = (2 ^ s) * (kVec / 2 ^ s) * 64 + (kVec % 2 ^ s) * 64 + j := by rw [Nat.add_mul]
+      _ = (kVec / 2 ^ s) * (64 * 2 ^ s) + ((kVec % 2 ^ s) * 64 + j) := by
+        have h1 : (2 ^ s) * (kVec / 2 ^ s) * 64 = (kVec / 2 ^ s) * (64 * 2 ^ s) := by
+          rw [Nat.mul_comm (2 ^ s) (kVec / 2 ^ s), Nat.mul_assoc, Nat.mul_comm (2 ^ s) 64]
+        omega
+  have hrem : (kVec % 2 ^ s) * 64 + j < 64 * 2 ^ s := by
+    have hm : kVec % 2 ^ s + 1 ≤ 2 ^ s := Nat.mod_lt kVec hpow
+    have hstep : (kVec % 2 ^ s) * 64 + 64 ≤ (2 ^ s) * 64 := by
+      have hmul2 := Nat.mul_le_mul_right 64 hm
+      simpa [Nat.add_mul] using hmul2
+    rw [Nat.mul_comm 64 (2 ^ s)]
+    omega
+  rw [hmul, Nat.mul_comm (kVec / 2 ^ s) (64 * 2 ^ s),
+      Nat.mul_add_div (Nat.mul_pos (by omega : 0 < 64) hpow),
+      Nat.div_eq_of_lt hrem, Nat.add_zero]
+
+/-- Branchless BitNet 1.58-bit ternary decoder (`00 -> 0, 01 -> +1, 10 -> -1, 11 -> 0`):
+    every 2-bit code decodes strictly inside `[-1, +1]`. -/
+def decodeTernary158 (code : Nat) : Int :=
+  if code % 4 = 1 then 1 else if code % 4 = 2 then -1 else 0
+
+theorem compiler_ternary158_encoding_bounded (code : Nat) :
+    -1 ≤ decodeTernary158 code ∧ decodeTernary158 code ≤ 1 := by
+  unfold decodeTernary158
+  split <;> try split
+  · omega
+  · omega
+  · omega
+
+/-- Exact Q4 KV-cache per-head geometry (`head_dim = 128`, `4` blocks × `32` floats,
+    `4` packed `u32` words + `8 B` FP32 `(scale, min)` per block = `96 B/head` vs `512 B` FP32)
+    and lane-to-block/word/nibble bijection (`lane < 32`). -/
+theorem compiler_kv_q4_lane_bijection (lane : Nat) (hl : lane < 32) :
+    (lane / 8) < 4 ∧ ((lane / 2) % 4) < 4 ∧
+    (lane / 8) * 32 + ((lane / 2) % 4) * 8 + (lane % 2) * 4 = lane * 4 := by
+  omega
+
+/-- Exact greedy speculative verification prefix soundness (`arch_id = 39`):
+    accepting the longest matching draft prefix `d[0..k)` where `d[i] = target[i]`
+    followed by bonus target token `target[k]` produces the EXACT same token sequence
+    as sequential greedy decoding `target[0..k+1)` (zero quality divergence). -/
+def specAcceptGreedy : List Nat → List Nat → List Nat
+  | [], t :: _ => [t]
+  | _, [] => []
+  | d :: ds, t :: ts => if d = t then d :: specAcceptGreedy ds ts else [t]
+
+theorem spec_verify_greedy_eq_target_prefix (draft target : List Nat) :
+    specAcceptGreedy draft target = target.take (specAcceptGreedy draft target).length := by
+  induction draft generalizing target with
+  | nil =>
+    cases target with
+    | nil => simp [specAcceptGreedy]
+    | cons t ts => simp [specAcceptGreedy]
+  | cons d ds ih =>
+    cases target with
+    | nil => simp [specAcceptGreedy]
+    | cons t ts =>
+      simp only [specAcceptGreedy]
+      split
+      · rename_i hEq
+        subst hEq
+        simp only [List.length_cons, List.take_succ_cons]
+        exact congrArg (List.cons d) (ih ts)
+      · simp
+
 end NobleTensorErrorBounds

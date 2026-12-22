@@ -74,6 +74,20 @@ use crate::tensor_spirv_compiler::{
     BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID,
     BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID,
 };
+use crate::tensor_spirv_v6_ext::{
+    compile_borealis_gqa_attn_flash8_q4kv_d128,
+    compile_borealis_kv_quant_q4_write,
+    compile_borealis_q2_gemv_uvec4_bf16,
+    compile_borealis_q8_gemv_bf16,
+    compile_borealis_spec_verify_argmax_batch4_f32,
+    compile_borealis_ternary158_gemv_uvec4_bf16,
+    BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID,
+    BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID,
+    BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID,
+    BOREALIS_Q8_GEMV_BF16_ARCH_ID,
+    BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID,
+    BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID,
+};
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
@@ -117,6 +131,7 @@ pub(crate) const OP_DECORATE: u16 = 71;
 pub(crate) const OP_MEMBER_DECORATE: u16 = 72;
 pub(crate) const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub(crate) const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub(crate) const OP_CONVERT_F_TO_U: u16 = 109;
 pub(crate) const OP_CONVERT_U_TO_F: u16 = 112;
 pub(crate) const OP_BITCAST: u16 = 124;
 pub(crate) const OP_FNEGATE: u16 = 127;
@@ -133,6 +148,7 @@ pub(crate) const OP_ULESS_THAN: u16 = 176;
 pub(crate) const OP_FORD_GREATER_THAN: u16 = 186;
 pub(crate) const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+pub(crate) const OP_BITWISE_OR: u16 = 197;
 pub(crate) const OP_BITWISE_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
 pub(crate) const OP_CONTROL_BARRIER: u16 = 224;
@@ -154,11 +170,14 @@ pub(crate) const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 pub(crate) const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
 
 // GLSL.std.450 extended instruction opcodes
+pub(crate) const GLSL_ROUND: u32 = 1;
 pub(crate) const GLSL_SIN: u32 = 13;
 pub(crate) const GLSL_COS: u32 = 14;
 pub(crate) const GLSL_EXP: u32 = 27;
 pub(crate) const GLSL_INVERSE_SQRT: u32 = 32;
+pub(crate) const GLSL_FMIN: u32 = 37;
 pub(crate) const GLSL_FMAX: u32 = 40;
+pub(crate) const GLSL_FCLAMP: u32 = 43;
 pub(crate) const GLSL_FMA: u32 = 50;
 pub(crate) const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
@@ -235,6 +254,7 @@ pub enum Qwen3SpirvInst {
     OpStore { ptr: u32, obj: u32 },
     OpCompositeConstruct { result_type: u32, result_id: u32, constituents: Vec<u32> },
     OpCompositeExtract { result_type: u32, result_id: u32, composite: u32, index: u32 },
+    OpConvertFToU { result_type: u32, result_id: u32, val: u32 },
     OpConvertUToF { result_type: u32, result_id: u32, val: u32 },
     OpBitcast { result_type: u32, result_id: u32, val: u32 },
     OpFNegate { result_type: u32, result_id: u32, val: u32 },
@@ -465,6 +485,11 @@ impl Qwen3SpirvInst {
                 OP_COMPOSITE_EXTRACT,
                 &[*result_type, *result_id, *composite, *index],
             ),
+            Self::OpConvertFToU {
+                result_type,
+                result_id,
+                val,
+            } => push_words(out, OP_CONVERT_F_TO_U, &[*result_type, *result_id, *val]),
             Self::OpConvertUToF {
                 result_type,
                 result_id,
@@ -2699,6 +2724,12 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID, compile_borealis_rope_kv_nonorm_d128()?),
         (BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID, compile_borealis_gqa_flash8_d64()?),
         (BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID, compile_borealis_rmsnorm_reg_vec4_4096_bf16()?),
+        (BOREALIS_Q2_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_q2_gemv_uvec4_bf16()?),
+        (BOREALIS_TERNARY158_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_ternary158_gemv_uvec4_bf16()?),
+        (BOREALIS_KV_QUANT_Q4_WRITE_ARCH_ID, compile_borealis_kv_quant_q4_write()?),
+        (BOREALIS_GQA_ATTN_FLASH8_Q4KV_D128_ARCH_ID, compile_borealis_gqa_attn_flash8_q4kv_d128()?),
+        (BOREALIS_SPEC_VERIFY_ARGMAX_BATCH4_F32_ARCH_ID, compile_borealis_spec_verify_argmax_batch4_f32()?),
+        (BOREALIS_Q8_GEMV_BF16_ARCH_ID, compile_borealis_q8_gemv_bf16()?),
     ];
 
     let count = items.len();
