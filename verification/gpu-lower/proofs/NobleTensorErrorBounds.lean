@@ -941,4 +941,39 @@ theorem borealis_coopmat_32x32_tile_partition_exact (r c : Nat) (hr : r < 32) (h
     (r / 8) * 8 + (r % 8) = r ∧ (c / 8) * 8 + (c % 8) = c := by
   omega
 
+/-!
+## Section 9: Borealis Qwen3-4B-4bit Full-Transformer SPIR-V 1.5 Kernel Invariants
+-/
+
+/-- Branchless BF16-pair unpack from little-endian `u32` (`word = lo + hi * 65536`):
+    even index extracts `lo * 65536`, odd index extracts `hi * 65536` (exact IEEE-754 f32 bits). -/
+def bf16PairUnpackBits (lo hi idx : Nat) : Nat :=
+  let word := lo + hi * 65536
+  if idx % 2 = 0 then (word % 65536) * 65536 else (word / 65536) * 65536
+
+theorem bf16_u32_pair_unpack_exact (lo hi idx : Nat) (hlo : lo < 65536) :
+    bf16PairUnpackBits lo hi idx = if idx % 2 = 0 then lo * 65536 else hi * 65536 := by
+  unfold bf16PairUnpackBits
+  by_cases h : idx % 2 = 0
+  · simp only [h, ↓reduceIte]
+    have hm : (lo + hi * 65536) % 65536 = lo := by omega
+    rw [hm]
+  · simp only [h, ↓reduceIte]
+    have hd : (lo + hi * 65536) / 65536 = hi := by omega
+    rw [hd]
+
+/-- Group-invariance for `noble_q4_gemv_bf16`: all 8 nibbles `j < 8` inside packed `u32`
+    word `kWord` belong to the exact same MLX `group_size = 64` block `kWord / 8`. -/
+theorem q4_gemv_word_group_invariant (kWord j : Nat) (hj : j < 8) :
+    (kWord * 8 + j) / 64 = kWord / 8 := by
+  omega
+
+/-- Exact bijection & NeoX half-split pairing for `noble_qk_norm_rope_kv` (`head_dim = 128`,
+    32 lanes): every dimension `d < 128` maps uniquely to a lane `d % 32` and local slot `d / 32`,
+    with NeoX pairs `(lane, lane + 64)` and `(lane + 32, lane + 96)` resident in the same lane. -/
+theorem qwen3_neox_rope_lane_pairing_bijection (d : Nat) (hd : d < 128) :
+    (d % 32) < 32 ∧ (d / 32) < 4 ∧ (d / 32) * 32 + (d % 32) = d ∧
+    (d < 64 → (d + 64) % 32 = d % 32) := by
+  omega
+
 end NobleTensorErrorBounds
