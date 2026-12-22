@@ -411,3 +411,300 @@ pub fn decode_hex32_nostd(hex: &[u8]) -> Result<[u8; 32], ExportDagParseCoreErro
     }
     Ok(out)
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Pure spec predicate for pairwise-distinct `u32` universe level parameter IDs.
+pub open spec fn spec_level_params_unique(lps: Seq<u32>) -> bool {
+    forall|a: int, b: int| 0 <= a < b && b < lps.len() ==> lps[a] != lps[b]
+}
+
+/// Pure spec predicate matching the exact 3 permitted Lean 4.35 axiom ASCII names and bitmasks.
+pub open spec fn spec_export_axiom_bit(name: Seq<u8>) -> u8 {
+    if name == seq![0x70u8, 0x72u8, 0x6fu8, 0x70u8, 0x65u8, 0x78u8, 0x74u8] {
+        1u8
+    } else if name == seq![
+        0x43u8, 0x6cu8, 0x61u8, 0x73u8, 0x73u8, 0x69u8, 0x63u8, 0x61u8, 0x6cu8, 0x2eu8,
+        0x63u8, 0x68u8, 0x6fu8, 0x69u8, 0x63u8, 0x65u8,
+    ] {
+        2u8
+    } else if name == seq![
+        0x51u8, 0x75u8, 0x6fu8, 0x74u8, 0x2eu8, 0x73u8, 0x6fu8, 0x75u8, 0x6eu8, 0x64u8,
+    ] {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+/// Pure spec predicate for exact 32-byte digest equality.
+pub open spec fn spec_digest32_eq(a: Seq<u8>, b: Seq<u8>) -> bool {
+    a.len() == 32 && b.len() == 32
+        && (forall|i: int| 0 <= i < 32 ==> #[trigger] a[i] == b[i])
+}
+
+/// Pure spec predicate for valid `ExportDag` declaration kind, safety, value policy, and monomorphic binding.
+///
+/// `decl_kind_tag`: `0=Axiom`, `1=Def`, `2=Thm`, `3=Opaque`, `4=Quot`, `5=Ind`, `6=Ctor`, `7=Rec`.
+pub open spec fn spec_export_decl_kind_binding_ok(
+    decl_kind_tag: u8,
+    is_unsafe: bool,
+    safety_is_safe: bool,
+    has_value_expr: bool,
+    level_params_len: usize,
+    require_monomorphic: bool,
+) -> bool {
+    !is_unsafe
+        && decl_kind_tag <= 7u8
+        && (!require_monomorphic || level_params_len == 0usize)
+        && if decl_kind_tag == 1u8 {
+            safety_is_safe && has_value_expr
+        } else if decl_kind_tag == 2u8 || decl_kind_tag == 3u8 {
+            has_value_expr
+        } else {
+            !has_value_expr
+        }
+}
+
+} // verus!
+
+/// Verus-verified acyclic child reference check for `ExportDag` level and expression DAG nodes.
+///
+/// Rejects dangling references (`!child_defined`) and self-cycles (`node_id != 0 && child_ref_id == node_id`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> (child_defined && !(node_id != 0u64 && child_ref_id == node_id)),
+        res.is_err() ==> res == Err(ExportDagParseCoreError::OutOfOrderParentRef),
+))]
+pub fn check_export_dag_node_acyclic_ref(
+    node_id: u64,
+    child_ref_id: u64,
+    child_defined: bool,
+) -> Result<(), ExportDagParseCoreError> {
+    if !child_defined {
+        return Err(ExportDagParseCoreError::OutOfOrderParentRef);
+    }
+    if node_id != 0u64 && child_ref_id == node_id {
+        return Err(ExportDagParseCoreError::OutOfOrderParentRef);
+    }
+    Ok(())
+}
+
+/// Verus-verified `ExportDag` declaration kind, safety, value-presence policy, and monomorphic
+/// binding validator.
+///
+/// `decl_kind_tag`: `0=Axiom`, `1=Def`, `2=Thm`, `3=Opaque`, `4=Quot`, `5=Ind`, `6=Ctor`, `7=Rec`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_export_decl_kind_binding_ok(
+            decl_kind_tag,
+            is_unsafe,
+            safety_is_safe,
+            has_value_expr,
+            level_params_len,
+            require_monomorphic,
+        ),
+        res.is_err() ==> res == Err(ExportDagParseCoreError::InvalidRecordEnvelope),
+))]
+pub fn check_export_dag_decl_kind_and_binding(
+    decl_kind_tag: u8,
+    is_unsafe: bool,
+    safety_is_safe: bool,
+    has_value_expr: bool,
+    level_params_len: usize,
+    require_monomorphic: bool,
+) -> Result<(), ExportDagParseCoreError> {
+    if is_unsafe || decl_kind_tag > 7u8 {
+        return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+    }
+    if require_monomorphic && level_params_len != 0usize {
+        return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+    }
+    if decl_kind_tag == 1u8 {
+        if !safety_is_safe || !has_value_expr {
+            return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+        }
+    } else if decl_kind_tag == 2u8 || decl_kind_tag == 3u8 {
+        if !has_value_expr {
+            return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+        }
+    } else if has_value_expr {
+        return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+    }
+    Ok(())
+}
+
+/// Verus-verified universe level parameter count bound and pairwise uniqueness check.
+///
+/// Guarantees `level_params.len() <= max_level_params` and zero duplicate universe parameter IDs.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(count) =>
+                level_params@.len() <= max_level_params
+                && spec_level_params_unique(level_params@)
+                && count == level_params@.len(),
+            Err(ExportDagParseCoreError::JsonDepthExceeded) => level_params@.len() > max_level_params,
+            Err(ExportDagParseCoreError::DuplicateId) =>
+                level_params@.len() <= max_level_params && !spec_level_params_unique(level_params@),
+            Err(_) => false,
+        },
+))]
+pub fn check_export_dag_level_param_count_and_unique(
+    level_params: &[u32],
+    max_level_params: usize,
+) -> Result<usize, ExportDagParseCoreError> {
+    let n = level_params.len();
+    if n > max_level_params {
+        return Err(ExportDagParseCoreError::JsonDepthExceeded);
+    }
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n == level_params@.len(),
+            n <= max_level_params,
+            0 <= i <= n,
+            forall|a: int, b: int| 0 <= a < b && b < i as int ==> level_params@[a] != level_params@[b],
+        decreases n - i,
+    ))]
+    while i < n {
+        let cur = level_params[i];
+        let mut j: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                n == level_params@.len(),
+                n <= max_level_params,
+                0 <= i < n,
+                cur == level_params@[i as int],
+                0 <= j <= i,
+                forall|a: int| 0 <= a < j as int ==> level_params@[a] != cur,
+            decreases i - j,
+        ))]
+        while j < i {
+            if level_params[j] == cur {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(0 <= j < i && i < level_params@.len());
+                    assert(level_params@[j as int] == level_params@[i as int]);
+                    assert(!spec_level_params_unique(level_params@));
+                }
+                return Err(ExportDagParseCoreError::DuplicateId);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Ok(n)
+}
+
+/// Verus-verified Option B axiom whitelist & 32-byte Merkle digest pin check.
+///
+/// Admits ONLY the 3 canonical Lean 4.35 axioms (`propext` -> `1`, `Classical.choice` -> `2`,
+/// `Quot.sound` -> `4`) AND verifies exact 32-byte equality `actual_digest == pinned_digest`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(bit) =>
+                spec_export_axiom_bit(axiom_name_bytes@) != 0u8
+                && bit == spec_export_axiom_bit(axiom_name_bytes@)
+                && spec_digest32_eq(actual_digest@, pinned_digest@),
+            Err(ExportDagParseCoreError::InvalidRecordEnvelope) =>
+                spec_export_axiom_bit(axiom_name_bytes@) == 0u8,
+            Err(ExportDagParseCoreError::InvalidHexDigest) =>
+                spec_export_axiom_bit(axiom_name_bytes@) != 0u8
+                && !spec_digest32_eq(actual_digest@, pinned_digest@),
+            Err(_) => false,
+        },
+))]
+pub fn check_export_dag_axiom_whitelist_complete(
+    axiom_name_bytes: &[u8],
+    actual_digest: &[u8; 32],
+    pinned_digest: &[u8; 32],
+) -> Result<u8, ExportDagParseCoreError> {
+    let bit: u8 = if axiom_name_bytes.len() == 7usize
+        && axiom_name_bytes[0] == 0x70u8
+        && axiom_name_bytes[1] == 0x72u8
+        && axiom_name_bytes[2] == 0x6fu8
+        && axiom_name_bytes[3] == 0x70u8
+        && axiom_name_bytes[4] == 0x65u8
+        && axiom_name_bytes[5] == 0x78u8
+        && axiom_name_bytes[6] == 0x74u8
+    {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(axiom_name_bytes@ =~= seq![0x70u8, 0x72u8, 0x6fu8, 0x70u8, 0x65u8, 0x78u8, 0x74u8]);
+        }
+        1u8
+    } else if axiom_name_bytes.len() == 16usize
+        && axiom_name_bytes[0] == 0x43u8
+        && axiom_name_bytes[1] == 0x6cu8
+        && axiom_name_bytes[2] == 0x61u8
+        && axiom_name_bytes[3] == 0x73u8
+        && axiom_name_bytes[4] == 0x73u8
+        && axiom_name_bytes[5] == 0x69u8
+        && axiom_name_bytes[6] == 0x63u8
+        && axiom_name_bytes[7] == 0x61u8
+        && axiom_name_bytes[8] == 0x6cu8
+        && axiom_name_bytes[9] == 0x2eu8
+        && axiom_name_bytes[10] == 0x63u8
+        && axiom_name_bytes[11] == 0x68u8
+        && axiom_name_bytes[12] == 0x6fu8
+        && axiom_name_bytes[13] == 0x69u8
+        && axiom_name_bytes[14] == 0x63u8
+        && axiom_name_bytes[15] == 0x65u8
+    {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(axiom_name_bytes@ =~= seq![
+                0x43u8, 0x6cu8, 0x61u8, 0x73u8, 0x73u8, 0x69u8, 0x63u8, 0x61u8, 0x6cu8, 0x2eu8,
+                0x63u8, 0x68u8, 0x6fu8, 0x69u8, 0x63u8, 0x65u8,
+            ]);
+        }
+        2u8
+    } else if axiom_name_bytes.len() == 10usize
+        && axiom_name_bytes[0] == 0x51u8
+        && axiom_name_bytes[1] == 0x75u8
+        && axiom_name_bytes[2] == 0x6fu8
+        && axiom_name_bytes[3] == 0x74u8
+        && axiom_name_bytes[4] == 0x2eu8
+        && axiom_name_bytes[5] == 0x73u8
+        && axiom_name_bytes[6] == 0x6fu8
+        && axiom_name_bytes[7] == 0x75u8
+        && axiom_name_bytes[8] == 0x6eu8
+        && axiom_name_bytes[9] == 0x64u8
+    {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(axiom_name_bytes@ =~= seq![
+                0x51u8, 0x75u8, 0x6fu8, 0x74u8, 0x2eu8, 0x73u8, 0x6fu8, 0x75u8, 0x6eu8, 0x64u8,
+            ]);
+        }
+        4u8
+    } else {
+        return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+    };
+
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= i <= 32,
+            bit != 0u8,
+            bit == spec_export_axiom_bit(axiom_name_bytes@),
+            forall|k: int| 0 <= k < i as int ==> #[trigger] actual_digest@[k] == pinned_digest@[k],
+        decreases 32 - i,
+    ))]
+    while i < 32usize {
+        if actual_digest[i] != pinned_digest[i] {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(0 <= (i as int) < 32);
+                assert(actual_digest@[i as int] != pinned_digest@[i as int]);
+                assert(!spec_digest32_eq(actual_digest@, pinned_digest@));
+            }
+            return Err(ExportDagParseCoreError::InvalidHexDigest);
+        }
+        i = i + 1;
+    }
+    Ok(bit)
+}

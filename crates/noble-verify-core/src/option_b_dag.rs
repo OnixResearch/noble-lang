@@ -30,7 +30,10 @@ use core::{cmp::Ordering, fmt};
 use noble_pcc_elf_core::dag_scc_core::{
     validate_ind_block_membership, IndBlockMemberDesc, IndBlockMemberKind,
 };
+use noble_pcc_elf_core::lean_kernel_ind_core::check_quot_decl_header_and_arity;
 use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
+    check_export_dag_axiom_whitelist_complete, check_export_dag_decl_kind_and_binding,
+    check_export_dag_level_param_count_and_unique, check_export_dag_node_acyclic_ref,
     check_export_id_insert, check_export_json_depth, check_ndjson_record_eof,
     check_parent_ref_strictly_prior, decode_hex32_nostd, is_canonical_nat_val_bytes,
     validate_export_str_segment, validate_ndjson_line_len,
@@ -986,6 +989,19 @@ impl ExportDeclKind {
             Self::Rec => "rec",
         }
     }
+
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Axiom => 0,
+            Self::Def => 1,
+            Self::Thm => 2,
+            Self::Opaque => 3,
+            Self::Quot => 4,
+            Self::Ind => 5,
+            Self::Ctor => 6,
+            Self::Rec => 7,
+        }
+    }
 }
 
 /// Lean 4.35 definition reducibility hints (`def.hints`).
@@ -1003,6 +1019,26 @@ pub enum QuotKind {
     Ctor,
     Lift,
     Ind,
+}
+
+impl QuotKind {
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Type => 0,
+            Self::Ctor => 1,
+            Self::Lift => 2,
+            Self::Ind => 3,
+        }
+    }
+
+    pub(crate) const fn expected_name(self) -> &'static str {
+        match self {
+            Self::Type => "Quot",
+            Self::Ctor => "Quot.mk",
+            Self::Lift => "Quot.lift",
+            Self::Ind => "Quot.ind",
+        }
+    }
 }
 
 /// Single constructor reduction rule inside an inductive recursor (`rec.rules`).
@@ -1128,6 +1164,91 @@ fn parse_hints(c: &mut NdjsonCursor<'_>, depth: usize) -> Result<ReducibilityHin
     }
 }
 
+fn optb_parse_err(msg: impl Into<String>) -> OptionBNoStdError {
+    OptionBNoStdError::new(E_NOSTD_OPTB_PARSE_INVALID, msg)
+}
+
+fn resolve_export_name(
+    names: &ExportNameArena,
+    id: u64,
+    ctx: &str,
+    line_no: usize,
+) -> Result<u32, OptionBNoStdError> {
+    names
+        .get_by_export_id(id)
+        .ok_or_else(|| optb_parse_err(format!("{ctx} references unknown name id {id} at line {line_no}")))
+}
+
+fn resolve_export_names(
+    names: &ExportNameArena,
+    ids: &[u64],
+    ctx: &str,
+    line_no: usize,
+) -> Result<Vec<u32>, OptionBNoStdError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(resolve_export_name(names, id, ctx, line_no)?);
+    }
+    Ok(out)
+}
+
+fn lookup_level_acyclic(
+    levels: &BTreeMap<u64, LevelRecord>,
+    node_id: u64,
+    ref_id: u64,
+    line_no: usize,
+) -> Result<LevelRecord, OptionBNoStdError> {
+    let rec = levels.get(&ref_id).copied();
+    check_export_dag_node_acyclic_ref(node_id, ref_id, rec.is_some()).map_err(|_| {
+        optb_parse_err(format!(
+            "dangling or cyclic universe level reference id {ref_id} at line {line_no}"
+        ))
+    })?;
+    rec.ok_or_else(|| optb_parse_err(format!("dangling universe level reference id {ref_id} at line {line_no}")))
+}
+
+fn lookup_expr_digest_acyclic(
+    exprs: &BTreeMap<u64, ExprRecord>,
+    node_id: u64,
+    ref_id: u64,
+    line_no: usize,
+) -> Result<[u8; 32], OptionBNoStdError> {
+    let rec = exprs.get(&ref_id);
+    check_export_dag_node_acyclic_ref(node_id, ref_id, rec.is_some()).map_err(|_| {
+        optb_parse_err(format!(
+            "dangling or cyclic expression reference id {ref_id} at line {line_no}"
+        ))
+    })?;
+    rec.map(|r| r.digest)
+        .ok_or_else(|| optb_parse_err(format!("dangling expression reference id {ref_id} at line {line_no}")))
+}
+
+fn hash_tagged_digests(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(tag);
+    for p in parts {
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn insert_unique_decl(
+    decls: &mut BTreeMap<u32, ExportDecl>,
+    decl_order: &mut Vec<u32>,
+    names: &ExportNameArena,
+    nm: u32,
+    decl: ExportDecl,
+) -> Result<(), OptionBNoStdError> {
+    if decls.insert(nm, decl).is_some() {
+        return Err(optb_parse_err(format!(
+            "duplicate declaration `{}` in Option B export NDJSON",
+            names.display(nm)
+        )));
+    }
+    decl_order.push(nm);
+    Ok(())
+}
+
 fn parse_decl_record(
     cur: &mut NdjsonCursor<'_>,
     kind: ExportDeclKind,
@@ -1136,212 +1257,101 @@ fn parse_decl_record(
     depth: usize,
 ) -> Result<(u32, ExportDecl), OptionBNoStdError> {
     let line_no = cur.line_no;
-    let inv = |msg: String| OptionBNoStdError::new(E_NOSTD_OPTB_PARSE_INVALID, msg);
+    let kstr = kind.as_str();
+    let (mut is_unsafe, mut safety_ok, mut safety_seen) = (false, false, None::<String>);
+    let (mut name_id, mut type_expr, mut value_expr, mut lp_ids) = (None, None, None, None);
+    let (mut hints, mut quot_kind) = (ReducibilityHint::Regular(0), None);
+    let (mut num_params, mut num_indices, mut num_fields, mut num_motives, mut num_minors, mut num_nested, mut cidx) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut induct_id, mut all_ids, mut ctor_ids) = (None, Vec::new(), Vec::new());
+    let (mut is_rec, mut is_reflexive, mut k_flag, mut rules) = (false, false, false, Vec::new());
+    let d1 = depth.saturating_add(1);
 
-    let mut is_unsafe = false;
-    let mut safety_ok = false;
-    let mut safety_seen: Option<String> = None;
-    let mut name_id: Option<u64> = None;
-    let mut type_expr: Option<u64> = None;
-    let mut value_expr: Option<u64> = None;
-    let mut lp_ids: Option<Vec<u64>> = None;
-    let mut hints = ReducibilityHint::Regular(0);
-    let mut quot_kind: Option<QuotKind> = None;
-
-    // Inductive / Ctor / Rec fields
-    let mut num_params: u64 = 0;
-    let mut num_indices: u64 = 0;
-    let mut num_fields: u64 = 0;
-    let mut num_motives: u64 = 0;
-    let mut num_minors: u64 = 0;
-    let mut num_nested: u64 = 0;
-    let mut cidx: u64 = 0;
-    let mut induct_id: Option<u64> = None;
-    let mut all_ids: Vec<u64> = Vec::new();
-    let mut ctor_ids: Vec<u64> = Vec::new();
-    let mut is_rec = false;
-    let mut is_reflexive = false;
-    let mut k_flag = false;
-    let mut rules: Vec<ExportRecRule> = Vec::new();
-
-    cur.parse_object(depth, |c, key| match key {
-        "isUnsafe" => {
-            is_unsafe = c.parse_bool()?;
-            Ok(())
-        }
-        "safety" => {
-            let s = c.parse_string_cow()?;
-            safety_ok = s.as_ref() == "safe";
-            safety_seen = Some(s.into_owned());
-            Ok(())
-        }
-        "name" => {
-            name_id = Some(c.parse_u64()?);
-            Ok(())
-        }
-        "type" => {
-            type_expr = Some(c.parse_u64()?);
-            Ok(())
-        }
-        "value" => {
-            value_expr = Some(c.parse_u64()?);
-            Ok(())
-        }
-        "levelParams" => {
-            lp_ids = Some(c.parse_u64_vec(depth.saturating_add(1))?);
-            Ok(())
-        }
-        "hints" => {
-            hints = parse_hints(c, depth.saturating_add(1))?;
-            Ok(())
-        }
-        "kind" => {
-            let s = c.parse_string_cow()?;
-            quot_kind = Some(match s.as_ref() {
-                "type" => QuotKind::Type,
-                "ctor" => QuotKind::Ctor,
-                "lift" => QuotKind::Lift,
-                "ind" => QuotKind::Ind,
-                _ => return Err(c.err(&format!("unrecognized quot kind `{s}`"))),
-            });
-            Ok(())
-        }
-        "numParams" => {
-            num_params = c.parse_u64()?;
-            Ok(())
-        }
-        "numIndices" => {
-            num_indices = c.parse_u64()?;
-            Ok(())
-        }
-        "numFields" => {
-            num_fields = c.parse_u64()?;
-            Ok(())
-        }
-        "numMotives" => {
-            num_motives = c.parse_u64()?;
-            Ok(())
-        }
-        "numMinors" => {
-            num_minors = c.parse_u64()?;
-            Ok(())
-        }
-        "numNested" => {
-            num_nested = c.parse_u64()?;
-            Ok(())
-        }
-        "cidx" => {
-            cidx = c.parse_u64()?;
-            Ok(())
-        }
-        "induct" => {
-            induct_id = Some(c.parse_u64()?);
-            Ok(())
-        }
-        "all" => {
-            all_ids = c.parse_u64_vec(depth.saturating_add(1))?;
-            Ok(())
-        }
-        "ctors" => {
-            ctor_ids = c.parse_u64_vec(depth.saturating_add(1))?;
-            Ok(())
-        }
-        "isRec" => {
-            is_rec = c.parse_bool()?;
-            Ok(())
-        }
-        "isReflexive" => {
-            is_reflexive = c.parse_bool()?;
-            Ok(())
-        }
-        "k" => {
-            k_flag = c.parse_bool()?;
-            Ok(())
-        }
-        "rules" => {
-            c.parse_array(depth.saturating_add(1), |rc, _| {
-                let mut r_ctor: Option<u64> = None;
-                let mut r_nfields: Option<u64> = None;
-                let mut r_rhs: Option<u64> = None;
-                rc.parse_object(depth.saturating_add(2), |fc, fk| match fk {
-                    "ctor" => {
-                        r_ctor = Some(fc.parse_u64()?);
+    cur.parse_object(depth, |c, key| {
+        match key {
+            "isUnsafe" => is_unsafe = c.parse_bool()?,
+            "safety" => {
+                let s = c.parse_string_cow()?;
+                safety_ok = s.as_ref() == "safe";
+                safety_seen = Some(s.into_owned());
+            }
+            "name" => name_id = Some(c.parse_u64()?),
+            "type" => type_expr = Some(c.parse_u64()?),
+            "value" => value_expr = Some(c.parse_u64()?),
+            "levelParams" => lp_ids = Some(c.parse_u64_vec(d1)?),
+            "hints" => hints = parse_hints(c, d1)?,
+            "kind" => {
+                let s = c.parse_string_cow()?;
+                quot_kind = Some(match s.as_ref() {
+                    "type" => QuotKind::Type,
+                    "ctor" => QuotKind::Ctor,
+                    "lift" => QuotKind::Lift,
+                    "ind" => QuotKind::Ind,
+                    _ => return Err(c.err(&format!("unrecognized quot kind `{s}`"))),
+                });
+            }
+            "numParams" => num_params = c.parse_u64()?,
+            "numIndices" => num_indices = c.parse_u64()?,
+            "numFields" => num_fields = c.parse_u64()?,
+            "numMotives" => num_motives = c.parse_u64()?,
+            "numMinors" => num_minors = c.parse_u64()?,
+            "numNested" => num_nested = c.parse_u64()?,
+            "cidx" => cidx = c.parse_u64()?,
+            "induct" => induct_id = Some(c.parse_u64()?),
+            "all" => all_ids = c.parse_u64_vec(d1)?,
+            "ctors" => ctor_ids = c.parse_u64_vec(d1)?,
+            "isRec" => is_rec = c.parse_bool()?,
+            "isReflexive" => is_reflexive = c.parse_bool()?,
+            "k" => k_flag = c.parse_bool()?,
+            "rules" => {
+                c.parse_array(d1, |rc, _| {
+                    let (mut r_ctor, mut r_nfields, mut r_rhs) = (None, None, None);
+                    rc.parse_object(depth.saturating_add(2), |fc, fk| {
+                        match fk {
+                            "ctor" => r_ctor = Some(fc.parse_u64()?),
+                            "nfields" => r_nfields = Some(fc.parse_u64()?),
+                            "rhs" => r_rhs = Some(fc.parse_u64()?),
+                            _ => fc.skip_value(depth.saturating_add(3))?,
+                        }
                         Ok(())
-                    }
-                    "nfields" => {
-                        r_nfields = Some(fc.parse_u64()?);
-                        Ok(())
-                    }
-                    "rhs" => {
-                        r_rhs = Some(fc.parse_u64()?);
-                        Ok(())
-                    }
-                    _ => fc.skip_value(depth.saturating_add(3)),
+                    })?;
+                    let cid = r_ctor.ok_or_else(|| optb_parse_err(format!("rec rule missing `ctor` at line {line_no}")))?;
+                    let ctor = resolve_export_name(names, cid, "rec rule ctor", line_no)?;
+                    let nfields = r_nfields.ok_or_else(|| optb_parse_err(format!("rec rule missing `nfields` at line {line_no}")))?;
+                    let rhs = r_rhs.ok_or_else(|| optb_parse_err(format!("rec rule missing `rhs` at line {line_no}")))?;
+                    rules.push(ExportRecRule { ctor, nfields, rhs });
+                    Ok(())
                 })?;
-                let cid = r_ctor.ok_or_else(|| inv(format!("rec rule missing `ctor` at line {line_no}")))?;
-                let ctor = names.get_by_export_id(cid).ok_or_else(|| {
-                    inv(format!("rec rule references unknown ctor name id {cid} at line {line_no}"))
-                })?;
-                let nfields = r_nfields
-                    .ok_or_else(|| inv(format!("rec rule missing `nfields` at line {line_no}")))?;
-                let rhs = r_rhs
-                    .ok_or_else(|| inv(format!("rec rule missing `rhs` at line {line_no}")))?;
-                rules.push(ExportRecRule { ctor, nfields, rhs });
-                Ok(())
-            })?;
-            Ok(())
+            }
+            _ => c.skip_value(d1)?,
         }
-        _ => c.skip_value(depth.saturating_add(1)),
+        Ok(())
     })?;
 
-    if is_unsafe {
-        return Err(inv(format!(
-            "unsafe `{}` declaration forbidden at line {line_no}",
-            kind.as_str()
-        )));
-    }
-    if val_policy == DeclValuePolicy::RequiredSafeDef && !safety_ok {
-        return Err(inv(format!(
-            "def at line {line_no} has forbidden or missing safety `{safety_seen:?}` (required `safe`)"
-        )));
-    }
-
-    let kstr = kind.as_str();
-    let nid = name_id.ok_or_else(|| inv(format!("{kstr} missing integer `name` at line {line_no}")))?;
-    let nm = names
-        .get_by_export_id(nid)
-        .ok_or_else(|| inv(format!("{kstr} references unknown name id {nid} at line {line_no}")))?;
-    let ty = type_expr
-        .ok_or_else(|| inv(format!("{kstr} missing integer `type` at line {line_no}")))?;
+    let lps_raw = lp_ids.ok_or_else(|| optb_parse_err(format!("{kstr} missing `levelParams` array at line {line_no}")))?;
     let val = match val_policy {
         DeclValuePolicy::Absent => None,
-        DeclValuePolicy::Required | DeclValuePolicy::RequiredSafeDef => Some(
-            value_expr
-                .ok_or_else(|| inv(format!("{kstr} missing integer `value` at line {line_no}")))?,
-        ),
+        DeclValuePolicy::Required | DeclValuePolicy::RequiredSafeDef => value_expr,
     };
-    let lps_raw = lp_ids
-        .ok_or_else(|| inv(format!("{kstr} missing `levelParams` array at line {line_no}")))?;
-    let mut level_params = Vec::with_capacity(lps_raw.len());
-    for lp_id in lps_raw {
-        level_params.push(names.get_by_export_id(lp_id).ok_or_else(|| {
-            inv(format!(
-                "{kstr} references unknown levelParam name id {lp_id} at line {line_no}"
-            ))
-        })?);
-    }
+    check_export_dag_decl_kind_and_binding(
+        kind.tag(),
+        is_unsafe,
+        safety_ok,
+        val.is_some(),
+        lps_raw.len(),
+        false,
+    )
+    .map_err(|_| {
+        optb_parse_err(format!(
+            "invalid `{kstr}` declaration safety/value binding (unsafe={is_unsafe}, safety={safety_seen:?}, has_value={}) at line {line_no}",
+            val.is_some()
+        ))
+    })?;
 
-    let resolve_names = |ids: &[u64], label: &str| -> Result<Vec<u32>, OptionBNoStdError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for &id in ids {
-            out.push(names.get_by_export_id(id).ok_or_else(|| {
-                inv(format!(
-                    "{kstr}.{label} references unknown name id {id} at line {line_no}"
-                ))
-            })?);
-        }
-        Ok(out)
-    };
+    let nid = name_id.ok_or_else(|| optb_parse_err(format!("{kstr} missing integer `name` at line {line_no}")))?;
+    let nm = resolve_export_name(names, nid, kstr, line_no)?;
+    let ty = type_expr.ok_or_else(|| optb_parse_err(format!("{kstr} missing integer `type` at line {line_no}")))?;
+    let level_params = resolve_export_names(names, &lps_raw, kstr, line_no)?;
 
     let detail = match kind {
         ExportDeclKind::Axiom => ExportDeclDetail::Axiom,
@@ -1349,37 +1359,28 @@ fn parse_decl_record(
         ExportDeclKind::Thm => ExportDeclDetail::Thm,
         ExportDeclKind::Opaque => ExportDeclDetail::Opaque,
         ExportDeclKind::Quot => ExportDeclDetail::Quot {
-            quot_kind: quot_kind.ok_or_else(|| {
-                inv(format!("quot declaration missing `kind` at line {line_no}"))
-            })?,
+            quot_kind: quot_kind.ok_or_else(|| optb_parse_err(format!("quot declaration missing `kind` at line {line_no}")))?,
         },
         ExportDeclKind::Ind => ExportDeclDetail::Ind {
             num_params,
             num_indices,
-            all: resolve_names(&all_ids, "all")?,
-            ctors: resolve_names(&ctor_ids, "ctors")?,
+            all: resolve_export_names(names, &all_ids, "ind.all", line_no)?,
+            ctors: resolve_export_names(names, &ctor_ids, "ind.ctors", line_no)?,
             is_rec,
             is_reflexive,
             num_nested,
         },
         ExportDeclKind::Ctor => {
-            let ind_raw = induct_id.ok_or_else(|| {
-                inv(format!("ctor declaration missing `induct` at line {line_no}"))
-            })?;
-            let induct = names.get_by_export_id(ind_raw).ok_or_else(|| {
-                inv(format!(
-                    "ctor references unknown induct name id {ind_raw} at line {line_no}"
-                ))
-            })?;
+            let ind_raw = induct_id.ok_or_else(|| optb_parse_err(format!("ctor declaration missing `induct` at line {line_no}")))?;
             ExportDeclDetail::Ctor {
-                induct,
+                induct: resolve_export_name(names, ind_raw, "ctor.induct", line_no)?,
                 cidx,
                 num_params,
                 num_fields,
             }
         }
         ExportDeclKind::Rec => ExportDeclDetail::Rec {
-            all: resolve_names(&all_ids, "all")?,
+            all: resolve_export_names(names, &all_ids, "rec.all", line_no)?,
             num_params,
             num_indices,
             num_motives,
@@ -1431,32 +1432,26 @@ type ByteEvalTerm = (u64, Option<Rc<ByteEvalEnv>>);
 impl ExportDag {
     /// Parse a raw Lean 4.35 `leanexport` NDJSON byte slice into a verified [`ExportDag`].
     pub fn parse_ndjson(raw_ndjson: &[u8], max_bytes: usize) -> Result<Self, OptionBNoStdError> {
-        let inv = |msg: String| OptionBNoStdError::new(E_NOSTD_OPTB_PARSE_INVALID, msg);
         if raw_ndjson.is_empty() {
-            return Err(inv("Option B export NDJSON is empty".to_string()));
+            return Err(optb_parse_err("Option B export NDJSON is empty"));
         }
         if raw_ndjson.len() > max_bytes {
-            return Err(inv(format!(
+            return Err(optb_parse_err(format!(
                 "Option B export NDJSON size {} exceeds strict cap {max_bytes}",
                 raw_ndjson.len()
             )));
         }
         let raw_blake3 = *blake3::hash(raw_ndjson).as_bytes();
-
         let mut names = ExportNameArena::new();
         let mut levels: BTreeMap<u64, LevelRecord> = BTreeMap::new();
-        {
-            let mut h = blake3::Hasher::new();
-            h.update(b"noble-pcc-optb-level/v1\0zero");
-            levels.insert(
-                0,
-                LevelRecord {
-                    level: ExportLevel::Zero,
-                    digest: *h.finalize().as_bytes(),
-                    nat_val: 0,
-                },
-            );
-        }
+        levels.insert(
+            0,
+            LevelRecord {
+                level: ExportLevel::Zero,
+                digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]),
+                nat_val: 0,
+            },
+        );
         let mut exprs: BTreeMap<u64, ExprRecord> = BTreeMap::new();
         let mut decls: BTreeMap<u32, ExportDecl> = BTreeMap::new();
         let mut decl_order: Vec<u32> = Vec::new();
@@ -1464,34 +1459,29 @@ impl ExportDag {
         let mut axioms: BTreeSet<u32> = BTreeSet::new();
         let mut format_version: Option<String> = None;
         let mut top_level_decl_count: usize = 0;
-
         let mut any_non_empty = false;
         let mut line_no: usize = 0;
 
         for raw_line in raw_ndjson.split(|&b| b == b'\n') {
             line_no = line_no.saturating_add(1);
             if validate_ndjson_line_len(raw_line).is_err() {
-                return Err(inv(format!(
+                return Err(optb_parse_err(format!(
                     "NDJSON line {line_no} exceeded {MAX_NOSTD_NDJSON_LINE_BYTES}-byte limit"
                 )));
             }
-            let line_str = core::str::from_utf8(raw_line)
-                .map_err(|_| inv(format!("NDJSON line {line_no} is not valid UTF-8")))?;
-            let trimmed = line_str.trim();
+            let trimmed = core::str::from_utf8(raw_line)
+                .map_err(|_| optb_parse_err(format!("NDJSON line {line_no} is not valid UTF-8")))?
+                .trim();
             if trimmed.is_empty() {
                 continue;
             }
             any_non_empty = true;
 
             let mut cur = NdjsonCursor::new(trimmed, line_no);
-            let mut has_meta = false;
-            let mut decl_matched = false;
-            let mut in_id: Option<u64> = None;
-            let mut in_name: Option<u32> = None;
-            let mut il_id: Option<u64> = None;
-            let mut il_val: Option<LevelRecord> = None;
-            let mut ie_id: Option<u64> = None;
-            let mut ie_rec: Option<ExprRecord> = None;
+            let (mut has_meta, mut decl_matched) = (false, false);
+            let (mut in_id, mut in_name) = (None, None);
+            let (mut il_id, mut il_val) = (None, None);
+            let (mut ie_id, mut ie_rec) = (None, None);
 
             let top_keys = cur.parse_object(0, |c, key| match key {
                 "meta" => {
@@ -1513,9 +1503,7 @@ impl ExportDag {
                         }
                     })?;
                     format_version = Some(ver.ok_or_else(|| {
-                        inv(format!(
-                            "malformed meta record missing meta.format.version at line {line_no}"
-                        ))
+                        optb_parse_err(format!("malformed meta record missing meta.format.version at line {line_no}"))
                     })?);
                     Ok(())
                 }
@@ -1524,70 +1512,40 @@ impl ExportDag {
                     Ok(())
                 }
                 "str" => {
-                    let mut pre_id = None;
-                    let mut tail = None;
-                    c.parse_object(1, |sc, sk| match sk {
-                        "pre" => {
-                            pre_id = Some(sc.parse_u64()?);
-                            Ok(())
+                    let (mut pre_id, mut tail) = (None, None);
+                    c.parse_object(1, |sc, sk| {
+                        match sk {
+                            "pre" => pre_id = Some(sc.parse_u64()?),
+                            "str" => tail = Some(sc.parse_string_cow()?.into_owned()),
+                            _ => sc.skip_value(2)?,
                         }
-                        "str" => {
-                            tail = Some(sc.parse_string_cow()?.into_owned());
-                            Ok(())
-                        }
-                        _ => sc.skip_value(2),
+                        Ok(())
                     })?;
-                    let pid = pre_id.ok_or_else(|| {
-                        inv(format!("name str record missing `pre` at line {line_no}"))
-                    })?;
+                    let pid = pre_id.ok_or_else(|| optb_parse_err(format!("name str record missing `pre` at line {line_no}")))?;
                     let parent_opt = names.get_by_export_id(pid);
                     check_parent_ref_strictly_prior(in_id.unwrap_or(0), pid, parent_opt.is_some())
-                        .map_err(|_| {
-                            inv(format!(
-                                "name str record references unknown or out-of-order prefix id {pid} at line {line_no}"
-                            ))
-                        })?;
-                    let parent = parent_opt.ok_or_else(|| {
-                        inv(format!(
-                            "name str record references unknown prefix id {pid} at line {line_no}"
-                        ))
-                    })?;
-                    let ts = tail.ok_or_else(|| {
-                        inv(format!("name str record missing `str` at line {line_no}"))
-                    })?;
+                        .map_err(|_| optb_parse_err(format!("name str record references unknown or out-of-order prefix id {pid} at line {line_no}")))?;
+                    let parent = parent_opt.ok_or_else(|| optb_parse_err(format!("name str record references unknown prefix id {pid} at line {line_no}")))?;
+                    let ts = tail.ok_or_else(|| optb_parse_err(format!("name str record missing `str` at line {line_no}")))?;
                     if validate_export_str_segment(ts.as_bytes()).is_err() {
-                        return Err(inv(format!(
-                            "export contains illegal name segment `{ts}` at line {line_no}"
-                        )));
+                        return Err(optb_parse_err(format!("export contains illegal name segment `{ts}` at line {line_no}")));
                     }
                     in_name = Some(names.intern(parent, SEG_STR, ts.as_bytes(), 0)?);
                     Ok(())
                 }
                 "num" => {
-                    let mut pre_id = None;
-                    let mut num_i = None;
-                    c.parse_object(1, |nc, nk| match nk {
-                        "pre" => {
-                            pre_id = Some(nc.parse_u64()?);
-                            Ok(())
+                    let (mut pre_id, mut num_i) = (None, None);
+                    c.parse_object(1, |nc, nk| {
+                        match nk {
+                            "pre" => pre_id = Some(nc.parse_u64()?),
+                            "i" => num_i = Some(nc.parse_u64()?),
+                            _ => nc.skip_value(2)?,
                         }
-                        "i" => {
-                            num_i = Some(nc.parse_u64()?);
-                            Ok(())
-                        }
-                        _ => nc.skip_value(2),
+                        Ok(())
                     })?;
-                    let pid = pre_id.ok_or_else(|| {
-                        inv(format!("name num record missing `pre` at line {line_no}"))
-                    })?;
-                    let parent = names.get_by_export_id(pid).ok_or_else(|| {
-                        inv(format!(
-                            "name num record references unknown prefix id {pid} at line {line_no}"
-                        ))
-                    })?;
-                    let n = num_i.ok_or_else(|| {
-                        inv(format!("name num record missing `i` at line {line_no}"))
-                    })?;
+                    let pid = pre_id.ok_or_else(|| optb_parse_err(format!("name num record missing `pre` at line {line_no}")))?;
+                    let parent = resolve_export_name(&names, pid, "name num pre", line_no)?;
+                    let n = num_i.ok_or_else(|| optb_parse_err(format!("name num record missing `i` at line {line_no}")))?;
                     in_name = Some(names.intern(parent, SEG_NUM, &[], n)?);
                     Ok(())
                 }
@@ -1597,14 +1555,7 @@ impl ExportDag {
                 }
                 "succ" => {
                     let a = c.parse_u64()?;
-                    let al = levels.get(&a).copied().ok_or_else(|| {
-                        inv(format!(
-                            "dangling universe level reference id {a} at line {line_no}"
-                        ))
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0succ:");
-                    h.update(&al.digest);
+                    let al = lookup_level_acyclic(&levels, il_id.unwrap_or(0), a, line_no)?;
                     let nat_val = if al.nat_val < u32::MAX.saturating_sub(1) {
                         al.nat_val.saturating_add(1)
                     } else {
@@ -1612,50 +1563,31 @@ impl ExportDag {
                     };
                     il_val = Some(LevelRecord {
                         level: ExportLevel::Succ(a),
-                        digest: *h.finalize().as_bytes(),
+                        digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0succ:", &[&al.digest]),
                         nat_val,
                     });
                     Ok(())
                 }
                 "max" | "imax" => {
                     let (a, b) = c.parse_u64_pair(1)?;
-                    let al = levels.get(&a).copied().ok_or_else(|| {
-                        inv(format!(
-                            "dangling universe level reference id {a} at line {line_no}"
-                        ))
-                    })?;
-                    let bl = levels.get(&b).copied().ok_or_else(|| {
-                        inv(format!(
-                            "dangling universe level reference id {b} at line {line_no}"
-                        ))
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(if key == "max" {
-                        b"noble-pcc-optb-level/v1\0max:"
+                    let node_id = il_id.unwrap_or(0);
+                    let al = lookup_level_acyclic(&levels, node_id, a, line_no)?;
+                    let bl = lookup_level_acyclic(&levels, node_id, b, line_no)?;
+                    let (tag, level): (&[u8], ExportLevel) = if key == "max" {
+                        (b"noble-pcc-optb-level/v1\0max:", ExportLevel::Max(a, b))
                     } else {
-                        b"noble-pcc-optb-level/v1\0imax:"
-                    });
-                    h.update(&al.digest);
-                    h.update(&bl.digest);
-                    let level = if key == "max" {
-                        ExportLevel::Max(a, b)
-                    } else {
-                        ExportLevel::IMax(a, b)
+                        (b"noble-pcc-optb-level/v1\0imax:", ExportLevel::IMax(a, b))
                     };
                     il_val = Some(LevelRecord {
                         level,
-                        digest: *h.finalize().as_bytes(),
+                        digest: hash_tagged_digests(tag, &[&al.digest, &bl.digest]),
                         nat_val: u32::MAX,
                     });
                     Ok(())
                 }
                 "param" => {
                     let p = c.parse_u64()?;
-                    let nm = names.get_by_export_id(p).ok_or_else(|| {
-                        inv(format!(
-                            "universe level param references unknown name id {p} at line {line_no}"
-                        ))
-                    })?;
+                    let nm = resolve_export_name(&names, p, "universe level param", line_no)?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-level/v1\0param:");
                     names.hash_into(nm, &mut h);
@@ -1672,71 +1604,41 @@ impl ExportDag {
                 }
                 "bvar" => {
                     let v = c.parse_u64()?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0bvar:");
-                    h.update(&v.to_le_bytes());
                     ie_rec = Some(ExprRecord {
                         expr: ExportExpr::BVar(v),
-                        digest: *h.finalize().as_bytes(),
+                        digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0bvar:", &[&v.to_le_bytes()]),
                     });
                     Ok(())
                 }
                 "sort" => {
                     let lid = c.parse_u64()?;
-                    let lh = levels
-                        .get(&lid)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling universe level reference id {lid} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0sort:");
-                    h.update(&lh);
+                    let lh = lookup_level_acyclic(&levels, 0, lid, line_no)?.digest;
                     ie_rec = Some(ExprRecord {
                         expr: ExportExpr::Sort(lid),
-                        digest: *h.finalize().as_bytes(),
+                        digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0sort:", &[&lh]),
                     });
                     Ok(())
                 }
                 "const" => {
-                    let mut nopt = None;
-                    let mut uopt = None;
-                    c.parse_object(1, |cc, ck| match ck {
-                        "name" => {
-                            nopt = Some(cc.parse_u64()?);
-                            Ok(())
+                    let (mut nopt, mut uopt) = (None, None);
+                    c.parse_object(1, |cc, ck| {
+                        match ck {
+                            "name" => nopt = Some(cc.parse_u64()?),
+                            "us" => uopt = Some(cc.parse_u64_vec(2)?),
+                            _ => cc.skip_value(2)?,
                         }
-                        "us" => {
-                            uopt = Some(cc.parse_u64_vec(2)?);
-                            Ok(())
-                        }
-                        _ => cc.skip_value(2),
+                        Ok(())
                     })?;
-                    let nid = nopt
-                        .ok_or_else(|| inv(format!("malformed `ie.const` at line {line_no}")))?;
-                    let us = uopt
-                        .ok_or_else(|| inv(format!("malformed `ie.const` at line {line_no}")))?;
-                    let nm = names.get_by_export_id(nid).ok_or_else(|| {
-                        inv(format!(
-                            "const references unknown name id {nid} at line {line_no}"
-                        ))
-                    })?;
+                    let (Some(nid), Some(us)) = (nopt, uopt) else {
+                        return Err(optb_parse_err(format!("malformed `ie.const` at line {line_no}")));
+                    };
+                    let nm = resolve_export_name(&names, nid, "const", line_no)?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0const:");
                     names.hash_into(nm, &mut h);
                     h.update(&(us.len() as u64).to_le_bytes());
                     for &u in &us {
-                        let ld = levels
-                            .get(&u)
-                            .ok_or_else(|| {
-                                inv(format!(
-                                    "dangling universe level reference id {u} at line {line_no}"
-                                ))
-                            })?
-                            .digest;
-                        h.update(&ld);
+                        h.update(&lookup_level_acyclic(&levels, 0, u, line_no)?.digest);
                     }
                     ie_rec = Some(ExprRecord {
                         expr: ExportExpr::Const { name: nm, us },
@@ -1745,290 +1647,145 @@ impl ExportDag {
                     Ok(())
                 }
                 "app" => {
-                    let mut fn_id = None;
-                    let mut arg_id = None;
-                    c.parse_object(1, |ac, ak| match ak {
-                        "fn" => {
-                            fn_id = Some(ac.parse_u64()?);
-                            Ok(())
+                    let (mut fn_id, mut arg_id) = (None, None);
+                    c.parse_object(1, |ac, ak| {
+                        match ak {
+                            "fn" => fn_id = Some(ac.parse_u64()?),
+                            "arg" => arg_id = Some(ac.parse_u64()?),
+                            _ => ac.skip_value(2)?,
                         }
-                        "arg" => {
-                            arg_id = Some(ac.parse_u64()?);
-                            Ok(())
-                        }
-                        _ => ac.skip_value(2),
+                        Ok(())
                     })?;
                     let (Some(f), Some(a)) = (fn_id, arg_id) else {
-                        return Err(inv(format!("malformed `ie.app` at line {line_no}")));
+                        return Err(optb_parse_err(format!("malformed `ie.app` at line {line_no}")));
                     };
-                    let fh = exprs
-                        .get(&f)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {f} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let ah = exprs
-                        .get(&a)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {a} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0app:");
-                    h.update(&fh);
-                    h.update(&ah);
+                    let nid = ie_id.unwrap_or(0);
+                    let fh = lookup_expr_digest_acyclic(&exprs, nid, f, line_no)?;
+                    let ah = lookup_expr_digest_acyclic(&exprs, nid, a, line_no)?;
                     ie_rec = Some(ExprRecord {
-                        expr: ExportExpr::App {
-                            fn_expr: f,
-                            arg_expr: a,
-                        },
-                        digest: *h.finalize().as_bytes(),
+                        expr: ExportExpr::App { fn_expr: f, arg_expr: a },
+                        digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0app:", &[&fh, &ah]),
                     });
                     Ok(())
                 }
                 "lam" | "forallE" => {
-                    let mut bname_id: Option<u64> = None;
-                    let mut binfo = BinderInfo::Default;
-                    let mut ty_id: Option<u64> = None;
-                    let mut body_id: Option<u64> = None;
-                    c.parse_object(1, |xc, xk| match xk {
-                        "name" => {
-                            bname_id = Some(xc.parse_u64()?);
-                            Ok(())
+                    let (mut bname_id, mut binfo, mut ty_id, mut body_id) =
+                        (None, BinderInfo::Default, None, None);
+                    c.parse_object(1, |xc, xk| {
+                        match xk {
+                            "name" => bname_id = Some(xc.parse_u64()?),
+                            "binderInfo" => binfo = parse_binder_info(xc.parse_string_cow()?.as_ref())?,
+                            "type" => ty_id = Some(xc.parse_u64()?),
+                            "body" => body_id = Some(xc.parse_u64()?),
+                            _ => xc.skip_value(2)?,
                         }
-                        "binderInfo" => {
-                            let s = xc.parse_string_cow()?;
-                            binfo = parse_binder_info(s.as_ref())?;
-                            Ok(())
-                        }
-                        "type" => {
-                            ty_id = Some(xc.parse_u64()?);
-                            Ok(())
-                        }
-                        "body" => {
-                            body_id = Some(xc.parse_u64()?);
-                            Ok(())
-                        }
-                        _ => xc.skip_value(2),
+                        Ok(())
                     })?;
                     let (Some(t), Some(b)) = (ty_id, body_id) else {
-                        return Err(inv(format!("malformed `ie.{key}` at line {line_no}")));
+                        return Err(optb_parse_err(format!("malformed `ie.{key}` at line {line_no}")));
                     };
                     let binder_name = match bname_id {
-                        Some(nid) => names.get_by_export_id(nid).ok_or_else(|| {
-                            inv(format!(
-                                "{key} references unknown binder name id {nid} at line {line_no}"
-                            ))
-                        })?,
+                        Some(nid) => resolve_export_name(&names, nid, key, line_no)?,
                         None => 0,
                     };
-                    let th = exprs
-                        .get(&t)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {t} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let bh = exprs
-                        .get(&b)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {b} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let mut h = blake3::Hasher::new();
-                    h.update(if key == "lam" {
-                        b"noble-pcc-optb-expr/v2\0lam:"
+                    let cur_id = ie_id.unwrap_or(0);
+                    let th = lookup_expr_digest_acyclic(&exprs, cur_id, t, line_no)?;
+                    let bh = lookup_expr_digest_acyclic(&exprs, cur_id, b, line_no)?;
+                    let (tag, expr): (&[u8], ExportExpr) = if key == "lam" {
+                        (
+                            b"noble-pcc-optb-expr/v2\0lam:",
+                            ExportExpr::Lam { binder_name, binder_info: binfo, ty: t, body: b },
+                        )
                     } else {
-                        b"noble-pcc-optb-expr/v2\0forall:"
-                    });
-                    h.update(&th);
-                    h.update(&bh);
-                    let expr = if key == "lam" {
-                        ExportExpr::Lam {
-                            binder_name,
-                            binder_info: binfo,
-                            ty: t,
-                            body: b,
-                        }
-                    } else {
-                        ExportExpr::ForallE {
-                            binder_name,
-                            binder_info: binfo,
-                            ty: t,
-                            body: b,
-                        }
+                        (
+                            b"noble-pcc-optb-expr/v2\0forall:",
+                            ExportExpr::ForallE { binder_name, binder_info: binfo, ty: t, body: b },
+                        )
                     };
                     ie_rec = Some(ExprRecord {
                         expr,
-                        digest: *h.finalize().as_bytes(),
+                        digest: hash_tagged_digests(tag, &[&th, &bh]),
                     });
                     Ok(())
                 }
                 "letE" => {
-                    let mut dname_id: Option<u64> = None;
-                    let mut ty_id: Option<u64> = None;
-                    let mut val_id: Option<u64> = None;
-                    let mut body_id: Option<u64> = None;
-                    let mut nondep = false;
-                    c.parse_object(1, |lc, lk| match lk {
-                        "name" => {
-                            dname_id = Some(lc.parse_u64()?);
-                            Ok(())
+                    let (mut dname_id, mut ty_id, mut val_id, mut body_id, mut nondep) =
+                        (None, None, None, None, false);
+                    c.parse_object(1, |lc, lk| {
+                        match lk {
+                            "name" => dname_id = Some(lc.parse_u64()?),
+                            "type" => ty_id = Some(lc.parse_u64()?),
+                            "value" => val_id = Some(lc.parse_u64()?),
+                            "body" => body_id = Some(lc.parse_u64()?),
+                            "nondep" => nondep = lc.parse_bool()?,
+                            _ => lc.skip_value(2)?,
                         }
-                        "type" => {
-                            ty_id = Some(lc.parse_u64()?);
-                            Ok(())
-                        }
-                        "value" => {
-                            val_id = Some(lc.parse_u64()?);
-                            Ok(())
-                        }
-                        "body" => {
-                            body_id = Some(lc.parse_u64()?);
-                            Ok(())
-                        }
-                        "nondep" => {
-                            nondep = lc.parse_bool()?;
-                            Ok(())
-                        }
-                        _ => lc.skip_value(2),
+                        Ok(())
                     })?;
                     let (Some(t), Some(v), Some(b)) = (ty_id, val_id, body_id) else {
-                        return Err(inv(format!("malformed `ie.letE` at line {line_no}")));
+                        return Err(optb_parse_err(format!("malformed `ie.letE` at line {line_no}")));
                     };
                     let decl_name = match dname_id {
-                        Some(nid) => names.get_by_export_id(nid).ok_or_else(|| {
-                            inv(format!(
-                                "letE references unknown decl name id {nid} at line {line_no}"
-                            ))
-                        })?,
+                        Some(nid) => resolve_export_name(&names, nid, "letE", line_no)?,
                         None => 0,
                     };
-                    let th = exprs
-                        .get(&t)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {t} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let vh = exprs
-                        .get(&v)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {v} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let bh = exprs
-                        .get(&b)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {b} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0let:");
-                    h.update(&th);
-                    h.update(&vh);
-                    h.update(&bh);
+                    let cur_id = ie_id.unwrap_or(0);
+                    let th = lookup_expr_digest_acyclic(&exprs, cur_id, t, line_no)?;
+                    let vh = lookup_expr_digest_acyclic(&exprs, cur_id, v, line_no)?;
+                    let bh = lookup_expr_digest_acyclic(&exprs, cur_id, b, line_no)?;
                     ie_rec = Some(ExprRecord {
-                        expr: ExportExpr::LetE {
-                            decl_name,
-                            ty: t,
-                            val: v,
-                            body: b,
-                            nondep,
-                        },
-                        digest: *h.finalize().as_bytes(),
+                        expr: ExportExpr::LetE { decl_name, ty: t, val: v, body: b, nondep },
+                        digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0let:", &[&th, &vh, &bh]),
                     });
                     Ok(())
                 }
                 "proj" => {
-                    let mut tno = None;
-                    let mut ixo = None;
-                    let mut sio = None;
-                    c.parse_object(1, |pc, pk| match pk {
-                        "typeName" => {
-                            tno = Some(pc.parse_u64()?);
-                            Ok(())
+                    let (mut tno, mut ixo, mut sio) = (None, None, None);
+                    c.parse_object(1, |pc, pk| {
+                        match pk {
+                            "typeName" => tno = Some(pc.parse_u64()?),
+                            "idx" => ixo = Some(pc.parse_u64()?),
+                            "struct" => sio = Some(pc.parse_u64()?),
+                            _ => pc.skip_value(2)?,
                         }
-                        "idx" => {
-                            ixo = Some(pc.parse_u64()?);
-                            Ok(())
-                        }
-                        "struct" => {
-                            sio = Some(pc.parse_u64()?);
-                            Ok(())
-                        }
-                        _ => pc.skip_value(2),
+                        Ok(())
                     })?;
                     let (Some(tn_id), Some(pidx), Some(sid)) = (tno, ixo, sio) else {
-                        return Err(inv(format!("malformed `ie.proj` at line {line_no}")));
+                        return Err(optb_parse_err(format!("malformed `ie.proj` at line {line_no}")));
                     };
-                    let tn = names.get_by_export_id(tn_id).ok_or_else(|| {
-                        inv(format!(
-                            "proj references unknown typeName id {tn_id} at line {line_no}"
-                        ))
-                    })?;
-                    let sh = exprs
-                        .get(&sid)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {sid} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
+                    let tn = resolve_export_name(&names, tn_id, "proj.typeName", line_no)?;
+                    let sh = lookup_expr_digest_acyclic(&exprs, ie_id.unwrap_or(0), sid, line_no)?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0proj:");
                     names.hash_into(tn, &mut h);
                     h.update(&pidx.to_le_bytes());
                     h.update(&sh);
                     ie_rec = Some(ExprRecord {
-                        expr: ExportExpr::Proj {
-                            type_name: tn,
-                            idx: pidx,
-                            struct_expr: sid,
-                        },
+                        expr: ExportExpr::Proj { type_name: tn, idx: pidx, struct_expr: sid },
                         digest: *h.finalize().as_bytes(),
                     });
                     Ok(())
                 }
                 "natVal" | "strVal" => {
                     let s = c.parse_string_cow()?.into_owned();
-                    let mut h = blake3::Hasher::new();
-                    h.update(if key == "natVal" {
+                    let tag: &[u8] = if key == "natVal" {
                         b"noble-pcc-optb-expr/v2\0nat:"
                     } else {
                         b"noble-pcc-optb-expr/v2\0str:"
-                    });
-                    h.update(&(s.len() as u64).to_le_bytes());
-                    h.update(s.as_bytes());
+                    };
+                    let digest = hash_tagged_digests(tag, &[&(s.len() as u64).to_le_bytes(), s.as_bytes()]);
                     let lit = if key == "natVal" {
                         if !is_canonical_decimal_nat(&s) {
                             return Err(OptionBNoStdError::new(
                                 E_NOSTD_OPTB_INVALID_NAT_LIT,
-                                format!(
-                                    "non-canonical or invalid natVal literal `{s}` at line {line_no}"
-                                ),
+                                format!("non-canonical or invalid natVal literal `{s}` at line {line_no}"),
                             ));
                         }
                         ExportLit::NatVal(s)
                     } else {
                         ExportLit::StrVal(s)
                     };
-                    ie_rec = Some(ExprRecord {
-                        expr: ExportExpr::Lit(lit),
-                        digest: *h.finalize().as_bytes(),
-                    });
+                    ie_rec = Some(ExprRecord { expr: ExportExpr::Lit(lit), digest });
                     Ok(())
                 }
                 "mdata" => {
@@ -2041,306 +1798,134 @@ impl ExportDag {
                             mc.skip_value(2)
                         }
                     })?;
-                    let eid = inner
-                        .ok_or_else(|| inv(format!("malformed `ie.mdata` at line {line_no}")))?;
-                    let eh = exprs
-                        .get(&eid)
-                        .ok_or_else(|| {
-                            inv(format!(
-                                "dangling expression reference id {eid} at line {line_no}"
-                            ))
-                        })?
-                        .digest;
-                    ie_rec = Some(ExprRecord {
-                        expr: ExportExpr::MData { inner: eid },
-                        digest: eh,
-                    });
+                    let eid = inner.ok_or_else(|| optb_parse_err(format!("malformed `ie.mdata` at line {line_no}")))?;
+                    let eh = lookup_expr_digest_acyclic(&exprs, ie_id.unwrap_or(0), eid, line_no)?;
+                    ie_rec = Some(ExprRecord { expr: ExportExpr::MData { inner: eid }, digest: eh });
                     Ok(())
                 }
                 "inductive" => {
                     decl_matched = true;
-                    let mut is_block = false;
-                    let mut is_unsafe = false;
-                    let mut block_types: Vec<u32> = Vec::new();
-                    let mut block_members: Vec<u32> = Vec::new();
-                    let mut single_name: Option<u64> = None;
-                    let mut single_ty: Option<u64> = None;
-                    let mut single_lps: Option<Vec<u64>> = None;
-                    let mut single_num_params: u64 = 0;
-                    let mut single_num_indices: u64 = 0;
-                    let mut single_num_nested: u64 = 0;
-                    let mut single_is_rec = false;
-                    let mut single_is_reflexive = false;
-                    let mut single_all: Vec<u64> = Vec::new();
-                    let mut single_ctors: Vec<u64> = Vec::new();
+                    let (mut is_block, mut is_unsafe) = (false, false);
+                    let (mut block_types, mut block_members) = (Vec::new(), Vec::new());
+                    let (mut single_name, mut single_ty, mut single_lps) = (None, None, None);
+                    let (mut single_num_params, mut single_num_indices, mut single_num_nested) = (0u64, 0u64, 0u64);
+                    let (mut single_is_rec, mut single_is_reflexive) = (false, false);
+                    let (mut single_all, mut single_ctors) = (Vec::new(), Vec::new());
 
-                    c.parse_object(1, |ic, ik| match ik {
-                        "types" | "recs" => {
-                            is_block = true;
-                            let dkind = if ik == "types" {
-                                ExportDeclKind::Ind
-                            } else {
-                                ExportDeclKind::Rec
-                            };
-                            ic.parse_array(2, |ac, _| {
-                                let (nm, decl) = parse_decl_record(
-                                    ac,
-                                    dkind,
-                                    &names,
-                                    DeclValuePolicy::Absent,
-                                    3,
-                                )?;
-                                if decls.insert(nm, decl).is_some() {
-                                    return Err(inv(format!(
-                                        "duplicate declaration `{}` in Option B export NDJSON",
-                                        names.display(nm)
-                                    )));
-                                }
-                                decl_order.push(nm);
-                                if ik == "types" {
-                                    block_types.push(nm);
-                                }
-                                block_members.push(nm);
-                                Ok(())
-                            })?;
-                            Ok(())
-                        }
-                        "ctors" => {
-                            ic.parse_array(2, |ac, _| {
-                                ac.skip_ws();
-                                if ac.peek() == Some(b'{') {
-                                    is_block = true;
-                                    let (nm, decl) = parse_decl_record(
-                                        ac,
-                                        ExportDeclKind::Ctor,
-                                        &names,
-                                        DeclValuePolicy::Absent,
-                                        3,
-                                    )?;
-                                    if decls.insert(nm, decl).is_some() {
-                                        return Err(inv(format!(
-                                            "duplicate declaration `{}` in Option B export NDJSON",
-                                            names.display(nm)
-                                        )));
+                    c.parse_object(1, |ic, ik| {
+                        match ik {
+                            "types" | "recs" => {
+                                is_block = true;
+                                let dkind = if ik == "types" { ExportDeclKind::Ind } else { ExportDeclKind::Rec };
+                                ic.parse_array(2, |ac, _| {
+                                    let (nm, decl) = parse_decl_record(ac, dkind, &names, DeclValuePolicy::Absent, 3)?;
+                                    insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
+                                    if ik == "types" {
+                                        block_types.push(nm);
                                     }
-                                    decl_order.push(nm);
                                     block_members.push(nm);
-                                } else {
-                                    single_ctors.push(ac.parse_u64()?);
-                                }
-                                Ok(())
-                            })?;
-                            Ok(())
+                                    Ok(())
+                                })?;
+                            }
+                            "ctors" => {
+                                ic.parse_array(2, |ac, _| {
+                                    ac.skip_ws();
+                                    if ac.peek() == Some(b'{') {
+                                        is_block = true;
+                                        let (nm, decl) = parse_decl_record(ac, ExportDeclKind::Ctor, &names, DeclValuePolicy::Absent, 3)?;
+                                        insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
+                                        block_members.push(nm);
+                                    } else {
+                                        single_ctors.push(ac.parse_u64()?);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            "isUnsafe" => is_unsafe = ic.parse_bool()?,
+                            "name" => single_name = Some(ic.parse_u64()?),
+                            "type" => single_ty = Some(ic.parse_u64()?),
+                            "levelParams" => single_lps = Some(ic.parse_u64_vec(2)?),
+                            "numParams" => single_num_params = ic.parse_u64()?,
+                            "numIndices" => single_num_indices = ic.parse_u64()?,
+                            "numNested" => single_num_nested = ic.parse_u64()?,
+                            "isRec" => single_is_rec = ic.parse_bool()?,
+                            "isReflexive" => single_is_reflexive = ic.parse_bool()?,
+                            "all" => single_all = ic.parse_u64_vec(2)?,
+                            _ => ic.skip_value(2)?,
                         }
-                        "isUnsafe" => {
-                            is_unsafe = ic.parse_bool()?;
-                            Ok(())
-                        }
-                        "name" => {
-                            single_name = Some(ic.parse_u64()?);
-                            Ok(())
-                        }
-                        "type" => {
-                            single_ty = Some(ic.parse_u64()?);
-                            Ok(())
-                        }
-                        "levelParams" => {
-                            single_lps = Some(ic.parse_u64_vec(2)?);
-                            Ok(())
-                        }
-                        "numParams" => {
-                            single_num_params = ic.parse_u64()?;
-                            Ok(())
-                        }
-                        "numIndices" => {
-                            single_num_indices = ic.parse_u64()?;
-                            Ok(())
-                        }
-                        "numNested" => {
-                            single_num_nested = ic.parse_u64()?;
-                            Ok(())
-                        }
-                        "isRec" => {
-                            single_is_rec = ic.parse_bool()?;
-                            Ok(())
-                        }
-                        "isReflexive" => {
-                            single_is_reflexive = ic.parse_bool()?;
-                            Ok(())
-                        }
-                        "all" => {
-                            single_all = ic.parse_u64_vec(2)?;
-                            Ok(())
-                        }
-                        _ => ic.skip_value(2),
+                        Ok(())
                     })?;
 
-                    if is_unsafe {
-                        return Err(inv(format!(
-                            "unsafe `ind` declaration forbidden at line {line_no}"
-                        )));
-                    }
+                    check_export_dag_decl_kind_and_binding(
+                        ExportDeclKind::Ind.tag(),
+                        is_unsafe,
+                        false,
+                        false,
+                        single_lps.as_ref().map_or(0, Vec::len),
+                        false,
+                    )
+                    .map_err(|_| optb_parse_err(format!("unsafe `ind` declaration forbidden at line {line_no}")))?;
+
                     if is_block {
-                        let mut member_descs: Vec<IndBlockMemberDesc> =
-                            Vec::with_capacity(block_members.len());
+                        let mut member_descs: Vec<IndBlockMemberDesc> = Vec::with_capacity(block_members.len());
                         let mut all_pool: Vec<u32> = Vec::new();
                         for &member_name in &block_members {
-                            let Some(member_decl) = decls.get(&member_name) else {
-                                return Err(inv(format!(
-                                    "inductive block member `{}` missing declaration at line {line_no}",
-                                    names.display(member_name)
-                                )));
-                            };
+                            let member_decl = decls.get(&member_name).ok_or_else(|| {
+                                optb_parse_err(format!("inductive block member `{}` missing at line {line_no}", names.display(member_name)))
+                            })?;
                             let desc = match &member_decl.detail {
-                                ExportDeclDetail::Ind {
-                                    num_params: _,
-                                    num_indices: _,
-                                    all,
-                                    ctors: _,
-                                    is_rec: _,
-                                    is_reflexive: _,
-                                    num_nested: _,
-                                } => {
+                                ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => {
                                     let all_start = all_pool.len();
                                     all_pool.extend_from_slice(all);
-                                    IndBlockMemberDesc {
-                                        kind: IndBlockMemberKind::Ind,
-                                        name: member_name,
-                                        induct: 0,
-                                        all_start,
-                                        all_len: all.len(),
-                                        listed_in_parent_ctors: false,
-                                    }
+                                    IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: member_name, induct: 0, all_start, all_len: all.len(), listed_in_parent_ctors: false }
                                 }
-                                ExportDeclDetail::Ctor {
-                                    induct,
-                                    cidx: _,
-                                    num_params: _,
-                                    num_fields: _,
-                                } => {
-                                    let listed_in_parent_ctors =
-                                        decls.get(induct).is_some_and(|pd| {
-                                            matches!(
-                                                &pd.detail,
-                                                ExportDeclDetail::Ind {
-                                                    num_params: _,
-                                                    num_indices: _,
-                                                    all: _,
-                                                    ctors,
-                                                    is_rec: _,
-                                                    is_reflexive: _,
-                                                    num_nested: _,
-                                                } if ctors.contains(&member_name)
-                                            )
-                                        });
-                                    IndBlockMemberDesc {
-                                        kind: IndBlockMemberKind::Ctor,
-                                        name: member_name,
-                                        induct: *induct,
-                                        all_start: 0,
-                                        all_len: 0,
-                                        listed_in_parent_ctors,
-                                    }
+                                ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => {
+                                    let listed_in_parent_ctors = decls.get(induct).is_some_and(|pd| {
+                                        matches!(&pd.detail, ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors, is_rec: _, is_reflexive: _, num_nested: _ } if ctors.contains(&member_name))
+                                    });
+                                    IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: member_name, induct: *induct, all_start: 0, all_len: 0, listed_in_parent_ctors }
                                 }
-                                ExportDeclDetail::Rec {
-                                    all,
-                                    num_params: _,
-                                    num_indices: _,
-                                    num_motives: _,
-                                    num_minors: _,
-                                    rules: _,
-                                    k: _,
-                                } => {
+                                ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => {
                                     let all_start = all_pool.len();
                                     all_pool.extend_from_slice(all);
-                                    IndBlockMemberDesc {
-                                        kind: IndBlockMemberKind::Rec,
-                                        name: member_name,
-                                        induct: 0,
-                                        all_start,
-                                        all_len: all.len(),
-                                        listed_in_parent_ctors: false,
-                                    }
+                                    IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: member_name, induct: 0, all_start, all_len: all.len(), listed_in_parent_ctors: false }
                                 }
-                                ExportDeclDetail::Axiom
-                                | ExportDeclDetail::Def { hints: _ }
-                                | ExportDeclDetail::Thm
-                                | ExportDeclDetail::Opaque
-                                | ExportDeclDetail::Quot { quot_kind: _ } => IndBlockMemberDesc {
-                                    kind: IndBlockMemberKind::NonInductive,
-                                    name: member_name,
-                                    induct: 0,
-                                    all_start: 0,
-                                    all_len: 0,
-                                    listed_in_parent_ctors: false,
-                                },
+                                ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque | ExportDeclDetail::Quot { quot_kind: _ } => {
+                                    IndBlockMemberDesc { kind: IndBlockMemberKind::NonInductive, name: member_name, induct: 0, all_start: 0, all_len: 0, listed_in_parent_ctors: false }
+                                }
                             };
                             member_descs.push(desc);
                         }
-                        validate_ind_block_membership(&block_types, &member_descs, &all_pool)
-                            .map_err(|err| {
-                                inv(format!(
-                                    "inductive block membership check failed ({err:?}) at line {line_no}"
-                                ))
-                            })?;
-                        top_level_decl_count = top_level_decl_count.saturating_add(1);
+                        validate_ind_block_membership(&block_types, &member_descs, &all_pool).map_err(|err| {
+                            optb_parse_err(format!("inductive block membership check failed ({err:?}) at line {line_no}"))
+                        })?;
                         for ty_name in block_types {
                             inductive_siblings.insert(ty_name, block_members.clone());
                         }
                     } else {
-                        let nid = single_name
-                            .ok_or_else(|| inv(format!("ind missing `name` at line {line_no}")))?;
-                        let nm = names.get_by_export_id(nid).ok_or_else(|| {
-                            inv(format!("ind unknown name id {nid} at line {line_no}"))
-                        })?;
-                        let ty = single_ty
-                            .ok_or_else(|| inv(format!("ind missing `type` at line {line_no}")))?;
-                        let lps_raw = single_lps.ok_or_else(|| {
-                            inv(format!("ind missing `levelParams` at line {line_no}"))
-                        })?;
-                        let mut level_params = Vec::with_capacity(lps_raw.len());
-                        for lp in lps_raw {
-                            level_params.push(names.get_by_export_id(lp).ok_or_else(|| {
-                                inv(format!("ind unknown levelParam id {lp} at line {line_no}"))
-                            })?);
-                        }
-                        let mut all = Vec::with_capacity(single_all.len());
-                        for a in single_all {
-                            all.push(names.get_by_export_id(a).ok_or_else(|| {
-                                inv(format!("ind unknown all id {a} at line {line_no}"))
-                            })?);
-                        }
-                        let mut ctors = Vec::with_capacity(single_ctors.len());
-                        for ct in single_ctors {
-                            ctors.push(names.get_by_export_id(ct).ok_or_else(|| {
-                                inv(format!("ind unknown ctor id {ct} at line {line_no}"))
-                            })?);
-                        }
+                        let nid = single_name.ok_or_else(|| optb_parse_err(format!("ind missing `name` at line {line_no}")))?;
+                        let nm = resolve_export_name(&names, nid, "ind", line_no)?;
+                        let ty = single_ty.ok_or_else(|| optb_parse_err(format!("ind missing `type` at line {line_no}")))?;
+                        let lps_raw = single_lps.ok_or_else(|| optb_parse_err(format!("ind missing `levelParams` at line {line_no}")))?;
                         let decl = ExportDecl {
                             name: nm,
                             kind: ExportDeclKind::Ind,
-                            level_params,
+                            level_params: resolve_export_names(&names, &lps_raw, "ind.levelParams", line_no)?,
                             type_expr: ty,
                             value_expr: None,
                             detail: ExportDeclDetail::Ind {
                                 num_params: single_num_params,
                                 num_indices: single_num_indices,
-                                all,
-                                ctors,
+                                all: resolve_export_names(&names, &single_all, "ind.all", line_no)?,
+                                ctors: resolve_export_names(&names, &single_ctors, "ind.ctors", line_no)?,
                                 is_rec: single_is_rec,
                                 is_reflexive: single_is_reflexive,
                                 num_nested: single_num_nested,
                             },
                         };
-                        if decls.insert(nm, decl).is_some() {
-                            return Err(inv(format!(
-                                "duplicate declaration `{}` in Option B export NDJSON",
-                                names.display(nm)
-                            )));
-                        }
-                        decl_order.push(nm);
-                        top_level_decl_count = top_level_decl_count.saturating_add(1);
+                        insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
                     }
+                    top_level_decl_count = top_level_decl_count.saturating_add(1);
                     Ok(())
                 }
                 "axiom" | "thm" | "def" | "opaque" | "quot" | "ctor" | "rec" => {
@@ -2358,78 +1943,51 @@ impl ExportDag {
                     if dkind == ExportDeclKind::Axiom {
                         axioms.insert(nm);
                     }
-                    if decls.insert(nm, decl).is_some() {
-                        return Err(inv(format!(
-                            "duplicate declaration `{}` in Option B export NDJSON",
-                            names.display(nm)
-                        )));
-                    }
-                    decl_order.push(nm);
+                    insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
                     top_level_decl_count = top_level_decl_count.saturating_add(1);
                     Ok(())
                 }
-                _ => Err(inv(format!(
-                    "unrecognized Option B export NDJSON key `{key}` at line {line_no}"
-                ))),
+                _ => Err(optb_parse_err(format!("unrecognized Option B export NDJSON key `{key}` at line {line_no}"))),
             })?;
             cur.expect_eof()?;
 
             if has_meta {
                 if top_keys != 1 {
-                    return Err(inv(format!(
-                        "meta record at line {line_no} has unexpected extra keys"
-                    )));
+                    return Err(optb_parse_err(format!("meta record at line {line_no} has unexpected extra keys")));
                 }
             } else if let Some(idx) = in_id {
                 if top_keys != 2 {
-                    return Err(inv(format!(
-                        "`in` record at line {line_no} must have exactly 2 top-level keys"
-                    )));
+                    return Err(optb_parse_err(format!("`in` record at line {line_no} must have exactly 2 top-level keys")));
                 }
-                let canon = in_name
-                    .ok_or_else(|| inv(format!("malformed `in` record at line {line_no}")))?;
+                let canon = in_name.ok_or_else(|| optb_parse_err(format!("malformed `in` record at line {line_no}")))?;
                 names.bind_export_id(idx, canon, line_no)?;
             } else if let Some(idx) = il_id {
                 if top_keys != 2 {
-                    return Err(inv(format!(
-                        "`il` record at line {line_no} must have exactly 2 top-level keys"
-                    )));
+                    return Err(optb_parse_err(format!("`il` record at line {line_no} must have exactly 2 top-level keys")));
                 }
-                let lvl = il_val
-                    .ok_or_else(|| inv(format!("malformed `il` record at line {line_no}")))?;
+                let lvl = il_val.ok_or_else(|| optb_parse_err(format!("malformed `il` record at line {line_no}")))?;
                 if levels.insert(idx, lvl).is_some() {
-                    return Err(inv(format!(
-                        "duplicate universe level index `il`: {idx} at line {line_no}"
-                    )));
+                    return Err(optb_parse_err(format!("duplicate universe level index `il`: {idx} at line {line_no}")));
                 }
             } else if let Some(idx) = ie_id {
                 if top_keys != 2 {
-                    return Err(inv(format!(
-                        "`ie` record at line {line_no} must have exactly 2 top-level keys"
-                    )));
+                    return Err(optb_parse_err(format!("`ie` record at line {line_no} must have exactly 2 top-level keys")));
                 }
-                let rec = ie_rec
-                    .ok_or_else(|| inv(format!("malformed `ie` record at line {line_no}")))?;
+                let rec = ie_rec.ok_or_else(|| optb_parse_err(format!("malformed `ie` record at line {line_no}")))?;
                 if exprs.insert(idx, rec).is_some() {
-                    return Err(inv(format!(
-                        "duplicate expression index `ie`: {idx} at line {line_no}"
-                    )));
+                    return Err(optb_parse_err(format!("duplicate expression index `ie`: {idx} at line {line_no}")));
                 }
             } else if decl_matched {
                 if top_keys != 1 {
-                    return Err(inv(format!(
-                        "declaration record at line {line_no} must have exactly 1 top-level key"
-                    )));
+                    return Err(optb_parse_err(format!("declaration record at line {line_no} must have exactly 1 top-level key")));
                 }
             } else {
-                return Err(inv(format!(
-                    "unrecognized Option B export NDJSON record at line {line_no}"
-                )));
+                return Err(optb_parse_err(format!("unrecognized Option B export NDJSON record at line {line_no}")));
             }
         }
 
         if !any_non_empty {
-            return Err(inv("Option B export NDJSON is empty".to_string()));
+            return Err(optb_parse_err("Option B export NDJSON is empty"));
         }
 
         Ok(Self {
@@ -2529,68 +2087,7 @@ impl ExportDag {
         root_id: u64,
         deps: &mut BTreeSet<u32>,
     ) -> Result<(), OptionBNoStdError> {
-        let mut stack: Vec<u64> = vec![root_id];
-        let mut visited: BTreeSet<u64> = BTreeSet::new();
-        while let Some(raw_id) = stack.pop() {
-            let id = self.strip_mdata(raw_id)?;
-            if !visited.insert(id) {
-                continue;
-            }
-            let rec = self.exprs.get(&id).ok_or_else(|| {
-                OptionBNoStdError::new(
-                    E_NOSTD_OPTB_PARSE_INVALID,
-                    format!("dangling expression reference id {id}"),
-                )
-            })?;
-            match &rec.expr {
-                ExportExpr::Const { name, us: _ } => {
-                    deps.insert(*name);
-                }
-                ExportExpr::App { fn_expr, arg_expr } => {
-                    stack.push(*fn_expr);
-                    stack.push(*arg_expr);
-                }
-                ExportExpr::Lam {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                }
-                | ExportExpr::ForallE {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                } => {
-                    stack.push(*ty);
-                    stack.push(*body);
-                }
-                ExportExpr::LetE {
-                    decl_name: _,
-                    ty,
-                    val,
-                    body,
-                    nondep: _,
-                } => {
-                    stack.push(*ty);
-                    stack.push(*val);
-                    stack.push(*body);
-                }
-                ExportExpr::Proj {
-                    type_name,
-                    idx: _,
-                    struct_expr,
-                } => {
-                    deps.insert(*type_name);
-                    stack.push(*struct_expr);
-                }
-                ExportExpr::MData { inner } => {
-                    stack.push(*inner);
-                }
-                ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
-            }
-        }
-        Ok(())
+        collect_expr_deps_in_env(self, root_id, false, deps)
     }
 
     /// Compute the canonical transitive Merkle structural digest (`OPTB_BASE_DECL_DIGEST_DOMAIN`)
@@ -2904,27 +2401,6 @@ impl ExportDag {
         Ok((digest, hit_cycle))
     }
 
-    fn level_matches_ast(&self, id: u64, expected: &OptionBNoStdLevelAst, depth: usize) -> bool {
-        if depth > MAX_NOSTD_EXPR_DEPTH {
-            return false;
-        }
-        match (self.levels.get(&id).map(|r| r.level), expected) {
-            (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true,
-            (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => {
-                self.level_matches_ast(a, e, depth.saturating_add(1))
-            }
-            (Some(ExportLevel::Max(a1, a2)), OptionBNoStdLevelAst::Max(e1, e2))
-            | (Some(ExportLevel::IMax(a1, a2)), OptionBNoStdLevelAst::IMax(e1, e2)) => {
-                self.level_matches_ast(a1, e1, depth.saturating_add(1))
-                    && self.level_matches_ast(a2, e2, depth.saturating_add(1))
-            }
-            (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp_nm)) => {
-                self.names.matches_dotted_str(nm, exp_nm)
-            }
-            _ => false,
-        }
-    }
-
     fn verify_exact_ast(
         &self,
         expr_id: u64,
@@ -2932,151 +2408,7 @@ impl ExportDag {
         err_code: &'static str,
         depth: usize,
     ) -> Result<(), OptionBNoStdError> {
-        let mis = |msg: String| OptionBNoStdError::new(err_code, msg);
-        if depth > MAX_NOSTD_EXPR_DEPTH {
-            return Err(mis(
-                "expression depth limit exceeded during exact AST verification".to_string(),
-            ));
-        }
-        let id = self.strip_mdata(expr_id)?;
-        let actual = &self
-            .exprs
-            .get(&id)
-            .ok_or_else(|| mis(format!("dangling expression id {id}")))?
-            .expr;
-        match (actual, expected) {
-            (ExportExpr::BVar(a), OptionBNoStdExprAst::BVar(e)) if a == e => Ok(()),
-            (ExportExpr::Sort(lid), OptionBNoStdExprAst::Sort(exp_lvl))
-                if self.level_matches_nat(*lid, *exp_lvl) =>
-            {
-                Ok(())
-            }
-            (ExportExpr::Const { name, us: _ }, OptionBNoStdExprAst::Const(exp_name)) => {
-                if self.names.matches_dotted_str(*name, exp_name) {
-                    Ok(())
-                } else {
-                    Err(mis(format!(
-                        "constant mismatch: expected `{exp_name}`, found `{}`",
-                        self.names.display(*name)
-                    )))
-                }
-            }
-            (
-                ExportExpr::Const { name, us },
-                OptionBNoStdExprAst::ConstLevels(exp_name, exp_us),
-            ) => {
-                if !self.names.matches_dotted_str(*name, exp_name) {
-                    return Err(mis(format!(
-                        "constant mismatch: expected `{exp_name}`, found `{}`",
-                        self.names.display(*name)
-                    )));
-                }
-                if us.len() != exp_us.len() {
-                    return Err(mis(format!(
-                        "constant `{exp_name}` universe arity mismatch: expected {}, found {}",
-                        exp_us.len(),
-                        us.len()
-                    )));
-                }
-                for (&actual_lvl, exp_lvl) in us.iter().zip(exp_us.iter()) {
-                    if !self.level_matches_ast(actual_lvl, exp_lvl, 0) {
-                        return Err(mis(format!(
-                            "constant `{exp_name}` universe level mismatch: expected `{exp_lvl:?}`"
-                        )));
-                    }
-                }
-                Ok(())
-            }
-            (
-                ExportExpr::App { fn_expr, arg_expr },
-                OptionBNoStdExprAst::App(exp_fn, exp_arg),
-            ) => {
-                self.verify_exact_ast(*fn_expr, exp_fn, err_code, depth.saturating_add(1))?;
-                self.verify_exact_ast(*arg_expr, exp_arg, err_code, depth.saturating_add(1))
-            }
-            (
-                ExportExpr::Lam {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                },
-                OptionBNoStdExprAst::Lam {
-                    ty: exp_ty,
-                    body: exp_body,
-                },
-            )
-            | (
-                ExportExpr::ForallE {
-                    binder_name: _,
-                    binder_info: _,
-                    ty,
-                    body,
-                },
-                OptionBNoStdExprAst::ForallE {
-                    ty: exp_ty,
-                    body: exp_body,
-                },
-            ) => {
-                self.verify_exact_ast(*ty, exp_ty, err_code, depth.saturating_add(1))?;
-                self.verify_exact_ast(*body, exp_body, err_code, depth.saturating_add(1))
-            }
-            (
-                ExportExpr::LetE {
-                    decl_name: _,
-                    ty,
-                    val,
-                    body,
-                    nondep: _,
-                },
-                OptionBNoStdExprAst::LetE {
-                    ty: exp_ty,
-                    val: exp_val,
-                    body: exp_body,
-                },
-            ) => {
-                self.verify_exact_ast(*ty, exp_ty, err_code, depth.saturating_add(1))?;
-                self.verify_exact_ast(*val, exp_val, err_code, depth.saturating_add(1))?;
-                self.verify_exact_ast(*body, exp_body, err_code, depth.saturating_add(1))
-            }
-            (
-                ExportExpr::Proj {
-                    type_name,
-                    idx,
-                    struct_expr,
-                },
-                OptionBNoStdExprAst::Proj {
-                    type_name: exp_tn,
-                    idx: exp_idx,
-                    struct_expr: exp_struct,
-                },
-            ) => {
-                if !self.names.matches_dotted_str(*type_name, exp_tn) || idx != exp_idx {
-                    return Err(mis(format!(
-                        "proj mismatch: expected `{exp_tn}.{exp_idx}`, found `{}.{idx}`",
-                        self.names.display(*type_name)
-                    )));
-                }
-                self.verify_exact_ast(*struct_expr, exp_struct, err_code, depth.saturating_add(1))
-            }
-            (ExportExpr::Lit(ExportLit::NatVal(a)), OptionBNoStdExprAst::NatVal(e)) => {
-                if a == e {
-                    Ok(())
-                } else {
-                    Err(mis(format!("nat mismatch: expected `{e}`, found `{a}`")))
-                }
-            }
-            (ExportExpr::Lit(ExportLit::StrVal(a)), OptionBNoStdExprAst::StrVal(e)) => {
-                if a == e {
-                    Ok(())
-                } else {
-                    Err(mis(format!("str mismatch: expected `{e}`, found `{a}`")))
-                }
-            }
-            _ => Err(mis(format!(
-                "structural AST mismatch at depth {depth}: actual `{actual:?}` != expected `{expected:?}`"
-            ))),
-        }
+        verify_exact_ast_in_env(self, expr_id, expected, err_code, depth)
     }
 
     fn resolve_lexical(
@@ -3868,6 +3200,7 @@ impl AxiomPinnedExportDag {
     ) -> Result<Self, OptionBNoStdError> {
         let dag = ExportDag::parse_ndjson(raw_ndjson, max_bytes)?;
         let mut ctx = DeclDigestCtx::new();
+        let mut verified_mask: u8 = 0;
         for &ax in &dag.axioms {
             let Some(&(_, pinned_hex)) = NOSTD_PINNED_PERMITTED_AXIOM_PINS
                 .iter()
@@ -3875,33 +3208,33 @@ impl AxiomPinnedExportDag {
             else {
                 return Err(OptionBNoStdError::new(
                     E_NOSTD_OPTB_FORBIDDEN_AXIOM,
-                    format!(
-                        "Option B export declares forbidden axiom `{}`",
-                        dag.names.display(ax)
-                    ),
+                    format!("Option B export declares forbidden axiom `{}`", dag.names.display(ax)),
                 ));
             };
             let ax_name = dag.names.display(ax);
             let pinned_digest = decode_hex32_strict(pinned_hex)?;
             let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
-            if actual_digest != pinned_digest {
-                return Err(OptionBNoStdError::new(
+            let bit = check_export_dag_axiom_whitelist_complete(
+                ax_name.as_bytes(),
+                &actual_digest,
+                &pinned_digest,
+            )
+            .map_err(|_| {
+                OptionBNoStdError::new(
                     E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
                     format!(
                         "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{pinned_hex}`",
                         encode_hex32(&actual_digest)
                     ),
-                ));
-            }
+                )
+            })?;
+            verified_mask |= bit;
         }
         let verified_axioms: Vec<String> = NOSTD_PERMITTED_AXIOMS
             .iter()
-            .filter(|a| {
-                dag.names
-                    .lookup_dotted(a)
-                    .is_some_and(|id| dag.axioms.contains(&id))
-            })
-            .map(|a| (*a).to_string())
+            .enumerate()
+            .filter(|&(idx, _)| (verified_mask & (1u8 << idx)) != 0)
+            .map(|(_, a)| (*a).to_string())
             .collect();
         Ok(Self {
             dag,
@@ -3925,6 +3258,360 @@ impl AxiomPinnedExportDag {
     }
 }
 
+/// Shared read-only view over an export DAG or layered delta environment for AST matching
+/// and expression constant/literal dependency collection.
+pub(crate) trait AstEnvView {
+    fn get_level_view(&self, id: u64) -> Option<ExportLevel>;
+    fn get_expr_view(&self, id: u64) -> Option<&ExportExpr>;
+    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool;
+    fn display_name_view(&self, name: u32) -> String;
+    fn lookup_dotted_view(&self, dotted: &str) -> Option<u32>;
+    fn level_matches_nat_view(&self, mut id: u64, mut rem: u64) -> bool {
+        for _ in 0..=MAX_NOSTD_EXPR_DEPTH {
+            match self.get_level_view(id) {
+                Some(ExportLevel::Zero) => return rem == 0,
+                Some(ExportLevel::Succ(inner)) if rem > 0 => {
+                    rem = rem.saturating_sub(1);
+                    id = inner;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+impl AstEnvView for ExportDag {
+    fn get_level_view(&self, id: u64) -> Option<ExportLevel> {
+        self.levels.get(&id).map(|r| r.level)
+    }
+    fn get_expr_view(&self, id: u64) -> Option<&ExportExpr> {
+        self.exprs.get(&id).map(|r| &r.expr)
+    }
+    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool {
+        self.names.matches_dotted_str(name, expected)
+    }
+    fn display_name_view(&self, name: u32) -> String {
+        self.names.display(name)
+    }
+    fn lookup_dotted_view(&self, dotted: &str) -> Option<u32> {
+        self.names.lookup_dotted(dotted)
+    }
+    fn level_matches_nat_view(&self, id: u64, expected: u64) -> bool {
+        self.level_matches_nat(id, expected)
+    }
+}
+
+pub(crate) fn collect_expr_deps_in_env<E: AstEnvView + ?Sized>(
+    env: &E,
+    root_id: u64,
+    include_lit_types: bool,
+    deps: &mut BTreeSet<u32>,
+) -> Result<(), OptionBNoStdError> {
+    let mut stack: Vec<u64> = vec![root_id];
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    while let Some(mut id) = stack.pop() {
+        for _ in 0..64 {
+            if let Some(ExportExpr::MData { inner }) = env.get_expr_view(id) {
+                id = *inner;
+            } else {
+                break;
+            }
+        }
+        if !visited.insert(id) {
+            continue;
+        }
+        let expr = env
+            .get_expr_view(id)
+            .ok_or_else(|| optb_parse_err(format!("dangling expression reference id 0x{id:x}")))?;
+        match expr {
+            ExportExpr::Const { name, us: _ } => {
+                deps.insert(*name);
+            }
+            ExportExpr::App { fn_expr, arg_expr } => {
+                stack.push(*fn_expr);
+                stack.push(*arg_expr);
+            }
+            ExportExpr::Lam { binder_name: _, binder_info: _, ty, body }
+            | ExportExpr::ForallE { binder_name: _, binder_info: _, ty, body } => {
+                stack.push(*ty);
+                stack.push(*body);
+            }
+            ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ } => {
+                stack.push(*ty);
+                stack.push(*val);
+                stack.push(*body);
+            }
+            ExportExpr::Proj { type_name, idx: _, struct_expr } => {
+                deps.insert(*type_name);
+                stack.push(*struct_expr);
+            }
+            ExportExpr::MData { inner } => stack.push(*inner),
+            ExportExpr::Lit(ExportLit::NatVal(_)) if include_lit_types => {
+                if let Some(nm) = env.lookup_dotted_view("Nat") {
+                    deps.insert(nm);
+                }
+            }
+            ExportExpr::Lit(ExportLit::StrVal(_)) if include_lit_types => {
+                if let Some(nm) = env.lookup_dotted_view("String") {
+                    deps.insert(nm);
+                }
+            }
+            ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn level_matches_ast_in_env<E: AstEnvView + ?Sized>(
+    env: &E,
+    id: u64,
+    expected: &OptionBNoStdLevelAst,
+    depth: usize,
+) -> bool {
+    if depth > MAX_NOSTD_EXPR_DEPTH {
+        return false;
+    }
+    match (env.get_level_view(id), expected) {
+        (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true,
+        (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => {
+            level_matches_ast_in_env(env, a, e, depth.saturating_add(1))
+        }
+        (Some(ExportLevel::Max(a1, a2)), OptionBNoStdLevelAst::Max(e1, e2))
+        | (Some(ExportLevel::IMax(a1, a2)), OptionBNoStdLevelAst::IMax(e1, e2)) => {
+            level_matches_ast_in_env(env, a1, e1, depth.saturating_add(1))
+                && level_matches_ast_in_env(env, a2, e2, depth.saturating_add(1))
+        }
+        (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp_nm)) => {
+            env.name_matches_dotted(nm, exp_nm)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn verify_exact_ast_in_env<E: AstEnvView + ?Sized>(
+    env: &E,
+    mut expr_id: u64,
+    expected: &OptionBNoStdExprAst,
+    err_code: &'static str,
+    depth: usize,
+) -> Result<(), OptionBNoStdError> {
+    let mis = |msg: String| OptionBNoStdError::new(err_code, msg);
+    if depth > MAX_NOSTD_EXPR_DEPTH {
+        return Err(mis("expression depth limit exceeded during exact AST verification".to_string()));
+    }
+    for _ in 0..64 {
+        if let Some(ExportExpr::MData { inner }) = env.get_expr_view(expr_id) {
+            expr_id = *inner;
+        } else {
+            break;
+        }
+    }
+    let actual = env
+        .get_expr_view(expr_id)
+        .ok_or_else(|| mis(format!("dangling expression id 0x{expr_id:x}")))?;
+    let next_d = depth.saturating_add(1);
+    match (actual, expected) {
+        (ExportExpr::BVar(a), OptionBNoStdExprAst::BVar(e)) if a == e => Ok(()),
+        (ExportExpr::Sort(lid), OptionBNoStdExprAst::Sort(exp_lvl))
+            if env.level_matches_nat_view(*lid, *exp_lvl) =>
+        {
+            Ok(())
+        }
+        (ExportExpr::Const { name, us: _ }, OptionBNoStdExprAst::Const(exp_name)) => {
+            if env.name_matches_dotted(*name, exp_name) {
+                Ok(())
+            } else {
+                Err(mis(format!("constant mismatch: expected `{exp_name}`, found `{}`", env.display_name_view(*name))))
+            }
+        }
+        (ExportExpr::Const { name, us }, OptionBNoStdExprAst::ConstLevels(exp_name, exp_us)) => {
+            if !env.name_matches_dotted(*name, exp_name) {
+                return Err(mis(format!("constant mismatch: expected `{exp_name}`, found `{}`", env.display_name_view(*name))));
+            }
+            if us.len() != exp_us.len() {
+                return Err(mis(format!("constant `{exp_name}` universe arity mismatch: expected {}, found {}", exp_us.len(), us.len())));
+            }
+            for (&actual_lvl, exp_lvl) in us.iter().zip(exp_us.iter()) {
+                if !level_matches_ast_in_env(env, actual_lvl, exp_lvl, 0) {
+                    return Err(mis(format!("constant `{exp_name}` universe level mismatch: expected `{exp_lvl:?}`")));
+                }
+            }
+            Ok(())
+        }
+        (ExportExpr::App { fn_expr, arg_expr }, OptionBNoStdExprAst::App(exp_fn, exp_arg)) => {
+            verify_exact_ast_in_env(env, *fn_expr, exp_fn, err_code, next_d)?;
+            verify_exact_ast_in_env(env, *arg_expr, exp_arg, err_code, next_d)
+        }
+        (ExportExpr::Lam { binder_name: _, binder_info: _, ty, body }, OptionBNoStdExprAst::Lam { ty: exp_ty, body: exp_body })
+        | (ExportExpr::ForallE { binder_name: _, binder_info: _, ty, body }, OptionBNoStdExprAst::ForallE { ty: exp_ty, body: exp_body }) => {
+            verify_exact_ast_in_env(env, *ty, exp_ty, err_code, next_d)?;
+            verify_exact_ast_in_env(env, *body, exp_body, err_code, next_d)
+        }
+        (ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ }, OptionBNoStdExprAst::LetE { ty: exp_ty, val: exp_val, body: exp_body }) => {
+            verify_exact_ast_in_env(env, *ty, exp_ty, err_code, next_d)?;
+            verify_exact_ast_in_env(env, *val, exp_val, err_code, next_d)?;
+            verify_exact_ast_in_env(env, *body, exp_body, err_code, next_d)
+        }
+        (ExportExpr::Proj { type_name, idx, struct_expr }, OptionBNoStdExprAst::Proj { type_name: exp_tn, idx: exp_idx, struct_expr: exp_struct }) => {
+            if !env.name_matches_dotted(*type_name, exp_tn) || idx != exp_idx {
+                return Err(mis(format!("proj mismatch: expected `{exp_tn}.{exp_idx}`, found `{}.{idx}`", env.display_name_view(*type_name))));
+            }
+            verify_exact_ast_in_env(env, *struct_expr, exp_struct, err_code, next_d)
+        }
+        (ExportExpr::Lit(ExportLit::NatVal(a)), OptionBNoStdExprAst::NatVal(e)) if a == e => Ok(()),
+        (ExportExpr::Lit(ExportLit::StrVal(a)), OptionBNoStdExprAst::StrVal(e)) if a == e => Ok(()),
+        _ => Err(mis(format!("structural AST mismatch at depth {depth}: actual `{actual:?}` != expected `{expected:?}`"))),
+    }
+}
+
+fn resolve_monomorphic_def<'a>(
+    dag: &'a ExportDag,
+    name: &str,
+    err_code: &'static str,
+) -> Result<(u32, &'a ExportDecl, u64), OptionBNoStdError> {
+    let key = dag.names.lookup_dotted(name).ok_or_else(|| {
+        OptionBNoStdError::new(err_code, format!("export DAG omits required consumer-bound def `{name}`"))
+    })?;
+    let def = dag.decls.get(&key).filter(|d| d.kind == ExportDeclKind::Def).ok_or_else(|| {
+        OptionBNoStdError::new(err_code, format!("export DAG omits required consumer-bound def `{name}`"))
+    })?;
+    check_export_dag_decl_kind_and_binding(
+        def.kind.tag(),
+        false,
+        true,
+        def.value_expr.is_some(),
+        def.level_params.len(),
+        true,
+    )
+    .map_err(|_| {
+        OptionBNoStdError::new(
+            err_code,
+            format!("consumer-bound def `{name}` must be monomorphic with a value expression"),
+        )
+    })?;
+    let val_id = def.value_expr.ok_or_else(|| {
+        OptionBNoStdError::new(err_code, format!("consumer-bound def `{name}` has no value expression"))
+    })?;
+    Ok((key, def, val_id))
+}
+
+fn check_decl_structural_integrity(dag: &ExportDag, decl: &ExportDecl) -> Result<(), OptionBNoStdError> {
+    let ExportDecl {
+        name: decl_name,
+        kind: _,
+        ref level_params,
+        type_expr: _,
+        value_expr,
+        ref detail,
+    } = *decl;
+    let disp = || dag.names.display(decl_name);
+    let lp_count = check_export_dag_level_param_count_and_unique(level_params, MAX_NOSTD_EXPR_DEPTH)
+        .map_err(|_| optb_parse_err(format!("declaration `{}` has duplicate or excessive levelParams", disp())))?;
+
+    match detail {
+        ExportDeclDetail::Quot { quot_kind } => {
+            let name_ok = dag.names.matches_dotted_str(decl_name, quot_kind.expected_name());
+            check_quot_decl_header_and_arity(
+                quot_kind.tag(),
+                name_ok,
+                lp_count,
+                value_expr.is_some(),
+            )
+            .map_err(|_| {
+                optb_parse_err(format!(
+                    "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, levelParams={lp_count})",
+                    disp()
+                ))
+            })?;
+        }
+        ExportDeclDetail::Ind {
+            num_params,
+            num_indices: _,
+            all,
+            ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested,
+        } => {
+            if value_expr.is_some() || (*num_nested != 0 && !dag.is_pinned_lean435_nested_decl(decl_name)) {
+                return Err(optb_parse_err(format!("invalid inductive declaration `{}` (value_expr or unsupported nested inductive)", disp())));
+            }
+            if all.is_empty() || !all.contains(&decl_name) {
+                return Err(optb_parse_err(format!("inductive `{}` missing from its own `all` list", disp())));
+            }
+            for &sib in all {
+                let sdecl = dag.decls.get(&sib).ok_or_else(|| {
+                    optb_parse_err(format!("inductive `{}` references missing mutual sibling `{}`", disp(), dag.names.display(sib)))
+                })?;
+                let ExportDeclDetail::Ind { num_params: s_np, num_indices: _, all: ref s_all, ctors: _, is_rec: _, is_reflexive: _, num_nested: s_nested } = sdecl.detail else {
+                    return Err(optb_parse_err(format!("inductive `{}` mutual sibling `{}` is not an inductive", disp(), dag.names.display(sib))));
+                };
+                if sdecl.level_params != *level_params || s_np != *num_params || s_all != all || s_nested != *num_nested
+                    || (s_nested != 0 && !dag.is_pinned_lean435_nested_decl(sib))
+                {
+                    return Err(optb_parse_err(format!("inductive `{}` mutual sibling `{}` metadata mismatch", disp(), dag.names.display(sib))));
+                }
+            }
+            for (expected_cidx, &ctor_nm) in ctors.iter().enumerate() {
+                let cdecl = dag.decls.get(&ctor_nm).ok_or_else(|| {
+                    optb_parse_err(format!("inductive `{}` references missing constructor `{}`", disp(), dag.names.display(ctor_nm)))
+                })?;
+                let ExportDeclDetail::Ctor { induct: c_ind, cidx: c_cidx, num_params: c_np, num_fields: _ } = cdecl.detail else {
+                    return Err(optb_parse_err(format!("inductive `{}` constructor `{}` is not a Ctor", disp(), dag.names.display(ctor_nm))));
+                };
+                if c_ind != decl_name || c_cidx != expected_cidx as u64 || c_np != *num_params || cdecl.level_params != *level_params {
+                    return Err(optb_parse_err(format!("inductive `{}` constructor `{}` metadata mismatch", disp(), dag.names.display(ctor_nm))));
+                }
+            }
+        }
+        ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields: _ } => {
+            if value_expr.is_some() {
+                return Err(optb_parse_err(format!("ctor `{}` unexpectedly carries a value expression", disp())));
+            }
+            let idecl = dag.decls.get(induct).ok_or_else(|| {
+                optb_parse_err(format!("ctor `{}` references unknown inductive `{}`", disp(), dag.names.display(*induct)))
+            })?;
+            let ExportDeclDetail::Ind { num_params: i_np, num_indices: _, all: _, ctors: ref i_ctors, is_rec: _, is_reflexive: _, num_nested: _ } = idecl.detail else {
+                return Err(optb_parse_err(format!("ctor `{}` target `{}` is not an inductive", disp(), dag.names.display(*induct))));
+            };
+            let listed = usize::try_from(*cidx).ok().and_then(|idx| i_ctors.get(idx)).is_some_and(|&nm| nm == decl_name);
+            if !listed || *num_params != i_np || *level_params != idecl.level_params {
+                return Err(optb_parse_err(format!("forged or inconsistent ctor `{}` for inductive `{}`", disp(), dag.names.display(*induct))));
+            }
+        }
+        ExportDeclDetail::Rec { all, num_params, num_indices: _, num_motives: _, num_minors: _, rules, k: _ } => {
+            if value_expr.is_some() || all.is_empty() {
+                return Err(optb_parse_err(format!("invalid recursor `{}` (empty `all` or unexpected value)", disp())));
+            }
+            let first_ind = dag.decls.get(&all[0]).ok_or_else(|| {
+                optb_parse_err(format!("recursor `{}` references missing inductive `{}`", disp(), dag.names.display(all[0])))
+            })?;
+            let ExportDeclDetail::Ind { num_params: i_np, num_indices: _, all: ref i_all, ctors: _, is_rec: _, is_reflexive: _, num_nested: i_nested } = first_ind.detail else {
+                return Err(optb_parse_err(format!("recursor `{}` target `{}` is not an inductive", disp(), dag.names.display(all[0]))));
+            };
+            if *num_params != i_np || i_all != all
+                || (i_nested != 0 && !(dag.is_pinned_lean435_nested_decl(decl_name) && dag.is_pinned_lean435_nested_decl(all[0])))
+            {
+                return Err(optb_parse_err(format!("recursor `{}` disagrees with inductive `{}` metadata", disp(), dag.names.display(all[0]))));
+            }
+            for &ExportRecRule { ctor, nfields, rhs: _ } in rules {
+                let cdecl = dag.decls.get(&ctor).ok_or_else(|| {
+                    optb_parse_err(format!("recursor `{}` rule references missing ctor `{}`", disp(), dag.names.display(ctor)))
+                })?;
+                let ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: c_nf } = cdecl.detail else {
+                    return Err(optb_parse_err(format!("recursor `{}` rule target `{}` is not a ctor", disp(), dag.names.display(ctor))));
+                };
+                if nfields != c_nf {
+                    return Err(optb_parse_err(format!("recursor `{}` rule `{}` nfields ({nfields}) != ctor num_fields ({c_nf})", disp(), dag.names.display(ctor))));
+                }
+            }
+        }
+        ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque => {}
+    }
+    Ok(())
+}
+
 /// Parse and perform full `#![no_std]` Option B C1 AST/DAG verification on `raw_ndjson`.
 ///
 /// Returns both the parsed [`ExportDag`] (for immediate downstream kernel typechecking via
@@ -3942,19 +3629,13 @@ pub fn audit_option_b_export_nostd(
         max_export_bytes,
     } = *binding;
 
-    // 1. Parse AND unconditionally pin EVERY declared axiom against
-    //    `NOSTD_PINNED_PERMITTED_AXIOM_PINS` via the compile-time-sealed `AxiomPinnedExportDag`.
+    // 1. Parse AND unconditionally pin EVERY declared axiom via `AxiomPinnedExportDag`.
     let pinned_dag = AxiomPinnedExportDag::parse_and_pin_axioms(raw_ndjson, max_export_bytes)?;
     let ordered_axioms = pinned_dag.verified_axioms().to_vec();
     let dag = pinned_dag.into_dag();
     let format_version = dag
         .format_version()
-        .ok_or_else(|| {
-            OptionBNoStdError::new(
-                E_NOSTD_OPTB_PARSE_INVALID,
-                "Option B export NDJSON missing meta.format.version",
-            )
-        })?
+        .ok_or_else(|| optb_parse_err("Option B export NDJSON missing meta.format.version"))?
         .to_string();
 
     // Also verify any caller-supplied pins for declared axioms in `pinned_base_decls`.
@@ -3963,14 +3644,21 @@ pub fn audit_option_b_export_nostd(
         let ax_name = dag.names.display(ax);
         if let Some(expected_digest) = pinned_base_decls.get(&ax_name) {
             let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
-            if actual_digest != *expected_digest {
+            let bit = check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual_digest, expected_digest)
+                .map_err(|_| {
+                    OptionBNoStdError::new(
+                        E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
+                        format!(
+                            "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with pin `{}`",
+                            encode_hex32(&actual_digest),
+                            encode_hex32(expected_digest)
+                        ),
+                    )
+                })?;
+            if bit == 0 {
                 return Err(OptionBNoStdError::new(
-                    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                    format!(
-                        "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with pin `{}`",
-                        encode_hex32(&actual_digest),
-                        encode_hex32(expected_digest)
-                    ),
+                    E_NOSTD_OPTB_FORBIDDEN_AXIOM,
+                    format!("unrecognized axiom `{ax_name}`"),
                 ));
             }
         }
@@ -3979,18 +3667,12 @@ pub fn audit_option_b_export_nostd(
     // 2. Verify all pinned base declaration transitive Merkle digests & populate authorized_base.
     let mut verified_base_decls: usize = 0;
     for (decl_name, expected_digest) in pinned_base_decls {
-        let key = dag.names.lookup_dotted(decl_name).ok_or_else(|| {
+        let key = dag.names.lookup_dotted(decl_name).filter(|k| dag.decls.contains_key(k)).ok_or_else(|| {
             OptionBNoStdError::new(
                 E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
                 format!("pinned base declaration `{decl_name}` missing from export DAG"),
             )
         })?;
-        if !dag.decls.contains_key(&key) {
-            return Err(OptionBNoStdError::new(
-                E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                format!("pinned base declaration `{decl_name}` missing from export DAG"),
-            ));
-        }
         let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(key, &mut ctx, 0)?;
         if actual_digest != *expected_digest {
             return Err(OptionBNoStdError::new(
@@ -4004,379 +3686,26 @@ pub fn audit_option_b_export_nostd(
         }
         verified_base_decls = verified_base_decls.saturating_add(1);
     }
+    let DeclDigestCtx { visiting: _, decl_memo: _, authorized: authorized_base } = ctx;
 
-    let DeclDigestCtx {
-        visiting: _,
-        decl_memo: _,
-        authorized: authorized_base,
-    } = ctx;
-
-    // 3. Protected-namespace anti-injection: reject any unpinned decl under protected prefixes.
-    for &decl_id in dag.decls.keys() {
-        if protected_namespaces
-            .iter()
-            .any(|p| dag.names.in_protected_namespace(decl_id, p))
+    // 3. Protected-namespace anti-injection + structural validation of Quot/Ind/Ctor/Rec decls.
+    for (&decl_id, decl) in &dag.decls {
+        if protected_namespaces.iter().any(|p| dag.names.in_protected_namespace(decl_id, p))
             && !authorized_base.contains(&decl_id)
         {
             return Err(OptionBNoStdError::new(
                 E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                format!(
-                    "unpinned declaration `{}` injected inside protected base namespace",
-                    dag.names.display(decl_id)
-                ),
+                format!("unpinned declaration `{}` injected inside protected base namespace", dag.names.display(decl_id)),
             ));
         }
-    }
-
-    // 3b. Structural validation of Quot/Ind/Ctor/Rec declarations (fail-closed against forged decls).
-    for decl in dag.decls.values() {
-        let ExportDecl {
-            name: decl_name,
-            kind: _,
-            ref level_params,
-            type_expr: _,
-            value_expr,
-            ref detail,
-        } = *decl;
-        match detail {
-            ExportDeclDetail::Quot { quot_kind } => {
-                if value_expr.is_some() {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "quot declaration `{}` unexpectedly carries a value expression",
-                            dag.names.display(decl_name)
-                        ),
-                    ));
-                }
-                let valid_quot = match quot_kind {
-                    QuotKind::Type => {
-                        dag.names.matches_dotted_str(decl_name, "Quot") && level_params.len() == 1
-                    }
-                    QuotKind::Ctor => {
-                        dag.names.matches_dotted_str(decl_name, "Quot.mk")
-                            && level_params.len() == 1
-                    }
-                    QuotKind::Lift => {
-                        dag.names.matches_dotted_str(decl_name, "Quot.lift")
-                            && level_params.len() == 2
-                    }
-                    QuotKind::Ind => {
-                        dag.names.matches_dotted_str(decl_name, "Quot.ind")
-                            && level_params.len() == 1
-                    }
-                };
-                if !valid_quot {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "forged or non-standard quot declaration `{}` (kind={quot_kind:?}, levelParams={})",
-                            dag.names.display(decl_name),
-                            level_params.len()
-                        ),
-                    ));
-                }
-            }
-            ExportDeclDetail::Ind {
-                num_params,
-                num_indices: _,
-                all,
-                ctors,
-                is_rec: _,
-                is_reflexive: _,
-                num_nested,
-            } => {
-                if value_expr.is_some()
-                    || (*num_nested != 0 && !dag.is_pinned_lean435_nested_decl(decl_name))
-                {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "invalid inductive declaration `{}` (value_expr or unsupported nested inductive)",
-                            dag.names.display(decl_name)
-                        ),
-                    ));
-                }
-                if all.is_empty() || !all.contains(&decl_name) {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "inductive `{}` missing from its own `all` list",
-                            dag.names.display(decl_name)
-                        ),
-                    ));
-                }
-                for &sib in all {
-                    let Some(sdecl) = dag.decls.get(&sib) else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` references missing mutual sibling `{}`",
-                                dag.names.display(decl_name),
-                                dag.names.display(sib)
-                            ),
-                        ));
-                    };
-                    let ExportDeclDetail::Ind {
-                        num_params: s_np,
-                        num_indices: _,
-                        all: ref s_all,
-                        ctors: _,
-                        is_rec: _,
-                        is_reflexive: _,
-                        num_nested: s_nested,
-                    } = sdecl.detail
-                    else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` mutual sibling `{}` is not an inductive",
-                                dag.names.display(decl_name),
-                                dag.names.display(sib)
-                            ),
-                        ));
-                    };
-                    if sdecl.level_params != *level_params
-                        || s_np != *num_params
-                        || s_all != all
-                        || s_nested != *num_nested
-                        || (s_nested != 0 && !dag.is_pinned_lean435_nested_decl(sib))
-                    {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` mutual sibling `{}` metadata mismatch",
-                                dag.names.display(decl_name),
-                                dag.names.display(sib)
-                            ),
-                        ));
-                    }
-                }
-                for (expected_cidx, &ctor_nm) in ctors.iter().enumerate() {
-                    let Some(cdecl) = dag.decls.get(&ctor_nm) else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` references missing constructor `{}`",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor_nm)
-                            ),
-                        ));
-                    };
-                    let ExportDeclDetail::Ctor {
-                        induct: c_ind,
-                        cidx: c_cidx,
-                        num_params: c_np,
-                        num_fields: _,
-                    } = cdecl.detail
-                    else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` constructor `{}` is not a Ctor",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor_nm)
-                            ),
-                        ));
-                    };
-                    if c_ind != decl_name
-                        || c_cidx != expected_cidx as u64
-                        || c_np != *num_params
-                        || cdecl.level_params != *level_params
-                    {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "inductive `{}` constructor `{}` metadata mismatch",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor_nm)
-                            ),
-                        ));
-                    }
-                }
-            }
-            ExportDeclDetail::Ctor {
-                induct,
-                cidx,
-                num_params,
-                num_fields: _,
-            } => {
-                if value_expr.is_some() {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "ctor `{}` unexpectedly carries a value expression",
-                            dag.names.display(decl_name)
-                        ),
-                    ));
-                }
-                let Some(idecl) = dag.decls.get(induct) else {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "ctor `{}` references unknown inductive `{}`",
-                            dag.names.display(decl_name),
-                            dag.names.display(*induct)
-                        ),
-                    ));
-                };
-                let ExportDeclDetail::Ind {
-                    num_params: i_np,
-                    num_indices: _,
-                    all: _,
-                    ctors: ref i_ctors,
-                    is_rec: _,
-                    is_reflexive: _,
-                    num_nested: _,
-                } = idecl.detail
-                else {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "ctor `{}` target `{}` is not an inductive",
-                            dag.names.display(decl_name),
-                            dag.names.display(*induct)
-                        ),
-                    ));
-                };
-                let cidx_usize = usize::try_from(*cidx).ok();
-                let listed = cidx_usize
-                    .and_then(|idx| i_ctors.get(idx))
-                    .is_some_and(|&listed_nm| listed_nm == decl_name);
-                if !listed || *num_params != i_np || *level_params != idecl.level_params {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "forged or inconsistent ctor `{}` for inductive `{}`",
-                            dag.names.display(decl_name),
-                            dag.names.display(*induct)
-                        ),
-                    ));
-                }
-            }
-            ExportDeclDetail::Rec {
-                all,
-                num_params,
-                num_indices: _,
-                num_motives: _,
-                num_minors: _,
-                rules,
-                k: _,
-            } => {
-                if value_expr.is_some() || all.is_empty() {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "invalid recursor `{}` (empty `all` or unexpected value)",
-                            dag.names.display(decl_name)
-                        ),
-                    ));
-                }
-                let Some(first_ind) = dag.decls.get(&all[0]) else {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "recursor `{}` references missing inductive `{}`",
-                            dag.names.display(decl_name),
-                            dag.names.display(all[0])
-                        ),
-                    ));
-                };
-                let ExportDeclDetail::Ind {
-                    num_params: i_np,
-                    num_indices: _,
-                    all: ref i_all,
-                    ctors: _,
-                    is_rec: _,
-                    is_reflexive: _,
-                    num_nested: i_nested,
-                } = first_ind.detail
-                else {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "recursor `{}` target `{}` is not an inductive",
-                            dag.names.display(decl_name),
-                            dag.names.display(all[0])
-                        ),
-                    ));
-                };
-                if *num_params != i_np
-                    || i_all != all
-                    || (i_nested != 0
-                        && !(dag.is_pinned_lean435_nested_decl(decl_name)
-                            && dag.is_pinned_lean435_nested_decl(all[0])))
-                {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_PARSE_INVALID,
-                        format!(
-                            "recursor `{}` disagrees with inductive `{}` metadata",
-                            dag.names.display(decl_name),
-                            dag.names.display(all[0])
-                        ),
-                    ));
-                }
-                for rule in rules {
-                    let ExportRecRule {
-                        ctor,
-                        nfields,
-                        rhs: _,
-                    } = *rule;
-                    let Some(cdecl) = dag.decls.get(&ctor) else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "recursor `{}` rule references missing ctor `{}`",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor)
-                            ),
-                        ));
-                    };
-                    let ExportDeclDetail::Ctor {
-                        induct: _,
-                        cidx: _,
-                        num_params: _,
-                        num_fields: c_nf,
-                    } = cdecl.detail
-                    else {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "recursor `{}` rule target `{}` is not a ctor",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor)
-                            ),
-                        ));
-                    };
-                    if nfields != c_nf {
-                        return Err(OptionBNoStdError::new(
-                            E_NOSTD_OPTB_PARSE_INVALID,
-                            format!(
-                                "recursor `{}` rule `{}` nfields ({nfields}) != ctor num_fields ({c_nf})",
-                                dag.names.display(decl_name),
-                                dag.names.display(ctor)
-                            ),
-                        ));
-                    }
-                }
-            }
-            ExportDeclDetail::Axiom
-            | ExportDeclDetail::Def { hints: _ }
-            | ExportDeclDetail::Thm
-            | ExportDeclDetail::Opaque => {}
-        }
+        check_decl_structural_integrity(&dag, decl)?;
     }
 
     // 4. Verify monomorphic target theorem presence & exact structural AST equality.
-    let thm_key = dag.names.lookup_dotted(theorem_name).ok_or_else(|| {
-        OptionBNoStdError::new(
-            E_NOSTD_OPTB_THEOREM_MISSING,
-            format!("target theorem `{theorem_name}` missing from Option B export DAG"),
-        )
-    })?;
     let thm = dag
-        .decls
-        .get(&thm_key)
+        .names
+        .lookup_dotted(theorem_name)
+        .and_then(|k| dag.decls.get(&k))
         .filter(|d| d.kind == ExportDeclKind::Thm)
         .ok_or_else(|| {
             OptionBNoStdError::new(
@@ -4384,18 +3713,21 @@ pub fn audit_option_b_export_nostd(
                 format!("target declaration `{theorem_name}` is absent or not a theorem"),
             )
         })?;
-    if !thm.level_params.is_empty() {
-        return Err(OptionBNoStdError::new(
+    check_export_dag_decl_kind_and_binding(
+        thm.kind.tag(),
+        false,
+        true,
+        thm.value_expr.is_some(),
+        thm.level_params.len(),
+        true,
+    )
+    .map_err(|_| {
+        OptionBNoStdError::new(
             E_NOSTD_OPTB_THEOREM_MISSING,
-            format!("target theorem `{theorem_name}` has non-empty universe levelParams"),
-        ));
-    }
-    dag.verify_exact_ast(
-        thm.type_expr,
-        expected_statement,
-        E_NOSTD_OPTB_STMT_MISMATCH,
-        0,
-    )?;
+            format!("target theorem `{theorem_name}` has non-empty universe levelParams or missing proof value"),
+        )
+    })?;
+    dag.verify_exact_ast(thm.type_expr, expected_statement, E_NOSTD_OPTB_STMT_MISMATCH, 0)?;
     let theorem_type_blake3 = dag.expr_merkle_digest(thm.type_expr)?;
 
     // 5. Verify consumer-bound expected definitions (`ExactDefValueAst` & `ByteListMatchingBlake3`).
@@ -4403,113 +3735,30 @@ pub fn audit_option_b_export_nostd(
     let mut exact_def_val_ids: Vec<(String, u64)> = Vec::with_capacity(expected_defs.len());
 
     for OptionBNoStdExpectedDef { name, expected } in expected_defs {
-        let key_opt = dag.names.lookup_dotted(name);
         match expected {
             OptionBNoStdExpectedDefValue::ExactDefValueAst(ast) => {
-                let key = key_opt.ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
-                        format!("export DAG omits required consumer-bound def `{name}`"),
-                    )
-                })?;
-                let def = dag
-                    .decls
-                    .get(&key)
-                    .filter(|d| d.kind == ExportDeclKind::Def)
-                    .ok_or_else(|| {
-                        OptionBNoStdError::new(
-                            E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
-                            format!("export DAG omits required consumer-bound def `{name}`"),
-                        )
-                    })?;
-                if !def.level_params.is_empty() {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
-                        format!("consumer-bound def `{name}` has non-empty levelParams"),
-                    ));
-                }
-                let val_id = def.value_expr.ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
-                        format!("consumer-bound def `{name}` has no value expression"),
-                    )
-                })?;
+                let (key, _, val_id) = resolve_monomorphic_def(&dag, name, E_NOSTD_OPTB_DEF_VALUE_MISMATCH)?;
                 dag.verify_exact_ast(val_id, ast, E_NOSTD_OPTB_DEF_VALUE_MISMATCH, 0)?;
                 value_bound_consts.insert(key);
                 exact_def_val_ids.push((name.clone(), val_id));
             }
-            OptionBNoStdExpectedDefValue::ByteListMatchingBlake3 {
-                layout,
-                expected_blake3,
-                expected_len,
-            } => {
-                let key = key_opt.ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-                        format!("export DAG omits required artifact byte-list def `{name}`"),
-                    )
-                })?;
-                let def = dag
-                    .decls
-                    .get(&key)
-                    .filter(|d| d.kind == ExportDeclKind::Def)
-                    .ok_or_else(|| {
-                        OptionBNoStdError::new(
-                            E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-                            format!("export DAG omits required artifact byte-list def `{name}`"),
-                        )
-                    })?;
-                if !def.level_params.is_empty() {
-                    return Err(OptionBNoStdError::new(
-                        E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-                        format!("artifact byte-list def `{name}` has non-empty levelParams"),
-                    ));
-                }
+            OptionBNoStdExpectedDefValue::ByteListMatchingBlake3 { layout, expected_blake3, expected_len } => {
+                let (key, def, val_id) = resolve_monomorphic_def(&dag, name, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH)?;
                 let list_u8 = OptionBNoStdExprAst::app(
                     OptionBNoStdExprAst::Const("List".to_string()),
                     OptionBNoStdExprAst::Const("UInt8".to_string()),
                 );
                 let expected_ty_ast = match layout {
                     ByteListLayout::FlatU8 => list_u8,
-                    ByteListLayout::ChunkedListU8 => OptionBNoStdExprAst::app(
-                        OptionBNoStdExprAst::Const("List".to_string()),
-                        list_u8,
-                    ),
+                    ByteListLayout::ChunkedListU8 => OptionBNoStdExprAst::app(OptionBNoStdExprAst::Const("List".to_string()), list_u8),
                 };
-                dag.verify_exact_ast(
-                    def.type_expr,
-                    &expected_ty_ast,
-                    E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-                    0,
-                )?;
-                let list_id = dag.names.lookup_dotted("List").ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                        "unpinned Lean prelude constant `List`",
-                    )
-                })?;
-                let u8_id = dag.names.lookup_dotted("UInt8").ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                        "unpinned Lean prelude constant `UInt8`",
-                    )
-                })?;
-                dag.require_authorized_prelude(
-                    list_id,
-                    &authorized_base,
-                    "ByteListMatchingBlake3 type List",
-                )?;
-                dag.require_authorized_prelude(
-                    u8_id,
-                    &authorized_base,
-                    "ByteListMatchingBlake3 type UInt8",
-                )?;
-                let val_id = def.value_expr.ok_or_else(|| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-                        format!("artifact byte-list def `{name}` has no value expression"),
-                    )
-                })?;
+                dag.verify_exact_ast(def.type_expr, &expected_ty_ast, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, 0)?;
+                for (prelude_nm, ctx_label) in [("List", "ByteListMatchingBlake3 type List"), ("UInt8", "ByteListMatchingBlake3 type UInt8")] {
+                    let pid = dag.names.lookup_dotted(prelude_nm).ok_or_else(|| {
+                        OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("unpinned Lean prelude constant `{prelude_nm}`"))
+                    })?;
+                    dag.require_authorized_prelude(pid, &authorized_base, ctx_label)?;
+                }
                 let decoded = dag.decode_bytes_expr(val_id, *layout, &authorized_base)?;
                 let actual_blake3 = *blake3::hash(&decoded).as_bytes();
                 if decoded.len() != *expected_len || actual_blake3 != *expected_blake3 {
@@ -4529,31 +3778,21 @@ pub fn audit_option_b_export_nostd(
         }
     }
 
-    // 6. C1 value-binding closure: every reachable non-base constant in target theorem type AND
-    //    bound def values MUST be explicitly pinned in `expected_defs` (zero unbound non-base consts).
-    for dep in dag.collect_nonbase_const_refs(thm.type_expr, &authorized_base)? {
-        if !value_bound_consts.contains(&dep) {
-            return Err(OptionBNoStdError::new(
-                E_NOSTD_OPTB_UNBOUND_CONST,
-                format!(
-                    "target theorem `{theorem_name}` references unbound non-base constant `{}`",
-                    dag.names.display(dep)
-                ),
-            ));
-        }
-    }
-    for (def_name, val_id) in &exact_def_val_ids {
-        for dep in dag.collect_nonbase_const_refs(*val_id, &authorized_base)? {
+    // 6. C1 value-binding closure: zero unbound non-base constants in theorem type or bound defs.
+    let check_closure = |expr_id: u64, label: &str| -> Result<(), OptionBNoStdError> {
+        for dep in dag.collect_nonbase_const_refs(expr_id, &authorized_base)? {
             if !value_bound_consts.contains(&dep) {
                 return Err(OptionBNoStdError::new(
                     E_NOSTD_OPTB_UNBOUND_CONST,
-                    format!(
-                        "consumer-bound def `{def_name}` references unbound non-base constant `{}`",
-                        dag.names.display(dep)
-                    ),
+                    format!("{label} references unbound non-base constant `{}`", dag.names.display(dep)),
                 ));
             }
         }
+        Ok(())
+    };
+    check_closure(thm.type_expr, &format!("target theorem `{theorem_name}`"))?;
+    for (def_name, val_id) in &exact_def_val_ids {
+        check_closure(*val_id, &format!("consumer-bound def `{def_name}`"))?;
     }
 
     let report = OptionBNoStdAuditReport {

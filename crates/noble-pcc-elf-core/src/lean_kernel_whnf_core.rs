@@ -1303,3 +1303,71 @@ pub fn verify_def_eq_trace_fuel_bounded(
         }
     }
 }
+
+/// Verus-verified atomic WHNF step-fuel and recursion-depth budget check.
+///
+/// Guarantees that `depth <= max_depth`, `depth < usize::MAX`, and `steps < max_steps`
+/// before advancing both counters by exactly 1 (`(steps + 1, depth + 1)`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok((next_steps, next_depth)) =>
+                depth <= max_depth
+                && depth < usize::MAX
+                && steps < max_steps
+                && steps < u64::MAX
+                && next_steps == steps + 1u64
+                && next_depth == depth + 1usize,
+            Err(WhnfCoreError::DepthExceeded) => depth > max_depth || depth == usize::MAX,
+            Err(WhnfCoreError::FuelExhausted) =>
+                depth <= max_depth && depth < usize::MAX && (steps >= max_steps || steps == u64::MAX),
+            Err(_) => false,
+        },
+))]
+pub fn check_whnf_step_budget_and_depth(
+    steps: u64,
+    max_steps: u64,
+    depth: usize,
+    max_depth: usize,
+) -> Result<(u64, usize), WhnfCoreError> {
+    if depth > max_depth || depth == usize::MAX {
+        return Err(WhnfCoreError::DepthExceeded);
+    }
+    if steps >= max_steps || steps == u64::MAX {
+        return Err(WhnfCoreError::FuelExhausted);
+    }
+    Ok((steps + 1u64, depth + 1usize))
+}
+
+/// Verus-verified fuel-charged definitional-equality structural match gate.
+///
+/// Charges exactly 1 step against `max_steps` (failing closed on fuel exhaustion) and
+/// returns `true` iff either the hash-consed expression IDs are identical (`lhs_id == rhs_id`)
+/// or the decomposed application heads agree and have identical argument arity.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok((next_steps, matched)) =>
+                steps < max_steps
+                && steps < u64::MAX
+                && next_steps == steps + 1u64
+                && (matched <==> (lhs_id == rhs_id || (heads_equal && lhs_args_len == rhs_args_len))),
+            Err(WhnfCoreError::FuelExhausted) => steps >= max_steps || steps == u64::MAX,
+            Err(_) => false,
+        },
+))]
+pub fn check_def_eq_fuel_and_structural_match(
+    steps: u64,
+    max_steps: u64,
+    lhs_id: u32,
+    rhs_id: u32,
+    lhs_args_len: usize,
+    rhs_args_len: usize,
+    heads_equal: bool,
+) -> Result<(u64, bool), WhnfCoreError> {
+    if steps >= max_steps || steps == u64::MAX {
+        return Err(WhnfCoreError::FuelExhausted);
+    }
+    let matched = lhs_id == rhs_id || (heads_equal && lhs_args_len == rhs_args_len);
+    Ok((steps + 1u64, matched))
+}
