@@ -11,4 +11,6 @@ pub mod ratchet_core;
 pub mod research_core;
 pub mod ssa_core;
 pub mod store_core;
+pub mod tools_dev_core;
+pub mod tools_runtime_core;
 pub mod workflow_xtask_core;

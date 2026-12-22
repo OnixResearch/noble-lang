@@ -1801,6 +1801,7 @@ name = "noble-code-bind-fixture"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "noble-verify-core",
 ]
 
@@ -1809,6 +1810,7 @@ name = "noble-codebase"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "redb",
  "rusqlite",
  "serde",
@@ -1820,6 +1822,7 @@ name = "noble-compiler-lab-bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
@@ -1830,6 +1833,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -1840,6 +1844,7 @@ name = "noble-goose-bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
@@ -1851,6 +1856,7 @@ dependencies = [
  "blake3",
  "noble-pcc-core",
  "noble-spec-dossier",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -1870,6 +1876,7 @@ dependencies = [
  "noble-sqlite",
  "noble-ssa-ast",
  "noble-store-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -1881,6 +1888,7 @@ name = "noble-isa-lap"
 version = "0.1.0"
 dependencies = [
  "noble-ssa",
+ "noble-verified-cores",
 ]
 
 [[package]]
@@ -1894,6 +1902,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-research",
  "noble-ssa",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -1927,6 +1936,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -1976,6 +1986,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-ssa",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
@@ -1990,6 +2001,7 @@ dependencies = [
  "noble-pack",
  "noble-ssa",
  "noble-ssa-ast",
+ "noble-verified-cores",
  "noble-verify-core",
  "noble-witness-check",
  "serde",
@@ -2002,6 +2014,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -2017,6 +2030,7 @@ dependencies = [
  "noble-sqlite-kernels",
  "noble-ssa",
  "noble-store-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "noble-witness-check",
  "serde",
@@ -2041,6 +2055,7 @@ dependencies = [
  "blake3",
  "noble-lower",
  "noble-ssa",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -2052,6 +2067,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-ssa-ast",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
@@ -2069,6 +2085,7 @@ name = "noble-stepper"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
@@ -2078,10 +2095,15 @@ name = "noble-store-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "noble-verified-cores"
+version = "0.1.0"
 
 [[package]]
 name = "noble-verify-core"

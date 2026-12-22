@@ -52,6 +52,7 @@ name = "daemon_shell_trace_replay"
 path = "tests/daemon_shell_trace_replay.rs"
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }

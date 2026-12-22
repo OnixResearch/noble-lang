@@ -37,6 +37,7 @@ name = "daemon_shell_trace_replay"
 path = "tests/daemon_shell_trace_replay.rs"
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 # `NpkgV3CodeBound`: Fleet `MachineByteCodeBound` provenance is derived from a code-bound replay,
 # never read from the catalog alone (audit F6).

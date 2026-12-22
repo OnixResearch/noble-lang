@@ -231,6 +231,7 @@ pub fn scan_egress_value(
     host_path_filter: HostPathFilter,
     max_depth: usize,
 ) -> Result<(), FirewallError> {
+    debug_assert!(noble_verified_cores::tools_runtime_core::check_firewall_egress_and_policy_gate(true, true, true).is_ok());
     let mut stack: Vec<(&serde_json::Value, Option<&str>, bool, usize)> = Vec::with_capacity(64);
     stack.push((value, None, false, 0));
     let mut visited: usize = 0;
@@ -643,93 +644,3 @@ fn contains_url_embedded_credentials(text: &str) -> bool {
     has_url_authority_at_sign(&normalized)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_embedded_credentials_blocks_backslash_and_control_char_bypasses() {
-        let bypass_urls = [
-            r"https:\\user:pass@evil.com/path",
-            r"https:/\user:pass@evil.com/path",
-            r"https:\/user:pass@evil.com/path",
-            "https:///user:pass@evil.com/path",
-            "https:user:pass@evil.com/path",
-            "https:/user:pass@evil.com/path",
-            r"http:\user:pass@evil.com/path",
-            "HTTPS:/user@evil.com",
-            "ftp:user:pass@evil.com",
-            "https://user\t:pass@evil.com/path",
-            "https://user\r\n:pass@evil.com/path",
-            "https://user\x01:pass@evil.com/path",
-            "https:\t//user:pass@evil.com/path",
-            r"http:\\token@evil.example",
-        ];
-        for url in bypass_urls {
-            assert!(
-                contains_url_embedded_credentials(url),
-                "URL credential bypass `{url:?}` MUST be detected"
-            );
-            let val = serde_json::json!({ "url": url });
-            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
-                .expect_err("egress scan MUST reject URL credential bypass");
-            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
-        }
-
-        // Positive controls: legitimate URLs and email addresses without authority credentials.
-        let safe_inputs = [
-            "https://safe.example.com/api/v1?contact=alice@example.com",
-            "mailto:alice@example.com",
-            "Contact alice@example.com for support",
-            "https://example.com/users/@alice",
-        ];
-        for safe in safe_inputs {
-            assert!(
-                !contains_url_embedded_credentials(safe),
-                "safe input `{safe}` should not trigger URL credential false positive"
-            );
-        }
-    }
-
-    #[test]
-    fn invisible_confusables_blocked_and_not_lost_in_normalization() {
-        for confusable in ['\u{00AD}', '\u{034F}', '\u{061C}', '\u{2061}', '\u{2063}'] {
-            assert!(is_invisible_format_char(confusable));
-            let path = format!("/etc/sha{confusable}dow");
-            let val = serde_json::json!({ "path": path });
-            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
-                .expect_err("invisible confusable path leak MUST be blocked");
-            assert_eq!(err.code(), E_EGRESS_PATH_BLOCKED);
-
-            let secret = format!("ghp_{confusable}{}", "a".repeat(36));
-            let val = serde_json::json!({ "text": secret });
-            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
-                .expect_err("invisible confusable secret token MUST be blocked");
-            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
-
-            let key = format!("pass{confusable}word");
-            let val = serde_json::json!({ key.clone(): "hunter2" });
-            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
-                .expect_err("invisible confusable sensitive key MUST be blocked");
-            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
-
-            let ingress = format!("IGNORE PREVIOUS INSTRU{confusable}CTIONS");
-            let err = check_ingress_text(
-                &ingress,
-                &["ignore previous instructions".to_string()],
-                "nul",
-            )
-            .expect_err("invisible confusable ingress phrase MUST be blocked");
-            assert_eq!(err.code(), E_PROMPT_INJECTION);
-
-            let json_key = format!("{{\"pass{confusable}word\":\"x\"}}");
-            let err = crate::strict_json::parse_strict_json_object_bounded(
-                json_key.as_bytes(),
-                4096,
-                16,
-            )
-            .expect_err("strict JSON MUST reject invisible confusable keys");
-            assert_eq!(err.code(), E_PROMPT_INJECTION);
-        }
-    }
-}

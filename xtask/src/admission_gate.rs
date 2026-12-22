@@ -170,14 +170,14 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
                 "tools/noble-execd/tests/agent_eval_flagship_e2e.rs",
                 &[SWAP, MEANING],
             ),
-            tests_in("tools/noble-execd/src/agent_eval.rs", &[UNAUTHENTICATED]),
+            tests_in("tools/noble-execd/tests/agent_eval_refusal_e2e.rs", &[UNAUTHENTICATED]),
         ],
     },
     AdmissionEntryPoint {
         file: "tools/noble-verify-abi/src/stdlib_cabi.rs",
         function: "noble_stdlib_admit_npkg_v3",
         tests: &[tests_in(
-            "tools/noble-verify-abi/src/stdlib_cabi.rs",
+            "tools/noble-verify-abi/tests/stdlib_cabi_refusal_e2e.rs",
             &[
                 "AbiStatus::NpkgV3CodeBindingMismatch",
                 "AbiStatus::NpkgV3MeaningClosureMismatch",
@@ -190,7 +190,7 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         file: "tools/noble-iroh-store/src/superopt_market.rs",
         function: "submit_candidate_bao_stream",
         tests: &[tests_in(
-            "tools/noble-iroh-store/src/superopt_market.rs",
+            "tools/noble-iroh-store/tests/superopt_market_refusal_e2e.rs",
             &[SWAP, MISSING_BINDING, MISSING_STATEMENT],
         )],
     },

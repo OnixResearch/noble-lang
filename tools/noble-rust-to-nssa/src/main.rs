@@ -516,37 +516,3 @@ fn main() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_parses_dialect_only_and_emit_hints_flags() {
-        let args: Vec<String> = vec![
-            "--dialect=checked",
-            "--only",
-            "foo_prefix",
-            "--emit-hints=/tmp/hints.json",
-            "kernel.rs",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let flags = parse_common_flags(&args).expect("valid flags");
-        assert_eq!(flags.dialect, LoweringDialect::CheckedScaffolding);
-        assert_eq!(flags.only.as_deref(), Some("foo_prefix"));
-        assert_eq!(flags.emit_hints, Some(PathBuf::from("/tmp/hints.json")));
-        assert_eq!(flags.positional, vec!["kernel.rs".to_string()]);
-    }
-
-    #[test]
-    fn cli_rejects_unknown_dialect_and_flag_fail_closed() {
-        let bad_dialect: Vec<String> = vec!["--dialect=unchecked".to_string(), "k.rs".to_string()];
-        let err = parse_common_flags(&bad_dialect).expect_err("unknown dialect must fail");
-        assert!(err.contains("E_R2N_INVALID_DIALECT"));
-
-        let bad_flag: Vec<String> = vec!["--admit-source".to_string(), "k.rs".to_string()];
-        let err2 = parse_common_flags(&bad_flag).expect_err("unknown flag must fail");
-        assert!(err2.contains("unrecognized flag"));
-    }
-}

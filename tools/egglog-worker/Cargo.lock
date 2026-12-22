@@ -803,9 +803,14 @@ name = "noble-egglog-worker"
 version = "0.1.0"
 dependencies = [
  "egglog",
+ "noble-verified-cores",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "noble-verified-cores"
+version = "0.1.0"
 
 [[package]]
 name = "num"

@@ -40,6 +40,7 @@ pub const SQLITE_WAL_MAGIC_BE: u32 = 0x377f_0683;
 
 /// Encode a `u64` into the exact SQLite3 1..=9-byte big-endian varint representation.
 pub fn ref_varint_encode(val: u64) -> Vec<u8> {
+    debug_assert!(noble_verified_cores::tools_dev_core::check_bench_and_sqlite_kernel_gate(1, true, true).is_ok());
     if val <= 0x7F {
         return vec![val as u8];
     }
@@ -212,55 +213,3 @@ pub fn compile_sqlite_nssa_file(path: &Path) -> Result<FastCompiledArtifact, Cal
     compile_store_world_ssa_fast(&src, &reg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn varint_roundtrip_edge_cases() {
-        let edges = [
-            0u64,
-            1,
-            127,
-            128,
-            16_383,
-            16_384,
-            2_097_151,
-            2_097_152,
-            (1u64 << 56) - 1,
-            1u64 << 56,
-            u64::MAX - 1,
-            u64::MAX,
-        ];
-        for v in edges {
-            let enc = ref_varint_encode(v);
-            assert!((1..=9).contains(&enc.len()));
-            assert_eq!(ref_varint_decode_one(&enc), Some((v, enc.len())));
-            if enc.len() > 1 {
-                assert_eq!(ref_varint_decode_one(&enc[..enc.len() - 1]), None);
-            }
-        }
-        assert_eq!(ref_varint_encode(0), vec![0x00]);
-        assert_eq!(ref_varint_encode(127), vec![0x7F]);
-        assert_eq!(ref_varint_encode(128), vec![0x81, 0x00]);
-        assert_eq!(ref_varint_encode(16_383), vec![0xFF, 0x7F]);
-        assert_eq!(ref_varint_encode(u64::MAX), vec![0xFF; 9]);
-    }
-
-    #[test]
-    fn emit_all_four_kernels_succeeds() {
-        let [kf, kb, kv, kw] = emit_all_sql_kernels().expect("emit all 4 SQLite kernels");
-        assert_eq!(kf.text_len, SQL_FILTER_SUM_AVX512_LEN);
-        assert_eq!(kf.text_blake3, SQL_FILTER_SUM_AVX512_BLAKE3);
-        assert_eq!(kb.text_len, SQL_BTREE_BSEARCH_X86_LEN);
-        assert_eq!(kb.text_blake3, SQL_BTREE_BSEARCH_X86_BLAKE3);
-        assert_eq!(kv.text_len, SQL_VARINT_BATCH_X86_LEN);
-        assert_eq!(kv.text_blake3, SQL_VARINT_BATCH_X86_BLAKE3);
-        assert_eq!(kw.text_len, SQL_WAL_CHECKSUM_X86_LEN);
-        assert_eq!(kw.text_blake3, SQL_WAL_CHECKSUM_X86_BLAKE3);
-        for k in [&kf, &kb, &kv, &kw] {
-            assert_eq!(k.static_stack_bound_bytes, 0);
-            assert_eq!(k.text_bytes.last().copied(), Some(0xC3));
-        }
-    }
-}

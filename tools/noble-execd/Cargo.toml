@@ -55,6 +55,7 @@ path = "tests/ca_fabric_eval_e2e.rs"
 required-features = ["posix-host"]
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false, optional = true }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }

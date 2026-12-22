@@ -86,6 +86,7 @@ dependencies = [
  "blake3",
  "noble-pcc",
  "noble-pcc-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "noble-witness-check",
  "serde",
@@ -123,6 +124,10 @@ dependencies = [
  "blake3",
  "noble-pcc-elf-core",
 ]
+
+[[package]]
+name = "noble-verified-cores"
+version = "0.1.0"
 
 [[package]]
 name = "noble-verify-core"

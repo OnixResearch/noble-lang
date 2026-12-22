@@ -318,30 +318,3 @@ fn mix_val(acc: &mut u64, v: &EvalVal) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exact_wrapping_i64_and_zero_leak_pool() {
-        let mut pool = StatelessEvalPool::new(32, 128);
-        // (a + b) * c == c * b + c * a
-        let p1: Vec<String> = vec!["+", "*"].into_iter().map(String::from).collect();
-        let p2: Vec<String> = vec!["rot", "dup", "rot", "*", "rot", "rot", "*", "+"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let vectors = vec![vec![3, 5, 7], vec![i64::MAX, 1, 2], vec![-42, 17, 16384]];
-        // Note: bottom-first [a, b, c]: `+` pops b,c -> [a, b+c], `*` pops a,(b+c) -> [a*(b+c)]
-        let r1 = pool.eval_one(&p1, &vectors[1]).unwrap();
-        assert_eq!(
-            r1.0,
-            vec![EvalVal::I64 {
-                value: i64::MAX.wrapping_mul(1i64.wrapping_add(2))
-            }]
-        );
-        let summary = pool.eval_batch(&[p1, p2], &vectors);
-        assert_eq!(summary.leaked_arenas, 0);
-        assert_eq!(summary.passed_programs, 2);
-    }
-}

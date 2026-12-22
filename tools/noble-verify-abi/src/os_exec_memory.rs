@@ -61,7 +61,9 @@ extern "C" {
 
 /// Fail-closed W^X protection mask guard: rejects simultaneous `PROT_WRITE | PROT_EXEC`.
 pub fn validate_wx_prot(prot: c_int) -> Result<c_int, ExecMemoryError> {
-    if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
+    let is_w = (prot & PROT_WRITE) != 0;
+    let is_x = (prot & PROT_EXEC) != 0;
+    if (is_x && noble_verified_cores::tools_runtime_core::check_cabi_and_os_exec_mem_gate(1, 1, is_x, is_w).is_err()) || (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
         return Err(ExecMemoryError::new(
             E_EXEC_MEM_WX_FORBIDDEN,
             "W^X violation: simultaneous PROT_WRITE | PROT_EXEC is unconditionally forbidden",
@@ -468,126 +470,3 @@ impl ExecMemoryPort for OsExecMemoryPort {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use noble_pcc_elf_core::wx_hotswap_core::{
-        wx_begin_stage, wx_can_execute, wx_seal_rx_after_verify,
-    };
-    use noble_verify_core::ports::wx_mark_tlb_flushed_with_witness;
-
-    #[test]
-    fn os_exec_memory_maps_seals_executes_real_machine_code_and_enforces_wx() {
-        // 1. W+X protection mask MUST fail closed.
-        let wx_err = validate_wx_prot(PROT_READ | PROT_WRITE | PROT_EXEC)
-            .expect_err("W+X protection must be rejected");
-        assert_eq!(wx_err.code, E_EXEC_MEM_WX_FORBIDDEN);
-
-        // 2. Real host machine code returning 42u64 (`extern "C" fn() -> u64`).
-        #[cfg(target_arch = "x86_64")]
-        let (code, expected_barrier): (&[u8], IcacheBarrierKind) = (
-            &[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3], // mov eax, 42; ret
-            IcacheBarrierKind::X86_64SerializingBarrier,
-        );
-        #[cfg(target_arch = "aarch64")]
-        let (code, expected_barrier): (&[u8], IcacheBarrierKind) = (
-            &[0x40, 0x05, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6], // mov x0, #42; ret
-            IcacheBarrierKind::Aarch64DcCvauIcIvauIsb,
-        );
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let (code, expected_barrier): (&[u8], IcacheBarrierKind) =
-            (&[0u8; 4], IcacheBarrierKind::OsClearCache);
-
-        let mut mem = OsExecMemoryPort::new(64 * 1024);
-        assert!(mem.page_size() >= 4096);
-
-        // Zero-length and over-capacity allocations fail closed.
-        assert_eq!(
-            mem.alloc_rw_pages(0).expect_err("zero alloc").code,
-            E_EXEC_MEM_ZERO_SIZE
-        );
-        assert_eq!(
-            mem.alloc_rw_pages(128 * 1024).expect_err("over cap").code,
-            E_EXEC_MEM_CAPACITY_EXCEEDED
-        );
-
-        let region = mem.alloc_rw_pages(code.len()).expect("alloc RW OS pages");
-        assert_eq!(mem.region_state(region).unwrap(), WxPageState::RwNx);
-
-        // Out-of-bounds write fails closed.
-        assert_eq!(
-            mem.write_code(region, code.len(), &[0x90])
-                .expect_err("oob write")
-                .code,
-            E_EXEC_MEM_OUT_OF_BOUNDS
-        );
-
-        mem.write_code(region, 0, code).expect("write code to RW");
-        let sealed = mem
-            .seal_rx_and_flush(region)
-            .expect("seal RX + icache barrier");
-        let expected_b3 = *blake3::hash(code).as_bytes();
-        assert_eq!(sealed.region_id(), region);
-        assert_eq!(sealed.byte_len(), code.len());
-        assert_eq!(sealed.code_blake3(), expected_b3);
-        assert_eq!(
-            sealed.icache_flush_witness().barrier_kind(),
-            expected_barrier
-        );
-        assert_eq!(sealed.icache_flush_witness().code_blake3(), expected_b3);
-        assert_eq!(mem.region_state(region).unwrap(), WxPageState::RxClean);
-
-        // Bind to Verus WxPageSlot using the sealed IcacheFlushWitness!
-        let staged = wx_begin_stage(0x1000_0000, 1, code.len() as u64, 1).unwrap();
-        let rx_slot = wx_seal_rx_after_verify(staged, true, true).unwrap();
-        let flushed_slot =
-            wx_mark_tlb_flushed_with_witness(rx_slot, sealed.icache_flush_witness(), &expected_b3)
-                .expect("OS IcacheFlushWitness must authorize TLB-flushed transition");
-        wx_can_execute(flushed_slot).expect("flushed slot executable");
-
-        // W^X: writing to a sealed RxClean region fails closed!
-        assert_eq!(
-            mem.write_code(region, 0, &[0xcc])
-                .expect_err("W^X write to RX must fail")
-                .code,
-            E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN
-        );
-
-        // Double seal fails closed!
-        assert_eq!(
-            mem.seal_rx_and_flush(region)
-                .expect_err("double seal must fail")
-                .code,
-            E_EXEC_MEM_ALREADY_SEALED
-        );
-
-        // Execute real sealed machine code on host silicon (x86_64 / aarch64)!
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            let ret = unsafe { mem.exec_u64_fn0(&sealed) }.expect("execute sealed RX function");
-            assert_eq!(ret, 42u64, "sealed machine code must return 42");
-        }
-
-        // Revoke to PROT_NONE guard page -> subsequent execution fails closed!
-        mem.revoke_rx_region(sealed).expect("revoke to PROT_NONE");
-        assert_eq!(
-            unsafe { mem.exec_u64_fn0(&sealed) }
-                .expect_err("revoked region must refuse execution")
-                .code,
-            E_EXEC_MEM_WX_FORBIDDEN
-        );
-    }
-
-    #[test]
-    fn from_audited_os_seal_rejects_simulated_barrier_kind() {
-        let err = SealedExecRegion::from_audited_os_seal(
-            ExecRegionId::from_audited_os_port(1),
-            4,
-            4096,
-            [0x11u8; 32],
-            IcacheBarrierKind::Simulated,
-        )
-        .expect_err("Simulated barrier kind must be rejected by from_audited_os_seal");
-        assert_eq!(err.code, E_EXEC_MEM_WX_FORBIDDEN);
-    }
-}

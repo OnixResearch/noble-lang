@@ -5,6 +5,7 @@ edition = "2021"
 description = "Out-of-TCB Unison-inspired content-addressed identity, evidence cache, refactoring/impact, search, closure mobility, effect-row handlers, and pluggable redb/sqlite Aspen-ready codebase database for Noble."
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 blake3 = "1.5"
 redb = "2.4"
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -72,6 +72,7 @@ name = "noble-code-bind-fixture"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "noble-verify-core",
 ]
 
@@ -87,6 +88,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-verified-cores"
+version = "0.1.0"
+
+[[package]]
 name = "noble-verify-abi"
 version = "0.1.0"
 dependencies = [
@@ -94,6 +99,7 @@ dependencies = [
  "noble-code-bind-fixture",
  "noble-pcc-elf-core",
  "noble-pcc-self",
+ "noble-verified-cores",
  "noble-verify-core",
 ]
 

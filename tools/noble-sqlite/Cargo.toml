@@ -22,6 +22,7 @@ name = "npkg_sqlite_e2e"
 path = "tests/npkg_sqlite_e2e.rs"
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-pack = { path = "../noble-pack" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check" }

@@ -8,6 +8,7 @@ publish = false
 description = "Deterministic Simulation Testing (DST) guest workload and campaign controller for Noble via ChaosControl KVM (strictly outside Noble TCB)"
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 blake3 = "1.8.9"
 chaoscontrol-sdk = "0.1.0"
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }

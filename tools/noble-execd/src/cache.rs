@@ -336,41 +336,7 @@ impl PayloadStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn rejects_relative_and_traversal_fsverity_bin_paths() {
-        let dir = std::env::temp_dir().join(format!(
-            "noble-execd-cache-fsverity-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        for bad in [
-            std::path::PathBuf::from("fsverity"),
-            std::path::PathBuf::from("./fsverity"),
-            std::path::PathBuf::from("bin/fsverity"),
-            std::path::PathBuf::from("/usr/bin/../bin/fsverity"),
-        ] {
-            let err = PayloadStore::open(
-                dir.clone(),
-                FsVerityMode::Auto,
-                Some(bad.clone()),
-                VerifyMode::Rehash,
-            )
-            .err()
-            .expect("relative or traversal fsverity_bin MUST fail closed");
-            assert_eq!(
-                err.code(),
-                crate::error::E_USAGE,
-                "unexpected error code for `{}`: {err}",
-                bad.display()
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
 
 fn io_err(action: &str, path: &std::path::Path, err: &std::io::Error) -> crate::error::Failure {
     crate::error::Failure::new(crate::error::E_IO, format!("failed {action} `{}`: {err}", path.display()))

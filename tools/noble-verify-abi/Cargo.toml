@@ -24,6 +24,7 @@ path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-pcc-elf-core = { path = "../../crates/noble-pcc-elf-core" }
 noble-pcc-self = { path = "../noble-pcc-self" }
 noble-verify-core = { path = "../../crates/noble-verify-core", optional = true }

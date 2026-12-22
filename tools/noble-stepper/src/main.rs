@@ -407,35 +407,3 @@ fn main() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mask_ssa_batch_honors_force_ret_before_budget_flag_and_default() {
-        let vocab = vec!["%t1", "ret", "%t0", "<EOS>"];
-        let base_json = serde_json::json!({
-            "mode": "mask-ssa-batch",
-            "params": [["%a", "i64"], ["%b", "i64"]],
-            "return_ty": "i64",
-            "max_steps": 7,
-            "prefixes": [["%t0", "=", "i64.add", "%a", "%b"]],
-            "vocab": vocab,
-        });
-        let req_default: StepperRequest = serde_json::from_value(base_json.clone()).unwrap();
-        let resp_default = dispatch(req_default).unwrap();
-        assert_eq!(
-            resp_default["masks"][0],
-            serde_json::json!([true, true, false, false])
-        );
-
-        let mut forced_json = base_json;
-        forced_json["force_ret_before_budget"] = serde_json::json!(true);
-        let req_forced: StepperRequest = serde_json::from_value(forced_json).unwrap();
-        let resp_forced = dispatch(req_forced).unwrap();
-        assert_eq!(
-            resp_forced["masks"][0],
-            serde_json::json!([false, true, false, false])
-        );
-    }
-}

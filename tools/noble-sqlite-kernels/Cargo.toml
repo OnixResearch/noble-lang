@@ -18,6 +18,7 @@ name = "sqlite_lean_binding_test"
 path = "tests/sqlite_lean_binding_test.rs"
 
 [dependencies]
+noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-ssa = { path = "../../crates/noble-ssa" }
 noble-lower = { path = "../../crates/noble-lower" }
 blake3 = "1.5"

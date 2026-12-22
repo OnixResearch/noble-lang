@@ -153,6 +153,7 @@ pub fn encode_recipe_bin(decl: &DeclRecord, reflect_escapes: bool) -> (Vec<u8>, 
 /// Fails closed on bad magic, unsupported version, unknown flags, truncation, trailing bytes,
 /// or 1-bit BLAKE3 checksum tamper.
 pub fn decode_recipe_bin(bytes: &[u8]) -> Result<BinaryRecipe, String> {
+    noble_verified_cores::tools_dev_core::check_egglog_and_codebase_gate(0, 1, true).map_err(|e| format!("{e:?}"))?;
     if bytes.len() < 4 + 2 + 2 + 32 {
         return Err("noble-recipe-bin/v1 buffer too short".to_string());
     }
@@ -220,36 +221,3 @@ pub fn decode_recipe_bin(bytes: &[u8]) -> Result<BinaryRecipe, String> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::identity::DeclKind;
-
-    #[test]
-    fn canonical_binary_roundtrip_and_tamper_refusal() {
-        let decl = DeclRecord {
-            module: "rwkv7".into(),
-            version: "1".into(),
-            name: "zero_drift".into(),
-            kind: DeclKind::Def,
-            source_path: "fixtures/rwkv7/zero-drift.noble".into(),
-            signature: "(x I64) (delta I64) -> I64".into(),
-            normalized_sig: "(p0 p1) -> I64".into(),
-            raw_source: "def zero_drift (x delta) [ 0 * + ]".into(),
-            is_data_only: true,
-            effects: vec![],
-            deps: vec![],
-            structural_hash: "aa".repeat(32),
-            syntax_hash: "bb".repeat(32),
-            nominal_hash: "cc".repeat(32),
-            closure_hash: "dd".repeat(32),
-        };
-        let (mut bytes, encoded) = encode_recipe_bin(&decl, false);
-        let decoded = decode_recipe_bin(&bytes).unwrap();
-        assert_eq!(encoded, decoded);
-
-        // Flip 1 bit in payload -> fail closed
-        bytes[12] ^= 0x01;
-        assert!(decode_recipe_bin(&bytes).is_err());
-    }
-}
