@@ -1030,4 +1030,67 @@ theorem quarterwarp_shuffle_xor_closed (l m : Nat) (hl : l < 32) (hm : m < 8) :
   have : ∀ a < 32, ∀ b < 8, (a ^^^ b) / 8 = a / 8 := by decide
   exact this l hl m hm
 
+/-!
+## Section 12: Parameterized Noble Tensor-Schedule Compiler Invariants (`arch_id = 30..=34`)
+-/
+
+/-- Parametric `uvec4` quantization-group invariance for every power-of-two group size
+    `gs = 32 * 2^s` (including `gs ∈ {32, 64, 128}` for `s ∈ {0, 1, 2}`): every nibble `j < 32`
+    inside packed `uvec4` index `kVec` maps to the exact same quantization group `kVec / 2^s`. -/
+theorem compiler_uvec4_group_invariant_general (kVec j s : Nat) (hj : j < 32) :
+    (kVec * 32 + j) / (32 * 2 ^ s) = kVec / (2 ^ s) := by
+  have hpow : 0 < 2 ^ s := Nat.pow_pos (by omega : 0 < 2)
+  have hmul : kVec * 32 + j = (kVec / 2 ^ s) * (32 * 2 ^ s) + ((kVec % 2 ^ s) * 32 + j) := by
+    have hdiv := Nat.div_add_mod kVec (2 ^ s)
+    calc
+      kVec * 32 + j = ((2 ^ s) * (kVec / 2 ^ s) + kVec % 2 ^ s) * 32 + j := by rw [hdiv]
+      _ = (2 ^ s) * (kVec / 2 ^ s) * 32 + (kVec % 2 ^ s) * 32 + j := by rw [Nat.add_mul]
+      _ = (kVec / 2 ^ s) * (32 * 2 ^ s) + ((kVec % 2 ^ s) * 32 + j) := by
+        have h1 : (2 ^ s) * (kVec / 2 ^ s) * 32 = (kVec / 2 ^ s) * (32 * 2 ^ s) := by
+          rw [Nat.mul_comm (2 ^ s) (kVec / 2 ^ s), Nat.mul_assoc, Nat.mul_comm (2 ^ s) 32]
+        omega
+  have hrem : (kVec % 2 ^ s) * 32 + j < 32 * 2 ^ s := by
+    have hm : kVec % 2 ^ s + 1 ≤ 2 ^ s := Nat.mod_lt kVec hpow
+    have hstep : (kVec % 2 ^ s) * 32 + 32 ≤ (2 ^ s) * 32 := by
+      have hmul2 := Nat.mul_le_mul_right 32 hm
+      simpa [Nat.add_mul] using hmul2
+    rw [Nat.mul_comm 32 (2 ^ s)]
+    omega
+  rw [hmul, Nat.mul_comm (kVec / 2 ^ s) (32 * 2 ^ s),
+      Nat.mul_add_div (Nat.mul_pos (by omega : 0 < 32) hpow),
+      Nat.div_eq_of_lt hrem, Nat.add_zero]
+
+/-- Parametric lane-group closure of `OpGroupNonUniformShuffleXor` for all compiler-supported
+    `lanes_per_row = 2^p` (`p ∈ {3, 4, 5}`, i.e. 8-, 16-, and 32-lane reductions): for every
+    lane `l < 32` and XOR mask `m < 2^p`, `(l ^^^ m) / 2^p = l / 2^p`. -/
+theorem compiler_shuffle_xor_lane_group_closed (p l m : Nat)
+    (hp : p = 3 ∨ p = 4 ∨ p = 5) (hl : l < 32) (hm : m < 2 ^ p) :
+    (l ^^^ m) / 2 ^ p = l / 2 ^ p := by
+  rcases hp with rfl | rfl | rfl
+  · exact quarterwarp_shuffle_xor_closed l m hl hm
+  · exact halfwarp_shuffle_xor_closed l m hl hm
+  · have h : ∀ a < 32, ∀ b < 32, (a ^^^ b) / 32 = a / 32 := by decide
+    exact h l hl m hm
+
+/-- Disjointness of stacked MoE expert `[num_experts, N, K]` row banks (`arch_id = 30`):
+    for any distinct expert IDs `e1 ≠ e2` and valid row indices `r1 < N`, `r2 < N`,
+    their stacked flat row indices `e1 * N + r1` and `e2 * N + r2` never collide. -/
+theorem compiler_moe_expert_offset_disjoint (e1 e2 r1 r2 N : Nat)
+    (hr1 : r1 < N) (hr2 : r2 < N) (hne : e1 ≠ e2) :
+    e1 * N + r1 ≠ e2 * N + r2 := by
+  intro heq
+  have h1 : (e1 * N + r1) / N = e1 := by
+    rw [Nat.mul_comm, Nat.mul_add_div (by omega : 0 < N), Nat.div_eq_of_lt hr1, Nat.add_zero]
+  have h2 : (e2 * N + r2) / N = e2 := by
+    rw [Nat.mul_comm, Nat.mul_add_div (by omega : 0 < N), Nat.div_eq_of_lt hr2, Nat.add_zero]
+  have : (e1 * N + r1) / N = (e2 * N + r2) / N := congrArg (· / N) heq
+  rw [h1, h2] at this
+  exact hne this
+
+/-- Exact zero-tail coverage of the compiler's register-cached `vec4` RMSNorm (`LocalSize = 128`)
+    for any model `hidden_size = N` divisible by `512` (including `2048`, `2560`, `4096`, `5120`, `8192`). -/
+theorem compiler_rmsnorm_reg_vec4_512_exact (n : Nat) (h : n % 512 = 0) :
+    128 * (n / 512) * 4 = n := by
+  omega
+
 end NobleTensorErrorBounds
