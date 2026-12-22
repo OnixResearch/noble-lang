@@ -16,6 +16,10 @@ use noble_lower::apple_amx_v2::{
 use noble_lower::spirv_qwen3_borealis::{
     pack_borealis_qwen3_full_nfat_v3, unpack_multi_nfat_v3_slice,
 };
+use noble_lower::tensor_spirv_compiler::{
+    compile_model_plan, compile_tensor_op, BorealisTarget, GemvSchedule, ModelGraphSpec,
+    NobleTensorOp, QuantScaleDtype, QuantSpec,
+};
 use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
@@ -52,10 +56,10 @@ fn find_lean_bin_dir() -> Option<String> {
 }
 
 #[test]
-fn all_24_borealis_qwen3_spirv15_shaders_pass_khronos_spirv_val() {
-    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 24-shader Borealis NFAT v3");
-    assert_eq!(bundle.slice_count, 24);
-    assert_eq!(bundle.slices.len(), 24);
+fn all_29_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
+    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 29-shader Borealis NFAT v3");
+    assert_eq!(bundle.slice_count, 29);
+    assert_eq!(bundle.slices.len(), 29);
 
     let spirv_val = find_spirv_val();
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-spvval-{}", std::process::id()));
@@ -99,19 +103,223 @@ fn all_24_borealis_qwen3_spirv15_shaders_pass_khronos_spirv_val() {
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
     assert!(
-        unpack_multi_nfat_v3_slice(&bad, 29, None).is_err(),
+        unpack_multi_nfat_v3_slice(&bad, 34, None).is_err(),
         "tampered NFAT v3 slice must fail closed"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Optional production bundle export (Lean 4.35 + LMS-signed .npkg v3 pinning 10-shader NFAT v3)
+    // Optional production bundle export (Lean 4.35 + LMS-signed .npkg v3 pinning 29-shader NFAT v3)
     if let (Ok(export_dir), Some(lean_bin)) = (
         std::env::var("NOBLE_EXPORT_QWEN3_BUNDLE_DIR"),
         find_lean_bin_dir(),
     ) {
         export_signed_qwen3_bundle(&export_dir, &lean_bin, &bundle.nfat_bytes, &bundle.nfat_blake3);
     }
+}
+
+#[test]
+fn noble_tensor_compiler_parametric_matrix_passes_khronos_spirv_val() {
+    let spirv_val = find_spirv_val();
+    let tmp = std::env::temp_dir().join(format!("noble-compiler-matrix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let validate = |tag: &str, spv: &[u8]| {
+        if let Some(ref sv) = spirv_val {
+            let path = tmp.join(format!("{tag}.spv"));
+            std::fs::write(&path, spv).expect("write spv");
+            let out = Command::new(sv)
+                .arg("--target-env")
+                .arg("vulkan1.3")
+                .arg(&path)
+                .output()
+                .expect("run spirv-val");
+            assert!(
+                out.status.success(),
+                "Khronos spirv-val FAILED on compiler op {tag}:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    // 1. Exhaustive parametric QuantGemv matrix: group_size ∈ {32, 64, 128} × {Bf16, Fp16} × schedules
+    let schedules = [
+        GemvSchedule { lanes_per_row: 8, rows_per_lane_group: 1, workgroup_y: 2 },
+        GemvSchedule { lanes_per_row: 8, rows_per_lane_group: 2, workgroup_y: 2 },
+        GemvSchedule { lanes_per_row: 16, rows_per_lane_group: 1, workgroup_y: 2 },
+        GemvSchedule { lanes_per_row: 16, rows_per_lane_group: 4, workgroup_y: 2 },
+        GemvSchedule { lanes_per_row: 32, rows_per_lane_group: 1, workgroup_y: 2 },
+    ];
+    let mut compiled_count = 0usize;
+    for gs in [32u32, 64, 128] {
+        for dt in [QuantScaleDtype::Bf16, QuantScaleDtype::Fp16] {
+            for sched in schedules {
+                let tag = format!(
+                    "qgemv_g{gs}_{:?}_l{}_r{}",
+                    dt, sched.lanes_per_row, sched.rows_per_lane_group
+                );
+                let art = compile_tensor_op(
+                    &tag,
+                    NobleTensorOp::QuantGemv {
+                        quant: QuantSpec { group_size: gs, scale_dtype: dt },
+                        schedule: sched,
+                    },
+                )
+                .expect("compile QuantGemv");
+                validate(&tag, &art.binary_bytes);
+                compiled_count += 1;
+            }
+        }
+    }
+
+    // 2. Parametric MoE gathered GEMV + Router
+    for gs in [32u32, 64, 128] {
+        for dt in [QuantScaleDtype::Bf16, QuantScaleDtype::Fp16] {
+            let tag = format!("moe_g{gs}_{dt:?}");
+            let art = compile_tensor_op(
+                &tag,
+                NobleTensorOp::MoeGatheredQuantGemv {
+                    quant: QuantSpec { group_size: gs, scale_dtype: dt },
+                    schedule: GemvSchedule { lanes_per_row: 16, rows_per_lane_group: 1, workgroup_y: 2 },
+                },
+            )
+            .expect("compile MoeGatheredQuantGemv");
+            validate(&tag, &art.binary_bytes);
+            compiled_count += 1;
+        }
+    }
+    for max_exp in [64u32, 128, 256] {
+        let tag = format!("moe_router_{max_exp}");
+        let art = compile_tensor_op(&tag, NobleTensorOp::MoeTopKRouter { max_experts: max_exp })
+            .expect("compile MoeTopKRouter");
+        validate(&tag, &art.binary_bytes);
+        compiled_count += 1;
+    }
+
+    // 3. Parametric RoPE+KV (head_dim ∈ {64, 128} × qk_norm ∈ {false, true}) + Flash8 GQA
+    for hd in [64u32, 128] {
+        for qk in [false, true] {
+            let tag = format!("rope_d{hd}_qk{}", u8::from(qk));
+            let art = compile_tensor_op(
+                &tag,
+                NobleTensorOp::RopeKv { head_dim: hd, apply_qk_norm: qk },
+            )
+            .expect("compile RopeKv");
+            validate(&tag, &art.binary_bytes);
+            compiled_count += 1;
+        }
+        let gqa_tag = format!("gqa_flash8_d{hd}");
+        let gqa = compile_tensor_op(
+            &gqa_tag,
+            NobleTensorOp::GqaFlashDecode { head_dim: hd, flash_splits: 8 },
+        )
+        .expect("compile GqaFlashDecode");
+        validate(&gqa_tag, &gqa.binary_bytes);
+        compiled_count += 1;
+    }
+
+    // 4. Parametric register-cached RMSNorm (N ∈ {2048, 2560, 4096, 5120} × {Bf16, Fp16})
+    for n in [2048u32, 2560, 4096, 5120] {
+        for dt in [QuantScaleDtype::Bf16, QuantScaleDtype::Fp16] {
+            let tag = format!("rmsnorm_{n}_{dt:?}");
+            let art = compile_tensor_op(
+                &tag,
+                NobleTensorOp::RmsNormRegVec4 { weight_dtype: dt, specialized_n: n },
+            )
+            .expect("compile RmsNormRegVec4");
+            validate(&tag, &art.binary_bytes);
+            compiled_count += 1;
+        }
+    }
+
+    // 5. Full end-to-end model plans via BorealisTarget cost model (Qwen3-4B, Qwen3-8B, Llama-3-8B, Qwen3-30B-A3B MoE)
+    let models = [
+        ModelGraphSpec {
+            model_name: "Qwen3-4B-4bit".into(),
+            num_layers: 36,
+            hidden_size: 2560,
+            intermediate_size: 9728,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            apply_qk_norm: true,
+            tie_word_embeddings: true,
+            quant: QuantSpec::MLX_Q4_G64_BF16,
+            num_experts: None,
+            experts_per_tok: None,
+        },
+        ModelGraphSpec {
+            model_name: "Qwen3-8B-4bit".into(),
+            num_layers: 36,
+            hidden_size: 4096,
+            intermediate_size: 12288,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 151_936,
+            apply_qk_norm: true,
+            tie_word_embeddings: false,
+            quant: QuantSpec::MLX_Q4_G64_BF16,
+            num_experts: None,
+            experts_per_tok: None,
+        },
+        ModelGraphSpec {
+            model_name: "Llama-3-8B-4bit-FP16".into(),
+            num_layers: 32,
+            hidden_size: 4096,
+            intermediate_size: 14336,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 128_256,
+            apply_qk_norm: false,
+            tie_word_embeddings: false,
+            quant: QuantSpec { group_size: 128, scale_dtype: QuantScaleDtype::Fp16 },
+            num_experts: None,
+            experts_per_tok: None,
+        },
+        ModelGraphSpec {
+            model_name: "Qwen3-Coder-30B-A3B-MoE".into(),
+            num_layers: 48,
+            hidden_size: 2048,
+            intermediate_size: 768,
+            num_attention_heads: 32,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            vocab_size: 151_936,
+            apply_qk_norm: true,
+            tie_word_embeddings: false,
+            quant: QuantSpec::MLX_Q4_G64_BF16,
+            num_experts: Some(128),
+            experts_per_tok: Some(8),
+        },
+    ];
+    for spec in &models {
+        let plan = compile_model_plan(spec, &BorealisTarget::APPLE_M2_ULTRA_G14D_B1)
+            .expect("compile_model_plan");
+        assert!(plan.compiled_kernels.len() >= 6);
+        eprintln!(
+            "COMPILED MODEL PLAN: {:24} qkv={}L/{}R o_proj={}L/{}R down={}L/{}R lm={}L/{}R kernels={}",
+            plan.model_name,
+            plan.qkv_schedule.lanes_per_row,
+            plan.qkv_schedule.rows_per_lane_group,
+            plan.o_proj_schedule.lanes_per_row,
+            plan.o_proj_schedule.rows_per_lane_group,
+            plan.mlp_down_schedule.lanes_per_row,
+            plan.mlp_down_schedule.rows_per_lane_group,
+            plan.lm_head_schedule.lanes_per_row,
+            plan.lm_head_schedule.rows_per_lane_group,
+            plan.compiled_kernels.len()
+        );
+    }
+
+    eprintln!(
+        "KHRONOS spirv-val COMPILER MATRIX PASS: {compiled_count} distinct parameterized SPIR-V 1.5 kernels validated!"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 fn export_signed_qwen3_bundle(

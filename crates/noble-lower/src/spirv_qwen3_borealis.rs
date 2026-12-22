@@ -62,6 +62,18 @@ use crate::spirv_qwen3_superopt_v2::{
     BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID,
     BOREALIS_RMSNORM_REG_VEC4_BF16_ARCH_ID,
 };
+use crate::tensor_spirv_compiler::{
+    compile_borealis_gqa_flash8_d64,
+    compile_borealis_moe_q4_gemv_uvec4_bf16,
+    compile_borealis_moe_topk_router_f32,
+    compile_borealis_rmsnorm_reg_vec4_4096_bf16,
+    compile_borealis_rope_kv_nonorm_d128,
+    BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID,
+    BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID,
+    BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID,
+    BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID,
+    BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID,
+};
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
@@ -148,6 +160,7 @@ pub(crate) const GLSL_EXP: u32 = 27;
 pub(crate) const GLSL_INVERSE_SQRT: u32 = 32;
 pub(crate) const GLSL_FMAX: u32 = 40;
 pub(crate) const GLSL_FMA: u32 = 50;
+pub(crate) const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
 // Common SPIR-V constants
 pub(crate) const ADDR_LOGICAL: u32 = 0;
@@ -2681,6 +2694,11 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_Q4_GEMV_UVEC4_8LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_bf16()?),
         (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_8lane_uvec4_bf16()?),
         (BOREALIS_Q4_GEMV_UVEC4_8LANE_2ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_8lane_2row_bf16()?),
+        (BOREALIS_MOE_Q4_GEMV_UVEC4_BF16_ARCH_ID, compile_borealis_moe_q4_gemv_uvec4_bf16()?),
+        (BOREALIS_MOE_TOPK_ROUTER_F32_ARCH_ID, compile_borealis_moe_topk_router_f32()?),
+        (BOREALIS_ROPE_KV_NONORM_D128_ARCH_ID, compile_borealis_rope_kv_nonorm_d128()?),
+        (BOREALIS_GQA_ATTN_FLASH8_D64_ARCH_ID, compile_borealis_gqa_flash8_d64()?),
+        (BOREALIS_RMSNORM_REG_VEC4_4096_ARCH_ID, compile_borealis_rmsnorm_reg_vec4_4096_bf16()?),
     ];
 
     let count = items.len();
