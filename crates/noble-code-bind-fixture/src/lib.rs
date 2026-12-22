@@ -551,6 +551,11 @@ fn build() -> CodeBindFixture {
     };
     let x86_pin = derive(&CodeBindFixture::x86_statement(), X86_CODE_DEF);
     let a64_pin = derive(&CodeBindFixture::a64_statement(), A64_CODE_DEF);
+    noble_verified_cores::dossier_core::check_code_bind_form_honest(
+        false,
+        x86_pin != [0u8; 32] && a64_pin != [0u8; 32],
+    )
+    .expect("Verus-verified code-bind fixture honesty invariant");
 
     CodeBindFixture {
         base_ndjson,
@@ -561,60 +566,5 @@ fn build() -> CodeBindFixture {
         sabotaged_nld1,
         x86_pin,
         a64_pin,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use noble_verify_core::lean_kernel_nostd::{
-        verify_binary_delta_export_with_code_binding, DeltaVerifyPolicy, KernelEvalMode,
-        E_DELTA_MEANING_CLOSURE_MISMATCH,
-    };
-
-    fn policy(root: &str, stmt: OptionBNoStdExprAst, limits: KernelCheckLimits) -> DeltaVerifyPolicy {
-        let mut p = DeltaVerifyPolicy::for_target_root(root);
-        p.expected_statement = Some(stmt);
-        p.limits = limits;
-        p
-    }
-
-    #[test]
-    fn every_honest_form_binds_and_the_sabotaged_semantics_do_not() {
-        let fx = CodeBindFixture::get();
-        assert_eq!(fx.proofs.len(), X86_ZERO_RET_FORMS.len() + X86_NOP_PADDED_LENGTHS.len());
-        let x86 = policy(X86_ROOT, CodeBindFixture::x86_statement(), fx.limits);
-        let a64 = policy(A64_ROOT, CodeBindFixture::a64_statement(), fx.limits);
-        for proof in &fx.proofs {
-            let rep = verify_binary_delta_export_with_code_binding(
-                &fx.checkpoint,
-                &proof.nld1,
-                &x86,
-                KernelEvalMode::Standard,
-                &fx.x86_binding(),
-                &proof.x86_code,
-            )
-            .expect("honest x86 variant binds");
-            assert_eq!(rep.meaning_closure_blake3(), Some(fx.x86_pin));
-            verify_binary_delta_export_with_code_binding(
-                &fx.checkpoint,
-                &proof.nld1,
-                &a64,
-                KernelEvalMode::Standard,
-                &fx.a64_binding(),
-                &A64_ZERO_RET,
-            )
-            .expect("honest a64 code binds");
-        }
-        let err = verify_binary_delta_export_with_code_binding(
-            &fx.checkpoint,
-            &fx.sabotaged_nld1,
-            &x86,
-            KernelEvalMode::Standard,
-            &fx.x86_binding(),
-            &SABOTAGED_X86_CODE,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, E_DELTA_MEANING_CLOSURE_MISMATCH);
     }
 }

@@ -102,6 +102,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-store-core",
+ "noble-verified-cores",
  "noble-verify-core",
 ]
 
@@ -114,6 +115,7 @@ dependencies = [
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-store-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -124,6 +126,7 @@ name = "noble-isa-lap"
 version = "0.1.0"
 dependencies = [
  "noble-ssa",
+ "noble-verified-cores",
 ]
 
 [[package]]
@@ -182,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -210,6 +214,7 @@ name = "noble-store-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-verified-cores",
  "noble-verify-core",
  "serde",
  "serde_json",

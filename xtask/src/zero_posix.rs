@@ -232,6 +232,9 @@ pub fn check_zero_posix_manifests(root: &Path, crate_dirs: &[&str]) -> Result<()
                     ) | (
                         "crates/noble-store-core",
                         "noble-verify-core"
+                    ) | (
+                        "crates/noble-store-core",
+                        "noble-verified-cores"
                     )
                 );
                 if !allowed_internal {

@@ -14,3 +14,4 @@ path = "src/lib.rs"
 
 [dependencies]
 noble-ssa = { path = "../noble-ssa" }
+noble-verified-cores = { path = "../noble-verified-cores" }

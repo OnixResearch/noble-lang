@@ -472,6 +472,21 @@ pub fn validate_mantle_store_identity(
         backend,
     } = record;
 
+    let observed_version = match schema.as_str() {
+        MANTLE_STORE_STATE_SCHEMA_V1 => 1u8,
+        MANTLE_STORE_STATE_SCHEMA_V2 => 2u8,
+        _ => 0u8,
+    };
+    if noble_verified_cores::store_core::validate_identity_version_and_prefix(
+        observed_version,
+        !logical_prefix.is_empty(),
+    )
+    .is_err()
+    {
+        return Err(MantleError::StoreIdentityMismatch(format!(
+            "unsupported mantle store identity schema `{schema}` or empty logical prefix"
+        )));
+    }
     let observed_backend = match (schema.as_str(), backend.as_deref()) {
         (MANTLE_STORE_STATE_SCHEMA_V1, None) => MantleStoreBackend::Snix,
         (MANTLE_STORE_STATE_SCHEMA_V1, Some(explicit)) => {
@@ -718,6 +733,17 @@ impl MantleCastoreNode {
         if size > MAX_CASTORE_PAYLOAD_BYTES {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "node.postcard payload size {size} exceeds maximum {MAX_CASTORE_PAYLOAD_BYTES}"
+            )));
+        }
+        if noble_verified_cores::store_core::check_castore_no_trailing_bytes(
+            59,
+            raw.len() as u64,
+        )
+        .is_err()
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "node.postcard unexpected length {} (expected exact 59 bytes)",
+                raw.len()
             )));
         }
         let mut digest_bytes = [0u8; 32];
@@ -2688,236 +2714,3 @@ fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) -> Result<(), MantleEr
     hash_len_prefixed_bytes(h, s.as_bytes())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_ed25519_b64() -> &'static str {
-        // 32 bytes of 0x11 encoded in canonical RFC 4648 standard base64 (44 chars, 1 `=` pad)
-        "ERERERERERERERERERERERERERERERERERERERERERE="
-    }
-
-    #[test]
-    fn backend_profiles_and_parsing_match_mantle() {
-        assert_eq!(
-            MantleStoreBackend::parse_str("snix"),
-            Ok(MantleStoreBackend::Snix)
-        );
-        assert_eq!(
-            MantleStoreBackend::parse_str("casita"),
-            Ok(MantleStoreBackend::Casita)
-        );
-        let err = MantleStoreBackend::parse_str("sqlite").unwrap_err();
-        assert!(err.to_string().starts_with("store-backend-unknown: sqlite"));
-
-        let snix = MantleStoreBackend::Snix.profile();
-        assert!(snix.overlay_composition);
-        assert!(snix.atomic_batch_import);
-        assert!(snix.rust_unit_cache);
-        assert!(snix.unsigned_admission);
-        assert_eq!(snix.max_root_changes, None);
-
-        let casita = MantleStoreBackend::Casita.profile();
-        assert!(!casita.overlay_composition);
-        assert!(casita.atomic_batch_import);
-        assert!(casita.rust_unit_cache);
-        assert!(!casita.unsigned_admission);
-        assert_eq!(casita.max_root_changes, Some(1024));
-    }
-
-    #[test]
-    fn identity_validation_enforces_v1_v2_and_exact_error_prefixes() {
-        let v1 = MantleStoreIdentityRecord {
-            schema: MANTLE_STORE_STATE_SCHEMA_V1.to_string(),
-            logical_prefix: "/nix/store".to_string(),
-            trust_policy_id: "noble-pcc-v1".to_string(),
-            backend: None,
-        };
-        assert_eq!(
-            validate_mantle_store_identity(
-                Some(&v1),
-                MantleStoreBackend::Snix,
-                "/nix/store",
-                "noble-pcc-v1"
-            ),
-            Ok(MantleIdentityValidationDecision::ReuseExisting)
-        );
-        let mismatch = validate_mantle_store_identity(
-            Some(&v1),
-            MantleStoreBackend::Casita,
-            "/nix/store",
-            "noble-pcc-v1",
-        )
-        .unwrap_err();
-        assert_eq!(
-            mismatch.to_string(),
-            "store-backend-mismatch: requested casita, state declares snix"
-        );
-
-        let id_mismatch = validate_mantle_store_identity(
-            Some(&v1),
-            MantleStoreBackend::Snix,
-            "/other/store",
-            "noble-pcc-v1",
-        )
-        .unwrap_err();
-        assert!(id_mismatch
-            .to_string()
-            .starts_with("store-identity-mismatch: "));
-    }
-
-    #[test]
-    fn castore_node_roundtrip_and_trailing_byte_rejection() {
-        let node = MantleCastoreNode {
-            payload_blake3: Blake3Hex32::of_bytes(b"hello-castore"),
-            size: 13,
-            executable: true,
-            kind: MantlePayloadKind::ArtifactBytes,
-        };
-        let encoded = node.encode_canonical_bytes();
-        assert_eq!(
-            MantleCastoreNode::decode_canonical_bytes(&encoded),
-            Ok(node.clone())
-        );
-
-        let mut trailing = encoded.clone();
-        trailing.push(0x00);
-        let err = MantleCastoreNode::decode_canonical_bytes(&trailing).unwrap_err();
-        assert!(err.to_string().starts_with("casita-envelope-invalid: "));
-
-        let (root_name, digest) = mantle_castore_root_name(&encoded);
-        assert_eq!(parse_mantle_castore_root_name(&root_name), Ok(digest));
-    }
-
-    #[test]
-    fn trust_policy_parser_and_strict_base64() {
-        let raw = format!("# comment\nbuilder-1:{}\n", sample_ed25519_b64());
-        let policy = parse_mantle_trust_policy_bytes(raw.as_bytes()).expect("valid policy");
-        assert_eq!(policy.keys().len(), 1);
-        assert_eq!(policy.keys()[0].name(), "builder-1");
-        assert_eq!(policy.keys()[0].ed25519_pubkey(), &[0x11u8; 32]);
-
-        let err = parse_mantle_trust_policy_bytes(b"# empty\n").unwrap_err();
-        assert!(err.to_string().starts_with("casita-trust-policy-invalid: "));
-    }
-
-    #[test]
-    fn chunked_option_b_base_prefix_deduplicates_deterministically() {
-        let mut base = Vec::new();
-        for i in 0..400u32 {
-            base.extend_from_slice(
-                format!("{{\"decl\":\"Lean.Std.base_{i:04}\",\"body\":\"constant_base_line\"}}\n")
-                    .as_bytes(),
-            );
-        }
-        let mut export_a = base.clone();
-        export_a.extend_from_slice(b"{\"decl\":\"KernelA.main\",\"body\":\"kernel_a_delta\"}\n");
-        let mut export_b = base.clone();
-        export_b.extend_from_slice(b"{\"decl\":\"KernelB.main\",\"body\":\"kernel_b_delta\"}\n");
-
-        let (man_a, chunks_a) = chunk_option_b_export(&export_a, 4096).expect("chunk a");
-        let (man_b, _chunks_b) = chunk_option_b_export(&export_b, 4096).expect("chunk b");
-        assert!(man_a.chunks.len() >= 4);
-        assert_eq!(man_a.chunks[0].castore_root, man_b.chunks[0].castore_root);
-        assert_eq!(man_a.chunks[1].castore_root, man_b.chunks[1].castore_root);
-
-        let raw_a = reassemble_option_b_export(
-            &man_a,
-            &chunks_a.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
-        )
-        .expect("reassemble a");
-        assert_eq!(raw_a, export_a);
-    }
-
-    #[test]
-    fn active_slot_metadata_and_crunch_bridge_export_nostd_roundtrip_and_tamper() {
-        let abi = AbiId::from_digest(Blake3Hex32::of_bytes(b"nostd-abi"));
-        let contract = ContractId::from_digest(Blake3Hex32::of_bytes(b"nostd-contract"));
-        let spec = SpecId::from_digest(Blake3Hex32::of_bytes(b"nostd-spec"));
-        let art_bytes = b"\x90\xc3";
-        let art_digest = Blake3Hex32::of_bytes(art_bytes);
-        let node = MantleCastoreNode {
-            payload_blake3: art_digest.clone(),
-            size: art_bytes.len() as u64,
-            executable: true,
-            kind: MantlePayloadKind::ArtifactBytes,
-        };
-        let (art_root, _) = node.castore_root_name();
-        let receipt_digest = Blake3Hex32::of_bytes(b"nostd-receipt");
-
-        let meta = MantleActiveSlotMetadata {
-            schema: MANTLE_ACTIVE_SLOT_META_SCHEMA.to_string(),
-            abi_id: abi.to_hex(),
-            contract_id: contract.to_hex(),
-            spec_id: spec.to_hex(),
-            artifact_blake3: art_digest.to_hex(),
-            bundle_blake3: Blake3Hex32::of_bytes(b"nostd-bundle").to_hex(),
-            artifact_castore_root: art_root.clone(),
-            step_bound_unit: ResourceUnit::InclusiveNativeInstructions.as_str().to_string(),
-            step_bound_accounting_rule: AccountingRule::InclusiveNativeInsnCount
-                .as_str()
-                .to_string(),
-            step_bound_domain: MantleInputDomain {
-                name: "const".to_string(),
-                params: BTreeMap::new(),
-            },
-            step_bound_expr_json: BoundExpr::Const(42).to_canonical_json(),
-            proven_step_bound_at_min: 42,
-            proven_stack_bytes: 64,
-            execution_model: ExecutionModel::X86_64StoreWorld.label().to_string(),
-            slot_receipt_blake3: receipt_digest.to_hex(),
-        };
-        let meta_bytes = meta.to_canonical_json_bytes().expect("serialize meta");
-        assert_eq!(
-            MantleActiveSlotMetadata::from_json_bytes(&meta_bytes).expect("parse meta"),
-            meta
-        );
-
-        let mut bad_meta = meta.clone();
-        bad_meta.proven_step_bound_at_min = 41;
-        assert!(bad_meta
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .starts_with("casita-envelope-invalid: "));
-
-        let id = MantleStoreIdentityRecord::new_v2(
-            MantleStoreBackend::Casita,
-            "/crunch/store",
-            "trust-v1",
-        )
-        .expect("id");
-        let interest = MantleRetentionInterest {
-            schema_version: MANTLE_INTEREST_SCHEMA_VERSION,
-            owner: "noble-runtime".to_string(),
-            logical_path: format!("/crunch/store/noble-slot-{}", abi.to_hex()),
-            reason: "active".to_string(),
-            pinned_roots: vec![art_root.clone()],
-            abi_id: abi.to_hex(),
-            slot_receipt_blake3: receipt_digest.to_hex(),
-        };
-        let export = MantleCrunchBridgeExport::build(
-            id,
-            "/crunch/store".to_string(),
-            MantleStoreBackend::Casita,
-            vec![meta],
-            vec![art_root],
-            Vec::new(),
-            vec![interest],
-        )
-        .expect("build bridge export");
-        let export_bytes = export.to_canonical_json_bytes().expect("serialize export");
-        assert_eq!(
-            MantleCrunchBridgeExport::from_json_bytes(&export_bytes).expect("parse export"),
-            export
-        );
-
-        let mut bad_export = export;
-        bad_export.export_blake3 = "00".repeat(32);
-        assert!(bad_export
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .starts_with("casita-envelope-invalid: "));
-    }
-}

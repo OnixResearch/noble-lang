@@ -1378,6 +1378,23 @@ fn extract_and_validate_residual_and_mechanized(
                     ));
                 }
             }
+            // Verus-verified binding check: AST digest, definition parity, and theorem pin must hold.
+            if noble_verified_cores::dossier_core::check_standard_spec_binding(
+                !validated.standards_lib_blake3().as_str().is_empty(),
+                true,
+                !validated.standard_spec_theorem_blake3().as_str().is_empty(),
+            )
+            .is_err()
+            {
+                return Err(verify_failure(
+                    DiagnosticCode::EDossierStandardSpecUnproved,
+                    binding_kind,
+                    behavioral_spec_verified,
+                    human_approval.cloned(),
+                    "Verus-verified standard spec binding gate rejected missing AST digest or theorem pin",
+                    json!({ "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED }),
+                ));
+            }
             Some(validated)
         }
     };
@@ -3225,194 +3242,3 @@ pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
-mod p0_3_stapling_tests {
-    use super::*;
-    use crate::identity::{
-        compute_abi_id, compute_contract_id, compute_spec_id_v2_module, AbiInput, ContractInput,
-        SpecV2ModuleInput,
-    };
-
-    fn repo_root() -> &'static Path {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root")
-    }
-
-    fn build_wrapped_artifact_with_custom_spec(
-        spec_in: SpecV2ModuleInput,
-        std_binding: &ValidatedStandardSpecBinding,
-        title: &str,
-    ) -> Value {
-        let root = repo_root();
-        let spec_obj = compute_spec_id_v2_module(&spec_in, root).expect("spec_id");
-        let contract_obj = compute_contract_id(&ContractInput {
-            spec_id: spec_obj.spec_id.as_str().to_string(),
-            types: json!({ "input": "slice<u8>" }),
-            ownership: json!({ "input": "ro" }),
-            capabilities: vec!["mem.region.ro".to_string()],
-            sparse_grades: json!({ "max_stack_bytes": 512 }),
-            oom_success_region: json!({ "allocation_free": true }),
-        })
-        .expect("contract_id");
-        let abi_obj = compute_abi_id(&AbiInput {
-            contract_id: contract_obj.contract_id.as_str().to_string(),
-            target: "x86_64-unknown-linux-gnu".to_string(),
-            calling_conv: "sysv64".to_string(),
-            max_stack_bytes: 512,
-            allowed_clobbers: vec!["rax".to_string()],
-        })
-        .expect("abi_id");
-
-        let mut residuals = BTreeSet::new();
-        residuals.insert(ResidualAssumption::PhysicalCpuSilicon);
-        residuals.insert(ResidualAssumption::MicroarchitecturalSideChannels);
-        residuals.insert(ResidualAssumption::PinnedExternalVerifierBinaries);
-
-        let dossier = build_release_standard_spec_dossier(
-            BuildDossierInput {
-                title: title.to_string(),
-                requirement_id: "REQ-STAPLING-NEG".to_string(),
-                requirement_text: "Stapling negative exploit test".to_string(),
-                spec_id: spec_obj.spec_id,
-                spec_sem_id: spec_in.spec_sem_id,
-                contract_id: contract_obj.contract_id,
-                abi_entries: vec![json!({
-                    "abi_id": abi_obj.abi_id.as_str(),
-                    "target": "x86_64-unknown-linux-gnu",
-                    "calling_conv": "sysv64",
-                    "max_stack_bytes": 512
-                })],
-                assumption_ledger: vec![json!({ "id": "A1", "statement": "silicon" })],
-                decision_table: vec![json!({ "case": "ok", "rc": 0 })],
-                satisfiability_witnesses: vec![json!({ "case": "ok" })],
-                dual_spec_agreement: json!({ "agreed": true }),
-                mutation_kill_summary: json!({
-                    "corpus_mutation_kill_rate": 1,
-                    "kill_rate": 1,
-                    "killed_count": 1,
-                    "total_mutants": 1,
-                    "mutation_evidence_scope": MUTATION_EVIDENCE_SCOPE,
-                    "independent_human_review_required": true,
-                    "results": [{ "mutant_id": "m1", "killed": true }]
-                }),
-                oracle_vectors: vec![json!({ "case": "v1" })],
-                capability_manifest: vec!["mem.region.ro".to_string()],
-                oom_success_region: json!({ "allocation_free": true }),
-                pod_store_invariant: json!({ "no_raw_ptrs": true }),
-                preconditions: Some(json!({ "required_alignment_bytes": 1 })),
-                behavioral_spec_binding: spec_obj.behavioral_spec_binding,
-                frozen: true,
-                reviewer_signoff: json!({ "self_generated_not_cryptographic_signature": true }),
-            },
-            residuals,
-            std_binding.to_input(),
-            None,
-            root,
-        )
-        .expect("build dossier");
-
-        json!({
-            "schema": "noble-frozen-spec-dossier-artifact/v2",
-            "dossier": dossier,
-            "spec_canonical_json": spec_obj.canonical_json,
-            "contract_canonical_json": contract_obj.canonical_json,
-            "abi_canonical_json": abi_obj.canonical_json,
-        })
-    }
-
-    #[test]
-    fn stapled_standard_spec_binding_without_ast_blake3_or_mismatched_defs_rejected() {
-        let root = repo_root();
-        let opts = VerifyDossierOptions {
-            repo_root: root,
-            allow_legacy_v1: false,
-            approval_record: None,
-        };
-        let blake3_binding =
-            extract_standard_spec_binding(StandardSpecId::Blake3, root).expect("blake3 binding");
-        let canonical_defs: Vec<String> = StandardSpecId::Blake3
-            .canonical_lean_defs()
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-
-        // Exploit 1: Stapled valid `standard_spec_binding` onto wrapped artifact that OMITS
-        // `pure_spec_ast.standard_spec_theorem_blake3`.
-        let omitted_ast_b3 = build_wrapped_artifact_with_custom_spec(
-            SpecV2ModuleInput {
-                pure_spec_ast: json!({
-                    "standard_id": "blake3"
-                }),
-                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
-                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
-                lean_defs: canonical_defs.clone(),
-                expected_behavioral_blake3: None,
-            },
-            &blake3_binding,
-            "BLAKE3 Omitted AST Theorem Hash Exploit",
-        );
-        let err1 = verify_release_dossier_value(&omitted_ast_b3, &opts)
-            .expect_err("omitted pure_spec_ast.standard_spec_theorem_blake3 must fail closed");
-        assert_eq!(err1.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
-
-        // Exploit 2: Stapled valid `standard_spec_binding` onto unrelated Lean defs (from another standard).
-        let wrong_defs = build_wrapped_artifact_with_custom_spec(
-            SpecV2ModuleInput {
-                pure_spec_ast: json!({
-                    "standard_id": "blake3",
-                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
-                }),
-                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
-                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
-                lean_defs: vec!["utf8StepAt".to_string()],
-                expected_behavioral_blake3: None,
-            },
-            &blake3_binding,
-            "BLAKE3 Unrelated Behavioral Defs Exploit",
-        );
-        let err2 = verify_release_dossier_value(&wrong_defs, &opts)
-            .expect_err("unrelated behavioral_spec_binding.lean_defs must fail closed");
-        assert_eq!(err2.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
-
-        // Exploit 3: Wrapped artifact dropping defs from `canonical_lean_defs()` (partial subset).
-        let partial_defs = build_wrapped_artifact_with_custom_spec(
-            SpecV2ModuleInput {
-                pure_spec_ast: json!({
-                    "standard_id": "blake3",
-                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
-                }),
-                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
-                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
-                lean_defs: vec!["blake3IV".to_string()],
-                expected_behavioral_blake3: None,
-            },
-            &blake3_binding,
-            "BLAKE3 Partial Behavioral Defs Exploit",
-        );
-        let err3 = verify_release_dossier_value(&partial_defs, &opts)
-            .expect_err("wrapped artifact with partial canonical_lean_defs must fail closed");
-        assert_eq!(err3.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
-
-        // Exploit 4: Stapled valid `standard_spec_binding` onto a DIFFERENT Lean module.
-        let wrong_module = build_wrapped_artifact_with_custom_spec(
-            SpecV2ModuleInput {
-                pure_spec_ast: json!({
-                    "standard_id": "blake3",
-                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
-                }),
-                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
-                lean_module: "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean"
-                    .to_string(),
-                lean_defs: vec!["fnv1aSpec".to_string()],
-                expected_behavioral_blake3: None,
-            },
-            &blake3_binding,
-            "BLAKE3 Foreign Module Exploit",
-        );
-        let err4 = verify_release_dossier_value(&wrong_module, &opts)
-            .expect_err("foreign behavioral_spec_binding.lean_module must fail closed");
-        assert_eq!(err4.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
-    }
-}

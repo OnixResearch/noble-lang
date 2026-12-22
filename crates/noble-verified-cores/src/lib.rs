@@ -2,4 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+pub mod dossier_core;
+pub mod embed_core;
+pub mod isa_lap_core;
 pub mod ratchet_core;
+pub mod store_core;

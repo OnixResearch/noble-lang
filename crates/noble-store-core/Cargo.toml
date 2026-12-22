@@ -17,6 +17,7 @@ blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 
 [[test]]
 name = "step6_store_controls"
@@ -36,4 +37,8 @@ required-features = ["std"]
 
 [[test]]
 name = "mantle_recipe_cutoff"
+required-features = ["std"]
+
+[[test]]
+name = "store_fs_io_e2e"
 required-features = ["std"]

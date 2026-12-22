@@ -142,12 +142,15 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         function: "verify_npkg_v3_embed_admitted",
         tests: &[
             tests_in(
-                EMBED_FILE,
-                &[SWAP, "EMBED_E_NPKG_V3_BINDING_REQUIRED", "EMBED_E_NPKG_V3_UNAUTHENTICATED"],
-            ),
-            tests_in(
-                HOTSWAP_FILE,
-                &[SWAP, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+                "crates/noble-embed/tests/npkg_v3_admission_e2e.rs",
+                &[
+                    SWAP,
+                    "EMBED_E_NPKG_V3_BINDING_REQUIRED",
+                    "EMBED_E_NPKG_V3_UNAUTHENTICATED",
+                    MISSING_BINDING,
+                    MISSING_STATEMENT,
+                    UNAUTHENTICATED,
+                ],
             ),
         ],
     },

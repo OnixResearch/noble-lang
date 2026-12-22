@@ -24,6 +24,7 @@ serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-pcc = { path = "../noble-pcc", optional = true }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 
 [dev-dependencies]
 noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
@@ -56,3 +57,7 @@ required-features = ["std"]
 [[test]]
 name = "zerotrust_autoopt_hotswap_e2e"
 required-features = ["std", "unadmitted-raw-images"]
+
+[[test]]
+name = "npkg_v3_admission_e2e"
+required-features = ["std"]

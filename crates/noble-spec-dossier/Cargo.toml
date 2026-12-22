@@ -20,5 +20,6 @@ path = "src/main.rs"
 blake3.workspace = true
 noble-pcc-core = { path = "../noble-pcc-core" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 serde.workspace = true
 serde_json.workspace = true

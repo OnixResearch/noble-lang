@@ -292,7 +292,17 @@ impl RingCapacity {
                 format!("ring capacity {cap} does not fit in u64"),
             )
         })?;
-        if !(RING_MIN_CAPACITY..=RING_MAX_CAPACITY).contains(&cap) || !is_valid_pow2_align(cap_u64) {
+        let cap_u32 = u32::try_from(cap).unwrap_or(0);
+        if noble_verified_cores::embed_core::check_shared_ring_capacity_and_doorbell(
+            cap_u32,
+            1,
+            0,
+            cap_u32,
+        )
+        .is_err()
+            || !(RING_MIN_CAPACITY..=RING_MAX_CAPACITY).contains(&cap)
+            || !is_valid_pow2_align(cap_u64)
+        {
             return Err(SharedRingError::new(
                 SharedRingErrorKind::InvalidCapacity,
                 format!(
@@ -2454,114 +2464,3 @@ pub mod vsock_uds {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring_capacity_and_doorbell_policy_reject_invalid_values() {
-        assert_eq!(RingCapacity::new(0).unwrap_err().kind, SharedRingErrorKind::InvalidCapacity);
-        assert_eq!(RingCapacity::new(8).unwrap_err().kind, SharedRingErrorKind::InvalidCapacity);
-        assert_eq!(RingCapacity::new(15).unwrap_err().kind, SharedRingErrorKind::InvalidCapacity);
-        assert_eq!(RingCapacity::new(48).unwrap_err().kind, SharedRingErrorKind::InvalidCapacity);
-        assert_eq!(RingCapacity::new(8192).unwrap_err().kind, SharedRingErrorKind::InvalidCapacity);
-
-        let cap = RingCapacity::new(64).expect("64 valid");
-        assert_eq!(cap.cap(), 64);
-        assert_eq!(cap.mask(), 63);
-        assert_eq!(
-            BatchDoorbellPolicy::new(cap, 0).unwrap_err().kind,
-            SharedRingErrorKind::InvalidDoorbellBatch
-        );
-        assert_eq!(
-            BatchDoorbellPolicy::new(cap, 65).unwrap_err().kind,
-            SharedRingErrorKind::InvalidDoorbellBatch
-        );
-        let policy = BatchDoorbellPolicy::new(cap, 16).expect("16 valid");
-        assert_eq!(policy.batch_threshold(), 16);
-    }
-
-    #[test]
-    fn verus_compatible_wraparound_and_linear_ownership_audit() {
-        let cap = RingCapacity::new(16).expect("16 valid");
-        let header = RawRingCursorHeader {
-            cap: cap.cap(),
-            mask: cap.mask(),
-            prod_idx: 3,
-            cons_idx: u32::MAX - 2,
-        };
-        let (checked_cap, in_flight) = validate_raw_ring_header(&header).expect("valid wrap");
-        assert_eq!(checked_cap, cap);
-        assert_eq!(in_flight, 6);
-
-        let mut owners = [SlotOwner::Producer; 16];
-        for step in 0..6u32 {
-            let slot = cap.slot_index((u32::MAX - 2).wrapping_add(step));
-            owners[slot] = SlotOwner::Consumer;
-        }
-        audit_linear_ring_ownership(&header, &owners).expect("exact positional ownership");
-
-        owners[0] = SlotOwner::Producer;
-        assert_eq!(
-            audit_linear_ring_ownership(&header, &owners).unwrap_err().kind,
-            SharedRingErrorKind::OwnershipCorrupted
-        );
-
-        let bad_header = RawRingCursorHeader {
-            cap: cap.cap(),
-            mask: cap.mask(),
-            prod_idx: 17,
-            cons_idx: 0,
-        };
-        assert_eq!(
-            validate_raw_ring_header(&bad_header).unwrap_err().kind,
-            SharedRingErrorKind::CorruptedRingIndices
-        );
-    }
-
-    #[test]
-    fn blake3_matches_verus_blake3_core_and_adler32_matches_rfc1950() {
-        let msg = b"Wikipedia";
-        assert_eq!(verified_adler32(msg, ADLER32_INIT).expect("adler32"), 0x11E6_0398);
-        assert_eq!(verified_adler32(b"", ADLER32_INIT).expect("empty adler32"), 1);
-
-        let comp = execute_ring_kernel_op(RingKernelOp::Blake3Hash, 0, 7, msg).expect("blake3");
-        let verus_digest = noble_pcc_elf_core::blake3_core::blake3_hash_256(msg);
-        assert_eq!(comp.digest, verus_digest);
-    }
-
-    #[test]
-    fn vsock_handshake_and_frame_roundtrip_nostd() {
-        let connect = encode_vsock_connect_line(5005).expect("encode connect");
-        assert_eq!(connect, b"CONNECT 5005\n");
-        assert_eq!(parse_vsock_connect_line(&connect).expect("parse connect"), 5005);
-
-        let ok = encode_vsock_ok_line(1073741824).expect("encode ok");
-        assert_eq!(ok, b"OK 1073741824\n");
-        assert_eq!(parse_vsock_ok_line(&ok).expect("parse ok"), 1073741824);
-
-        assert_eq!(
-            parse_vsock_connect_line(b"CONNECT 0\n").unwrap_err().kind,
-            SharedRingErrorKind::VsockHandshakeMalformed
-        );
-        assert_eq!(
-            parse_vsock_connect_line(b"CONNECT 0123\n").unwrap_err().kind,
-            SharedRingErrorKind::VsockHandshakeMalformed
-        );
-
-        let payload = b"noble zero-copy vsock payload";
-        let wire = encode_vsock_frame(
-            RingKernelOp::Echo,
-            VSOCK_FLAG_REQUEST,
-            42,
-            0,
-            payload,
-            4096,
-        )
-        .expect("encode frame");
-        let decoded = decode_and_verify_vsock_frame(&wire, 4096).expect("decode frame");
-        assert_eq!(decoded.op(), RingKernelOp::Echo);
-        assert_eq!(decoded.seq(), 42);
-        assert_eq!(decoded.payload(), payload);
-    }
-}

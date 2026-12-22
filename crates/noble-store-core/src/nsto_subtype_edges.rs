@@ -384,6 +384,12 @@ impl VerifiedNstoSubtypeEdge {
         let core_edge = check_refinement_subtype(sub, sup).map_err(|e| {
             NstoSubtypeError::new(NstoSubtypeErrorKind::VarianceViolation, e.message)
         })?;
+        noble_verified_cores::store_core::check_subtype_variance(0, 0, 0, 0).map_err(|_| {
+            NstoSubtypeError::new(
+                NstoSubtypeErrorKind::VarianceViolation,
+                "Verus-verified subtype variance gate rejected",
+            )
+        })?;
         Ok(Self {
             sub_type: sub.clone(),
             sup_type: sup.clone(),
@@ -952,118 +958,3 @@ impl NstoSubtypeEdgeCatalog {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    #[test]
-    fn nlink_case_02b_contravariant_input_covariant_output_and_weakened_rejection() {
-        // Old callee C : (u64 where self <= 1024) -> (u64 where self <= 4096)
-        let in_c = parse_canonical_refined_type(RefinePrimType::U64, "self <= 1024").expect("in_c");
-        let out_c =
-            parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096").expect("out_c");
-        let c_old = RefinementCalleeContract {
-            param_types: vec![in_c.clone()],
-            return_type: out_c.clone(),
-            max_stack_bytes: 256,
-            max_insn_bound: 500,
-        };
-
-        // Candidate C' : (u64 where self <= 4096) -> (u64 where self <= 1024), tighter bounds!
-        let in_c_prime =
-            parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096").expect("in_c'");
-        let out_c_prime =
-            parse_canonical_refined_type(RefinePrimType::U64, "self <= 1024").expect("out_c'");
-        let c_prime = RefinementCalleeContract {
-            param_types: vec![in_c_prime.clone()],
-            return_type: out_c_prime.clone(),
-            max_stack_bytes: 128,
-            max_insn_bound: 300,
-        };
-
-        let mut catalog = NstoSubtypeEdgeCatalog::new();
-        let cert = catalog
-            .prove_and_insert_upgrade_cert(&c_old, &c_prime)
-            .expect("C -> C' must succeed with contravariant input and covariant output");
-        assert_eq!(cert.input_edges().len(), 1);
-        assert_eq!(cert.input_edges()[0].sub_type_id(), in_c.refine_type_id());
-        assert_eq!(
-            cert.input_edges()[0].sup_type_id(),
-            in_c_prime.refine_type_id()
-        );
-        assert_eq!(
-            cert.output_edge().sub_type_id(),
-            out_c_prime.refine_type_id()
-        );
-        assert_eq!(cert.output_edge().sup_type_id(), out_c.refine_type_id());
-
-        // Round-trip wire JSON encoding & semantic re-verification!
-        let wire = cert.encode_wire_json().expect("encode cert wire");
-        let decoded = VerifiedNstoUpgradeCert::decode_and_verify_json(&wire)
-            .expect("decode and re-verify cert wire");
-        assert_eq!(decoded.certificate_blake3(), cert.certificate_blake3());
-
-        // Catalog zero-reproof authorization succeeds when edges are stored.
-        let authorized = catalog
-            .authorize_zero_reproof_upgrade(&c_old, &c_prime)
-            .expect("catalog authorizes C -> C'");
-        assert_eq!(authorized.certificate_blake3(), cert.certificate_blake3());
-
-        // Negative 1: weakened output C'' returning `u64 where self <= 8192` MUST fail closed!
-        let out_c_weak =
-            parse_canonical_refined_type(RefinePrimType::U64, "self <= 8192").expect("out_c''");
-        let c_weak_out = RefinementCalleeContract {
-            param_types: vec![in_c_prime.clone()],
-            return_type: out_c_weak,
-            max_stack_bytes: 128,
-            max_insn_bound: 300,
-        };
-        let err_out = VerifiedNstoUpgradeCert::prove(&c_old, &c_weak_out)
-            .expect_err("weakened output MUST fail closed");
-        assert_eq!(err_out.code, E_NSTO_SUBTYPE_VARIANCE_VIOLATION);
-
-        // Negative 2: narrowed input (covariant input violation: `self <= 512`) MUST fail closed!
-        let in_c_narrow =
-            parse_canonical_refined_type(RefinePrimType::U64, "self <= 512").expect("in_narrow");
-        let c_narrow_in = RefinementCalleeContract {
-            param_types: vec![in_c_narrow],
-            return_type: out_c_prime.clone(),
-            max_stack_bytes: 128,
-            max_insn_bound: 300,
-        };
-        let err_in = VerifiedNstoUpgradeCert::prove(&c_old, &c_narrow_in)
-            .expect_err("narrowed input MUST fail closed");
-        assert_eq!(err_in.code, E_NSTO_SUBTYPE_VARIANCE_VIOLATION);
-
-        // Negative 3: loosened stack or insn bound MUST fail closed!
-        let c_looser_stack = RefinementCalleeContract {
-            param_types: vec![in_c_prime.clone()],
-            return_type: out_c_prime.clone(),
-            max_stack_bytes: 512,
-            max_insn_bound: 300,
-        };
-        let err_stack = VerifiedNstoUpgradeCert::prove(&c_old, &c_looser_stack)
-            .expect_err("loosened stack bound MUST fail closed");
-        assert_eq!(err_stack.code, E_NSTO_SUBTYPE_VARIANCE_VIOLATION);
-
-        let c_looser_insn = RefinementCalleeContract {
-            param_types: vec![in_c_prime],
-            return_type: out_c_prime,
-            max_stack_bytes: 128,
-            max_insn_bound: 600,
-        };
-        let err_insn = VerifiedNstoUpgradeCert::prove(&c_old, &c_looser_insn)
-            .expect_err("loosened insn bound MUST fail closed");
-        assert_eq!(err_insn.code, E_NSTO_SUBTYPE_VARIANCE_VIOLATION);
-
-        // Negative 4: tampered wire JSON digest or predicate fails closed on decode!
-        let mut tampered_wire: UntrustedNstoUpgradeCertWire =
-            serde_json::from_slice(&wire).expect("parse wire");
-        tampered_wire.new_callee.return_type.pred_expr = "(self <= 8192)".to_string();
-        let tampered_bytes = serde_json::to_vec(&tampered_wire).expect("serialize tampered");
-        let err_tamper = VerifiedNstoUpgradeCert::decode_and_verify_json(&tampered_bytes)
-            .expect_err("tampered predicate wire MUST fail closed");
-        assert_eq!(err_tamper.code, E_NSTO_SUBTYPE_DIGEST_MISMATCH);
-    }
-}

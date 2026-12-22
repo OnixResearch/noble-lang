@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["pure", "std"] }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 
 [dev-dependencies]
 noble-store-core = { path = "../noble-store-core" }
