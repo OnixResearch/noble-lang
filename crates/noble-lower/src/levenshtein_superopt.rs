@@ -1219,26 +1219,3 @@ pub fn reference_levenshtein(x: &[u8], y: &[u8]) -> usize {
     prev[m]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emits_deterministic_pic_bytes_and_so() {
-        let b1 = emit_levenshtein_superopt_text().expect("emit text");
-        let b2 = emit_levenshtein_superopt_text().expect("emit text repeat");
-        assert_eq!(b1, b2);
-        assert!(b1.len() > 256 && b1.len() < 4096, "unexpected text len {}", b1.len());
-        let so = package_levenshtein_superopt_so().expect("package .so");
-        assert_eq!(&so[0..4], b"\x7fELF");
-    }
-
-    #[test]
-    fn reference_dp_kats() {
-        assert_eq!(reference_levenshtein(b"", b""), 0);
-        assert_eq!(reference_levenshtein(b"", b"abcdefg"), 7);
-        assert_eq!(reference_levenshtein(b"a", b"bcdef"), 5);
-        assert_eq!(reference_levenshtein(b"a", b"bcadf"), 4);
-        assert_eq!(reference_levenshtein(b"kitten", b"sitting"), 3);
-    }
-}

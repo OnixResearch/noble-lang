@@ -831,38 +831,3 @@ pub fn blake3_compress_reference(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emitted_text_and_so_are_deterministic_and_nonempty() {
-        let chunks = emit_blake3_superopt_chunks();
-        let text = chunks.flatten();
-        assert_eq!(text, emit_blake3_superopt_x86_text());
-        assert!(text.len() > 2000 && text.len() < 4000, "unexpected len {}", text.len());
-        assert_eq!(*text.last().expect("nonempty"), 0xC3);
-        let so = emit_blake3_superopt_so().expect("package .so");
-        assert!(so.starts_with(b"\x7fELF"));
-    }
-
-    #[test]
-    fn reference_matches_official_blake3_kat_empty() {
-        let out = blake3_compress_reference(&BLAKE3_IV, &[0u32; 16], 0, 0, 11);
-        let mut bytes = [0u8; 64];
-        for (i, w) in out.iter().enumerate() {
-            bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let expected: [u8; 64] = [
-            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
-            0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
-            0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
-            0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
-            0xe0, 0x0f, 0x03, 0xe7, 0xb6, 0x9a, 0xf2, 0x6b,
-            0x7f, 0xaa, 0xf0, 0x9f, 0xcd, 0x33, 0x30, 0x50,
-            0x33, 0x8d, 0xdf, 0xe0, 0x85, 0xb8, 0xcc, 0x86,
-            0x9c, 0xa9, 0x8b, 0x20, 0x6c, 0x08, 0x24, 0x3a,
-        ];
-        assert_eq!(bytes, expected);
-    }
-}

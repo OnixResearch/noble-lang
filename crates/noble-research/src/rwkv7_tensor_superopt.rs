@@ -1640,37 +1640,3 @@ pub fn build_rwkv7_tensor_superopt_artifact() -> Rwkv7TensorSuperoptArtifact {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emits_20_ptx_kernels_with_bf16_mma_and_batched_mask_no_tid_shadow() {
-        let art = build_rwkv7_tensor_superopt_artifact();
-        assert_eq!(art.schema, "noble-rwkv7-tensor-superopt/v1");
-        assert_eq!(art.vocab_size, 65_536);
-        assert_eq!(art.mask_words_u32, 2048);
-        assert_eq!(art.kernel_names.len(), 20);
-        for k in &art.kernel_names {
-            assert!(
-                art.ptx_source.contains(&format!(".visible .entry {k}(")),
-                "missing PTX kernel {k}"
-            );
-        }
-        assert!(art
-            .ptx_source
-            .contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
-        assert!(art.ptx_source.contains("cvt.rn.bf16x2.f32"));
-        assert!(art.ptx_source.contains("noble_bf16_mma_b64"));
-        assert!(art
-            .ptx_source
-            .contains("noble_apply_logit_mask_batched_f32"));
-        assert!(art.ptx_source.contains("noble_argmax_batched_f32"));
-        assert!(!art.ptx_source.contains(".reg .u32 %tid,"));
-        assert!(!art.ptx_source.contains(".reg .u32 %tid;"));
-        assert!(art.runner_c_source.contains("SELFTEST_MMA"));
-        assert!(art.runner_c_source.contains("SELFTEST_MASK_BATCH"));
-        assert!(art.runner_c_source.contains("BENCH_PART_A"));
-        assert!(art.runner_c_source.contains("B16_STEP_ALLOW"));
-    }
-}

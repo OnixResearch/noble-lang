@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 noble-ssa = { path = "../noble-ssa" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

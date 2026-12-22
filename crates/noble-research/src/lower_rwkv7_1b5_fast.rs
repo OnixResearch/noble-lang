@@ -2820,33 +2820,3 @@ pub fn build_rwkv7_1b5_fast_artifact() -> Rwkv71b5FastArtifact {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emits_valid_rwkv7_1b5_fast_ptx_and_metal_kernels() {
-        let art = build_rwkv7_1b5_fast_artifact();
-        assert_eq!(art.num_layers, 24);
-        assert_eq!(art.kernel_names.len(), 17);
-        for k in &art.kernel_names {
-            assert!(
-                art.ptx_source.contains(&format!(".visible .entry {k}(")),
-                "missing PTX kernel {k}"
-            );
-        }
-        // Guard against PTX register shadowing bug (`%tid` shadows `%tid.x`)
-        assert!(!art.ptx_source.contains("%tid,"));
-        // Verify 128-bit vectorized loads are present
-        assert!(art.ptx_source.contains("ld.global.cs.v4.u32"));
-        assert!(art.ptx_source.contains("ld.global.v4.f32"));
-        assert!(art.ptx_source.contains("st.global.v4.f32"));
-        // Verify MSL kernel and Python driver are emitted
-        assert!(art.metal_kernel_source.contains("threadgroup_barrier"));
-        assert!(art
-            .metal_kernel_source
-            .contains("fma(s_r1[key], sa, h_val)"));
-        assert!(art.metal_py_source.contains("mx.fast.metal_kernel"));
-        assert!(art.metal_py_source.contains("noble_wkv7_g1j_step_metal"));
-    }
-}

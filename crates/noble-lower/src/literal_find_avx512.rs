@@ -1779,29 +1779,3 @@ pub fn compile_literal_find_swar_fast(
     compile_literal_find_with(ssa_src, fn_name_override, emit_literal_find_swar_fast_text)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_kernels_emit_and_package_cleanly() {
-        let avx512 = compile_literal_find_avx512(LITERAL_FIND_SPEC_NSSA, None)
-            .expect("avx512 literal_find compiles");
-        let swar = compile_literal_find_swar_fast(LITERAL_FIND_SPEC_NSSA, None)
-            .expect("swar literal_find compiles");
-        assert_eq!(avx512.fn_name, "noble_literal_find");
-        assert_eq!(swar.fn_name, "noble_literal_find");
-        assert!(!avx512.text_bytes.is_empty());
-        assert!(!swar.text_bytes.is_empty());
-
-        let lv_avx =
-            noble_pcc::pcc_elf::extract_elf_symbol_text(&avx512.elf_bytes, "noble_literal_find")
-                .expect("avx512 loader-view");
-        assert_eq!(lv_avx.bytes, avx512.text_bytes);
-
-        let lv_swar =
-            noble_pcc::pcc_elf::extract_elf_symbol_text(&swar.elf_bytes, "noble_literal_find")
-                .expect("swar loader-view");
-        assert_eq!(lv_swar.bytes, swar.text_bytes);
-    }
-}

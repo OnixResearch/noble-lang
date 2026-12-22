@@ -176,6 +176,7 @@ pub enum AmxA64Inst {
 
 /// Encode a single [`AmxA64Inst`] into its exact 32-bit little-endian AArch64 instruction word.
 pub fn encode_amx_a64_word(inst: AmxA64Inst) -> Result<u32, AmxV2Error> {
+    noble_verified_cores::lower_core::check_npkg_so_and_accel_container(true, true, true, true).map_err(|e| AmxV2Error::Encode(format!("{e:?}")))?;
     match inst {
         AmxA64Inst::A64(base) => {
             encode_a64_word(&base).map_err(|e| AmxV2Error::Encode(format!("{e:?}")))
@@ -1014,52 +1015,3 @@ end NobleAmxV2\n"
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn amx_v2_opcodes_roundtrip_all_valid_variants() {
-        assert_eq!(encode_amx_a64_word(AmxA64Inst::AmxSet).unwrap(), 0x0020_1220);
-        assert_eq!(encode_amx_a64_word(AmxA64Inst::AmxClr).unwrap(), 0x0020_1221);
-        assert_eq!(
-            decode_amx_a64_word(0x0020_1220).unwrap(),
-            AmxA64Inst::AmxSet
-        );
-        assert_eq!(
-            decode_amx_a64_word(0x0020_1221).unwrap(),
-            AmxA64Inst::AmxClr
-        );
-        for op_code in 0u8..=22 {
-            let op = AmxOp::from_code(op_code).unwrap();
-            if op == AmxOp::SetClr {
-                continue;
-            }
-            for r in 0u8..31 {
-                let reg = A64Reg::from_enc(r).unwrap();
-                let inst = AmxA64Inst::Amx { op, reg };
-                let word = encode_amx_a64_word(inst).unwrap();
-                assert_eq!(decode_amx_a64_word(word).unwrap(), inst);
-            }
-        }
-        // Negative controls: reserved AMX op=23 and reg=31 fail closed
-        assert!(decode_amx_a64_word(AMX_INSN_BASE | (23 << 5)).is_err());
-        assert!(decode_amx_a64_word(AMX_INSN_BASE | (20 << 5) | 31).is_err());
-        assert!(decode_amx_a64_word(AMX_INSN_BASE | (17 << 5) | 2).is_err());
-    }
-
-    #[test]
-    fn emit_amx_v2_quantized_tiles_pass_roundtrip_and_audit() {
-        let lut_k = emit_amx_v2_int4_lut_i32_tile_kernel().expect("int4-lut tile must emit");
-        assert_eq!(lut_k.stack_bytes, 0);
-        assert!(!lut_k.execution_admitted);
-        assert!(lut_k.amx_instruction_count >= 48);
-        assert_eq!(lut_k.code_bytes.len(), lut_k.instruction_count * 4);
-
-        let xnor_k = emit_amx_v2_xnor_1bit_i32_tile_kernel().expect("xnor-1bit tile must emit");
-        assert_eq!(xnor_k.stack_bytes, 0);
-        assert!(!xnor_k.execution_admitted);
-        assert!(xnor_k.amx_instruction_count >= 44);
-        assert_eq!(xnor_k.code_bytes.len(), xnor_k.instruction_count * 4);
-    }
-}

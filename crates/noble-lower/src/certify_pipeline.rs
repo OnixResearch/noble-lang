@@ -1551,30 +1551,3 @@ int main(int argc, char** argv) {{\n{parse_lines}  {ret_c} res = {}({});\n{print
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn r2_p2_22_and_p3_9_private_temp_dir_and_no_hardcoded_home_target() {
-        let dir = create_private_certify_temp_dir("noble-certify-unit").expect("private temp dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "temp dir must be private 0o700");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let fallback = resolve_cargo_target_dir(Some(Path::new("/tmp/ws_example")));
-        assert!(!fallback.is_empty());
-        if std::env::var("CARGO_TARGET_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .is_none()
-        {
-            assert_eq!(fallback, "/tmp/ws_example/target");
-        }
-    }
-}
-

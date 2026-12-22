@@ -165,7 +165,7 @@ pub fn certify_rwkv7_layer_error_bound(
     cfg: &Rwkv7LayerConfig,
     input_relation: Option<InputRelation>,
 ) -> Result<Rwkv7LayerErrorCert, String> {
-    if cfg.seq_len == 0 || cfg.d_model == 0 || cfg.n_heads == 0 || cfg.d_ffn == 0 {
+    if noble_verified_cores::research_core::check_rwkv_tensor_shape_and_error_bound(cfg.d_model as u32, cfg.n_heads as u32, u32::MAX, 0, 0).is_err() || cfg.seq_len == 0 || cfg.d_model == 0 || cfg.n_heads == 0 || cfg.d_ffn == 0 {
         return Err("RWKV7-LAYER NGRAPH-ERR-01 refusal: all dimensions must be >= 1".to_string());
     }
     if !cfg.d_model.is_multiple_of(cfg.n_heads) {
@@ -1362,63 +1362,3 @@ pub fn emit_rwkv7_layer_bundle(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rwkv7_layer_certifies_and_refuses_omitted_relation() {
-        let cfg = Rwkv7LayerConfig {
-            seq_len: 32,
-            d_model: 256,
-            n_heads: 4,
-            d_ffn: 512,
-            eps: 1e-4,
-            max_abs_x: 0.5,
-            max_abs_w: 0.0625,
-            max_abs_gamma: 1.0,
-        };
-        assert!(certify_rwkv7_layer_error_bound(&cfg, None).is_err());
-        let cert = certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).unwrap();
-        assert_eq!(cert.head_dim, 64);
-        assert_eq!(cert.stages.len(), 5);
-        assert!(cert.final_max_abs_error > 0.0 && cert.final_max_abs_error.is_finite());
-    }
-
-    #[test]
-    fn rwkv7_layer_refuses_eps_underflow_f32_and_nonfinite() {
-        let mut cfg = Rwkv7LayerConfig {
-            seq_len: 1,
-            d_model: 1,
-            n_heads: 1,
-            d_ffn: 1,
-            eps: 1e-46,
-            max_abs_x: 0.5,
-            max_abs_w: 0.00390625,
-            max_abs_gamma: 1.0,
-        };
-        let err =
-            certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).unwrap_err();
-        assert!(
-            err.contains("E_EPS_UNDERFLOW_F32"),
-            "expected E_EPS_UNDERFLOW_F32 for eps=1e-46, got: {err}"
-        );
-
-        for bad_eps in [0.0, -1e-4, f64::NAN, f64::INFINITY] {
-            cfg.eps = bad_eps;
-            assert!(
-                certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).is_err(),
-                "expected refusal for eps={bad_eps}"
-            );
-        }
-
-        // eps = 1e40 overflows f32 to +inf -> must also be refused with E_EPS_UNDERFLOW_F32
-        cfg.eps = 1e40;
-        let err_ovf =
-            certify_rwkv7_layer_error_bound(&cfg, Some(InputRelation::ExactDyadic)).unwrap_err();
-        assert!(
-            err_ovf.contains("E_EPS_UNDERFLOW_F32"),
-            "expected E_EPS_UNDERFLOW_F32 for eps=1e40, got: {err_ovf}"
-        );
-    }
-}

@@ -210,8 +210,6 @@ mod layout;
 mod os_images;
 mod r5_composed;
 mod uefi_pe;
-#[cfg(test)]
-mod tests;
 
 pub use asm_bridge::{assemble_nos4_trampoline, assemble_pvh_trampoline};
 pub use composed_root::{

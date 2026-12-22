@@ -31,6 +31,7 @@ noble-verify-core = { path = "../noble-verify-core" }
 noble-pcc = { path = "../noble-pcc" }
 noble-pcc-core = { path = "../noble-pcc-core" }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }
 noble-research = { path = "../noble-research" }
 blake3.workspace = true
 serde.workspace = true

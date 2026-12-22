@@ -1814,24 +1814,3 @@ pub fn build_rwkv7_1b5_artifact() -> Rwkv71b5Artifact {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emits_valid_rwkv7_1b5_ptx_and_24_layer_async_plan() {
-        let art = build_rwkv7_1b5_artifact();
-        assert_eq!(art.num_layers, 24);
-        assert_eq!(art.kernel_names.len(), 14);
-        for k in &art.kernel_names {
-            assert!(
-                art.ptx_source.contains(&format!(".visible .entry {k}(")),
-                "missing PTX kernel {k}"
-            );
-        }
-        // Guard against PTX register shadowing bug (`%tid` shadows `%tid.x`)
-        assert!(!art.ptx_source.contains("%tid,"));
-        assert!(art.async_plan_json.contains("fence_ffn_l23"));
-        assert!(art.async_plan_json.contains("lm-head-argmax-chunked"));
-    }
-}

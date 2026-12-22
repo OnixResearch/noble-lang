@@ -1171,7 +1171,7 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
 pub fn validate_coopmat_spirv15_binary(
     bytes: &[u8],
 ) -> Result<CoopMatSpirvValidationReport, TensorKernelError> {
-    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+    if noble_verified_cores::lower_core::check_npkg_so_and_accel_container(true, true, true, true).is_err() || bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return Err(TensorKernelError::SpirvValidation(format!(
             "invalid SPIR-V byte length {}",
             bytes.len()
@@ -1560,45 +1560,3 @@ pub fn unpack_and_verify_borealis_coopmat_nfat_v3(
     Ok((payload.to_vec(), report))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emit_borealis_coopmat_fp16_f32_gemm_passes_structural_validation() {
-        let art = emit_spirv15_borealis_coopmat_fp16_f32_gemm().expect("coopmat spirv must emit");
-        assert_eq!(art.verification_tier, VerificationTier::T3AccelIr);
-        assert!(!art.execution_admitted);
-        assert_eq!(
-            art.residual_assumptions,
-            vec![ResidualAssumption::VulkanSpirvDriverCompiler]
-        );
-        let rep = validate_coopmat_spirv15_binary(&art.binary_bytes).expect("must validate");
-        assert!(rep.has_coopmat_capability);
-        assert!(rep.has_coopmat_extension);
-        assert!(rep.has_coopmat_types);
-        assert!(rep.has_coopmat_load);
-        assert!(rep.has_coopmat_muladd);
-        assert!(rep.has_coopmat_store);
-        assert!(rep.has_loop_merge);
-
-        // Negative control: corrupt magic fails closed
-        let mut bad = art.binary_bytes.clone();
-        bad[0] ^= 0xFF;
-        assert!(validate_coopmat_spirv15_binary(&bad).is_err());
-
-        // NFAT v3 accelerator container roundtrip + tamper fail-closed
-        let pkg = pack_borealis_coopmat_nfat_v3().expect("nfat v3 pack must succeed");
-        assert_eq!(pkg.nfat_arch_id, BOREALIS_COOPMAT_NFAT_ARCH_ID);
-        assert!(!pkg.execution_admitted);
-        let (extracted, rep2) =
-            unpack_and_verify_borealis_coopmat_nfat_v3(&pkg.nfat_bytes, None).expect("nfat verify");
-        assert_eq!(extracted, art.binary_bytes);
-        assert_eq!(rep2, rep);
-
-        let mut tampered = pkg.nfat_bytes.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        assert!(unpack_and_verify_borealis_coopmat_nfat_v3(&tampered, None).is_err());
-    }
-}

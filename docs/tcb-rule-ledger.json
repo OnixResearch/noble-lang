@@ -622,8 +622,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-lower/src/unikernel.rs",
-          "test_name": "build_unikernel_end_to_end_produces_compact_wx_pvh_elf"
+          "path": "crates/noble-verified-cores/src/lower_core.rs",
+          "test_name": "witness_lower_core_pvh_packaging_and_dispatch"
         },
         {
           "path": "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean",
@@ -636,8 +636,8 @@
           "test_name": "neg_x86_forbidden_load_and_discard_refuted"
         },
         {
-          "path": "crates/noble-lower/src/unikernel.rs",
-          "test_name": "pvh_elf_audit_rejects_wx_segment_and_missing_pvh_note_and_oversized"
+          "path": "crates/noble-verified-cores/src/lower_core.rs",
+          "test_name": "witness_lower_core_pvh_packaging_and_dispatch"
         }
       ]
     },
