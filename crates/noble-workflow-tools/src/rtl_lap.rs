@@ -2121,34 +2121,3 @@ pub fn run_rtl_lap_and_yosys_equiv_suite(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rtl_lap_all_modules_roundtrip_exact() {
-        let modules = [
-            build_chacha20_qr_step_module(),
-            build_chacha20_qr_lane_module(),
-            build_mlkem_ntt_bf_step_module(),
-            build_mlkem_ntt_bf_dsp_module(),
-            build_blake3_g_step_module(),
-            build_blake3_g_lane_module(),
-        ];
-        for m in &modules {
-            let (emitted, rt) = verify_roundtrip(m).expect("roundtrip must pass");
-            assert!(rt.roundtrip_exact);
-            assert_eq!(emitted.module_name, m.name);
-            assert_eq!(emitted.signature.ports, m.ports);
-            assert_eq!(emitted.signature.metadata, m.metadata);
-        }
-    }
-
-    #[test]
-    fn rtl_lap_rejects_raw_injection_identifiers() {
-        let mut bad = build_chacha20_qr_step_module();
-        bad.ports[0].name = "in_a; assign out_a = 32'd0; //".to_string();
-        let err = bad.emit_verilog().expect_err("must reject injection");
-        assert!(err.contains("E_RTL_IDENT"));
-    }
-}

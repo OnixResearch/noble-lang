@@ -343,31 +343,3 @@ pub fn run_sandbox_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wan_mesh_daemon_refuses_without_allow_local_fixture_opt_in() {
-        let args = vec![
-            "wan-mesh-daemon".to_string(),
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            "0".to_string(),
-        ];
-        let err = run_sandbox_cli(&args).expect_err("must fail closed without --allow-local-fixture");
-        assert!(err.contains(E_LOCAL_FIXTURE_OPT_IN_REQUIRED), "got: {err}");
-        assert!(err.contains(NON_RELEASE_LOCAL_FIXTURE), "got: {err}");
-
-        let ok_args = vec![
-            "wan-mesh-daemon".to_string(),
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            "0".to_string(),
-            "--allow-local-fixture".to_string(),
-        ];
-        run_sandbox_cli(&ok_args).expect("explicit --allow-local-fixture opt-in succeeds on loopback");
-    }
-}

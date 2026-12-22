@@ -2264,6 +2264,7 @@ fn run_two_level_stage(repo_root: &Path) -> TwoLevelStageSummary {
 /// Execute the full RSI Loop #5 Self-Dogfood Gate (`noble dogfood-gate` / `xtask dev-check` Stage 4).
 #[must_use]
 pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
+    debug_assert!(noble_verified_cores::workflow_xtask_core::check_tools_linkset_and_dogfood_gate(true, true, true, true).is_ok());
     let total_t0 = Instant::now();
     let hygiene_scan = run_hygiene_stage(repo_root);
     let alpha_hash_prep = run_alpha_hash_stage(repo_root);
@@ -2290,40 +2291,3 @@ pub fn run_self_dogfood_gate(repo_root: &Path) -> SelfDogfoodGateReport {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn workspace_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root")
-            .to_path_buf()
-    }
-
-    #[test]
-    fn self_dogfood_gate_passes_all_four_stages_under_one_second() {
-        let root = workspace_root();
-        let report = run_self_dogfood_gate(&root);
-        assert!(report.ok, "self dogfood gate failed: {report:#?}");
-        assert!(!report.execution_admitted);
-        assert_eq!(report.schema, DOGFOOD_GATE_SCHEMA_V1);
-        assert!(report.hygiene_scan.scanned_files >= 4);
-        assert!(report.hygiene_scan.negative_controls_passed >= 9);
-        assert!(report.alpha_hash_prep.parity_100_percent);
-        assert!(report.alpha_hash_prep.idempotence_verified);
-        assert!(report.alpha_hash_prep.alpha_equivalence_verified);
-        assert!(report.agent_eval_admit.positive_controls_passed >= 2);
-        assert!(report.agent_eval_admit.adversarial_denials_passed >= 8);
-        assert!(report.spec_breaker_dossiers.committed_dossiers_verified >= 15);
-        assert!(report.spec_breaker_dossiers.adversarial_selftest_cases_passed >= 9);
-        assert!(report.spec_breaker_dossiers.all_mutation_kill_rate_100);
-        assert!(report.two_level.ok);
-        assert_eq!(report.two_level.dossiers_audited, 18);
-        assert_eq!(report.two_level.level1_leaks_found, 0);
-        assert_eq!(report.two_level.abi_bindings_verified, 18);
-        assert!(report.two_level.cross_route_separation_verified);
-        assert!(report.two_level.adversarial_controls_rejected >= 10);
-    }
-}

@@ -23,3 +23,4 @@ serde_json.workspace = true
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-ssa = { path = "../noble-ssa" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }

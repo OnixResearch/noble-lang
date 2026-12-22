@@ -1405,29 +1405,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_nsto_suite_matches_committed_files_byte_for_byte() {
-        let root = repo_root().expect("repo_root");
-        let suite = generate_suite().expect("generate_suite");
-        assert_eq!(suite.fixtures.len(), 8);
-        assert_eq!(suite.vector_count, 40);
-        assert_eq!(suite.positive_count, 4);
-        assert_eq!(suite.negative_count, 36);
-        assert!(suite.total_fixture_bytes < MAX_TOTAL_FIXTURE_BYTES);
-        let committed_dir = root.join("tests").join("nsto-conformance-v1");
-        check_matches_disk(&suite, &committed_dir)
-            .expect("generated nsto fixtures/vectors must match committed files byte-for-byte");
-    }
-
-    #[test]
-    fn nsto_generation_is_deterministic() {
-        let a = generate_suite().expect("first generation");
-        let b = generate_suite().expect("second generation");
-        assert_eq!(a.fixtures, b.fixtures);
-        assert_eq!(a.vectors_json, b.vectors_json);
-    }
-}

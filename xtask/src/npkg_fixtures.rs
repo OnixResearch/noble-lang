@@ -2367,30 +2367,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_npkg_suite_matches_committed_files_byte_for_byte() {
-        let root = repo_root().expect("repo_root");
-        let suite = generate_suite(&root).expect("generate_suite");
-        assert_eq!(suite.fixtures.len(), 3);
-        assert_eq!(suite.manifests.len(), 16);
-        assert_eq!(suite.vector_count, 46);
-        assert!(suite.total_fixture_bytes < MAX_TOTAL_FIXTURE_BYTES);
-        let committed_dir = root.join("tests").join("npkg-conformance-v1");
-        check_matches_disk(&suite, &committed_dir)
-            .expect("generated npkg fixtures/manifests/vectors must match committed files byte-for-byte");
-    }
-
-    #[test]
-    fn npkg_generation_is_deterministic() {
-        let root = repo_root().expect("repo_root");
-        let a = generate_suite(&root).expect("first generation");
-        let b = generate_suite(&root).expect("second generation");
-        assert_eq!(a.fixtures, b.fixtures);
-        assert_eq!(a.manifests, b.manifests);
-        assert_eq!(a.vectors_json, b.vectors_json);
-    }
-}

@@ -28,3 +28,4 @@ noble-lower = { path = "../noble-lower" }
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-verified-cores = { path = "../noble-verified-cores" }

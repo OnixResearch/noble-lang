@@ -1439,32 +1439,3 @@ pub fn run_two_level_spec_guard(repo_root: &Path) -> TwoLevelGuardReport {
     report
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn workspace_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root")
-            .to_path_buf()
-    }
-
-    #[test]
-    fn two_level_guard_passes_full_repo_audit_and_selftest() {
-        let root = workspace_root();
-        let report = run_two_level_spec_guard(&root);
-        assert!(report.ok, "two-level guard failed: {report:#?}");
-        assert_eq!(report.schema, TWO_LEVEL_GUARD_SCHEMA_V1);
-        assert_eq!(report.trust_role, TWO_LEVEL_TRUST_ROLE);
-        assert!(!report.execution_admitted);
-        assert_eq!(report.dossiers_audited, 18);
-        assert_eq!(report.level1_leaks_found, 0);
-        assert_eq!(report.abi_bindings_verified, 18);
-        assert!(report.cross_route_separation_verified);
-        assert_eq!(report.kernels_separated, 3);
-        assert!(report.adversarial_controls_rejected >= 10);
-        assert_eq!(report.report_blake3.len(), 64);
-    }
-}

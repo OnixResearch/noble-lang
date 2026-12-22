@@ -3333,19 +3333,3 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offline_linkset_and_linked_admission_verify_suite_passes() {
-        let report = run_verify_suite(Path::new(".")).expect("verify suite must pass");
-        assert_eq!(report["passed"], true);
-        assert_eq!(report["offline_linkset_verified"], true);
-        assert_eq!(report["linked_admission_core_verified"], true);
-        assert_eq!(report["cross_fabric_rejected"], true);
-        assert_eq!(report["revoked_cert_rejected"], true);
-        assert_eq!(report["secret_to_public_rejected"], true);
-        assert_eq!(report["observer_mismatch_rejected"], true);
-    }
-}

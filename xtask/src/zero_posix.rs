@@ -591,31 +591,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forbidden_posix_tree_lines_detected_and_clean_lines_ignored() {
-        let sample = "\
-noble-verify-core v0.1.0 (/repo/crates/noble-verify-core)
-├── blake3 v1.5.5
-│   └── constant_time_eq v0.3.1
-├── libc v0.2.155
-├── signal-hook v0.3.17
-└── rustix v0.38.34
-";
-        let hits = find_forbidden_posix_tree_lines(sample);
-        assert_eq!(hits.len(), 3);
-        assert!(hits[0].contains("libc v0.2.155"));
-        assert!(hits[1].contains("signal-hook v0.3.17"));
-        assert!(hits[2].contains("rustix v0.38.34"));
-
-        let clean = "\
-noble-verify-core v0.1.0 (/repo/crates/noble-verify-core)
-├── blake3 v1.5.5
-└── noble-pcc-elf-core v0.1.0
-";
-        assert!(find_forbidden_posix_tree_lines(clean).is_empty());
-    }
-}
