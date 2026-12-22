@@ -1,0 +1,50 @@
+= Vault 79: TCB Carve-Out, Zero Unregistered Lean Roots, Online Aeneas con-ron Backstop, PDDB Hardening & Live Clean-Room Bundle
+:scope: noble
+
+== Summary
+
+Closed all six remaining shift-left verification, TCB-minimization, and clean-room release-engineering gaps identified after Vault 78:
+
+1. **Fast `--from-export` Paranoid Mode & Gate 20 SIMD/SWAR Byte-Proof Pinning:**
+   - Switched `xtask/src/verify_pqc.rs` from slow `.olean` replay to `leanchecker-paranoid --fresh --from-export --verbose <export_file>` with scrubbed `LEAN_PATH`, exact acceptance sentinel verification, and forbidden-diagnostic checks.
+   - Expanded Gate 20 (`xtask/src/proof_sync.rs`) from `16` to `24` cryptographic invariants, pinning flagship embedded-byte SIMD/SWAR Lean proofs (`NobleLiteralFindAvx2ByteProof`, `NobleLiteralFindAvx512ByteProof` AVX-512 + SWAR, `NobleAdler32Avx512ByteProof`) against their Rust emitters in `crates/noble-lower/src/` (`proof_sync_gate_e2e` `5/5` PASS incl. 1-byte AVX2 Lean tamper refusal, `<15 ms` runtime).
+
+2. **All 30 Unregistered Lean Roots Compiled, Audited & Fail-Closed Ratcheted (`30 -> 0`):**
+   - Compiled all `30/30` previously unregistered unimported `.lean` modules under pinned Lean `4.35.0` (`0` errors, `0` `sorry`/`admit`/`native_decide`/`bv_decide`, `NobleProtocolComplete` axioms strictly `[propext, Classical.choice, Quot.sound]`).
+   - Registered all `30` modules in `REQUIRED_LEAN_FILES` (`xtask/src/hygiene.rs`) and locked a permanent fail-closed check (`E_LEAN_UNREGISTERED_ROOT`) in Gate 15 enforcing `unregistered-unimported == 0` across all `262` `.lean` files.
+
+3. **Honest Unverified Rust TCB Reduction (`-4,339` prod LOC via `crates/noble-verify-ext`):**
+   - Created out-of-TCB `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` crate `crates/noble-verify-ext` (zero dependency from `noble-pcc` or `noble-witness-check`).
+   - Carved four zero-TCB-caller modules (`npkg_recipe.rs`, `canonical_admit_core.rs`, `proof_commit.rs`, `proof_index.rs`) cleanly out of `crates/noble-verify-core`, migrating their schema-freeze and multi-build coexistence tests into `crates/noble-verify-ext/tests/`.
+   - Tightened Gate 10 `UNVERIFIED_TCB_PROD_LOC_CEILING` downward from `91,341` to `87,002` (`-4,339` prod LOC net after adding the online `con-ron` backstop; `noble-verify-core` `52,213 -> 47,498` prod LOC).
+   - Fixed a real `#![no_std]` bare-metal build bug in `tools/noble-agent-firewall/src/policy.rs` (`E_NPKG_ADMISSION_FAILED` cfg-gate), restoring `check-zero-posix` `7/7` PASS across all 3 bare-metal targets.
+
+4. **Aeneas-Proved `con-ron --verified --jobs=1` Online `.npkg` v3 Admission Backstop:**
+   - Added `crates/noble-witness-check/src/con_ron_backstop.rs` exposing `reconstruct_ndjson_from_base_and_nld1`, `replay_ndjson_with_pinned_con_ron`, sealed private-constructor `ConRonVerifiedAdmitted<'a>` (ZERO `Deserialize`, ZERO `Default`), and `verify_npkg_v3_with_con_ron_backstop`.
+   - Mints `ConRonVerifiedAdmitted` ONLY when BOTH `#![no_std]` `NoStdLeanKernel` (`verify_npkg_v3_and_admit` with consumer statements, `DeltaCodeBinding`, and cryptographic auth) AND live SHA-256-pinned Aeneas-verified `con-ron --verified --jobs=1` (`PINNED_CON_RON_435_SHA256`) accept EVERY embedded symbol proof.
+   - Registered as the 9th typed admission entry point in Gate 17 (`xtask/src/admission_gate.rs`) with live positive + hostile refusal E2E tests (`crates/noble-witness-check/tests/con_ron_online_backstop_e2e.rs`, `4/4` PASS).
+
+5. **PDDB Kernel Hardening (`kernels/os/os_pddb_basis.nssa`):**
+   - Added `NoblePddbAeadSpec.defaultMaxNoncesPerKey` (`2^32 = 4294967296`) strict monotonic nonce-exhaustion refusal (`-82`) on `PDDB_PUT` and fail-closed constant-step volatile plaintext scratch zero-wipe (`[256..512)`) on MAC mismatch (`-38`), verified via `noble-lower compile-store-world`, `guard-nssa` (`46/46`), and `golden_parity` (`6/6`).
+
+6. **Live Clean-Room Consumer Bundle Verification (`cargo xtask test-cleanroom` `6/6` PASS):**
+   - Running `test-cleanroom` live uncovered and fixed four real `.npkg` v3 integration gaps across the consumer toolchain:
+     1. Threaded `--nld1-dir` / `--base-ndjson` into `xtask/src/release_bundle.rs` with an ephemeral clean-room `NoStdLeanKernel`-verified `NLD1` proof fixture for all `17` crypto/parse symbols + multi-ISA fat slices.
+     2. Added `.npkg` v3 (`NPKG\x03\x00\x00\x00`) fat multi-ISA inspection to `tools/noble-pack/src/main.rs` (`inspect-isa`).
+     3. Added full `.npkg` v3 header, domain-separated 64-byte extension-header BLAKE3 (`noble-npkg-v3-ext-hdr/v1`), `NPTB` proof-table span disjointness, and proof-table BLAKE3 verification to the freestanding C99 header `tools/noble-pack/include/noble_npkg_core.h` (verified `-ffreestanding -nostdlib -std=c99 -Werror` on `x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`).
+     4. Canonicalized `$CC` symlinks in `discover_cc_bin()` and updated `tools/noble-release/verify-and-run.sh` to authenticate keyless BLAKE3 pins with live `--release` `NLD1` replay when no HSM root pubkey is present while still asserting `E_RELEASE_DEV_KEY_FORBIDDEN` and `E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`.
+   - Clean-room consumer tarball verified end-to-end under `bwrap+ro-bundle+env-i` (`4,484,775 B`, BLAKE3 `2d3004b63ca3d9b8c7ed38fb764bb8bf28aeecbdbb7cf430fb8c9e3069182e45`, `ALL 6 CONSUMER VERIFICATION GATES PASSED` in `984 ms`).
+
+== Verification Receipts
+
+- `cargo xtask verify-verus`: `2,664 + 113` verified, `0` errors (`816/816` obligations, `664` `spec_fns`, `394` `pub const`s)
+- `cargo xtask check-tcb-hygiene`: `20/20` PASS (`unverified_tcb_prod_loc = 87,002 <= 87,002`, Gate 15 `unregistered-unimported = 0`, Gate 17 `9` typed entry points, Gate 18 `0/0` `src/` unit tests, Gate 20 `24` invariants)
+- `cargo xtask dev-check`: `5/5` PASS
+- `cargo xtask check-zero-posix`: `7/7` PASS
+- `noble-ci-gates check-tcb-rule-ledger`: `passed` (`0` errors, `tcb_lock_verified = true`)
+- `cargo test -p noble-witness-check --test con_ron_online_backstop_e2e --test hostile_redteam_kernel_diff`: `4/4` + `5/5` PASS
+- `cargo test -p noble-ci-gates --test proof_attachment_gate_e2e` + `cargo test -p xtask --test proof_sync_gate_e2e`: `11/11` + `5/5` PASS
+- `cargo test -p noble-ci-gates --test parity_and_controls`: `8/8` PASS
+- `cargo xtask test-cleanroom`: `6/6` consumer gates PASS (`bwrap+ro-bundle+env-i`, `984 ms`)
+
+Upstream Friction: none

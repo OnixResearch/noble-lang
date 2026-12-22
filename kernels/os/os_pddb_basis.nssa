@@ -46,7 +46,9 @@
 //   5 PDDB_GET           a0 = key (nonzero). Overlay resolution across unlocked bases (highest unlock_prio wins). Locked invisible.
 //
 // `%io` outputs: r0 [16] = val (GET) or commit_gen (CREATE/UNLOCK/PUT); r1 [8] = winning_basis (GET).
-// Error codes: 0 OK, -2 ERR_INVALID_OP, -4 ERR_NOT_FOUND, -30 ERR_BASIS_LOCKED, -38 ERR_AUTH_FAILED, -90 ERR_BAD_BASIS.
+// Error codes: 0 OK, -2 ERR_INVALID_OP, -4 ERR_NOT_FOUND, -30 ERR_BASIS_LOCKED, -38 ERR_AUTH_FAILED, -82 ERR_PDDB_NONCE_EXHAUSTED, -90 ERR_BAD_BASIS.
+// Nonce-exhaustion bound matches `NoblePddbAeadSpec.defaultMaxNoncesPerKey` (2^32 = 4294967296);
+// any MAC mismatch fail-closed zero-wipes volatile plaintext scratch [256..512).
 @pre writable_const 0 4096
 @pre writable_const 1 64
 fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
@@ -61,6 +63,7 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
   %c128 = const 128
   %m96 = const 96
   %m2040 = const 2040
+  %max_nonce = const 4294967296
   %sip0 = const 0x736F6D6570736575
 
   %p_key = i64.add %disk, %c8
@@ -236,10 +239,15 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             %eo_s = i64.shl %a0, %c4
             %eom = i64.and %eo_s, 112
             if %is_put {
-              buf.store.u64 %p_scr, %eom, %a0
-              buf.store.u64 %p_sv, %eom, %a1
-              %sp_gen = i64.add %sp_gen, %c1
-              %rc = copy %c0
+              %nonce_ok = i64.ult %sp_gen, %max_nonce
+              if %nonce_ok {
+                buf.store.u64 %p_scr, %eom, %a0
+                buf.store.u64 %p_sv, %eom, %a1
+                %sp_gen = i64.add %sp_gen, %c1
+                %rc = copy %c0
+              } else {
+                %rc = const -82
+              }
             } else {
               %ek = buf.load.u64 %p_scr, %eom
               %eqk = i64.eq %ek, %a0
@@ -254,6 +262,11 @@ fn os_pddb_basis_exec(buf.u8 %disk, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             }
           }
         } else {
+          for %zw in 0..32 {
+            %zwo = i64.shl %zw, %c3
+            %zwm = i64.and %zwo, 248
+            buf.store.u64 %p_scr, %zwm, %c0
+          }
         }
       }
     } else {

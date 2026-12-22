@@ -20,6 +20,8 @@ struct BuildConsumerBundleArgs {
     pack_bin: Option<PathBuf>,
     lower_bin: Option<PathBuf>,
     tools_bin: Option<PathBuf>,
+    nld1_dir: Option<PathBuf>,
+    base_ndjson: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,8 @@ struct TestCleanroomArgs {
     pack_bin: Option<PathBuf>,
     lower_bin: Option<PathBuf>,
     tools_bin: Option<PathBuf>,
+    nld1_dir: Option<PathBuf>,
+    base_ndjson: Option<PathBuf>,
 }
 
 fn build_consumer_bundle_usage() -> &'static str {
@@ -101,6 +105,8 @@ fn parse_build_consumer_bundle_args(args: &[String]) -> Result<BuildConsumerBund
     let mut pack_bin: Option<PathBuf> = None;
     let mut lower_bin: Option<PathBuf> = None;
     let mut tools_bin: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
+    let mut base_ndjson: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -114,6 +120,8 @@ fn parse_build_consumer_bundle_args(args: &[String]) -> Result<BuildConsumerBund
                 pack_bin,
                 lower_bin,
                 tools_bin,
+                nld1_dir,
+                base_ndjson,
             });
         } else if arg == "--out-dir" || arg.starts_with("--out-dir=") {
             out_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--out-dir")?));
@@ -127,6 +135,10 @@ fn parse_build_consumer_bundle_args(args: &[String]) -> Result<BuildConsumerBund
             lower_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--lower-bin")?));
         } else if arg == "--tools-bin" || arg.starts_with("--tools-bin=") {
             tools_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--tools-bin")?));
+        } else if arg == "--nld1-dir" || arg.starts_with("--nld1-dir=") {
+            nld1_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--nld1-dir")?));
+        } else if arg == "--base-ndjson" || arg.starts_with("--base-ndjson=") {
+            base_ndjson = Some(PathBuf::from(take_opt_val(args, &mut i, "--base-ndjson")?));
         } else {
             return Err(format!("unknown argument: {arg}"));
         }
@@ -144,6 +156,8 @@ fn parse_build_consumer_bundle_args(args: &[String]) -> Result<BuildConsumerBund
         pack_bin,
         lower_bin,
         tools_bin,
+        nld1_dir,
+        base_ndjson,
     })
 }
 
@@ -153,6 +167,8 @@ fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, Strin
     let mut pack_bin: Option<PathBuf> = None;
     let mut lower_bin: Option<PathBuf> = None;
     let mut tools_bin: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
+    let mut base_ndjson: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -165,6 +181,8 @@ fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, Strin
                 pack_bin,
                 lower_bin,
                 tools_bin,
+                nld1_dir,
+                base_ndjson,
             });
         } else if arg == "--version" || arg.starts_with("--version=") {
             version = take_opt_val(args, &mut i, "--version")?;
@@ -176,6 +194,10 @@ fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, Strin
             lower_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--lower-bin")?));
         } else if arg == "--tools-bin" || arg.starts_with("--tools-bin=") {
             tools_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--tools-bin")?));
+        } else if arg == "--nld1-dir" || arg.starts_with("--nld1-dir=") {
+            nld1_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--nld1-dir")?));
+        } else if arg == "--base-ndjson" || arg.starts_with("--base-ndjson=") {
+            base_ndjson = Some(PathBuf::from(take_opt_val(args, &mut i, "--base-ndjson")?));
         } else {
             return Err(format!("unknown argument: {arg}"));
         }
@@ -192,6 +214,8 @@ fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, Strin
         pack_bin,
         lower_bin,
         tools_bin,
+        nld1_dir,
+        base_ndjson,
     })
 }
 
@@ -529,18 +553,25 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
     println!(
         "[4/5] Building libnoble_crypto.npkg + libnoble_parse.npkg + 4-ISA libnoble_crypto_fat.npkg + pins..."
     );
-    let meta_out = Command::new(&tools_bin)
-        .args([
-            "release-bundle",
-            "--stage-dir",
-            &stage_dir.to_string_lossy(),
-            "--witness-bin",
-            &witness_bin.to_string_lossy(),
-            "--pack-bin",
-            &pack_bin.to_string_lossy(),
-            "--lower-bin",
-            &lower_bin.to_string_lossy(),
-        ])
+    let mut rb_cmd = Command::new(&tools_bin);
+    rb_cmd.args([
+        "release-bundle",
+        "--stage-dir",
+        &stage_dir.to_string_lossy(),
+        "--witness-bin",
+        &witness_bin.to_string_lossy(),
+        "--pack-bin",
+        &pack_bin.to_string_lossy(),
+        "--lower-bin",
+        &lower_bin.to_string_lossy(),
+    ]);
+    if let Some(ref d) = opts.nld1_dir {
+        rb_cmd.args(["--nld1-dir", &d.to_string_lossy()]);
+    }
+    if let Some(ref b) = opts.base_ndjson {
+        rb_cmd.args(["--base-ndjson", &b.to_string_lossy()]);
+    }
+    let meta_out = rb_cmd
         .current_dir(&repo_root)
         .output()
         .map_err(|e| format!("failed spawning {}: {e}", tools_bin.display()))?;
@@ -696,13 +727,13 @@ fn discover_cc_bin() -> Result<PathBuf, String> {
     if let Ok(cand) = env::var("CC") {
         if !cand.is_empty() {
             if let Some(p) = util::find_in_path(&cand) {
-                return Ok(p);
+                return Ok(fs::canonicalize(&p).unwrap_or(p));
             }
         }
     }
     for cand in ["cc", "gcc", "clang"] {
         if let Some(p) = util::find_in_path(cand) {
-            return Ok(p);
+            return Ok(fs::canonicalize(&p).unwrap_or(p));
         }
     }
     Err("No stock C compiler found on host (tried $CC, cc, gcc, clang)".to_string())
@@ -800,6 +831,24 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     if let Some(ref p) = opts.tools_bin {
         build_args.push("--tools-bin".to_string());
         build_args.push(p.to_string_lossy().into_owned());
+    }
+    let (resolved_nld1_dir, resolved_base_ndjson) = match opts.nld1_dir {
+        Some(ref d) => (d.clone(), opts.base_ndjson.clone()),
+        None if env::var_os("NOBLE_NLD1_DIR").filter(|v| !v.is_empty()).is_some() => (
+            PathBuf::from(env::var_os("NOBLE_NLD1_DIR").unwrap_or_default()),
+            opts.base_ndjson.clone(),
+        ),
+        None => {
+            let synth_dir = work_root.path().join("cleanroom_nld1");
+            let base_path = generate_cleanroom_nld1_fixture(&synth_dir)?;
+            (synth_dir, Some(base_path))
+        }
+    };
+    build_args.push("--nld1-dir".to_string());
+    build_args.push(resolved_nld1_dir.to_string_lossy().into_owned());
+    if let Some(ref b) = resolved_base_ndjson {
+        build_args.push("--base-ndjson".to_string());
+        build_args.push(b.to_string_lossy().into_owned());
     }
     run_build_consumer_bundle(&build_args)?;
 
@@ -1002,5 +1051,108 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     println!("  isolation:      {isolation_mode}");
     println!("  elapsed_ms:     {cleanroom_ms}");
     Ok(())
+}
+
+/// Generate an ephemeral clean-room base NDJSON checkpoint + valid `NLD1` CIC delta proofs
+/// for all 14 crypto + 3 parse consumer-bundle symbols so `cargo xtask test-cleanroom` can
+/// exercise live `#![no_std]` `NoStdLeanKernel` replay inside `bwrap` without external setup.
+fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<PathBuf, String> {
+    use std::collections::BTreeSet;
+    use noble_verify_core::binary_delta_export::{
+        compute_base_closure_blake3, encode_delta_from_text_export,
+    };
+    use noble_verify_core::option_b_dag::ExportDag;
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed creating {}: {e}", out_dir.display()))?;
+
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleSpecPred\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"NobleSpecMk\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":3,\"type\":0}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":3,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":3,\"value\":5}}\n",
+        "{\"ie\":6,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":7,\"app\":{\"arg\":1,\"fn\":6}}\n",
+        "{\"ie\":8,\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":3,\"type\":0}}\n",
+        "{\"ie\":9,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":4,\"type\":1}}\n",
+        "{\"ie\":10,\"lam\":{\"binderInfo\":\"default\",\"body\":9,\"name\":3,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":2,\"safety\":\"safe\",\"type\":8,\"value\":10}}\n"
+    );
+    let base_path = out_dir.join("base-checkpoint.ndjson");
+    fs::write(&base_path, base_ndjson)
+        .map_err(|e| format!("failed writing {}: {e}", base_path.display()))?;
+
+    let base_dag = ExportDag::parse_ndjson(base_ndjson.as_bytes(), 1024 * 1024)
+        .map_err(|e| format!("cleanroom base NDJSON parse failed: {e}"))?;
+    let base_names: BTreeSet<String> = BTreeSet::from([
+        "NobleSpecPred".to_string(),
+        "NobleSpecMk".to_string(),
+    ]);
+    let base_closure = compute_base_closure_blake3(&base_dag, &base_names)
+        .map_err(|e| format!("cleanroom base closure hash failed: {e}"))?;
+
+    const CLEANROOM_SYMBOLS: &[(&str, &str)] = &[
+        ("noble_rfc8439_ct_verify", "aeadCtVerifyRegAllocChunks"),
+        ("noble_chacha20_block", "chacha20SimdChunks"),
+        ("noble_mlkem1024_ntt", "mlkem1024NttAvx2Chunks"),
+        ("noble_mldsa87_ntt", "mlDsa87NttAvx2Chunks"),
+        ("noble_mlkem1024_fo_select_verify", "mlkemCtSelectRegAllocChunks"),
+        ("noble_mldsa87_verify_gate", "mlDsa87VerifyGateRegAllocChunks"),
+        ("noble_aead_chacha20_poly1305_seal", "aeadSealComposedChunks"),
+        ("noble_aead_chacha20_poly1305_open", "aeadOpenComposedChunks"),
+        ("noble_mlkem1024_core_pipeline", "mlkemCorePipelineChunks"),
+        ("noble_mldsa87_verify_pipeline", "mldsaVerifyPipelineChunks"),
+        ("noble_poly1305_mac", "poly1305FastChunks"),
+        ("noble_keccak_f1600", "keccakF1600FastChunks"),
+        ("noble_sha3_sponge_absorb_pad", "sha3AbsorbPadFastChunks"),
+        ("noble_blake3_compress", "blake3CompressFastChunks"),
+        ("x86_64-avx2/noble_blake3_compress", "blake3CompressV1Chunks"),
+        ("aarch64-neon/noble_blake3_compress", "aarch64Blake3Chunks"),
+        ("wasm32/noble_blake3_compress", "Noble.Spec.noble_blake3_compress"),
+        ("noble_utf8_validate_fast", "utf8ValidateFastChunks"),
+        ("noble_http1_req_parse", "http1ReqParseSpec"),
+        ("noble_dns_wire_parse", "dnsWireParseSpec"),
+    ];
+
+    for &(rel_sym, target_root) in CLEANROOM_SYMBOLS {
+        let mut name_lines = String::new();
+        let mut next_name_id = 5usize;
+        let mut pre = 0usize;
+        for seg in target_root.split('.') {
+            name_lines.push_str(&format!(
+                "{{\"in\":{next_name_id},\"str\":{{\"pre\":{pre},\"str\":\"{seg}\"}}}}\n"
+            ));
+            pre = next_name_id;
+            next_name_id += 1;
+        }
+        let thm_name_id = pre;
+        let full = format!(
+            "{base_ndjson}{name_lines}\
+{{\"ie\":11,\"forallE\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":3,\"type\":0}}}}\n\
+{{\"ie\":12,\"app\":{{\"arg\":11,\"fn\":6}}}}\n\
+{{\"ie\":13,\"const\":{{\"name\":2,\"us\":[]}}}}\n\
+{{\"ie\":14,\"app\":{{\"arg\":11,\"fn\":13}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":{thm_name_id},\"type\":12,\"value\":14}}}}\n"
+        );
+        let nld1_bytes = encode_delta_from_text_export(&full, &base_names, base_closure)
+            .map_err(|e| format!("cleanroom NLD1 encode for `{rel_sym}` failed: {e}"))?;
+        let out_path = out_dir.join(format!("{rel_sym}.nld1"));
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        fs::write(&out_path, &nld1_bytes)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+    }
+
+    Ok(base_path)
 }
 

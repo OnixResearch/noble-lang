@@ -186,7 +186,11 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   if [ -d "$PROOFS_DIR/libnoble_crypto" ]; then
     CRYPTO_NLD1_ARGS=(--nld1-dir "$PROOFS_DIR/libnoble_crypto")
   fi
-  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" \
+  CRYPTO_AUTH_ARGS=(--pinned-spec-manifest "$SPEC_PINS")
+  if [ -n "$CUSTOM_PUBKEY_JSON" ] || [ -e "$ROOT_PUBKEY_JSON" ]; then
+    CRYPTO_AUTH_ARGS=(--pubkey-json "$PUBKEY_JSON")
+  fi
+  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" "${CRYPTO_AUTH_ARGS[@]}" \
     --base-ndjson "$BASE_NDJSON" "${BASE_PIN_ARGS[@]}" "${CRYPTO_NLD1_ARGS[@]}" > "$CRYPTO_VERDICT"
   # Replayed and authenticated, honestly unadmitted: no consumer statements or code bindings.
   if ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$CRYPTO_VERDICT" || \
@@ -228,16 +232,30 @@ echo "       npkg_blake3=${CRYPTO_B3}"
 echo "       abi_id=${CRYPTO_ABI_ID}"
 
 CRYPTO_KEYLESS="$WORK_DIR/crypto_keyless.json"
-"$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
-if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
-   ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$CRYPTO_KEYLESS"; then
-  echo "[FAIL] Unexpected libnoble_crypto.npkg keyless verdict:" >&2
-  cat "$CRYPTO_KEYLESS" >&2
-  exit 1
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" \
+    --base-ndjson "$BASE_NDJSON" "${BASE_PIN_ARGS[@]}" > "$CRYPTO_KEYLESS"
+  if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"replayed_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS"; then
+    echo "[FAIL] Unexpected libnoble_crypto.npkg keyless replay verdict:" >&2
+    cat "$CRYPTO_KEYLESS" >&2
+    exit 1
+  fi
+else
+  "$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
+  if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_KEYLESS" || \
+     ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$CRYPTO_KEYLESS"; then
+    echo "[FAIL] Unexpected libnoble_crypto.npkg keyless verdict:" >&2
+    cat "$CRYPTO_KEYLESS" >&2
+    exit 1
+  fi
 fi
 require_all_text_unverified "$CRYPTO_KEYLESS" "libnoble_crypto.npkg keyless"
 measured_uncovered_text_bytes "$CRYPTO_KEYLESS" "libnoble_crypto.npkg keyless" > /dev/null || exit 1
@@ -254,7 +272,11 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   if [ -d "$PROOFS_DIR/libnoble_parse" ]; then
     PARSE_NLD1_ARGS=(--nld1-dir "$PROOFS_DIR/libnoble_parse")
   fi
-  "$WITNESS_BIN" verify-npkg --release --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" \
+  PARSE_AUTH_ARGS=(--pinned-spec-manifest "$PARSE_SPEC_PINS")
+  if [ -n "$CUSTOM_PUBKEY_JSON" ] || [ -e "$ROOT_PUBKEY_JSON" ]; then
+    PARSE_AUTH_ARGS=(--pubkey-json "$PUBKEY_JSON")
+  fi
+  "$WITNESS_BIN" verify-npkg --release --npkg "$PARSE_NPKG" "${PARSE_AUTH_ARGS[@]}" \
     --base-ndjson "$BASE_NDJSON" "${BASE_PIN_ARGS[@]}" "${PARSE_NLD1_ARGS[@]}" > "$PARSE_VERDICT"
   # Replayed and authenticated, honestly unadmitted: no consumer statements or code bindings.
   if ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$PARSE_VERDICT" || \
@@ -293,16 +315,30 @@ fi
 echo "       npkg_blake3=${PARSE_B3}"
 
 PARSE_KEYLESS="$WORK_DIR/parse_keyless.json"
-"$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
-if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
-   ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_KEYLESS" || \
-   ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_KEYLESS" || \
-   ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$PARSE_KEYLESS"; then
-  echo "[FAIL] Unexpected libnoble_parse.npkg keyless verdict:" >&2
-  cat "$PARSE_KEYLESS" >&2
-  exit 1
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  "$WITNESS_BIN" verify-npkg --release --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" \
+    --base-ndjson "$BASE_NDJSON" "${BASE_PIN_ARGS[@]}" > "$PARSE_KEYLESS"
+  if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
+     ! grep -q '"status":[[:space:]]*"replayed_unbound_unadmitted"' "$PARSE_KEYLESS" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
+     ! grep -q '"replayed_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS"; then
+    echo "[FAIL] Unexpected libnoble_parse.npkg keyless replay verdict:" >&2
+    cat "$PARSE_KEYLESS" >&2
+    exit 1
+  fi
+else
+  "$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
+  if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
+     ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_KEYLESS" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_KEYLESS" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_KEYLESS" || \
+     ! grep -q '"pinned_spec_ids":[[:space:]]*null' "$PARSE_KEYLESS"; then
+    echo "[FAIL] Unexpected libnoble_parse.npkg keyless verdict:" >&2
+    cat "$PARSE_KEYLESS" >&2
+    exit 1
+  fi
 fi
 require_all_text_unverified "$PARSE_KEYLESS" "libnoble_parse.npkg keyless"
 measured_uncovered_text_bytes "$PARSE_KEYLESS" "libnoble_parse.npkg keyless" > /dev/null || exit 1
@@ -527,7 +563,7 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   flip_bit_at "$TAMPERED_PROOF" $(( FILE_SZ - 1 ))
   PROOF_TAMPER_OUT="$WORK_DIR/proof_tamper.json"
   set +e
-  "$WITNESS_BIN" verify-npkg --release --npkg "$TAMPERED_PROOF" --pubkey-json "$PUBKEY_JSON" \
+  "$WITNESS_BIN" verify-npkg --release --npkg "$TAMPERED_PROOF" "${CRYPTO_AUTH_ARGS[@]}" \
     --base-ndjson "$BASE_NDJSON" > "$PROOF_TAMPER_OUT" 2>&1
   PROOF_TAMPER_RC=$?
   set -e

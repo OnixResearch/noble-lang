@@ -1557,7 +1557,6 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
     }
     let pkg_p = pkg_path.ok_or("inspect-isa requires <PKG.npkg>")?;
     let bytes = fs::read(&pkg_p).map_err(|e| format!("failed reading {}: {e}", pkg_p.display()))?;
-    let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
 
     let requested_caps = if let Some(raw_profile) = host_isa {
         let profile = IsaProfile::parse_strict(&raw_profile).ok_or_else(|| {
@@ -1569,6 +1568,153 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+
+    if bytes.len() >= 8 && bytes[..8] == noble_pcc_core::npkg_header_core::NPKG_MAGIC_V3 {
+        let v3 = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(&bytes)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        let meta: NpkgMetadata = serde_json::from_slice(v3.metadata_slice())
+            .map_err(|e| format!("invalid v3 metadata JSON: {e}"))?;
+        let mut slice_summaries: Vec<(IsaProfile, InspectIsaSliceSummary)> = Vec::new();
+        for rec in v3.fat_slices() {
+            let prof_str = rec.isa_profile().as_str();
+            let prof = IsaProfile::parse_strict(prof_str).ok_or_else(|| {
+                format!("E_NPKG_UNKNOWN_ISA_PROFILE: unsupported v3 slice ISA `{prof_str}`")
+            })?;
+            let syms: Vec<InspectSymbol> = v3
+                .symbols()
+                .iter()
+                .zip(v3.proof_entries().iter())
+                .filter(|(s, _)| s.isa() == prof_str)
+                .map(|(s, pe)| {
+                    let declared = meta
+                        .symbols
+                        .iter()
+                        .find(|ms| ms.name == s.name() && ms.isa_required == s.isa());
+                    InspectSymbol {
+                        name: s.name().to_string(),
+                        exec_offset: s.exec_offset(),
+                        size_bytes: s.size_bytes(),
+                        stack_bound_bytes: s.stack_bound_bytes(),
+                        isa_required: s.isa().to_string(),
+                        text_blake3: hex_encode(pe.artifact_blake3()),
+                        declared_artifact_blake3: declared.and_then(|ms| ms.artifact_blake3.clone()),
+                        declared_nssa_source: declared.and_then(|ms| ms.nssa_source.clone()),
+                        declared_lean_proof: declared.and_then(|ms| ms.lean_proof.clone()),
+                        declared_lean_def: declared.and_then(|ms| ms.lean_def.clone()),
+                    }
+                })
+                .collect();
+            let max_stack = syms.iter().map(|s| s.stack_bound_bytes).max().unwrap_or(0);
+            let slice_exec_len: u64 = syms.iter().map(|s| u64::from(s.size_bytes)).sum();
+            let slice_exec_off: u64 =
+                u64::from(syms.iter().map(|s| s.exec_offset).min().unwrap_or(0));
+            let slice_exec_end = slice_exec_off.saturating_add(slice_exec_len) as usize;
+            let slice_exec_b3 = if (slice_exec_off as usize) <= slice_exec_end
+                && slice_exec_end <= v3.exec_text_slice().len()
+            {
+                blake3::hash(&v3.exec_text_slice()[slice_exec_off as usize..slice_exec_end])
+            } else {
+                blake3::hash(rec.payload_slice())
+            };
+            let slice_b3 = blake3::hash(rec.payload_slice());
+            slice_summaries.push((
+                prof,
+                InspectIsaSliceSummary {
+                    isa_profile: prof_str.to_string(),
+                    target_arch: prof.target_arch().as_str().to_string(),
+                    spec_id: hex_encode(v3.spec_id()),
+                    contract_id: hex_encode(v3.contract_id()),
+                    abi_id: hex_encode(v3.abi_id()),
+                    artifact_blake3: hex_encode(slice_b3.as_bytes()),
+                    exec_blake3: hex_encode(slice_exec_b3.as_bytes()),
+                    exec_offset: slice_exec_off,
+                    size_bytes: slice_exec_len,
+                    payload_offset: rec.payload_offset(),
+                    payload_size_bytes: rec.payload_slice().len() as u64,
+                    stack_bound_bytes: max_stack,
+                    declared_verification_tier: meta.verification_tier.clone(),
+                    span_coverage: None,
+                    symbol_count: syms.len(),
+                    symbols: syms,
+                },
+            ));
+        }
+        let selected_idx = match requested_caps {
+            Some(caps) => {
+                let mut best: Option<(usize, IsaProfile)> = None;
+                for (idx, (prof, _)) in slice_summaries.iter().enumerate() {
+                    if caps.supports(*prof) {
+                        if best.map_or(true, |(_, bp)| prof.priority_rank() > bp.priority_rank()) {
+                            best = Some((idx, *prof));
+                        }
+                    }
+                }
+                let (idx, _) = best.ok_or_else(|| {
+                    format!(
+                        "E_NPKG_NO_COMPATIBLE_ISA: no compatible ISA slice for host {:?}",
+                        caps.arch
+                    )
+                })?;
+                Some(idx)
+            }
+            None => None,
+        };
+        let available_isa_profiles: Vec<String> =
+            slice_summaries.iter().map(|(p, _)| p.as_str().to_string()).collect();
+        let selected_isa_profile =
+            selected_idx.map(|idx| slice_summaries[idx].0.as_str().to_string());
+        let slices: Vec<InspectIsaSliceSummary> =
+            slice_summaries.into_iter().map(|(_, s)| s).collect();
+        let selected_slice = selected_idx.map(|idx| {
+            let s = &slices[idx];
+            InspectIsaSliceSummary {
+                isa_profile: s.isa_profile.clone(),
+                target_arch: s.target_arch.clone(),
+                spec_id: s.spec_id.clone(),
+                contract_id: s.contract_id.clone(),
+                abi_id: s.abi_id.clone(),
+                artifact_blake3: s.artifact_blake3.clone(),
+                exec_blake3: s.exec_blake3.clone(),
+                exec_offset: s.exec_offset,
+                size_bytes: s.size_bytes,
+                payload_offset: s.payload_offset,
+                payload_size_bytes: s.payload_size_bytes,
+                stack_bound_bytes: s.stack_bound_bytes,
+                declared_verification_tier: s.declared_verification_tier.clone(),
+                span_coverage: s.span_coverage.clone(),
+                symbol_count: s.symbol_count,
+                symbols: s.symbols.iter().map(|sym| InspectSymbol {
+                    name: sym.name.clone(),
+                    exec_offset: sym.exec_offset,
+                    size_bytes: sym.size_bytes,
+                    stack_bound_bytes: sym.stack_bound_bytes,
+                    isa_required: sym.isa_required.clone(),
+                    text_blake3: sym.text_blake3.clone(),
+                    declared_artifact_blake3: sym.declared_artifact_blake3.clone(),
+                    declared_nssa_source: sym.declared_nssa_source.clone(),
+                    declared_lean_proof: sym.declared_lean_proof.clone(),
+                    declared_lean_def: sym.declared_lean_def.clone(),
+                }).collect(),
+            }
+        });
+        let out = InspectIsaOutput {
+            package_name: meta.package_name,
+            is_fat_multi_isa: v3.is_fat_multi_isa(),
+            evidence_depth: CONTAINER_INTEGRITY_ONLY_EVIDENCE,
+            spec_id: hex_encode(v3.spec_id()),
+            contract_id: hex_encode(v3.contract_id()),
+            header_blake3: hex_encode(v3.header_blake3()),
+            available_isa_profiles,
+            selected_isa_profile,
+            selected_slice,
+            slices,
+        };
+        let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        println!("{json}");
+        return Ok(());
+    }
+
+    let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
 
     let selected = match requested_caps {
         Some(caps) => Some(

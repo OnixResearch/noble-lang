@@ -55,7 +55,7 @@ const GOLDEN_KERNELS: &[(&str, &str, &str)] = &[
     ("kernels/os/os_nvme_queue_v2.nssa", "ecaddc94e8dd7c755b5c2ecad5b1a890234c5a97c9d30f540f890aa7a924efa6", "0a7daea07df58ccf0e80d7fa2870c170c18c658093e5111710143b4eadf5de0e"),
     ("kernels/os/os_nvme_queue_v2_ai_b.nssa", "7943cda3460a53b7e4e9329d148c7a78091f7abca3e6bbcae0c493dd59634317", "c2daeed2c3df611640fb3f798753f5c470f1e1d06674e5bef52222d51ff64caf"),
     ("kernels/os/os_pddb_aead.nssa", "83c5a0f992f56777488b50ebe0b399548c8f4e89da084088c6879f4ac75dab9e", "3c382e355f7cb43946a4cb1e8e891e458eacef4ec6454554ca39fcec63578750"),
-    ("kernels/os/os_pddb_basis.nssa", "384e835d07242a945cbc868f18cac1b019922a32a297f813405e9331efd5fea2", "8f7aa93aaaa53b17e80d70ef964a30a88c427e33698be1916bd0be4156617504"),
+    ("kernels/os/os_pddb_basis.nssa", "63454a7c176b7e059b9aa9a1e7aa27f67e8814f1d5b7f390753786f476674915", "54fb182485d3bf3a10efb63f12ac202e362ec5e57c7bca7c285973bbfb8a38ac"),
     ("kernels/os/os_quic_tls13.nssa", "432cffc76fa4a5a5d73845006bacfd60fa74631349218f039159ee1ae4bd1ef6", "db221ed1b210b568514600d57d70cb6257a19184dd1756f6266d2c302f5c50e3"),
     ("kernels/os/os_sandbox_policy.nssa", "98db7e64aaacfd0a1ee32e81242529453000a99ba9062fb7257763cdc41c9cac", "3ba2383394c1cfffef08f10764419e61fba54d197109e9fef141c1a49ae4a0e2"),
     ("kernels/os/os_shell_parse.nssa", "b75e9c809a1d117f9ea824ae5a29df65aa1dc2115944f42c223089aa2e6b72d0", "f58cdac4be02582db2738a0895608e6d4ba357f6e1c81d5e1b4474f3f3184999"),
