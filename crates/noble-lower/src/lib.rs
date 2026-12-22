@@ -42,6 +42,7 @@ pub mod self_evolving_passes;
 pub mod shared_ra;
 pub mod spirv_coopmat;
 pub mod spirv_qwen3_borealis;
+pub mod spirv_qwen3_superopt;
 pub mod store_linked_emit;
 pub mod store_world_emit;
 pub mod store_world_locations;

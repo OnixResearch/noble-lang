@@ -30,6 +30,20 @@ use crate::spirv_coopmat::{
     BOREALIS_COOPMAT_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_V3_MAGIC,
     BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
 };
+use crate::spirv_qwen3_superopt::{
+    emit_spirv15_borealis_q4_fused_gate_up_swiglu_uvec4_bf16,
+    emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16,
+    emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16,
+    emit_spirv15_borealis_rmsnorm_vec4_bf16,
+    BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID,
+    BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID,
+    BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID,
+    BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID,
+};
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
@@ -45,93 +59,97 @@ pub const BOREALIS_EMBED_Q4_ARCH_ID: u32 = 14;
 pub const BOREALIS_ARGMAX_F32_ARCH_ID: u32 = 15;
 
 // SPIR-V 1.5 opcodes
-const OP_EXTENSION: u16 = 10;
-const OP_EXT_INST_IMPORT: u16 = 11;
-const OP_EXT_INST: u16 = 12;
-const OP_MEMORY_MODEL: u16 = 14;
-const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
-const OP_CAPABILITY: u16 = 17;
-const OP_TYPE_VOID: u16 = 19;
-const OP_TYPE_BOOL: u16 = 20;
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_FLOAT: u16 = 22;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_TYPE_ARRAY: u16 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
-const OP_TYPE_STRUCT: u16 = 30;
-const OP_TYPE_POINTER: u16 = 32;
-const OP_TYPE_FUNCTION: u16 = 33;
-const OP_CONSTANT: u16 = 43;
-const OP_FUNCTION: u16 = 54;
-const OP_FUNCTION_END: u16 = 56;
-const OP_VARIABLE: u16 = 59;
-const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
-const OP_ACCESS_CHAIN: u16 = 65;
-const OP_DECORATE: u16 = 71;
-const OP_MEMBER_DECORATE: u16 = 72;
-const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_CONVERT_U_TO_F: u16 = 112;
-const OP_BITCAST: u16 = 124;
-const OP_FNEGATE: u16 = 127;
-const OP_IADD: u16 = 128;
-const OP_FADD: u16 = 129;
-const OP_FSUB: u16 = 131;
-const OP_IMUL: u16 = 132;
-const OP_FMUL: u16 = 133;
-const OP_FDIV: u16 = 136;
-const OP_SELECT: u16 = 169;
-const OP_IEQUAL: u16 = 170;
-const OP_INOT_EQUAL: u16 = 171;
-const OP_ULESS_THAN: u16 = 176;
-const OP_FORD_GREATER_THAN: u16 = 186;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
-const OP_BITWISE_XOR: u16 = 198;
-const OP_BITWISE_AND: u16 = 199;
-const OP_CONTROL_BARRIER: u16 = 224;
-const OP_PHI: u16 = 245;
-const OP_LOOP_MERGE: u16 = 246;
-const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
-const OP_RETURN: u16 = 253;
-const OP_GROUP_NON_UNIFORM_FADD: u16 = 350;
+pub(crate) const OP_EXTENSION: u16 = 10;
+pub(crate) const OP_EXT_INST_IMPORT: u16 = 11;
+pub(crate) const OP_EXT_INST: u16 = 12;
+pub(crate) const OP_MEMORY_MODEL: u16 = 14;
+pub(crate) const OP_ENTRY_POINT: u16 = 15;
+pub(crate) const OP_EXECUTION_MODE: u16 = 16;
+pub(crate) const OP_CAPABILITY: u16 = 17;
+pub(crate) const OP_TYPE_VOID: u16 = 19;
+pub(crate) const OP_TYPE_BOOL: u16 = 20;
+pub(crate) const OP_TYPE_INT: u16 = 21;
+pub(crate) const OP_TYPE_FLOAT: u16 = 22;
+pub(crate) const OP_TYPE_VECTOR: u16 = 23;
+pub(crate) const OP_TYPE_ARRAY: u16 = 28;
+pub(crate) const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+pub(crate) const OP_TYPE_STRUCT: u16 = 30;
+pub(crate) const OP_TYPE_POINTER: u16 = 32;
+pub(crate) const OP_TYPE_FUNCTION: u16 = 33;
+pub(crate) const OP_CONSTANT: u16 = 43;
+pub(crate) const OP_FUNCTION: u16 = 54;
+pub(crate) const OP_FUNCTION_END: u16 = 56;
+pub(crate) const OP_VARIABLE: u16 = 59;
+pub(crate) const OP_LOAD: u16 = 61;
+pub(crate) const OP_STORE: u16 = 62;
+pub(crate) const OP_ACCESS_CHAIN: u16 = 65;
+pub(crate) const OP_DECORATE: u16 = 71;
+pub(crate) const OP_MEMBER_DECORATE: u16 = 72;
+pub(crate) const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+pub(crate) const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub(crate) const OP_CONVERT_U_TO_F: u16 = 112;
+pub(crate) const OP_BITCAST: u16 = 124;
+pub(crate) const OP_FNEGATE: u16 = 127;
+pub(crate) const OP_IADD: u16 = 128;
+pub(crate) const OP_FADD: u16 = 129;
+pub(crate) const OP_FSUB: u16 = 131;
+pub(crate) const OP_IMUL: u16 = 132;
+pub(crate) const OP_FMUL: u16 = 133;
+pub(crate) const OP_FDIV: u16 = 136;
+pub(crate) const OP_SELECT: u16 = 169;
+pub(crate) const OP_IEQUAL: u16 = 170;
+pub(crate) const OP_INOT_EQUAL: u16 = 171;
+pub(crate) const OP_ULESS_THAN: u16 = 176;
+pub(crate) const OP_FORD_GREATER_THAN: u16 = 186;
+pub(crate) const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+pub(crate) const OP_BITWISE_XOR: u16 = 198;
+pub(crate) const OP_BITWISE_AND: u16 = 199;
+pub(crate) const OP_CONTROL_BARRIER: u16 = 224;
+pub(crate) const OP_PHI: u16 = 245;
+pub(crate) const OP_LOOP_MERGE: u16 = 246;
+pub(crate) const OP_SELECTION_MERGE: u16 = 247;
+pub(crate) const OP_LABEL: u16 = 248;
+pub(crate) const OP_BRANCH: u16 = 249;
+pub(crate) const OP_BRANCH_CONDITIONAL: u16 = 250;
+pub(crate) const OP_RETURN: u16 = 253;
+pub(crate) const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+pub(crate) const OP_GROUP_NON_UNIFORM_FADD: u16 = 350;
 
 // SPIR-V capabilities
-const CAP_SHADER: u32 = 1;
-const CAP_GROUP_NON_UNIFORM: u32 = 61;
-const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
-const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+pub(crate) const CAP_SHADER: u32 = 1;
+pub(crate) const CAP_GROUP_NON_UNIFORM: u32 = 61;
+pub(crate) const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+pub(crate) const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+pub(crate) const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
 
 // GLSL.std.450 extended instruction opcodes
-const GLSL_SIN: u32 = 13;
-const GLSL_COS: u32 = 14;
-const GLSL_EXP: u32 = 27;
-const GLSL_INVERSE_SQRT: u32 = 32;
-const GLSL_FMAX: u32 = 40;
+pub(crate) const GLSL_SIN: u32 = 13;
+pub(crate) const GLSL_COS: u32 = 14;
+pub(crate) const GLSL_EXP: u32 = 27;
+pub(crate) const GLSL_INVERSE_SQRT: u32 = 32;
+pub(crate) const GLSL_FMAX: u32 = 40;
+pub(crate) const GLSL_FMA: u32 = 50;
 
 // Common SPIR-V constants
-const ADDR_LOGICAL: u32 = 0;
-const MEM_VULKAN: u32 = 3;
-const EXEC_GLCOMPUTE: u32 = 5;
-const MODE_LOCAL_SIZE: u32 = 17;
-const SC_INPUT: u32 = 1;
-const SC_WORKGROUP: u32 = 4;
-const SC_PUSH_CONSTANT: u32 = 9;
-const SC_STORAGE_BUFFER: u32 = 12;
-const DEC_BLOCK: u32 = 2;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_BUILTIN: u32 = 11;
-const DEC_BINDING: u32 = 33;
-const DEC_DESC_SET: u32 = 34;
-const DEC_OFFSET: u32 = 35;
-const BUILTIN_WORKGROUP_ID: u32 = 26;
-const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
-const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
-const BARRIER_WG_ACQREL: u32 = 0x108;
+pub(crate) const ADDR_LOGICAL: u32 = 0;
+pub(crate) const MEM_VULKAN: u32 = 3;
+pub(crate) const EXEC_GLCOMPUTE: u32 = 5;
+pub(crate) const MODE_LOCAL_SIZE: u32 = 17;
+pub(crate) const SC_INPUT: u32 = 1;
+pub(crate) const SC_WORKGROUP: u32 = 4;
+pub(crate) const SC_PUSH_CONSTANT: u32 = 9;
+pub(crate) const SC_STORAGE_BUFFER: u32 = 12;
+pub(crate) const DEC_BLOCK: u32 = 2;
+pub(crate) const DEC_ARRAY_STRIDE: u32 = 6;
+pub(crate) const DEC_BUILTIN: u32 = 11;
+pub(crate) const DEC_BINDING: u32 = 33;
+pub(crate) const DEC_DESC_SET: u32 = 34;
+pub(crate) const DEC_OFFSET: u32 = 35;
+pub(crate) const BUILTIN_WORKGROUP_ID: u32 = 26;
+pub(crate) const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+pub(crate) const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+pub(crate) const BARRIER_WG_ACQREL: u32 = 0x108;
 
 /// Closed typed SPIR-V 1.5 instruction enum for the Noble Qwen3 Borealis compute suite.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +202,7 @@ pub enum Qwen3SpirvInst {
     OpAccessChain { result_type: u32, result_id: u32, base: u32, indexes: Vec<u32> },
     OpLoad { result_type: u32, result_id: u32, ptr: u32 },
     OpStore { ptr: u32, obj: u32 },
+    OpCompositeConstruct { result_type: u32, result_id: u32, constituents: Vec<u32> },
     OpCompositeExtract { result_type: u32, result_id: u32, composite: u32, index: u32 },
     OpConvertUToF { result_type: u32, result_id: u32, val: u32 },
     OpBitcast { result_type: u32, result_id: u32, val: u32 },
@@ -198,6 +217,13 @@ pub enum Qwen3SpirvInst {
         operands: Vec<u32>,
     },
     OpControlBarrier { exec_scope: u32, mem_scope: u32, semantics: u32 },
+    OpGroupNonUniformShuffleXor {
+        result_type: u32,
+        result_id: u32,
+        exec_scope: u32,
+        val: u32,
+        mask: u32,
+    },
     OpGroupNonUniformFAdd {
         result_type: u32,
         result_id: u32,
@@ -389,6 +415,15 @@ impl Qwen3SpirvInst {
                 ptr,
             } => push_words(out, OP_LOAD, &[*result_type, *result_id, *ptr]),
             Self::OpStore { ptr, obj } => push_words(out, OP_STORE, &[*ptr, *obj]),
+            Self::OpCompositeConstruct {
+                result_type,
+                result_id,
+                constituents,
+            } => {
+                let mut ops = vec![*result_type, *result_id];
+                ops.extend_from_slice(constituents);
+                push_words(out, OP_COMPOSITE_CONSTRUCT, &ops);
+            }
             Self::OpCompositeExtract {
                 result_type,
                 result_id,
@@ -448,6 +483,17 @@ impl Qwen3SpirvInst {
                 mem_scope,
                 semantics,
             } => push_words(out, OP_CONTROL_BARRIER, &[*exec_scope, *mem_scope, *semantics]),
+            Self::OpGroupNonUniformShuffleXor {
+                result_type,
+                result_id,
+                exec_scope,
+                val,
+                mask,
+            } => push_words(
+                out,
+                OP_GROUP_NON_UNIFORM_SHUFFLE_XOR,
+                &[*result_type, *result_id, *exec_scope, *val, *mask],
+            ),
             Self::OpGroupNonUniformFAdd {
                 result_type,
                 result_id,
@@ -465,20 +511,20 @@ impl Qwen3SpirvInst {
     }
 }
 
-struct IdGen {
+pub(crate) struct IdGen {
     next: u32,
 }
 
 impl IdGen {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { next: 1 }
     }
-    fn id(&mut self) -> u32 {
+    pub(crate) fn id(&mut self) -> u32 {
         let v = self.next;
         self.next += 1;
         v
     }
-    const fn bound(&self) -> u32 {
+    pub(crate) const fn bound(&self) -> u32 {
         self.next
     }
 }
@@ -538,6 +584,7 @@ pub fn validate_general_spirv15_binary(bytes: &[u8]) -> Result<usize, TensorKern
             | OP_FUNCTION
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_CONVERT_U_TO_F
             | OP_BITCAST
@@ -559,6 +606,7 @@ pub fn validate_general_spirv15_binary(bytes: &[u8]) -> Result<usize, TensorKern
             | OP_BITWISE_XOR
             | OP_PHI
             | OP_EXT_INST
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
             | OP_GROUP_NON_UNIFORM_FADD => Some(word(pos + 2)),
             _ => None,
         };
@@ -586,7 +634,7 @@ pub fn validate_general_spirv15_binary(bytes: &[u8]) -> Result<usize, TensorKern
     Ok(inst_count)
 }
 
-fn finalize_spirv15(
+pub(crate) fn finalize_spirv15(
     entry_name: &str,
     id_bound: u32,
     insts: &[Qwen3SpirvInst],
@@ -621,14 +669,14 @@ fn finalize_spirv15(
 }
 
 #[derive(Clone, Copy)]
-struct Bf16LoadCtx {
-    id_u32: u32,
-    id_f32: u32,
-    id_ptr_sb_u32: u32,
-    c0: u32,
-    c1: u32,
-    c4: u32,
-    c_hi_mask: u32,
+pub(crate) struct Bf16LoadCtx {
+    pub(crate) id_u32: u32,
+    pub(crate) id_f32: u32,
+    pub(crate) id_ptr_sb_u32: u32,
+    pub(crate) c0: u32,
+    pub(crate) c1: u32,
+    pub(crate) c4: u32,
+    pub(crate) c_hi_mask: u32,
 }
 
 /// Emit branchless exact IEEE-754 BF16->FP32 decode from a packed `uint32` array (`2 BF16/u32`).
@@ -638,7 +686,7 @@ struct Bf16LoadCtx {
 /// - `shift = ((idx & 1) ^ 1) << 4` (`16` for even idx, `0` for odd idx)
 /// - `bits = (word << shift) & 0xFFFF_0000`
 /// - `val = bitcast<f32>(bits)`
-fn emit_load_bf16_as_f32(
+pub(crate) fn emit_load_bf16_as_f32(
     g: &mut IdGen,
     insts: &mut Vec<Qwen3SpirvInst>,
     ctx: Bf16LoadCtx,
@@ -2601,6 +2649,12 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_SWIGLU_ARCH_ID, emit_spirv15_borealis_swiglu()?),
         (BOREALIS_EMBED_Q4_ARCH_ID, emit_spirv15_borealis_embed_q4()?),
         (BOREALIS_ARGMAX_F32_ARCH_ID, emit_spirv15_borealis_argmax_f32()?),
+        (BOREALIS_Q4_GEMV_UVEC4_16LANE_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16()?),
+        (BOREALIS_Q4_GEMV_UVEC4_2ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_2row_bf16()?),
+        (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_fused_gate_up_swiglu_uvec4_bf16()?),
+        (BOREALIS_RMSNORM_VEC4_BF16_ARCH_ID, emit_spirv15_borealis_rmsnorm_vec4_bf16()?),
+        (BOREALIS_Q4_GEMV_UVEC4_4ROW_ARCH_ID, emit_spirv15_borealis_q4_gemv_uvec4_4row_bf16()?),
+        (BOREALIS_Q4_GEMM_PREFILL4_UVEC4_ARCH_ID, emit_spirv15_borealis_q4_gemm_prefill4_uvec4_bf16()?),
     ];
 
     let count = items.len();
