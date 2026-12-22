@@ -33,6 +33,7 @@ const SPV_OP_TYPE_BOOL: u16 = 20;
 const SPV_OP_TYPE_INT: u16 = 21;
 const SPV_OP_TYPE_FLOAT: u16 = 22;
 const SPV_OP_TYPE_VECTOR: u16 = 23;
+const SPV_OP_TYPE_ARRAY: u16 = 28;
 const SPV_OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const SPV_OP_TYPE_STRUCT: u16 = 30;
 const SPV_OP_TYPE_POINTER: u16 = 32;
@@ -43,13 +44,21 @@ const SPV_OP_FUNCTION: u16 = 54;
 const SPV_OP_FUNCTION_END: u16 = 56;
 const SPV_OP_VARIABLE: u16 = 59;
 const SPV_OP_LOAD: u16 = 61;
+const SPV_OP_STORE: u16 = 62;
 const SPV_OP_ACCESS_CHAIN: u16 = 65;
 const SPV_OP_DECORATE: u16 = 71;
 const SPV_OP_MEMBER_DECORATE: u16 = 72;
 const SPV_OP_COMPOSITE_EXTRACT: u16 = 81;
+const SPV_OP_CONVERT_U_TO_F: u16 = 112;
 const SPV_OP_IADD: u16 = 128;
+const SPV_OP_FADD: u16 = 129;
 const SPV_OP_IMUL: u16 = 132;
+const SPV_OP_FMUL: u16 = 133;
 const SPV_OP_ULESS_THAN: u16 = 176;
+const SPV_OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const SPV_OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const SPV_OP_BITWISE_AND: u16 = 199;
+const SPV_OP_CONTROL_BARRIER: u16 = 224;
 const SPV_OP_PHI: u16 = 245;
 const SPV_OP_LOOP_MERGE: u16 = 246;
 const SPV_OP_LABEL: u16 = 248;
@@ -108,6 +117,11 @@ pub enum CoopMatSpirvInst {
         result_id: u32,
         component_type: u32,
         count: u32,
+    },
+    OpTypeArray {
+        result_id: u32,
+        element_type: u32,
+        length_id: u32,
     },
     OpTypeRuntimeArray {
         result_id: u32,
@@ -189,13 +203,28 @@ pub enum CoopMatSpirvInst {
         result_id: u32,
         pointer: u32,
     },
+    OpStore {
+        pointer: u32,
+        object: u32,
+    },
     OpCompositeExtract {
         result_type: u32,
         result_id: u32,
         composite: u32,
         indexes: Vec<u32>,
     },
+    OpConvertUToF {
+        result_type: u32,
+        result_id: u32,
+        unsigned_value: u32,
+    },
     OpIAdd {
+        result_type: u32,
+        result_id: u32,
+        lhs: u32,
+        rhs: u32,
+    },
+    OpFAdd {
         result_type: u32,
         result_id: u32,
         lhs: u32,
@@ -206,6 +235,35 @@ pub enum CoopMatSpirvInst {
         result_id: u32,
         lhs: u32,
         rhs: u32,
+    },
+    OpFMul {
+        result_type: u32,
+        result_id: u32,
+        lhs: u32,
+        rhs: u32,
+    },
+    OpShiftRightLogical {
+        result_type: u32,
+        result_id: u32,
+        base: u32,
+        shift: u32,
+    },
+    OpShiftLeftLogical {
+        result_type: u32,
+        result_id: u32,
+        base: u32,
+        shift: u32,
+    },
+    OpBitwiseAnd {
+        result_type: u32,
+        result_id: u32,
+        lhs: u32,
+        rhs: u32,
+    },
+    OpControlBarrier {
+        execution_scope: u32,
+        memory_scope: u32,
+        memory_semantics: u32,
     },
     OpCooperativeMatrixLoadKHR {
         result_type: u32,
@@ -324,6 +382,15 @@ impl CoopMatSpirvInst {
                 out,
                 SPV_OP_TYPE_VECTOR,
                 &[*result_id, *component_type, *count],
+            ),
+            Self::OpTypeArray {
+                result_id,
+                element_type,
+                length_id,
+            } => push_spv_words(
+                out,
+                SPV_OP_TYPE_ARRAY,
+                &[*result_id, *element_type, *length_id],
             ),
             Self::OpTypeRuntimeArray {
                 result_id,
@@ -457,6 +524,9 @@ impl CoopMatSpirvInst {
                 result_id,
                 pointer,
             } => push_spv_words(out, SPV_OP_LOAD, &[*result_type, *result_id, *pointer]),
+            Self::OpStore { pointer, object } => {
+                push_spv_words(out, SPV_OP_STORE, &[*pointer, *object])
+            }
             Self::OpCompositeExtract {
                 result_type,
                 result_id,
@@ -467,18 +537,78 @@ impl CoopMatSpirvInst {
                 ops.extend_from_slice(indexes);
                 push_spv_words(out, SPV_OP_COMPOSITE_EXTRACT, &ops);
             }
+            Self::OpConvertUToF {
+                result_type,
+                result_id,
+                unsigned_value,
+            } => push_spv_words(
+                out,
+                SPV_OP_CONVERT_U_TO_F,
+                &[*result_type, *result_id, *unsigned_value],
+            ),
             Self::OpIAdd {
                 result_type,
                 result_id,
                 lhs,
                 rhs,
             } => push_spv_words(out, SPV_OP_IADD, &[*result_type, *result_id, *lhs, *rhs]),
+            Self::OpFAdd {
+                result_type,
+                result_id,
+                lhs,
+                rhs,
+            } => push_spv_words(out, SPV_OP_FADD, &[*result_type, *result_id, *lhs, *rhs]),
             Self::OpIMul {
                 result_type,
                 result_id,
                 lhs,
                 rhs,
             } => push_spv_words(out, SPV_OP_IMUL, &[*result_type, *result_id, *lhs, *rhs]),
+            Self::OpFMul {
+                result_type,
+                result_id,
+                lhs,
+                rhs,
+            } => push_spv_words(out, SPV_OP_FMUL, &[*result_type, *result_id, *lhs, *rhs]),
+            Self::OpShiftRightLogical {
+                result_type,
+                result_id,
+                base,
+                shift,
+            } => push_spv_words(
+                out,
+                SPV_OP_SHIFT_RIGHT_LOGICAL,
+                &[*result_type, *result_id, *base, *shift],
+            ),
+            Self::OpShiftLeftLogical {
+                result_type,
+                result_id,
+                base,
+                shift,
+            } => push_spv_words(
+                out,
+                SPV_OP_SHIFT_LEFT_LOGICAL,
+                &[*result_type, *result_id, *base, *shift],
+            ),
+            Self::OpBitwiseAnd {
+                result_type,
+                result_id,
+                lhs,
+                rhs,
+            } => push_spv_words(
+                out,
+                SPV_OP_BITWISE_AND,
+                &[*result_type, *result_id, *lhs, *rhs],
+            ),
+            Self::OpControlBarrier {
+                execution_scope,
+                memory_scope,
+                memory_semantics,
+            } => push_spv_words(
+                out,
+                SPV_OP_CONTROL_BARRIER,
+                &[*execution_scope, *memory_scope, *memory_semantics],
+            ),
             Self::OpCooperativeMatrixLoadKHR {
                 result_type,
                 result_id,
@@ -1251,6 +1381,7 @@ pub fn validate_coopmat_spirv15_binary(
             | SPV_OP_TYPE_INT
             | SPV_OP_TYPE_FLOAT
             | SPV_OP_TYPE_VECTOR
+            | SPV_OP_TYPE_ARRAY
             | SPV_OP_TYPE_RUNTIME_ARRAY
             | SPV_OP_TYPE_STRUCT
             | SPV_OP_TYPE_POINTER
@@ -1307,9 +1438,17 @@ pub fn validate_coopmat_spirv15_binary(
             | SPV_OP_ULESS_THAN
             | SPV_OP_ACCESS_CHAIN
             | SPV_OP_LOAD
+            | SPV_OP_STORE
             | SPV_OP_COMPOSITE_EXTRACT
+            | SPV_OP_CONVERT_U_TO_F
             | SPV_OP_IADD
-            | SPV_OP_IMUL => 8,
+            | SPV_OP_FADD
+            | SPV_OP_IMUL
+            | SPV_OP_FMUL
+            | SPV_OP_SHIFT_RIGHT_LOGICAL
+            | SPV_OP_SHIFT_LEFT_LOGICAL
+            | SPV_OP_BITWISE_AND
+            | SPV_OP_CONTROL_BARRIER => 8,
             other => {
                 return Err(TensorKernelError::SpirvValidation(format!(
                     "unexpected CoopMat SPIR-V opcode {other} at word {pos}"
@@ -1330,6 +1469,7 @@ pub fn validate_coopmat_spirv15_binary(
             | SPV_OP_TYPE_INT
             | SPV_OP_TYPE_FLOAT
             | SPV_OP_TYPE_VECTOR
+            | SPV_OP_TYPE_ARRAY
             | SPV_OP_TYPE_RUNTIME_ARRAY
             | SPV_OP_TYPE_STRUCT
             | SPV_OP_TYPE_POINTER
@@ -1345,8 +1485,14 @@ pub fn validate_coopmat_spirv15_binary(
             | SPV_OP_ACCESS_CHAIN
             | SPV_OP_LOAD
             | SPV_OP_COMPOSITE_EXTRACT
+            | SPV_OP_CONVERT_U_TO_F
             | SPV_OP_IADD
+            | SPV_OP_FADD
             | SPV_OP_IMUL
+            | SPV_OP_FMUL
+            | SPV_OP_SHIFT_RIGHT_LOGICAL
+            | SPV_OP_SHIFT_LEFT_LOGICAL
+            | SPV_OP_BITWISE_AND
             | SPV_OP_COOP_MAT_LOAD_KHR
             | SPV_OP_COOP_MAT_MUL_ADD_KHR => ops.get(1).copied(),
             _ => None,
@@ -1402,12 +1548,763 @@ pub fn validate_coopmat_spirv15_binary(
 
 /// Magic header for Noble `NFAT` v3 accelerator slice containers (`b"NFAT\x03\x00\x00\x00"`).
 pub const BOREALIS_COOPMAT_NFAT_V3_MAGIC: [u8; 8] = *b"NFAT\x03\x00\x00\x00";
-/// `NFAT` v3 slice architecture ID for Borealis `SPV_KHR_cooperative_matrix` SPIR-V 1.5 (`T3AccelIr`).
+/// `NFAT` v3 slice architecture ID for Borealis `SPV_KHR_cooperative_matrix` 8x8 FP16->FP32 (`T3AccelIr`).
 pub const BOREALIS_COOPMAT_NFAT_ARCH_ID: u32 = 6;
+/// `NFAT` v3 slice architecture ID for Borealis `SPV_KHR_cooperative_matrix` 32x32 (4x4 register-blocked) FP16->FP32 (`T3AccelIr`).
+pub const BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID: u32 = 7;
+/// `NFAT` v3 slice architecture ID for Borealis fused MLX affine Q4-dequant + `SPV_KHR_cooperative_matrix` 8x8 (`T3AccelIr`).
+pub const BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID: u32 = 8;
 const NFAT_V3_HEADER_BYTES: usize = 16;
 const NFAT_V3_RECORD_BYTES: usize = 64;
 
-/// Deterministic `NFAT` v3 accelerator slice container wrapping the Borealis `SPV_KHR_cooperative_matrix`
+struct SpvIdAlloc {
+    next: u32,
+}
+
+impl SpvIdAlloc {
+    const fn new() -> Self {
+        Self { next: 1 }
+    }
+    fn id(&mut self) -> u32 {
+        let v = self.next;
+        self.next += 1;
+        v
+    }
+    const fn bound(&self) -> u32 {
+        self.next
+    }
+}
+
+fn finalize_coopmat_spirv15(
+    entry_name: &str,
+    id_bound: u32,
+    insts: &[CoopMatSpirvInst],
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    let mut words = Vec::with_capacity(5 + insts.len() * 6);
+    words.push(SPIRV_MAGIC_NUMBER);
+    words.push(SPIRV_VERSION_1_5);
+    words.push(0); // generator magic
+    words.push(id_bound);
+    words.push(0); // schema
+    for inst in insts {
+        inst.encode_words(&mut words);
+    }
+    let mut binary_bytes = Vec::with_capacity(words.len() * 4);
+    for w in &words {
+        binary_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let rep = validate_coopmat_spirv15_binary(&binary_bytes)?;
+    let spirv_blake3 = blake3::hash(&binary_bytes).to_hex().to_string();
+    Ok(SpirvModuleArtifact {
+        entry_name: entry_name.to_string(),
+        spirv_version_word: SPIRV_VERSION_1_5,
+        id_bound,
+        word_count: words.len(),
+        instruction_count: rep.instruction_count,
+        verification_tier: VerificationTier::T3AccelIr,
+        residual_assumptions: vec![ResidualAssumption::VulkanSpirvDriverCompiler],
+        execution_admitted: false,
+        spirv_blake3,
+        binary_bytes,
+    })
+}
+
+/// Emit a register-blocked `32x32` (`4x4` grid of `8x8` `OpTypeCooperativeMatrixKHR` tiles,
+/// `16` FP32 accumulators, zero barriers) FP16->FP32 GEMM compute shader for Apple M2 Ultra
+/// Borealis (`G14D B1`, subgroup size 32, `LocalSize (32, 1, 1)`).
+///
+/// Achieves `4x` higher arithmetic intensity (`16 FLOPs/B`) than single-tile `8x8` by reusing
+/// each loaded `8x8` A-tile across 4 B-tiles and each B-tile across 4 A-tiles per `k += 8` step.
+///
+/// Descriptor Set 0 bindings (identical ABI to `emit_spirv15_borealis_coopmat_fp16_f32_gemm`):
+/// - `binding 0`: `A` (`StorageBuffer`, `half[]`, row-major `[M, K]`)
+/// - `binding 1`: `B` (`StorageBuffer`, `half[]`, row-major `[K, N]`)
+/// - `binding 2`: `C` (`StorageBuffer`, `float[]`, row-major `[M, N]`)
+/// - `binding 3`: `Params` (`StorageBuffer`, `{ u32 M; u32 N; u32 K; }`)
+///
+/// Dispatch `(N / 32, M / 32, 1)` workgroups (`M, N` multiples of 32, `K` multiple of 8).
+pub fn emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    const ADDR_LOGICAL: u32 = 0;
+    const MEM_VULKAN: u32 = 3;
+    const EXEC_GLCOMPUTE: u32 = 5;
+    const MODE_LOCAL_SIZE: u32 = 17;
+    const SC_INPUT: u32 = 1;
+    const SC_STORAGE_BUFFER: u32 = 12;
+    const DEC_BLOCK: u32 = 2;
+    const DEC_ARRAY_STRIDE: u32 = 6;
+    const DEC_BUILTIN: u32 = 11;
+    const DEC_BINDING: u32 = 33;
+    const DEC_DESC_SET: u32 = 34;
+    const DEC_OFFSET: u32 = 35;
+    const BUILTIN_WORKGROUP_ID: u32 = 26;
+
+    let mut g = SpvIdAlloc::new();
+    let id_void = g.id();
+    let id_fn_type = g.id();
+    let id_main = g.id();
+    let id_bool = g.id();
+    let id_u32 = g.id();
+    let id_f16 = g.id();
+    let id_f32 = g.id();
+    let id_vec3_u32 = g.id();
+    let id_ptr_in_vec3 = g.id();
+    let id_var_wgid = g.id();
+
+    let id_c0 = g.id();
+    let id_c1 = g.id();
+    let id_c2 = g.id();
+    let id_c3 = g.id();
+    let id_c8 = g.id();
+    let id_c16 = g.id();
+    let id_c24 = g.id();
+    let id_c32 = g.id();
+    let tile_offs = [id_c0, id_c8, id_c16, id_c24];
+
+    let id_coop_a = g.id();
+    let id_coop_b = g.id();
+    let id_coop_acc = g.id();
+    let id_coop_zero = g.id();
+
+    let id_arr_f16 = g.id();
+    let id_struct_f16 = g.id();
+    let id_ptr_sb_sf16 = g.id();
+    let id_ptr_sb_f16 = g.id();
+    let id_arr_f32 = g.id();
+    let id_struct_f32 = g.id();
+    let id_ptr_sb_sf32 = g.id();
+    let id_ptr_sb_f32 = g.id();
+    let id_struct_params = g.id();
+    let id_ptr_sb_params = g.id();
+    let id_ptr_sb_u32 = g.id();
+    let id_var_a = g.id();
+    let id_var_b = g.id();
+    let id_var_c = g.id();
+    let id_var_params = g.id();
+
+    let lbl_entry = g.id();
+    let lbl_hdr = g.id();
+    let lbl_body = g.id();
+    let lbl_cont = g.id();
+    let lbl_merge = g.id();
+
+    let phi_k = g.id();
+    let mut phi_acc = [[0u32; 4]; 4];
+    for row in &mut phi_acc {
+        for slot in row.iter_mut() {
+            *slot = g.id();
+        }
+    }
+    let k_next = g.id();
+    let mut acc_next = [[0u32; 4]; 4];
+    for row in &mut acc_next {
+        for slot in row.iter_mut() {
+            *slot = g.id();
+        }
+    }
+
+    let mut insts = vec![
+        CoopMatSpirvInst::OpCapability { capability: CAP_SHADER },
+        CoopMatSpirvInst::OpCapability { capability: CAP_FLOAT16 },
+        CoopMatSpirvInst::OpCapability { capability: CAP_STORAGE_BUFFER_16BIT_ACCESS },
+        CoopMatSpirvInst::OpCapability { capability: CAP_VULKAN_MEMORY_MODEL },
+        CoopMatSpirvInst::OpCapability { capability: CAP_COOPERATIVE_MATRIX_KHR },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_16bit_storage".to_string() },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_vulkan_memory_model".to_string() },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_cooperative_matrix".to_string() },
+        CoopMatSpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        CoopMatSpirvInst::OpEntryPoint {
+            exec_model: EXEC_GLCOMPUTE,
+            entry_id: id_main,
+            name: "noble_coopmat_32x32_fp16_f32_gemm".to_string(),
+            interface_ids: vec![id_var_wgid, id_var_a, id_var_b, id_var_c, id_var_params],
+        },
+        CoopMatSpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![32, 1, 1],
+        },
+        CoopMatSpirvInst::OpDecorate { target: id_var_wgid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_WORKGROUP_ID] },
+        CoopMatSpirvInst::OpDecorate { target: id_arr_f16, decoration: DEC_ARRAY_STRIDE, literals: vec![2] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_f16, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_f16, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_arr_f32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_f32, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_f32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_params, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_a, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_a, decoration: DEC_BINDING, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_b, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_b, decoration: DEC_BINDING, literals: vec![1] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_c, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_c, decoration: DEC_BINDING, literals: vec![2] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_params, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_params, decoration: DEC_BINDING, literals: vec![3] },
+        // Types & constants
+        CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
+        CoopMatSpirvInst::OpTypeFunction { result_id: id_fn_type, return_type: id_void, param_types: vec![] },
+        CoopMatSpirvInst::OpTypeBool { result_id: id_bool },
+        CoopMatSpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
+        CoopMatSpirvInst::OpTypeFloat { result_id: id_f16, width: 16 },
+        CoopMatSpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
+        CoopMatSpirvInst::OpTypeVector { result_id: id_vec3_u32, component_type: id_u32, count: 3 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_in_vec3, storage_class: SC_INPUT, pointee_type: id_vec3_u32 },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_in_vec3, result_id: id_var_wgid, storage_class: SC_INPUT },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c0, value: 0 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c1, value: 1 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c2, value: 2 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c3, value: 3 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c8, value: 8 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c16, value: 16 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c24, value: 24 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c32, value: 32 },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_a, component_type: id_f16, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c0,
+        },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_b, component_type: id_f16, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c1,
+        },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_acc, component_type: id_f32, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c2,
+        },
+        CoopMatSpirvInst::OpConstantNull { result_type: id_coop_acc, result_id: id_coop_zero },
+        CoopMatSpirvInst::OpTypeRuntimeArray { result_id: id_arr_f16, element_type: id_f16 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_f16, member_types: vec![id_arr_f16] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_sf16, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_f16 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_f16, storage_class: SC_STORAGE_BUFFER, pointee_type: id_f16 },
+        CoopMatSpirvInst::OpTypeRuntimeArray { result_id: id_arr_f32, element_type: id_f32 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_f32, member_types: vec![id_arr_f32] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_sf32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_f32 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_f32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_f32 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_params, member_types: vec![id_u32, id_u32, id_u32] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_params, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_params },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_u32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_u32 },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf16, result_id: id_var_a, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf16, result_id: id_var_b, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf32, result_id: id_var_c, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_params, result_id: id_var_params, storage_class: SC_STORAGE_BUFFER },
+    ];
+
+    // Function entry
+    insts.push(CoopMatSpirvInst::OpFunction {
+        result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn_type,
+    });
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_entry });
+
+    let wgid = g.id();
+    let gx = g.id();
+    let gy = g.id();
+    let row0 = g.id();
+    let col0 = g.id();
+    let ptr_n = g.id();
+    let val_n = g.id();
+    let ptr_k = g.id();
+    let val_k = g.id();
+    insts.extend([
+        CoopMatSpirvInst::OpLoad { result_type: id_vec3_u32, result_id: wgid, pointer: id_var_wgid },
+        CoopMatSpirvInst::OpCompositeExtract { result_type: id_u32, result_id: gx, composite: wgid, indexes: vec![0] },
+        CoopMatSpirvInst::OpCompositeExtract { result_type: id_u32, result_id: gy, composite: wgid, indexes: vec![1] },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: row0, lhs: gy, rhs: id_c32 },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: col0, lhs: gx, rhs: id_c32 },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: ptr_n, base: id_var_params, indexes: vec![id_c1] },
+        CoopMatSpirvInst::OpLoad { result_type: id_u32, result_id: val_n, pointer: ptr_n },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: ptr_k, base: id_var_params, indexes: vec![id_c2] },
+        CoopMatSpirvInst::OpLoad { result_type: id_u32, result_id: val_k, pointer: ptr_k },
+    ]);
+
+    // Precompute A row bases & C row bases for the 4 vertical 8-row strips
+    let mut a_row_base = [0u32; 4];
+    let mut c_row_base = [0u32; 4];
+    for i in 0..4 {
+        let r_i = if i == 0 {
+            row0
+        } else {
+            let id = g.id();
+            insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: id, lhs: row0, rhs: tile_offs[i] });
+            id
+        };
+        let ab = g.id();
+        let cb = g.id();
+        insts.push(CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: ab, lhs: r_i, rhs: val_k });
+        insts.push(CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: cb, lhs: r_i, rhs: val_n });
+        a_row_base[i] = ab;
+        c_row_base[i] = cb;
+    }
+    let mut col_i = [0u32; 4];
+    for j in 0..4 {
+        col_i[j] = if j == 0 {
+            col0
+        } else {
+            let id = g.id();
+            insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: id, lhs: col0, rhs: tile_offs[j] });
+            id
+        };
+    }
+    insts.push(CoopMatSpirvInst::OpBranch { target_label: lbl_hdr });
+
+    // Loop header: phi_k + 16 phi_acc[4][4]
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_hdr });
+    insts.push(CoopMatSpirvInst::OpPhi {
+        result_type: id_u32, result_id: phi_k, pairs: vec![(id_c0, lbl_entry), (k_next, lbl_cont)],
+    });
+    for i in 0..4 {
+        for j in 0..4 {
+            insts.push(CoopMatSpirvInst::OpPhi {
+                result_type: id_coop_acc,
+                result_id: phi_acc[i][j],
+                pairs: vec![(id_coop_zero, lbl_entry), (acc_next[i][j], lbl_cont)],
+            });
+        }
+    }
+    let cmp = g.id();
+    insts.push(CoopMatSpirvInst::OpULessThan { result_type: id_bool, result_id: cmp, lhs: phi_k, rhs: val_k });
+    insts.push(CoopMatSpirvInst::OpLoopMerge { merge_block: lbl_merge, continue_target: lbl_cont, loop_control: 0 });
+    insts.push(CoopMatSpirvInst::OpBranchConditional { condition: cmp, true_label: lbl_body, false_label: lbl_merge });
+
+    // Loop body: load 4 A-tiles + 4 B-tiles, execute 16 CoopMat MMAs
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_body });
+    let mut mat_a = [0u32; 4];
+    for i in 0..4 {
+        let a_idx = g.id();
+        let ptr_a = g.id();
+        let ma = g.id();
+        insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: a_idx, lhs: a_row_base[i], rhs: phi_k });
+        insts.push(CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f16, result_id: ptr_a, base: id_var_a, indexes: vec![id_c0, a_idx] });
+        insts.push(CoopMatSpirvInst::OpCooperativeMatrixLoadKHR {
+            result_type: id_coop_a, result_id: ma, pointer: ptr_a, memory_layout: id_c0, stride: val_k,
+        });
+        mat_a[i] = ma;
+    }
+    let b_row = g.id();
+    insts.push(CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: b_row, lhs: phi_k, rhs: val_n });
+    let mut mat_b = [0u32; 4];
+    for j in 0..4 {
+        let b_idx = g.id();
+        let ptr_b = g.id();
+        let mb = g.id();
+        insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: b_idx, lhs: b_row, rhs: col_i[j] });
+        insts.push(CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f16, result_id: ptr_b, base: id_var_b, indexes: vec![id_c0, b_idx] });
+        insts.push(CoopMatSpirvInst::OpCooperativeMatrixLoadKHR {
+            result_type: id_coop_b, result_id: mb, pointer: ptr_b, memory_layout: id_c0, stride: val_n,
+        });
+        mat_b[j] = mb;
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            insts.push(CoopMatSpirvInst::OpCooperativeMatrixMulAddKHR {
+                result_type: id_coop_acc,
+                result_id: acc_next[i][j],
+                a: mat_a[i],
+                b: mat_b[j],
+                c: phi_acc[i][j],
+            });
+        }
+    }
+    insts.push(CoopMatSpirvInst::OpBranch { target_label: lbl_cont });
+
+    // Continue block: k += 8
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_cont });
+    insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: k_next, lhs: phi_k, rhs: id_c8 });
+    insts.push(CoopMatSpirvInst::OpBranch { target_label: lbl_hdr });
+
+    // Merge block: store 16 8x8 FP32 tiles
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_merge });
+    for i in 0..4 {
+        for j in 0..4 {
+            let c_idx = g.id();
+            let ptr_c = g.id();
+            insts.push(CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: c_idx, lhs: c_row_base[i], rhs: col_i[j] });
+            insts.push(CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: ptr_c, base: id_var_c, indexes: vec![id_c0, c_idx] });
+            insts.push(CoopMatSpirvInst::OpCooperativeMatrixStoreKHR {
+                pointer: ptr_c, object: phi_acc[i][j], memory_layout: id_c0, stride: val_n,
+            });
+        }
+    }
+    insts.push(CoopMatSpirvInst::OpReturn);
+    insts.push(CoopMatSpirvInst::OpFunctionEnd);
+
+    finalize_coopmat_spirv15("noble_coopmat_32x32_fp16_f32_gemm", g.bound(), &insts)
+}
+
+/// Emit a fused MLX-layout Affine 4-bit Q4 Dequant-in-Workgroup-SRAM + `SPV_KHR_cooperative_matrix`
+/// `8x8` FP16->FP32 GEMM compute shader for Apple M2 Ultra Borealis (`G14D B1`, `LocalSize (32,1,1)`).
+///
+/// Exact MLX `mx.quantized_matmul` affine Q4 (`bits=4`, `group_size=64`) layout:
+/// - `binding 0`: `A` (`StorageBuffer`, `half[]`, row-major `[M, K]`)
+/// - `binding 1`: `W_q4` (`StorageBuffer`, `uint[]`, `[N, K / 8]` — 8 little-endian 4-bit nibbles/u32)
+/// - `binding 2`: `Scales` (`StorageBuffer`, `half[]`, `[N, K / 64]`)
+/// - `binding 3`: `Biases` (`StorageBuffer`, `half[]`, `[N, K / 64]`)
+/// - `binding 4`: `C` (`StorageBuffer`, `float[]`, row-major `[M, N]`)
+/// - `binding 5`: `Params` (`StorageBuffer`, `{ u32 M; u32 N; u32 K; }`)
+///
+/// Each `(32, 1, 1)` AGX SIMD-group cooperatively dequantizes `W_q4` (`2` elements/lane) into a
+/// `128 B` `Workgroup` `half[64]` scratch tile (`q * scale + bias`), loads `A` and `sB` via
+/// hardware `OpCooperativeMatrixLoadKHR`, and accumulates via `OpCooperativeMatrixMulAddKHR`.
+/// Dispatch `(N / 8, M / 8, 1)` (`M, N` multiples of 8, `K` multiple of 64).
+pub fn emit_spirv15_borealis_coopmat_q4_f32_gemm(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    const ADDR_LOGICAL: u32 = 0;
+    const MEM_VULKAN: u32 = 3;
+    const EXEC_GLCOMPUTE: u32 = 5;
+    const MODE_LOCAL_SIZE: u32 = 17;
+    const SC_INPUT: u32 = 1;
+    const SC_WORKGROUP: u32 = 4;
+    const SC_STORAGE_BUFFER: u32 = 12;
+    const DEC_BLOCK: u32 = 2;
+    const DEC_ARRAY_STRIDE: u32 = 6;
+    const DEC_BUILTIN: u32 = 11;
+    const DEC_BINDING: u32 = 33;
+    const DEC_DESC_SET: u32 = 34;
+    const DEC_OFFSET: u32 = 35;
+    const BUILTIN_WORKGROUP_ID: u32 = 26;
+    const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+    const BARRIER_SEMANTICS_WG_ACQREL: u32 = 0x108; // AcquireRelease (0x8) | WorkgroupMemory (0x100)
+
+    let mut g = SpvIdAlloc::new();
+    let id_void = g.id();
+    let id_fn_type = g.id();
+    let id_main = g.id();
+    let id_bool = g.id();
+    let id_u32 = g.id();
+    let id_f16 = g.id();
+    let id_f32 = g.id();
+    let id_vec3_u32 = g.id();
+    let id_ptr_in_vec3 = g.id();
+    let id_var_wgid = g.id();
+    let id_var_lid = g.id();
+
+    let id_c0 = g.id();
+    let id_c1 = g.id();
+    let id_c2 = g.id();
+    let id_c3 = g.id();
+    let id_c4 = g.id();
+    let id_c6 = g.id();
+    let id_c7 = g.id();
+    let id_c8 = g.id();
+    let id_c15 = g.id();
+    let id_c32 = g.id();
+    let id_c64 = g.id();
+    let id_c_barsem = g.id();
+
+    let id_coop_a = g.id();
+    let id_coop_b = g.id();
+    let id_coop_acc = g.id();
+    let id_coop_zero = g.id();
+
+    let id_arr_f16 = g.id();
+    let id_struct_f16 = g.id();
+    let id_ptr_sb_sf16 = g.id();
+    let id_ptr_sb_f16 = g.id();
+    let id_arr_u32 = g.id();
+    let id_struct_u32 = g.id();
+    let id_ptr_sb_su32 = g.id();
+    let id_ptr_sb_u32 = g.id();
+    let id_arr_f32 = g.id();
+    let id_struct_f32 = g.id();
+    let id_ptr_sb_sf32 = g.id();
+    let id_ptr_sb_f32 = g.id();
+    let id_struct_params = g.id();
+    let id_ptr_sb_params = g.id();
+
+    // Workgroup shared-memory 8x8 f16 staging tile (half[64] = 128 B)
+    let id_wg_arr_f16 = g.id();
+    let id_ptr_wg_arr_f16 = g.id();
+    let id_ptr_wg_f16 = g.id();
+    let id_var_sb = g.id();
+
+    let id_var_a = g.id();
+    let id_var_wq4 = g.id();
+    let id_var_scales = g.id();
+    let id_var_biases = g.id();
+    let id_var_c = g.id();
+    let id_var_params = g.id();
+
+    let lbl_entry = g.id();
+    let lbl_hdr = g.id();
+    let lbl_body = g.id();
+    let lbl_cont = g.id();
+    let lbl_merge = g.id();
+    let phi_k = g.id();
+    let phi_acc = g.id();
+    let acc_next = g.id();
+    let k_next = g.id();
+
+    let mut insts = vec![
+        CoopMatSpirvInst::OpCapability { capability: CAP_SHADER },
+        CoopMatSpirvInst::OpCapability { capability: CAP_FLOAT16 },
+        CoopMatSpirvInst::OpCapability { capability: CAP_STORAGE_BUFFER_16BIT_ACCESS },
+        CoopMatSpirvInst::OpCapability { capability: CAP_VULKAN_MEMORY_MODEL },
+        CoopMatSpirvInst::OpCapability { capability: CAP_COOPERATIVE_MATRIX_KHR },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_16bit_storage".to_string() },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_vulkan_memory_model".to_string() },
+        CoopMatSpirvInst::OpExtension { name: "SPV_KHR_cooperative_matrix".to_string() },
+        CoopMatSpirvInst::OpMemoryModel { addressing: ADDR_LOGICAL, memory: MEM_VULKAN },
+        CoopMatSpirvInst::OpEntryPoint {
+            exec_model: EXEC_GLCOMPUTE,
+            entry_id: id_main,
+            name: "noble_coopmat_q4_f32_gemm".to_string(),
+            interface_ids: vec![
+                id_var_wgid,
+                id_var_lid,
+                id_var_sb,
+                id_var_a,
+                id_var_wq4,
+                id_var_scales,
+                id_var_biases,
+                id_var_c,
+                id_var_params,
+            ],
+        },
+        CoopMatSpirvInst::OpExecutionMode { entry_id: id_main, mode: MODE_LOCAL_SIZE, literals: vec![32, 1, 1] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_wgid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_WORKGROUP_ID] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_lid, decoration: DEC_BUILTIN, literals: vec![BUILTIN_LOCAL_INVOCATION_ID] },
+        CoopMatSpirvInst::OpDecorate { target: id_arr_f16, decoration: DEC_ARRAY_STRIDE, literals: vec![2] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_f16, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_f16, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_arr_u32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_u32, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_u32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_arr_f32, decoration: DEC_ARRAY_STRIDE, literals: vec![4] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_f32, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_f32, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_struct_params, decoration: DEC_BLOCK, literals: vec![] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 0, decoration: DEC_OFFSET, literals: vec![0] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 1, decoration: DEC_OFFSET, literals: vec![4] },
+        CoopMatSpirvInst::OpMemberDecorate { struct_type: id_struct_params, member: 2, decoration: DEC_OFFSET, literals: vec![8] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_a, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_a, decoration: DEC_BINDING, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_wq4, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_wq4, decoration: DEC_BINDING, literals: vec![1] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_scales, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_scales, decoration: DEC_BINDING, literals: vec![2] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_biases, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_biases, decoration: DEC_BINDING, literals: vec![3] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_c, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_c, decoration: DEC_BINDING, literals: vec![4] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_params, decoration: DEC_DESC_SET, literals: vec![0] },
+        CoopMatSpirvInst::OpDecorate { target: id_var_params, decoration: DEC_BINDING, literals: vec![5] },
+        // Types & constants
+        CoopMatSpirvInst::OpTypeVoid { result_id: id_void },
+        CoopMatSpirvInst::OpTypeFunction { result_id: id_fn_type, return_type: id_void, param_types: vec![] },
+        CoopMatSpirvInst::OpTypeBool { result_id: id_bool },
+        CoopMatSpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
+        CoopMatSpirvInst::OpTypeFloat { result_id: id_f16, width: 16 },
+        CoopMatSpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
+        CoopMatSpirvInst::OpTypeVector { result_id: id_vec3_u32, component_type: id_u32, count: 3 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_in_vec3, storage_class: SC_INPUT, pointee_type: id_vec3_u32 },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_in_vec3, result_id: id_var_wgid, storage_class: SC_INPUT },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_in_vec3, result_id: id_var_lid, storage_class: SC_INPUT },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c0, value: 0 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c1, value: 1 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c2, value: 2 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c3, value: 3 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c4, value: 4 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c6, value: 6 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c7, value: 7 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c8, value: 8 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c15, value: 15 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c32, value: 32 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c64, value: 64 },
+        CoopMatSpirvInst::OpConstantU32 { result_type: id_u32, result_id: id_c_barsem, value: BARRIER_SEMANTICS_WG_ACQREL },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_a, component_type: id_f16, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c0,
+        },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_b, component_type: id_f16, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c1,
+        },
+        CoopMatSpirvInst::OpTypeCooperativeMatrixKHR {
+            result_id: id_coop_acc, component_type: id_f32, scope_id: id_c3, rows_id: id_c8, cols_id: id_c8, use_id: id_c2,
+        },
+        CoopMatSpirvInst::OpConstantNull { result_type: id_coop_acc, result_id: id_coop_zero },
+        CoopMatSpirvInst::OpTypeRuntimeArray { result_id: id_arr_f16, element_type: id_f16 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_f16, member_types: vec![id_arr_f16] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_sf16, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_f16 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_f16, storage_class: SC_STORAGE_BUFFER, pointee_type: id_f16 },
+        CoopMatSpirvInst::OpTypeRuntimeArray { result_id: id_arr_u32, element_type: id_u32 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_u32, member_types: vec![id_arr_u32] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_su32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_u32 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_u32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_u32 },
+        CoopMatSpirvInst::OpTypeRuntimeArray { result_id: id_arr_f32, element_type: id_f32 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_f32, member_types: vec![id_arr_f32] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_sf32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_f32 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_f32, storage_class: SC_STORAGE_BUFFER, pointee_type: id_f32 },
+        CoopMatSpirvInst::OpTypeStruct { result_id: id_struct_params, member_types: vec![id_u32, id_u32, id_u32] },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_sb_params, storage_class: SC_STORAGE_BUFFER, pointee_type: id_struct_params },
+        CoopMatSpirvInst::OpTypeArray { result_id: id_wg_arr_f16, element_type: id_f16, length_id: id_c64 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_wg_arr_f16, storage_class: SC_WORKGROUP, pointee_type: id_wg_arr_f16 },
+        CoopMatSpirvInst::OpTypePointer { result_id: id_ptr_wg_f16, storage_class: SC_WORKGROUP, pointee_type: id_f16 },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_wg_arr_f16, result_id: id_var_sb, storage_class: SC_WORKGROUP },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf16, result_id: id_var_a, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_su32, result_id: id_var_wq4, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf16, result_id: id_var_scales, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf16, result_id: id_var_biases, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_sf32, result_id: id_var_c, storage_class: SC_STORAGE_BUFFER },
+        CoopMatSpirvInst::OpVariable { result_type: id_ptr_sb_params, result_id: id_var_params, storage_class: SC_STORAGE_BUFFER },
+    ];
+
+    insts.push(CoopMatSpirvInst::OpFunction { result_type: id_void, result_id: id_main, control: 0, fn_type: id_fn_type });
+    insts.push(CoopMatSpirvInst::OpLabel { result_id: lbl_entry });
+
+    let wgid = g.id();
+    let lid_vec = g.id();
+    let gx = g.id();
+    let gy = g.id();
+    let lid = g.id();
+    let row0 = g.id();
+    let col0 = g.id();
+    let ptr_n = g.id();
+    let val_n = g.id();
+    let ptr_k = g.id();
+    let val_k = g.id();
+    let k_div8 = g.id();
+    let k_div64 = g.id();
+    let a_row_base = g.id();
+    let c_row_base = g.id();
+    let c_off = g.id();
+    let ptr_sb0 = g.id();
+
+    // Precompute lane-invariant indices for the 2 elements dequantized by lane `lid` (`lid` and `lid + 32`):
+    // n_loc = lid & 7 (same for lid and lid+32!), col = col0 + n_loc
+    // k_loc0 = lid >> 3 (0..3), shift0 = k_loc0 * 4 (0,4,8,12)
+    // k_loc1 = (lid + 32) >> 3 (4..7), shift1 = k_loc1 * 4 (16,20,24,28)
+    let lid_hi = g.id();
+    let n_loc = g.id();
+    let col_lane = g.id();
+    let w_row_base = g.id();
+    let sb_row_base = g.id();
+    let k_loc0 = g.id();
+    let shift0 = g.id();
+    let k_loc1 = g.id();
+    let shift1 = g.id();
+    let ptr_sb_lo = g.id();
+    let ptr_sb_hi = g.id();
+
+    insts.extend([
+        CoopMatSpirvInst::OpLoad { result_type: id_vec3_u32, result_id: wgid, pointer: id_var_wgid },
+        CoopMatSpirvInst::OpLoad { result_type: id_vec3_u32, result_id: lid_vec, pointer: id_var_lid },
+        CoopMatSpirvInst::OpCompositeExtract { result_type: id_u32, result_id: gx, composite: wgid, indexes: vec![0] },
+        CoopMatSpirvInst::OpCompositeExtract { result_type: id_u32, result_id: gy, composite: wgid, indexes: vec![1] },
+        CoopMatSpirvInst::OpCompositeExtract { result_type: id_u32, result_id: lid, composite: lid_vec, indexes: vec![0] },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: row0, lhs: gy, rhs: id_c8 },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: col0, lhs: gx, rhs: id_c8 },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: ptr_n, base: id_var_params, indexes: vec![id_c1] },
+        CoopMatSpirvInst::OpLoad { result_type: id_u32, result_id: val_n, pointer: ptr_n },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: ptr_k, base: id_var_params, indexes: vec![id_c2] },
+        CoopMatSpirvInst::OpLoad { result_type: id_u32, result_id: val_k, pointer: ptr_k },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_div8, base: val_k, shift: id_c3 },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_div64, base: val_k, shift: id_c6 },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: a_row_base, lhs: row0, rhs: val_k },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: c_row_base, lhs: row0, rhs: val_n },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: c_off, lhs: c_row_base, rhs: col0 },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_wg_f16, result_id: ptr_sb0, base: id_var_sb, indexes: vec![id_c0] },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: lid_hi, lhs: lid, rhs: id_c32 },
+        CoopMatSpirvInst::OpBitwiseAnd { result_type: id_u32, result_id: n_loc, lhs: lid, rhs: id_c7 },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: col_lane, lhs: col0, rhs: n_loc },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: w_row_base, lhs: col_lane, rhs: k_div8 },
+        CoopMatSpirvInst::OpIMul { result_type: id_u32, result_id: sb_row_base, lhs: col_lane, rhs: k_div64 },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_loc0, base: lid, shift: id_c3 },
+        CoopMatSpirvInst::OpShiftLeftLogical { result_type: id_u32, result_id: shift0, base: k_loc0, shift: id_c2 },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_loc1, base: lid_hi, shift: id_c3 },
+        CoopMatSpirvInst::OpShiftLeftLogical { result_type: id_u32, result_id: shift1, base: k_loc1, shift: id_c2 },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_wg_f16, result_id: ptr_sb_lo, base: id_var_sb, indexes: vec![lid] },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_wg_f16, result_id: ptr_sb_hi, base: id_var_sb, indexes: vec![lid_hi] },
+        CoopMatSpirvInst::OpBranch { target_label: lbl_hdr },
+    ]);
+
+    // Loop header
+    let cmp = g.id();
+    insts.extend([
+        CoopMatSpirvInst::OpLabel { result_id: lbl_hdr },
+        CoopMatSpirvInst::OpPhi { result_type: id_u32, result_id: phi_k, pairs: vec![(id_c0, lbl_entry), (k_next, lbl_cont)] },
+        CoopMatSpirvInst::OpPhi { result_type: id_coop_acc, result_id: phi_acc, pairs: vec![(id_coop_zero, lbl_entry), (acc_next, lbl_cont)] },
+        CoopMatSpirvInst::OpULessThan { result_type: id_bool, result_id: cmp, lhs: phi_k, rhs: val_k },
+        CoopMatSpirvInst::OpLoopMerge { merge_block: lbl_merge, continue_target: lbl_cont, loop_control: 0 },
+        CoopMatSpirvInst::OpBranchConditional { condition: cmp, true_label: lbl_body, false_label: lbl_merge },
+    ]);
+
+    // Loop body: cooperative Q4 affine dequant into sB[64] -> barrier -> CoopMat Load + MulAdd -> barrier
+    let k_w_idx = g.id();
+    let w_idx = g.id();
+    let ptr_w = g.id();
+    let w_packed = g.id();
+    let k_g_idx = g.id();
+    let g_idx = g.id();
+    let ptr_sc = g.id();
+    let sc_val = g.id();
+    let ptr_bi = g.id();
+    let bi_val = g.id();
+    let sh0 = g.id();
+    let q0_u = g.id();
+    let q0_f = g.id();
+    let d0_mul = g.id();
+    let d0_val = g.id();
+    let sh1 = g.id();
+    let q1_u = g.id();
+    let q1_f = g.id();
+    let d1_mul = g.id();
+    let d1_val = g.id();
+    let a_idx = g.id();
+    let ptr_a = g.id();
+    let mat_a = g.id();
+    let mat_b = g.id();
+
+    insts.extend([
+        CoopMatSpirvInst::OpLabel { result_id: lbl_body },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_w_idx, base: phi_k, shift: id_c3 },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: w_idx, lhs: w_row_base, rhs: k_w_idx },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_u32, result_id: ptr_w, base: id_var_wq4, indexes: vec![id_c0, w_idx] },
+        CoopMatSpirvInst::OpLoad { result_type: id_u32, result_id: w_packed, pointer: ptr_w },
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: k_g_idx, base: phi_k, shift: id_c6 },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: g_idx, lhs: sb_row_base, rhs: k_g_idx },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f16, result_id: ptr_sc, base: id_var_scales, indexes: vec![id_c0, g_idx] },
+        CoopMatSpirvInst::OpLoad { result_type: id_f16, result_id: sc_val, pointer: ptr_sc },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f16, result_id: ptr_bi, base: id_var_biases, indexes: vec![id_c0, g_idx] },
+        CoopMatSpirvInst::OpLoad { result_type: id_f16, result_id: bi_val, pointer: ptr_bi },
+        // Lane element 0 (k_loc = 0..3)
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: sh0, base: w_packed, shift: shift0 },
+        CoopMatSpirvInst::OpBitwiseAnd { result_type: id_u32, result_id: q0_u, lhs: sh0, rhs: id_c15 },
+        CoopMatSpirvInst::OpConvertUToF { result_type: id_f16, result_id: q0_f, unsigned_value: q0_u },
+        CoopMatSpirvInst::OpFMul { result_type: id_f16, result_id: d0_mul, lhs: q0_f, rhs: sc_val },
+        CoopMatSpirvInst::OpFAdd { result_type: id_f16, result_id: d0_val, lhs: d0_mul, rhs: bi_val },
+        CoopMatSpirvInst::OpStore { pointer: ptr_sb_lo, object: d0_val },
+        // Lane element 1 (k_loc = 4..7)
+        CoopMatSpirvInst::OpShiftRightLogical { result_type: id_u32, result_id: sh1, base: w_packed, shift: shift1 },
+        CoopMatSpirvInst::OpBitwiseAnd { result_type: id_u32, result_id: q1_u, lhs: sh1, rhs: id_c15 },
+        CoopMatSpirvInst::OpConvertUToF { result_type: id_f16, result_id: q1_f, unsigned_value: q1_u },
+        CoopMatSpirvInst::OpFMul { result_type: id_f16, result_id: d1_mul, lhs: q1_f, rhs: sc_val },
+        CoopMatSpirvInst::OpFAdd { result_type: id_f16, result_id: d1_val, lhs: d1_mul, rhs: bi_val },
+        CoopMatSpirvInst::OpStore { pointer: ptr_sb_hi, object: d1_val },
+        // Synchronize Workgroup SRAM before CooperativeMatrixLoadKHR
+        CoopMatSpirvInst::OpControlBarrier { execution_scope: id_c2, memory_scope: id_c2, memory_semantics: id_c_barsem },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: a_idx, lhs: a_row_base, rhs: phi_k },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f16, result_id: ptr_a, base: id_var_a, indexes: vec![id_c0, a_idx] },
+        CoopMatSpirvInst::OpCooperativeMatrixLoadKHR { result_type: id_coop_a, result_id: mat_a, pointer: ptr_a, memory_layout: id_c0, stride: val_k },
+        CoopMatSpirvInst::OpCooperativeMatrixLoadKHR { result_type: id_coop_b, result_id: mat_b, pointer: ptr_sb0, memory_layout: id_c0, stride: id_c8 },
+        CoopMatSpirvInst::OpCooperativeMatrixMulAddKHR { result_type: id_coop_acc, result_id: acc_next, a: mat_a, b: mat_b, c: phi_acc },
+        CoopMatSpirvInst::OpControlBarrier { execution_scope: id_c2, memory_scope: id_c2, memory_semantics: id_c_barsem },
+        CoopMatSpirvInst::OpBranch { target_label: lbl_cont },
+    ]);
+
+    // Continue & merge
+    let ptr_c = g.id();
+    insts.extend([
+        CoopMatSpirvInst::OpLabel { result_id: lbl_cont },
+        CoopMatSpirvInst::OpIAdd { result_type: id_u32, result_id: k_next, lhs: phi_k, rhs: id_c8 },
+        CoopMatSpirvInst::OpBranch { target_label: lbl_hdr },
+        CoopMatSpirvInst::OpLabel { result_id: lbl_merge },
+        CoopMatSpirvInst::OpAccessChain { result_type: id_ptr_sb_f32, result_id: ptr_c, base: id_var_c, indexes: vec![id_c0, c_off] },
+        CoopMatSpirvInst::OpCooperativeMatrixStoreKHR { pointer: ptr_c, object: phi_acc, memory_layout: id_c0, stride: val_n },
+        CoopMatSpirvInst::OpReturn,
+        CoopMatSpirvInst::OpFunctionEnd,
+    ]);
+
+    finalize_coopmat_spirv15("noble_coopmat_q4_f32_gemm", g.bound(), &insts)
+}
+
+/// Deterministic `NFAT` v3 accelerator slice container wrapping a Borealis `SPV_KHR_cooperative_matrix`
 /// SPIR-V 1.5 compute shader (`T3AccelIr`), suitable for BLAKE3 pinning inside an LMS-signed `.npkg` v3.
 ///
 /// Intentionally does NOT implement `Deserialize`.
@@ -1424,34 +2321,33 @@ pub struct BorealisCoopMatNfatV3Package {
     pub nfat_bytes: Vec<u8>,
 }
 
-/// Pack `borealis_coopmat_fp16_f32_gemm` into a canonical `NFAT` v3 accelerator slice container
-/// with 16-byte aligned slice layout and BLAKE3 integrity binding.
-pub fn pack_borealis_coopmat_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
-    let art = emit_spirv15_borealis_coopmat_fp16_f32_gemm()?;
+fn pack_nfat_v3_spirv_slice(
+    arch_id: u32,
+    target_tag: &str,
+    art: SpirvModuleArtifact,
+) -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
     let spirv_b3 = *blake3::hash(&art.binary_bytes).as_bytes();
     let dir_end = NFAT_V3_HEADER_BYTES + NFAT_V3_RECORD_BYTES;
     let slice_off = dir_end.div_ceil(16) * 16;
     let mut nfat = vec![0u8; slice_off + art.binary_bytes.len()];
     nfat[0..8].copy_from_slice(&BOREALIS_COOPMAT_NFAT_V3_MAGIC);
-    nfat[8..12].copy_from_slice(&1u32.to_le_bytes()); // slice_count = 1
-    // bytes 12..16 reserved_zero = 0
+    nfat[8..12].copy_from_slice(&1u32.to_le_bytes());
 
     let rec = NFAT_V3_HEADER_BYTES;
-    nfat[rec..rec + 4].copy_from_slice(&BOREALIS_COOPMAT_NFAT_ARCH_ID.to_le_bytes());
-    // rec+4..rec+8 reserved_zero = 0
+    nfat[rec..rec + 4].copy_from_slice(&arch_id.to_le_bytes());
     nfat[rec + 8..rec + 16].copy_from_slice(&(slice_off as u64).to_le_bytes());
     nfat[rec + 16..rec + 24].copy_from_slice(&(art.binary_bytes.len() as u64).to_le_bytes());
-    // rec+24..rec+32 reserved_zero = 0
     nfat[rec + 32..rec + 64].copy_from_slice(&spirv_b3);
     nfat[slice_off..slice_off + art.binary_bytes.len()].copy_from_slice(&art.binary_bytes);
 
-    let (_extracted, _rep) = unpack_and_verify_borealis_coopmat_nfat_v3(&nfat, Some(spirv_b3))?;
+    let (_extracted, _rep) =
+        unpack_and_verify_nfat_v3_spirv_slice(&nfat, arch_id, Some(spirv_b3))?;
     let nfat_blake3 = blake3::hash(&nfat).to_hex().to_string();
 
     Ok(BorealisCoopMatNfatV3Package {
         schema: "noble-borealis-coopmat-nfat/v3".to_string(),
-        target_tag: "spirv15-coopmat-borealis".to_string(),
-        nfat_arch_id: BOREALIS_COOPMAT_NFAT_ARCH_ID,
+        target_tag: target_tag.to_string(),
+        nfat_arch_id: arch_id,
         verification_tier: art.verification_tier,
         residual_assumptions: art.residual_assumptions,
         execution_admitted: false,
@@ -1461,11 +2357,41 @@ pub fn pack_borealis_coopmat_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, T
     })
 }
 
-/// Fail-closed verifier and extractor for a Borealis `SPV_KHR_cooperative_matrix` `NFAT` v3
-/// accelerator slice container. Verifies magic, zero-padding gaps, exact slice bounds, BLAKE3
-/// integrity (and optional `.npkg` v3 metadata pin), plus full SPIR-V 1.5 structural validation.
-pub fn unpack_and_verify_borealis_coopmat_nfat_v3(
+/// Pack `borealis_coopmat_fp16_f32_gemm` (`8x8`) into a canonical `NFAT` v3 slice (`arch_id = 6`).
+pub fn pack_borealis_coopmat_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
+    let art = emit_spirv15_borealis_coopmat_fp16_f32_gemm()?;
+    pack_nfat_v3_spirv_slice(BOREALIS_COOPMAT_NFAT_ARCH_ID, "spirv15-coopmat-borealis", art)
+}
+
+/// Pack `borealis_coopmat_32x32_fp16_f32_gemm` (`32x32`, 4x4 register-blocked) into a canonical
+/// `NFAT` v3 slice (`arch_id = 7`).
+pub fn pack_borealis_coopmat_32x32_nfat_v3(
+) -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
+    let art = emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm()?;
+    pack_nfat_v3_spirv_slice(
+        BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
+        "spirv15-coopmat-32x32-borealis",
+        art,
+    )
+}
+
+/// Pack `borealis_coopmat_q4_f32_gemm` (fused MLX affine Q4 dequant + CoopMat) into a canonical
+/// `NFAT` v3 slice (`arch_id = 8`).
+pub fn pack_borealis_coopmat_q4_nfat_v3(
+) -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
+    let art = emit_spirv15_borealis_coopmat_q4_f32_gemm()?;
+    pack_nfat_v3_spirv_slice(
+        BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
+        "spirv15-coopmat-q4-borealis",
+        art,
+    )
+}
+
+/// Fail-closed verifier and extractor for any Borealis `SPV_KHR_cooperative_matrix` `NFAT` v3
+/// accelerator slice container (`arch_id` in `{6, 7, 8}`).
+pub fn unpack_and_verify_nfat_v3_spirv_slice(
     nfat_bytes: &[u8],
+    expected_arch_id: u32,
     expected_spirv_blake3: Option<[u8; 32]>,
 ) -> Result<(Vec<u8>, CoopMatSpirvValidationReport), TensorKernelError> {
     let dir_end = NFAT_V3_HEADER_BYTES + NFAT_V3_RECORD_BYTES;
@@ -1497,9 +2423,9 @@ pub fn unpack_and_verify_borealis_coopmat_nfat_v3(
         nfat_bytes[rec + 2],
         nfat_bytes[rec + 3],
     ]);
-    if arch_id != BOREALIS_COOPMAT_NFAT_ARCH_ID {
+    if arch_id != expected_arch_id {
         return Err(TensorKernelError::SpirvValidation(format!(
-            "NFAT v3 unexpected arch_id {arch_id}"
+            "NFAT v3 unexpected arch_id {arch_id} (expected {expected_arch_id})"
         )));
     }
     if nfat_bytes[rec + 4..rec + 8] != [0, 0, 0, 0]
@@ -1565,5 +2491,17 @@ pub fn unpack_and_verify_borealis_coopmat_nfat_v3(
     }
     let report = validate_coopmat_spirv15_binary(payload)?;
     Ok((payload.to_vec(), report))
+}
+
+/// Fail-closed verifier and extractor for the `8x8` Borealis CoopMat `NFAT` v3 slice (`arch_id = 6`).
+pub fn unpack_and_verify_borealis_coopmat_nfat_v3(
+    nfat_bytes: &[u8],
+    expected_spirv_blake3: Option<[u8; 32]>,
+) -> Result<(Vec<u8>, CoopMatSpirvValidationReport), TensorKernelError> {
+    unpack_and_verify_nfat_v3_spirv_slice(
+        nfat_bytes,
+        BOREALIS_COOPMAT_NFAT_ARCH_ID,
+        expected_spirv_blake3,
+    )
 }
 

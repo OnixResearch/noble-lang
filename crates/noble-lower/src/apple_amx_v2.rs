@@ -956,37 +956,45 @@ fn format_lean_chunked_u8(bytes: &[u8]) -> String {
 }
 
 const AMX_V2_LEAN435_SEMANTICS: &str = r#"
-/-- Check whether a 4-byte little-endian AArch64 instruction chunk obeys the Apple AMX v2
-    opcode/register discipline: every word in `0x00201000..=0x002013FF` (`b3=0x00, b2=0x20,
-    0x10 <= b1 <= 0x13`) must have `op <= 22`, and either `op == 17` (`AMX_SET`/`AMX_CLR`,
-    `reg <= 1`) or `reg < 31` (`XZR` forbidden). -/
+/-- Check whether a 4-byte little-endian AArch64 instruction chunk obeys Apple AMX v2 ISA and
+    AAPCS64 callee-saved register discipline:
+    1. Every AMX word (`0x00201000..=0x002013FF`) must have `op <= 22`, and either `op == 17`
+       (`AMX_SET`/`AMX_CLR`, `reg <= 1`) or `reg < 31` (`XZR` forbidden).
+    2. Every non-branch, non-RET AArch64 ALU/MOV instruction must never write AAPCS64
+       callee-saved registers `x18..=x30` (`Rd < 18 || Rd == 31`). -/
 def chunkObeysAmxV2 : List UInt8 → Bool
   | [b0, b1, b2, b3] =>
       if b3 == 0x00 && b2 == 0x20 && b1 >= 0x10 && b1 <= 0x13 then
         let op := (b1.toNat - 16) * 8 + b0.toNat / 32
         let reg := b0.toNat % 32
         if op == 17 then reg <= 1 else (op <= 22 && reg < 31)
-      else
+      else if [b0, b1, b2, b3] == [0xC0, 0x03, 0x5F, 0xD6] || b3 == 0xB4 || b3 == 0x54 then
         true
+      else
+        let rd := b0.toNat % 32
+        rd < 18 || rd == 31
   | _ => false
 
-/-- Walk all 4-byte AArch64 chunks checking alignment, AMX v2 opcode validity, balanced
-    `AMX_SET` (`[0x20, 0x12, 0x20, 0x00]`) / `AMX_CLR` (`[0x21, 0x12, 0x20, 0x00]`) counts,
-    and `RET x30` (`[0xC0, 0x03, 0x5F, 0xD6]`) terminator. -/
-def scanAmxWords : List (List UInt8) → Nat → Nat → Bool → Bool
-  | [], sets, clrs, lastRet => sets > 0 && sets == clrs && lastRet
-  | c :: cs, sets, clrs, _ =>
+/-- Walk all 4-byte AArch64 chunks checking alignment, AMX v2 opcode validity, AAPCS64
+    callee-saved register preservation (`x18..=x30` untouched), balanced `AMX_SET`/`AMX_CLR`,
+    fail-closed `CBZ` null-pointer guard before `AMX_SET`, and `RET x30` terminator. -/
+def scanAmxWords : List (List UInt8) → Nat → Nat → Bool → Bool → Bool
+  | [], sets, clrs, sawGuard, lastRet => sets > 0 && sets == clrs && sawGuard && lastRet
+  | c :: cs, sets, clrs, sawGuard, _ =>
       if chunkObeysAmxV2 c then
+        let isGuard := match c with | [_, _, _, b3] => b3 == 0xB4 | _ => false
+        let sawGuard' := sawGuard || (sets == 0 && isGuard)
         let sets' := if c == [0x20, 0x12, 0x20, 0x00] then sets + 1 else sets
         let clrs' := if c == [0x21, 0x12, 0x20, 0x00] then clrs + 1 else clrs
         let isRet := c == [0xC0, 0x03, 0x5F, 0xD6]
-        scanAmxWords cs sets' clrs' isRet
+        scanAmxWords cs sets' clrs' sawGuard' isRet
       else
         false
 
-/-- Architectural safety & AMX v2 ISA validity predicate bound to `.npkg` v3 RX bytes. -/
+/-- Architectural safety, AAPCS64 callee-saved preservation, fail-closed null-guard, and
+    AMX v2 ISA validity predicate bound to `.npkg` v3 RX bytes. -/
 def amxKernelWordsValid (words : List (List UInt8)) : Bool :=
-  scanAmxWords words 0 0 false
+  scanAmxWords words 0 0 false false
 "#;
 
 /// Render the consumer-owned Lean 4.35 base anchor module (exports `Init` primitives needed
