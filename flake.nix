@@ -2122,12 +2122,13 @@ PY
               export_bytes="$(wc -c < "$export_file" | tr -d '[:space:]')"
               echo "Exported $mod.export.ndjson ($export_bytes bytes)"
 
-              echo "=== [4/4] Triple independent kernels (nanoda 8 MiB + con-ron + leanchecker-paranoid): $mod ==="
+              echo "=== [4/4] Triple independent kernels (nanoda 8 MiB + con-ron + leanchecker-paranoid --from-export): $mod ==="
               local nanoda_cfg="$mdir/nanoda.json"
               local nanoda_out="$mdir/nanoda.out"
               local conron_out="$mdir/con_ron.out"
               local conron_err="$mdir/con_ron.err"
               local paranoid_out="$mdir/paranoid.out"
+              local paranoid_err="$mdir/paranoid.err"
 
               cat > "$nanoda_cfg" <<EOF
 {
@@ -2154,7 +2155,10 @@ EOF
               "${lean}/bin/con-ron" --verified --jobs=1 "$export_file" > "$conron_out" 2> "$conron_err" &
               local pid_conron=$!
 
-              LEAN_PATH="$EFFECTIVE_LEAN_PATH" "${lean}/bin/leanchecker-paranoid" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 &
+              (
+                unset LEAN_PATH
+                exec "${lean}/bin/leanchecker-paranoid" --fresh --from-export --verbose "$export_file"
+              ) > "$paranoid_out" 2> "$paranoid_err" &
               local pid_paranoid=$!
 
               local fail_k=0
@@ -2170,7 +2174,8 @@ EOF
                 fail_k=1
               fi
               if ! wait "$pid_paranoid"; then
-                echo "ERROR: leanchecker-paranoid --fresh failed for $mod:" >&2
+                echo "ERROR: leanchecker-paranoid --fresh --from-export failed for $mod:" >&2
+                cat "$paranoid_err" >&2
                 cat "$paranoid_out" >&2
                 fail_k=1
               fi
@@ -2205,24 +2210,26 @@ EOF
               fi
               echo "[$mod con-ron --verified PASS] $conron_line"
 
-              if ! grep -qF "replaying $mod with --fresh" "$paranoid_out"; then
-                echo "ERROR: leanchecker-paranoid missing expected replay sentinel for $mod:" >&2
+              if ! grep -qxF "Lean default kernel accepts the solution" "$paranoid_out"; then
+                echo "ERROR: leanchecker-paranoid --fresh --from-export missing expected stdout sentinel for $mod:" >&2
                 cat "$paranoid_out" >&2
+                cat "$paranoid_err" >&2
                 exit 1
               fi
-              if grep -qiE 'rejects the solution|\(kernel\)|unknown constant|uncaught exception|error:' "$paranoid_out"; then
-                echo "ERROR: leanchecker-paranoid emitted forbidden error diagnostics for $mod:" >&2
+              if grep -qiE 'rejects the solution|\(kernel\)|unknown constant|uncaught exception|error:' "$paranoid_out" "$paranoid_err"; then
+                echo "ERROR: leanchecker-paranoid --fresh --from-export emitted forbidden error diagnostics for $mod:" >&2
                 cat "$paranoid_out" >&2
+                cat "$paranoid_err" >&2
                 exit 1
               fi
-              echo "[$mod leanchecker-paranoid --fresh PASS] $mod verified"
+              echo "[$mod leanchecker-paranoid --fresh --from-export PASS] Lean default kernel accepts the solution"
 
               {
                 echo "MODULE_PASS=$mod"
                 echo "  export_bytes=$export_bytes"
                 echo "  nanoda_8mib=$nanoda_line"
                 echo "  con_ron=$conron_line"
-                echo "  leanchecker_paranoid=replaying $mod with --fresh"
+                echo "  leanchecker_paranoid=from-export --fresh"
                 cat "$ax_out"
               } >> "$WORK_DIR/receipt.log"
             }
