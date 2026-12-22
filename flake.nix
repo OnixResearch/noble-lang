@@ -4019,6 +4019,82 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-kernel-check-rules-sound = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-kernel-check-rules-sound";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleKernelCheckRulesSound (soundness & negative refutations of all 6 core CIC kernel checking rules)";
+        receiptName = "lean-tk-kernel-check-rules-sound.log";
+        passBanner = "TRIPLE_KERNEL_KERNEL_CHECK_RULES_SOUND_PASS";
+        modules = [
+          {
+            name = "NobleKernelCheckRulesSound";
+            minDecls = 300;
+            theorems = [
+              "NobleKernelCheckRulesSound.checkRecKFlag_iff"
+              "NobleKernelCheckRulesSound.neg_k_true_on_zero_ctor_prop_rejected"
+              "NobleKernelCheckRulesSound.neg_k_false_on_single_ctor_zero_field_prop_rejected"
+              "NobleKernelCheckRulesSound.neg_k_true_on_mutual_or_type_rejected"
+              "NobleKernelCheckRulesSound.neg_k_true_on_two_ctor_prop_rejected"
+              "NobleKernelCheckRulesSound.neg_k_true_on_nonempty_fields_prop_rejected"
+              "NobleKernelCheckRulesSound.pos_k_true_on_eq_accepted"
+              "NobleKernelCheckRulesSound.pos_k_false_on_nat_accepted"
+              "NobleKernelCheckRulesSound.pos_k_false_on_false_accepted"
+              "NobleKernelCheckRulesSound.k_reduction_sound_under_proof_irrel"
+              "NobleKernelCheckRulesSound.k_reduction_dependent_sound_under_proof_irrel"
+              "NobleKernelCheckRulesSound.checkIndIsRec_iff"
+              "NobleKernelCheckRulesSound.neg_forged_isRec_on_nonrecursive_rejected"
+              "NobleKernelCheckRulesSound.neg_sibling_isRec_mismatch_rejected"
+              "NobleKernelCheckRulesSound.checkIndIsRec_forbids_unwitnessed_rec"
+              "NobleKernelCheckRulesSound.pos_ind_isRec_nonrecursive_accepted"
+              "NobleKernelCheckRulesSound.pos_ind_isRec_recursive_field_accepted"
+              "NobleKernelCheckRulesSound.pos_ind_isRec_nested_accepted"
+              "NobleKernelCheckRulesSound.checkPropLargeElim_iff"
+              "NobleKernelCheckRulesSound.large_elim_of_two_ctor_prop_inconsistent"
+              "NobleKernelCheckRulesSound.large_elim_of_data_field_prop_inconsistent"
+              "NobleKernelCheckRulesSound.neg_prop_bool_large_elim_rejected"
+              "NobleKernelCheckRulesSound.neg_prop_data_field_large_elim_rejected"
+              "NobleKernelCheckRulesSound.neg_mutual_prop_large_elim_rejected"
+              "NobleKernelCheckRulesSound.pos_false_large_elim_accepted"
+              "NobleKernelCheckRulesSound.pos_eq_large_elim_accepted"
+              "NobleKernelCheckRulesSound.prop_zero_ctor_large_elim_sound"
+              "NobleKernelCheckRulesSound.checkSortTyping_iff"
+              "NobleKernelCheckRulesSound.sort_self_typing_impossible"
+              "NobleKernelCheckRulesSound.checkSortTyping_strict_lt"
+              "NobleKernelCheckRulesSound.sort_downgrade_impossible"
+              "NobleKernelCheckRulesSound.sort_chain_strict_lt"
+              "NobleKernelCheckRulesSound.sort_typing_chain_acyclic"
+              "NobleKernelCheckRulesSound.pi_imax_zero_iff"
+              "NobleKernelCheckRulesSound.pi_sort_into_type_never_prop"
+              "NobleKernelCheckRulesSound.pi_imax_predicative_bounds"
+              "NobleKernelCheckRulesSound.checkPiSort_iff"
+              "NobleKernelCheckRulesSound.neg_pi_into_type_forged_prop_rejected"
+              "NobleKernelCheckRulesSound.pos_pi_into_prop_impredicative_accepted"
+              "NobleKernelCheckRulesSound.sym_sort_self_typing_impossible"
+              "NobleKernelCheckRulesSound.sym_imax_zero_iff"
+              "NobleKernelCheckRulesSound.neg_param_level_not_universally_prop"
+              "NobleKernelCheckRulesSound.checkPinnedAxiom_iff"
+              "NobleKernelCheckRulesSound.pinnedAxiom_sound_no_false_backdoor"
+              "NobleKernelCheckRulesSound.neg_forged_propext_false_rejected"
+              "NobleKernelCheckRulesSound.neg_forged_propext_false_witness_rejected"
+              "NobleKernelCheckRulesSound.neg_sorryAx_rejected"
+              "NobleKernelCheckRulesSound.neg_native_decide_axiom_rejected"
+              "NobleKernelCheckRulesSound.pinnedAxiom_closed_world_only_three_names"
+              "NobleKernelCheckRulesSound.pos_propext_pinned_accepted"
+              "NobleKernelCheckRulesSound.pos_classical_choice_pinned_accepted"
+              "NobleKernelCheckRulesSound.pos_quot_sound_pinned_accepted"
+              "NobleKernelCheckRulesSound.checkStrictlyPositiveField_arrow_neg_rejected"
+              "NobleKernelCheckRulesSound.non_strictly_positive_bad_derives_false"
+              "NobleKernelCheckRulesSound.neg_negative_occurrence_bad_ind_rejected"
+              "NobleKernelCheckRulesSound.neg_double_negative_occurrence_rejected"
+              "NobleKernelCheckRulesSound.neg_mutual_negative_occurrence_rejected"
+              "NobleKernelCheckRulesSound.neg_unpinned_nested_occurrence_rejected"
+              "NobleKernelCheckRulesSound.positive_nat_and_list_accepted"
+              "NobleKernelCheckRulesSound.pos_higher_order_wtype_accepted"
+              "NobleKernelCheckRulesSound.all_six_kernel_check_rules_sound"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -4136,6 +4212,7 @@ ${verifyModuleCalls}
           lean-tk-dogfood-self-scan-proof
           lean-tk-fleet-security-tcb
           lean-tk-hott-transport-twolevel
+          lean-tk-kernel-check-rules-sound
           ;
       };
 
