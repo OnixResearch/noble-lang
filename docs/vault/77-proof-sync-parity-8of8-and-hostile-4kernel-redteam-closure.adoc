@@ -1,0 +1,42 @@
+= Main-Branch Proof Synchronization (`parity_and_controls` 8/8) & Hostile 4-Kernel Red-Team Differential Closure
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, lean, triple-kernel, redteam, differential-fuzzing, nostd-lean-kernel, parsers, nvme, tcb
+:updated: 2026-12-22
+
+== 1. Summary
+
+Closed both remaining proof-to-code drift failures on `main` (bringing `crates/noble-ci-gates/tests/parity_and_controls.rs` to **`8/8` PASS**) and executed a live hostile 4-kernel differential proof-forgery campaign against `NoStdLeanKernel` (`crates/noble-verify-core/src/lean_kernel_nostd.rs`) that caught and fixed **3 real false-accept bugs** before any attacker could exploit them:
+
+1. **Full-Parser Universal Byte Proofs Resynchronized to HEAD (`9bee2212`):**
+   * Re-proved ALL 4 full-parser Lean 4.35 modules against exact HEAD `noble-lower` regalloc machine bytes — `http1_req_parse.nssa` (**`3,682 B -> 2,831 B`**, static stack **`352 B -> 256 B`**, `d0129ac8...`; linked `5,587 B -> 5,521 B`) and `dns_wire_parse.nssa` (`1,180 B`, `160 B` stack, `87b56ab5...`) — refreshed `verification/pcc-route-coverage.json` and `crates/noble-ci-gates/src/full_parser_refinement.rs`, and passed triple-kernel verification on all 4 modules (`0` warnings, `0` native axioms):
+     ** `NobleFullParserRefinement.lean` (12 theorems): `nanoda_bin` 8 MiB (`3,903` decls, `57.2 s`), `con-ron --verified --jobs=1` (`3,587` decls, `33.7 s`), `leanchecker-paranoid --fresh --from-export` (`53.6 s`).
+     ** `NobleFullParserExecution.lean` (6 theorems): `nanoda_bin` 8 MiB (`4,392` decls, `36.4 s`), `con-ron` (`3,968` decls, `22.5 s`), `leanchecker-paranoid --fresh --from-export` (`40.2 s`).
+     ** `NobleFullParserShippedReloc.lean` (14 theorems): `nanoda_bin` 8 MiB (`4,892` decls, `4.9 s`), `con-ron` (`4,507` decls, `5.0 s`), `leanchecker-paranoid --fresh --from-export` (`11.2 s`).
+     ** `NobleFullParserUniversal.lean` (7 theorems incl. `http_universal`, `dns_universal`, `all_parsers_universal`): `nanoda_bin` 8 MiB (`5,797` decls, `88.6 s`), `con-ron` (`5,329` decls, `11.0 s`), `leanchecker-paranoid --fresh --from-export` (`22.2 s`).
+2. **Composed R5-HW PVH Proof & Release Claim Ledger Resynchronized to HEAD (`79472bca`):**
+   * Re-proved both `NobleComposedNvmeAuthE2E.lean` (all 41 theorems) and its downstream importer `NobleNvmeQueueReflectiveSem.lean` (all 5 flagship theorems) against post-`d41136a7` hardened `os_cap_arena.nssa` (`3,088 B`, `728 B` static stack) and the resulting `14,243 B` composed root (`32f84667...`, peak stack unchanged `1,112 B <= 1,536 B`, unverified RX reduced **`6,623 B -> 6,262 B`**, `-361 B`):
+     ** `NobleComposedNvmeAuthE2E.lean`: `nanoda_bin` 8 MiB (`8,639` decls, `43.4 s`), `con-ron` (`7,979` decls, `38.2 s`), `leanchecker-paranoid --fresh --from-export` (`82.5 s`).
+     ** `NobleNvmeQueueReflectiveSem.lean`: `nanoda_bin` 8 MiB (`9,844` decls, `52.3 s`), `con-ron` (`9,102` decls, `42.3 s`), `leanchecker-paranoid --fresh --from-export` (`91.8 s`).
+   * Updated `crates/noble-ci-gates/src/verify_release_claims.rs` and regenerated `docs/vault/06-generated-release-claim-ledger.adoc`.
+3. **Hostile 4-Kernel Red-Team Proof-Forgery Suite & 3 Real `NoStdLeanKernel` Bug Fixes (`9d1f9289`):**
+   * Added `crates/noble-witness-check/tests/hostile_redteam_kernel_diff.rs` pitting `NoStdLeanKernel` (`Standard` + `PlainWayNoMemo`) live against `nanoda_bin` (strict 8 MiB), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export` across:
+     ** `3` unanimous positive control exports (Prop/Type/Poly/Ind/Rec/Struct-Proj/Nat/Reflexive, Quot, ForgeBuilder) — **`3/3` 4-kernel ACCEPT**.
+     ** `38` distinct hostile CIC forgery attacks (Classes 1–16) + fuel/depth/alloc non-poisoning control + **`120`** seeded adversarial mutations + **`6`** `.npkg` v3 container-smuggling attacks — **`158/158` hostile CIC inputs + `6/6` container attacks REJECTED by `NoStdLeanKernel` (`0` false accepts across all 4 kernels, `100%` `Standard == PlainWayNoMemo` parity)**.
+   * **3 Real Conformance/Soundness Bugs Caught & Fixed in `crates/noble-verify-core/src/lean_kernel_nostd.rs` (`-27` net LOC, tightening Gate 10 `UNVERIFIED_TCB_PROD_LOC_CEILING` from `91,426 -> 91,399`):**
+     1. `k: true` accepted on 0-ctor `Prop` inductive (`MyFalse.rec`) while all 3 external kernels rejected -> fixed in `check_rec_decl` with exact Lean 4 K-target biconditional.
+     2. `k: false` accepted on 1-ctor 0-field `Prop` inductive (`MyTrue.rec`/`Eq.rec`) while all 3 external kernels rejected -> fixed in `check_rec_decl`.
+     3. Forged `isRec: true` accepted on non-recursive inductives & mismatched `isRec` across mutual siblings while `nanoda_bin` rejected -> fixed in `check_ind_decl`.
+
+== 2. Integrated Final Verification Receipts
+
+* `cargo --offline test -p noble-ci-gates --test parity_and_controls`: **`8/8` PASS** (0 stale proof pins on `main`!).
+* `cargo --offline test -p noble-witness-check --test hostile_redteam_kernel_diff`: **`5/5` PASS** (all 4 kernels executed live, `0` skipped, `0` false accepts).
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: **`11/11` PASS**.
+* `cargo --offline test -p noble-verify-core` & `cargo --offline test -p noble-ssa-ast --test golden_parity`: **ALL PASS**.
+* `cargo --offline run -p noble-ci-gates -- check-proof-attachment --json`: **PASS** (`0/0`, `1,236` entries, `0` findings).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `tcb_lock_verified: true`).
+* `cargo --offline xtask check-tcb-hygiene`: **`19/19` PASS** (`unverified_tcb_prod_loc=91,399 <= 91,399`).
+* `cargo --offline xtask dev-check`: **`4/4` PASS**.
+
+Upstream Friction: none
