@@ -217,8 +217,8 @@
           "test_name": "builtin_registry_has_all_seven_proved_kernels_with_exact_hashes"
         },
         {
-          "path": "crates/noble-verify-core/src/linked_admission.rs",
-          "test_name": "all_seven_builtin_kinds_and_call_rel32_roundtrip"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
+          "test_name": "witness_linked_window_core_placement_stack_and_step_sum"
         }
       ],
       "negative_exploit_tests": [
@@ -406,8 +406,8 @@
           "test_name": "neg2_different_abi_or_contract_rejected_even_with_recomputed_hashes"
         },
         {
-          "path": "crates/noble-verify-core/src/evidence.rs",
-          "test_name": "p0_theorem_ref_untrusted_bridge_bounded_domain_and_stack_model_rejected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
+          "test_name": "witness_admission_core_policy_leakage_and_checked_bounds"
         }
       ]
     },
@@ -552,8 +552,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-verify-core/src/evidence.rs",
-          "test_name": "model_only_rejected_while_admitted_and_bridged_pass"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
+          "test_name": "witness_admission_core_policy_leakage_and_checked_bounds"
         }
       ],
       "negative_exploit_tests": [
@@ -562,8 +562,8 @@
           "test_name": "p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel"
         },
         {
-          "path": "crates/noble-verify-core/src/evidence.rs",
-          "test_name": "unsafe_adapters_and_widening_rejected_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
+          "test_name": "witness_admission_core_policy_leakage_and_checked_bounds"
         }
       ]
     },

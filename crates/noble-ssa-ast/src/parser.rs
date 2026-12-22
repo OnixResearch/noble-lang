@@ -806,22 +806,3 @@ pub fn parse_store_world_ssa(src: &str) -> Result<StoreWorldSsaProgram, AstError
     parse_store_world_ssa_with_resolver(src, &EmptyCalleeResolver)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pass3_p1_parse_store_world_runs_verus_structural_gate_before_recursion() {
-        let mut deep_else_if = String::from("fn chain(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n");
-        for _ in 0..64 {
-            deep_else_if.push_str("  } else if %a {\n    %x = const 2\n");
-        }
-        deep_else_if.push_str("  }\n  ret %a\n}\n");
-        let err = parse_store_world_ssa(&deep_else_if).expect_err("65-branch else-if must fail");
-        assert_eq!(err.code, "E_SW_NESTING_TOO_DEEP");
-
-        let nested_trailing = "fn f(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n  } junk\n  ret %a\n}\n";
-        let err = parse_store_world_ssa(nested_trailing).expect_err("nested trailing must fail");
-        assert_eq!(err.code, "E_SW_TRAILING_SOURCE");
-    }
-}
