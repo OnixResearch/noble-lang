@@ -3567,6 +3567,52 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-literal-find-avx2 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-literal-find-avx2";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLiteralFindAvx2ByteProof";
+        receiptName = "lean-tk-literal-find-avx2.log";
+        passBanner = "TRIPLE_KERNEL_LITERAL_FIND_AVX2_PASS";
+        modules = [
+          {
+            name = "NobleLiteralFindAvx2ByteProof";
+            minDecls = 450;
+            theorems = [
+              "NobleLiteralFindAvx2ByteProof.literalFindAvx2Bytes_length"
+              "NobleLiteralFindAvx2ByteProof.literalFindAvx2_decodes"
+              "NobleLiteralFindAvx2ByteProof.literalFindAvx2_zero_writes_static"
+              "NobleLiteralFindAvx2ByteProof.literalFindAvx2_callee_saved_static"
+              "NobleLiteralFindAvx2ByteProof.avx2_zero_writes"
+              "NobleLiteralFindAvx2ByteProof.avx2_abi_preserved"
+              "NobleLiteralFindAvx2ByteProof.avx2_refuse_bad_op"
+              "NobleLiteralFindAvx2ByteProof.avx2_refuse_bad_len"
+              "NobleLiteralFindAvx2ByteProof.avx2_refuse_invalid_needle_len"
+              "NobleLiteralFindAvx2ByteProof.avx2_32B_window_reads_in_bounds"
+              "NobleLiteralFindAvx2ByteProof.avx2Mask2_getLsbD"
+              "NobleLiteralFindAvx2ByteProof.avx2_2byte_filter_complete"
+              "NobleLiteralFindAvx2ByteProof.avx2_inner_verify_iff_matchAt"
+              "NobleLiteralFindAvx2ByteProof.popcnt32_ctz_and_clear_lowest_bit"
+              "NobleLiteralFindAvx2ByteProof.avx2_window_first_match_sound"
+              "NobleLiteralFindAvx2ByteProof.avx2_first_match_sound"
+              "NobleLiteralFindAvx2ByteProof.witness_bad_op"
+              "NobleLiteralFindAvx2ByteProof.witness_len_too_large"
+              "NobleLiteralFindAvx2ByteProof.witness_needle_len_zero"
+              "NobleLiteralFindAvx2ByteProof.witness_needle_len_65"
+              "NobleLiteralFindAvx2ByteProof.witness_needle_len_high_byte"
+              "NobleLiteralFindAvx2ByteProof.witness_tail_found"
+              "NobleLiteralFindAvx2ByteProof.witness_tail_none"
+              "NobleLiteralFindAvx2ByteProof.witness_haystack_shorter_than_needle"
+              "NobleLiteralFindAvx2ByteProof.witness_vector_found"
+              "NobleLiteralFindAvx2ByteProof.witness_vector_false_candidate_then_found"
+              "NobleLiteralFindAvx2ByteProof.witness_vector_then_tail_found"
+              "NobleLiteralFindAvx2ByteProof.witness_vector_none"
+              "NobleLiteralFindAvx2ByteProof.witness_needle_len_64"
+              "NobleLiteralFindAvx2ByteProof.neg_read_past_readable_refused"
+              "NobleLiteralFindAvx2ByteProof.neg_tampered_not_found_differs"
+            ];
+          }
+        ];
+      };
+
       lean-tk-self-fixedpoint-pcc-proof = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-self-fixedpoint-pcc-proof";
         description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleSelfFixedpointPccProof";
@@ -4072,6 +4118,7 @@ ${verifyModuleCalls}
           lean-tk-blake3-superopt-byte-proof
           lean-tk-levenshtein-superopt-byte-proof
           lean-tk-literal-find-avx512-byte-proof
+          lean-tk-literal-find-avx2
           lean-tk-self-fixedpoint-pcc-proof
           lean-tk-self-tv-checkers-byte-proof
           lean-tk-pure-microvm-fastpath-proof
