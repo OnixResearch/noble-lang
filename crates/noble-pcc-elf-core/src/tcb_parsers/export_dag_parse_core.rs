@@ -467,6 +467,25 @@ pub open spec fn spec_export_decl_kind_binding_ok(
         }
 }
 
+/// Exact axiom name & transitive type-digest pin predicate (`r[SL1-CIC-AXIOM-PIN]`):
+/// requires BOTH a permitted canonical axiom name AND exact transitive type-digest match.
+pub open spec fn spec_axiom_name_and_type_pin_sound(
+    is_permitted_name: bool,
+    type_digest_matches_pinned_spec: bool,
+) -> bool {
+    is_permitted_name && type_digest_matches_pinned_spec
+}
+
+/// Universal refutation lemma proving `axiom propext : False` (permitted name with mismatched
+/// type digest) and any unpermitted axiom name are ALWAYS rejected.
+pub proof fn lemma_refutation_forged_permitted_axiom_type()
+    ensures
+        !spec_axiom_name_and_type_pin_sound(true, false),
+        forall|type_digest_matches_pinned_spec: bool|
+            !#[trigger] spec_axiom_name_and_type_pin_sound(false, type_digest_matches_pinned_spec),
+{
+}
+
 } // verus!
 
 /// Verus-verified acyclic child reference check for `ExportDag` level and expression DAG nodes.
@@ -707,4 +726,31 @@ pub fn check_export_dag_axiom_whitelist_complete(
         i = i + 1;
     }
     Ok(bit)
+}
+
+/// Verus-verified axiom name & transitive type-digest pin guard (`r[SL1-CIC-AXIOM-PIN]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> (is_permitted_name && type_digest_matches_pinned_spec)`,
+/// universally rejecting forged permitted-name axioms such as `axiom propext : False`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_axiom_name_and_type_pin_sound(
+            is_permitted_name,
+            type_digest_matches_pinned_spec,
+        ),
+        !is_permitted_name ==> res == Err(ExportDagParseCoreError::InvalidRecordEnvelope),
+        (is_permitted_name && !type_digest_matches_pinned_spec)
+            ==> res == Err(ExportDagParseCoreError::InvalidHexDigest),
+))]
+pub const fn check_axiom_name_and_type_pin_sound(
+    is_permitted_name: bool,
+    type_digest_matches_pinned_spec: bool,
+) -> Result<(), ExportDagParseCoreError> {
+    if !is_permitted_name {
+        return Err(ExportDagParseCoreError::InvalidRecordEnvelope);
+    }
+    if !type_digest_matches_pinned_spec {
+        return Err(ExportDagParseCoreError::InvalidHexDigest);
+    }
+    Ok(())
 }
