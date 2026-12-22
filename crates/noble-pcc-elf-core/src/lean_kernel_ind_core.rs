@@ -495,6 +495,114 @@ pub proof fn lemma_negative_arrow_occurrence_rejected()
 {
 }
 
+/// Exact Lean 4 recursor K-like reduction flag invariant:
+/// `declared_k` MUST equal `(ind_is_prop && block_ind_count == 1 && ctor_count == 1 && single_ctor_zero_fields)`.
+pub open spec fn spec_rec_k_flag_exact(
+    ind_is_prop: bool,
+    block_ind_count: usize,
+    ctor_count: usize,
+    single_ctor_zero_fields: bool,
+    declared_k: bool,
+) -> bool {
+    declared_k
+        == (ind_is_prop && block_ind_count == 1usize && ctor_count == 1usize && single_ctor_zero_fields)
+}
+
+/// Universal refutation lemma for forged recursor `k` flags:
+/// (a) `k=true` on 0-ctor `Prop` (`MyFalse.rec`) is ALWAYS rejected,
+/// (b) `k=false` on 1-ctor 0-field `Prop` (`MyTrue.rec`/`Eq.rec`) is ALWAYS rejected,
+/// (c) `k=true` on non-`Prop` or mutual blocks (`block_ind_count != 1`) is ALWAYS rejected.
+pub proof fn lemma_refutation_rec_k_flag_forgeries()
+    ensures
+        forall|block_ind_count: usize, single_ctor_zero_fields: bool|
+            !#[trigger] spec_rec_k_flag_exact(true, block_ind_count, 0usize, single_ctor_zero_fields, true),
+        !spec_rec_k_flag_exact(true, 1usize, 1usize, true, false),
+        forall|ind_is_prop: bool, block_ind_count: usize, ctor_count: usize, single_ctor_zero_fields: bool|
+            (!ind_is_prop || block_ind_count != 1usize)
+                ==> !#[trigger] spec_rec_k_flag_exact(
+                    ind_is_prop,
+                    block_ind_count,
+                    ctor_count,
+                    single_ctor_zero_fields,
+                    true,
+                ),
+{
+}
+
+/// Exact Lean 4 inductive `isRec` and mutual-sibling agreement predicate:
+/// all siblings in `Ind.all` must agree on `isRec`, and a non-nested `isRec=true` inductive
+/// MUST have at least one recursive constructor field in `Ind.all`.
+pub open spec fn spec_ind_is_rec_and_siblings_exact(
+    declared_is_rec: bool,
+    sibling_is_rec_all_match: bool,
+    is_nested: bool,
+    has_recursive_ctor_field: bool,
+) -> bool {
+    sibling_is_rec_all_match && (!declared_is_rec || is_nested || has_recursive_ctor_field)
+}
+
+/// Universal refutation lemma for forged `isRec` flags:
+/// forged `isRec=true` on non-recursive non-nested inductives AND sibling `isRec` mismatches
+/// are ALWAYS rejected.
+pub proof fn lemma_refutation_ind_is_rec_forgeries()
+    ensures
+        forall|sibling_is_rec_all_match: bool|
+            !#[trigger] spec_ind_is_rec_and_siblings_exact(true, sibling_is_rec_all_match, false, false),
+        forall|declared_is_rec: bool, is_nested: bool, has_recursive_ctor_field: bool|
+            !#[trigger] spec_ind_is_rec_and_siblings_exact(
+                declared_is_rec,
+                false,
+                is_nested,
+                has_recursive_ctor_field,
+            ),
+{
+}
+
+/// Exact Lean 4 `Prop` -> `Type` large-elimination soundness predicate (subsingleton elimination):
+/// large elimination out of a `Prop` (or potentially-`Prop`) inductive into non-`Prop` is
+/// permitted ONLY for a single non-mutual inductive (`block_ind_count == 1`) with either
+/// `0` constructors (`False`/`Empty`) or `1` constructor whose fields are all `Prop` or index-bound.
+pub open spec fn spec_prop_large_elim_sound(
+    ind_is_prop: bool,
+    elim_into_prop: bool,
+    block_ind_count: usize,
+    ctor_count: usize,
+    ctor_fields_all_prop_or_index_bound: bool,
+) -> bool {
+    !ind_is_prop
+        || elim_into_prop
+        || (block_ind_count == 1usize
+            && (ctor_count == 0usize
+                || (ctor_count == 1usize && ctor_fields_all_prop_or_index_bound)))
+}
+
+/// Universal refutation lemma for unsound `Prop -> Type` large elimination:
+/// `Bool`-in-`Prop` (`ctor_count == 2`), 1-ctor `Prop` with non-`Prop`/non-index data fields,
+/// and mutual `Prop` blocks (`block_ind_count != 1`) can NEVER eliminate into `Type`.
+pub proof fn lemma_refutation_prop_large_elim_bool_and_data_fields()
+    ensures
+        forall|block_ind_count: usize, ctor_fields_all_prop_or_index_bound: bool|
+            !#[trigger] spec_prop_large_elim_sound(
+                true,
+                false,
+                block_ind_count,
+                2usize,
+                ctor_fields_all_prop_or_index_bound,
+            ),
+        forall|block_ind_count: usize|
+            !#[trigger] spec_prop_large_elim_sound(true, false, block_ind_count, 1usize, false),
+        forall|block_ind_count: usize, ctor_count: usize, ctor_fields_all_prop_or_index_bound: bool|
+            block_ind_count != 1usize
+                ==> !#[trigger] spec_prop_large_elim_sound(
+                    true,
+                    false,
+                    block_ind_count,
+                    ctor_count,
+                    ctor_fields_all_prop_or_index_bound,
+                ),
+{
+}
+
 } // verus!
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1413,4 +1521,97 @@ pub fn check_quot_decl_header_and_arity(
         return Err(IndCoreError::LevelArityMismatch);
     }
     Ok(())
+}
+
+/// Verus-verified exact recursor K-like reduction flag checker (`r[SL1-CIC-KFLAG]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> declared_k == (ind_is_prop && block_ind_count == 1
+/// && ctor_count == 1 && single_ctor_zero_fields)`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_rec_k_flag_exact(
+            ind_is_prop,
+            block_ind_count,
+            ctor_count,
+            single_ctor_zero_fields,
+            declared_k,
+        ),
+        res.is_err() ==> res == Err(IndCoreError::InvalidRec),
+))]
+pub const fn check_rec_k_flag_exact(
+    ind_is_prop: bool,
+    block_ind_count: usize,
+    ctor_count: usize,
+    single_ctor_zero_fields: bool,
+    declared_k: bool,
+) -> Result<(), IndCoreError> {
+    let expected_k =
+        ind_is_prop && block_ind_count == 1usize && ctor_count == 1usize && single_ctor_zero_fields;
+    if declared_k != expected_k {
+        return Err(IndCoreError::InvalidRec);
+    }
+    Ok(())
+}
+
+/// Verus-verified exact inductive `isRec` & mutual-sibling agreement checker (`r[SL1-CIC-ISREC]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> sibling_is_rec_all_match && (!declared_is_rec ||
+/// is_nested || has_recursive_ctor_field)`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_ind_is_rec_and_siblings_exact(
+            declared_is_rec,
+            sibling_is_rec_all_match,
+            is_nested,
+            has_recursive_ctor_field,
+        ),
+        res.is_err() ==> res == Err(IndCoreError::InvalidInd),
+))]
+pub const fn check_ind_is_rec_and_siblings_exact(
+    declared_is_rec: bool,
+    sibling_is_rec_all_match: bool,
+    is_nested: bool,
+    has_recursive_ctor_field: bool,
+) -> Result<(), IndCoreError> {
+    if !sibling_is_rec_all_match {
+        return Err(IndCoreError::InvalidInd);
+    }
+    if declared_is_rec && !is_nested && !has_recursive_ctor_field {
+        return Err(IndCoreError::InvalidInd);
+    }
+    Ok(())
+}
+
+/// Verus-verified `Prop -> Type` large-elimination soundness checker (`r[SL1-CIC-LARGE-ELIM]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> (!ind_is_prop || elim_into_prop ||
+/// (block_ind_count == 1 && (ctor_count == 0 || (ctor_count == 1 &&
+/// ctor_fields_all_prop_or_index_bound))))`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_prop_large_elim_sound(
+            ind_is_prop,
+            elim_into_prop,
+            block_ind_count,
+            ctor_count,
+            ctor_fields_all_prop_or_index_bound,
+        ),
+        res.is_err() ==> res == Err(IndCoreError::IllegalPropElim),
+))]
+pub const fn check_prop_large_elim_sound(
+    ind_is_prop: bool,
+    elim_into_prop: bool,
+    block_ind_count: usize,
+    ctor_count: usize,
+    ctor_fields_all_prop_or_index_bound: bool,
+) -> Result<(), IndCoreError> {
+    if !ind_is_prop || elim_into_prop {
+        return Ok(());
+    }
+    if block_ind_count == 1usize
+        && (ctor_count == 0usize || (ctor_count == 1usize && ctor_fields_all_prop_or_index_bound))
+    {
+        return Ok(());
+    }
+    Err(IndCoreError::IllegalPropElim)
 }

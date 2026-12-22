@@ -48,18 +48,20 @@ use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
     WhnfStepInput, AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::{
-    check_app_typing, check_const_universe_arity, check_inductive_recursor_major_bounds,
-    check_let_typing, check_nat_literal_typing, check_pi_typing, check_proj_header_typing,
-    check_proj_prop_field_guard, check_quot_decl_header_and_arity, check_strictly_positive_step,
-    check_string_literal_typing, is_canonical_decimal_nat_bytes,
+    check_app_typing, check_const_universe_arity, check_ind_is_rec_and_siblings_exact,
+    check_inductive_recursor_major_bounds, check_let_typing, check_nat_literal_typing,
+    check_pi_typing, check_proj_header_typing, check_proj_prop_field_guard,
+    check_prop_large_elim_sound, check_quot_decl_header_and_arity, check_rec_k_flag_exact,
+    check_strictly_positive_step, check_string_literal_typing, is_canonical_decimal_nat_bytes,
     validate_ctor_telescope_and_metadata, validate_ind_all_mutual_scc,
     validate_rec_telescope_and_elim, verify_nested_inductive_admission, verify_pinned_nat_digest,
     verify_pinned_nat_op_digest, verify_pinned_string_digest, IndCoreError, ProjTypingInput,
     RecElimMode, RecTelescopeInput, StrictPosOccurrence,
 };
 use noble_pcc_elf_core::lean_kernel_level_core::{
-    check_depth_bound, check_sort_typing_level_bound, classify_imax_rule, classify_max_rule,
-    consume_fuel, is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
+    check_depth_bound, check_pi_sort_predicativity_sound, check_sort_no_girard_self_typing,
+    check_sort_typing_level_bound, classify_imax_rule, classify_max_rule, consume_fuel,
+    is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
     level_leq as verus_level_leq, level_node_imax, level_node_max, level_node_param,
     level_node_succ, level_node_zero, IMaxReduction, LeanKernelLevelError, LevelNode,
     LevelNodeKind, MaxReduction,
@@ -72,15 +74,18 @@ use noble_pcc_elf_core::lean_kernel_whnf_core::{
     CoreQuotKind, CoreReducibilityHint, NatBuiltinOutcome, QuotReductionLayout, RecReductionLayout,
     WhnfCoreError,
 };
-use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::check_export_dag_level_param_count_and_unique;
+use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
+    check_export_dag_level_param_count_and_unique, ExportDagParseCoreError,
+};
 
 use crate::binary_delta_export::{
     compute_base_closure_blake3, E_DELTA_FORBIDDEN_AXIOM, MAX_DELTA_WIRE_BYTES,
 };
 use crate::option_b_dag::{
-    collect_expr_deps_in_env, AstEnvView, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
-    ExportExpr, ExportLevel, ExportLit, ExportRecRule, OptionBNoStdError, OptionBNoStdExprAst,
-    QuotKind, ReducibilityHint, MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS,
+    collect_expr_deps_in_env, decode_hex32_strict, AstEnvView, ExportDag, ExportDecl,
+    ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit, ExportRecRule,
+    OptionBNoStdError, OptionBNoStdExprAst, QuotKind, ReducibilityHint, VerifiedPinnedAxiom,
+    MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS,
     OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 
@@ -426,6 +431,73 @@ impl NoStdKernelReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct KLevelId(u32);
+
+mod cic_witnesses {
+    use super::{
+        check_ind_is_rec_and_siblings_exact, check_pi_sort_predicativity_sound,
+        check_prop_large_elim_sound, check_rec_k_flag_exact, check_sort_no_girard_self_typing,
+        IndCoreError, KLevelId, LeanKernelLevelError,
+    };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct VerifiedRecKFlag { k_flag: bool }
+    impl VerifiedRecKFlag {
+        pub(super) const fn verify(ind_is_prop: bool, block_ind_count: usize, ctor_count: usize, single_ctor_zero_fields: bool, declared_k: bool) -> Result<Self, IndCoreError> {
+            match check_rec_k_flag_exact(ind_is_prop, block_ind_count, ctor_count, single_ctor_zero_fields, declared_k) {
+                Ok(()) => Ok(Self { k_flag: declared_k }),
+                Err(e) => Err(e),
+            }
+        }
+        pub(super) const fn k_flag(self) -> bool { self.k_flag }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct VerifiedIndRecMetadata { is_rec: bool }
+    impl VerifiedIndRecMetadata {
+        pub(super) const fn verify(declared_is_rec: bool, sibling_is_rec_all_match: bool, is_nested: bool, has_recursive_ctor_field: bool) -> Result<Self, IndCoreError> {
+            match check_ind_is_rec_and_siblings_exact(declared_is_rec, sibling_is_rec_all_match, is_nested, has_recursive_ctor_field) {
+                Ok(()) => Ok(Self { is_rec: declared_is_rec }),
+                Err(e) => Err(e),
+            }
+        }
+        pub(super) const fn is_rec(self) -> bool { self.is_rec }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct VerifiedLargeElimProof { elim_into_prop: bool }
+    impl VerifiedLargeElimProof {
+        pub(super) const fn verify(ind_is_prop: bool, elim_into_prop: bool, block_ind_count: usize, ctor_count: usize, ctor_fields_all_prop_or_index_bound: bool) -> Result<Self, IndCoreError> {
+            match check_prop_large_elim_sound(ind_is_prop, elim_into_prop, block_ind_count, ctor_count, ctor_fields_all_prop_or_index_bound) {
+                Ok(()) => Ok(Self { elim_into_prop }),
+                Err(e) => Err(e),
+            }
+        }
+        pub(super) const fn elim_into_prop(self) -> bool { self.elim_into_prop }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct VerifiedPiSortTyping { sort_level: KLevelId }
+    impl VerifiedPiSortTyping {
+        pub(super) const fn verify(dom_is_prop: bool, cod_is_prop: bool, res_is_prop: bool, res_matches_imax: bool, sort_level: KLevelId) -> Result<Self, LeanKernelLevelError> {
+            match check_pi_sort_predicativity_sound(dom_is_prop, cod_is_prop, res_is_prop, res_matches_imax) {
+                Ok(()) => Ok(Self { sort_level }),
+                Err(e) => Err(e),
+            }
+        }
+        pub(super) const fn sort_level(self) -> KLevelId { self.sort_level }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct VerifiedSortTyping { type_level: KLevelId }
+    impl VerifiedSortTyping {
+        pub(super) const fn verify(src_level: KLevelId, type_level: KLevelId) -> Result<Self, LeanKernelLevelError> {
+            match check_sort_no_girard_self_typing(src_level.0, type_level.0) {
+                Ok(()) => Ok(Self { type_level }),
+                Err(e) => Err(e),
+            }
+        }
+        pub(super) const fn type_level(self) -> KLevelId { self.type_level }
+    }
+}
+use cic_witnesses::{
+    VerifiedIndRecMetadata, VerifiedLargeElimProof, VerifiedPiSortTyping, VerifiedRecKFlag,
+    VerifiedSortTyping,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KLevel {
@@ -4037,21 +4109,13 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 ld.ty
             }
             KExpr::Sort(u) => {
-                let next_delta = check_sort_typing_level_bound(
-                    u.0,
-                    self.levels.base_len(),
-                    self.levels.nodes.len(),
-                    self.levels.max_nodes,
-                )
-                .map_err(map_level_core_err)?;
+                let next_delta = check_sort_typing_level_bound(u.0, self.levels.base_len(), self.levels.nodes.len(), self.levels.max_nodes).map_err(map_level_core_err)?;
                 let su = self.levels.succ(u)?;
                 if self.levels.nodes.len() > next_delta {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_ALLOC_EXCEEDED,
-                        "universe level arena exceeded verified Sort successor bound",
-                    ));
+                    return Err(NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level arena exceeded verified Sort successor bound"));
                 }
-                self.exprs.alloc(KExpr::Sort(su))?
+                let sort_ty = VerifiedSortTyping::verify(u, su).map_err(map_level_core_err)?;
+                self.exprs.alloc(KExpr::Sort(sort_ty.type_level()))?
             }
             KExpr::Lit(KLiteral::Nat(s)) => {
                 let nat_decl_present = self
@@ -4186,40 +4250,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             KExpr::ForallE { name: _, ty, body } => {
                 let u_ty = self.infer_type_core(ty, check, depth.saturating_add(1))?;
                 let u_whnf = self.whnf(u_ty, depth.saturating_add(1))?;
-                let u_opt = match *self.exprs.get(u_whnf) {
-                    KExpr::Sort(u) => Some(u),
-                    _ => None,
-                };
-                check_pi_typing(u_opt.is_some(), true).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE domain is not a Sort")
-                })?;
-                let Some(u) = u_opt else {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_NOT_A_TYPE,
-                        "ForallE domain is not a Sort",
-                    ));
-                };
+                let u_opt = match *self.exprs.get(u_whnf) { KExpr::Sort(u) => Some(u), _ => None };
+                check_pi_typing(u_opt.is_some(), true).map_err(|_| NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE domain is not a Sort"))?;
+                let Some(u) = u_opt else { return Err(NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE domain is not a Sort")); };
                 let (_, fv_expr) = self.push_local(ty, None)?;
                 let opened = self.instantiate1(body, fv_expr)?;
                 let v_res = self.infer_type_core(opened, check, depth.saturating_add(1));
                 self.lctx.pop();
                 let v_ty = v_res?;
                 let v_whnf = self.whnf(v_ty, depth.saturating_add(1))?;
-                let v_opt = match *self.exprs.get(v_whnf) {
-                    KExpr::Sort(v) => Some(v),
-                    _ => None,
-                };
-                check_pi_typing(true, v_opt.is_some()).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE codomain is not a Sort")
-                })?;
-                let Some(v) = v_opt else {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_NOT_A_TYPE,
-                        "ForallE codomain is not a Sort",
-                    ));
-                };
+                let v_opt = match *self.exprs.get(v_whnf) { KExpr::Sort(v) => Some(v), _ => None };
+                check_pi_typing(true, v_opt.is_some()).map_err(|_| NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE codomain is not a Sort"))?;
+                let Some(v) = v_opt else { return Err(NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE codomain is not a Sort")); };
                 let im = self.levels.mk_imax(u, v)?;
-                self.exprs.alloc(KExpr::Sort(im))?
+                let (dom_is_prop, cod_is_prop, res_is_prop) = (self.levels.is_zero(u)?, self.levels.is_zero(v)?, self.levels.is_zero(im)?);
+                let res_matches_imax = self.levels.is_leq(v, im, 0, 0)? && (!self.levels.is_definitely_nonzero(v, 0) || self.levels.is_leq(u, im, 0, 0)?);
+                let pi_sort = VerifiedPiSortTyping::verify(dom_is_prop, cod_is_prop, res_is_prop, res_matches_imax, im).map_err(map_level_core_err)?;
+                self.exprs.alloc(KExpr::Sort(pi_sort.sort_level()))?
             }
             KExpr::LetE {
                 name: _,
@@ -5458,61 +5505,22 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             )),
         })?;
         let mut block_names: BTreeSet<u32> = BTreeSet::new();
+        let mut sibling_is_rec_all_match = true;
         for &sib in all {
             block_names.insert(sib);
-            let sdecl = self.dag.get_decl(sib).ok_or_else(|| {
-                inv(format!(
-                    "inductive `{}` references unknown mutual sibling `{}`",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(sib)
-                ))
-            })?;
-            let ExportDeclDetail::Ind {
-                num_params: s_np,
-                num_indices: _,
-                all: ref s_all,
-                ctors: ref s_ctors,
-                is_rec: s_is_rec,
-                is_reflexive: _,
-                num_nested: s_nested,
-            } = sdecl.detail
-            else {
-                return Err(inv(format!(
-                    "inductive `{}` sibling `{}` is not an Ind",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(sib)
-                )));
+            let sdecl = self.dag.get_decl(sib).ok_or_else(|| inv(format!("inductive `{}` references unknown mutual sibling `{}`", self.dag.names().display(decl.name), self.dag.names().display(sib))))?;
+            let ExportDeclDetail::Ind { num_params: s_np, num_indices: _, all: ref s_all, ctors: ref s_ctors, is_rec: s_is_rec, is_reflexive: _, num_nested: s_nested } = sdecl.detail else {
+                return Err(inv(format!("inductive `{}` sibling `{}` is not an Ind", self.dag.names().display(decl.name), self.dag.names().display(sib))));
             };
-            let sib_pinned_nested =
-                s_nested != 0 && self.dag.is_pinned_lean435_nested_decl(sib);
-            let sib_nested_ok = verify_nested_inductive_admission(
-                s_nested,
-                s_is_rec,
-                self.is_delta_decl_id(sib),
-                sib_pinned_nested,
-                sib_pinned_nested,
-            )
-            .is_ok();
-            if sdecl.level_params != decl.level_params
-                || s_np != num_params
-                || s_all != all
-                || s_is_rec != is_rec
-                || s_nested != num_nested
-                || !sib_nested_ok
-            {
-                return Err(inv(format!(
-                    "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all/isRec",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(sib)
-                )));
+            let sib_pinned_nested = s_nested != 0 && self.dag.is_pinned_lean435_nested_decl(sib);
+            let sib_nested_ok = verify_nested_inductive_admission(s_nested, s_is_rec, self.is_delta_decl_id(sib), sib_pinned_nested, sib_pinned_nested).is_ok();
+            if s_is_rec != is_rec { sibling_is_rec_all_match = false; }
+            if sdecl.level_params != decl.level_params || s_np != num_params || s_all != all || s_nested != num_nested || !sib_nested_ok {
+                return Err(inv(format!("inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all/isRec", self.dag.names().display(decl.name), self.dag.names().display(sib))));
             }
-            for &sc in s_ctors {
-                block_names.insert(sc);
-            }
+            for &sc in s_ctors { block_names.insert(sc); }
             if let Some(sib_members) = self.dag.inductive_siblings(sib) {
-                for &m in sib_members {
-                    block_names.insert(m);
-                }
+                for &m in sib_members { block_names.insert(m); }
             }
         }
         // Inductive type's own formation signature MUST NOT reference any type, ctor, or recursor of its own block.
@@ -5630,10 +5638,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 return Err(inv(format!("inductive `{}` constructor `{}` metadata disagrees (induct/cidx/numParams/levelParams)", self.dag.names().display(decl.name), self.dag.names().display(ctor_nm))));
             }
         }
-        // Exact Lean 4 `isRec` invariant: non-nested `isRec=true` requires >=1 recursive ctor field in `all`.
-        if is_rec && num_nested == 0 {
+        // Exact Lean 4 `isRec` + mutual-sibling witness via Verus `check_ind_is_rec_and_siblings_exact`.
+        let mut has_rec_field = false;
+        if sibling_is_rec_all_match && is_rec && num_nested == 0 {
             let ind_all_set: BTreeSet<u32> = all.iter().copied().collect();
-            let mut has_rec_field = false;
             'scan_rec: for &sib in all {
                 let Some(ExportDecl { detail: ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors: ref s_ctors, is_rec: _, is_reflexive: _, num_nested: _ }, name: _, kind: _, level_params: _, type_expr: _, value_expr: _ }) = self.dag.get_decl(sib) else { continue };
                 for &ctor_nm in s_ctors {
@@ -5654,32 +5662,19 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     if found { has_rec_field = true; break 'scan_rec; }
                 }
             }
-            if !has_rec_field {
-                return Err(inv(format!("non-recursive inductive `{}` falsely declares isRec=true", self.dag.names().display(decl.name))));
-            }
         }
+        let verified_ind_rec = VerifiedIndRecMetadata::verify(is_rec, sibling_is_rec_all_match, num_nested != 0, has_rec_field)
+            .map_err(|err| inv(format!("inductive `{}` failed Verus check_ind_is_rec_and_siblings_exact ({err:?})", self.dag.names().display(decl.name))))?;
         let (next_budget, summary) = check_decl_driver(
-            self.budget_state(),
-            self.levels.base_slice(),
-            &self.levels.nodes,
+            self.budget_state(), self.levels.base_slice(), &self.levels.nodes,
             DeclCheckInput {
-                decl_name: decl.name,
-                level_params_unique: true,
-                level_params_len: decl.level_params.len(),
-                expr_level_params_valid: true,
+                decl_name: decl.name, level_params_unique: true, level_params_len: decl.level_params.len(), expr_level_params_valid: true,
                 payload: DeclCheckPayload::Ind {
-                    self_name: decl.name,
-                    all,
-                    has_value_expr: decl.value_expr.is_some(),
-                    num_nested,
-                    is_rec,
-                    is_delta_decl: is_delta,
-                    is_pinned_nested,
-                    ty_is_sort: true,
+                    self_name: decl.name, all, has_value_expr: decl.value_expr.is_some(), num_nested,
+                    is_rec: verified_ind_rec.is_rec(), is_delta_decl: is_delta, is_pinned_nested, ty_is_sort: true,
                 },
             },
-        )
-        .map_err(|err| self.map_driver_step_err(err))?;
+        ).map_err(|err| self.map_driver_step_err(err))?;
         self.steps = next_budget.steps;
         Ok(summary)
     }
@@ -6440,38 +6435,30 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             total_minors = total_minors.saturating_add(s_ctors.len() as u64);
         }
 
-        // Check level_params, large-elimination eligibility, and K-like reduction eligibility
-        // via Verus `validate_rec_telescope_and_elim`.
-        let ind_level = self.with_saved_lctx(|checker| {
-            let (_, lvl) =
-                checker.open_ind_params_and_level(target_ind_decl, E_KERNEL_INVALID_REC)?;
-            Ok(lvl)
-        })?;
+        // Verify level_params, large-elimination (`VerifiedLargeElimProof`), and K-flag (`VerifiedRecKFlag`).
+        let ind_level = self.with_saved_lctx(|checker| Ok(checker.open_ind_params_and_level(target_ind_decl, E_KERNEL_INVALID_REC)?.1))?;
         let ind_is_prop = self.levels.is_zero(ind_level)?;
         let ind_def_nonzero = self.levels.is_definitely_nonzero(ind_level, 0);
-        let can_large_elim =
-            ind_def_nonzero || self.ind_supports_subsingleton_elim(target_ind_decl)?;
+        let subsingleton_ok = self.ind_supports_subsingleton_elim(target_ind_decl)?;
+        let can_large_elim = ind_def_nonzero || subsingleton_ok;
         let k_single_ctor_zero_fields = target_ctors.len() == 1
             && self.dag.get_decl(target_ctors[0]).is_some_and(|cd| matches!(cd.detail, ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: 0 }));
+        let verified_k = VerifiedRecKFlag::verify(ind_is_prop, all.len(), target_ctors.len(), k_single_ctor_zero_fields, k)
+            .map_err(|err| inv(format!("recursor `{rec_name_str}` k-reduction flag ({k}) failed Verus check_rec_k_flag_exact ({err:?})")))?;
         let rec_telescope_inp = RecTelescopeInput {
             has_value_expr: decl.value_expr.is_some(), all_len: all.len(), num_params, ind_num_params: ind_np,
             num_indices, ind_num_indices: ind_ni, num_motives, num_minors, total_minors,
             rules_len: rules.len(), target_ctors_len: target_ctors.len(),
-            ind_is_prop, can_large_elim, k_flag: k, k_single_ctor_zero_fields,
+            ind_is_prop, can_large_elim, k_flag: verified_k.k_flag(), k_single_ctor_zero_fields,
         };
         let elim_mode = validate_rec_telescope_and_elim(rec_telescope_inp, &decl.level_params, &target_ind_decl.level_params)
             .map_err(|err| match err {
                 IndCoreError::IllegalPropElim => NoStdKernelError::new(E_KERNEL_ILLEGAL_PROP_ELIM, format!("recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u")),
                 _ => inv(format!("recursor `{rec_name_str}` failed Verus validate_rec_telescope_and_elim ({err:?})")),
             })?;
-        let expected_k = ind_is_prop && all.len() == 1 && target_ctors.len() == 1 && k_single_ctor_zero_fields;
-        if k != expected_k {
-            return Err(inv(format!("recursor `{rec_name_str}` k-reduction flag ({k}) disagrees with canonical Lean 4 K-target invariant ({expected_k})")));
-        }
-        let elim_level = match elim_mode {
-            RecElimMode::LargeElimParam => self.levels.alloc(KLevel::Param(decl.level_params[0]))?,
-            RecElimMode::PropOnly => self.levels.zero(),
-        };
+        let verified_large_elim = VerifiedLargeElimProof::verify(!ind_def_nonzero, matches!(elim_mode, RecElimMode::PropOnly), all.len(), target_ctors.len(), subsingleton_ok)
+            .map_err(|_| NoStdKernelError::new(E_KERNEL_ILLEGAL_PROP_ELIM, format!("recursor `{rec_name_str}` failed Verus check_prop_large_elim_sound")))?;
+        let elim_level = if verified_large_elim.elim_into_prop() { self.levels.zero() } else { self.levels.alloc(KLevel::Param(decl.level_params[0]))? };
 
         // Verify rule list matches `target_ctors` 1-to-1 with exact nfields.
         for (idx, (&expected_ctor, rule)) in target_ctors.iter().zip(rules.iter()).enumerate() {
@@ -6866,38 +6853,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             ExportDeclDetail::Axiom => {
                 let denial = self.axiom_denial_code();
                 let ax_name = self.dag.names().display(decl.name);
-                let actual_digest = self
-                    .dag
-                    .compute_transitive_decl_digest_by_id(decl.name)
-                    .map_err(|e| NoStdKernelError::new(denial, e.message))?;
+                let actual_digest = self.dag.compute_transitive_decl_digest_by_id(decl.name).map_err(|e| NoStdKernelError::new(denial, e.message))?;
                 let _ = self.ensure_sort(ty_k, 0)?;
+                let pinned_opt = NOSTD_PINNED_PERMITTED_AXIOM_PINS.iter().find(|&&(allowed, _)| allowed == ax_name);
+                let digest_matches = pinned_opt.is_some_and(|&(_, hex)| decode_hex32_strict(hex).is_ok_and(|pin| pin == actual_digest));
+                let verified_ax = VerifiedPinnedAxiom::verify(ax_name, actual_digest, pinned_opt.is_some(), digest_matches).map_err(|err| match err {
+                    ExportDagParseCoreError::InvalidRecordEnvelope => NoStdKernelError::new(denial, format!("reachable forbidden axiom `{}`", self.dag.names().display(decl.name))),
+                    _ => NoStdKernelError::new(denial, format!("forged permitted axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom", self.dag.names().display(decl.name))),
+                })?;
                 let (next_budget, summary) = check_decl_driver(
-                    self.budget_state(),
-                    self.levels.base_slice(),
-                    &self.levels.nodes,
+                    self.budget_state(), self.levels.base_slice(), &self.levels.nodes,
                     DeclCheckInput {
-                        decl_name: decl.name,
-                        level_params_unique: true,
-                        level_params_len: decl.level_params.len(),
-                        expr_level_params_valid: true,
-                        payload: DeclCheckPayload::Axiom {
-                            ax_name_bytes: ax_name.as_bytes(),
-                            actual_digest: &actual_digest,
-                            ty_is_sort: true,
-                        },
+                        decl_name: decl.name, level_params_unique: true, level_params_len: decl.level_params.len(), expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Axiom { ax_name_bytes: verified_ax.name().as_bytes(), actual_digest: verified_ax.digest(), ty_is_sort: true },
                     },
-                )
-                .map_err(|err| match err {
-                    DriverCoreError::ForgedAxiomDigest => NoStdKernelError::new(
-                        denial,
-                        format!(
-                            "forged permitted axiom `{ax_name}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom"
-                        ),
-                    ),
-                    DriverCoreError::ForbiddenAxiom => NoStdKernelError::new(
-                        denial,
-                        format!("reachable forbidden axiom `{ax_name}`"),
-                    ),
+                ).map_err(|err| match err {
+                    DriverCoreError::ForgedAxiomDigest => NoStdKernelError::new(denial, format!("forged permitted axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom", verified_ax.name())),
+                    DriverCoreError::ForbiddenAxiom => NoStdKernelError::new(denial, format!("reachable forbidden axiom `{}`", verified_ax.name())),
                     other => self.map_driver_step_err(other),
                 })?;
                 self.steps = next_budget.steps;

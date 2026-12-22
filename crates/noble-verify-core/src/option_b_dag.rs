@@ -32,11 +32,12 @@ use noble_pcc_elf_core::dag_scc_core::{
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::check_quot_decl_header_and_arity;
 use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
-    check_export_dag_axiom_whitelist_complete, check_export_dag_decl_kind_and_binding,
-    check_export_dag_level_param_count_and_unique, check_export_dag_node_acyclic_ref,
-    check_export_id_insert, check_export_json_depth, check_ndjson_record_eof,
-    check_parent_ref_strictly_prior, decode_hex32_nostd, is_canonical_nat_val_bytes,
-    validate_export_str_segment, validate_ndjson_line_len,
+    check_axiom_name_and_type_pin_sound, check_export_dag_axiom_whitelist_complete,
+    check_export_dag_decl_kind_and_binding, check_export_dag_level_param_count_and_unique,
+    check_export_dag_node_acyclic_ref, check_export_id_insert, check_export_json_depth,
+    check_ndjson_record_eof, check_parent_ref_strictly_prior, decode_hex32_nostd,
+    is_canonical_nat_val_bytes, validate_export_str_segment, validate_ndjson_line_len,
+    ExportDagParseCoreError,
 };
 use noble_pcc_elf_core::tcb_parsers::strict_json_core::{parse_hex4_at, skip_json_ws};
 
@@ -3178,84 +3179,64 @@ impl OptionBNoStdAuditReport {
     }
 }
 
-/// Private-constructor newtype proving an [`ExportDag`] was parsed AND every declared axiom was
-/// unconditionally verified against [`NOSTD_PINNED_PERMITTED_AXIOM_PINS`] (`propext`,
-/// `Classical.choice`, `Quot.sound`).
-///
-/// - Private fields, ZERO `Deserialize`, ZERO `Default`.
-/// - Minted SOLELY via [`AxiomPinnedExportDag::parse_and_pin_axioms`] so no caller holding an
-///   `AxiomPinnedExportDag` can ever skip axiom Merkle pinning.
+mod axiom_witness {
+    use alloc::string::String;
+    use super::{check_axiom_name_and_type_pin_sound, ExportDagParseCoreError};
+    /// Private-constructor witness minted ONLY via Verus `check_axiom_name_and_type_pin_sound` (ZERO `Deserialize`/`Default`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct VerifiedPinnedAxiom { name: String, digest: [u8; 32] }
+    impl VerifiedPinnedAxiom {
+        pub fn verify(name: String, digest: [u8; 32], is_permitted_name: bool, type_digest_matches_pinned_spec: bool) -> Result<Self, ExportDagParseCoreError> {
+            check_axiom_name_and_type_pin_sound(is_permitted_name, type_digest_matches_pinned_spec)?;
+            Ok(Self { name, digest })
+        }
+        pub fn name(&self) -> &str { &self.name }
+        pub const fn digest(&self) -> &[u8; 32] { &self.digest }
+    }
+}
+pub use axiom_witness::VerifiedPinnedAxiom;
+
+/// Private-constructor newtype proving every declared axiom in an [`ExportDag`] passed
+/// [`VerifiedPinnedAxiom::verify`] against [`NOSTD_PINNED_PERMITTED_AXIOM_PINS`].
 #[derive(Clone, Debug)]
 pub struct AxiomPinnedExportDag {
     dag: ExportDag,
     verified_axioms: Vec<String>,
+    verified_witnesses: Vec<VerifiedPinnedAxiom>,
 }
 
 impl AxiomPinnedExportDag {
-    /// Parse raw Lean 4.35 `leanexport` NDJSON and unconditionally verify EVERY declared axiom
-    /// against `NOSTD_PINNED_PERMITTED_AXIOM_PINS`.
-    pub fn parse_and_pin_axioms(
-        raw_ndjson: &[u8],
-        max_bytes: usize,
-    ) -> Result<Self, OptionBNoStdError> {
+    pub fn parse_and_pin_axioms(raw_ndjson: &[u8], max_bytes: usize) -> Result<Self, OptionBNoStdError> {
         let dag = ExportDag::parse_ndjson(raw_ndjson, max_bytes)?;
         let mut ctx = DeclDigestCtx::new();
         let mut verified_mask: u8 = 0;
+        let mut verified_witnesses = Vec::with_capacity(dag.axioms.len());
         for &ax in &dag.axioms {
-            let Some(&(_, pinned_hex)) = NOSTD_PINNED_PERMITTED_AXIOM_PINS
-                .iter()
-                .find(|&&(allowed, _)| dag.names.matches_dotted_str(ax, allowed))
-            else {
-                return Err(OptionBNoStdError::new(
-                    E_NOSTD_OPTB_FORBIDDEN_AXIOM,
-                    format!("Option B export declares forbidden axiom `{}`", dag.names.display(ax)),
-                ));
-            };
             let ax_name = dag.names.display(ax);
-            let pinned_digest = decode_hex32_strict(pinned_hex)?;
-            let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
-            let bit = check_export_dag_axiom_whitelist_complete(
-                ax_name.as_bytes(),
-                &actual_digest,
-                &pinned_digest,
-            )
-            .map_err(|_| {
-                OptionBNoStdError::new(
-                    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                    format!(
-                        "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{pinned_hex}`",
-                        encode_hex32(&actual_digest)
-                    ),
-                )
+            let pinned_opt = NOSTD_PINNED_PERMITTED_AXIOM_PINS.iter().find(|&&(allowed, _)| dag.names.matches_dotted_str(ax, allowed));
+            let (actual_digest, bit_opt) = match pinned_opt {
+                Some(&(_, pinned_hex)) => {
+                    let pinned_digest = decode_hex32_strict(pinned_hex)?;
+                    let (actual, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
+                    (actual, check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual, &pinned_digest).ok())
+                }
+                None => ([0u8; 32], None),
+            };
+            let witness = VerifiedPinnedAxiom::verify(ax_name, actual_digest, pinned_opt.is_some(), bit_opt.is_some()).map_err(|err| match err {
+                ExportDagParseCoreError::InvalidRecordEnvelope => OptionBNoStdError::new(E_NOSTD_OPTB_FORBIDDEN_AXIOM, format!("Option B export declares forbidden axiom `{}`", dag.names.display(ax))),
+                _ => OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("permitted axiom `{}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin", dag.names.display(ax), encode_hex32(&actual_digest))),
             })?;
-            verified_mask |= bit;
+            if let Some(bit) = bit_opt { verified_mask |= bit; }
+            verified_witnesses.push(witness);
         }
-        let verified_axioms: Vec<String> = NOSTD_PERMITTED_AXIOMS
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| (verified_mask & (1u8 << idx)) != 0)
-            .map(|(_, a)| (*a).to_string())
-            .collect();
-        Ok(Self {
-            dag,
-            verified_axioms,
-        })
+        let verified_axioms: Vec<String> = NOSTD_PERMITTED_AXIOMS.iter().enumerate()
+            .filter(|&(idx, _)| (verified_mask & (1u8 << idx)) != 0).map(|(_, a)| (*a).to_string()).collect();
+        Ok(Self { dag, verified_axioms, verified_witnesses })
     }
-
-    /// Borrow the underlying axiom-pinned [`ExportDag`].
-    pub fn dag(&self) -> &ExportDag {
-        &self.dag
-    }
-
-    /// Consume the wrapper and recover the underlying axiom-pinned [`ExportDag`].
-    pub fn into_dag(self) -> ExportDag {
-        self.dag
-    }
-
-    /// Canonical ordered list of verified permitted axioms present in this export DAG.
-    pub fn verified_axioms(&self) -> &[String] {
-        &self.verified_axioms
-    }
+    pub fn dag(&self) -> &ExportDag { &self.dag }
+    pub fn into_dag(self) -> ExportDag { self.dag }
+    pub fn verified_axioms(&self) -> &[String] { &self.verified_axioms }
+    pub fn verified_axiom_witnesses(&self) -> &[VerifiedPinnedAxiom] { &self.verified_witnesses }
 }
 
 /// Shared read-only view over an export DAG or layered delta environment for AST matching
@@ -3644,23 +3625,12 @@ pub fn audit_option_b_export_nostd(
         let ax_name = dag.names.display(ax);
         if let Some(expected_digest) = pinned_base_decls.get(&ax_name) {
             let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
-            let bit = check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual_digest, expected_digest)
-                .map_err(|_| {
-                    OptionBNoStdError::new(
-                        E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                        format!(
-                            "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with pin `{}`",
-                            encode_hex32(&actual_digest),
-                            encode_hex32(expected_digest)
-                        ),
-                    )
-                })?;
-            if bit == 0 {
-                return Err(OptionBNoStdError::new(
-                    E_NOSTD_OPTB_FORBIDDEN_AXIOM,
-                    format!("unrecognized axiom `{ax_name}`"),
-                ));
-            }
+            let is_perm = NOSTD_PERMITTED_AXIOMS.iter().any(|&a| a == ax_name);
+            let digest_ok = check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual_digest, expected_digest).is_ok();
+            let _verified = VerifiedPinnedAxiom::verify(ax_name.clone(), actual_digest, is_perm, digest_ok).map_err(|err| match err {
+                ExportDagParseCoreError::InvalidRecordEnvelope => OptionBNoStdError::new(E_NOSTD_OPTB_FORBIDDEN_AXIOM, format!("unrecognized axiom `{ax_name}`")),
+                _ => OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("permitted axiom `{ax_name}` Merkle digest `{}` disagrees with pin `{}`", encode_hex32(&actual_digest), encode_hex32(expected_digest))),
+            })?;
         }
     }
 

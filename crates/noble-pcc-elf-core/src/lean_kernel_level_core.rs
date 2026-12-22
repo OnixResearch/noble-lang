@@ -375,6 +375,45 @@ pub proof fn lemma_param_not_strict_prop(
     assert(spec_eval_level(base, delta, id, env1) == 1nat);
 }
 
+/// Exact `Pi` (`ForallE`) sort predicativity / impredicativity predicate (`imax` law):
+/// `Pi` into `Prop` is impredicative in `Prop` and `Pi` into `Type` NEVER collapses into `Prop`.
+pub open spec fn spec_pi_sort_predicativity_sound(
+    dom_is_prop: bool,
+    cod_is_prop: bool,
+    res_is_prop: bool,
+    res_matches_imax: bool,
+) -> bool {
+    (dom_is_prop || !dom_is_prop) && res_matches_imax && (res_is_prop <==> cod_is_prop)
+}
+
+/// Exact anti-Girard strict universe-rank ascent predicate (`Sort u : Sort (u + 1)`):
+/// `type_level_rank > src_level_rank` universally forbids `Sort u : Sort u`.
+pub open spec fn spec_sort_no_girard_self_typing(
+    src_level_rank: u32,
+    type_level_rank: u32,
+) -> bool {
+    type_level_rank > src_level_rank
+}
+
+/// Universal refutation lemma proving:
+/// (a) Girard self-typing `Sort u : Sort u` (or any non-increasing rank) is ALWAYS rejected,
+/// (b) `Pi` into non-`Prop` (`cod_is_prop == false`) NEVER collapses into `Prop` (`res_is_prop == true`),
+/// (c) `Pi` into `Prop` (`cod_is_prop == true`) ALWAYS inhabits `Prop` (`res_is_prop == true`),
+/// (d) any `imax` mismatch (`res_matches_imax == false`) is ALWAYS rejected.
+pub proof fn lemma_refutation_girard_self_typing_and_pi_prop_collapse()
+    ensures
+        forall|u: u32| !#[trigger] spec_sort_no_girard_self_typing(u, u),
+        forall|src: u32, ty: u32|
+            ty <= src ==> !#[trigger] spec_sort_no_girard_self_typing(src, ty),
+        forall|dom_is_prop: bool, res_matches_imax: bool|
+            !#[trigger] spec_pi_sort_predicativity_sound(dom_is_prop, false, true, res_matches_imax),
+        forall|dom_is_prop: bool, res_matches_imax: bool|
+            !#[trigger] spec_pi_sort_predicativity_sound(dom_is_prop, true, false, res_matches_imax),
+        forall|dom_is_prop: bool, cod_is_prop: bool, res_is_prop: bool|
+            !#[trigger] spec_pi_sort_predicativity_sound(dom_is_prop, cod_is_prop, res_is_prop, false),
+{
+}
+
 } // verus!
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1413,4 +1452,50 @@ pub fn check_delta_decl_no_shadowing_and_budget(
         return Err(LeanKernelLevelError::FuelExhausted);
     }
     Ok(current_delta_decls + 1usize)
+}
+
+/// Verus-verified `Pi` (`ForallE`) sort predicativity / `imax` soundness guard (`r[SL1-CIC-PI-SORT]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> res_matches_imax && (res_is_prop <==> cod_is_prop)`:
+/// `Pi` into `Prop` is impredicative in `Prop` and `Pi` into `Type` never collapses into `Prop`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_pi_sort_predicativity_sound(
+            dom_is_prop,
+            cod_is_prop,
+            res_is_prop,
+            res_matches_imax,
+        ),
+        res.is_err() ==> res == Err(LeanKernelLevelError::InvalidLevelId),
+))]
+pub const fn check_pi_sort_predicativity_sound(
+    dom_is_prop: bool,
+    cod_is_prop: bool,
+    res_is_prop: bool,
+    res_matches_imax: bool,
+) -> Result<(), LeanKernelLevelError> {
+    let _impredicative_prop = dom_is_prop && cod_is_prop;
+    if !res_matches_imax || res_is_prop != cod_is_prop {
+        return Err(LeanKernelLevelError::InvalidLevelId);
+    }
+    Ok(())
+}
+
+/// Verus-verified anti-Girard strict universe-rank ascent guard (`r[SL1-CIC-NO-GIRARD]`).
+///
+/// Proves exact biconditional `res.is_ok() <==> type_level_rank > src_level_rank`,
+/// making `Sort u : Sort u` and universe cycles mathematically impossible.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_sort_no_girard_self_typing(src_level_rank, type_level_rank),
+        res.is_err() ==> res == Err(LeanKernelLevelError::LevelDagCycle),
+))]
+pub const fn check_sort_no_girard_self_typing(
+    src_level_rank: u32,
+    type_level_rank: u32,
+) -> Result<(), LeanKernelLevelError> {
+    if type_level_rank <= src_level_rank {
+        return Err(LeanKernelLevelError::LevelDagCycle);
+    }
+    Ok(())
 }
