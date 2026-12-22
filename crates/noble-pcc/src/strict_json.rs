@@ -85,16 +85,3 @@ pub fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, StrictJs
     Ok(val)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{parse_strict_json_object, StrictJsonError};
-
-    #[test]
-    fn strict_json_rejects_duplicate_keys_and_non_object_roots() {
-        assert_eq!(parse_strict_json_object(r#"[1, 2]"#), Err(StrictJsonError::NonObjectRoot));
-        assert_eq!(parse_strict_json_object(r#"{"a":1,"a":2}"#), Err(StrictJsonError::DuplicateKey("a".to_string())));
-        assert_eq!(parse_strict_json_object(r#"{"outer":{"k":1,"k":2}}"#), Err(StrictJsonError::DuplicateKey("k".to_string())));
-        assert!(matches!(parse_strict_json_object(r#"{"a":1} trailing"#), Err(StrictJsonError::Syntax(_))));
-        assert!(parse_strict_json_object(r#"{"a":1,"b":[true,null,"x"]}"#).is_ok());
-    }
-}

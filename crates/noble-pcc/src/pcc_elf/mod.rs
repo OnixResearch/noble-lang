@@ -60,5 +60,3 @@ pub use toolchain::{
     PINNED_NANODA_435_SHA256,
 };
 
-#[cfg(test)]
-mod tests;

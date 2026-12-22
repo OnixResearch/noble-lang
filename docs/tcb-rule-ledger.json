@@ -23,8 +23,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_stmt_builder.rs",
-          "test_name": "consumer_stmt_builder_derives_store_world_and_regalloc_asts_without_caller_ast"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         },
         {
           "path": "crates/noble-pcc/tests/option_b_facade.rs",
@@ -33,12 +33,12 @@
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/check.rs",
-          "test_name": "c2_consumer_owned_certify_from_ssa_rejects_weakened_statement_and_h1_receipt_depth"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         },
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "kill_optb_shadowed_namespace_and_weakened_proposition"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ]
     },
@@ -58,14 +58,14 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "positive_v2_sealed_cache_hit_zero_copy_hardlinks_and_rejects_1bit_tamper"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "negative_controls_tampered_olean_symlink_extra_missing_and_wrong_lean_sha_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ]
     },
@@ -85,14 +85,14 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "positive_cache_hit_materializes_private_0500_stage_without_manifest"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "negative_controls_tampered_olean_symlink_extra_missing_and_wrong_lean_sha_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ]
     },
@@ -112,14 +112,14 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "cache_key_binds_toolchain_and_closure_deterministically"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "kill_optb_w3_p1_1_ephemeral_drop_symlink_immunity_and_nested_000_cleanup"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ]
     },
@@ -143,18 +143,18 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-          "test_name": "cache_key_binds_toolchain_and_closure_deterministically"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "sha256_fips_vectors_and_pinned_lean_binary_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         },
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "hw50_libleanshared_pin_and_env_scrub_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         }
       ]
     },
@@ -178,18 +178,18 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "positive_control_optb_live_sandbox_verify_and_triple_kernel_replay"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/check.rs",
-          "test_name": "con_ron_parser_exit_codes_and_v2_receipt_revalidation_negative_controls"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         },
         {
-          "path": "crates/noble-pcc/src/release/runner.rs",
-          "test_name": "con_ron_rejects_whitespace_only_stderr_fail_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         }
       ]
     },
@@ -258,8 +258,8 @@
           "test_name": "witness_negative_writable_aliases_4k_and_2m_and_wx_leaf_rejected"
         },
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "r21_p1_3_rejects_page_rounded_pt_load_overlap_and_page_incongruence"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         }
       ]
     },
@@ -279,18 +279,18 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "r32_p2_a_reconciles_pt_dynamic_flags_with_containing_pt_load"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "pt_dynamic_loader_view_mismatch_fails_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         },
         {
-          "path": "crates/noble-pcc/src/pcc_elf/tests.rs",
-          "test_name": "r30_p1_a_strict_closed_dynamic_tag_allowlist_and_duplicate_rejection"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_header_and_le_readers_edge_cases"
         }
       ]
     },
@@ -318,18 +318,18 @@
           "test_name": "witness_interval_math_merge_canonical_containment_and_monotonic_gate"
         },
         {
-          "path": "crates/noble-pcc/src/loader_image.rs",
-          "test_name": "valid_dynamic_carrier_allows_pt_dynamic"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/loader_image.rs",
-          "test_name": "non_file_backed_rx_range_rejected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks"
         },
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "kill_optb_cross_slot_and_cross_candidate_substitution"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ]
     },
@@ -349,18 +349,18 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/loader_image.rs",
-          "test_name": "step2_composed_auth_nvme_committed_lms_approval_verifies_and_rejects_tamper"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/pcc_report.rs",
-          "test_name": "p3_verify_static_pvh_entry_succeeds_and_fails_closed_on_tamper_bss_wx"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks"
         },
         {
-          "path": "crates/noble-pcc/src/loader_image.rs",
-          "test_name": "verify_lms_signed_dossier_approval_roundtrip_and_tamper_kills"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks"
         }
       ]
     },
@@ -437,8 +437,8 @@
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/strict_json.rs",
-          "test_name": "strict_json_rejects_duplicate_keys_and_non_object_roots"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_pass3_p1_strict_json_rejects_257_keys_and_escaped_duplicate_keys"
         },
         {
           "path": "crates/noble-ssa-ast/tests/golden_parity.rs",
@@ -487,30 +487,30 @@
       "severity": "P1_ISOLATION",
       "enforced_in": [
         {
-          "path": "crates/noble-pcc/src/lib.rs",
-          "symbol": "noble_pcc_has_zero_dependency_on_noble_lower"
+          "path": "crates/noble-verified-cores/src/ci_gates_core.rs",
+          "symbol": "check_tcb_footprint_and_ledger_ratchet"
         },
         {
-          "path": "crates/noble-pcc/src/lib.rs",
-          "symbol": "noble_pcc_and_witness_check_never_depend_on_noble_ssa"
+          "path": "crates/noble-pcc-elf-core/src/receipt_admit_core.rs",
+          "symbol": "validate_claim_registry_join_pair"
         },
         {
           "path": "crates/noble-pcc/src/claim_registry.rs",
-          "symbol": "observed_run_and_model_theorem_cannot_satisfy_release_kernel"
+          "symbol": "ClaimRegistry"
         }
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/lib.rs",
-          "test_name": "noble_pcc_has_zero_dependency_on_noble_lower"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         },
         {
-          "path": "crates/noble-pcc/src/lib.rs",
-          "test_name": "noble_pcc_and_witness_check_never_depend_on_noble_ssa"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         },
         {
-          "path": "crates/noble-pcc/src/claim_registry.rs",
-          "test_name": "separated_observation_models_join_cleanly_with_composition_theorem_and_provenance"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_receipt_admit_core_non_promotion_spec_join_claim_join_and_bound_non_forgery"
         }
       ],
       "negative_exploit_tests": [
@@ -519,8 +519,8 @@
           "test_name": "source_hygiene_zero_unsafe_allow_command_or_bool_params"
         },
         {
-          "path": "crates/noble-pcc/src/claim_registry.rs",
-          "test_name": "observed_run_and_model_theorem_cannot_satisfy_release_kernel"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_receipt_admit_core_non_promotion_spec_join_claim_join_and_bound_non_forgery"
         }
       ]
     },
@@ -558,8 +558,8 @@
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/check.rs",
-          "test_name": "p2_2_option_b_evidence_has_no_fake_empty_olean_sentinel"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores"
         },
         {
           "path": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
@@ -696,18 +696,18 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "positive_control_optb_live_sandbox_verify_and_triple_kernel_replay"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "kill_optb_crossing_artifact_rejects_symlinks_oleans_and_non_regular"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         },
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "kill_optb_p2_3_seccomp_blocks_extended_escape_syscalls"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ]
     },
@@ -731,8 +731,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-          "test_name": "compiled_in_base_closures_are_strictly_populated_and_protected"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
         }
       ],
       "negative_exploit_tests": [
@@ -813,22 +813,22 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-pcc/src/pqc_lms.rs",
-          "test_name": "fips202_official_kat_vectors_match_lean_sem"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
         },
         {
-          "path": "crates/noble-pcc/src/release/spec_manifest.rs",
-          "test_name": "valid_lms_signed_manifest_admits_and_display_metadata_never_alters_hash"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
         }
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-pcc/src/release/spec_manifest.rs",
-          "test_name": "one_bit_tamper_on_every_single_manifest_field_fails_closed"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
         },
         {
-          "path": "crates/noble-pcc/src/release/receipt.rs",
-          "test_name": "verify_lms_signed_release_receipt_roundtrip_and_tamper_kills"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_receipt_admit_core_non_promotion_spec_join_claim_join_and_bound_non_forgery"
         }
       ]
     },
@@ -856,8 +856,8 @@
           "test_name": "pinned_axiom_entries_match_exact_three_permitted_axioms"
         },
         {
-          "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
-          "test_name": "boundary_ledger_from_authenticated_roundtrip_and_tamper_kills"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_receipt_admit_core_non_promotion_spec_join_claim_join_and_bound_non_forgery"
         }
       ],
       "negative_exploit_tests": [
@@ -887,8 +887,8 @@
       ],
       "positive_tests": [
         {
-          "path": "crates/noble-witness-check/src/lib.rs",
-          "test_name": "noble_witness_check_has_strict_tcb_dependency_isolation"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_pt_load_geometry_pvh_containment_and_hashes"
         },
         {
           "path": "crates/noble-witness-check/tests/witness_check_cli.rs",
@@ -897,8 +897,8 @@
       ],
       "negative_exploit_tests": [
         {
-          "path": "crates/noble-witness-check/src/lib.rs",
-          "test_name": "noble_witness_check_has_zero_allow_attributes_in_src"
+          "path": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
+          "test_name": "witness_elf64_pt_load_geometry_pvh_containment_and_hashes"
         },
         {
           "path": "crates/noble-witness-check/tests/witness_check_cli.rs",

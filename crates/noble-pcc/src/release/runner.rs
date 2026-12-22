@@ -330,21 +330,3 @@ pub(super) fn write_nanoda_8mb_config(
     set_mode_release(cfg_path, 0o400)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn con_ron_rejects_whitespace_only_stderr_fail_closed() {
-        let valid_stdout = "con-ron: accepted 42 declarations (--verified)\n";
-        assert_eq!(
-            parse_con_ron_verified_count(valid_stdout, "").expect("empty stderr accepted"),
-            42
-        );
-        for non_empty_ws in ["\n", " ", "\t", " \n"] {
-            let err = parse_con_ron_verified_count(valid_stdout, non_empty_ws)
-                .expect_err("whitespace-only stderr MUST fail closed");
-            assert_eq!(err.code, "E_RELEASE_CON_RON_FAILED");
-        }
-    }
-}

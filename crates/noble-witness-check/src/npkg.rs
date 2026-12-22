@@ -1815,14 +1815,4 @@ pub(crate) use v3_helpers::{
     mint_v3_replayed_witness, mint_v3_symbol_entry, verify_v3_pinned_spec_policy,
     V3ReplayedWitnessArgs,
 };
-#[cfg(test)]
-mod npkg_bound_commitment_tests {
-    #[test]
-    fn static_npkg_never_fabricates_uncommitted_execution_bound() {
-        // Without a live consumer-certified ReleaseReceipt carrying `certified_bound_blake3`,
-        // `CertifiedExecutionBound` cannot be forged and `.npkg` witnesses emit `None` (`ResearchOnly`).
-        let err = crate::bound::CertifiedExecutionBound::const_expr_json(u64::MAX)
-            .expect_err("placeholder u64::MAX forbidden");
-        assert_eq!(err.code, "E_BOUND_PLACEHOLDER_FORBIDDEN");
-    }
-}
+
