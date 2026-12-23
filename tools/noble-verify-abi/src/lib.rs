@@ -15,7 +15,11 @@
 pub mod admit_minimal_bridge;
 pub mod baremetal_npkg;
 #[cfg(all(feature = "std", unix))]
+pub mod dogfood_crypto_ports;
+#[cfg(all(feature = "std", unix))]
 pub mod dogfood_runtime;
+#[cfg(all(feature = "std", unix))]
+pub mod dogfood_sqlite_index;
 #[cfg(feature = "std")]
 mod manifest_elf;
 #[cfg(all(feature = "std", unix))]
@@ -23,7 +27,14 @@ pub mod os_exec_memory;
 pub mod stdlib_cabi;
 
 #[cfg(all(feature = "std", unix))]
+pub use dogfood_crypto_ports::{AdmittedNpkgHashKernel, AdmittedNpkgLmsVerifier};
+#[cfg(all(feature = "std", unix))]
 pub use dogfood_runtime::{AdmittedStoreWorldRuntime, AdmittedSymbolInfo, DogfoodRuntimeError};
+#[cfg(all(feature = "std", unix))]
+pub use dogfood_sqlite_index::{
+    encode_sqlite_varint, DeltaIndexRecord, DnsParseVerdict, DogfoodSqliteDeltaIndex,
+    Http1ParseVerdict, E_SQLITE_WAL_CORRUPT,
+};
 #[cfg(all(feature = "std", unix))]
 pub use os_exec_memory::OsExecMemoryPort;
 
