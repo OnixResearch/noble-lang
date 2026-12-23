@@ -72,7 +72,7 @@ fn hex32(b: &[u8; 32]) -> String {
 
 fn pinned_toolchain_if_available() -> Option<PinnedToolchain> {
     let lean_bin = Path::new(
-        "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean",
+        "lean",
     );
     if !lean_bin.exists() || !Path::new("/run/current-system/sw/bin/bwrap").exists() {
         return None;

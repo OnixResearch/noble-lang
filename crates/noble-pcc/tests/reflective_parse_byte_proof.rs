@@ -100,7 +100,7 @@ const PARSE_GATE2_EXEC_THM: &str = "NobleReflectiveParseByteProof.parse_gate2_ex
 const PARSE_GATES_CT_THM: &str = "NobleReflectiveParseByteProof.parse_gates_ct_obligation";
 
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
 const LMS_D_MESG: [u8; 2] = [0x81, 0x81];

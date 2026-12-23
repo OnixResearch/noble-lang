@@ -56,9 +56,9 @@ use crate::x86_typed::{
 };
 
 pub const DEFAULT_CLANG_BIN: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 pub const DEFAULT_LLD_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld";
+    "ld.lld";
 
 /// Single compile-time C optimization flag shared unconditionally across ALL unikernel
 /// kernel modes (2/4/6/7-kernel) so mode-conditional optimizer divergence is impossible

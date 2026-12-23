@@ -24,7 +24,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+    "";
 const RELEASE_NANODA_STACK_BYTES: u64 = 8_388_608;
 const RELEASE_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 

@@ -48,7 +48,7 @@ pub const BASE_CLOSURE_DOMAIN: &str = "noble-pcc-release-base-closure/v1";
 
 /// Compiled-in StoreWorld source closure digest (referenced by `noble-lower` & `noble-embed`).
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD: &str =
-    "927364884b4f871cd5c7c67fe4c883d91ba0c2615bd9c7471c875b197cabae81";
+    "62b8a2c29c59cee4ee9dcbdc59c2411d553e2e78dc58b461eb36ffa466197852";
 
 /// Compiled-in StoreWorldRegalloc source closure digest (referenced by `noble-lower` & `noble-embed`).
 pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_REGALLOC: &str =

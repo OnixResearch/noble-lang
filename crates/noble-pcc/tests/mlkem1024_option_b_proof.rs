@@ -65,7 +65,7 @@ use noble_ssa_ast::{
 };
 
 const PINNED_LEAN_435_PATH: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
+    "lean";
 const OPTB_BINDING_THM_PROG_EQ: &str = "optb_mlkem1024NttProg_eq";
 
 const MLKEM1024_NTT_ALPHA_SSA_BLAKE3_HEX: &str =

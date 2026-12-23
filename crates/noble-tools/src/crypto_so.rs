@@ -1562,8 +1562,8 @@ pub fn find_clang_bin() -> Result<PathBuf, String> {
         }
     }
     for cand in [
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
-        "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
+        "clang",
+        "clang",
     ] {
         let pb = PathBuf::from(cand);
         if pb.is_file() {

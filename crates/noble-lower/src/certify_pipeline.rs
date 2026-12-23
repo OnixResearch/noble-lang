@@ -95,19 +95,19 @@ pub fn run_certify_kernel(args: &CertifyArgs) -> Result<serde_json::Value, Strin
     );
     let lean_bin = env_or(
         "NOBLE_LEAN",
-        "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean",
+        "lean",
     );
     let mlir_bin_dir = env_or(
         "NOBLE_MLIR_BIN_DIR",
-        "/nix/store/5ir3bbxm9nbg8a3knhppv7w3hnakv3f5-triton-llvm-23.0.0-unstable-2026-06-16/bin",
+        "",
     );
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
-        "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
+        "",
     );
     let clang_bin = env_or(
         "NOBLE_CLANG_BIN",
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
     );
     let compiler_lab_bin = std::env::var("COMPILER_LAB_BIN").unwrap_or_default();
     let alive_tv_bin = std::env::var("ALIVE_TV_BIN").unwrap_or_default();
@@ -824,23 +824,23 @@ pub fn run_unified_certify(args: &CertifyArgs) -> Result<serde_json::Value, Stri
     );
     let mlir_bin_dir = env_or(
         "NOBLE_MLIR_BIN_DIR",
-        "/nix/store/5ir3bbxm9nbg8a3knhppv7w3hnakv3f5-triton-llvm-23.0.0-unstable-2026-06-16/bin",
+        "",
     );
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
-        "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
+        "",
     );
     let clang_bin = env_or(
         "NOBLE_CLANG_BIN",
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
     );
     let compiler_lab_bin = env_or(
         "COMPILER_LAB_BIN",
-        "/nix/store/ncb6i0xq1hnipdn4fyw9frzdav4qfjzk-compiler-lab-0.1.0/bin/compiler-lab",
+        "compiler-lab",
     );
     let alive_tv_bin = env_or(
         "ALIVE_TV_BIN",
-        "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv",
+        "alive-tv",
     );
 
     let tmp_dir = create_private_certify_temp_dir("noble-unified")?;
@@ -1193,11 +1193,11 @@ pub fn run_build_native(args: &BuildNativeArgs) -> Result<serde_json::Value, Str
     let target_dir = resolve_cargo_target_dir(Some(&args.workspace));
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
-        "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
+        "",
     );
     let clang_bin = env_or(
         "NOBLE_CLANG_BIN",
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
     );
     let codebase_bin = env_or(
         "NOBLE_CODEBASE_BIN",
@@ -1309,7 +1309,7 @@ pub fn run_build_native(args: &BuildNativeArgs) -> Result<serde_json::Value, Str
     if args.no_libc {
         let lld_bin = env_or(
             "NOBLE_LLD_BIN",
-            "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
+            "ld.lld",
         );
         let entry_sig = mod_art
             .functions

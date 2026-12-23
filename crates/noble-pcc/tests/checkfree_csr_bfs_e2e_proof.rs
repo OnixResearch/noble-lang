@@ -95,9 +95,9 @@ fn find_noble_lower_bin() -> PathBuf {
     PathBuf::from("noble-lower")
 }
 const LEAN_TOOLCHAIN_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+    "";
 const CLANG_WRAPPER_BIN: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const EXPECTED_BIN_LEN: usize = 2790;
 const EXPECTED_NUM_SLOTS: usize = 96;

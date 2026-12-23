@@ -1470,11 +1470,11 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
 
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
-        "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
+        "",
     );
     let clang_bin = env_or(
         "NOBLE_CLANG_BIN",
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
     );
     let alive_tv_bin = std::env::var("ALIVE_TV_BIN")
         .ok()
@@ -1485,7 +1485,7 @@ pub fn run_build_ffi(args: &BuildFfiArgs) -> Result<serde_json::Value, String> {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| {
-            "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv".to_string()
+            "alive-tv".to_string()
         });
 
     let opt_bin = format!("{llvm21_bin_dir}/opt");

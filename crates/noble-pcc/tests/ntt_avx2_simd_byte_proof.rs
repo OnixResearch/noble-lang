@@ -36,9 +36,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use noble_pcc::release::{RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS};
 
 const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+    "";
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const KEM_AVX2_TEXT_BLAKE3: &str =
     "bb5acc27bef7f3c66466011a556898eb845b4fa56cf3ff33fae7f74c27387871";

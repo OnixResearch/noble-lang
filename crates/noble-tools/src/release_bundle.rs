@@ -1174,16 +1174,16 @@ pub fn prepare_bundle_artifacts(repo_root: &Path, args: &ReleaseBundleArgs) -> R
             "clang",
             "NOBLE_CLANG_BIN",
             &[
-                "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/clang",
-                "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
+                "clang",
+                "clang",
             ],
         )?;
         let lld_exe = resolve_executable(
             "ld.lld",
             "NOBLE_LLD_BIN",
             &[
-                "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld",
-                "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
+                "ld.lld",
+                "ld.lld",
             ],
         )?;
 

@@ -55,7 +55,7 @@ const KECCAK_FAST_BLAKE3_HEX: &str =
     "9ebd4c040e769f1d2a4c6655634220f0a5662004a5447878f754f4ba84f9b0a2";
 
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const REQUIRED_THEOREMS: &[&str] = &[
     "theorem decodeFastKeccakPrefix_encodeFastKeccakInst",

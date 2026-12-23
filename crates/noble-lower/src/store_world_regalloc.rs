@@ -7793,7 +7793,7 @@ int main(int argc, char **argv) {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             let nix_clang =
-                "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+                "clang";
             if std::path::Path::new(nix_clang).is_file() {
                 Some(nix_clang.to_string())
             } else {

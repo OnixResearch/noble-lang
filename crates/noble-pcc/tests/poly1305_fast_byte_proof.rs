@@ -182,7 +182,7 @@ fn extract_lean_static_stack_bound(lean_src: &str, prog_name: &str) -> Result<u6
 
 fn find_c_compiler() -> PathBuf {
     let candidates = [
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
         "/run/current-system/sw/bin/clang",
         "/run/current-system/sw/bin/cc",
         "/usr/bin/clang",

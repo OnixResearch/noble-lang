@@ -41,9 +41,9 @@ use noble_ssa_ast::BuiltinCalleeResolver;
 use noble_ssa_ast::{parse_store_world_ssa_with_resolver, StoreWorldEntryPre};
 
 const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+    "";
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const KEM_FAST_ALPHA_SSA_BLAKE3: &str =
     "70d83c2fcbba1883a66fa1c67cec9b4772b3f63266be142cebf2ab7867a79cf5";

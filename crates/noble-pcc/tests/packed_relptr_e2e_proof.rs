@@ -156,7 +156,7 @@ const PACKED_RELPTR_EXPECTED_RAW_BIN_LEN: usize = 5054;
 const PACKED_RELPTR_EXPECTED_RAW_BIN_BLAKE3: &str =
     "1bf2d4650129f6121596ffaf45c87b97f346706811bf4275ed97b0f8f5801a07";
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 const PACKED_RELPTR_MAGIC: u32 = 0x4E52_454C;
 const PACKED_RELPTR_ARENA_SIZE: u64 = 4096;
 const PACKED_RELPTR_IO_SIZE: u64 = 4096;

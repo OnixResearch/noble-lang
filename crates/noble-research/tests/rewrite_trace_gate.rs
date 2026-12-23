@@ -648,7 +648,7 @@ fn gate_live_lean_435_export_verifies_all_four_pinned_theorems_and_rejects_tampe
     use std::process::Command;
 
     const PINNED_LEAN_BIN_DIR: &str =
-        "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+        "";
 
     struct TempGuard(PathBuf);
     impl Drop for TempGuard {

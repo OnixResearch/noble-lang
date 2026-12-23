@@ -605,7 +605,7 @@ fn find_lean_binary() -> Option<PathBuf> {
         }
     }
     let pinned = PathBuf::from(
-        "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean",
+        "lean",
     );
     if pinned.is_file() {
         return Some(pinned);

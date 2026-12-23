@@ -155,7 +155,7 @@ const BST_FULL_EXPECTED_SSA_BLAKE3: &str =
     "423d2cdcd7f05dedcea235b60a50e860e319170ab4a39bdea75f5e4a04aaee6f";
 
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 
 const BST_MAGIC: u32 = 0x4E52_454C;
 const ERR_NOT_FOUND: u64 = (-1_i64) as u64;

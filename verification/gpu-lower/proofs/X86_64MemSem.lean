@@ -2854,275 +2854,263 @@ private def isGroundReducibleType (ty : Expr) : Bool :=
 
 private abbrev ReduceCache := IO.Ref (Std.HashMap Expr Expr)
 
-private partial def reduceMemTreeAux (cache : ReduceCache) (e : Expr) : MetaM Expr := do
-  if e.isFVar || e.isLit || e.isBVar then
-    return e
-  if let some hit := (← cache.get).get? e then
-    return hit
-  let res ← reduceMemTreeCore cache e
-  cache.modify (fun m => m.insert e res)
-  return res
-where
-  reduceMemTreeCore (cache : ReduceCache) (e : Expr) : MetaM Expr := do
-    let e := normBitVecLit e
-    let fn0 := e.getAppFn
-    if fn0.constName? == some ``BitVec.ofNat && e.getAppArgs.size == 2 then
-      let args := e.getAppArgs
-      if !args[1]!.hasFVar then
-        let n' ← Meta.reduce args[1]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        return mkApp2 fn0 args[0]! n'
+private def reduceMemTreeFuel (cache : ReduceCache) : Nat → Expr → MetaM Expr
+  | 0, e => return e
+  | fuel + 1, e => do
+    if e.isFVar || e.isLit || e.isBVar then
       return e
-    if fn0.constName? == some ``OfNat.ofNat then
-      return e
-    -- Ground-term fast path: evaluate closed Bool / Nat / BitVec / `findInstr` expressions directly!
-    if fn0.constName? == some ``X86_64MemSem.findInstr && !e.hasFVar then
-      return ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-    if !e.hasFVar then
-      let ty ← inferType e
-      if isGroundReducibleType ty then
-        let r ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        return normBitVecLit r
-    let e ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
-      whnf e
-    if let .proj sName idx sExpr := e then
-      let sExpr' ← reduceMemTreeAux cache sExpr
-      if sExpr' != sExpr then
-        return ← reduceMemTreeAux cache (Expr.proj sName idx sExpr')
-      return e
-    let e := normBitVecLit e
-    let fn := e.getAppFn
-    if fn.constName? == some ``BitVec.ofNat && e.getAppArgs.size == 2 then
-      let args := e.getAppArgs
-      if !args[1]!.hasFVar then
-        let n' ← Meta.reduce args[1]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        return mkApp2 fn args[0]! n'
-      return e
-    if fn.constName? == some ``OfNat.ofNat then
-      return e
-    if fn.constName? == some ``X86_64MemSem.findInstr && !e.hasFVar then
-      return ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-    if !e.hasFVar then
-      let ty ← inferType e
-      if isGroundReducibleType ty then
-        let r ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        return normBitVecLit r
-    let args := e.getAppArgs
-    if args.isEmpty then
-      return e
-    -- Single-step `execMemLoop`: flatten `MemState` after EVERY instruction so `st` stays depth-1
-    -- instead of building an exponential chain of nested `execMemInstr` updates!
-    if fn.constName? == some ``X86_64MemSem.execMemLoop && args.size == 5 then
-      let fuelE := args[0]!
-      let progE := args[1]!
-      let pcE := args[2]!
-      let retAddrE := args[3]!
-      let stE ← reduceMemTreeAux cache args[4]!
-      let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
-        return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-      let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progE pcE)
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      if diOpt.isAppOfArity ``Option.none 1 then
-        return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-      let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
-        | return e
-      let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let insFn := insE.getAppFn.constName?
-      if insFn == some ``X86_64MemSem.X86MemInstr.ret then
-        let oneStep := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelRed progE pcE retAddrE stE
-        let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoop || isAllowedMemBtvStep c)) do
-          whnf oneStep
-        return ← reduceMemTreeAux cache unfolded
-      else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
-        let targetE := insE.getAppArgs[0]!
-        return ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
-      else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
-        let ccE := insE.getAppArgs[0]!
-        let targetE := insE.getAppArgs[1]!
-        let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
-        let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
-        if condOpt.isAppOfArity ``Option.none 1 then
-          return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-        else if condOpt.isAppOfArity ``Option.some 2 then
-          let bE := condOpt.getAppArgs[1]!
-          if bE.isConstOf ``Bool.true then
-            return ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
-          else if bE.isConstOf ``Bool.false then
-            return ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE)
+    if let some hit := (← cache.get).get? e then
+      return hit
+    let res ← do
+      let e := normBitVecLit e
+      let fn0 := e.getAppFn
+      if fn0.constName? == some ``BitVec.ofNat && e.getAppArgs.size == 2 then
+        let args := e.getAppArgs
+        if !args[1]!.hasFVar then
+          let n' ← Meta.reduce args[1]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          pure (mkApp2 fn0 args[0]! n')
+        else pure e
+      else if fn0.constName? == some ``OfNat.ofNat then
+        pure e
+      else if fn0.constName? == some ``X86_64MemSem.findInstr && !e.hasFVar then
+        Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+      else do
+        if !e.hasFVar then
+          let ty ← inferType e
+          if isGroundReducibleType ty then
+            let r ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+            return normBitVecLit r
+        let e ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
+          whnf e
+        if let .proj sName idx sExpr := e then
+          let sExpr' ← reduceMemTreeFuel cache fuel sExpr
+          if sExpr' != sExpr then
+            return ← reduceMemTreeFuel cache fuel (Expr.proj sName idx sExpr')
+          return e
+        let e := normBitVecLit e
+        let fn := e.getAppFn
+        if fn.constName? == some ``BitVec.ofNat && e.getAppArgs.size == 2 then
+          let args := e.getAppArgs
+          if !args[1]!.hasFVar then
+            let n' ← Meta.reduce args[1]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+            return mkApp2 fn args[0]! n'
+          return e
+        if fn.constName? == some ``OfNat.ofNat then
+          return e
+        if fn.constName? == some ``X86_64MemSem.findInstr && !e.hasFVar then
+          return ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+        if !e.hasFVar then
+          let ty ← inferType e
+          if isGroundReducibleType ty then
+            let r ← Meta.reduce e (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+            return normBitVecLit r
+        let args := e.getAppArgs
+        if args.isEmpty then
+          return e
+        if fn.constName? == some ``X86_64MemSem.execMemLoop && args.size == 5 then
+          let fuelE := args[0]!
+          let progE := args[1]!
+          let pcE := args[2]!
+          let retAddrE := args[3]!
+          let stE ← reduceMemTreeFuel cache fuel args[4]!
+          let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
+            return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+          let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progE pcE)
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          if diOpt.isAppOfArity ``Option.none 1 then
+            return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+          let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
+            | return e
+          let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let insFn := insE.getAppFn.constName?
+          if insFn == some ``X86_64MemSem.X86MemInstr.ret then
+            let oneStep := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelRed progE pcE retAddrE stE
+            let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoop || isAllowedMemBtvStep c)) do
+              whnf oneStep
+            return ← reduceMemTreeFuel cache fuel unfolded
+          else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
+            let targetE := insE.getAppArgs[0]!
+            return ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
+          else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
+            let ccE := insE.getAppArgs[0]!
+            let targetE := insE.getAppArgs[1]!
+            let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
+            let condOpt ← reduceMemTreeFuel cache fuel (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
+            if condOpt.isAppOfArity ``Option.none 1 then
+              return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+            else if condOpt.isAppOfArity ``Option.some 2 then
+              let bE := condOpt.getAppArgs[1]!
+              if bE.isConstOf ``Bool.true then
+                return ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
+              else if bE.isConstOf ``Bool.false then
+                return ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE)
+              else
+                let tRes ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
+                let eRes ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE)
+                let optPost := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+                return mkApp4 (mkConst ``cond [1]) optPost bE tRes eRes
+            else
+              return e
           else
-            let tRes ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE)
-            let eRes ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE)
-            let optPost := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-            return mkApp4 (mkConst ``cond [1]) optPost bE tRes eRes
-        else
+            let nextOpt ← reduceMemTreeFuel cache fuel (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
+            if nextOpt.isAppOfArity ``Option.none 1 then
+              return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+            else if nextOpt.isAppOfArity ``Option.some 2 then
+              let st' := nextOpt.getAppArgs[1]!
+              return ← reduceMemTreeFuel cache fuel (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE st')
+            else
+              return e
+        if fn.constName? == some ``NobleMemSem.evalMemStmts && args.size == 2 then
+          let stE ← reduceMemTreeFuel cache fuel args[0]!
+          let stmtsE ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
+            whnf args[1]!
+          if stmtsE.isAppOfArity ``List.nil 1 then
+            return stE
+          else if stmtsE.isAppOfArity ``List.cons 3 then
+            let sArgs := stmtsE.getAppArgs
+            let st1 ← reduceMemTreeFuel cache fuel (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sArgs[1]!)
+            return ← reduceMemTreeFuel cache fuel (mkApp2 fn st1 sArgs[2]!)
+          else
+            return mkApp2 fn stE stmtsE
+        if fn.constName? == some ``NobleMemSem.evalMemForLoopAux && args.size == 6 then
+          let stepE := args[0]!
+          let boundE ← reduceMemTreeFuel cache fuel args[1]!
+          let idxE ← Meta.reduce args[2]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let accValsE ← reduceMemTreeFuel cache fuel args[3]!
+          let memE ← reduceMemTreeFuel cache fuel args[4]!
+          let remE ← Meta.reduce args[5]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+          let listBv64 := mkApp (mkConst ``List [0]) bv64
+          let memTy := mkConst ``NobleMemSem.Mem
+          let curPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy accValsE memE
+          if remE.isConstOf ``Nat.zero || remE == mkNatLit 0 then
+            return curPair
+          let remPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) remE (mkNatLit 1))
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let iBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) idxE
+          let activeE ← reduceMemTreeFuel cache fuel (mkApp3 (mkConst ``BitVec.slt) (mkNatLit 64) iBv boundE)
+          if activeE.isConstOf ``Bool.false then
+            return curPair
+          let nextPair ← reduceMemTreeFuel cache fuel (mkApp2 stepE iBv curPair)
+          let nextAcc ← reduceMemTreeFuel cache fuel (mkProj ``Prod 0 nextPair)
+          let nextMem ← reduceMemTreeFuel cache fuel (mkProj ``Prod 1 nextPair)
+          let nextIdx ← Meta.reduce (mkApp2 (mkConst ``Nat.add) idxE (mkNatLit 1))
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let recCall := mkApp6 fn stepE boundE nextIdx nextAcc nextMem remPrev
+          if activeE.isConstOf ``Bool.true then
+            return ← reduceMemTreeFuel cache fuel recCall
+          else
+            let recRes ← reduceMemTreeFuel cache fuel recCall
+            let prodTy := mkApp2 (mkConst ``Prod [0, 0]) listBv64 memTy
+            return mkApp4 (mkConst ``cond [1]) prodTy activeE recRes curPair
+        if fn.constName? == some ``NobleMemSem.condVals && args.size == 3 then
+          let c' ← reduceMemTreeFuel cache fuel args[0]!
+          let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``NobleMemSem.condVals || isAllowedMemBtvStep c)) do
+            whnf (mkApp3 fn c' args[1]! args[2]!)
+          return ← reduceMemTreeFuel cache fuel unfolded
+        if fn.constName? == some ``ite && args.size == 5 && args[1]!.isAppOfArity ``Eq 3 then
+          let eqArgs := args[1]!.getAppArgs
+          if eqArgs[0]!.isConstOf ``Bool && eqArgs[2]!.isConstOf ``Bool.true then
+            let b' ← reduceMemTreeFuel cache fuel eqArgs[1]!
+            if b'.isConstOf ``Bool.true then
+              return ← reduceMemTreeFuel cache fuel args[3]!
+            else if b'.isConstOf ``Bool.false then
+              return ← reduceMemTreeFuel cache fuel args[4]!
+        if fn.constName? == some ``cond && args.size == 4 then
+          let c' ← reduceMemTreeFuel cache fuel args[1]!
+          if c'.isConstOf ``Bool.true then
+            return ← reduceMemTreeFuel cache fuel args[2]!
+          else if c'.isConstOf ``Bool.false then
+            return ← reduceMemTreeFuel cache fuel args[3]!
+          else
+            let t' ← reduceMemTreeFuel cache fuel args[2]!
+            let e' ← reduceMemTreeFuel cache fuel args[3]!
+            return mkAppN fn #[args[0]!, c', t', e']
+        if (fn.constName? == some ``Prod.fst || fn.constName? == some ``Prod.snd) && args.size == 3 then
+          let p' ← reduceMemTreeFuel cache fuel args[2]!
+          if p' != args[2]! then
+            return ← reduceMemTreeFuel cache fuel (mkApp3 fn args[0]! args[1]! p')
           return e
-      else
-        let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
-        if nextOpt.isAppOfArity ``Option.none 1 then
-          return mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-        else if nextOpt.isAppOfArity ``Option.some 2 then
-          let st' := nextOpt.getAppArgs[1]!
-          return ← reduceMemTreeAux cache (mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE st')
-        else
-          return e
-    -- Single-step `NobleMemSem.evalMemStmts`: flatten `MemExecState` after EVERY statement
-    -- so `st.env` stays a flat concrete cons-list and `evalMemOperand` never re-evaluates!
-    if fn.constName? == some ``NobleMemSem.evalMemStmts && args.size == 2 then
-      let stE ← reduceMemTreeAux cache args[0]!
-      let stmtsE ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
-        whnf args[1]!
-      if stmtsE.isAppOfArity ``List.nil 1 then
-        return stE
-      else if stmtsE.isAppOfArity ``List.cons 3 then
-        let sArgs := stmtsE.getAppArgs
-        let st1 ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sArgs[1]!)
-        return ← reduceMemTreeAux cache (mkApp2 fn st1 sArgs[2]!)
-      else
-        return mkApp2 fn stE stmtsE
-    -- Single-step `NobleMemSem.evalMemForLoopAux`: check `active := BitVec.slt idx bound` FIRST
-    -- and drop unused unroll iterations immediately without evaluating `step`!
-    if fn.constName? == some ``NobleMemSem.evalMemForLoopAux && args.size == 6 then
-      let stepE := args[0]!
-      let boundE ← reduceMemTreeAux cache args[1]!
-      let idxE ← Meta.reduce args[2]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let accValsE ← reduceMemTreeAux cache args[3]!
-      let memE ← reduceMemTreeAux cache args[4]!
-      let remE ← Meta.reduce args[5]! (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
-      let listBv64 := mkApp (mkConst ``List [0]) bv64
-      let memTy := mkConst ``NobleMemSem.Mem
-      let curPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy accValsE memE
-      if remE.isConstOf ``Nat.zero || remE == mkNatLit 0 then
-        return curPair
-      let remPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) remE (mkNatLit 1))
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let iBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) idxE
-      let activeE ← reduceMemTreeAux cache (mkApp3 (mkConst ``BitVec.slt) (mkNatLit 64) iBv boundE)
-      if activeE.isConstOf ``Bool.false then
-        return curPair
-      let nextPair ← reduceMemTreeAux cache (mkApp2 stepE iBv curPair)
-      let nextAcc ← reduceMemTreeAux cache (mkProj ``Prod 0 nextPair)
-      let nextMem ← reduceMemTreeAux cache (mkProj ``Prod 1 nextPair)
-      let nextIdx ← Meta.reduce (mkApp2 (mkConst ``Nat.add) idxE (mkNatLit 1))
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let recCall := mkApp6 fn stepE boundE nextIdx nextAcc nextMem remPrev
-      if activeE.isConstOf ``Bool.true then
-        return ← reduceMemTreeAux cache recCall
-      else
-        let recRes ← reduceMemTreeAux cache recCall
-        let prodTy := mkApp2 (mkConst ``Prod [0, 0]) listBv64 memTy
-        return mkApp4 (mkConst ``cond [1]) prodTy activeE recRes curPair
-    -- Short-circuit `NobleMemSem.condVals c tvs evs`: reduce `c` first, then unfold `condVals`
-    -- lazily so `cond true t e` / `cond false t e` drops dead branch thunks without evaluating them!
-    if fn.constName? == some ``NobleMemSem.condVals && args.size == 3 then
-      let c' ← reduceMemTreeAux cache args[0]!
-      let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``NobleMemSem.condVals || isAllowedMemBtvStep c)) do
-        whnf (mkApp3 fn c' args[1]! args[2]!)
-      return ← reduceMemTreeAux cache unfolded
-    -- Short-circuit `if b then t else e` (`ite (b = true) t e`, e.g. `sub/add $N, %rsp`)
-    if fn.constName? == some ``ite && args.size == 5 && args[1]!.isAppOfArity ``Eq 3 then
-      let eqArgs := args[1]!.getAppArgs
-      if eqArgs[0]!.isConstOf ``Bool && eqArgs[2]!.isConstOf ``Bool.true then
-        let b' ← reduceMemTreeAux cache eqArgs[1]!
-        if b'.isConstOf ``Bool.true then
-          return ← reduceMemTreeAux cache args[3]!
-        else if b'.isConstOf ``Bool.false then
-          return ← reduceMemTreeAux cache args[4]!
-    -- Short-circuit `cond c t e` by reducing `c` first; drop dead branch immediately!
-    if fn.constName? == some ``cond && args.size == 4 then
-      let c' ← reduceMemTreeAux cache args[1]!
-      if c'.isConstOf ``Bool.true then
-        return ← reduceMemTreeAux cache args[2]!
-      else if c'.isConstOf ``Bool.false then
-        return ← reduceMemTreeAux cache args[3]!
-      else
-        let t' ← reduceMemTreeAux cache args[2]!
-        let e' ← reduceMemTreeAux cache args[3]!
-        return mkAppN fn #[args[0]!, c', t', e']
-    -- Reduce `Prod.fst` / `Prod.snd` on concrete `Prod.mk` or `cond`
-    if (fn.constName? == some ``Prod.fst || fn.constName? == some ``Prod.snd) && args.size == 3 then
-      let p' ← reduceMemTreeAux cache args[2]!
-      if p' != args[2]! then
-        return ← reduceMemTreeAux cache (mkApp3 fn args[0]! args[1]! p')
-      return e
-    -- Short-circuit `NobleMemSem.condMem c mT mE` ONLY when `c` is concrete (definitional)!
-    if fn.constName? == some ``NobleMemSem.condMem && args.size == 3 then
-      let c' ← reduceMemTreeAux cache args[0]!
-      if c'.isConstOf ``Bool.true then
-        return ← reduceMemTreeAux cache args[1]!
-      else if c'.isConstOf ``Bool.false then
-        return ← reduceMemTreeAux cache args[2]!
-      else
-        let t' ← reduceMemTreeAux cache args[1]!
-        let e' ← reduceMemTreeAux cache args[2]!
-        return mkApp3 fn c' t' e'
-    -- Purely definitional left-argument `Bool.or` / `Bool.and` / `Bool.not` shortcuts!
-    if fn.constName? == some ``Bool.or && args.size == 2 then
-      let a' ← reduceMemTreeAux cache args[0]!
-      if a'.isConstOf ``Bool.true then return a'
-      let b' ← reduceMemTreeAux cache args[1]!
-      if a'.isConstOf ``Bool.false then return b'
-      return mkApp2 fn a' b'
-    if fn.constName? == some ``Bool.and && args.size == 2 then
-      let a' ← reduceMemTreeAux cache args[0]!
-      if a'.isConstOf ``Bool.false then return a'
-      let b' ← reduceMemTreeAux cache args[1]!
-      if a'.isConstOf ``Bool.true then return b'
-      return mkApp2 fn a' b'
-    if fn.constName? == some ``Bool.not && args.size == 1 then
-      let a' ← reduceMemTreeAux cache args[0]!
-      if a'.isConstOf ``Bool.true then return mkConst ``Bool.false
-      if a'.isConstOf ``Bool.false then return mkConst ``Bool.true
-      return mkApp fn a'
-    -- Definitional `inAnyRangeSpanB` unfolding on concrete list constructors
-    if fn.constName? == some ``NobleMemSem.inAnyRangeSpanB && args.size == 3 then
-      let ranges' ← reduceMemTreeAux cache args[2]!
-      if ranges'.isAppOfArity ``List.nil 1 then
-        return mkConst ``Bool.false
-      else if ranges'.isAppOfArity ``List.cons 3 then
-        let rArgs := ranges'.getAppArgs
-        let addr' ← reduceMemTreeAux cache args[0]!
-        let w' ← reduceMemTreeAux cache args[1]!
-        let headCheck ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.inRangeSpanB) addr' w' rArgs[1]!)
-        let tailCheck ← reduceMemTreeAux cache (mkApp3 fn addr' w' rArgs[2]!)
-        return ← reduceMemTreeAux cache (mkApp2 (mkConst ``Bool.or) headCheck tailCheck)
-    -- Re-dispatch Lean matchers after reducing discriminants
-    if let some fnName := fn.constName? then
-      if let some info ← getMatcherInfo? fnName then
+        if fn.constName? == some ``NobleMemSem.condMem && args.size == 3 then
+          let c' ← reduceMemTreeFuel cache fuel args[0]!
+          if c'.isConstOf ``Bool.true then
+            return ← reduceMemTreeFuel cache fuel args[1]!
+          else if c'.isConstOf ``Bool.false then
+            return ← reduceMemTreeFuel cache fuel args[2]!
+          else
+            let t' ← reduceMemTreeFuel cache fuel args[1]!
+            let e' ← reduceMemTreeFuel cache fuel args[2]!
+            return mkApp3 fn c' t' e'
+        if fn.constName? == some ``Bool.or && args.size == 2 then
+          let a' ← reduceMemTreeFuel cache fuel args[0]!
+          if a'.isConstOf ``Bool.true then return a'
+          let b' ← reduceMemTreeFuel cache fuel args[1]!
+          if a'.isConstOf ``Bool.false then return b'
+          return mkApp2 fn a' b'
+        if fn.constName? == some ``Bool.and && args.size == 2 then
+          let a' ← reduceMemTreeFuel cache fuel args[0]!
+          if a'.isConstOf ``Bool.false then return a'
+          let b' ← reduceMemTreeFuel cache fuel args[1]!
+          if a'.isConstOf ``Bool.true then return b'
+          return mkApp2 fn a' b'
+        if fn.constName? == some ``Bool.not && args.size == 1 then
+          let a' ← reduceMemTreeFuel cache fuel args[0]!
+          if a'.isConstOf ``Bool.true then return mkConst ``Bool.false
+          if a'.isConstOf ``Bool.false then return mkConst ``Bool.true
+          return mkApp fn a'
+        if fn.constName? == some ``NobleMemSem.inAnyRangeSpanB && args.size == 3 then
+          let ranges' ← reduceMemTreeFuel cache fuel args[2]!
+          if ranges'.isAppOfArity ``List.nil 1 then
+            return mkConst ``Bool.false
+          else if ranges'.isAppOfArity ``List.cons 3 then
+            let rArgs := ranges'.getAppArgs
+            let addr' ← reduceMemTreeFuel cache fuel args[0]!
+            let w' ← reduceMemTreeFuel cache fuel args[1]!
+            let headCheck ← reduceMemTreeFuel cache fuel (mkApp3 (mkConst ``NobleMemSem.inRangeSpanB) addr' w' rArgs[1]!)
+            let tailCheck ← reduceMemTreeFuel cache fuel (mkApp3 fn addr' w' rArgs[2]!)
+            return ← reduceMemTreeFuel cache fuel (mkApp2 (mkConst ``Bool.or) headCheck tailCheck)
+        if let some fnName := fn.constName? then
+          if let some info ← getMatcherInfo? fnName then
+            let mut newArgs := args
+            let mut changed := false
+            let firstDiscr := info.numParams + 1
+            let lastDiscr := firstDiscr + info.numDiscrs
+            for i in [firstDiscr : Nat.min lastDiscr args.size] do
+              let d := args[i]!
+              let d' ← reduceMemTreeFuel cache fuel d
+              if d' != d then
+                newArgs := newArgs.set! i d'
+                changed := true
+            if changed then
+              return ← reduceMemTreeFuel cache fuel (mkAppN fn newArgs)
         let mut newArgs := args
         let mut changed := false
-        let firstDiscr := info.numParams + 1
-        let lastDiscr := firstDiscr + info.numDiscrs
-        for i in [firstDiscr : Nat.min lastDiscr args.size] do
-          let d := args[i]!
-          let d' ← reduceMemTreeAux cache d
-          if d' != d then
-            newArgs := newArgs.set! i d'
-            changed := true
-        if changed then
-          return ← reduceMemTreeAux cache (mkAppN fn newArgs)
-    let mut newArgs := args
-    let mut changed := false
-    for i in [:args.size] do
-      let arg := args[i]!
-      let argTy ← inferType arg
-      if !(← isProp argTy) && !argTy.isSort && !(← isClass? argTy).isSome then
-        let arg' ← reduceMemTreeAux cache arg
-        if arg' != arg then
-          newArgs := newArgs.set! i arg'
-          changed := true
-    let res := if changed then mkAppN fn newArgs else e
-    if changed && !res.hasFVar then
-      let ty ← inferType res
-      if isGroundReducibleType ty then
-        let r ← Meta.reduce res (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        return normBitVecLit r
+        for i in [:args.size] do
+          let arg := args[i]!
+          let argTy ← inferType arg
+          if !(← isProp argTy) && !argTy.isSort && !(← isClass? argTy).isSome then
+            let arg' ← reduceMemTreeFuel cache fuel arg
+            if arg' != arg then
+              newArgs := newArgs.set! i arg'
+              changed := true
+        let res := if changed then mkAppN fn newArgs else e
+        if changed && !res.hasFVar then
+          let ty ← inferType res
+          if isGroundReducibleType ty then
+            let r ← Meta.reduce res (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+            return normBitVecLit r
+        return res
+    cache.modify (fun m => m.insert e res)
     return res
+
+private def reduceMemTreeAux (cache : ReduceCache) (e : Expr) : MetaM Expr :=
+  reduceMemTreeFuel cache 100000 e
 
 private def reduceMemTree (e : Expr) : MetaM Expr := do
   let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
@@ -3217,96 +3205,105 @@ private def mkStepTrans (ty a b c pf2 : Expr) : Expr :=
   let eqReflB := mkApp2 (mkConst ``Eq.refl [1]) ty b
   mkApp6 (mkConst ``Eq.trans [1]) ty a b c eqReflB pf2
 
-private partial def proveExecMemLoop (cache : ReduceCache)
-    (fuelE progE progVal pcE retAddrE stE : Expr) : MetaM (Expr × Expr) := do
-  let optPost := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-  let optDi := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
-  let optSt := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemState)
-  let optBool := mkApp (mkConst ``Option [0]) (mkConst ``Bool)
-  let boolTy := mkConst ``Bool
-  let lhs := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelE progE pcE retAddrE stE
-  let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
-    let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
-  let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progVal pcE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  if diOpt.isAppOfArity ``Option.none 1 then
-    let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
-  let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
-    | return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
-  let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let diCtor := mkApp3 (mkConst ``X86_64MemSem.DecodedMemInstr.mk) pcE nextPcE insE
-  let hfind := mkApp2 (mkConst ``Eq.refl [1]) optDi (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.DecodedMemInstr) diCtor)
-  let insFn := insE.getAppFn.constName?
-  if insFn == some ``X86_64MemSem.X86MemInstr.ret then
-    let oneStep := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelRed progVal pcE retAddrE stE
-    let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoop || isAllowedMemBtvStep c)) do
-      whnf oneStep
-    let res ← reduceMemTreeAux cache unfolded
-    let hres := mkApp2 (mkConst ``Eq.refl [1]) optPost res
-    let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoop_ret_eq) #[fPrev, progE, pcE, nextPcE, retAddrE, stE, res, hfind, hres]
-    return (res, pf)
-  else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
-    let targetE := insE.getAppArgs[0]!
-    let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE
-    let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jmp_eq) #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, hfind]
-    let (res, pfRec) ← proveExecMemLoop cache fPrev progE progVal targetE retAddrE stE
-    return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
-  else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
-    let ccE := insE.getAppArgs[0]!
-    let targetE := insE.getAppArgs[1]!
-    let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
-    let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
-    if condOpt.isAppOfArity ``Option.none 1 then
+private def proveExecMemLoopFuel (cache : ReduceCache) :
+    Nat → Expr → Expr → Expr → Expr → Expr → Expr → MetaM (Expr × Expr)
+  | 0, fuelE, progE, _, pcE, retAddrE, stE => do
+    let optPost := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+    let lhs := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelE progE pcE retAddrE stE
+    return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
+  | stepFuel + 1, fuelE, progE, progVal, pcE, retAddrE, stE => do
+    let optPost := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+    let optDi := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
+    let optSt := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemState)
+    let optBool := mkApp (mkConst ``Option [0]) (mkConst ``Bool)
+    let boolTy := mkConst ``Bool
+    let lhs := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelE progE pcE retAddrE stE
+    let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
       let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
       return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
-    else if condOpt.isAppOfArity ``Option.some 2 then
-      let bE := condOpt.getAppArgs[1]!
-      let hcond := mkApp2 (mkConst ``Eq.refl [1]) optBool (mkApp2 (mkConst ``Option.some [0]) boolTy bE)
-      if bE.isConstOf ``Bool.true then
-        let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE
-        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_true_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, hfind, hcond]
-        let (res, pfRec) ← proveExecMemLoop cache fPrev progE progVal targetE retAddrE stE
-        return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
-      else if bE.isConstOf ``Bool.false then
-        let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE
-        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_false_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, hfind, hcond]
-        let (res, pfRec) ← proveExecMemLoop cache fPrev progE progVal nextPcE retAddrE stE
+    let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progVal pcE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    if diOpt.isAppOfArity ``Option.none 1 then
+      let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
+    let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
+      | return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
+    let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let diCtor := mkApp3 (mkConst ``X86_64MemSem.DecodedMemInstr.mk) pcE nextPcE insE
+    let hfind := mkApp2 (mkConst ``Eq.refl [1]) optDi (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.DecodedMemInstr) diCtor)
+    let insFn := insE.getAppFn.constName?
+    if insFn == some ``X86_64MemSem.X86MemInstr.ret then
+      let oneStep := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fuelRed progVal pcE retAddrE stE
+      let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoop || isAllowedMemBtvStep c)) do
+        whnf oneStep
+      let res ← reduceMemTreeAux cache unfolded
+      let hres := mkApp2 (mkConst ``Eq.refl [1]) optPost res
+      let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoop_ret_eq) #[fPrev, progE, pcE, nextPcE, retAddrE, stE, res, hfind, hres]
+      return (res, pf)
+    else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
+      let targetE := insE.getAppArgs[0]!
+      let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE
+      let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jmp_eq) #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, hfind]
+      let (res, pfRec) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal targetE retAddrE stE
+      return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
+    else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
+      let ccE := insE.getAppArgs[0]!
+      let targetE := insE.getAppArgs[1]!
+      let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
+      let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
+      if condOpt.isAppOfArity ``Option.none 1 then
+        let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+        return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
+      else if condOpt.isAppOfArity ``Option.some 2 then
+        let bE := condOpt.getAppArgs[1]!
+        let hcond := mkApp2 (mkConst ``Eq.refl [1]) optBool (mkApp2 (mkConst ``Option.some [0]) boolTy bE)
+        if bE.isConstOf ``Bool.true then
+          let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE targetE retAddrE stE
+          let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_true_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, hfind, hcond]
+          let (res, pfRec) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal targetE retAddrE stE
+          return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
+        else if bE.isConstOf ``Bool.false then
+          let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE stE
+          let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_false_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, hfind, hcond]
+          let (res, pfRec) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal nextPcE retAddrE stE
+          return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
+        else
+          let (tRes, pfT) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal targetE retAddrE stE
+          let (eRes, pfE) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal nextPcE retAddrE stE
+          let res := mkApp4 (mkConst ``cond [1]) optPost bE tRes eRes
+          let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_sym_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, bE, tRes, eRes, hfind, hcond, pfT, pfE]
+          return (res, pf)
+      else
+        return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
+    else
+      let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
+      if nextOpt.isAppOfArity ``Option.none 1 then
+        let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
+        return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
+      else if nextOpt.isAppOfArity ``Option.some 2 then
+        let st' := nextOpt.getAppArgs[1]!
+        let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE st'
+        let hnb := mkApp2 (mkConst ``Eq.refl [1]) boolTy (mkConst ``Bool.false)
+        let hstep := mkApp2 (mkConst ``Eq.refl [1]) optSt (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.MemState) st')
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_step_eq)
+          #[fPrev, progE, pcE, nextPcE, retAddrE, stE, st', insE, hfind, hnb, hstep]
+        let (res, pfRec) ← proveExecMemLoopFuel cache stepFuel fPrev progE progVal nextPcE retAddrE st'
         return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
       else
-        let (tRes, pfT) ← proveExecMemLoop cache fPrev progE progVal targetE retAddrE stE
-        let (eRes, pfE) ← proveExecMemLoop cache fPrev progE progVal nextPcE retAddrE stE
-        let res := mkApp4 (mkConst ``cond [1]) optPost bE tRes eRes
-        let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoop_jcc_sym_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, ccE, bE, tRes, eRes, hfind, hcond, pfT, pfE]
-        return (res, pf)
-    else
-      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
-  else
-    let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
-    if nextOpt.isAppOfArity ``Option.none 1 then
-      let res := mkApp (mkConst ``Option.none [0]) (mkConst ``X86_64MemSem.MemAbiPostState)
-      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPost res)
-    else if nextOpt.isAppOfArity ``Option.some 2 then
-      let st' := nextOpt.getAppArgs[1]!
-      let mid := mkApp5 (mkConst ``X86_64MemSem.execMemLoop) fPrev progE nextPcE retAddrE st'
-      let hnb := mkApp2 (mkConst ``Eq.refl [1]) boolTy (mkConst ``Bool.false)
-      let hstep := mkApp2 (mkConst ``Eq.refl [1]) optSt (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.MemState) st')
-      let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoop_step_eq)
-        #[fPrev, progE, pcE, nextPcE, retAddrE, stE, st', insE, hfind, hnb, hstep]
-      let (res, pfRec) ← proveExecMemLoop cache fPrev progE progVal nextPcE retAddrE st'
-      return (res, mkApp6 (mkConst ``Eq.trans [1]) optPost lhs mid res pf1 pfRec)
-    else
-      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
+        return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPost lhs)
+
+private def proveExecMemLoop (cache : ReduceCache)
+    (fuelE progE progVal pcE retAddrE stE : Expr) : MetaM (Expr × Expr) :=
+  proveExecMemLoopFuel cache 100000 fuelE progE progVal pcE retAddrE stE
 
 private def proveExecMemAbi (bytesE writableE fuelE initE : Expr) : MetaM (Expr × Expr) := do
   withOptions (fun o => o.set `maxRecDepth 8192) do
@@ -3428,11 +3425,11 @@ theorem execMemLoopWithPeakAux_ret_eq (f : Nat) (prog : List DecodedMemInstr)
   rw [hfind]
   exact hres
 
-private partial def listLengthLit? (e : Expr) : Option Nat :=
-  if e.isAppOfArity ``List.nil 1 then some 0
-  else if e.isAppOfArity ``List.cons 3 then
-    (listLengthLit? e.getAppArgs[2]!).map (· + 1)
-  else none
+private def listLengthLit? : Expr → Option Nat
+  | .app (.const ``List.nil _) _ => some 0
+  | .app (.app (.app (.const ``List.cons _) _) _) tail =>
+    (listLengthLit? tail).map (· + 1)
+  | _ => none
 
 private def evalNextPeak? (curPeakE stE : Expr) : MetaM Expr := do
   let curOpt ← match curPeakE.rawNatLit? with
@@ -3448,104 +3445,114 @@ private def evalNextPeak? (curPeakE stE : Expr) : MetaM Expr := do
         return mkNatLit (Nat.max curN (stackLen * 8 + allocN))
   return mkApp2 (mkConst ``Nat.max) curPeakE (mkApp (mkConst ``X86_64MemSem.curStackBytes) stE)
 
-private partial def proveExecMemLoopWithPeak (cache : ReduceCache)
-    (fuelE progE progVal pcE retAddrE stE curPeakE : Expr) : MetaM (Expr × Expr) := do
-  let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
-  let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
-  let optDi := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
-  let optSt := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemState)
-  let optBool := mkApp (mkConst ``Option [0]) (mkConst ``Bool)
-  let boolTy := mkConst ``Bool
-  let natTy := mkConst ``Nat
-  let lhs := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelE progE pcE retAddrE stE curPeakE
-  let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
-    let res := mkApp (mkConst ``Option.none [0]) postNatTy
-    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
-  let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progVal pcE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  if diOpt.isAppOfArity ``Option.none 1 then
-    let res := mkApp (mkConst ``Option.none [0]) postNatTy
-    return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
-  let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
-    | return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
-  let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
-    (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-  let diCtor := mkApp3 (mkConst ``X86_64MemSem.DecodedMemInstr.mk) pcE nextPcE insE
-  let hfind := mkApp2 (mkConst ``Eq.refl [1]) optDi
-    (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.DecodedMemInstr) diCtor)
-  let insFn := insE.getAppFn.constName?
-  if insFn == some ``X86_64MemSem.X86MemInstr.ret then
-    let oneStep := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelRed progVal pcE retAddrE stE curPeakE
-    let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoopWithPeakAux || isAllowedMemBtvStep c)) do
-      whnf oneStep
-    let res ← reduceMemTreeAux cache unfolded
-    let hres := mkApp2 (mkConst ``Eq.refl [1]) optPostNat res
-    let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_ret_eq)
-      #[fPrev, progE, pcE, nextPcE, retAddrE, stE, curPeakE, res, hfind, hres]
-    return (res, pf)
-  else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
-    let targetE := insE.getAppArgs[0]!
-    let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
-    let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jmp_eq)
-      #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, hfind]
-    let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
-    return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
-  else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
-    let ccE := insE.getAppArgs[0]!
-    let targetE := insE.getAppArgs[1]!
-    let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
-    let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
-    if condOpt.isAppOfArity ``Option.none 1 then
+private def proveExecMemLoopWithPeakFuel (cache : ReduceCache) :
+    Nat → Expr → Expr → Expr → Expr → Expr → Expr → Expr → MetaM (Expr × Expr)
+  | 0, fuelE, progE, _, pcE, retAddrE, stE, curPeakE => do
+    let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
+    let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
+    let lhs := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelE progE pcE retAddrE stE curPeakE
+    return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+  | stepFuel + 1, fuelE, progE, progVal, pcE, retAddrE, stE, curPeakE => do
+    let postNatTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``X86_64MemSem.MemAbiPostState) (mkConst ``Nat)
+    let optPostNat := mkApp (mkConst ``Option [0]) postNatTy
+    let optDi := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.DecodedMemInstr)
+    let optSt := mkApp (mkConst ``Option [0]) (mkConst ``X86_64MemSem.MemState)
+    let optBool := mkApp (mkConst ``Option [0]) (mkConst ``Bool)
+    let boolTy := mkConst ``Bool
+    let natTy := mkConst ``Nat
+    let lhs := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelE progE pcE retAddrE stE curPeakE
+    let fuelRed ← Meta.reduce fuelE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    if fuelRed.isConstOf ``Nat.zero || fuelRed == mkNatLit 0 then
       let res := mkApp (mkConst ``Option.none [0]) postNatTy
       return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
-    else if condOpt.isAppOfArity ``Option.some 2 then
-      let bE := condOpt.getAppArgs[1]!
-      let hcond := mkApp2 (mkConst ``Eq.refl [1]) optBool (mkApp2 (mkConst ``Option.some [0]) boolTy bE)
-      if bE.isConstOf ``Bool.true then
-        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
-        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_true_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
-        let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
-        return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
-      else if bE.isConstOf ``Bool.false then
-        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE stE curPeakE
-        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_false_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
-        let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE stE curPeakE
+    let fPrev ← Meta.reduce (mkApp2 (mkConst ``Nat.sub) fuelRed (mkNatLit 1))
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let diOpt ← Meta.reduce (mkApp2 (mkConst ``X86_64MemSem.findInstr) progVal pcE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    if diOpt.isAppOfArity ``Option.none 1 then
+      let res := mkApp (mkConst ``Option.none [0]) postNatTy
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+    let some diE := (if diOpt.isAppOfArity ``Option.some 2 then some diOpt.getAppArgs[1]! else none)
+      | return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+    let nextPcE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 1 diE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let insE ← Meta.reduce (mkProj ``X86_64MemSem.DecodedMemInstr 2 diE)
+      (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+    let diCtor := mkApp3 (mkConst ``X86_64MemSem.DecodedMemInstr.mk) pcE nextPcE insE
+    let hfind := mkApp2 (mkConst ``Eq.refl [1]) optDi
+      (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.DecodedMemInstr) diCtor)
+    let insFn := insE.getAppFn.constName?
+    if insFn == some ``X86_64MemSem.X86MemInstr.ret then
+      let oneStep := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fuelRed progVal pcE retAddrE stE curPeakE
+      let unfolded ← withCanUnfoldPred (fun _ c => pure (c.name == ``X86_64MemSem.execMemLoopWithPeakAux || isAllowedMemBtvStep c)) do
+        whnf oneStep
+      let res ← reduceMemTreeAux cache unfolded
+      let hres := mkApp2 (mkConst ``Eq.refl [1]) optPostNat res
+      let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_ret_eq)
+        #[fPrev, progE, pcE, nextPcE, retAddrE, stE, curPeakE, res, hfind, hres]
+      return (res, pf)
+    else if insFn == some ``X86_64MemSem.X86MemInstr.jmp then
+      let targetE := insE.getAppArgs[0]!
+      let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
+      let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jmp_eq)
+        #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, hfind]
+      let (res, pfRec) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal targetE retAddrE stE curPeakE
+      return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+    else if insFn == some ``X86_64MemSem.X86MemInstr.jcc then
+      let ccE := insE.getAppArgs[0]!
+      let targetE := insE.getAppArgs[1]!
+      let flagsE := mkProj ``X86_64MemSem.MemState 16 stE
+      let condOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.evalCond) ccE flagsE)
+      if condOpt.isAppOfArity ``Option.none 1 then
+        let res := mkApp (mkConst ``Option.none [0]) postNatTy
+        return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+      else if condOpt.isAppOfArity ``Option.some 2 then
+        let bE := condOpt.getAppArgs[1]!
+        let hcond := mkApp2 (mkConst ``Eq.refl [1]) optBool (mkApp2 (mkConst ``Option.some [0]) boolTy bE)
+        if bE.isConstOf ``Bool.true then
+          let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE targetE retAddrE stE curPeakE
+          let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_true_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
+          let (res, pfRec) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal targetE retAddrE stE curPeakE
+          return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+        else if bE.isConstOf ``Bool.false then
+          let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE stE curPeakE
+          let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_false_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, hfind, hcond]
+          let (res, pfRec) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal nextPcE retAddrE stE curPeakE
+          return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
+        else
+          let (tRes, pfT) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal targetE retAddrE stE curPeakE
+          let (eRes, pfE) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal nextPcE retAddrE stE curPeakE
+          let res := mkApp4 (mkConst ``cond [1]) optPostNat bE tRes eRes
+          let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_sym_eq)
+            #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, bE, tRes, eRes, hfind, hcond, pfT, pfE]
+          return (res, pf)
+      else
+        return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+    else
+      let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
+      if nextOpt.isAppOfArity ``Option.none 1 then
+        let res := mkApp (mkConst ``Option.none [0]) postNatTy
+        return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
+      else if nextOpt.isAppOfArity ``Option.some 2 then
+        let st' := nextOpt.getAppArgs[1]!
+        let nextPeakE ← evalNextPeak? curPeakE st'
+        let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE st' nextPeakE
+        let hnb := mkApp2 (mkConst ``Eq.refl [1]) boolTy (mkConst ``Bool.false)
+        let hstep := mkApp2 (mkConst ``Eq.refl [1]) optSt
+          (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.MemState) st')
+        let hpeak := mkApp2 (mkConst ``Eq.refl [1]) natTy nextPeakE
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_step_eq)
+          #[fPrev, progE, pcE, nextPcE, retAddrE, stE, st', insE, curPeakE, nextPeakE, hfind, hnb, hstep, hpeak]
+        let (res, pfRec) ← proveExecMemLoopWithPeakFuel cache stepFuel fPrev progE progVal nextPcE retAddrE st' nextPeakE
         return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
       else
-        let (tRes, pfT) ← proveExecMemLoopWithPeak cache fPrev progE progVal targetE retAddrE stE curPeakE
-        let (eRes, pfE) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE stE curPeakE
-        let res := mkApp4 (mkConst ``cond [1]) optPostNat bE tRes eRes
-        let pf := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_jcc_sym_eq)
-          #[fPrev, progE, pcE, nextPcE, targetE, retAddrE, stE, curPeakE, ccE, bE, tRes, eRes, hfind, hcond, pfT, pfE]
-        return (res, pf)
-    else
-      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
-  else
-    let nextOpt ← reduceMemTreeAux cache (mkApp2 (mkConst ``X86_64MemSem.execMemInstr) stE insE)
-    if nextOpt.isAppOfArity ``Option.none 1 then
-      let res := mkApp (mkConst ``Option.none [0]) postNatTy
-      return (res, mkApp2 (mkConst ``Eq.refl [1]) optPostNat res)
-    else if nextOpt.isAppOfArity ``Option.some 2 then
-      let st' := nextOpt.getAppArgs[1]!
-      let nextPeakE ← evalNextPeak? curPeakE st'
-      let mid := mkApp6 (mkConst ``X86_64MemSem.execMemLoopWithPeakAux) fPrev progE nextPcE retAddrE st' nextPeakE
-      let hnb := mkApp2 (mkConst ``Eq.refl [1]) boolTy (mkConst ``Bool.false)
-      let hstep := mkApp2 (mkConst ``Eq.refl [1]) optSt
-        (mkApp2 (mkConst ``Option.some [0]) (mkConst ``X86_64MemSem.MemState) st')
-      let hpeak := mkApp2 (mkConst ``Eq.refl [1]) natTy nextPeakE
-      let pf1 := mkAppN (mkConst ``X86_64MemSem.execMemLoopWithPeakAux_step_eq)
-        #[fPrev, progE, pcE, nextPcE, retAddrE, stE, st', insE, curPeakE, nextPeakE, hfind, hnb, hstep, hpeak]
-      let (res, pfRec) ← proveExecMemLoopWithPeak cache fPrev progE progVal nextPcE retAddrE st' nextPeakE
-      return (res, mkApp6 (mkConst ``Eq.trans [1]) optPostNat lhs mid res pf1 pfRec)
-    else
-      return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+        return (lhs, mkApp2 (mkConst ``Eq.refl [1]) optPostNat lhs)
+
+private def proveExecMemLoopWithPeak (cache : ReduceCache)
+    (fuelE progE progVal pcE retAddrE stE curPeakE : Expr) : MetaM (Expr × Expr) :=
+  proveExecMemLoopWithPeakFuel cache 100000 fuelE progE progVal pcE retAddrE stE curPeakE
 
 private def proveExecMemAbiWithStack (bytesE writableE fuelE stackMem0E initE : Expr) :
     MetaM (Expr × Expr) := do
@@ -3733,182 +3740,205 @@ theorem evalMemStmt_iteMulti_false_eq (st stE : MemExecState) (dsts : List Nat)
     rw [evalOperands_length, evalOperands_length, hlen]
   rw [hcv', henv, condMem_false, hmem]
 
+private def proveEvalMemForLoopGo (cache : ReduceCache)
+    (evalBody : Expr → Expr → MetaM (Expr × Expr))
+    (stTy boolTy listBv64 memTy natTy bv64 prodTy stEnvE iterVarE accInitsE bodyE accYieldsE boundE accIdsE stepFnE : Expr)
+    (idx : Nat) : Nat → Expr → Expr → MetaM (Expr × Expr × Expr)
+  | 0, curAcc, curMem => do
+    let curPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy curAcc curMem
+    return (curAcc, curMem, mkApp2 (mkConst ``Eq.refl [1]) prodTy curPair)
+  | remPrev + 1, curAcc, curMem => do
+    let rem := remPrev + 1
+    let iBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit idx)
+    let activeE ← reduceMemTreeAux cache (mkApp3 (mkConst ``BitVec.slt) (mkNatLit 64) iBv boundE)
+    let hact := mkApp2 (mkConst ``Eq.refl [1]) boolTy activeE
+    if activeE.isConstOf ``Bool.false then
+      let pf := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopAux_step_false)
+        #[stepFnE, boundE, mkNatLit idx, curAcc, curMem, mkNatLit remPrev, hact]
+      return (curAcc, curMem, pf)
+    else if activeE.isConstOf ``Bool.true then
+      let bodyEnv ← reduceMemTreeAux cache
+        (mkApp3 (mkConst ``List.cons [0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy bv64)
+          (mkApp4 (mkConst ``Prod.mk [0, 0]) natTy bv64 iterVarE iBv)
+          (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE accIdsE curAcc))
+      let stBody := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) bodyEnv curMem
+      let (stAfter, pfBody) ← evalBody stBody bodyE
+      let nextAcc ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalOperands)
+        (mkProj ``NobleMemSem.MemExecState 0 stAfter) accYieldsE)
+      let nextMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stAfter)
+      let pfStep := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopStep_eq)
+        #[stEnvE, iterVarE,
+          mkApp4 (mkConst ``List.map [0, 0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) natTy
+            (mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) accInitsE,
+          bodyE, accYieldsE, iBv, curAcc, nextAcc, curMem, nextMem, stBody, stAfter,
+          mkApp2 (mkConst ``Eq.refl [1]) stTy stBody, pfBody,
+          mkApp2 (mkConst ``Eq.refl [1]) listBv64 nextAcc,
+          mkApp2 (mkConst ``Eq.refl [1]) memTy nextMem]
+      let pf1 := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopAux_step_true)
+        #[stepFnE, boundE, mkNatLit idx, curAcc, nextAcc, curMem, nextMem, mkNatLit remPrev, hact, pfStep]
+      let (fAcc, fMem, pfRest) ← proveEvalMemForLoopGo cache evalBody
+        stTy boolTy listBv64 memTy natTy bv64 prodTy stEnvE iterVarE accInitsE bodyE accYieldsE boundE accIdsE stepFnE
+        (idx + 1) remPrev nextAcc nextMem
+      let lhsLoop := mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit idx) curAcc curMem (mkNatLit rem)
+      let midLoop := mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit (idx + 1)) nextAcc nextMem (mkNatLit remPrev)
+      let fPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy fAcc fMem
+      return (fAcc, fMem, mkApp6 (mkConst ``Eq.trans [1]) prodTy lhsLoop midLoop fPair pf1 pfRest)
+    else
+      let res ← reduceMemTreeAux cache (mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit idx) curAcc curMem (mkNatLit rem))
+      let rAcc ← reduceMemTreeAux cache (mkProj ``Prod 0 res)
+      let rMem ← reduceMemTreeAux cache (mkProj ``Prod 1 res)
+      return (rAcc, rMem, mkApp2 (mkConst ``Eq.refl [1]) prodTy res)
+
 mutual
-  private partial def proveEvalMemStmt (cache : ReduceCache) (stE sE : Expr) : MetaM (Expr × Expr) := do
-    let stTy := mkConst ``NobleMemSem.MemExecState
-    let boolTy := mkConst ``Bool
-    let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
-    let listBv64 := mkApp (mkConst ``List [0]) bv64
-    let memTy := mkConst ``NobleMemSem.Mem
-    let envTy := mkConst ``NobleMemSem.MemEnv
-    let natTy := mkConst ``Nat
-    let sWhnf ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do whnf sE
-    if sWhnf.isAppOfArity ``NobleMemSem.MemStmt.iteMulti 6 then
-      let sa := sWhnf.getAppArgs
-      let dstsE := sa[0]!; let condOpE := sa[1]!
-      let tStmtsE := sa[2]!; let tYieldsE := sa[3]!
-      let eStmtsE := sa[4]!; let eYieldsE := sa[5]!
-      let stEnvE := mkProj ``NobleMemSem.MemExecState 0 stE
-      let cExpr := mkApp3 (mkConst ``bne [0]) bv64 (mkApp (mkConst ``instBEqOfDecidableEq [0]) bv64)
-        (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE condOpE)
-      let _ := cExpr
-      let cVal ← reduceMemTreeAux cache (← mkAppM ``bne #[mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE condOpE, mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)])
-      let hc := mkApp2 (mkConst ``Eq.refl [1]) boolTy cVal
-      if cVal.isConstOf ``Bool.true then
-        let (stT, pfT) ← proveEvalMemStmts cache stE tStmtsE
-        let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
-          (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stT) tYieldsE))
-        let outMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stT)
-        let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
-        let lenT ← Meta.reduce (mkApp2 (mkConst ``List.length [0]) (mkConst ``NobleMemSem.MemOperand) tYieldsE)
-          (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        let hlen := mkApp2 (mkConst ``Eq.refl [1]) natTy lenT
-        let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
-        let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
-        let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_true_eq)
-          #[stE, stT, dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, outEnv, outMem, hc, pfT, hlen, henv, hmem]
-        return (res, pf)
-      else if cVal.isConstOf ``Bool.false then
-        let (stE', pfE) ← proveEvalMemStmts cache stE eStmtsE
-        let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
-          (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stE') eYieldsE))
-        let outMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stE')
-        let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
-        let lenT ← Meta.reduce (mkApp2 (mkConst ``List.length [0]) (mkConst ``NobleMemSem.MemOperand) tYieldsE)
-          (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-        let hlen := mkApp2 (mkConst ``Eq.refl [1]) natTy lenT
-        let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
-        let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
-        let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_false_eq)
-          #[stE, stE', dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, outEnv, outMem, hc, pfE, hlen, henv, hmem]
-        return (res, pf)
-      else
-        let (stT, pfT) ← proveEvalMemStmts cache stE tStmtsE
-        let (stE', pfE) ← proveEvalMemStmts cache stE eStmtsE
-        let tvs := mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stT) tYieldsE
-        let evs := mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stE') eYieldsE
-        let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
-          (mkApp3 (mkConst ``NobleMemSem.condVals) cVal tvs evs))
-        let outMem ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.condMem) cVal
-          (mkProj ``NobleMemSem.MemExecState 1 stT) (mkProj ``NobleMemSem.MemExecState 1 stE'))
-        let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
-        let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
-        let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
-        let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_eq)
-          #[stE, stT, stE', dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, cVal, outEnv, outMem, hc, pfT, pfE, henv, hmem]
-        return (res, pf)
-    else if sWhnf.isAppOfArity ``NobleMemSem.MemStmt.forLoop 7 then
-      let sa := sWhnf.getAppArgs
-      let iterVarE := sa[0]!; let boundOpE := sa[1]!; let accInitsE := sa[2]!
-      let bodyE := sa[3]!; let accYieldsE := sa[4]!; let finalDstsE := sa[5]!; let maxUnrollE := sa[6]!
-      let stEnvE ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 0 stE)
-      let stMemE ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stE)
-      let boundE ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE boundOpE)
-      let accIdsE ← Meta.reduce (← mkAppM ``List.map #[mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand), accInitsE])
-        (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let initValsE ← reduceMemTreeAux cache (← mkAppM ``List.map
-        #[Expr.lam `p (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand))
-            (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE (mkProj ``Prod 1 (Expr.bvar 0))) .default,
-          accInitsE])
-      let prodTy := mkApp2 (mkConst ``Prod [0, 0]) listBv64 memTy
-      let stepFnE := Expr.lam `iBv bv64
-        (Expr.lam `cur prodTy
-          (let bodyEnv := mkApp3 (mkConst ``List.cons [0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy bv64)
-             (mkApp4 (mkConst ``Prod.mk [0, 0]) natTy bv64 iterVarE (Expr.bvar 1))
-             (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE
-               (mkApp4 (mkConst ``List.map [0, 0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) natTy
-                 (mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) accInitsE)
-               (mkProj ``Prod 0 (Expr.bvar 0)))
-           let afterBody := mkApp2 (mkConst ``NobleMemSem.evalMemStmts)
-             (mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) bodyEnv (mkProj ``Prod 1 (Expr.bvar 0))) bodyE
-           mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy
-             (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 afterBody) accYieldsE)
-             (mkProj ``NobleMemSem.MemExecState 1 afterBody)) .default) .default
-      let remNat ← Meta.reduce maxUnrollE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
-      let rec goLoop (idx : Nat) (rem : Nat) (curAcc curMem : Expr) : MetaM (Expr × Expr × Expr) := do
-        let curPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy curAcc curMem
-        if rem == 0 then
-          return (curAcc, curMem, mkApp2 (mkConst ``Eq.refl [1]) prodTy curPair)
-        let remPrev := rem - 1
-        let iBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit idx)
-        let activeE ← reduceMemTreeAux cache (mkApp3 (mkConst ``BitVec.slt) (mkNatLit 64) iBv boundE)
-        let hact := mkApp2 (mkConst ``Eq.refl [1]) boolTy activeE
-        if activeE.isConstOf ``Bool.false then
-          let pf := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopAux_step_false)
-            #[stepFnE, boundE, mkNatLit idx, curAcc, curMem, mkNatLit remPrev, hact]
-          return (curAcc, curMem, pf)
-        else if activeE.isConstOf ``Bool.true then
-          let bodyEnv ← reduceMemTreeAux cache
-            (mkApp3 (mkConst ``List.cons [0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy bv64)
-              (mkApp4 (mkConst ``Prod.mk [0, 0]) natTy bv64 iterVarE iBv)
-              (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE accIdsE curAcc))
-          let stBody := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) bodyEnv curMem
-          let (stAfter, pfBody) ← proveEvalMemStmts cache stBody bodyE
-          let nextAcc ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalOperands)
-            (mkProj ``NobleMemSem.MemExecState 0 stAfter) accYieldsE)
-          let nextMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stAfter)
-          let pfStep := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopStep_eq)
-            #[stEnvE, iterVarE,
-              mkApp4 (mkConst ``List.map [0, 0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) natTy
-                (mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) accInitsE,
-              bodyE, accYieldsE, iBv, curAcc, nextAcc, curMem, nextMem, stBody, stAfter,
-              mkApp2 (mkConst ``Eq.refl [1]) stTy stBody, pfBody,
-              mkApp2 (mkConst ``Eq.refl [1]) listBv64 nextAcc,
-              mkApp2 (mkConst ``Eq.refl [1]) memTy nextMem]
-          let pf1 := mkAppN (mkConst ``X86_64MemSem.evalMemForLoopAux_step_true)
-            #[stepFnE, boundE, mkNatLit idx, curAcc, nextAcc, curMem, nextMem, mkNatLit remPrev, hact, pfStep]
-          let (fAcc, fMem, pfRest) ← goLoop (idx + 1) remPrev nextAcc nextMem
-          let lhsLoop := mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit idx) curAcc curMem (mkNatLit rem)
-          let midLoop := mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit (idx + 1)) nextAcc nextMem (mkNatLit remPrev)
-          let fPair := mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy fAcc fMem
-          return (fAcc, fMem, mkApp6 (mkConst ``Eq.trans [1]) prodTy lhsLoop midLoop fPair pf1 pfRest)
+  private def proveEvalMemStmtFuel (cache : ReduceCache) : Nat → Expr → Expr → MetaM (Expr × Expr)
+    | 0, stE, sE => do
+      let stTy := mkConst ``NobleMemSem.MemExecState
+      let res ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sE)
+      return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
+    | fuel + 1, stE, sE => do
+      let stTy := mkConst ``NobleMemSem.MemExecState
+      let boolTy := mkConst ``Bool
+      let bv64 := mkApp (mkConst ``BitVec) (mkNatLit 64)
+      let listBv64 := mkApp (mkConst ``List [0]) bv64
+      let memTy := mkConst ``NobleMemSem.Mem
+      let envTy := mkConst ``NobleMemSem.MemEnv
+      let natTy := mkConst ``Nat
+      let sWhnf ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do whnf sE
+      if sWhnf.isAppOfArity ``NobleMemSem.MemStmt.iteMulti 6 then
+        let sa := sWhnf.getAppArgs
+        let dstsE := sa[0]!; let condOpE := sa[1]!
+        let tStmtsE := sa[2]!; let tYieldsE := sa[3]!
+        let eStmtsE := sa[4]!; let eYieldsE := sa[5]!
+        let stEnvE := mkProj ``NobleMemSem.MemExecState 0 stE
+        let cExpr := mkApp3 (mkConst ``bne [0]) bv64 (mkApp (mkConst ``instBEqOfDecidableEq [0]) bv64)
+          (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE condOpE)
+        let _ := cExpr
+        let cVal ← reduceMemTreeAux cache (← mkAppM ``bne #[mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE condOpE, mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)])
+        let hc := mkApp2 (mkConst ``Eq.refl [1]) boolTy cVal
+        if cVal.isConstOf ``Bool.true then
+          let (stT, pfT) ← proveEvalMemStmtsFuel cache fuel stE tStmtsE
+          let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
+            (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stT) tYieldsE))
+          let outMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stT)
+          let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
+          let lenT ← Meta.reduce (mkApp2 (mkConst ``List.length [0]) (mkConst ``NobleMemSem.MemOperand) tYieldsE)
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let hlen := mkApp2 (mkConst ``Eq.refl [1]) natTy lenT
+          let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
+          let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
+          let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_true_eq)
+            #[stE, stT, dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, outEnv, outMem, hc, pfT, hlen, henv, hmem]
+          return (res, pf)
+        else if cVal.isConstOf ``Bool.false then
+          let (stE', pfE) ← proveEvalMemStmtsFuel cache fuel stE eStmtsE
+          let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
+            (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stE') eYieldsE))
+          let outMem ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stE')
+          let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
+          let lenT ← Meta.reduce (mkApp2 (mkConst ``List.length [0]) (mkConst ``NobleMemSem.MemOperand) tYieldsE)
+            (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+          let hlen := mkApp2 (mkConst ``Eq.refl [1]) natTy lenT
+          let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
+          let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
+          let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_false_eq)
+            #[stE, stE', dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, outEnv, outMem, hc, pfE, hlen, henv, hmem]
+          return (res, pf)
         else
-          let res ← reduceMemTreeAux cache (mkApp6 (mkConst ``NobleMemSem.evalMemForLoopAux) stepFnE boundE (mkNatLit idx) curAcc curMem (mkNatLit rem))
-          let rAcc ← reduceMemTreeAux cache (mkProj ``Prod 0 res)
-          let rMem ← reduceMemTreeAux cache (mkProj ``Prod 1 res)
-          return (rAcc, rMem, mkApp2 (mkConst ``Eq.refl [1]) prodTy res)
-      let remOpt ← match remNat.rawNatLit? with
-        | some n => pure (some n)
-        | none => getNatValue? remNat
-      let some remVal := remOpt | do
+          let (stT, pfT) ← proveEvalMemStmtsFuel cache fuel stE tStmtsE
+          let (stE', pfE) ← proveEvalMemStmtsFuel cache fuel stE eStmtsE
+          let tvs := mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stT) tYieldsE
+          let evs := mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 stE') eYieldsE
+          let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE dstsE
+            (mkApp3 (mkConst ``NobleMemSem.condVals) cVal tvs evs))
+          let outMem ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.condMem) cVal
+            (mkProj ``NobleMemSem.MemExecState 1 stT) (mkProj ``NobleMemSem.MemExecState 1 stE'))
+          let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv outMem
+          let henv := mkApp2 (mkConst ``Eq.refl [1]) envTy outEnv
+          let hmem := mkApp2 (mkConst ``Eq.refl [1]) memTy outMem
+          let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_iteMulti_eq)
+            #[stE, stT, stE', dstsE, condOpE, tStmtsE, tYieldsE, eStmtsE, eYieldsE, cVal, outEnv, outMem, hc, pfT, pfE, henv, hmem]
+          return (res, pf)
+      else if sWhnf.isAppOfArity ``NobleMemSem.MemStmt.forLoop 7 then
+        let sa := sWhnf.getAppArgs
+        let iterVarE := sa[0]!; let boundOpE := sa[1]!; let accInitsE := sa[2]!
+        let bodyE := sa[3]!; let accYieldsE := sa[4]!; let finalDstsE := sa[5]!; let maxUnrollE := sa[6]!
+        let stEnvE ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 0 stE)
+        let stMemE ← reduceMemTreeAux cache (mkProj ``NobleMemSem.MemExecState 1 stE)
+        let boundE ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE boundOpE)
+        let accIdsE ← Meta.reduce (← mkAppM ``List.map #[mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand), accInitsE])
+          (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+        let initValsE ← reduceMemTreeAux cache (← mkAppM ``List.map
+          #[Expr.lam `p (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand))
+              (mkApp2 (mkConst ``NobleMemSem.evalMemOperand) stEnvE (mkProj ``Prod 1 (Expr.bvar 0))) .default,
+            accInitsE])
+        let prodTy := mkApp2 (mkConst ``Prod [0, 0]) listBv64 memTy
+        let stepFnE := Expr.lam `iBv bv64
+          (Expr.lam `cur prodTy
+            (let bodyEnv := mkApp3 (mkConst ``List.cons [0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy bv64)
+               (mkApp4 (mkConst ``Prod.mk [0, 0]) natTy bv64 iterVarE (Expr.bvar 1))
+               (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE
+                 (mkApp4 (mkConst ``List.map [0, 0]) (mkApp2 (mkConst ``Prod [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) natTy
+                   (mkApp2 (mkConst ``Prod.fst [0, 0]) natTy (mkConst ``NobleMemSem.MemOperand)) accInitsE)
+                 (mkProj ``Prod 0 (Expr.bvar 0)))
+             let afterBody := mkApp2 (mkConst ``NobleMemSem.evalMemStmts)
+               (mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) bodyEnv (mkProj ``Prod 1 (Expr.bvar 0))) bodyE
+             mkApp4 (mkConst ``Prod.mk [0, 0]) listBv64 memTy
+               (mkApp2 (mkConst ``NobleMemSem.evalOperands) (mkProj ``NobleMemSem.MemExecState 0 afterBody) accYieldsE)
+               (mkProj ``NobleMemSem.MemExecState 1 afterBody)) .default) .default
+        let remNat ← Meta.reduce maxUnrollE (explicitOnly := false) (skipTypes := true) (skipProofs := true)
+        let remOpt ← match remNat.rawNatLit? with
+          | some n => pure (some n)
+          | none => getNatValue? remNat
+        let some remVal := remOpt | do
+          let res ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sWhnf)
+          return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
+        let (fVals, fMem, pfLoop) ← proveEvalMemForLoopGo cache (proveEvalMemStmtsFuel cache fuel)
+          stTy boolTy listBv64 memTy natTy bv64 prodTy stEnvE iterVarE accInitsE bodyE accYieldsE boundE accIdsE stepFnE
+          0 remVal initValsE stMemE
+        let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE finalDstsE fVals)
+        let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv fMem
+        let hbound := mkApp2 (mkConst ``Eq.refl [1]) bv64 boundE
+        let hinit := mkApp2 (mkConst ``Eq.refl [1]) listBv64 initValsE
+        let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_forLoop_eq)
+          #[stE, iterVarE, boundOpE, accInitsE, bodyE, accYieldsE, finalDstsE, maxUnrollE,
+            boundE, initValsE, fVals, fMem, hbound, hinit, pfLoop]
+        let pfFull := mkApp6 (mkConst ``Eq.trans [1]) stTy
+          (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sWhnf)
+          (mkApp2 (mkConst ``NobleMemSem.MemExecState.mk)
+            (mkApp3 (mkConst ``NobleMemSem.bindMany) (mkProj ``NobleMemSem.MemExecState 0 stE) finalDstsE fVals) fMem)
+          res pf (mkApp2 (mkConst ``Eq.refl [1]) stTy res)
+        return (res, pfFull)
+      else
         let res ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sWhnf)
         return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
-      let (fVals, fMem, pfLoop) ← goLoop 0 remVal initValsE stMemE
-      let outEnv ← reduceMemTreeAux cache (mkApp3 (mkConst ``NobleMemSem.bindMany) stEnvE finalDstsE fVals)
-      let res := mkApp2 (mkConst ``NobleMemSem.MemExecState.mk) outEnv fMem
-      let hbound := mkApp2 (mkConst ``Eq.refl [1]) bv64 boundE
-      let hinit := mkApp2 (mkConst ``Eq.refl [1]) listBv64 initValsE
-      let pf := mkAppN (mkConst ``X86_64MemSem.evalMemStmt_forLoop_eq)
-        #[stE, iterVarE, boundOpE, accInitsE, bodyE, accYieldsE, finalDstsE, maxUnrollE,
-          boundE, initValsE, fVals, fMem, hbound, hinit, pfLoop]
-      let pfFull := mkApp6 (mkConst ``Eq.trans [1]) stTy
-        (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sWhnf)
-        (mkApp2 (mkConst ``NobleMemSem.MemExecState.mk)
-          (mkApp3 (mkConst ``NobleMemSem.bindMany) (mkProj ``NobleMemSem.MemExecState 0 stE) finalDstsE fVals) fMem)
-        res pf (mkApp2 (mkConst ``Eq.refl [1]) stTy res)
-      return (res, pfFull)
-    else
-      let res ← reduceMemTreeAux cache (mkApp2 (mkConst ``NobleMemSem.evalMemStmt) stE sWhnf)
-      return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
 
-  private partial def proveEvalMemStmts (cache : ReduceCache) (stE stmtsE : Expr) : MetaM (Expr × Expr) := do
-    let stTy := mkConst ``NobleMemSem.MemExecState
-    let lhs := mkApp2 (mkConst ``NobleMemSem.evalMemStmts) stE stmtsE
-    let stmtsWhnf ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
-      whnf stmtsE
-    if stmtsWhnf.isAppOfArity ``List.nil 1 then
-      return (stE, mkApp2 (mkConst ``Eq.refl [1]) stTy stE)
-    else if stmtsWhnf.isAppOfArity ``List.cons 3 then
-      let sArgs := stmtsWhnf.getAppArgs
-      let (st1, pfStmt) ← proveEvalMemStmt cache stE sArgs[1]!
-      let pf1 := mkAppN (mkConst ``X86_64MemSem.evalMemStmts_cons_eq) #[stE, st1, sArgs[1]!, sArgs[2]!, pfStmt]
-      let mid := mkApp2 (mkConst ``NobleMemSem.evalMemStmts) st1 sArgs[2]!
-      let (res, pfRec) ← proveEvalMemStmts cache st1 sArgs[2]!
-      return (res, mkApp6 (mkConst ``Eq.trans [1]) stTy lhs mid res pf1 pfRec)
-    else
+  private def proveEvalMemStmtsFuel (cache : ReduceCache) : Nat → Expr → Expr → MetaM (Expr × Expr)
+    | 0, stE, stmtsE => do
+      let stTy := mkConst ``NobleMemSem.MemExecState
+      let lhs := mkApp2 (mkConst ``NobleMemSem.evalMemStmts) stE stmtsE
       let res ← reduceMemTreeAux cache lhs
       return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
+    | fuel + 1, stE, stmtsE => do
+      let stTy := mkConst ``NobleMemSem.MemExecState
+      let lhs := mkApp2 (mkConst ``NobleMemSem.evalMemStmts) stE stmtsE
+      let stmtsWhnf ← withCanUnfoldPred (fun _ c => pure (isAllowedMemBtvStep c)) do
+        whnf stmtsE
+      if stmtsWhnf.isAppOfArity ``List.nil 1 then
+        return (stE, mkApp2 (mkConst ``Eq.refl [1]) stTy stE)
+      else if stmtsWhnf.isAppOfArity ``List.cons 3 then
+        let sArgs := stmtsWhnf.getAppArgs
+        let (st1, pfStmt) ← proveEvalMemStmtFuel cache fuel stE sArgs[1]!
+        let pf1 := mkAppN (mkConst ``X86_64MemSem.evalMemStmts_cons_eq) #[stE, st1, sArgs[1]!, sArgs[2]!, pfStmt]
+        let mid := mkApp2 (mkConst ``NobleMemSem.evalMemStmts) st1 sArgs[2]!
+        let (res, pfRec) ← proveEvalMemStmtsFuel cache fuel st1 sArgs[2]!
+        return (res, mkApp6 (mkConst ``Eq.trans [1]) stTy lhs mid res pf1 pfRec)
+      else
+        let res ← reduceMemTreeAux cache lhs
+        return (res, mkApp2 (mkConst ``Eq.refl [1]) stTy res)
 end
+
+private def proveEvalMemStmts (cache : ReduceCache) (stE stmtsE : Expr) : MetaM (Expr × Expr) :=
+  proveEvalMemStmtsFuel cache 100000 stE stmtsE
 
 private def proveEvalMemProgram (progE argListE mem0E : Expr) : MetaM (Expr × Expr) := do
   let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
@@ -4337,19 +4367,18 @@ simproc_decl simpLargeMulToFn ((_ : BitVec 64) * (_ : BitVec 64)) := fun e => do
   let pf := mkApp2 (mkConst ``X86_64MemSem.bv64_mul_eq_mulByConst) xE kE
   return .done { expr := rhs, proof? := some pf }
 
-private partial def collectMulConsts (e : Expr) (acc : Array Expr) : Array Expr :=
-  if e.isAppOfArity ``X86_64MemSem.mulByConst64 2 then
-    let k := e.getAppArgs[0]!
+private def collectMulConsts (e : Expr) (acc : Array Expr) : Array Expr :=
+  match e with
+  | .app (.app (.const ``X86_64MemSem.mulByConst64 _) k) arg =>
     let acc := if acc.contains k then acc else acc.push k
-    collectMulConsts e.getAppArgs[1]! acc
-  else match e with
-    | .app f a => collectMulConsts a (collectMulConsts f acc)
-    | .lam _ _ b _ => collectMulConsts b acc
-    | .forallE _ t b _ => collectMulConsts b (collectMulConsts t acc)
-    | .letE _ _ v b _ => collectMulConsts b (collectMulConsts v acc)
-    | .mdata _ b => collectMulConsts b acc
-    | .proj _ _ b => collectMulConsts b acc
-    | _ => acc
+    collectMulConsts arg acc
+  | .app f a => collectMulConsts a (collectMulConsts f acc)
+  | .lam _ _ b _ => collectMulConsts b acc
+  | .forallE _ t b _ => collectMulConsts b (collectMulConsts t acc)
+  | .letE _ _ v b _ => collectMulConsts b (collectMulConsts v acc)
+  | .mdata _ b => collectMulConsts b acc
+  | .proj _ _ b => collectMulConsts b acc
+  | _ => acc
 
 elab "abstract_large_muls" : tactic => do
   evalTactic (← `(tactic| simp only [X86_64MemSem.simpLargeMulToFn]))

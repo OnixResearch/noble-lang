@@ -1512,7 +1512,7 @@ fn build_harness(dir: &Path) -> Result<PathBuf, String> {
     candidates.push("gcc".to_string());
     candidates.push("clang".to_string());
     candidates.push(
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang".to_string(),
+        "clang".to_string(),
     );
 
     let mut attempts = Vec::new();

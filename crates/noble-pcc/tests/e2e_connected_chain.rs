@@ -80,7 +80,7 @@ use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver};
 
 const PT_LOAD: u32 = 1;
 const PINNED_CLANG_WRAPPER: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    "clang";
 const SLOT_RECEIPT_SCHEMA_V2: &str = "noble-store-slot-receipt/v2";
 
 const RFC1071_SSA_HEX: &str = "765be172e566484bb9d833e10a2145e70d2aa4ff32e9375d2e78b7dc397660e0";

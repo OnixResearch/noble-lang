@@ -57,11 +57,11 @@ def defaultVacuityBudget : Nat := 40000
 
 /-- Node count of an `Expr` computed with an explicit heap-allocated worklist (never native
 recursion) and capped at `cap`, so measuring a deep term cannot overflow the process stack. -/
-partial def exprSizeCapped (root : Expr) (cap : Nat) : Nat := Id.run do
+def exprSizeCapped (root : Expr) (cap : Nat) : Nat := Id.run do
   let mut count : Nat := 0
   let mut stack : Array Expr := #[root]
-  while stack.size > 0 do
-    if count ≥ cap then return cap
+  for _ in [:cap] do
+    if stack.isEmpty then break
     let e := stack.back!
     stack := stack.pop
     count := count + 1

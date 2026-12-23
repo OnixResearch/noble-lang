@@ -18,7 +18,7 @@ use noble_verify_core::{
 };
 
 const PINNED_LEAN_BIN_DIR: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
+    "";
 
 struct TempDirGuard(PathBuf);
 

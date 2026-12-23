@@ -30,8 +30,8 @@ use serde_json::{json, Value};
 use noble_ssa::ir::blake3_domain;
 use noble_ssa::nssa_module::{lower_nssa_module_to_llvm, NssaModuleArtifacts};
 
-const DEFAULT_LLVM21_BIN_DIR: &str = "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin";
-const DEFAULT_ALIVE2_BIN: &str = "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv";
+const DEFAULT_LLVM21_BIN_DIR: &str = "";
+const DEFAULT_ALIVE2_BIN: &str = "alive-tv";
 
 static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 

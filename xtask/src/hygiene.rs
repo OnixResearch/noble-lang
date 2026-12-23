@@ -323,49 +323,7 @@ const ZERO_POSIX_C_HEADERS: &[&str] = &[
     "tools/noble-pack/include/noble_npkg_port_baremetal.h",
 ];
 
-const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/noble-ci-gates/src/full_parser_refinement.rs", 1),
-    ("crates/noble-lower/src/build_ffi.rs", 3),
-    ("crates/noble-lower/src/certify_pipeline.rs", 12),
-    ("crates/noble-lower/src/lower_noble_native.rs", 3),
-    ("crates/noble-lower/src/package_so.rs", 2),
-    ("crates/noble-lower/src/store_world_regalloc.rs", 2),
-    ("crates/noble-lower/src/store_world_superopt.rs", 3),
-    ("crates/noble-lower/src/unikernel.rs", 2),
-    ("crates/noble-lower/src/unikernel_blk.rs", 2),
-    ("crates/noble-lower/src/unikernel_mesh.rs", 2),
-    ("crates/noble-lower/src/unikernel_net.rs", 1),
-    ("crates/noble-lower/src/unikernel_os.rs", 1),
-    ("crates/noble-lower/src/unikernel_resp.rs", 2),
-    ("crates/noble-lower/tests/aarch64_typed_differential.rs", 1),
-    ("crates/noble-lower/tests/superopt_crypto_bench.rs", 2),
-    ("crates/noble-lower/tests/x86_typed_differential.rs", 1),
-    ("crates/noble-pcc/tests/blake3_fast_byte_proof.rs", 1),
-    ("crates/noble-pcc/tests/bounded_break_e2e_proof.rs", 1),
-    ("crates/noble-pcc/tests/chacha20_simd_byte_proof.rs", 1),
-    ("crates/noble-pcc/tests/checkfree_csr_bfs_e2e_proof.rs", 2),
-    ("crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs", 1),
-    ("crates/noble-pcc/tests/e2e_connected_chain.rs", 1),
-    ("crates/noble-pcc/tests/mldsa87_option_b_proof.rs", 1),
-    ("crates/noble-pcc/tests/mlkem1024_option_b_proof.rs", 1),
-    ("crates/noble-pcc/tests/ntt_avx2_simd_byte_proof.rs", 2),
-    ("crates/noble-pcc/tests/ntt_fast_regalloc_byte_proof.rs", 2),
-    ("crates/noble-pcc/tests/option_b_delta_cache.rs", 1),
-    ("crates/noble-pcc/tests/option_b_streaming_ndjson.rs", 1),
-    ("crates/noble-pcc/tests/packed_relptr_e2e_proof.rs", 1),
-    ("crates/noble-pcc/tests/poly1305_fast_byte_proof.rs", 1),
-    ("crates/noble-pcc/tests/reflective_parse_byte_proof.rs", 1),
-    ("crates/noble-pcc/tests/sha3_keccak_fast_byte_proof.rs", 1),
-    ("crates/noble-pcc/tests/whole_protocol_crypto_byte_proof.rs", 1),
-    ("crates/noble-research/src/certify.rs", 1),
-    ("crates/noble-research/src/lsp_server.rs", 2),
-    ("crates/noble-research/tests/rewrite_trace_gate.rs", 1),
-    ("crates/noble-tools/src/crypto_so.rs", 2),
-    ("crates/noble-tools/src/release_bundle.rs", 4),
-    ("crates/noble-verify-core/src/lean_kernel_nostd.rs", 1),
-    ("crates/noble-verify-core/src/option_b_dag.rs", 1),
-    ("crates/noble-verify-core/tests/binary_delta_bench.rs", 1),
-];
+const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[];
 
 pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
     "examples/sdk-python/noble_npkg.py",
@@ -2228,11 +2186,7 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
 
 /// Grandfathered meta-level tactic/elaborator `partial def` allowlist (strict downward ratchet).
 /// Every semantic spec and proof module outside these tactic helpers MUST have zero `partial` decls.
-const PARTIAL_DECL_TACTIC_ALLOWLIST: &[(&str, usize)] = &[
-    ("verification/gpu-lower/proofs/NobleOptionBTactics.lean", 1),
-    ("verification/gpu-lower/proofs/X86_64LoopInv.lean", 4),
-    ("verification/gpu-lower/proofs/X86_64MemSem.lean", 7),
-];
+const PARTIAL_DECL_TACTIC_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Built-in Lean 4 library root namespaces resolved outside `verification/gpu-lower/proofs/`.
 const LEAN_BUILTIN_IMPORT_ROOTS: &[&str] = &["Init", "Lean", "Std", "Lake"];

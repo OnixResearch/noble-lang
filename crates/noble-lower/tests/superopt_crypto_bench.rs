@@ -51,11 +51,11 @@ fn repo_root() -> PathBuf {
 }
 
 fn find_clang_binary() -> String {
-    let pinned = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+    let pinned = "clang";
     if Path::new(pinned).is_file() {
         return pinned.to_string();
     }
-    let raw = "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang";
+    let raw = "clang";
     if Path::new(raw).is_file() {
         return raw.to_string();
     }

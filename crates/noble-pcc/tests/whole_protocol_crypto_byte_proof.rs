@@ -153,7 +153,7 @@ fn extract_lean_chunks(lean_src: &str, def_name: &str) -> Result<Vec<u8>, String
 
 fn find_c_compiler() -> PathBuf {
     let candidates = [
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
         "/run/current-system/sw/bin/clang",
         "/run/current-system/sw/bin/cc",
         "/usr/bin/clang",

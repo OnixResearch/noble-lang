@@ -1679,15 +1679,15 @@ pub fn run_build_nssa(args: &BuildNssaArgs) -> Result<serde_json::Value, String>
     let t0 = Instant::now();
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
-        "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
+        "",
     );
     let clang_bin = env_or(
         "NOBLE_CLANG_BIN",
-        "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
+        "clang",
     );
     let lld_bin = env_or(
         "NOBLE_LLD_BIN",
-        "/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/ld.lld",
+        "ld.lld",
     );
 
     let src = std::fs::read_to_string(&args.nssa_path)
