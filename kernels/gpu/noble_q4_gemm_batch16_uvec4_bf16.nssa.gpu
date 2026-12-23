@@ -145,23 +145,23 @@ gpu_kernel @noble_q4_gemm_batch16_uvec4_bf16 local_size(32, 2, 1) {
                     %n7u = u32.shr %word, %c28
                     %n7f = u32.to_f32 %n7u
 
-                    %s0   = f32.add %xs, %x0
-                    %s1   = f32.add %s0, %x1
-                    %s2   = f32.add %s1, %x2
-                    %s3   = f32.add %s2, %x3
-                    %s4   = f32.add %s3, %x4
-                    %s5   = f32.add %s4, %x5
-                    %s6   = f32.add %s5, %x6
-                    %xs_n = f32.add %s6, %x7
+                    %d0   = f32.fma %x0, %n0f, %dq
+                    %d1   = f32.fma %x1, %n1f, %d0
+                    %d2   = f32.fma %x2, %n2f, %d1
+                    %d3   = f32.fma %x3, %n3f, %d2
+                    %d4   = f32.fma %x4, %n4f, %d3
+                    %d5   = f32.fma %x5, %n5f, %d4
+                    %d6   = f32.fma %x6, %n6f, %d5
+                    %dq_n = f32.fma %x7, %n7f, %d6
 
-                    %d0   = f32.fma %n0f, %x0, %dq
-                    %d1   = f32.fma %n1f, %x1, %d0
-                    %d2   = f32.fma %n2f, %x2, %d1
-                    %d3   = f32.fma %n3f, %x3, %d2
-                    %d4   = f32.fma %n4f, %x4, %d3
-                    %d5   = f32.fma %n5f, %x5, %d4
-                    %d6   = f32.fma %n6f, %x6, %d5
-                    %dq_n = f32.fma %n7f, %x7, %d6
+                    %m0   = f32.add %x0, %x1
+                    %m1   = f32.add %x2, %x3
+                    %m2   = f32.add %x4, %x5
+                    %m3   = f32.add %x6, %x7
+                    %ma   = f32.add %m0, %m1
+                    %mb   = f32.add %m2, %m3
+                    %mc   = f32.add %ma, %mb
+                    %xs_n = f32.add %xs, %mc
 
                     %wi_n = u32.add %wi, %c1
                     next (%wi_n, %dq_n, %xs_n)

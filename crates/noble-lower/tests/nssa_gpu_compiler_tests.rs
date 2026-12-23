@@ -1733,4 +1733,34 @@ fn tv_wave11_sub4bit_q2_bitnet_q2moe_and_batch16_nssa_gpu() {
             );
         }
     }
+
+    // Shift-left bit-exactness invariant: arch_id = 48 (B=5) MUST produce BIT-FOR-BIT identical
+    // IEEE-754 f32 bits to arch_id = 43 (B=1) for every token & row (prevents greedy parity drift!).
+    let prog_43 = parse_nssa_gpu(&nssa_gpu_source_for_arch(43).unwrap()).expect("parse arch43");
+    for t in 0..batch {
+        let mut bufs_43 = vec![
+            GpuEvalBuffer::from_f32(&xb[t * k..(t + 1) * k]),
+            GpuEvalBuffer::from_u32(&w_q4),
+            GpuEvalBuffer::from_u32(&s_p),
+            GpuEvalBuffer::from_u32(&b_p),
+            GpuEvalBuffer::from_f32(&y0[t * n..(t + 1) * n]),
+        ];
+        eval_nssa_gpu(
+            &prog_43,
+            [1, (n as u32).div_ceil(4), 1],
+            [n as u32, k as u32, (1u32 << 1) | 1, 0],
+            &mut bufs_43,
+        )
+        .expect("eval arch43 B=1");
+        let out43 = bufs_43[4].to_f32();
+        for r in 0..n {
+            assert_eq!(
+                out48[t * n + r].to_bits(),
+                out43[r].to_bits(),
+                "arch48 vs arch43 bit-exactness mismatch at t={t} r={r}: {} vs {}",
+                out48[t * n + r],
+                out43[r]
+            );
+        }
+    }
 }
