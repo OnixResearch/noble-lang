@@ -2482,19 +2482,9 @@ pub fn compile_model_plan(
     })
 }
 
-/// `arch_id = 30`: Compiler-emitted MoE Gathered Top-K Expert Q4 GEMV (`16-lane`, `gs=64`, `BF16`).
+/// `arch_id = 30`: Single-source `.nssa.gpu` MoE Gathered Top-K Expert Q4 GEMV (`16-lane`, `gs=64`, `BF16`).
 pub fn compile_borealis_moe_q4_gemv_uvec4_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_tensor_op(
-        "noble_moe_q4_gemv_uvec4_bf16",
-        NobleTensorOp::MoeGatheredQuantGemv {
-            quant: QuantSpec::MLX_Q4_G64_BF16,
-            schedule: GemvSchedule {
-                lanes_per_row: 16,
-                rows_per_lane_group: 1,
-                workgroup_y: 2,
-            },
-        },
-    )
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(30)
 }
 
 /// `arch_id = 31`: Compiler-emitted on-GPU Softmax + Top-K Expert Router (`max_experts = 256`).
@@ -2513,25 +2503,12 @@ pub fn compile_borealis_rope_kv_nonorm_d128() -> Result<SpirvModuleArtifact, Ten
     ))
 }
 
-/// `arch_id = 33`: Compiler-emitted Flash8 GQA Decode for `head_dim = 64` (`vec2` × 32 lanes).
+/// `arch_id = 33`: Single-source `.nssa.gpu` Flash8 GQA Decode for `head_dim = 64` (`vec2` × 32 lanes).
 pub fn compile_borealis_gqa_flash8_d64() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_tensor_op(
-        "noble_gqa_attn_flash8_d64",
-        NobleTensorOp::GqaFlashDecode {
-            head_dim: 64,
-            flash_splits: 8,
-        },
-    )
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(33)
 }
 
-/// `arch_id = 34`: Compiler-emitted 1-pass register-cached `vec4` RMSNorm for `hidden_size = 4096`
-/// (`Qwen3-8B` / `Llama-3-8B`, 8 `vec4`s/thread, zero loop overhead).
+/// `arch_id = 34`: Single-source `.nssa.gpu` 1-pass register-cached `vec4` RMSNorm for `hidden_size = 4096`.
 pub fn compile_borealis_rmsnorm_reg_vec4_4096_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_tensor_op(
-        "noble_rmsnorm_reg_vec4_4096_bf16",
-        NobleTensorOp::RmsNormRegVec4 {
-            weight_dtype: QuantScaleDtype::Bf16,
-            specialized_n: 4096,
-        },
-    )
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(34)
 }

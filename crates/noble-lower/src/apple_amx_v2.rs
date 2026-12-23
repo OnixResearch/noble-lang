@@ -802,6 +802,8 @@ pub struct AmxV2NpkgV3Artifact {
     pub xnor_spec_id: [u8; 32],
     pub borealis_coopmat_spirv_blake3: Option<String>,
     pub apple_metal_msl31_nfat_blake3: Option<String>,
+    pub blackwell_ptx88_nfat_blake3: Option<String>,
+    pub gpu_vcgen_lean_cert_blake3: Option<String>,
 }
 
 /// Build a deterministic `ELF64` `ET_DYN` `EM_AARCH64` carrier wrapping raw RX code bytes.
@@ -865,6 +867,28 @@ pub fn pack_amx_v2_npkg_v3_universal(
     borealis_coopmat_spirv_blake3: Option<&str>,
     apple_metal_msl31_nfat_blake3: Option<&str>,
 ) -> Result<AmxV2NpkgV3Artifact, AmxV2Error> {
+    pack_amx_v2_npkg_v3_triple_universal(
+        lut_nld1,
+        xnor_nld1,
+        borealis_coopmat_spirv_blake3,
+        apple_metal_msl31_nfat_blake3,
+        None,
+        None,
+    )
+}
+
+/// Package both Apple M2 Ultra AMX v2 quantized tile kernels into a canonical `.npkg` v3
+/// (`NPKG\x03\x00\x00\x00`) container triple-pinning ALL THREE universal 53-shader GPU `NFAT` v3
+/// containers (Borealis SPIR-V 1.5, Apple Metal 3.1 MSL, NVIDIA Blackwell PTX 8.8 `sm_121a`)
+/// plus the Lean 4.35 GPU VC certificate digest under the SP 800-208 LMS signature.
+pub fn pack_amx_v2_npkg_v3_triple_universal(
+    lut_nld1: &[u8],
+    xnor_nld1: &[u8],
+    borealis_coopmat_spirv_blake3: Option<&str>,
+    apple_metal_msl31_nfat_blake3: Option<&str>,
+    blackwell_ptx88_nfat_blake3: Option<&str>,
+    gpu_vcgen_lean_cert_blake3: Option<&str>,
+) -> Result<AmxV2NpkgV3Artifact, AmxV2Error> {
     let lut = emit_amx_v2_int4_lut_i32_tile_kernel()?;
     let xnor = emit_amx_v2_xnor_1bit_i32_tile_kernel()?;
 
@@ -899,6 +923,18 @@ pub fn pack_amx_v2_npkg_v3_universal(
         let _ = write!(
             metadata_json,
             ",\"apple_metal_msl31_nfat_blake3\":\"{pin}\""
+        );
+    }
+    if let Some(pin) = blackwell_ptx88_nfat_blake3 {
+        let _ = write!(
+            metadata_json,
+            ",\"blackwell_ptx88_nfat_blake3\":\"{pin}\""
+        );
+    }
+    if let Some(pin) = gpu_vcgen_lean_cert_blake3 {
+        let _ = write!(
+            metadata_json,
+            ",\"gpu_vcgen_lean_cert_blake3\":\"{pin}\""
         );
     }
     metadata_json.push('}');
@@ -961,6 +997,8 @@ pub fn pack_amx_v2_npkg_v3_universal(
         xnor_spec_id,
         borealis_coopmat_spirv_blake3: borealis_coopmat_spirv_blake3.map(str::to_string),
         apple_metal_msl31_nfat_blake3: apple_metal_msl31_nfat_blake3.map(str::to_string),
+        blackwell_ptx88_nfat_blake3: blackwell_ptx88_nfat_blake3.map(str::to_string),
+        gpu_vcgen_lean_cert_blake3: gpu_vcgen_lean_cert_blake3.map(str::to_string),
     })
 }
 

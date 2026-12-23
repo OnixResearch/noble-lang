@@ -29,6 +29,7 @@ Verus & Vermilion Verification:
 
 PQC, Lean & Silicon Harnesses:
   verify-pqc-ci                PQC CI modes (hosted, lean-triple-kernel, proof-boundaries, blocks/myers/regmyers)
+  verify-gpu-npkg              Verify all 53x3=159 .nssa.gpu shaders (SPIR-V/Metal/PTX), static VC, Noble Store & Lean 4.35 proofs
   verify-mean-bean-4th-kernel  4th independent kernel (mean-bean) polyglot check
   lean-diagnostic-module-check Compile & axiom-audit a Lean 4.35 diagnostic module
   step3-check-cross-ab         Step-3 cross-A/B proof/KVM artifact verifier
@@ -75,6 +76,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "verify-vermilion-core" => xtask::vermilion::run(args),
 
         // Worker 3 (xt-pqc-lean)
+        "verify-gpu-npkg" => xtask::gpu_npkg::run(args),
         "verify-pqc-ci" => xtask::verify_pqc::run(args),
         "verify-mean-bean-4th-kernel" => xtask::lean_checks::run_verify_mean_bean(args),
         "lean-diagnostic-module-check" => xtask::lean_checks::run_lean_diagnostic_module_check(args),

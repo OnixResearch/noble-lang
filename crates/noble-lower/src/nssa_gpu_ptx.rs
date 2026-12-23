@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use serde::Serialize;
+
 use crate::nssa_gpu_ir::{
     parse_nssa_gpu, F32BinOp, F32CmpOp, F32UnaryOp, GpuBuiltin, GpuExpr, GpuStmt, GpuType,
     NssaGpuProgram, U32BinOp, U32CmpOp,
@@ -882,4 +884,255 @@ fn ptx_u32_cmp(op: U32CmpOp) -> &'static str {
         U32CmpOp::Ugt => "gt",
         U32CmpOp::Uge => "ge",
     }
+}
+
+/// Disjoint `NFAT` v3 architecture ID offset for NVIDIA Blackwell PTX 8.8 `sm_121a` slices.
+/// Strictly disjoint from SPIR-V (`6..=999`) and Apple Metal 3.1 (`1006..=1999`).
+pub const NFAT_ARCH_PTX_OFFSET: u32 = 2000;
+
+/// Metadata for one NVIDIA Blackwell PTX 8.8 `sm_121a` slice inside `noble_blackwell_ptx88_sm121a.nfat3`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BlackwellPtxNfatSliceMeta {
+    pub arch_id: u32,
+    pub spirv_arch_id: u32,
+    pub entry_name: String,
+    pub local_size: [u32; 3],
+    pub ptx_bytes: usize,
+    pub ptx_blake3: String,
+}
+
+/// 53-slice NVIDIA Blackwell PTX 8.8 `sm_121a` `NFAT` v3 container (`arch_id = 2006..=2058`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BlackwellPtxUniversalNfatV3Bundle {
+    pub schema: String,
+    pub slice_count: u32,
+    pub slices: Vec<BlackwellPtxNfatSliceMeta>,
+    pub nfat_blake3: String,
+    pub nfat_bytes: Vec<u8>,
+}
+
+/// Fail-closed structural verifier for a Blackwell PTX 8.8 `sm_121a` slice.
+pub fn verify_ptx88_slice_structure(
+    expected_entry: &str,
+    ptx_bytes: &[u8],
+) -> Result<(), TensorKernelError> {
+    let src = std::str::from_utf8(ptx_bytes)
+        .map_err(|e| TensorKernelError::SpirvValidation(format!("PTX utf8: {e}")))?;
+    if !src.contains(".version 8.8") || !src.contains(".target sm_121a") {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "PTX slice `{expected_entry}` missing .version 8.8 / .target sm_121a header"
+        )));
+    }
+    let entry_pat = format!(".visible .entry {expected_entry}(");
+    if !src.contains(&entry_pat) {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "PTX slice missing expected entry `{entry_pat}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Emit a named Blackwell `sm_121a` Tensor-Core `mma.sync.aligned.m16n8k16` GEMM kernel
+/// (`arch_id = 2006, 2007, 2008, 2053`).
+pub fn emit_ptx_sm121a_mma_bf16_gemm_named(entry: &str) -> PtxModuleArtifact {
+    let base = emit_ptx_sm121a_mma_bf16_gemm();
+    let ptx_source = base
+        .ptx_source
+        .replace(".visible .entry noble_sm121a_mma_bf16_gemm(", &format!(".visible .entry {entry}("));
+    let ptx_blake3 = blake3::hash(ptx_source.as_bytes()).to_hex().to_string();
+    PtxModuleArtifact {
+        entry_name: entry.to_string(),
+        target_arch: "sm_121a".to_string(),
+        local_size: [32, 1, 1],
+        source_blake3: ptx_blake3.clone(),
+        ptx_source,
+        ptx_blake3,
+    }
+}
+
+const PTX_NFAT_HDR_BYTES: usize = 16;
+const PTX_NFAT_REC_BYTES: usize = 64;
+
+/// Pack ALL 53 NVIDIA Blackwell PTX 8.8 `sm_121a` compute kernels (`49` compiled from `.nssa.gpu`
+/// + `4` Tensor-Core `mma.sync.aligned.m16n8k16` GEMMs `2006, 2007, 2008, 2053`) into one
+/// deterministic BLAKE3-verified `NFAT` v3 container (`noble_blackwell_ptx88_sm121a.nfat3`).
+pub fn pack_blackwell_ptx88_universal_nfat_v3(
+) -> Result<BlackwellPtxUniversalNfatV3Bundle, TensorKernelError> {
+    let sources = crate::nssa_gpu_templates::all_49_nssa_gpu_compute_sources();
+    let mut items: Vec<(u32, u32, PtxModuleArtifact)> = Vec::with_capacity(sources.len() + 4);
+    for (spirv_id, src) in &sources {
+        let prog = parse_nssa_gpu(src)?;
+        crate::nssa_gpu_vcgen::verify_nssa_gpu_vc(&prog)?;
+        let art = compile_nssa_gpu_to_ptx(&prog, "sm_121a")?;
+        verify_ptx88_slice_structure(&art.entry_name, art.ptx_source.as_bytes())?;
+        items.push((NFAT_ARCH_PTX_OFFSET + *spirv_id, *spirv_id, art));
+    }
+    for (sid, name) in [
+        (6u32, "noble_coopmat_fp16_f32_gemm"),
+        (7u32, "noble_coopmat_32x32_fp16_f32_gemm"),
+        (8u32, "noble_coopmat_q4_f32_gemm"),
+        (53u32, "noble_coopmat_q4_gemm_batch16_f32"),
+    ] {
+        let art = emit_ptx_sm121a_mma_bf16_gemm_named(name);
+        verify_ptx88_slice_structure(&art.entry_name, art.ptx_source.as_bytes())?;
+        items.push((NFAT_ARCH_PTX_OFFSET + sid, sid, art));
+    }
+    items.sort_by_key(|(pid, _, _)| *pid);
+
+    let count = items.len();
+    let dir_end = PTX_NFAT_HDR_BYTES + count * PTX_NFAT_REC_BYTES;
+    let mut cursor = dir_end.div_ceil(16) * 16;
+    let mut offsets = Vec::with_capacity(count);
+    for (_, _, art) in &items {
+        offsets.push(cursor);
+        cursor = (cursor + art.ptx_source.len()).div_ceil(16) * 16;
+    }
+    let total_len = offsets[count - 1] + items[count - 1].2.ptx_source.len();
+    let mut nfat = vec![0u8; total_len];
+    nfat[0..8].copy_from_slice(&crate::spirv_coopmat::BOREALIS_COOPMAT_NFAT_V3_MAGIC);
+    nfat[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+
+    let mut metas = Vec::with_capacity(count);
+    for (idx, (ptx_arch_id, spirv_arch_id, art)) in items.iter().enumerate() {
+        let rec = PTX_NFAT_HDR_BYTES + idx * PTX_NFAT_REC_BYTES;
+        let off = offsets[idx];
+        let payload = art.ptx_source.as_bytes();
+        let len = payload.len();
+        let b3 = *blake3::hash(payload).as_bytes();
+        nfat[rec..rec + 4].copy_from_slice(&ptx_arch_id.to_le_bytes());
+        nfat[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        nfat[rec + 16..rec + 24].copy_from_slice(&(len as u64).to_le_bytes());
+        nfat[rec + 32..rec + 64].copy_from_slice(&b3);
+        nfat[off..off + len].copy_from_slice(payload);
+
+        let extracted = unpack_blackwell_ptx88_nfat_v3_slice(
+            &nfat,
+            *ptx_arch_id,
+            &art.entry_name,
+            Some(b3),
+        )?;
+        if extracted.as_bytes() != payload {
+            return Err(TensorKernelError::SpirvValidation(
+                "Blackwell PTX NFAT v3 round-trip mismatch".into(),
+            ));
+        }
+        metas.push(BlackwellPtxNfatSliceMeta {
+            arch_id: *ptx_arch_id,
+            spirv_arch_id: *spirv_arch_id,
+            entry_name: art.entry_name.clone(),
+            local_size: art.local_size,
+            ptx_bytes: len,
+            ptx_blake3: blake3::Hash::from_bytes(b3).to_hex().to_string(),
+        });
+    }
+
+    let nfat_blake3 = blake3::hash(&nfat).to_hex().to_string();
+    Ok(BlackwellPtxUniversalNfatV3Bundle {
+        schema: "noble-blackwell-ptx88-sm121a-nfat/v3".to_string(),
+        slice_count: count as u32,
+        slices: metas,
+        nfat_blake3,
+        nfat_bytes: nfat,
+    })
+}
+
+/// Fail-closed extractor for one Blackwell PTX 8.8 `sm_121a` slice inside `NFAT` v3.
+pub fn unpack_blackwell_ptx88_nfat_v3_slice(
+    nfat_bytes: &[u8],
+    target_arch_id: u32,
+    expected_entry: &str,
+    expected_blake3: Option<[u8; 32]>,
+) -> Result<String, TensorKernelError> {
+    if target_arch_id < NFAT_ARCH_PTX_OFFSET {
+        return Err(TensorKernelError::SpirvValidation(format!(
+            "Blackwell PTX NFAT arch_id {target_arch_id} below offset {NFAT_ARCH_PTX_OFFSET}"
+        )));
+    }
+    if nfat_bytes.len() < PTX_NFAT_HDR_BYTES
+        || nfat_bytes[0..8] != crate::spirv_coopmat::BOREALIS_COOPMAT_NFAT_V3_MAGIC
+    {
+        return Err(TensorKernelError::SpirvValidation(
+            "Blackwell PTX NFAT v3 bad magic or truncated header".into(),
+        ));
+    }
+    let slice_count = u32::from_le_bytes([
+        nfat_bytes[8],
+        nfat_bytes[9],
+        nfat_bytes[10],
+        nfat_bytes[11],
+    ]) as usize;
+    if slice_count == 0 || nfat_bytes[12..16] != [0, 0, 0, 0] {
+        return Err(TensorKernelError::SpirvValidation(
+            "Blackwell PTX NFAT v3 invalid slice_count".into(),
+        ));
+    }
+    let dir_end = PTX_NFAT_HDR_BYTES + slice_count * PTX_NFAT_REC_BYTES;
+    if nfat_bytes.len() < dir_end {
+        return Err(TensorKernelError::SpirvValidation(
+            "Blackwell PTX NFAT v3 truncated directory".into(),
+        ));
+    }
+    for i in 0..slice_count {
+        let rec = PTX_NFAT_HDR_BYTES + i * PTX_NFAT_REC_BYTES;
+        let arch_id = u32::from_le_bytes([
+            nfat_bytes[rec],
+            nfat_bytes[rec + 1],
+            nfat_bytes[rec + 2],
+            nfat_bytes[rec + 3],
+        ]);
+        if arch_id != target_arch_id {
+            continue;
+        }
+        let off = usize::try_from(u64::from_le_bytes([
+            nfat_bytes[rec + 8],
+            nfat_bytes[rec + 9],
+            nfat_bytes[rec + 10],
+            nfat_bytes[rec + 11],
+            nfat_bytes[rec + 12],
+            nfat_bytes[rec + 13],
+            nfat_bytes[rec + 14],
+            nfat_bytes[rec + 15],
+        ]))
+        .map_err(|_| TensorKernelError::SpirvValidation("PTX NFAT offset overflow".into()))?;
+        let len = usize::try_from(u64::from_le_bytes([
+            nfat_bytes[rec + 16],
+            nfat_bytes[rec + 17],
+            nfat_bytes[rec + 18],
+            nfat_bytes[rec + 19],
+            nfat_bytes[rec + 20],
+            nfat_bytes[rec + 21],
+            nfat_bytes[rec + 22],
+            nfat_bytes[rec + 23],
+        ]))
+        .map_err(|_| TensorKernelError::SpirvValidation("PTX NFAT len overflow".into()))?;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| TensorKernelError::SpirvValidation("PTX NFAT extent overflow".into()))?;
+        if off < dir_end || !off.is_multiple_of(16) || end > nfat_bytes.len() {
+            return Err(TensorKernelError::SpirvValidation(
+                "Blackwell PTX NFAT v3 slice bounds invalid".into(),
+            ));
+        }
+        let payload = &nfat_bytes[off..end];
+        let computed = *blake3::hash(payload).as_bytes();
+        if computed != nfat_bytes[rec + 32..rec + 64] {
+            return Err(TensorKernelError::SpirvValidation(
+                "Blackwell PTX NFAT v3 slice BLAKE3 mismatch".into(),
+            ));
+        }
+        if let Some(pin) = expected_blake3 {
+            if computed != pin {
+                return Err(TensorKernelError::SpirvValidation(
+                    "Blackwell PTX NFAT v3 pin mismatch".into(),
+                ));
+            }
+        }
+        verify_ptx88_slice_structure(expected_entry, payload)?;
+        let src = std::str::from_utf8(payload)
+            .map_err(|e| TensorKernelError::SpirvValidation(format!("PTX utf8: {e}")))?;
+        return Ok(src.to_string());
+    }
+    Err(TensorKernelError::SpirvValidation(format!(
+        "Blackwell PTX NFAT v3 arch_id {target_arch_id} not found"
+    )))
 }

@@ -1,0 +1,157 @@
+// Noble SSA GPU Kernel -- arch_id = 47: Fused 1-Dispatch 2-bit MoE Weighted-Sum down_proj Reduce
+// 64 weights/uvec4 (0.3125 B/param, group_size = 64), LocalSize: (32, 2, 1), Grid: (1, ceil(N/8), 1)
+// PushConstants: [N (hidden_size), K (moe_inter), top_k, add_res]
+
+gpu_kernel @noble_moe_fused_down_reduce_q2_uvec4_bf16 local_size(32, 2, 1) {
+    @buf(0) %x    : buf<vec4>
+    @buf(1) %w    : buf<uvec4>
+    @buf(2) %s    : buf<u32>
+    @buf(3) %b    : buf<u32>
+    @buf(4) %y    : buf<f32>
+    @buf(5) %eids : buf<u32>
+    @buf(6) %ewts : buf<f32>
+
+    %wg_y    = gpu.wg_id.y
+    %lx      = gpu.lid.x
+    %ly      = gpu.lid.y
+    %n_val   = pc.u32 0
+    %k_val   = pc.u32 1
+    %top_k   = pc.u32 2
+    %add_res = pc.u32 3
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c3   = const.u32 3
+    %c4   = const.u32 4
+    %c6   = const.u32 6
+    %c7   = const.u32 7
+    %c8   = const.u32 8
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %lane = u32.and %lx, %c7
+    %qw   = u32.shr %lx, %c3
+    %ly4  = u32.shl %ly, %c2
+    %lrow = u32.add %ly4, %qw
+    %wgy8 = u32.shl %wg_y, %c3
+    %row  = u32.add %wgy8, %lrow
+
+    %in_n = u32.ult %row, %n_val
+    if %in_n {
+        %k_uvec = u32.shr %k_val, %c6
+        %k_vec4 = u32.shr %k_val, %c2
+
+        for (%slot: u32 = %c0, %tot: f32 = %cf0) bounded u32.ult %slot, %top_k {
+            %eid      = buf.load %eids[%slot]
+            %ewt      = buf.load %ewts[%slot]
+            %e_base   = u32.mul %eid, %n_val
+            %flat_row = u32.add %e_base, %row
+            %w_base   = u32.mul %flat_row, %k_uvec
+            %x_sbase  = u32.mul %slot, %k_vec4
+
+            for (%u: u32 = %lane, %eacc: f32 = %cf0) bounded u32.ult %u, %k_uvec {
+                %w_idx = u32.add %w_base, %u
+                %wv    = buf.load %w[%w_idx]
+                %w0    = vec.extract %wv, 0
+                %w1    = vec.extract %wv, 1
+                %w2    = vec.extract %wv, 2
+                %w3    = vec.extract %wv, 3
+
+                %sb_w  = u32.shr %w_idx, %c1
+                %par   = u32.and %w_idx, %c1
+                %inv_p = u32.xor %par, %c1
+                %bf_sh = u32.shl %inv_p, %c4
+                %sp    = buf.load %s[%sb_w]
+                %bp    = buf.load %b[%sb_w]
+                %s_sh  = u32.shl %sp, %bf_sh
+                %s_b   = u32.and %s_sh, %c_hi
+                %sc    = u32.bitcast_f32 %s_b
+                %b_sh  = u32.shl %bp, %bf_sh
+                %b_b   = u32.and %b_sh, %c_hi
+                %bi    = u32.bitcast_f32 %b_b
+
+                %u16 = u32.shl %u, %c4
+                %xb  = u32.add %x_sbase, %u16
+                for (%wi: u32 = %c0, %dq: f32 = %cf0, %xs: f32 = %cf0) bounded u32.ult %wi, %c4 {
+                    %is1  = u32.eq %wi, %c1
+                    %is3  = u32.eq %wi, %c3
+                    %is2p = u32.uge %wi, %c2
+                    %wa   = select %is1, %w1, %w0
+                    %wb   = select %is3, %w3, %w2
+                    %word = select %is2p, %wb, %wa
+
+                    %wi4 = u32.shl %wi, %c2
+                    %xvb = u32.add %xb, %wi4
+                    for (%v: u32 = %c0, %dqv: f32 = %dq, %xsv: f32 = %xs) bounded u32.ult %v, %c4 {
+                        %xi  = u32.add %xvb, %v
+                        %xv  = buf.load %x[%xi]
+                        %x0  = vec.extract %xv, 0
+                        %x1  = vec.extract %xv, 1
+                        %x2  = vec.extract %xv, 2
+                        %x3  = vec.extract %xv, 3
+
+                        %sh0 = u32.shl %v, %c3
+                        %sh1 = u32.add %sh0, %c2
+                        %sh2 = u32.add %sh0, %c4
+                        %sh3 = u32.add %sh0, %c6
+
+                        %q0u = u32.shr %word, %sh0
+                        %q0m = u32.and %q0u, %c3
+                        %q0f = u32.to_f32 %q0m
+                        %q1u = u32.shr %word, %sh1
+                        %q1m = u32.and %q1u, %c3
+                        %q1f = u32.to_f32 %q1m
+                        %q2u = u32.shr %word, %sh2
+                        %q2m = u32.and %q2u, %c3
+                        %q2f = u32.to_f32 %q2m
+                        %q3u = u32.shr %word, %sh3
+                        %q3m = u32.and %q3u, %c3
+                        %q3f = u32.to_f32 %q3m
+
+                        %xs0  = f32.add %xsv, %x0
+                        %xs1  = f32.add %xs0, %x1
+                        %xs2  = f32.add %xs1, %x2
+                        %xs_n = f32.add %xs2, %x3
+
+                        %d0   = f32.fma %x0, %q0f, %dqv
+                        %d1   = f32.fma %x1, %q1f, %d0
+                        %d2   = f32.fma %x2, %q2f, %d1
+                        %dq_n = f32.fma %x3, %q3f, %d2
+
+                        %v_n  = u32.add %v, %c1
+                        next (%v_n, %dq_n, %xs_n)
+                    }
+                    %wi_n = u32.add %wi, %c1
+                    next (%wi_n, %dqv, %xsv)
+                }
+                %ab     = f32.fma %bi, %xs, %eacc
+                %eacc_n = f32.fma %sc, %dq, %ab
+                %u_n    = u32.add %u, %c8
+                next (%u_n, %eacc_n)
+            }
+            %tot_n  = f32.fma %ewt, %eacc, %tot
+            %slot_n = u32.add %slot, %c1
+            next (%slot_n, %tot_n)
+        }
+
+        %sf4 = subgroup.shuffle_xor.f32 %tot, %c4
+        %r4  = f32.add %tot, %sf4
+        %sf2 = subgroup.shuffle_xor.f32 %r4, %c2
+        %r2  = f32.add %r4, %sf2
+        %sf1 = subgroup.shuffle_xor.f32 %r2, %c1
+        %red = f32.add %r2, %sf1
+
+        %is_l0 = u32.eq %lane, %c0
+        if %is_l0 {
+            %has = u32.ne %add_res, %c0
+            if %has {
+                %old = buf.load %y[%row]
+                %sum = f32.add %old, %red
+                buf.store %y[%row], %sum
+            } else {
+                buf.store %y[%row], %red
+            }
+        }
+    }
+}

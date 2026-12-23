@@ -42,10 +42,11 @@ pub fn compile_nssa_gpu_source_to_spirv15(
     compile_nssa_gpu_to_spirv15(&prog)
 }
 
-/// Compile a parsed, verified [`NssaGpuProgram`] into a validated Vulkan 1.3 SPIR-V 1.5 binary.
+/// Compile a parsed, VC-verified [`NssaGpuProgram`] into a validated Vulkan 1.3 SPIR-V 1.5 binary.
 pub fn compile_nssa_gpu_to_spirv15(
     prog: &NssaGpuProgram,
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    let _vc = crate::nssa_gpu_vcgen::verify_nssa_gpu_vc(prog)?;
     let mut c = SpirvCompiler::new(prog);
     c.emit_all(prog)
 }

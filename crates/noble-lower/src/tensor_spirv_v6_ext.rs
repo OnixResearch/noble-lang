@@ -503,14 +503,14 @@ pub fn compile_sub4bit_gemv_impl(
     finalize_spirv15(entry_name, g.bound(), &insts)
 }
 
-/// `arch_id = 35`: Compiler-emitted MLX 2-bit affine `uvec4` GEMV (`gs=64`, `BF16` scales/biases).
+/// `arch_id = 35`: Single-source `.nssa.gpu` MLX 2-bit affine `uvec4` GEMV (`gs=64`, `BF16` scales/biases).
 pub fn compile_borealis_q2_gemv_uvec4_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_sub4bit_gemv_impl("noble_q2_gemv_uvec4_bf16", 64, false)
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(35)
 }
 
-/// `arch_id = 36`: Compiler-emitted BitNet 1.58-bit ternary `uvec4` GEMV (`gs=64`, `BF16` scales).
+/// `arch_id = 36`: Single-source `.nssa.gpu` BitNet 1.58-bit ternary `uvec4` GEMV (`gs=64`, `BF16` scales).
 pub fn compile_borealis_ternary158_gemv_uvec4_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_sub4bit_gemv_impl("noble_ternary158_gemv_uvec4_bf16", 64, true)
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(36)
 }
 
 /// `arch_id = 37`: On-the-fly Q4 KV-cache compressor (`LocalSize = (32, 1, 1)`, 1 SIMDgroup per 32-elem block).

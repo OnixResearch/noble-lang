@@ -562,55 +562,130 @@ kernel void noble_coopmat_q4_gemm_batch16_f32(
     })
 }
 
-/// Complete list of all 28 `.nssa.gpu` production sources forming the universal transformer set.
-pub const UNIVERSAL_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
-    (11, include_str!("../../../kernels/gpu/noble_qk_norm_rope_kv.nssa.gpu")),
-    (13, include_str!("../../../kernels/gpu/noble_swiglu.nssa.gpu")),
-    (14, include_str!("../../../kernels/gpu/noble_embed_q4.nssa.gpu")),
-    (16, include_str!("../../../kernels/gpu/noble_q4_gemv_uvec4_16lane_bf16.nssa.gpu")),
-    (19, include_str!("../../../kernels/gpu/noble_rmsnorm_vec4_bf16.nssa.gpu")),
-    (22, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_vec4.nssa.gpu")),
-    (23, include_str!("../../../kernels/gpu/noble_argmax_vec4_f32.nssa.gpu")),
-    (25, include_str!("../../../kernels/gpu/noble_q4_fused_gate_up_swiglu_1row_uvec4_bf16.nssa.gpu")),
-    (31, include_str!("../../../kernels/gpu/noble_moe_topk_router_f32.nssa.gpu")),
-    (32, include_str!("../../../kernels/gpu/noble_rope_kv_nonorm_d128.nssa.gpu")),
-    (37, include_str!("../../../kernels/gpu/noble_kv_quant_q4_write.nssa.gpu")),
-    (38, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_d128.nssa.gpu")),
-    (39, include_str!("../../../kernels/gpu/noble_spec_verify_argmax_batch4_f32.nssa.gpu")),
-    (40, include_str!("../../../kernels/gpu/noble_q8_gemv_bf16.nssa.gpu")),
-    (41, include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu")),
-    (42, include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_uvec4_bf16.nssa.gpu")),
-    (43, include_str!("../../../kernels/gpu/noble_q4_gemm_batch_uvec4_bf16.nssa.gpu")),
-    (44, include_str!("../../../kernels/gpu/noble_rmsnorm_batch_vec4_bf16.nssa.gpu")),
-    (45, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_batch_d128.nssa.gpu")),
-    (49, include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu")),
-    (50, include_str!("../../../kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu")),
-    (51, include_str!("../../../kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu")),
-    (52, include_str!("../../../kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu")),
-    (54, include_str!("../../../kernels/gpu/noble_mla_kv_norm_rope_latent_write.nssa.gpu")),
-    (55, include_str!("../../../kernels/gpu/noble_mla_q_absorb_rope_d576.nssa.gpu")),
-    (56, include_str!("../../../kernels/gpu/noble_mla_latent_attn_flash8_d576.nssa.gpu")),
-    (57, include_str!("../../../kernels/gpu/noble_mla_v_absorb_bf16.nssa.gpu")),
-    (58, include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu")),
-];
+/// Emit a native Apple Metal 3.1 `simdgroup_matrix` (`simdgroup_float8x8`) GEMM kernel
+/// (`arch_id = 1006, 1007, 1008`) matching the Borealis CoopMat FP16/Q4 GEMM ABI.
+pub fn emit_msl_simdgroup_matrix_gemm_named(
+    entry: &str,
+    storage_buffers: usize,
+) -> Result<MslModuleArtifact, TensorKernelError> {
+    let mut params = String::new();
+    for i in 0..storage_buffers {
+        let _ = writeln!(params, "    device float* b_{i} [[buffer({i})]],");
+    }
+    let msl = format!(
+        r#"// Noble Apple Metal 3.1 Native Hardware simdgroup_matrix 16x16 GEMM ({entry})
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void {entry}(
+{params}    constant uint* pc [[buffer({storage_buffers})]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 wg_id [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]])
+{{
+    (void)gid;
+    threadgroup float s_a[256];
+    threadgroup float s_b[256];
+    threadgroup float s_c[256];
+    const uint n_val = pc[0];
+    const uint k_val = pc[1];
+    const uint tid = lid.y * 32u + lid.x;
+    const uint sg = lid.y;
+    const uint sg_r = (sg >> 1u) * 8u;
+    const uint sg_c = (sg & 1u) * 8u;
+    const uint m_base = wg_id.x * 16u;
+    const uint n_base = wg_id.y * 16u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint kb = 0u; kb < k_val; kb += 16u) {{
+        for (uint p = 0u; p < 2u; ++p) {{
+            const uint lin = tid * 2u + p;
+            const uint r = lin >> 4u;
+            const uint c = lin & 15u;
+            const uint ga = m_base + r;
+            const uint gk = kb + c;
+            s_a[lin] = (ga < n_val && gk < k_val) ? b_0[ga * k_val + gk] : 0.0f;
+            const uint gb = n_base + c;
+            const uint gk2 = kb + r;
+            s_b[lin] = (gb < n_val && gk2 < k_val) ? b_1[gb * k_val + gk2] : 0.0f;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint ks = 0u; ks < 16u; ks += 8u) {{
+            simdgroup_float8x8 ma;
+            simdgroup_float8x8 mb;
+            simdgroup_load(ma, s_a + sg_r * 16u + ks, 16u);
+            simdgroup_load(mb, s_b + ks * 16u + sg_c, 16u);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    simdgroup_store(acc, s_c + sg_r * 16u + sg_c, 16u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint p = 0u; p < 2u; ++p) {{
+        const uint lin = tid * 2u + p;
+        const uint r = lin >> 4u;
+        const uint c = lin & 15u;
+        const uint gm = m_base + r;
+        const uint gn = n_base + c;
+        if (gm < n_val && gn < n_val) {{
+            b_2[gm * n_val + gn] = s_c[lin];
+        }}
+    }}
+}}
+"#
+    );
+    let buf_u32 = u32::try_from(storage_buffers).map_err(|_| {
+        TensorKernelError::SpirvValidation("storage_buffers overflow".into())
+    })?;
+    verify_msl31_slice_structure(entry, buf_u32, msl.as_bytes())?;
+    let msl_blake3 = blake3::hash(msl.as_bytes()).to_hex().to_string();
+    Ok(MslModuleArtifact {
+        entry_name: entry.to_string(),
+        msl_version: "3.1".to_string(),
+        local_size: [32, 4, 1],
+        buffer_count: buf_u32,
+        source_blake3: msl_blake3.clone(),
+        msl_source: msl,
+        msl_blake3,
+    })
+}
 
 const METAL_NFAT_HDR_BYTES: usize = 16;
 const METAL_NFAT_REC_BYTES: usize = 64;
 
-/// Pack all 29 native Apple Metal 3.1 compute shaders (`28` compiled from `.nssa.gpu` + `1` hardware
-/// `simdgroup_matrix` `16x16x32` Q4 GEMM, `arch_id = 1000 + spirv_id`) into one deterministic
-/// BLAKE3-verified `NFAT` v3 container (`noble_apple_metal_msl31.nfat3`), verifying round-trip
-/// extraction and structural Metal 3.1 validation on every slice.
+/// Pack ALL 53 native Apple Metal 3.1 compute shaders (`49` compiled from `.nssa.gpu` + `4`
+/// hardware `simdgroup_matrix` GEMMs `1006, 1007, 1008, 1053`, `arch_id = 1000 + spirv_id`)
+/// into one deterministic BLAKE3-verified `NFAT` v3 container (`noble_apple_metal_msl31.nfat3`),
+/// verifying VC invariants, round-trip extraction, and structural Metal 3.1 validation on every slice.
 pub fn pack_apple_metal_universal_nfat_v3(
 ) -> Result<AppleMetalUniversalNfatV3Bundle, TensorKernelError> {
-    let mut items: Vec<(u32, u32, MslModuleArtifact)> =
-        Vec::with_capacity(UNIVERSAL_NSSA_GPU_SOURCES.len() + 1);
-    for &(spirv_id, src) in UNIVERSAL_NSSA_GPU_SOURCES {
-        let art = compile_nssa_gpu_source_to_msl(src)?;
-        items.push((NFAT_ARCH_METAL_OFFSET + spirv_id, spirv_id, art));
+    let sources = crate::nssa_gpu_templates::all_49_nssa_gpu_compute_sources();
+    let mut items: Vec<(u32, u32, MslModuleArtifact)> = Vec::with_capacity(sources.len() + 4);
+    for (spirv_id, src) in &sources {
+        let prog = parse_nssa_gpu(src)?;
+        crate::nssa_gpu_vcgen::verify_nssa_gpu_vc(&prog)?;
+        let art = compile_nssa_gpu_to_msl(&prog)?;
+        items.push((NFAT_ARCH_METAL_OFFSET + *spirv_id, *spirv_id, art));
     }
-    let sg_gemm = emit_msl_simdgroup_matrix_q4_gemm_batch16()?;
-    items.push((NFAT_ARCH_METAL_OFFSET + 53, 53, sg_gemm));
+    items.push((
+        NFAT_ARCH_METAL_OFFSET + 6,
+        6,
+        emit_msl_simdgroup_matrix_gemm_named("noble_coopmat_fp16_f32_gemm", 3)?,
+    ));
+    items.push((
+        NFAT_ARCH_METAL_OFFSET + 7,
+        7,
+        emit_msl_simdgroup_matrix_gemm_named("noble_coopmat_32x32_fp16_f32_gemm", 3)?,
+    ));
+    items.push((
+        NFAT_ARCH_METAL_OFFSET + 8,
+        8,
+        emit_msl_simdgroup_matrix_gemm_named("noble_coopmat_q4_f32_gemm", 3)?,
+    ));
+    items.push((
+        NFAT_ARCH_METAL_OFFSET + 53,
+        53,
+        emit_msl_simdgroup_matrix_q4_gemm_batch16()?,
+    ));
     items.sort_by_key(|(mid, _, _)| *mid);
 
     let count = items.len();

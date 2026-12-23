@@ -29,6 +29,7 @@ noble-isa-lap = { path = "../noble-isa-lap" }
 noble-ssa = { path = "../noble-ssa" }
 noble-verify-core = { path = "../noble-verify-core" }
 noble-verify-ext = { path = "../noble-verify-ext" }
+noble-store-core = { path = "../noble-store-core" }
 noble-pcc = { path = "../noble-pcc" }
 noble-pcc-core = { path = "../noble-pcc-core" }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

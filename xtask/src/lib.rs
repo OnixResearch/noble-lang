@@ -23,6 +23,7 @@ pub mod vermilion;
 pub mod verus_pins;
 
 // Worker 3 (xt-pqc-lean)
+pub mod gpu_npkg;
 pub mod lean_checks;
 pub mod pqc_silicon;
 pub mod verify_pqc;

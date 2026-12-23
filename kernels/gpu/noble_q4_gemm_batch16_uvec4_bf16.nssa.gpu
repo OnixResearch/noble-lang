@@ -1,0 +1,217 @@
+// Noble SSA GPU Kernel -- arch_id = 48: 16-Token Weight-Reusing Batched Q4 GEMM (4 KB zero-barrier SRAM)
+// Reads each Q4 weight uvec4 + BF16 (scale, bias) ONCE across up to 16 concurrent tokens!
+// LocalSize: (32, 2, 1), 16 lanes/row (4 rows/WG), Grid: (1, ceil(N/4), ceil(B/16))
+// PushConstants: [N, K, (B << 1) | add_res, dst_off]
+
+gpu_kernel @noble_q4_gemm_batch16_uvec4_bf16 local_size(32, 2, 1) {
+    @buf(0) %x : buf<vec4>
+    @buf(1) %w : buf<uvec4>
+    @buf(2) %s : buf<u32>
+    @buf(3) %b : buf<u32>
+    @buf(4) %y : buf<f32>
+    @wg %sacc : wg<f32>[1024]
+
+    %wg_y    = gpu.wg_id.y
+    %wg_z    = gpu.wg_id.z
+    %lx      = gpu.lid.x
+    %ly      = gpu.lid.y
+    %n_val   = pc.u32 0
+    %k_val   = pc.u32 1
+    %fb_val  = pc.u32 2
+    %dst_off = pc.u32 3
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c3   = const.u32 3
+    %c4   = const.u32 4
+    %c5   = const.u32 5
+    %c6   = const.u32 6
+    %c8   = const.u32 8
+    %c12  = const.u32 12
+    %c15  = const.u32 15
+    %c16  = const.u32 16
+    %c20  = const.u32 20
+    %c24  = const.u32 24
+    %c28  = const.u32 28
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %lane    = u32.and %lx, %c15
+    %hw      = u32.shr %lx, %c4
+    %ly2     = u32.shl %ly, %c1
+    %lrow    = u32.add %ly2, %hw
+    %ly32    = u32.shl %ly, %c5
+    %tid     = u32.add %ly32, %lx
+    %wgy4    = u32.shl %wg_y, %c2
+    %row     = u32.add %wgy4, %lrow
+    %t_base  = u32.shl %wg_z, %c4
+    %batch_n = u32.shr %fb_val, %c1
+    %add_res = u32.and %fb_val, %c1
+
+    %row_ok = u32.ult %row, %n_val
+    if %row_ok {
+        %k_uvec   = u32.shr %k_val, %c5
+        %k_groups = u32.shr %k_val, %c6
+        %k_vec4   = u32.shr %k_val, %c2
+        %w_rbase  = u32.mul %row, %k_uvec
+        %g_rbase  = u32.mul %row, %k_groups
+        %te_cand  = u32.add %t_base, %c16
+        %te_lt    = u32.ult %te_cand, %batch_n
+        %t_end    = select %te_lt, %te_cand, %batch_n
+        %t_cnt    = u32.sub %t_end, %t_base
+
+        // Phase 1: Zero private sacc[t * 64 + tid]
+        for (%zt: u32 = %c0) bounded u32.ult %zt, %t_cnt {
+            %zt64 = u32.shl %zt, %c6
+            %zi   = u32.add %zt64, %tid
+            wg.store %sacc[%zi], %cf0
+            %zt_n = u32.add %zt, %c1
+            next (%zt_n)
+        }
+
+        // Phase 2: Outer K-loop loads W uvec4 + BF16 (scale, bias) ONCE per <=16 tokens
+        for (%u: u32 = %lane) bounded u32.ult %u, %k_uvec {
+            %w_idx = u32.add %w_rbase, %u
+            %g_off = u32.shr %u, %c1
+            %g_idx = u32.add %g_rbase, %g_off
+            %wv    = buf.load %w[%w_idx]
+            %w0    = vec.extract %wv, 0
+            %w1    = vec.extract %wv, 1
+            %w2    = vec.extract %wv, 2
+            %w3    = vec.extract %wv, 3
+
+            %sb_w  = u32.shr %g_idx, %c1
+            %par   = u32.and %g_idx, %c1
+            %inv_p = u32.xor %par, %c1
+            %bf_sh = u32.shl %inv_p, %c4
+            %sp    = buf.load %s[%sb_w]
+            %bp    = buf.load %b[%sb_w]
+            %s_sh  = u32.shl %sp, %bf_sh
+            %s_b   = u32.and %s_sh, %c_hi
+            %sc    = u32.bitcast_f32 %s_b
+            %b_sh  = u32.shl %bp, %bf_sh
+            %b_b   = u32.and %b_sh, %c_hi
+            %bi    = u32.bitcast_f32 %b_b
+
+            %x_koff = u32.shl %u, %c3
+            for (%t: u32 = %c0) bounded u32.ult %t, %t_cnt {
+                %tok   = u32.add %t_base, %t
+                %xtb   = u32.mul %tok, %k_vec4
+                %xb    = u32.add %xtb, %x_koff
+
+                for (%wi: u32 = %c0, %dq: f32 = %cf0, %xs: f32 = %cf0) bounded u32.ult %wi, %c4 {
+                    %is1  = u32.eq %wi, %c1
+                    %is3  = u32.eq %wi, %c3
+                    %is2p = u32.uge %wi, %c2
+                    %wa   = select %is1, %w1, %w0
+                    %wb   = select %is3, %w3, %w2
+                    %word = select %is2p, %wb, %wa
+
+                    %wi2 = u32.shl %wi, %c1
+                    %xi0 = u32.add %xb, %wi2
+                    %xi1 = u32.add %xi0, %c1
+                    %xv0 = buf.load %x[%xi0]
+                    %xv1 = buf.load %x[%xi1]
+                    %x0  = vec.extract %xv0, 0
+                    %x1  = vec.extract %xv0, 1
+                    %x2  = vec.extract %xv0, 2
+                    %x3  = vec.extract %xv0, 3
+                    %x4  = vec.extract %xv1, 0
+                    %x5  = vec.extract %xv1, 1
+                    %x6  = vec.extract %xv1, 2
+                    %x7  = vec.extract %xv1, 3
+
+                    %n0u = u32.and %word, %c15
+                    %n0f = u32.to_f32 %n0u
+                    %n1s = u32.shr %word, %c4
+                    %n1u = u32.and %n1s, %c15
+                    %n1f = u32.to_f32 %n1u
+                    %n2s = u32.shr %word, %c8
+                    %n2u = u32.and %n2s, %c15
+                    %n2f = u32.to_f32 %n2u
+                    %n3s = u32.shr %word, %c12
+                    %n3u = u32.and %n3s, %c15
+                    %n3f = u32.to_f32 %n3u
+                    %n4s = u32.shr %word, %c16
+                    %n4u = u32.and %n4s, %c15
+                    %n4f = u32.to_f32 %n4u
+                    %n5s = u32.shr %word, %c20
+                    %n5u = u32.and %n5s, %c15
+                    %n5f = u32.to_f32 %n5u
+                    %n6s = u32.shr %word, %c24
+                    %n6u = u32.and %n6s, %c15
+                    %n6f = u32.to_f32 %n6u
+                    %n7u = u32.shr %word, %c28
+                    %n7f = u32.to_f32 %n7u
+
+                    %s0   = f32.add %xs, %x0
+                    %s1   = f32.add %s0, %x1
+                    %s2   = f32.add %s1, %x2
+                    %s3   = f32.add %s2, %x3
+                    %s4   = f32.add %s3, %x4
+                    %s5   = f32.add %s4, %x5
+                    %s6   = f32.add %s5, %x6
+                    %xs_n = f32.add %s6, %x7
+
+                    %d0   = f32.fma %n0f, %x0, %dq
+                    %d1   = f32.fma %n1f, %x1, %d0
+                    %d2   = f32.fma %n2f, %x2, %d1
+                    %d3   = f32.fma %n3f, %x3, %d2
+                    %d4   = f32.fma %n4f, %x4, %d3
+                    %d5   = f32.fma %n5f, %x5, %d4
+                    %d6   = f32.fma %n6f, %x6, %d5
+                    %dq_n = f32.fma %n7f, %x7, %d6
+
+                    %wi_n = u32.add %wi, %c1
+                    next (%wi_n, %dq_n, %xs_n)
+                }
+
+                %t64  = u32.shl %t, %c6
+                %si   = u32.add %t64, %tid
+                %old  = wg.load %sacc[%si]
+                %acc1 = f32.fma %dq, %sc, %old
+                %acc2 = f32.fma %xs, %bi, %acc1
+                wg.store %sacc[%si], %acc2
+                %t_n  = u32.add %t, %c1
+                next (%t_n)
+            }
+            %u_n = u32.add %u, %c16
+            next (%u_n)
+        }
+
+        // Phase 3: 16-lane half-warp XOR reduce + lane-0 store for each valid token
+        for (%rt: u32 = %c0) bounded u32.ult %rt, %t_cnt {
+            %rtok = u32.add %t_base, %rt
+            %rt64 = u32.shl %rt, %c6
+            %rsi  = u32.add %rt64, %tid
+            %rv   = wg.load %sacc[%rsi]
+
+            %sh8 = subgroup.shuffle_xor.f32 %rv, %c8
+            %r8  = f32.add %rv, %sh8
+            %sh4 = subgroup.shuffle_xor.f32 %r8, %c4
+            %r4  = f32.add %r8, %sh4
+            %sh2 = subgroup.shuffle_xor.f32 %r4, %c2
+            %r2  = f32.add %r4, %sh2
+            %sh1 = subgroup.shuffle_xor.f32 %r2, %c1
+            %red = f32.add %r2, %sh1
+
+            %is_l0 = u32.eq %lane, %c0
+            if %is_l0 {
+                %yto = u32.mul %rtok, %n_val
+                %yb  = u32.add %dst_off, %yto
+                %yi  = u32.add %yb, %row
+                %has = u32.ne %add_res, %c0
+                if %has {
+                    %oy = buf.load %y[%yi]
+                    %sy = f32.add %oy, %red
+                    buf.store %y[%yi], %sy
+                } else {
+                    buf.store %y[%yi], %red
+                }
+            }
+            %rt_n = u32.add %rt, %c1
+            next (%rt_n)
+        }
+    }
+}

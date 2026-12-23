@@ -250,11 +250,11 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
             .expect("write exported simdgroup_matrix msl");
     }
 
-    // Pack and roundtrip-verify the 29-slice Apple Metal 3.1 NFAT v3 container
+    // Pack and roundtrip-verify the 53-slice Apple Metal 3.1 NFAT v3 container (49 .nssa.gpu + 4 simdgroup_matrix)
     let metal_nfat =
-        pack_apple_metal_universal_nfat_v3().expect("pack 29-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_nfat.slice_count, 29);
-    assert_eq!(metal_nfat.slices.len(), 29);
+        pack_apple_metal_universal_nfat_v3().expect("pack 53-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_nfat.slice_count, 53);
+    assert_eq!(metal_nfat.slices.len(), 53);
     for meta in &metal_nfat.slices {
         assert!(meta.arch_id >= NFAT_ARCH_METAL_OFFSET);
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("hex");
@@ -267,6 +267,13 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
         )
         .unwrap_or_else(|e| panic!("unpack metal slice {}: {e}", meta.entry_name));
         assert_eq!(unpacked.len(), meta.msl_bytes);
+        if let Some(ref dir) = export_msl_dir {
+            std::fs::write(
+                dir.join(format!("arch{}_{}.metal", meta.arch_id, meta.entry_name)),
+                &unpacked,
+            )
+            .expect("write exported 53-slice msl");
+        }
     }
 
     // Fail-closed 1-byte tamper & structural negative controls for Apple Metal 3.1 NFAT v3
@@ -1455,6 +1462,274 @@ fn tv_q8_gemv_q4_fused_swiglu_moe_and_batch_gemm_nssa_gpu() {
                 (out43[t * n + r] - expected).abs() < 1e-4,
                 "arch43 t={t} r={r}: {} vs {expected}",
                 out43[t * n + r]
+            );
+        }
+    }
+}
+
+#[test]
+fn all_49_nssa_gpu_vcgen_3target_and_53_blackwell_ptx_nfat_v3() {
+    use noble_lower::nssa_gpu_msl::compile_nssa_gpu_to_msl;
+    use noble_lower::nssa_gpu_ptx::{
+        compile_nssa_gpu_to_ptx, pack_blackwell_ptx88_universal_nfat_v3,
+        unpack_blackwell_ptx88_nfat_v3_slice, NFAT_ARCH_PTX_OFFSET,
+    };
+    use noble_lower::nssa_gpu_spirv::compile_nssa_gpu_to_spirv15;
+    use noble_lower::nssa_gpu_templates::all_49_nssa_gpu_compute_sources;
+    use noble_lower::nssa_gpu_vcgen::{emit_nssa_gpu_lean435_certificate, verify_nssa_gpu_vc};
+
+    let all49 = all_49_nssa_gpu_compute_sources();
+    assert_eq!(all49.len(), 49);
+
+    let spirv_val = find_spirv_val();
+    let tmp = std::env::temp_dir().join(format!("noble-w11-49nssa-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let mut vc_reports = Vec::with_capacity(49);
+    for (arch_id, src) in &all49 {
+        let prog = parse_nssa_gpu(src)
+            .unwrap_or_else(|e| panic!("parse arch_id={arch_id} failed: {e}"));
+        let vc = verify_nssa_gpu_vc(&prog)
+            .unwrap_or_else(|e| panic!("VC verify arch_id={arch_id} failed: {e}"));
+        assert!(vc.wg_sram_bytes <= 32 * 1024);
+        assert!(vc.barrier_uniform);
+        assert!(vc.bounded_loops_only);
+
+        let spv = compile_nssa_gpu_to_spirv15(&prog)
+            .unwrap_or_else(|e| panic!("SPIR-V compile arch_id={arch_id} failed: {e}"));
+        if let Some(ref sv) = spirv_val {
+            let p = tmp.join(format!("arch{arch_id}_{}.spv", prog.name));
+            std::fs::write(&p, &spv.binary_bytes).expect("write spv");
+            let out = Command::new(sv)
+                .arg("--target-env")
+                .arg("vulkan1.3")
+                .arg(&p)
+                .output()
+                .expect("run spirv-val");
+            assert!(
+                out.status.success(),
+                "spirv-val failed on arch_id={arch_id} ({}):\n{}",
+                prog.name,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let msl = compile_nssa_gpu_to_msl(&prog)
+            .unwrap_or_else(|e| panic!("Metal MSL compile arch_id={arch_id} failed: {e}"));
+        assert!(!msl.msl_source.is_empty());
+        let ptx = compile_nssa_gpu_to_ptx(&prog, "sm_121a")
+            .unwrap_or_else(|e| panic!("Blackwell PTX compile arch_id={arch_id} failed: {e}"));
+        assert!(ptx.ptx_source.contains(".target sm_121a"));
+        vc_reports.push((*arch_id, vc));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Emit Lean 4.35 GPU VC certificate and verify structural properties
+    let lean_cert = emit_nssa_gpu_lean435_certificate(&vc_reports);
+    assert!(lean_cert.contains("namespace NobleNssaGpuCert"));
+    assert!(lean_cert.contains("theorem all_nssa_gpu_kernels_vc_valid"));
+    if let Ok(cert_path) = std::env::var("NOBLE_EXPORT_GPU_VC_LEAN_PATH") {
+        std::fs::write(&cert_path, &lean_cert).expect("write gpu vc lean cert");
+    }
+
+    // VC negative control 1: barrier inside thread-varying `if` MUST fail closed!
+    let bad_div_barrier = r#"
+gpu_kernel @bad_divergent_barrier local_size(32, 1, 1) {
+    @buf(0) %x : buf<f32>
+    %lx = gpu.lid.x
+    %c0 = const.u32 0
+    %cond = u32.eq %lx, %c0
+    if %cond {
+        gpu.barrier.wg
+    }
+}
+"#;
+    let bad_prog = parse_nssa_gpu(bad_div_barrier).expect("parse bad barrier");
+    assert!(
+        verify_nssa_gpu_vc(&bad_prog).is_err(),
+        "divergent barrier inside thread-varying if MUST be rejected by static VC"
+    );
+
+    // VC negative control 2: @wg SRAM > 32 KiB MUST fail closed!
+    let bad_sram = r#"
+gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
+    @buf(0) %x : buf<f32>
+    @wg %huge : wg<f32>[16384]
+    %c0 = const.u32 0
+    %v = wg.load %huge[%c0]
+    buf.store %x[%c0], %v
+}
+"#;
+    let bad_sram_prog = parse_nssa_gpu(bad_sram).expect("parse bad sram");
+    assert!(
+        verify_nssa_gpu_vc(&bad_sram_prog).is_err(),
+        "SRAM > 32 KiB MUST be rejected by static VC"
+    );
+
+    // Pack and roundtrip-verify the 53-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
+    let ptx_nfat = pack_blackwell_ptx88_universal_nfat_v3()
+        .expect("pack 53-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_nfat.slice_count, 53);
+    assert_eq!(ptx_nfat.slices.len(), 53);
+    let export_ptx_dir = std::env::var("NOBLE_EXPORT_PTX_DIR").ok().map(PathBuf::from);
+    if let Some(ref dir) = export_ptx_dir {
+        std::fs::create_dir_all(dir).expect("mkdir export ptx");
+    }
+    for meta in &ptx_nfat.slices {
+        assert!(meta.arch_id >= NFAT_ARCH_PTX_OFFSET);
+        let pin = blake3::Hash::from_hex(&meta.ptx_blake3).expect("ptx hex");
+        let unpacked = unpack_blackwell_ptx88_nfat_v3_slice(
+            &ptx_nfat.nfat_bytes,
+            meta.arch_id,
+            &meta.entry_name,
+            Some(*pin.as_bytes()),
+        )
+        .unwrap_or_else(|e| panic!("unpack ptx slice {}: {e}", meta.entry_name));
+        assert_eq!(unpacked.len(), meta.ptx_bytes);
+        if let Some(ref dir) = export_ptx_dir {
+            std::fs::write(
+                dir.join(format!("arch{}_{}.ptx", meta.arch_id, meta.entry_name)),
+                &unpacked,
+            )
+            .expect("write exported ptx");
+        }
+    }
+    let mut bad_ptx = ptx_nfat.nfat_bytes.clone();
+    let last = bad_ptx.len() - 1;
+    bad_ptx[last] ^= 0x01;
+    assert!(
+        unpack_blackwell_ptx88_nfat_v3_slice(
+            &bad_ptx,
+            NFAT_ARCH_PTX_OFFSET + 58,
+            "noble_residual_rmsnorm_vec4_bf16",
+            None,
+        )
+        .is_err(),
+        "tampered Blackwell PTX NFAT v3 slice must fail closed"
+    );
+}
+
+#[test]
+fn tv_wave11_sub4bit_q2_bitnet_q2moe_and_batch16_nssa_gpu() {
+    use noble_lower::nssa_gpu_templates::nssa_gpu_source_for_arch;
+
+    let n = 8usize;
+    let k = 128usize;
+    let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.073).sin()).collect();
+
+    // 1. arch_id = 35: Q2 affine GEMV
+    let prog_35 = parse_nssa_gpu(&nssa_gpu_source_for_arch(35).unwrap()).expect("parse arch35");
+    let k_u32_q2 = k / 16;
+    let k_groups = k / 64;
+    let mut w_q2 = vec![0u32; n * k_u32_q2];
+    let mut s_f32 = vec![0.0_f32; n * k_groups];
+    let mut b_f32 = vec![0.0_f32; n * k_groups];
+    for r in 0..n {
+        for g in 0..k_groups {
+            s_f32[r * k_groups + g] = 0.05 + 0.02 * ((r + g) as f32);
+            b_f32[r * k_groups + g] = -0.15 + 0.03 * (r as f32);
+        }
+        for wi in 0..k_u32_q2 {
+            let mut word = 0u32;
+            for j in 0..16 {
+                word |= (((r * 3 + wi * 5 + j) & 3) as u32) << (j * 2);
+            }
+            w_q2[r * k_u32_q2 + wi] = word;
+        }
+    }
+    let s_p: Vec<u32> = s_f32.chunks_exact(2).map(|c| pack_bf16_pair(c[0], c[1])).collect();
+    let b_p: Vec<u32> = b_f32.chunks_exact(2).map(|c| pack_bf16_pair(c[0], c[1])).collect();
+    let mut bufs_35 = vec![
+        GpuEvalBuffer::from_f32(&x),
+        GpuEvalBuffer::from_u32(&w_q2),
+        GpuEvalBuffer::from_u32(&s_p),
+        GpuEvalBuffer::from_u32(&b_p),
+        GpuEvalBuffer::zeroed_words(n),
+    ];
+    eval_nssa_gpu(&prog_35, [1, (n as u32).div_ceil(8), 1], [n as u32, k as u32, 0, 0], &mut bufs_35)
+        .expect("eval arch35");
+    let out35 = bufs_35[4].to_f32();
+    for r in 0..n {
+        let mut expected = 0.0_f32;
+        for c in 0..k {
+            let code = (w_q2[r * k_u32_q2 + c / 16] >> ((c % 16) * 2)) & 3;
+            let sc = bf16_to_f32(bf16_trunc(s_f32[r * k_groups + c / 64]));
+            let bi = bf16_to_f32(bf16_trunc(b_f32[r * k_groups + c / 64]));
+            expected += x[c] * ((code as f32) * sc + bi);
+        }
+        assert!((out35[r] - expected).abs() < 1e-4, "arch35 row {r}: {} vs {expected}", out35[r]);
+    }
+
+    // 2. arch_id = 36: BitNet 1.58-bit ternary GEMV (4 bindings: X, W, S, Y)
+    let prog_36 = parse_nssa_gpu(&nssa_gpu_source_for_arch(36).unwrap()).expect("parse arch36");
+    let mut bufs_36 = vec![
+        GpuEvalBuffer::from_f32(&x),
+        GpuEvalBuffer::from_u32(&w_q2),
+        GpuEvalBuffer::from_u32(&s_p),
+        GpuEvalBuffer::zeroed_words(n),
+    ];
+    eval_nssa_gpu(&prog_36, [1, (n as u32).div_ceil(8), 1], [n as u32, k as u32, 0, 0], &mut bufs_36)
+        .expect("eval arch36");
+    let out36 = bufs_36[3].to_f32();
+    for r in 0..n {
+        let mut expected = 0.0_f32;
+        for c in 0..k {
+            let code = (w_q2[r * k_u32_q2 + c / 16] >> ((c % 16) * 2)) & 3;
+            let wv = match code {
+                1 => 1.0_f32,
+                2 => -1.0_f32,
+                _ => 0.0_f32,
+            };
+            let sc = bf16_to_f32(bf16_trunc(s_f32[r * k_groups + c / 64]));
+            expected += x[c] * wv * sc;
+        }
+        assert!((out36[r] - expected).abs() < 1e-4, "arch36 row {r}: {} vs {expected}", out36[r]);
+    }
+
+    // 3. arch_id = 48: 16-token Batch16 Q4 GEMM (B = 5, add_res = 1)
+    let prog_48 = parse_nssa_gpu(&nssa_gpu_source_for_arch(48).unwrap()).expect("parse arch48");
+    let k_u32_q4 = k / 8;
+    let mut w_q4 = vec![0u32; n * k_u32_q4];
+    for r in 0..n {
+        for wi in 0..k_u32_q4 {
+            let mut word = 0u32;
+            for j in 0..8 {
+                word |= (((r * 7 + wi * 3 + j) & 15) as u32) << (j * 4);
+            }
+            w_q4[r * k_u32_q4 + wi] = word;
+        }
+    }
+    let batch = 5usize;
+    let xb: Vec<f32> = (0..batch * k).map(|i| ((i as f32) * 0.051).cos()).collect();
+    let y0: Vec<f32> = (0..batch * n).map(|i| (i as f32) * 0.05).collect();
+    let mut bufs_48 = vec![
+        GpuEvalBuffer::from_f32(&xb),
+        GpuEvalBuffer::from_u32(&w_q4),
+        GpuEvalBuffer::from_u32(&s_p),
+        GpuEvalBuffer::from_u32(&b_p),
+        GpuEvalBuffer::from_f32(&y0),
+    ];
+    eval_nssa_gpu(
+        &prog_48,
+        [1, (n as u32).div_ceil(4), (batch as u32).div_ceil(16)],
+        [n as u32, k as u32, ((batch as u32) << 1) | 1, 0],
+        &mut bufs_48,
+    )
+    .expect("eval arch48");
+    let out48 = bufs_48[4].to_f32();
+    for t in 0..batch {
+        for r in 0..n {
+            let mut expected = y0[t * n + r];
+            for c in 0..k {
+                let nib = (w_q4[r * k_u32_q4 + c / 8] >> ((c % 8) * 4)) & 15;
+                let sc = bf16_to_f32(bf16_trunc(s_f32[r * k_groups + c / 64]));
+                let bi = bf16_to_f32(bf16_trunc(b_f32[r * k_groups + c / 64]));
+                expected += xb[t * k + c] * ((nib as f32) * sc + bi);
+            }
+            assert!(
+                (out48[t * n + r] - expected).abs() < 1e-4,
+                "arch48 t={t} r={r}: {} vs {expected}",
+                out48[t * n + r]
             );
         }
     }

@@ -9,14 +9,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use noble_lower::apple_amx_v2::{
-    pack_amx_v2_npkg_v3_universal, render_amx_v2_lean435_base_module,
+    pack_amx_v2_npkg_v3_triple_universal, render_amx_v2_lean435_base_module,
     render_amx_v2_lean435_proof_module, render_amx_v2_lean435_spec_module,
     AMX_V2_KERNEL_VALID_PRED, AMX_V2_LUT_CODE_DEF, AMX_V2_LUT_LEAN_ROOT,
     AMX_V2_XNOR_CODE_DEF, AMX_V2_XNOR_LEAN_ROOT,
 };
+use noble_lower::noble_store_publish::{
+    publish_universal_gpu_to_noble_store, verify_noble_store_hostile_roundtrip,
+    UniversalGpuNobleStorePayload,
+};
+use noble_lower::nssa_gpu_ir::parse_nssa_gpu;
 use noble_lower::nssa_gpu_msl::{
     pack_apple_metal_universal_nfat_v3, unpack_apple_metal_nfat_v3_slice,
 };
+use noble_lower::nssa_gpu_ptx::{
+    pack_blackwell_ptx88_universal_nfat_v3, unpack_blackwell_ptx88_nfat_v3_slice,
+};
+use noble_lower::nssa_gpu_templates::all_49_nssa_gpu_compute_sources;
+use noble_lower::nssa_gpu_vcgen::{emit_nssa_gpu_lean435_certificate, verify_nssa_gpu_vc};
 use noble_lower::spirv_qwen3_borealis::{
     pack_borealis_qwen3_full_nfat_v3, unpack_multi_nfat_v3_slice,
 };
@@ -114,11 +124,12 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Also pack & verify the 29-slice Apple Metal 3.1 MSL NFAT v3 universal container!
+    // Also pack & verify ALL 53 Apple Metal 3.1 MSL slices + ALL 53 Blackwell PTX 8.8 slices
+    // + Lean 4.35 GPU VC certificate across all 49 single-source .nssa.gpu compute kernels!
     let metal_bundle =
-        pack_apple_metal_universal_nfat_v3().expect("pack 29-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_bundle.slice_count, 29);
-    assert_eq!(metal_bundle.slices.len(), 29);
+        pack_apple_metal_universal_nfat_v3().expect("pack 53-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_bundle.slice_count, 53);
+    assert_eq!(metal_bundle.slices.len(), 53);
     for meta in &metal_bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("metal slice hex");
         let msl = unpack_apple_metal_nfat_v3_slice(
@@ -132,20 +143,52 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
         assert_eq!(msl.len(), meta.msl_bytes);
     }
 
-    // Optional production bundle export (Lean 4.35 + LMS-signed .npkg v3 dual-pinning
-    // BOTH the 53-shader Borealis SPIR-V NFAT v3 AND the 29-shader Apple Metal 3.1 MSL NFAT v3!)
-    if let (Ok(export_dir), Some(lean_bin)) = (
-        std::env::var("NOBLE_EXPORT_QWEN3_BUNDLE_DIR"),
-        find_lean_bin_dir(),
-    ) {
-        export_signed_qwen3_bundle(
-            &export_dir,
-            &lean_bin,
-            &bundle.nfat_bytes,
-            &bundle.nfat_blake3,
-            &metal_bundle.nfat_bytes,
-            &metal_bundle.nfat_blake3,
-        );
+    let ptx_bundle = pack_blackwell_ptx88_universal_nfat_v3()
+        .expect("pack 53-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_bundle.slice_count, 53);
+    assert_eq!(ptx_bundle.slices.len(), 53);
+    for meta in &ptx_bundle.slices {
+        let pin = blake3::Hash::from_hex(&meta.ptx_blake3).expect("ptx slice hex");
+        let ptx = unpack_blackwell_ptx88_nfat_v3_slice(
+            &ptx_bundle.nfat_bytes,
+            meta.arch_id,
+            &meta.entry_name,
+            Some(*pin.as_bytes()),
+        )
+        .unwrap_or_else(|e| panic!("unpack ptx slice {}: {e}", meta.entry_name));
+        assert_eq!(ptx.len(), meta.ptx_bytes);
+    }
+
+    let vc_reports: Vec<_> = all_49_nssa_gpu_compute_sources()
+        .into_iter()
+        .map(|(id, src)| {
+            let prog = parse_nssa_gpu(&src).expect("parse nssa");
+            (id, verify_nssa_gpu_vc(&prog).expect("vc verify"))
+        })
+        .collect();
+    let gpu_vc_lean_cert = emit_nssa_gpu_lean435_certificate(&vc_reports);
+    let gpu_vc_lean_cert_blake3 = blake3::hash(gpu_vc_lean_cert.as_bytes()).to_hex().to_string();
+
+    // Production bundle + Native Content-Addressed Noble Store export (Lean 4.35 + LMS-signed
+    // .npkg v3 triple-pinning ALL 53x3=159 GPU shaders + Lean 4.35 GPU VC cert!)
+    if let Some(lean_bin) = find_lean_bin_dir() {
+        let export_bundle_dir = std::env::var("NOBLE_EXPORT_QWEN3_BUNDLE_DIR").ok();
+        let export_store_dir = std::env::var("NOBLE_EXPORT_NOBLE_STORE_DIR").ok();
+        if export_bundle_dir.is_some() || export_store_dir.is_some() {
+            export_signed_qwen3_bundle(
+                export_bundle_dir.as_deref(),
+                export_store_dir.as_deref(),
+                &lean_bin,
+                &bundle.nfat_bytes,
+                &bundle.nfat_blake3,
+                &metal_bundle.nfat_bytes,
+                &metal_bundle.nfat_blake3,
+                &ptx_bundle.nfat_bytes,
+                &ptx_bundle.nfat_blake3,
+                gpu_vc_lean_cert.as_bytes(),
+                &gpu_vc_lean_cert_blake3,
+            );
+        }
     }
 }
 
@@ -364,12 +407,17 @@ fn noble_tensor_compiler_parametric_matrix_passes_khronos_spirv_val() {
 }
 
 fn export_signed_qwen3_bundle(
-    export_dir: &str,
+    export_dir: Option<&str>,
+    noble_store_dir: Option<&str>,
     lean_bin: &str,
     nfat_bytes: &[u8],
     nfat_blake3: &str,
     metal_nfat_bytes: &[u8],
     metal_nfat_blake3: &str,
+    ptx_nfat_bytes: &[u8],
+    ptx_nfat_blake3: &str,
+    gpu_vc_lean_cert_bytes: &[u8],
+    gpu_vc_lean_cert_blake3: &str,
 ) {
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-lean-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -478,15 +526,32 @@ fn export_signed_qwen3_bundle(
     )
     .expect("xnor pin");
 
-    // Dual-pin BOTH the 53-shader Borealis SPIR-V NFAT v3 AND the 29-shader Apple Metal 3.1
-    // MSL NFAT v3 container BLAKE3 hashes directly inside the LMS-authenticated .npkg v3!
-    let pkg = pack_amx_v2_npkg_v3_universal(
+    // Verify the generated Lean 4.35 GPU VC certificate with `lean -DwarningAsError=true`!
+    let cert_path = tmp.join("NssaGpuCertificates.lean");
+    std::fs::write(&cert_path, gpu_vc_lean_cert_bytes).expect("write gpu vc cert");
+    let cert_out = Command::new(format!("{lean_bin}/lean"))
+        .env("PATH", &path_env)
+        .arg("-DwarningAsError=true")
+        .arg(&cert_path)
+        .output()
+        .expect("lean check NssaGpuCertificates.lean");
+    assert!(
+        cert_out.status.success(),
+        "Lean 4.35 NssaGpuCertificates.lean FAILED:\n{}",
+        String::from_utf8_lossy(&cert_out.stderr)
+    );
+
+    // Triple-pin ALL 3 GPU NFAT v3 containers (53 SPIR-V + 53 Metal 3.1 + 53 Blackwell PTX 8.8)
+    // AND the Lean 4.35 GPU VC certificate inside ONE LMS-authenticated .npkg v3!
+    let pkg = pack_amx_v2_npkg_v3_triple_universal(
         &lut_nld1,
         &xnor_nld1,
         Some(nfat_blake3),
         Some(metal_nfat_blake3),
+        Some(ptx_nfat_blake3),
+        Some(gpu_vc_lean_cert_blake3),
     )
-    .expect("pack dual-pinned universal npkg");
+    .expect("pack triple-pinned universal npkg");
 
     // Deterministic SP 800-208 LMS_SHAKE_M32_H5 release signer
     let tree_i: [u8; 16] = *b"M2ULTRA!QWEN3NP3";
@@ -623,24 +688,84 @@ fn export_signed_qwen3_bundle(
     let admitted = verify_npkg_v3_and_admit(&pkg.npkg_bytes, &auth, &policy).expect("admit");
     assert!(admitted.view().admitted());
 
-    let out = Path::new(export_dir);
-    std::fs::create_dir_all(out).expect("mkdir export");
-    std::fs::write(out.join("noble_qwen3_m2_ultra.npkg"), &pkg.npkg_bytes).expect("write npkg");
-    std::fs::write(out.join("noble_qwen3_borealis.nfat3"), nfat_bytes).expect("write nfat3");
-    std::fs::write(out.join("noble_apple_metal_msl31.nfat3"), metal_nfat_bytes)
-        .expect("write metal nfat3");
-    std::fs::write(out.join("base_checkpoint.ndjson"), base_ndjson.as_bytes()).expect("write base");
-    std::fs::write(out.join("lms_pubkey.bin"), pk_bytes).expect("write pk");
-    std::fs::write(out.join("lms_sig.bin"), &sig_bytes).expect("write sig");
-    std::fs::write(out.join("lut_meaning_pin.bin"), lut_pin).expect("write lut pin");
-    std::fs::write(out.join("xnor_meaning_pin.bin"), xnor_pin).expect("write xnor pin");
+    if let Some(dir) = export_dir {
+        let out = Path::new(dir);
+        std::fs::create_dir_all(out).expect("mkdir export");
+        std::fs::write(out.join("noble_qwen3_m2_ultra.npkg"), &pkg.npkg_bytes).expect("write npkg");
+        std::fs::write(out.join("noble_qwen3_borealis.nfat3"), nfat_bytes).expect("write nfat3");
+        std::fs::write(out.join("noble_apple_metal_msl31.nfat3"), metal_nfat_bytes)
+            .expect("write metal nfat3");
+        std::fs::write(out.join("noble_blackwell_ptx88_sm121a.nfat3"), ptx_nfat_bytes)
+            .expect("write ptx nfat3");
+        std::fs::write(out.join("nssa_gpu_vc_cert.lean"), gpu_vc_lean_cert_bytes)
+            .expect("write vc cert");
+        std::fs::write(out.join("base_checkpoint.ndjson"), base_ndjson.as_bytes()).expect("write base");
+        std::fs::write(out.join("lms_pubkey.bin"), pk_bytes).expect("write pk");
+        std::fs::write(out.join("lms_sig.bin"), &sig_bytes).expect("write sig");
+        std::fs::write(out.join("lut_meaning_pin.bin"), lut_pin).expect("write lut pin");
+        std::fs::write(out.join("xnor_meaning_pin.bin"), xnor_pin).expect("write xnor pin");
+    }
+
+    // Publish into a real Content-Addressed Native Noble Store (`noble-store-core`)
+    // and run full hostile-store roundtrip + 1-byte tamper negative control!
+    let store_payload = UniversalGpuNobleStorePayload {
+        npkg_v3_bytes: &pkg.npkg_bytes,
+        spirv_nfat_v3_bytes: nfat_bytes,
+        metal_nfat_v3_bytes: metal_nfat_bytes,
+        ptx_nfat_v3_bytes: ptx_nfat_bytes,
+        base_checkpoint_bytes: base_ndjson.as_bytes(),
+        lms_pubkey_bytes: &pk_bytes,
+        lms_sig_bytes: &sig_bytes,
+        lut_meaning_pin_bytes: &lut_pin,
+        xnor_meaning_pin_bytes: &xnor_pin,
+        gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
+        spirv_slice_count: 53,
+        metal_slice_count: 53,
+        ptx_slice_count: 53,
+    };
+    let target_store = noble_store_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.join("noble-store-selftest"));
+    let _ = std::fs::remove_dir_all(&target_store);
+    let pub_rep = publish_universal_gpu_to_noble_store(&target_store, &store_payload)
+        .expect("publish universal GPU bundle into native Noble Store");
+    let rt = verify_noble_store_hostile_roundtrip(&target_store)
+        .expect("hostile-store roundtrip verification");
+    assert_eq!(rt.artifacts["noble_qwen3_m2_ultra.npkg"], pkg.npkg_bytes);
+    assert_eq!(rt.artifacts["noble_qwen3_borealis.nfat3"], nfat_bytes);
+    assert_eq!(rt.artifacts["noble_apple_metal_msl31.nfat3"], metal_nfat_bytes);
+    assert_eq!(rt.artifacts["noble_blackwell_ptx88_sm121a.nfat3"], ptx_nfat_bytes);
+    assert_eq!(rt.artifacts["base_checkpoint.ndjson"], base_ndjson.as_bytes());
+    assert_eq!(rt.artifacts["nssa_gpu_vc_cert.lean"], gpu_vc_lean_cert_bytes);
+
+    // Hostile-store 1-byte tamper negative control in an isolated scratch copy
+    let tamper_dir = tmp.join("noble-store-tamper-test");
+    let _ = std::fs::remove_dir_all(&tamper_dir);
+    let _ = publish_universal_gpu_to_noble_store(&tamper_dir, &store_payload)
+        .expect("publish tamper store");
+    let npkg_root = &pub_rep.manifest.artifacts["noble_qwen3_m2_ultra.npkg"].castore_root;
+    let hex64 = npkg_root
+        .strip_prefix("mantle/castore/")
+        .expect("castore prefix");
+    let blob_path = tamper_dir.join("mantle/castore").join(hex64).join("content");
+    let mut corrupted = std::fs::read(&blob_path).expect("read castore content");
+    corrupted[0] ^= 0x01;
+    std::fs::write(&blob_path, &corrupted).expect("corrupt castore content");
+    assert!(
+        verify_noble_store_hostile_roundtrip(&tamper_dir).is_err(),
+        "hostile-store 1-byte blob corruption MUST fail closed"
+    );
+
     eprintln!(
-        "EXPORTED SIGNED UNIVERSAL NOBLE BUNDLE to {export_dir}: npkg={}B spirv_nfat3={}B (blake3={}) metal_nfat3={}B (blake3={})",
+        "PUBLISHED TRIPLE-UNIVERSAL NOBLE STORE to {}: npkg={}B spirv53={}B metal53={}B ptx53={}B base_chunks={} logical={}B manifest_b3={}",
+        target_store.display(),
         pkg.npkg_bytes.len(),
         nfat_bytes.len(),
-        nfat_blake3,
         metal_nfat_bytes.len(),
-        metal_nfat_blake3,
+        ptx_nfat_bytes.len(),
+        pub_rep.base_checkpoint_chunks_total,
+        pub_rep.total_logical_bytes,
+        &pub_rep.manifest.manifest_blake3[..16],
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
