@@ -1,0 +1,45 @@
+= Wave M3+D5: TCB Minimization (-1,165 TCB Prod LOC) & 32-Kernel Live Native `.npkg` v3 Dogfooding
+:scope: noble
+:status: verified
+
+== Summary
+
+Executed a second minimization + native-dogfooding pass eliminating **`-1,165` more unverified Rust TCB production LOC** (permanently ratcheted from `68,262 -> 67,097`, cumulative `-19,905` LOC / `-22.9%` since Vault #79's `87,002` baseline; total live Option B TCB down to `115,031` LOC) while expanding live OS-W^X native `.npkg` v3 dogfooding from **22 to 32** distinct compiled `.nssa` kernels running directly inside admitted `PROT_READ | PROT_EXEC` memory — reaching **100% (`5/5`) of `kernels/fleet/`** and **100% (`4/4`) of `kernels/stdlib/`**.
+
+== Wave M3 — Unverified TCB Minimization (`68,262 -> 67,097`, `-1,165` Prod LOC)
+
+1. **Eliminated ~315-line copy-pasted ELF64 `PT_DYNAMIC`/`DT_HASH`/`DYNSYM` parser in `crates/noble-witness-check/src/npkg.rs`:**
+   * Exposed `pub(crate) fn audit_so_exported_symbols(so_bytes: &[u8])` in `crates/noble-witness-check/src/package_so.rs` and generalized `audit_so_exec_zero_unverified` with `expected_text_blake3: Option<&[u8; 32]>`.
+   * Deleted 21 duplicated ELF64 constants and the entire duplicated dynamic-segment/symbol-table walker from `crates/noble-witness-check/src/npkg.rs`, delegating `audit_npkg_elf_dynsym_zero_unverified` directly to `package_so::audit_so_exported_symbols`.
+   * Preserved 100% of `DT_GNU_HASH` shadowed-IFUNC, `SHN_ABS`, and `PT_DYNAMIC` mapped-view fail-closed controls (`witness_check_cli`: `18/18` passed).
+2. **Moved zero-production-caller `NSTO` v1 witness wrapper out of TCB `noble-witness-check` (`-848` prod TCB LOC):**
+   * Relocated `crates/noble-witness-check/src/npkg/store_linked.rs` (zero production callers across the entire workspace) to `crates/noble-store-core/src/nsto_witness.rs` (`#[cfg(feature = "std")]`, `#![forbid(unsafe_code)]`, zero `#[allow]`, zero `Deserialize`, zero `..` wildcards) and moved its 40-vector conformance suite to `crates/noble-store-core/tests/store_linked_nsto.rs` (`5/5` passed, including Verus core parity and golden Gen-1/Gen-2 `table_blake3`).
+   * Re-exported the required Verus `store_link_core` symbols through `noble_verify_core::store_linked` so `noble-store-core` requires zero extra crate dependencies and zero `Cargo.lock` churn across all standalone tools (`check-zero-posix`: `7/7` passed across `x86_64`, `aarch64`, and `riscv64gc`).
+3. **Permanent Downward Ceiling Ratchet (`xtask/src/hygiene.rs` & `docs/tcb-rule-ledger.json`):**
+   * Lowered `UNVERIFIED_TCB_PROD_LOC_CEILING` from `68_262` -> **`67_097`** and ratcheted bedrock per-file ceilings downward (`npkg.rs: 1840 -> 1510`, `package_so.rs: 703 -> 692`, `store_linked.rs: 1067 -> 834`, removing relocated `npkg/store_linked.rs`).
+
+== Wave D5 — 10 More Proved `.nssa` Kernels Live in OS-W^X `.npkg` v3 (`22 -> 32` Native Kernels)
+
+1. **Typed Safe Native Fleet, Stdlib, Crypto & Gatekeeper Facade (`tools/noble-verify-abi/src/dogfood_fleet_crypto.rs` + `tests/dogfood_d5_fleet_crypto_gatekeeper_e2e.rs`):**
+   * Compiles, code-binds in ONE Lean 4.35 `.npkg` v3 container, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`), and executes 10 additional proved `.nssa` kernels natively with zero read-only input mutation checks:
+     - `kernels/fleet/aspen_quorum_auth.nssa` (`aspen_quorum_auth`: 2-of-4 HW threshold quorum + all tier rules `-11`/`-12`/`-13`, replay `-5`, host mismatch `-6`, unverified sig `-8`, duplicate shard `-10`, dirty reserved `-14`).
+     - `kernels/fleet/mantle_seal_verify.nssa` (`mantle_seal_verify`: double-build + Zero-Nix + `/dev/null` & `/nix/store/` symlink rules + `-1..-5`, `-10..-12` fail-closed denials).
+     - `kernels/fleet/onixos_rescue_guard.nssa` (`onixos_rescue_guard`: all 4 OnixOS anti-lockout safety laws + `-1..-8` fail-closed denials).
+     - `kernels/stdlib/sha256_compress.nssa` (`noble_stdlib_sha256_compress`: FIPS 180-4 SHA-256 KATs for empty, `"abc"`, and 2-block message + `-1`/`-44` fail-closed state-preservation checks).
+     - `kernels/stdlib/lz4_decompress.nssa` (`noble_stdlib_lz4_decompress`: literal runs, overlapping RLE match, fast 8-byte match + all 5 `-1..-5` fail-closed bounds/truncation checks).
+     - `kernels/crypto/chacha20_block.nssa` (`rfc8439_chacha20_exec`: full 64-byte RFC 8439 §2.3.2 block KAT + §2.4.2 Sunscreen encrypt/decrypt roundtrip + `-1`/`-44`).
+     - `kernels/crypto/poly1305_mac.nssa` (`rfc8439_poly1305_exec`: exact 16-byte RFC 8439 §2.5.2 MAC KAT + constant-time verify `0` / `-33`).
+     - `kernels/crypto/rfc8439_ct_verify.nssa` (`rfc8439_ct_verify_exec`: tag match preserves output; 1-bit flip across all 16 byte positions returns `-33` and fail-closed zeroes output block).
+     - `kernels/crypto/keccak_f1600.nssa` (`keccak_f1600_exec`: 100% bit-exact parity vs Verus-backed `noble_verify_core::pqc_lms` across raw Keccak-f[1600] 24-round permutation, SHA3-384, SHA3-512, and SHAKE256 XOF).
+     - `kernels/gatekeeper/agent_eval_admit.nssa` (`agent_eval_admit`: 100% parity vs `noble_tools::self_dogfood_gate::eval_agent_eval_admit_raw` across allow, dry-run, bad magic, digest mismatch, cap escalation, stack/mem/fuel exceeded, ISA mismatch, replay nonce, and bad flags).
+   * Wired `dogfood_d5_fleet_crypto_gatekeeper_e2e` into Node 3 of `workflows/noble-self-dogfood-100x-rsi.ncl` (`native_kernels_count: 32`) and executed live end-to-end via `lattice run`.
+
+== Verification & Receipts
+
+* `cargo --offline xtask verify-verus`: `2,664` + `113` verified, `0` errors.
+* `cargo --offline xtask check-tcb-hygiene`: `20/20` PASS (`noble-pcc` `16,374 <= 16,396`; `unverified_tcb_prod_loc = 67,097 <= 67,097`).
+* `noble-ci-gates check-tcb-rule-ledger` & `lean-core-uniqueness`: PASS (`0` errors).
+* `cargo --offline xtask check-zero-posix` (`7/7`), `check-tools-wiring`, `dev-check` (`5/5`), `test-cleanroom` (`6/6`), `noble-store-core --test store_linked_nsto` (`5/5`), `noble-witness-check --test witness_check_cli` (`18/18`), `dogfood_d1..d5`: ALL PASS.
+* Live 9-node Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl`: `status: succeeded`, `failures: 0` (`d1_passed..d5_passed: true`, `32` live native OS-W^X `.npkg` v3 kernels).
+
+Upstream Friction: none

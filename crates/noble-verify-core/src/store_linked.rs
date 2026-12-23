@@ -20,17 +20,19 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::store_link_core::{
-    check_hotswap_dep_not_evicted, check_nsto_hotswap_subsumption, parse_nsto_dep_record,
-    parse_nsto_entry_record, parse_nsto_header, resolve_base_table_slot_addr,
-    validate_base_table_disjoint_wx, validate_nsto_code_gaps, validate_nsto_contract_ids_unique,
-    validate_nsto_entry_table, validate_nsto_trampolines, validate_nsto_zero_padding_gap,
-    ContractId256, NstoBaseRegion, NstoCoreError, NstoEntryRecord, NSTO_CODE_ALIGN,
-    NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES, NSTO_ISA_AARCH64_NEON,
-    NSTO_ISA_X86_64_BASELINE, NSTO_MAX_BASE_SLOTS, NSTO_MAX_DEPS, NSTO_MAX_ENTRIES,
-    NSTO_MAX_FILE_BYTES as CORE_NSTO_MAX_FILE_BYTES, NSTO_MAX_GAP_BYTES, NSTO_TRAMPOLINE_STRIDE,
+    check_hotswap_dep_not_evicted, parse_nsto_dep_record, parse_nsto_entry_record,
+    parse_nsto_header, resolve_base_table_slot_addr, validate_base_table_disjoint_wx,
+    validate_nsto_code_gaps, validate_nsto_contract_ids_unique, validate_nsto_entry_table,
+    validate_nsto_trampolines, validate_nsto_zero_padding_gap, ContractId256, NstoBaseRegion,
+    NstoCoreError, NSTO_MAX_BASE_SLOTS, NSTO_MAX_FILE_BYTES as CORE_NSTO_MAX_FILE_BYTES,
     NSTO_WX_PAGE_SIZE_4K,
 };
-pub use noble_pcc_elf_core::store_link_core::{validate_nsto_dep_graph_acyclic, NstoDepCoreError};
+pub use noble_pcc_elf_core::store_link_core::{
+    check_nsto_hotswap_subsumption, validate_nsto_dep_graph_acyclic, NstoDepCoreError,
+    NstoEntryRecord, NSTO_CODE_ALIGN, NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES,
+    NSTO_HEADER_BYTES, NSTO_ISA_AARCH64_NEON, NSTO_ISA_X86_64_BASELINE, NSTO_MAGIC, NSTO_MAX_DEPS,
+    NSTO_MAX_ENTRIES, NSTO_MAX_GAP_BYTES, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
+};
 
 use crate::pqc_lms::ct_root_eq;
 

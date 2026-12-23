@@ -230,11 +230,7 @@ pub(crate) fn compute_so_unverified_text_bytes(
     verified_text_bytes: usize,
     verified: bool,
 ) -> u64 {
-    let raw = if verified {
-        pf_x_len.saturating_sub(verified_text_bytes)
-    } else {
-        pf_x_len
-    };
+    let raw = if verified { pf_x_len.saturating_sub(verified_text_bytes) } else { pf_x_len };
     u64::try_from(raw).unwrap_or(u64::MAX)
 }
 
@@ -407,10 +403,16 @@ fn lookup_sysv_hash(
     Ok(None)
 }
 
+pub(crate) fn audit_so_exported_symbols(
+    so_bytes: &[u8],
+) -> Result<BTreeMap<String, ([u8; 32], usize, u64)>, WitnessCheckError> {
+    Ok(audit_so_exec_zero_unverified(so_bytes, None, None)?.exported_symbols)
+}
+
 fn audit_so_exec_zero_unverified(
     so_bytes: &[u8],
     symbol_name: Option<&str>,
-    expected_text_blake3: &[u8; 32],
+    expected_text_blake3: Option<&[u8; 32]>,
 ) -> Result<AuditedSoExec, WitnessCheckError> {
     let ehdr = parse_elf64_header(so_bytes).map_err(|e| werr("E_WITNESS_ELF_HEADER", format!("ELF64 header invalid: {e:?}")))?;
     if ehdr.e_type != ET_DYN { return Err(werr("E_WITNESS_ELF_TYPE", format!("expected ET_DYN, got {}", ehdr.e_type))); }
@@ -523,34 +525,21 @@ fn audit_so_exec_zero_unverified(
         return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", format!("PF_X trailing unverified bytes ({trailing} B)")));
     }
 
-    let (verified_text_bytes, trailing_padding_bytes, exec_vaddr) = match symbol_name {
-        Some(sym) => {
+    let (verified_text_bytes, trailing_padding_bytes, exec_vaddr) = match (symbol_name, expected_text_blake3) {
+        (Some(sym), Some(expected_b3)) => {
             let (sym_vaddr, rel_s, rel_e) = selected_sym.ok_or_else(|| werr("E_WITNESS_SYMBOL_EXTRACT", format!("dynamic symbol `{sym}` not found in DT_SYMTAB")))?;
             let sym_slice = &exec_slice[rel_s..rel_e];
-            if *blake3::hash(sym_slice).as_bytes() != *expected_text_blake3 {
-                return Err(werr("E_WITNESS_SO_TEXT_MISMATCH", "symbol text BLAKE3 != LMS-signed artifact_blake3"));
-            }
+            if *blake3::hash(sym_slice).as_bytes() != *expected_b3 { return Err(werr("E_WITNESS_SO_TEXT_MISMATCH", "symbol text BLAKE3 != LMS-signed artifact_blake3")); }
             (sym_slice.len(), total_pad.saturating_add(trailing), sym_vaddr)
         }
-        None => {
-            if *blake3::hash(&exec_slice[..cursor]).as_bytes() == *expected_text_blake3 {
-                (cursor, trailing, seg.p_vaddr)
-            } else if trailing > 0 && *blake3::hash(exec_slice).as_bytes() == *expected_text_blake3 {
-                (exec_slice.len(), 0, seg.p_vaddr)
-            } else {
-                return Err(werr("E_WITNESS_SO_TEXT_MISMATCH", "PF_X bytes do not match LMS-signed artifact_blake3"));
-            }
+        (None, Some(expected_b3)) => {
+            if *blake3::hash(&exec_slice[..cursor]).as_bytes() == *expected_b3 { (cursor, trailing, seg.p_vaddr) }
+            else if trailing > 0 && *blake3::hash(exec_slice).as_bytes() == *expected_b3 { (exec_slice.len(), 0, seg.p_vaddr) }
+            else { return Err(werr("E_WITNESS_SO_TEXT_MISMATCH", "PF_X bytes do not match LMS-signed artifact_blake3")); }
         }
+        (_, None) => (cursor, trailing, seg.p_vaddr),
     };
-    Ok(AuditedSoExec {
-        pf_x_len: exec_slice.len(),
-        verified_text_bytes,
-        trailing_padding_bytes,
-        exec_vaddr,
-        pt_load_count: pt_loads.len(),
-        dt_needed_count: dyn_meta.dt_needed,
-        exported_symbols,
-    })
+    Ok(AuditedSoExec { pf_x_len: exec_slice.len(), verified_text_bytes, trailing_padding_bytes, exec_vaddr, pt_load_count: pt_loads.len(), dt_needed_count: dyn_meta.dt_needed, exported_symbols })
 }
 
 /// Derive receipt-backed execution metadata ONLY from a bound-committed `ReleaseReceipt`
@@ -613,7 +602,7 @@ pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubke
         if actual_so_b3 != inputs.so_blake3 {
             return Err(werr("E_WITNESS_SO_DIGEST_MISMATCH", format!(".so BLAKE3 `{}` != LMS-signed `{}`", encode_hex(&actual_so_b3), encode_hex(&inputs.so_blake3))));
         }
-        let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, &inputs.symbol_text_blake3)?;
+        let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, Some(&inputs.symbol_text_blake3))?;
         return Ok((schema_str, VerifiedPackageIdentity::from(&inputs), audited, leaf_q, pubkey_b3));
     }
 
@@ -624,7 +613,7 @@ pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubke
         if actual_so_b3 != inputs.so_blake3 {
             return Err(werr("E_WITNESS_SO_DIGEST_MISMATCH", format!(".so BLAKE3 `{}` != LMS-signed `{}`", encode_hex(&actual_so_b3), encode_hex(&inputs.so_blake3))));
         }
-        let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, &inputs.symbol_text_blake3)?;
+        let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, Some(&inputs.symbol_text_blake3))?;
         return Ok((schema_str, VerifiedPackageIdentity::from(&inputs), audited, leaf_q, pubkey_b3));
     }
 
@@ -651,7 +640,7 @@ pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubke
     if so_size_bytes != so_bytes.len() { return Err(werr("E_WITNESS_SO_SIZE_MISMATCH", format!("so_size_bytes ({so_size_bytes}) != actual ({})", so_bytes.len()))); }
     if actual_so_b3 != decode_strict_hex_32(&so_blake3, "so_blake3")? { return Err(werr("E_WITNESS_SO_DIGEST_MISMATCH", format!(".so BLAKE3 `{}` != manifest `{so_blake3}`", encode_hex(&actual_so_b3)))); }
     let manifest_sym_b3 = decode_strict_hex_32(&symbol_text_blake3, "symbol_text_blake3")?;
-    let audited = audit_so_exec_zero_unverified(so_bytes, Some(&fn_name), &manifest_sym_b3)?;
+    let audited = audit_so_exec_zero_unverified(so_bytes, Some(&fn_name), Some(&manifest_sym_b3))?;
     if audited.exec_vaddr != symbol_vaddr || audited.verified_text_bytes != symbol_text_len { return Err(werr("E_WITNESS_SYMBOL_MISMATCH", "manifest symbol vaddr/len disagrees with loader-view")); }
     let UntrustedElfSecuritySummary { elf_type, wx_clean, pt_load_count, dt_needed_count, dt_init_present, dt_fini_present, dt_textrel_present, dt_reloc_present } = elf_security;
     if elf_type != "ET_DYN" || !wx_clean || pt_load_count != audited.pt_load_count || dt_needed_count != 0 || dt_init_present || dt_fini_present || dt_textrel_present || dt_reloc_present {

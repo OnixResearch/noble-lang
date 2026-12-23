@@ -43,3 +43,7 @@ required-features = ["std"]
 [[test]]
 name = "store_fs_io_e2e"
 required-features = ["std"]
+
+[[test]]
+name = "store_linked_nsto"
+required-features = ["std"]

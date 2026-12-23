@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Hosted `NSTO` v1 Store-Linked Artifact Verifier (`noble-witness-check`).
+//! Hosted `NSTO` v1 Store-Linked Artifact Verifier (`noble-store-core`).
 //!
 //! Delegates 100% of `NSTO` v1 header, layout, zero-padding, entry-table,
 //! unique-`contract_id`, 8-byte W^X trampoline, bounded (`<= 15 B`) trap/NOP code-gap,
@@ -14,8 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use noble_pcc::pqc_lms::encode_hex;
-use noble_pcc_elf_core::store_link_core::{
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::store_linked::{
     check_nsto_hotswap_subsumption, validate_nsto_dep_graph_acyclic, NstoEntryRecord,
     NSTO_CODE_ALIGN as CORE_CODE_ALIGN,
     NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES,
@@ -33,7 +33,27 @@ use noble_verify_core::store_linked::{
 };
 use serde::Serialize;
 
-use crate::{werr, WitnessCheckError};
+/// Deterministic error produced by hosted `NSTO` v1 witness verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NstoWitnessError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for NstoWitnessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for NstoWitnessError {}
+
+fn werr(code: &'static str, message: impl Into<String>) -> NstoWitnessError {
+    NstoWitnessError {
+        code,
+        message: message.into(),
+    }
+}
 
 pub const NSTO_MAGIC: [u8; 8] = CORE_NSTO_MAGIC;
 pub const NSTO_VERSION: u32 = CORE_NSTO_VERSION;
@@ -75,7 +95,7 @@ pub enum NstoIsa {
 }
 
 impl NstoIsa {
-    pub fn from_wire_id(wire_id: u32) -> Result<Self, WitnessCheckError> {
+    pub fn from_wire_id(wire_id: u32) -> Result<Self, NstoWitnessError> {
         match CoreNstoIsa::from_wire_id(wire_id) {
             Some(core_isa) => Ok(Self::from_core(core_isa)),
             None => Err(werr(
@@ -163,7 +183,7 @@ const fn map_nsto_error_kind(kind: NstoErrorKind) -> &'static str {
     }
 }
 
-fn map_nsto_error(err: NstoError) -> WitnessCheckError {
+fn map_nsto_error(err: NstoError) -> NstoWitnessError {
     let NstoError {
         kind,
         code: _,
@@ -511,7 +531,7 @@ pub fn compute_nsto_code_blake3(rx_code: &[u8]) -> [u8; 32] {
 fn artifact_from_verified_core(
     core: NstoArtifact,
     authenticated: bool,
-) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
+) -> Result<VerifiedNstoArtifact, NstoWitnessError> {
     let isa = NstoIsa::from_core(core.isa());
     let trampoline_bytes = core.trampoline_end();
     let code_len = core.code_len();
@@ -605,7 +625,7 @@ fn artifact_from_verified_core(
 /// Unpinned structural verification sets `authenticated = false` and
 /// `status = "structurally_verified_unpinned"`. Use [`verify_nsto_with_pins`] or
 /// [`verify_nsto_pinned`] to authenticate against a consumer-owned BLAKE3 pin.
-pub fn verify_nsto_bytes(nsto_bytes: &[u8]) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
+pub fn verify_nsto_bytes(nsto_bytes: &[u8]) -> Result<VerifiedNstoArtifact, NstoWitnessError> {
     let core = parse_and_verify_nsto(nsto_bytes).map_err(map_nsto_error)?;
     artifact_from_verified_core(core, false)
 }
@@ -621,7 +641,7 @@ pub fn verify_nsto_with_pins(
     expected_artifact_blake3: Option<&[u8; 32]>,
     expected_code_blake3: Option<&[u8; 32]>,
     expected_isa: Option<NstoIsa>,
-) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
+) -> Result<VerifiedNstoArtifact, NstoWitnessError> {
     let core = parse_and_verify_nsto_with_pins(
         nsto_bytes,
         expected_artifact_blake3,
@@ -638,7 +658,7 @@ pub fn verify_nsto_with_pins(
 pub fn verify_nsto_pinned(
     nsto_bytes: &[u8],
     pin: &NstoClosurePin,
-) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
+) -> Result<VerifiedNstoArtifact, NstoWitnessError> {
     let NstoClosurePin {
         expected_artifact_blake3,
         expected_code_blake3,
@@ -688,7 +708,7 @@ pub fn verify_nsto_closure_graph(
     root_bytes: &[u8],
     root_pin: &NstoClosurePin,
     dep_artifacts: &BTreeMap<[u8; 32], &[u8]>,
-) -> Result<VerifiedNstoClosure, WitnessCheckError> {
+) -> Result<VerifiedNstoClosure, NstoWitnessError> {
     const MAX_NSTO_CLOSURE_ARTIFACTS: usize = 4096;
 
     let root = verify_nsto_pinned(root_bytes, root_pin)?;
@@ -713,7 +733,7 @@ pub fn verify_nsto_closure_graph(
         ctx: &mut ClosureWalkCtx<'_>,
         dep_hash: &[u8; 32],
         slot_label: &str,
-    ) -> Result<(), WitnessCheckError> {
+    ) -> Result<(), NstoWitnessError> {
         if ctx.visiting.contains(dep_hash) {
             return Err(werr(
                 "E_NSTO_DEP_CYCLE",
@@ -810,7 +830,7 @@ pub fn verify_nsto_closure_graph(
 pub fn verify_nsto_hotswap_subsumption(
     old: &VerifiedNstoArtifact,
     new: &VerifiedNstoArtifact,
-) -> Result<VerifiedNstoHotSwap, WitnessCheckError> {
+) -> Result<VerifiedNstoHotSwap, NstoWitnessError> {
     if new.isa() != old.isa() {
         return Err(map_nsto_error(NstoError::new(
             NstoErrorKind::HotswapIsaMismatch,

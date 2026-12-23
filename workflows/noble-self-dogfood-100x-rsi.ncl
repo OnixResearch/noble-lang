@@ -258,19 +258,21 @@ in
 let native_npkg_v3_dogfood_d1_d2_d3_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/pareto-lowering.json\"; "
-  ++ "D1_OK=0; D2_OK=0; D3_OK=0; D4_OK=0; "
+  ++ "D1_OK=0; D2_OK=0; D3_OK=0; D4_OK=0; D5_OK=0; "
   ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d1_native_e2e > \"$OUT_ROOT/dogfood-d1.log\" 2>&1; then D1_OK=1; fi; "
   ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d2_crypto_sqlite_e2e > \"$OUT_ROOT/dogfood-d2.log\" 2>&1; then D2_OK=1; fi; "
   ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d3_self_quine_e2e > \"$OUT_ROOT/dogfood-d3.log\" 2>&1; then D3_OK=1; fi; "
   ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d4_stdlib_fleet_e2e > \"$OUT_ROOT/dogfood-d4.log\" 2>&1; then D4_OK=1; fi; "
-  ++ "ALL_D=false; if [ \"$D1_OK\" -eq 1 ] && [ \"$D2_OK\" -eq 1 ] && [ \"$D3_OK\" -eq 1 ] && [ \"$D4_OK\" -eq 1 ]; then ALL_D=true; fi; "
-  ++ "printf '{\"schema\":\"noble-native-npkg-v3-dogfood/v1\",\"trust_role\":\"native_npkg_v3_dogfood_gate\",\"native_kernels_count\":22,\"d1_passed\":%s,\"d2_passed\":%s,\"d3_passed\":%s,\"d4_passed\":%s,\"all_passed\":%s}\\n' "
+  ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d5_fleet_crypto_gatekeeper_e2e > \"$OUT_ROOT/dogfood-d5.log\" 2>&1; then D5_OK=1; fi; "
+  ++ "ALL_D=false; if [ \"$D1_OK\" -eq 1 ] && [ \"$D2_OK\" -eq 1 ] && [ \"$D3_OK\" -eq 1 ] && [ \"$D4_OK\" -eq 1 ] && [ \"$D5_OK\" -eq 1 ]; then ALL_D=true; fi; "
+  ++ "printf '{\"schema\":\"noble-native-npkg-v3-dogfood/v1\",\"trust_role\":\"native_npkg_v3_dogfood_gate\",\"native_kernels_count\":32,\"d1_passed\":%s,\"d2_passed\":%s,\"d3_passed\":%s,\"d4_passed\":%s,\"d5_passed\":%s,\"all_passed\":%s}\\n' "
   ++ "  \"$([ \"$D1_OK\" -eq 1 ] && echo true || echo false)\" "
   ++ "  \"$([ \"$D2_OK\" -eq 1 ] && echo true || echo false)\" "
   ++ "  \"$([ \"$D3_OK\" -eq 1 ] && echo true || echo false)\" "
   ++ "  \"$([ \"$D4_OK\" -eq 1 ] && echo true || echo false)\" "
+  ++ "  \"$([ \"$D5_OK\" -eq 1 ] && echo true || echo false)\" "
   ++ "  \"$ALL_D\" > \"$OUT_ROOT/native-npkg-v3-dogfood.json\"; "
-  ++ "if [ \"$ALL_D\" != \"true\" ]; then echo \"FAIL-CLOSED: native .npkg v3 dogfood wave failed (D1=$D1_OK D2=$D2_OK D3=$D3_OK D4=$D4_OK)\" >&2; exit 1; fi; "
+  ++ "if [ \"$ALL_D\" != \"true\" ]; then echo \"FAIL-CLOSED: native .npkg v3 dogfood wave failed (D1=$D1_OK D2=$D2_OK D3=$D3_OK D4=$D4_OK D5=$D5_OK)\" >&2; exit 1; fi; "
   ++ "echo \"self-rsi:native_npkg_v3_dogfood_d1_d2_d3:passed\""
 in
 
@@ -409,7 +411,7 @@ in
     shell     0 180 freeze_self_specs_and_dogfood_gate_cmd,
     shell     1 120 fastvc_and_valence_prefilter_cmd,
     shell     2 300 compiler_tv_evolve_hott_and_lower_cmd,
-    shell     3 360 native_npkg_v3_dogfood_d1_d2_d3_cmd,
+    shell     3 480 native_npkg_v3_dogfood_d1_d2_d3_cmd,
     shell     4 360 execd_pku_eval_and_market_hotswap_cmd,
     condition 5 [
       { label = "passed", predicate = "contains:self-rsi-pareto-eval:passed" },

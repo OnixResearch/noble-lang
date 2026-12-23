@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use noble_witness_check::npkg::store_linked::{
+use noble_store_core::nsto_witness::{
     compute_nsto_artifact_blake3, compute_nsto_code_blake3, verify_nsto_bytes,
     verify_nsto_closure_graph, verify_nsto_hotswap_subsumption, verify_nsto_pinned,
     verify_nsto_with_pins, NstoClosurePin, NstoDepPin, NstoIsa, NSTO_AUTHENTICATED_STATUS,
