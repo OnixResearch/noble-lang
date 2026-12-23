@@ -751,8 +751,31 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             "flake.nix",
             &[
                 "lean-tk-store-dag-composition",
+                "lean-tk-standards-npkg-v3-contracts",
                 "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
                 "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact",
+            ],
+        ),
+        (
+            "tools/noble-iroh-store/src/standards_foundry_kit.rs",
+            &[
+                "ALL_STANDARD_CONTRACTS",
+                "NobleParserGatesNpkgV3Contract.Rfc9112Http1GateRefinesStd",
+                "NobleUtf8NpkgV3Contract.Rfc3629Utf8RefinesStd",
+                "NobleLmsNpkgV3Contract.Sp800208LmsCtRootRefinesStd",
+                "NobleRfc8439NpkgV3Contract.Rfc8439AeadCtVerifyRefinesStd",
+                "NobleFips202NpkgV3Contract.Fips202SwAbsorbPadRefinesStd",
+                "NobleFips203NpkgV3Contract.Fips203NttAvx2RefinesStd",
+                "NobleFips204NpkgV3Contract.Fips204NttAvx2RefinesStd",
+            ],
+        ),
+        (
+            "tools/noble-verify-abi/tests/dogfood_d8_53kernel_store_dag_e2e.rs",
+            &[
+                "ALL_53_DOGFOOD_KERNELS",
+                "BareMetalNstoDagDispatcher",
+                "FleetNpkgV3CaStore",
+                "hot_swap_tighter_callee",
             ],
         ),
         (

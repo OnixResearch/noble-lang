@@ -10,10 +10,11 @@
 #                                      tournament + 4 KiB `bao-tree` chunk-#0 packet-#1 tamper rejection +
 #                                      consumer-bound `#![no_std]` `NoStdLeanKernel` CIC replay +
 #                                      `SpecHandle(FrozenSpecId)` W^X hot-swap via `RevocableExecMemoryPort`
-#                                      (`active_rx_region_count == 1`, zero RX leaks) + 7-attack rejection
-#                                      over real BLAKE3 x86-64 AVX2 (473 B) -> AVX-512 EVEX (427 B)
-#                                      ISA-refinement proofs via `foundry-run --standard blake3`, while
-#                                      standards without code-bound proofs still refuse fail-closed with
+#                                      (`active_rx_region_count == 1`, zero RX leaks) + 77-attack rejection
+#                                      across ALL 11/11 canonical RFC/FIPS/SP-800/ITU-T standards via
+#                                      `foundry-run --standard all` (real code-bound x86-64 ISA-refinement
+#                                      proofs, including BLAKE3 473 B AVX2 -> 427 B AVX-512 EVEX hot-swap),
+#                                      while unknown standards refuse fail-closed with
 #                                      `E_FOUNDRY_NO_CODE_BOUND_PROOFS`
 #
 # Validate:
@@ -77,19 +78,20 @@ in
         printf 'dossier-foundry-bridge-11-of-11-ok\n'
       "%,
 
-      # Stage 1: Verify live autonomous foundry closed loop, 7-attack rejection, W^X hot-swap & CLI refusal.
-      run_stage 1 600 false m%"
+      # Stage 1: Verify live autonomous foundry closed loop across ALL 11/11 canonical standards (77/77 attacks rejected), W^X hot-swap & fail-closed CLI refusal.
+      run_stage 1 1200 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/noble-v3-foundry}"
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- foundry_daemon >&2
-        # Real BLAKE3 ISA-refinement Foundry cycle (473 B AVX2 -> 427 B AVX-512 EVEX).
-        CLI_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard blake3 --rounds 1 --repo-root .)"
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"standard_id": "blake3"'
-        printf '%s\n' "$CLI_OUT" | grep -Fq '"rejected_count": 7'
-        # Standards without code-bound ISA-refinement proofs must still refuse fail-closed.
-        if CLI_ERR="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard fips203_mlkem1024 --rounds 1 --repo-root . 2>&1)"; then
-          printf 'foundry-run unexpectedly succeeded for fips203_mlkem1024 without code-bound proofs\n' >&2
+        # Real code-bound x86-64 ISA-refinement Foundry cycle across ALL 11/11 canonical standards (77 fail-closed attacks).
+        CLI_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard all --repo-root .)"
+        printf '%s\n' "$CLI_OUT" | grep -Fq '"standards_verified": 11'
+        printf '%s\n' "$CLI_OUT" | grep -Fq '"total_attacks_rejected": 77'
+        printf '%s\n' "$CLI_OUT" | grep -Fq '"all_isa_refinement_replayed": true'
+        # Unknown/unproved standards must still refuse fail-closed.
+        if CLI_ERR="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard unknown_unproved_std --repo-root . 2>&1)"; then
+          printf 'foundry-run unexpectedly succeeded for unknown_unproved_std without code-bound proofs\n' >&2
           exit 1
         fi
         printf '%s\n' "$CLI_ERR" | grep -Fq 'E_FOUNDRY_NO_CODE_BOUND_PROOFS'
@@ -128,7 +130,7 @@ in
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         HEAD_SHA="$(git rev-parse --short=12 HEAD)"
-        printf '{"schema":"noble-v3-foundry-gate/v1","status":"PASS","git_commit":"%s","standards_verified":11,"attacks_rejected":7,"verdict":"all_noble_v3_foundry_gates_passed"}\n' "$HEAD_SHA"
+        printf '{"schema":"noble-v3-foundry-gate/v1","status":"PASS","git_commit":"%s","standards_verified":11,"attacks_rejected":77,"verdict":"all_noble_v3_foundry_gates_passed"}\n' "$HEAD_SHA"
       "%%,
 
       # Stage 6: Fail-closed denial terminal node.

@@ -302,8 +302,8 @@ impl OsExecMemoryPort {
         let off_end_u64 = u64::try_from(symbol_offset.saturating_add(1)).unwrap_or(u64::MAX);
         if !rx_ok
             || noble_verified_cores::tools_runtime_core::check_cabi_and_os_exec_mem_gate(
-                req_len_u64,
                 off_end_u64,
+                req_len_u64,
                 rx_ok,
                 !rx_ok,
             )

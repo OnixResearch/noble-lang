@@ -121,6 +121,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-embed"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-elf-core",
+ "noble-store-core",
+ "noble-verified-cores",
+ "noble-verify-core",
+ "noble-verify-ext",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "noble-execd"
 version = "0.1.0"
 dependencies = [
@@ -278,6 +292,7 @@ dependencies = [
  "blake3",
  "noble-agent-firewall",
  "noble-code-bind-fixture",
+ "noble-embed",
  "noble-execd",
  "noble-lower",
  "noble-pcc-elf-core",

@@ -74,7 +74,7 @@ fn print_usage() {
            mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
            bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
-           foundry-run          Runs real code-bound BLAKE3 Foundry cycle (473 B AVX2 -> 427 B AVX-512 EVEX); refuses standards without code-bound proofs (E_FOUNDRY_NO_CODE_BOUND_PROOFS)\n\
+           foundry-run          Runs real code-bound Lean 4.35 ISA-refinement Foundry cycle across any or all 11/11 canonical standards (`--standard <id|all> [--rounds <N>]`)\n\
            rsi-market-hotswap   Run 4-round fixture (`x86ZeroRet`) Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`; use `foundry-run --standard blake3` for real BLAKE3 ISA-refinement)\n\
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
            export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\n\
@@ -1531,29 +1531,35 @@ fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
+    let owned_args = args.to_vec();
+    let handle = std::thread::Builder::new()
+        .name("noble-foundry-run".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || cmd_foundry_run_inner(&owned_args))
+        .map_err(|e| format!("spawn foundry worker thread: {e}"))?;
+    handle
+        .join()
+        .map_err(|_| "foundry worker thread panicked".to_string())?
+}
+
+fn cmd_foundry_run_inner(args: &[String]) -> Result<(), String> {
     let standard_arg = opt_flag(args, "--standard").unwrap_or_else(|| "blake3".to_string());
     let repo_root = PathBuf::from(opt_flag(args, "--repo-root").unwrap_or_else(|| ".".to_string()));
-    let rounds: usize = opt_flag(args, "--rounds")
-        .unwrap_or_else(|| "1".to_string())
-        .parse()
-        .map_err(|e| format!("invalid --rounds: {e}"))?;
-    if rounds == 0 || rounds > MAX_FOUNDRY_ROUNDS {
-        return Err(format!("--rounds ({rounds}) must be in 1..={MAX_FOUNDRY_ROUNDS}"));
-    }
+    let requested_rounds: Option<usize> = match opt_flag(args, "--rounds") {
+        Some(raw) => {
+            let r: usize = raw
+                .parse()
+                .map_err(|e| format!("invalid --rounds: {e}"))?;
+            if r > MAX_FOUNDRY_ROUNDS {
+                return Err(format!("--rounds ({r}) must be in 0..={MAX_FOUNDRY_ROUNDS}"));
+            }
+            Some(r)
+        }
+        None => None,
+    };
     if standard_arg != "all" && !ALL_CANONICAL_STANDARD_IDS.contains(&standard_arg.as_str()) {
-        return Err(format!("unknown --standard `{standard_arg}`"));
-    }
-    if standard_arg != "blake3" {
-        // Standards without real code-bound ISA-refinement NLD1 proofs refuse fail-closed.
         return Err(format!(
-            "{E_FOUNDRY_NO_CODE_BOUND_PROOFS}: no code-bound NLD1 proofs exist for the `{standard_arg}` standard kernel(s); \
-             currently only `--standard blake3` has real ISA-refinement NLD1 proofs (473 B AVX2 -> 427 B AVX-512 EVEX)"
-        ));
-    }
-    if rounds > 1 {
-        return Err(format!(
-            "blake3 currently has 2 proved x86-64 implementations (473 B AVX2 V1 baseline -> 427 B AVX-512 EVEX Fast winner), \
-             supporting `--rounds 1` (requested `--rounds {rounds}`)"
+            "{E_FOUNDRY_NO_CODE_BOUND_PROOFS}: unknown --standard `{standard_arg}`"
         ));
     }
     let git_commit = process::Command::new("git")
@@ -1568,17 +1574,79 @@ fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let blake3_kit = noble_iroh_store::blake3_foundry_kit::RealBlake3FoundryKit::build(&repo_root)
-        .map_err(|e| format!("build real BLAKE3 foundry proof kit: {e}"))?;
-    let kit = blake3_kit.as_foundry_proof_kit();
+    if standard_arg == "all" {
+        let mut logs = Vec::with_capacity(ALL_CANONICAL_STANDARD_IDS.len());
+        let mut total_rejected: u64 = 0;
+        let mut dual_impl_hotswapped: usize = 0;
+        let mut single_impl_admitted: usize = 0;
+        for &std_id in ALL_CANONICAL_STANDARD_IDS {
+            let std_kit = noble_iroh_store::standards_foundry_kit::RealStandardFoundryKit::build(
+                &repo_root, std_id,
+            )
+            .map_err(|e| format!("build real `{std_id}` foundry proof kit: {e}"))?;
+            let rounds = match requested_rounds {
+                Some(r) => r.min(std_kit.default_rounds()),
+                None => std_kit.default_rounds(),
+            };
+            let kit = std_kit.as_foundry_proof_kit();
+            let log = noble_iroh_store::foundry_daemon::run_live_autonomous_foundry_cycle(
+                &repo_root,
+                std_id,
+                rounds,
+                git_commit.clone(),
+                &kit,
+            )
+            .map_err(|e| format!("real `{std_id}` foundry cycle failed: {e}"))?;
+            log.verify_hash_chain()
+                .map_err(|e| format!("`{std_id}` audit log hash-chain check failed: {e}"))?;
+            total_rejected = total_rejected.saturating_add(log.rejected_count);
+            if rounds > 0 {
+                dual_impl_hotswapped = dual_impl_hotswapped.saturating_add(1);
+            } else {
+                single_impl_admitted = single_impl_admitted.saturating_add(1);
+            }
+            logs.push(log);
+        }
+        let summary = serde_json::json!({
+            "schema": "noble-foundry-all-standards-audit/v1",
+            "git_commit": git_commit,
+            "standards_verified": logs.len(),
+            "dual_impl_hotswapped": dual_impl_hotswapped,
+            "single_impl_admitted": single_impl_admitted,
+            "total_attacks_rejected": total_rejected,
+            "all_isa_refinement_replayed": true,
+            "logs": logs,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary)
+                .map_err(|e| format!("serialize all-standards summary: {e}"))?
+        );
+        return Ok(());
+    }
+
+    let std_kit = noble_iroh_store::standards_foundry_kit::RealStandardFoundryKit::build(
+        &repo_root,
+        &standard_arg,
+    )
+    .map_err(|e| format!("build real `{standard_arg}` foundry proof kit: {e}"))?;
+    let rounds = requested_rounds.unwrap_or_else(|| std_kit.default_rounds());
+    if rounds > std_kit.default_rounds() {
+        return Err(format!(
+            "`{standard_arg}` currently has {} proved x86-64 implementation(s), supporting `--rounds <= {}` (requested `--rounds {rounds}`)",
+            std_kit.candidates.len(),
+            std_kit.default_rounds()
+        ));
+    }
+    let kit = std_kit.as_foundry_proof_kit();
     let log = noble_iroh_store::foundry_daemon::run_live_autonomous_foundry_cycle(
         &repo_root,
-        "blake3",
+        &standard_arg,
         rounds,
         git_commit,
         &kit,
     )
-    .map_err(|e| format!("real BLAKE3 foundry cycle failed: {e}"))?;
+    .map_err(|e| format!("real `{standard_arg}` foundry cycle failed: {e}"))?;
     log.verify_hash_chain()
         .map_err(|e| format!("foundry audit log hash-chain check failed: {e}"))?;
     println!(

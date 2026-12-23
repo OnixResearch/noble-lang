@@ -40,6 +40,7 @@ noble-tools = { path = "../../crates/noble-tools" }
 noble-agent-firewall = { path = "../noble-agent-firewall", default-features = false }
 noble-execd = { path = "../noble-execd" }
 noble-store-core = { path = "../../crates/noble-store-core" }
+noble-embed = { path = "../../crates/noble-embed", default-features = false }
 noble-witness-check = { path = "../../crates/noble-witness-check" }
 
 [profile.dev]

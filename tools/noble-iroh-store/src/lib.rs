@@ -27,6 +27,7 @@ pub mod microvm_teleport;
 pub mod rsi_market_loop;
 pub mod spec_resolver;
 pub mod sqlite_npkg_index;
+pub mod standards_foundry_kit;
 pub mod store_bridge;
 pub mod subtype_edge_store;
 pub mod superopt_market;

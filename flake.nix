@@ -4126,6 +4126,79 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-standards-npkg-v3-contracts = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-standards-npkg-v3-contracts";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of all 10 remaining Foundry standard ISA-refinement .npkg v3 contracts (11/11 total with NobleBlake3NpkgV3Contract)";
+        receiptName = "lean-tk-standards-npkg-v3-contracts.log";
+        passBanner = "TRIPLE_KERNEL_STANDARDS_NPKG_V3_CONTRACTS_PASS";
+        modules = [
+          {
+            name = "NobleParserGatesNpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleParserGatesNpkgV3Contract.rfc9112_http1_gate_refines_std"
+              "NobleParserGatesNpkgV3Contract.rfc1035_dns_gate_refines_std"
+              "NobleParserGatesNpkgV3Contract.rfc8949_cbor_gate_refines_std"
+              "NobleParserGatesNpkgV3Contract.x690_asn1_der_gate_refines_std"
+            ];
+          }
+          {
+            name = "NobleUtf8NpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleUtf8NpkgV3Contract.utf8_fast_avx2_refines_std"
+            ];
+          }
+          {
+            name = "NobleLmsNpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleLmsNpkgV3Contract.sp800_208_lms_ct_root_refines_std"
+            ];
+          }
+          {
+            name = "NobleRfc8439NpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleRfc8439NpkgV3Contract.rfc8439_scalar_chacha20_refines_std"
+              "NobleRfc8439NpkgV3Contract.rfc8439_simd_refines_std"
+              "NobleRfc8439NpkgV3Contract.rfc8439_simd_chacha20_refines_std"
+              "NobleRfc8439NpkgV3Contract.rfc8439_poly1305_refines_std"
+              "NobleRfc8439NpkgV3Contract.rfc8439_ct_verify_refines_std"
+            ];
+          }
+          {
+            name = "NobleFips202NpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleFips202NpkgV3Contract.fips202_keccak_scalar_refines_std"
+              "NobleFips202NpkgV3Contract.fips202_fast_refines_std"
+              "NobleFips202NpkgV3Contract.fips202_keccak_fast_refines_std"
+              "NobleFips202NpkgV3Contract.fips202_absorb_pad_refines_std"
+              "NobleFips202NpkgV3Contract.fips202_sw_absorb_refines_std"
+            ];
+          }
+          {
+            name = "NobleFips203NpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleFips203NpkgV3Contract.fips203_mlkem1024_ntt_scalar_refines_std"
+              "NobleFips203NpkgV3Contract.fips203_mlkem1024_ntt_fast_refines_std"
+              "NobleFips203NpkgV3Contract.fips203_ntt_avx2_refines_std"
+            ];
+          }
+          {
+            name = "NobleFips204NpkgV3Contract";
+            minDecls = 1000;
+            theorems = [
+              "NobleFips204NpkgV3Contract.fips204_mldsa87_ntt_scalar_refines_std"
+              "NobleFips204NpkgV3Contract.fips204_mldsa87_ntt_fast_refines_std"
+              "NobleFips204NpkgV3Contract.fips204_mldsa87_ntt_avx2_refines_std"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -4245,6 +4318,7 @@ ${verifyModuleCalls}
           lean-tk-hott-transport-twolevel
           lean-tk-kernel-check-rules-sound
           lean-tk-store-dag-composition
+          lean-tk-standards-npkg-v3-contracts
           ;
       };
 

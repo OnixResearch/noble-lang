@@ -1,0 +1,48 @@
+= All 11/11 Canonical Foundry ISA-Refinement Standards & 53-Kernel Live Store-Backed `.nsto` DAG
+:scope: noble
+:status: verified
+
+== Summary
+
+Completed both remaining long-horizon composability and standards-coverage initiatives across Noble's `.npkg` v3 Foundry and store-backed `.nsto` DAG stack:
+
+1. **All 11/11 Canonical RFC/FIPS/SP-800/ITU-T Foundry Standards with Real Code-Bound x86-64 ISA-Refinement Proofs (`foundry-run --standard all`, `77/77` Fail-Closed Attacks Rejected):**
+   Added 7 new triple-kernel-verified Lean 4.35 `.npkg` v3 code-bound contract modules (totaling `275` `.lean` files across `verification/gpu-lower/proofs/`), lifting all 10 remaining canonical standards alongside `blake3` to consumer-owned `meaning_closure_blake3`-pinned `#![no_std]` `NoStdLeanKernel` CIC replay + 4 KiB canonical Bao verification + `SpecHandle(FrozenSpecId)` W^X hot-swap (`active_rx_region_count == 1`):
+   * `blake3` (`NobleBlake3NpkgV3Contract`): `473 B` AVX2 -> `427 B` AVX-512 EVEX dual-impl live hot-swap (`rounds = 1`).
+   * `rfc8439_chacha20_poly1305` (`NobleRfc8439NpkgV3Contract`): `436 B` CT AEAD 128-bit tag verify + 16-byte zero-wipe live in `NoStdLeanKernel` (plus `4,226 B` scalar ChaCha20, `534 B` AVX2/EVEX SIMD ChaCha20, and `454 B` Poly1305 triple-kernel verified in Lean 4.35).
+   * `fips202_sha3_shake256` (`NobleFips202NpkgV3Contract`): `907 B` StoreWorld SHA3/SHAKE256 rate-absorb XOR + domain-separation pad (`0x06`/`0x1F` + `0x80`) + capacity preservation + fail-closed `-22` live in `NoStdLeanKernel` (plus `14,509 B` scalar SHA3-512, `2,232 B` AVX2 Keccak-f[1600], and `246 B` AVX2 Absorb+Pad triple-kernel verified in Lean 4.35).
+   * `fips203_mlkem1024` (`NobleFips203NpkgV3Contract`): `1,846 B` AVX2 ML-KEM-1024 NTT live in `NoStdLeanKernel` (plus `7,171 B` scalar and `3,182 B` RegAlloc Fast triple-kernel verified).
+   * `fips204_mldsa87` (`NobleFips204NpkgV3Contract`): `2,021 B` AVX2 ML-DSA-87 NTT live in `NoStdLeanKernel` (plus `6,390 B` scalar and `3,303 B` RegAlloc Fast triple-kernel verified).
+   * `sp800_208_lms_hss` (`NobleLmsNpkgV3Contract`): `700 B` CT 256-bit LMS root gate live in `NoStdLeanKernel`.
+   * `rfc3629_utf8` (`NobleUtf8NpkgV3Contract`): `506 B` AVX2 RFC 3629 UTF-8 validator live in `NoStdLeanKernel`.
+   * `rfc9112_http1` (`NobleParserGatesNpkgV3Contract`): `89 B` CT HTTP/1.1 anti-smuggling gate live in `NoStdLeanKernel`.
+   * `rfc1035_dns` (`NobleParserGatesNpkgV3Contract`): `85 B` CT DNS pointer-loop gate live in `NoStdLeanKernel`.
+   * `rfc8949_cbor` (`NobleParserGatesNpkgV3Contract`): `134 B` CT RFC 8949 CBOR canonical gate live in `NoStdLeanKernel`.
+   * `x690_asn1_der` (`NobleParserGatesNpkgV3Contract`): `148 B` CT X.690 ASN.1 DER canonical gate live in `NoStdLeanKernel`.
+   * Unknown standards still refuse fail-closed with `E_FOUNDRY_NO_CODE_BOUND_PROOFS`; single-implementation standards run honest `rounds = 0` admission + all 7 fail-closed attack checks with zero synthetic swaps.
+
+2. **All 53 Dogfood `.nssa` Kernels Composed into a Single Live 58-Node Store-Backed `.nsto` DAG (`dogfood_d8_53kernel_store_dag_e2e`):**
+   Compiled all 53 distinct `.nssa` dogfood kernels (`D1`–`D7` across crypto, PQC, parsers, routing, compression, strings, and math), published and canonical-Bao verified every single kernel in `FleetNpkgV3CaStore`, gated each via Verus `check_store_first_execution_admitted`, linked all 53 leaves + 5 proved trampoline parents into a single 58-node Verus-verified `.nsto` DAG (`link_nsto_dag` + `BareMetalNstoDagDispatcher` `58/64` slots), executed 4 real zero-reproof leaf hot-swaps (`mlkem1024_ntt -> mlkem1024_ntt_fast`, `ml_dsa87_ntt -> ml_dsa87_ntt_fast`, `utf8_validate -> utf8_validate_simd`, `levenshtein_scalar -> levenshtein`) plus fail-closed stack-widening refusal, and executed live AMD Zen 5 OS-W^X trampoline dispatches across the swapped leaves.
+
+3. **Real TCB Runtime Bug Caught & Fixed (`tools/noble-verify-abi/src/os_exec_memory.rs`):**
+   Live 58-node trampoline execution caught swapped `(req_len_u64, off_end_u64)` arguments in `OsExecMemoryPort::sealed_entry_addr` calling Verus `check_cabi_and_os_exec_mem_gate(buf_len, max_buf_len, ...)`; fixed to `(off_end_u64, req_len_u64, rx_ok, !rx_ok)`.
+
+== Key Implementation & Enforcement Files
+
+* **7 New Lean 4.35 `.npkg` v3 Contracts (`verification/gpu-lower/proofs/`):** `NobleParserGatesNpkgV3Contract.lean`, `NobleUtf8NpkgV3Contract.lean`, `NobleLmsNpkgV3Contract.lean`, `NobleRfc8439NpkgV3Contract.lean`, `NobleFips202NpkgV3Contract.lean`, `NobleFips203NpkgV3Contract.lean`, `NobleFips204NpkgV3Contract.lean`. Zero new `inductive`/`structure` declarations; `#print axioms ⊆ ["propext", "Classical.choice", "Quot.sound"]`.
+* **11/11 Standards Foundry Kit & CLI (`tools/noble-iroh-store/src/standards_foundry_kit.rs`, `foundry_daemon.rs`, `main.rs`):** Consumer-owned `ALL_STANDARD_CONTRACTS`, machine-code bytes decoded directly from verified Lean `leanexport` DAGs (`ExportDag::decode_bytes_def_with_base`), neutral-placeholder `meaning_closure_blake3` pins, `foundry-run --standard <id|all>` on a 64 MiB worker thread.
+* **53-Kernel Live `.nsto` DAG E2E (`tools/noble-verify-abi/tests/dogfood_d8_53kernel_store_dag_e2e.rs`):** Wired into Node 3 of `workflows/noble-self-dogfood-100x-rsi.ncl`.
+* **CI & Flake Enforcement:** Registered `lean-tk-standards-npkg-v3-contracts` in `flake.nix`, all 7 Lean files in `xtask/src/hygiene.rs`, all 11 standard predicates + `dogfood_d8_53kernel_store_dag_e2e` in `xtask/src/tools_wiring.rs`, synced `README.md` and `docs/SCOPE_CARD.md` (`275` `.lean` files), and upgraded `workflows/noble-v3-foundry.ncl` to enforce `foundry-run --standard all` (`11/11` standards, `77/77` attacks).
+
+== Verification & Receipts
+
+* **Lean 4.35 Triple-Kernel (ALL 7 New Contract Modules):**
+  - `NobleParserGatesNpkgV3Contract`, `NobleUtf8NpkgV3Contract`, `NobleLmsNpkgV3Contract`: `lean` 4.35 + `#print axioms` + `nanoda_bin` (strict 8 MiB) + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh` **PASS**.
+  - `NobleRfc8439NpkgV3Contract` (`5` roots, `6,771` decls in `con-ron`), `NobleFips202NpkgV3Contract` (`5` roots, `7,823` decls), `NobleFips203NpkgV3Contract` (`3` roots, `6,975` decls), `NobleFips204NpkgV3Contract` (`3` roots, `7,086` decls): **ALL PASS** under `nanoda_bin` (8 MiB), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`.
+* **Live AMD Zen 5 Silicon Tests:** `dogfood_d8_53kernel_store_dag_e2e` (`53` kernels, `58/64` `.nsto` DAG slots, `4` live zero-reproof hot-swaps) and `live_blake3_trampoline_hotswap_e2e --release`: **PASS**.
+* **Full Rust/Verus/TCB CI Sweep:** `cargo --offline xtask check-tcb-hygiene` (**20/20 PASS**, `275` `.lean` files, `0` `partial`, `noble-pcc prod_loc = 16,240 <= 16,396`, `unverified_tcb_prod_loc = 64,733 <= 64,827`), `check-tcb-rule-ledger` (`31` rules, `80` symbols, `110` tests, `tcb_lock_verified = true`), `lean-core-uniqueness`, `check-zero-posix`, `check-tools-wiring`, `verify-verus` (`816/816`, `0` errors), `dev-check`, `test-cleanroom` (`bwrap+ro-bundle+env-i`), `nickel typecheck`: **ALL PASS**.
+* **Both Live Lattice DAGs:**
+  - `workflows/noble-self-dogfood-100x-rsi.ncl`: `run:0 | succeeded | 9 nodes | 9 results | 0 failures`.
+  - `workflows/noble-v3-foundry.ncl`: `run:0 | succeeded | 7 nodes | 7 results | 0 failures` (`11/11` canonical standards, `77/77` fail-closed attacks rejected, `all_isa_refinement_replayed: true`).
+
+Upstream Friction: none

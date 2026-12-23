@@ -2784,13 +2784,13 @@ pub fn run_live_autonomous_foundry_cycle(
     git_commit: impl Into<String>,
     kit: &FoundryProofKit<'_>,
 ) -> Result<FoundryCycleAuditLog, FoundryDaemonError> {
-    if rounds == 0 || rounds > MAX_FOUNDRY_ROUNDS {
+    if rounds > MAX_FOUNDRY_ROUNDS {
         return Err(FoundryDaemonError::new(
             FoundryDaemonErrorKind::RoundCapExceeded,
-            format!("rounds ({rounds}) must be in 1..={MAX_FOUNDRY_ROUNDS}"),
+            format!("rounds ({rounds}) exceeds MAX_FOUNDRY_ROUNDS ({MAX_FOUNDRY_ROUNDS})"),
         ));
     }
-    if rounds >= kit.candidates.len() {
+    if kit.candidates.is_empty() || rounds >= kit.candidates.len() {
         return Err(FoundryDaemonError::new(
             FoundryDaemonErrorKind::RoundCapExceeded,
             format!(
@@ -2928,13 +2928,15 @@ pub fn run_live_autonomous_foundry_cycle(
         }
     }
 
+    let attack_cand = kit.candidates.get(1).copied().unwrap_or(kit.candidate(0)?);
+
     // Attack 2: DEV_CI_LMS_PUBKEY_BLAKE3 dev key -> rejected fail-closed!
     let dev_perf = ConsumerMeasuredPerf {
         consumer_measured_latency_ns: 600,
         peak_stack_bytes: base_stack,
     };
     let (_dev_npkg, dev_stream, dev_ev) =
-        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(1)?, base_stack, 0x22)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, attack_cand, base_stack, 0x22)?;
     let dev_contract = build_demo_callee_contract(u64::from(base_stack), 8_000)?;
     let dev_msg = canonical_candidate_signing_message(
         &dev_ev,
@@ -3019,7 +3021,7 @@ pub fn run_live_autonomous_foundry_cycle(
         peak_stack_bytes: wide_stack,
     };
     let (_w_npkg, wide_stream, wide_ev) =
-        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(1)?, wide_stack, 0x33)?;
+        build_npkg_v3_and_stream(kit, &spec, &symbol_name, attack_cand, wide_stack, 0x33)?;
     let wide_contract = build_demo_callee_contract(u64::from(wide_stack), 7_000)?;
     let wide_msg = canonical_candidate_signing_message(
         &wide_ev,
@@ -3148,7 +3150,7 @@ pub fn run_live_autonomous_foundry_cycle(
     }
 
     // Attack 7: signed candidate whose bytes differ from the bytes its proof is about -> rejected!
-    let honest = kit.candidate(1)?;
+    let honest = attack_cand;
     let mut swapped_code = honest.code.to_vec();
     if let Some(first) = swapped_code.first_mut() {
         *first ^= 0x01;
