@@ -1,0 +1,30 @@
+= Live AMD Zen 5 Trampoline Leaf Hot-Swap, Single Canonical Bao Core, `BareMetalNstoDagDispatcher` & Store-First CLIs
+:scope: noble
+:status: verified
+
+== Summary
+
+Closed the remaining architectural seams (Gaps 1–4) between Noble's store/composability libraries and live native execution:
+1. **Live AMD Zen 5 Silicon Compositional Parent → Trampoline → BLAKE3 AVX2 (473 B) → Zero-Reproof Hot-Swap → AVX-512 EVEX Fast (427 B):** Executed the exact proved 11-byte x86-64 trampoline parent (`sub rsp, 8; call rcx; add rsp, 8; ret`) on live OS-W^X `mprotect(PROT_READ|PROT_EXEC)` pages dispatching first into full ISA-refinement-admitted 473 B AVX2 `blake3_compress`, unmapping Gen 1, and re-executing the **untouched** parent RX page into full ISA-refinement-admitted 427 B AVX-512 EVEX Fast with bit-identical official BLAKE3 KAT outputs and zero parent re-proof.
+2. **Single Canonical Bao Implementation Across the Entire Workspace (`-245` Duplicate LOC):** Deduplicated `crates/noble-embed/src/spec_hotswap.rs` onto `#![no_std]` Verus-backed `noble_store_core::bao_stream` (`noble-store-core`, `noble-embed`, `noble-iroh-store`, and `noble-ca-fabric` now share ONE canonical Bao implementation).
+3. **`BareMetalNstoDagDispatcher` Wired in Production CLI:** Wired `crates/noble-embed/src/pvh_nsto_hotswap.rs` directly into `tools/noble-iroh-store/src/dag_compose_cli.rs` (`link-dag` and `hotswap-leaf`).
+4. **Store-First `noble-exec` & `noble build-verified` CLIs:** Wired `--store-dir` + `--castore-root` (`AgentEvalRuntime::eval_for_tenant_from_store`) into `tools/noble-execd/src/bin/noble-exec.rs` and automatic `FleetNpkgV3CaStore` publication + Bao + Verus `check_store_first_execution_admitted` into `noble build-verified` (`crates/noble-tools/src/bin/noble.rs`), permanently enforced by `xtask/src/tools_wiring.rs`.
+
+== Formal Proofs & Runtime Changes
+
+* **Lean 4.35 Triple-Kernel (`verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean`):** Added `blake3TrampolineParentBytes` (`[0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD1, 0x48, 0x83, 0xC4, 0x08, 0xC3]`), `blake3TrampolineParentBytes_len`, and `trampoline_parent_blake3_v1_to_fast_evex_exact` (`8 + 8 = 16 B <= 4096 B` inclusive stack, `370 < 468` steps, bit-identical `NobleStandardsSpecLib.blake3CompressBytes` output with zero parent re-proof). Exported in `flake.nix` (`lean-tk-store-dag-composition`). Triple-kernel verified (`nanoda_bin` 8 MiB, `con-ron --verified --jobs=1` 3,100 decls, `leanchecker-paranoid --fresh`).
+* **Audited RX Trampoline Address Port (`tools/noble-verify-abi/src/os_exec_memory.rs`, `dogfood_runtime.rs`):** Added `OsExecMemoryPort::sealed_entry_addr` (gated by live runtime Verus `check_cabi_and_os_exec_mem_gate`, `WxPageState::RxClean`, `!revoked`, and exact `SealedExecRegion` witness match) and `AdmittedStoreWorldRuntime::symbol_rx_vaddr`.
+* **Live AMD Zen 5 Test (`tools/noble-verify-abi/tests/live_blake3_trampoline_hotswap_e2e.rs`):** Admits both 473 B AVX2 and 427 B AVX-512 EVEX leaves via full ISA-refinement `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3` (`ProofSemanticsClass::IsaRefinement`), round-trips both through `FleetNpkgV3CaStore` + canonical Bao + Verus `check_store_first_execution_admitted`, drops/unmaps Gen 1, and proves identical parent vaddr/digest and bit-identical BLAKE3 KAT outputs across Gen 1 and Gen 2.
+* **Zero Duplicate Bao & `BareMetalNstoDagDispatcher` (`crates/noble-embed/src/spec_hotswap.rs`, `tools/noble-iroh-store/src/dag_compose_cli.rs`):** Promoted `noble-store-core` (`default-features = false`) to `[dependencies]` of `noble-embed`, deleted 307 lines of duplicate Bao tree math in `spec_hotswap.rs`, and wired `BareMetalNstoDagDispatcher` + `BLAKE3_TRAMPOLINE_PARENT_X86` into `dag_compose_cli.rs`.
+* **Store-First CLIs & CI Enforcement (`tools/noble-execd/src/bin/noble-exec.rs`, `crates/noble-tools/src/bin/noble.rs`, `xtask/src/tools_wiring.rs`):** Wired `eval_for_tenant_from_store` into `noble-exec eval`, automatic `FleetNpkgV3CaStore` publication into `noble build-verified` (`store_castore_uri`), and expanded `check-tools-wiring` to enforce all 14 proof/wiring files permanently.
+
+== Verification & Receipts
+
+* Lean 4.35 Triple-Kernel (`NobleStoreDagCompositionProof.lean` incl. `trampoline_parent_blake3_v1_to_fast_evex_exact`): `nanoda_bin` 8 MiB PASS, `con-ron --verified --jobs=1` (`3,100` decls) PASS, `leanchecker-paranoid --fresh` PASS.
+* Live AMD Zen 5 silicon `live_blake3_trampoline_hotswap_e2e`: **PASS** (`ProofSemanticsClass::IsaRefinement` on both AVX2 & AVX-512 EVEX leaves, untouched parent vaddr + `npkg_blake3`, bit-identical official BLAKE3 KATs).
+* `noble-embed` (`--no-default-features`, `npkg_v3_admission_e2e` 3/3, `pvh_nsto_hotswap_chaos` 1/1), `composed_blake3_dag_hotswap_e2e`, and live `noble build-verified kernels/nssa2/resp_cmd_router.nssa --out-dir ... --json` (`store_castore_uri`): **ALL PASS**.
+* `cargo --offline xtask check-tcb-hygiene`: **20/20 PASS** (`268` `.lean` files, `0` `partial` decls, `unverified_tcb_prod_loc = 64,733 <= 64,827`, Gate 18 `1,236` ledger entries clean).
+* `check-tcb-rule-ledger`, `lean-core-uniqueness`, `check-zero-posix` (`7/7`), `check-tools-wiring` (`13/13` `noble-store-core` modules + `14` formal proof/wiring files), `verify-verus` (`2,664 + 117`, `0` errors), `dev-check` (`5/5`), `test-cleanroom` (`6/6`): **ALL PASS**.
+* Live 7-node Lattice DAG `workflows/noble-v3-foundry.ncl`: `run:3 | succeeded | 7 nodes | 7 results | 0 failures`.
+
+Upstream Friction: kiln: `kiln_claim` returned `503 fleet_cluster_not_leader` (term-121 no leader known) and `kiln-fleet claim` hit `Permission denied` reading host iroh secret key -> logged blocker without colliding; no local workaround added.

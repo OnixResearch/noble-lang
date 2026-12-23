@@ -258,6 +258,7 @@ dependencies = [
  "noble-pcc",
  "noble-spec-dossier",
  "noble-ssa-ast",
+ "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",

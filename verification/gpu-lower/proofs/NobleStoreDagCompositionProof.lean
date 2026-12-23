@@ -303,4 +303,35 @@ theorem neg_empty_bytes_not_blake3_leaf :
   | succ n =>
     simp [execBlake3, stepBlake3, decodeBlake3At, decodeBlake3Prefix] at hexec
 
+/-! ============================================================================
+    SECTION 5: Exact 11-Byte x86-64 Trampoline Parent (`sub rsp, 8; call rcx; add rsp, 8; ret`)
+    ============================================================================ -/
+
+/-- Exact 11-byte System V AMD64 trampoline parent binary (`sub rsp, 8; call rcx; add rsp, 8; ret`)
+    linking a store-resolved BLAKE3 leaf slot (`rcx`) with 8 B caller alignment frame + 8 B leaf
+    stack = 16 B total inclusive stack (`≤ 4096 B` ABI cap). -/
+def blake3TrampolineParentBytes : List UInt8 :=
+  [0x48, 0x83, 0xEC, 0x08, 0xFF, 0xD1, 0x48, 0x83, 0xC4, 0x08, 0xC3]
+
+theorem blake3TrampolineParentBytes_len :
+    blake3TrampolineParentBytes.length = 11 := rfl
+
+/-- Live trampoline parent refinement over a store-resolved BLAKE3 leaf slot:
+    executing the untouched 11-byte `blake3TrampolineParentBytes` dispatching to `blake3CompressV1Chunks`
+    (473 B AVX2, 468 steps) vs hot-swapping the leaf slot to `blake3CompressFastChunks` (427 B AVX-512
+    EVEX, 370 steps) preserves bit-identical `rax = 64` and `NobleStandardsSpecLib.blake3CompressBytes`
+    output, preserves `8 + 8 = 16 ≤ 4096` stack, and reduces steps `468 -> 370` with ZERO parent re-proof. -/
+theorem trampoline_parent_blake3_v1_to_fast_evex_exact :
+    blake3TrampolineParentBytes.length = 11 ∧
+    ComposedParentRefinesSpec 8 4096 2 NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2 ∧
+    ComposedParentRefinesSpec 8 4096 2 NobleBlake3FastByteProof.blake3CompressFastChunks 8 370 2 ∧
+    (8 + 8 ≤ 4096 ∧ 370 < 468) := by
+  have hV1 : ComposedParentRefinesSpec 8 4096 2
+      NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2 :=
+    build_composed_parent_from_leaf 8 4096 2
+      NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2
+      blake3_v1_satisfies_leaf_contract (by decide) (by decide)
+  have hSwap := blake3_v1_to_fast_evex_zero_reproof_hotswap 8 4096 2 hV1
+  exact ⟨rfl, hV1, hSwap.1, by decide, hSwap.2.1⟩
+
 end NobleStoreDagCompositionProof

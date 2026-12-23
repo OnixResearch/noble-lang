@@ -743,6 +743,7 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "theorem store_first_bypass_refuted",
                 "theorem composed_parent_zero_reproof_hotswap",
                 "theorem blake3_v1_to_fast_evex_zero_reproof_hotswap",
+                "theorem trampoline_parent_blake3_v1_to_fast_evex_exact",
                 "theorem neg_empty_bytes_not_blake3_leaf",
             ],
         ),
@@ -751,6 +752,7 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             &[
                 "lean-tk-store-dag-composition",
                 "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
+                "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact",
             ],
         ),
         (
@@ -770,6 +772,13 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             &["check_bao_chunk_bounds"],
         ),
         (
+            "crates/noble-embed/src/spec_hotswap.rs",
+            &[
+                "noble_store_core::bao_stream::encode_bao_stream",
+                "noble_store_core::bao_stream::BaoStreamVerifier",
+            ],
+        ),
+        (
             "tools/noble-iroh-store/src/bao_stream_verify.rs",
             &["noble_store_core::bao_stream"],
         ),
@@ -783,17 +792,27 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "check_store_first_execution_admitted",
                 "check_zero_reproof_leaf_hotswap",
                 "FleetNpkgV3CaStore",
+                "BareMetalNstoDagDispatcher",
+                "BLAKE3_TRAMPOLINE_PARENT_X86",
                 "verify_nsto_hotswap_subsumption",
                 "split_newline_aligned_leanexport_chunks",
             ],
         ),
         (
             "tools/noble-verify-abi/src/dogfood_runtime.rs",
-            &["check_store_first_execution_admitted"],
+            &["check_store_first_execution_admitted", "pub fn symbol_rx_vaddr"],
         ),
         (
             "tools/noble-execd/src/agent_eval.rs",
             &["eval_for_tenant_from_store", "check_store_first_execution_admitted"],
+        ),
+        (
+            "tools/noble-execd/src/bin/noble-exec.rs",
+            &["eval_for_tenant_from_store", "--store-dir", "--castore-root"],
+        ),
+        (
+            "crates/noble-tools/src/bin/noble.rs",
+            &["FleetNpkgV3CaStore", "check_store_first_execution_admitted", "store_castore_uri"],
         ),
         (
             "crates/noble-lower/src/main.rs",

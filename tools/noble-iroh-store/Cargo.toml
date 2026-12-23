@@ -11,6 +11,7 @@ blake3 = "1.8.9"
 hex = "0.4.3"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"] }
 noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false }
+noble-embed = { path = "../../crates/noble-embed", default-features = false }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-spec-dossier = { path = "../../crates/noble-spec-dossier" }
 noble-sqlite = { path = "../noble-sqlite" }

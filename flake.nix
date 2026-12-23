@@ -4119,6 +4119,8 @@ ${verifyModuleCalls}
               "NobleStoreDagCompositionProof.neg_stack_widening_breaks_abi_cap"
               "NobleStoreDagCompositionProof.neg_ct_downgrade_breaks_non_widening"
               "NobleStoreDagCompositionProof.neg_empty_bytes_not_blake3_leaf"
+              "NobleStoreDagCompositionProof.blake3TrampolineParentBytes_len"
+              "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact"
             ];
           }
         ];

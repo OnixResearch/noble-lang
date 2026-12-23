@@ -278,6 +278,55 @@ impl OsExecMemoryPort {
         Ok(func())
     }
 
+    /// Return the live sealed `PROT_READ | PROT_EXEC` virtual address of `symbol_offset`
+    /// inside an active, non-revoked [`SealedExecRegion`] for trampoline dispatch.
+    ///
+    /// Enforces `RxClean`, `!revoked`, exact `SealedExecRegion` match, `symbol_offset < requested_len`,
+    /// and Verus `check_cabi_and_os_exec_mem_gate` fail-closed.
+    pub fn sealed_entry_addr(
+        &self,
+        sealed: &SealedExecRegion,
+        symbol_offset: usize,
+    ) -> Result<usize, ExecMemoryError> {
+        let id = sealed.region_id();
+        let entry = self.regions.get(&id).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown OS executable region id {}", id.raw()),
+            )
+        })?;
+        let rx_ok = !entry.revoked
+            && matches!(entry.state, WxPageState::RxClean)
+            && entry.sealed_witness.as_ref() == Some(sealed);
+        let req_len_u64 = u64::try_from(entry.requested_len).unwrap_or(0);
+        let off_end_u64 = u64::try_from(symbol_offset.saturating_add(1)).unwrap_or(u64::MAX);
+        if !rx_ok
+            || noble_verified_cores::tools_runtime_core::check_cabi_and_os_exec_mem_gate(
+                req_len_u64,
+                off_end_u64,
+                rx_ok,
+                !rx_ok,
+            )
+            .is_err()
+        {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_WX_FORBIDDEN,
+                format!("region {} is not an active sealed RxClean region", id.raw()),
+            ));
+        }
+        if symbol_offset >= entry.requested_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_OUT_OF_BOUNDS,
+                format!(
+                    "symbol offset {symbol_offset} exceeds sealed RX region length {}",
+                    entry.requested_len
+                ),
+            ));
+        }
+        // SAFETY: `symbol_offset < entry.requested_len` within the live RX mapping.
+        Ok(unsafe { entry.ptr.add(symbol_offset) as usize })
+    }
+
     /// Execute a StoreWorld 4-argument `extern "C" fn(*mut u8, *mut u8, i64, i64) -> i64` symbol
     /// at `symbol_offset` within a live, sealed, non-revoked [`SealedExecRegion`].
     ///

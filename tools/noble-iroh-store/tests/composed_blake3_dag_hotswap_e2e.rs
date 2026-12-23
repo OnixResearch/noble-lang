@@ -79,8 +79,8 @@ fn composed_blake3_dag_store_first_zero_reproof_hotswap_and_negative_controls() 
     assert_eq!(report.new_leaf_bytes, 427);
     assert_eq!(report.old_leaf_steps, BLAKE3_V1_STEP_BOUND);
     assert_eq!(report.new_leaf_steps, BLAKE3_FAST_EVEX_STEP_BOUND);
-    assert_eq!(report.composed_peak_stack_before, 72);
-    assert_eq!(report.composed_peak_stack_after, 72);
+    assert_eq!(report.composed_peak_stack_before, 16);
+    assert_eq!(report.composed_peak_stack_after, 16);
     assert_eq!(report.new_generation, 2);
     assert_ne!(report.old_leaf_artifact_blake3, report.new_leaf_artifact_blake3);
     assert_ne!(report.dag_digest_before, report.dag_digest_after);
@@ -208,7 +208,7 @@ fn composed_blake3_dag_store_first_zero_reproof_hotswap_and_negative_controls() 
         dag.compose_dag_peak_stack_bytes(BLAKE3_DAG_ABI_STACK_CAP)
             .expect("stack after controls")
             .dag_peak_stack_bytes(),
-        72
+        16
     );
 
     let _ = std::fs::remove_dir_all(&store_dir);

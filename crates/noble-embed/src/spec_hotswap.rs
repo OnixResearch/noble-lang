@@ -49,13 +49,13 @@ use noble_verify_ext::vcgen_refine_pipeline::refinements::{
 use crate::baremetal_hotswap::{MAX_BAREMETAL_CODE_BYTES, MAX_REVOKED_SLOT_HISTORY};
 use crate::npkg_v3::{verify_npkg_v3_embed_admitted, VerifiedNpkgV3EmbedBinding};
 
-/// 4 KiB chunk-group granularity (bit-identical with `noble-iroh-store::bao_stream_verify`).
-pub const SPEC_BAO_CHUNK_GROUP_BYTES: usize = 4096;
+/// 4 KiB chunk-group granularity (canonical single source of truth from `noble-store-core::bao_stream`).
+pub const SPEC_BAO_CHUNK_GROUP_BYTES: usize = noble_store_core::bao_stream::BAO_CHUNK_GROUP_BYTES;
 
-/// Domain separators (bit-identical with `noble-iroh-store::bao_stream_verify`).
-pub const SPEC_BAO_LEAF_DOMAIN: &[u8] = b"noble-bao-4k-leaf/v1\0";
-pub const SPEC_BAO_PARENT_DOMAIN: &[u8] = b"noble-bao-4k-parent/v1\0";
-pub const SPEC_BAO_ROOT_DOMAIN: &[u8] = b"noble-bao-4k-root/v1\0";
+/// Domain separators (canonical single source of truth from `noble-store-core::bao_stream`).
+pub const SPEC_BAO_LEAF_DOMAIN: &[u8] = noble_store_core::bao_stream::BAO_LEAF_DOMAIN;
+pub const SPEC_BAO_PARENT_DOMAIN: &[u8] = noble_store_core::bao_stream::BAO_PARENT_DOMAIN;
+pub const SPEC_BAO_ROOT_DOMAIN: &[u8] = noble_store_core::bao_stream::BAO_ROOT_DOMAIN;
 
 /// Hard upper bound on a Bao-streamed `.npkg` v3 payload in `noble-embed` (32 MiB).
 pub const MAX_SPEC_BAO_STREAM_BYTES: u64 = 32 * 1024 * 1024;
@@ -436,170 +436,28 @@ pub struct SpecBaoStream {
     pub packets: Vec<SpecBaoChunkPacket>,
 }
 
-#[inline]
-const fn largest_power_of_two_less_than(n: u64) -> u64 {
-    let shift = 63u32.saturating_sub((n - 1).leading_zeros());
-    1u64 << shift
-}
-
-#[inline]
-const fn chunk_count_for_len(total_len: u64) -> u64 {
-    if total_len == 0 {
-        1
-    } else {
-        ((total_len - 1) / (SPEC_BAO_CHUNK_GROUP_BYTES as u64)) + 1
-    }
-}
-
-fn spec_bao_leaf_cv(chunk_index: u64, data: &[u8]) -> Result<[u8; 32], SpecHotSwapError> {
-    let len_u32 = u32::try_from(data.len()).map_err(|_| {
-        SpecHotSwapError::new(
-            SpecHotSwapErrorKind::BaoLengthMismatch,
-            format!("Bao leaf chunk length {} exceeds u32::MAX", data.len()),
-        )
-    })?;
-    let mut h = blake3::Hasher::new();
-    h.update(SPEC_BAO_LEAF_DOMAIN);
-    h.update(&chunk_index.to_le_bytes());
-    h.update(&len_u32.to_le_bytes());
-    h.update(data);
-    Ok(*h.finalize().as_bytes())
-}
-
-fn spec_bao_parent_cv(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(SPEC_BAO_PARENT_DOMAIN);
-    h.update(left);
-    h.update(right);
-    *h.finalize().as_bytes()
-}
-
-fn spec_bao_finalize_root(total_len: u64, top_cv: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(SPEC_BAO_ROOT_DOMAIN);
-    h.update(&total_len.to_le_bytes());
-    h.update(top_cv);
-    *h.finalize().as_bytes()
-}
-
-fn spec_expected_chunk_len(total_len: u64, chunk_index: u64) -> Result<usize, SpecHotSwapError> {
-    let total_chunks = chunk_count_for_len(total_len);
-    if chunk_index >= total_chunks {
-        return Err(SpecHotSwapError::new(
-            SpecHotSwapErrorKind::BaoChunkOob,
-            format!("chunk_index {chunk_index} >= total_chunks {total_chunks}"),
-        ));
-    }
-    if total_len == 0 {
-        return Ok(0);
-    }
-    if chunk_index + 1 < total_chunks {
-        Ok(SPEC_BAO_CHUNK_GROUP_BYTES)
-    } else {
-        let start = chunk_index
-            .checked_mul(SPEC_BAO_CHUNK_GROUP_BYTES as u64)
-            .ok_or_else(|| {
-                SpecHotSwapError::new(SpecHotSwapErrorKind::BaoChunkOob, "chunk offset overflow")
-            })?;
-        let rem = total_len.checked_sub(start).ok_or_else(|| {
-            SpecHotSwapError::new(
-                SpecHotSwapErrorKind::BaoLengthMismatch,
-                "final chunk length underflow",
-            )
-        })?;
-        Ok(rem as usize)
-    }
-}
-
-fn spec_expected_path_turns(chunk_index: u64, total_chunks: u64) -> Vec<bool> {
-    let mut turns = Vec::with_capacity(32);
-    let mut lo = 0u64;
-    let mut count = total_chunks;
-    while count > 1 {
-        let left = largest_power_of_two_less_than(count);
-        if chunk_index < lo + left {
-            turns.push(false);
-            count = left;
-        } else {
-            turns.push(true);
-            lo += left;
-            count -= left;
+fn map_core_bao_err(
+    err: noble_store_core::bao_stream::BaoStreamError,
+    packets_processed: usize,
+) -> SpecHotSwapError {
+    use noble_store_core::bao_stream::BaoStreamErrorKind;
+    let kind = match err.kind {
+        BaoStreamErrorKind::RootMismatch | BaoStreamErrorKind::StreamAborted => {
+            SpecHotSwapErrorKind::BaoRootMismatch
         }
-    }
-    turns.reverse();
-    turns
+        BaoStreamErrorKind::ChunkOob => SpecHotSwapErrorKind::BaoChunkOob,
+        BaoStreamErrorKind::ProofTruncated => SpecHotSwapErrorKind::BaoProofTruncated,
+        BaoStreamErrorKind::LengthMismatch | BaoStreamErrorKind::InvalidRange => {
+            SpecHotSwapErrorKind::BaoLengthMismatch
+        }
+        BaoStreamErrorKind::DuplicateChunk => SpecHotSwapErrorKind::BaoDuplicateChunk,
+        BaoStreamErrorKind::CapacityExceeded => SpecHotSwapErrorKind::BaoCapacityExceeded,
+    };
+    SpecHotSwapError::with_packets(kind, err.message, packets_processed)
 }
 
-enum MiniBaoNode {
-    Leaf {
-        cv: [u8; 32],
-    },
-    Parent {
-        cv: [u8; 32],
-        left_chunks: u64,
-        left: alloc::boxed::Box<MiniBaoNode>,
-        right: alloc::boxed::Box<MiniBaoNode>,
-    },
-}
-
-impl MiniBaoNode {
-    const fn cv(&self) -> &[u8; 32] {
-        match self {
-            Self::Leaf { cv } => cv,
-            Self::Parent {
-                cv,
-                left_chunks: _,
-                left: _,
-                right: _,
-            } => cv,
-        }
-    }
-
-    fn build(leaf_cvs: &[[u8; 32]], lo: u64, count: u64) -> Self {
-        if count == 1 {
-            return Self::Leaf {
-                cv: leaf_cvs[lo as usize],
-            };
-        }
-        let left_chunks = largest_power_of_two_less_than(count);
-        let left = Self::build(leaf_cvs, lo, left_chunks);
-        let right = Self::build(leaf_cvs, lo + left_chunks, count - left_chunks);
-        let cv = spec_bao_parent_cv(left.cv(), right.cv());
-        Self::Parent {
-            cv,
-            left_chunks,
-            left: alloc::boxed::Box::new(left),
-            right: alloc::boxed::Box::new(right),
-        }
-    }
-
-    fn auth_path_for_chunk(&self, chunk_index: u64, lo: u64) -> Vec<[u8; 32]> {
-        let mut path = Vec::with_capacity(32);
-        let mut cur = self;
-        let mut cur_lo = lo;
-        while let Self::Parent {
-            cv: _,
-            left_chunks,
-            left,
-            right,
-        } = cur
-        {
-            if chunk_index < cur_lo + *left_chunks {
-                path.push(*right.cv());
-                cur = left;
-            } else {
-                path.push(*left.cv());
-                cur_lo += *left_chunks;
-                cur = right;
-            }
-        }
-        path.reverse();
-        path
-    }
-}
-
-/// Encode bytes into a 4 KiB [`SpecBaoStream`] (bit-identical with
-/// `noble-iroh-store::bao_stream_verify::encode_bao_stream`).
+/// Encode bytes into a 4 KiB [`SpecBaoStream`] via canonical `#![no_std]` Verus-backed
+/// `noble_store_core::bao_stream::encode_bao_stream`.
 pub fn encode_spec_bao_stream(data: &[u8]) -> Result<SpecBaoStream, SpecHotSwapError> {
     let total_len = data.len() as u64;
     if total_len > MAX_SPEC_BAO_STREAM_BYTES {
@@ -608,46 +466,27 @@ pub fn encode_spec_bao_stream(data: &[u8]) -> Result<SpecBaoStream, SpecHotSwapE
             format!("stream length {total_len} exceeds MAX_SPEC_BAO_STREAM_BYTES"),
         ));
     }
-    let chunk_count = chunk_count_for_len(total_len);
-    let mut leaf_cvs = Vec::with_capacity(chunk_count as usize);
-    if data.is_empty() {
-        leaf_cvs.push(spec_bao_leaf_cv(0, &[])?);
-    } else {
-        for (idx, chunk) in data.chunks(SPEC_BAO_CHUNK_GROUP_BYTES).enumerate() {
-            leaf_cvs.push(spec_bao_leaf_cv(idx as u64, chunk)?);
-        }
-    }
-    let tree = MiniBaoNode::build(&leaf_cvs, 0, chunk_count);
-    let root_hash = spec_bao_finalize_root(total_len, tree.cv());
-
-    let mut packets = Vec::with_capacity(chunk_count as usize);
-    if data.is_empty() {
-        packets.push(SpecBaoChunkPacket {
-            chunk_index: 0,
-            data: Vec::new(),
-            auth_path: tree.auth_path_for_chunk(0, 0),
-        });
-    } else {
-        for (idx, chunk) in data.chunks(SPEC_BAO_CHUNK_GROUP_BYTES).enumerate() {
-            let chunk_index = idx as u64;
-            packets.push(SpecBaoChunkPacket {
-                chunk_index,
-                data: chunk.to_vec(),
-                auth_path: tree.auth_path_for_chunk(chunk_index, 0),
-            });
-        }
-    }
+    let encoded = noble_store_core::bao_stream::encode_bao_stream(data)
+        .map_err(|e| map_core_bao_err(e, 0))?;
     Ok(SpecBaoStream {
-        root_hash,
-        total_len,
-        chunk_count,
-        packets,
+        root_hash: encoded.root_hash,
+        total_len: encoded.total_len,
+        chunk_count: encoded.chunk_count,
+        packets: encoded
+            .packets
+            .into_iter()
+            .map(|p| SpecBaoChunkPacket {
+                chunk_index: p.chunk_index,
+                data: p.data,
+                auth_path: p.auth_path,
+            })
+            .collect(),
     })
 }
 
-/// Fail-closed incremental 4 KiB Bao stream verifier. Rejects any 1-bit chunk-0 tamper
-/// immediately on packet #1 with `E_BAO_ROOT_MISMATCH` and `packets_processed == 1` BEFORE
-/// buffering any remaining chunks.
+/// Fail-closed incremental 4 KiB Bao stream verifier delegating directly to canonical `#![no_std]`
+/// Verus-backed `noble_store_core::bao_stream::BaoStreamVerifier`. Rejects any 1-bit chunk-0
+/// tamper immediately on packet #1 with `E_BAO_ROOT_MISMATCH` and `packets_processed == 1`.
 pub fn verify_bao_stream_4k_incremental(
     expected_root: &[u8; 32],
     stream: &SpecBaoStream,
@@ -665,7 +504,7 @@ pub fn verify_bao_stream_4k_incremental(
             format!("stream length {total_len} exceeds MAX_SPEC_BAO_STREAM_BYTES"),
         ));
     }
-    let expected_chunks = chunk_count_for_len(*total_len);
+    let expected_chunks = noble_store_core::bao_stream::chunk_count_for_len(*total_len);
     if *wire_chunk_count != expected_chunks {
         return Err(SpecHotSwapError::new(
             SpecHotSwapErrorKind::BaoLengthMismatch,
@@ -675,108 +514,24 @@ pub fn verify_bao_stream_4k_incremental(
         ));
     }
 
-    // Lazy allocation: zero slot pre-allocation prior to chunk #0 passing verification!
-    let mut verified_slots: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    let mut verified_count = 0u64;
+    let mut verifier =
+        noble_store_core::bao_stream::BaoStreamVerifier::new(*expected_root, *total_len)
+            .map_err(|e| map_core_bao_err(e, 0))?;
     let mut packets_processed = 0usize;
-
     for packet in packets {
         packets_processed = packets_processed.saturating_add(1);
-        let SpecBaoChunkPacket {
-            chunk_index,
-            data,
-            auth_path,
-        } = packet;
-        if *chunk_index >= expected_chunks {
-            return Err(SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoChunkOob,
-                format!("chunk_index {chunk_index} out of bounds for {expected_chunks}"),
-                packets_processed,
-            ));
-        }
-        if verified_slots.contains_key(chunk_index) {
-            return Err(SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoDuplicateChunk,
-                format!("duplicate chunk_index {chunk_index}"),
-                packets_processed,
-            ));
-        }
-        let expected_len = spec_expected_chunk_len(*total_len, *chunk_index)?;
-        if data.len() != expected_len {
-            return Err(SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoLengthMismatch,
-                format!("chunk {chunk_index} length {} != expected {expected_len}", data.len()),
-                packets_processed,
-            ));
-        }
-        let turns = spec_expected_path_turns(*chunk_index, expected_chunks);
-        if auth_path.len() != turns.len() {
-            return Err(SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoProofTruncated,
-                format!(
-                    "chunk {chunk_index} auth_path len {} != required depth {}",
-                    auth_path.len(),
-                    turns.len()
-                ),
-                packets_processed,
-            ));
-        }
-        let mut cv = spec_bao_leaf_cv(*chunk_index, data).map_err(|err| {
-            SpecHotSwapError::with_packets(err.kind, err.message, packets_processed)
-        })?;
-        for (sib, is_right) in auth_path.iter().zip(turns.iter()) {
-            cv = if *is_right {
-                spec_bao_parent_cv(sib, &cv)
-            } else {
-                spec_bao_parent_cv(&cv, sib)
-            };
-        }
-        let computed_root = spec_bao_finalize_root(*total_len, &cv);
-        if !ct_root_eq(&computed_root, expected_root) {
-            return Err(SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoRootMismatch,
-                format!("chunk {chunk_index} failed Bao root verification immediately"),
-                packets_processed,
-            ));
-        }
-        verified_slots.insert(*chunk_index, data.clone());
-        verified_count = verified_count.saturating_add(1);
+        let core_pkt = noble_store_core::bao_stream::BaoChunkPacket {
+            chunk_index: packet.chunk_index,
+            data: packet.data.clone(),
+            auth_path: packet.auth_path.clone(),
+        };
+        verifier
+            .verify_chunk(&core_pkt)
+            .map_err(|e| map_core_bao_err(e, packets_processed))?;
     }
-
-    if verified_count != expected_chunks {
-        return Err(SpecHotSwapError::with_packets(
-            SpecHotSwapErrorKind::BaoProofTruncated,
-            format!("incomplete Bao stream: verified {verified_count} of {expected_chunks} chunks"),
-            packets_processed,
-        ));
-    }
-
-    let total_len_usize = usize::try_from(*total_len).map_err(|_| {
-        SpecHotSwapError::with_packets(
-            SpecHotSwapErrorKind::BaoCapacityExceeded,
-            "stream total_len exceeds usize::MAX",
-            packets_processed,
-        )
-    })?;
-    let mut out = Vec::with_capacity(total_len_usize);
-    for expected_idx in 0..expected_chunks {
-        let chunk = verified_slots.get(&expected_idx).ok_or_else(|| {
-            SpecHotSwapError::with_packets(
-                SpecHotSwapErrorKind::BaoProofTruncated,
-                format!("missing chunk {expected_idx} during Bao reassembly"),
-                packets_processed,
-            )
-        })?;
-        out.extend_from_slice(chunk);
-    }
-    if (out.len() as u64) != *total_len {
-        return Err(SpecHotSwapError::with_packets(
-            SpecHotSwapErrorKind::BaoLengthMismatch,
-            format!("reassembled len {} != total_len {total_len}", out.len()),
-            packets_processed,
-        ));
-    }
-    Ok(out)
+    verifier
+        .finish()
+        .map_err(|e| map_core_bao_err(e, packets_processed))
 }
 
 /// Read-only view exposed inside [`SpecHandle::execute`] after checking Verus `wx_can_execute`.

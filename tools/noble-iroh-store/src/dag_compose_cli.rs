@@ -17,6 +17,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use noble_embed::pvh_nsto_hotswap::{
+    BareMetalNstoDagDispatcher, DefaultPvhWxTransitionPort, PvhNstoHotSwapRequest,
+    PvhNstoInstallRequest,
+};
 use noble_store_core::bao_stream::{encode_bao_stream, BaoStreamVerifier};
 use noble_store_core::core::{AbiId, Blake3Hex32, ContractId, SpecId};
 use noble_store_core::fleet_ca_store::{
@@ -51,18 +55,19 @@ use crate::blake3_foundry_kit::{
 
 pub const DAG_COMPOSE_LINK_SCHEMA_V1: &str = "noble.dag-compose-link.v1";
 pub const DAG_HOTSWAP_LEAF_SCHEMA_V1: &str = "noble.dag-hotswap-leaf.v1";
-pub const BLAKE3_PARENT_FRAME_STACK_BYTES: u32 = 64;
+pub const BLAKE3_PARENT_FRAME_STACK_BYTES: u32 = 8;
 pub const BLAKE3_LEAF_STACK_BYTES: u32 = 8;
 pub const BLAKE3_DAG_ABI_STACK_CAP: u64 = 4096;
 pub const BLAKE3_V1_STEP_BOUND: u64 = 468;
 pub const BLAKE3_FAST_EVEX_STEP_BOUND: u64 = 370;
 
-/// Real 2-call parent stub (`blake3_merkle_combine`) that composes over the BLAKE3 leaf slot.
-/// Its machine bytes never embed the leaf implementation; binding is strictly by `spec_id`/`abi_id`.
-const BLAKE3_MERKLE_PARENT_STUB_X86: &[u8] = &[
-    0x48, 0x83, 0xEC, 0x40, // sub rsp, 64 (caller frame = 64 B)
-    0x48, 0x89, 0xF8, // mov rax, rdi
-    0x48, 0x83, 0xC4, 0x40, // add rsp, 64
+/// Exact 11-byte System V AMD64 trampoline parent (`sub rsp, 8; call rcx; add rsp, 8; ret`)
+/// matching `NobleStoreDagCompositionProof.blake3TrampolineParentBytes` bit-for-bit.
+/// Invokes the store-resolved BLAKE3 leaf slot address passed in `rcx` with zero embedded leaf code.
+pub const BLAKE3_TRAMPOLINE_PARENT_X86: &[u8] = &[
+    0x48, 0x83, 0xEC, 0x08, // sub rsp, 8 (16-byte System V stack alignment before indirect call)
+    0xFF, 0xD1, // call rcx (live indirect jump into sealed RX BLAKE3 leaf slot!)
+    0x48, 0x83, 0xC4, 0x08, // add rsp, 8
     0xC3, // ret
 ];
 
@@ -84,6 +89,7 @@ pub struct DagComposeLinkReceipt {
     pub store_parent_castore_uri: String,
     pub store_impl_cert_blake3: String,
     pub bao_leaf_chunks: u64,
+    pub pvh_dispatcher_table_blake3: String,
     pub verus_store_first_admitted: bool,
     pub lean_proof_module: &'static str,
 }
@@ -111,6 +117,8 @@ pub struct DagLeafHotSwapReceipt {
     pub nld1_v1_castore_uri: String,
     pub nld1_fast_castore_uri: String,
     pub proof_export_chunks: usize,
+    pub pvh_dispatcher_revoked_slots: usize,
+    pub pvh_dispatcher_generation: u64,
     pub verus_zero_reproof_hotswap_verified: bool,
     pub lean_proof_theorem: &'static str,
 }
@@ -266,7 +274,7 @@ pub fn build_and_link_blake3_composed_dag(
             dep_artifact_blake3: leaf_v1_art,
             dep_abi_id: leaf_abi_id,
         }],
-        BLAKE3_MERKLE_PARENT_STUB_X86,
+        BLAKE3_TRAMPOLINE_PARENT_X86,
         BLAKE3_PARENT_FRAME_STACK_BYTES,
         16,
     )?;
@@ -347,6 +355,38 @@ pub fn build_and_link_blake3_composed_dag(
         required_isas: &required_isas,
     });
 
+    let mut pvh_dispatcher = BareMetalNstoDagDispatcher::new();
+    let mut pvh_port = DefaultPvhWxTransitionPort;
+    let _pvh_leaf = pvh_dispatcher
+        .install_module(
+            &PvhNstoInstallRequest {
+                module_name: "blake3_compress",
+                spec_id: leaf_spec_id,
+                expected_artifact_blake3: leaf_v1_art,
+                base_vaddr: 0x0000_0040_0000_0000,
+                local_insn_bound: BLAKE3_V1_STEP_BOUND,
+                nsto_bytes: &leaf_v1.nsto_bytes,
+                callee_contract: None,
+            },
+            &mut pvh_port,
+        )
+        .map_err(|e| format!("BareMetalNstoDagDispatcher::install_module(leaf) failed: {e}"))?;
+    let _pvh_parent = pvh_dispatcher
+        .install_module(
+            &PvhNstoInstallRequest {
+                module_name: "blake3_merkle_combine",
+                spec_id: parent_spec_id,
+                expected_artifact_blake3: parent_art,
+                base_vaddr: 0x0000_0040_0001_0000,
+                local_insn_bound: 16,
+                nsto_bytes: &parent_unit.nsto_bytes,
+                callee_contract: None,
+            },
+            &mut pvh_port,
+        )
+        .map_err(|e| format!("BareMetalNstoDagDispatcher::install_module(parent) failed: {e}"))?;
+    let pvh_table_b3 = hex::encode(pvh_dispatcher.table_blake3());
+
     let receipt = DagComposeLinkReceipt {
         schema: DAG_COMPOSE_LINK_SCHEMA_V1,
         status: "linked_store_first_verified",
@@ -364,6 +404,7 @@ pub fn build_and_link_blake3_composed_dag(
         store_parent_castore_uri,
         store_impl_cert_blake3: impl_cert.to_hex(),
         bao_leaf_chunks,
+        pvh_dispatcher_table_blake3: pvh_table_b3,
         verus_store_first_admitted: true,
         lean_proof_module: "NobleStoreDagCompositionProof",
     };
@@ -471,10 +512,48 @@ pub fn run_blake3_composed_dag_hotswap(
     )
     .map_err(|e| format!("Verus check_zero_reproof_leaf_hotswap failed: {e:?}"))?;
 
-    // Execute atomic zero-reproof leaf hot-swap in `LinkedNstoDag`!
+    // Execute atomic zero-reproof leaf hot-swap in BOTH `LinkedNstoDag` AND `BareMetalNstoDagDispatcher`!
     let hs_receipt = dag
         .hot_swap_tighter_callee(leaf_slot_idx, &leaf_fast)
         .map_err(|e| format!("hot_swap_tighter_callee failed: {e}"))?;
+
+    let mut pvh_dispatcher = BareMetalNstoDagDispatcher::new();
+    let mut pvh_port = DefaultPvhWxTransitionPort;
+    let leaf_v1_art = compute_nsto_artifact_blake3(&leaf_v1.nsto_bytes);
+    let leaf_fast_art = compute_nsto_artifact_blake3(&leaf_fast.nsto_bytes);
+    let pvh_leaf_install = pvh_dispatcher
+        .install_module(
+            &PvhNstoInstallRequest {
+                module_name: "blake3_compress",
+                spec_id: leaf_spec_id,
+                expected_artifact_blake3: leaf_v1_art,
+                base_vaddr: 0x0000_0040_0000_0000,
+                local_insn_bound: BLAKE3_V1_STEP_BOUND,
+                nsto_bytes: &leaf_v1.nsto_bytes,
+                callee_contract: None,
+            },
+            &mut pvh_port,
+        )
+        .map_err(|e| format!("BareMetalNstoDagDispatcher::install_module(leaf_v1): {e}"))?;
+    let pvh_hs = pvh_dispatcher
+        .hot_swap_tighter_callee(
+            &PvhNstoHotSwapRequest {
+                dep_slot_index: pvh_leaf_install.dep_slot_index(),
+                expected_old_artifact_blake3: leaf_v1_art,
+                expected_new_artifact_blake3: leaf_fast_art,
+                spec_id: leaf_spec_id,
+                new_base_vaddr: 0x0000_0040_0002_0000,
+                new_local_insn_bound: BLAKE3_FAST_EVEX_STEP_BOUND,
+                new_nsto_bytes: &leaf_fast.nsto_bytes,
+                new_callee_contract: None,
+            },
+            &mut pvh_port,
+        )
+        .map_err(|e| format!("BareMetalNstoDagDispatcher::hot_swap_tighter_callee: {e}"))?;
+    let pvh_revoked = pvh_dispatcher.revoked_slots().len();
+    let pvh_gen = pvh_dispatcher
+        .slot_generation(pvh_hs.dep_slot_index())
+        .unwrap_or(0);
     let stack_after = dag
         .compose_dag_peak_stack_bytes(BLAKE3_DAG_ABI_STACK_CAP)
         .map_err(|e| format!("compose_dag_peak_stack_bytes(after) failed: {e}"))?
@@ -510,6 +589,8 @@ pub fn run_blake3_composed_dag_hotswap(
         nld1_v1_castore_uri: v1_pin.mantle_castore_root,
         nld1_fast_castore_uri: fast_pin.mantle_castore_root,
         proof_export_chunks: chunk_payloads.len(),
+        pvh_dispatcher_revoked_slots: pvh_revoked,
+        pvh_dispatcher_generation: pvh_gen,
         verus_zero_reproof_hotswap_verified: true,
         lean_proof_theorem: "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
     };

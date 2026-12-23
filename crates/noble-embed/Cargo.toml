@@ -23,13 +23,13 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 noble-pcc = { path = "../noble-pcc", optional = true }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-store-core = { path = "../noble-store-core", default-features = false }
 noble-verify-core = { path = "../noble-verify-core" }
 noble-verify-ext = { path = "../noble-verify-ext" }
 noble-verified-cores = { path = "../noble-verified-cores" }
 
 [dev-dependencies]
 noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
-noble-store-core = { path = "../noble-store-core", default-features = false }
 
 [[example]]
 name = "verify_release_bundle"

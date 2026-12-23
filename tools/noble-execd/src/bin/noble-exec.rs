@@ -519,6 +519,9 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     use std::collections::BTreeMap;
 
     let mut npkg_path: Option<std::path::PathBuf> = None;
+    let mut store_dir_path: Option<std::path::PathBuf> = None;
+    let mut castore_root_hex: Option<String> = None;
+    let mut tenant_id = String::from("default");
     let mut base_ndjson_path: Option<std::path::PathBuf> = None;
     let mut symbol_name: Option<String> = None;
     let mut stmt_isa: Option<String> = None;
@@ -540,7 +543,8 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
         match arg.as_ref() {
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: noble-exec eval --npkg PATH --base-ndjson PATH --symbol NAME \
+                    "Usage: noble-exec eval (--npkg PATH | --store-dir DIR --castore-root HEX [--tenant ID]) \
+                     --base-ndjson PATH --symbol NAME \
                      --expected-stmt-isa ISA --expected-stmt-json JSON \
                      --code-def NAME --meaning-closure-blake3 HEX \
                      (--lms-pubkey-hex HEX --lms-sig-hex HEX | --exec-text-blake3 HEX) \
@@ -548,6 +552,27 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
                      [--max-output-bytes N] [--max-steps N] [--allowed-isa CSV] [--input-utf8 STR]"
                 );
                 std::process::exit(0);
+            }
+            "--store-dir" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--store-dir requires DIR")
+                })?;
+                store_dir_path = Some(std::path::PathBuf::from(v));
+                idx = idx.saturating_add(2);
+            }
+            "--castore-root" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--castore-root requires 64-HEX")
+                })?;
+                castore_root_hex = Some(v.to_string_lossy().into_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--tenant" => {
+                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
+                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--tenant requires ID")
+                })?;
+                tenant_id = v.to_string_lossy().into_owned();
+                idx = idx.saturating_add(2);
             }
             "--npkg" => {
                 let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
@@ -669,9 +694,28 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
         }
     }
 
-    let npkg_file = npkg_path.ok_or_else(|| {
-        noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--npkg is required")
-    })?;
+    let store_target = match (store_dir_path, castore_root_hex) {
+        (Some(dir), Some(root_hex)) => Some((dir, root_hex)),
+        (None, None) => None,
+        _ => {
+            return Err(noble_execd::error::Failure::new(
+                noble_execd::error::E_USAGE,
+                "provide both --store-dir and --castore-root together",
+            ));
+        }
+    };
+    if npkg_path.is_none() && store_target.is_none() {
+        return Err(noble_execd::error::Failure::new(
+            noble_execd::error::E_USAGE,
+            "either --npkg or (--store-dir + --castore-root) is required",
+        ));
+    }
+    if npkg_path.is_some() && store_target.is_some() {
+        return Err(noble_execd::error::Failure::new(
+            noble_execd::error::E_USAGE,
+            "pass either --npkg or (--store-dir + --castore-root), not both",
+        ));
+    }
     let base_file = base_ndjson_path.ok_or_else(|| {
         noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--base-ndjson is required")
     })?;
@@ -695,12 +739,15 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     })?;
     let stmt_ast = parse_cli_expected_stmt(&stmt_raw)?;
 
-    let npkg_read = noble_execd::io::read_regular_file_bounded(
-        &npkg_file,
-        noble_witness_check::npkg::NPKG_MAX_FILE_BYTES,
-        "eval npkg",
-        noble_execd::error::E_IO,
-    )?;
+    let npkg_read = match &npkg_path {
+        Some(npkg_file) => Some(noble_execd::io::read_regular_file_bounded(
+            npkg_file,
+            noble_witness_check::npkg::NPKG_MAX_FILE_BYTES,
+            "eval npkg",
+            noble_execd::error::E_IO,
+        )?),
+        None => None,
+    };
     let base_read = noble_execd::io::read_regular_file_bounded(
         &base_file,
         64 * 1024 * 1024,
@@ -804,21 +851,56 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     };
 
     let mut runtime = noble_execd::agent_eval::AgentEvalRuntime::new();
-    let receipt = runtime.eval(
-        &npkg_read.bytes,
-        &checkpoint,
-        noble_execd::agent_eval::EvalAdmissionPolicy {
-            expected_statements: &expected_statements,
-            symbol_bindings: &symbol_bindings,
-        },
-        &auth,
-        &symbol,
-        &input_bytes,
-        &grant,
-    )?;
-    let out_json = serde_json::to_string_pretty(&receipt).map_err(|e| {
-        noble_execd::error::Failure::new(noble_execd::error::E_PROTOCOL, format!("receipt json: {e}"))
-    })?;
+    let policy = noble_execd::agent_eval::EvalAdmissionPolicy {
+        expected_statements: &expected_statements,
+        symbol_bindings: &symbol_bindings,
+    };
+    let out_json = if let Some((store_dir, root_hex)) = store_target {
+        let store = noble_store_core::mantle_adapter::MantleFsStore::open(
+            noble_store_core::mantle_adapter::MantleStoreConfig {
+                state_dir: store_dir,
+                backend: noble_store_core::mantle_compat::MantleStoreBackend::Snix,
+                logical_prefix: "/noble/execd/v3".to_string(),
+                trust_policy_id: "noble-store-first-execd-v1".to_string(),
+                owner_scope: "noble-exec".to_string(),
+            },
+        )
+        .map_err(|e| noble_execd::error::Failure::new(noble_execd::error::E_IO, format!("open MantleFsStore: {e}")))?;
+        let root_digest = noble_store_core::core::Blake3Hex32::parse_hex(&root_hex).map_err(|e| {
+            noble_execd::error::Failure::new(noble_execd::error::E_USAGE, format!("invalid --castore-root: {e}"))
+        })?;
+        let tenant_receipt = runtime.eval_for_tenant_from_store(
+            &tenant_id,
+            &store,
+            &root_digest,
+            &checkpoint,
+            policy,
+            &auth,
+            &symbol,
+            &input_bytes,
+            &grant,
+        )?;
+        serde_json::to_string_pretty(&tenant_receipt).map_err(|e| {
+            noble_execd::error::Failure::new(noble_execd::error::E_PROTOCOL, format!("receipt json: {e}"))
+        })?
+    } else {
+        let npkg_bytes = &npkg_read
+            .as_ref()
+            .ok_or_else(|| noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--npkg missing"))?
+            .bytes;
+        let receipt = runtime.eval(
+            npkg_bytes,
+            &checkpoint,
+            policy,
+            &auth,
+            &symbol,
+            &input_bytes,
+            &grant,
+        )?;
+        serde_json::to_string_pretty(&receipt).map_err(|e| {
+            noble_execd::error::Failure::new(noble_execd::error::E_PROTOCOL, format!("receipt json: {e}"))
+        })?
+    };
     println!("{out_json}");
     Ok(())
 }

@@ -1835,6 +1835,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+ "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",
@@ -1874,6 +1875,7 @@ dependencies = [
  "iroh",
  "noble-ca-fabric",
  "noble-code-bind-fixture",
+ "noble-embed",
  "noble-pcc",
  "noble-pcc-core",
  "noble-spec-dossier",

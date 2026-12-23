@@ -285,6 +285,20 @@ impl AdmittedStoreWorldRuntime {
         })
     }
 
+    /// Return the live OS-W^X `PROT_READ | PROT_EXEC` entry address of an admitted symbol
+    /// for compositional trampoline dispatch across independently sealed RX pages.
+    pub fn symbol_rx_vaddr(&self, symbol: &str) -> Result<usize, DogfoodRuntimeError> {
+        let info = self.symbols.get(symbol).ok_or_else(|| {
+            DogfoodRuntimeError::new(
+                E_DOGFOOD_UNKNOWN_SYMBOL,
+                format!("unknown admitted symbol `{symbol}`"),
+            )
+        })?;
+        self.exec_port
+            .sealed_entry_addr(&self.sealed, info.exec_offset)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
+    }
+
     /// Invoke an admitted StoreWorld 4-arg symbol whose first buffer is read-only (`buf0`)
     /// and second buffer is writable (`buf1`).
     ///

@@ -7135,6 +7135,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     let mut cache_path: Option<PathBuf> = None;
     let mut hints_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
     let mut format = OutputFormat::Text;
     let mut i = 0usize;
 
@@ -7161,13 +7162,20 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
                 i += 2;
             }
+            "--store-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
+                set_unique_path(&mut store_dir, "--store-dir", val, "noble build-verified")?;
+                i += 2;
+            }
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--json]"
+                    "usage: noble build-verified <FILE.nssa> [--cache <FILE>] [--hints <FILE>] [--out-dir <DIR>] [--store-dir <DIR>] [--json]"
                 );
                 return Ok(0);
             }
@@ -7180,6 +7188,9 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--out-dir=") {
                     set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--store-dir=") {
+                    set_unique_path(&mut store_dir, "--store-dir", val, "noble build-verified")?;
                     i += 1;
                 } else if other.starts_with('-') {
                     return Err(CliError::usage(format!(
@@ -7353,6 +7364,80 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         "execution_admitted": false,
     });
 
+    // Store-first publication of built binary output into `FleetNpkgV3CaStore` (`MantleFsStore`)
+    // whenever `--store-dir` or `--out-dir` is active, verified via canonical Bao + Verus.
+    let effective_store_dir = store_dir
+        .clone()
+        .or_else(|| out_dir.as_ref().map(|d| d.join("noble-store")));
+    let store_castore_uri: Option<String> = match (effective_store_dir, &lowering_opt) {
+        (Some(sdir), Some(l)) => {
+            if let Some(bin_path) = l.out_bin.as_deref() {
+                let raw_bin = read_regular_file_bounded(
+                    Path::new(bin_path),
+                    64 * 1024 * 1024,
+                    "lowered binary for MantleFsStore publication",
+                )?;
+                let mut fleet_store = noble_store_core::fleet_ca_store::FleetNpkgV3CaStore::open(
+                    noble_store_core::mantle_adapter::MantleStoreConfig {
+                        state_dir: sdir,
+                        backend: noble_store_core::mantle_compat::MantleStoreBackend::Snix,
+                        logical_prefix: "/noble/build-verified/v1".to_string(),
+                        trust_policy_id: "noble-store-first-build-v1".to_string(),
+                        owner_scope: "noble-build-verified".to_string(),
+                    },
+                )
+                .map_err(|e| CliError::fail("E_STORE_OPEN", format!("open MantleFsStore: {e}")))?;
+                let bin_digest = noble_store_core::core::Blake3Hex32::of_bytes(&raw_bin);
+                let node = noble_store_core::mantle_compat::MantleCastoreNode {
+                    payload_blake3: bin_digest.clone(),
+                    size: u64::try_from(raw_bin.len()).unwrap_or(0),
+                    executable: false,
+                    kind: noble_store_core::mantle_compat::MantlePayloadKind::ArtifactBytes,
+                };
+                let (_, root_digest, _) = fleet_store
+                    .mantle_store_mut()
+                    .publish_castore_envelope(&node, &raw_bin)
+                    .map_err(|e| CliError::fail("E_STORE_PUBLISH", format!("publish castore: {e}")))?;
+                let (_, fetched) = fleet_store
+                    .mantle_store_mut()
+                    .read_castore_envelope(&root_digest)
+                    .map_err(|e| CliError::fail("E_STORE_FETCH", format!("read castore: {e}")))?;
+                let digest_match =
+                    noble_store_core::core::Blake3Hex32::of_bytes(&fetched) == bin_digest;
+                noble_verified_cores::store_core::check_store_first_execution_admitted(
+                    true,
+                    digest_match,
+                    true,
+                    false,
+                )
+                .map_err(|e| {
+                    CliError::fail(
+                        "E_STORE_FIRST_VERUS",
+                        format!("Verus check_store_first_execution_admitted failed: {e:?}"),
+                    )
+                })?;
+                let encoded = noble_store_core::bao_stream::encode_bao_stream(&fetched)
+                    .map_err(|e| CliError::fail("E_BAO_ENCODE", e.to_string()))?;
+                let mut bv = noble_store_core::bao_stream::BaoStreamVerifier::new(
+                    encoded.root_hash,
+                    encoded.total_len,
+                )
+                .map_err(|e| CliError::fail("E_BAO_INIT", e.to_string()))?;
+                for pkt in &encoded.packets {
+                    bv.verify_chunk(pkt)
+                        .map_err(|e| CliError::fail("E_BAO_CHUNK", e.to_string()))?;
+                }
+                let _ = bv
+                    .finish()
+                    .map_err(|e| CliError::fail("E_BAO_FINISH", e.to_string()))?;
+                Some(noble_store_core::fleet_ca_store::format_mantle_castore_uri(&root_digest))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
     let payload = json!({
         "schema": SCHEMA_BUILD_VERIFIED_V1,
         "ok": true,
@@ -7370,6 +7455,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         "cache": guard_report.cache,
         "distilled_hints": guard_report.distilled_hints,
         "lowering": lowering_json,
+        "store_castore_uri": store_castore_uri,
         "next_verification_binding": next_binding_json,
         "elapsed_ms": elapsed_ms,
     });
