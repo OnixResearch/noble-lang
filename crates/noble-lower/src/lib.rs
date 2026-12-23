@@ -33,6 +33,7 @@ pub mod native_refine_bridge;
 pub mod nssa_call_emit;
 pub mod nssa_gpu_eval;
 pub mod nssa_gpu_ir;
+pub mod nssa_gpu_msl;
 pub mod nssa_gpu_ptx;
 pub mod nssa_gpu_spirv;
 pub mod opt_path_groupoid;

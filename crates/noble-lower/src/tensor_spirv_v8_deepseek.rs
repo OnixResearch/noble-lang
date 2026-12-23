@@ -1,16 +1,22 @@
 #![forbid(unsafe_code)]
-//! Wave 8 Noble DeepSeek-V2/V3/V4 Multi-Head Latent Attention (MLA) & Unquantized BF16 Router
-//! Compute Kernels (`arch_id = 49..=52`) — compiled from genuine Noble SSA GPU (`.nssa.gpu`)
-//! source files via [`crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15`].
+//! Wave 8 + Wave 9 Noble DeepSeek-V2/V3/V4 Multi-Head Latent Attention (MLA), True Latent Weight
+//! Absorption, Unquantized BF16 Router, and Fused Residual+RMSNorm Compute Kernels
+//! (`arch_id = 49..=52, 54..=58`) — **100% compiled from genuine Noble SSA GPU (`.nssa.gpu`)
+//! source files** via [`crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15`].
 //!
 //! Strictly out of the TCB (`noble-lower`, `VerificationTier::T3AccelIr` with explicit
-//! `ResidualAssumption::VulkanSpirvDriverCompiler`). Each `.nssa.gpu` source file is also
-//! cross-compiled to NVIDIA PTX 8.5 (`sm_121a`) via [`crate::nssa_gpu_ptx`] and differentially
-//! translation-validated on the deterministic workgroup CPU interpreter [`crate::nssa_gpu_eval`]:
+//! `ResidualAssumption::VulkanSpirvDriverCompiler`). Each `.nssa.gpu` source file compiles to
+//! all 3 GPU backends (`SPIR-V 1.5`, `Apple Metal 3.1 MSL`, `NVIDIA PTX 8.8 sm_121a`) and is
+//! differentially translation-validated on [`crate::nssa_gpu_eval`]:
 //! - `arch_id = 49`: `kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu`
 //! - `arch_id = 50`: `kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu`
 //! - `arch_id = 51`: `kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu`
 //! - `arch_id = 52`: `kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu`
+//! - `arch_id = 54`: `kernels/gpu/noble_mla_kv_norm_rope_latent_write.nssa.gpu` (Wave 9 MLA absorb)
+//! - `arch_id = 55`: `kernels/gpu/noble_mla_q_absorb_rope_d576.nssa.gpu` (Wave 9 MLA absorb)
+//! - `arch_id = 56`: `kernels/gpu/noble_mla_latent_attn_flash8_d576.nssa.gpu` (Wave 9 8.89x latent KV)
+//! - `arch_id = 57`: `kernels/gpu/noble_mla_v_absorb_bf16.nssa.gpu` (Wave 9 MLA absorb)
+//! - `arch_id = 58`: `kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu` (Wave 9 fused res+norm)
 
 use crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15;
 use crate::tensor_kernels::{SpirvModuleArtifact, TensorKernelError};
@@ -19,42 +25,69 @@ pub const BOREALIS_BF16_GEMV_VEC4_ARCH_ID: u32 = 49;
 pub const BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID: u32 = 50;
 pub const BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID: u32 = 51;
 pub const BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID: u32 = 52;
+pub const BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE_ARCH_ID: u32 = 54;
+pub const BOREALIS_MLA_Q_ABSORB_ROPE_D576_ARCH_ID: u32 = 55;
+pub const BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID: u32 = 56;
+pub const BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID: u32 = 57;
+pub const BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID: u32 = 58;
 
-/// Canonical `.nssa.gpu` source for `arch_id = 49` (`noble_bf16_gemv_vec4`).
 pub const NSSA_GPU_BF16_GEMV_VEC4: &str =
     include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu");
-
-/// Canonical `.nssa.gpu` source for `arch_id = 50` (`noble_mla_qk_rope_d192_kv_pack`).
 pub const NSSA_GPU_MLA_QK_ROPE_D192_KV_PACK: &str =
     include_str!("../../../kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu");
-
-/// Canonical `.nssa.gpu` source for `arch_id = 51` (`noble_mla_attn_flash8_d192_v128`).
 pub const NSSA_GPU_MLA_ATTN_FLASH8_D192_V128: &str =
     include_str!("../../../kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu");
-
-/// Canonical `.nssa.gpu` source for `arch_id = 52` (`noble_mla_attn_flash8_q4kv_batch_d192_v128`).
 pub const NSSA_GPU_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128: &str =
     include_str!("../../../kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu");
+pub const NSSA_GPU_MLA_KV_NORM_ROPE_LATENT_WRITE: &str =
+    include_str!("../../../kernels/gpu/noble_mla_kv_norm_rope_latent_write.nssa.gpu");
+pub const NSSA_GPU_MLA_Q_ABSORB_ROPE_D576: &str =
+    include_str!("../../../kernels/gpu/noble_mla_q_absorb_rope_d576.nssa.gpu");
+pub const NSSA_GPU_MLA_LATENT_ATTN_FLASH8_D576: &str =
+    include_str!("../../../kernels/gpu/noble_mla_latent_attn_flash8_d576.nssa.gpu");
+pub const NSSA_GPU_MLA_V_ABSORB_BF16: &str =
+    include_str!("../../../kernels/gpu/noble_mla_v_absorb_bf16.nssa.gpu");
+pub const NSSA_GPU_RESIDUAL_RMSNORM_VEC4_BF16: &str =
+    include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu");
 
-/// `arch_id = 49`: Compile `kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu` to SPIR-V 1.5.
 pub fn compile_borealis_bf16_gemv_vec4() -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_BF16_GEMV_VEC4)
 }
 
-/// `arch_id = 50`: Compile `kernels/gpu/noble_mla_qk_rope_d192_kv_pack.nssa.gpu` to SPIR-V 1.5.
 pub fn compile_borealis_mla_qk_rope_d192_kv_pack() -> Result<SpirvModuleArtifact, TensorKernelError>
 {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_QK_ROPE_D192_KV_PACK)
 }
 
-/// `arch_id = 51`: Compile `kernels/gpu/noble_mla_attn_flash8_d192_v128.nssa.gpu` to SPIR-V 1.5.
 pub fn compile_borealis_mla_attn_flash8_d192_v128(
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_ATTN_FLASH8_D192_V128)
 }
 
-/// `arch_id = 52`: Compile `kernels/gpu/noble_mla_attn_flash8_q4kv_batch_d192_v128.nssa.gpu` to SPIR-V 1.5.
 pub fn compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128(
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128)
+}
+
+pub fn compile_borealis_mla_kv_norm_rope_latent_write(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_KV_NORM_ROPE_LATENT_WRITE)
+}
+
+pub fn compile_borealis_mla_q_absorb_rope_d576() -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_Q_ABSORB_ROPE_D576)
+}
+
+pub fn compile_borealis_mla_latent_attn_flash8_d576(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_LATENT_ATTN_FLASH8_D576)
+}
+
+pub fn compile_borealis_mla_v_absorb_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_V_ABSORB_BF16)
+}
+
+pub fn compile_borealis_residual_rmsnorm_vec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_RESIDUAL_RMSNORM_VEC4_BF16)
 }

@@ -2499,10 +2499,9 @@ pub fn compile_borealis_moe_q4_gemv_uvec4_bf16() -> Result<SpirvModuleArtifact, 
 
 /// `arch_id = 31`: Compiler-emitted on-GPU Softmax + Top-K Expert Router (`max_experts = 256`).
 pub fn compile_borealis_moe_topk_router_f32() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_tensor_op(
-        "noble_moe_topk_router_f32",
-        NobleTensorOp::MoeTopKRouter { max_experts: 256 },
-    )
+    crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15(include_str!(
+        "../../../kernels/gpu/noble_moe_topk_router_f32.nssa.gpu"
+    ))
 }
 
 /// `arch_id = 32`: Compiler-emitted NeoX RoPE + KV write WITHOUT QK-Norm (`head_dim = 128`,

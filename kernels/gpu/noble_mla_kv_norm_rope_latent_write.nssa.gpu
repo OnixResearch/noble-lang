@@ -1,0 +1,147 @@
+// Noble SSA GPU Kernel — arch_id = 54: Fused DeepSeek MLA kv_a_norm + k_pe YaRN RoPE + Latent KV Write
+// Replaces kv_a_norm + kv_b_proj + k_pe RoPE + k/v Q4-quant with ONE 128-thread dispatch!
+// Lossless compressed latent KV cache: [c_kv_norm[512], k_pe_rot[64]] = 576 floats/tok (8.89x smaller than 16*(192+128)!).
+// Grid: (1, 1, B), LocalSize: (128, 1, 1), PushConstants: [eps_bits, rope_pos_ov, kv_write_pos_ov, use_ov]
+
+gpu_kernel @noble_mla_kv_norm_rope_latent_write local_size(128, 1, 1) {
+    @buf(0) %kva       : buf<f32>
+    @buf(1) %w_norm    : buf<u32>
+    @buf(2) %invf      : buf<f32>
+    @buf(3) %latent_kv : buf<f32>
+    @buf(4) %slot_meta : buf<u32>
+    @wg %wg_sum : wg<f32>[4]
+
+    %b_idx   = gpu.wg_id.z
+    %tid     = gpu.lid.x
+    %eps_f   = pc.f32 0
+    %rpos_ov = pc.u32 1
+    %wpos_ov = pc.u32 2
+    %use_ov  = pc.u32 3
+
+    %c0    = const.u32 0
+    %c1    = const.u32 1
+    %c2    = const.u32 2
+    %c3    = const.u32 3
+    %c4    = const.u32 4
+    %c5    = const.u32 5
+    %c16   = const.u32 16
+    %c31   = const.u32 31
+    %c32   = const.u32 32
+    %c512  = const.u32 512
+    %c576  = const.u32 576
+    %c_hi  = const.u32 0xFFFF0000
+    %cf0   = const.f32 0.0
+    %cf512 = const.f32 512.0
+
+    %moff0    = u32.shl %b_idx, %c1
+    %moff1    = u32.add %moff0, %c1
+    %rpos_m   = buf.load %slot_meta[%moff0]
+    %wpos_m   = buf.load %slot_meta[%moff1]
+    %is_ov    = u32.ne %use_ov, %c0
+    %rope_pos = select %is_ov, %rpos_ov, %rpos_m
+    %kv_pos   = select %is_ov, %wpos_ov, %wpos_m
+
+    %in_base  = u32.mul %b_idx, %c576
+    %dst_base = u32.mul %kv_pos, %c576
+    %tid4     = u32.shl %tid, %c2
+
+    // Load 4 contiguous floats of c_kv_raw[0..512] per thread (128 * 4 = 512)
+    %i0 = u32.add %in_base, %tid4
+    %i1 = u32.add %i0, %c1
+    %i2 = u32.add %i0, %c2
+    %i3 = u32.add %i0, %c3
+    %x0 = buf.load %kva[%i0]
+    %x1 = buf.load %kva[%i1]
+    %x2 = buf.load %kva[%i2]
+    %x3 = buf.load %kva[%i3]
+
+    %s0 = f32.mul %x0, %x0
+    %s1 = f32.fma %x1, %x1, %s0
+    %s2 = f32.fma %x2, %x2, %s1
+    %ss = f32.fma %x3, %x3, %s2
+
+    // 4-subgroup reduction across 128 threads
+    %lane   = u32.and %tid, %c31
+    %sg_id  = u32.shr %tid, %c5
+    %sg_sum = subgroup.add.f32 %ss
+    %is_l0  = u32.eq %lane, %c0
+    if %is_l0 {
+        wg.store %wg_sum[%sg_id], %sg_sum
+    }
+    gpu.barrier.wg
+
+    %ws0 = wg.load %wg_sum[%c0]
+    %ws1 = wg.load %wg_sum[%c1]
+    %ws2 = wg.load %wg_sum[%c2]
+    %ws3 = wg.load %wg_sum[%c3]
+    %t01 = f32.add %ws0, %ws1
+    %t23 = f32.add %ws2, %ws3
+    %tot = f32.add %t01, %t23
+
+    %mean     = f32.div %tot, %cf512
+    %mean_eps = f32.add %mean, %eps_f
+    %inv_rms  = f32.rsqrt %mean_eps
+
+    // Unpack 4 BF16 kv_a_layernorm weights & write normalized c_kv[0..512] to latent_kv
+    %w_idx0 = u32.shl %tid, %c1
+    %w_idx1 = u32.add %w_idx0, %c1
+    %w01    = buf.load %w_norm[%w_idx0]
+    %w23    = buf.load %w_norm[%w_idx1]
+
+    %b0  = u32.shl %w01, %c16
+    %wf0 = u32.bitcast_f32 %b0
+    %b1  = u32.and %w01, %c_hi
+    %wf1 = u32.bitcast_f32 %b1
+    %b2  = u32.shl %w23, %c16
+    %wf2 = u32.bitcast_f32 %b2
+    %b3  = u32.and %w23, %c_hi
+    %wf3 = u32.bitcast_f32 %b3
+
+    %n0 = f32.mul %x0, %inv_rms
+    %y0 = f32.mul %n0, %wf0
+    %n1 = f32.mul %x1, %inv_rms
+    %y1 = f32.mul %n1, %wf1
+    %n2 = f32.mul %x2, %inv_rms
+    %y2 = f32.mul %n2, %wf2
+    %n3 = f32.mul %x3, %inv_rms
+    %y3 = f32.mul %n3, %wf3
+
+    %d0 = u32.add %dst_base, %tid4
+    %d1 = u32.add %d0, %c1
+    %d2 = u32.add %d0, %c2
+    %d3 = u32.add %d0, %c3
+    buf.store %latent_kv[%d0], %y0
+    buf.store %latent_kv[%d1], %y1
+    buf.store %latent_kv[%d2], %y2
+    buf.store %latent_kv[%d3], %y3
+
+    // Lanes 0..31 rotate shared k_pe[64] (interleaved pairs) -> latent_kv[kv_pos*576 + 512..576]
+    %is_rope = u32.ult %tid, %c32
+    if %is_rope {
+        %pos_f = u32.to_f32 %rope_pos
+        %inv_f = buf.load %invf[%tid]
+        %angle = f32.mul %pos_f, %inv_f
+        %c_val = f32.cos %angle
+        %s_val = f32.sin %angle
+
+        %pair_off = u32.shl %tid, %c1
+        %pe_off0  = u32.add %c512, %pair_off
+        %pe_off1  = u32.add %pe_off0, %c1
+        %ki0      = u32.add %in_base, %pe_off0
+        %ki1      = u32.add %in_base, %pe_off1
+        %k0       = buf.load %kva[%ki0]
+        %k1       = buf.load %kva[%ki1]
+
+        %k0c = f32.mul %k0, %c_val
+        %k1s = f32.mul %k1, %s_val
+        %kr0 = f32.sub %k0c, %k1s
+        %k0s = f32.mul %k0, %s_val
+        %k1c = f32.mul %k1, %c_val
+        %kr1 = f32.add %k0s, %k1c
+
+        %kd0 = u32.add %dst_base, %pe_off0
+        %kd1 = u32.add %dst_base, %pe_off1
+        buf.store %latent_kv[%kd0], %kr0
+        buf.store %latent_kv[%kd1], %kr1
+    }
+}

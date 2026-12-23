@@ -1157,6 +1157,20 @@ impl SpirvCompiler {
                 });
                 Ok((res, GpuType::F32))
             }
+            GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
+                let vid = self.var_id(val)?;
+                let mid = self.var_id(mask)?;
+                let c3 = self.const_u32(3); // Scope::Subgroup = 3
+                let res = self.g.id();
+                self.body_insts.push(Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
+                    result_type: self.id_u32,
+                    result_id: res,
+                    exec_scope: c3,
+                    val: vid,
+                    mask: mid,
+                });
+                Ok((res, GpuType::U32))
+            }
         }
     }
 }

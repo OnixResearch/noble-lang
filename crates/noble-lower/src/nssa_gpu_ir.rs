@@ -228,6 +228,10 @@ pub enum GpuExpr {
         val: String,
         mask: String,
     },
+    SubgroupShuffleXorU32 {
+        val: String,
+        mask: String,
+    },
 }
 
 /// Loop-carried SSA phi variable declaration (`%name : ty = %init`).
@@ -349,7 +353,9 @@ fn collect_expr_features(expr: &GpuExpr, f: &mut GpuFeatureSet) {
         | GpuExpr::F32Fma { .. }
         | GpuExpr::F32Clamp { .. } => f.uses_glsl_ext = true,
         GpuExpr::SubgroupAddF32(_) => f.uses_subgroup_add = true,
-        GpuExpr::SubgroupShuffleXorF32 { .. } => f.uses_subgroup_shuffle = true,
+        GpuExpr::SubgroupShuffleXorF32 { .. } | GpuExpr::SubgroupShuffleXorU32 { .. } => {
+            f.uses_subgroup_shuffle = true;
+        }
         _ => {}
     }
 }
@@ -1043,6 +1049,12 @@ impl Parser {
                 let (mask, _) = self.expect_var()?;
                 Ok(GpuExpr::SubgroupShuffleXorF32 { val, mask })
             }
+            "subgroup.shuffle_xor.u32" => {
+                let (val, _) = self.expect_var()?;
+                self.expect(&Tok::Comma)?;
+                let (mask, _) = self.expect_var()?;
+                Ok(GpuExpr::SubgroupShuffleXorU32 { val, mask })
+            }
             other => Err(parse_err(line, &format!("unknown expression opcode '{other}'"))),
         }
     }
@@ -1288,6 +1300,11 @@ impl<'a> VerifyCtx<'a> {
                 self.require_ty(scope, mask, GpuType::U32)?;
                 Ok(GpuType::F32)
             }
+            GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
+                self.require_ty(scope, val, GpuType::U32)?;
+                self.require_ty(scope, mask, GpuType::U32)?;
+                Ok(GpuType::U32)
+            }
         }
     }
 
@@ -1433,7 +1450,18 @@ fn verify_program(prog: &mut NssaGpuProgram) -> Result<(), TensorKernelError> {
     Ok(())
 }
 
-/// Parse and statically verify an `NSSA-GPU` (`.nssa`) compute kernel source string.
+/// Instantiate a parameterized `.nssa.gpu` template by substituting `{{KEY}}` placeholders
+/// before static parsing & typechecking.
+pub fn instantiate_nssa_gpu_template(template: &str, params: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (k, v) in params {
+        let needle = format!("{{{{{k}}}}}");
+        out = out.replace(&needle, v);
+    }
+    out
+}
+
+/// Parse and statically verify an `NSSA-GPU` (`.nssa.gpu`) compute kernel source string.
 pub fn parse_nssa_gpu(src: &str) -> Result<NssaGpuProgram, TensorKernelError> {
     let source_blake3 = blake3::hash(src.as_bytes()).to_hex().to_string();
     let toks = lex_nssa_gpu(src)?;

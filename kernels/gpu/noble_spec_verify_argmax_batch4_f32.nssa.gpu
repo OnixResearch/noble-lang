@@ -1,0 +1,122 @@
+// Noble SSA GPU Kernel — arch_id = 39: Batched Speculative Decode Exact Argmax Verifier
+// Grid: (1, batch_n, 1), LocalSize: (32, 16, 1), PushConstants: [vocab_size, batch_n, 0, 0]
+// Supports arbitrary batch_n >= 1 (B = 1..16).
+
+gpu_kernel @noble_spec_verify_argmax_batch4_f32 local_size(32, 16, 1) {
+    @buf(0) %logits : buf<vec4>
+    @buf(1) %out    : buf<u32>
+    @wg %wg_v : wg<f32>[16]
+    @wg %wg_i : wg<u32>[16]
+
+    %batch_idx = gpu.wg_id.y
+    %lane      = gpu.lid.x
+    %sg        = gpu.lid.y
+    %vocab     = pc.u32 0
+    %batch_n   = pc.u32 1
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c4      = const.u32 4
+    %c5      = const.u32 5
+    %c8      = const.u32 8
+    %c16     = const.u32 16
+    %c512    = const.u32 512
+    %neg_inf = const.f32 -1.0e38
+
+    %in_b = u32.ult %batch_idx, %batch_n
+    if %in_b {
+        %vocab_v4      = u32.shr %vocab, %c2
+        %batch_v4_base = u32.mul %batch_idx, %vocab_v4
+        %sg_sh         = u32.shl %sg, %c5
+        %tid           = u32.add %sg_sh, %lane
+
+        for (%i: u32 = %tid, %bv: f32 = %neg_inf, %bi: u32 = %c0) bounded u32.ult %i, %vocab_v4 {
+            %g_idx    = u32.add %batch_v4_base, %i
+            %lv       = buf.load %logits[%g_idx]
+            %base_tok = u32.shl %i, %c2
+
+            %vc0  = vec.extract %lv, 0
+            %gt0  = f32.ogt %vc0, %bv
+            %nv0  = select %gt0, %vc0, %bv
+            %ni0  = select %gt0, %base_tok, %bi
+
+            %tok1 = u32.add %base_tok, %c1
+            %vc1  = vec.extract %lv, 1
+            %gt1  = f32.ogt %vc1, %nv0
+            %nv1  = select %gt1, %vc1, %nv0
+            %ni1  = select %gt1, %tok1, %ni0
+
+            %tok2 = u32.add %base_tok, %c2
+            %vc2  = vec.extract %lv, 2
+            %gt2  = f32.ogt %vc2, %nv1
+            %nv2  = select %gt2, %vc2, %nv1
+            %ni2  = select %gt2, %tok2, %ni1
+
+            %tok3 = u32.add %base_tok, %c3
+            %vc3  = vec.extract %lv, 3
+            %gt3  = f32.ogt %vc3, %nv2
+            %bv_n = select %gt3, %vc3, %nv2
+            %bi_n = select %gt3, %tok3, %ni2
+
+            %i_n  = u32.add %i, %c512
+            next (%i_n, %bv_n, %bi_n)
+        }
+
+        // 32-lane argmax reduction via ShuffleXor(16, 8, 4, 2, 1)
+        %sv16  = subgroup.shuffle_xor.f32 %bv, %c16
+        %si16  = subgroup.shuffle_xor.u32 %bi, %c16
+        %sgt16 = f32.ogt %sv16, %bv
+        %rv16  = select %sgt16, %sv16, %bv
+        %ri16  = select %sgt16, %si16, %bi
+
+        %sv8  = subgroup.shuffle_xor.f32 %rv16, %c8
+        %si8  = subgroup.shuffle_xor.u32 %ri16, %c8
+        %sgt8 = f32.ogt %sv8, %rv16
+        %rv8  = select %sgt8, %sv8, %rv16
+        %ri8  = select %sgt8, %si8, %ri16
+
+        %sv4  = subgroup.shuffle_xor.f32 %rv8, %c4
+        %si4  = subgroup.shuffle_xor.u32 %ri8, %c4
+        %sgt4 = f32.ogt %sv4, %rv8
+        %rv4  = select %sgt4, %sv4, %rv8
+        %ri4  = select %sgt4, %si4, %ri8
+
+        %sv2  = subgroup.shuffle_xor.f32 %rv4, %c2
+        %si2  = subgroup.shuffle_xor.u32 %ri4, %c2
+        %sgt2 = f32.ogt %sv2, %rv4
+        %rv2  = select %sgt2, %sv2, %rv4
+        %ri2  = select %sgt2, %si2, %ri4
+
+        %sv1  = subgroup.shuffle_xor.f32 %rv2, %c1
+        %si1  = subgroup.shuffle_xor.u32 %ri2, %c1
+        %sgt1 = f32.ogt %sv1, %rv2
+        %rv1  = select %sgt1, %sv1, %rv2
+        %ri1  = select %sgt1, %si1, %ri2
+
+        %is_l0 = u32.eq %lane, %c0
+        if %is_l0 {
+            wg.store %wg_v[%sg], %rv1
+            wg.store %wg_i[%sg], %ri1
+        }
+        gpu.barrier.wg
+
+        // Thread (0, 0) reduces 16 SIMDgroup winners -> out[batch_idx]
+        %is_sg0 = u32.eq %sg, %c0
+        if %is_sg0 {
+            if %is_l0 {
+                for (%s: u32 = %c0, %fv: f32 = %neg_inf, %fi: u32 = %c0) bounded u32.ult %s, %c16 {
+                    %wv   = wg.load %wg_v[%s]
+                    %wi   = wg.load %wg_i[%s]
+                    %gtf  = f32.ogt %wv, %fv
+                    %fv_n = select %gtf, %wv, %fv
+                    %fi_n = select %gtf, %wi, %fi
+                    %s_n  = u32.add %s, %c1
+                    next (%s_n, %fv_n, %fi_n)
+                }
+                buf.store %out[%batch_idx], %fi
+            }
+        }
+    }
+}

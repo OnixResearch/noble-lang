@@ -1,0 +1,115 @@
+// Noble SSA GPU Kernel — arch_id = 58: Fused Batched Residual Add + Vectorized BF16 RMSNorm
+// Computes x[b, i] += res[b, i]; y[b, i] = x[b, i] * rsqrt(mean(x[b]^2) + eps) * bf16(w[i]).
+// Grid: (1, 1, B), LocalSize: (256, 1, 1), PushConstants: [N, eps_bits, 0, 0]
+
+gpu_kernel @noble_residual_rmsnorm_vec4_bf16 local_size(256, 1, 1) {
+    @buf(0) %x   : buf<vec4>
+    @buf(1) %res : buf<vec4>
+    @buf(2) %w   : buf<uvec2>
+    @buf(3) %y   : buf<vec4>
+    @wg %wg_sum : wg<f32>[8]
+
+    %b_idx = gpu.wg_id.z
+    %tid   = gpu.lid.x
+    %n_val = pc.u32 0
+    %eps_f = pc.f32 1
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c5   = const.u32 5
+    %c8   = const.u32 8
+    %c16  = const.u32 16
+    %c31  = const.u32 31
+    %c256 = const.u32 256
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %n_v4   = u32.shr %n_val, %c2
+    %b_base = u32.mul %b_idx, %n_v4
+    %lane   = u32.and %tid, %c31
+    %sg_id  = u32.shr %tid, %c5
+
+    // Pass 1: fused x += res in-place AND sum of squares
+    for (%i1: u32 = %tid, %ss: f32 = %cf0) bounded u32.ult %i1, %n_v4 {
+        %idx1 = u32.add %b_base, %i1
+        %xv1  = buf.load %x[%idx1]
+        %rv1  = buf.load %res[%idx1]
+        %x0   = vec.extract %xv1, 0
+        %x1   = vec.extract %xv1, 1
+        %x2   = vec.extract %xv1, 2
+        %x3   = vec.extract %xv1, 3
+        %r0   = vec.extract %rv1, 0
+        %r1   = vec.extract %rv1, 1
+        %r2   = vec.extract %rv1, 2
+        %r3   = vec.extract %rv1, 3
+        %u0   = f32.add %x0, %r0
+        %u1   = f32.add %x1, %r1
+        %u2   = f32.add %x2, %r2
+        %u3   = f32.add %x3, %r3
+        %uv   = vec4.make %u0, %u1, %u2, %u3
+        buf.store %x[%idx1], %uv
+        %s0   = f32.fma %u0, %u0, %ss
+        %s1   = f32.fma %u1, %u1, %s0
+        %s2   = f32.fma %u2, %u2, %s1
+        %ss_n = f32.fma %u3, %u3, %s2
+        %i1_n = u32.add %i1, %c256
+        next (%i1_n, %ss_n)
+    }
+
+    %sg_sum = subgroup.add.f32 %ss
+    %is_l0  = u32.eq %lane, %c0
+    if %is_l0 {
+        wg.store %wg_sum[%sg_id], %sg_sum
+    }
+    gpu.barrier.wg
+
+    for (%s: u32 = %c0, %tot: f32 = %cf0) bounded u32.ult %s, %c8 {
+        %vw    = wg.load %wg_sum[%s]
+        %tot_n = f32.add %tot, %vw
+        %s_n   = u32.add %s, %c1
+        next (%s_n, %tot_n)
+    }
+
+    %nf       = u32.to_f32 %n_val
+    %mean     = f32.div %tot, %nf
+    %mean_eps = f32.add %mean, %eps_f
+    %inv_rms  = f32.rsqrt %mean_eps
+
+    // Pass 2: normalize updated x with packed BF16 weights -> y
+    for (%i2: u32 = %tid) bounded u32.ult %i2, %n_v4 {
+        %idx2 = u32.add %b_base, %i2
+        %xv2  = buf.load %x[%idx2]
+        %wv2  = buf.load %w[%i2]
+        %w01  = vec.extract %wv2, 0
+        %w23  = vec.extract %wv2, 1
+
+        %b0   = u32.shl %w01, %c16
+        %wf0  = u32.bitcast_f32 %b0
+        %b1   = u32.and %w01, %c_hi
+        %wf1  = u32.bitcast_f32 %b1
+        %b2   = u32.shl %w23, %c16
+        %wf2  = u32.bitcast_f32 %b2
+        %b3   = u32.and %w23, %c_hi
+        %wf3  = u32.bitcast_f32 %b3
+
+        %xc0  = vec.extract %xv2, 0
+        %xc1  = vec.extract %xv2, 1
+        %xc2  = vec.extract %xv2, 2
+        %xc3  = vec.extract %xv2, 3
+
+        %xs0  = f32.mul %xc0, %inv_rms
+        %yc0  = f32.mul %xs0, %wf0
+        %xs1  = f32.mul %xc1, %inv_rms
+        %yc1  = f32.mul %xs1, %wf1
+        %xs2  = f32.mul %xc2, %inv_rms
+        %yc2  = f32.mul %xs2, %wf2
+        %xs3  = f32.mul %xc3, %inv_rms
+        %yc3  = f32.mul %xs3, %wf3
+
+        %yv   = vec4.make %yc0, %yc1, %yc2, %yc3
+        buf.store %y[%idx2], %yv
+        %i2_n = u32.add %i2, %c256
+        next (%i2_n)
+    }
+}

@@ -807,7 +807,9 @@ fn emit_q4_gemv_uvec4_multirow(
 
 /// Emit `arch_id = 16`: 1-row/half-warp `uvec4` 16-lane Q4 GEMV (`LocalSize = (32, 2, 1)`, 4 rows/WG).
 pub fn emit_spirv15_borealis_q4_gemv_uvec4_16lane_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    emit_q4_gemv_uvec4_multirow("noble_q4_gemv_uvec4_16lane_bf16", 1)
+    crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15(include_str!(
+        "../../../kernels/gpu/noble_q4_gemv_uvec4_16lane_bf16.nssa.gpu"
+    ))
 }
 
 /// Emit `arch_id = 17`: 2-row/half-warp `uvec4` Q4 GEMV sharing `X` (`LocalSize = (32, 2, 1)`, 8 rows/WG).

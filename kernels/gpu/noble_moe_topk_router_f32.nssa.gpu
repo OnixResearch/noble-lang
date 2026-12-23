@@ -1,0 +1,74 @@
+// Noble SSA GPU Kernel — arch_id = 31: MoE Top-K Softmax Router (max_experts = 256)
+// Computes softmax(logits[0..num_e]), selects greedy Top-K experts, optionally renormalizes Top-K probs.
+// Grid: (1, 1, 1), LocalSize: (1, 1, 1), PushConstants: [num_experts, top_k, norm_topk_prob, 0]
+
+gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
+    @buf(0) %logits : buf<f32>
+    @buf(1) %ids    : buf<u32>
+    @buf(2) %wts    : buf<f32>
+    @wg %probs : wg<f32>[256]
+
+    %num_e     = pc.u32 0
+    %top_k     = pc.u32 1
+    %norm_flag = pc.u32 2
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %cf0     = const.f32 0.0
+    %cf1     = const.f32 1.0
+    %neg_big = const.f32 -1.0e30
+
+    // Pass 1: find max logit
+    for (%i1: u32 = %c0, %mx: f32 = %neg_big) bounded u32.ult %i1, %num_e {
+        %vl1  = buf.load %logits[%i1]
+        %mx_n = f32.max %mx, %vl1
+        %i1_n = u32.add %i1, %c1
+        next (%i1_n, %mx_n)
+    }
+
+    // Pass 2: compute unnormalized exp(logit - max) into probs[] + sum
+    for (%i2: u32 = %c0, %sum: f32 = %cf0) bounded u32.ult %i2, %num_e {
+        %vl2   = buf.load %logits[%i2]
+        %diff  = f32.sub %vl2, %mx
+        %ev    = f32.exp %diff
+        wg.store %probs[%i2], %ev
+        %sum_n = f32.add %sum, %ev
+        %i2_n  = u32.add %i2, %c1
+        next (%i2_n, %sum_n)
+    }
+
+    %inv_sum = f32.div %cf1, %sum
+
+    // Pass 3: greedy Top-K selection (masking selected slot to -1e30)
+    for (%k: u32 = %c0, %ksum: f32 = %cf0) bounded u32.ult %k, %top_k {
+        for (%j: u32 = %c0, %bv: f32 = %neg_big, %bi: u32 = %c0) bounded u32.ult %j, %num_e {
+            %vpj  = wg.load %probs[%j]
+            %gt   = f32.ogt %vpj, %bv
+            %bv_n = select %gt, %vpj, %bv
+            %bi_n = select %gt, %j, %bi
+            %j_n  = u32.add %j, %c1
+            next (%j_n, %bv_n, %bi_n)
+        }
+        wg.store %probs[%bi], %neg_big
+        %prob_k  = f32.mul %bv, %inv_sum
+        buf.store %ids[%k], %bi
+        buf.store %wts[%k], %prob_k
+        %ksum_n  = f32.add %ksum, %prob_k
+        %k_n     = u32.add %k, %c1
+        next (%k_n, %ksum_n)
+    }
+
+    // Pass 4: optional renormalization (norm_topk_prob != 0)
+    %do_norm  = u32.ne %norm_flag, %c0
+    %inv_ksum = f32.div %cf1, %ksum
+    %scale_f  = select %do_norm, %inv_ksum, %cf1
+    if %do_norm {
+        for (%n: u32 = %c0) bounded u32.ult %n, %top_k {
+            %vwn  = buf.load %wts[%n]
+            %vwns = f32.mul %vwn, %scale_f
+            buf.store %wts[%n], %vwns
+            %n_n  = u32.add %n, %c1
+            next (%n_n)
+        }
+    }
+}

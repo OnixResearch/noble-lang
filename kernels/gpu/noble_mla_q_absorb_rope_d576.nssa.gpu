@@ -1,0 +1,147 @@
+// Noble SSA GPU Kernel — arch_id = 55: Fused Batched MLA Q Absorption (q_nope @ W_UK_T) + q_pe YaRN RoPE
+// Produces Q_ABS[b, h, 0..576] = [q_nope[b,h,0..128] @ W_UK_T[h, 0..512, 0..128], RoPE(q_pe[b,h,0..64])].
+// Runs in parallel with arch_id = 54 in the same barrier window!
+// Grid: (num_heads, 128, B), LocalSize: (32, 2, 1), PushConstants: [num_heads, rope_pos_ov, use_ov, 0]
+
+gpu_kernel @noble_mla_q_absorb_rope_d576 local_size(32, 2, 1) {
+    @buf(0) %q_in      : buf<vec4>
+    @buf(1) %w_uk_t    : buf<uvec2>
+    @buf(2) %invf      : buf<f32>
+    @buf(3) %q_abs     : buf<f32>
+    @buf(4) %slot_meta : buf<u32>
+
+    %h         = gpu.wg_id.x
+    %wg_y      = gpu.wg_id.y
+    %b_idx     = gpu.wg_id.z
+    %lx        = gpu.lid.x
+    %ly        = gpu.lid.y
+
+    %num_heads = pc.u32 0
+    %rpos_ov   = pc.u32 1
+    %use_ov    = pc.u32 2
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c4   = const.u32 4
+    %c5   = const.u32 5
+    %c8   = const.u32 8
+    %c15  = const.u32 15
+    %c16  = const.u32 16
+    %c32  = const.u32 32
+    %c48  = const.u32 48
+    %c512 = const.u32 512
+    %c576 = const.u32 576
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %lane      = u32.and %lx, %c15
+    %hw        = u32.shr %lx, %c4
+    %ly2       = u32.shl %ly, %c1
+    %local_row = u32.add %ly2, %hw
+    %wgy4      = u32.shl %wg_y, %c2
+    %row       = u32.add %wgy4, %local_row
+
+    %b_h        = u32.mul %b_idx, %num_heads
+    %qh_flat    = u32.add %b_h, %h
+    %q_v4_base  = u32.mul %qh_flat, %c48
+    %dst_base   = u32.mul %qh_flat, %c576
+
+    // W_UK_T[h, row, 0..32 uvec2]: head_stride = 512 * 32 = 16384 = 1 << 14
+    %h_rows     = u32.mul %h, %c512
+    %h_row      = u32.add %h_rows, %row
+    %w_row_base = u32.shl %h_row, %c5
+
+    // 2 iterations across K_v4 = 32 (128 floats) with 16 lanes per row
+    for (%k: u32 = %lane, %acc: f32 = %cf0) bounded u32.ult %k, %c32 {
+        %q_idx = u32.add %q_v4_base, %k
+        %xv    = buf.load %q_in[%q_idx]
+        %w_idx = u32.add %w_row_base, %k
+        %wv    = buf.load %w_uk_t[%w_idx]
+
+        %w01   = vec.extract %wv, 0
+        %w23   = vec.extract %wv, 1
+        %w0_sh = u32.shl %w01, %c16
+        %w0_f  = u32.bitcast_f32 %w0_sh
+        %w1_m  = u32.and %w01, %c_hi
+        %w1_f  = u32.bitcast_f32 %w1_m
+        %w2_sh = u32.shl %w23, %c16
+        %w2_f  = u32.bitcast_f32 %w2_sh
+        %w3_m  = u32.and %w23, %c_hi
+        %w3_f  = u32.bitcast_f32 %w3_m
+
+        %x0    = vec.extract %xv, 0
+        %x1    = vec.extract %xv, 1
+        %x2    = vec.extract %xv, 2
+        %x3    = vec.extract %xv, 3
+
+        %a0    = f32.fma %x0, %w0_f, %acc
+        %a1    = f32.fma %x1, %w1_f, %a0
+        %a2    = f32.fma %x2, %w2_f, %a1
+        %acc_n = f32.fma %x3, %w3_f, %a2
+        %k_n   = u32.add %k, %c16
+        next (%k_n, %acc_n)
+    }
+
+    // 16-lane half-warp XOR butterfly reduction (8, 4, 2, 1)
+    %sh8 = subgroup.shuffle_xor.f32 %acc, %c8
+    %s8  = f32.add %acc, %sh8
+    %sh4 = subgroup.shuffle_xor.f32 %s8, %c4
+    %s4  = f32.add %s8, %sh4
+    %sh2 = subgroup.shuffle_xor.f32 %s4, %c2
+    %s2  = f32.add %s4, %sh2
+    %sh1 = subgroup.shuffle_xor.f32 %s2, %c1
+    %sum = f32.add %s2, %sh1
+
+    %is_l0 = u32.eq %lane, %c0
+    if %is_l0 {
+        %out_i = u32.add %dst_base, %row
+        buf.store %q_abs[%out_i], %sum
+    }
+
+    // wg_y == 0 and ly == 0: 32 lanes rotate q_pe[b, h, 0..64] -> q_abs[b, h, 512..576]
+    %is_wgy0 = u32.eq %wg_y, %c0
+    if %is_wgy0 {
+        %is_ly0 = u32.eq %ly, %c0
+        if %is_ly0 {
+            %moff0    = u32.shl %b_idx, %c1
+            %rpos_m   = buf.load %slot_meta[%moff0]
+            %is_ov    = u32.ne %use_ov, %c0
+            %rope_pos = select %is_ov, %rpos_ov, %rpos_m
+
+            %pos_f  = u32.to_f32 %rope_pos
+            %inv_f  = buf.load %invf[%lx]
+            %angle  = f32.mul %pos_f, %inv_f
+            %c_val  = f32.cos %angle
+            %s_val  = f32.sin %angle
+
+            // Pair lx lives in vec4 index (q_v4_base + 32 + (lx >> 1)), components (0,1) or (2,3)
+            %v_off  = u32.shr %lx, %c1
+            %v_rel  = u32.add %c32, %v_off
+            %v_idx  = u32.add %q_v4_base, %v_rel
+            %qv     = buf.load %q_in[%v_idx]
+            %qa     = vec.extract %qv, 0
+            %qb     = vec.extract %qv, 1
+            %qc     = vec.extract %qv, 2
+            %qd     = vec.extract %qv, 3
+            %odd    = u32.and %lx, %c1
+            %is_odd = u32.ne %odd, %c0
+            %q0     = select %is_odd, %qc, %qa
+            %q1     = select %is_odd, %qd, %qb
+
+            %q0c = f32.mul %q0, %c_val
+            %q1s = f32.mul %q1, %s_val
+            %qr0 = f32.sub %q0c, %q1s
+            %q0s = f32.mul %q0, %s_val
+            %q1c = f32.mul %q1, %c_val
+            %qr1 = f32.add %q0s, %q1c
+
+            %p_off = u32.shl %lx, %c1
+            %r_off = u32.add %c512, %p_off
+            %qd0   = u32.add %dst_base, %r_off
+            %qd1   = u32.add %qd0, %c1
+            buf.store %q_abs[%qd0], %qr0
+            buf.store %q_abs[%qd1], %qr1
+        }
+    }
+}

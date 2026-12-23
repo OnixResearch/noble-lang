@@ -57,10 +57,10 @@ fn find_lean_bin_dir() -> Option<String> {
 }
 
 #[test]
-fn all_48_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
-    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 48-shader Borealis NFAT v3");
-    assert_eq!(bundle.slice_count, 48);
-    assert_eq!(bundle.slices.len(), 48);
+fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
+    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 53-shader Borealis NFAT v3");
+    assert_eq!(bundle.slice_count, 53);
+    assert_eq!(bundle.slices.len(), 53);
 
     let spirv_val = find_spirv_val();
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-spvval-{}", std::process::id()));
@@ -104,7 +104,7 @@ fn all_48_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
     assert!(
-        unpack_multi_nfat_v3_slice(&bad, 53, None).is_err(),
+        unpack_multi_nfat_v3_slice(&bad, 58, None).is_err(),
         "tampered NFAT v3 slice must fail closed"
     );
 

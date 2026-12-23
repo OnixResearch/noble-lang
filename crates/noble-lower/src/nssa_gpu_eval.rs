@@ -137,6 +137,7 @@ enum EvalOp {
     BarrierWg,
     SubgroupAddF32 { dst: usize, src: usize },
     SubgroupShuffleXorF32 { dst: usize, src: usize, mask: usize },
+    SubgroupShuffleXorU32 { dst: usize, src: usize, mask: usize },
     Halt,
 }
 
@@ -336,6 +337,11 @@ impl Lowerer {
                 src: self.get_reg(val)?,
                 mask: self.get_reg(mask)?,
             },
+            GpuExpr::SubgroupShuffleXorU32 { val, mask } => EvalOp::SubgroupShuffleXorU32 {
+                dst,
+                src: self.get_reg(val)?,
+                mask: self.get_reg(mask)?,
+            },
         };
         self.ops.push(op);
         Ok(())
@@ -450,7 +456,8 @@ pub fn eval_nssa_gpu(
                                     th.status = ThreadStatus::AtBarrier(th.pc);
                                 }
                                 EvalOp::SubgroupAddF32 { .. }
-                                | EvalOp::SubgroupShuffleXorF32 { .. } => {
+                                | EvalOp::SubgroupShuffleXorF32 { .. }
+                                | EvalOp::SubgroupShuffleXorU32 { .. } => {
                                     th.status = ThreadStatus::AtSubgroup(th.pc);
                                 }
                                 EvalOp::ConstU32 { dst, val } => {
@@ -708,6 +715,32 @@ pub fn eval_nssa_gpu(
                                                 ))
                                             })?;
                                         th.regs[dst] = Val::F32(peer_val);
+                                        th.pc += 1;
+                                        th.status = ThreadStatus::Running;
+                                    }
+                                }
+                            }
+                            EvalOp::SubgroupShuffleXorU32 { dst, src, mask } => {
+                                let mut lane_vals = vec![None; end - start];
+                                for (l, th) in threads[start..end].iter().enumerate() {
+                                    if th.status == ThreadStatus::AtSubgroup(sg_pc) {
+                                        lane_vals[l] = Some(th.regs[src].as_u32()?);
+                                    }
+                                }
+                                for (l, th) in threads[start..end].iter_mut().enumerate() {
+                                    if th.status == ThreadStatus::AtSubgroup(sg_pc) {
+                                        let m = th.regs[mask].as_u32()? as usize;
+                                        let partner = l ^ m;
+                                        let peer_val = lane_vals
+                                            .get(partner)
+                                            .copied()
+                                            .flatten()
+                                            .ok_or_else(|| {
+                                                eval_err(&format!(
+                                                    "subgroup.shuffle_xor.u32 lane {l} -> inactive partner {partner}"
+                                                ))
+                                            })?;
+                                        th.regs[dst] = Val::U32(peer_val);
                                         th.pc += 1;
                                         th.status = ThreadStatus::Running;
                                     }
