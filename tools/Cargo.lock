@@ -1907,6 +1907,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-research",
  "noble-ssa",
+ "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",

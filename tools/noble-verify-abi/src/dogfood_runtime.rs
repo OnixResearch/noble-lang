@@ -161,6 +161,13 @@ impl AdmittedStoreWorldRuntime {
                 host_code,
             )
             .is_err()
+            || noble_verified_cores::store_core::check_store_first_execution_admitted(
+                true,
+                permit.matches_staged_bytes(&exec_bytes),
+                permit_ok,
+                false,
+            )
+            .is_err()
             || !permit_ok
             || !permit.matches_staged_bytes(&exec_bytes)
         {

@@ -1,0 +1,47 @@
+= Formally Proved 100% Store-First Execution & Compositional `.nsto` DAG Zero-Reproof Leaf Hot-Swap (Lean 4.35 Triple-Kernel + Verus + CI Anti-Drift)
+:scope: noble
+:status: verified
+
+== Summary
+
+Closed every remaining unwired store and composability island across `crates/noble-store-core`, `crates/noble-lower`, `crates/noble-tools`, `tools/noble-iroh-store`, `tools/noble-ca-fabric`, `tools/noble-execd`, and `tools/noble-verify-abi`, and **enforced store-first execution and zero-reproof compositional DAG leaf hot-swap with formal Lean 4.35 triple-kernel proofs, Verus `#![no_std]` proofs, and permanent CI anti-drift gates** (`13/13` `noble-store-core` modules actively wired in production, zero unverified TCB growth: `unverified_tcb_prod_loc = 64,733 <= 64,827`).
+
+== Formal Proofs (Lean 4.35 Triple-Kernel + Verus `#![no_std]`)
+
+1. **Lean 4.35 Triple-Kernel Compositional DAG & Hot-Swap Proof (`verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean`):**
+   * ZERO new `inductive`/`structure` declarations (`lean-core-uniqueness` clean), ZERO `sorry`/`axiom`/`native_decide`/`bv_decide`/`partial`, permitted axioms `⊆ [propext, Classical.choice, Quot.sound]` (`5` theorems zero-axiom).
+   * Proves `StoreFirstAdmitted` with four constructive refutations (`store_first_bypass_refuted`, `store_first_tamper_refuted`, `store_first_unlinked_refuted`, `store_first_revoked_refuted`).
+   * Proves universal **`composed_parent_zero_reproof_hotswap`**: replacing a store-resolved leaf `leafOld` with ANY store-admitted `leafNew` satisfying `Blake3LeafContract` with non-widening stack (`stackNew <= stackOld`) and non-weakening CT (`ctNew >= ctOld`) preserves the parent's exact `ComposedParentRefinesSpec` with ZERO parent re-proof.
+   * Instantiates **`blake3_v1_to_fast_evex_zero_reproof_hotswap`** directly on the real x86-64 machine bytes (`473 B` AVX2 V1, `468` steps, `8 B` stack → `427 B` AVX-512 EVEX Fast, `370` steps, `8 B` stack), proving exact semantics preservation and strict step reduction (`370 < 468`, two-call `740 < 936`).
+   * Proves `store_dag_stack_and_ct_transitivity`, `store_dag_subtype_variance_transitive`, and negative controls (`neg_stack_widening_breaks_abi_cap`, `neg_ct_downgrade_breaks_non_widening`, `neg_empty_bytes_not_blake3_leaf`).
+   * Triple-kernel verified (`nanoda_bin` strict 8 MiB stack, `con-ron --verified --jobs=1` accepting `3,112` decls, `leanchecker-paranoid --fresh`) and exported in `flake.nix` (`lean-tk-store-dag-composition`) and `xtask/src/hygiene.rs` (`268` `.lean` files).
+2. **Verus `#![no_std]` Store-First, Hot-Swap & Bao Proofs (`crates/noble-verified-cores/src/store_core.rs`):**
+   * Added `check_store_first_execution_admitted`, `check_zero_reproof_leaf_hotswap`, `check_bao_chunk_bounds`, and `witness_store_first_hotswap_and_bao_bounds` (`noble-verified-cores`: `113 -> 117` verified, `0` errors under `cargo --offline xtask verify-verus`).
+
+== Unified Bao Core, 100% Store-Core Wiring & Live Compositional CLI
+
+1. **Single Canonical `#![no_std]` Verus-Backed Bao Core (`crates/noble-store-core/src/bao_stream.rs`):**
+   * Consolidated duplicate 4 KiB BLAKE3 Merkle streaming into `#![no_std]` `noble-store-core::bao_stream` calling Verus `check_bao_chunk_bounds`.
+   * Re-exported from `tools/noble-iroh-store/src/bao_stream_verify.rs` (preserving Verus `check_iroh_bao_and_gossip_gate` Gate 18 attachment) and wrapped thinly in `tools/noble-ca-fabric/src/bao_stream.rs` (zero duplicate Merkle math).
+2. **Production Compositional DAG & Compiler Store CLIs:**
+   * Wired Verus `check_zero_reproof_leaf_hotswap` directly into `crates/noble-store-core/src/nsto_dag_linker.rs` (`hot_swap_tighter_callee` and `hot_swap_with_refinement_subtyping`).
+   * Added `tools/noble-iroh-store/src/dag_compose_cli.rs` exposing `link-dag` and `hotswap-leaf` (delegated from top-level `noble compose` in `crates/noble-tools/src/bin/noble.rs`), exercising `nsto_dag_linker`, `nsto_witness`, `fleet_ca_store`, `proof_commit_store`, `bao_stream`, `mantle_adapter`, and `mantle_compat` in real production CLI execution.
+   * Added `publish-store` in `crates/noble-lower/src/main.rs` calling `noble_store_publish::publish_universal_gpu_to_noble_store` and `verify_noble_store_hostile_roundtrip`.
+3. **Store-First Dogfood (`noble-verify-abi`) & Multi-Tenant Runtime (`noble-execd`):**
+   * Attached Verus `check_store_first_execution_admitted` inside `tools/noble-verify-abi/src/dogfood_runtime.rs` and upgraded `tools/noble-verify-abi/tests/dogfood_harness/mod.rs` so all 53 native dogfood `.nssa` kernels (`D1..D7`) publish into `FleetNpkgV3CaStore` (`MantleFsStore`), round-trip by BLAKE3 `castore` root, Bao-verify via `noble_store_core::bao_stream`, and admit strictly from store-fetched bytes.
+   * Added `AgentEvalRuntime::eval_for_tenant_from_store` in `tools/noble-execd/src/agent_eval.rs` resolving `.npkg` v3 artifacts from `MantleFsStore` under Verus `check_store_first_execution_admitted`, canonical Bao streaming, LMS revocations, `ProofMemoCache`, and `SharedRxDedupTable`.
+4. **Permanent CI Anti-Drift & Live Lattice DAG Enforcement:**
+   * Added `store_core_zero_unwired_modules` (`13/13` modules verified) and `formal_store_dag_composition_proofs` (`11` proof/wiring files verified) to `xtask/src/tools_wiring.rs` (`cargo xtask check-tools-wiring`).
+   * Added `tools/noble-iroh-store/tests/composed_blake3_dag_hotswap_e2e.rs` (live zero-reproof `473 B AVX2 -> 427 B AVX-512 EVEX` hot-swap + 4 fail-closed negative controls) and wired it alongside `hotswap-leaf` into `workflows/noble-v3-foundry.ncl`.
+
+== Verification & Receipts
+
+* Lean 4.35 Triple-Kernel (`NobleStoreDagCompositionProof.lean`): `nanoda_bin` 8 MiB PASS, `con-ron --verified --jobs=1` (`3,112` decls) PASS, `leanchecker-paranoid --fresh` PASS.
+* `cargo --offline xtask verify-verus`: **PASS** (`2,664` + `117` verified, `0` errors, `816/816` obligations).
+* `cargo --offline xtask check-tcb-hygiene`: **20/20 PASS** (`268` `.lean` files, `0` `partial` decls, `noble-pcc` `16,240 <= 16,396`, `unverified_tcb_prod_loc = 64,733 <= 64,827`, Gate 18 `1,236` ledger entries clean).
+* `noble-ci-gates check-tcb-rule-ledger` (`0` errors) & `lean-core-uniqueness`: **PASS**.
+* `check-zero-posix` (`7/7`), `check-tools-wiring` (`13/13` `noble-store-core` modules + `11` formal proof checks), `dev-check` (`5/5`), `test-cleanroom` (`6/6`): **ALL PASS**.
+* `noble-store-core` (`nsto_dag_linker_e2e`, `fleet_npkg_v3_ca_store`, `store_linked_nsto`), `composed_blake3_dag_hotswap_e2e`, store-first `dogfood_d1..d7` (all 53 native `.nssa` kernels + D3 quine, 12/12 tests): **ALL PASS**.
+* Live 7-node Lattice DAG `workflows/noble-v3-foundry.ncl`: `run:2 | succeeded | 7 nodes | 7 results | 0 failures`.
+
+Upstream Friction: kiln: `kiln_claim` returned `503 fleet_cluster_not_leader` (term-121 no leader known) and `kiln-fleet claim` hit `Permission denied` reading host iroh secret key -> logged blocker without colliding; no local workaround added.

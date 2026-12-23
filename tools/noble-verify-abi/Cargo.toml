@@ -39,6 +39,7 @@ noble-ssa-ast = { path = "../../crates/noble-ssa-ast" }
 noble-tools = { path = "../../crates/noble-tools" }
 noble-agent-firewall = { path = "../noble-agent-firewall", default-features = false }
 noble-execd = { path = "../noble-execd" }
+noble-store-core = { path = "../../crates/noble-store-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check" }
 
 [profile.dev]

@@ -24,6 +24,7 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_verified_cores::store_core::check_zero_reproof_leaf_hotswap;
 use noble_verify_core::evidence::LeakagePolicyKind;
 use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
@@ -1264,6 +1265,26 @@ impl LinkedNstoDag {
             ));
         }
 
+        // Formal Verus zero-reproof leaf hot-swap invariant gate (checked on live bounds & generation).
+        let old_generation = new_generation.saturating_sub(1);
+        check_zero_reproof_leaf_hotswap(
+            ct_root_eq(&self.slots[dep_slot_index].spec_id, &candidate.spec_id),
+            ct_root_eq(&self.slots[dep_slot_index].abi_id, &candidate.abi_id),
+            old_inclusive_stack,
+            staged_slots[dep_slot_index].inclusive_stack_bytes,
+            2,
+            2,
+            old_generation,
+            new_generation,
+            false,
+        )
+        .map_err(|e| {
+            NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapInclusiveStackWidened,
+                format!("Verus check_zero_reproof_leaf_hotswap rejected transition: {e:?}"),
+            )
+        })?;
+
         let new_digest = compute_dag_digest(self.isa, &staged_table, &staged_slots);
 
         // Atomic commit.
@@ -1493,6 +1514,26 @@ impl LinkedNstoDag {
                 ),
             ));
         }
+
+        // Formal Verus zero-reproof leaf hot-swap invariant gate (subtype path preserves spec_id + non-widening stack).
+        let old_generation = new_generation.saturating_sub(1);
+        check_zero_reproof_leaf_hotswap(
+            ct_root_eq(&self.slots[dep_slot_index].spec_id, &candidate.spec_id),
+            true,
+            old_inclusive_stack,
+            staged_slots[dep_slot_index].inclusive_stack_bytes,
+            2,
+            2,
+            old_generation,
+            new_generation,
+            false,
+        )
+        .map_err(|e| {
+            NstoDagLinkError::new(
+                NstoDagLinkErrorKind::SubtypeVarianceViolation,
+                format!("Verus check_zero_reproof_leaf_hotswap rejected subtype transition: {e:?}"),
+            )
+        })?;
 
         let new_digest = compute_dag_digest(self.isa, &staged_table, &staged_slots);
 

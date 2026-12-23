@@ -117,6 +117,7 @@ dependencies = [
  "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-core",
+ "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",

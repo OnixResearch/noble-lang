@@ -3073,6 +3073,8 @@ async fn main() {
         "bao-encode" => cmd_bao_encode(rest),
         "bao-verify" => cmd_bao_verify(rest),
         "foundry-run" => cmd_foundry_run(rest),
+        "link-dag" => noble_iroh_store::dag_compose_cli::cmd_link_dag(rest),
+        "hotswap-leaf" => noble_iroh_store::dag_compose_cli::cmd_hotswap_leaf(rest),
         "rsi-market-hotswap" => cmd_rsi_market_hotswap(rest),
         "resolve-spec" => cmd_resolve_spec(rest).await,
         "export-store-bridge" => cmd_export_store_bridge(rest),

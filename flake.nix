@@ -4095,6 +4095,35 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-store-dag-composition = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-store-dag-composition";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleStoreDagCompositionProof";
+        receiptName = "lean-tk-store-dag-composition.log";
+        passBanner = "TRIPLE_KERNEL_STORE_DAG_COMPOSITION_PASS";
+        modules = [
+          {
+            name = "NobleStoreDagCompositionProof";
+            minDecls = 3000;
+            theorems = [
+              "NobleStoreDagCompositionProof.store_first_bypass_refuted"
+              "NobleStoreDagCompositionProof.store_first_tamper_refuted"
+              "NobleStoreDagCompositionProof.store_first_unlinked_refuted"
+              "NobleStoreDagCompositionProof.store_first_revoked_refuted"
+              "NobleStoreDagCompositionProof.build_composed_parent_from_leaf"
+              "NobleStoreDagCompositionProof.composed_parent_zero_reproof_hotswap"
+              "NobleStoreDagCompositionProof.blake3_v1_satisfies_leaf_contract"
+              "NobleStoreDagCompositionProof.blake3_fast_evex_satisfies_leaf_contract"
+              "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap"
+              "NobleStoreDagCompositionProof.store_dag_stack_and_ct_transitivity"
+              "NobleStoreDagCompositionProof.store_dag_subtype_variance_transitive"
+              "NobleStoreDagCompositionProof.neg_stack_widening_breaks_abi_cap"
+              "NobleStoreDagCompositionProof.neg_ct_downgrade_breaks_non_widening"
+              "NobleStoreDagCompositionProof.neg_empty_bytes_not_blake3_leaf"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -4213,6 +4242,7 @@ ${verifyModuleCalls}
           lean-tk-fleet-security-tcb
           lean-tk-hott-transport-twolevel
           lean-tk-kernel-check-rules-sound
+          lean-tk-store-dag-composition
           ;
       };
 

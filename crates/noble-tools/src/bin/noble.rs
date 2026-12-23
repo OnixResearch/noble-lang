@@ -483,6 +483,12 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             explicit_bin_dir.as_deref(),
             rest,
         ),
+        "compose" => cmd_dispatch(
+            SiblingBinary::NobleIrohStore,
+            &[],
+            explicit_bin_dir.as_deref(),
+            rest,
+        ),
         "tcb-footprint" => cmd_dispatch(
             SiblingBinary::NobleCiGates,
             &["tcb-footprint-report"],

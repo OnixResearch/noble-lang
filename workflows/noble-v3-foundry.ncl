@@ -93,6 +93,14 @@ in
           exit 1
         fi
         printf '%s\n' "$CLI_ERR" | grep -Fq 'E_FOUNDRY_NO_CODE_BOUND_PROOFS'
+        # Compositional .nsto DAG linking + zero-reproof BLAKE3 leaf hot-swap (473 B AVX2 -> 427 B AVX-512 EVEX).
+        DAG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/noble-v3-dag-XXXXXX")"
+        trap 'rm -rf "$DAG_TMP"' EXIT
+        DAG_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- hotswap-leaf --store-dir "$DAG_TMP" --repo-root . --standard blake3 --json)"
+        printf '%s\n' "$DAG_OUT" | grep -Fq '"parent_reproved": false'
+        printf '%s\n' "$DAG_OUT" | grep -Fq '"early_cutoff": "caller_admitted_under_tighter_callee"'
+        printf '%s\n' "$DAG_OUT" | grep -Fq '"verus_zero_reproof_hotswap_verified": true'
+        cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml --test composed_blake3_dag_hotswap_e2e >&2
         printf 'iroh-foundry-daemon-e2e-ok\n'
       "%,
 

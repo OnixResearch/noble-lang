@@ -21,6 +21,11 @@ pub enum StoreCoreError {
     BlobOversizeOrTampered,
     ContractFreezeConflict,
     InvalidHotswapGeneration,
+    StoreBypassOrUnlinked,
+    ArtifactRevoked,
+    LeafContractIdentityMismatch,
+    LeafDepEvicted,
+    BaoChunkBoundsInvalid,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -58,6 +63,55 @@ pub open spec fn spec_triple_kernel_ready(
     has_sorry: bool,
 ) -> bool {
     lean_ok && nanoda_ok && con_ron_ok && paranoid_ok && !has_sorry
+}
+
+pub open spec fn spec_store_first_admitted(
+    store_present: bool,
+    artifact_digest_match: bool,
+    dag_linked: bool,
+    revoked: bool,
+) -> bool {
+    store_present && artifact_digest_match && dag_linked && !revoked
+}
+
+pub open spec fn spec_zero_reproof_leaf_hotswap_ok(
+    same_spec_id: bool,
+    same_abi_id: bool,
+    old_leaf_stack: u64,
+    new_leaf_stack: u64,
+    old_leaf_ct: u8,
+    new_leaf_ct: u8,
+    active_gen: u64,
+    next_gen: u64,
+    dep_evicted: bool,
+) -> bool {
+    same_spec_id
+        && same_abi_id
+        && !dep_evicted
+        && new_leaf_stack <= old_leaf_stack
+        && new_leaf_ct >= old_leaf_ct
+        && (active_gen as int) + 1 <= u64::MAX as int
+        && next_gen == active_gen + 1
+}
+
+pub open spec fn spec_bao_chunk_bounds_ok(
+    chunk_index: u64,
+    total_chunks: u64,
+    chunk_len: u64,
+    total_len: u64,
+    chunk_group_bytes: u64,
+) -> bool {
+    chunk_group_bytes > 0
+        && total_chunks > 0
+        && chunk_index < total_chunks
+        && chunk_len <= chunk_group_bytes
+        && (if total_len == 0 {
+            total_chunks == 1 && chunk_index == 0 && chunk_len == 0
+        } else if chunk_index + 1 < total_chunks {
+            chunk_len == chunk_group_bytes
+        } else {
+            chunk_len > 0 && chunk_len <= chunk_group_bytes
+        })
 }
 
 } // verus!
@@ -312,6 +366,161 @@ pub fn check_slot_hotswap_generation(
     }
 }
 
+/// Formally proved Store-First execution gate: rejects store bypass, tampered digests,
+/// unlinked execution, or revoked artifacts fail-closed.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_store_first_admitted(store_present, artifact_digest_match, dag_linked, revoked),
+            res == Ok::<(), StoreCoreError>(()) <==> spec_store_first_admitted(store_present, artifact_digest_match, dag_linked, revoked),
+            match res {
+                Ok(()) => store_present && artifact_digest_match && dag_linked && !revoked,
+                Err(StoreCoreError::ArtifactRevoked) => revoked,
+                Err(StoreCoreError::TamperedDigest) => !revoked && !artifact_digest_match,
+                Err(StoreCoreError::StoreBypassOrUnlinked) => !revoked && artifact_digest_match && (!store_present || !dag_linked),
+                Err(_) => false,
+            },
+    )
+)]
+pub fn check_store_first_execution_admitted(
+    store_present: bool,
+    artifact_digest_match: bool,
+    dag_linked: bool,
+    revoked: bool,
+) -> Result<(), StoreCoreError> {
+    if revoked {
+        return Err(StoreCoreError::ArtifactRevoked);
+    }
+    if !artifact_digest_match {
+        return Err(StoreCoreError::TamperedDigest);
+    }
+    if !store_present || !dag_linked {
+        return Err(StoreCoreError::StoreBypassOrUnlinked);
+    }
+    Ok(())
+}
+
+/// Formally proved Zero-Reproof Leaf Hot-Swap gate: guarantees `spec_id` & `abi_id` invariance,
+/// non-eviction of live dependencies, non-widening stack, non-weakening CT policy, and strict `+1` generation.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_zero_reproof_leaf_hotswap_ok(
+                same_spec_id,
+                same_abi_id,
+                old_leaf_stack,
+                new_leaf_stack,
+                old_leaf_ct,
+                new_leaf_ct,
+                active_gen,
+                next_gen,
+                dep_evicted,
+            ),
+            res == Ok::<(), StoreCoreError>(()) <==> spec_zero_reproof_leaf_hotswap_ok(
+                same_spec_id,
+                same_abi_id,
+                old_leaf_stack,
+                new_leaf_stack,
+                old_leaf_ct,
+                new_leaf_ct,
+                active_gen,
+                next_gen,
+                dep_evicted,
+            ),
+            match res {
+                Ok(()) => spec_zero_reproof_leaf_hotswap_ok(
+                    same_spec_id,
+                    same_abi_id,
+                    old_leaf_stack,
+                    new_leaf_stack,
+                    old_leaf_ct,
+                    new_leaf_ct,
+                    active_gen,
+                    next_gen,
+                    dep_evicted,
+                ),
+                Err(StoreCoreError::LeafContractIdentityMismatch) => !same_spec_id || !same_abi_id,
+                Err(StoreCoreError::LeafDepEvicted) => same_spec_id && same_abi_id && dep_evicted,
+                Err(StoreCoreError::StackBoundWidened) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack > old_leaf_stack,
+                Err(StoreCoreError::CtPolicyDowngrade) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack <= old_leaf_stack && new_leaf_ct < old_leaf_ct,
+                Err(StoreCoreError::InvalidHotswapGeneration) => same_spec_id && same_abi_id && !dep_evicted && new_leaf_stack <= old_leaf_stack && new_leaf_ct >= old_leaf_ct && !((active_gen as int) + 1 <= u64::MAX as int && next_gen == active_gen + 1),
+                Err(_) => false,
+            },
+    )
+)]
+pub fn check_zero_reproof_leaf_hotswap(
+    same_spec_id: bool,
+    same_abi_id: bool,
+    old_leaf_stack: u64,
+    new_leaf_stack: u64,
+    old_leaf_ct: u8,
+    new_leaf_ct: u8,
+    active_gen: u64,
+    next_gen: u64,
+    dep_evicted: bool,
+) -> Result<(), StoreCoreError> {
+    if !same_spec_id || !same_abi_id {
+        return Err(StoreCoreError::LeafContractIdentityMismatch);
+    }
+    if dep_evicted {
+        return Err(StoreCoreError::LeafDepEvicted);
+    }
+    if new_leaf_stack > old_leaf_stack {
+        return Err(StoreCoreError::StackBoundWidened);
+    }
+    if new_leaf_ct < old_leaf_ct {
+        return Err(StoreCoreError::CtPolicyDowngrade);
+    }
+    let Some(expected) = active_gen.checked_add(1) else {
+        return Err(StoreCoreError::InvalidHotswapGeneration);
+    };
+    if next_gen != expected {
+        return Err(StoreCoreError::InvalidHotswapGeneration);
+    }
+    Ok(())
+}
+
+/// Formally proved canonical 4 KiB Bao chunk-group bounds check.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
+            res == Ok::<(), StoreCoreError>(()) <==> spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
+            res == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid) <==> !spec_bao_chunk_bounds_ok(chunk_index, total_chunks, chunk_len, total_len, chunk_group_bytes),
+    )
+)]
+pub fn check_bao_chunk_bounds(
+    chunk_index: u64,
+    total_chunks: u64,
+    chunk_len: u64,
+    total_len: u64,
+    chunk_group_bytes: u64,
+) -> Result<(), StoreCoreError> {
+    if chunk_group_bytes == 0 || total_chunks == 0 || chunk_index >= total_chunks || chunk_len > chunk_group_bytes {
+        return Err(StoreCoreError::BaoChunkBoundsInvalid);
+    }
+    if total_len == 0 {
+        if total_chunks == 1 && chunk_index == 0 && chunk_len == 0 {
+            Ok(())
+        } else {
+            Err(StoreCoreError::BaoChunkBoundsInvalid)
+        }
+    } else if chunk_index < total_chunks - 1 {
+        if chunk_len == chunk_group_bytes {
+            Ok(())
+        } else {
+            Err(StoreCoreError::BaoChunkBoundsInvalid)
+        }
+    } else if chunk_len > 0 {
+        Ok(())
+    } else {
+        Err(StoreCoreError::BaoChunkBoundsInvalid)
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -393,6 +602,43 @@ pub fn witness_store_core_publication_oom_and_hotswap() {
     assert(r12 == Err::<(), StoreCoreError>(StoreCoreError::InvalidHotswapGeneration));
     let r13 = check_slot_hotswap_generation(1u64, 2u64, false);
     assert(r13 == Err::<(), StoreCoreError>(StoreCoreError::InvalidHotswapGeneration));
+}
+
+pub fn witness_store_first_hotswap_and_bao_bounds() {
+    let s1 = check_store_first_execution_admitted(true, true, true, false);
+    assert(s1 == Ok::<(), StoreCoreError>(()));
+    let s2 = check_store_first_execution_admitted(false, true, true, false);
+    assert(s2 == Err::<(), StoreCoreError>(StoreCoreError::StoreBypassOrUnlinked));
+    let s3 = check_store_first_execution_admitted(true, true, false, false);
+    assert(s3 == Err::<(), StoreCoreError>(StoreCoreError::StoreBypassOrUnlinked));
+    let s4 = check_store_first_execution_admitted(true, false, true, false);
+    assert(s4 == Err::<(), StoreCoreError>(StoreCoreError::TamperedDigest));
+    let s5 = check_store_first_execution_admitted(true, true, true, true);
+    assert(s5 == Err::<(), StoreCoreError>(StoreCoreError::ArtifactRevoked));
+
+    let h1 = check_zero_reproof_leaf_hotswap(true, true, 8u64, 8u64, 2u8, 2u8, 1u64, 2u64, false);
+    assert(h1 == Ok::<(), StoreCoreError>(()));
+    let h2 = check_zero_reproof_leaf_hotswap(false, true, 8u64, 8u64, 2u8, 2u8, 1u64, 2u64, false);
+    assert(h2 == Err::<(), StoreCoreError>(StoreCoreError::LeafContractIdentityMismatch));
+    let h3 = check_zero_reproof_leaf_hotswap(true, true, 8u64, 8u64, 2u8, 2u8, 1u64, 2u64, true);
+    assert(h3 == Err::<(), StoreCoreError>(StoreCoreError::LeafDepEvicted));
+    let h4 = check_zero_reproof_leaf_hotswap(true, true, 8u64, 16u64, 2u8, 2u8, 1u64, 2u64, false);
+    assert(h4 == Err::<(), StoreCoreError>(StoreCoreError::StackBoundWidened));
+    let h5 = check_zero_reproof_leaf_hotswap(true, true, 8u64, 8u64, 2u8, 1u8, 1u64, 2u64, false);
+    assert(h5 == Err::<(), StoreCoreError>(StoreCoreError::CtPolicyDowngrade));
+    let h6 = check_zero_reproof_leaf_hotswap(true, true, 8u64, 8u64, 2u8, 2u8, 1u64, 1u64, false);
+    assert(h6 == Err::<(), StoreCoreError>(StoreCoreError::InvalidHotswapGeneration));
+
+    let b1 = check_bao_chunk_bounds(0u64, 1u64, 0u64, 0u64, 4096u64);
+    assert(b1 == Ok::<(), StoreCoreError>(()));
+    let b2 = check_bao_chunk_bounds(0u64, 2u64, 4096u64, 5000u64, 4096u64);
+    assert(b2 == Ok::<(), StoreCoreError>(()));
+    let b3 = check_bao_chunk_bounds(1u64, 2u64, 904u64, 5000u64, 4096u64);
+    assert(b3 == Ok::<(), StoreCoreError>(()));
+    let b4 = check_bao_chunk_bounds(0u64, 2u64, 100u64, 5000u64, 4096u64);
+    assert(b4 == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid));
+    let b5 = check_bao_chunk_bounds(2u64, 2u64, 100u64, 5000u64, 4096u64);
+    assert(b5 == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid));
 }
 
 } // verus!

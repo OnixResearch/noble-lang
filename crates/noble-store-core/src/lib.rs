@@ -22,6 +22,7 @@
 
 extern crate alloc;
 
+pub mod bao_stream;
 pub mod core;
 pub mod mantle_compat;
 pub mod nsto_dag_linker;

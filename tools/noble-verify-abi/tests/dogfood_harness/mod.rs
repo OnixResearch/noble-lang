@@ -11,6 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use noble_store_core::bao_stream::{encode_bao_stream, BaoStreamVerifier};
+use noble_store_core::core::Blake3Hex32;
+use noble_store_core::fleet_ca_store::FleetNpkgV3CaStore;
+use noble_store_core::mantle_adapter::MantleStoreConfig;
+use noble_store_core::mantle_compat::{
+    MantleCastoreNode, MantlePayloadKind, MantleStoreBackend,
+};
+use noble_verified_cores::store_core::check_store_first_execution_admitted;
 use noble_verify_abi::AdmittedStoreWorldRuntime;
 use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
@@ -380,7 +388,7 @@ pub fn build_and_admit_x86_npkg_v3(
         })
         .collect();
 
-    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+    let raw_npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
         layout: NpkgFatLayoutMode::SingleIsa,
         elf_kind: NpkgElfKind::Dyn,
         spec_id: *blake3::hash(format!("noble-dogfood-{suite_prefix}/{bundle_tag}/spec").as_bytes())
@@ -399,6 +407,44 @@ pub fn build_and_admit_x86_npkg_v3(
         symbols: &build_syms,
     })
     .expect("build dogfood .npkg v3");
+
+    // Store-first publication & hostile round-trip through `FleetNpkgV3CaStore` (`MantleFsStore`) +
+    // canonical `#![no_std]` Bao streaming + Verus `check_store_first_execution_admitted`.
+    let store_dir = base.tmp_dir.join(format!("store-{suite_prefix}-{bundle_tag}"));
+    let mut fleet_store = FleetNpkgV3CaStore::open(MantleStoreConfig {
+        state_dir: store_dir,
+        backend: MantleStoreBackend::Snix,
+        logical_prefix: "/noble/dogfood/v3".to_string(),
+        trust_policy_id: "noble-store-first-dogfood-v1".to_string(),
+        owner_scope: "noble-dogfood-harness".to_string(),
+    })
+    .expect("open dogfood FleetNpkgV3CaStore");
+    let raw_digest = Blake3Hex32::of_bytes(&raw_npkg_bytes);
+    let node = MantleCastoreNode {
+        payload_blake3: raw_digest.clone(),
+        size: u64::try_from(raw_npkg_bytes.len()).expect("npkg len u64"),
+        executable: false,
+        kind: MantlePayloadKind::ArtifactBytes,
+    };
+    let (_, root_digest, _) = fleet_store
+        .mantle_store_mut()
+        .publish_castore_envelope(&node, &raw_npkg_bytes)
+        .expect("publish dogfood .npkg v3 into MantleFsStore");
+    let (_, fetched_npkg_bytes) = fleet_store
+        .mantle_store_mut()
+        .read_castore_envelope(&root_digest)
+        .expect("fetch dogfood .npkg v3 from MantleFsStore");
+    let digest_match = Blake3Hex32::of_bytes(&fetched_npkg_bytes) == raw_digest;
+    check_store_first_execution_admitted(true, digest_match, true, false)
+        .expect("Verus check_store_first_execution_admitted for dogfood .npkg v3");
+    let encoded_bao = encode_bao_stream(&fetched_npkg_bytes).expect("bao encode dogfood .npkg");
+    let mut bao_v = BaoStreamVerifier::new(encoded_bao.root_hash, encoded_bao.total_len)
+        .expect("bao verifier init");
+    for pkt in &encoded_bao.packets {
+        bao_v.verify_chunk(pkt).expect("bao chunk verify");
+    }
+    let npkg_bytes = bao_v.finish().expect("bao finish dogfood .npkg");
+    assert_eq!(npkg_bytes, raw_npkg_bytes);
 
     let mut stmts = BTreeMap::new();
     let mut bindings = BTreeMap::new();

@@ -61,11 +61,12 @@ pub const REQUIRED_CLI_WIRING: &[CliWiringSpec] = &[
             "rep-transport-rsi",
             "opt-path-groupoid",
             "pack-multi-target",
+            "publish-store",
         ],
     },
     CliWiringSpec {
         rel_path: "crates/noble-tools/src/bin/noble.rs",
-        required_subcommands: &["dogfood-gate", "two-level-guard"],
+        required_subcommands: &["dogfood-gate", "two-level-guard", "compose"],
     },
     CliWiringSpec {
         rel_path: "tools/noble-execd/src/bin/noble-exec.rs",
@@ -73,7 +74,7 @@ pub const REQUIRED_CLI_WIRING: &[CliWiringSpec] = &[
     },
     CliWiringSpec {
         rel_path: "tools/noble-iroh-store/src/main.rs",
-        required_subcommands: &["rsi-market-hotswap"],
+        required_subcommands: &["rsi-market-hotswap", "link-dag", "hotswap-leaf"],
     },
     CliWiringSpec {
         rel_path: "tools/noble-prod-stack/src/main.rs",
@@ -630,6 +631,203 @@ fn run_standalone_tools_check(root: &Path) -> WiringCheckOutcome {
     }
 }
 
+fn collect_non_test_src_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(name_str.as_ref(), "target" | "tests" | "examples" | "benches" | ".git") {
+                continue;
+            }
+            collect_non_test_src_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let norm = path.to_string_lossy();
+            if norm.contains("/src/") && !norm.contains("/crates/noble-store-core/src/") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Fail-closed ratchet proving 100% of `crates/noble-store-core/src/*.rs` modules (excluding `lib.rs`)
+/// have at least one real non-test production caller outside `crates/noble-store-core/src/`.
+fn audit_store_core_zero_unwired_modules(root: &Path) -> WiringCheckOutcome {
+    let store_src_dir = root.join("crates/noble-store-core/src");
+    let mut modules = Vec::new();
+    match fs::read_dir(&store_src_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if stem != "lib" {
+                            modules.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return WiringCheckOutcome {
+                check_id: "store_core_zero_unwired_modules".to_string(),
+                ok: false,
+                detail: "failed to list crates/noble-store-core/src".to_string(),
+                failures: vec![format!("E_TOOLS_WIRING_IO: {e}")],
+            };
+        }
+    }
+    modules.sort();
+
+    let mut prod_files = Vec::new();
+    collect_non_test_src_rs_files(&root.join("crates"), &mut prod_files);
+    collect_non_test_src_rs_files(&root.join("tools"), &mut prod_files);
+
+    let mut prod_sources: Vec<(String, String)> = Vec::with_capacity(prod_files.len());
+    for f in prod_files {
+        if let Ok(text) = fs::read_to_string(&f) {
+            let rel = f
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| f.to_string_lossy().into_owned());
+            prod_sources.push((rel, text));
+        }
+    }
+
+    let mut failures = Vec::new();
+    let mut wired_count = 0usize;
+    for m in &modules {
+        let pat_core = format!("noble_store_core::{m}");
+        let pat_iroh = format!("noble_iroh_store::{m}");
+        let pat_crate = format!("crate::{m}::");
+        let has_caller = prod_sources.iter().any(|(rel, txt)| {
+            // Do not count a bare `pub use noble_store_core::<mod>;` re-export in `lib.rs` alone!
+            if rel == "tools/noble-iroh-store/src/lib.rs" {
+                return false;
+            }
+            txt.contains(&pat_core)
+                || txt.contains(&pat_iroh)
+                || (rel.starts_with("tools/noble-iroh-store/src/") && txt.contains(&pat_crate))
+        });
+        if has_caller {
+            wired_count += 1;
+        } else {
+            failures.push(format!(
+                "E_STORE_CORE_UNWIRED_MODULE: crates/noble-store-core/src/{m}.rs has ZERO non-test production callers"
+            ));
+        }
+    }
+
+    WiringCheckOutcome {
+        check_id: "store_core_zero_unwired_modules".to_string(),
+        ok: failures.is_empty(),
+        detail: format!(
+            "{wired_count}/{} crates/noble-store-core/src modules have active non-test production callers",
+            modules.len()
+        ),
+        failures,
+    }
+}
+
+/// Fail-closed audit enforcing formal Lean 4.35 (`NobleStoreDagCompositionProof.lean`) and Verus
+/// (`store_core.rs`) attachment for Store-First admission, Zero-Reproof Leaf Hot-Swap, and unified Bao.
+fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome {
+    let mut failures = Vec::new();
+    let required_checks: &[(&str, &[&str])] = &[
+        (
+            "verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean",
+            &[
+                "theorem store_first_bypass_refuted",
+                "theorem composed_parent_zero_reproof_hotswap",
+                "theorem blake3_v1_to_fast_evex_zero_reproof_hotswap",
+                "theorem neg_empty_bytes_not_blake3_leaf",
+            ],
+        ),
+        (
+            "flake.nix",
+            &[
+                "lean-tk-store-dag-composition",
+                "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
+            ],
+        ),
+        (
+            "crates/noble-verified-cores/src/store_core.rs",
+            &[
+                "pub fn check_store_first_execution_admitted",
+                "pub fn check_zero_reproof_leaf_hotswap",
+                "pub fn check_bao_chunk_bounds",
+            ],
+        ),
+        (
+            "crates/noble-store-core/src/nsto_dag_linker.rs",
+            &["check_zero_reproof_leaf_hotswap"],
+        ),
+        (
+            "crates/noble-store-core/src/bao_stream.rs",
+            &["check_bao_chunk_bounds"],
+        ),
+        (
+            "tools/noble-iroh-store/src/bao_stream_verify.rs",
+            &["noble_store_core::bao_stream"],
+        ),
+        (
+            "tools/noble-ca-fabric/src/bao_stream.rs",
+            &["noble_store_core::bao_stream"],
+        ),
+        (
+            "tools/noble-iroh-store/src/dag_compose_cli.rs",
+            &[
+                "check_store_first_execution_admitted",
+                "check_zero_reproof_leaf_hotswap",
+                "FleetNpkgV3CaStore",
+                "verify_nsto_hotswap_subsumption",
+                "split_newline_aligned_leanexport_chunks",
+            ],
+        ),
+        (
+            "tools/noble-verify-abi/src/dogfood_runtime.rs",
+            &["check_store_first_execution_admitted"],
+        ),
+        (
+            "tools/noble-execd/src/agent_eval.rs",
+            &["eval_for_tenant_from_store", "check_store_first_execution_admitted"],
+        ),
+        (
+            "crates/noble-lower/src/main.rs",
+            &["publish_universal_gpu_to_noble_store"],
+        ),
+    ];
+
+    for (rel, needles) in required_checks {
+        let p = root.join(rel);
+        match fs::read_to_string(&p) {
+            Ok(src) => {
+                for needle in *needles {
+                    if !src.contains(needle) {
+                        failures.push(format!(
+                            "E_FORMAL_STORE_DAG_UNWIRED: `{rel}` missing required proof/wiring token `{needle}`"
+                        ));
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("E_TOOLS_WIRING_IO: failed to read `{rel}`: {e}")),
+        }
+    }
+
+    WiringCheckOutcome {
+        check_id: "formal_store_dag_composition_proofs".to_string(),
+        ok: failures.is_empty(),
+        detail: format!(
+            "verified Lean 4.35 NobleStoreDagCompositionProof + Verus store_core proofs + unified Bao + store-first wiring across {} files",
+            required_checks.len()
+        ),
+        failures,
+    }
+}
+
 /// Run the full anti-drift wiring audit over `root`.
 pub fn audit_repo_tools_wiring(root: &Path, build_tools: bool) -> ToolsWiringReport {
     let mut checks = Vec::new();
@@ -681,6 +879,10 @@ pub fn audit_repo_tools_wiring(root: &Path, build_tools: bool) -> ToolsWiringRep
             }),
         }
     }
+
+    // 3b. Enforce 100% production wiring of every `noble-store-core` module + formal Lean/Verus proofs.
+    checks.push(audit_store_core_zero_unwired_modules(root));
+    checks.push(audit_formal_store_dag_composition_proofs(root));
 
     // 4. Optional standalone tools/ offline compile check.
     if build_tools {

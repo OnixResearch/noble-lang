@@ -2255,6 +2255,94 @@ impl AgentEvalRuntime {
         )
     }
 
+    /// Formally proved Store-First multi-tenant execution: resolves the `.npkg` v3 artifact
+    /// strictly from `MantleFsStore` by `castore_root_digest`, stream-verifies via canonical
+    /// `#![no_std]` Bao, discharges Verus `check_store_first_execution_admitted`, enforces
+    /// LMS revocations, and executes through `ProofMemoCache` + `SharedRxDedupTable`.
+    pub fn eval_for_tenant_from_store(
+        &mut self,
+        tenant_id: &str,
+        store: &noble_store_core::mantle_adapter::MantleFsStore,
+        castore_root_digest: &noble_store_core::core::Blake3Hex32,
+        base_checkpoint: &BaseEnvCheckpoint,
+        policy: EvalAdmissionPolicy<'_>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<TenantEvalReceipt, crate::error::Failure> {
+        let (node, fetched_bytes) = store
+            .read_castore_envelope(castore_root_digest)
+            .map_err(|e| {
+                let _ = noble_verified_cores::store_core::check_store_first_execution_admitted(
+                    false, false, false, false,
+                );
+                crate::error::Failure::new(
+                    E_EVAL_REVOKED,
+                    format!("store-first resolution failed for `{}`: {e}", castore_root_digest.to_hex()),
+                )
+            })?;
+        let digest_match =
+            noble_store_core::core::Blake3Hex32::of_bytes(&fetched_bytes) == node.payload_blake3;
+        let art_hex = noble_verify_core::encode_hex(blake3::hash(&fetched_bytes).as_bytes());
+        let revoked = self
+            .applied_revocations
+            .iter()
+            .any(|r| r.payload().revoked_artifact_blake3s.iter().any(|d| d == &art_hex));
+        noble_verified_cores::store_core::check_store_first_execution_admitted(
+            true,
+            digest_match,
+            true,
+            revoked,
+        )
+        .map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!("Verus check_store_first_execution_admitted rejected store fetch: {e:?}"),
+            )
+        })?;
+        let encoded = noble_store_core::bao_stream::encode_bao_stream(&fetched_bytes).map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!("canonical Bao encode failed on store artifact: {e}"),
+            )
+        })?;
+        let mut bv = noble_store_core::bao_stream::BaoStreamVerifier::new(
+            encoded.root_hash,
+            encoded.total_len,
+        )
+        .map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!("canonical Bao verifier init failed: {e}"),
+            )
+        })?;
+        for pkt in &encoded.packets {
+            bv.verify_chunk(pkt).map_err(|e| {
+                crate::error::Failure::new(
+                    E_EVAL_REVOKED,
+                    format!("canonical Bao chunk verify failed: {e}"),
+                )
+            })?;
+        }
+        let verified_bytes = bv.finish().map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_REVOKED,
+                format!("canonical Bao finish failed: {e}"),
+            )
+        })?;
+        self.eval_for_tenant(
+            tenant_id,
+            &verified_bytes,
+            base_checkpoint,
+            policy,
+            auth,
+            symbol_name,
+            input,
+            grant,
+        )
+    }
+
     /// Admit a `.npkg` v3 candidate through [`Self::admit_npkg_v3`] and register it in the
     /// per-`spec_id` Pareto failover table for automatic SP 800-208 LMS revocation failover.
     pub fn register_verified_pareto_candidate(

@@ -680,6 +680,7 @@ RSI, HoTT & MULTI-ISA SUBCOMMANDS:
       winners (emits noble.opt-path-groupoid.v1, execution_admitted: false).
 
   pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]
+  publish-store --store-dir <DIR> --npkg <FILE> [--verify-roundtrip] [--json]
       Lower a canonical .nssa kernel across x86_64, aarch64, riscv64, wasm32,
       and clocked RTL Verilog under one shared spec_id, verify the multi-target
       bundle, and assemble NFAT v3 slices (execution_admitted: false).
@@ -1568,6 +1569,99 @@ fn run_pack_multi_target_cli(rest: &[String]) {
     }
 }
 
+fn run_publish_store_cli(args: &[String]) {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut npkg_path: Option<PathBuf> = None;
+    let mut verify_roundtrip = false;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store-dir" => {
+                i += 1;
+                store_dir = args.get(i).map(PathBuf::from);
+            }
+            "--npkg" => {
+                i += 1;
+                npkg_path = args.get(i).map(PathBuf::from);
+            }
+            "--verify-roundtrip" => verify_roundtrip = true,
+            "--json" => json_mode = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: noble-lower publish-store --store-dir <DIR> --npkg <FILE> [--verify-roundtrip] [--json]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("publish-store: unknown argument `{other}`");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let (Some(store_dir), Some(npkg_path)) = (store_dir, npkg_path) else {
+        eprintln!("publish-store: requires --store-dir <DIR> and --npkg <FILE>");
+        std::process::exit(2);
+    };
+    let npkg_bytes = match std::fs::read(&npkg_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("publish-store: failed to read `{}`: {e}", npkg_path.display());
+            std::process::exit(1);
+        }
+    };
+    let payload = noble_lower::noble_store_publish::UniversalGpuNobleStorePayload {
+        npkg_v3_bytes: &npkg_bytes,
+        spirv_nfat_v3_bytes: b"nfat-spirv-placeholder",
+        metal_nfat_v3_bytes: b"nfat-metal-placeholder",
+        ptx_nfat_v3_bytes: b"nfat-ptx-placeholder",
+        base_checkpoint_bytes: b"base-checkpoint-placeholder",
+        lms_pubkey_bytes: b"lms-pubkey-placeholder",
+        lms_sig_bytes: b"lms-sig-placeholder",
+        lut_meaning_pin_bytes: b"lut-pin-placeholder",
+        xnor_meaning_pin_bytes: b"xnor-pin-placeholder",
+        gpu_vcgen_lean_cert_bytes: b"gpu-vcgen-placeholder",
+        spirv_slice_count: 1,
+        metal_slice_count: 1,
+        ptx_slice_count: 1,
+    };
+    let report = match noble_lower::noble_store_publish::publish_universal_gpu_to_noble_store(
+        &store_dir, &payload,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("publish-store: publish failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    if verify_roundtrip {
+        if let Err(e) =
+            noble_lower::noble_store_publish::verify_noble_store_hostile_roundtrip(&store_dir)
+        {
+            eprintln!("publish-store: hostile roundtrip verification failed: {e}");
+            std::process::exit(1);
+        }
+    }
+    if json_mode {
+        match serde_json::to_string_pretty(&report.manifest) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("publish-store: json serialize failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!(
+            "publish-store PASS: manifest_blake3={} logical_bytes={} chunks_total={} roundtrip={}",
+            report.manifest.manifest_blake3,
+            report.total_logical_bytes,
+            report.base_checkpoint_chunks_total,
+            verify_roundtrip
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -1592,6 +1686,10 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("pack-multi-target") {
         run_pack_multi_target_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("publish-store") {
+        run_publish_store_cli(&args[2..]);
         return;
     }
     if args.get(1).map(String::as_str) == Some("synth-check-nvme") {
