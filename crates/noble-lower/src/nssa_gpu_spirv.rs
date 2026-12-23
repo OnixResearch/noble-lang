@@ -1077,6 +1077,16 @@ impl SpirvCompiler {
                 });
                 Ok((res, GpuType::F32))
             }
+            GpuExpr::F32BitcastU32(v) => {
+                let vid = self.var_id(v)?;
+                let res = self.g.id();
+                self.body_insts.push(Qwen3SpirvInst::OpBitcast {
+                    result_type: self.id_u32,
+                    result_id: res,
+                    val: vid,
+                });
+                Ok((res, GpuType::U32))
+            }
             GpuExpr::Select { cond, t_val, f_val } => {
                 let c_id = self.var_id(cond)?;
                 let t_id = self.var_id(t_val)?;

@@ -316,6 +316,7 @@ impl MslCompiler {
             GpuExpr::U32ToF32(v) => format!("float({})", msl_var(v)),
             GpuExpr::F32ToU32(v) => format!("uint({})", msl_var(v)),
             GpuExpr::U32BitcastF32(v) => format!("as_type<float>({})", msl_var(v)),
+            GpuExpr::F32BitcastU32(v) => format!("as_type<uint>({})", msl_var(v)),
             GpuExpr::Select { cond, t_val, f_val } => {
                 format!("({} ? {} : {})", msl_var(cond), msl_var(t_val), msl_var(f_val))
             }

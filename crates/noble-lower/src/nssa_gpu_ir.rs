@@ -212,6 +212,7 @@ pub enum GpuExpr {
     U32ToF32(String),
     F32ToU32(String),
     U32BitcastF32(String),
+    F32BitcastU32(String),
     Select {
         cond: String,
         t_val: String,
@@ -1012,6 +1013,7 @@ impl Parser {
             "u32.to_f32" => Ok(GpuExpr::U32ToF32(self.expect_var()?.0)),
             "f32.to_u32" => Ok(GpuExpr::F32ToU32(self.expect_var()?.0)),
             "u32.bitcast_f32" => Ok(GpuExpr::U32BitcastF32(self.expect_var()?.0)),
+            "f32.bitcast_u32" => Ok(GpuExpr::F32BitcastU32(self.expect_var()?.0)),
             "select" => {
                 let (cond, _) = self.expect_var()?;
                 self.expect(&Tok::Comma)?;
@@ -1247,7 +1249,7 @@ impl<'a> VerifyCtx<'a> {
                 self.require_ty(scope, v, GpuType::U32)?;
                 Ok(GpuType::F32)
             }
-            GpuExpr::F32ToU32(v) => {
+            GpuExpr::F32ToU32(v) | GpuExpr::F32BitcastU32(v) => {
                 self.require_ty(scope, v, GpuType::F32)?;
                 Ok(GpuType::U32)
             }

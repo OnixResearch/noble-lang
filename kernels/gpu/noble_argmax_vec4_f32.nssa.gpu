@@ -10,6 +10,7 @@ gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
 
     %tid     = gpu.lid.x
     %n_val   = pc.u32 0
+    %dst_idx = pc.u32 1
 
     %c0      = const.u32 0
     %c1      = const.u32 1
@@ -87,5 +88,9 @@ gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
             next (%j_n, %gv_n, %gi_n)
         }
         buf.store %out[%c0], %gi
+        %has_dst = u32.ne %dst_idx, %c0
+        if %has_dst {
+            buf.store %out[%dst_idx], %gi
+        }
     }
 }

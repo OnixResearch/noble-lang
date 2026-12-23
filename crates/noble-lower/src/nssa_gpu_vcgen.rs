@@ -107,6 +107,7 @@ impl VcChecker {
             | GpuExpr::U32ToF32(val)
             | GpuExpr::F32ToU32(val)
             | GpuExpr::U32BitcastF32(val)
+            | GpuExpr::F32BitcastU32(val)
             | GpuExpr::VecExtract { vec: val, .. } => self.var_u(val),
             GpuExpr::F32Fma { a, b, c }
             | GpuExpr::F32Clamp { x: a, lo: b, hi: c }

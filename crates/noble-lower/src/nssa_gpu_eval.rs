@@ -126,6 +126,7 @@ enum EvalOp {
     U32ToF32 { dst: usize, src: usize },
     F32ToU32 { dst: usize, src: usize },
     U32BitcastF32 { dst: usize, src: usize },
+    F32BitcastU32 { dst: usize, src: usize },
     Select { dst: usize, cond: usize, t_val: usize, f_val: usize },
     VecExtract { dst: usize, vec: usize, index: usize },
     Vec2Make { dst: usize, a: usize, b: usize },
@@ -312,6 +313,7 @@ impl Lowerer {
             GpuExpr::U32ToF32(v) => EvalOp::U32ToF32 { dst, src: self.get_reg(v)? },
             GpuExpr::F32ToU32(v) => EvalOp::F32ToU32 { dst, src: self.get_reg(v)? },
             GpuExpr::U32BitcastF32(v) => EvalOp::U32BitcastF32 { dst, src: self.get_reg(v)? },
+            GpuExpr::F32BitcastU32(v) => EvalOp::F32BitcastU32 { dst, src: self.get_reg(v)? },
             GpuExpr::Select { cond, t_val, f_val } => EvalOp::Select {
                 dst,
                 cond: self.get_reg(cond)?,
@@ -597,6 +599,11 @@ pub fn eval_nssa_gpu(
                                 EvalOp::U32BitcastF32 { dst, src } => {
                                     let v = th.regs[src].as_u32()?;
                                     th.regs[dst] = Val::F32(f32::from_bits(v));
+                                    th.pc += 1;
+                                }
+                                EvalOp::F32BitcastU32 { dst, src } => {
+                                    let v = th.regs[src].as_f32()?;
+                                    th.regs[dst] = Val::U32(v.to_bits());
                                     th.pc += 1;
                                 }
                                 EvalOp::Select { dst, cond, t_val, f_val } => {
