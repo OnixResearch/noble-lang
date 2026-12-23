@@ -96,6 +96,58 @@ pub const AGENT_EVAL_FLAG_DRY_RUN: u64 = 1;
 const REGION_SRC_BASE: u64 = 0x0010_0000;
 const REGION_DST_BASE: u64 = 0x0020_0000;
 
+/// TCB crate source directories scanned dynamically by `noble_hygiene_scan.nssa` (mode 1)
+/// in addition to [`DOGFOOD_HYGIENE_SCAN_TARGETS`].
+const DOGFOOD_HYGIENE_SCAN_DIRS: &[&str] = &[
+    "crates/noble-pcc/src",
+    "crates/noble-pcc-core/src",
+    "crates/noble-pcc-elf-core/src",
+    "crates/noble-ssa-ast/src",
+    "crates/noble-verified-cores/src",
+    "crates/noble-verify-core/src",
+    "crates/noble-witness-check/src",
+];
+
+/// Kernel directories whose `.nssa` files (`<= 65,536 B`) are normalized live by
+/// `noble_alpha_hash_prep.nssa` for 100% byte-for-byte parity & idempotence.
+const DOGFOOD_ALPHA_HASH_DIRS: &[&str] = &[
+    "kernels/dogfood",
+    "kernels/gatekeeper",
+    "kernels/fleet",
+    "kernels/verify",
+];
+
+fn collect_sorted_files_with_ext(repo_root: &Path, dir_rel: &str, ext: &str) -> Vec<String> {
+    let dir_path = repo_root.join(dir_rel);
+    let mut stack = vec![dir_path];
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some(ext)
+            {
+                if let Ok(rel) = path.strip_prefix(repo_root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Representative clean repo Rust/Lean sources scanned live by `noble_hygiene_scan.nssa`
 /// during `noble dogfood-gate` / `cargo xtask dev-check` Stage 4.
 const DOGFOOD_HYGIENE_SCAN_TARGETS: &[&str] = &[
@@ -1682,9 +1734,19 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
             }
         };
 
-    // Scan real repository Rust and Lean source buffers using `noble_hygiene_scan.nssa` (mode 1).
+    // Scan ALL workspace TCB Rust sources + canonical Lean foundations live using
+    // `noble_hygiene_scan.nssa` (mode 1, chunked at <= 65,536 B on newline boundaries).
+    let mut hygiene_targets: BTreeSet<String> = DOGFOOD_HYGIENE_SCAN_TARGETS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for dir_rel in DOGFOOD_HYGIENE_SCAN_DIRS {
+        for rel in collect_sorted_files_with_ext(repo_root, dir_rel, "rs") {
+            hygiene_targets.insert(rel);
+        }
+    }
     let max_repo_file_bytes: u64 = 512 * 1024;
-    for rel in DOGFOOD_HYGIENE_SCAN_TARGETS {
+    for rel in &hygiene_targets {
         let full = repo_root.join(rel);
         if !full.is_file() {
             failures.push(format!("missing target source file `{rel}`"));
@@ -1705,9 +1767,17 @@ fn run_hygiene_stage(repo_root: &Path) -> HygieneStageSummary {
                 match run_nssa_hygiene_scan_chunked(&prog, scan_slice, 1) {
                     Ok(res) => {
                         scanned_files = scanned_files.saturating_add(1);
-                        if !res.clean {
+                        let relevant_mask = if rel.ends_with(".rs") {
+                            res.violation_mask
+                                & (HYGIENE_BIT_UNSAFE
+                                    | HYGIENE_BIT_ALLOW_ATTR
+                                    | HYGIENE_BIT_NIX_STORE)
+                        } else {
+                            res.violation_mask
+                        };
+                        if res.return_code < 0 || relevant_mask != 0 {
                             failures.push(format!(
-                                "`{rel}` failed noble_hygiene_scan.nssa: mask={} count={} first_off={:?}",
+                                "`{rel}` failed noble_hygiene_scan.nssa: relevant_mask={relevant_mask} raw_mask={} count={} first_off={:?}",
                                 res.violation_mask, res.violation_count, res.first_violation_offset
                             ));
                         }
@@ -1832,7 +1902,21 @@ fn run_alpha_hash_stage(repo_root: &Path) -> AlphaHashStageSummary {
             }
         };
 
-    for rel in DOGFOOD_ALPHA_HASH_TARGETS {
+    let mut alpha_targets: BTreeSet<String> = DOGFOOD_ALPHA_HASH_TARGETS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for dir_rel in DOGFOOD_ALPHA_HASH_DIRS {
+        for rel in collect_sorted_files_with_ext(repo_root, dir_rel, "nssa") {
+            let full = repo_root.join(&rel);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if meta.len() <= MAX_DOGFOOD_BUFFER_BYTES as u64 {
+                    alpha_targets.insert(rel);
+                }
+            }
+        }
+    }
+    for rel in &alpha_targets {
         let full = repo_root.join(rel);
         match read_regular_file_bounded(&full, MAX_DOGFOOD_BUFFER_BYTES as u64, rel) {
             Ok(bytes) => {

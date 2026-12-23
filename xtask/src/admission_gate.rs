@@ -187,6 +187,14 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         )],
     },
     AdmissionEntryPoint {
+        file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
+        function: "admit_and_seal_npkg_v3",
+        tests: &[tests_in(
+            "tools/noble-verify-abi/tests/dogfood_d1_native_e2e.rs",
+            &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+        )],
+    },
+    AdmissionEntryPoint {
         file: "tools/noble-iroh-store/src/superopt_market.rs",
         function: "submit_candidate_bao_stream",
         tests: &[tests_in(
@@ -279,6 +287,11 @@ pub const RX_SEAL_SITES: &[ReviewedSite] = &[
         file: ZEROTRUST_DEMO_FILE,
         function: "stage_seal_flush_and_activate",
         reason: "zero-trust demo (feature unadmitted-raw-images): seals a SimulatedWxMemoryPort copy of the staged bytes so the bare-metal dispatcher records its TLB flush against that seal's I-cache witness; maps nothing",
+    },
+    ReviewedSite {
+        file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
+        function: "admit_and_seal_npkg_v3",
+        reason: "seals native_exec_image into OsExecMemoryPort only after verify_npkg_v3_and_admit mints NpkgV3Admitted and SealPermit; re-checks sealed BLAKE3",
     },
 ];
 

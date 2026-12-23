@@ -6,6 +6,7 @@
 //! BLAKE3-chained [`AuditLogChain`] before being returned to the caller.
 
 use alloc::{
+    boxed::Box,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -16,9 +17,11 @@ use serde::Serialize;
 use crate::audit::{AuditChainEntry, AuditDirection, AuditLogChain, AuditOutcome};
 use crate::egress::{scan_egress_value, scan_ingress_arguments, HostPathFilter};
 use crate::error::{
-    FirewallError, E_ARG_DENIED, E_INVALID_JSONRPC, E_METHOD_DENIED, E_TOOL_DENIED,
+    FirewallError, E_ARG_DENIED, E_DUPLICATE_JSON_KEY, E_GATEKEEPER_DENIED, E_INVALID_JSONRPC,
+    E_JSON_SYNTAX, E_METHOD_DENIED, E_PAYLOAD_TOO_LARGE, E_TOOL_DENIED,
 };
 use crate::policy::VerifiedPolicyBundle;
+use crate::ports::GatekeeperKernelPort;
 use crate::strict_json::parse_strict_json_object_bounded;
 
 /// Closed enum for firewall inspection verdict outcomes.
@@ -154,6 +157,7 @@ pub struct ProxyTurnOutcome {
 pub struct FirewallEngine {
     bundle: VerifiedPolicyBundle,
     audit: AuditLogChain,
+    gatekeeper: Option<Box<dyn GatekeeperKernelPort>>,
 }
 
 impl FirewallEngine {
@@ -163,6 +167,7 @@ impl FirewallEngine {
         Self {
             bundle,
             audit: AuditLogChain::new_in_memory(max_audit_entries),
+            gatekeeper: None,
         }
     }
 
@@ -177,7 +182,20 @@ impl FirewallEngine {
         Self {
             bundle,
             audit: AuditLogChain::new(audit_sink_path, max_audit_entries),
+            gatekeeper: None,
         }
+    }
+
+    /// Attach a verified `.nssa` / `.npkg` v3 [`GatekeeperKernelPort`] (such as native x86-64
+    /// `mcp_json_egress_gatekeeper.nssa`) to pre-screen every untrusted ingress wire frame before
+    /// Rust JSON parsing.
+    pub fn with_gatekeeper_kernel(mut self, kernel: Box<dyn GatekeeperKernelPort>) -> Self {
+        self.gatekeeper = Some(kernel);
+        self
+    }
+
+    pub fn has_gatekeeper_kernel(&self) -> bool {
+        self.gatekeeper.is_some()
     }
 
     pub fn bundle(&self) -> &VerifiedPolicyBundle {
@@ -202,6 +220,50 @@ impl FirewallEngine {
         let policy = self.bundle.policy();
         let max_bytes = policy.max_payload_bytes();
         let max_depth = policy.max_json_depth();
+
+        if let Some(gk) = self.gatekeeper.as_ref() {
+            // Flags: bit 0 = STRICT_BACKSLASH, bit 1 = REQUIRE_JSONRPC_2_0.
+            let gk_max_len = (max_bytes as u64).clamp(2, 4096);
+            let gk_max_depth = (max_depth as u64).clamp(1, 32);
+            match gk.inspect_mcp_wire(raw_bytes, 2, gk_max_len, gk_max_depth, 0x03) {
+                Ok(verdict) if verdict.is_allowed() => {}
+                Ok(verdict) => {
+                    let (err_code, rpc_code) = match verdict.decision_code {
+                        -1 => (E_PAYLOAD_TOO_LARGE, -32600),
+                        -2 => (E_JSON_SYNTAX, -32600),
+                        -3 | -4 => (E_ARG_DENIED, -32003),
+                        -5 => (E_METHOD_DENIED, -32001),
+                        -6 => (E_DUPLICATE_JSON_KEY, -32600),
+                        _ => (E_GATEKEEPER_DENIED, -32600),
+                    };
+                    let err = FirewallError::new(
+                        err_code,
+                        format!(
+                            "verified mcp_json_egress_gatekeeper denied wire frame (rc={}, offending_offset={}, scanned_bytes={})",
+                            verdict.decision_code, verdict.offending_offset, verdict.scanned_bytes
+                        ),
+                    );
+                    return self.record_ingress_deny(
+                        serde_json::Value::Null,
+                        "",
+                        "",
+                        &payload_blake3,
+                        rpc_code,
+                        &err,
+                    );
+                }
+                Err(err) => {
+                    return self.record_ingress_deny(
+                        serde_json::Value::Null,
+                        "",
+                        "",
+                        &payload_blake3,
+                        -32600,
+                        &err,
+                    );
+                }
+            }
+        }
 
         let parsed = match parse_strict_json_object_bounded(raw_bytes, max_bytes, max_depth) {
             Ok(v) => v,

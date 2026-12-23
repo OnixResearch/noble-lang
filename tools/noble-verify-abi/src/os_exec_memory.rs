@@ -277,6 +277,110 @@ impl OsExecMemoryPort {
         let func: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry.ptr) };
         Ok(func())
     }
+
+    /// Execute a StoreWorld 4-argument `extern "C" fn(*mut u8, *mut u8, i64, i64) -> i64` symbol
+    /// at `symbol_offset` within a live, sealed, non-revoked [`SealedExecRegion`].
+    ///
+    /// Enforces `RxClean`, `!revoked`, exact `SealedExecRegion` witness match, and
+    /// `symbol_offset < requested_len` fail-closed before jumping into RX code.
+    ///
+    /// # Safety
+    /// The caller must ensure:
+    /// 1. The sealed bytes at `symbol_offset` constitute a valid System V AMD64 / AAPCS64
+    ///    StoreWorld 4-arg function obeying the buffer preconditions of `buf0` and `buf1`.
+    /// 2. `buf0` and `buf1` point to valid, disjoint writable memory regions sized according
+    ///    to the symbol's admitted `@pre` bounds.
+    pub unsafe fn exec_store_world_4arg(
+        &self,
+        sealed: &SealedExecRegion,
+        symbol_offset: usize,
+        buf0: *mut u8,
+        buf1: *mut u8,
+        arg2: i64,
+        arg3: i64,
+    ) -> Result<i64, ExecMemoryError> {
+        let id = sealed.region_id();
+        let entry = self.regions.get(&id).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown OS executable region id {}", id.raw()),
+            )
+        })?;
+        if entry.revoked
+            || !matches!(entry.state, WxPageState::RxClean)
+            || entry.sealed_witness.as_ref() != Some(sealed)
+        {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_WX_FORBIDDEN,
+                format!("region {} is not an active sealed RxClean region", id.raw()),
+            ));
+        }
+        if symbol_offset >= entry.requested_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_OUT_OF_BOUNDS,
+                format!(
+                    "symbol offset {symbol_offset} exceeds sealed RX region length {}",
+                    entry.requested_len
+                ),
+            ));
+        }
+        // SAFETY: `entry.ptr` is mapped `PROT_READ | PROT_EXEC` for `entry.requested_len` bytes,
+        // `symbol_offset < entry.requested_len`, I-cache barrier has completed, and caller ensures
+        // valid StoreWorld 4-arg machine code and buffer preconditions.
+        let fn_ptr = unsafe { entry.ptr.add(symbol_offset) };
+        let func: extern "C" fn(*mut u8, *mut u8, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(buf0, buf1, arg2, arg3))
+    }
+
+    /// Execute a StoreWorld 4-argument `extern "C" fn(*const u8, *mut u8, i64, i64) -> i64`
+    /// symbol (read-only `buf0`, writable `buf1`) at `symbol_offset` within a live, sealed,
+    /// non-revoked [`SealedExecRegion`].
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::exec_store_world_4arg`], with `buf0` read-only.
+    pub unsafe fn exec_store_world_4arg_ro0(
+        &self,
+        sealed: &SealedExecRegion,
+        symbol_offset: usize,
+        buf0: *const u8,
+        buf1: *mut u8,
+        arg2: i64,
+        arg3: i64,
+    ) -> Result<i64, ExecMemoryError> {
+        let id = sealed.region_id();
+        let entry = self.regions.get(&id).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown OS executable region id {}", id.raw()),
+            )
+        })?;
+        if entry.revoked
+            || !matches!(entry.state, WxPageState::RxClean)
+            || entry.sealed_witness.as_ref() != Some(sealed)
+        {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_WX_FORBIDDEN,
+                format!("region {} is not an active sealed RxClean region", id.raw()),
+            ));
+        }
+        if symbol_offset >= entry.requested_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_OUT_OF_BOUNDS,
+                format!(
+                    "symbol offset {symbol_offset} exceeds sealed RX region length {}",
+                    entry.requested_len
+                ),
+            ));
+        }
+        // SAFETY: `entry.ptr` is mapped `PROT_READ | PROT_EXEC` for `entry.requested_len` bytes,
+        // `symbol_offset < entry.requested_len`, I-cache barrier has completed, and caller ensures
+        // valid StoreWorld 4-arg machine code and buffer preconditions.
+        let fn_ptr = unsafe { entry.ptr.add(symbol_offset) };
+        let func: extern "C" fn(*const u8, *mut u8, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(buf0, buf1, arg2, arg3))
+    }
 }
 
 impl Drop for OsExecMemoryPort {

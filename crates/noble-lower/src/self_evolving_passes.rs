@@ -20,15 +20,14 @@
 //! - Emits an honest, content-addressed JSON receipt (`noble.self-evolving-passes.v1`,
 //!   `trust_role: "untrusted_compiler_evolution"`, `execution_admitted: false`).
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 
 use noble_isa_lap::x86_typed::decode_stream_regalloc;
-use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_call_ir::{CalleeRegistry, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{
-    eval_store_world_ssa, parse_store_world_ssa, StoreWorldSsaProgram,
+    parse_store_world_ssa, StoreWorldSsaProgram, StoreWorldStmt,
 };
 use serde::Serialize;
 
@@ -823,6 +822,304 @@ fn put_u64(buf: &mut [u8], off: usize, v: u64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Pluggable execution port for Noble's 4 self-hosted StoreWorld translation validators
+/// (`tv_peephole_equiv`, `tv_cfg_regalloc`, `tv_autovec_equiv`, `tv_nsto_dag_link`).
+///
+/// Implemented both by [`SelfTvValidatorSuite`] (fast flat-buffer AST interpreter) and by
+/// admitted native x86-64 `.npkg` v3 execution (`AdmittedStoreWorldRuntime`).
+pub trait SelfTvExecPort {
+    /// Content-addressed digest (`ssa_blake3` or admitted native `exec_text_blake3`) of `checker_name`.
+    fn checker_digest(&self, checker_name: &'static str) -> Result<String, SelfTvError>;
+
+    /// Execute `checker_name` with read-only `witness` (`buf0`), writable `work` (`buf1`),
+    /// `witness_len` (`arg2`), and `flags` (`arg3`), returning the validator's `i64` return code.
+    fn exec_self_tv(
+        &self,
+        checker_name: &'static str,
+        witness: &[u8],
+        work: &mut [u8],
+        witness_len: u64,
+        flags: u64,
+    ) -> Result<i64, SelfTvError>;
+}
+
+const FLAT_TV_WITNESS_BASE: u64 = 0x10_0000;
+const FLAT_TV_WORK_BASE: u64 = 0x20_0000;
+const FLAT_TV_MAX_FOR_ITERS: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlatEvalFlow {
+    Continue,
+    Break,
+}
+
+fn flat_binop(op: ScalarBinOp, a: u64, b: u64) -> u64 {
+    match op {
+        ScalarBinOp::Add => a.wrapping_add(b),
+        ScalarBinOp::Sub => a.wrapping_sub(b),
+        ScalarBinOp::Mul => a.wrapping_mul(b),
+        ScalarBinOp::Band => a & b,
+        ScalarBinOp::Bor => a | b,
+        ScalarBinOp::Bxor => a ^ b,
+        ScalarBinOp::Shl => a.wrapping_shl((b & 63) as u32),
+        ScalarBinOp::Shr => a.wrapping_shr((b & 63) as u32),
+        ScalarBinOp::Eq => u64::from(a == b),
+        ScalarBinOp::Ne => u64::from(a != b),
+        ScalarBinOp::Ult => u64::from(a < b),
+        ScalarBinOp::Ule => u64::from(a <= b),
+        ScalarBinOp::Slt => u64::from((a as i64) < (b as i64)),
+        ScalarBinOp::Sle => u64::from((a as i64) <= (b as i64)),
+    }
+}
+
+fn flat_read_bytes(
+    checker_name: &'static str,
+    witness: &[u8],
+    work: &[u8],
+    addr: u64,
+    n: usize,
+) -> Result<[u8; 8], SelfTvError> {
+    let n_u64 = n as u64;
+    let end = addr.checked_add(n_u64).ok_or_else(|| {
+        SelfTvError::new(
+            E_SELF_TV_EVAL_FAILED,
+            checker_name,
+            None,
+            format!("flat load address overflow at 0x{addr:x}+{n}"),
+        )
+    })?;
+    let mut out = [0u8; 8];
+    let w_end = FLAT_TV_WITNESS_BASE.saturating_add(witness.len() as u64);
+    let k_end = FLAT_TV_WORK_BASE.saturating_add(work.len() as u64);
+    if addr >= FLAT_TV_WITNESS_BASE && end <= w_end {
+        let off = (addr - FLAT_TV_WITNESS_BASE) as usize;
+        out[..n].copy_from_slice(&witness[off..off + n]);
+        return Ok(out);
+    }
+    if addr >= FLAT_TV_WORK_BASE && end <= k_end {
+        let off = (addr - FLAT_TV_WORK_BASE) as usize;
+        out[..n].copy_from_slice(&work[off..off + n]);
+        return Ok(out);
+    }
+    Err(SelfTvError::new(
+        E_SELF_TV_EVAL_FAILED,
+        checker_name,
+        None,
+        format!("out-of-bounds {n}-byte load at 0x{addr:x}"),
+    ))
+}
+
+fn flat_write_bytes(
+    checker_name: &'static str,
+    witness_len: usize,
+    work: &mut [u8],
+    addr: u64,
+    data: &[u8],
+) -> Result<(), SelfTvError> {
+    let n = data.len();
+    let end = addr.checked_add(n as u64).ok_or_else(|| {
+        SelfTvError::new(
+            E_SELF_TV_EVAL_FAILED,
+            checker_name,
+            None,
+            format!("flat store address overflow at 0x{addr:x}+{n}"),
+        )
+    })?;
+    let w_end = FLAT_TV_WITNESS_BASE.saturating_add(witness_len as u64);
+    if addr >= FLAT_TV_WITNESS_BASE && end <= w_end {
+        return Err(SelfTvError::new(
+            E_SELF_TV_WITNESS_MUTATED,
+            checker_name,
+            None,
+            format!(
+                "{checker_name} attempted store to read-only witness at offset {}",
+                addr - FLAT_TV_WITNESS_BASE
+            ),
+        ));
+    }
+    let k_end = FLAT_TV_WORK_BASE.saturating_add(work.len() as u64);
+    if addr >= FLAT_TV_WORK_BASE && end <= k_end {
+        let off = (addr - FLAT_TV_WORK_BASE) as usize;
+        work[off..off + n].copy_from_slice(data);
+        return Ok(());
+    }
+    Err(SelfTvError::new(
+        E_SELF_TV_EVAL_FAILED,
+        checker_name,
+        None,
+        format!("out-of-bounds {n}-byte store at 0x{addr:x}"),
+    ))
+}
+
+fn flat_eval_stmt(
+    checker_name: &'static str,
+    stmt: &StoreWorldStmt,
+    slots: &mut [u64],
+    witness: &[u8],
+    work: &mut [u8],
+) -> Result<FlatEvalFlow, SelfTvError> {
+    match stmt {
+        StoreWorldStmt::Nop => Ok(FlatEvalFlow::Continue),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            slots[*dst] = *imm;
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            slots[*dst] = slots[*src];
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            slots[*dst] = flat_binop(*op, slots[*lhs], slots[*rhs]);
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let n = width.byte_len();
+            let addr = slots[*base].wrapping_add(slots[*idx]);
+            let raw = flat_read_bytes(checker_name, witness, work, addr, n)?;
+            slots[*dst] = u64::from_le_bytes(raw);
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let n = width.byte_len();
+            let addr = slots[*base].wrapping_add(slots[*idx]);
+            let raw = flat_read_bytes(checker_name, witness, work, addr, n)?;
+            let mut acc = 0u64;
+            for &b in &raw[..n] {
+                acc = (acc << 8) | u64::from(b);
+            }
+            slots[*dst] = acc;
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::Store {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let n = width.byte_len();
+            let addr = slots[*base].wrapping_add(slots[*idx]);
+            let le = slots[*val].to_le_bytes();
+            flat_write_bytes(checker_name, witness.len(), work, addr, &le[..n])?;
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::StoreBE {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let n = width.byte_len();
+            let addr = slots[*base].wrapping_add(slots[*idx]);
+            let be = slots[*val].to_be_bytes();
+            flat_write_bytes(checker_name, witness.len(), work, addr, &be[8 - n..8])?;
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => Err(SelfTvError::new(
+            E_SELF_TV_EVAL_FAILED,
+            checker_name,
+            None,
+            format!("leaf TV checker `{checker_name}` does not support nested calls"),
+        )),
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            if slots[*cond] != 0 {
+                flat_eval_stmt(checker_name, then_body, slots, witness, work)
+            } else {
+                flat_eval_stmt(checker_name, else_body, slots, witness, work)
+            }
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let cnt = slots[*count_slot];
+            if cnt > FLAT_TV_MAX_FOR_ITERS {
+                return Err(SelfTvError::new(
+                    E_SELF_TV_EVAL_FAILED,
+                    checker_name,
+                    None,
+                    format!("for loop trip count {cnt} exceeds cap {FLAT_TV_MAX_FOR_ITERS}"),
+                ));
+            }
+            slots[*iter_slot] = 0;
+            for i in 0..cnt {
+                match flat_eval_stmt(checker_name, body, slots, witness, work)? {
+                    FlatEvalFlow::Continue => {
+                        slots[*iter_slot] = i.wrapping_add(1);
+                    }
+                    FlatEvalFlow::Break => break,
+                }
+            }
+            Ok(FlatEvalFlow::Continue)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            if slots[*cond_slot] != 0 {
+                Ok(FlatEvalFlow::Break)
+            } else {
+                Ok(FlatEvalFlow::Continue)
+            }
+        }
+        StoreWorldStmt::Pair(a, b) => match flat_eval_stmt(checker_name, a, slots, witness, work)? {
+            FlatEvalFlow::Continue => flat_eval_stmt(checker_name, b, slots, witness, work),
+            FlatEvalFlow::Break => Ok(FlatEvalFlow::Break),
+        },
+    }
+}
+
+fn eval_store_world_flat_ro0(
+    checker_name: &'static str,
+    prog: &StoreWorldSsaProgram,
+    witness: &[u8],
+    work: &mut [u8],
+    witness_len: u64,
+    flags: u64,
+) -> Result<i64, SelfTvError> {
+    if prog.num_slots() < prog.arity().max(4) || prog.ret_slot() >= prog.num_slots() {
+        return Err(SelfTvError::new(
+            E_SELF_TV_EVAL_FAILED,
+            checker_name,
+            None,
+            format!(
+                "invalid slot layout for `{checker_name}` (arity={}, num_slots={}, ret_slot={})",
+                prog.arity(),
+                prog.num_slots(),
+                prog.ret_slot()
+            ),
+        ));
+    }
+    let mut slots = vec![0u64; prog.num_slots()];
+    let args = [FLAT_TV_WITNESS_BASE, FLAT_TV_WORK_BASE, witness_len, flags];
+    let copy_len = prog.arity().min(4);
+    slots[..copy_len].copy_from_slice(&args[..copy_len]);
+    match flat_eval_stmt(checker_name, prog.body(), &mut slots, witness, work)? {
+        FlatEvalFlow::Continue => Ok(slots[prog.ret_slot()] as i64),
+        FlatEvalFlow::Break => Err(SelfTvError::new(
+            E_SELF_TV_EVAL_FAILED,
+            checker_name,
+            None,
+            "break_if escaped top-level StoreWorld body outside any `for` loop",
+        )),
+    }
+}
+
 fn eval_self_tv_program(
     checker_name: &'static str,
     prog: &StoreWorldSsaProgram,
@@ -832,45 +1129,94 @@ fn eval_self_tv_program(
     expected_valid_rc: i64,
     audit_offset: u64,
 ) -> Result<(i64, SelfTvAuditRecord), SelfTvError> {
-    const WITNESS_BASE: u64 = 0x10_0000;
-    const WORK_BASE: u64 = 0x20_0000;
-
-    let mut mem: BTreeMap<u64, u8> = BTreeMap::new();
-    for (i, &b) in witness.iter().enumerate() {
-        mem.insert(WITNESS_BASE + i as u64, b);
+    struct OneProg<'a>(&'a StoreWorldSsaProgram);
+    impl SelfTvExecPort for OneProg<'_> {
+        fn checker_digest(&self, _: &'static str) -> Result<String, SelfTvError> {
+            Ok(self.0.ssa_blake3().to_string())
+        }
+        fn exec_self_tv(
+            &self,
+            checker_name: &'static str,
+            witness: &[u8],
+            work: &mut [u8],
+            witness_len: u64,
+            flags: u64,
+        ) -> Result<i64, SelfTvError> {
+            eval_store_world_flat_ro0(checker_name, self.0, witness, work, witness_len, flags)
+        }
     }
-    for i in 0..TV_WORK_LEN as u64 {
-        mem.insert(WORK_BASE + i, 0xA5);
-    }
+    eval_self_tv_via_port(
+        &OneProg(prog),
+        checker_name,
+        witness,
+        witness_len,
+        flags,
+        expected_valid_rc,
+        audit_offset,
+    )
+}
 
-    let rc = eval_store_world_ssa(prog, [WITNESS_BASE, WORK_BASE, witness_len, flags], &mut mem)
-        .map_err(|e| {
-            SelfTvError::new(
-                E_SELF_TV_EVAL_FAILED,
+impl SelfTvExecPort for SelfTvValidatorSuite {
+    fn checker_digest(&self, checker_name: &'static str) -> Result<String, SelfTvError> {
+        match checker_name {
+            "tv_peephole_equiv" => Ok(self.digests.tv_peephole_equiv_ssa_blake3.clone()),
+            "tv_cfg_regalloc" => Ok(self.digests.tv_cfg_regalloc_ssa_blake3.clone()),
+            "tv_autovec_equiv" => Ok(self.digests.tv_autovec_equiv_ssa_blake3.clone()),
+            "tv_nsto_dag_link" => Ok(self.digests.tv_nsto_dag_link_ssa_blake3.clone()),
+            _ => Err(SelfTvError::new(
+                E_SELF_TV_LOAD_FAILED,
                 checker_name,
                 None,
-                format!("StoreWorld interpreter error executing {checker_name}: {e}"),
-            )
-        })? as i64;
-
-    // Verify read-only witness immutability.
-    for (i, &orig) in witness.iter().enumerate() {
-        if mem.get(&(WITNESS_BASE + i as u64)).copied() != Some(orig) {
-            return Err(SelfTvError::new(
-                E_SELF_TV_WITNESS_MUTATED,
-                checker_name,
-                Some(rc),
-                format!("{checker_name} mutated read-only witness byte at offset {i}"),
-            ));
+                format!("unknown self-TV checker `{checker_name}`"),
+            )),
         }
     }
 
+    fn exec_self_tv(
+        &self,
+        checker_name: &'static str,
+        witness: &[u8],
+        work: &mut [u8],
+        witness_len: u64,
+        flags: u64,
+    ) -> Result<i64, SelfTvError> {
+        let prog = match checker_name {
+            "tv_peephole_equiv" => &self.tv_peephole_equiv,
+            "tv_cfg_regalloc" => &self.tv_cfg_regalloc,
+            "tv_autovec_equiv" => &self.tv_autovec_equiv,
+            "tv_nsto_dag_link" => &self.tv_nsto_dag_link,
+            _ => {
+                return Err(SelfTvError::new(
+                    E_SELF_TV_LOAD_FAILED,
+                    checker_name,
+                    None,
+                    format!("unknown self-TV checker `{checker_name}`"),
+                ));
+            }
+        };
+        eval_store_world_flat_ro0(checker_name, prog, witness, work, witness_len, flags)
+    }
+}
+
+fn eval_self_tv_via_port<P: SelfTvExecPort>(
+    port: &P,
+    checker_name: &'static str,
+    witness: &[u8],
+    witness_len: u64,
+    flags: u64,
+    expected_valid_rc: i64,
+    audit_offset: u64,
+) -> Result<(i64, SelfTvAuditRecord), SelfTvError> {
+    let mut work = vec![0xA5u8; TV_WORK_LEN];
+    let rc = port.exec_self_tv(checker_name, witness, &mut work, witness_len, flags)?;
+
+    let base = audit_offset as usize;
     let mut words = [0u64; 8];
     for (w_idx, slot) in words.iter_mut().enumerate() {
+        let off = base.saturating_add(w_idx * 8);
         let mut bytes = [0u8; 8];
-        for (j, byte_slot) in bytes.iter_mut().enumerate() {
-            let addr = WORK_BASE + audit_offset + (w_idx as u64) * 8 + (j as u64);
-            *byte_slot = mem.get(&addr).copied().unwrap_or(0);
+        if let Some(slice) = work.get(off..off + 8) {
+            bytes.copy_from_slice(slice);
         }
         *slot = u64::from_le_bytes(bytes);
     }
@@ -2734,96 +3080,70 @@ fn build_dag_witness_for_strategy(strategy: DagLinkStrategy) -> Vec<u8> {
     witness.encode()
 }
 
-/// Gate ANY proposed [`CompilerPassCandidate`] through Noble's own self-hosted `.nssa`
-/// translation validators (`kernels/verify/tv_*.nssa`).
-///
-/// Fails closed with [`E_SELF_TV_REJECTED`] on any unsound rewrite, clobbered flag/register,
-/// dropped spill, aliased vector buffer, missing scalar tail, cycle, stack overflow, or CT downgrade.
-pub fn validate_candidate_with_self_tv(
-    suite: &SelfTvValidatorSuite,
+/// Gate ANY proposed [`CompilerPassCandidate`] through a [`SelfTvExecPort`] (either
+/// [`SelfTvValidatorSuite`] or an admitted native x86-64 `.npkg` v3 runtime).
+pub fn validate_candidate_with_self_tv_via_port<P: SelfTvExecPort>(
+    port: &P,
     candidate: &CompilerPassCandidate,
 ) -> Result<SelfTvPassVerdict, SelfTvError> {
     candidate.verify_rule_blake3()?;
 
-    let (checker_name, checker_ssa_blake3, witness_bytes, rc, audit_record) = match candidate.spec {
+    let (checker_name, witness_bytes, rc, audit_record) = match candidate.spec {
         CompilerPassSpec::Peephole(rule) => {
             let witness = build_peephole_witness_for_rule(rule);
-            let (rc, audit) = eval_self_tv_program(
+            let (rc, audit) = eval_self_tv_via_port(
+                port,
                 "tv_peephole_equiv",
-                &suite.tv_peephole_equiv,
                 &witness,
                 TV_PEEP_MIN_LEN,
                 0,
                 0,
                 0,
             )?;
-            (
-                "tv_peephole_equiv",
-                suite.digests.tv_peephole_equiv_ssa_blake3.clone(),
-                witness,
-                rc,
-                audit,
-            )
+            ("tv_peephole_equiv", witness, rc, audit)
         }
         CompilerPassSpec::RegAlloc(strategy) => {
             let witness = build_cfg_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_program(
+            let (rc, audit) = eval_self_tv_via_port(
+                port,
                 "tv_cfg_regalloc",
-                &suite.tv_cfg_regalloc,
                 &witness,
                 TV_CFG_MIN_LEN,
                 0,
                 0,
                 1104,
             )?;
-            (
-                "tv_cfg_regalloc",
-                suite.digests.tv_cfg_regalloc_ssa_blake3.clone(),
-                witness,
-                rc,
-                audit,
-            )
+            ("tv_cfg_regalloc", witness, rc, audit)
         }
         CompilerPassSpec::AutoVec(strategy) => {
             let fast_w = build_autovec_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_program(
+            let (rc, audit) = eval_self_tv_via_port(
+                port,
                 "tv_autovec_equiv",
-                &suite.tv_autovec_equiv,
                 &fast_w.bytes,
                 fast_w.witness_len,
                 0,
                 1,
                 0,
             )?;
-            (
-                "tv_autovec_equiv",
-                suite.digests.tv_autovec_equiv_ssa_blake3.clone(),
-                fast_w.bytes,
-                rc,
-                audit,
-            )
+            ("tv_autovec_equiv", fast_w.bytes, rc, audit)
         }
         CompilerPassSpec::NstoDagLink(strategy) => {
             let witness = build_dag_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_program(
+            let (rc, audit) = eval_self_tv_via_port(
+                port,
                 "tv_nsto_dag_link",
-                &suite.tv_nsto_dag_link,
                 &witness,
                 TV_DAG_MIN_LEN,
                 0,
                 0,
                 2048,
             )?;
-            (
-                "tv_nsto_dag_link",
-                suite.digests.tv_nsto_dag_link_ssa_blake3.clone(),
-                witness,
-                rc,
-                audit,
-            )
+            ("tv_nsto_dag_link", witness, rc, audit)
         }
     };
 
+    let checker_ssa_blake3 = port.checker_digest(checker_name)?;
     let witness_blake3 = blake3::hash(&witness_bytes).to_hex().to_string();
 
     Ok(SelfTvPassVerdict {
@@ -2838,10 +3158,22 @@ pub fn validate_candidate_with_self_tv(
     })
 }
 
-/// Validate a live emitted [`FastTvWitnessBundle`] against `text_bytes` and Noble's own
-/// `tv_cfg_regalloc.nssa`, `tv_peephole_equiv.nssa`, and `tv_autovec_equiv.nssa` checkers.
-pub fn validate_fast_tv_bundle_with_self_tv(
+/// Gate ANY proposed [`CompilerPassCandidate`] through Noble's own self-hosted `.nssa`
+/// translation validators (`kernels/verify/tv_*.nssa`).
+///
+/// Fails closed with [`E_SELF_TV_REJECTED`] on any unsound rewrite, clobbered flag/register,
+/// dropped spill, aliased vector buffer, missing scalar tail, cycle, stack overflow, or CT downgrade.
+pub fn validate_candidate_with_self_tv(
     suite: &SelfTvValidatorSuite,
+    candidate: &CompilerPassCandidate,
+) -> Result<SelfTvPassVerdict, SelfTvError> {
+    validate_candidate_with_self_tv_via_port(suite, candidate)
+}
+
+/// Validate a live emitted [`FastTvWitnessBundle`] against `text_bytes` using any
+/// [`SelfTvExecPort`] (flat AST interpreter or admitted native x86-64 `.npkg` v3 runtime).
+pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
+    port: &P,
     bundle: &FastTvWitnessBundle,
     text_bytes: &[u8],
 ) -> Result<SelfTvBundleVerdict, SelfTvError> {
@@ -2863,9 +3195,9 @@ pub fn validate_fast_tv_bundle_with_self_tv(
                 "malformed CFG witness checker kind or buffer length",
             ));
         }
-        let _ = eval_self_tv_program(
+        let _ = eval_self_tv_via_port(
+            port,
             "tv_cfg_regalloc",
-            &suite.tv_cfg_regalloc,
             &w.bytes,
             w.witness_len,
             0,
@@ -2884,9 +3216,9 @@ pub fn validate_fast_tv_bundle_with_self_tv(
                 "malformed peephole witness checker kind or buffer length",
             ));
         }
-        let (_, audit) = eval_self_tv_program(
+        let (_, audit) = eval_self_tv_via_port(
+            port,
             "tv_peephole_equiv",
-            &suite.tv_peephole_equiv,
             &w.bytes,
             w.witness_len,
             0,
@@ -2906,9 +3238,9 @@ pub fn validate_fast_tv_bundle_with_self_tv(
                 "malformed autovec witness checker kind or buffer length",
             ));
         }
-        let (_, audit) = eval_self_tv_program(
+        let (_, audit) = eval_self_tv_via_port(
+            port,
             "tv_autovec_equiv",
-            &suite.tv_autovec_equiv,
             &w.bytes,
             w.witness_len,
             0,
@@ -2927,6 +3259,16 @@ pub fn validate_fast_tv_bundle_with_self_tv(
         autovec_batches_checked: bundle.autovec.len(),
         autovec_records_checked,
     })
+}
+
+/// Validate a live emitted [`FastTvWitnessBundle`] against `text_bytes` and Noble's own
+/// `tv_cfg_regalloc.nssa`, `tv_peephole_equiv.nssa`, and `tv_autovec_equiv.nssa` checkers.
+pub fn validate_fast_tv_bundle_with_self_tv(
+    suite: &SelfTvValidatorSuite,
+    bundle: &FastTvWitnessBundle,
+    text_bytes: &[u8],
+) -> Result<SelfTvBundleVerdict, SelfTvError> {
+    validate_fast_tv_bundle_with_self_tv_via_port(suite, bundle, text_bytes)
 }
 
 // ============================================================================

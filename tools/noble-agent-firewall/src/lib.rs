@@ -47,7 +47,7 @@ pub use policy::{
     VerifiedPolicyBundle, POLICY_SCHEMA,
 };
 pub use ports::{
-    admit_policy_bundle_from_port, run_proxy_over_ports, AuditSinkPort, InMemoryAuditSink,
-    InMemoryPolicySource, PolicyBundleSourcePort, RpcFrameTransportPort, SliceFrameTransport,
-    MAX_QUEUED_FRAMES,
+    admit_policy_bundle_from_port, run_proxy_over_ports, AuditSinkPort, GatekeeperKernelPort,
+    GatekeeperKernelVerdict, InMemoryAuditSink, InMemoryPolicySource, PolicyBundleSourcePort,
+    RpcFrameTransportPort, SliceFrameTransport, MAX_QUEUED_FRAMES,
 };

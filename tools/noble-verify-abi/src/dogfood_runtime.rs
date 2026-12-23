@@ -1,0 +1,332 @@
+//! Audited Native StoreWorld `.npkg` v3 Execution Runtime (`AdmittedStoreWorldRuntime`).
+//!
+//! Gate 17 (`xtask::admission_gate`) compliant admission + W^X RX sealing + safe 4-arg StoreWorld
+//! native x86-64 / AArch64 execution backed exclusively by:
+//! 1. `noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit` (UNCONDITIONAL `#![no_std]`
+//!    `NoStdLeanKernel` `NLD1` proof replay + consumer statement binding + exact code-byte binding
+//!    + meaning-closure pin + authentication).
+//! 2. `NpkgV3Admitted::mint_seal_permit()` + `native_exec_image()` + Verus checks
+//!    (`check_npkg_v3_replay_before_rx`, `check_fat_host_isa_selected`).
+//! 3. `OsExecMemoryPort` (`mmap(RW)` -> `mprotect(RX)` + `CPUID; LFENCE` / `DC CVAU; DSB ISH;
+//!    IC IVAU; DSB ISH; ISB`), re-verifying the sealed RX BLAKE3 against `SealPermit` before
+//!    exposing any callable symbol.
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+use noble_verify_core::ct_root_eq;
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_and_admit, NpkgExecArch, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_STRUCTURAL_INVALID, E_NPKG_V3_UNAUTHENTICATED,
+};
+use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
+
+use crate::os_exec_memory::OsExecMemoryPort;
+
+pub const E_DOGFOOD_UNKNOWN_SYMBOL: &str = "E_DOGFOOD_UNKNOWN_SYMBOL";
+pub const E_DOGFOOD_SYMBOL_OOB: &str = "E_DOGFOOD_SYMBOL_OOB";
+pub const E_DOGFOOD_EMPTY_BUFFER: &str = "E_DOGFOOD_EMPTY_BUFFER";
+
+/// Structured fail-closed error returned by [`AdmittedStoreWorldRuntime`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DogfoodRuntimeError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl DogfoodRuntimeError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DogfoodRuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for DogfoodRuntimeError {}
+
+/// Metadata for a single host-ISA admitted symbol inside [`AdmittedStoreWorldRuntime`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedSymbolInfo {
+    pub name: String,
+    pub exec_offset: usize,
+    pub size_bytes: usize,
+    pub stack_bound_bytes: u32,
+    pub spec_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+}
+
+/// Live OS-W^X sealed native `.npkg` v3 execution runtime for admitted StoreWorld 4-arg kernels.
+///
+/// Can ONLY be constructed through [`Self::admit_and_seal_npkg_v3`], which enforces Gate 17
+/// `verify_npkg_v3_and_admit` + `SealPermit` + `native_exec_image()` + Verus W^X invariants +
+/// hardware I-cache coherency barrier before any machine code becomes executable.
+pub struct AdmittedStoreWorldRuntime {
+    exec_port: OsExecMemoryPort,
+    sealed: SealedExecRegion,
+    symbols: BTreeMap<String, AdmittedSymbolInfo>,
+    exec_text_blake3: [u8; 32],
+    npkg_blake3: [u8; 32],
+    replayed_symbol_count: usize,
+}
+
+impl AdmittedStoreWorldRuntime {
+    /// Admit an `.npkg` v3 container under `auth` and `policy` (requiring consumer statements,
+    /// code bindings, meaning-closure pins, and authentication for 100% of symbols), then seal
+    /// ONLY the host-ISA executable image into OS W^X `PROT_READ | PROT_EXEC` pages.
+    pub fn admit_and_seal_npkg_v3(
+        npkg_bytes: &[u8],
+        auth: &NpkgV3Auth<'_>,
+        policy: &NpkgV3AdmissionPolicy<'_>,
+        max_exec_pool_bytes: usize,
+    ) -> Result<Self, DogfoodRuntimeError> {
+        let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, policy)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+
+        let permit = admitted
+            .mint_seal_permit()
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+
+        let structure = admitted.view().structure();
+        let exec_bytes = structure
+            .native_exec_image()
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+
+        let host_code: u8 = u8::from(!exec_bytes.is_empty());
+        let selected_code: u8 = u8::from(permit.matches_staged_bytes(&exec_bytes));
+        if noble_verified_cores::embed_core::check_npkg_v3_replay_before_rx(
+            admitted.view().statement_bound(),
+            admitted.view().code_bound(),
+            admitted.view().authenticated(),
+        )
+        .is_err()
+            || noble_verified_cores::embed_core::check_fat_host_isa_selected(
+                selected_code,
+                host_code,
+            )
+            .is_err()
+            || !permit.is_admitted()
+            || !permit.matches_staged_bytes(&exec_bytes)
+        {
+            return Err(DogfoodRuntimeError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "SealPermit digest/length or provenance mismatch before RX sealing",
+            ));
+        }
+
+        let host_arch = NpkgExecArch::native().ok_or_else(|| {
+            DogfoodRuntimeError::new(
+                E_NPKG_V3_EXEC_ARCH_ABSENT,
+                "host architecture is not supported by .npkg v3 native execution",
+            )
+        })?;
+
+        let flat_syms = structure.symbols();
+        let mut symbols = BTreeMap::new();
+        for entry in structure.proof_entries() {
+            if NpkgExecArch::of_profile(entry.isa_profile()) != Some(host_arch) {
+                continue;
+            }
+            let sym = flat_syms.get(entry.symbol_index()).ok_or_else(|| {
+                DogfoodRuntimeError::new(
+                    E_NPKG_V3_STRUCTURAL_INVALID,
+                    format!(
+                        "proof entry symbol_index {} out of bounds (len={})",
+                        entry.symbol_index(),
+                        flat_syms.len()
+                    ),
+                )
+            })?;
+            let exec_offset = usize::try_from(sym.exec_offset()).map_err(|_| {
+                DogfoodRuntimeError::new(E_DOGFOOD_SYMBOL_OOB, "symbol exec_offset overflow")
+            })?;
+            let size_bytes = usize::try_from(sym.size_bytes()).map_err(|_| {
+                DogfoodRuntimeError::new(E_DOGFOOD_SYMBOL_OOB, "symbol size_bytes overflow")
+            })?;
+            let end = exec_offset.checked_add(size_bytes).ok_or_else(|| {
+                DogfoodRuntimeError::new(E_DOGFOOD_SYMBOL_OOB, "symbol range overflow")
+            })?;
+            if size_bytes == 0 || end > exec_bytes.len() {
+                return Err(DogfoodRuntimeError::new(
+                    E_DOGFOOD_SYMBOL_OOB,
+                    format!(
+                        "symbol `{}` range [{exec_offset}..{end}) outside host exec image ({} B)",
+                        entry.symbol_name(),
+                        exec_bytes.len()
+                    ),
+                ));
+            }
+            if symbols.contains_key(entry.symbol_name()) {
+                return Err(DogfoodRuntimeError::new(
+                    E_NPKG_V3_STRUCTURAL_INVALID,
+                    format!(
+                        "duplicate host-ISA symbol `{}` in admitted .npkg v3",
+                        entry.symbol_name()
+                    ),
+                ));
+            }
+            symbols.insert(
+                entry.symbol_name().to_string(),
+                AdmittedSymbolInfo {
+                    name: entry.symbol_name().to_string(),
+                    exec_offset,
+                    size_bytes,
+                    stack_bound_bytes: entry.stack_bound_bytes(),
+                    spec_id: *entry.spec_id(),
+                    artifact_blake3: *entry.artifact_blake3(),
+                },
+            );
+        }
+
+        if symbols.is_empty() {
+            return Err(DogfoodRuntimeError::new(
+                E_NPKG_V3_EXEC_ARCH_ABSENT,
+                "admitted .npkg v3 contains zero host-ISA symbols",
+            ));
+        }
+
+        let page_aligned_min = exec_bytes.len().div_ceil(4096).saturating_mul(4096).max(4096);
+        let pool_cap = max_exec_pool_bytes.max(page_aligned_min);
+        let mut exec_port = OsExecMemoryPort::new(pool_cap);
+        let region = exec_port
+            .alloc_rw_pages(exec_bytes.len())
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        exec_port
+            .write_code(region, 0, &exec_bytes)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        let sealed = exec_port
+            .seal_rx_and_flush(region)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+
+        if sealed.byte_len() != permit.exec_len()
+            || !ct_root_eq(&sealed.code_blake3(), permit.exec_image_blake3())
+        {
+            return Err(DogfoodRuntimeError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "sealed OS RX region digest/length diverged from SealPermit",
+            ));
+        }
+
+        let exec_text_blake3 = *structure.exec_text_blake3();
+        let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
+        let replayed_symbol_count = admitted.view().replayed_symbol_count();
+
+        Ok(Self {
+            exec_port,
+            sealed,
+            symbols,
+            exec_text_blake3,
+            npkg_blake3,
+            replayed_symbol_count,
+        })
+    }
+
+    /// Invoke an admitted StoreWorld 4-arg symbol whose first buffer is read-only (`buf0`)
+    /// and second buffer is writable (`buf1`).
+    ///
+    /// # Safety
+    /// The caller must ensure `buf0` and `buf1` satisfy the symbol's admitted `@pre` byte-length
+    /// preconditions and that the admitted symbol obeys the StoreWorld 4-arg System V / AAPCS64
+    /// calling convention.
+    pub unsafe fn call_symbol_ro0(
+        &self,
+        symbol: &str,
+        buf0: &[u8],
+        buf1: &mut [u8],
+        arg2: i64,
+        arg3: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        let info = self.symbols.get(symbol).ok_or_else(|| {
+            DogfoodRuntimeError::new(
+                E_DOGFOOD_UNKNOWN_SYMBOL,
+                format!("unknown admitted symbol `{symbol}`"),
+            )
+        })?;
+        // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
+        // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
+        unsafe {
+            self.exec_port
+                .exec_store_world_4arg_ro0(
+                    &self.sealed,
+                    info.exec_offset,
+                    buf0.as_ptr(),
+                    buf1.as_mut_ptr(),
+                    arg2,
+                    arg3,
+                )
+                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
+        }
+    }
+
+    /// Invoke an admitted StoreWorld 4-arg symbol whose both buffers (`buf0`, `buf1`) are writable.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::call_symbol_ro0`], with both `buf0` and `buf1` writable and
+    /// non-overlapping (guaranteed by Rust `&mut [u8]` references).
+    pub unsafe fn call_symbol_rw(
+        &self,
+        symbol: &str,
+        buf0: &mut [u8],
+        buf1: &mut [u8],
+        arg2: i64,
+        arg3: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        let info = self.symbols.get(symbol).ok_or_else(|| {
+            DogfoodRuntimeError::new(
+                E_DOGFOOD_UNKNOWN_SYMBOL,
+                format!("unknown admitted symbol `{symbol}`"),
+            )
+        })?;
+        // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
+        // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
+        unsafe {
+            self.exec_port
+                .exec_store_world_4arg(
+                    &self.sealed,
+                    info.exec_offset,
+                    buf0.as_mut_ptr(),
+                    buf1.as_mut_ptr(),
+                    arg2,
+                    arg3,
+                )
+                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
+        }
+    }
+
+    /// Irreversibly revoke the sealed RX pages to `PROT_NONE` guard pages.
+    pub fn revoke_rx(&mut self) -> Result<(), DogfoodRuntimeError> {
+        self.exec_port
+            .revoke_rx_region(self.sealed)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
+    }
+
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        &self.npkg_blake3
+    }
+
+    pub const fn sealed(&self) -> &SealedExecRegion {
+        &self.sealed
+    }
+
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+
+    pub fn symbol_info(&self, name: &str) -> Option<&AdmittedSymbolInfo> {
+        self.symbols.get(name)
+    }
+
+    pub fn symbol_names(&self) -> Vec<&str> {
+        self.symbols.keys().map(String::as_str).collect()
+    }
+}

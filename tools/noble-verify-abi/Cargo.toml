@@ -32,6 +32,13 @@ blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
 noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }
+noble-lower = { path = "../../crates/noble-lower" }
+noble-ssa = { path = "../../crates/noble-ssa" }
+noble-ssa-ast = { path = "../../crates/noble-ssa-ast" }
+noble-tools = { path = "../../crates/noble-tools" }
+noble-agent-firewall = { path = "../noble-agent-firewall", default-features = false }
+noble-execd = { path = "../noble-execd" }
+noble-witness-check = { path = "../../crates/noble-witness-check" }
 
 [profile.dev]
 panic = "unwind"

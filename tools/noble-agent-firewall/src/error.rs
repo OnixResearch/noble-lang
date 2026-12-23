@@ -30,6 +30,7 @@ pub const E_AUDIT_CHAIN_TAMPERED: &str = "E_FW_AUDIT_CHAIN_TAMPERED";
 pub const E_AUDIT_CAPACITY: &str = "E_FW_AUDIT_CAPACITY";
 pub const E_TRANSPORT: &str = "E_FW_TRANSPORT";
 pub const E_NON_LOOPBACK_BIND: &str = "E_FW_NON_LOOPBACK_BIND";
+pub const E_GATEKEEPER_DENIED: &str = "E_FW_GATEKEEPER_DENIED";
 
 /// Fail-closed structured error with stable machine-readable code.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -16,6 +16,38 @@ use alloc::{
 /// Hard upper bound on frames buffered in a [`SliceFrameTransport`].
 pub const MAX_QUEUED_FRAMES: usize = 65_536;
 
+/// Structured decision returned by a verified `.nssa` / `.npkg` v3 MCP ingress gatekeeper kernel
+/// (`kernels/gatekeeper/mcp_json_egress_gatekeeper.nssa`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatekeeperKernelVerdict {
+    /// `0` = ALLOW, `-1` = E_LEN, `-2` = E_JSON_SYNTAX, `-3` = E_FORBIDDEN_CHAR,
+    /// `-4` = E_TRAVERSAL, `-5` = E_METHOD_DENIED, `-6` = E_DUPLICATE_KEY.
+    pub decision_code: i64,
+    pub offending_offset: u64,
+    pub matched_method: i64,
+    pub scanned_bytes: u64,
+}
+
+impl GatekeeperKernelVerdict {
+    pub const fn is_allowed(self) -> bool {
+        self.decision_code == 0
+    }
+}
+
+/// Zero-POSIX hexagonal port allowing [`crate::engine::FirewallEngine`] to delegate raw MCP wire
+/// pre-screening directly to an admitted native `.npkg` v3 `mcp_json_egress_gatekeeper` kernel
+/// before Rust JSON parsing.
+pub trait GatekeeperKernelPort {
+    fn inspect_mcp_wire(
+        &self,
+        raw_bytes: &[u8],
+        min_len: u64,
+        max_len: u64,
+        max_depth: u64,
+        flags: u64,
+    ) -> Result<GatekeeperKernelVerdict, crate::error::FirewallError>;
+}
+
 /// Hexagonal port for appending and verifying BLAKE3-chained audit records.
 pub trait AuditSinkPort {
     fn append_entry(&mut self, entry: crate::audit::AuditChainEntry)
