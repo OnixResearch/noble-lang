@@ -1,0 +1,91 @@
+// Noble SSA GPU Kernel — arch_id = 23: 512-thread vec4 vectorized argmax
+// Scans N logits via 128-bit vec4 loads, then runs a 2-stage parallel reduction.
+// Dispatch: (1, 1, 1), PushConstants: [N, 0, 0, 0] (N multiple of 4)
+
+gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
+    @buf(0) %logits : buf<vec4>
+    @buf(1) %out    : buf<u32>
+    @wg %wg_val : wg<f32>[512]
+    @wg %wg_idx : wg<u32>[512]
+
+    %tid     = gpu.lid.x
+    %n_val   = pc.u32 0
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c32     = const.u32 32
+    %c512    = const.u32 512
+    %neg_inf = const.f32 -inf
+
+    %n_v4    = u32.shr %n_val, %c2
+
+    // Vectorized vec4 scan across 512 threads
+    for (%i: u32 = %tid, %bv: f32 = %neg_inf, %bi: u32 = %c0) bounded u32.ult %i, %n_v4 {
+        %v4       = buf.load %logits[%i]
+        %base_idx = u32.shl %i, %c2
+
+        %vc0  = vec.extract %v4, 0
+        %gt0  = f32.ogt %vc0, %bv
+        %nv0  = select %gt0, %vc0, %bv
+        %ni0  = select %gt0, %base_idx, %bi
+
+        %idx1 = u32.add %base_idx, %c1
+        %vc1  = vec.extract %v4, 1
+        %gt1  = f32.ogt %vc1, %nv0
+        %nv1  = select %gt1, %vc1, %nv0
+        %ni1  = select %gt1, %idx1, %ni0
+
+        %idx2 = u32.add %base_idx, %c2
+        %vc2  = vec.extract %v4, 2
+        %gt2  = f32.ogt %vc2, %nv1
+        %nv2  = select %gt2, %vc2, %nv1
+        %ni2  = select %gt2, %idx2, %ni1
+
+        %idx3 = u32.add %base_idx, %c3
+        %vc3  = vec.extract %v4, 3
+        %gt3  = f32.ogt %vc3, %nv2
+        %bv_n = select %gt3, %vc3, %nv2
+        %bi_n = select %gt3, %idx3, %ni2
+
+        %i_n  = u32.add %i, %c512
+        next (%i_n, %bv_n, %bi_n)
+    }
+
+    wg.store %wg_val[%tid], %bv
+    wg.store %wg_idx[%tid], %bi
+    gpu.barrier.wg
+
+    // Stage 1: tid < 32 reduces 16 slots strided by 32
+    %is_lt32 = u32.ult %tid, %c32
+    if %is_lt32 {
+        for (%k1: u32 = %tid, %v1: f32 = %neg_inf, %i1: u32 = %c0) bounded u32.ult %k1, %c512 {
+            %sv1  = wg.load %wg_val[%k1]
+            %si1  = wg.load %wg_idx[%k1]
+            %gt_1 = f32.ogt %sv1, %v1
+            %v1_n = select %gt_1, %sv1, %v1
+            %i1_n = select %gt_1, %si1, %i1
+            %k1_n = u32.add %k1, %c32
+            next (%k1_n, %v1_n, %i1_n)
+        }
+        wg.store %wg_val[%tid], %v1
+        wg.store %wg_idx[%tid], %i1
+    }
+    gpu.barrier.wg
+
+    // Stage 2: tid == 0 reduces 32 winners and writes out[0]
+    %is_t0 = u32.eq %tid, %c0
+    if %is_t0 {
+        for (%j: u32 = %c0, %gv: f32 = %neg_inf, %gi: u32 = %c0) bounded u32.ult %j, %c32 {
+            %sv2  = wg.load %wg_val[%j]
+            %si2  = wg.load %wg_idx[%j]
+            %gt_2 = f32.ogt %sv2, %gv
+            %gv_n = select %gt_2, %sv2, %gv
+            %gi_n = select %gt_2, %si2, %gi
+            %j_n  = u32.add %j, %c1
+            next (%j_n, %gv_n, %gi_n)
+        }
+        buf.store %out[%c0], %gi
+    }
+}

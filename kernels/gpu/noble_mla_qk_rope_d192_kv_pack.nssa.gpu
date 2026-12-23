@@ -1,0 +1,89 @@
+// Noble SSA GPU Kernel — arch_id = 50: Fused DeepSeek MLA Interleaved YaRN RoPE + KV Cache Pack
+// d_nope = 128, d_rope = 64 (32 interleaved pairs (2i, 2i+1)), d_qk = 192, d_v = 128.
+// Grid: (num_heads, 1, 1), LocalSize: (128, 1, 1), PushConstants: [rope_pos, num_heads, kv_pos_write, k_pe_off]
+
+gpu_kernel @noble_mla_qk_rope_d192_kv_pack local_size(128, 1, 1) {
+    @buf(0) %q     : buf<f32>
+    @buf(1) %knv   : buf<f32>
+    @buf(2) %kpe   : buf<f32>
+    @buf(3) %invf  : buf<f32>
+    @buf(4) %kc    : buf<f32>
+    @buf(5) %vc    : buf<f32>
+
+    %h         = gpu.wg_id.x
+    %tid       = gpu.lid.x
+    %rope_pos  = pc.u32 0
+    %num_heads = pc.u32 1
+    %kv_pos    = pc.u32 2
+    %kpe_off   = pc.u32 3
+
+    %c1   = const.u32 1
+    %c7   = const.u32 7
+    %c8   = const.u32 8
+    %c32  = const.u32 32
+    %c128 = const.u32 128
+    %c192 = const.u32 192
+
+    // Copy k_nope[0..128] and v[0..128] for head h into K_CACHE and V_CACHE
+    %pos_h      = u32.mul %kv_pos, %num_heads
+    %flat_h     = u32.add %pos_h, %h
+    %k_dst_base = u32.mul %flat_h, %c192
+    %v_dst_base = u32.shl %flat_h, %c7
+    %knv_base   = u32.shl %h, %c8
+
+    %kn_idx = u32.add %knv_base, %tid
+    %kn_val = buf.load %knv[%kn_idx]
+    %kd_idx = u32.add %k_dst_base, %tid
+    buf.store %kc[%kd_idx], %kn_val
+
+    %v_src_base = u32.add %knv_base, %c128
+    %v_src_idx  = u32.add %v_src_base, %tid
+    %v_val      = buf.load %knv[%v_src_idx]
+    %vd_idx     = u32.add %v_dst_base, %tid
+    buf.store %vc[%vd_idx], %v_val
+
+    // Lanes 0..31 rotate interleaved pairs (2*tid, 2*tid + 1) of q_pe (in-place) and k_pe (-> K_CACHE)
+    %is_rope = u32.ult %tid, %c32
+    if %is_rope {
+        %pos_f    = u32.to_f32 %rope_pos
+        %inv_f    = buf.load %invf[%tid]
+        %angle    = f32.mul %pos_f, %inv_f
+        %c_val    = f32.cos %angle
+        %s_val    = f32.sin %angle
+
+        %pair_off  = u32.shl %tid, %c1
+        %rope_off0 = u32.add %c128, %pair_off
+        %rope_off1 = u32.add %rope_off0, %c1
+
+        // Rotate Q[h*192 + 128 + 2*tid .. +1]
+        %q_h_base = u32.mul %h, %c192
+        %q_idx0   = u32.add %q_h_base, %rope_off0
+        %q_idx1   = u32.add %q_h_base, %rope_off1
+        %q0       = buf.load %q[%q_idx0]
+        %q1       = buf.load %q[%q_idx1]
+        %q0c      = f32.mul %q0, %c_val
+        %q1s      = f32.mul %q1, %s_val
+        %qr0      = f32.sub %q0c, %q1s
+        %q0s      = f32.mul %q0, %s_val
+        %q1c      = f32.mul %q1, %c_val
+        %qr1      = f32.add %q0s, %q1c
+        buf.store %q[%q_idx0], %qr0
+        buf.store %q[%q_idx1], %qr1
+
+        // Rotate shared K_PE[kpe_off + 2*tid .. +1] -> K_CACHE[k_dst_base + 128 + 2*tid .. +1]
+        %kp_idx0 = u32.add %kpe_off, %pair_off
+        %kp_idx1 = u32.add %kp_idx0, %c1
+        %k0      = buf.load %kpe[%kp_idx0]
+        %k1      = buf.load %kpe[%kp_idx1]
+        %k0c     = f32.mul %k0, %c_val
+        %k1s     = f32.mul %k1, %s_val
+        %kr0     = f32.sub %k0c, %k1s
+        %k0s     = f32.mul %k0, %s_val
+        %k1c     = f32.mul %k1, %c_val
+        %kr1     = f32.add %k0s, %k1c
+        %kc_idx0 = u32.add %k_dst_base, %rope_off0
+        %kc_idx1 = u32.add %k_dst_base, %rope_off1
+        buf.store %kc[%kc_idx0], %kr0
+        buf.store %kc[%kc_idx1], %kr1
+    }
+}

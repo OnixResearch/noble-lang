@@ -1,0 +1,260 @@
+// Noble SSA GPU Kernel — arch_id = 52: Batched / Paged / Causal-Tree Q4-KV Flash8 MLA Attention
+// d_qk = 192 (6 Q4 blocks/head = 144 B vs 768 B FP32), d_v = 128 (4 Q4 blocks/head = 96 B vs 512 B FP32).
+// Grid: (num_heads, 1, B), LocalSize: (32, 8, 1), PushConstants: [num_heads, seq_ov, kvb_ov, softmax_scale_bits]
+
+gpu_kernel @noble_mla_attn_flash8_q4kv_batch_d192_v128 local_size(32, 8, 1) {
+    @buf(0) %q    : buf<vec4>
+    @buf(1) %kq   : buf<u32>
+    @buf(2) %km   : buf<vec2>
+    @buf(3) %vq   : buf<u32>
+    @buf(4) %vm   : buf<vec2>
+    @buf(5) %out  : buf<vec4>
+    @buf(6) %meta : buf<u32>
+    @wg %sm : wg<f32>[8]
+    @wg %sl : wg<f32>[8]
+    @wg %so : wg<vec4>[256]
+
+    %h         = gpu.wg_id.x
+    %b_idx     = gpu.wg_id.z
+    %lane      = gpu.lid.x
+    %sg        = gpu.lid.y
+    %num_heads = pc.u32 0
+    %seq_ov    = pc.u32 1
+    %kvb_ov    = pc.u32 2
+    %sc_f      = pc.f32 3
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c4      = const.u32 4
+    %c5      = const.u32 5
+    %c6      = const.u32 6
+    %c8      = const.u32 8
+    %c12     = const.u32 12
+    %c15     = const.u32 15
+    %c16     = const.u32 16
+    %c32     = const.u32 32
+    %c48     = const.u32 48
+    %cf0     = const.f32 0.0
+    %neg_inf = const.f32 -1.0e30
+    %cf_eps  = const.f32 1.0e-30
+
+    // Resolve per-batch-slot (seq_len, kv_base_pos) from SLOT_META or push-constant override
+    %meta_off    = u32.shl %b_idx, %c1
+    %meta_off1   = u32.add %meta_off, %c1
+    %seq_meta    = buf.load %meta[%meta_off]
+    %kvb_meta    = buf.load %meta[%meta_off1]
+    %use_ov      = u32.ne %seq_ov, %c0
+    %seq_len     = select %use_ov, %seq_ov, %seq_meta
+    %kv_base_pos = select %use_ov, %kvb_ov, %kvb_meta
+
+    // Q_lo (d=0..127) and branchless masked Q_hi (d=128..191)
+    %b_h         = u32.mul %b_idx, %num_heads
+    %qh_flat     = u32.add %b_h, %h
+    %q_base      = u32.mul %qh_flat, %c48
+    %q_lo_idx    = u32.add %q_base, %lane
+    %q_lo_vec    = buf.load %q[%q_lo_idx]
+    %lane_m16    = u32.and %lane, %c15
+    %lane_hi_off = u32.add %c32, %lane_m16
+    %q_hi_idx    = u32.add %q_base, %lane_hi_off
+    %q_hi_raw    = buf.load %q[%q_hi_idx]
+    %is_lo16     = u32.ult %lane, %c16
+    %out_base    = u32.shl %qh_flat, %c5
+    %out_idx     = u32.add %out_base, %lane
+
+    // Block coordinates for K (6 Q4 blocks/head) and V (4 Q4 blocks/head)
+    %lane_blk_lo   = u32.shr %lane, %c3
+    %lane_blk_hi_r = u32.shr %lane_m16, %c3
+    %lane_blk_hi   = u32.add %c4, %lane_blk_hi_r
+    %lane_sw_s     = u32.shr %lane, %c1
+    %lane_sw       = u32.and %lane_sw_s, %c3
+    %lane_hi_b     = u32.and %lane, %c1
+    %hi_shift      = u32.shl %lane_hi_b, %c4
+
+    %k_blks_tok = u32.mul %num_heads, %c6
+    %k_h_blks   = u32.mul %h, %c6
+    %k_h_blk_lo = u32.add %k_h_blks, %lane_blk_lo
+    %k_h_blk_hi = u32.add %k_h_blks, %lane_blk_hi
+    %v_blks_tok = u32.shl %num_heads, %c2
+    %v_h_blks   = u32.shl %h, %c2
+    %v_h_blk    = u32.add %v_h_blks, %lane_blk_lo
+
+    %ql0  = vec.extract %q_lo_vec, 0
+    %ql1  = vec.extract %q_lo_vec, 1
+    %ql2  = vec.extract %q_lo_vec, 2
+    %ql3  = vec.extract %q_lo_vec, 3
+    %qhr0 = vec.extract %q_hi_raw, 0
+    %qhr1 = vec.extract %q_hi_raw, 1
+    %qhr2 = vec.extract %q_hi_raw, 2
+    %qhr3 = vec.extract %q_hi_raw, 3
+    %qh0  = select %is_lo16, %qhr0, %cf0
+    %qh1  = select %is_lo16, %qhr1, %cf0
+    %qh2  = select %is_lo16, %qhr2, %cf0
+    %qh3  = select %is_lo16, %qhr3, %cf0
+
+    // 8-SIMDgroup online-softmax FlashDecoding Q4-KV loop
+    for (%t: u32 = %sg, %m: f32 = %neg_inf, %l: f32 = %cf0, %o0: f32 = %cf0, %o1: f32 = %cf0, %o2: f32 = %cf0, %o3: f32 = %cf0) bounded u32.ult %t, %seq_len {
+        %pos_abs  = u32.add %kv_base_pos, %t
+        %tk_blks  = u32.mul %pos_abs, %k_blks_tok
+        %k_blk_lo = u32.add %tk_blks, %k_h_blk_lo
+        %k_blk_hi = u32.add %tk_blks, %k_h_blk_hi
+        %tv_blks  = u32.mul %pos_abs, %v_blks_tok
+        %v_blk    = u32.add %tv_blks, %v_h_blk
+
+        // Dequantize 4 nibbles of K_lo
+        %kl_wb   = u32.shl %k_blk_lo, %c2
+        %kl_wi   = u32.add %kl_wb, %lane_sw
+        %kl_w    = buf.load %kq[%kl_wi]
+        %kl_ws   = u32.shr %kl_w, %hi_shift
+        %kl_mv   = buf.load %km[%k_blk_lo]
+        %kl_sc   = vec.extract %kl_mv, 0
+        %kl_mn   = vec.extract %kl_mv, 1
+        %kl_n0   = u32.and %kl_ws, %c15
+        %kl_f0   = u32.to_f32 %kl_n0
+        %klo0    = f32.fma %kl_f0, %kl_sc, %kl_mn
+        %kl_s1   = u32.shr %kl_ws, %c4
+        %kl_n1   = u32.and %kl_s1, %c15
+        %kl_f1   = u32.to_f32 %kl_n1
+        %klo1    = f32.fma %kl_f1, %kl_sc, %kl_mn
+        %kl_s2   = u32.shr %kl_ws, %c8
+        %kl_n2   = u32.and %kl_s2, %c15
+        %kl_f2   = u32.to_f32 %kl_n2
+        %klo2    = f32.fma %kl_f2, %kl_sc, %kl_mn
+        %kl_s3   = u32.shr %kl_ws, %c12
+        %kl_n3   = u32.and %kl_s3, %c15
+        %kl_f3   = u32.to_f32 %kl_n3
+        %klo3    = f32.fma %kl_f3, %kl_sc, %kl_mn
+
+        // Dequantize 4 nibbles of K_hi
+        %kh_wb   = u32.shl %k_blk_hi, %c2
+        %kh_wi   = u32.add %kh_wb, %lane_sw
+        %kh_w    = buf.load %kq[%kh_wi]
+        %kh_ws   = u32.shr %kh_w, %hi_shift
+        %kh_mv   = buf.load %km[%k_blk_hi]
+        %kh_sc   = vec.extract %kh_mv, 0
+        %kh_mn   = vec.extract %kh_mv, 1
+        %kh_n0   = u32.and %kh_ws, %c15
+        %kh_f0   = u32.to_f32 %kh_n0
+        %khi0    = f32.fma %kh_f0, %kh_sc, %kh_mn
+        %kh_s1   = u32.shr %kh_ws, %c4
+        %kh_n1   = u32.and %kh_s1, %c15
+        %kh_f1   = u32.to_f32 %kh_n1
+        %khi1    = f32.fma %kh_f1, %kh_sc, %kh_mn
+        %kh_s2   = u32.shr %kh_ws, %c8
+        %kh_n2   = u32.and %kh_s2, %c15
+        %kh_f2   = u32.to_f32 %kh_n2
+        %khi2    = f32.fma %kh_f2, %kh_sc, %kh_mn
+        %kh_s3   = u32.shr %kh_ws, %c12
+        %kh_n3   = u32.and %kh_s3, %c15
+        %kh_f3   = u32.to_f32 %kh_n3
+        %khi3    = f32.fma %kh_f3, %kh_sc, %kh_mn
+
+        // Dequantize 4 nibbles of V
+        %v_wb    = u32.shl %v_blk, %c2
+        %v_wi    = u32.add %v_wb, %lane_sw
+        %v_w     = buf.load %vq[%v_wi]
+        %v_ws    = u32.shr %v_w, %hi_shift
+        %v_mv    = buf.load %vm[%v_blk]
+        %v_sc    = vec.extract %v_mv, 0
+        %v_mn    = vec.extract %v_mv, 1
+        %v_n0    = u32.and %v_ws, %c15
+        %v_f0    = u32.to_f32 %v_n0
+        %vv0     = f32.fma %v_f0, %v_sc, %v_mn
+        %v_s1    = u32.shr %v_ws, %c4
+        %v_n1    = u32.and %v_s1, %c15
+        %v_f1    = u32.to_f32 %v_n1
+        %vv1     = f32.fma %v_f1, %v_sc, %v_mn
+        %v_s2    = u32.shr %v_ws, %c8
+        %v_n2    = u32.and %v_s2, %c15
+        %v_f2    = u32.to_f32 %v_n2
+        %vv2     = f32.fma %v_f2, %v_sc, %v_mn
+        %v_s3    = u32.shr %v_ws, %c12
+        %v_n3    = u32.and %v_s3, %c15
+        %v_f3    = u32.to_f32 %v_n3
+        %vv3     = f32.fma %v_f3, %v_sc, %v_mn
+
+        // Q.K dot product across d_qk = 192
+        %d0a      = f32.mul %ql0, %klo0
+        %d0b      = f32.fma %qh0, %khi0, %d0a
+        %d1a      = f32.fma %ql1, %klo1, %d0b
+        %d1b      = f32.fma %qh1, %khi1, %d1a
+        %d2a      = f32.fma %ql2, %klo2, %d1b
+        %d2b      = f32.fma %qh2, %khi2, %d2a
+        %d3a      = f32.fma %ql3, %klo3, %d2b
+        %dot_lane = f32.fma %qh3, %khi3, %d3a
+
+        %dot_tot  = subgroup.add.f32 %dot_lane
+        %score    = f32.mul %dot_tot, %sc_f
+        %new_m    = f32.max %m, %score
+        %dm       = f32.sub %m, %new_m
+        %alpha    = f32.exp %dm
+        %ds       = f32.sub %score, %new_m
+        %p_val    = f32.exp %ds
+        %l_scaled = f32.mul %l, %alpha
+        %new_l    = f32.add %l_scaled, %p_val
+
+        %os0 = f32.mul %o0, %alpha
+        %on0 = f32.fma %p_val, %vv0, %os0
+        %os1 = f32.mul %o1, %alpha
+        %on1 = f32.fma %p_val, %vv1, %os1
+        %os2 = f32.mul %o2, %alpha
+        %on2 = f32.fma %p_val, %vv2, %os2
+        %os3 = f32.mul %o3, %alpha
+        %on3 = f32.fma %p_val, %vv3, %os3
+
+        %t_n = u32.add %t, %c8
+        next (%t_n, %new_m, %new_l, %on0, %on1, %on2, %on3)
+    }
+
+    // Store per-SIMDgroup partial (m, l, O) to workgroup SRAM and merge across 8 SIMDgroups
+    %o_vec  = vec4.make %o0, %o1, %o2, %o3
+    %sg_sh  = u32.shl %sg, %c5
+    %so_idx = u32.add %sg_sh, %lane
+    wg.store %so[%so_idx], %o_vec
+
+    %is_l0 = u32.eq %lane, %c0
+    if %is_l0 {
+        wg.store %sm[%sg], %m
+        wg.store %sl[%sg], %l
+    }
+    gpu.barrier.wg
+
+    %is_sg0 = u32.eq %sg, %c0
+    if %is_sg0 {
+        for (%s1: u32 = %c0, %gmax: f32 = %neg_inf) bounded u32.ult %s1, %c8 {
+            %mv     = wg.load %sm[%s1]
+            %gmax_n = f32.max %gmax, %mv
+            %s1_n   = u32.add %s1, %c1
+            next (%s1_n, %gmax_n)
+        }
+
+        for (%s2: u32 = %c0, %l_tot: f32 = %cf_eps, %ot0: f32 = %cf0, %ot1: f32 = %cf0, %ot2: f32 = %cf0, %ot3: f32 = %cf0) bounded u32.ult %s2, %c8 {
+            %ms      = wg.load %sm[%s2]
+            %ls      = wg.load %sl[%s2]
+            %dm2     = f32.sub %ms, %gmax
+            %w       = f32.exp %dm2
+            %l_tot_n = f32.fma %w, %ls, %l_tot
+            %sbase   = u32.shl %s2, %c5
+            %sidx    = u32.add %sbase, %lane
+            %ov      = wg.load %so[%sidx]
+            %ov0     = vec.extract %ov, 0
+            %ov1     = vec.extract %ov, 1
+            %ov2     = vec.extract %ov, 2
+            %ov3     = vec.extract %ov, 3
+            %ot0_n   = f32.fma %w, %ov0, %ot0
+            %ot1_n   = f32.fma %w, %ov1, %ot1
+            %ot2_n   = f32.fma %w, %ov2, %ot2
+            %ot3_n   = f32.fma %w, %ov3, %ot3
+            %s2_n    = u32.add %s2, %c1
+            next (%s2_n, %l_tot_n, %ot0_n, %ot1_n, %ot2_n, %ot3_n)
+        }
+
+        %r0   = f32.div %ot0, %l_tot
+        %r1   = f32.div %ot1, %l_tot
+        %r2   = f32.div %ot2, %l_tot
+        %r3   = f32.div %ot3, %l_tot
+        %outv = vec4.make %r0, %r1, %r2, %r3
+        buf.store %out[%out_idx], %outv
+    }
+}

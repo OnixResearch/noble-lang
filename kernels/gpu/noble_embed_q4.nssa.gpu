@@ -1,0 +1,62 @@
+// Noble SSA GPU Kernel — arch_id = 14: Q4 tied embedding row lookup (group_size = 64, BF16 scales/biases)
+// Each thread decodes 1 u32 word (8 nibbles -> 8 f32 outputs) of embed_tokens[token_id, 0..K].
+// Dispatch: ((K >> 3) / 32, 1, 1), PushConstants: [token_id, k, 0, 0]
+
+gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
+    @buf(0) %w   : buf<u32>
+    @buf(1) %s   : buf<u32>
+    @buf(2) %b   : buf<u32>
+    @buf(3) %out : buf<f32>
+
+    %k_word   = gpu.gid.x
+    %tok_id   = pc.u32 0
+    %val_k    = pc.u32 1
+
+    %c0       = const.u32 0
+    %c1       = const.u32 1
+    %c3       = const.u32 3
+    %c4       = const.u32 4
+    %c6       = const.u32 6
+    %c8       = const.u32 8
+    %c15      = const.u32 15
+    %c_hi     = const.u32 0xFFFF0000
+
+    %k_words  = u32.shr %val_k, %c3
+    %k_groups = u32.shr %val_k, %c6
+    %w_row    = u32.mul %tok_id, %k_words
+    %g_row    = u32.mul %tok_id, %k_groups
+    %w_idx    = u32.add %w_row, %k_word
+    %w_word   = buf.load %w[%w_idx]
+
+    %g_off    = u32.shr %k_word, %c3
+    %g_idx    = u32.add %g_row, %g_off
+    %k_base   = u32.shl %k_word, %c3
+
+    // Decode BF16 scale s[g_idx] and bias b[g_idx]
+    %sb_word_idx = u32.shr %g_idx, %c1
+    %s_pair      = buf.load %s[%sb_word_idx]
+    %b_pair      = buf.load %b[%sb_word_idx]
+    %parity      = u32.and %g_idx, %c1
+    %inv_p       = u32.xor %parity, %c1
+    %bf_sh       = u32.shl %inv_p, %c4
+    %s_sh        = u32.shl %s_pair, %bf_sh
+    %s_bits      = u32.and %s_sh, %c_hi
+    %s_val       = u32.bitcast_f32 %s_bits
+    %b_sh        = u32.shl %b_pair, %bf_sh
+    %b_bits      = u32.and %b_sh, %c_hi
+    %b_val       = u32.bitcast_f32 %b_bits
+
+    // Unpack 8 4-bit nibbles from w_word -> out[k_base + j]
+    for (%j: u32 = %c0, %sh: u32 = %c0) bounded u32.ult %j, %c8 {
+        %shifted = u32.shr %w_word, %sh
+        %nib_u   = u32.and %shifted, %c15
+        %nib_f   = u32.to_f32 %nib_u
+        %prod    = f32.mul %nib_f, %s_val
+        %val     = f32.add %prod, %b_val
+        %out_i   = u32.add %k_base, %j
+        buf.store %out[%out_i], %val
+        %j_n     = u32.add %j, %c1
+        %sh_n    = u32.add %sh, %c4
+        next (%j_n, %sh_n)
+    }
+}

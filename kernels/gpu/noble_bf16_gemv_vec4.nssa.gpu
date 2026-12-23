@@ -1,0 +1,94 @@
+// Noble SSA GPU Kernel — arch_id = 49: 16-lane/row Vectorized Unquantized BF16 GEMV
+// 4 rows/WG, LocalSize (32, 2, 1), Grid (1, N.div_ceil(4), 1), PushConstants: [N, K, add_res, dst_off]
+// DeepSeek-V2/V3/V4 BF16 MoE router projection (mlp.gate.weight [64, 2048]).
+
+gpu_kernel @noble_bf16_gemv_vec4 local_size(32, 2, 1) {
+    @buf(0) %x : buf<vec4>
+    @buf(1) %w : buf<uvec2>
+    @buf(2) %y : buf<f32>
+
+    %wg_y    = gpu.wg_id.y
+    %lx      = gpu.lid.x
+    %ly      = gpu.lid.y
+
+    %n_val   = pc.u32 0
+    %k_val   = pc.u32 1
+    %add_res = pc.u32 2
+    %dst_off = pc.u32 3
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c4      = const.u32 4
+    %c8      = const.u32 8
+    %c15     = const.u32 15
+    %c16     = const.u32 16
+    %c_hi    = const.u32 0xFFFF0000
+    %cf0     = const.f32 0.0
+
+    %lane      = u32.and %lx, %c15
+    %hw        = u32.shr %lx, %c4
+    %ly2       = u32.shl %ly, %c1
+    %local_row = u32.add %ly2, %hw
+    %wgy4      = u32.shl %wg_y, %c2
+    %row       = u32.add %wgy4, %local_row
+
+    %row_ok = u32.ult %row, %n_val
+    if %row_ok {
+        %k_v4       = u32.shr %k_val, %c2
+        %w_row_base = u32.mul %row, %k_v4
+
+        for (%k: u32 = %lane, %acc: f32 = %cf0) bounded u32.ult %k, %k_v4 {
+            %xv    = buf.load %x[%k]
+            %w_idx = u32.add %w_row_base, %k
+            %wv    = buf.load %w[%w_idx]
+
+            %w01   = vec.extract %wv, 0
+            %w23   = vec.extract %wv, 1
+
+            %w0_sh = u32.shl %w01, %c16
+            %w0_f  = u32.bitcast_f32 %w0_sh
+            %w1_m  = u32.and %w01, %c_hi
+            %w1_f  = u32.bitcast_f32 %w1_m
+            %w2_sh = u32.shl %w23, %c16
+            %w2_f  = u32.bitcast_f32 %w2_sh
+            %w3_m  = u32.and %w23, %c_hi
+            %w3_f  = u32.bitcast_f32 %w3_m
+
+            %x0    = vec.extract %xv, 0
+            %x1    = vec.extract %xv, 1
+            %x2    = vec.extract %xv, 2
+            %x3    = vec.extract %xv, 3
+
+            %a0    = f32.fma %x0, %w0_f, %acc
+            %a1    = f32.fma %x1, %w1_f, %a0
+            %a2    = f32.fma %x2, %w2_f, %a1
+            %acc_n = f32.fma %x3, %w3_f, %a2
+            %k_n   = u32.add %k, %c16
+            next (%k_n, %acc_n)
+        }
+
+        // 16-lane half-warp XOR butterfly reduction (8, 4, 2, 1)
+        %sh8  = subgroup.shuffle_xor.f32 %acc, %c8
+        %s8   = f32.add %acc, %sh8
+        %sh4  = subgroup.shuffle_xor.f32 %s8, %c4
+        %s4   = f32.add %s8, %sh4
+        %sh2  = subgroup.shuffle_xor.f32 %s4, %c2
+        %s2   = f32.add %s4, %sh2
+        %sh1  = subgroup.shuffle_xor.f32 %s2, %c1
+        %sum  = f32.add %s2, %sh1
+
+        %is_l0 = u32.eq %lane, %c0
+        if %is_l0 {
+            %y_idx  = u32.add %dst_off, %row
+            %do_res = u32.ne %add_res, %c0
+            if %do_res {
+                %y_old = buf.load %y[%y_idx]
+                %y_new = f32.add %y_old, %sum
+                buf.store %y[%y_idx], %y_new
+            } else {
+                buf.store %y[%y_idx], %sum
+            }
+        }
+    }
+}

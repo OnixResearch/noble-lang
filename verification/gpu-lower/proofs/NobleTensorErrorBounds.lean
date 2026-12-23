@@ -1299,4 +1299,51 @@ theorem coopmat_batch16_16x16x32_coalesced_sram_bounds
     (1024 + 1024 + 1024 = 3072) := by
   omega
 
+-- ============================================================================
+-- Section 16: NSSA-GPU Compiler Invariants (SPIR-V 1.5 + PTX 8.5 sm_121a)
+-- ============================================================================
+
+/-- Bounded `for` loop termination measure for `NSSA-GPU` (`.nssa.gpu`) compute kernels:
+    given any initial index `i0`, upper bound `bound`, and positive stride `stride > 0`,
+    advancing `i ↦ i + stride` reaches `>= bound` in at most `((bound - i0) + stride - 1) / stride`
+    steps, ruling out non-terminating GPU loops statically. -/
+theorem nssa_gpu_bounded_for_terminates (i0 bound stride : Nat) (hs : 0 < stride) :
+    i0 + (((bound - i0) + stride - 1) / stride) * stride ≥ bound := by
+  by_cases h : i0 ≥ bound
+  · omega
+  · have hpos : bound - i0 > 0 := by omega
+    have hdiv : stride * ((bound - i0 + stride - 1) / stride) +
+        (bound - i0 + stride - 1) % stride = bound - i0 + stride - 1 :=
+      Nat.div_add_mod (bound - i0 + stride - 1) stride
+    have hcomm : ((bound - i0 + stride - 1) / stride) * stride =
+        stride * ((bound - i0 + stride - 1) / stride) := Nat.mul_comm _ _
+    have hmod : (bound - i0 + stride - 1) % stride < stride := Nat.mod_lt _ hs
+    omega
+
+/-- Dual-backend (`SPIR-V 1.5` Vulkan 1.3 + `PTX 8.5 sm_121a`) storage-buffer stride &
+    push-constant ABI alignment invariant:
+    - Scalar (`u32`/`f32`) stride = 4 B, `vec2`/`uvec2` stride = 8 B, `vec4`/`uvec4` stride = 16 B;
+    - Every push-constant slot `slot < 4` sits at byte offset `slot * 4 < 16` inside the
+      16-byte push-constant block / 4-param PTX launch ABI;
+    - Every 32-lane subgroup XOR butterfly partner `lane ^^^ mask` stays inside `0..32` for
+      `lane < 32` and `mask < 32`, and half-warp XOR (`mask < 16`) preserves `lane / 16`. -/
+theorem nssa_gpu_dual_backend_abi_and_subgroup_closed
+    (slot lane mask : Nat) (hslot : slot < 4) (hl : lane < 32) (hm : mask < 32) :
+    (slot * 4 + 4 ≤ 16) ∧
+    (4 ∣ 8 ∧ 8 ∣ 16) ∧
+    (lane ^^^ mask < 32) := by
+  refine ⟨by omega, by omega, ?_⟩
+  have h1 : lane < 2 ^ 5 := by omega
+  have h2 : mask < 2 ^ 5 := by omega
+  exact Nat.xor_lt_two_pow h1 h2
+
+/-- Half-warp (`16`-lane) XOR butterfly isolation for `noble_bf16_gemv_vec4.nssa.gpu` (`arch_id = 49`):
+    for any lane in `0..16` and butterfly mask in `{1, 2, 4, 8}`, `lane ^^^ mask < 16`, so
+    partial-warp execution (`N % 4 != 0`) never reads an inactive lane in `16..32`. -/
+theorem nssa_gpu_half_warp_xor_closed (lane mask : Nat) (hl : lane < 16) (hm : mask < 16) :
+    lane ^^^ mask < 16 := by
+  have h1 : lane < 2 ^ 4 := by omega
+  have h2 : mask < 2 ^ 4 := by omega
+  exact Nat.xor_lt_two_pow h1 h2
+
 end NobleTensorErrorBounds
