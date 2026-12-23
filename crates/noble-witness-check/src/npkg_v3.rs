@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use noble_pcc::pqc_lms::{encode_hex, LmsPublicKey as PccLmsPublicKey};
 use noble_verify_core::lean_kernel_nostd::{
@@ -156,6 +156,11 @@ pub struct NpkgReleaseCliOptions {
     pub release_mode: bool,
     pub strict_v3: bool,
     pub allow_unreplayed_auth_only: bool,
+    /// When `true`, also replay every embedded/sidecar `NLD1` proof delta through pinned
+    /// Aeneas-verified `con-ron --verified --jobs=1` (fail-closed if missing or rejected).
+    pub require_con_ron: bool,
+    pub con_ron_bin: Option<PathBuf>,
+    pub timeout_ms: u64,
     pub base_ndjson_path: Option<String>,
     /// Consumer pin for the base checkpoint's closure digest (audit N3). A base shipped next to
     /// the code only guards against corruption; this pin must come from a trusted source.
@@ -448,10 +453,10 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8
     Ok(buf)
 }
 
-fn load_base_checkpoint(
+fn load_base_checkpoint_with_raw(
     path: &str,
     expected_closure_blake3: Option<&[u8; 32]>,
-) -> Result<BaseEnvCheckpoint, WitnessCheckError> {
+) -> Result<(BaseEnvCheckpoint, Vec<u8>), WitnessCheckError> {
     let raw = read_bounded_bytes(Path::new(path), MAX_BASE_NDJSON_BYTES, "base-ndjson")?;
     let checkpoint = checkpoint_base_env(
         &raw,
@@ -473,7 +478,7 @@ fn load_base_checkpoint(
             ));
         }
     }
-    Ok(checkpoint)
+    Ok((checkpoint, raw))
 }
 
 /// Strictly validates a single filesystem path component derived from untrusted container
@@ -646,7 +651,8 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 ".npkg v3 requires --base-ndjson <BASE_EXPORT.ndjson> for unconditional NoStdLeanKernel NLD1 replay",
             )
         })?;
-        let base_checkpoint = load_base_checkpoint(base_path, opts.base_closure_blake3.as_ref())?;
+        let (base_checkpoint, raw_base_ndjson) =
+            load_base_checkpoint_with_raw(base_path, opts.base_closure_blake3.as_ref())?;
         let s = verify_npkg_v3_structural_bytes(req.npkg_bytes).map_err(map_v3_err)?;
         let custody = if opts.release_mode {
             ReleaseKeyCustodyProfile::ProductionRelease
@@ -693,6 +699,14 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         };
         let view = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
             .map_err(map_v3_err)?;
+        let con_ron_verified = if opts.require_con_ron {
+            for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
+                let label = format!("{}@{}", sym.name(), sym.isa());
+                let (full_ndjson, expected_decls) = crate::con_ron_backstop::reconstruct_ndjson_from_base_and_nld1(&raw_base_ndjson, entry.nld1_slice())?;
+                crate::con_ron_backstop::replay_ndjson_with_pinned_con_ron(&full_ndjson, expected_decls, opts.con_ron_bin.as_deref(), opts.timeout_ms, &label)?;
+            }
+            true
+        } else { view.independent_kernel_verified() };
 
         // Enforce `target_isa` filtering & fat-container pin disambiguation.
         if let Some(req_isa) = target_isa {
@@ -779,7 +793,7 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             auth_mode,
             statement_bound: view.statement_bound(),
             code_bound: view.code_bound(),
-            independent_kernel_verified: view.independent_kernel_verified(),
+            independent_kernel_verified: con_ron_verified,
             npkg_blake3,
             header_blake3: encode_hex(s.header_blake3()),
             spec_id: encode_hex(s.spec_id()),
@@ -819,7 +833,8 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             let nld1_dir = opts.nld1_dir_path.as_deref().ok_or_else(|| {
                 werr(E_NPKG_V3_MISSING_EMBEDDED_NLD1, "missing --nld1-dir")
             })?;
-            let ckpt = load_base_checkpoint(base_path, opts.base_closure_blake3.as_ref())?;
+            let (ckpt, _raw_base) =
+                load_base_checkpoint_with_raw(base_path, opts.base_closure_blake3.as_ref())?;
             let replayed_count = replay_sidecar_nld1_dir(&base_witness, Path::new(nld1_dir), &ckpt)?;
             if replayed_count != base_witness.exported_symbol_count() {
                 return Err(werr(

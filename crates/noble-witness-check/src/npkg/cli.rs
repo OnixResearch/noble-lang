@@ -62,24 +62,12 @@ pub fn run_verify_npkg_cli_with_env(
     tc_env: &ToolchainSearchEnv,
 ) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
     let value_flags = [
-        "--npkg",
-        "--target-isa",
-        "--pubkey-json",
-        "--pubkey-hex",
-        "--pinned-spec-manifest",
-        "--manifest",
-        "--symbol-receipts",
-        "--symbol-exports-dir",
-        "--lean-bin",
-        "--nanoda-bin",
-        "--con-ron-bin",
-        "--leanchecker-paranoid-bin",
-        "--timeout-ms",
-        "--base-ndjson",
-        "--base-closure-blake3",
-        "--nld1-dir",
+        "--npkg", "--target-isa", "--pubkey-json", "--pubkey-hex", "--pinned-spec-manifest",
+        "--manifest", "--symbol-receipts", "--symbol-exports-dir", "--lean-bin", "--nanoda-bin",
+        "--con-ron-bin", "--leanchecker-paranoid-bin", "--timeout-ms", "--base-ndjson",
+        "--base-closure-blake3", "--nld1-dir",
     ];
-    let bool_flags = ["--require-replayed", "--release", "--strict-v3", "--allow-unreplayed-auth-only"];
+    let bool_flags = ["--require-replayed", "--require-con-ron", "--release", "--strict-v3", "--allow-unreplayed-auth-only"];
     let mut seen_bool = BTreeSet::new();
     let mut idx = 0usize;
     while idx < rest.len() {
@@ -214,6 +202,9 @@ pub fn run_verify_npkg_cli_with_env(
         release_mode: cli_has_flag(rest, "--release"),
         strict_v3: cli_has_flag(rest, "--strict-v3"),
         allow_unreplayed_auth_only: cli_has_flag(rest, "--allow-unreplayed-auth-only"),
+        require_con_ron: cli_has_flag(rest, "--require-con-ron"),
+        con_ron_bin: con_ron_explicit,
+        timeout_ms,
         base_ndjson_path: opt("--base-ndjson")?,
         base_closure_blake3: match opt("--base-closure-blake3")? {
             Some(hex) => Some(noble_verify_core::decode_hex32_strict(&hex).map_err(|e| {

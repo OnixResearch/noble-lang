@@ -261,3 +261,172 @@ fn negative_control_unpinned_con_ron_binary_and_tampered_ndjson_rejected() {
     .expect_err("con-ron --verified must reject forged theorem");
     assert_eq!(err_cr.code, E_CON_RON_BACKSTOP_REJECTED);
 }
+
+#[test]
+fn positive_delta_inductive_group_reconstructed_and_verified_by_con_ron() {
+    use std::collections::BTreeSet;
+    use noble_verify_core::binary_delta_export::{
+        compute_base_closure_blake3, encode_delta_from_text_export,
+    };
+    use noble_verify_core::option_b_dag::ExportDag;
+
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseUnit\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"BaseUnitVal\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":1,\"type\":0}}\n",
+        "{\"ie\":3,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":1,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":2,\"value\":3}}\n"
+    );
+    // Add a real Lean 4.35 inductive type `DeltaFlag : Type 0` with constructor `mk : DeltaFlag`
+    // and recursor `DeltaFlag.rec`, all strictly inside the NLD1 delta!
+    let full_ndjson = format!(
+        "{base_ndjson}\
+{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n\
+{{\"in\":11,\"str\":{{\"pre\":0,\"str\":\"DeltaFlag\"}}}}\n\
+{{\"in\":12,\"str\":{{\"pre\":11,\"str\":\"mk\"}}}}\n\
+{{\"in\":13,\"str\":{{\"pre\":11,\"str\":\"rec\"}}}}\n\
+{{\"in\":14,\"str\":{{\"pre\":0,\"str\":\"motive\"}}}}\n\
+{{\"in\":15,\"str\":{{\"pre\":0,\"str\":\"t\"}}}}\n\
+{{\"in\":16,\"str\":{{\"pre\":0,\"str\":\"hmk\"}}}}\n\
+{{\"il\":1,\"succ\":0}}\n\
+{{\"il\":2,\"param\":10}}\n\
+{{\"ie\":10,\"sort\":1}}\n\
+{{\"ie\":11,\"sort\":2}}\n\
+{{\"ie\":12,\"const\":{{\"name\":11,\"us\":[]}}}}\n\
+{{\"ie\":13,\"const\":{{\"name\":12,\"us\":[]}}}}\n\
+{{\"ie\":14,\"forallE\":{{\"binderInfo\":\"default\",\"body\":11,\"name\":15,\"type\":12}}}}\n\
+{{\"ie\":15,\"app\":{{\"arg\":13,\"fn\":1}}}}\n\
+{{\"ie\":16,\"bvar\":2}}\n\
+{{\"ie\":17,\"app\":{{\"arg\":1,\"fn\":16}}}}\n\
+{{\"ie\":18,\"forallE\":{{\"binderInfo\":\"default\",\"body\":17,\"name\":15,\"type\":12}}}}\n\
+{{\"ie\":19,\"forallE\":{{\"binderInfo\":\"default\",\"body\":18,\"name\":16,\"type\":15}}}}\n\
+{{\"ie\":20,\"forallE\":{{\"binderInfo\":\"implicit\",\"body\":19,\"name\":14,\"type\":14}}}}\n\
+{{\"ie\":21,\"lam\":{{\"binderInfo\":\"default\",\"body\":1,\"name\":16,\"type\":15}}}}\n\
+{{\"ie\":22,\"lam\":{{\"binderInfo\":\"implicit\",\"body\":21,\"name\":14,\"type\":14}}}}\n\
+{{\"inductive\":{{\"types\":[{{\"name\":11,\"levelParams\":[],\"type\":10,\"numParams\":0,\"numIndices\":0,\"all\":[11],\"ctors\":[12],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}}],\"ctors\":[{{\"name\":12,\"levelParams\":[],\"type\":12,\"induct\":11,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}}],\"recs\":[{{\"name\":13,\"levelParams\":[10],\"type\":20,\"all\":[11],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{{\"ctor\":12,\"nfields\":0,\"rhs\":22}}],\"k\":false,\"isUnsafe\":false}}]}}}}\n"
+    );
+    let base_dag = ExportDag::parse_ndjson(base_ndjson.as_bytes(), 1024 * 1024).expect("base dag");
+    let base_names: BTreeSet<String> = BTreeSet::from(["BaseUnit".to_string()]);
+    let base_closure = compute_base_closure_blake3(&base_dag, &base_names).expect("base closure");
+    let nld1 = encode_delta_from_text_export(&full_ndjson, &base_names, base_closure)
+        .expect("encode inductive NLD1 delta");
+    let (reconstructed, expected_decls) =
+        reconstruct_ndjson_from_base_and_nld1(base_ndjson.as_bytes(), &nld1)
+            .expect("reconstruct inductive group from NLD1");
+    assert_eq!(expected_decls, 2, "1 base def + 1 delta inductive bundle");
+    let (checked, _sha) = replay_ndjson_with_pinned_con_ron(
+        &reconstructed,
+        expected_decls,
+        None,
+        DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS,
+        "delta_inductive_DeltaFlag",
+    )
+    .expect("con-ron --verified must accept reconstructed delta inductive bundle");
+    assert_eq!(checked, 2);
+}
+
+#[test]
+fn cli_verify_npkg_require_con_ron_positive_and_unpinned_refused() {
+    use std::process::Command;
+
+    let fx = CodeBindFixture::get();
+    let pkg = fx.fat_npkg_v3(X86_ZERO_RET_FORMS[0], "noble_zero_ret");
+    let st = verify_npkg_v3_structural_bytes(&pkg.bytes).expect("structural");
+
+    let tmp = std::env::temp_dir().join(format!(
+        "noble-con-ron-cli-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let npkg_path = tmp.join("test.npkg");
+    let base_path = tmp.join("base.ndjson");
+    let pins_path = tmp.join("pins.json");
+    std::fs::write(&npkg_path, &pkg.bytes).expect("write npkg");
+    std::fs::write(&base_path, fx.base_ndjson.as_bytes()).expect("write base");
+
+    let x86_sym = &st.symbols()[0];
+    let x86_isa = x86_sym.isa().to_owned();
+    let x86_proof = &st.proof_entries()[0];
+    let pins_json = serde_json::json!({
+        "schema": "noble-pinned-spec-manifest/v2",
+        "abi_id": noble_verify_core::encode_hex(st.abi_id()),
+        "contract_id": noble_verify_core::encode_hex(st.contract_id()),
+        "symbols": {
+            "noble_zero_ret": {
+                "spec_id": noble_verify_core::encode_hex(x86_proof.spec_id()),
+                "artifact_blake3": noble_verify_core::encode_hex(x86_proof.artifact_blake3()),
+                "exec_offset": x86_sym.exec_offset(),
+            }
+        }
+    });
+    std::fs::write(&pins_path, serde_json::to_string_pretty(&pins_json).expect("json"))
+        .expect("write pins");
+
+    let base_closure_hex = noble_verify_core::encode_hex(&fx.checkpoint.closure_blake3());
+    let bin = env!("CARGO_BIN_EXE_noble-witness-check");
+
+    // 1. Positive: `--release --require-con-ron` with pinned base closure succeeds and stamps
+    //    `independent_kernel_verified: true` (while honestly keeping `admitted: false`).
+    let out_ok = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--require-con-ron",
+            "--npkg",
+            npkg_path.to_str().unwrap(),
+            "--target-isa",
+            &x86_isa,
+            "--pinned-spec-manifest",
+            pins_path.to_str().unwrap(),
+            "--base-ndjson",
+            base_path.to_str().unwrap(),
+            "--base-closure-blake3",
+            &base_closure_hex,
+        ])
+        .output()
+        .expect("run verify-npkg --require-con-ron");
+    assert!(
+        out_ok.status.success(),
+        "verify-npkg --require-con-ron failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out_ok.stdout).expect("parse JSON verdict");
+    assert_eq!(parsed["independent_kernel_verified"], serde_json::json!(true));
+    assert_eq!(parsed["live_replayed"], serde_json::json!(true));
+    assert_eq!(parsed["admitted"], serde_json::json!(false));
+
+    // 2. Negative: unpinned `--con-ron-bin /bin/true` rejected fail-closed!
+    let out_bad = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--require-con-ron",
+            "--con-ron-bin",
+            "/bin/true",
+            "--npkg",
+            npkg_path.to_str().unwrap(),
+            "--target-isa",
+            &x86_isa,
+            "--pinned-spec-manifest",
+            pins_path.to_str().unwrap(),
+            "--base-ndjson",
+            base_path.to_str().unwrap(),
+            "--base-closure-blake3",
+            &base_closure_hex,
+        ])
+        .output()
+        .expect("run verify-npkg unpinned con-ron");
+    assert!(!out_bad.status.success(), "unpinned con-ron must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_bad.stdout).contains("E_WITNESS_UNPINNED_KERNEL"),
+        "expected E_WITNESS_UNPINNED_KERNEL, got: {}",
+        String::from_utf8_lossy(&out_bad.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

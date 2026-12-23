@@ -832,16 +832,21 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
         build_args.push("--tools-bin".to_string());
         build_args.push(p.to_string_lossy().into_owned());
     }
-    let (resolved_nld1_dir, resolved_base_ndjson) = match opts.nld1_dir {
-        Some(ref d) => (d.clone(), opts.base_ndjson.clone()),
+    let (resolved_nld1_dir, resolved_base_ndjson, pinned_base_closure_hex) = match opts.nld1_dir {
+        Some(ref d) => (
+            d.clone(),
+            opts.base_ndjson.clone(),
+            env::var("NOBLE_BASE_CLOSURE_BLAKE3").ok().filter(|v| !v.is_empty()),
+        ),
         None if env::var_os("NOBLE_NLD1_DIR").filter(|v| !v.is_empty()).is_some() => (
             PathBuf::from(env::var_os("NOBLE_NLD1_DIR").unwrap_or_default()),
             opts.base_ndjson.clone(),
+            env::var("NOBLE_BASE_CLOSURE_BLAKE3").ok().filter(|v| !v.is_empty()),
         ),
         None => {
             let synth_dir = work_root.path().join("cleanroom_nld1");
-            let base_path = generate_cleanroom_nld1_fixture(&synth_dir)?;
-            (synth_dir, Some(base_path))
+            let (base_path, closure_hex) = generate_cleanroom_nld1_fixture(&synth_dir)?;
+            (synth_dir, Some(base_path), Some(closure_hex))
         }
     };
     build_args.push("--nld1-dir".to_string());
@@ -950,6 +955,11 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
             "HOME=/work/home".into(),
             "TMPDIR=/work/tmp".into(),
             format!("CC={}", cc_bin.display()),
+        ]);
+        if let Some(ref pin_hex) = pinned_base_closure_hex {
+            bwrap_args.push(format!("NOBLE_BASE_CLOSURE_BLAKE3={pin_hex}"));
+        }
+        bwrap_args.extend([
             bash_bin.to_string_lossy().into_owned(),
             "-euo".into(),
             "pipefail".into(),
@@ -980,13 +990,17 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(&clean_tmp)
             .map_err(|e| format!("failed creating {}: {e}", clean_tmp.display()))?;
 
-        let status = Command::new("./verify-and-run.sh")
-            .current_dir(&bundle_root)
+        let mut cmd = Command::new("./verify-and-run.sh");
+        cmd.current_dir(&bundle_root)
             .env_clear()
             .env("PATH", &clean_path)
             .env("HOME", &clean_home)
             .env("TMPDIR", &clean_tmp)
-            .env("CC", &cc_bin)
+            .env("CC", &cc_bin);
+        if let Some(ref pin_hex) = pinned_base_closure_hex {
+            cmd.env("NOBLE_BASE_CLOSURE_BLAKE3", pin_hex);
+        }
+        let status = cmd
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -1056,7 +1070,7 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
 /// Generate an ephemeral clean-room base NDJSON checkpoint + valid `NLD1` CIC delta proofs
 /// for all 14 crypto + 3 parse consumer-bundle symbols so `cargo xtask test-cleanroom` can
 /// exercise live `#![no_std]` `NoStdLeanKernel` replay inside `bwrap` without external setup.
-fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<PathBuf, String> {
+fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), String> {
     use std::collections::BTreeSet;
     use noble_verify_core::binary_delta_export::{
         compute_base_closure_blake3, encode_delta_from_text_export,
@@ -1153,6 +1167,6 @@ fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
     }
 
-    Ok(base_path)
+    Ok((base_path, noble_verify_core::encode_hex(&base_closure)))
 }
 

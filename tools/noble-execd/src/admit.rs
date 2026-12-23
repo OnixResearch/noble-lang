@@ -330,6 +330,42 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     let admitted =
         noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(npkg_bytes, auth, policy)
             .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
+    let admission = build_v3_daemon_admission(npkg_bytes, &admitted, false)?;
+    Ok((admission, admitted.view().structure().payload_slice()))
+}
+
+/// Hosted daemon `.npkg` v3 admission requiring BOTH `#![no_std]` `NoStdLeanKernel` code-bound
+/// admission AND live pinned Aeneas-verified `con-ron --verified --jobs=1` backstop replay of
+/// EVERY embedded symbol proof delta before minting [`VerifiedAdmission`].
+#[cfg(feature = "posix-host")]
+pub fn verify_npkg_v3_bytes_for_daemon_with_con_ron<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,
+    policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
+    base_ndjson: &[u8],
+    con_ron_bin_override: Option<&std::path::Path>,
+    timeout_ms: u64,
+) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
+    let con_ron_admitted = noble_witness_check::con_ron_backstop::verify_npkg_v3_with_con_ron_backstop(
+        npkg_bytes,
+        auth,
+        policy,
+        base_ndjson,
+        con_ron_bin_override,
+        timeout_ms,
+    )
+    .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
+    let admitted = con_ron_admitted.into_admitted();
+    let payload = admitted.view().structure().payload_slice();
+    let admission = build_v3_daemon_admission(npkg_bytes, &admitted, true)?;
+    Ok((admission, payload))
+}
+
+fn build_v3_daemon_admission(
+    npkg_bytes: &[u8],
+    admitted: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>,
+    con_ron_verified: bool,
+) -> Result<VerifiedAdmission, crate::error::Failure> {
     let s = admitted.view().structure();
     let payload = s.payload_slice();
     let executable_entry_vaddr = if payload.starts_with(&noble_pcc_core::elf64_loader::ELF_MAGIC) {
@@ -381,7 +417,7 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     })?;
     let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
     let npkg_blake3_hex = blake3::Hash::from_bytes(npkg_blake3).to_hex().to_string();
-    let admission = VerifiedAdmission {
+    Ok(VerifiedAdmission {
         npkg_blake3,
         npkg_blake3_hex,
         header_blake3_hex: noble_verify_core::encode_hex(s.header_blake3()),
@@ -394,10 +430,8 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
         exec_text_blake3_hex: noble_verify_core::encode_hex(s.exec_text_blake3()),
         executable_entry_vaddr,
         is_live_replayed: true,
-        // Single-kernel in-process NoStdLeanKernel replay is NOT triple-kernel verified.
-        is_independent_kernel_verified: admitted.view().independent_kernel_verified(),
+        is_independent_kernel_verified: con_ron_verified || admitted.view().independent_kernel_verified(),
         symbols,
         symtab_json,
-    };
-    Ok((admission, payload))
+    })
 }

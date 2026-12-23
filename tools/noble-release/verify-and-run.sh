@@ -574,6 +574,26 @@ if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
   echo "[PASS] 1-bit tampered embedded proof_table/.nld1 rejected fail-closed"
 fi
 
+# 6g. Pinned NOBLE_BASE_CLOSURE_BLAKE3 mismatch refusal (audit N3 negative control)
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ] && [ -n "${NOBLE_BASE_CLOSURE_BLAKE3:-}" ]; then
+  BAD_BASE_PIN="0000000000000000000000000000000000000000000000000000000000000000"
+  if [ "$NOBLE_BASE_CLOSURE_BLAKE3" = "$BAD_BASE_PIN" ]; then
+    BAD_BASE_PIN="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  fi
+  BASE_PIN_REFUSE_OUT="$WORK_DIR/base_pin_refuse.json"
+  set +e
+  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" "${CRYPTO_AUTH_ARGS[@]}" \
+    --base-ndjson "$BASE_NDJSON" --base-closure-blake3 "$BAD_BASE_PIN" > "$BASE_PIN_REFUSE_OUT" 2>&1
+  BASE_PIN_RC=$?
+  set -e
+  if [ "$BASE_PIN_RC" -eq 0 ] || ! grep -q "E_NPKG_V3_BASE_CLOSURE_MISMATCH" "$BASE_PIN_REFUSE_OUT"; then
+    echo "[FAIL] SECURITY FAILURE: mismatched --base-closure-blake3 was not rejected with E_NPKG_V3_BASE_CLOSURE_MISMATCH!" >&2
+    cat "$BASE_PIN_REFUSE_OUT" >&2
+    exit 1
+  fi
+  echo "[PASS] mismatched --base-closure-blake3 rejected fail-closed (E_NPKG_V3_BASE_CLOSURE_MISMATCH)"
+fi
+
 END_SEC="$(date +%s)"
 ELAPSED=$(( END_SEC - START_SEC ))
 echo ""

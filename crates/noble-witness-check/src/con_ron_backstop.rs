@@ -55,13 +55,9 @@ impl<'a> ConRonVerifiedAdmitted<'a> {
 }
 
 fn resolve_con_ron_binary(explicit: Option<&Path>) -> Result<PathBuf, WitnessCheckError> {
-    if let Some(p) = explicit {
-        return verify_explicit_kernel_bin(p, PINNED_CON_RON_435_SHA256, "con-ron");
-    }
+    if let Some(p) = explicit { return verify_explicit_kernel_bin(p, PINNED_CON_RON_435_SHA256, "con-ron"); }
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("NOBLE_LEAN_BIN_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(d));
-    }
+    if let Some(d) = std::env::var_os("NOBLE_LEAN_BIN_DIR").filter(|v| !v.is_empty()) { dirs.push(PathBuf::from(d)); }
     if let Some(d) = std::env::var_os("NOBLE_TOOLCHAIN_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(d);
         dirs.push(p.join("bin"));
@@ -72,14 +68,9 @@ fn resolve_con_ron_binary(explicit: Option<&Path>) -> Result<PathBuf, WitnessChe
     }
     for dir in dirs {
         let candidate = dir.join("con-ron");
-        if candidate.is_file() {
-            return verify_explicit_kernel_bin(&candidate, PINNED_CON_RON_435_SHA256, "con-ron");
-        }
+        if candidate.is_file() { return verify_explicit_kernel_bin(&candidate, PINNED_CON_RON_435_SHA256, "con-ron"); }
     }
-    Err(werr(
-        E_CON_RON_BACKSTOP_NOT_FOUND,
-        "pinned `con-ron` binary not found in explicit override, NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, or PATH",
-    ))
+    Err(werr(E_CON_RON_BACKSTOP_NOT_FOUND, "pinned `con-ron` binary not found in explicit override, NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, or PATH"))
 }
 
 fn scan_base_ndjson_max_ids(base_ndjson: &[u8]) -> Result<(u64, u64, u64, usize), WitnessCheckError> {
@@ -88,57 +79,29 @@ fn scan_base_ndjson_max_ids(base_ndjson: &[u8]) -> Result<(u64, u64, u64, usize)
     let (mut max_in, mut max_il, mut max_ie, mut base_top_decls) = (0u64, 0u64, 0u64, 0usize);
     for line in text.lines() {
         let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let v: Value = serde_json::from_str(t).map_err(|e| {
-            werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, format!("base NDJSON parse error: {e}"))
-        })?;
+        if t.is_empty() { continue; }
+        let v: Value = serde_json::from_str(t)
+            .map_err(|e| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, format!("base NDJSON parse error: {e}")))?;
         if let Some(obj) = v.as_object() {
-            if let Some(id) = obj.get("in").and_then(Value::as_u64) {
-                max_in = max_in.max(id);
-            } else if let Some(id) = obj.get("il").and_then(Value::as_u64) {
-                max_il = max_il.max(id);
-            } else if let Some(id) = obj.get("ie").and_then(Value::as_u64) {
-                max_ie = max_ie.max(id);
-            } else if obj.contains_key("axiom")
-                || obj.contains_key("def")
-                || obj.contains_key("thm")
-                || obj.contains_key("opaque")
-                || obj.contains_key("quot")
-                || obj.contains_key("inductive")
-            {
-                base_top_decls = base_top_decls.saturating_add(1);
-            }
+            if let Some(id) = obj.get("in").and_then(Value::as_u64) { max_in = max_in.max(id); }
+            else if let Some(id) = obj.get("il").and_then(Value::as_u64) { max_il = max_il.max(id); }
+            else if let Some(id) = obj.get("ie").and_then(Value::as_u64) { max_ie = max_ie.max(id); }
+            else if obj.contains_key("axiom") || obj.contains_key("def") || obj.contains_key("thm")
+                || obj.contains_key("opaque") || obj.contains_key("quot") || obj.contains_key("inductive")
+            { base_top_decls = base_top_decls.saturating_add(1); }
         }
     }
     Ok((max_in, max_il, max_ie, base_top_decls))
 }
 
 fn binder_info_str(code: u8) -> &'static str {
-    match code {
-        1 => "implicit",
-        2 => "strictImplicit",
-        3 => "instImplicit",
-        _ => "default",
-    }
+    match code { 1 => "implicit", 2 => "strictImplicit", 3 => "instImplicit", _ => "default" }
 }
-
 fn hints_json(hints: ReducibilityHint) -> Value {
-    match hints {
-        ReducibilityHint::Opaque => json!("opaque"),
-        ReducibilityHint::Abbrev => json!("abbrev"),
-        ReducibilityHint::Regular(h) => json!({ "regular": h }),
-    }
+    match hints { ReducibilityHint::Opaque => json!("opaque"), ReducibilityHint::Abbrev => json!("abbrev"), ReducibilityHint::Regular(h) => json!({ "regular": h }) }
 }
-
 fn quot_kind_str(kind: QuotKind) -> &'static str {
-    match kind {
-        QuotKind::Type => "type",
-        QuotKind::Ctor => "ctor",
-        QuotKind::Lift => "lift",
-        QuotKind::Ind => "ind",
-    }
+    match kind { QuotKind::Type => "type", QuotKind::Ctor => "ctor", QuotKind::Lift => "lift", QuotKind::Ind => "ind" }
 }
 
 /// Reconstruct a standalone `lean4export` 3.1.0 NDJSON stream from a verified base NDJSON
@@ -155,9 +118,7 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
 
     let mut out = Vec::with_capacity(base_ndjson.len().saturating_add(nld1_bytes.len().saturating_mul(4)));
     out.extend_from_slice(base_ndjson);
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
+    if !out.ends_with(b"\n") { out.push(b'\n'); }
 
     let push_json = |buf: &mut Vec<u8>, val: Value| -> Result<(), WitnessCheckError> {
         serde_json::to_writer(&mut *buf, &val)
@@ -166,7 +127,6 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
         Ok(())
     };
 
-    // Map delta 1-based name/level indices (0 = Anon / Zero) to fresh non-colliding export IDs.
     let mut name_ids: Vec<u64> = Vec::with_capacity(delta.names().len().saturating_add(1));
     name_ids.push(0);
     let mut next_in = max_in.saturating_add(1);
@@ -175,18 +135,12 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
         next_in = next_in.saturating_add(1);
         match *entry {
             DeltaNameEntry::Str { parent, str_idx } => {
-                let pre = *name_ids.get(parent as usize).ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 name parent OOB")
-                })?;
-                let s = delta.strings().get(str_idx as usize).ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 string OOB")
-                })?;
+                let pre = *name_ids.get(parent as usize).ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 name parent OOB"))?;
+                let s = delta.strings().get(str_idx as usize).ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 string OOB"))?;
                 push_json(&mut out, json!({ "in": id, "str": { "pre": pre, "str": s } }))?;
             }
             DeltaNameEntry::Num { parent, val } => {
-                let pre = *name_ids.get(parent as usize).ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 num parent OOB")
-                })?;
+                let pre = *name_ids.get(parent as usize).ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 num parent OOB"))?;
                 push_json(&mut out, json!({ "in": id, "num": { "pre": pre, "i": val } }))?;
             }
         }
@@ -227,9 +181,7 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                 let ul: Vec<u64> = us.iter().map(|&u| level_ids[u as usize]).collect();
                 json!({ "ie": id, "const": { "name": name_ids[*name as usize], "us": ul } })
             }
-            DeltaExpr::App { fn_expr, arg_expr } => {
-                json!({ "ie": id, "app": { "fn": expr_ids[*fn_expr as usize], "arg": expr_ids[*arg_expr as usize] } })
-            }
+            DeltaExpr::App { fn_expr, arg_expr } => json!({ "ie": id, "app": { "fn": expr_ids[*fn_expr as usize], "arg": expr_ids[*arg_expr as usize] } }),
             DeltaExpr::Lam { binder_name, binder_info, ty, body } => json!({ "ie": id, "lam": { "name": name_ids[*binder_name as usize], "type": expr_ids[*ty as usize], "body": expr_ids[*body as usize], "binderInfo": binder_info_str(*binder_info) } }),
             DeltaExpr::ForallE { binder_name, binder_info, ty, body } => json!({ "ie": id, "forallE": { "name": name_ids[*binder_name as usize], "type": expr_ids[*ty as usize], "body": expr_ids[*body as usize], "binderInfo": binder_info_str(*binder_info) } }),
             DeltaExpr::LetE { decl_name, ty, val, body, nondep } => json!({ "ie": id, "letE": { "name": name_ids[*decl_name as usize], "type": expr_ids[*ty as usize], "value": expr_ids[*val as usize], "body": expr_ids[*body as usize], "nondep": nondep } }),
@@ -242,45 +194,66 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
     }
 
     let mut delta_top_decls = 0usize;
-    for decl in delta.decls() {
+    let decls = delta.decls();
+    let mut emitted = vec![false; decls.len()];
+    for (idx, decl) in decls.iter().enumerate() {
+        if emitted[idx] { continue; }
         let nm = name_ids[decl.name as usize];
         let lps: Vec<u64> = decl.level_params.iter().map(|&p| name_ids[p as usize]).collect();
         let ty = expr_ids[decl.type_expr as usize];
         let rec = match &decl.detail {
-            DeltaDeclDetail::Axiom => {
-                delta_top_decls = delta_top_decls.saturating_add(1);
-                json!({ "axiom": { "name": nm, "levelParams": lps, "type": ty } })
-            }
+            DeltaDeclDetail::Axiom => { emitted[idx] = true; delta_top_decls = delta_top_decls.saturating_add(1); json!({ "axiom": { "name": nm, "levelParams": lps, "type": ty } }) }
             DeltaDeclDetail::Def { hints } => {
-                delta_top_decls = delta_top_decls.saturating_add(1);
-                let val = expr_ids[decl.value_expr.ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 def missing value")
-                })? as usize];
+                emitted[idx] = true; delta_top_decls = delta_top_decls.saturating_add(1);
+                let val = expr_ids[decl.value_expr.ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 def missing value"))? as usize];
                 json!({ "def": { "name": nm, "levelParams": lps, "type": ty, "value": val, "hints": hints_json(*hints), "safety": "safe", "all": [nm] } })
             }
             DeltaDeclDetail::Thm => {
-                delta_top_decls = delta_top_decls.saturating_add(1);
-                let val = expr_ids[decl.value_expr.ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 thm missing value")
-                })? as usize];
+                emitted[idx] = true; delta_top_decls = delta_top_decls.saturating_add(1);
+                let val = expr_ids[decl.value_expr.ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 thm missing value"))? as usize];
                 json!({ "thm": { "name": nm, "levelParams": lps, "type": ty, "value": val, "all": [nm] } })
             }
             DeltaDeclDetail::Opaque => {
-                delta_top_decls = delta_top_decls.saturating_add(1);
-                let val = expr_ids[decl.value_expr.ok_or_else(|| {
-                    werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 opaque missing value")
-                })? as usize];
+                emitted[idx] = true; delta_top_decls = delta_top_decls.saturating_add(1);
+                let val = expr_ids[decl.value_expr.ok_or_else(|| werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "NLD1 opaque missing value"))? as usize];
                 json!({ "opaque": { "name": nm, "levelParams": lps, "type": ty, "value": val, "isUnsafe": false, "all": [nm] } })
             }
-            DeltaDeclDetail::Quot { quot_kind } => {
+            DeltaDeclDetail::Quot { quot_kind } => { emitted[idx] = true; delta_top_decls = delta_top_decls.saturating_add(1); json!({ "quot": { "name": nm, "levelParams": lps, "type": ty, "kind": quot_kind_str(*quot_kind) } }) }
+            DeltaDeclDetail::Ind { all, .. } => {
+                let (mut group_types, mut group_ctors, mut group_recs) = (Vec::new(), Vec::new(), Vec::new());
+                for (j, other) in decls.iter().enumerate() {
+                    if emitted[j] { continue; }
+                    let o_nm = name_ids[other.name as usize];
+                    let o_lps: Vec<u64> = other.level_params.iter().map(|&p| name_ids[p as usize]).collect();
+                    let o_ty = expr_ids[other.type_expr as usize];
+                    match &other.detail {
+                        DeltaDeclDetail::Ind { num_params, num_indices, all: o_all, ctors, is_rec, is_reflexive, num_nested } if all.contains(&other.name) => {
+                            emitted[j] = true;
+                            let all_ids: Vec<u64> = o_all.iter().map(|&n| name_ids[n as usize]).collect();
+                            let ctor_ids: Vec<u64> = ctors.iter().map(|&n| name_ids[n as usize]).collect();
+                            group_types.push(json!({ "name": o_nm, "levelParams": o_lps, "type": o_ty, "numParams": num_params, "numIndices": num_indices, "all": all_ids, "ctors": ctor_ids, "numNested": num_nested, "isRec": is_rec, "isUnsafe": false, "isReflexive": is_reflexive }));
+                        }
+                        DeltaDeclDetail::Ctor { induct, cidx, num_params, num_fields } if all.contains(induct) => {
+                            emitted[j] = true;
+                            group_ctors.push(json!({ "name": o_nm, "levelParams": o_lps, "type": o_ty, "induct": name_ids[*induct as usize], "cidx": cidx, "numParams": num_params, "numFields": num_fields, "isUnsafe": false }));
+                        }
+                        DeltaDeclDetail::Rec { all: r_all, num_params, num_indices, num_motives, num_minors, rules, k } if r_all == all => {
+                            emitted[j] = true;
+                            let r_all_ids: Vec<u64> = r_all.iter().map(|&n| name_ids[n as usize]).collect();
+                            let rules_json: Vec<Value> = rules.iter().map(|r| json!({ "ctor": name_ids[r.ctor as usize], "nfields": r.nfields, "rhs": expr_ids[r.rhs as usize] })).collect();
+                            group_recs.push(json!({ "name": o_nm, "levelParams": o_lps, "type": o_ty, "all": r_all_ids, "numParams": num_params, "numIndices": num_indices, "numMotives": num_motives, "numMinors": num_minors, "rules": rules_json, "k": k, "isUnsafe": false }));
+                        }
+                        _ => {}
+                    }
+                }
+                if group_types.is_empty() || group_recs.is_empty() {
+                    return Err(werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "incomplete delta inductive group (missing Ind or Rec)"));
+                }
                 delta_top_decls = delta_top_decls.saturating_add(1);
-                json!({ "quot": { "name": nm, "levelParams": lps, "type": ty, "kind": quot_kind_str(*quot_kind) } })
+                json!({ "inductive": { "types": group_types, "ctors": group_ctors, "recs": group_recs } })
             }
-            DeltaDeclDetail::Ind { .. } | DeltaDeclDetail::Ctor { .. } | DeltaDeclDetail::Rec { .. } => {
-                return Err(werr(
-                    E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED,
-                    "delta inductive groups require full inductive bundle reconstruction (fail-closed)",
-                ));
+            DeltaDeclDetail::Ctor { .. } | DeltaDeclDetail::Rec { .. } => {
+                return Err(werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, "orphan delta Ctor/Rec outside inductive group"));
             }
         };
         push_json(&mut out, rec)?;
