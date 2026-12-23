@@ -1274,18 +1274,29 @@ theorem mla_interleaved_rope_eq_split_half :
       simp only [dotPairs, List.map_cons, dotList]
       omega
 
-/-- Hardware `VK_KHR_cooperative_matrix` `16x32` Batched Q4 GEMM (`arch_id = 53`) tile coverage
-    & workgroup SRAM bounds:
-    - `2 x 4 = 8` `8x8` FP32 accumulators partition `sC[16x32]` (`512` floats = `2,048 B`) disjointly;
-    - `sA[16x8]` (`128` f16 = `256 B`) loaded 4 elems/lane (`lid + p*32 < 128`);
-    - `sB[8x32]` (`256` f16 = `512 B`) dequantized 8 nibbles/lane (`ni*32 + lid < 256`);
-    - Total workgroup SRAM = `2,816 B < 4,096 B`. -/
-theorem coopmat_batch16_16x32_sram_tile_bounds (lid p ni i j : Nat)
-    (hl : lid < 32) (hp : p < 4) (hni : ni < 8) (hi : i < 2) (hj : j < 4) :
-    lid + p * 32 < 128 ∧
-    ni * 32 + lid < 256 ∧
-    (i * 8 + 7) * 32 + (j * 8 + 7) < 512 ∧
-    256 + 512 + 2048 = 2816 := by
+/-- Hardware `VK_KHR_cooperative_matrix` coalesced `16x16x32` Batched Q4 GEMM (`arch_id = 53`)
+    tile coverage, coalesced index bijection, group-64 invariance & workgroup SRAM bounds:
+    - `2 x 2 = 4` `8x8` FP32 accumulators partition `sC[16x16]` (`256` floats = `1,024 B`) disjointly;
+    - `sA[16x32]` (`512` f16 = `1,024 B`) loaded via 4 coalesced `vec4<f32>`/lane
+      (`(lid / 8 + p * 4) * 32 + (lid % 8) * 4 + c = lid * 4 + p * 128 + c < 512`);
+    - `sB[32x16]` (`512` f16 = `1,024 B`) loaded via 4-lane coalesced `u32` along `K` × 2 rows/lane
+      (`((lid % 4) * 8 + ni) * 16 + (lid / 4 + r * 8) = (lid % 4) * 128 + lid / 4 + ni * 16 + r * 8 < 512`);
+    - Every `K_step = 32` stays inside one MLX `group_size = 64` block (`(kStep * 32 + j) / 64 = kStep / 2`);
+    - Total workgroup SRAM = `3,072 B < 4,096 B`. -/
+theorem coopmat_batch16_16x16x32_coalesced_sram_bounds
+    (lid p c ni r i j ks kStep : Nat)
+    (hl : lid < 32) (hp : p < 4) (hc : c < 4) (hni : ni < 8) (hr : r < 2)
+    (hi : i < 2) (hj : j < 2) (hks : ks < 4) :
+    ((lid / 8 + p * 4) * 32 + (lid % 8) * 4 + c = lid * 4 + p * 128 + c) ∧
+    (lid * 4 + p * 128 + c < 512) ∧
+    (((lid % 4) * 8 + ni) * 16 + (lid / 4 + r * 8) =
+      (lid % 4) * 128 + lid / 4 + ni * 16 + r * 8) ∧
+    ((lid % 4) * 128 + lid / 4 + ni * 16 + r * 8 < 512) ∧
+    ((i * 8 + 7) * 32 + (ks * 8 + 7) < 512) ∧
+    ((ks * 8 + 7) * 16 + (j * 8 + 7) < 512) ∧
+    ((i * 8 + 7) * 16 + (j * 8 + 7) < 256) ∧
+    ((kStep * 32 + (lid % 4) * 8 + ni) / 64 = kStep / 2) ∧
+    (1024 + 1024 + 1024 = 3072) := by
   omega
 
 end NobleTensorErrorBounds
