@@ -71,10 +71,10 @@ fn find_lean_bin_dir() -> Option<String> {
 }
 
 #[test]
-fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
-    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 53-shader Borealis NFAT v3");
-    assert_eq!(bundle.slice_count, 53);
-    assert_eq!(bundle.slices.len(), 53);
+fn all_55_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
+    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 55-shader Borealis NFAT v3");
+    assert_eq!(bundle.slice_count, 55);
+    assert_eq!(bundle.slices.len(), 55);
 
     let spirv_val = find_spirv_val();
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-spvval-{}", std::process::id()));
@@ -82,7 +82,7 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
     let mut owned_fn_payloads: Vec<(String, u32, u32, String, Vec<u8>)> =
-        Vec::with_capacity(53 * 3);
+        Vec::with_capacity(55 * 3);
     for meta in &bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.spirv_blake3).expect("hex");
         let spv = unpack_multi_nfat_v3_slice(&bundle.nfat_bytes, meta.arch_id, Some(*pin.as_bytes()))
@@ -127,18 +127,18 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
     assert!(
-        unpack_multi_nfat_v3_slice(&bad, 58, None).is_err(),
+        unpack_multi_nfat_v3_slice(&bad, 60, None).is_err(),
         "tampered NFAT v3 slice must fail closed"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Also pack & verify ALL 53 Apple Metal 3.1 MSL slices + ALL 53 Blackwell PTX 8.8 slices
-    // + Lean 4.35 GPU VC certificate across all 49 single-source .nssa.gpu compute kernels!
+    // Also pack & verify ALL 55 Apple Metal 3.1 MSL slices + ALL 55 Blackwell PTX 8.8 slices
+    // + Lean 4.35 GPU VC certificate across all 51 single-source .nssa.gpu compute kernels!
     let metal_bundle =
-        pack_apple_metal_universal_nfat_v3().expect("pack 53-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_bundle.slice_count, 53);
-    assert_eq!(metal_bundle.slices.len(), 53);
+        pack_apple_metal_universal_nfat_v3().expect("pack 55-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_bundle.slice_count, 55);
+    assert_eq!(metal_bundle.slices.len(), 55);
     for meta in &metal_bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("metal slice hex");
         let msl = unpack_apple_metal_nfat_v3_slice(
@@ -160,9 +160,9 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     }
 
     let ptx_bundle = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 53-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_bundle.slice_count, 53);
-    assert_eq!(ptx_bundle.slices.len(), 53);
+        .expect("pack 55-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_bundle.slice_count, 55);
+    assert_eq!(ptx_bundle.slices.len(), 55);
     for meta in &ptx_bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.ptx_blake3).expect("ptx slice hex");
         let ptx = unpack_blackwell_ptx88_nfat_v3_slice(
@@ -181,7 +181,7 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
             ptx.into_bytes(),
         ));
     }
-    assert_eq!(owned_fn_payloads.len(), 159);
+    assert_eq!(owned_fn_payloads.len(), 165);
 
     let vc_reports: Vec<_> = all_49_nssa_gpu_compute_sources()
         .into_iter()
@@ -466,7 +466,7 @@ fn verify_composable_store_fn_chains_ratchet(
             bytes: bytes.as_slice(),
         })
         .collect();
-    assert_eq!(fn_inputs.len(), 159);
+    assert_eq!(fn_inputs.len(), 165);
 
     let payload = UniversalGpuNobleStorePayload {
         npkg_v3_bytes: b"noble-ratchet-npkg-v3-fixture",
@@ -479,23 +479,25 @@ fn verify_composable_store_fn_chains_ratchet(
         lut_meaning_pin_bytes: &[0x11; 32],
         xnor_meaning_pin_bytes: &[0x22; 32],
         gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
-        spirv_slice_count: 53,
-        metal_slice_count: 53,
-        ptx_slice_count: 53,
+        spirv_slice_count: 55,
+        metal_slice_count: 55,
+        ptx_slice_count: 55,
         fn_inputs,
     };
 
-    // 1. Publish all 159 standalone per-function castore nodes + all 12 composable hash-chained DAGs
+    // 1. Publish all 165 standalone per-function castore nodes + all 12 composable hash-chained DAGs + 6 NSSA fusions
     let rep1 = publish_universal_gpu_to_noble_store(&store_dir, &payload)
         .expect("publish composable Noble Store v2");
-    assert_eq!(rep1.fn_nodes_total, 159);
+    assert_eq!(rep1.fn_nodes_total, 165);
     assert_eq!(rep1.fn_chains_total, 12);
+    assert_eq!(rep1.manifest.fn_fusions.len(), 6);
 
-    // 2. Hostile-store roundtrip: verify EVERY function blob byte-for-byte & EVERY hash chain!
+    // 2. Hostile-store roundtrip: verify EVERY function blob byte-for-byte & EVERY hash chain & fusion!
     let rt1 = verify_noble_store_hostile_roundtrip(&store_dir)
-        .expect("hostile-store roundtrip of 159 fn nodes + 12 composed hash chains");
-    assert_eq!(rt1.fn_blobs.len(), 159);
+        .expect("hostile-store roundtrip of 165 fn nodes + 12 composed hash chains + 6 fusions");
+    assert_eq!(rt1.fn_blobs.len(), 165);
     assert_eq!(rt1.composed_chains.len(), 12);
+    assert_eq!(rt1.manifest.fn_fusions.len(), 6);
     for (target, arch_id, _spirv_arch_id, entry_name, bytes) in owned_fn_payloads {
         let fn_id = format!("{target}::arch{arch_id}::{entry_name}");
         assert_eq!(
@@ -532,8 +534,8 @@ fn verify_composable_store_fn_chains_ratchet(
     let rep2 = publish_universal_gpu_to_noble_store(&store_dir, &payload2)
         .expect("republish single-kernel hot-swap into same MantleFsStore");
     assert_eq!(
-        rep2.fn_nodes_reused, 158,
-        "158 of 159 unchanged function castore envelopes MUST deduplicate in Noble Store"
+        rep2.fn_nodes_reused, 164,
+        "164 of 165 unchanged function castore envelopes MUST deduplicate in Noble Store"
     );
     let ptx_2053_id = format!(
         "ptx::arch2053::{}",
@@ -602,7 +604,7 @@ fn verify_composable_store_fn_chains_ratchet(
     );
 
     eprintln!(
-        "SHIFT-LEFT RATCHET PASS: 159 standalone fn castore nodes + 12 composable hash-chained DAGs verified, 158/159 hot-swap dedup PROVEN, fn+chain 1-byte tamper FAIL-CLOSED!"
+        "SHIFT-LEFT RATCHET PASS: 165 standalone fn castore nodes + 12 composable hash-chained DAGs + 6 NSSA fusions verified, 164/165 hot-swap dedup PROVEN, fn+chain 1-byte tamper FAIL-CLOSED!"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -947,9 +949,9 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
         lut_meaning_pin_bytes: &lut_pin,
         xnor_meaning_pin_bytes: &xnor_pin,
         gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
-        spirv_slice_count: 53,
-        metal_slice_count: 53,
-        ptx_slice_count: 53,
+        spirv_slice_count: 55,
+        metal_slice_count: 55,
+        ptx_slice_count: 55,
         fn_inputs,
     };
     let target_store = noble_store_dir
@@ -966,8 +968,9 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
     assert_eq!(rt.artifacts["noble_blackwell_ptx88_sm121a.nfat3"], ptx_nfat_bytes);
     assert_eq!(rt.artifacts["base_checkpoint.ndjson"], base_ndjson.as_bytes());
     assert_eq!(rt.artifacts["nssa_gpu_vc_cert.lean"], gpu_vc_lean_cert_bytes);
-    assert_eq!(rt.fn_blobs.len(), 159);
+    assert_eq!(rt.fn_blobs.len(), 165);
     assert_eq!(rt.composed_chains.len(), 12);
+    assert_eq!(rt.manifest.fn_fusions.len(), 6);
 
     // Hostile-store 1-byte tamper negative control in an isolated scratch copy
     let tamper_dir = tmp.join("noble-store-tamper-test");
@@ -988,7 +991,7 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
     );
 
     eprintln!(
-        "PUBLISHED TRIPLE-UNIVERSAL NOBLE STORE v2 to {}: npkg={}B spirv53={}B metal53={}B ptx53={}B fn_nodes={} fn_chains={} base_chunks={} logical={}B manifest_b3={}",
+        "PUBLISHED TRIPLE-UNIVERSAL NOBLE STORE v2 to {}: npkg={}B spirv55={}B metal55={}B ptx55={}B fn_nodes={} fn_chains={} fn_fusions={} base_chunks={} logical={}B manifest_b3={}",
         target_store.display(),
         pkg.npkg_bytes.len(),
         nfat_bytes.len(),
@@ -996,6 +999,7 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
         ptx_nfat_bytes.len(),
         pub_rep.fn_nodes_total,
         pub_rep.fn_chains_total,
+        pub_rep.manifest.fn_fusions.len(),
         pub_rep.base_checkpoint_chunks_total,
         pub_rep.total_logical_bytes,
         &pub_rep.manifest.manifest_blake3[..16],

@@ -55,6 +55,8 @@ pub const NOBLE_STORE_FN_CHAIN_SCHEMA_V2: &str = "noble-store-fn-chain/v2";
 const NOBLE_STORE_FN_CHAIN_GENESIS_DOMAIN_V2: &str = "noble-store-fn-chain-genesis/v2";
 /// Domain separator for each hash-chain link `H_{k+1}`.
 const NOBLE_STORE_FN_CHAIN_STEP_DOMAIN_V2: &str = "noble-store-fn-chain-step/v2";
+/// Domain separator for NSSA-IR compositional fusion provenance key `BLAKE3(f_hash || g_hash)`.
+const NOBLE_STORE_FN_FUSION_DOMAIN_V1: &str = "noble-nssa-fusion/v1";
 /// Default logical prefix inside `MantleFsStore`.
 pub const NOBLE_UNIVERSAL_GPU_LOGICAL_PREFIX: &str = "/noble/universal-gpu/v3";
 /// Default trust policy ID inside `MantleFsStore`.
@@ -165,6 +167,26 @@ pub struct NobleStoreFnChainRef {
     pub payload_kind_tag: u8,
 }
 
+/// Provenance record for an NSSA-IR compositional fusion (`f ∘ g -> fused`) published as a
+/// standalone Noble Store `v2` castore object and keyed by `BLAKE3("noble-nssa-fusion/v1\0" || f_b3 || g_b3)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleStoreFnFusionNode {
+    pub fusion_id: String,
+    pub target: String,
+    pub fused_fn_id: String,
+    pub fused_arch_id: u32,
+    pub fused_spirv_arch_id: u32,
+    pub fused_castore_root: String,
+    pub fused_fn_blake3: String,
+    pub fused_contract_blake3: String,
+    pub source_fn_ids: Vec<String>,
+    pub source_fn_blake3s: Vec<String>,
+    pub composition_key_blake3: String,
+    pub dispatches_eliminated_per_layer: u32,
+    pub barriers_eliminated_per_layer: u32,
+}
+
 /// Self-authenticating root manifest written at `<store_dir>/noble_store_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +207,7 @@ pub struct NobleUniversalGpuStoreManifest {
     pub artifacts: BTreeMap<String, NobleStoreArtifactRef>,
     pub fn_catalog: BTreeMap<String, NobleStoreFnNode>,
     pub fn_chains: BTreeMap<String, NobleStoreFnChainRef>,
+    pub fn_fusions: BTreeMap<String, NobleStoreFnFusionNode>,
     pub manifest_blake3: String,
 }
 
@@ -441,6 +464,87 @@ pub fn verify_composed_fn_chain(
     Ok(())
 }
 
+/// Compute domain-separated compositional fusion key `BLAKE3("noble-nssa-fusion/v1\0" || target || f_hash || g_hash)`.
+#[must_use]
+pub fn compute_fn_fusion_composition_key(target: &str, source_fn_blake3s: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(NOBLE_STORE_FN_FUSION_DOMAIN_V1.as_bytes());
+    h.update(&[0u8]);
+    hash_str_field(&mut h, target);
+    h.update(&(u64::try_from(source_fn_blake3s.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    for b3 in source_fn_blake3s {
+        hash_str_field(&mut h, b3);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Build canonical NSSA-IR compositional fusion provenance entries (`f ∘ g -> fused`)
+/// across all targets present in `fn_catalog`.
+pub fn build_canonical_gpu_fn_fusions(
+    fn_catalog: &BTreeMap<String, NobleStoreFnNode>,
+) -> Result<BTreeMap<String, NobleStoreFnFusionNode>, String> {
+    let mut out = BTreeMap::new();
+    if fn_catalog.is_empty() {
+        return Ok(out);
+    }
+    // (fusion_name, fused_spirv_arch_id, source_spirv_arch_ids, dispatches_saved, barriers_saved)
+    let specs: [(&str, u32, &[u32], u32, u32); 2] = [
+        ("k_norm_rope_q4_write_fused", 59, &[11, 37], 1, 1),
+        ("residual_rmsnorm_fused", 58, &[10, 19], 1, 1),
+    ];
+    for target in ["spirv", "metal", "ptx"] {
+        if !fn_catalog.values().any(|n| n.target == target) {
+            continue;
+        }
+        for (fusion_name, fused_spirv_arch, sources, disp_saved, bar_saved) in specs {
+            let fused = fn_catalog
+                .values()
+                .find(|n| n.target == target && n.spirv_arch_id == fused_spirv_arch)
+                .ok_or_else(|| {
+                    format!(
+                        "build_canonical_gpu_fn_fusions missing fused fn target={target} spirv_arch_id={fused_spirv_arch}"
+                    )
+                })?;
+            let mut source_fn_ids = Vec::with_capacity(sources.len());
+            let mut source_fn_blake3s = Vec::with_capacity(sources.len());
+            for &src_arch in sources {
+                let snode = fn_catalog
+                    .values()
+                    .find(|n| n.target == target && n.spirv_arch_id == src_arch)
+                    .ok_or_else(|| {
+                        format!(
+                            "build_canonical_gpu_fn_fusions missing source fn target={target} spirv_arch_id={src_arch}"
+                        )
+                    })?;
+                source_fn_ids.push(snode.fn_id.clone());
+                source_fn_blake3s.push(snode.fn_blake3.clone());
+            }
+            let composition_key_blake3 =
+                compute_fn_fusion_composition_key(target, &source_fn_blake3s);
+            let fusion_id = format!("{target}::{fusion_name}");
+            out.insert(
+                fusion_id.clone(),
+                NobleStoreFnFusionNode {
+                    fusion_id,
+                    target: target.to_string(),
+                    fused_fn_id: fused.fn_id.clone(),
+                    fused_arch_id: fused.arch_id,
+                    fused_spirv_arch_id: fused.spirv_arch_id,
+                    fused_castore_root: fused.castore_root.clone(),
+                    fused_fn_blake3: fused.fn_blake3.clone(),
+                    fused_contract_blake3: fused.contract_blake3.clone(),
+                    source_fn_ids,
+                    source_fn_blake3s,
+                    composition_key_blake3,
+                    dispatches_eliminated_per_layer: disp_saved,
+                    barriers_eliminated_per_layer: bar_saved,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// Build the 12 canonical composable hash-chained inference DAGs (`4` pipelines × `3` targets).
 pub fn build_canonical_gpu_fn_chains(
     npkg_blake3: &str,
@@ -455,7 +559,8 @@ pub fn build_canonical_gpu_fn_chains(
         if !has_target {
             continue;
         }
-        let batch_gemm_arch = if target == "ptx" { 53 } else { 48 };
+        // Wave 15B: arch 53 / 1053 / 2053 is the primary hardware matrix-tile GEMM on ALL 3 targets!
+        let batch_gemm_arch = 53;
         let specs: [(&str, Vec<(&str, u32)>); 4] = [
             (
                 "decode_step",
@@ -463,8 +568,9 @@ pub fn build_canonical_gpu_fn_chains(
                     ("embed_q4", 14),
                     ("attn_rmsnorm", 26),
                     ("qkv_gemv", 29),
-                    ("qk_norm_rope_kv", 11),
-                    ("kv_quant_q4_write", 37),
+                    ("q_norm_rope", 11),
+                    ("k_norm_rope_q4_write_fused", 59),
+                    ("v_quant_q4_write", 37),
                     ("gqa_attn_flash8_q4kv", 38),
                     ("o_proj_gemv", 29),
                     ("residual_ffn_rmsnorm", 58),
@@ -479,8 +585,9 @@ pub fn build_canonical_gpu_fn_chains(
                     ("embed_q4_batch", 14),
                     ("attn_rmsnorm_batch", 44),
                     ("qkv_gemm_batch", batch_gemm_arch),
-                    ("qk_norm_rope_batch", 11),
-                    ("kv_quant_q4_batch", 37),
+                    ("q_norm_rope_batch", 11),
+                    ("k_norm_rope_q4_write_fused", 59),
+                    ("v_quant_q4_batch", 37),
                     ("gqa_attn_q4kv_batch", 45),
                     ("o_proj_gemm_batch", batch_gemm_arch),
                     ("ffn_rmsnorm_batch", 44),
@@ -496,8 +603,10 @@ pub fn build_canonical_gpu_fn_chains(
                     ("embed_q4_ind2_batch", 14),
                     ("attn_rmsnorm_batch", 44),
                     ("qkv_gemm_stream", batch_gemm_arch),
-                    ("qk_norm_rope_batch", 11),
-                    ("kv_ring_quant_write", 37),
+                    ("q_norm_rope_batch", 11),
+                    ("k_norm_rope_q4_ring_fused", 59),
+                    ("v_ring_quant_write", 37),
+                    ("kv_q4_promote_landmark", 60),
                     ("gqa_attn_o1_ring_batch", 45),
                     ("o_proj_gemm_stream", batch_gemm_arch),
                     ("ffn_rmsnorm_batch", 44),
@@ -558,6 +667,7 @@ impl NobleUniversalGpuStoreManifest {
             artifacts,
             fn_catalog,
             fn_chains,
+            fn_fusions,
             manifest_blake3: _,
         } = self;
 
@@ -646,6 +756,44 @@ impl NobleUniversalGpuStoreManifest {
             h.update(&byte_len.to_le_bytes());
             hash_str_field(&mut h, chain_tip_blake3);
             h.update(&[*payload_kind_tag]);
+        }
+        h.update(&(u64::try_from(fn_fusions.len()).unwrap_or(u64::MAX)).to_le_bytes());
+        for (key, fnode) in fn_fusions {
+            hash_str_field(&mut h, key);
+            let NobleStoreFnFusionNode {
+                fusion_id,
+                target,
+                fused_fn_id,
+                fused_arch_id,
+                fused_spirv_arch_id,
+                fused_castore_root,
+                fused_fn_blake3,
+                fused_contract_blake3,
+                source_fn_ids,
+                source_fn_blake3s,
+                composition_key_blake3,
+                dispatches_eliminated_per_layer,
+                barriers_eliminated_per_layer,
+            } = fnode;
+            hash_str_field(&mut h, fusion_id);
+            hash_str_field(&mut h, target);
+            hash_str_field(&mut h, fused_fn_id);
+            h.update(&fused_arch_id.to_le_bytes());
+            h.update(&fused_spirv_arch_id.to_le_bytes());
+            hash_str_field(&mut h, fused_castore_root);
+            hash_str_field(&mut h, fused_fn_blake3);
+            hash_str_field(&mut h, fused_contract_blake3);
+            h.update(&(u64::try_from(source_fn_ids.len()).unwrap_or(u64::MAX)).to_le_bytes());
+            for s in source_fn_ids {
+                hash_str_field(&mut h, s);
+            }
+            h.update(&(u64::try_from(source_fn_blake3s.len()).unwrap_or(u64::MAX)).to_le_bytes());
+            for s in source_fn_blake3s {
+                hash_str_field(&mut h, s);
+            }
+            hash_str_field(&mut h, composition_key_blake3);
+            h.update(&dispatches_eliminated_per_layer.to_le_bytes());
+            h.update(&barriers_eliminated_per_layer.to_le_bytes());
         }
         h.finalize().to_hex().to_string()
     }
@@ -881,6 +1029,8 @@ pub fn publish_universal_gpu_to_noble_store(
         );
     }
 
+    let fn_fusions = build_canonical_gpu_fn_fusions(&fn_catalog)?;
+
     let fn_nodes_total = fn_catalog.len();
     let fn_chains_total = fn_chains.len();
     let mut manifest = NobleUniversalGpuStoreManifest {
@@ -901,6 +1051,7 @@ pub fn publish_universal_gpu_to_noble_store(
         artifacts,
         fn_catalog,
         fn_chains,
+        fn_fusions,
         manifest_blake3: String::new(),
     };
     manifest.manifest_blake3 = manifest.recompute_manifest_blake3();
@@ -1048,6 +1199,50 @@ pub fn verify_noble_store_hostile_roundtrip(
         }
         verify_composed_fn_chain(&spec, &manifest.npkg_blake3, &manifest.fn_catalog)?;
         composed_chains.insert(chain_id.clone(), spec);
+    }
+
+    // Hostile-store re-verification of EVERY NSSA-IR compositional fusion provenance record
+    for (fusion_id, fnode) in &manifest.fn_fusions {
+        if fusion_id != &fnode.fusion_id {
+            return Err(format!("fn_fusions key mismatch `{fusion_id}` != `{}`", fnode.fusion_id));
+        }
+        let fused_cat = manifest.fn_catalog.get(&fnode.fused_fn_id).ok_or_else(|| {
+            format!("FAIL-CLOSED fn_fusion `{fusion_id}` missing fused fn `{}`", fnode.fused_fn_id)
+        })?;
+        if fused_cat.target != fnode.target
+            || fused_cat.arch_id != fnode.fused_arch_id
+            || fused_cat.spirv_arch_id != fnode.fused_spirv_arch_id
+            || fused_cat.castore_root != fnode.fused_castore_root
+            || fused_cat.fn_blake3 != fnode.fused_fn_blake3
+            || fused_cat.contract_blake3 != fnode.fused_contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` disagrees with standalone castore node `{}`",
+                fnode.fused_fn_id
+            ));
+        }
+        if fnode.source_fn_ids.len() != fnode.source_fn_blake3s.len()
+            || fnode.source_fn_ids.len() < 2
+        {
+            return Err(format!("FAIL-CLOSED fn_fusion `{fusion_id}` invalid source fn list"));
+        }
+        for (src_id, src_b3) in fnode.source_fn_ids.iter().zip(fnode.source_fn_blake3s.iter()) {
+            let snode = manifest.fn_catalog.get(src_id).ok_or_else(|| {
+                format!("FAIL-CLOSED fn_fusion `{fusion_id}` missing source fn `{src_id}`")
+            })?;
+            if snode.target != fnode.target || &snode.fn_blake3 != src_b3 {
+                return Err(format!(
+                    "FAIL-CLOSED fn_fusion `{fusion_id}` source fn `{src_id}` hash mismatch"
+                ));
+            }
+        }
+        let expected_comp_key =
+            compute_fn_fusion_composition_key(&fnode.target, &fnode.source_fn_blake3s);
+        if fnode.composition_key_blake3 != expected_comp_key {
+            return Err(format!(
+                "FAIL-CLOSED fn_fusion `{fusion_id}` composition_key_blake3 mismatch"
+            ));
+        }
     }
 
     Ok(NobleStoreRoundtripReport {

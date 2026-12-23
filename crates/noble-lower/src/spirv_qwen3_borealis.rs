@@ -112,8 +112,10 @@ use crate::tensor_spirv_v8_deepseek::{
     compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128,
     compile_borealis_mla_kv_norm_rope_latent_write, compile_borealis_mla_latent_attn_flash8_d576,
     compile_borealis_mla_q_absorb_rope_d576, compile_borealis_mla_qk_rope_d192_kv_pack,
+    compile_borealis_k_norm_rope_q4_write_fused, compile_borealis_kv_q4_promote_slot,
     compile_borealis_mla_v_absorb_bf16, compile_borealis_residual_rmsnorm_vec4_bf16,
-    BOREALIS_BF16_GEMV_VEC4_ARCH_ID, BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID,
+    BOREALIS_BF16_GEMV_VEC4_ARCH_ID, BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID,
+    BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID, BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID,
     BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID,
     BOREALIS_MLA_KV_NORM_ROPE_LATENT_WRITE_ARCH_ID, BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID,
     BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID, BOREALIS_MLA_Q_ABSORB_ROPE_D576_ARCH_ID,
@@ -967,6 +969,8 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID, compile_borealis_mla_latent_attn_flash8_d576()?),
         (BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID, compile_borealis_mla_v_absorb_bf16()?),
         (BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID, compile_borealis_residual_rmsnorm_vec4_bf16()?),
+        (BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID, compile_borealis_k_norm_rope_q4_write_fused()?),
+        (BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID, compile_borealis_kv_q4_promote_slot()?),
     ];
 
     let count = items.len();

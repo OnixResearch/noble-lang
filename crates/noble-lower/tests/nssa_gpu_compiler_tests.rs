@@ -22,7 +22,7 @@ use noble_lower::nssa_gpu_ptx::{
 };
 use noble_lower::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15;
 
-const KERNEL_SOURCES: [(&str, u32, &str); 28] = [
+const KERNEL_SOURCES: [(&str, u32, &str); 30] = [
     ("noble_qk_norm_rope_kv", 11, include_str!("../../../kernels/gpu/noble_qk_norm_rope_kv.nssa.gpu")),
     ("noble_swiglu", 13, include_str!("../../../kernels/gpu/noble_swiglu.nssa.gpu")),
     ("noble_embed_q4", 14, include_str!("../../../kernels/gpu/noble_embed_q4.nssa.gpu")),
@@ -143,6 +143,16 @@ const KERNEL_SOURCES: [(&str, u32, &str); 28] = [
         58,
         include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu"),
     ),
+    (
+        "noble_k_norm_rope_q4_write_fused",
+        59,
+        include_str!("../../../kernels/gpu/noble_k_norm_rope_q4_write_fused.nssa.gpu"),
+    ),
+    (
+        "noble_kv_q4_promote_slot",
+        60,
+        include_str!("../../../kernels/gpu/noble_kv_q4_promote_slot.nssa.gpu"),
+    ),
 ];
 
 fn find_spirv_val() -> Option<PathBuf> {
@@ -250,11 +260,11 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
             .expect("write exported simdgroup_matrix msl");
     }
 
-    // Pack and roundtrip-verify the 53-slice Apple Metal 3.1 NFAT v3 container (49 .nssa.gpu + 4 simdgroup_matrix)
+    // Pack and roundtrip-verify the 55-slice Apple Metal 3.1 NFAT v3 container (51 .nssa.gpu + 4 simdgroup_matrix)
     let metal_nfat =
-        pack_apple_metal_universal_nfat_v3().expect("pack 53-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_nfat.slice_count, 53);
-    assert_eq!(metal_nfat.slices.len(), 53);
+        pack_apple_metal_universal_nfat_v3().expect("pack 55-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_nfat.slice_count, 55);
+    assert_eq!(metal_nfat.slices.len(), 55);
     for meta in &metal_nfat.slices {
         assert!(meta.arch_id >= NFAT_ARCH_METAL_OFFSET);
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("hex");
@@ -1478,16 +1488,16 @@ fn all_49_nssa_gpu_vcgen_3target_and_53_blackwell_ptx_nfat_v3() {
     use noble_lower::nssa_gpu_templates::all_49_nssa_gpu_compute_sources;
     use noble_lower::nssa_gpu_vcgen::{emit_nssa_gpu_lean435_certificate, verify_nssa_gpu_vc};
 
-    let all49 = all_49_nssa_gpu_compute_sources();
-    assert_eq!(all49.len(), 49);
+    let all51 = all_49_nssa_gpu_compute_sources();
+    assert_eq!(all51.len(), 51);
 
     let spirv_val = find_spirv_val();
-    let tmp = std::env::temp_dir().join(format!("noble-w11-49nssa-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("noble-w15-51nssa-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
-    let mut vc_reports = Vec::with_capacity(49);
-    for (arch_id, src) in &all49 {
+    let mut vc_reports = Vec::with_capacity(51);
+    for (arch_id, src) in &all51 {
         let prog = parse_nssa_gpu(src)
             .unwrap_or_else(|e| panic!("parse arch_id={arch_id} failed: {e}"));
         let vc = verify_nssa_gpu_vc(&prog)
@@ -1566,11 +1576,11 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
         "SRAM > 32 KiB MUST be rejected by static VC"
     );
 
-    // Pack and roundtrip-verify the 53-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
+    // Pack and roundtrip-verify the 55-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
     let ptx_nfat = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 53-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_nfat.slice_count, 53);
-    assert_eq!(ptx_nfat.slices.len(), 53);
+        .expect("pack 55-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_nfat.slice_count, 55);
+    assert_eq!(ptx_nfat.slices.len(), 55);
     let export_ptx_dir = std::env::var("NOBLE_EXPORT_PTX_DIR").ok().map(PathBuf::from);
     if let Some(ref dir) = export_ptx_dir {
         std::fs::create_dir_all(dir).expect("mkdir export ptx");
@@ -1600,8 +1610,8 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
     assert!(
         unpack_blackwell_ptx88_nfat_v3_slice(
             &bad_ptx,
-            NFAT_ARCH_PTX_OFFSET + 58,
-            "noble_residual_rmsnorm_vec4_bf16",
+            NFAT_ARCH_PTX_OFFSET + 60,
+            "noble_kv_q4_promote_slot",
             None,
         )
         .is_err(),
@@ -1762,5 +1772,137 @@ fn tv_wave11_sub4bit_q2_bitnet_q2moe_and_batch16_nssa_gpu() {
                 out43[r]
             );
         }
+    }
+}
+
+#[test]
+fn tv_wave15_fused_k_norm_rope_q4_and_landmark_promote_nssa_gpu() {
+    // Differential CPU TV proving arch 59 (`noble_k_norm_rope_q4_write_fused`) produces
+    // bit-exact Q4-KV words & metadata identical to sequential arch 11 + arch 37!
+    let prog_11 = parse_nssa_gpu(kernel_src("noble_qk_norm_rope_kv")).expect("parse arch11");
+    let prog_37 = parse_nssa_gpu(kernel_src("noble_kv_quant_q4_write")).expect("parse arch37");
+    let prog_59 =
+        parse_nssa_gpu(kernel_src("noble_k_norm_rope_q4_write_fused")).expect("parse arch59");
+    let prog_60 = parse_nssa_gpu(kernel_src("noble_kv_q4_promote_slot")).expect("parse arch60");
+
+    let num_kv_heads = 2usize;
+    let batch = 3usize;
+    let kv_dim = num_kv_heads * 128;
+    let blks_per_tok = num_kv_heads * 4;
+    let total_slots = 32usize;
+
+    let x: Vec<f32> = (0..batch * kv_dim)
+        .map(|i| (((i * 29) % 113) as f32 - 56.0) * 0.045)
+        .collect();
+    let w_raw: Vec<f32> = (0..128)
+        .map(|i| 0.75 + 0.35 * ((i as f32) * 0.09).sin())
+        .collect();
+    let w_packed: Vec<u32> = w_raw.chunks_exact(2).map(|c| pack_bf16_pair(c[0], c[1])).collect();
+
+    let rope_base = 17u32;
+    let nlt_bits = (-1_000_000.0_f32.ln() / 64.0_f32).to_bits();
+    let ring_start = 16u32;
+    let ring_mask = 15u32; // 16-slot circular ring [16..32)
+    let ring_cfg = (ring_start << 16) | ring_mask;
+    let write_cursor = 14u32; // wraps across boundary: 14->30, 15->31, 16->16!
+
+    // Reference path: sequential arch 11 (per-token) -> arch 37 (batch ring write)
+    let mut ref_k_inter = vec![0.0_f32; batch * kv_dim];
+    for t in 0..batch {
+        let mut b11 = vec![
+            GpuEvalBuffer::from_f32(&x[t * kv_dim..(t + 1) * kv_dim]),
+            GpuEvalBuffer::from_u32(&w_packed),
+            GpuEvalBuffer::zeroed_words(kv_dim),
+        ];
+        eval_nssa_gpu(
+            &prog_11,
+            [num_kv_heads as u32, 1, 1],
+            [rope_base + t as u32, 1e-6_f32.to_bits(), nlt_bits, 0],
+            &mut b11,
+        )
+        .expect("eval arch11");
+        ref_k_inter[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&b11[2].to_f32());
+    }
+    let mut b37 = vec![
+        GpuEvalBuffer::from_f32(&ref_k_inter),
+        GpuEvalBuffer::zeroed_words(total_slots * blks_per_tok * 4),
+        GpuEvalBuffer::zeroed_words(total_slots * blks_per_tok * 2),
+    ];
+    eval_nssa_gpu(
+        &prog_37,
+        [blks_per_tok as u32, batch as u32, 1],
+        [0, write_cursor, blks_per_tok as u32, ring_cfg],
+        &mut b37,
+    )
+    .expect("eval arch37");
+
+    // Fused path: single dispatch arch 59
+    let cfg_pack = ((num_kv_heads as u32) << 24) | write_cursor;
+    let mut b59 = vec![
+        GpuEvalBuffer::from_f32(&x),
+        GpuEvalBuffer::from_u32(&w_packed),
+        GpuEvalBuffer::zeroed_words(total_slots * blks_per_tok * 4),
+        GpuEvalBuffer::zeroed_words(total_slots * blks_per_tok * 2),
+    ];
+    eval_nssa_gpu(
+        &prog_59,
+        [num_kv_heads as u32, batch as u32, 1],
+        [rope_base, nlt_bits, cfg_pack, ring_cfg],
+        &mut b59,
+    )
+    .expect("eval arch59");
+
+    assert_eq!(
+        b59[2].to_u32(),
+        b37[1].to_u32(),
+        "arch 59 fused Q4 packed words MUST match sequential arch 11 + arch 37 bit-for-bit"
+    );
+    let m59 = b59[3].to_f32();
+    let m37 = b37[2].to_f32();
+    for i in 0..m59.len() {
+        assert!(
+            (m59[i] - m37[i]).abs() < 1e-6,
+            "arch 59 fused meta[{i}] mismatch: {} vs {}",
+            m59[i],
+            m37[i]
+        );
+    }
+
+    // Now test arch 60 (`noble_kv_q4_promote_slot`): promote the 3 wrapped ring slots [14,15,16]
+    // -> physical ring slots [30, 31, 16] into protected landmark slots [4, 5, 6] on-GPU!
+    let vq_init: Vec<u32> = (0..total_slots * blks_per_tok * 4)
+        .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A)
+        .collect();
+    let vm_init: Vec<f32> = (0..total_slots * blks_per_tok * 2)
+        .map(|i| (i as f32) * 0.0125)
+        .collect();
+    let mut b60 = vec![
+        GpuEvalBuffer::from_u32(&b59[2].to_u32()),
+        GpuEvalBuffer::from_f32(&b59[3].to_f32()),
+        GpuEvalBuffer::from_u32(&vq_init),
+        GpuEvalBuffer::from_f32(&vm_init),
+    ];
+    eval_nssa_gpu(
+        &prog_60,
+        [blks_per_tok as u32, batch as u32, 1],
+        [write_cursor, 4, blks_per_tok as u32, ring_cfg],
+        &mut b60,
+    )
+    .expect("eval arch60");
+    let kq_after = b60[0].to_u32();
+    let km_after = b60[1].to_f32();
+    let vq_after = b60[2].to_u32();
+    let vm_after = b60[3].to_f32();
+    for t in 0..batch {
+        let src_slot = (ring_start + ((write_cursor + t as u32) & ring_mask)) as usize;
+        let dst_slot = 4 + t;
+        let sw = src_slot * blks_per_tok * 4;
+        let dw = dst_slot * blks_per_tok * 4;
+        assert_eq!(&kq_after[dw..dw + blks_per_tok * 4], &kq_after[sw..sw + blks_per_tok * 4]);
+        assert_eq!(&vq_after[dw..dw + blks_per_tok * 4], &vq_init[sw..sw + blks_per_tok * 4]);
+        let sm = src_slot * blks_per_tok * 2;
+        let dm = dst_slot * blks_per_tok * 2;
+        assert_eq!(&km_after[dm..dm + blks_per_tok * 2], &km_after[sm..sm + blks_per_tok * 2]);
+        assert_eq!(&vm_after[dm..dm + blks_per_tok * 2], &vm_init[sm..sm + blks_per_tok * 2]);
     }
 }

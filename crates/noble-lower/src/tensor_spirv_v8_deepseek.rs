@@ -30,6 +30,8 @@ pub const BOREALIS_MLA_Q_ABSORB_ROPE_D576_ARCH_ID: u32 = 55;
 pub const BOREALIS_MLA_LATENT_ATTN_FLASH8_D576_ARCH_ID: u32 = 56;
 pub const BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID: u32 = 57;
 pub const BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID: u32 = 58;
+pub const BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID: u32 = 59;
+pub const BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID: u32 = 60;
 
 pub const NSSA_GPU_BF16_GEMV_VEC4: &str =
     include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu");
@@ -90,4 +92,18 @@ pub fn compile_borealis_mla_v_absorb_bf16() -> Result<SpirvModuleArtifact, Tenso
 pub fn compile_borealis_residual_rmsnorm_vec4_bf16(
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_RESIDUAL_RMSNORM_VEC4_BF16)
+}
+
+pub const NSSA_GPU_K_NORM_ROPE_Q4_WRITE_FUSED: &str =
+    include_str!("../../../kernels/gpu/noble_k_norm_rope_q4_write_fused.nssa.gpu");
+pub const NSSA_GPU_KV_Q4_PROMOTE_SLOT: &str =
+    include_str!("../../../kernels/gpu/noble_kv_q4_promote_slot.nssa.gpu");
+
+pub fn compile_borealis_k_norm_rope_q4_write_fused(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_K_NORM_ROPE_Q4_WRITE_FUSED)
+}
+
+pub fn compile_borealis_kv_q4_promote_slot() -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_KV_Q4_PROMOTE_SLOT)
 }

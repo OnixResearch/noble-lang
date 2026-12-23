@@ -1,0 +1,61 @@
+// Noble SSA GPU Kernel -- arch_id = 60: On-GPU O(1) Heavy-Hitter Q4-KV Landmark Promotion
+// Copies `count` Q4-KV token slots (K_q4, K_meta, V_q4, V_meta) directly on-GPU from ring
+// slots `[src_slot_base..)` (with optional circular wrap via `src_ring_cfg`) into protected
+// dynamic landmark bank slots `[dst_slot_base..)` with zero CPU roundtrip and zero barriers.
+// Grid: (blks_per_tok, count, 1), LocalSize: (32, 1, 1)
+// PushConstants: [src_slot_base, dst_slot_base, blks_per_tok, src_ring_cfg]
+
+gpu_kernel @noble_kv_q4_promote_slot local_size(32, 1, 1) {
+    @buf(0) %kq : buf<u32>
+    @buf(1) %km : buf<vec2>
+    @buf(2) %vq : buf<u32>
+    @buf(3) %vm : buf<vec2>
+
+    %blk      = gpu.wg_id.x
+    %tok_off  = gpu.wg_id.y
+    %lane     = gpu.lid.x
+    %src_base = pc.u32 0
+    %dst_base = pc.u32 1
+    %blks_tok = pc.u32 2
+    %ring_cfg = pc.u32 3
+
+    %c0   = const.u32 0
+    %c2   = const.u32 2
+    %c4   = const.u32 4
+    %c16  = const.u32 16
+    %c_lo = const.u32 0xFFFF
+
+    %is_ring    = u32.ne %ring_cfg, %c0
+    %ring_start = u32.shr %ring_cfg, %c16
+    %ring_mask  = u32.and %ring_cfg, %c_lo
+    %src_lin    = u32.add %src_base, %tok_off
+    %src_wrap   = u32.and %src_lin, %ring_mask
+    %src_ring   = u32.add %ring_start, %src_wrap
+    %src_slot   = select %is_ring, %src_ring, %src_lin
+    %dst_slot   = u32.add %dst_base, %tok_off
+
+    %src_tblk = u32.mul %src_slot, %blks_tok
+    %src_blk  = u32.add %src_tblk, %blk
+    %dst_tblk = u32.mul %dst_slot, %blks_tok
+    %dst_blk  = u32.add %dst_tblk, %blk
+
+    %is_p4 = u32.ult %lane, %c4
+    if %is_p4 {
+        %sq_base = u32.shl %src_blk, %c2
+        %sq_idx  = u32.add %sq_base, %lane
+        %dq_base = u32.shl %dst_blk, %c2
+        %dq_idx  = u32.add %dq_base, %lane
+        %kv_w    = buf.load %kq[%sq_idx]
+        buf.store %kq[%dq_idx], %kv_w
+        %vv_w    = buf.load %vq[%sq_idx]
+        buf.store %vq[%dq_idx], %vv_w
+    }
+
+    %is_l0 = u32.eq %lane, %c0
+    if %is_l0 {
+        %km_v = buf.load %km[%src_blk]
+        buf.store %km[%dst_blk], %km_v
+        %vm_v = buf.load %vm[%src_blk]
+        buf.store %vm[%dst_blk], %vm_v
+    }
+}

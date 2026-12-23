@@ -1,0 +1,251 @@
+// Noble SSA GPU Kernel -- arch_id = 59: Compositional NSSA-IR Fusion of
+// `noble_qk_norm_rope_kv` (arch 11) o `noble_kv_quant_q4_write` (arch 37)
+// Eliminates intermediate global K store/load and inter-kernel barrier:
+// 1 SIMDgroup (32 lanes) performs per-head RMSNorm (d=128) + NeoX half-split RoPE +
+// register-resident 4x32-float warp-butterfly Q4 quantization + O(1) ring write in ONE pass!
+// Grid: (num_kv_heads, B, 1), LocalSize: (32, 1, 1)
+// PushConstants: [rope_base, neg_log_theta_div_64_bits, (num_kv_heads<<24)|(eps_code<<16)|cursor, ring_cfg]
+
+gpu_kernel @noble_k_norm_rope_q4_write_fused local_size(32, 1, 1) {
+    @buf(0) %x     : buf<f32>
+    @buf(1) %w     : buf<u32>
+    @buf(2) %out_q : buf<u32>
+    @buf(3) %out_m : buf<vec2>
+    @wg %wg_q : wg<u32>[32]
+
+    %head     = gpu.wg_id.x
+    %tok_slot = gpu.wg_id.y
+    %lane     = gpu.lid.x
+    %pos_base = pc.u32 0
+    %nlt      = pc.f32 1
+    %cfg_pack = pc.u32 2
+    %ring_cfg = pc.u32 3
+
+    %c0     = const.u32 0
+    %c1     = const.u32 1
+    %c2     = const.u32 2
+    %c3     = const.u32 3
+    %c4     = const.u32 4
+    %c8     = const.u32 8
+    %c16    = const.u32 16
+    %c24    = const.u32 24
+    %c32    = const.u32 32
+    %c64    = const.u32 64
+    %c96    = const.u32 96
+    %c128   = const.u32 128
+    %c_byte = const.u32 0xFF
+    %c_lo   = const.u32 0xFFFF
+    %c_hi   = const.u32 0xFFFF0000
+
+    %cf0     = const.f32 0.0
+    %cf15    = const.f32 15.0
+    %cf_inv  = const.f32 0x3C000000
+    %cf_i15  = const.f32 0x3D888889
+    %cf_qeps = const.f32 1e-12
+    %cf_e6   = const.f32 1e-6
+    %cf_e5   = const.f32 1e-5
+
+    %num_kvh   = u32.shr %cfg_pack, %c24
+    %eps_shr   = u32.shr %cfg_pack, %c16
+    %eps_code  = u32.and %eps_shr, %c_byte
+    %is_e5     = u32.ne %eps_code, %c0
+    %eps       = select %is_e5, %cf_e5, %cf_e6
+    %w_cursor  = u32.and %cfg_pack, %c_lo
+
+    %eff_pos   = u32.add %pos_base, %tok_slot
+    %pos_f     = u32.to_f32 %eff_pos
+
+    %kv_dim    = u32.mul %num_kvh, %c128
+    %tok_off   = u32.mul %tok_slot, %kv_dim
+    %h_raw     = u32.mul %head, %c128
+    %h_off     = u32.add %tok_off, %h_raw
+
+    %d0 = u32.add %lane, %c0
+    %d1 = u32.add %lane, %c32
+    %d2 = u32.add %lane, %c64
+    %d3 = u32.add %lane, %c96
+
+    %i0 = u32.add %h_off, %d0
+    %i1 = u32.add %h_off, %d1
+    %i2 = u32.add %h_off, %d2
+    %i3 = u32.add %h_off, %d3
+
+    %x0 = buf.load %x[%i0]
+    %x1 = buf.load %x[%i1]
+    %x2 = buf.load %x[%i2]
+    %x3 = buf.load %x[%i3]
+
+    // Stage 1: Per-head RMSNorm across 32 lanes (0 barriers, 0 SRAM)
+    %s0      = f32.mul %x0, %x0
+    %s1      = f32.fma %x1, %x1, %s0
+    %s2      = f32.fma %x2, %x2, %s1
+    %ss      = f32.fma %x3, %x3, %s2
+    %tot_ss  = subgroup.add.f32 %ss
+    %mean    = f32.mul %tot_ss, %cf_inv
+    %mean_e  = f32.add %mean, %eps
+    %inv_rms = f32.rsqrt %mean_e
+
+    // BF16 k_norm weights w[d0..d3]
+    %wp0   = u32.shr %d0, %c1
+    %ww0   = buf.load %w[%wp0]
+    %wl0   = u32.and %d0, %c1
+    %is_h0 = u32.ne %wl0, %c0
+    %lo0s  = u32.shl %ww0, %c16
+    %hi0m  = u32.and %ww0, %c_hi
+    %wb0   = select %is_h0, %hi0m, %lo0s
+    %wf0   = u32.bitcast_f32 %wb0
+
+    %wp1   = u32.shr %d1, %c1
+    %ww1   = buf.load %w[%wp1]
+    %wl1   = u32.and %d1, %c1
+    %is_h1 = u32.ne %wl1, %c0
+    %lo1s  = u32.shl %ww1, %c16
+    %hi1m  = u32.and %ww1, %c_hi
+    %wb1   = select %is_h1, %hi1m, %lo1s
+    %wf1   = u32.bitcast_f32 %wb1
+
+    %wp2   = u32.shr %d2, %c1
+    %ww2   = buf.load %w[%wp2]
+    %wl2   = u32.and %d2, %c1
+    %is_h2 = u32.ne %wl2, %c0
+    %lo2s  = u32.shl %ww2, %c16
+    %hi2m  = u32.and %ww2, %c_hi
+    %wb2   = select %is_h2, %hi2m, %lo2s
+    %wf2   = u32.bitcast_f32 %wb2
+
+    %wp3   = u32.shr %d3, %c1
+    %ww3   = buf.load %w[%wp3]
+    %wl3   = u32.and %d3, %c1
+    %is_h3 = u32.ne %wl3, %c0
+    %lo3s  = u32.shl %ww3, %c16
+    %hi3m  = u32.and %ww3, %c_hi
+    %wb3   = select %is_h3, %hi3m, %lo3s
+    %wf3   = u32.bitcast_f32 %wb3
+
+    %n0a = f32.mul %x0, %inv_rms
+    %n0  = f32.mul %n0a, %wf0
+    %n1a = f32.mul %x1, %inv_rms
+    %n1  = f32.mul %n1a, %wf1
+    %n2a = f32.mul %x2, %inv_rms
+    %n2  = f32.mul %n2a, %wf2
+    %n3a = f32.mul %x3, %inv_rms
+    %n3  = f32.mul %n3a, %wf3
+
+    // Stage 2: NeoX half-split RoPE directly in registers -> 4 Q4 blocks (blk0..blk3)
+    %df0   = u32.to_f32 %d0
+    %ex0   = f32.mul %df0, %nlt
+    %fr0   = f32.exp %ex0
+    %ang0  = f32.mul %pos_f, %fr0
+    %cos0  = f32.cos %ang0
+    %sin0  = f32.sin %ang0
+    %ac0   = f32.mul %n0, %cos0
+    %bs0   = f32.mul %n2, %sin0
+    %r_lo0 = f32.sub %ac0, %bs0
+    %bc0   = f32.mul %n2, %cos0
+    %as0   = f32.mul %n0, %sin0
+    %r_hi0 = f32.add %bc0, %as0
+
+    %df1   = u32.to_f32 %d1
+    %ex1   = f32.mul %df1, %nlt
+    %fr1   = f32.exp %ex1
+    %ang1  = f32.mul %pos_f, %fr1
+    %cos1  = f32.cos %ang1
+    %sin1  = f32.sin %ang1
+    %ac1   = f32.mul %n1, %cos1
+    %bs1   = f32.mul %n3, %sin1
+    %r_lo1 = f32.sub %ac1, %bs1
+    %bc1   = f32.mul %n3, %cos1
+    %as1   = f32.mul %n1, %sin1
+    %r_hi1 = f32.add %bc1, %as1
+
+    // Destination token slot (linear when ring_cfg == 0, O(1) circular ring when ring_cfg != 0)
+    %is_ring    = u32.ne %ring_cfg, %c0
+    %ring_start = u32.shr %ring_cfg, %c16
+    %ring_mask  = u32.and %ring_cfg, %c_lo
+    %cur_t      = u32.add %w_cursor, %tok_slot
+    %wrap_t     = u32.and %cur_t, %ring_mask
+    %ring_slot  = u32.add %ring_start, %wrap_t
+    %dst_slot   = select %is_ring, %ring_slot, %cur_t
+    %blks_tok   = u32.shl %num_kvh, %c2
+    %slot_blks  = u32.mul %dst_slot, %blks_tok
+    %head_blks  = u32.shl %head, %c2
+    %base_blk   = u32.add %slot_blks, %head_blks
+
+    %is_p4 = u32.ult %lane, %c4
+    %is_l0 = u32.eq %lane, %c0
+
+    // Stage 3: Register-resident 4-block Q4 quantization & write (blk = 0..3 -> r_lo0, r_lo1, r_hi0, r_hi1)
+    for (%b_idx: u32 = %c0) bounded u32.ult %b_idx, %c4 {
+        %is_b0 = u32.eq %b_idx, %c0
+        %is_b1 = u32.eq %b_idx, %c1
+        %is_b2 = u32.eq %b_idx, %c2
+        %v_23  = select %is_b2, %r_hi0, %r_hi1
+        %v_123 = select %is_b1, %r_lo1, %v_23
+        %xv    = select %is_b0, %r_lo0, %v_123
+
+        %sm16 = subgroup.shuffle_xor.f32 %xv, %c16
+        %mn16 = f32.min %xv, %sm16
+        %sx16 = subgroup.shuffle_xor.f32 %xv, %c16
+        %mx16 = f32.max %xv, %sx16
+
+        %sm8  = subgroup.shuffle_xor.f32 %mn16, %c8
+        %mn8  = f32.min %mn16, %sm8
+        %sx8  = subgroup.shuffle_xor.f32 %mx16, %c8
+        %mx8  = f32.max %mx16, %sx8
+
+        %sm4  = subgroup.shuffle_xor.f32 %mn8, %c4
+        %mn4  = f32.min %mn8, %sm4
+        %sx4  = subgroup.shuffle_xor.f32 %mx8, %c4
+        %mx4  = f32.max %mx8, %sx4
+
+        %sm2  = subgroup.shuffle_xor.f32 %mn4, %c2
+        %mn2  = f32.min %mn4, %sm2
+        %sx2  = subgroup.shuffle_xor.f32 %mx4, %c2
+        %mx2  = f32.max %mx4, %sx2
+
+        %sm1     = subgroup.shuffle_xor.f32 %mn2, %c1
+        %cur_min = f32.min %mn2, %sm1
+        %sx1     = subgroup.shuffle_xor.f32 %mx2, %c1
+        %cur_max = f32.max %mx2, %sx1
+
+        %range     = f32.sub %cur_max, %cur_min
+        %scale     = f32.mul %range, %cf_i15
+        %has_rng   = f32.ogt %range, %cf_qeps
+        %raw_inv   = f32.div %cf15, %range
+        %inv_scale = select %has_rng, %raw_inv, %cf0
+
+        %shifted = f32.sub %xv, %cur_min
+        %scaled  = f32.mul %shifted, %inv_scale
+        %rounded = f32.round %scaled
+        %clamped = f32.clamp %rounded, %cf0, %cf15
+        %q_u32   = f32.to_u32 %clamped
+
+        wg.store %wg_q[%lane], %q_u32
+        gpu.barrier.wg
+
+        %out_blk = u32.add %base_blk, %b_idx
+        if %is_p4 {
+            %base_nib = u32.shl %lane, %c3
+            for (%j: u32 = %c0, %sh: u32 = %c0, %packed: u32 = %c0) bounded u32.ult %j, %c8 {
+                %n_idx    = u32.add %base_nib, %j
+                %nv       = wg.load %wg_q[%n_idx]
+                %nv_sh    = u32.shl %nv, %sh
+                %packed_n = u32.or %packed, %nv_sh
+                %j_n      = u32.add %j, %c1
+                %sh_n     = u32.add %sh, %c4
+                next (%j_n, %sh_n, %packed_n)
+            }
+            %q_base = u32.shl %out_blk, %c2
+            %q_idx  = u32.add %q_base, %lane
+            buf.store %out_q[%q_idx], %packed
+        }
+        if %is_l0 {
+            %meta_v = vec2.make %scale, %cur_min
+            buf.store %out_m[%out_blk], %meta_v
+        }
+        gpu.barrier.wg
+
+        %b_next = u32.add %b_idx, %c1
+        next (%b_next)
+    }
+}
