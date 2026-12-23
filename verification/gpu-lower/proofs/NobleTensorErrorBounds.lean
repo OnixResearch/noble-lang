@@ -1220,4 +1220,72 @@ theorem compiler_batched16_shared_acc_bijection (t1 t2 tid1 tid2 tok B : Nat)
     (tok / 16) < (B + 15) / 16 ∧ (tok / 16) * 16 + (tok % 16) = tok := by
   omega
 
+/-!
+## Section 15: Wave 8 DeepSeek MLA (`d_qk = 192, d_v = 128`), Interleaved YaRN RoPE & Hardware `16x32` CoopMat Q4 GEMM (`arch_id = 49..=53`)
+-/
+
+/-- DeepSeek MLA `d_qk = 192` lane partition exactness (`arch_id = 51, 52`):
+    32 lanes × 4 (`nope` `0..127`) + 16 lanes × 4 (`rope` `128..191`) cover every dimension
+    `d < 192` disjointly (`32 * 4 = 128`, `16 * 4 = 64`, `128 + 64 = 192`), and branchless
+    `lane % 16` stays strictly in-bounds (`32 + (lane % 16) < 48`). -/
+theorem mla_d192_lane_partition_bounds (lane : Nat) (hl : lane < 32) :
+    lane < 48 ∧ 32 + (lane % 16) < 48 ∧
+    (lane < 16 → (32 + (lane % 16)) * 4 + 3 < 192) ∧
+    (lane * 4 + 3 < 128) := by
+  omega
+
+/-- DeepSeek MLA Q4-KV `6`-block K + `4`-block V geometry (`arch_id = 52`, `32` floats/block):
+    K (`192` floats = `6` blocks = `144 B/head` vs `768 B` FP32) and V (`128` floats = `4` blocks =
+    `96 B/head` vs `512 B` FP32) both achieve exact `16/3 = 5.33x` KV-cache compression, and every
+    `lane < 16` maps bijectively onto `k_rope` blocks `{4, 5}` with identical sub-word coordinates. -/
+theorem mla_q4kv_6blk_k_4blk_v_bijection (lane : Nat) (hl : lane < 16) :
+    4 + (lane / 8) < 6 ∧
+    (4 + (lane / 8)) * 32 + ((lane / 2) % 4) * 8 + (lane % 2) * 4 = 128 + lane * 4 ∧
+    144 * 16 = 768 * 3 ∧ 96 * 16 = 512 * 3 := by
+  omega
+
+/-- Interleaved DeepSeek RoPE (`arch_id = 50`, `d_rope = 64`, 32 pairs `(2i, 2i+1)`) dot-product
+    permutation invariance: pairing `(q_{2i}, q_{2i+1})` with `(k_{2i}, k_{2i+1})` in-place
+    produces the exact same integer/ring inner product as split-half `(q_even ++ q_odd)` layout. -/
+def dotPairs : List (Int × Int) → List (Int × Int) → Int
+  | (a0, a1) :: as, (b0, b1) :: bs => (a0 * b0 + a1 * b1) + dotPairs as bs
+  | _, _ => 0
+
+theorem mla_interleaved_rope_eq_split_half :
+    ∀ (qs ks : List (Int × Int)), qs.length = ks.length →
+      dotPairs qs ks = dotList (qs.map Prod.fst) (ks.map Prod.fst) +
+                       dotList (qs.map Prod.snd) (ks.map Prod.snd) := by
+  intro qs
+  induction qs with
+  | nil =>
+    intro ks hlen
+    cases ks with
+    | nil => rfl
+    | cons _ _ => simp at hlen
+  | cons q qs ih =>
+    intro ks hlen
+    cases ks with
+    | nil => simp at hlen
+    | cons k ks =>
+      have hsub : qs.length = ks.length := by simpa using hlen
+      have hrec := ih ks hsub
+      rcases q with ⟨q0, q1⟩
+      rcases k with ⟨k0, k1⟩
+      simp only [dotPairs, List.map_cons, dotList]
+      omega
+
+/-- Hardware `VK_KHR_cooperative_matrix` `16x32` Batched Q4 GEMM (`arch_id = 53`) tile coverage
+    & workgroup SRAM bounds:
+    - `2 x 4 = 8` `8x8` FP32 accumulators partition `sC[16x32]` (`512` floats = `2,048 B`) disjointly;
+    - `sA[16x8]` (`128` f16 = `256 B`) loaded 4 elems/lane (`lid + p*32 < 128`);
+    - `sB[8x32]` (`256` f16 = `512 B`) dequantized 8 nibbles/lane (`ni*32 + lid < 256`);
+    - Total workgroup SRAM = `2,816 B < 4,096 B`. -/
+theorem coopmat_batch16_16x32_sram_tile_bounds (lid p ni i j : Nat)
+    (hl : lid < 32) (hp : p < 4) (hni : ni < 8) (hi : i < 2) (hj : j < 4) :
+    lid + p * 32 < 128 ∧
+    ni * 32 + lid < 256 ∧
+    (i * 8 + 7) * 32 + (j * 8 + 7) < 512 ∧
+    256 + 512 + 2048 = 2816 := by
+  omega
+
 end NobleTensorErrorBounds

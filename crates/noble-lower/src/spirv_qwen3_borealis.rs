@@ -26,8 +26,9 @@ use serde::Serialize;
 
 use crate::spirv_coopmat::{
     emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm, emit_spirv15_borealis_coopmat_fp16_f32_gemm,
-    emit_spirv15_borealis_coopmat_q4_f32_gemm, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
-    BOREALIS_COOPMAT_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_V3_MAGIC,
+    emit_spirv15_borealis_coopmat_q4_f32_gemm, emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32,
+    BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_ARCH_ID,
+    BOREALIS_COOPMAT_NFAT_V3_MAGIC, BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID,
     BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
 };
 use crate::spirv_qwen3_superopt::{
@@ -105,6 +106,14 @@ use crate::tensor_spirv_v7_100x::{
     BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID,
     BOREALIS_Q4_GEMM_BATCH_UVEC4_BF16_ARCH_ID,
     BOREALIS_RMSNORM_BATCH_VEC4_BF16_ARCH_ID,
+};
+use crate::tensor_spirv_v8_deepseek::{
+    compile_borealis_bf16_gemv_vec4, compile_borealis_mla_attn_flash8_d192_v128,
+    compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128,
+    compile_borealis_mla_qk_rope_d192_kv_pack, BOREALIS_BF16_GEMV_VEC4_ARCH_ID,
+    BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID,
+    BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID,
+    BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID,
 };
 use crate::tensor_kernels::{
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
@@ -2756,6 +2765,11 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q2_ARCH_ID, compile_borealis_moe_fused_gate_up_swiglu_q2_uvec4_bf16()?),
         (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q2_ARCH_ID, compile_borealis_moe_fused_down_reduce_q2_uvec4_bf16()?),
         (BOREALIS_Q4_GEMM_BATCH16_UVEC4_BF16_ARCH_ID, compile_borealis_q4_gemm_batch16_uvec4_bf16()?),
+        (BOREALIS_BF16_GEMV_VEC4_ARCH_ID, compile_borealis_bf16_gemv_vec4()?),
+        (BOREALIS_MLA_QK_ROPE_D192_KV_PACK_ARCH_ID, compile_borealis_mla_qk_rope_d192_kv_pack()?),
+        (BOREALIS_MLA_ATTN_FLASH8_D192_V128_ARCH_ID, compile_borealis_mla_attn_flash8_d192_v128()?),
+        (BOREALIS_MLA_ATTN_FLASH8_Q4KV_BATCH_D192_V128_ARCH_ID, compile_borealis_mla_attn_flash8_q4kv_batch_d192_v128()?),
+        (BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID, emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32()?),
     ];
 
     let count = items.len();

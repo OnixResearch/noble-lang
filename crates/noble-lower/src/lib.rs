@@ -54,6 +54,7 @@ pub mod tensor_kernels;
 pub mod tensor_spirv_compiler;
 pub mod tensor_spirv_v6_ext;
 pub mod tensor_spirv_v7_100x;
+pub mod tensor_spirv_v8_deepseek;
 pub mod unikernel;
 pub mod unikernel_blk;
 pub mod unikernel_mesh;
