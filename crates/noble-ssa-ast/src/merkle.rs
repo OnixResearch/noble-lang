@@ -10,6 +10,7 @@ use noble_pcc_elf_core::nssa_merkle_core::{
     self, NssaMerkleCoreError, NssaMerkleHeaderV2, NSSA_TAG_EDGE_SW_CALLEE,
     NSSA_TAG_EDGE_SW_IMPORT,
 };
+pub use noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32;
 
 use crate::ast::{
     AstError, Blake3Hex, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport,
@@ -524,8 +525,6 @@ pub fn compute_store_world_ssa_blake3(inputs: StoreWorldHashInputs<'_>) -> Resul
 pub fn compute_portable_store_world_prog_blake3(prog: &StoreWorldSsaProgram) -> Result<[u8; 32], AstError> {
     let StoreWorldSsaProgram {
         fn_name: _, arity, num_slots, frame_bytes: _, body, ret_slot, entry_pre,
-        #[cfg(feature = "experimental-vcgen-annotations")] postconditions: _,
-        #[cfg(feature = "experimental-vcgen-annotations")] loop_invariants: _,
         callees, sw_callees, sw_imports, ssa_blake3: _, _def_init_checked: _,
     } = prog;
     let mut buf = Vec::with_capacity(512);
@@ -633,8 +632,6 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
 ) -> Result<StoreWorldMerkleNode, AstError> {
     let StoreWorldSsaProgram {
         fn_name, arity, num_slots, frame_bytes: _, body, ret_slot, entry_pre,
-        #[cfg(feature = "experimental-vcgen-annotations")] postconditions: _,
-        #[cfg(feature = "experimental-vcgen-annotations")] loop_invariants: _,
         callees, sw_callees, sw_imports, ssa_blake3: _, _def_init_checked: _,
     } = prog;
 

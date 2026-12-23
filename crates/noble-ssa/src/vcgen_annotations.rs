@@ -2,18 +2,18 @@
 //! Experimental optional `@post` / `@inv` first-order annotation AST, parser, and Merkle digest
 //! (`experimental-vcgen-annotations` feature — strictly excluded from the default Option B PCC TCB).
 
-use alloc::{
+use std::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
 use core::fmt;
 
-use crate::ast::{AstError, Blake3Hex, LoadWidth};
-use crate::merkle::blake3_domain;
-use crate::parser::{coded_err, parse_u64_imm, validate_var_name};
+use noble_ssa_ast::ast::{AstError, Blake3Hex, LoadWidth};
+use noble_ssa_ast::merkle::blake3_domain;
+use noble_ssa_ast::parser::{coded_err, parse_u64_imm, validate_var_name};
 
 pub const MAX_SPEC_DEPTH: usize = 32;
 pub const MAX_SPEC_ANNOTATIONS: usize = 256;
@@ -168,139 +168,6 @@ pub struct LoopInvariant {
     pub iter_slot: usize,
     pub count_slot: usize,
     pub pred: SpecPred,
-}
-
-/// Closed outcome for parser directive interception hooks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DirectiveStep {
-    Handled,
-    NotDirective,
-}
-
-/// Feature-gated parser accumulator for `@post` and `@inv` annotations.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct VcGenParserState {
-    pending_posts: Vec<(usize, String)>,
-    pub(crate) postconditions: Vec<PostAnnotation>,
-    pub(crate) loop_invariants: Vec<LoopInvariant>,
-    next_loop_idx: usize,
-}
-
-impl VcGenParserState {
-    pub(crate) fn try_parse_top_directive(
-        &mut self,
-        line: &str,
-        line_no: usize,
-    ) -> Result<DirectiveStep, AstError> {
-        if let Some(rest) = line.strip_prefix("@post ") {
-            if self.pending_posts.len() >= MAX_SPEC_ANNOTATIONS {
-                return Err(spec_err(
-                    line_no,
-                    format!("too many `@post` annotations (cap {MAX_SPEC_ANNOTATIONS})"),
-                ));
-            }
-            self.pending_posts.push((line_no, rest.trim().to_string()));
-            Ok(DirectiveStep::Handled)
-        } else if line == "@post" {
-            Err(spec_err(line_no, "empty `@post` directive"))
-        } else if line == "@inv" || line.starts_with("@inv ") {
-            Err(coded_err(
-                "E_SW_ORPHAN_INV",
-                line_no,
-                "`@inv` is only permitted immediately before a `for` loop",
-            ))
-        } else {
-            Ok(DirectiveStep::NotDirective)
-        }
-    }
-
-    pub(crate) fn finish_posts(
-        &mut self,
-        slots: &BTreeMap<String, usize>,
-        defined: &BTreeSet<String>,
-    ) -> Result<(), AstError> {
-        let pending = core::mem::take(&mut self.pending_posts);
-        for (post_line, raw_post) in pending {
-            let pred = parse_spec_pred(
-                &raw_post,
-                post_line,
-                SpecScopeMode::Postcondition,
-                slots,
-                defined,
-            )?;
-            self.postconditions.push(PostAnnotation { pred });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_no_orphan_invs(pending_invs: &[(usize, String)]) -> Result<(), AstError> {
-        if let Some((inv_line, _)) = pending_invs.first() {
-            return Err(coded_err(
-                "E_SW_ORPHAN_INV",
-                *inv_line,
-                "`@inv` must be immediately followed by a `for` loop",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn try_parse_block_directive(
-        &self,
-        line: &str,
-        line_no: usize,
-        pending_invs: &mut Vec<(usize, String)>,
-    ) -> Result<DirectiveStep, AstError> {
-        if line == "@post" || line.starts_with("@post ") {
-            return Err(coded_err(
-                "E_SW_SPEC_MISPLACED",
-                line_no,
-                "`@post` is only permitted before the `fn` header",
-            ));
-        }
-        if line == "@inv" {
-            return Err(spec_err(line_no, "empty `@inv` directive"));
-        }
-        if let Some(rest) = line.strip_prefix("@inv ") {
-            let total = self.loop_invariants.len().saturating_add(pending_invs.len());
-            if total >= MAX_SPEC_ANNOTATIONS {
-                return Err(spec_err(
-                    line_no,
-                    format!("too many `@inv` annotations (cap {MAX_SPEC_ANNOTATIONS})"),
-                ));
-            }
-            pending_invs.push((line_no, rest.trim().to_string()));
-            return Ok(DirectiveStep::Handled);
-        }
-        Ok(DirectiveStep::NotDirective)
-    }
-
-    pub(crate) fn finish_loop_invs(
-        &mut self,
-        pending_invs: Vec<(usize, String)>,
-        iter_slot: usize,
-        count_slot: usize,
-        slots: &BTreeMap<String, usize>,
-        defined: &BTreeSet<String>,
-    ) -> Result<(), AstError> {
-        let loop_idx = self.next_loop_idx;
-        self.next_loop_idx = self.next_loop_idx.saturating_add(1);
-        for (inv_line, raw_inv) in pending_invs {
-            let pred = parse_spec_pred(
-                &raw_inv,
-                inv_line,
-                SpecScopeMode::LoopInvariant,
-                slots,
-                defined,
-            )?;
-            self.loop_invariants.push(LoopInvariant {
-                loop_idx,
-                iter_slot,
-                count_slot,
-                pred,
-            });
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -901,7 +768,7 @@ pub fn parse_spec_pred(
 }
 
 fn push_checked_u32(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), AstError> {
-    let v = noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32(val).map_err(|_| {
+    let v = noble_ssa_ast::merkle::checked_usize_to_u32(val).map_err(|_| {
         AstError::new(
             "E_SW_MERKLE_OVERFLOW",
             format!("{label} value {val} exceeds u32::MAX"),

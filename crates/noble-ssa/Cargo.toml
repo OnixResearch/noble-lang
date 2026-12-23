@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-experimental-vcgen-annotations = ["noble-ssa-ast/experimental-vcgen-annotations"]
+experimental-vcgen-annotations = []
 
 [dependencies]
 noble-ssa-ast = { path = "../noble-ssa-ast" }

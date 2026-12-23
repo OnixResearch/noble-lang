@@ -15,6 +15,8 @@
 pub mod admit_minimal_bridge;
 pub mod baremetal_npkg;
 #[cfg(all(feature = "std", unix))]
+pub mod dogfood_crypto_complete;
+#[cfg(all(feature = "std", unix))]
 pub mod dogfood_crypto_ports;
 #[cfg(all(feature = "std", unix))]
 pub mod dogfood_fleet_crypto;
@@ -32,6 +34,8 @@ mod manifest_elf;
 pub mod os_exec_memory;
 pub mod stdlib_cabi;
 
+#[cfg(all(feature = "std", unix))]
+pub use dogfood_crypto_complete::AdmittedCryptoCompleteRuntime;
 #[cfg(all(feature = "std", unix))]
 pub use dogfood_crypto_ports::{AdmittedNpkgHashKernel, AdmittedNpkgLmsVerifier};
 #[cfg(all(feature = "std", unix))]

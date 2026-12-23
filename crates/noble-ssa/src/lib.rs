@@ -18,6 +18,8 @@ pub mod os_roles;
 pub mod pcc_ssa;
 pub mod ssa_surface;
 pub mod sw_merkle_bridge;
+#[cfg(feature = "experimental-vcgen-annotations")]
+pub mod vcgen_annotations;
 
 pub use pcc_ssa::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, parse_pcc_mem_ssa_function,

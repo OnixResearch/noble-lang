@@ -5169,7 +5169,7 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/vcgen_annotations.rs"
+        "crates/noble-ssa/src/vcgen_annotations.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
@@ -5186,7 +5186,7 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/vcgen_annotations.rs"
+        "crates/noble-ssa/src/vcgen_annotations.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
@@ -5203,7 +5203,7 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/vcgen_annotations.rs"
+        "crates/noble-ssa/src/vcgen_annotations.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },

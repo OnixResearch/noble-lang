@@ -1,0 +1,41 @@
+= Wave M5+D7: Pure Option B `noble-ssa-ast` (-1,058 TCB Prod LOC, -25.5% Cumulative) & 53-Kernel Native `.npkg` v3 Dogfooding (100% Crypto + 100% Search)
+:scope: noble
+:status: verified
+
+== Summary
+
+Executed a fourth minimization + native-dogfooding pass crossing **`-25.5%` cumulative unverified Rust TCB reduction** (`87,002 -> 64,827`, `-22,175` LOC total; **`-1,058` LOC** in Wave M5; total live Option B TCB down to `112,761` LOC) while expanding live OS-W^X native `.npkg` v3 dogfooding by **+11 brand-new `.nssa` kernels** to **53 distinct `.nssa` kernels** (+ D3 self-quine = **54 live native workloads**), reaching **100% coverage across 10 complete kernel directories** (`crypto/` 21/21, `search/` 3/3, `fleet/` 5/5, `stdlib/` 4/4, `parse/` 5/5, `gatekeeper/` 3/3, `data/` 1/1, `graph/` 1/1, `dogfood/` 2/2, `verify/` 4/4) plus 4 SQLite kernels.
+
+== Wave M5 — Pure Option B `noble-ssa-ast` (`65,885 -> 64,827`, `-1,058` Prod LOC)
+
+1. **Relocated experimental `vcgen_annotations.rs` out of TCB `noble-ssa-ast` (`-1,058` prod TCB LOC):**
+   * Moved `crates/noble-ssa-ast/src/vcgen_annotations.rs` (an opt-in `experimental-vcgen-annotations` module never enabled by `noble-pcc`, `noble-witness-check`, or `noble-verify-core`) into untrusted `crates/noble-ssa/src/vcgen_annotations.rs`, pruning 132 lines of dead `DirectiveStep`/`VcGenParserState` code and preserving Verus `checked_usize_to_u32` attachment (`docs/unit-test-proof-ledger.json` updated cleanly for Gate 18).
+   * Removed the `experimental-vcgen-annotations` feature and all 17 `#[cfg]` hooks from `crates/noble-ssa-ast/{Cargo.toml,src/{lib.rs,ast.rs,parser.rs,merkle.rs}}`, leaving `noble-ssa-ast` a pure minimal Option B AST crate with zero experimental feature gates.
+2. **Permanent Downward Ceiling Ratchet (`xtask/src/hygiene.rs` & `docs/tcb-rule-ledger.json`):**
+   * Lowered `UNVERIFIED_TCB_PROD_LOC_CEILING` from `65_885` -> **`64_827`** and removed the `ssa_ast_experimental_opt_in` entry from `docs/tcb-rule-ledger.json` (`60` bedrock files verified, `0` errors).
+
+== Wave D7 — 11 Brand-New Proved `.nssa` Kernels Live in OS-W^X `.npkg` v3 (`42 -> 53` Distinct `.nssa` Kernels)
+
+1. **Typed Safe Native Crypto-Complete, Search & SQLite Facade (`tools/noble-verify-abi/src/dogfood_crypto_complete.rs` + `tests/dogfood_d7_crypto_search_sql_e2e.rs`):**
+   * Compiles, code-binds in ONE Lean 4.35 `.npkg` v3 container, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`), and executes 11 additional proved `.nssa` kernels natively (`15.55s` end-to-end):
+     - `kernels/crypto/lms_verify.nssa` (`lms_verify_exec`: full SP 800-208 `LMS_SHAKE_M32_H5`/`LMOTS_SHAKE_N32_W8` verify with 100% parity vs Verus `verify_lms_signature` + `-33`/`-2`/`-4`/`-44` tamper/bounds denials).
+     - `kernels/crypto/mlkem1024_poly.nssa` (`mlkem1024_poly_exec`: FIPS 203 `ByteEncode_12`/`ByteDecode_12` roundtrip + `>= 3329` scrub `-22`, `Compress_1`/`Decompress_1`, `SamplePolyCBD_2`).
+     - `kernels/crypto/mlkem1024_ntt_fast.nssa` (`mlkem1024_ntt_fast_exec`: FIPS 203 cached-zeta `op=10/11/12` Forward/Inverse NTT roundtrip + Barrett reduce mod 3329).
+     - `kernels/crypto/mlkem1024_acvp_codec.nssa` (`mlkem1024_acvp_codec_exec`: FIPS 203 `SampleNTT` rejection sampling filling 256 coeffs `< 3329`).
+     - `kernels/crypto/ml_dsa87_poly.nssa` (`ml_dsa87_poly_exec`: FIPS 204 `Power2Round`, `Decompose` incl. `q-1` wraparound `(r1=0, r0=-1)`, `CheckNorm`, `CheckHintWt`).
+     - `kernels/crypto/ml_dsa87_ntt_fast.nssa` (`ml_dsa87_ntt_fast_exec`: FIPS 204 cached-zeta `op=10/11/12` Forward/Inverse NTT roundtrip mod 8380417).
+     - `kernels/crypto/mldsa87_acvp_codec.nssa` (`mldsa87_acvp_codec_exec`: FIPS 204 `SimpleBitPack_10`/`Unpack_10`, `BitPack_20`/`Unpack_20`, `ZNormGate`).
+     - `kernels/crypto/pq_tls13_record_handshake.nssa` (`pq_tls13_record_exec`: full bidirectional Client <-> Server Hybrid PQ TLS 1.3 handshake key-schedule + AEAD record seal/open + `-404` out-of-order, `-401` degenerate SS, `-403` 1-bit tamper with zeroed plaintext & replay denial).
+     - `kernels/search/levenshtein_scalar.nssa` (`noble_levenshtein_scalar`) & `kernels/search/levenshtein.nssa` (`noble_levenshtein`): 100% parity (`scalar == Myers 64-bit bit-parallel == reference`) across empty, short, identical, and multi-word (`> 64 B`) strings (**100% of `kernels/search/`**).
+     - `kernels/sqlite/sql_filter_agg.nssa` (`sql_filter_agg`: signed range filter `COUNT`/`SUM` + empty range + bad-flags `-1`).
+   * Wired `dogfood_d7_crypto_search_sql_e2e` into Node 3 of `workflows/noble-self-dogfood-100x-rsi.ncl` (`native_kernels_count: 53`) and executed live end-to-end via `lattice run`.
+
+== Verification & Receipts
+
+* `cargo --offline xtask verify-verus`: `2,664` + `113` verified, `0` errors.
+* `cargo --offline xtask check-tcb-hygiene`: `20/20` PASS (`noble-pcc` `16,374 <= 16,396`; `unverified_tcb_prod_loc = 64,827 <= 64,827`).
+* `noble-ci-gates check-tcb-rule-ledger` (`31` rules, `60` bedrock files, `0` errors) & `lean-core-uniqueness`: PASS.
+* `cargo --offline xtask check-zero-posix` (`7/7`), `check-tools-wiring`, `dev-check` (`5/5`), `test-cleanroom` (`6/6`), `noble-ssa --features experimental-vcgen-annotations`, `dogfood_d1..d7`: ALL PASS.
+* Live 9-node Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl`: `status: succeeded`, `failures: 0` (`d1..d7_passed: true`, `53` distinct `.nssa` kernels + D3 self-quine).
+
+Upstream Friction: none

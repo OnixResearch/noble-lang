@@ -29,7 +29,7 @@ use crate::nssa_call_ir::{
 };
 use crate::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 #[cfg(feature = "experimental-vcgen-annotations")]
-pub use noble_ssa_ast::{
+pub use crate::vcgen_annotations::{
     compute_spec_annotations_blake3, parse_spec_pred, LoopInvariant, PostAnnotation, SpecArithOp,
     SpecCmpOp, SpecExpr, SpecMemSnapshot, SpecPred, SpecScopeMode, MAX_SPEC_ANNOTATIONS,
     MAX_SPEC_DEPTH, SPEC_ANNOTATIONS_DOMAIN,

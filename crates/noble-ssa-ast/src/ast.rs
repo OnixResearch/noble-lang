@@ -423,10 +423,6 @@ pub struct StoreWorldSsaProgram {
     pub(crate) entry_pre: StoreWorldEntryPre, pub(crate) callees: Vec<ResolvedBuiltinCallee>,
     pub(crate) sw_callees: Vec<ResolvedSwCallee>, pub(crate) sw_imports: Vec<ResolvedSwImport>,
     pub(crate) ssa_blake3: Blake3Hex, pub(crate) _def_init_checked: CheckedDefInit,
-    #[cfg(feature = "experimental-vcgen-annotations")]
-    pub(crate) postconditions: Vec<crate::vcgen_annotations::PostAnnotation>,
-    #[cfg(feature = "experimental-vcgen-annotations")]
-    pub(crate) loop_invariants: Vec<crate::vcgen_annotations::LoopInvariant>,
 }
 
 impl StoreWorldSsaProgram {
@@ -437,10 +433,6 @@ impl StoreWorldSsaProgram {
     pub fn body(&self) -> &StoreWorldStmt { &self.body }
     pub const fn ret_slot(&self) -> usize { self.ret_slot }
     pub fn entry_pre(&self) -> &StoreWorldEntryPre { &self.entry_pre }
-    #[cfg(feature = "experimental-vcgen-annotations")]
-    pub fn postconditions(&self) -> &[crate::vcgen_annotations::PostAnnotation] { &self.postconditions }
-    #[cfg(feature = "experimental-vcgen-annotations")]
-    pub fn loop_invariants(&self) -> &[crate::vcgen_annotations::LoopInvariant] { &self.loop_invariants }
     pub fn callees(&self) -> &[ResolvedBuiltinCallee] { &self.callees }
     pub fn sw_callees(&self) -> &[ResolvedSwCallee] { &self.sw_callees }
     pub fn sw_imports(&self) -> &[ResolvedSwImport] { &self.sw_imports }

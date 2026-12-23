@@ -26,7 +26,7 @@ fn parse_err(line_no: usize, msg: impl fmt::Display) -> AstError {
     AstError::new("E_SW_PARSE", format!("line {line_no}: {msg}"))
 }
 
-pub(crate) fn coded_err(code: &str, line_no: usize, msg: impl fmt::Display) -> AstError {
+pub fn coded_err(code: &str, line_no: usize, msg: impl fmt::Display) -> AstError {
     AstError::new(code, format!("line {line_no}: {msg}"))
 }
 
@@ -60,7 +60,7 @@ fn strip_comment(line: &str) -> &str {
     &line[..end]
 }
 
-pub(crate) fn validate_var_name(name: &str, line_no: usize) -> Result<String, AstError> {
+pub fn validate_var_name(name: &str, line_no: usize) -> Result<String, AstError> {
     let trimmed = name.trim();
     match nssa_parser_core::validate_nssa_var_name(trimmed.as_bytes()) {
         Ok(()) => Ok(trimmed.to_string()),
@@ -72,7 +72,7 @@ pub(crate) fn validate_var_name(name: &str, line_no: usize) -> Result<String, As
     }
 }
 
-pub(crate) fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> {
+pub fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> {
     match nssa_parser_core::parse_nssa_u64_imm(tok.as_bytes()) {
         Ok(v) => Ok(v),
         Err(NssaParserCoreError::LeadingPlusForbidden) => {
@@ -134,8 +134,6 @@ enum BlockClose { Brace, ElseBrace, ElseIf { rest: String, line_no: usize } }
 
 struct SwParser<'a, R: CalleeLookup> {
     lines: Vec<(usize, String)>, pos: usize, resolver: &'a R, entry_pre: StoreWorldEntryPre,
-    #[cfg(feature = "experimental-vcgen-annotations")]
-    vcgen: crate::vcgen_annotations::VcGenParserState,
     slots: BTreeMap<String, usize>, defined: BTreeSet<String>, def_init_bits: NssaDefInitBitset, nesting_depth: usize,
     loop_depth: usize, next_slot: usize, callees: Vec<ResolvedBuiltinCallee>,
     sw_callees: Vec<ResolvedSwCallee>, sw_imports: Vec<ResolvedSwImport>,
@@ -153,8 +151,6 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         }
         Self {
             lines, pos: 0, resolver, entry_pre: StoreWorldEntryPre::default(),
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            vcgen: crate::vcgen_annotations::VcGenParserState::default(),
             slots: BTreeMap::new(), defined: BTreeSet::new(), def_init_bits: nssa_merkle_core::def_init_empty(), nesting_depth: 0, loop_depth: 0,
             next_slot: 4, callees: Vec::new(), sw_callees: Vec::new(), sw_imports: Vec::new(),
             callee_by_hash: BTreeMap::new(), sw_callee_by_hash: BTreeMap::new(),
@@ -422,17 +418,10 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             } else if line == "@pre" {
                 return Err(parse_err(line_no, "empty `@pre` directive"));
             }
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            if self.vcgen.try_parse_top_directive(&line, line_no)? == crate::vcgen_annotations::DirectiveStep::Handled {
-                self.pos = self.pos.saturating_add(1);
-                continue;
-            }
             break;
         }
         self.entry_pre = entry_pre.clone();
         let (fn_name, arity) = self.parse_fn_header()?;
-        #[cfg(feature = "experimental-vcgen-annotations")]
-        self.vcgen.finish_posts(&self.slots, &self.defined)?;
         let (stmts, ret_opt, _close) = self.parse_block(BlockMode::TopLevel)?;
         if nssa_merkle_core::check_whole_input_exhausted(self.pos, self.lines.len()).is_err() {
             let (trail_line, trailing) = self.lines.get(self.pos).map_or((0, ""), |(l, s)| (*l, s.as_str()));
@@ -456,10 +445,6 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         })?;
         Ok(StoreWorldSsaProgram {
             fn_name, arity, num_slots, frame_bytes, body, ret_slot, entry_pre,
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            postconditions: self.vcgen.postconditions.clone(),
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            loop_invariants: self.vcgen.loop_invariants.clone(),
             callees: self.callees.clone(), sw_callees: self.sw_callees.clone(),
             sw_imports: self.sw_imports.clone(), ssa_blake3, _def_init_checked: CheckedDefInit,
         })
@@ -495,39 +480,24 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         let is_top_level = mode == BlockMode::TopLevel;
         let mut stmts = Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64));
         let mut ret_slot: Option<usize> = None;
-        #[cfg(feature = "experimental-vcgen-annotations")]
-        let mut pending_invs: Vec<(usize, String)> = Vec::new();
         while self.pos < self.lines.len() {
             let (line_no, line) = self.lines[self.pos].clone();
             self.pos = self.pos.saturating_add(1);
             if line == "}" {
-                #[cfg(feature = "experimental-vcgen-annotations")]
-                crate::vcgen_annotations::VcGenParserState::check_no_orphan_invs(&pending_invs)?;
                 return Ok((stmts, ret_slot, BlockClose::Brace));
             }
             if let Some(after_brace) = line.strip_prefix('}') {
-                #[cfg(feature = "experimental-vcgen-annotations")]
-                crate::vcgen_annotations::VcGenParserState::check_no_orphan_invs(&pending_invs)?;
                 let close = Self::parse_close_brace(mode, &line, after_brace.trim(), line_no)?;
                 return Ok((stmts, ret_slot, close));
             }
             if nssa_merkle_core::check_stmt_after_ret(is_top_level, ret_slot.is_some()).is_err() {
                 return Err(coded_err("E_SW_UNREACHABLE_AFTER_RET", line_no, format!("statement `{line}` after terminal `ret` is unreachable")));
             }
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            if self.vcgen.try_parse_block_directive(&line, line_no, &mut pending_invs)? == crate::vcgen_annotations::DirectiveStep::Handled {
-                continue;
-            }
             if let Some(rest) = line.strip_prefix("for ") {
-                #[cfg(feature = "experimental-vcgen-annotations")]
-                let stmt = self.parse_for_stmt(rest, line_no, &mut stmts, core::mem::take(&mut pending_invs))?;
-                #[cfg(not(feature = "experimental-vcgen-annotations"))]
                 let stmt = self.parse_for_stmt(rest, line_no, &mut stmts)?;
                 stmts.push(stmt);
                 continue;
             }
-            #[cfg(feature = "experimental-vcgen-annotations")]
-            crate::vcgen_annotations::VcGenParserState::check_no_orphan_invs(&pending_invs)?;
             if let Some(arg) = line.strip_prefix("ret ") {
                 if !is_top_level {
                     return Err(parse_err(line_no, "`ret` is only permitted at function top level"));
@@ -752,7 +722,6 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
 
     fn parse_for_stmt(
         &mut self, rest: &str, line_no: usize, outer_stmts: &mut Vec<StoreWorldStmt>,
-        #[cfg(feature = "experimental-vcgen-annotations")] pending_invs: Vec<(usize, String)>,
     ) -> Result<StoreWorldStmt, AstError> {
         let next_depth = nssa_merkle_core::check_enter_nesting_depth(self.nesting_depth).map_err(|_| {
             coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"))
@@ -769,8 +738,6 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             self.def_init_bits = pre_bits;
             return Err(parse_err(line_no, "`for` iterator slot must differ from count slot"));
         }
-        #[cfg(feature = "experimental-vcgen-annotations")]
-        self.vcgen.finish_loop_invs(pending_invs, iter_slot, count_slot, &self.slots, &self.defined)?;
         self.nesting_depth = next_depth;
         self.loop_depth = self.loop_depth.saturating_add(1);
         let body_res = self.parse_block(BlockMode::ClosedOnly);
