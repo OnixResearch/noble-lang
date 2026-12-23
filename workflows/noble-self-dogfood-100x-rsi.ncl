@@ -2,11 +2,12 @@
 # End-to-End Closed-Loop Self-Optimization of Noble's Own Verifier, Crypto, Translation-Validator
 # (TV), Dogfood, and Gatekeeper `.nssa` Hot Paths.
 #
-# Topology (8 nodes: 6 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
+# Topology (9 nodes: 7 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
 #
 #   freeze_self_specs_and_dogfood_gate (Node 0) ---------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) ----------------------------------+
 #     -> compiler_tv_evolve_hott_and_lower (Node 2) -----------------------------+
+#     -> native_npkg_v3_dogfood_d1_d2_d3 (Node 8) -------------------------------+
 #     -> execd_pku_eval_and_market_hotswap (Node 3)                              |
 #     -> condition_pareto_and_soundness (Node 4)                                 |
 #          |                              |                                      |
@@ -254,6 +255,23 @@ let compiler_tv_evolve_hott_and_lower_cmd =
   ++ "echo \"self-rsi:compiler_tv_evolve_hott_and_lower:lowered\""
 in
 
+let native_npkg_v3_dogfood_d1_d2_d3_cmd =
+  prologue
+  ++ "test -f \"$OUT_ROOT/pareto-lowering.json\"; "
+  ++ "D1_OK=0; D2_OK=0; D3_OK=0; "
+  ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d1_native_e2e > \"$OUT_ROOT/dogfood-d1.log\" 2>&1; then D1_OK=1; fi; "
+  ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d2_crypto_sqlite_e2e > \"$OUT_ROOT/dogfood-d2.log\" 2>&1; then D2_OK=1; fi; "
+  ++ "if \"$CARGO\" --offline test --manifest-path tools/noble-verify-abi/Cargo.toml --test dogfood_d3_self_quine_e2e > \"$OUT_ROOT/dogfood-d3.log\" 2>&1; then D3_OK=1; fi; "
+  ++ "ALL_D=false; if [ \"$D1_OK\" -eq 1 ] && [ \"$D2_OK\" -eq 1 ] && [ \"$D3_OK\" -eq 1 ]; then ALL_D=true; fi; "
+  ++ "printf '{\"schema\":\"noble-native-npkg-v3-dogfood/v1\",\"trust_role\":\"native_npkg_v3_dogfood_gate\",\"d1_passed\":%s,\"d2_passed\":%s,\"d3_passed\":%s,\"all_passed\":%s}\\n' "
+  ++ "  \"$([ \"$D1_OK\" -eq 1 ] && echo true || echo false)\" "
+  ++ "  \"$([ \"$D2_OK\" -eq 1 ] && echo true || echo false)\" "
+  ++ "  \"$([ \"$D3_OK\" -eq 1 ] && echo true || echo false)\" "
+  ++ "  \"$ALL_D\" > \"$OUT_ROOT/native-npkg-v3-dogfood.json\"; "
+  ++ "if [ \"$ALL_D\" != \"true\" ]; then echo \"FAIL-CLOSED: native .npkg v3 dogfood wave failed (D1=$D1_OK D2=$D2_OK D3=$D3_OK)\" >&2; exit 1; fi; "
+  ++ "echo \"self-rsi:native_npkg_v3_dogfood_d1_d2_d3:passed\""
+in
+
 let execd_pku_eval_and_market_hotswap_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/dogfood-gate.json\"; "
@@ -263,6 +281,7 @@ let execd_pku_eval_and_market_hotswap_cmd =
   ++ "test -f \"$OUT_ROOT/rep-transport-rsi.json\"; "
   ++ "test -f \"$OUT_ROOT/opt-path-groupoid.json\"; "
   ++ "test -f \"$OUT_ROOT/pareto-lowering.json\"; "
+  ++ "test -f \"$OUT_ROOT/native-npkg-v3-dogfood.json\"; "
   ++ "EXEC_BIN=\"$(resolve_tool_bin \"${NOBLE_EXEC_BIN:-}\" noble-exec tools/noble-execd || true)\"; "
   ++ "if [ -z \"$EXEC_BIN\" ]; then "
   ++ "  \"$CARGO\" --offline build --manifest-path tools/noble-execd/Cargo.toml --bin noble-exec >/dev/null; "
@@ -351,50 +370,56 @@ in
     name = "noble-self-dogfood-100x-rsi",
     description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs_and_dogfood_gate (noble dogfood-gate incl. two-level-guard + 18/18 Spec-Breaker dossiers + 12-target canonical spec_id freeze) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_hott_and_lower (noble-lower evolve-passes + rep-transport-rsi + opt-path-groupoid + multi-route Pareto lowering) -> execd_pku_eval_and_market_hotswap (noble-exec rsi-eval PKU/CA-Fabric + noble-iroh-store rsi-market-hotswap 4-round W^X hot-swap + 17/17 TCB hygiene + Pareto monotonicity) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill | fail_closed_rsi_denied) -> native Merge.",
     created = "2026-12-21T18:20:00Z",
-    modified = "2026-12-21T19:50:00Z",
+    modified = "2026-12-23T03:00:00Z",
   },
   nodes = [
     shell_node     0 "freeze_self_specs_and_dogfood_gate" 0  0 0,
     shell_node     1 "fastvc_and_valence_prefilter"       4  1 0,
     shell_node     2 "compiler_tv_evolve_hott_and_lower"  8  2 0,
-    shell_node     3 "execd_pku_eval_and_market_hotswap"  12 3 0,
-    condition_node 4 "condition_pareto_and_soundness"     16 ["passed", "denied"] 4 0,
-    shell_node     5 "promote_hotswap_and_distill_hints"  19 5 0,
-    shell_node     6 "fail_closed_rsi_denied"             23 5 1,
-    merge_node     7 "merge_self_rsi_receipt"             27 [
+    shell_node     3 "native_npkg_v3_dogfood_d1_d2_d3"    12 3 0,
+    shell_node     4 "execd_pku_eval_and_market_hotswap"  16 4 0,
+    condition_node 5 "condition_pareto_and_soundness"     20 ["passed", "denied"] 5 0,
+    shell_node     6 "promote_hotswap_and_distill_hints"  23 6 0,
+    shell_node     7 "fail_closed_rsi_denied"             27 6 1,
+    merge_node     8 "merge_self_rsi_receipt"             31 [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",
+      "native_npkg_v3_dogfood_d1_d2_d3",
       "promote_hotswap_and_distill_hints",
-    ] 6 0,
+    ] 7 0,
   ],
   edges = [
     { source = 1,  target = 4  },
     { source = 5,  target = 8  },
     { source = 9,  target = 12 },
     { source = 13, target = 16 },
-    { source = 17, target = 19 },
-    { source = 18, target = 23 },
-    { source = 1,  target = 27 },
-    { source = 5,  target = 28 },
-    { source = 9,  target = 29 },
-    { source = 20, target = 30 },
+    { source = 17, target = 20 },
+    { source = 21, target = 23 },
+    { source = 22, target = 27 },
+    { source = 1,  target = 31 },
+    { source = 5,  target = 32 },
+    { source = 9,  target = 33 },
+    { source = 13, target = 34 },
+    { source = 24, target = 35 },
   ],
   configs = [
     shell     0 180 freeze_self_specs_and_dogfood_gate_cmd,
     shell     1 120 fastvc_and_valence_prefilter_cmd,
     shell     2 300 compiler_tv_evolve_hott_and_lower_cmd,
-    shell     3 360 execd_pku_eval_and_market_hotswap_cmd,
-    condition 4 [
+    shell     3 360 native_npkg_v3_dogfood_d1_d2_d3_cmd,
+    shell     4 360 execd_pku_eval_and_market_hotswap_cmd,
+    condition 5 [
       { label = "passed", predicate = "contains:self-rsi-pareto-eval:passed" },
       { label = "denied", predicate = "contains:self-rsi-pareto-eval:denied" },
     ],
-    shell     5 240 promote_hotswap_and_distill_hints_cmd,
-    shell     6 15  fail_closed_rsi_denied_cmd,
-    merge     7 "collect" [
+    shell     6 240 promote_hotswap_and_distill_hints_cmd,
+    shell     7 15  fail_closed_rsi_denied_cmd,
+    merge     8 "collect" [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",
+      "native_npkg_v3_dogfood_d1_d2_d3",
       "promote_hotswap_and_distill_hints",
     ],
   ],

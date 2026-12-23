@@ -72,4 +72,4 @@ nickel typecheck workflows/noble-v1-release-gate.ncl
 lattice import workflows/noble-v1-release-gate.ncl
 lattice run noble-v1-release-gate --allow-local-effects --env REQUIRE_CLEAN_TREE=1
 ```
-See [`docs/QUICKSTART.md`](QUICKSTART.md), [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md), [Vault #64 (Pass-3 Audit & `v1.0` Release Gate)](vault/64-v1-production-readiness-audit-and-release-gate.adoc), and [Vault #66 (Rattle Adoption & Zen 5 Hardware Errata Ledger)](vault/66-rattle-adoption-and-zen5-hardware-errata-ledger.adoc).
+See [`docs/QUICKSTART.md`](QUICKSTART.md), [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md), [Vault #64 (Pass-3 Audit & `v1.0` Release Gate)](vault/64-v1-production-readiness-audit-and-release-gate.adoc), [Vault #66 (Rattle Adoption & Zen 5 Hardware Errata Ledger)](vault/66-rattle-adoption-and-zen5-hardware-errata-ledger.adoc), and [Vault #81 (100x Self-Dogfooding Waves D1–D3)](vault/81-100x-self-dogfooding-waves-d1-d2-d3.adoc).

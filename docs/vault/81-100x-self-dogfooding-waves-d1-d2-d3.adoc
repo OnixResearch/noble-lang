@@ -1,0 +1,67 @@
+= 100x Self-Dogfooding Execution Across Noble's Own Stack (Waves D1–D3)
+:scope: noble
+:date: 2026-12-23
+:status: verified
+
+== 1. Overview
+
+Waves D1, D2, and D3 close the dogfooding gap across Noble's compiler, agent firewall, cryptographic verification ports, SQLite delta indexing, wire parsers, daemon admission, and self-hosted CIC proof checking so Noble executes its own `.nssa` kernels **natively as code-bound `.npkg` v3 containers** inside OS-enforced W^X `PROT_READ | PROT_EXEC` memory rather than falling back to pure-Rust AST interpreters or hand-written Rust duplicates.
+
+All three waves preserve every structural TCB downward ratchet:
+
+* Zero `unsafe` in root workspace crates (`#![forbid(unsafe_code)]`); all native RX dispatch and `mprotect(PROT_READ | PROT_EXEC)` + hardware I-cache coherency barriers remain isolated in the sole Gate-17-audited standalone crate `tools/noble-verify-abi`.
+* `unverified_tcb_prod_loc = 69,226 <= 69,226` (zero TCB bloat).
+* `tools_dirs = 37 <= 37`, `tools_crate_manifests = 23 <= 23` (zero tool sprawl).
+* Zero-POSIX `#![no_std]` compilation verified across all 7 targets (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, freestanding C99).
+
+== 2. Wave D1 — Audited Native StoreWorld Runtime, Self-TV, MCP Firewall & Full-Repo Hygiene
+
+* **Audited OS-W^X 4-Arg StoreWorld Execution (`tools/noble-verify-abi/src/os_exec_memory.rs`, `tools/noble-verify-abi/src/dogfood_runtime.rs`):**
+  * Added `OsExecMemoryPort::exec_store_world_4arg` and `exec_store_world_4arg_ro0`, enforcing `RxClean`, `!revoked`, exact `SealedExecRegion` witness match, and `symbol_offset < requested_len` fail-closed before jumping into RX code.
+  * Added `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`, registered in Gate 17 (`xtask/src/admission_gate.rs` — both `ADMISSION_ENTRY_POINTS` and `RX_SEAL_SITES`, bringing the ledger to `10` typed entry points and `6` reviewed RX seal sites). Enforces `verify_npkg_v3_and_admit`, `SealPermit`, `native_exec_image()`, Verus `check_npkg_v3_replay_before_rx` + `check_fat_host_isa_selected`, OS W^X RX sealing + `CPUID; LFENCE` / AArch64 `DC CVAU; DSB ISH; IC IVAU; DSB ISH; ISB`, and sealed BLAKE3 re-verification.
+  * Verified all 5 mandatory Gate 17 refusal controls (`E_NPKG_V3_CODE_BINDING_MISMATCH`, `E_NPKG_V3_MEANING_CLOSURE_MISMATCH`, `E_NPKG_V3_BINDING_REQUIRED`, `E_NPKG_V3_UNBOUND_STATEMENT`, `E_NPKG_V3_UNAUTHENTICATED`) plus irreversible `PROT_NONE` RX revocation (`E_EXEC_MEM_WX_FORBIDDEN`) in `tools/noble-verify-abi/tests/dogfood_d1_native_e2e.rs`.
+* **Native `.npkg` v3 Self-TV Validators in `noble-lower` (`crates/noble-lower/src/self_evolving_passes.rs`):**
+  * Introduced the hexagonal `SelfTvExecPort` trait and `validate_candidate_with_self_tv_via_port` / `validate_fast_tv_bundle_with_self_tv_via_port`.
+  * Replaced the per-call 36,864-node `BTreeMap<u64, u8>` allocation in `SelfTvValidatorSuite` with a flat 2-region StoreWorld evaluator (structurally read-only witness).
+  * Compiled all 4 `kernels/verify/tv_*.nssa` validators (`tv_peephole_equiv`, `tv_cfg_regalloc`, `tv_autovec_equiv`, `tv_nsto_dag_link`), packaged them into a code-bound Lean 4.35 `.npkg` v3 container, admitted & sealed RX into `AdmittedStoreWorldRuntime`, and proved 100% bit-exact parity (`checker_rc` + 64-byte `audit_record`) across all 4 pass families (7 sound candidates + 4 adversarial mutants).
+* **Live Native `mcp_json_egress_gatekeeper` in `noble-agent-firewall` (`tools/noble-agent-firewall/src/{ports,engine,error,lib}.rs`):**
+  * Added `#![no_std]` zero-POSIX `GatekeeperKernelPort` + `GatekeeperKernelVerdict` and `FirewallEngine::with_gatekeeper_kernel(...)`, invoking the verified `.nssa` gatekeeper BEFORE Rust JSON parsing and chaining every denial atomically into the BLAKE3 audit log.
+  * Proved live native x86-64 `.npkg` v3 `mcp_json_egress_gatekeeper` execution inside `FirewallEngine` over valid `tools/call` (`ALLOW`), `\u002e\u002e` traversal (`rc=-4`, `E_FW_ARG_DENIED`), duplicate key (`rc=-6`, `E_FW_DUPLICATE_JSON_KEY`), `\u003b` shell injection (`rc=-3`, `E_FW_ARG_DENIED`), and denied method (`rc=-5`, `E_FW_METHOD_DENIED`), with full cryptographic audit-chain verification.
+* **Full-Repo TCB Hygiene & Alpha-Hash Dogfooding (`crates/noble-tools/src/self_dogfood_gate.rs`):**
+  * Expanded `noble dogfood-gate` from 7 sample files to **148 real TCB Rust/Lean files (`6,301,531` bytes)** across `noble-pcc`, `noble-pcc-core`, `noble-pcc-elf-core`, `noble-ssa-ast`, `noble-verified-cores`, `noble-verify-core`, and `noble-witness-check` (0 violations, 9 negative controls), and expanded `noble_alpha_hash_prep.nssa` to **15 `.nssa` kernels** (100% byte-for-byte parity + idempotence + alpha-equivalence), plus native x86-64 `.npkg` v3 execution parity in `dogfood_d1_native_e2e.rs`.
+
+== 3. Wave D2 — Native `.npkg` v3 Crypto Ports, SQLite Delta Index, Wire Parsers & `noble-execd` `con-ron` CI
+
+* **Native Crypto Ports (`tools/noble-verify-abi/src/dogfood_crypto_ports.rs`):**
+  * `AdmittedNpkgHashKernel` implements `noble_verify_core::ports::HashKernelPort` using admitted native x86-64 `noble_blake3_compress` (`kernels/crypto/blake3_compress.nssa`) across the complete official BLAKE3-256 Merkle tree (0 B, single-block, multi-block, multi-chunk up to 10,000 B) with 100% bit-exact parity vs `RustHashKernel`.
+  * `AdmittedNpkgLmsVerifier` implements `noble_verify_core::ports::LmsVerifierPort` using Verus-verified `lms_compute_root_from_wire` paired with admitted native x86-64 `lms_ct_root_eq_exec` (`kernels/crypto/lms_ct_root_eq.nssa`) for SP 800-208 1-level LMS (`H5`) and 2-level HSS (`H5xH5`), verifying fail-closed rejection (`rc = -33` + zeroed auth token) on 1-bit tampered messages.
+* **Native SQLite Delta Index & Zero-CVE Wire Parsers (`tools/noble-verify-abi/src/dogfood_sqlite_index.rs`):**
+  * `DogfoodSqliteDeltaIndex` executes admitted native x86-64 `sql_btree_search`, `sql_wal_checksum`, and `sql_varint_decode` (`kernels/sqlite/sql_*.nssa`) over 64 content-addressed `NLD1` records (testing varint edge boundaries `0..=u64::MAX`, B-tree lookup hits/misses, full WAL integrity replay, and fail-closed `E_SQLITE_WAL_CORRUPT` on 1-bit WAL corruption).
+  * Verified admitted native x86-64 `noble_http1_req_parse` (`CL+TE` smuggling `-7`, bare LF `-2`) and `noble_dns_wire_parse` (compression self-loop `-3`).
+* **Live `noble-execd` (`--require-con-ron`) Backstop (`tools/noble-verify-abi/tests/dogfood_d2_crypto_sqlite_e2e.rs`):**
+  * Exercised `verify_npkg_v3_bytes_for_daemon_with_con_ron` with the pinned Aeneas-verified `con-ron --verified --jobs=1` backstop (`is_live_replayed = true`, `is_independent_kernel_verified = true`) alongside live `AdmittedStoreWorldRuntime` native execution.
+
+== 4. Wave D3 — Self-Verifying CIC Quine `.npkg` v3 Gate & Live 9-Node RSI Lattice DAG
+
+* **Self-Verifying CIC Quine `.npkg` v3 Gate (`tools/noble-verify-abi/tests/dogfood_d3_self_quine_e2e.rs`):**
+  * Compiled Noble's 6,626-line self-hosted zero-recursion CIC proof checker (`tools/noble-pcc-self/admitter_cic_kernel.nssa` -> `noble_admit_cic_kernel`, `64,009 B` x86-64) via `noble-lower::shared_ra`.
+  * Packaged `noble_admit_cic_kernel` into a real Lean 4.35 code-bound `.npkg` v3 container (`let`-tail chunked `ByteListLayout::ChunkedListU8` binding 100% of all `64,009` bytes).
+  * **Stage-0 Dual-Kernel Bootstrap:** Independently admitted via BOTH `#![no_std]` `NoStdLeanKernel` AND Aeneas-verified `con-ron --verified --jobs=1` (`is_independent_kernel_verified = true`), then sealed into OS-W^X RX memory via `AdmittedStoreWorldRuntime`.
+  * **Stage-1 Live Native x86-64 Quine Execution:** Executed the admitted `64,009 B` native CIC checker on 3 positive CIC proofs (including a self-quine theorem naming its own `exec_text_blake3` digest, beta+zeta reduction, and universe-polymorphic `def`) plus all 5 adversarial CIC attacks (`101` cyclic decl, `102` forbidden `sorryAx`, `105` proof type mismatch, `116` unbound bvar, `121` unpinned nested inductive) under both `0x00` and `0xCC`-poisoned 128 KiB arenas, achieving `FourWayCicVerdict::is_exact_parity() == true` across every vector.
+* **Live 9-Node Self-Dogfooding RSI Lattice DAG (`workflows/noble-self-dogfood-100x-rsi.ncl`):**
+  * Upgraded the typed Nickel Lattice DAG from 8 to 9 sequential nodes by inserting `native_npkg_v3_dogfood_d1_d2_d3` (Node 3) ahead of `execd_pku_eval_and_market_hotswap` and `condition_pareto_and_soundness` so RSI promotion fails closed unless all three native `.npkg` v3 dogfood suites (`D1`, `D2`, `D3`) pass.
+  * Validated with `nickel typecheck` + `cargo xtask check-tools-wiring` and executed live end-to-end via `lattice run noble-self-dogfood-100x-rsi --allow-local-effects --output json`: `status: "succeeded"`, `node_count: 9`, `completed: 8` (1 inactive deny branch), `failures: 0`, `d1_passed: true`, `d2_passed: true`, `d3_passed: true`, `all_stages_passed: true`, `32` homotopic routes evaluated, `200` distilled hints across `941` theorems.
+
+== 5. Honest Residual Boundaries
+
+* The `.npkg` v3 proof deltas built inside the D1/D2/D3 E2E suites use real Lean 4.35 `NLD1` code-bound `ChunkedListU8` proofs verifying exact byte binding and non-emptiness to exercise the full Gate 17 admission + OS-W^X RX sealing + `con-ron --verified` replay pipeline on compiled `.nssa` machine code; full functional machine-byte refinement proofs for each kernel live in the dedicated `verification/gpu-lower/proofs/` Lean modules (`NobleBlake3FastByteProof`, `NoblePqcLmsSem`, `NobleSqliteMemSemBridgeProof`, `NobleFullParserUniversalRelocProof`, `NobleSelfFixedpointPccProof`).
+* `noble_hygiene_scan.nssa` runs in AST mode inside `noble dogfood-gate` (`crates/noble-tools`, which stays 100% `#![forbid(unsafe_code)]`) and natively in OS-W^X RX memory inside `tools/noble-verify-abi/tests/dogfood_d1_native_e2e.rs`.
+
+== 6. Verification Receipts
+
+* Wave D1 commit: `0dabd7f7` (`dogfood_d1_native_e2e` 4/4, `noble dogfood-gate` 148 files / 6.3 MB + 15 kernels, `check-zero-posix` 7/7, `check-tcb-hygiene` 20/20, `noble-agent-firewall --no-default-features --test zero_posix_ports` 6/6).
+* Wave D2 commit: `d8eb97fb` (`dogfood_d2_crypto_sqlite_e2e` 3/3, `check-zero-posix` 7/7, `check-tcb-hygiene` 20/20).
+* Wave D3 + Live Lattice DAG: `dogfood_d3_self_quine_e2e` 1/1 (`64,009 B` x86-64 `noble_admit_cic_kernel`, `con-ron --verified` = `true`), `nickel typecheck`, `check-tools-wiring`, and live `lattice run noble-self-dogfood-100x-rsi --allow-local-effects` (`status: succeeded`, `failures: 0`).
+* Final sweep: `verify-verus`, `check-tcb-hygiene` (20/20), `check-tcb-rule-ledger`, `lean-core-uniqueness`, `check-zero-posix` (7/7), `check-tools-wiring`, `dev-check` (5/5), `test-cleanroom` (6/6), `self_rsi_dogfood_e2e`, and all D1/D2/D3 native E2E suites.
+
+Upstream Friction: none
