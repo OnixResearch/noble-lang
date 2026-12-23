@@ -72,7 +72,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("nssa_gpu_compiler_tests failed".into());
     }
 
-    println!("[verify-gpu-npkg] 2/3 Running 53-slice 3-target NFAT v3 + .npkg v3 + Noble Store verification...");
+    println!("[verify-gpu-npkg] 2/3 Running 53-slice 3-target NFAT v3 + .npkg v3 + Noble Store v2 (159 per-fn castore + 12 composable hash-chained DAGs) verification...");
     let st2 = Command::new("cargo")
         .current_dir(&root)
         .args([
@@ -112,6 +112,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    println!("[verify-gpu-npkg] ALL GATES PASSED (53x3=159 GPU shaders + VC + Noble Store + Lean 4.35).");
+    println!("[verify-gpu-npkg] ALL GATES PASSED (53x3=159 GPU shaders + VC + Noble Store v2 [159 fn nodes + 12 hash-chained DAGs] + Lean 4.35).");
     Ok(())
 }

@@ -15,7 +15,7 @@ use noble_lower::apple_amx_v2::{
     AMX_V2_XNOR_CODE_DEF, AMX_V2_XNOR_LEAN_ROOT,
 };
 use noble_lower::noble_store_publish::{
-    publish_universal_gpu_to_noble_store, verify_noble_store_hostile_roundtrip,
+    publish_universal_gpu_to_noble_store, verify_noble_store_hostile_roundtrip, NobleStoreFnInput,
     UniversalGpuNobleStorePayload,
 };
 use noble_lower::nssa_gpu_ir::parse_nssa_gpu;
@@ -81,6 +81,8 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
+    let mut owned_fn_payloads: Vec<(String, u32, u32, String, Vec<u8>)> =
+        Vec::with_capacity(53 * 3);
     for meta in &bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.spirv_blake3).expect("hex");
         let spv = unpack_multi_nfat_v3_slice(&bundle.nfat_bytes, meta.arch_id, Some(*pin.as_bytes()))
@@ -111,6 +113,13 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
                 &meta.spirv_blake3[..16]
             );
         }
+        owned_fn_payloads.push((
+            "spirv".to_string(),
+            meta.arch_id,
+            meta.arch_id,
+            meta.entry_name.clone(),
+            spv,
+        ));
     }
 
     // Fail-closed tamper check on multi-slice NFAT v3
@@ -141,6 +150,13 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
         )
         .unwrap_or_else(|e| panic!("unpack metal slice {}: {e}", meta.entry_name));
         assert_eq!(msl.len(), meta.msl_bytes);
+        owned_fn_payloads.push((
+            "metal".to_string(),
+            meta.arch_id,
+            meta.arch_id - 1000,
+            meta.entry_name.clone(),
+            msl.into_bytes(),
+        ));
     }
 
     let ptx_bundle = pack_blackwell_ptx88_universal_nfat_v3()
@@ -157,7 +173,15 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
         )
         .unwrap_or_else(|e| panic!("unpack ptx slice {}: {e}", meta.entry_name));
         assert_eq!(ptx.len(), meta.ptx_bytes);
+        owned_fn_payloads.push((
+            "ptx".to_string(),
+            meta.arch_id,
+            meta.arch_id - 2000,
+            meta.entry_name.clone(),
+            ptx.into_bytes(),
+        ));
     }
+    assert_eq!(owned_fn_payloads.len(), 159);
 
     let vc_reports: Vec<_> = all_49_nssa_gpu_compute_sources()
         .into_iter()
@@ -169,25 +193,37 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let gpu_vc_lean_cert = emit_nssa_gpu_lean435_certificate(&vc_reports);
     let gpu_vc_lean_cert_blake3 = blake3::hash(gpu_vc_lean_cert.as_bytes()).to_hex().to_string();
 
+    // ALWAYS-ON SHIFT-LEFT RATCHET: verify all 159 per-function castore objects, all 12
+    // composable hash-chained DAGs, 1-byte per-fn & per-chain tamper controls, and 158/159
+    // single-kernel hot-swap deduplication on EVERY test run!
+    verify_composable_store_fn_chains_ratchet(
+        &bundle.nfat_bytes,
+        &metal_bundle.nfat_bytes,
+        &ptx_bundle.nfat_bytes,
+        gpu_vc_lean_cert.as_bytes(),
+        &owned_fn_payloads,
+    );
+
     // Production bundle + Native Content-Addressed Noble Store export (Lean 4.35 + LMS-signed
     // .npkg v3 triple-pinning ALL 53x3=159 GPU shaders + Lean 4.35 GPU VC cert!)
     if let Some(lean_bin) = find_lean_bin_dir() {
         let export_bundle_dir = std::env::var("NOBLE_EXPORT_QWEN3_BUNDLE_DIR").ok();
         let export_store_dir = std::env::var("NOBLE_EXPORT_NOBLE_STORE_DIR").ok();
         if export_bundle_dir.is_some() || export_store_dir.is_some() {
-            export_signed_qwen3_bundle(
-                export_bundle_dir.as_deref(),
-                export_store_dir.as_deref(),
-                &lean_bin,
-                &bundle.nfat_bytes,
-                &bundle.nfat_blake3,
-                &metal_bundle.nfat_bytes,
-                &metal_bundle.nfat_blake3,
-                &ptx_bundle.nfat_bytes,
-                &ptx_bundle.nfat_blake3,
-                gpu_vc_lean_cert.as_bytes(),
-                &gpu_vc_lean_cert_blake3,
-            );
+            export_signed_qwen3_bundle(&SignedExportBundleArgs {
+                export_dir: export_bundle_dir.as_deref(),
+                noble_store_dir: export_store_dir.as_deref(),
+                lean_bin: &lean_bin,
+                nfat_bytes: &bundle.nfat_bytes,
+                nfat_blake3: &bundle.nfat_blake3,
+                metal_nfat_bytes: &metal_bundle.nfat_bytes,
+                metal_nfat_blake3: &metal_bundle.nfat_blake3,
+                ptx_nfat_bytes: &ptx_bundle.nfat_bytes,
+                ptx_nfat_blake3: &ptx_bundle.nfat_blake3,
+                gpu_vc_lean_cert_bytes: gpu_vc_lean_cert.as_bytes(),
+                gpu_vc_lean_cert_blake3: &gpu_vc_lean_cert_blake3,
+                owned_fn_payloads: &owned_fn_payloads,
+            });
         }
     }
 }
@@ -406,19 +442,201 @@ fn noble_tensor_compiler_parametric_matrix_passes_khronos_spirv_val() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-fn export_signed_qwen3_bundle(
-    export_dir: Option<&str>,
-    noble_store_dir: Option<&str>,
-    lean_bin: &str,
-    nfat_bytes: &[u8],
-    nfat_blake3: &str,
+fn verify_composable_store_fn_chains_ratchet(
+    spirv_nfat_bytes: &[u8],
     metal_nfat_bytes: &[u8],
-    metal_nfat_blake3: &str,
     ptx_nfat_bytes: &[u8],
-    ptx_nfat_blake3: &str,
     gpu_vc_lean_cert_bytes: &[u8],
-    gpu_vc_lean_cert_blake3: &str,
+    owned_fn_payloads: &[(String, u32, u32, String, Vec<u8>)],
 ) {
+    let tmp = std::env::temp_dir().join(format!(
+        "noble-composable-store-ratchet-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let store_dir = tmp.join("store");
+
+    let fn_inputs: Vec<NobleStoreFnInput<'_>> = owned_fn_payloads
+        .iter()
+        .map(|(target, arch_id, spirv_arch_id, entry_name, bytes)| NobleStoreFnInput {
+            target: target.as_str(),
+            arch_id: *arch_id,
+            spirv_arch_id: *spirv_arch_id,
+            entry_name: entry_name.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    assert_eq!(fn_inputs.len(), 159);
+
+    let payload = UniversalGpuNobleStorePayload {
+        npkg_v3_bytes: b"noble-ratchet-npkg-v3-fixture",
+        spirv_nfat_v3_bytes: spirv_nfat_bytes,
+        metal_nfat_v3_bytes: metal_nfat_bytes,
+        ptx_nfat_v3_bytes: ptx_nfat_bytes,
+        base_checkpoint_bytes: b"{\"decl\":\"ratchet_anchor\"}\n",
+        lms_pubkey_bytes: b"ratchet-lms-pk",
+        lms_sig_bytes: b"ratchet-lms-sig",
+        lut_meaning_pin_bytes: &[0x11; 32],
+        xnor_meaning_pin_bytes: &[0x22; 32],
+        gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
+        spirv_slice_count: 53,
+        metal_slice_count: 53,
+        ptx_slice_count: 53,
+        fn_inputs,
+    };
+
+    // 1. Publish all 159 standalone per-function castore nodes + all 12 composable hash-chained DAGs
+    let rep1 = publish_universal_gpu_to_noble_store(&store_dir, &payload)
+        .expect("publish composable Noble Store v2");
+    assert_eq!(rep1.fn_nodes_total, 159);
+    assert_eq!(rep1.fn_chains_total, 12);
+
+    // 2. Hostile-store roundtrip: verify EVERY function blob byte-for-byte & EVERY hash chain!
+    let rt1 = verify_noble_store_hostile_roundtrip(&store_dir)
+        .expect("hostile-store roundtrip of 159 fn nodes + 12 composed hash chains");
+    assert_eq!(rt1.fn_blobs.len(), 159);
+    assert_eq!(rt1.composed_chains.len(), 12);
+    for (target, arch_id, _spirv_arch_id, entry_name, bytes) in owned_fn_payloads {
+        let fn_id = format!("{target}::arch{arch_id}::{entry_name}");
+        assert_eq!(
+            rt1.fn_blobs.get(&fn_id).map(Vec::as_slice),
+            Some(bytes.as_slice()),
+            "standalone store fn `{fn_id}` must match NFAT slice byte-for-byte"
+        );
+    }
+
+    // 3. Single-kernel leaf hot-swap deduplication & scoped hash-chain propagation proof:
+    // Upgrade ONLY `ptx::arch2053` (preserving its contract_blake3) in the SAME store!
+    let mut upgraded_payloads = owned_fn_payloads.to_vec();
+    let ptx_2053_idx = upgraded_payloads
+        .iter()
+        .position(|(t, a, _, _, _)| t == "ptx" && *a == 2053)
+        .expect("ptx arch 2053 present");
+    upgraded_payloads[ptx_2053_idx]
+        .4
+        .extend_from_slice(b"\n// wave14-leaf-hotswap-upgrade\n");
+    let fn_inputs2: Vec<NobleStoreFnInput<'_>> = upgraded_payloads
+        .iter()
+        .map(|(target, arch_id, spirv_arch_id, entry_name, bytes)| NobleStoreFnInput {
+            target: target.as_str(),
+            arch_id: *arch_id,
+            spirv_arch_id: *spirv_arch_id,
+            entry_name: entry_name.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    let payload2 = UniversalGpuNobleStorePayload {
+        fn_inputs: fn_inputs2,
+        ..payload
+    };
+    let rep2 = publish_universal_gpu_to_noble_store(&store_dir, &payload2)
+        .expect("republish single-kernel hot-swap into same MantleFsStore");
+    assert_eq!(
+        rep2.fn_nodes_reused, 158,
+        "158 of 159 unchanged function castore envelopes MUST deduplicate in Noble Store"
+    );
+    let ptx_2053_id = format!(
+        "ptx::arch2053::{}",
+        upgraded_payloads[ptx_2053_idx].3
+    );
+    assert_eq!(
+        rep1.manifest.fn_catalog[&ptx_2053_id].contract_blake3,
+        rep2.manifest.fn_catalog[&ptx_2053_id].contract_blake3,
+        "monotone leaf hot-swap must preserve stable contract_blake3"
+    );
+    assert_ne!(
+        rep1.manifest.fn_catalog[&ptx_2053_id].castore_root,
+        rep2.manifest.fn_catalog[&ptx_2053_id].castore_root,
+        "upgraded kernel must receive a new content-addressed castore root"
+    );
+    // Chains using arch 2053 MUST change chain_tip_blake3; unrelated chains MUST stay identical!
+    assert_ne!(
+        rep1.manifest.fn_chains["ptx::stream_prefill_chunk"].chain_tip_blake3,
+        rep2.manifest.fn_chains["ptx::stream_prefill_chunk"].chain_tip_blake3
+    );
+    assert_ne!(
+        rep1.manifest.fn_chains["ptx::batch_decode_step"].chain_tip_blake3,
+        rep2.manifest.fn_chains["ptx::batch_decode_step"].chain_tip_blake3
+    );
+    assert_eq!(
+        rep1.manifest.fn_chains["ptx::decode_step"].chain_tip_blake3,
+        rep2.manifest.fn_chains["ptx::decode_step"].chain_tip_blake3
+    );
+    assert_eq!(
+        rep1.manifest.fn_chains["spirv::stream_prefill_chunk"].chain_tip_blake3,
+        rep2.manifest.fn_chains["spirv::stream_prefill_chunk"].chain_tip_blake3
+    );
+    assert_eq!(
+        rep1.manifest.fn_chains["metal::stream_prefill_chunk"].chain_tip_blake3,
+        rep2.manifest.fn_chains["metal::stream_prefill_chunk"].chain_tip_blake3
+    );
+
+    // 4. Negative control A: 1-byte tamper of a standalone per-function castore blob MUST fail closed
+    let fn_hex = rep2.manifest.fn_catalog[&ptx_2053_id]
+        .castore_root
+        .strip_prefix("mantle/castore/")
+        .expect("castore prefix");
+    let fn_blob_path = store_dir.join("mantle/castore").join(fn_hex).join("content");
+    let orig_fn = std::fs::read(&fn_blob_path).expect("read fn blob");
+    let mut bad_fn = orig_fn.clone();
+    bad_fn[0] ^= 0x01;
+    std::fs::write(&fn_blob_path, &bad_fn).expect("corrupt fn blob");
+    assert!(
+        verify_noble_store_hostile_roundtrip(&store_dir).is_err(),
+        "1-byte tamper of standalone store function MUST fail closed"
+    );
+    std::fs::write(&fn_blob_path, &orig_fn).expect("restore fn blob");
+
+    // 5. Negative control B: 1-byte tamper of a composed hash-chained DAG castore blob MUST fail closed
+    let chain_hex = rep2.manifest.fn_chains["ptx::stream_prefill_chunk"]
+        .castore_root
+        .strip_prefix("mantle/castore/")
+        .expect("castore prefix");
+    let chain_blob_path = store_dir.join("mantle/castore").join(chain_hex).join("content");
+    let mut bad_chain = std::fs::read(&chain_blob_path).expect("read chain blob");
+    bad_chain[0] ^= 0x01;
+    std::fs::write(&chain_blob_path, &bad_chain).expect("corrupt chain blob");
+    assert!(
+        verify_noble_store_hostile_roundtrip(&store_dir).is_err(),
+        "1-byte tamper of composed hash-chained DAG MUST fail closed"
+    );
+
+    eprintln!(
+        "SHIFT-LEFT RATCHET PASS: 159 standalone fn castore nodes + 12 composable hash-chained DAGs verified, 158/159 hot-swap dedup PROVEN, fn+chain 1-byte tamper FAIL-CLOSED!"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct SignedExportBundleArgs<'a> {
+    export_dir: Option<&'a str>,
+    noble_store_dir: Option<&'a str>,
+    lean_bin: &'a str,
+    nfat_bytes: &'a [u8],
+    nfat_blake3: &'a str,
+    metal_nfat_bytes: &'a [u8],
+    metal_nfat_blake3: &'a str,
+    ptx_nfat_bytes: &'a [u8],
+    ptx_nfat_blake3: &'a str,
+    gpu_vc_lean_cert_bytes: &'a [u8],
+    gpu_vc_lean_cert_blake3: &'a str,
+    owned_fn_payloads: &'a [(String, u32, u32, String, Vec<u8>)],
+}
+
+fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
+    let SignedExportBundleArgs {
+        export_dir,
+        noble_store_dir,
+        lean_bin,
+        nfat_bytes,
+        nfat_blake3,
+        metal_nfat_bytes,
+        metal_nfat_blake3,
+        ptx_nfat_bytes,
+        ptx_nfat_blake3,
+        gpu_vc_lean_cert_bytes,
+        gpu_vc_lean_cert_blake3,
+        owned_fn_payloads,
+    } = *args;
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-lean-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir lean");
@@ -708,6 +926,16 @@ fn export_signed_qwen3_bundle(
 
     // Publish into a real Content-Addressed Native Noble Store (`noble-store-core`)
     // and run full hostile-store roundtrip + 1-byte tamper negative control!
+    let fn_inputs: Vec<NobleStoreFnInput<'_>> = owned_fn_payloads
+        .iter()
+        .map(|(target, arch_id, spirv_arch_id, entry_name, bytes)| NobleStoreFnInput {
+            target: target.as_str(),
+            arch_id: *arch_id,
+            spirv_arch_id: *spirv_arch_id,
+            entry_name: entry_name.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
     let store_payload = UniversalGpuNobleStorePayload {
         npkg_v3_bytes: &pkg.npkg_bytes,
         spirv_nfat_v3_bytes: nfat_bytes,
@@ -722,6 +950,7 @@ fn export_signed_qwen3_bundle(
         spirv_slice_count: 53,
         metal_slice_count: 53,
         ptx_slice_count: 53,
+        fn_inputs,
     };
     let target_store = noble_store_dir
         .map(PathBuf::from)
@@ -737,6 +966,8 @@ fn export_signed_qwen3_bundle(
     assert_eq!(rt.artifacts["noble_blackwell_ptx88_sm121a.nfat3"], ptx_nfat_bytes);
     assert_eq!(rt.artifacts["base_checkpoint.ndjson"], base_ndjson.as_bytes());
     assert_eq!(rt.artifacts["nssa_gpu_vc_cert.lean"], gpu_vc_lean_cert_bytes);
+    assert_eq!(rt.fn_blobs.len(), 159);
+    assert_eq!(rt.composed_chains.len(), 12);
 
     // Hostile-store 1-byte tamper negative control in an isolated scratch copy
     let tamper_dir = tmp.join("noble-store-tamper-test");
@@ -757,12 +988,14 @@ fn export_signed_qwen3_bundle(
     );
 
     eprintln!(
-        "PUBLISHED TRIPLE-UNIVERSAL NOBLE STORE to {}: npkg={}B spirv53={}B metal53={}B ptx53={}B base_chunks={} logical={}B manifest_b3={}",
+        "PUBLISHED TRIPLE-UNIVERSAL NOBLE STORE v2 to {}: npkg={}B spirv53={}B metal53={}B ptx53={}B fn_nodes={} fn_chains={} base_chunks={} logical={}B manifest_b3={}",
         target_store.display(),
         pkg.npkg_bytes.len(),
         nfat_bytes.len(),
         metal_nfat_bytes.len(),
         ptx_nfat_bytes.len(),
+        pub_rep.fn_nodes_total,
+        pub_rep.fn_chains_total,
         pub_rep.base_checkpoint_chunks_total,
         pub_rep.total_logical_bytes,
         &pub_rep.manifest.manifest_blake3[..16],

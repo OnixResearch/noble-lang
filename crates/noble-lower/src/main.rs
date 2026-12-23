@@ -1625,6 +1625,7 @@ fn run_publish_store_cli(args: &[String]) {
         spirv_slice_count: 1,
         metal_slice_count: 1,
         ptx_slice_count: 1,
+        fn_inputs: Vec::new(),
     };
     let report = match noble_lower::noble_store_publish::publish_universal_gpu_to_noble_store(
         &store_dir, &payload,
