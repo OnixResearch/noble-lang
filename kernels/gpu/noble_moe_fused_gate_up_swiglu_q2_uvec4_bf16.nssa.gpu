@@ -136,10 +136,10 @@ gpu_kernel @noble_moe_fused_gate_up_swiglu_q2_uvec4_bf16 local_size(32, 2, 1) {
                     %u3m = u32.and %u3u, %c3
                     %u3f = u32.to_f32 %u3m
 
-                    %xs0  = f32.add %xsv, %x0
-                    %xs1  = f32.add %xs0, %x1
-                    %xs2  = f32.add %xs1, %x2
-                    %xs_n = f32.add %xs2, %x3
+                    %m0   = f32.add %x0, %x1
+                    %m1   = f32.add %x2, %x3
+                    %mc   = f32.add %m0, %m1
+                    %xs_n = f32.add %xsv, %mc
 
                     %dg0   = f32.fma %x0, %g0f, %dgv
                     %dg1   = f32.fma %x1, %g1f, %dg0
@@ -157,10 +157,10 @@ gpu_kernel @noble_moe_fused_gate_up_swiglu_q2_uvec4_bf16 local_size(32, 2, 1) {
                 %wi_n = u32.add %wi, %c1
                 next (%wi_n, %dgv, %duv, %xsv)
             }
-            %ag1     = f32.fma %bg_f, %xs, %acc_g
-            %acc_g_n = f32.fma %sg_f, %dq_g, %ag1
-            %au1     = f32.fma %bu_f, %xs, %acc_u
-            %acc_u_n = f32.fma %su_f, %dq_u, %au1
+            %ag1     = f32.fma %dq_g, %sg_f, %acc_g
+            %acc_g_n = f32.fma %xs, %bg_f, %ag1
+            %au1     = f32.fma %dq_u, %su_f, %acc_u
+            %acc_u_n = f32.fma %xs, %bu_f, %au1
             %u_n     = u32.add %u, %c8
             next (%u_n, %acc_g_n, %acc_u_n)
         }

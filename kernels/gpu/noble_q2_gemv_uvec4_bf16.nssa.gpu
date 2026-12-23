@@ -98,10 +98,10 @@ gpu_kernel @noble_q2_gemv_uvec4_bf16 local_size(32, 2, 1) {
                     %q3m  = u32.and %q3u, %c3
                     %q3f  = u32.to_f32 %q3m
 
-                    %xs0  = f32.add %xsv, %x0
-                    %xs1  = f32.add %xs0, %x1
-                    %xs2  = f32.add %xs1, %x2
-                    %xs_n = f32.add %xs2, %x3
+                    %m0   = f32.add %x0, %x1
+                    %m1   = f32.add %x2, %x3
+                    %mc   = f32.add %m0, %m1
+                    %xs_n = f32.add %xsv, %mc
 
                     %d0   = f32.fma %x0, %q0f, %dqv
                     %d1   = f32.fma %x1, %q1f, %d0
@@ -114,8 +114,8 @@ gpu_kernel @noble_q2_gemv_uvec4_bf16 local_size(32, 2, 1) {
                 %wi_n = u32.add %wi, %c1
                 next (%wi_n, %dqv, %xsv)
             }
-            %ab    = f32.fma %bi, %xs, %acc
-            %acc_n = f32.fma %sc, %dq, %ab
+            %ab    = f32.fma %dq, %sc, %acc
+            %acc_n = f32.fma %xs, %bi, %ab
             %u_n   = u32.add %u, %c8
             next (%u_n, %acc_n)
         }

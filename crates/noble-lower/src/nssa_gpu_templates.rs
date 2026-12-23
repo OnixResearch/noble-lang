@@ -166,14 +166,14 @@ pub fn render_q4_gemv_uvec4_nssa(
     let _ = writeln!(s, "            %x5   = vec.extract %xv1, 1");
     let _ = writeln!(s, "            %x6   = vec.extract %xv1, 2");
     let _ = writeln!(s, "            %x7   = vec.extract %xv1, 3");
-    let _ = writeln!(s, "            %s0   = f32.add %xs, %x0");
-    let _ = writeln!(s, "            %s1   = f32.add %s0, %x1");
-    let _ = writeln!(s, "            %s2   = f32.add %s1, %x2");
-    let _ = writeln!(s, "            %s3   = f32.add %s2, %x3");
-    let _ = writeln!(s, "            %s4   = f32.add %s3, %x4");
-    let _ = writeln!(s, "            %s5   = f32.add %s4, %x5");
-    let _ = writeln!(s, "            %s6   = f32.add %s5, %x6");
-    let _ = writeln!(s, "            %xs_n = f32.add %s6, %x7");
+    let _ = writeln!(s, "            %m0   = f32.add %x0, %x1");
+    let _ = writeln!(s, "            %m1   = f32.add %x2, %x3");
+    let _ = writeln!(s, "            %m2   = f32.add %x4, %x5");
+    let _ = writeln!(s, "            %m3   = f32.add %x6, %x7");
+    let _ = writeln!(s, "            %ma   = f32.add %m0, %m1");
+    let _ = writeln!(s, "            %mb   = f32.add %m2, %m3");
+    let _ = writeln!(s, "            %mc   = f32.add %ma, %mb");
+    let _ = writeln!(s, "            %xs_n = f32.add %xs, %mc");
     for r in 0..rows_per_group {
         let _ = writeln!(s, "            %wa_{r} = select %is1, %w1_{r}, %w0_{r}");
         let _ = writeln!(s, "            %wbw_{r} = select %is3, %w3_{r}, %w2_{r}");
@@ -217,8 +217,8 @@ pub fn render_q4_gemv_uvec4_nssa(
     let _ = writeln!(s, "            next ({in_next})");
     let _ = writeln!(s, "        }}");
     for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %ab_{r}   = f32.fma %bi_{r}, %xs, %acc_{r}");
-        let _ = writeln!(s, "        %accn_{r} = f32.fma %sc_{r}, %dq_{r}, %ab_{r}");
+        let _ = writeln!(s, "        %ab_{r}   = f32.fma %dq_{r}, %sc_{r}, %acc_{r}");
+        let _ = writeln!(s, "        %accn_{r} = f32.fma %xs, %bi_{r}, %ab_{r}");
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");
@@ -392,14 +392,14 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
     let _ = writeln!(s, "            %x5   = vec.extract %xv1, 1");
     let _ = writeln!(s, "            %x6   = vec.extract %xv1, 2");
     let _ = writeln!(s, "            %x7   = vec.extract %xv1, 3");
-    let _ = writeln!(s, "            %s0   = f32.add %xs, %x0");
-    let _ = writeln!(s, "            %s1   = f32.add %s0, %x1");
-    let _ = writeln!(s, "            %s2   = f32.add %s1, %x2");
-    let _ = writeln!(s, "            %s3   = f32.add %s2, %x3");
-    let _ = writeln!(s, "            %s4   = f32.add %s3, %x4");
-    let _ = writeln!(s, "            %s5   = f32.add %s4, %x5");
-    let _ = writeln!(s, "            %s6   = f32.add %s5, %x6");
-    let _ = writeln!(s, "            %xs_n = f32.add %s6, %x7");
+    let _ = writeln!(s, "            %m0   = f32.add %x0, %x1");
+    let _ = writeln!(s, "            %m1   = f32.add %x2, %x3");
+    let _ = writeln!(s, "            %m2   = f32.add %x4, %x5");
+    let _ = writeln!(s, "            %m3   = f32.add %x6, %x7");
+    let _ = writeln!(s, "            %ma   = f32.add %m0, %m1");
+    let _ = writeln!(s, "            %mb   = f32.add %m2, %m3");
+    let _ = writeln!(s, "            %mc   = f32.add %ma, %mb");
+    let _ = writeln!(s, "            %xs_n = f32.add %xs, %mc");
     for r in 0..rows_per_group {
         for (tag, wpre, acc) in [("g", "wg", "dqg"), ("u", "wu", "dqu")] {
             let _ = writeln!(s, "            %wa{tag}_{r} = select %is1, %{wpre}1_{r}, %{wpre}0_{r}");
@@ -445,10 +445,10 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
     let _ = writeln!(s, "            next ({in_next})");
     let _ = writeln!(s, "        }}");
     for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %abg_{r} = f32.fma %bgf_{r}, %xs, %ag_{r}");
-        let _ = writeln!(s, "        %agn_{r} = f32.fma %sgf_{r}, %dqg_{r}, %abg_{r}");
-        let _ = writeln!(s, "        %abu_{r} = f32.fma %buf_{r}, %xs, %au_{r}");
-        let _ = writeln!(s, "        %aun_{r} = f32.fma %suf_{r}, %dqu_{r}, %abu_{r}");
+        let _ = writeln!(s, "        %abg_{r} = f32.fma %dqg_{r}, %sgf_{r}, %ag_{r}");
+        let _ = writeln!(s, "        %agn_{r} = f32.fma %xs, %bgf_{r}, %abg_{r}");
+        let _ = writeln!(s, "        %abu_{r} = f32.fma %dqu_{r}, %suf_{r}, %au_{r}");
+        let _ = writeln!(s, "        %aun_{r} = f32.fma %xs, %buf_{r}, %abu_{r}");
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");
@@ -1055,14 +1055,14 @@ gpu_kernel @noble_q4_gemm_prefill4_uvec4_bf16 local_size(32, 2, 1) {
                 %t0_5 = vec.extract %t0_v1, 1
                 %t0_6 = vec.extract %t0_v1, 2
                 %t0_7 = vec.extract %t0_v1, 3
-                %s0_0 = f32.add %xs0, %t0_0
-                %s0_1 = f32.add %s0_0, %t0_1
-                %s0_2 = f32.add %s0_1, %t0_2
-                %s0_3 = f32.add %s0_2, %t0_3
-                %s0_4 = f32.add %s0_3, %t0_4
-                %s0_5 = f32.add %s0_4, %t0_5
-                %s0_6 = f32.add %s0_5, %t0_6
-                %xs0_n = f32.add %s0_6, %t0_7
+                %m0_0 = f32.add %t0_0, %t0_1
+                %m0_1 = f32.add %t0_2, %t0_3
+                %m0_2 = f32.add %t0_4, %t0_5
+                %m0_3 = f32.add %t0_6, %t0_7
+                %m0_a = f32.add %m0_0, %m0_1
+                %m0_b = f32.add %m0_2, %m0_3
+                %m0_c = f32.add %m0_a, %m0_b
+                %xs0_n = f32.add %xs0, %m0_c
                 %d0_0 = f32.fma %n0f, %t0_0, %dq0
                 %d0_1 = f32.fma %n1f, %t0_1, %d0_0
                 %d0_2 = f32.fma %n2f, %t0_2, %d0_1
@@ -1084,14 +1084,14 @@ gpu_kernel @noble_q4_gemm_prefill4_uvec4_bf16 local_size(32, 2, 1) {
                 %t1_5 = vec.extract %t1_v1, 1
                 %t1_6 = vec.extract %t1_v1, 2
                 %t1_7 = vec.extract %t1_v1, 3
-                %s1_0 = f32.add %xs1, %t1_0
-                %s1_1 = f32.add %s1_0, %t1_1
-                %s1_2 = f32.add %s1_1, %t1_2
-                %s1_3 = f32.add %s1_2, %t1_3
-                %s1_4 = f32.add %s1_3, %t1_4
-                %s1_5 = f32.add %s1_4, %t1_5
-                %s1_6 = f32.add %s1_5, %t1_6
-                %xs1_n = f32.add %s1_6, %t1_7
+                %m1_0 = f32.add %t1_0, %t1_1
+                %m1_1 = f32.add %t1_2, %t1_3
+                %m1_2 = f32.add %t1_4, %t1_5
+                %m1_3 = f32.add %t1_6, %t1_7
+                %m1_a = f32.add %m1_0, %m1_1
+                %m1_b = f32.add %m1_2, %m1_3
+                %m1_c = f32.add %m1_a, %m1_b
+                %xs1_n = f32.add %xs1, %m1_c
                 %d1_0 = f32.fma %n0f, %t1_0, %dq1
                 %d1_1 = f32.fma %n1f, %t1_1, %d1_0
                 %d1_2 = f32.fma %n2f, %t1_2, %d1_1
@@ -1113,14 +1113,14 @@ gpu_kernel @noble_q4_gemm_prefill4_uvec4_bf16 local_size(32, 2, 1) {
                 %t2_5 = vec.extract %t2_v1, 1
                 %t2_6 = vec.extract %t2_v1, 2
                 %t2_7 = vec.extract %t2_v1, 3
-                %s2_0 = f32.add %xs2, %t2_0
-                %s2_1 = f32.add %s2_0, %t2_1
-                %s2_2 = f32.add %s2_1, %t2_2
-                %s2_3 = f32.add %s2_2, %t2_3
-                %s2_4 = f32.add %s2_3, %t2_4
-                %s2_5 = f32.add %s2_4, %t2_5
-                %s2_6 = f32.add %s2_5, %t2_6
-                %xs2_n = f32.add %s2_6, %t2_7
+                %m2_0 = f32.add %t2_0, %t2_1
+                %m2_1 = f32.add %t2_2, %t2_3
+                %m2_2 = f32.add %t2_4, %t2_5
+                %m2_3 = f32.add %t2_6, %t2_7
+                %m2_a = f32.add %m2_0, %m2_1
+                %m2_b = f32.add %m2_2, %m2_3
+                %m2_c = f32.add %m2_a, %m2_b
+                %xs2_n = f32.add %xs2, %m2_c
                 %d2_0 = f32.fma %n0f, %t2_0, %dq2
                 %d2_1 = f32.fma %n1f, %t2_1, %d2_0
                 %d2_2 = f32.fma %n2f, %t2_2, %d2_1
@@ -1142,14 +1142,14 @@ gpu_kernel @noble_q4_gemm_prefill4_uvec4_bf16 local_size(32, 2, 1) {
                 %t3_5 = vec.extract %t3_v1, 1
                 %t3_6 = vec.extract %t3_v1, 2
                 %t3_7 = vec.extract %t3_v1, 3
-                %s3_0 = f32.add %xs3, %t3_0
-                %s3_1 = f32.add %s3_0, %t3_1
-                %s3_2 = f32.add %s3_1, %t3_2
-                %s3_3 = f32.add %s3_2, %t3_3
-                %s3_4 = f32.add %s3_3, %t3_4
-                %s3_5 = f32.add %s3_4, %t3_5
-                %s3_6 = f32.add %s3_5, %t3_6
-                %xs3_n = f32.add %s3_6, %t3_7
+                %m3_0 = f32.add %t3_0, %t3_1
+                %m3_1 = f32.add %t3_2, %t3_3
+                %m3_2 = f32.add %t3_4, %t3_5
+                %m3_3 = f32.add %t3_6, %t3_7
+                %m3_a = f32.add %m3_0, %m3_1
+                %m3_b = f32.add %m3_2, %m3_3
+                %m3_c = f32.add %m3_a, %m3_b
+                %xs3_n = f32.add %xs3, %m3_c
                 %d3_0 = f32.fma %n0f, %t3_0, %dq3
                 %d3_1 = f32.fma %n1f, %t3_1, %d3_0
                 %d3_2 = f32.fma %n2f, %t3_2, %d3_1
@@ -1162,14 +1162,14 @@ gpu_kernel @noble_q4_gemm_prefill4_uvec4_bf16 local_size(32, 2, 1) {
                 %wi_n = u32.add %wi, %c1
                 next (%wi_n, %dq0_n, %xs0_n, %dq1_n, %xs1_n, %dq2_n, %xs2_n, %dq3_n, %xs3_n)
             }
-            %b0 = f32.fma %bi, %xs0, %a0
-            %a0_n = f32.fma %sc, %dq0, %b0
-            %b1 = f32.fma %bi, %xs1, %a1
-            %a1_n = f32.fma %sc, %dq1, %b1
-            %b2 = f32.fma %bi, %xs2, %a2
-            %a2_n = f32.fma %sc, %dq2, %b2
-            %b3 = f32.fma %bi, %xs3, %a3
-            %a3_n = f32.fma %sc, %dq3, %b3
+            %b0 = f32.fma %dq0, %sc, %a0
+            %a0_n = f32.fma %xs0, %bi, %b0
+            %b1 = f32.fma %dq1, %sc, %a1
+            %a1_n = f32.fma %xs1, %bi, %b1
+            %b2 = f32.fma %dq2, %sc, %a2
+            %a2_n = f32.fma %xs2, %bi, %b2
+            %b3 = f32.fma %dq3, %sc, %a3
+            %a3_n = f32.fma %xs3, %bi, %b3
             %u_n = u32.add %u, %c16
             next (%u_n, %a0_n, %a1_n, %a2_n, %a3_n)
         }
@@ -1367,14 +1367,14 @@ gpu_kernel @noble_moe_q4_gemv_uvec4_bf16 local_size(32, 2, 1) {
                 %n7u = u32.shr %word, %c28
                 %n7f = u32.to_f32 %n7u
 
-                %s0   = f32.add %xs, %x0
-                %s1   = f32.add %s0, %x1
-                %s2   = f32.add %s1, %x2
-                %s3   = f32.add %s2, %x3
-                %s4   = f32.add %s3, %x4
-                %s5   = f32.add %s4, %x5
-                %s6   = f32.add %s5, %x6
-                %xs_n = f32.add %s6, %x7
+                %m0   = f32.add %x0, %x1
+                %m1   = f32.add %x2, %x3
+                %m2   = f32.add %x4, %x5
+                %m3   = f32.add %x6, %x7
+                %ma   = f32.add %m0, %m1
+                %mb   = f32.add %m2, %m3
+                %mc   = f32.add %ma, %mb
+                %xs_n = f32.add %xs, %mc
 
                 %d0   = f32.fma %n0f, %x0, %dq
                 %d1   = f32.fma %n1f, %x1, %d0
@@ -1388,8 +1388,8 @@ gpu_kernel @noble_moe_q4_gemv_uvec4_bf16 local_size(32, 2, 1) {
                 %wi_n = u32.add %wi, %c1
                 next (%wi_n, %dq_n, %xs_n)
             }
-            %ab    = f32.fma %bi, %xs, %acc
-            %acc_n = f32.fma %sc, %dq, %ab
+            %ab    = f32.fma %dq, %sc, %acc
+            %acc_n = f32.fma %xs, %bi, %ab
             %u_n   = u32.add %u, %c16
             next (%u_n, %acc_n)
         }
