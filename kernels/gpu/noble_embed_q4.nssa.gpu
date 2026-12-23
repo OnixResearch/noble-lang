@@ -1,8 +1,9 @@
 // Noble SSA GPU Kernel — arch_id = 14: Q4 tied embedding row lookup (group_size = 64, BF16 scales/biases)
 // Each thread decodes 1 u32 word (8 nibbles -> 8 f32 outputs) of embed_tokens[token_id, 0..K].
-// Dispatch: ((K >> 3) / 32, 1, 1), PushConstants: [token_id, k, use_indirect, indirect_word_idx]
-// When `use_indirect != 0`, `token_id` is read directly from `out[indirect_word_idx]` (bitcast u32)
-// enabling zero-CPU-sync multi-token GPU burst decode!
+// Dispatch: ((K >> 3) / 32, B, 1), PushConstants: [token_id, k, use_indirect, indirect_word_idx]
+// - `use_indirect == 0`: immediate `token_id = pc[0]` (single-token)
+// - `use_indirect == 1`: single-token GPU-indirect from `out[indirect_word_idx]` (burst decode)
+// - `use_indirect == 2`: batched GPU-indirect for `t = wg_id.y` reading `out[indirect_word_idx + t]` -> `out[t*K + ...]`!
 
 gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
     @buf(0) %w   : buf<u32>
@@ -11,6 +12,7 @@ gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
     @buf(3) %out : buf<f32>
 
     %k_word   = gpu.gid.x
+    %tok_slot = gpu.wg_id.y
     %tok_imm  = pc.u32 0
     %val_k    = pc.u32 1
     %use_ind  = pc.u32 2
@@ -18,6 +20,7 @@ gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
 
     %c0       = const.u32 0
     %c1       = const.u32 1
+    %c2       = const.u32 2
     %c3       = const.u32 3
     %c4       = const.u32 4
     %c6       = const.u32 6
@@ -26,7 +29,10 @@ gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
     %c_hi     = const.u32 0xFFFF0000
 
     %is_ind   = u32.ne %use_ind, %c0
-    %ind_f    = buf.load %out[%ind_idx]
+    %is_bat   = u32.eq %use_ind, %c2
+    %ind_off  = select %is_bat, %tok_slot, %c0
+    %ind_ptr  = u32.add %ind_idx, %ind_off
+    %ind_f    = buf.load %out[%ind_ptr]
     %ind_u    = f32.bitcast_u32 %ind_f
     %tok_id   = select %is_ind, %ind_u, %tok_imm
 
@@ -40,6 +46,8 @@ gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
     %g_off    = u32.shr %k_word, %c3
     %g_idx    = u32.add %g_row, %g_off
     %k_base   = u32.shl %k_word, %c3
+    %tok_out  = u32.mul %tok_slot, %val_k
+    %out_base = u32.add %tok_out, %k_base
 
     // Decode BF16 scale s[g_idx] and bias b[g_idx]
     %sb_word_idx = u32.shr %g_idx, %c1
@@ -55,14 +63,14 @@ gpu_kernel @noble_embed_q4 local_size(32, 1, 1) {
     %b_bits      = u32.and %b_sh, %c_hi
     %b_val       = u32.bitcast_f32 %b_bits
 
-    // Unpack 8 4-bit nibbles from w_word -> out[k_base + j]
+    // Unpack 8 4-bit nibbles from w_word -> out[out_base + j]
     for (%j: u32 = %c0, %sh: u32 = %c0) bounded u32.ult %j, %c8 {
         %shifted = u32.shr %w_word, %sh
         %nib_u   = u32.and %shifted, %c15
         %nib_f   = u32.to_f32 %nib_u
         %prod    = f32.mul %nib_f, %s_val
         %val     = f32.add %prod, %b_val
-        %out_i   = u32.add %k_base, %j
+        %out_i   = u32.add %out_base, %j
         buf.store %out[%out_i], %val
         %j_n     = u32.add %j, %c1
         %sh_n    = u32.add %sh, %c4

@@ -1,6 +1,9 @@
-// Noble SSA GPU Kernel — arch_id = 37: On-the-fly Q4 KV-cache compressor
+// Noble SSA GPU Kernel — arch_id = 37: On-the-fly Q4 KV-cache compressor + batched O(1) ring scatter
 // 1 SIMDgroup (32 lanes) quantizes 32 f32s -> 4 u32 nibble words + vec2(scale, min) (5.33x compression).
-// Grid: (num_blocks, 1, 1), PushConstants: [in_off, block_base_out, 0, 0]
+// Grid: (blks_per_tok, B, 1), PushConstants: [in_off, blk_base_or_ring_cursor, blks_per_tok, ring_cfg]
+// - When `ring_cfg == 0`: exact linear write `out_blk = blk_base + tok*blks_per_tok + blk` (legacy compatible).
+// - When `ring_cfg != 0`: O(1) circular ring `[ring_start .. ring_start + ring_mask + 1)` where
+//   `ring_start = ring_cfg >> 16`, `ring_mask = ring_cfg & 0xFFFF`, `slot = ring_start + ((cursor + tok) & ring_mask)`.
 
 gpu_kernel @noble_kv_quant_q4_write local_size(32, 1, 1) {
     @buf(0) %in_f  : buf<f32>
@@ -9,9 +12,12 @@ gpu_kernel @noble_kv_quant_q4_write local_size(32, 1, 1) {
     @wg %wg_q : wg<u32>[32]
 
     %blk          = gpu.wg_id.x
+    %tok_slot     = gpu.wg_id.y
     %lane         = gpu.lid.x
     %in_off       = pc.u32 0
     %blk_base_out = pc.u32 1
+    %blks_tok     = pc.u32 2
+    %ring_cfg     = pc.u32 3
 
     %c0    = const.u32 0
     %c1    = const.u32 1
@@ -21,16 +27,19 @@ gpu_kernel @noble_kv_quant_q4_write local_size(32, 1, 1) {
     %c5    = const.u32 5
     %c8    = const.u32 8
     %c16   = const.u32 16
+    %c_lo  = const.u32 0xFFFF
 
     %cf0     = const.f32 0.0
     %cf15    = const.f32 15.0
     %cf_inv15 = const.f32 0x3D888889
     %cf_eps  = const.f32 1e-12
 
-    %blk32  = u32.shl %blk, %c5
-    %in_blk = u32.add %in_off, %blk32
-    %in_idx = u32.add %in_blk, %lane
-    %x_val  = buf.load %in_f[%in_idx]
+    %tok_blk_off = u32.mul %tok_slot, %blks_tok
+    %in_blk_tot  = u32.add %tok_blk_off, %blk
+    %blk32       = u32.shl %in_blk_tot, %c5
+    %in_blk      = u32.add %in_off, %blk32
+    %in_idx      = u32.add %in_blk, %lane
+    %x_val       = buf.load %in_f[%in_idx]
 
     // 32-lane warp butterfly min & max via ShuffleXor(16, 8, 4, 2, 1)
     %sm16 = subgroup.shuffle_xor.f32 %x_val, %c16
@@ -73,7 +82,16 @@ gpu_kernel @noble_kv_quant_q4_write local_size(32, 1, 1) {
     wg.store %wg_q[%lane], %q_u32
     gpu.barrier.wg
 
-    %out_blk = u32.add %blk_base_out, %blk
+    %is_ring    = u32.ne %ring_cfg, %c0
+    %ring_start = u32.shr %ring_cfg, %c16
+    %ring_mask  = u32.and %ring_cfg, %c_lo
+    %cur_t      = u32.add %blk_base_out, %tok_slot
+    %wrap_t     = u32.and %cur_t, %ring_mask
+    %ring_slot  = u32.add %ring_start, %wrap_t
+    %ring_blk_b = u32.mul %ring_slot, %blks_tok
+    %lin_blk_b  = u32.add %blk_base_out, %tok_blk_off
+    %dst_blk_b  = select %is_ring, %ring_blk_b, %lin_blk_b
+    %out_blk    = u32.add %dst_blk_b, %blk
 
     // Lanes 0..3 each pack 8 nibbles into 1 u32 -> out_q[out_blk * 4 + lane]
     %is_p4 = u32.ult %lane, %c4

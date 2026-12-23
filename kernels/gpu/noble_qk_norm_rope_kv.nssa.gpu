@@ -1,5 +1,7 @@
 // Noble SSA GPU Kernel -- arch_id = 11: Qwen3 per-head RMSNorm (d=128) + NeoX half-split RoPE + KV write
-// Grid: (num_heads, 1, 1), LocalSize: (32, 1, 1), PushConstants: [pos, eps_bits, neg_log_theta_div_64_bits, out_offset]
+// Grid: (num_heads, B, 1), LocalSize: (32, 1, 1), PushConstants: [pos, eps_bits, neg_log_theta_div_64_bits, out_off_or_batch_stride]
+// When `(pc[3] & 1) == 0`: single-token mode with `out_offset = pc[3]` (100% legacy compatible).
+// When `(pc[3] & 1) == 1`: batched mode for `t = wg_id.y`, `tok_stride = pc[3] >> 1`, `pos_t = pos + t`!
 
 gpu_kernel @noble_qk_norm_rope_kv local_size(32, 1, 1) {
     @buf(0) %x   : buf<f32>
@@ -7,6 +9,7 @@ gpu_kernel @noble_qk_norm_rope_kv local_size(32, 1, 1) {
     @buf(2) %out : buf<f32>
 
     %head     = gpu.wg_id.x
+    %tok_slot = gpu.wg_id.y
     %lane     = gpu.lid.x
     %pos      = pc.u32 0
     %eps      = pc.f32 1
@@ -23,9 +26,19 @@ gpu_kernel @noble_qk_norm_rope_kv local_size(32, 1, 1) {
     %c_hi     = const.u32 0xFFFF0000
     %cf_inv   = const.f32 0x3C000000
 
-    %h_off     = u32.mul %head, %c128
-    %out_h_off = u32.add %out_off, %h_off
-    %pos_f     = u32.to_f32 %pos
+    %bat_bit   = u32.and %out_off, %c1
+    %is_bat    = u32.ne %bat_bit, %c0
+    %bat_str   = u32.shr %out_off, %c1
+    %bat_off   = u32.mul %tok_slot, %bat_str
+    %x_tok_off = select %is_bat, %bat_off, %c0
+    %o_tok_off = select %is_bat, %bat_off, %out_off
+    %pos_bat   = u32.add %pos, %tok_slot
+    %eff_pos   = select %is_bat, %pos_bat, %pos
+
+    %h_raw     = u32.mul %head, %c128
+    %h_off     = u32.add %x_tok_off, %h_raw
+    %out_h_off = u32.add %o_tok_off, %h_raw
+    %pos_f     = u32.to_f32 %eff_pos
 
     %d0 = u32.add %lane, %c0
     %d1 = u32.add %lane, %c32
