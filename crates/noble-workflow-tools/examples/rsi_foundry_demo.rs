@@ -32,7 +32,7 @@ use std::process::ExitCode;
 use noble_verify_core::evidence::ExecutionModel;
 use noble_verify_ext::npkg_recipe::E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE;
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3};
+use noble_verify_ext::recipe::{alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3};
 use noble_verify_core::resource_bound::{
     AccountingRule, BoundExpr, InputDomain, InputParamRange, ProvenBound, ResourceUnit,
 };

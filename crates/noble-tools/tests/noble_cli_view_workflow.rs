@@ -27,7 +27,7 @@ use noble_verify_core::npkg_core::{
 };
 use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::alpha_rename_nssa_ident;
+use noble_verify_ext::recipe::alpha_rename_nssa_ident;
 use serde_json::{json, Value};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

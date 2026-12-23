@@ -7,7 +7,7 @@
 //! - Verus-verified [`noble_verify_core::store_linked`] (`ArtifactBaseTableCore`,
 //!   `check_hotswap_deps_survive`, `validate_nsto_dep_graph_acyclic`, `parse_and_verify_nsto_with_pins`),
 //! - Consumer-owned contravariant-input / covariant-output refinement subtyping variance
-//!   verification ([`noble_verify_core::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`]).
+//!   verification ([`noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`]).
 //!
 //! Security & TCB Invariants:
 //! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..`
@@ -38,7 +38,7 @@ use noble_verify_core::store_linked::{
     validate_nsto_dep_graph_acyclic, ArtifactBaseTableCore, NstoArtifact, NstoDepCoreError,
     NstoError, NstoErrorKind,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     check_refinement_subtyping_variance, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };

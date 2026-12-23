@@ -34,9 +34,12 @@ use noble_verify_core::option_b_dag::{
     ExportLit, ExportRecRule, QuotKind, ReducibilityHint, MAX_NOSTD_EXPR_DEPTH,
     NOSTD_PERMITTED_AXIOMS,
 };
+use noble_witness_check::WitnessCheckError;
 use serde::Serialize;
 
-use crate::{werr, WitnessCheckError};
+fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
+    WitnessCheckError::new(code, msg)
+}
 
 /// Schema identifier for `noble-witness-check show-export` / `--show` read-only audit reports.
 pub const SHOW_EXPORT_SCHEMA: &str = "noble-witness-check-show-export/v1";

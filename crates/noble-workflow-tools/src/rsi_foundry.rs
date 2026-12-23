@@ -41,7 +41,7 @@ use noble_verify_ext::npkg_recipe::{
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_core::ports::{CheckedExportReceipt, NOSTD_LEAN_KERNEL_ID};
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     validate_blake3_hex64, NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
 };
 use noble_verify_core::resource_bound::{

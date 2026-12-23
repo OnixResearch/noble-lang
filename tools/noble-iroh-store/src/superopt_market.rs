@@ -40,7 +40,7 @@ use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3Error,
 };
 use noble_verify_core::pqc_lms::LmsPublicKey;
-use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
+use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
 use crate::bao_stream_verify::{
     encode_bao_stream, BaoEncodedStream, BaoStreamError, BaoStreamErrorKind, BaoStreamVerifier,

@@ -77,7 +77,7 @@ use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use noble_verify_core::pilot_binding::ValidatedImageBinding;
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     canonicalize_refinement_type, RefinePrimType,
 };
 

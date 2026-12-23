@@ -41,7 +41,7 @@ use noble_verify_ext::npkg_recipe::{
     NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1,
     NPKG_COMPACT_WITNESS_SCHEMA_V1,
 };
-use noble_verify_core::recipe::NobleRecipeV1;
+use noble_verify_ext::recipe::NobleRecipeV1;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{

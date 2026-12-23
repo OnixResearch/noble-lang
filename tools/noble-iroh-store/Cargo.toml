@@ -15,6 +15,7 @@ noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-sqlite = { path = "../noble-sqlite" }
 noble-store-core = { path = "../../crates/noble-store-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }

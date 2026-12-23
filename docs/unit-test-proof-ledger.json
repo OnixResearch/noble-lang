@@ -4194,7 +4194,7 @@
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/recipe.rs",
+      "original_file": "crates/noble-verify-ext/src/recipe.rs",
       "original_test_name": "recipe_roundtrip_and_replay_verification",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs",
@@ -4205,13 +4205,13 @@
         "witness_tcb_parsers_nssa_and_refine_type_id_early_cutoff"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/recipe.rs"
+        "crates/noble-verify-ext/src/recipe.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/recipe.rs",
+      "original_file": "crates/noble-verify-ext/src/recipe.rs",
       "original_test_name": "recipe_rejects_duplicate_key_unknown_field_tampered_digest_and_bounds",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs",
@@ -4222,13 +4222,13 @@
         "witness_tcb_parsers_nssa_and_refine_type_id_early_cutoff"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/recipe.rs"
+        "crates/noble-verify-ext/src/recipe.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/recipe.rs",
+      "original_file": "crates/noble-verify-ext/src/recipe.rs",
       "original_test_name": "all_four_semantic_early_cutoff_branches_and_stale_caller_rejection",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs",
@@ -4239,13 +4239,13 @@
         "witness_tcb_parsers_nssa_and_refine_type_id_early_cutoff"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/recipe.rs"
+        "crates/noble-verify-ext/src/recipe.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/recipe.rs",
+      "original_file": "crates/noble-verify-ext/src/recipe.rs",
       "original_test_name": "alpha_rename_nssa_ident_triggers_skip_all_and_refuses_collisions_and_keywords",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs",
@@ -4256,13 +4256,13 @@
         "witness_tcb_parsers_nssa_and_refine_type_id_early_cutoff"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/recipe.rs"
+        "crates/noble-verify-ext/src/recipe.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/recipe.rs",
+      "original_file": "crates/noble-verify-ext/src/recipe.rs",
       "original_test_name": "rewrite_trace_rule_hashes_verify_against_proved_set",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs",
@@ -4273,7 +4273,7 @@
         "witness_tcb_parsers_nssa_and_refine_type_id_early_cutoff"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/recipe.rs"
+        "crates/noble-verify-ext/src/recipe.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
@@ -4486,7 +4486,7 @@
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "parse_annotated_spec_and_build_consumer_statement",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4497,13 +4497,13 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "rejects_bound_u64_max_and_overflow_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4514,13 +4514,13 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "rejects_tampered_bytes_and_displaced_hints",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4531,13 +4531,13 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "rejects_missing_post_or_orphan_inv",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4548,13 +4548,13 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "p2_9_rejects_writes_only_non_rsi_and_excessive_for_nesting_depth",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4565,13 +4565,13 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
       "original_test_name": "bounded_loop_vcgen_generates_termination_measure_and_rejects_broken_inv_and_measure",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/admission_core.rs",
@@ -4582,7 +4582,7 @@
         "witness_admission_core_policy_leakage_and_checked_bounds"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
@@ -4696,7 +4696,7 @@
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "nested_loop_lexicographic_bitwise_and_frame_subset_passes_preflight",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4707,13 +4707,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "slice_disjoint_and_slice_eq_copy_passes_preflight",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4724,13 +4724,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_nested_inner_frame_escape_buffer_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4741,13 +4741,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_nested_inner_frame_range_widening_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4758,13 +4758,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_self_aliasing_disjoint_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4775,13 +4775,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_nested_lexicographic_measure_nondecreasing_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4792,13 +4792,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_nested_inner_mutating_outer_bound_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4809,13 +4809,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs",
       "original_test_name": "neg_poisoned_bitwise_mask_invariant_rejected_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs",
@@ -4826,13 +4826,13 @@
         "witness_vc_cert_checker_core_soundness_and_forged_cert_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/loop_vcgen.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "port_and_tcp_port_desugar_to_bit_exact_refine_type_id_and_contract_id",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4843,13 +4843,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "chained_alias_and_pod_struct_invariants_desugar_and_discharge",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4860,13 +4860,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "rejects_alias_cycle_impure_pred_and_binder_capture_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4877,13 +4877,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "rejects_raw_u64_and_out_of_range_forgery_into_priv_port_and_admits_validated_branch",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4894,13 +4894,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "subtyping_variance_accepts_contravariant_input_covariant_output_and_rejects_weakening",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4911,13 +4911,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "fresh_binder_gen_avoids_reserved_and_user_nref_collisions",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4928,13 +4928,13 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-verify-core",
-      "original_file": "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs",
+      "original_file": "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs",
       "original_test_name": "mod_2_64_wraparound_prevents_add_sub_mul_refinement_forgery",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/pqc_lms_core.rs",
@@ -4945,7 +4945,7 @@
         "witness_pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs"
+        "crates/noble-verify-ext/src/vcgen_refine_pipeline/refinements.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
@@ -4971,7 +4971,7 @@
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "port_and_tcp_port_produce_bit_exact_refine_type_id_and_contract_id",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -4982,13 +4982,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "constant_folding_and_symmetric_ops_canonicalize_identically",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -4999,13 +4999,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "chained_alias_and_pod_struct_invariants_hash_deterministically",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5016,13 +5016,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "rejects_alias_cycles_fail_closed",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5033,13 +5033,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "rejects_non_first_order_predicates_with_unsupported_pred",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5050,13 +5050,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "capture_avoiding_alpha_renaming_allocates_disjoint_nref_binders",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5067,13 +5067,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "rejects_unbound_outer_variable_in_type_alias",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5084,13 +5084,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "different_base_primitives_never_collide",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5101,13 +5101,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "inline_param_return_and_brace_refinements_parse_and_canonicalize",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5118,13 +5118,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "rejects_three_cycle_recursive_pod_and_excessive_nesting_depth",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5135,13 +5135,13 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },
     {
       "original_crate": "noble-ssa-ast",
-      "original_file": "crates/noble-ssa-ast/src/refinement_types.rs",
+      "original_file": "crates/noble-verify-ext/src/refinement_types.rs",
       "original_test_name": "refine_type_id_matches_nostd_blake3_domain_hash_bit_for_bit",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs",
@@ -5152,7 +5152,7 @@
         "witness_nssa_merkle_core_nesting_def_init_and_injective_header_framing"
       ],
       "prod_caller_files": [
-        "crates/noble-ssa-ast/src/refinement_types.rs"
+        "crates/noble-verify-ext/src/refinement_types.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs"
     },

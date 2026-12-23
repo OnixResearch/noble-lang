@@ -20,7 +20,7 @@ use noble_verify_ext::npkg_recipe::{
     NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgUpgradeDecision,
 };
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, NobleRecipeV1,
     NobleRecipeV1Params, RecipeTransformKind, SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH,
     E_RECIPE_OUTPUT_MISMATCH, E_RECIPE_STALE_CALLER_CONTRACT, E_RECIPE_TOOLCHAIN_MISMATCH,

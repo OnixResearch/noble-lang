@@ -17,11 +17,14 @@ use noble_verify_core::lean_kernel_nostd::{
 };
 use noble_verify_core::option_b_dag::ExportDag;
 use noble_verify_core::ports::NoStdLeanKernel;
-use noble_witness_check::{
-    assert_strict_ascii_json, check_delta_dag_parallel, check_export_dag_parallel,
-    check_ndjson_batch_against_base_parallel, classify_audit_text, escape_audit_text,
-    is_invisible_or_bidi_or_control, show_ndjson_export, show_nld1_export, ParallelCheckConfig,
-    ParallelDeltaTask, ShowExportInputFormat, E_PARALLEL_INVALID_CONFIG,
+use noble_tools::parallel_kernel::{
+    check_delta_dag_parallel, check_export_dag_parallel,
+    check_ndjson_batch_against_base_parallel, ParallelCheckConfig, ParallelDeltaTask,
+    E_PARALLEL_INVALID_CONFIG,
+};
+use noble_tools::show_export::{
+    assert_strict_ascii_json, classify_audit_text, escape_audit_text,
+    is_invisible_or_bidi_or_control, show_ndjson_export, show_nld1_export, ShowExportInputFormat,
     E_SHOW_ROOT_NOT_FOUND, SHOW_EXPORT_READ_ONLY_STATUS, SHOW_EXPORT_SCHEMA,
 };
 
@@ -217,7 +220,7 @@ impl Drop for TempDirGuard {
 }
 
 fn run_witness_cli(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_noble-witness-check"))
+    Command::new(env!("CARGO_BIN_EXE_noble-tools"))
         .args(args)
         .output()
         .expect("spawn noble-witness-check")

@@ -18,7 +18,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{compute_alpha_canonical_ssa_blake3, validate_blake3_hex64};
+use noble_verify_ext::recipe::{compute_alpha_canonical_ssa_blake3, validate_blake3_hex64};
 use serde_json::{json, Value};
 
 /// Hard file size ceiling for `.nssa` viewer input (2 MiB).

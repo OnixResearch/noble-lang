@@ -59,6 +59,7 @@ noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false, optional = true }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }
 noble-pcc = { path = "../../crates/noble-pcc", optional = true }
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }

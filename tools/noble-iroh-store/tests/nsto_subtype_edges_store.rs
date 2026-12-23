@@ -11,7 +11,7 @@ use noble_iroh_store::nsto_subtype_edges::{
     parse_canonical_refined_type, UntrustedNstoUpgradeCertWire, E_NSTO_SUBTYPE_DIGEST_MISMATCH,
 };
 use noble_iroh_store::subtype_edge_store::DiskSubtypeEdgeStore;
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };
 

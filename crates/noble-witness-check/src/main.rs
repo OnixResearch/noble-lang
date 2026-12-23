@@ -9,9 +9,8 @@ use noble_pcc::cli::cli_arg_val_checked;
 use noble_pcc::pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
 use noble_witness_check::npkg::run_verify_npkg_cli_with_env;
 use noble_witness_check::{
-    escape_audit_text, parse_lms_pubkey_hex, run_certify_native_refine_cli, run_show_export_cli,
-    run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json, verify_receipt_json,
-    ReceiptCheckOptions, WitnessCheckError,
+    parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json,
+    verify_receipt_json, ReceiptCheckOptions, WitnessCheckError,
 };
 
 fn capture_toolchain_env() -> ToolchainSearchEnv {
@@ -40,10 +39,6 @@ fn print_usage() {
                                   --ssa, --prog-def and --entry-pre-def certifies StoreWorld and emits a receipt\n\
            export-option-b-ssa    Elaborate untrusted StoreWorld Lean 4.35 in bwrap/seccomp sandbox,\n\
                                   verify against consumer-derived .nssa AST, and write .ndjson (admitted: false)\n\
-           certify-native-refine  Verify @pre/@post/@inv NSSA + NobleNativeRefine + NobleRegionBridge\n\
-                                  Option B export via #![no_std] NoStdLeanKernel and emit a receipt\n\
-           show-export            Read-only ASCII-escaped audit view (--show <ROOT> [--hashes])\n\
-                                  for Option B NDJSON or NLD1 exports (admitted: false)\n\
            self-disclosure        Emit exact TCB self-disclosure JSON",
         env!("CARGO_PKG_VERSION")
     );
@@ -97,17 +92,6 @@ fn handle_result(res: Result<(), WitnessCheckError>) {
     if let Err(err) = res {
         let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
         exit_json_err(if code == 2 { "error" } else { "rejected" }, err.code, &err.message, code);
-    }
-}
-
-fn handle_show_result(res: Result<noble_witness_check::ShowExportAuditReport, WitnessCheckError>) {
-    match res.and_then(|report| report.to_strict_ascii_json()) {
-        Ok(ascii_json) => println!("{ascii_json}"),
-        Err(err) => {
-            let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
-            let safe_msg = escape_audit_text(&err.message);
-            exit_json_err(if code == 2 { "error" } else { "rejected" }, err.code, &safe_msg, code);
-        }
     }
 }
 
@@ -173,9 +157,6 @@ fn main() {
         "verify-npkg" => handle_result(run_verify_npkg_cli_with_env(rest, &capture_toolchain_env()).map(|v| emit_ok(&v))),
         "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
         "export-option-b-ssa" => handle_result(run_export_option_b_ssa(rest)),
-        "certify-native-refine" => handle_result(run_certify_native_refine_cli(rest).map(|v| emit_ok(&v))),
-        "show-export" => handle_show_result(run_show_export_cli(rest)),
-        "--show" => handle_show_result(run_show_export_cli(&args[1..])),
         "self-disclosure" => {
             if !rest.is_empty() {
                 exit_json_err("error", "E_USAGE", &format!("self-disclosure accepts no arguments, got `{}`", rest[0]), 2);

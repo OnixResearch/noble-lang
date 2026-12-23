@@ -28,7 +28,9 @@ fn print_usage() {
            release-bundle   [--stage-dir <DIR> --witness-bin <BIN> --pack-bin <BIN> ... | --blake3-file <FILE>]\n\
            option-b-sketch  <render-sw-lean|sign-dev-manifest> [args...]\n\
            view             <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
-           workflow         <build|verify|pack|run|inspect|view> [args...]"
+           workflow         <build|verify|pack|run|inspect|view> [args...]\n\
+           certify-native-refine  Verify @pre/@post/@inv NSSA + NobleNativeRefine + NobleRegionBridge\n\
+           show-export      Read-only ASCII-escaped audit view (--show <ROOT> [--hashes])"
     );
 }
 
@@ -49,6 +51,34 @@ fn main() -> ExitCode {
         "option-b-sketch" => noble_tools::option_b_sketch::run_cli(&args[1..]),
         "view" => noble_tools::view::run_view_cli(&args[1..]).map_err(|e| e.to_string()),
         "workflow" => noble_tools::workflow_cli::run_cli(&args[1..]),
+        "certify-native-refine" => match noble_tools::native_refine_cli::run_certify_native_refine_cli(&args[1..]) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
+                let payload = serde_json::json!({ "status": if code == 2 { "error" } else { "rejected" }, "verified": false, "error_code": err.code, "error": err.message });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                return ExitCode::from(code);
+            }
+        },
+        "show-export" | "--show" => {
+            let slice = if sub == "--show" { &args[..] } else { &args[1..] };
+            match noble_tools::show_export::run_show_export_cli(slice).and_then(|r| r.to_strict_ascii_json()) {
+                Ok(ascii_json) => {
+                    println!("{ascii_json}");
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    let code = if err.code == "E_USAGE" || err.code == "E_IO" { 2 } else { 1 };
+                    let safe_msg = noble_tools::show_export::escape_audit_text(&err.message);
+                    let payload = serde_json::json!({ "status": if code == 2 { "error" } else { "rejected" }, "verified": false, "error_code": err.code, "error": safe_msg });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+                    return ExitCode::from(code);
+                }
+            }
+        }
         "--help" | "-h" | "help" => {
             print_usage();
             return ExitCode::SUCCESS;

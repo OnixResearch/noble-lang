@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use noble_pack::format::hex_encode;
 use noble_store_core::core::{AbiId, Blake3Hex32, ContractId, SpecId};
 use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff, RecipeLayerIdentity,
     SemanticCutoffDecision,
 };

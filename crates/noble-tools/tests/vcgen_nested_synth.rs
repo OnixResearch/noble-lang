@@ -32,7 +32,7 @@ use noble_pcc::pcc_elf::{resolve_default_lean_bin, ToolchainSearchEnv, NOBLE_TOO
 use noble_pcc::pqc_lms::encode_hex;
 use noble_ssa_ast::parse_store_world_ssa;
 use noble_verify_core::option_b_dag::decode_hex32_strict;
-use noble_verify_core::vcgen_refine_pipeline::{
+use noble_verify_ext::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
     AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
     CALLEE_SAVED_VALID_MASK, E_VCGEN_FRAME_ESCAPE, E_VCGEN_INV_PRESERVATION_FAILED,
@@ -43,7 +43,7 @@ use noble_verify_core::vcgen_refine_pipeline::{
     VCGEN_DEF_SOURCE_PROG, VCGEN_DEF_SPEC_ID, VCGEN_OBLIGATION_CONST,
     VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
 };
-use noble_witness_check::{
+use noble_tools::native_refine_cli::{
     DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES,
     NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
 };
@@ -868,7 +868,7 @@ fn build_statement_for_fixture(f: &CorpusKernelFixture) -> (ConsumerNativeRefine
 fn certify_three_multi_loop_bitwise_corpus_kernels_spec_verified_zero_bespoke_lean() {
     let olean_dir = ensure_vcgen_olean_dir();
     let fixtures = [&K1_FIXTURE, &K2_FIXTURE, &K3_FIXTURE];
-    let cli_bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let cli_bin = env!("CARGO_BIN_EXE_noble-tools");
 
     for f in fixtures {
         let (stmt, hints_json) = build_statement_for_fixture(f);
@@ -1348,7 +1348,7 @@ fn poisoned_alias(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
     fs::write(&bad_nssa_path, poisoned_mask).expect("write poisoned nssa");
     fs::write(&hints_path, &k1_hints_json).expect("write hints");
 
-    let cli_bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let cli_bin = env!("CARGO_BIN_EXE_noble-tools");
     let cli_out = Command::new(cli_bin)
         .args([
             "certify-native-refine",

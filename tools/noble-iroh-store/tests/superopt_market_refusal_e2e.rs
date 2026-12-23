@@ -11,7 +11,7 @@ mod superopt_market_refusal_e2e {
     use noble_store_core::spec_market::{
         CandidateAuthProof, ConsumerMeasuredPerf, FrozenSpecId, SelectionObjective, TargetIsa,
     };
-    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
     use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
 
@@ -31,7 +31,7 @@ mod superopt_market_refusal_e2e {
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
         LMS_TREE_HEIGHT,
     };
-    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinePrimType;
     use noble_verify_core::{BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits};
 
     use noble_iroh_store::bao_stream_verify::E_BAO_ROOT_MISMATCH;

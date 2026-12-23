@@ -2127,10 +2127,10 @@ fn iroh_rsi_build_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u
 fn iroh_rsi_build_contract(
     max_stack_bytes: u64,
     max_insn_bound: u64,
-) -> Result<noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract, String>
+) -> Result<noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract, String>
 {
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
-    use noble_verify_core::vcgen_refine_pipeline::refinements::{
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::{
         RefinePrimType, RefinementCalleeContract,
     };
     let param = parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096")
@@ -2154,7 +2154,7 @@ fn iroh_rsi_build_candidate_stream_and_signing_msg(
     payload_tag: u8,
     consumer_perf: noble_store_core::spec_market::ConsumerMeasuredPerf,
     fuel_bound: u64,
-    callee_contract: &noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract,
+    callee_contract: &noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract,
 ) -> Result<(BaoEncodedStream, Vec<u8>, [u8; 32]), String> {
     use noble_store_core::spec_market::{
         canonical_candidate_signing_message_from_parts, CanonicalCandidateSigningParts,

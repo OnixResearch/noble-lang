@@ -40,7 +40,7 @@ use noble_lower::literal_find_avx512::{
 use noble_lower::store_world_superopt::compile_store_world_ssa_superopt;
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::compute_alpha_canonical_ssa_blake3;
+use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde::{Deserialize, Serialize};
 
 /// Frozen manifest schema identifier for the drop-in stdlib FFI pack.

@@ -52,7 +52,7 @@ use noble_verify_core::option_b_dag::{
 };
 use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff,
     validate_blake3_hex64, NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
     SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH, E_RECIPE_TOOLCHAIN_MISMATCH,
@@ -84,7 +84,7 @@ use noble_tools::valence_bridge::{
     MAX_DISTILLED_HINTS_BYTES, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES,
     MAX_VALENCE_EVIDENCE_BYTES,
 };
-use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
+use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Deserialize;
 use serde_json::{json, Value};
 

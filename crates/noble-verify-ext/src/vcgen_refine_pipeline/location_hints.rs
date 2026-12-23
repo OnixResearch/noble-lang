@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::witness_envelope::mini_json::{parse_strict_json, JsonValue};
+use noble_verify_core::witness_envelope::mini_json::{parse_strict_json, JsonValue};
 
 use super::{
     decode_hex, decode_hex32_strict, HintFragment, VcGenRefineError, CALLEE_SAVED_R12_BIT,

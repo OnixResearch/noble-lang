@@ -2,16 +2,16 @@
 //! Golden schema freeze tests for `noble-npkg-recipe-provenance/v1` & `noble-npkg-compact-witness/v1`.
 
 use noble_verify_core::{
-    encode_hex, verify_npkg_container_bytes, NobleRecipeV1, NobleRecipeV1Params, NpkgCoreAuth,
-    NpkgCoreIsaProfile, RecipeTransformKind, SemanticCutoffDecision, NFAT_PAYLOAD_HEADER_SIZE,
-    NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA,
-    NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC_V2,
-    NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
+    encode_hex, verify_npkg_container_bytes, NpkgCoreAuth, NpkgCoreIsaProfile,
+    NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NPKG_FLAG_ELF_DYN,
+    NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
+    NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
 };
 use noble_verify_ext::{
-    diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
-    NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1,
-    NpkgSliceRecipeEntry, NpkgUpgradeDecision, E_NPKG_RECIPE_DIGEST_MISMATCH,
+    diff_npkg_provenance, evaluate_npkg_upgrade_gate, NobleRecipeV1, NobleRecipeV1Params,
+    NpkgCompactWitnessKind, NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1,
+    NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry, NpkgUpgradeDecision, RecipeTransformKind,
+    SemanticCutoffDecision, E_NPKG_RECIPE_DIGEST_MISMATCH,
     E_NPKG_RECIPE_DUPLICATE_ISA, E_NPKG_RECIPE_DUPLICATE_KEY, E_NPKG_RECIPE_EXTRA_SLICE,
     E_NPKG_RECIPE_INVALID_DIGEST, E_NPKG_RECIPE_INVALID_VALUE, E_NPKG_RECIPE_MISSING_SLICE,
     E_NPKG_RECIPE_SLICE_MISMATCH, E_NPKG_RECIPE_TOO_MANY_SLICES, E_NPKG_RECIPE_UNKNOWN_FIELD,

@@ -56,17 +56,6 @@ pub const E_RECEIPT_WIRE_INVALID_TYPE: &str = "E_RECEIPT_WIRE_INVALID_TYPE";
 /// Denial code: `axioms` list exceeds [`MAX_RECEIPT_AXIOMS`].
 pub const E_RECEIPT_WIRE_TOO_MANY_AXIOMS: &str = "E_RECEIPT_WIRE_TOO_MANY_AXIOMS";
 
-const _: () = {
-    let a = CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes();
-    let b = crate::vcgen_refine_pipeline::CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes();
-    assert!(a.len() == b.len());
-    let mut i = 0;
-    while i < a.len() {
-        assert!(a[i] == b[i]);
-        i += 1;
-    }
-};
-
 /// Fail-closed wire parsing error for [`ReleaseReceiptWireV2`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseReceiptWireError {

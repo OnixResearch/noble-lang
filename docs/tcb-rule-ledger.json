@@ -1393,7 +1393,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/recipe.rs",
-      "max_prod_loc": 1170,
+      "max_prod_loc": 120,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1409,11 +1409,6 @@
     {
       "path": "crates/noble-verify-core/src/store_linked.rs",
       "max_prod_loc": 1067,
-      "tier": "verify_core_bedrock"
-    },
-    {
-      "path": "crates/noble-verify-core/src/vcgen_refine_pipeline.rs",
-      "max_prod_loc": 3172,
       "tier": "verify_core_bedrock"
     },
     {

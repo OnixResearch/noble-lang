@@ -44,7 +44,7 @@ use noble_verify_core::pqc_lms::{
     encode_hex, shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8,
     LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract,
 };
 

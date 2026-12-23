@@ -6,7 +6,7 @@
 //! Strictly delegates all cryptographic binding, `@pre`/`@post`/`@inv` parsing,
 //! fragment validation, `certified_bound_blake3` commitment, and `#![no_std]` CIC
 //! kernel proof verification (`NoStdLeanKernel`) to pure zero-POSIX
-//! `noble_verify_core::vcgen_refine_pipeline`, augmented with `noble_ssa_ast`
+//! `noble_verify_ext::vcgen_refine_pipeline`, augmented with `noble_ssa_ast`
 //! alpha-normalized `ssa_blake3` parsing (ZERO compiler dependency).
 
 use std::collections::BTreeSet;
@@ -17,16 +17,32 @@ use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
 use noble_ssa_ast::parse_store_world_ssa;
 use noble_verify_core::option_b_dag::decode_hex32_strict;
-use noble_verify_core::vcgen_refine_pipeline::{
+use noble_verify_ext::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
     AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
     VcGenRefineError, CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_SPEC_MISMATCH,
     E_VCGEN_TAMPERED_BYTES, VCGEN_REFINE_KERNEL_LIMITS, VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE,
     VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
 };
+use noble_witness_check::WitnessCheckError;
 use serde::Serialize;
 
-use crate::{decode_strict_hex_32, werr, WitnessCheckError};
+fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckError {
+    WitnessCheckError::new(code, msg)
+}
+
+fn decode_strict_hex_32(hex: &str, field: &str) -> Result<[u8; 32], WitnessCheckError> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(werr("E_WITNESS_INVALID_HEX", format!("field `{field}` must be 64 lowercase hex chars, got len {}", hex.len())));
+    }
+    let raw = decode_hex(hex).map_err(|e| werr("E_WITNESS_INVALID_HEX", format!("field `{field}` hex decode failed: {e}")))?;
+    if raw.len() != 32 {
+        return Err(werr("E_WITNESS_INVALID_HEX", format!("field `{field}` decoded to {} bytes (expected 32)", raw.len())));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
 
 /// Schema identifier for receipts emitted by `noble-witness-check certify-native-refine`.
 pub const NATIVE_REFINE_CLI_RECEIPT_SCHEMA: &str = "noble-native-refine-vcgen-receipt/v1";

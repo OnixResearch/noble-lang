@@ -13,7 +13,7 @@
 //!   [`noble_verify_core::store_linked`] (zero duplicate unchecked verification logic).
 //! - Delegates ALL contravariant-input / covariant-output refinement subtyping variance
 //!   verification directly to [`crate::nsto_subtype_edges`] /
-//!   `noble_verify_core::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`.
+//!   `noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`.
 
 use alloc::{
     collections::BTreeMap,
@@ -31,7 +31,7 @@ use noble_verify_core::store_linked::{
     ArtifactBaseTableCore, NstoArtifact, NstoDepCoreError, NstoError, NstoErrorKind, NstoIsa,
     NSTO_MAX_FILE_BYTES,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };
 

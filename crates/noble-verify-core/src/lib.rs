@@ -24,7 +24,6 @@ pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod store_linked;
-pub mod vcgen_refine_pipeline;
 pub mod wasm_t2; pub mod witness_envelope;
 pub use store_linked::{
     build_nsto_bytes, compute_nsto_artifact_blake3, compute_nsto_code_blake3, parse_and_verify_nsto,
@@ -89,17 +88,8 @@ pub use noble_pcc_elf_core::text_early_cutoff::{
     TextManifestDigestV1, PINNED_SPEC_MANIFEST_SCHEMA_V2, TEXT_MANIFEST_CUTOFF_DOMAIN_V1,
 };
 pub use recipe::{
-    alpha_normalize_nssa_source, alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3,
-    evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
-    verify_rewrite_trace_rule_hashes, NobleRecipeV1, NobleRecipeV1Params, RecipeError,
-    RecipeLayerIdentity, RecipeTransformKind, SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH,
-    E_RECIPE_DUPLICATE_KEY, E_RECIPE_IDENT_COLLISION, E_RECIPE_INVALID_DIGEST,
-    E_RECIPE_INVALID_IDENT, E_RECIPE_INVALID_VALUE, E_RECIPE_JSON_SYNTAX, E_RECIPE_MISSING_FIELD,
-    E_RECIPE_OUTPUT_MISMATCH, E_RECIPE_PARAMS_TOO_LARGE, E_RECIPE_RESERVED_KEYWORD,
-    E_RECIPE_STALE_CALLER_CONTRACT, E_RECIPE_TOOLCHAIN_MISMATCH, E_RECIPE_TOO_MANY_RULES,
-    E_RECIPE_UNKNOWN_FIELD, E_RECIPE_UNPROVED_RULE, E_RECIPE_UNSUPPORTED_SCHEMA, E_RECIPE_UTF8,
-    MAX_RECIPE_JSON_BYTES, MAX_RECIPE_PARAMS_JSON_BYTES, MAX_RECIPE_RULE_HASHES,
-    NOBLE_RECIPE_DIGEST_DOMAIN_V1, NOBLE_RECIPE_SCHEMA_V1, NSSA_ALPHA_CANON_DIGEST_DOMAIN_V1,
+    validate_blake3_hex64, verify_caller_import_compatibility, RecipeError, RecipeLayerIdentity,
+    E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT,
 };
 pub use release_receipt_wire::{
     compute_certified_bound_blake3, compute_proven_bound_commitment,
@@ -116,22 +106,6 @@ pub use resource_bound::{
     E_BOUND_INVALID_DOMAIN, E_BOUND_JSON_INVALID, E_BOUND_MAX_DEPTH, E_BOUND_MISSING_THEOREM_REF,
     E_BOUND_OUT_OF_DOMAIN, E_BOUND_OVERFLOW, E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_UNDECLARED_VAR,
     E_BOUND_UNIT_MISMATCH, E_BOUND_UNKNOWN_VAR, MAX_BOUND_EXPR_DEPTH, PROVEN_BOUND_DIGEST_DOMAIN,
-};
-pub use vcgen_refine_pipeline::{
-    compiled_in_vcgen_pinned_base_decls, compute_certified_bound_commitment,
-    verify_native_refine_export_nostd, AnnotatedNssaSpec, AnnotatedSpecConfig,
-    CertifiedNativeRefineReceipt, ConsumerNativeRefineStatement, LinearInsnBound,
-    UntrustedLocationHints, VcGenRefineError, CALLEE_SAVED_R12_BIT, CALLEE_SAVED_R13_BIT,
-    CALLEE_SAVED_R14_BIT, CALLEE_SAVED_R15_BIT, CALLEE_SAVED_RBP_BIT, CALLEE_SAVED_RBX_BIT,
-    CALLEE_SAVED_VALID_MASK, CERTIFIED_BOUND_COMMITMENT_DOMAIN, E_VCGEN_BOUND_MISMATCH,
-    E_VCGEN_HINT_DISPLACED, E_VCGEN_POST_UNPROVED, E_VCGEN_SPEC_MISMATCH, E_VCGEN_TAMPERED_BYTES,
-    PINNED_VCGEN_REFINE_BASE_DECLS, VCGEN_ABI_ID_DOMAIN, VCGEN_BRIDGE_MODULE,
-    VCGEN_BRIDGE_THEOREM_REF, VCGEN_CLAIM_ID_DOMAIN, VCGEN_CONTRACT_ID_DOMAIN, VCGEN_DEF_ABI_ID,
-    VCGEN_DEF_ARTIFACT_BYTES, VCGEN_DEF_BOUND_A, VCGEN_DEF_BOUND_B,
-    VCGEN_DEF_CERTIFIED_BOUND_BLAKE3, VCGEN_DEF_CONTRACT_ID, VCGEN_DEF_POST_BLAKE3,
-    VCGEN_DEF_SPEC_ID, VCGEN_OBLIGATION_CONST, VCGEN_OBLIGATION_PREAMBLE_LEAN,
-    VCGEN_RECEIPT_DIGEST_DOMAIN, VCGEN_REFINE_MODULE, VCGEN_REFINE_THEOREM_REF,
-    VCGEN_SPEC_ID_DOMAIN, VCGEN_STMT_DIGEST_DOMAIN,
 };
 pub use witness_envelope::{
     AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,

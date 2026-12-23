@@ -32,7 +32,7 @@ use noble_verify_core::store_linked::{
     NSTO_MAX_FILE_BYTES as CORE_MAX_FILE_BYTES,
     NSTO_TABLE_DIGEST_DOMAIN as CORE_TABLE_DIGEST_DOMAIN,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     check_refinement_subtyping_variance, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };

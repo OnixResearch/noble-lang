@@ -3,7 +3,7 @@
 //!
 //! Content-addresses `NLD1` proof deltas and `call_sw` callee summaries strictly by
 //! alpha-normalized `(spec_id, contract_id, abi_id, semantics_blake3)` using `noble_ssa::nssa_merkle`
-//! and `noble_verify_core::recipe`:
+//! and `noble_verify_ext::recipe`:
 //! - Alpha-renaming variables/comments/formatting in a real `.nssa` module preserves the exact
 //!   alpha-normalized Merkle hash (`noble-merkle-ssa/v1`), hitting the memoized proof cache in
 //!   `0 ms` (`caller_reproofs == 0`, `cache_hits > 0`).
@@ -18,11 +18,11 @@ use std::time::Instant;
 
 #[cfg(feature = "full-demo")]
 use noble_ssa::nssa_merkle::hash_nssa_source;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     evaluate_semantic_early_cutoff, RecipeLayerIdentity, SemanticCutoffDecision,
 };
 #[cfg(feature = "full-demo")]
-use noble_verify_core::recipe::compute_alpha_canonical_ssa_blake3;
+use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "full-demo")]

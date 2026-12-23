@@ -332,7 +332,7 @@ mod spec_hotswap_e2e {
     use noble_embed::spec_hotswap::*;
     use noble_verify_core::npkg_v3_core::{NpkgV3AdmissionPolicy, NpkgV3Auth};
     use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
-    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
         use alloc::{collections::BTreeMap, vec};
     use std::time::Instant;
@@ -354,7 +354,7 @@ mod spec_hotswap_e2e {
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
         LMS_TREE_HEIGHT,
     };
-    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
+    use noble_verify_ext::vcgen_refine_pipeline::refinements::RefinePrimType;
     use noble_verify_core::DeltaCodeBinding;
 
     const D_PBLC: [u8; 2] = [0x80, 0x80];

@@ -30,7 +30,7 @@ use noble_verify_core::npkg_core::{
     NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES, NPKG_SYM_ISA_MAX,
 };
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use crate::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     NobleRecipeV1, RecipeError, RecipeTransformKind, SemanticCutoffDecision,
     E_RECIPE_DIGEST_MISMATCH, E_RECIPE_DUPLICATE_KEY, E_RECIPE_INVALID_DIGEST,

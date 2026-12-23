@@ -8,9 +8,8 @@
 pub mod bound; pub mod con_ron_backstop;
 pub mod live_replay_so;
 pub mod multisym_so;
-pub mod native_refine_cli;
 pub mod npkg; pub mod npkg_v3;
-pub mod option_b; pub mod package_so; pub mod parallel_kernel; pub mod show_export;
+pub mod option_b; pub mod package_so;
 
 use std::fmt;
 
@@ -32,18 +31,10 @@ pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, Boun
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
 pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_certified_bound, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
-pub use native_refine_cli::{
-    certify_native_refine_from_inputs, run_certify_native_refine_cli, NativeRefineCertifyRequest,
-    VerifiedNativeRefineCliVerdict, DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES,
-    DEFAULT_MAX_STACK_BYTES, NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
-    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
-};
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 pub use npkg::{parse_lms_pubkey_json, run_verify_npkg_cli, verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC, FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA};
 pub use option_b::{certify_option_b_export_witness, verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
 pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
-pub use parallel_kernel::{check_delta_dag_parallel, check_export_dag_parallel, check_ndjson_batch_against_base_parallel, NotIndependentKernelVerified, ParallelCheckConfig, ParallelDeltaTask, ParallelItemVerdict, ParallelKernelError, ParallelKernelVerdict, Schedule, E_PARALLEL_INVALID_CONFIG, MAX_CHAOS_PAUSE_MICROS, MAX_PARALLEL_JOBS, PARALLEL_ITEM_DIGEST_DOMAIN, PARALLEL_KERNEL_VERDICT_SCHEMA, PARALLEL_VERDICT_DIGEST_DOMAIN};
-pub use show_export::{assert_strict_ascii_json, classify_audit_text, escape_audit_text, is_invisible_or_bidi_or_control, run_show_export_cli, show_ndjson_export, show_nld1_export, AlwaysFalseFlag, AlwaysTrueFlag, IdentifierAuditFlags, ShowAuditAxiomEntry, ShowAuditDeclEntry, ShowExportAuditReport, ShowExportInputFormat, DEFAULT_SHOW_MAX_EXPORT_BYTES, E_SHOW_DANGLING_CONST, E_SHOW_LIMIT_EXCEEDED, E_SHOW_NON_ASCII_OUTPUT, E_SHOW_ROOT_NOT_FOUND, E_SHOW_SHADOWED_DECL, MAX_SHOW_CONE_DECLS, MAX_SHOW_PRINT_NODES, SHOW_CONE_DIGEST_DOMAIN, SHOW_DECL_DIGEST_DOMAIN, SHOW_EXPORT_READ_ONLY_STATUS, SHOW_EXPORT_SCHEMA};
 
 pub const SELF_DISCLOSURE_SCHEMA: &str = "noble-witness-check-self-disclosure/v1";
 pub const OFFLINE_STRUCTURAL_MODE: &str = "offline_structural_check_only";
@@ -121,7 +112,6 @@ pub enum VerifiedWitnessCheck {
     PackageSo(VerifiedPackageSoWitness),
     Npkg(VerifiedNpkgWitness),
     OptionBExport(VerifiedOptionBExportWitness),
-    NativeRefine(VerifiedNativeRefineCliVerdict),
 }
 
 /// Sealed verdict minted SOLELY by [`verify_lms_manifest_json`] (`Serialize` ONLY, ZERO `Deserialize`).

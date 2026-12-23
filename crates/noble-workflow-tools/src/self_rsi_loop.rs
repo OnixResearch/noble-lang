@@ -46,7 +46,7 @@ use noble_ssa::nssa_store_world_ir::{
 };
 use noble_ssa::sw_merkle_bridge::hash_store_world_as_merkle_v2;
 use noble_verify_core::evidence::ExecutionModel;
-use noble_verify_core::recipe::validate_blake3_hex64;
+use noble_verify_ext::recipe::validate_blake3_hex64;
 use noble_verify_core::resource_bound::{
     compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, ProvenBound, ResourceUnit,
 };

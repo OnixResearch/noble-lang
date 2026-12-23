@@ -93,6 +93,7 @@ dependencies = [
  "hex",
  "noble-store-core",
  "noble-verify-core",
+ "noble-verify-ext",
  "serde",
  "serde_json",
 ]
@@ -104,6 +105,7 @@ dependencies = [
  "blake3",
  "noble-verified-cores",
  "noble-verify-core",
+ "noble-verify-ext",
 ]
 
 [[package]]
@@ -117,6 +119,7 @@ dependencies = [
  "noble-pcc-core",
  "noble-verified-cores",
  "noble-verify-core",
+ "noble-verify-ext",
  "noble-witness-check",
  "serde",
  "serde_json",
@@ -184,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+ "noble-ssa-ast",
  "noble-verify-core",
 ]
 

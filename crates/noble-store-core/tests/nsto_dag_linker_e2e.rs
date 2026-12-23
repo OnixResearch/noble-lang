@@ -17,7 +17,7 @@ use noble_verify_core::store_linked::{
     build_nsto_bytes, compute_nsto_artifact_blake3, NstoDepRecord, NstoEntrySpec, NstoErrorKind,
     NstoIsa,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };
 

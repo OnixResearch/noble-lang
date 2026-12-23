@@ -31,7 +31,7 @@ use noble_sqlite_kernels::{
 };
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::LmsSignature;
-use noble_verify_core::recipe::alpha_rename_nssa_ident;
+use noble_verify_ext::recipe::alpha_rename_nssa_ident;
 use noble_verify_core::OptionBNoStdExprAst;
 use noble_witness_check::npkg_v3::NPKG_REPLAYED_STATEMENT_ONLY_STATUS;
 

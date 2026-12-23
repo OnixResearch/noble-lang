@@ -41,7 +41,7 @@ use noble_verify_core::ports::{
     SealedExecRegion, SimulatedWxMemoryPort, WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
 };
 use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     check_refinement_subtyping_variance, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };

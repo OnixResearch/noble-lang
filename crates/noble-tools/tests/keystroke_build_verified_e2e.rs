@@ -25,7 +25,7 @@ use noble_tools::valence_bridge::{
 };
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::validate_blake3_hex64;
+use noble_verify_ext::recipe::validate_blake3_hex64;
 use serde_json::{json, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -40,7 +40,7 @@ use noble_verify_core::pqc_lms::{
     ct_root_eq, verify_hss_signature, verify_lms_signature, HssPublicKey, HssSignature,
     LmsPublicKey, LmsSignature,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };
 

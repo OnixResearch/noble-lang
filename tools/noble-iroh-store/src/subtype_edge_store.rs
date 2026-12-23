@@ -9,7 +9,7 @@
 //!   `read_regular_file_nofollow`, `verify_existing_dir_no_symlinks`).
 //! - NEVER trusts persisted JSON bytes blindly: EVERY read re-parses and re-verifies
 //!   semantic subtyping / contravariant-input & covariant-output variance via
-//!   `noble_verify_core::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`
+//!   `noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`
 //!   and checks exact constant-time BLAKE3 digest equality against the requested key.
 
 use std::fs;
@@ -27,7 +27,7 @@ use noble_store_core::nsto_subtype_edges::{
     MAX_NSTO_UPGRADE_CERTS,
 };
 use noble_verify_core::pqc_lms::ct_root_eq;
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     CanonicalRefinedType, RefinementCalleeContract,
 };
 

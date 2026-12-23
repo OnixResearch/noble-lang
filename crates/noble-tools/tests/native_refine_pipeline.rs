@@ -35,7 +35,7 @@ use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::receipt::compute_proven_bound_commitment;
 use noble_ssa_ast::parse_store_world_ssa;
 use noble_verify_core::option_b_dag::decode_hex32_strict;
-use noble_verify_core::vcgen_refine_pipeline::{
+use noble_verify_ext::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, compute_certified_bound_commitment,
     verify_native_refine_export_nostd, AnnotatedNssaSpec, AnnotatedSpecConfig,
     ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
@@ -48,11 +48,11 @@ use noble_verify_core::vcgen_refine_pipeline::{
     VCGEN_OBLIGATION_CONST, VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
     VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE, VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
 };
-use noble_witness_check::native_refine_cli::E_CLI_UNKNOWN_ARG;
-use noble_witness_check::{
+use noble_tools::native_refine_cli::{
     certify_native_refine_from_inputs, NativeRefineCertifyRequest, DEFAULT_BOUND_MAX_S,
-    DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES, NATIVE_REFINE_CERTIFIED_STATUS,
-    NATIVE_REFINE_CLI_RECEIPT_SCHEMA, NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+    DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STACK_BYTES, E_CLI_UNKNOWN_ARG,
+    NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
+    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
 };
 
 const MEM_FILL_ANNOTATED_NSSA: &str =
@@ -535,7 +535,7 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
     fs::write(&hints_file, mem_fill_hints_json(&MEM_FILL_MACHINE_BYTES)).expect("write hints");
     fs::write(&ndjson_file, ndjson).expect("write ndjson");
 
-    let bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let bin = env!("CARGO_BIN_EXE_noble-tools");
     let output = Command::new(bin)
         .args([
             "certify-native-refine",
@@ -801,7 +801,7 @@ fn neg_control_displaced_and_duplicate_fragment_hints_rejected() {
     fs::write(&nssa_file, MEM_FILL_ANNOTATED_NSSA).expect("write nssa");
     fs::write(&hints_file, displaced.to_string()).expect("write displaced hints");
 
-    let bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let bin = env!("CARGO_BIN_EXE_noble-tools");
     let out = Command::new(bin)
         .args([
             "certify-native-refine",
@@ -971,7 +971,7 @@ fn neg_control_p0_pinned_base_json_cli_flag_rejected() {
     )
     .expect("write evil pins");
 
-    let bin = env!("CARGO_BIN_EXE_noble-witness-check");
+    let bin = env!("CARGO_BIN_EXE_noble-tools");
     let out = Command::new(bin)
         .args([
             "certify-native-refine",

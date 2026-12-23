@@ -11,7 +11,7 @@ use noble_store_core::mantle_compat::{
     MANTLE_TRUST_FILE_NAME,
 };
 use noble_store_core::storage_port::StoreError;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff,
     verify_caller_import_compatibility, verify_rewrite_trace_rule_hashes, NobleRecipeV1,
     NobleRecipeV1Params, RecipeLayerIdentity, RecipeTransformKind, SemanticCutoffDecision,

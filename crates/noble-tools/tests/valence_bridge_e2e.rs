@@ -23,7 +23,7 @@ use noble_verify_core::npkg_core::{
     NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
 };
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::validate_blake3_hex64;
+use noble_verify_ext::recipe::validate_blake3_hex64;
 use serde_json::{json, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);

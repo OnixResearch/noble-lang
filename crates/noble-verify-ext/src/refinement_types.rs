@@ -21,7 +21,7 @@ use core::fmt;
 
 use noble_pcc_elf_core::blake3_core::blake3_hash_domain_nul_payload;
 
-use crate::ast::{AstError, Blake3Hex};
+use noble_ssa_ast::ast::{AstError, Blake3Hex};
 
 /// Domain separator for content-addressed canonical refinement type digests:
 /// `refine_type_id = BLAKE3("noble-refine-type/v1" || 0x00 || canon_bytes)`.

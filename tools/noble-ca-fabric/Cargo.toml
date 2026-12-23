@@ -45,6 +45,7 @@ noble-sqlite-kernels = { path = "../noble-sqlite-kernels", optional = true }
 noble-ssa = { path = "../../crates/noble-ssa", optional = true }
 noble-store-core = { path = "../../crates/noble-store-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

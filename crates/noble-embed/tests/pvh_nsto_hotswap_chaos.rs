@@ -14,7 +14,7 @@ use noble_verify_core::store_linked::{
     build_nsto_bytes, compute_nsto_artifact_blake3, NstoDepRecord, NstoEntrySpec, NstoErrorKind,
     NstoIsa,
 };
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     canonicalize_refinement_type, RefinePrimType, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };
@@ -23,7 +23,7 @@ fn id(tag: &str) -> [u8; 32] {
     *blake3::hash(tag.as_bytes()).as_bytes()
 }
 
-fn refined_u64(pred: &str) -> noble_verify_core::vcgen_refine_pipeline::refinements::CanonicalRefinedType {
+fn refined_u64(pred: &str) -> noble_verify_ext::vcgen_refine_pipeline::refinements::CanonicalRefinedType {
     canonicalize_refinement_type(RefinePrimType::U64, pred, Some("self"), &BTreeSet::new())
         .expect("canonicalize refinement")
 }

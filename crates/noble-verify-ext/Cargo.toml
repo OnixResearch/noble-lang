@@ -15,4 +15,5 @@ path = "src/lib.rs"
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
+noble-ssa-ast = { path = "../noble-ssa-ast" }
 noble-verify-core = { path = "../noble-verify-core" }

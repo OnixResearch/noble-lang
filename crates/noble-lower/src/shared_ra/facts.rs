@@ -1,8 +1,8 @@
 //! Value-Pinned Refinement Fact Propagation & Guard-Dominance Enforcer (`r[LOWRA-FACTS-01]`).
 //!
 //! Propagates first-order `.nssa` refinement/range/alignment/borrow facts (from
-//! `noble_verify_core::vcgen_refine_pipeline::refinements`, bit-exact with
-//! `noble_ssa_ast::refinement_types`, plus `@pre`/`@inv`/loop/branch guards) through
+//! `noble_verify_ext::vcgen_refine_pipeline::refinements`, bit-exact with
+//! `noble_verify_ext::refinement_types`, plus `@pre`/`@inv`/loop/branch guards) through
 //! `shared_ra` MIR strictly below their dominating justifying guards (`GuardDominanceMap`).
 //!
 //! **Fail-Closed Soundness Rules:**
@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     CanonCmpOp, CanonRefineExpr, CanonRefinePred, CanonicalRefinedType, RefineArithOp,
     RefinePrimType,
 };

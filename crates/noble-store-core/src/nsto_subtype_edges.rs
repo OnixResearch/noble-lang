@@ -7,9 +7,9 @@
 //! - Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`,
 //!   ZERO `..` struct wildcards, ZERO `Deserialize` on verified certificate types.
 //! - Every [`VerifiedNstoSubtypeEdge`] is minted SOLELY by calling
-//!   [`noble_verify_core::vcgen_refine_pipeline::refinements::check_refinement_subtype`].
+//!   [`noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtype`].
 //! - Every [`VerifiedNstoUpgradeCert`] is minted SOLELY by calling
-//!   [`noble_verify_core::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`]
+//!   [`noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`]
 //!   (proving contravariant inputs `in_C <: in_C'`, covariant output `out_C' <: out_C`,
 //!   and monotone resource bounds `stack' <= stack`, `insn' <= insn`).
 //! - Untrusted wire / disk records are NEVER trusted by digest alone: decoding re-parses
@@ -26,7 +26,7 @@ use alloc::{
 use core::fmt;
 
 use noble_verify_core::pqc_lms::ct_root_eq;
-use noble_verify_core::vcgen_refine_pipeline::refinements::{
+use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     canonicalize_refinement_type, check_refinement_subtype, check_refinement_subtyping_variance,
     CanonFieldBase, CanonRefineExpr, CanonRefinePred, CanonicalRefinedType, RefinePrimType,
     RefineTypeId, RefinementCalleeContract, RefinementSubtypeEdge, RefinementUpgradeCertificate,

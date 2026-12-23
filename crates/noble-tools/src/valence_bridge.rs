@@ -34,8 +34,8 @@ use noble_verify_core::binary_delta_export::decode_binary_delta_export;
 use noble_verify_core::npkg_core::{verify_npkg_structural_bytes, NPKG_MAGIC, NPKG_MAGIC_V2};
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::validate_blake3_hex64;
-use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
+use noble_verify_ext::recipe::validate_blake3_hex64;
+use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

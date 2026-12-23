@@ -7,7 +7,7 @@
 //! - It emits **data-only** candidate `@inv` and `@decreases` annotation strings — NEVER
 //!   authoritative Lean proof terms, tactics, theorem statements, or admission receipts.
 //! - Every synthesized hint MUST be independently parsed, audited, and kernel-discharged by
-//!   consumer-owned `noble_verify_core::vcgen_refine_pipeline` + Lean 4.35 / `NoStdLeanKernel`.
+//!   consumer-owned `noble_verify_ext::vcgen_refine_pipeline` + Lean 4.35 / `NoStdLeanKernel`.
 //! - Strictly `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in
 //!   digest/binding logic, ZERO `Deserialize` on witness/hint outputs.
 
@@ -18,7 +18,7 @@ use noble_pcc_elf_core::vc_cert_checker_core::{
 };
 use noble_ssa::nssa_call_ir::{CalleeRegistry, LoadWidth, ScalarBinOp};
 use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, MemRegionClass, StoreWorldStmt};
-use noble_verify_core::vcgen_refine_pipeline::AnnotatedNssaSpec;
+use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Serialize;
 
 use crate::vc_cert_solver::{

@@ -50,7 +50,7 @@ use noble_verify_core::ports::{
     ExecMemoryPort, NoStdLeanKernel, SimulatedWxMemoryPort, WxPageState, NOSTD_LEAN_KERNEL_ID,
 };
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     RecipeLayerIdentity, SemanticCutoffDecision,
 };

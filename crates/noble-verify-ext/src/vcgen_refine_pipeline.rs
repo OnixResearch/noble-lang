@@ -33,7 +33,7 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::evidence::{
+use noble_verify_core::evidence::{
     AdapterSoundnessMeta, AdmissionCapability, AdmittedTargetModel, BridgeTransferredProperty,
     BridgedSourceModel, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
     ConsumerAuthorityToken, EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities,
@@ -41,22 +41,22 @@ use crate::evidence::{
     ResourceObserverKind, SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
     TrustedBridgeRule,
 };
-use crate::lean_kernel_nostd::KernelCheckLimits;
-use crate::option_b_dag::{
+use noble_verify_core::lean_kernel_nostd::KernelCheckLimits;
+use noble_verify_core::option_b_dag::{
     decode_hex32_strict, ByteListLayout, ExportDag, ExportExpr, ExportLit, NoStdOptionBBinding,
     OptionBNoStdExpectedDef, OptionBNoStdExpectedDefValue, OptionBNoStdExprAst,
     E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
     E_NOSTD_OPTB_DEF_VALUE_MISMATCH, E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID,
     E_NOSTD_OPTB_STMT_MISMATCH, E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_UNBOUND_CONST,
 };
-use crate::pilot_binding::{
+use noble_verify_core::pilot_binding::{
     HintFragment, ValidatedImageBinding, E_IMAGE_EXTRA_EXEC_BYTES, E_IMAGE_FRAGMENT_DISPLACED,
     E_IMAGE_FRAGMENT_DUPLICATE, E_IMAGE_INVALID_JUMP_TARGET, E_IMAGE_LOADER_BYTES_MISMATCH,
     E_IMAGE_UNDECODABLE_GAP, E_IMAGE_UNDECODABLE_INSTRUCTION, E_IMAGE_UNDECLARED_BRANCH_TARGET,
 };
-use crate::ports::{CheckedExportReceipt, NoStdLeanKernel, ProofKernelError, ProofKernelPort};
-use crate::pqc_lms::{decode_hex, encode_hex};
-use crate::resource_bound::{
+use noble_verify_core::ports::{CheckedExportReceipt, NoStdLeanKernel, ProofKernelError, ProofKernelPort};
+use noble_verify_core::pqc_lms::{decode_hex, encode_hex};
+use noble_verify_core::resource_bound::{
     AccountingRule, BoundExpr, InputDomain, InputParamRange, ProvenBound, ResourceEvidence,
     ResourceUnit,
 };
@@ -64,6 +64,17 @@ use crate::resource_bound::{
 /// Domain separator for canonical `ProvenBound` commitment stored inside receipts
 /// (bit-exact with `crates/noble-pcc/src/release/receipt.rs::CERTIFIED_BOUND_COMMITMENT_DOMAIN`).
 pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
+
+const _: () = {
+    let a = CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes();
+    let b = noble_verify_core::release_receipt_wire::CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes();
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+};
 
 /// 4-layer content-addressed identity domains.
 pub const VCGEN_SPEC_ID_DOMAIN: &str = "noble-spec/v1";
@@ -2524,7 +2535,8 @@ impl ConsumerNativeRefineStatement {
             *h.finalize().as_bytes()
         };
 
-        let authority_token = ConsumerAuthorityToken::mint_consumer_owned(stmt_blake3)
+        let authority_token = ConsumerAdmissionPolicy::strict(stmt_blake3)
+            .and_then(|p| p.mint_verified_authority(stmt_blake3))
             .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
 
         Ok(Self {

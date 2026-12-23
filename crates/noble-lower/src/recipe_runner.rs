@@ -27,7 +27,7 @@ use noble_verify_ext::npkg_recipe::{
 };
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff,
     validate_blake3_hex64, verify_caller_import_compatibility, NobleRecipeV1, NobleRecipeV1Params,
     RecipeError, RecipeLayerIdentity, RecipeTransformKind, SemanticCutoffDecision,

@@ -23,7 +23,7 @@ use noble_verify_ext::npkg_recipe::{
     MANTLE_CASTORE_ROOT_PREFIX,
 };
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_core::recipe::{
+use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, NobleRecipeV1,
     NobleRecipeV1Params, RecipeTransformKind,
 };

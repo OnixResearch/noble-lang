@@ -104,6 +104,7 @@ dependencies = [
  "noble-store-core",
  "noble-verified-cores",
  "noble-verify-core",
+ "noble-verify-ext",
 ]
 
 [[package]]
@@ -232,11 +233,13 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-lower",
+ "noble-pcc",
  "noble-spec-dossier",
  "noble-ssa-ast",
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",
+ "noble-witness-check",
  "serde",
  "serde_json",
 ]
@@ -259,6 +262,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+ "noble-ssa-ast",
  "noble-verify-core",
 ]
 

@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use noble_verify_core::recipe::compute_alpha_canonical_ssa_blake3;
+use noble_verify_ext::recipe::compute_alpha_canonical_ssa_blake3;
 use serde_json::Value;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
