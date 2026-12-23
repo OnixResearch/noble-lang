@@ -1158,12 +1158,18 @@ fn e2e_daemon_rejects_relative_traversal_outside_root_and_over_budget_npkg() {
 fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_legacy() {
     use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
-        NpkgV3AdmissionPolicy, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
-        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_BINDING_REQUIRED,
-        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
+        verify_npkg_v3_structural_bytes,
+        NpkgV3Auth,
+        NpkgV3AdmissionPolicy,
+        ReleaseKeyCustodyProfile,
+        E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+        E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+        E_NPKG_V3_REPLAY_FAILED,
+        E_NPKG_V3_UNBOUND_STATEMENT,
         E_RELEASE_DEV_KEY_FORBIDDEN,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::{
         KernelCheckLimits, LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig,
         NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode,

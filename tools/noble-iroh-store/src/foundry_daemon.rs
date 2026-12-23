@@ -45,10 +45,14 @@ use noble_store_core::spec_market::{
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth,
-    NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3CodeBound, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    verify_npkg_v3_and_replay_code_bound,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    NpkgV3CodeBound,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
     E_NPKG_V3_UNBOUND_STATEMENT,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{
     wx_mark_tlb_flushed_with_witness, ExecMemoryError, ExecMemoryPort, ExecRegionId,

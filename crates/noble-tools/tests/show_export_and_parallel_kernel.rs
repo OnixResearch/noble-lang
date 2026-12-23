@@ -8,9 +8,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use noble_verify_core::binary_delta_export::{
-    compute_base_closure_blake3, encode_delta_from_dag, E_DELTA_FORBIDDEN_AXIOM,
+    compute_base_closure_blake3,
+    E_DELTA_FORBIDDEN_AXIOM,
     E_DELTA_PAYLOAD_HASH_MISMATCH,
 };
+use noble_verify_ext::encode_delta_from_dag;
 use noble_verify_core::lean_kernel_nostd::{
     BaseCheckpointRoots, KernelCheckLimits, E_KERNEL_FORBIDDEN_AXIOM, E_KERNEL_FUEL_EXHAUSTED,
     E_KERNEL_TYPE_MISMATCH,

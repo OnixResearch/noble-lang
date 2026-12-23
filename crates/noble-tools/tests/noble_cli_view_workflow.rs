@@ -25,7 +25,7 @@ use noble_verify_core::npkg_core::{
     NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC,
     NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
 };
-use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::alpha_rename_nssa_ident;
 use serde_json::{json, Value};

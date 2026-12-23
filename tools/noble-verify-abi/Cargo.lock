@@ -284,6 +284,7 @@ dependencies = [
  "noble-tools",
  "noble-verified-cores",
  "noble-verify-core",
+ "noble-verify-ext",
  "noble-witness-check",
 ]
 

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
     BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
@@ -35,7 +35,7 @@ use noble_verify_core::npkg_core::{
     NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NFAT_PAYLOAD_HEADER_SIZE,
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
-use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 
 /// Target theorem for the x86-64 symbol: `x86ZeroRet x86Code = some 0`.

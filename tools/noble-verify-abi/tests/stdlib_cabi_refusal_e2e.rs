@@ -8,8 +8,9 @@ mod stdlib_cabi_refusal_e2e {
     use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_CODE_DEF, X86_ROOT};
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        verify_npkg_v3_structural_bytes,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::pqc_lms::{
         shake256_32, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
     };

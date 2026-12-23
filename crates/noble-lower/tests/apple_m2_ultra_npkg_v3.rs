@@ -32,17 +32,22 @@ use noble_lower::spirv_coopmat::{
     unpack_and_verify_nfat_v3_spirv_slice, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
     BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
 };
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
     DeltaCodeBinding, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgExecArch,
-    NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    ReleaseKeyCustodyProfile, E_NPKG_V3_CODE_BINDING_MISMATCH,
+    verify_npkg_v3_and_admit,
+    verify_npkg_v3_structural_bytes,
+    NpkgExecArch,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    ReleaseKeyCustodyProfile,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,

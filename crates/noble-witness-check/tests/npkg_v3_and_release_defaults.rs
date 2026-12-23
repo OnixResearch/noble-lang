@@ -15,18 +15,33 @@ use noble_pcc_elf_core::elf64_loader::{
     ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_RISCV, EM_X86_64, ET_DYN, EV_CURRENT,
 };
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
-    NpkgV3BuildSymbol, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3,
-    E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_PROOF_TAMPERED,
-    E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
+    verify_npkg_v3_structural_bytes,
+    NpkgV3Auth,
+    NpkgV3ReplayPolicy,
+    ReleaseKeyCustodyProfile,
+    DEV_CI_LMS_PUBKEY_BLAKE3,
+    E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+    E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+    E_NPKG_V3_PROOF_TAMPERED,
+    E_NPKG_V3_REPLAY_FAILED,
+    E_RELEASE_DEV_KEY_FORBIDDEN,
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, encode_hex, BaseCheckpointRoots,
+    checkpoint_base_env,
+    encode_hex,
+    BaseCheckpointRoots,
     BaseEnvCheckpoint,
-    KernelCheckLimits, LmsPublicKey, LmsSignature, NpkgCoreIsaProfile, NpkgElfKind,
-    NpkgFatLayoutMode, OptionBNoStdExprAst,
+    KernelCheckLimits,
+    LmsPublicKey,
+    LmsSignature,
+    NpkgCoreIsaProfile,
+    NpkgElfKind,
+    NpkgFatLayoutMode,
+    OptionBNoStdExprAst,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_code_bind_fixture::{CodeBindFixture, A64_ZERO_RET, A64_ROOT, X86_ROOT, X86_ZERO_RET_FORMS};
 use noble_witness_check::npkg_v3::{
     check_pcc_lms_key_for_release, validate_safe_nld1_path_component, verify_npkg_v3_with_lms,

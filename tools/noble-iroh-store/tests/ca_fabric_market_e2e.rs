@@ -38,9 +38,12 @@ use noble_iroh_store::superopt_market::{
 use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
-    NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
+    verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    ReleaseKeyCustodyProfile,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::{
     shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
     LMS_TREE_HEIGHT,

@@ -174,7 +174,7 @@ impl fmt::Display for OptionBNoStdError {
     }
 }
 
-pub(crate) fn is_canonical_decimal_nat(s: &str) -> bool {
+pub fn is_canonical_decimal_nat(s: &str) -> bool {
     is_canonical_nat_val_bytes(s.as_bytes())
 }
 

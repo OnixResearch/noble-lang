@@ -22,6 +22,7 @@ name = "prod_stack_v1_e2e"
 path = "tests/prod_stack_v1_e2e.rs"
 
 [dependencies]
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-pack = { path = "../noble-pack" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check" }

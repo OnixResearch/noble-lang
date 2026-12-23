@@ -34,18 +34,30 @@ use noble_pack::v3::{pack_npkg_v3, PackV3Inputs, PackV3SymbolInput};
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_V3_MISSING_EMBEDDED_NLD1,
-    E_NPKG_V3_PROOF_TAMPERED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_STRUCTURAL_INVALID,
+    verify_npkg_v3_structural_bytes,
+    ReleaseKeyCustodyProfile,
+    DEV_CI_LMS_PUBKEY_BLAKE3,
+    E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+    E_NPKG_V3_PROOF_TAMPERED,
+    E_NPKG_V3_REPLAY_FAILED,
+    E_NPKG_V3_STRUCTURAL_INVALID,
     E_RELEASE_DEV_KEY_FORBIDDEN,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-    KernelCheckLimits, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, OptionBNoStdExprAst,
+    checkpoint_base_env,
+    BaseCheckpointRoots,
+    BaseEnvCheckpoint,
+    KernelCheckLimits,
+    NpkgCoreIsaProfile,
+    NpkgElfKind,
+    NpkgFatLayoutMode,
+    OptionBNoStdExprAst,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
     NPKG_REPLAYED_UNBOUND_STATUS,

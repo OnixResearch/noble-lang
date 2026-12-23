@@ -22,7 +22,7 @@ use noble_store_core::mantle_compat::{
 };
 use noble_store_core::proof_commit_store::ProofCommitStore;
 use noble_store_core::storage_port::StoreError;
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, BaseCheckpointRoots, BaseEnvCheckpoint, KernelCheckLimits,
 };
@@ -32,14 +32,21 @@ use noble_verify_core::npkg_core::{
     NPKG_MAGIC_V2, NPKG_VERSION, NPKG_VERSION_V2,
 };
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, compute_v3_ext_header_blake3, verify_npkg_v3_and_admit,
-    verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes, NpkgV3Auth,
+    compute_v3_ext_header_blake3,
+    verify_npkg_v3_and_admit,
+    verify_npkg_v3_and_replay_nld1,
+    verify_npkg_v3_structural_bytes,
+    NpkgV3Auth,
     E_NPKG_V3_BINDING_REQUIRED,
-    NpkgV3AdmissionPolicy, NpkgV3BuildInputs, NpkgV3BuildSymbol, NpkgV3ReplayPolicy,
+    NpkgV3AdmissionPolicy,
+    NpkgV3ReplayPolicy,
     DEV_CI_LMS_PUBKEY_BLAKE3,
-    E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_SPEC_ID_MISMATCH,
+    E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+    E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+    E_NPKG_V3_SPEC_ID_MISMATCH,
     E_RELEASE_DEV_KEY_FORBIDDEN,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_ext::{
     KernelReplayReceipt, OfflineKernelName, PackageLmsAuthDigest, PinnedKernelBinaries,

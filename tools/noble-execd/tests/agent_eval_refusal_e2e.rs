@@ -17,9 +17,11 @@ mod agent_eval_refusal_e2e {
     use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding};
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
+        verify_npkg_v3_structural_bytes,
+        NpkgV3Auth,
+        ReleaseKeyCustodyProfile,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::pqc_lms::{LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig};
 

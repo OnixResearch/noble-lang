@@ -26,11 +26,18 @@ use noble_sqlite_kernels::{
     ref_btree_bsearch_i64, ref_varint_decode_batch, ref_wal_checksum_words,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, seal_nld1_payload_digest,
-    BaseCheckpointRoots, DeltaVerifyPolicy, KernelCheckLimits, NoStdLeanKernel,
-    E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_PAYLOAD_HASH_MISMATCH, MAX_DELTA_WIRE_BYTES,
-    NLD1_HEADER_BYTES, NLD1_MAGIC,
+    checkpoint_base_env,
+    BaseCheckpointRoots,
+    DeltaVerifyPolicy,
+    KernelCheckLimits,
+    NoStdLeanKernel,
+    E_DELTA_BASE_CLOSURE_MISMATCH,
+    E_DELTA_PAYLOAD_HASH_MISMATCH,
+    MAX_DELTA_WIRE_BYTES,
+    NLD1_HEADER_BYTES,
+    NLD1_MAGIC,
 };
+use noble_verify_ext::{encode_delta_from_text_export, seal_nld1_payload_digest};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 

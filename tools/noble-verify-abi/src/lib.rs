@@ -19,6 +19,8 @@ pub mod dogfood_crypto_ports;
 #[cfg(all(feature = "std", unix))]
 pub mod dogfood_fleet_crypto;
 #[cfg(all(feature = "std", unix))]
+pub mod dogfood_pqc_graph;
+#[cfg(all(feature = "std", unix))]
 pub mod dogfood_runtime;
 #[cfg(all(feature = "std", unix))]
 pub mod dogfood_sqlite_index;
@@ -36,6 +38,8 @@ pub use dogfood_crypto_ports::{AdmittedNpkgHashKernel, AdmittedNpkgLmsVerifier};
 pub use dogfood_fleet_crypto::{
     AdmittedFleetCryptoRuntime, AgentEvalNativeVerdict, FleetAuditRecord,
 };
+#[cfg(all(feature = "std", unix))]
+pub use dogfood_pqc_graph::{AdmittedPqcGraphRuntime, McpEgressVerdict};
 #[cfg(all(feature = "std", unix))]
 pub use dogfood_runtime::{AdmittedStoreWorldRuntime, AdmittedSymbolInfo, DogfoodRuntimeError};
 #[cfg(all(feature = "std", unix))]

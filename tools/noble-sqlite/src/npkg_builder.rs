@@ -9,7 +9,7 @@
 //! - Bundles `sql_vdbe_root_exec` + the 4 triple-kernel-proved x86-64/AVX-512 superopt leaves
 //!   into a canonical `.npkg` v3 (`magic == NPKG\x03\x00\x00\x00`, `NPTB` 1-to-1 bijection,
 //!   ZERO unverified RX gaps) with REAL per-symbol Lean 4.35 `NLD1` proof deltas encoded via
-//!   `noble_verify_core::encode_delta_from_text_export` + SP 800-208 LMS signature.
+//!   `noble_verify_ext::encode_delta_from_text_export` + SP 800-208 LMS signature.
 //! - Fails closed with `E_NPKG_PROOF_REQUIRED` if no `NLD1` proof bundle is provided — NEVER
 //!   writes an unproved `.npkg`!
 //! - Immediately verifies every emitted `.npkg` v3 through
@@ -61,9 +61,13 @@ use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-    KernelCheckLimits, OptionBNoStdExprAst,
+    checkpoint_base_env,
+    BaseCheckpointRoots,
+    BaseEnvCheckpoint,
+    KernelCheckLimits,
+    OptionBNoStdExprAst,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms_bound, VerifiedNpkgV3Witness, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
     NPKG_SPEC_VERIFIED_STATUS,

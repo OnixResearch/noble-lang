@@ -44,16 +44,18 @@ use noble_pcc_self::self_fixedpoint::{
     CIC_ERR_UNBOUND_BVAR, CIC_ERR_UNPINNED_NESTED, CIC_OK,
 };
 use noble_verify_abi::AdmittedStoreWorldRuntime;
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, verify_binary_delta_export,
     BaseCheckpointRoots, DeltaCodeBinding, DeltaVerifyPolicy, KernelCheckLimits,
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
-    NpkgV3BuildInputs, NpkgV3BuildSymbol,
+    verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 
 // ---------------------------------------------------------------------------

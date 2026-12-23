@@ -115,10 +115,9 @@ pub use witness_envelope::{
     MAX_STRICT_JSON_DEPTH, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
 };
 pub use binary_delta_export::{
-    compute_base_closure_blake3, decode_binary_delta_export,
-    decode_binary_delta_export_with_limit, encode_delta_from_dag, encode_delta_from_text_export,
-    seal_nld1_payload_digest, BinaryDeltaError, BinaryDeltaExport, BinaryDeltaHeader, DeltaDecl,
-    DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaNameEntry, DeltaRecRule,
+    compute_base_closure_blake3, compute_payload_blake3, decode_binary_delta_export,
+    decode_binary_delta_export_with_limit, BinaryDeltaError, BinaryDeltaExport, BinaryDeltaHeader,
+    DeltaDecl, DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaNameEntry, DeltaRecRule,
     E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DEPTH_EXCEEDED, E_DELTA_DUPLICATE_DECL,
     E_DELTA_ENCODE_FAILED, E_DELTA_FORBIDDEN_AXIOM, E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX,
     E_DELTA_INVALID_MAGIC, E_DELTA_INVALID_NAT_LIT, E_DELTA_INVALID_TAG, E_DELTA_INVALID_UTF8,

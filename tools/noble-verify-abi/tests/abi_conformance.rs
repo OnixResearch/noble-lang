@@ -14,10 +14,15 @@ use noble_verify_abi::{
     NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut, NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
 };
 use noble_verify_core::{
-    compute_base_closure_blake3, decode_hex32_strict, encode_delta_from_text_export,
-    parse_and_verify_nsto, seal_nld1_payload_digest, ArtifactBaseTableCore, ExportDag,
-    NpkgCoreIsaProfile, NPKG_HEADER_HASH_COVERED,
+    compute_base_closure_blake3,
+    decode_hex32_strict,
+    parse_and_verify_nsto,
+    ArtifactBaseTableCore,
+    ExportDag,
+    NpkgCoreIsaProfile,
+    NPKG_HEADER_HASH_COVERED,
 };
+use noble_verify_ext::{encode_delta_from_text_export, seal_nld1_payload_digest};
 
 #[derive(Clone, Debug)]
 enum JsonVal {
@@ -1574,9 +1579,9 @@ int main(int argc, char **argv) {
 #[test]
 fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol,
+        verify_npkg_v3_structural_bytes,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::{
         checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits, NpkgElfKind,
         NpkgFatLayoutMode,

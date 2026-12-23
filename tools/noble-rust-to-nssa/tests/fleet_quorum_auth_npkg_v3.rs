@@ -48,9 +48,14 @@ use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
 };
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
-    KernelCheckLimits, NpkgCoreIsaProfile, OptionBNoStdExprAst,
+    checkpoint_base_env,
+    BaseCheckpointRoots,
+    BaseEnvCheckpoint,
+    KernelCheckLimits,
+    NpkgCoreIsaProfile,
+    OptionBNoStdExprAst,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_witness_check::npkg_v3::{
     verify_npkg_v3_with_lms, verify_npkg_v3_with_lms_bound, NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
     NPKG_REPLAYED_UNBOUND_STATUS,

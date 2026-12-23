@@ -15,14 +15,21 @@ mod npkg_v3_e2e {
     use alloc::string::ToString;
     use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED,
+        verify_npkg_v3_structural_bytes,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+        E_NPKG_V3_REPLAY_FAILED,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::ports::{SimulatedWxMemoryPort, WxPageState};
     use noble_verify_core::{
-        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
-        NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode,
+        checkpoint_base_env,
+        BaseCheckpointRoots,
+        KernelCheckLimits,
+        NpkgCoreIsaProfile,
+        NpkgElfKind,
+        NpkgFatLayoutMode,
     };
+    use noble_verify_ext::encode_delta_from_text_export;
 
     #[test]
     fn embed_v3_enforces_default_spec_verified_and_blocks_rx_before_replay() {
@@ -343,11 +350,16 @@ mod spec_hotswap_e2e {
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_code_bind_fixture::{CodeBindFixture, X86_ROOT, X86_ZERO_RET_FORMS};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
-        NpkgV3BuildSymbol, ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED,
-        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNAUTHENTICATED,
-        E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
+        verify_npkg_v3_structural_bytes,
+        ReleaseKeyCustodyProfile,
+        E_NPKG_V3_BINDING_REQUIRED,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+        E_NPKG_V3_REPLAY_FAILED,
+        E_NPKG_V3_UNAUTHENTICATED,
+        E_NPKG_V3_UNBOUND_STATEMENT,
+        E_RELEASE_DEV_KEY_FORBIDDEN,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::ports::WxPageState;
     use noble_verify_core::pqc_lms::{

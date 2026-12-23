@@ -21,7 +21,7 @@ use noble_lower::tensor_spirv_compiler::{
     NobleTensorOp, QuantScaleDtype, QuantSpec,
 };
 use noble_lower::tensor_spirv_v6_ext::compile_sub4bit_gemv_impl;
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
     DeltaCodeBinding, KernelCheckLimits,

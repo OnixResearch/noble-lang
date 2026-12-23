@@ -10,8 +10,10 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod binary_delta_encoder;
 pub mod canonical_admit_core;
 pub mod npkg_recipe;
+pub mod npkg_v3_builder;
 pub mod nsto_builder;
 pub mod proof_commit;
 pub mod proof_index;
@@ -19,6 +21,9 @@ pub mod recipe;
 pub mod refinement_types;
 pub mod vcgen_refine_pipeline;
 
+pub use binary_delta_encoder::{
+    encode_delta_from_dag, encode_delta_from_text_export, seal_nld1_payload_digest,
+};
 pub use canonical_admit_core::{
     canonical_admit_core, compute_canonical_delta_expr_blake3, CanonicalAdmitCoreOutcome,
     CanonicalAdmitCorePolicy, CanonicalSymbolReplayReceipt, CanonicalVerusBaseCheckpoint,
@@ -42,6 +47,7 @@ pub use npkg_recipe::{
     NPKG_COMPACT_WITNESS_DIGEST_DOMAIN_V1, NPKG_COMPACT_WITNESS_SCHEMA_V1,
     NPKG_RECIPE_PROVENANCE_DIGEST_DOMAIN_V1, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
 };
+pub use npkg_v3_builder::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 pub use nsto_builder::{build_nsto_bytes, NstoEntrySpec};
 pub use proof_commit::{
     validate_proof_commit_hex64, verify_proof_commit_derivation,

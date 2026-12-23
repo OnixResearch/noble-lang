@@ -31,6 +31,7 @@ noble-verify-core = { path = "../../crates/noble-verify-core", optional = true }
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }
 noble-lower = { path = "../../crates/noble-lower" }
 noble-ssa = { path = "../../crates/noble-ssa" }

@@ -53,3 +53,6 @@ overflow-checks = true
 [profile.release]
 panic = "unwind"
 overflow-checks = true
+
+[dev-dependencies]
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }

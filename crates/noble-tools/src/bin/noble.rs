@@ -23,9 +23,12 @@ use noble_tools::workflow_cli::{
 };
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::binary_delta_export::{
-    decode_binary_delta_export, encode_delta_from_dag, BinaryDeltaHeader, MAX_DELTA_WIRE_BYTES,
+    decode_binary_delta_export,
+    BinaryDeltaHeader,
+    MAX_DELTA_WIRE_BYTES,
     NLD1_SCHEMA_ID,
 };
+use noble_verify_ext::encode_delta_from_dag;
 use noble_verify_core::lean_kernel_nostd::{
     BaseCheckpointRoots, DeltaVerifyPolicy, KernelCheckLimits,
 };

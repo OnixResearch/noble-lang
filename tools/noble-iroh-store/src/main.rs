@@ -1753,7 +1753,7 @@ struct IrohRsiProofKit {
 
 impl IrohRsiProofKit {
     fn build_live(work_dir: &Path) -> Result<Self, String> {
-        use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+        use noble_verify_ext::encode_delta_from_text_export;
         use noble_verify_core::lean_kernel_nostd::{
             checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
             KernelCheckLimits,
@@ -2162,8 +2162,9 @@ fn iroh_rsi_build_candidate_stream_and_signing_msg(
     };
     use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        verify_npkg_v3_structural_bytes,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     let payload = iroh_rsi_build_bound_x86_64_elf64(code, payload_tag);
     let code_len_u32 = u32::try_from(code.len()).map_err(|_| "code len exceeds u32".to_string())?;

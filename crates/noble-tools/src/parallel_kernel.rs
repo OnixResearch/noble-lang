@@ -24,7 +24,10 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use noble_pcc::pqc_lms::encode_hex;
-use noble_verify_core::binary_delta_export::{encode_delta_from_dag, MAX_DELTA_WIRE_BYTES};
+use noble_verify_core::binary_delta_export::{
+    MAX_DELTA_WIRE_BYTES,
+};
+use noble_verify_ext::encode_delta_from_dag;
 use noble_verify_core::lean_kernel_nostd::{
     check_export_dag_kernel, BaseEnvCheckpoint, DeltaVerifyPolicy, KernelCheckLimits,
     NoStdKernelError, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_FUEL_EXHAUSTED,

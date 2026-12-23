@@ -41,8 +41,11 @@ use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa_args, parse_store_world_ssa};
 use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::{
-    checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
+    checkpoint_base_env,
+    BaseCheckpointRoots,
+    KernelCheckLimits,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 
 const RISING_TIDE_NSSA_REL: &str = "kernels/fleet/rising_tide_promotion_gate.nssa";
 const RISING_TIDE_SYM: &str = "rising_tide_promotion_gate";

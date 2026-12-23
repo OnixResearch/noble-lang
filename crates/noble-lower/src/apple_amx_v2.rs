@@ -29,9 +29,7 @@ use noble_pcc_elf_core::elf64_loader::{
 };
 use noble_ssa::identity::VerificationTier;
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
-use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-};
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use serde::Serialize;
 
 /// Fixed top 22 bits of every Apple Silicon AMX v2 coprocessor instruction (`0x0020_1000`).

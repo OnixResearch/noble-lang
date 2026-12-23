@@ -1,0 +1,45 @@
+= Wave M4+D6: Verifier-Only `noble-verify-core` (-1,212 TCB Prod LOC) & 42-Kernel Live Native `.npkg` v3 Dogfooding
+:scope: noble
+:status: verified
+
+== Summary
+
+Executed a third minimization + native-dogfooding pass making the `#![no_std]` TCB crate `noble-verify-core` **100% verifier-only** (removing the last two untrusted producer modules — the `NLD1` binary delta encoder and the `.npkg` v3 packer — for **`-1,212` unverified Rust TCB production LOC**, permanently ratcheted from `67,097 -> 65,885`; cumulative `-21,117` LOC / `-24.3%` since Vault #79's `87,002` baseline; total live Option B TCB down to `113,819` LOC) while expanding live OS-W^X native `.npkg` v3 dogfooding by **+11 brand-new `.nssa` kernels** to **42 distinct `.nssa` kernels** (+ D3 self-quine = 43 live native workloads), achieving **100% coverage across 8 kernel directories** (`fleet/`, `stdlib/`, `parse/`, `gatekeeper/`, `data/`, `graph/`, `dogfood/`, and `verify/`).
+
+== Wave M4 — Pure Verifier-Only `noble-verify-core` (`67,097 -> 65,885`, `-1,212` Prod LOC)
+
+1. **Carved untrusted `NLD1` binary Merkle-delta encoder out of verifier TCB (`-931` LOC from `crates/noble-verify-core/src/binary_delta_export.rs`):**
+   * Relocated `DeltaEncoder`, `encode_delta_from_dag`, `encode_delta_from_text_export`, and `seal_nld1_payload_digest` into out-of-TCB `#![no_std]` `crates/noble-verify-ext/src/binary_delta_encoder.rs`, sharing canonical wire tag constants and `compute_payload_blake3` from `noble_verify_core::binary_delta_export` with zero duplication.
+   * Fixed `crates/noble-verify-ext/tests/binary_delta_bench.rs` to resolve `lean`/`leanexport` via `NOBLE_TOOLCHAIN_DIR` or `PATH` (zero hardcoded store paths; `3/3` passing).
+2. **Carved untrusted `.npkg` v3 packer out of verifier TCB (`-277` LOC from `crates/noble-verify-core/src/npkg_v3_core.rs`):**
+   * Relocated `NpkgV3BuildSymbol`, `NpkgV3BuildInputs`, and `build_npkg_v3_bytes` into out-of-TCB `#![no_std]` `crates/noble-verify-ext/src/npkg_v3_builder.rs`.
+   * Relocated the 4 producer-dependent integration tests (`binary_delta_bench`, `nostd_kernel_forger_fuzz`, `npkg_v3_code_binding`, `plain_way_diff_gate`) to `crates/noble-verify-ext/tests/` so `crates/noble-verify-core/Cargo.toml` keeps zero `[dev-dependencies]` and passes Gate 11 (`check-zero-posix`: `7/7`).
+3. **Permanent Downward Ceiling Ratchets (`xtask/src/hygiene.rs` & `docs/tcb-rule-ledger.json`):**
+   * Lowered `UNVERIFIED_TCB_PROD_LOC_CEILING` from `67_097` -> **`65_885`** and ratcheted `crates/noble-verify-core/src/binary_delta_export.rs` bedrock ceiling downward from `2,890 -> 1,958`.
+
+== Wave D6 — 11 Brand-New Proved `.nssa` Kernels Live in OS-W^X `.npkg` v3 (`31 -> 42` Distinct `.nssa` Kernels)
+
+1. **Typed Safe Native PQC, AEAD, BLAKE3-Tree, Arena, Graph, Gatekeeper, Search & Fast-UTF-8 Facade (`tools/noble-verify-abi/src/dogfood_pqc_graph.rs` + `tests/dogfood_d6_pqc_graph_search_e2e.rs`):**
+   * Compiles, code-binds in ONE Lean 4.35 `.npkg` v3 container, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`), and executes 11 additional proved `.nssa` kernels natively (`11.80s` end-to-end):
+     - `kernels/crypto/chacha20_poly1305_aead.nssa` (`rfc8439_aead_exec`: RFC 8439 §2.8.2 Sunscreen SEAL/OPEN exact ciphertext + tag + fail-closed `-33` plaintext zeroing on 1-bit tag tamper).
+     - `kernels/crypto/blake3_streaming_tree.nssa` (`blake3_streaming_tree_exec`: 100% bit-exact parity vs `blake3::Hasher::finalize_xof()` across 0 B, `"abc"`, 64 B, 1024 B, multi-chunk 3,000 B Merkle tree, and multi-block XOF).
+     - `kernels/crypto/mlkem1024_ct_select.nssa` (`mlkem1024_ct_select_exec`: FIPS 203 branchless FO implicit rejection across `0`, `1`, `-1`, `0x8000`, `i64::MAX`).
+     - `kernels/crypto/mlkem1024_ntt.nssa` (`mlkem1024_ntt_exec`: FIPS 203 ML-KEM-1024 Forward NTT, Inverse NTT roundtrip, negacyclic `MultiplyNTTs` parity vs schoolbook mod `X^256 + 1`, and Barrett reduce mod 3329).
+     - `kernels/crypto/ml_dsa87_ntt.nssa` (`ml_dsa87_ntt_exec`: FIPS 204 ML-DSA-87 Forward/Inverse NTT roundtrip + Barrett reduce mod 8380417).
+     - `kernels/crypto/ml_dsa87_verify_gate.nssa` (`ml_dsa87_verify_gate_exec`: FIPS 204 constant-time acceptance gate with exact `z_norm=524167/524168`, `hint_cnt=75/76`, and 1-bit `c_tilde` flip rejection).
+     - `kernels/data/packed_relptr_arena.nssa` (`packed_relptr_arena_exec`: 100% of `kernels/data/` — RelPtr BST insert/lookup/verify_from_bytes + BST corruption `-22` + variable-size packed shape stream append/sum + truncation `-22`).
+     - `kernels/graph/csr_bfs_checkfree.nssa` (`csr_bfs_checkfree_exec`: 100% of `kernels/graph/` — `validate_csr` + `bfs_checkfree == bfs_checked` shortest-path parity + unreachable sentinel + OOB `col_idx` `-22`).
+     - `kernels/gatekeeper/mcp_egress_filter.nssa` (`mcp_egress_filter`: 100% of `kernels/gatekeeper/` — allowlist slot matching + `-1..-5` fail-closed denials for length, framing, `;` injection, `..` traversal, and unauthorized method).
+     - `kernels/search/literal_find.nssa` (`noble_literal_find`: SWAR exact match offset, boundary match, not-found `-2`, bad len `-1`, bad op `-44`).
+     - `kernels/parse/utf8_validate_simd.nssa` (`noble_utf8_validate_fast`: 100% of `kernels/parse/` — 100% parity vs Verus `noble_stdlib_utf8_validate` across ASCII, multi-byte UTF-8, overlongs, surrogates, `> U+10FFFF`, and truncated sequences).
+   * Wired `dogfood_d6_pqc_graph_search_e2e` into Node 3 of `workflows/noble-self-dogfood-100x-rsi.ncl` (`native_kernels_count: 42`, honest count of 42 distinct `.nssa` kernels + D3 self-quine; note `agent_eval_admit` runs in both D1 and D5 and is counted once).
+
+== Verification & Receipts
+
+* `cargo --offline xtask verify-verus`: `2,664` + `113` verified, `0` errors.
+* `cargo --offline xtask check-tcb-hygiene`: `20/20` PASS (`noble-pcc` `16,374 <= 16,396`; `unverified_tcb_prod_loc = 65,885 <= 65,885`).
+* `noble-ci-gates check-tcb-rule-ledger` (`31` rules, `61` bedrock files, `0` errors) & `lean-core-uniqueness`: PASS.
+* `cargo --offline xtask check-zero-posix` (`7/7`), `check-tools-wiring`, `dev-check` (`5/5`), `test-cleanroom` (`6/6`), `noble-verify-ext` relocated tests (`binary_delta_bench 3/3`, `nostd_kernel_forger_fuzz 1/1`, `npkg_v3_code_binding 1/1`, `plain_way_diff_gate 3/3`), `dogfood_d1..d6`: ALL PASS.
+* Live 9-node Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl`: `status: succeeded`, `failures: 0` (`d1..d6_passed: true`, `42` distinct `.nssa` kernels + D3 self-quine).
+
+Upstream Friction: none

@@ -22,10 +22,13 @@ mod superopt_market_refusal_e2e {
     };
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
-        E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_SPEC_ID_MISMATCH,
+        ReleaseKeyCustodyProfile,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+        E_NPKG_V3_REPLAY_FAILED,
+        E_NPKG_V3_SPEC_ID_MISMATCH,
         E_RELEASE_DEV_KEY_FORBIDDEN,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     use noble_verify_core::pqc_lms::{
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,

@@ -73,7 +73,7 @@ fn negative_control_swapped_code_rejected_before_con_ron() {
     // Build a package whose exec_text has form[0] (`31 c0 c3`) but carries form[1]'s NLD1 proof (`48 31 c0 c3`)
     use noble_code_bind_fixture::{A64_ROOT, A64_ZERO_RET, X86_ROOT};
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
-    use noble_verify_core::npkg_v3_core::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
     let a64_off = 8usize;
     let mut exec_text = vec![0u8; a64_off + A64_ZERO_RET.len()];
     exec_text[..X86_ZERO_RET_FORMS[0].len()].copy_from_slice(X86_ZERO_RET_FORMS[0]);
@@ -266,8 +266,9 @@ fn negative_control_unpinned_con_ron_binary_and_tampered_ndjson_rejected() {
 fn positive_delta_inductive_group_reconstructed_and_verified_by_con_ron() {
     use std::collections::BTreeSet;
     use noble_verify_core::binary_delta_export::{
-        compute_base_closure_blake3, encode_delta_from_text_export,
+        compute_base_closure_blake3,
     };
+    use noble_verify_ext::encode_delta_from_text_export;
     use noble_verify_core::option_b_dag::ExportDag;
 
     let base_ndjson = concat!(

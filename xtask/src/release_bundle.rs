@@ -1073,8 +1073,9 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
 fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), String> {
     use std::collections::BTreeSet;
     use noble_verify_core::binary_delta_export::{
-        compute_base_closure_blake3, encode_delta_from_text_export,
+        compute_base_closure_blake3,
     };
+    use noble_verify_ext::encode_delta_from_text_export;
     use noble_verify_core::option_b_dag::ExportDag;
 
     fs::create_dir_all(out_dir)

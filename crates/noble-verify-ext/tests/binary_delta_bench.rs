@@ -6,19 +6,35 @@ use std::process::Command;
 use std::time::Instant;
 
 use noble_verify_core::{
-    check_export_dag_kernel, compute_base_closure_blake3, decode_binary_delta_export,
-    encode_delta_from_text_export, seal_nld1_payload_digest, BaseCheckpointRoots,
-    DeltaVerifyPolicy, ExportDag, KernelCheckLimits, NoStdLeanKernel, OptionBNoStdExprAst,
-    E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL, E_DELTA_FORBIDDEN_AXIOM,
-    E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
-    E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL, E_DELTA_TRAILING_BYTES,
-    E_DELTA_TRUNCATED, E_DELTA_UNPINNED_NESTED_INDUCTIVE, E_DELTA_UNSUPPORTED_VERSION,
-    E_KERNEL_CYCLIC_DECL, E_KERNEL_FORBIDDEN_AXIOM, E_KERNEL_INVALID_IND, E_KERNEL_TYPE_MISMATCH,
-    E_NOSTD_OPTB_STMT_MISMATCH, NLD1_HEADER_BYTES,
+    check_export_dag_kernel,
+    compute_base_closure_blake3,
+    decode_binary_delta_export,
+    BaseCheckpointRoots,
+    DeltaVerifyPolicy,
+    ExportDag,
+    KernelCheckLimits,
+    NoStdLeanKernel,
+    OptionBNoStdExprAst,
+    E_DELTA_BASE_CLOSURE_MISMATCH,
+    E_DELTA_DUPLICATE_DECL,
+    E_DELTA_FORBIDDEN_AXIOM,
+    E_DELTA_INVALID_FLAGS,
+    E_DELTA_INVALID_INDEX,
+    E_DELTA_INVALID_MAGIC,
+    E_DELTA_PAYLOAD_HASH_MISMATCH,
+    E_DELTA_SHADOWS_BASE_DECL,
+    E_DELTA_TRAILING_BYTES,
+    E_DELTA_TRUNCATED,
+    E_DELTA_UNPINNED_NESTED_INDUCTIVE,
+    E_DELTA_UNSUPPORTED_VERSION,
+    E_KERNEL_CYCLIC_DECL,
+    E_KERNEL_FORBIDDEN_AXIOM,
+    E_KERNEL_INVALID_IND,
+    E_KERNEL_TYPE_MISMATCH,
+    E_NOSTD_OPTB_STMT_MISMATCH,
+    NLD1_HEADER_BYTES,
 };
-
-const PINNED_LEAN_BIN_DIR: &str =
-    "";
+use noble_verify_ext::{encode_delta_from_text_export, seal_nld1_payload_digest};
 
 struct TempDirGuard(PathBuf);
 
@@ -40,18 +56,23 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn resolve_lean_tool(tool: &str) -> String {
+    if let Ok(dir) = std::env::var("NOBLE_TOOLCHAIN_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return format!("{trimmed}/{tool}");
+        }
+    }
+    tool.to_string()
+}
+
 fn compile_lean435_module(dir: &PathBuf, module: &str, source: &str) {
     let lean_path = dir.join(format!("{module}.lean"));
     let olean_path = dir.join(format!("{module}.olean"));
     std::fs::write(&lean_path, source).expect("write lean source");
 
-    let lean_bin = format!("{PINNED_LEAN_BIN_DIR}/lean");
-    let path_env = format!(
-        "{PINNED_LEAN_BIN_DIR}:{}",
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let lean_bin = resolve_lean_tool("lean");
     let out = Command::new(&lean_bin)
-        .env("PATH", &path_env)
         .env("LEAN_PATH", dir)
         .arg("-R")
         .arg(dir)
@@ -69,14 +90,9 @@ fn compile_lean435_module(dir: &PathBuf, module: &str, source: &str) {
 }
 
 fn export_lean435_roots(dir: &PathBuf, module: &str, roots: &[&str]) -> Vec<u8> {
-    let export_bin = format!("{PINNED_LEAN_BIN_DIR}/leanexport");
-    let path_env = format!(
-        "{PINNED_LEAN_BIN_DIR}:{}",
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let export_bin = resolve_lean_tool("leanexport");
     let mut cmd = Command::new(&export_bin);
-    cmd.env("PATH", &path_env)
-        .env("LEAN_PATH", dir)
+    cmd.env("LEAN_PATH", dir)
         .arg(module)
         .arg("--");
     for root in roots {

@@ -1338,7 +1338,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/binary_delta_export.rs",
-      "max_prod_loc": 2890,
+      "max_prod_loc": 1958,
       "tier": "verify_core_bedrock"
     },
     {

@@ -13,10 +13,16 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use noble_verify_core::binary_delta_export::{
-    compute_base_closure_blake3, decode_binary_delta_export, encode_delta_from_text_export,
-    BaseProfileAllowlist, PinnedBaseProfile, ProducerLeanVersion, SemProfileId,
-    E_DELTA_PAYLOAD_HASH_MISMATCH, E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
+    compute_base_closure_blake3,
+    decode_binary_delta_export,
+    BaseProfileAllowlist,
+    PinnedBaseProfile,
+    ProducerLeanVersion,
+    SemProfileId,
+    E_DELTA_PAYLOAD_HASH_MISMATCH,
+    E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, verify_binary_delta_export, BaseCheckpointRoots, DeltaVerifyPolicy,
     KernelCheckLimits,

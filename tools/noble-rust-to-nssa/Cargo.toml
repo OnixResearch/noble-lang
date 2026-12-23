@@ -24,6 +24,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0" }
 
 [dev-dependencies]
+noble-verify-ext = { path = "../../crates/noble-verify-ext" }
 noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }
 noble-lower = { path = "../../crates/noble-lower" }
 noble-ssa = { path = "../../crates/noble-ssa" }

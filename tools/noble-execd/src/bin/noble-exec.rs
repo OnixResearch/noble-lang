@@ -1472,7 +1472,7 @@ struct RsiCliProofKit {
 
 impl RsiCliProofKit {
     fn build_live() -> Result<Self, noble_execd::error::Failure> {
-        use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+        use noble_verify_ext::encode_delta_from_text_export;
         use noble_verify_core::lean_kernel_nostd::{
             checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
             KernelCheckLimits,
@@ -1892,8 +1892,9 @@ fn rsi_cli_build_signed_npkg_v3(
 {
     use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
-        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+        verify_npkg_v3_structural_bytes,
     };
+    use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     let mut exec_text = code.to_vec();
     exec_text.resize(code.len().max(64), 0x90u8);

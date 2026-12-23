@@ -19,7 +19,7 @@ use noble_pcc_elf_core::elf64_loader::{
     ET_DYN, EV_CURRENT,
 };
 
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, derive_delta_meaning_closure_blake3,
     verify_binary_delta_export_with_code_binding, BaseCheckpointRoots, BaseEnvCheckpoint,
@@ -31,13 +31,22 @@ use noble_verify_core::npkg_core::{
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
-    verify_npkg_v3_structural_bytes, NpkgExecArch, NpkgV3Auth, NpkgV3BuildInputs,
-    NpkgV3BuildSymbol, NpkgV3AdmissionPolicy, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
-    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_UNBOUND_STATEMENT,
-    E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    verify_npkg_v3_and_admit,
+    verify_npkg_v3_and_replay_nld1,
+    verify_npkg_v3_structural_bytes,
+    NpkgExecArch,
+    NpkgV3Auth,
+    NpkgV3AdmissionPolicy,
+    NpkgV3ReplayPolicy,
+    ReleaseKeyCustodyProfile,
+    E_NPKG_V3_BINDING_REQUIRED,
+    E_NPKG_V3_EXEC_ARCH_ABSENT,
+    E_NPKG_V3_UNBOUND_STATEMENT,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
     E_NPKG_V3_UNAUTHENTICATED,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
 use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,

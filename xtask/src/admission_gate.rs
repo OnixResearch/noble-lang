@@ -133,7 +133,7 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         file: CORE_FILE,
         function: ADMIT,
         tests: &[tests_in(
-            "crates/noble-verify-core/tests/npkg_v3_code_binding.rs",
+            "crates/noble-verify-ext/tests/npkg_v3_code_binding.rs",
             &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
         )],
     },

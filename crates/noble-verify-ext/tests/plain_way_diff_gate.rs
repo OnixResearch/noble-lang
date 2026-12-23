@@ -20,17 +20,38 @@ use std::process::Command;
 
 use noble_verify_core::lean_kernel_nostd::E_KERNEL_INVALID_QUOT;
 use noble_verify_core::{
-    check_export_dag_kernel_with_mode, check_export_dag_kernel_with_observer,
-    encode_delta_from_text_export, BaseCheckpointRoots, ByteListLayout, DeltaVerifyPolicy,
-    ExportDag, KernelCheckLimits, KernelEvalMode, NoOpUnfoldObserver, NoStdLeanKernel,
-    NoStdOptionBBinding, OptionBNoStdExpectedDef, OptionBNoStdExpectedDefValue,
-    OptionBNoStdExprAst, RecordingUnfoldObserver, UnfoldObserver, E_DELTA_FORBIDDEN_AXIOM,
-    E_DELTA_SHADOWS_BASE_DECL, E_KERNEL_CYCLIC_DECL, E_KERNEL_FORBIDDEN_AXIOM,
-    E_KERNEL_INVALID_IND, E_KERNEL_INVALID_PROJ, E_KERNEL_LEVEL_ARITY_MISMATCH,
-    E_KERNEL_NOT_A_FUNCTION, E_KERNEL_NOT_A_TYPE, E_KERNEL_THEOREM_NOT_PROP,
-    E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNBOUND_BVAR, E_KERNEL_UNBOUND_LEVEL_PARAM,
+    check_export_dag_kernel_with_mode,
+    check_export_dag_kernel_with_observer,
+    BaseCheckpointRoots,
+    ByteListLayout,
+    DeltaVerifyPolicy,
+    ExportDag,
+    KernelCheckLimits,
+    KernelEvalMode,
+    NoOpUnfoldObserver,
+    NoStdLeanKernel,
+    NoStdOptionBBinding,
+    OptionBNoStdExpectedDef,
+    OptionBNoStdExpectedDefValue,
+    OptionBNoStdExprAst,
+    RecordingUnfoldObserver,
+    UnfoldObserver,
+    E_DELTA_FORBIDDEN_AXIOM,
+    E_DELTA_SHADOWS_BASE_DECL,
+    E_KERNEL_CYCLIC_DECL,
+    E_KERNEL_FORBIDDEN_AXIOM,
+    E_KERNEL_INVALID_IND,
+    E_KERNEL_INVALID_PROJ,
+    E_KERNEL_LEVEL_ARITY_MISMATCH,
+    E_KERNEL_NOT_A_FUNCTION,
+    E_KERNEL_NOT_A_TYPE,
+    E_KERNEL_THEOREM_NOT_PROP,
+    E_KERNEL_TYPE_MISMATCH,
+    E_KERNEL_UNBOUND_BVAR,
+    E_KERNEL_UNBOUND_LEVEL_PARAM,
     E_KERNEL_UNKNOWN_CONST,
 };
+use noble_verify_ext::encode_delta_from_text_export;
 
 fn find_lean435_bin_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {

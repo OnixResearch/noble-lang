@@ -9,9 +9,13 @@ use std::collections::BTreeMap;
 use noble_code_bind_fixture::{x86_nop_padded, CodeBindFixture, X86_ROOT};
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_replay_code_bound, NpkgV3AdmissionPolicy, NpkgV3Auth,
-    NpkgV3BuildInputs, NpkgV3BuildSymbol, E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_UNBOUND_STATEMENT,
+    verify_npkg_v3_and_replay_code_bound,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    E_NPKG_V3_BINDING_REQUIRED,
+    E_NPKG_V3_UNBOUND_STATEMENT,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::DeltaCodeBinding;
 use noble_verify_core::pqc_lms::{

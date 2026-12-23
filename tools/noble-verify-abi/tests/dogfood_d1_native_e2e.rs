@@ -43,10 +43,15 @@ use noble_tools::self_dogfood_gate::{
 use noble_verify_abi::{AdmittedStoreWorldRuntime, DogfoodRuntimeError};
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_CODE_BINDING_MISMATCH,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    E_NPKG_V3_BINDING_REQUIRED,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    E_NPKG_V3_UNAUTHENTICATED,
+    E_NPKG_V3_UNBOUND_STATEMENT,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::ports::E_EXEC_MEM_WX_FORBIDDEN;
 
 fn build_and_admit_x86_npkg_v3(

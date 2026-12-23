@@ -20,7 +20,7 @@ use noble_pack::unpkg::{
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
 use noble_pack::v3::E_NPKG_VACUOUS_THEOREM;
 use noble_pcc_core::npkg_header_core::NPKG_MAGIC_V3;
-use noble_verify_core::binary_delta_export::encode_delta_from_text_export;
+use noble_verify_ext::encode_delta_from_text_export;
 use std::collections::BTreeSet;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -46,11 +46,19 @@ use noble_verify_core::npkg_core::{
     NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
 };
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_and_admit, verify_npkg_v3_structural_bytes, NpkgExecArch,
-    NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3BuildInputs, NpkgV3BuildSymbol,
-    ReleaseKeyCustodyProfile, E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_CODE_BINDING_MISMATCH,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
+    verify_npkg_v3_and_admit,
+    verify_npkg_v3_structural_bytes,
+    NpkgExecArch,
+    NpkgV3AdmissionPolicy,
+    NpkgV3Auth,
+    ReleaseKeyCustodyProfile,
+    E_NPKG_V3_BINDING_REQUIRED,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    E_NPKG_V3_UNAUTHENTICATED,
+    E_NPKG_V3_UNBOUND_STATEMENT,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::ExportDag;
 use noble_verify_core::pqc_lms::{
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,

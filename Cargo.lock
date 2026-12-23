@@ -276,6 +276,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",
+ "noble-verify-ext",
  "serde",
  "serde_json",
 ]
@@ -393,6 +394,7 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-verified-cores",
  "noble-verify-core",
+ "noble-verify-ext",
  "serde",
  "serde_json",
 ]

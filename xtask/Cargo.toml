@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Pure-Rust cargo xtask automation replacing repository bash and Python scripts"
 
 [dependencies]
+noble-verify-ext = { path = "../crates/noble-verify-ext" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

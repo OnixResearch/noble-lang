@@ -3121,13 +3121,13 @@ pub fn cmd_workflow_pack(
                 })?;
             loaded_nld1s.push((root, nld1_bytes));
         }
-        let build_syms: Vec<noble_verify_core::npkg_v3_core::NpkgV3BuildSymbol<'_>> = sym_records
+        let build_syms: Vec<noble_verify_ext::NpkgV3BuildSymbol<'_>> = sym_records
             .iter()
             .enumerate()
             .map(|(idx, (name, exec_offset, size_bytes, stack_bound_bytes, isa))| {
                 let profile = NpkgCoreIsaProfile::parse_strict(isa)
                     .unwrap_or(NpkgCoreIsaProfile::X86_64Baseline);
-                noble_verify_core::npkg_v3_core::NpkgV3BuildSymbol {
+                noble_verify_ext::NpkgV3BuildSymbol {
                     name: name.as_str(),
                     exec_offset: *exec_offset,
                     size_bytes: *size_bytes,
@@ -3139,8 +3139,8 @@ pub fn cmd_workflow_pack(
                 }
             })
             .collect();
-        let v3_bytes = noble_verify_core::npkg_v3_core::build_npkg_v3_bytes(
-            &noble_verify_core::npkg_v3_core::NpkgV3BuildInputs {
+        let v3_bytes = noble_verify_ext::build_npkg_v3_bytes(
+            &noble_verify_ext::NpkgV3BuildInputs {
                 layout: layout_mode,
                 elf_kind,
                 spec_id,

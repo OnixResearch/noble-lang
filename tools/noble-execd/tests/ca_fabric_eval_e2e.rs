@@ -29,9 +29,11 @@ use noble_pcc_core::elf64_loader::{
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
-    NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
+    verify_npkg_v3_structural_bytes,
+    NpkgV3Auth,
+    ReleaseKeyCustodyProfile,
 };
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
 use noble_verify_core::DeltaCodeBinding;
