@@ -1,8 +1,9 @@
 /-
   NobleStoreDagCompositionProof.lean
   ===================================
-  Formal Lean 4.35 Proofs of Store-First Execution Admission, Compositional `.nsto`
-  DAG Soundness, and Zero-Reproof Leaf Hot-Swap Preservation over Real x86-64 Machine Bytes.
+  Formal Lean 4.35 Proofs of Store-First Execution Admission, Single-Container (`.npkg` v3
+  Only) Store-Native CAS DAG Soundness, and Zero-Reproof Leaf Hot-Swap Preservation over Real
+  x86-64 Machine Bytes.
 
   Proves:
   1. `StoreFirstAdmitted`: execution is admissible ONLY when the artifact is present in the
@@ -333,5 +334,124 @@ theorem trampoline_parent_blake3_v1_to_fast_evex_exact :
       blake3_v1_satisfies_leaf_contract (by decide) (by decide)
   have hSwap := blake3_v1_to_fast_evex_zero_reproof_hotswap 8 4096 2 hV1
   exact ⟨rfl, hV1, hSwap.1, by decide, hSwap.2.1⟩
+
+/-! ============================================================================
+    SECTION 6: Single-Container Wire Uniqueness (`.npkg` v3 Only) &
+               Store-Native CAS DAG Zero-Repack Soundness
+    ============================================================================ -/
+
+/-- Canonical `.npkg` v3 wire container magic (`NPKG\x03\x00\x00\x00`). -/
+def npkgV3WireMagic : List UInt8 := [0x4e, 0x50, 0x4b, 0x47, 3, 0, 0, 0]
+
+/-- Retired secondary `.nsto` v1 wire container magic (`NSTO\x01\x00\x00\x00`) — forbidden. -/
+def retiredNstoMagic : List UInt8 := [0x4e, 0x53, 0x54, 0x4f, 1, 0, 0, 0]
+
+/-- Unverified development `.unpkg` wire container magic (`UNPK\x01\x00\x00\x00`) — forbidden. -/
+def unpkgWireMagic : List UInt8 := [0x55, 0x4e, 0x50, 0x4b, 1, 0, 0, 0]
+
+/-- Legacy unreplayed `.npkg` v2 wire container magic (`NPKG\x02\x00\x00\x00`) — forbidden. -/
+def legacyNpkgV2Magic : List UInt8 := [0x4e, 0x50, 0x4b, 0x47, 2, 0, 0, 0]
+
+/-- Single executable wire container uniqueness predicate: ONLY `.npkg` v3 (`NPKG\x03\x00\x00\x00`)
+    is permitted as an executable bundle container across Noble. -/
+def SingleContainerWireMagic (magic : List UInt8) : Prop :=
+  magic = npkgV3WireMagic
+
+theorem npkg_v3_magic_unique : SingleContainerWireMagic npkgV3WireMagic := rfl
+
+theorem retired_nsto_magic_refuted : ¬ SingleContainerWireMagic retiredNstoMagic := by
+  unfold SingleContainerWireMagic retiredNstoMagic npkgV3WireMagic
+  decide
+
+theorem unpkg_magic_refuted : ¬ SingleContainerWireMagic unpkgWireMagic := by
+  unfold SingleContainerWireMagic unpkgWireMagic npkgV3WireMagic
+  decide
+
+theorem legacy_npkg_v2_magic_refuted : ¬ SingleContainerWireMagic legacyNpkgV2Magic := by
+  unfold SingleContainerWireMagic legacyNpkgV2Magic npkgV3WireMagic
+  decide
+
+/-- Formal admission predicate for a Store-Native CAS DAG node:
+    1. Its wire bundle magic satisfies `SingleContainerWireMagic` (`.npkg` v3 ONLY — zero `.nsto`),
+    2. Its executed machine-code bytes equal the `.npkg` v3 admitted `exec_text` bytes verbatim
+       (zero repacking or secondary container wrapping),
+    3. Its embedded `NLD1` proof delta was replayed (`proofReplayed = true`),
+    4. It was resolved and Bao-verified from the content-addressed store (`StoreFirstAdmitted`). -/
+def StoreNativeCasNodeAdmitted
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked : Bool) : Prop :=
+  SingleContainerWireMagic wireMagic ∧
+  slotExecBytes = admittedExecBytes ∧
+  proofReplayed = true ∧
+  StoreFirstAdmitted storePresent digestMatch dagLinked revoked
+
+/-- Zero-repack byte identity theorem: any Store-Native CAS DAG node executes the exact
+    machine bytes verified by `.npkg` v3 admission, never a repacked secondary container. -/
+theorem store_native_cas_zero_repack_bytes_eq
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked : Bool)
+    (h : StoreNativeCasNodeAdmitted wireMagic admittedExecBytes slotExecBytes
+           proofReplayed storePresent digestMatch dagLinked revoked) :
+    wireMagic = npkgV3WireMagic ∧ slotExecBytes = admittedExecBytes :=
+  ⟨h.1, h.2.1⟩
+
+/-- Constructive refutation: any `.nsto` secondary container is unconditionally rejected. -/
+theorem neg_secondary_nsto_container_refuted
+    (admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked : Bool) :
+    ¬ StoreNativeCasNodeAdmitted retiredNstoMagic admittedExecBytes slotExecBytes
+        proofReplayed storePresent digestMatch dagLinked revoked := by
+  intro h
+  exact retired_nsto_magic_refuted h.1
+
+/-- Constructive refutation: repacking admitted bytes (e.g., prepending an 8-byte synthetic
+    header/trampoline wrapper so `slotExecBytes ≠ admittedExecBytes`) is unconditionally rejected. -/
+theorem neg_repacked_code_bytes_refuted
+    (wireMagic admittedExecBytes wrapperPrefix : List UInt8)
+    (hNonEmpty : wrapperPrefix ≠ [])
+    (proofReplayed storePresent digestMatch dagLinked revoked : Bool) :
+    ¬ StoreNativeCasNodeAdmitted wireMagic admittedExecBytes (wrapperPrefix ++ admittedExecBytes)
+        proofReplayed storePresent digestMatch dagLinked revoked := by
+  intro h
+  have hLen := congrArg List.length h.2.1
+  simp only [List.length_append] at hLen
+  cases wrapperPrefix with
+  | nil => exact hNonEmpty rfl
+  | cons b bs =>
+    simp only [List.length_cons] at hLen
+    omega
+
+/-- Constructive refutation: a pin-only / unreplayed CAS node (`proofReplayed = false`)
+    is unconditionally rejected. -/
+theorem neg_unreplayed_cas_node_refuted
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (storePresent digestMatch dagLinked revoked : Bool) :
+    ¬ StoreNativeCasNodeAdmitted wireMagic admittedExecBytes slotExecBytes
+        false storePresent digestMatch dagLinked revoked := by
+  intro h
+  exact Bool.false_ne_true h.2.2.1
+
+/-- End-to-end Store-Native `.npkg` v3 CAS DAG Hot-Swap Theorem:
+    Both Gen-1 (`473 B` AVX2 `blake3CompressV1Chunks`) and Gen-2 (`427 B` AVX-512 EVEX
+    `blake3CompressFastChunks`) are Store-Native `.npkg` v3 CAS nodes (zero `.nsto` container,
+    zero byte repacking), and hot-swapping the leaf slot under the untouched 11-byte trampoline
+    parent preserves exact `Blake3Op1RefinesStd` semantics, `8 + 8 = 16 ≤ 4096` stack, and
+    strictly reduces steps `468 -> 370` with ZERO parent re-proof. -/
+theorem store_native_npkg_v3_cas_dag_hotswap_exact :
+    StoreNativeCasNodeAdmitted npkgV3WireMagic
+      NobleBlake3FastByteProof.blake3CompressV1Chunks.flatten
+      NobleBlake3FastByteProof.blake3CompressV1Chunks.flatten
+      true true true true false ∧
+    StoreNativeCasNodeAdmitted npkgV3WireMagic
+      NobleBlake3FastByteProof.blake3CompressFastChunks.flatten
+      NobleBlake3FastByteProof.blake3CompressFastChunks.flatten
+      true true true true false ∧
+    ComposedParentRefinesSpec 8 4096 2 NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2 ∧
+    ComposedParentRefinesSpec 8 4096 2 NobleBlake3FastByteProof.blake3CompressFastChunks 8 370 2 ∧
+    (8 + 8 ≤ 4096 ∧ 370 < 468) := by
+  rcases trampoline_parent_blake3_v1_to_fast_evex_exact with ⟨_, hV1, hFast, hBounds⟩
+  exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         hV1, hFast, hBounds⟩
 
 end NobleStoreDagCompositionProof

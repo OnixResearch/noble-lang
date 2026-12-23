@@ -11,12 +11,10 @@
  *     theorem is not checked against a consumer statement and need not mention the code
  *     bytes, so this is NOT admission: `admitted` is always 0 (audit F2). Fails closed on
  *     1-bit tamper or a missing symbol delta. Admission: `noble_stdlib_admit_npkg_v3`.
- *   - `noble_verify_nsto_v1_abi`: `NSTO` v1 header, dep/entry tables, 8-byte W^X trampolines,
- *     zero unverified gaps, and constant-time BLAKE3/ISA pins.
- *   - `noble_verify_hotswap_subsumption_abi`: Verus-verified monotone hot-swap subsumption
- *     (`c_new <= c_old`) between retiring and staged `NSTO` v1 artifacts.
+ *   - `noble_verify_single_container_magic_abi`: Verus-verified single-executable-container
+ *     wire-magic gate (`NPKG\x03\x00\x00\x00` only; rejects retired `.nsto`, `.unpkg`, v1/v2).
  *   - `noble_compute_base_table_blake3_abi`: Zero-heap Verus W^X disjointness check +
- *     canonical `noble-nsto-base-table/v1\0` BLAKE3-256 digest.
+ *     canonical `noble-store-base-table/v1\0` BLAKE3-256 digest.
  *
  * Strictly freestanding C99 header: includes ONLY <stddef.h> and <stdint.h>.
  * Zero heap pointers cross the ABI boundary; callers own all input/output buffers.
@@ -242,21 +240,6 @@ typedef struct {
     uint8_t  delta_payload_blake3[32];
 } noble_npkg_nld1_verify_out_t;
 
-/* Output summary written by `noble_verify_nsto_v1_abi` and `noble_verify_hotswap_subsumption_abi`. */
-typedef struct {
-    uint32_t version;
-    uint32_t isa_wire_id;
-    uint32_t entry_count;
-    uint32_t dep_count;
-    uint32_t trampoline_stride;
-    uint32_t reserved;
-    uint64_t code_offset;
-    uint64_t code_len;
-    uint64_t trampoline_end;
-    uint8_t  artifact_blake3[32];
-    uint8_t  code_blake3[32];
-} noble_nsto_verify_out_t;
-
 /* Input slot descriptor for `noble_compute_base_table_blake3_abi` (<= 64 slots). */
 typedef struct {
     uint32_t dep_idx;
@@ -336,20 +319,11 @@ int32_t noble_abi_verify_npkg_v3(
     uint32_t require_prod_key_custody,
     noble_npkg_nld1_verify_out_t *out);
 
-int32_t noble_verify_nsto_v1_abi(
-    const uint8_t *nsto_ptr,
-    size_t nsto_len,
-    const uint8_t *expected_artifact_blake3_32,
-    const uint8_t *expected_code_blake3_32,
-    uint32_t expected_isa_wire_id,
-    noble_nsto_verify_out_t *out);
-
-int32_t noble_verify_hotswap_subsumption_abi(
-    const uint8_t *old_nsto_ptr,
-    size_t old_nsto_len,
-    const uint8_t *new_nsto_ptr,
-    size_t new_nsto_len,
-    noble_nsto_verify_out_t *new_out);
+/* Zero-heap Verus-verified single-executable-container wire-magic check (`NPKG\x03\x00\x00\x00` ONLY).
+ * Rejects retired `.nsto`, `.unpkg`, and legacy `.npkg` v1/v2 with -200 (E_SECONDARY_CONTAINER_FORBIDDEN). */
+int32_t noble_verify_single_container_magic_abi(
+    const uint8_t *bytes_ptr,
+    size_t bytes_len);
 
 int32_t noble_compute_base_table_blake3_abi(
     const noble_base_table_slot_desc_t *slots_ptr,

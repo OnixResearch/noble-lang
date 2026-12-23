@@ -5,7 +5,7 @@
 //! Combines:
 //! - Verus-verified [`noble_pcc_elf_core::wx_hotswap_core`] (`RwNx -> RxClean -> TLB flushed -> Active / Revoked`),
 //! - Verus-verified [`noble_verify_core::store_linked`] (`ArtifactBaseTableCore`,
-//!   `check_hotswap_deps_survive`, `validate_nsto_dep_graph_acyclic`, `parse_and_verify_nsto_with_pins`),
+//!   `check_hotswap_deps_survive`, `validate_store_dep_graph_acyclic`, `StoreCasNode`),
 //! - Consumer-owned contravariant-input / covariant-output refinement subtyping variance
 //!   verification ([`noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`]).
 //!
@@ -28,15 +28,15 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
-    wx_seal_rx_after_verify, PagePermState, WxHotswapError, WxPageSlot, WX_MAX_PAGES,
-    WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, PagePermState,
+    WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
+use noble_verified_cores::store_core::check_single_container_cas_node_admitted;
+use noble_verify_core::ports::{wx_mark_tlb_flushed_with_witness, IcacheFlushWitness};
 use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
-    check_hotswap_deps_survive, compute_nsto_code_blake3, parse_and_verify_nsto_with_pins,
-    validate_nsto_dep_graph_acyclic, ArtifactBaseTableCore, NstoArtifact, NstoDepCoreError,
-    NstoError, NstoErrorKind,
+    check_hotswap_deps_survive, compute_store_cas_code_blake3, validate_store_dep_graph_acyclic,
+    ArtifactBaseTableCore, StoreCasNode, StoreDagError, StoreDagErrorKind, StoreDepCoreError,
 };
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     check_refinement_subtyping_variance, RefinementCalleeContract,
@@ -76,7 +76,7 @@ pub enum PvhNstoHotswapErrorKind {
     RevokedRangeReuse,
     TransitionFaultInjected,
     WxCore(WxHotswapError),
-    NstoCore(NstoErrorKind),
+    StoreCore(StoreDagErrorKind),
 }
 
 impl PvhNstoHotswapErrorKind {
@@ -119,7 +119,7 @@ impl PvhNstoHotswapErrorKind {
                 WxHotswapError::SlotsNotDisjoint => "E_BM_WX_SLOTS_NOT_DISJOINT",
                 WxHotswapError::SlotRevoked => "E_BM_WX_SLOT_REVOKED",
             },
-            Self::NstoCore(k) => k.code(),
+            Self::StoreCore(k) => k.code(),
         }
     }
 }
@@ -148,13 +148,13 @@ impl PvhNstoHotswapError {
         )
     }
 
-    pub fn from_nsto(err: NstoError) -> Self {
-        let NstoError {
+    pub fn from_store(err: StoreDagError) -> Self {
+        let StoreDagError {
             kind,
             code: _,
             message,
         } = err;
-        Self::new(PvhNstoHotswapErrorKind::NstoCore(kind), message)
+        Self::new(PvhNstoHotswapErrorKind::StoreCore(kind), message)
     }
 }
 
@@ -182,9 +182,15 @@ pub trait PvhWxTransitionPort {
         Ok(())
     }
 
-    fn on_flush_tlb(&mut self, sealed: WxPageSlot) -> Result<WxPageSlot, PvhNstoHotswapError> {
-        wx_mark_tlb_flushed(sealed)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_mark_tlb_flushed failed"))
+    fn on_flush_tlb(
+        &mut self,
+        sealed: WxPageSlot,
+        flush_witness: &IcacheFlushWitness,
+        expected_code_blake3: &[u8; 32],
+    ) -> Result<WxPageSlot, PvhNstoHotswapError> {
+        wx_mark_tlb_flushed_with_witness(sealed, flush_witness, expected_code_blake3).map_err(|e| {
+            PvhNstoHotswapError::from_wx(e, "wx_mark_tlb_flushed_with_witness failed")
+        })
     }
 
     fn on_before_commit(
@@ -203,7 +209,8 @@ pub struct DefaultPvhWxTransitionPort;
 
 impl PvhWxTransitionPort for DefaultPvhWxTransitionPort {}
 
-/// Request to install a verified `.nsto` module into [`BareMetalNstoDagDispatcher`].
+/// Request to install a proof-admitted Store-Native `.npkg` v3 CAS node into
+/// [`BareMetalNstoDagDispatcher`] (ZERO `.nsto` binary containers, witnessed TLB flush).
 #[derive(Clone, Debug)]
 pub struct PvhNstoInstallRequest<'a> {
     pub module_name: &'a str,
@@ -211,11 +218,13 @@ pub struct PvhNstoInstallRequest<'a> {
     pub expected_artifact_blake3: [u8; 32],
     pub base_vaddr: u64,
     pub local_insn_bound: u64,
-    pub nsto_bytes: &'a [u8],
+    pub cas_node: &'a StoreCasNode,
+    pub exec_bytes: &'a [u8],
+    pub flush_witness: &'a IcacheFlushWitness,
     pub callee_contract: Option<RefinementCalleeContract>,
 }
 
-/// Request to hot-swap an active PVH `.nsto` callee under monotone subsumption (`c_new ⊑ c_old`).
+/// Request to hot-swap an active PVH Store-Native CAS callee under monotone subsumption (`c_new ⊑ c_old`).
 #[derive(Clone, Debug)]
 pub struct PvhNstoHotSwapRequest<'a> {
     pub dep_slot_index: usize,
@@ -224,11 +233,13 @@ pub struct PvhNstoHotSwapRequest<'a> {
     pub spec_id: [u8; 32],
     pub new_base_vaddr: u64,
     pub new_local_insn_bound: u64,
-    pub new_nsto_bytes: &'a [u8],
+    pub new_cas_node: &'a StoreCasNode,
+    pub new_exec_bytes: &'a [u8],
+    pub flush_witness: &'a IcacheFlushWitness,
     pub new_callee_contract: Option<RefinementCalleeContract>,
 }
 
-/// Request to hot-swap an active PVH `.nsto` callee zero-reproof under contravariant-input /
+/// Request to hot-swap an active PVH Store-Native CAS callee zero-reproof under contravariant-input /
 /// covariant-output refinement subtyping (`check_refinement_subtyping_variance`).
 #[derive(Clone, Debug)]
 pub struct PvhNstoSubtypeHotSwapRequest<'a> {
@@ -238,7 +249,9 @@ pub struct PvhNstoSubtypeHotSwapRequest<'a> {
     pub spec_id: [u8; 32],
     pub new_base_vaddr: u64,
     pub new_local_insn_bound: u64,
-    pub new_nsto_bytes: &'a [u8],
+    pub new_cas_node: &'a StoreCasNode,
+    pub new_exec_bytes: &'a [u8],
+    pub flush_witness: &'a IcacheFlushWitness,
     pub new_callee_contract: RefinementCalleeContract,
 }
 
@@ -339,9 +352,9 @@ struct PvhActiveModuleMeta {
     callee_contract: Option<RefinementCalleeContract>,
 }
 
-fn artifact_local_max_stack(artifact: &NstoArtifact) -> u64 {
+fn node_local_max_stack(node: &StoreCasNode) -> u64 {
     let mut max_stack = 0u64;
-    for e in artifact.entries() {
+    for e in node.entries() {
         let s = u64::from(e.stack_bound_bytes());
         if s > max_stack {
             max_stack = s;
@@ -351,7 +364,7 @@ fn artifact_local_max_stack(artifact: &NstoArtifact) -> u64 {
 }
 
 fn validate_callee_contract_binding(
-    artifact: &NstoArtifact,
+    node: &StoreCasNode,
     local_insn_bound: u64,
     contract: &RefinementCalleeContract,
 ) -> Result<(), PvhNstoHotswapError> {
@@ -361,22 +374,22 @@ fn validate_callee_contract_binding(
             format!("compute RefinementCalleeContract canonical_contract_id: {e}"),
         )
     })?;
-    let exported = artifact
+    let exported = node
         .entries()
         .iter()
         .any(|e| ct_root_eq(&e.contract_id(), &cid));
     if !exported {
         return Err(PvhNstoHotswapError::new(
             PvhNstoHotswapErrorKind::ContractIdMismatch,
-            "RefinementCalleeContract canonical_contract_id does not match any exported .nsto entry",
+            "RefinementCalleeContract canonical_contract_id does not match any exported .npkg v3 CAS entry",
         ));
     }
-    let local_stack = artifact_local_max_stack(artifact);
+    let local_stack = node_local_max_stack(node);
     if local_stack > contract.max_stack_bytes {
         return Err(PvhNstoHotswapError::new(
             PvhNstoHotswapErrorKind::ContractIdMismatch,
             format!(
-                ".nsto local stack_bound_bytes ({local_stack}) exceeds RefinementCalleeContract.max_stack_bytes ({})",
+                "CAS local stack_bound_bytes ({local_stack}) exceeds RefinementCalleeContract.max_stack_bytes ({})",
                 contract.max_stack_bytes
             ),
         ));
@@ -439,7 +452,7 @@ impl BareMetalNstoDagDispatcher {
     pub fn slot_artifact_blake3(&self, dep_slot_index: usize) -> Option<[u8; 32]> {
         self.core_table
             .slot(dep_slot_index)
-            .map(|s| s.artifact().artifact_blake3())
+            .map(|s| s.node().artifact_blake3())
     }
 
     pub fn slot_generation(&self, dep_slot_index: usize) -> Option<u64> {
@@ -484,11 +497,11 @@ impl BareMetalNstoDagDispatcher {
             }
         }
         let mut rank_buf = vec![0usize; num_nodes];
-        validate_nsto_dep_graph_acyclic(num_nodes, &edge_from, &edge_to, &mut rank_buf).map_err(
+        validate_store_dep_graph_acyclic(num_nodes, &edge_from, &edge_to, &mut rank_buf).map_err(
             |_| {
                 PvhNstoHotswapError::new(
                     PvhNstoHotswapErrorKind::CycleDetected,
-                    "PVH .nsto dependency graph contains a directed cycle",
+                    "PVH Store-Native CAS dependency graph contains a directed cycle",
                 )
             },
         )?;
@@ -554,7 +567,7 @@ impl BareMetalNstoDagDispatcher {
         })?;
         self.core_table
             .resolve_slot_address(dep_slot_index, entry_slot_index)
-            .map_err(PvhNstoHotswapError::from_nsto)
+            .map_err(PvhNstoHotswapError::from_store)
     }
 
     fn required_pages_4k(code_len: u64) -> Result<u64, PvhNstoHotswapError> {
@@ -637,11 +650,11 @@ impl BareMetalNstoDagDispatcher {
             }
         }
         let mut rank_buf = vec![0usize; num_nodes];
-        validate_nsto_dep_graph_acyclic(num_nodes, &edge_from, &edge_to, &mut rank_buf).map_err(
+        validate_store_dep_graph_acyclic(num_nodes, &edge_from, &edge_to, &mut rank_buf).map_err(
             |_| {
                 PvhNstoHotswapError::new(
                     PvhNstoHotswapErrorKind::CycleDetected,
-                    "PVH .nsto dependency graph contains a directed cycle",
+                    "PVH Store-Native CAS dependency graph contains a directed cycle",
                 )
             },
         )
@@ -649,17 +662,25 @@ impl BareMetalNstoDagDispatcher {
 
     fn stage_seal_and_flush_wx(
         &self,
-        artifact: &NstoArtifact,
+        node: &StoreCasNode,
+        exec_bytes: &[u8],
+        flush_witness: &IcacheFlushWitness,
         base_vaddr: u64,
         next_gen: u64,
         wx_port: &mut dyn PvhWxTransitionPort,
     ) -> Result<(WxPageSlot, Vec<u8>), PvhNstoHotswapError> {
-        let code = artifact.code_bytes();
+        if !node.is_proof_admitted() {
+            return Err(PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::StoreCore(StoreDagErrorKind::UnadmittedNodeForbidden),
+                "refusing W^X RX seal for unadmitted StoreCasNode (requires NpkgV3Admitted)",
+            ));
+        }
+        let code = exec_bytes;
         if code.len() > MAX_BAREMETAL_CODE_BYTES {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::CodeImageTooLarge,
                 format!(
-                    "NSTO code image {} bytes exceeds MAX_BAREMETAL_CODE_BYTES ({MAX_BAREMETAL_CODE_BYTES})",
+                    "CAS code image {} bytes exceeds MAX_BAREMETAL_CODE_BYTES ({MAX_BAREMETAL_CODE_BYTES})",
                     code.len()
                 ),
             ));
@@ -706,21 +727,43 @@ impl BareMetalNstoDagDispatcher {
                 .all(|&b| b == 0x00 || b == 0xCC);
         let hash_matched = tail_padding_clean
             && ct_root_eq(
-                &compute_nsto_code_blake3(&page_backing[..code.len()]),
-                &artifact.code_blake3(),
+                &compute_store_cas_code_blake3(&page_backing[..code.len()]),
+                &node.code_blake3(),
             );
+        check_single_container_cas_node_admitted(
+            true,
+            node.is_proof_admitted(),
+            hash_matched,
+            true,
+            true,
+            false,
+        )
+        .map_err(|e| match e {
+            noble_verified_cores::store_core::StoreCoreError::RepackedCodeBytesMismatch => {
+                PvhNstoHotswapError::from_wx(
+                    WxHotswapError::BytesHashMismatch,
+                    "Verus single-container CAS staged code hash mismatch",
+                )
+            }
+            other => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::StoreCore(StoreDagErrorKind::CodePinMismatch),
+                format!("Verus single-container CAS node admission gate rejected: {other:?}"),
+            ),
+        })?;
 
         // 3. Verus `wx_seal_rx_after_verify` -> `PagePermState::RxClean` (`tlb_flushed == false`).
-        let sealed_desc = wx_seal_rx_after_verify(staged_desc, true, hash_matched)
+        let sealed_desc = wx_seal_rx_after_verify(staged_desc, node.is_proof_admitted(), hash_matched)
             .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_seal_rx_after_verify failed"))?;
 
-        // 4. Hardware TLB / icache flush via port (`wx_mark_tlb_flushed`).
-        let ready_desc = wx_port.on_flush_tlb(sealed_desc)?;
+        // 4. Witnessed hardware TLB / icache flush via port (`wx_mark_tlb_flushed_with_witness`).
+        let raw_code_blake3 = *blake3::hash(&page_backing[..code.len()]).as_bytes();
+        let ready_desc = wx_port.on_flush_tlb(sealed_desc, flush_witness, &raw_code_blake3)?;
         Ok((ready_desc, page_backing))
     }
 
-    /// Install an initial verified `.nsto` module into the PVH `ArtifactBaseTable` via
-    /// Verus `wx_begin_stage -> wx_seal_rx_after_verify -> wx_mark_tlb_flushed -> wx_can_execute`.
+    /// Install an initial proof-admitted Store-Native `.npkg` v3 CAS node into the PVH
+    /// `ArtifactBaseTable` via Verus `wx_begin_stage -> wx_seal_rx_after_verify ->
+    /// wx_mark_tlb_flushed_with_witness -> wx_can_execute`.
     pub fn install_module(
         &mut self,
         req: &PvhNstoInstallRequest<'_>,
@@ -729,24 +772,21 @@ impl BareMetalNstoDagDispatcher {
         if self.core_table.len() >= PVH_MAX_NSTO_SLOTS {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::TableFull,
-                format!("PVH NSTO table reached PVH_MAX_NSTO_SLOTS ({PVH_MAX_NSTO_SLOTS})"),
+                format!("PVH Store-Native CAS table reached PVH_MAX_NSTO_SLOTS ({PVH_MAX_NSTO_SLOTS})"),
             ));
         }
 
-        let artifact = parse_and_verify_nsto_with_pins(
-            req.nsto_bytes,
-            Some(&req.expected_artifact_blake3),
-            None,
-            None,
-        )
-        .map_err(PvhNstoHotswapError::from_nsto)?;
+        let artifact = req.cas_node.clone();
+        artifact
+            .verify_pins(Some(&req.expected_artifact_blake3), None, None)
+            .map_err(PvhNstoHotswapError::from_store)?;
 
-        // P0-4: Bind `callee_contract` to exported `.nsto` `contract_id` and local resource bounds!
+        // P0-4: Bind `callee_contract` to exported `.npkg` v3 CAS `contract_id` and local resource bounds!
         if let Some(ref contract) = req.callee_contract {
             validate_callee_contract_binding(&artifact, req.local_insn_bound, contract)?;
         }
         let contract_poisoned = artifact.artifact_blake3() != req.expected_artifact_blake3;
-        let empty_image_bytes = u64::from(req.nsto_bytes.is_empty());
+        let empty_image_bytes = u64::from(req.exec_bytes.is_empty());
         if noble_verified_cores::embed_core::check_pvh_nsto_tail_padding_zero(
             empty_image_bytes,
             false,
@@ -756,7 +796,7 @@ impl BareMetalNstoDagDispatcher {
         {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::ContractIdMismatch,
-                "Verus-verified PVH NSTO tail padding check failed",
+                "Verus-verified PVH tail padding check failed",
             ));
         }
 
@@ -764,7 +804,7 @@ impl BareMetalNstoDagDispatcher {
         if self.digest_to_slot.contains_key(&art_b3) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::DuplicateArtifact,
-                "artifact is already installed in PVH NSTO table",
+                "artifact is already installed in PVH Store-Native CAS table",
             ));
         }
 
@@ -784,7 +824,7 @@ impl BareMetalNstoDagDispatcher {
         let new_count = new_slot_idx.saturating_add(1);
         Self::validate_dep_masks_acyclic(new_count, &candidate_masks)?;
 
-        let local_max_stack_bytes = artifact_local_max_stack(&artifact);
+        let local_max_stack_bytes = node_local_max_stack(&artifact);
         let mut local_stacks: Vec<u64> = self
             .modules
             .iter()
@@ -799,11 +839,17 @@ impl BareMetalNstoDagDispatcher {
         // P1-1: Verify Verus pairwise W^X disjointness against ALL active slots BEFORE staging/copying!
         let mut staged_table = self.core_table.clone();
         let dep_slot_index = staged_table
-            .register_artifact(req.base_vaddr, artifact.clone())
-            .map_err(PvhNstoHotswapError::from_nsto)?;
+            .register_node(req.base_vaddr, artifact.clone())
+            .map_err(PvhNstoHotswapError::from_store)?;
 
-        let (ready_wx, page_backing) =
-            self.stage_seal_and_flush_wx(&artifact, req.base_vaddr, 1u64, wx_port)?;
+        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
+            &artifact,
+            req.exec_bytes,
+            req.flush_witness,
+            req.base_vaddr,
+            1u64,
+            wx_port,
+        )?;
         wx_can_execute(ready_wx)
             .map_err(|e| PvhNstoHotswapError::from_wx(e, "install_module wx_can_execute failed"))?;
 
@@ -840,7 +886,7 @@ impl BareMetalNstoDagDispatcher {
         &self,
         slot_idx: usize,
         old_key: [u8; 32],
-        new_artifact: &NstoArtifact,
+        new_artifact: &StoreCasNode,
     ) -> [u64; PVH_MAX_NSTO_SLOTS] {
         let mut masks = self.slot_dep_masks;
         let new_key = new_artifact.artifact_blake3();
@@ -903,7 +949,7 @@ impl BareMetalNstoDagDispatcher {
             )
         })?;
 
-        let old_key = old_slot.artifact().artifact_blake3();
+        let old_key = old_slot.node().artifact_blake3();
         if !ct_root_eq(&old_key, &req.expected_old_artifact_blake3) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::OldPinMismatch,
@@ -938,13 +984,10 @@ impl BareMetalNstoDagDispatcher {
         let old_inclusive_stack = old_meta.inclusive_stack_bytes;
         let old_inclusive_insn = old_meta.inclusive_insn_bound;
 
-        let new_artifact = parse_and_verify_nsto_with_pins(
-            req.new_nsto_bytes,
-            Some(&req.expected_new_artifact_blake3),
-            None,
-            None,
-        )
-        .map_err(PvhNstoHotswapError::from_nsto)?;
+        let new_artifact = req.new_cas_node.clone();
+        new_artifact
+            .verify_pins(Some(&req.expected_new_artifact_blake3), None, None)
+            .map_err(PvhNstoHotswapError::from_store)?;
         let new_key = new_artifact.artifact_blake3();
         if let Some(&existing) = self.digest_to_slot.get(&new_key) {
             if existing != slot_idx {
@@ -960,26 +1003,32 @@ impl BareMetalNstoDagDispatcher {
             .core_table
             .slots()
             .iter()
-            .map(|s| s.artifact().artifact_blake3())
+            .map(|s| s.node().artifact_blake3())
             .collect();
-        check_hotswap_deps_survive(slot_idx, old_key, new_key, new_artifact.deps(), &table_slots)
-            .map_err(|err| match err {
-                NstoDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::HotswapDepEvicted,
-                    "hot-swap candidate depends on old artifact evicted from this slot",
-                ),
-                NstoDepCoreError::HotswapDepNotAdmitted
-                | NstoDepCoreError::InvalidHotswapSlot
-                | NstoDepCoreError::HotswapOldKeyMismatch
-                | NstoDepCoreError::DepRecordOutOfBounds
-                | NstoDepCoreError::DepGraphEdgeSliceMismatch
-                | NstoDepCoreError::DepGraphRankBufTooShort
-                | NstoDepCoreError::DepGraphNodeOutOfBounds
-                | NstoDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::DepNotAdmitted,
-                    format!("hot-swap dependency check failed: {err:?}"),
-                ),
-            })?;
+        check_hotswap_deps_survive(
+            slot_idx,
+            &old_key,
+            &new_key,
+            new_artifact.deps(),
+            &table_slots,
+        )
+        .map_err(|err| match err {
+            StoreDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::HotswapDepEvicted,
+                "hot-swap candidate depends on old artifact evicted from this slot",
+            ),
+            StoreDepCoreError::HotswapDepNotAdmitted
+            | StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::DepNotAdmitted,
+                format!("hot-swap dependency check failed: {err:?}"),
+            ),
+        })?;
 
         // Verus global DAG acyclicity & P0-4 non-widening transitive inclusive bounds check.
         let candidate_masks = self.compute_hotswap_candidate_masks(slot_idx, old_key, &new_artifact);
@@ -989,10 +1038,10 @@ impl BareMetalNstoDagDispatcher {
         // BEFORE checking transitive inclusive bounds or calling hardware staging/TLB hooks!
         let mut staged_table = self.core_table.clone();
         let _table_next_gen = staged_table
-            .hot_swap_artifact(slot_idx, req.new_base_vaddr, new_artifact.clone())
-            .map_err(PvhNstoHotswapError::from_nsto)?;
+            .hot_swap_node(slot_idx, req.new_base_vaddr, new_artifact.clone())
+            .map_err(PvhNstoHotswapError::from_store)?;
 
-        let new_local_stack = artifact_local_max_stack(&new_artifact);
+        let new_local_stack = node_local_max_stack(&new_artifact);
         let mut cand_local_stacks: Vec<u64> = self
             .modules
             .iter()
@@ -1037,9 +1086,15 @@ impl BareMetalNstoDagDispatcher {
                 )
             })?;
 
-        // Full Verus `wx_hotswap_core` lifecycle (`RwNx -> RxClean -> TLB flushed -> wx_commit_hotswap`).
-        let (ready_wx, page_backing) =
-            self.stage_seal_and_flush_wx(&new_artifact, req.new_base_vaddr, next_gen, wx_port)?;
+        // Full Verus `wx_hotswap_core` lifecycle (`RwNx -> RxClean -> witnessed TLB flush -> wx_commit_hotswap`).
+        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
+            &new_artifact,
+            req.new_exec_bytes,
+            req.flush_witness,
+            req.new_base_vaddr,
+            next_gen,
+            wx_port,
+        )?;
         wx_port.on_before_commit(old_meta.wx_slot, ready_wx)?;
 
         let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_meta.wx_slot, ready_wx)
@@ -1110,7 +1165,7 @@ impl BareMetalNstoDagDispatcher {
             )
         })?;
 
-        let old_key = old_slot.artifact().artifact_blake3();
+        let old_key = old_slot.node().artifact_blake3();
         if !ct_root_eq(&old_key, &req.expected_old_artifact_blake3) {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::OldPinMismatch,
@@ -1160,7 +1215,7 @@ impl BareMetalNstoDagDispatcher {
 
         // P0-4: Verify `old_slot` actually exports `cert.old_contract_id()`!
         let old_cid_present = old_slot
-            .artifact()
+            .node()
             .entries()
             .iter()
             .any(|e| ct_root_eq(&e.contract_id(), &cert.old_contract_id()));
@@ -1183,17 +1238,14 @@ impl BareMetalNstoDagDispatcher {
         let old_inclusive_stack = old_meta.inclusive_stack_bytes;
         let old_inclusive_insn = old_meta.inclusive_insn_bound;
 
-        // 2. Verify candidate .nsto binary & contract/bounds bindings.
-        let new_artifact = parse_and_verify_nsto_with_pins(
-            req.new_nsto_bytes,
-            Some(&req.expected_new_artifact_blake3),
-            None,
-            None,
-        )
-        .map_err(PvhNstoHotswapError::from_nsto)?;
-        if new_artifact.isa() != old_slot.artifact().isa() {
+        // 2. Verify candidate Store-Native .npkg v3 CAS node & contract/bounds bindings.
+        let new_artifact = req.new_cas_node.clone();
+        new_artifact
+            .verify_pins(Some(&req.expected_new_artifact_blake3), None, None)
+            .map_err(PvhNstoHotswapError::from_store)?;
+        if new_artifact.isa() != old_slot.node().isa() {
             return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::NstoCore(NstoErrorKind::HotswapIsaMismatch),
+                PvhNstoHotswapErrorKind::StoreCore(StoreDagErrorKind::HotswapIsaMismatch),
                 "subtype hot-swap candidate ISA disagrees with active slot ISA",
             ));
         }
@@ -1204,7 +1256,7 @@ impl BareMetalNstoDagDispatcher {
         if !new_cid_present {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::ContractIdMismatch,
-                "candidate .nsto entries do not export RefinementUpgradeCertificate.new_contract_id",
+                "candidate CAS entries do not export RefinementUpgradeCertificate.new_contract_id",
             ));
         }
         for new_e in new_artifact.entries() {
@@ -1231,31 +1283,37 @@ impl BareMetalNstoDagDispatcher {
             .core_table
             .slots()
             .iter()
-            .map(|s| s.artifact().artifact_blake3())
+            .map(|s| s.node().artifact_blake3())
             .collect();
-        check_hotswap_deps_survive(slot_idx, old_key, new_key, new_artifact.deps(), &table_slots)
-            .map_err(|err| match err {
-                NstoDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::HotswapDepEvicted,
-                    "subtype hot-swap candidate depends on evicted old artifact",
-                ),
-                NstoDepCoreError::HotswapDepNotAdmitted
-                | NstoDepCoreError::InvalidHotswapSlot
-                | NstoDepCoreError::HotswapOldKeyMismatch
-                | NstoDepCoreError::DepRecordOutOfBounds
-                | NstoDepCoreError::DepGraphEdgeSliceMismatch
-                | NstoDepCoreError::DepGraphRankBufTooShort
-                | NstoDepCoreError::DepGraphNodeOutOfBounds
-                | NstoDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
-                    PvhNstoHotswapErrorKind::DepNotAdmitted,
-                    format!("subtype hot-swap dep check failed: {err:?}"),
-                ),
-            })?;
+        check_hotswap_deps_survive(
+            slot_idx,
+            &old_key,
+            &new_key,
+            new_artifact.deps(),
+            &table_slots,
+        )
+        .map_err(|err| match err {
+            StoreDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::HotswapDepEvicted,
+                "subtype hot-swap candidate depends on evicted old artifact",
+            ),
+            StoreDepCoreError::HotswapDepNotAdmitted
+            | StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::DepNotAdmitted,
+                format!("subtype hot-swap dep check failed: {err:?}"),
+            ),
+        })?;
 
         let candidate_masks = self.compute_hotswap_candidate_masks(slot_idx, old_key, &new_artifact);
         Self::validate_dep_masks_acyclic(self.core_table.len(), &candidate_masks)?;
 
-        let new_local_stack = artifact_local_max_stack(&new_artifact);
+        let new_local_stack = node_local_max_stack(&new_artifact);
         let mut cand_local_stacks: Vec<u64> = self
             .modules
             .iter()
@@ -1290,18 +1348,18 @@ impl BareMetalNstoDagDispatcher {
             ));
         }
 
-        // 4. Stage via `ArtifactBaseTableCore::hot_swap_artifact_subtype` BEFORE hardware staging,
+        // 4. Stage via `ArtifactBaseTableCore::hot_swap_node_subtype` BEFORE hardware staging,
         //    PRESERVING all existing slot generations and advancing `slot_idx` monotonically!
         let mut staged_table = self.core_table.clone();
         let _table_next_gen = staged_table
-            .hot_swap_artifact_subtype(
+            .hot_swap_node_subtype(
                 slot_idx,
                 req.new_base_vaddr,
                 new_artifact.clone(),
                 &cert.old_contract_id(),
                 &cert.new_contract_id(),
             )
-            .map_err(PvhNstoHotswapError::from_nsto)?;
+            .map_err(PvhNstoHotswapError::from_store)?;
 
         // 5. Full Verus `wx_hotswap_core` lifecycle with monotone generation advance.
         let next_gen = old_meta
@@ -1314,8 +1372,14 @@ impl BareMetalNstoDagDispatcher {
                     "subtype hot-swap generation overflow",
                 )
             })?;
-        let (ready_wx, page_backing) =
-            self.stage_seal_and_flush_wx(&new_artifact, req.new_base_vaddr, next_gen, wx_port)?;
+        let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
+            &new_artifact,
+            req.new_exec_bytes,
+            req.flush_witness,
+            req.new_base_vaddr,
+            next_gen,
+            wx_port,
+        )?;
         wx_port.on_before_commit(old_meta.wx_slot, ready_wx)?;
 
         let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_meta.wx_slot, ready_wx)

@@ -104,7 +104,13 @@ fn map_v3_core_err(err: NpkgV3CoreError, ctx: &str) -> AdmitError {
         | NpkgV3CoreError::Nld1BlobOverflow | NpkgV3CoreError::Nld1BlobExceedsSection
         | NpkgV3CoreError::Nld1BlobOverlapOrUnsorted | NpkgV3CoreError::ProofStackBoundMismatch
         | NpkgV3CoreError::ProofIsaWireIdMismatch | NpkgV3CoreError::Riscv64SliceInvalid
-        | NpkgV3CoreError::Riscv64CodeMisaligned => AdmitErrorKind::StructuralInvalid,
+        | NpkgV3CoreError::Riscv64CodeMisaligned
+        | NpkgV3CoreError::SecondaryContainerForbidden
+        | NpkgV3CoreError::TruncatedDepTableHeader
+        | NpkgV3CoreError::BadDepTableMagic
+        | NpkgV3CoreError::NonZeroDepTableReserved
+        | NpkgV3CoreError::DepCountExceedsMax
+        | NpkgV3CoreError::DepTableLenMismatch => AdmitErrorKind::StructuralInvalid,
     };
     AdmitError::new(kind, format!("{ctx}: {err:?}"))
 }

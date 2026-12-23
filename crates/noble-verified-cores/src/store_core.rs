@@ -1,5 +1,5 @@
-//! Verus-verified `#![no_std]` Store, NSTO DAG Linker, Subtype Variance,
-//! Triple-Kernel Publication, and Slot Hot-Swap Core (`noble-store-core`).
+//! Verus-verified `#![no_std]` Store, Store-Native `.npkg` v3 CAS DAG Linker, Subtype Variance,
+//! Single-Container Wire Uniqueness, Triple-Kernel Publication, and Slot Hot-Swap Core (`noble-store-core`).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -26,6 +26,8 @@ pub enum StoreCoreError {
     LeafContractIdentityMismatch,
     LeafDepEvicted,
     BaoChunkBoundsInvalid,
+    SecondaryContainerForbidden,
+    RepackedCodeBytesMismatch,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -112,6 +114,27 @@ pub open spec fn spec_bao_chunk_bounds_ok(
         } else {
             chunk_len > 0 && chunk_len <= chunk_group_bytes
         })
+}
+
+/// Single-container, zero-repack Store-Native CAS DAG node admission predicate:
+/// a DAG node is admissible iff its wire container is `.npkg` v3 (`!secondary`), its
+/// `NoStdLeanKernel` proof was replayed & admitted, its executed bytes equal the admitted
+/// `.npkg` `exec_text` bytes verbatim (zero repacking), it passed Bao CA store verification,
+/// the DAG is acyclic, and it is unrevoked.
+pub open spec fn spec_single_container_cas_node_admitted(
+    container_is_npkg_v3: bool,
+    npkg_v3_proof_admitted: bool,
+    exec_bytes_match_npkg: bool,
+    store_bao_verified: bool,
+    dag_acyclic: bool,
+    revoked: bool,
+) -> bool {
+    container_is_npkg_v3
+        && npkg_v3_proof_admitted
+        && exec_bytes_match_npkg
+        && store_bao_verified
+        && dag_acyclic
+        && !revoked
 }
 
 } // verus!
@@ -521,6 +544,90 @@ pub fn check_bao_chunk_bounds(
     }
 }
 
+/// Verus-verified single-container Store-Native CAS DAG node admission gate:
+/// mathematically rejects any secondary executable container (`.nsto`, `.unpkg`, legacy v1/v2),
+/// any unproved/pin-only node, any repacked code bytes drifting from `.npkg` v3 `exec_text`,
+/// any Bao-unverified store node, any cyclic DAG, and any revoked artifact.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_single_container_cas_node_admitted(
+                container_is_npkg_v3,
+                npkg_v3_proof_admitted,
+                exec_bytes_match_npkg,
+                store_bao_verified,
+                dag_acyclic,
+                revoked,
+            ),
+            res == Ok::<(), StoreCoreError>(()) <==> spec_single_container_cas_node_admitted(
+                container_is_npkg_v3,
+                npkg_v3_proof_admitted,
+                exec_bytes_match_npkg,
+                store_bao_verified,
+                dag_acyclic,
+                revoked,
+            ),
+            match res {
+                Ok(()) => spec_single_container_cas_node_admitted(
+                    container_is_npkg_v3,
+                    npkg_v3_proof_admitted,
+                    exec_bytes_match_npkg,
+                    store_bao_verified,
+                    dag_acyclic,
+                    revoked,
+                ),
+                Err(StoreCoreError::SecondaryContainerForbidden) => !container_is_npkg_v3,
+                Err(StoreCoreError::StoreBypassOrUnlinked) =>
+                    container_is_npkg_v3 && (!npkg_v3_proof_admitted || !store_bao_verified),
+                Err(StoreCoreError::RepackedCodeBytesMismatch) =>
+                    container_is_npkg_v3
+                    && npkg_v3_proof_admitted
+                    && store_bao_verified
+                    && !exec_bytes_match_npkg,
+                Err(StoreCoreError::DagCycleDetected) =>
+                    container_is_npkg_v3
+                    && npkg_v3_proof_admitted
+                    && store_bao_verified
+                    && exec_bytes_match_npkg
+                    && !dag_acyclic,
+                Err(StoreCoreError::ArtifactRevoked) =>
+                    container_is_npkg_v3
+                    && npkg_v3_proof_admitted
+                    && store_bao_verified
+                    && exec_bytes_match_npkg
+                    && dag_acyclic
+                    && revoked,
+                Err(_) => false,
+            },
+    )
+)]
+pub fn check_single_container_cas_node_admitted(
+    container_is_npkg_v3: bool,
+    npkg_v3_proof_admitted: bool,
+    exec_bytes_match_npkg: bool,
+    store_bao_verified: bool,
+    dag_acyclic: bool,
+    revoked: bool,
+) -> Result<(), StoreCoreError> {
+    if !container_is_npkg_v3 {
+        return Err(StoreCoreError::SecondaryContainerForbidden);
+    }
+    if !npkg_v3_proof_admitted || !store_bao_verified {
+        return Err(StoreCoreError::StoreBypassOrUnlinked);
+    }
+    if !exec_bytes_match_npkg {
+        return Err(StoreCoreError::RepackedCodeBytesMismatch);
+    }
+    if !dag_acyclic {
+        return Err(StoreCoreError::DagCycleDetected);
+    }
+    if revoked {
+        return Err(StoreCoreError::ArtifactRevoked);
+    }
+    Ok(())
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -639,6 +746,21 @@ pub fn witness_store_first_hotswap_and_bao_bounds() {
     assert(b4 == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid));
     let b5 = check_bao_chunk_bounds(2u64, 2u64, 100u64, 5000u64, 4096u64);
     assert(b5 == Err::<(), StoreCoreError>(StoreCoreError::BaoChunkBoundsInvalid));
+
+    let c1 = check_single_container_cas_node_admitted(true, true, true, true, true, false);
+    assert(c1 == Ok::<(), StoreCoreError>(()));
+    let c2 = check_single_container_cas_node_admitted(false, true, true, true, true, false);
+    assert(c2 == Err::<(), StoreCoreError>(StoreCoreError::SecondaryContainerForbidden));
+    let c3 = check_single_container_cas_node_admitted(true, false, true, true, true, false);
+    assert(c3 == Err::<(), StoreCoreError>(StoreCoreError::StoreBypassOrUnlinked));
+    let c4 = check_single_container_cas_node_admitted(true, true, false, true, true, false);
+    assert(c4 == Err::<(), StoreCoreError>(StoreCoreError::RepackedCodeBytesMismatch));
+    let c5 = check_single_container_cas_node_admitted(true, true, true, false, true, false);
+    assert(c5 == Err::<(), StoreCoreError>(StoreCoreError::StoreBypassOrUnlinked));
+    let c6 = check_single_container_cas_node_admitted(true, true, true, true, false, false);
+    assert(c6 == Err::<(), StoreCoreError>(StoreCoreError::DagCycleDetected));
+    let c7 = check_single_container_cas_node_admitted(true, true, true, true, true, true);
+    assert(c7 == Err::<(), StoreCoreError>(StoreCoreError::ArtifactRevoked));
 }
 
 } // verus!

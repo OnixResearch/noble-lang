@@ -41,10 +41,10 @@ use noble_pcc_elf_core::nld1_nfat_core::{
 use noble_pcc_elf_core::npkg_header_core::{
     parse_npkg_v3_proof_table_header, validate_npkg_header_geometry,
     validate_npkg_v3_proof_bijection, validate_npkg_v3_proof_table_zero_gaps,
-    validate_npkg_v3_section_layout, verify_npkg_v3_custody_and_binding_counts,
-    CoreNpkgCustodyProfile, NpkgV3CoreError, NpkgV3CustodyBindingError, NpkgV3ProofEntryGeom,
-    NPKG_FLAG_HAS_PROOF_TABLE, NPKG_MAGIC_V3, NPKG_PROOF_ENTRY_BYTES,
-    NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
+    validate_npkg_v3_section_layout, validate_single_executable_container_magic,
+    verify_npkg_v3_custody_and_binding_counts, CoreNpkgCustodyProfile, NpkgV3CoreError,
+    NpkgV3CustodyBindingError, NpkgV3ProofEntryGeom, NPKG_FLAG_HAS_PROOF_TABLE, NPKG_MAGIC_V3,
+    NPKG_PROOF_ENTRY_BYTES, NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
 };
 
 use crate::binary_delta_export::{decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES};
@@ -330,6 +330,18 @@ pub fn enforce_release_hss_key_custody(
     profile: ReleaseKeyCustodyProfile,
 ) -> Result<(), NpkgV3Error> {
     enforce_release_lms_key_custody(pubkey.top_pk(), profile)
+}
+
+/// Rejects any non-`.npkg`-v3 executable container magic (`.nsto`, `.unpkg`, legacy `.npkg`
+/// v1/v2, or unknown secondary container formats) via Verus-verified
+/// [`validate_single_executable_container_magic`].
+pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> Result<(), NpkgV3Error> {
+    validate_single_executable_container_magic(bytes).map_err(|_| {
+        NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "E_SECONDARY_CONTAINER_FORBIDDEN: only .npkg v3 (NPKG\\x03\\x00\\x00\\x00) is permitted as an executable container",
+        )
+    })
 }
 
 /// Rejects legacy unreplayed `.npkg` v1 / v2 containers in production v3 admission paths
@@ -1037,7 +1049,13 @@ fn map_v3_core_err(err: NpkgV3CoreError, context: &'static str) -> NpkgV3Error {
         | NpkgV3CoreError::ProofStackBoundMismatch
         | NpkgV3CoreError::ProofIsaWireIdMismatch
         | NpkgV3CoreError::Riscv64SliceInvalid
-        | NpkgV3CoreError::Riscv64CodeMisaligned => NpkgV3ErrorKind::StructuralInvalid,
+        | NpkgV3CoreError::Riscv64CodeMisaligned
+        | NpkgV3CoreError::SecondaryContainerForbidden
+        | NpkgV3CoreError::TruncatedDepTableHeader
+        | NpkgV3CoreError::BadDepTableMagic
+        | NpkgV3CoreError::NonZeroDepTableReserved
+        | NpkgV3CoreError::DepCountExceedsMax
+        | NpkgV3CoreError::DepTableLenMismatch => NpkgV3ErrorKind::StructuralInvalid,
     };
     NpkgV3Error::new(kind, format!("{context} ({err:?})"))
 }

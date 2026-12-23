@@ -506,3 +506,121 @@ pub fn build_and_admit_x86_npkg_v3(
     );
     rt
 }
+
+/// Admits a single-symbol x86-64 `.npkg` v3 via real Lean 4.35 `NoStdLeanKernel` CIC replay
+/// (`verify_npkg_v3_and_admit_integrity_only`) and returns BOTH the live OS-W^X
+/// [`AdmittedStoreWorldRuntime`] (carrying its real [`IcacheFlushWitness`]) AND the proof-admitted
+/// Store-Native [`noble_verify_core::store_linked::StoreCasNode`] with ZERO byte repacking!
+pub fn build_and_admit_x86_npkg_v3_cas_node(
+    suite_prefix: &str,
+    bundle_tag: &str,
+    sym_name: &str,
+    code: &[u8],
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    stack_bound_bytes: u32,
+    deps: Vec<noble_verify_core::store_linked::StoreDepRecord>,
+) -> (
+    AdmittedStoreWorldRuntime,
+    noble_verify_core::store_linked::StoreCasNode,
+    Vec<u8>,
+) {
+    let base = dogfood_lean_base(suite_prefix);
+    let mod_name = format!("DogfoodCasProof_{bundle_tag}");
+    let lean_src = format!(
+        "import DogfoodBase\nset_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n{DOGFOOD_SEM_SRC}\nnoncomputable def dogfoodCode : List (List UInt8) :=\n{}\n\ntheorem dogfood_thm : dogfoodCodeNonEmpty dogfoodCode = true := by rfl\n",
+        format_chunked_u8_let_tails(code)
+    );
+    let ndjson = compile_and_export_lean(
+        &base.lean_bin,
+        &base.leanexport_bin,
+        &base.tmp_dir,
+        &mod_name,
+        &lean_src,
+        &["dogfood_thm"],
+    );
+    let nld1 = encode_delta_from_text_export(
+        &ndjson,
+        base.checkpoint.base_decl_names(),
+        base.checkpoint.closure_blake3(),
+    )
+    .expect("encode dogfood cas nld1");
+
+    let payload = mock_elf64_x86(code);
+    let build_syms = [NpkgV3BuildSymbol {
+        name: sym_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(code.len()).expect("code len u32"),
+        stack_bound_bytes,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id,
+        target_root: "dogfood_thm",
+        nld1_bytes: &nld1,
+    }];
+    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id,
+        abi_id,
+        metadata_bytes: br#"{"schema":"noble-dogfood-cas-npkg-v3/v1"}"#,
+        exec_text_bytes: code,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &build_syms,
+    })
+    .expect("build dogfood cas .npkg v3");
+
+    let mut stmts = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let mut spec_ids = BTreeMap::new();
+    let key = (
+        NpkgCoreIsaProfile::X86_64Baseline.as_str().to_string(),
+        sym_name.to_string(),
+    );
+    stmts.insert(key.clone(), dogfood_expected_stmt("dogfoodCode"));
+    spec_ids.insert(key.clone(), spec_id);
+    bindings.insert(
+        key,
+        DeltaCodeBinding {
+            code_def: "dogfoodCode".to_string(),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: base.meaning_pin,
+        },
+    );
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes).expect("structural v3");
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(spec_id),
+        expected_exec_text_blake3: Some(*view.exec_text_blake3()),
+        expected_artifact_blake3: Some(*view.artifact_blake3()),
+    };
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &base.checkpoint,
+        expected_symbol_spec_ids: Some(&spec_ids),
+        limits: base.limits,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+    };
+    let admitted = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit_integrity_only(
+        &npkg_bytes,
+        &auth,
+        &policy,
+    )
+    .expect("admit dogfood cas .npkg v3");
+    let cas_node = noble_verify_core::store_linked::StoreCasNode::from_npkg_v3_integrity_admitted(
+        &admitted,
+        deps,
+        &[0u64],
+    )
+    .expect("mint StoreCasNode from NpkgV3IntegrityAdmitted");
+    let rt = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only(
+        &npkg_bytes,
+        &auth,
+        &policy,
+        4 * 1024 * 1024,
+    )
+    .expect("admit and seal OS-W^X runtime");
+    (rt, cas_node, code.to_vec())
+}

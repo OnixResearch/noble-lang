@@ -4121,6 +4121,15 @@ ${verifyModuleCalls}
               "NobleStoreDagCompositionProof.neg_empty_bytes_not_blake3_leaf"
               "NobleStoreDagCompositionProof.blake3TrampolineParentBytes_len"
               "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact"
+              "NobleStoreDagCompositionProof.npkg_v3_magic_unique"
+              "NobleStoreDagCompositionProof.retired_nsto_magic_refuted"
+              "NobleStoreDagCompositionProof.unpkg_magic_refuted"
+              "NobleStoreDagCompositionProof.legacy_npkg_v2_magic_refuted"
+              "NobleStoreDagCompositionProof.store_native_cas_zero_repack_bytes_eq"
+              "NobleStoreDagCompositionProof.neg_secondary_nsto_container_refuted"
+              "NobleStoreDagCompositionProof.neg_repacked_code_bytes_refuted"
+              "NobleStoreDagCompositionProof.neg_unreplayed_cas_node_refuted"
+              "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact"
             ];
           }
         ];

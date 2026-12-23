@@ -26,9 +26,12 @@ pub mod resource_bound;
 pub mod store_linked;
 pub mod wasm_t2; pub mod witness_envelope;
 pub use store_linked::{
-    compute_nsto_artifact_blake3, compute_nsto_code_blake3, parse_and_verify_nsto,
-    parse_and_verify_nsto_pinned, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact, NstoDepRecord,
-    NstoEntryView, NstoError, NstoErrorKind, NstoIsa, NSTO_CODE_DIGEST_DOMAIN, NSTO_TABLE_DIGEST_DOMAIN,
+    check_cas_node_hotswap_subsumption, check_hotswap_deps_survive, compute_store_cas_code_blake3,
+    decode_ndep_table, encode_ndep_table, validate_store_dep_graph_acyclic, ArtifactBaseTableCore,
+    BaseTableSlot, StoreCasEntryView, StoreCasNode, StoreDagError, StoreDagErrorKind,
+    StoreDepCoreError, StoreDepRecord, E_SECONDARY_CONTAINER_FORBIDDEN,
+    STORE_CAS_CODE_DIGEST_DOMAIN, STORE_DEP_RECORD_BYTES, STORE_MAX_DEPS, STORE_MAX_ENTRIES,
+    STORE_TABLE_DIGEST_DOMAIN,
 };
 pub use evidence::{
     repackage_evidence, verify_repackage_monotone, AdapterSoundnessMeta, AdmissionCapability,

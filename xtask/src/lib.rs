@@ -31,7 +31,6 @@ pub mod verify_pqc;
 // Worker 4 (xt-conformance)
 pub mod npkg_diff_fuzz;
 pub mod npkg_fixtures;
-pub mod nsto_fixtures;
 
 // Worker 5 (xt-os-release)
 pub mod bench_misc;

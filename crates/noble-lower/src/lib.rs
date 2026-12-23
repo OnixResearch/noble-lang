@@ -53,7 +53,6 @@ pub mod spirv_coopmat;
 pub mod spirv_qwen3_borealis;
 pub mod spirv_qwen3_superopt;
 pub mod spirv_qwen3_superopt_v2;
-pub mod store_linked_emit;
 pub mod store_world_emit;
 pub mod store_world_locations;
 pub mod store_world_regalloc;

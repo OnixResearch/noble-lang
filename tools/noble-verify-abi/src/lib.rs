@@ -120,28 +120,22 @@ use std::collections::BTreeMap;
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(feature = "std")]
-use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
-#[cfg(feature = "std")]
-use noble_pcc_elf_core::store_link_core::{
-    check_nsto_hotswap_subsumption, validate_nsto_zero_padding_gap, NstoEntryRecord,
-    NSTO_CODE_ALIGN, NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES,
+use noble_pcc_elf_core::npkg_header_core::{
+    validate_single_executable_container_magic, NpkgV3CoreError,
 };
 use noble_pcc_elf_core::store_link_core::{
-    validate_base_table_disjoint_wx, NstoBaseRegion, NstoCoreError, NSTO_MAX_BASE_SLOTS,
+    validate_base_table_disjoint_wx, StoreBaseRegion, StoreDagCoreError, STORE_MAX_BASE_SLOTS,
 };
-#[cfg(feature = "std")]
-use noble_verify_core::store_linked::{parse_and_verify_nsto_with_pins, NSTO_MAX_FILE_BYTES};
 #[cfg(feature = "std")]
 use noble_verify_core::{
-    ct_root_eq, parse_and_verify_nsto, verify_npkg_structural_bytes, BaseCheckpointRoots,
-    BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaVerifyPolicy, KernelCheckLimits,
-    NoStdLeanKernel, NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgStructuralView,
-    NstoArtifact, NstoErrorKind, E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL,
-    E_DELTA_FORBIDDEN_AXIOM, E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
+    ct_root_eq, verify_npkg_structural_bytes, BaseCheckpointRoots, BaseEnvCheckpoint,
+    BinaryDeltaKernelReport, DeltaVerifyPolicy, KernelCheckLimits, NoStdLeanKernel,
+    NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgStructuralView,
+    E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL, E_DELTA_FORBIDDEN_AXIOM,
+    E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
     E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL, E_DELTA_TRAILING_BYTES,
     E_DELTA_TRUNCATED, E_DELTA_UNSUPPORTED_VERSION, E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNKNOWN_CONST,
-    MAX_DELTA_WIRE_BYTES, NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, NSTO_TABLE_DIGEST_DOMAIN,
+    MAX_DELTA_WIRE_BYTES, NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, STORE_TABLE_DIGEST_DOMAIN,
 };
 
 #[cfg(not(feature = "std"))]
@@ -149,7 +143,7 @@ const NPKG_MAX_FILE_BYTES: u64 = baremetal_npkg::BAREMETAL_NPKG_MAX_FILE_BYTES;
 #[cfg(not(feature = "std"))]
 const NPKG_MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(not(feature = "std"))]
-const NSTO_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-nsto-base-table/v1\0";
+const STORE_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-store-base-table/v1\0";
 
 #[cfg(all(not(feature = "std"), not(test), feature = "baremetal-panic-handler"))]
 #[panic_handler]
@@ -251,7 +245,8 @@ pub enum AbiStatus {
     NpkgUnsupportedElfKind = -171,
     NpkgPinnedStmtMismatch = -172,
 
-    // `NSTO` v1 container, trampoline, base-table & hot-swap subsumption errors
+    // Single-executable-container & Store-Native CAS base-table errors
+    SecondaryContainerForbidden = -200,
     NstoTruncated = -201,
     NstoBadMagic = -202,
     NstoBadVersion = -203,
@@ -292,9 +287,9 @@ pub enum AbiStatus {
     NstoHotswapCapEscalation = -238,
     NstoHotswapStackWidened = -239,
     NstoHotswapIsaMismatch = -240,
-    NstoArtifactPinMismatch = -241,
-    NstoCodePinMismatch = -242,
-    NstoIsaMismatch = -243,
+    StoreArtifactPinMismatch = -241,
+    StoreCodePinMismatch = -242,
+    StoreIsaPinMismatch = -243,
 
     // `NLD1` binary Merkle-delta `#![no_std]` CIC proof replay errors
     Nld1TooLarge = -301,
@@ -369,111 +364,32 @@ impl AbiStatus {
         }
     }
 
-    #[cfg(feature = "std")]
-    pub const fn from_nsto_kind(kind: NstoErrorKind) -> Self {
-        match kind {
-            NstoErrorKind::TruncatedHeader => Self::NstoTruncated,
-            NstoErrorKind::BadMagic => Self::NstoBadMagic,
-            NstoErrorKind::UnsupportedVersion => Self::NstoBadVersion,
-            NstoErrorKind::NonZeroFlags => Self::NstoBadFlags,
-            NstoErrorKind::UnsupportedIsa => Self::NstoUnsupportedIsa,
-            NstoErrorKind::ZeroEntries | NstoErrorKind::EntryCountExceedsMax => {
-                Self::NstoBadEntryCount
-            }
-            NstoErrorKind::DepCountExceedsMax => Self::NstoBadDepCount,
-            NstoErrorKind::BadTrampolineStride => Self::NstoBadTrampolineStride,
-            NstoErrorKind::LayoutOverflow => Self::NstoLayoutOverflow,
-            NstoErrorKind::CodeOffsetMismatch => Self::NstoBadCodeOffset,
-            NstoErrorKind::CodeTooShortForTrampolines => Self::NstoCodeTooShort,
-            NstoErrorKind::TotalLenMismatch => Self::NstoTrailingBytes,
-            NstoErrorKind::FileTooLarge => Self::NstoFileTooLarge,
-            NstoErrorKind::BadCodeAlignment | NstoErrorKind::BadBodyAlignment => {
-                Self::NstoA64Unaligned
-            }
-            NstoErrorKind::NonZeroPaddingByte => Self::NstoDirtyHeaderGap,
-            NstoErrorKind::EntryOutOfBounds => Self::NstoEntryOob,
-            NstoErrorKind::SlotIndexMismatch => Self::NstoBadSlotIndex,
-            NstoErrorKind::BodyBeforeTrampolines => Self::NstoBodyInTrampolines,
-            NstoErrorKind::EmptyBody => Self::NstoEmptyBody,
-            NstoErrorKind::BodyOutOfBounds => Self::NstoBodyOob,
-            NstoErrorKind::BodyOrderOrOverlap => Self::NstoBodyOverlapOrUnsorted,
-            NstoErrorKind::BodyGapExceedsMax => Self::NstoGapTooLarge,
-            NstoErrorKind::NonZeroEntryReserved => Self::NstoBadReserved,
-            NstoErrorKind::DuplicateContractId => Self::NstoDuplicateContractId,
-            NstoErrorKind::TrampolineOutOfBounds => Self::NstoTrampolineOob,
-            NstoErrorKind::BadTrampolineOpcode => Self::NstoIndirectGadgetForbidden,
-            NstoErrorKind::TrampolineTargetMismatch => Self::NstoBadTrampolineTarget,
-            NstoErrorKind::BadTrampolinePadding => Self::NstoBadTrampolinePad,
-            NstoErrorKind::TrampolineDisplacementOverflow => Self::NstoTrampolineDispOverflow,
-            NstoErrorKind::UnverifiedGapByte => Self::NstoUnverifiedGapBytes,
-            NstoErrorKind::BaseTableExceedsMax => Self::NstoBaseTableFull,
-            NstoErrorKind::NullOrEmptyBaseRegion => Self::NstoNullOrEmptyBase,
-            NstoErrorKind::UnalignedBaseAddress => Self::NstoUnalignedBase,
-            NstoErrorKind::BaseRegionOverflow => Self::NstoBaseOverflow,
-            NstoErrorKind::BaseRegionsOverlap => Self::NstoBaseOverlap,
-            NstoErrorKind::InvalidBaseSlotIndex
-            | NstoErrorKind::InvalidEntrySlotIndex
-            | NstoErrorKind::SlotAddressOverflow
-            | NstoErrorKind::BuildInvalid => Self::InvalidArg,
-            NstoErrorKind::HotswapEntryCountShrank => Self::NstoHotswapEntryShrink,
-            NstoErrorKind::HotswapContractMismatch => Self::NstoHotswapContractMismatch,
-            NstoErrorKind::HotswapCapEscalation => Self::NstoHotswapCapEscalation,
-            NstoErrorKind::HotswapStackWidened => Self::NstoHotswapStackWidened,
-            NstoErrorKind::HotswapIsaMismatch => Self::NstoHotswapIsaMismatch,
-            NstoErrorKind::ArtifactPinMismatch => Self::NstoArtifactPinMismatch,
-            NstoErrorKind::CodePinMismatch => Self::NstoCodePinMismatch,
-            NstoErrorKind::IsaPinMismatch => Self::NstoIsaMismatch,
-        }
-    }
-
-    pub const fn from_nsto_core(err: NstoCoreError) -> Self {
+    pub const fn from_store_dag_core(err: StoreDagCoreError) -> Self {
         match err {
-            NstoCoreError::TruncatedHeader => Self::NstoTruncated,
-            NstoCoreError::BadMagic => Self::NstoBadMagic,
-            NstoCoreError::UnsupportedVersion => Self::NstoBadVersion,
-            NstoCoreError::NonZeroFlags => Self::NstoBadFlags,
-            NstoCoreError::UnsupportedIsa => Self::NstoUnsupportedIsa,
-            NstoCoreError::ZeroEntries | NstoCoreError::EntryCountExceedsMax => {
+            StoreDagCoreError::ZeroEntries | StoreDagCoreError::EntryCountExceedsMax => {
                 Self::NstoBadEntryCount
             }
-            NstoCoreError::DepCountExceedsMax => Self::NstoBadDepCount,
-            NstoCoreError::BadTrampolineStride => Self::NstoBadTrampolineStride,
-            NstoCoreError::LayoutOverflow => Self::NstoLayoutOverflow,
-            NstoCoreError::CodeOffsetMismatch => Self::NstoBadCodeOffset,
-            NstoCoreError::CodeTooShortForTrampolines => Self::NstoCodeTooShort,
-            NstoCoreError::TotalLenMismatch => Self::NstoTrailingBytes,
-            NstoCoreError::FileTooLarge => Self::NstoFileTooLarge,
-            NstoCoreError::BadCodeAlignment | NstoCoreError::BadBodyAlignment => {
-                Self::NstoA64Unaligned
-            }
-            NstoCoreError::NonZeroPaddingByte => Self::NstoDirtyHeaderGap,
-            NstoCoreError::EntryOutOfBounds => Self::NstoEntryOob,
-            NstoCoreError::SlotIndexMismatch => Self::NstoBadSlotIndex,
-            NstoCoreError::BodyBeforeTrampolines => Self::NstoBodyInTrampolines,
-            NstoCoreError::EmptyBody => Self::NstoEmptyBody,
-            NstoCoreError::BodyOutOfBounds => Self::NstoBodyOob,
-            NstoCoreError::BodyOrderOrOverlap => Self::NstoBodyOverlapOrUnsorted,
-            NstoCoreError::BodyGapExceedsMax => Self::NstoGapTooLarge,
-            NstoCoreError::NonZeroEntryReserved => Self::NstoBadReserved,
-            NstoCoreError::DuplicateContractId => Self::NstoDuplicateContractId,
-            NstoCoreError::TrampolineOutOfBounds => Self::NstoTrampolineOob,
-            NstoCoreError::BadTrampolineOpcode => Self::NstoIndirectGadgetForbidden,
-            NstoCoreError::TrampolineTargetMismatch => Self::NstoBadTrampolineTarget,
-            NstoCoreError::BadTrampolinePadding => Self::NstoBadTrampolinePad,
-            NstoCoreError::TrampolineDisplacementOverflow => Self::NstoTrampolineDispOverflow,
-            NstoCoreError::UnverifiedGapByte => Self::NstoUnverifiedGapBytes,
-            NstoCoreError::BaseTableExceedsMax => Self::NstoBaseTableFull,
-            NstoCoreError::NullOrEmptyBaseRegion => Self::NstoNullOrEmptyBase,
-            NstoCoreError::UnalignedBaseAddress => Self::NstoUnalignedBase,
-            NstoCoreError::BaseRegionOverflow => Self::NstoBaseOverflow,
-            NstoCoreError::BaseRegionsOverlap => Self::NstoBaseOverlap,
-            NstoCoreError::InvalidBaseSlotIndex
-            | NstoCoreError::InvalidEntrySlotIndex
-            | NstoCoreError::SlotAddressOverflow => Self::InvalidArg,
-            NstoCoreError::HotswapEntryCountShrank => Self::NstoHotswapEntryShrink,
-            NstoCoreError::HotswapContractMismatch => Self::NstoHotswapContractMismatch,
-            NstoCoreError::HotswapCapEscalation => Self::NstoHotswapCapEscalation,
-            NstoCoreError::HotswapStackWidened => Self::NstoHotswapStackWidened,
+            StoreDagCoreError::CodeTooShortForTrampolines => Self::NstoCodeTooShort,
+            StoreDagCoreError::BodyBeforeTrampolines => Self::NstoBodyInTrampolines,
+            StoreDagCoreError::BadBodyAlignment => Self::NstoA64Unaligned,
+            StoreDagCoreError::DuplicateContractId => Self::NstoDuplicateContractId,
+            StoreDagCoreError::TrampolineOutOfBounds => Self::NstoTrampolineOob,
+            StoreDagCoreError::BadTrampolineOpcode => Self::NstoIndirectGadgetForbidden,
+            StoreDagCoreError::TrampolineTargetMismatch => Self::NstoBadTrampolineTarget,
+            StoreDagCoreError::BadTrampolinePadding => Self::NstoBadTrampolinePad,
+            StoreDagCoreError::TrampolineDisplacementOverflow => Self::NstoTrampolineDispOverflow,
+            StoreDagCoreError::BaseTableExceedsMax => Self::NstoBaseTableFull,
+            StoreDagCoreError::NullOrEmptyBaseRegion => Self::NstoNullOrEmptyBase,
+            StoreDagCoreError::UnalignedBaseAddress => Self::NstoUnalignedBase,
+            StoreDagCoreError::BaseRegionOverflow => Self::NstoBaseOverflow,
+            StoreDagCoreError::BaseRegionsOverlap => Self::NstoBaseOverlap,
+            StoreDagCoreError::InvalidBaseSlotIndex
+            | StoreDagCoreError::InvalidEntrySlotIndex
+            | StoreDagCoreError::SlotAddressOverflow => Self::InvalidArg,
+            StoreDagCoreError::HotswapEntryCountShrank => Self::NstoHotswapEntryShrink,
+            StoreDagCoreError::HotswapContractMismatch => Self::NstoHotswapContractMismatch,
+            StoreDagCoreError::HotswapCapEscalation => Self::NstoHotswapCapEscalation,
+            StoreDagCoreError::HotswapStackWidened => Self::NstoHotswapStackWidened,
         }
     }
 
@@ -579,6 +495,7 @@ impl AbiStatus {
             -170 => b"E_NPKG_SYMTAB_MISMATCH\0",
             -171 => b"E_NPKG_UNSUPPORTED_ELF_KIND\0",
             -172 => b"E_NPKG_PINNED_STMT_MISMATCH\0",
+            -200 => b"E_SECONDARY_CONTAINER_FORBIDDEN\0",
             -201 => b"E_NSTO_TRUNCATED\0",
             -202 => b"E_NSTO_BAD_MAGIC\0",
             -203 => b"E_NSTO_BAD_VERSION\0",
@@ -854,57 +771,6 @@ impl NobleNpkgNld1VerifyOut {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NobleNstoVerifyOut {
-    pub version: u32,
-    pub isa_wire_id: u32,
-    pub entry_count: u32,
-    pub dep_count: u32,
-    pub trampoline_stride: u32,
-    pub reserved: u32,
-    pub code_offset: u64,
-    pub code_len: u64,
-    pub trampoline_end: u64,
-    pub artifact_blake3: [u8; 32],
-    pub code_blake3: [u8; 32],
-}
-
-impl NobleNstoVerifyOut {
-    pub const fn zeroed() -> Self {
-        Self {
-            version: 0,
-            isa_wire_id: 0,
-            entry_count: 0,
-            dep_count: 0,
-            trampoline_stride: 0,
-            reserved: 0,
-            code_offset: 0,
-            code_len: 0,
-            trampoline_end: 0,
-            artifact_blake3: [0u8; 32],
-            code_blake3: [0u8; 32],
-        }
-    }
-
-    #[cfg(feature = "std")]
-    fn from_artifact(art: &NstoArtifact) -> Self {
-        Self {
-            version: art.version(),
-            isa_wire_id: art.isa().wire_id(),
-            entry_count: art.entry_count(),
-            dep_count: art.dep_count(),
-            trampoline_stride: art.trampoline_stride(),
-            reserved: 0u32,
-            code_offset: art.code_offset(),
-            code_len: art.code_len(),
-            trampoline_end: art.trampoline_end(),
-            artifact_blake3: art.artifact_blake3(),
-            code_blake3: art.code_blake3(),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NobleBaseTableSlotDesc {
     pub dep_idx: u32,
     pub entry_count: u32,
@@ -920,10 +786,9 @@ pub struct NobleBaseTableSlotDesc {
 // Compile-time layout assertions matching `include/noble_verify_abi.h` on 64-bit LP64/LLP64.
 const _: () = assert!(size_of::<NobleNpkgVerifyOut>() == 32 + 96 + 192);
 const _: () = assert!(size_of::<NobleNpkgNld1VerifyOut>() == 32 + 32 + 224);
-const _: () = assert!(size_of::<NobleNstoVerifyOut>() == 24 + 24 + 64);
 const _: () = assert!(size_of::<NobleBaseTableSlotDesc>() == 16 + 24 + 64);
 const _: () = assert!(NPKG_MAX_METADATA_BYTES <= NPKG_MAX_FILE_BYTES);
-const _: () = assert!(NSTO_MAX_BASE_SLOTS == 64);
+const _: () = assert!(STORE_MAX_BASE_SLOTS == 64);
 
 fn check_ptr_range(addr: usize, byte_len: usize) -> Result<(), AbiStatus> {
     if byte_len > isize::MAX as usize {
@@ -1619,9 +1484,15 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
             )
         }?;
         // Reject legacy v1/v2 containers first so callers consistently receive
-        // `E_NPKG_LEGACY_UNREPLAYED_RETIRED`.
+        // `E_NPKG_LEGACY_UNREPLAYED_RETIRED`, and reject retired `.nsto` / secondary
+        // executable containers via Verus `validate_single_executable_container_magic`.
         noble_verify_core::npkg_v3_core::reject_legacy_v1_v2_container(npkg_bytes)
             .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
+        if let Err(NpkgV3CoreError::SecondaryContainerForbidden) =
+            validate_single_executable_container_magic(npkg_bytes)
+        {
+            return Err(AbiStatus::SecondaryContainerForbidden);
+        }
 
         let exp_spec = unsafe { borrow_optional_pin32(expected_spec_id_32) }?;
         let exp_exec = unsafe { borrow_optional_pin32(expected_exec_text_blake3_32) }?;
@@ -1759,146 +1630,59 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
     }
 }
 
-#[cfg(feature = "std")]
-fn classify_nsto_reject_status(bytes: &[u8], kind: NstoErrorKind) -> AbiStatus {
-    // Runs strictly AFTER Verus `parse_and_verify_nsto` already rejected fail-closed.
-    // Preserves canonical `E_NSTO_DIRTY_HEADER_GAP` error-code parity when a 16B-aligned
-    // widened `[table_end..code_offset)` gap contains non-zero bytes.
-    if kind == NstoErrorKind::CodeOffsetMismatch && bytes.len() >= NSTO_HEADER_BYTES {
-        if let (Some(ec), Some(dc), Some(coff), Some(clen)) = (
-            read_u32_le(bytes, 20),
-            read_u32_le(bytes, 24),
-            read_u64_le(bytes, 32),
-            read_u64_le(bytes, 40),
-        ) {
-            let table_end = (NSTO_HEADER_BYTES as u64)
-                .saturating_add((dc as u64).saturating_mul(NSTO_DEP_RECORD_BYTES as u64))
-                .saturating_add((ec as u64).saturating_mul(NSTO_ENTRY_RECORD_BYTES as u64));
-            if coff > table_end
-                && coff <= bytes.len() as u64
-                && (coff % (NSTO_CODE_ALIGN as u64)) == 0
-                && coff.checked_add(clen) == Some(bytes.len() as u64)
-            {
-                if let (Ok(te), Ok(co)) = (usize::try_from(table_end), usize::try_from(coff)) {
-                    if validate_nsto_zero_padding_gap(bytes, te, co).is_err() {
-                        return AbiStatus::NstoDirtyHeaderGap;
-                    }
-                }
-            }
-        }
-    }
-    AbiStatus::from_nsto_kind(kind)
-}
-
-#[cfg(feature = "std")]
+/// Zero-heap `#![no_std]` Verus-verified single-executable-container wire-magic check
+/// (`NPKG\x03\x00\x00\x00` ONLY). Mathematically rejects retired `.nsto`, `.unpkg`, and
+/// legacy `.npkg` v1/v2 containers with `AbiStatus::SecondaryContainerForbidden` (-200).
 #[no_mangle]
-pub unsafe extern "C" fn noble_verify_nsto_v1_abi(
-    nsto_ptr: *const u8,
-    nsto_len: usize,
-    expected_artifact_blake3_32: *const u8,
-    expected_code_blake3_32: *const u8,
-    expected_isa_wire_id: u32,
-    out: *mut NobleNstoVerifyOut,
+pub unsafe extern "C" fn noble_verify_single_container_magic_abi(
+    bytes_ptr: *const u8,
+    bytes_len: usize,
 ) -> i32 {
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if !out.is_null() {
-            unsafe {
-                let _ = write_optional_out(out, NobleNstoVerifyOut::zeroed());
+    run_abi_boundary(|| {
+        let bytes = unsafe {
+            borrow_required_bytes(
+                bytes_ptr,
+                bytes_len,
+                NPKG_MAX_FILE_BYTES as usize,
+                AbiStatus::NpkgTooLarge,
+            )
+        }?;
+        validate_single_executable_container_magic(bytes).map_err(|e| match e {
+            NpkgV3CoreError::SecondaryContainerForbidden => AbiStatus::SecondaryContainerForbidden,
+            NpkgV3CoreError::TruncatedProofTableHeader | NpkgV3CoreError::TruncatedDepTableHeader => {
+                AbiStatus::NpkgTooShort
             }
-        }
-        let nsto_bytes = unsafe {
-            borrow_required_bytes(
-                nsto_ptr,
-                nsto_len,
-                NSTO_MAX_FILE_BYTES as usize,
-                AbiStatus::NstoFileTooLarge,
-            )
-        }?;
-        let exp_art = unsafe { borrow_optional_pin32(expected_artifact_blake3_32) }?;
-        let exp_code = unsafe { borrow_optional_pin32(expected_code_blake3_32) }?;
-        let exp_isa = if expected_isa_wire_id == 0 {
-            None
-        } else {
-            Some(expected_isa_wire_id)
-        };
-
-        let artifact = parse_and_verify_nsto_with_pins(
-            nsto_bytes,
-            exp_art.as_ref(),
-            exp_code.as_ref(),
-            exp_isa,
-        )
-        .map_err(|e| classify_nsto_reject_status(nsto_bytes, e.kind))?;
-
-        unsafe { write_optional_out(out, NobleNstoVerifyOut::from_artifact(&artifact)) }?;
-        Ok::<(), AbiStatus>(())
-    }));
-
-    match res {
-        Ok(Ok(())) => AbiStatus::Ok.as_i32(),
-        Ok(Err(code)) => code.as_i32(),
-        Err(_) => AbiStatus::InternalPanic.as_i32(),
-    }
-}
-
-#[cfg(feature = "std")]
-#[no_mangle]
-pub unsafe extern "C" fn noble_verify_hotswap_subsumption_abi(
-    old_nsto_ptr: *const u8,
-    old_nsto_len: usize,
-    new_nsto_ptr: *const u8,
-    new_nsto_len: usize,
-    new_out: *mut NobleNstoVerifyOut,
-) -> i32 {
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if !new_out.is_null() {
-            unsafe {
-                let _ = write_optional_out(new_out, NobleNstoVerifyOut::zeroed());
-            }
-        }
-        let old_bytes = unsafe {
-            borrow_required_bytes(
-                old_nsto_ptr,
-                old_nsto_len,
-                NSTO_MAX_FILE_BYTES as usize,
-                AbiStatus::NstoFileTooLarge,
-            )
-        }?;
-        let new_bytes = unsafe {
-            borrow_required_bytes(
-                new_nsto_ptr,
-                new_nsto_len,
-                NSTO_MAX_FILE_BYTES as usize,
-                AbiStatus::NstoFileTooLarge,
-            )
-        }?;
-
-        let old_art = parse_and_verify_nsto(old_bytes)
-            .map_err(|e| classify_nsto_reject_status(old_bytes, e.kind))?;
-        let new_art = parse_and_verify_nsto(new_bytes)
-            .map_err(|e| classify_nsto_reject_status(new_bytes, e.kind))?;
-
-        if new_art.isa() != old_art.isa() {
-            return Err(AbiStatus::NstoHotswapIsaMismatch);
-        }
-
-        let old_core: Vec<NstoEntryRecord> =
-            old_art.entries().iter().map(|e| e.core_record()).collect();
-        let new_core: Vec<NstoEntryRecord> =
-            new_art.entries().iter().map(|e| e.core_record()).collect();
-
-        check_nsto_hotswap_subsumption(&new_core, &old_core)
-            .map_err(AbiStatus::from_nsto_core)?;
-
-        unsafe { write_optional_out(new_out, NobleNstoVerifyOut::from_artifact(&new_art)) }?;
-        Ok::<(), AbiStatus>(())
-    }));
-
-    match res {
-        Ok(Ok(())) => AbiStatus::Ok.as_i32(),
-        Ok(Err(code)) => code.as_i32(),
-        Err(_) => AbiStatus::InternalPanic.as_i32(),
-    }
+            NpkgV3CoreError::BadVersion => AbiStatus::NpkgBadVersion,
+            NpkgV3CoreError::UnverifiedDepthForbidden
+            | NpkgV3CoreError::MissingProofTableFlag
+            | NpkgV3CoreError::BadProofEntrySize
+            | NpkgV3CoreError::ProofTableUnaligned
+            | NpkgV3CoreError::ProofTableOverflow
+            | NpkgV3CoreError::ProofTableExceedsFile
+            | NpkgV3CoreError::ProofTableOverlap
+            | NpkgV3CoreError::SectionGeometryInvalid
+            | NpkgV3CoreError::BadProofTableMagic
+            | NpkgV3CoreError::NonZeroProofTableReserved
+            | NpkgV3CoreError::ProofCountMismatch
+            | NpkgV3CoreError::ProofDirectoryExceedsSection
+            | NpkgV3CoreError::ProofEntryCountExceedsMax
+            | NpkgV3CoreError::MissingEmbeddedNld1
+            | NpkgV3CoreError::EmptyNld1Blob
+            | NpkgV3CoreError::Nld1BlobUnaligned
+            | NpkgV3CoreError::Nld1BlobOverflow
+            | NpkgV3CoreError::Nld1BlobExceedsSection
+            | NpkgV3CoreError::Nld1BlobOverlapOrUnsorted
+            | NpkgV3CoreError::ProofPaddingTamper
+            | NpkgV3CoreError::ProofStackBoundMismatch
+            | NpkgV3CoreError::ProofIsaWireIdMismatch
+            | NpkgV3CoreError::Riscv64SliceInvalid
+            | NpkgV3CoreError::Riscv64CodeMisaligned
+            | NpkgV3CoreError::BadDepTableMagic
+            | NpkgV3CoreError::NonZeroDepTableReserved
+            | NpkgV3CoreError::DepCountExceedsMax
+            | NpkgV3CoreError::DepTableLenMismatch => AbiStatus::NpkgBadMagic,
+        })
+    })
 }
 
 /// Zero-heap Verus W^X disjointness validation + canonical `ArtifactBaseTableCore` BLAKE3 digest.
@@ -1917,11 +1701,9 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
         let out_slice = unsafe { slice::from_raw_parts_mut(out_digest_32, 32) };
         out_slice.fill(0u8);
 
-        if slot_count > NSTO_MAX_BASE_SLOTS {
+        if slot_count > STORE_MAX_BASE_SLOTS {
             return Err(AbiStatus::NstoBaseTableFull);
         }
-        // Copy slots into a properly aligned stack buffer via `read_unaligned` so callers
-        // passing byte-aligned buffers never trigger alignment UB.
         let mut slot_buf = [NobleBaseTableSlotDesc {
             dep_idx: 0,
             entry_count: 0,
@@ -1932,7 +1714,7 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
             generation: 0,
             artifact_blake3: [0u8; 32],
             code_blake3: [0u8; 32],
-        }; NSTO_MAX_BASE_SLOTS];
+        }; STORE_MAX_BASE_SLOTS];
         if slot_count > 0 {
             if slots_ptr.is_null() {
                 return Err(AbiStatus::NullArg);
@@ -1947,12 +1729,11 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
         }
         let slots = &slot_buf[..slot_count];
 
-        // Fixed stack-only array (zero heap allocation!) for Verus `validate_base_table_disjoint_wx`.
-        let mut regions = [NstoBaseRegion {
+        let mut regions = [StoreBaseRegion {
             base_addr: 0,
             code_len: 0,
             entry_count: 0,
-        }; NSTO_MAX_BASE_SLOTS];
+        }; STORE_MAX_BASE_SLOTS];
 
         for (idx, slot) in slots.iter().enumerate() {
             let NobleBaseTableSlotDesc {
@@ -1973,12 +1754,10 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
             if dep_idx as usize != idx {
                 return Err(AbiStatus::InvalidArg);
             }
-            if isa_wire_id != noble_pcc_elf_core::store_link_core::NSTO_ISA_X86_64_BASELINE
-                && isa_wire_id != noble_pcc_elf_core::store_link_core::NSTO_ISA_AARCH64_NEON
-            {
+            if !(1..=6).contains(&isa_wire_id) {
                 return Err(AbiStatus::NstoUnsupportedIsa);
             }
-            regions[idx] = NstoBaseRegion {
+            regions[idx] = StoreBaseRegion {
                 base_addr,
                 code_len,
                 entry_count,
@@ -1987,11 +1766,11 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
 
         if slot_count > 0 {
             validate_base_table_disjoint_wx(&regions[..slot_count])
-                .map_err(AbiStatus::from_nsto_core)?;
+                .map_err(AbiStatus::from_store_dag_core)?;
         }
 
         let mut hasher = blake3::Hasher::new();
-        hasher.update(NSTO_TABLE_DIGEST_DOMAIN);
+        hasher.update(STORE_TABLE_DIGEST_DOMAIN);
         hasher.update(&(slot_count as u32).to_le_bytes());
         for slot in slots {
             let NobleBaseTableSlotDesc {

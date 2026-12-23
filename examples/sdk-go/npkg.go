@@ -31,11 +31,8 @@ typedef int32_t (*noble_abi_verify_npkg_v3_fn)(
     const uint8_t *, const uint8_t *,
     const uint8_t *, size_t, const uint8_t *, size_t,
     uint32_t, noble_npkg_nld1_verify_out_t *);
-typedef int32_t (*noble_abi_verify_nsto_v1_fn)(
-    const uint8_t *, size_t, const uint8_t *, const uint8_t *,
-    uint32_t, noble_nsto_verify_out_t *);
-typedef int32_t (*noble_abi_verify_hotswap_fn)(
-    const uint8_t *, size_t, const uint8_t *, size_t, noble_nsto_verify_out_t *);
+typedef int32_t (*noble_abi_verify_single_container_fn)(
+    const uint8_t *, size_t);
 typedef int32_t (*noble_abi_compute_base_table_fn)(
     const noble_base_table_slot_desc_t *, size_t, uint8_t *);
 
@@ -46,8 +43,7 @@ typedef struct {
     noble_abi_verify_npkg_v2_fn verify_npkg_v2_fn;
     noble_abi_verify_npkg_nld1_fn verify_npkg_nld1_fn;
     noble_abi_verify_npkg_v3_fn verify_npkg_v3_fn;
-    noble_abi_verify_nsto_v1_fn verify_nsto_v1_fn;
-    noble_abi_verify_hotswap_fn verify_hotswap_fn;
+    noble_abi_verify_single_container_fn verify_single_container_fn;
     noble_abi_compute_base_table_fn compute_base_table_fn;
 } noble_go_abi_handle_t;
 
@@ -60,12 +56,11 @@ static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
     out->verify_npkg_v2_fn = (noble_abi_verify_npkg_v2_fn)dlsym(h, "noble_verify_npkg_v2_abi");
     out->verify_npkg_nld1_fn = (noble_abi_verify_npkg_nld1_fn)dlsym(h, "noble_abi_verify_npkg_nld1");
     out->verify_npkg_v3_fn = (noble_abi_verify_npkg_v3_fn)dlsym(h, "noble_abi_verify_npkg_v3");
-    out->verify_nsto_v1_fn = (noble_abi_verify_nsto_v1_fn)dlsym(h, "noble_verify_nsto_v1_abi");
-    out->verify_hotswap_fn = (noble_abi_verify_hotswap_fn)dlsym(h, "noble_verify_hotswap_subsumption_abi");
+    out->verify_single_container_fn = (noble_abi_verify_single_container_fn)dlsym(h, "noble_verify_single_container_magic_abi");
     out->compute_base_table_fn = (noble_abi_compute_base_table_fn)dlsym(h, "noble_compute_base_table_blake3_abi");
     if (!out->version_fn || !out->status_fn || !out->verify_npkg_v2_fn ||
-        !out->verify_npkg_nld1_fn || !out->verify_npkg_v3_fn || !out->verify_nsto_v1_fn ||
-        !out->verify_hotswap_fn || !out->compute_base_table_fn) {
+        !out->verify_npkg_nld1_fn || !out->verify_npkg_v3_fn || !out->verify_single_container_fn ||
+        !out->compute_base_table_fn) {
         dlclose(h);
         out->handle = NULL;
         return -2;
@@ -123,21 +118,10 @@ static int32_t noble_go_abi_call_npkg_nld1(
         exp_spec, exp_exec, exp_base, exp_delta, out);
 }
 
-static int32_t noble_go_abi_call_nsto_v1(
+static int32_t noble_go_abi_call_single_container(
     const noble_go_abi_handle_t *h,
-    const uint8_t *nsto_ptr, size_t nsto_len,
-    const uint8_t *exp_art, const uint8_t *exp_code,
-    uint32_t exp_isa,
-    noble_nsto_verify_out_t *out) {
-    return h->verify_nsto_v1_fn(nsto_ptr, nsto_len, exp_art, exp_code, exp_isa, out);
-}
-
-static int32_t noble_go_abi_call_hotswap(
-    const noble_go_abi_handle_t *h,
-    const uint8_t *old_ptr, size_t old_len,
-    const uint8_t *new_ptr, size_t new_len,
-    noble_nsto_verify_out_t *out) {
-    return h->verify_hotswap_fn(old_ptr, old_len, new_ptr, new_len, out);
+    const uint8_t *bytes_ptr, size_t bytes_len) {
+    return h->verify_single_container_fn(bytes_ptr, bytes_len);
 }
 
 static int32_t noble_go_abi_call_base_table(
@@ -2463,148 +2447,23 @@ func VerifyNpkgNld1ViaVerifiedAbi(
 	}, nil
 }
 
-// VerifiedAbiNstoSummary holds the verified summary returned by `noble_verify_nsto_v1_abi`.
-type VerifiedAbiNstoSummary struct {
-	Version           uint32
-	IsaWireID         uint32
-	IsaName           string
-	EntryCount        uint32
-	DepCount          uint32
-	TrampolineStride  uint32
-	CodeOffset        uint64
-	CodeLen           uint64
-	TrampolineEnd     uint64
-	ArtifactBlake3    [32]byte
-	CodeBlake3        [32]byte
-	TrustLevel        string
-	LeanProofReplayed bool
-}
-
-func nstoSummaryFromC(out *C.noble_nsto_verify_out_t) *VerifiedAbiNstoSummary {
-	isaName := nstoIsaWireIDToName[uint32(out.isa_wire_id)]
-	if isaName == "" {
-		isaName = "unknown"
-	}
-	return &VerifiedAbiNstoSummary{
-		Version:           uint32(out.version),
-		IsaWireID:         uint32(out.isa_wire_id),
-		IsaName:           isaName,
-		EntryCount:        uint32(out.entry_count),
-		DepCount:          uint32(out.dep_count),
-		TrampolineStride:  uint32(out.trampoline_stride),
-		CodeOffset:        uint64(out.code_offset),
-		CodeLen:           uint64(out.code_len),
-		TrampolineEnd:     uint64(out.trampoline_end),
-		ArtifactBlake3:    copyCBytes32(out.artifact_blake3),
-		CodeBlake3:        copyCBytes32(out.code_blake3),
-		TrustLevel:        NstoHonestTrustLevel,
-		LeanProofReplayed: false,
-	}
-}
-
-// VerifyNstoViaVerifiedAbi delegates NSTO v1 verification to Verus-backed `libnoble_verify_abi`.
-func VerifyNstoViaVerifiedAbi(input []byte, opts NstoPinOptions, libPath string) (*VerifiedAbiNstoSummary, error) {
+// VerifySingleContainerMagicViaVerifiedAbi enforces `.npkg` v3 wire-magic uniqueness
+// (`NPKG\x03\x00\x00\x00` ONLY), rejecting retired `.nsto`, `.unpkg`, and legacy v1/v2 containers.
+func VerifySingleContainerMagicViaVerifiedAbi(input []byte, libPath string) error {
 	h, err := loadVerifiedAbiHandle(libPath)
 	if err != nil {
-		return nil, err
-	}
-	var expArt, expCode *[32]byte
-	if opts.ExpectedArtifactBlake3Hex != "" {
-		v, err := decodeLowerHex32Nsto(opts.ExpectedArtifactBlake3Hex, "expected_artifact_blake3")
-		if err != nil {
-			return nil, err
-		}
-		expArt = &v
-	}
-	if opts.ExpectedCodeBlake3Hex != "" {
-		v, err := decodeLowerHex32Nsto(opts.ExpectedCodeBlake3Hex, "expected_code_blake3")
-		if err != nil {
-			return nil, err
-		}
-		expCode = &v
-	}
-	var expIsa uint32
-	if opts.ExpectedIsaWireID != nil {
-		expIsa = *opts.ExpectedIsaWireID
+		return err
 	}
 	var dummy byte
-	var out C.noble_nsto_verify_out_t
-	rc := C.noble_go_abi_call_nsto_v1(
+	rc := C.noble_go_abi_call_single_container(
 		h,
 		cBytesPtr(input, &dummy),
 		C.size_t(len(input)),
-		cOptPin32Ptr(expArt),
-		cOptPin32Ptr(expCode),
-		C.uint32_t(expIsa),
-		&out,
 	)
 	if rc != 0 {
-		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected NSTO (status=%d)", int(rc)))
+		return newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected container magic (status=%d)", int(rc)))
 	}
-	return nstoSummaryFromC(&out), nil
-}
-
-// VerifyHotswapSubsumptionViaVerifiedAbi delegates NSTO v1 hot-swap subsumption to `libnoble_verify_abi`.
-func VerifyHotswapSubsumptionViaVerifiedAbi(oldBytes, newBytes []byte, libPath string) (*VerifiedAbiNstoSummary, error) {
-	h, err := loadVerifiedAbiHandle(libPath)
-	if err != nil {
-		return nil, err
-	}
-	var dummyOld, dummyNew byte
-	var out C.noble_nsto_verify_out_t
-	rc := C.noble_go_abi_call_hotswap(
-		h,
-		cBytesPtr(oldBytes, &dummyOld),
-		C.size_t(len(oldBytes)),
-		cBytesPtr(newBytes, &dummyNew),
-		C.size_t(len(newBytes)),
-		&out,
-	)
-	if rc != 0 {
-		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected hotswap (status=%d)", int(rc)))
-	}
-	return nstoSummaryFromC(&out), nil
-}
-
-// ComputeBaseTableBlake3ViaVerifiedAbi delegates W^X disjointness + canonical base-table BLAKE3 to `libnoble_verify_abi`.
-func ComputeBaseTableBlake3ViaVerifiedAbi(t *ArtifactBaseTable, libPath string) ([32]byte, error) {
-	var digest [32]byte
-	h, err := loadVerifiedAbiHandle(libPath)
-	if err != nil {
-		return digest, err
-	}
-	var cSlots []C.noble_base_table_slot_desc_t
-	if len(t.slots) > 0 {
-		cSlots = make([]C.noble_base_table_slot_desc_t, len(t.slots))
-		for idx, slot := range t.slots {
-			art := slot.artifact
-			cSlots[idx].dep_idx = C.uint32_t(idx)
-			cSlots[idx].entry_count = C.uint32_t(len(art.Entries))
-			cSlots[idx].isa_wire_id = C.uint32_t(art.IsaWireID)
-			cSlots[idx].reserved = 0
-			cSlots[idx].base_addr = C.uint64_t(slot.baseAddr)
-			cSlots[idx].code_len = C.uint64_t(art.CodeLen)
-			cSlots[idx].generation = C.uint64_t(slot.generation)
-			for i := 0; i < 32; i++ {
-				cSlots[idx].artifact_blake3[i] = C.uint8_t(art.ArtifactBlake3[i])
-				cSlots[idx].code_blake3[i] = C.uint8_t(art.CodeBlake3[i])
-			}
-		}
-	}
-	var slotsPtr *C.noble_base_table_slot_desc_t
-	if len(cSlots) > 0 {
-		slotsPtr = &cSlots[0]
-	}
-	rc := C.noble_go_abi_call_base_table(
-		h,
-		slotsPtr,
-		C.size_t(len(cSlots)),
-		(*C.uint8_t)(unsafe.Pointer(&digest[0])),
-	)
-	if rc != 0 {
-		return [32]byte{}, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected base table digest (status=%d)", int(rc)))
-	}
-	return digest, nil
+	return nil
 }
 
 // VerifyNpkgV3Options configures `.npkg` v3 verification with unconditional `#![no_std]` NLD1 replay.

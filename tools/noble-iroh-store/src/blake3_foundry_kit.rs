@@ -35,6 +35,10 @@ pub const BLAKE3_V1_ROOT: &str = "NobleBlake3NpkgV3Contract.blake3_v1_avx2_op1_r
 pub const BLAKE3_V1_CODE_DEF: &str = "NobleBlake3FastByteProof.blake3CompressV1Chunks";
 pub const BLAKE3_FAST_ROOT: &str = "NobleBlake3NpkgV3Contract.blake3_fast_evex_op1_refines_std";
 pub const BLAKE3_FAST_CODE_DEF: &str = "NobleBlake3FastByteProof.blake3CompressFastChunks";
+pub const BLAKE3_TRAMPOLINE_PARENT_ROOT: &str =
+    "NobleStoreDagCompositionProof.blake3TrampolineParentBytes_len";
+pub const BLAKE3_TRAMPOLINE_PARENT_CODE_DEF: &str =
+    "NobleStoreDagCompositionProof.blake3TrampolineParentBytes";
 
 /// Exact 473-byte x86-64 AVX2 BLAKE3 7-round compression kernel (`blake3CompressV1Chunks`).
 pub const BLAKE3_V1_AVX2_BYTES: [u8; 473] = [
@@ -118,6 +122,7 @@ const BLAKE3_LEAN_MODULES: &[&str] = &[
     "NobleBlake3FastByteProof",
     "NobleStandardsSpecLib",
     "NobleBlake3NpkgV3Contract",
+    "NobleStoreDagCompositionProof",
 ];
 
 fn lean_bin(tool: &str) -> PathBuf {
@@ -198,14 +203,21 @@ fn run_leanexport(lean_path: &Path, module: &str, roots: &[&str]) -> Result<Vec<
 fn derive_placeholder_meaning_pin(
     checkpoint: &BaseEnvCheckpoint,
     cache_dir: &Path,
+    namespace: &str,
     short_def_name: &str,
     full_def_name: &str,
+    lean_type: &str,
+    extra_anchor: Option<(&str, &str)>,
+    layout: ByteListLayout,
     stmt: &OptionBNoStdExprAst,
     limits: KernelCheckLimits,
 ) -> Result<[u8; 32], FoundryDaemonError> {
     let tag = format!("NobleBlake3Pin_{short_def_name}");
+    let anchor_line = extra_anchor
+        .map(|(aname, expr)| format!("def {aname} : Prop := {expr}\n"))
+        .unwrap_or_default();
     let ph_src = format!(
-        "namespace NobleBlake3FastByteProof\ndef {short_def_name} : List (List UInt8) := []\nend NobleBlake3FastByteProof\n"
+        "namespace {namespace}\ndef {short_def_name} : {lean_type} := []\n{anchor_line}end {namespace}\n"
     );
     let ph_lean = cache_dir.join(format!("{tag}.lean"));
     let ph_olean = cache_dir.join(format!("{tag}.olean"));
@@ -226,7 +238,12 @@ fn derive_placeholder_meaning_pin(
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let ph_ndjson = run_leanexport(cache_dir, &tag, &[full_def_name])?;
+    let anchor_full = extra_anchor.map(|(aname, _)| format!("{namespace}.{aname}"));
+    let mut roots: Vec<&str> = vec![full_def_name];
+    if let Some(ref af) = anchor_full {
+        roots.push(af.as_str());
+    }
+    let ph_ndjson = run_leanexport(cache_dir, &tag, &roots)?;
     let ph_text = String::from_utf8(ph_ndjson)
         .map_err(|e| err_spec(format!("placeholder `{tag}` non-UTF8: {e}")))?;
     let ph_nld1 = encode_delta_from_text_export(
@@ -240,13 +257,14 @@ fn derive_placeholder_meaning_pin(
         &ph_nld1,
         stmt,
         full_def_name,
-        ByteListLayout::ChunkedListU8,
+        layout,
         limits,
     )
     .map_err(|e| err_spec(format!("derive meaning closure `{full_def_name}`: {e}")))
 }
 
-/// Owned real BLAKE3 Lean 4.35 proof kit (V1 473 B AVX2 baseline + Fast 427 B AVX-512 EVEX winner).
+/// Owned real BLAKE3 Lean 4.35 proof kit (V1 473 B AVX2 baseline + Fast 427 B AVX-512 EVEX winner
+/// + 11 B trampoline parent).
 pub struct RealBlake3FoundryKit {
     pub checkpoint: BaseEnvCheckpoint,
     pub limits: KernelCheckLimits,
@@ -256,6 +274,9 @@ pub struct RealBlake3FoundryKit {
     pub fast_stmt: OptionBNoStdExprAst,
     pub fast_binding: DeltaCodeBinding,
     pub fast_nld1: Vec<u8>,
+    pub parent_stmt: OptionBNoStdExprAst,
+    pub parent_binding: DeltaCodeBinding,
+    pub parent_nld1: Vec<u8>,
 }
 
 impl RealBlake3FoundryKit {
@@ -275,6 +296,11 @@ impl RealBlake3FoundryKit {
             &cache_dir,
             "NobleBlake3NpkgV3Contract",
             &[BLAKE3_FAST_ROOT, BLAKE3_FAST_CODE_DEF],
+        )?;
+        let parent_ndjson = run_leanexport(
+            &cache_dir,
+            "NobleStoreDagCompositionProof",
+            &[BLAKE3_TRAMPOLINE_PARENT_ROOT, BLAKE3_TRAMPOLINE_PARENT_CODE_DEF],
         )?;
 
         let limits = KernelCheckLimits {
@@ -308,6 +334,14 @@ impl RealBlake3FoundryKit {
             checkpoint.closure_blake3(),
         )
         .map_err(|e| err_spec(format!("encode Fast NLD1: {e}")))?;
+        let parent_text = String::from_utf8(parent_ndjson)
+            .map_err(|e| err_spec(format!("Parent export UTF-8: {e}")))?;
+        let parent_nld1 = encode_delta_from_text_export(
+            &parent_text,
+            checkpoint.base_decl_names(),
+            checkpoint.closure_blake3(),
+        )
+        .map_err(|e| err_spec(format!("encode Parent NLD1: {e}")))?;
 
         let v1_stmt = OptionBNoStdExprAst::app(
             OptionBNoStdExprAst::Const(BLAKE3_BASE_SPEC_PRED.to_string()),
@@ -317,21 +351,67 @@ impl RealBlake3FoundryKit {
             OptionBNoStdExprAst::Const(BLAKE3_BASE_SPEC_PRED.to_string()),
             OptionBNoStdExprAst::Const(BLAKE3_FAST_CODE_DEF.to_string()),
         );
+        let n11 = OptionBNoStdExprAst::NatVal("11".to_string());
+        let parent_stmt = OptionBNoStdExprAst::app(
+            OptionBNoStdExprAst::app(
+                OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::Const("Eq".to_string()),
+                    OptionBNoStdExprAst::Const("Nat".to_string()),
+                ),
+                OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::Const("List.length".to_string()),
+                        OptionBNoStdExprAst::Const("UInt8".to_string()),
+                    ),
+                    OptionBNoStdExprAst::Const(BLAKE3_TRAMPOLINE_PARENT_CODE_DEF.to_string()),
+                ),
+            ),
+            OptionBNoStdExprAst::app(
+                OptionBNoStdExprAst::app(
+                    OptionBNoStdExprAst::app(
+                        OptionBNoStdExprAst::Const("OfNat.ofNat".to_string()),
+                        OptionBNoStdExprAst::Const("Nat".to_string()),
+                    ),
+                    n11.clone(),
+                ),
+                OptionBNoStdExprAst::app(OptionBNoStdExprAst::Const("instOfNatNat".to_string()), n11),
+            ),
+        );
 
         let v1_pin = derive_placeholder_meaning_pin(
             &checkpoint,
             &cache_dir,
+            "NobleBlake3FastByteProof",
             "blake3CompressV1Chunks",
             BLAKE3_V1_CODE_DEF,
+            "List (List UInt8)",
+            None,
+            ByteListLayout::ChunkedListU8,
             &v1_stmt,
             limits,
         )?;
         let fast_pin = derive_placeholder_meaning_pin(
             &checkpoint,
             &cache_dir,
+            "NobleBlake3FastByteProof",
             "blake3CompressFastChunks",
             BLAKE3_FAST_CODE_DEF,
+            "List (List UInt8)",
+            None,
+            ByteListLayout::ChunkedListU8,
             &fast_stmt,
+            limits,
+        )?;
+        let parent_pin = derive_placeholder_meaning_pin(
+            &checkpoint,
+            &cache_dir,
+            "NobleStoreDagCompositionProof",
+            "blake3TrampolineParentBytes",
+            BLAKE3_TRAMPOLINE_PARENT_CODE_DEF,
+            "List UInt8",
+            Some(("blake3TrampolineParentAnchor", "blake3TrampolineParentBytes.length = 11")),
+            ByteListLayout::FlatU8,
+            &parent_stmt,
             limits,
         )?;
 
@@ -352,6 +432,13 @@ impl RealBlake3FoundryKit {
                 meaning_closure_blake3: fast_pin,
             },
             fast_nld1,
+            parent_stmt,
+            parent_binding: DeltaCodeBinding {
+                code_def: BLAKE3_TRAMPOLINE_PARENT_CODE_DEF.to_string(),
+                code_layout: ByteListLayout::FlatU8,
+                meaning_closure_blake3: parent_pin,
+            },
+            parent_nld1,
         })
     }
 

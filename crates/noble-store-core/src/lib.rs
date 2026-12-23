@@ -48,5 +48,3 @@ pub mod fs_slot;
 pub mod local_disk;
 #[cfg(feature = "std")]
 pub mod mantle_adapter;
-#[cfg(feature = "std")]
-pub mod nsto_witness;

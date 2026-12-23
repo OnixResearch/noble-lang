@@ -1273,7 +1273,7 @@
     },
     {
       "path": "crates/noble-pcc-elf-core/src/store_link_core.rs",
-      "max_prod_loc": 2961,
+      "max_prod_loc": 1460,
       "tier": "verus_elf_core_bedrock"
     },
     {
@@ -1398,7 +1398,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/store_linked.rs",
-      "max_prod_loc": 834,
+      "max_prod_loc": 820,
       "tier": "verify_core_bedrock"
     },
     {

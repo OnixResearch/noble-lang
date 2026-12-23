@@ -126,7 +126,7 @@ const MINT_AUTHORITY: &str = "mint_verified_authority";
 /// (`noble-pcc-core`); uses inside those crates are its own proofs and tests, not sites.
 const WX_CORE_PREFIXES: [&str; 2] = ["crates/noble-pcc-elf-core/", "crates/noble-pcc-core/"];
 const PVH_NSTO_FILE: &str = "crates/noble-embed/src/pvh_nsto_hotswap.rs";
-const STORE_LINKED_FILE: &str = "tools/noble-execd/src/store_linked_port.rs";
+const STORE_LINKED_CORE_FILE: &str = "crates/noble-verify-core/src/store_linked.rs";
 const ZEROTRUST_DEMO_FILE: &str = "crates/noble-embed/examples/zerotrust_autoopt_hotswap.rs";
 
 pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
@@ -367,30 +367,15 @@ pub const WX_SEAL_SITES: &[ReviewedSite] = &[
     ReviewedSite {
         file: PVH_NSTO_FILE,
         function: "stage_seal_and_flush_wx",
-        reason: "PIN-ONLY: NSTO v1 module checked by parse_and_verify_nsto_with_pins (structure and BLAKE3 pins), no proof replay; staged bytes re-hashed. Not .npkg admission (follow-up)",
-    },
-    ReviewedSite {
-        file: STORE_LINKED_FILE,
-        function: "seal_and_flush_mapped_wx",
-        reason: "PIN-ONLY: NSTO v1 store-linked slot checked by parse_and_verify_nsto_with_pins (structure and BLAKE3 pins), no proof replay; staged bytes re-hashed before this call. Not .npkg admission (follow-up)",
+        reason: "Store-Native .npkg v3 CAS node requires sealed StoreCasNode::is_proof_admitted() (minted only from NpkgV3Admitted / NpkgV3IntegrityAdmitted), Verus check_single_container_cas_node_admitted, staged re-hash, and witnessed wx_mark_tlb_flushed_with_witness",
     },
 ];
 
-/// Direct calls of the Verus W^X core's unwitnessed `wx_mark_tlb_flushed` (audit F4). Everything
-/// else uses `wx_mark_tlb_flushed_with_witness` -> Verus-verified `wx_mark_tlb_flushed_checked`,
-/// which requires the `IcacheFlushWitness` of a seal of exactly the slot's bytes.
-pub const WX_UNWITNESSED_FLUSH_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: PVH_NSTO_FILE,
-        function: "on_flush_tlb",
-        reason: "default PvhWxTransitionPort hook for the pin-only NSTO path; a platform port overrides it with its TLB shootdown (follow-up: require a witness)",
-    },
-    ReviewedSite {
-        file: STORE_LINKED_FILE,
-        function: "on_flush_tlb",
-        reason: "default ExecdWxTransitionPort hook for the pin-only NSTO store-linked path; a platform port overrides it (follow-up: require a witness)",
-    },
-];
+/// Direct calls of the Verus W^X core's unwitnessed `wx_mark_tlb_flushed` (audit F4).
+/// Ratcheted to ZERO sites across the entire repository (Gate 21 enforces `is_empty()`):
+/// every production caller uses `wx_mark_tlb_flushed_with_witness` -> Verus-verified
+/// `wx_mark_tlb_flushed_checked`, requiring an `IcacheFlushWitness` from an RX seal.
+pub const WX_UNWITNESSED_FLUSH_SITES: &[ReviewedSite] = &[];
 
 /// Reviewed non-test sites allowed to mint `ConsumerAuthorityToken` via
 /// `ConsumerAdmissionPolicy::mint_verified_authority` (Fable 5.2 audit P1-1 ratchet).
@@ -630,6 +615,13 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["theorem_ref: TheoremRef"],
         why: "replay-backed AdmissionCapability construction must require kernel-minted VerifiedTheoremRef",
     },
+    TypeTripwire {
+        file: STORE_LINKED_CORE_FILE,
+        item: "pub struct StoreCasNode",
+        must_contain: &["proof_admitted: bool,", "artifact_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "StoreCasNode must keep private fields so callers cannot forge a proof-admitted CAS DAG node outside .npkg v3",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -642,6 +634,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: PORTS_FILE, code: "E0451", min: 1 },
     CompileFailProof { file: PORTS_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: PORTS_FILE, code: "E0599", min: 1 },
+    CompileFailProof { file: STORE_LINKED_CORE_FILE, code: "E0451", min: 1 },
     CompileFailProof { file: EMBED_FILE, code: "E0308", min: 1 },
     CompileFailProof { file: BAREMETAL_FILE, code: "E0308", min: 2 },
     CompileFailProof { file: BAREMETAL_FILE, code: "E0599", min: 1 },
@@ -784,16 +777,8 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
         reason: "Bun SDK: loadUnadmittedNpkg maps after container and hash checks only, named for it (audit F2)",
     },
     ReviewedFile {
-        file: "examples/sdk-bun/noble_nsto.ts",
-        reason: "Bun SDK: pin-only NSTO loader (structure and BLAKE3 pins, no proof replay)",
-    },
-    ReviewedFile {
         file: "examples/sdk-python/noble_npkg.py",
         reason: "Python SDK: load_unadmitted_npkg maps after container and hash checks only, named for it (audit F2)",
-    },
-    ReviewedFile {
-        file: "examples/sdk-python/noble_nsto.py",
-        reason: "Python SDK: pin-only NSTO loader (structure and BLAKE3 pins, no proof replay)",
     },
     ReviewedFile {
         file: "tools/noble-crypto-so/npkg_zero_copy_kats.c",

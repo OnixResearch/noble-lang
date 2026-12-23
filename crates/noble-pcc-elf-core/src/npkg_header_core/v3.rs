@@ -44,6 +44,19 @@ pub const NPKG_PROOF_ALIGN_8: u64 = 8;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NPKG_MAX_V3_PROOF_ENTRIES: u32 = 4096;
 
+/// Canonical 8-byte magic for optional `.npkg` v3 / CAS dependency table (`NDEP\x01\x00\x00\x00`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_DEP_TABLE_MAGIC: [u8; 8] = [0x4e, 0x44, 0x45, 0x50, 1, 0, 0, 0];
+/// Fixed `NDEP` v1 dependency table header length (`16` bytes: 8 B magic + 4 B dep_count + 4 B reserved=0).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_DEP_TABLE_HEADER_BYTES: u64 = 16;
+/// Fixed `NDEP` v1 dependency record length (`64` bytes: 32 B dep_artifact_blake3 + 32 B dep_abi_id).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_DEP_RECORD_BYTES: u64 = 64;
+/// Maximum store dependencies per `.npkg` v3 / CAS DAG node (`64`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_MAX_DEPS: u32 = 64;
+
 /// Fail-closed error enum for `.npkg` v3 proof-table and RISC-V 64 slice verification.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +87,20 @@ pub enum NpkgV3CoreError {
     ProofPaddingTamper,
     Riscv64SliceInvalid,
     Riscv64CodeMisaligned,
+    SecondaryContainerForbidden,
+    TruncatedDepTableHeader,
+    BadDepTableMagic,
+    NonZeroDepTableReserved,
+    DepCountExceedsMax,
+    DepTableLenMismatch,
+}
+
+/// Validated `NDEP\x01\x00\x00\x00` dependency-table header returned by [`parse_npkg_v3_dep_table_header`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedNpkgV3DepTableHeader {
+    pub dep_count: u32,
+    pub total_bytes: u64,
 }
 
 /// Validated `.npkg` v3 outer section endpoints returned by [`validate_npkg_v3_section_layout`].
@@ -170,6 +197,53 @@ pub open spec fn spec_nptb_magic_ok(bytes: Seq<u8>) -> bool {
         && bytes[5] == 0u8
         && bytes[6] == 0u8
         && bytes[7] == 0u8
+}
+
+/// Exact single executable wire container magic predicate: ONLY `.npkg` v3 (`NPKG\x03\x00\x00\x00`).
+pub open spec fn spec_npkg_v3_magic_ok(bytes: Seq<u8>) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x4eu8
+        && bytes[1] == 0x50u8
+        && bytes[2] == 0x4bu8
+        && bytes[3] == 0x47u8
+        && bytes[4] == 3u8
+        && bytes[5] == 0u8
+        && bytes[6] == 0u8
+        && bytes[7] == 0u8
+}
+
+/// Exact `NDEP\x01\x00\x00\x00` optional dependency-table magic predicate.
+pub open spec fn spec_ndep_magic_ok(bytes: Seq<u8>) -> bool {
+    bytes.len() >= NPKG_DEP_TABLE_HEADER_BYTES as int
+        && bytes[0] == 0x4eu8
+        && bytes[1] == 0x44u8
+        && bytes[2] == 0x45u8
+        && bytes[3] == 0x50u8
+        && bytes[4] == 1u8
+        && bytes[5] == 0u8
+        && bytes[6] == 0u8
+        && bytes[7] == 0u8
+}
+
+/// Proof that retired `.nsto` (`NSTO\x01`), unverified `.unpkg` (`UNPK\x01`), and legacy
+/// `.npkg` v1/v2 wire magics ALL fail [`spec_npkg_v3_magic_ok`].
+pub proof fn lemma_secondary_container_magics_refuted(
+    nsto: Seq<u8>,
+    unpkg: Seq<u8>,
+    v1: Seq<u8>,
+    v2: Seq<u8>,
+)
+    requires
+        nsto.len() >= 8 && nsto[0] == 0x4eu8 && nsto[1] == 0x53u8 && nsto[2] == 0x54u8 && nsto[3] == 0x4fu8,
+        unpkg.len() >= 8 && unpkg[0] == 0x55u8 && unpkg[1] == 0x4eu8 && unpkg[2] == 0x50u8 && unpkg[3] == 0x4bu8,
+        v1.len() >= 8 && v1[4] == 1u8,
+        v2.len() >= 8 && v2[4] == 2u8,
+    ensures
+        !spec_npkg_v3_magic_ok(nsto),
+        !spec_npkg_v3_magic_ok(unpkg),
+        !spec_npkg_v3_magic_ok(v1),
+        !spec_npkg_v3_magic_ok(v2),
+{
 }
 
 pub open spec fn spec_npkg_v3_proof_bijection_valid(
@@ -891,4 +965,104 @@ pub fn verify_npkg_v3_custody_and_binding_counts(
         return Err(NpkgV3CustodyBindingError::InsufficientCodeBindings);
     }
     Ok(())
+}
+
+/// Verus-verified single executable container magic gate: accepts ONLY `.npkg` v3
+/// (`NPKG\x03\x00\x00\x00`) and rejects retired `.nsto`, `.unpkg`, legacy `.npkg` v1/v2,
+/// and any other container format fail-closed.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_npkg_v3_magic_ok(bytes@),
+        match res {
+            Ok(()) => spec_npkg_v3_magic_ok(bytes@),
+            Err(NpkgV3CoreError::BadVersion) => bytes@.len() < 8,
+            Err(NpkgV3CoreError::SecondaryContainerForbidden) =>
+                bytes@.len() >= 8 && !spec_npkg_v3_magic_ok(bytes@),
+            Err(_) => false,
+        },
+))]
+pub fn validate_single_executable_container_magic(bytes: &[u8]) -> Result<(), NpkgV3CoreError> {
+    if bytes.len() < 8usize {
+        return Err(NpkgV3CoreError::BadVersion);
+    }
+    if bytes[0] != 0x4eu8
+        || bytes[1] != 0x50u8
+        || bytes[2] != 0x4bu8
+        || bytes[3] != 0x47u8
+        || bytes[4] != 3u8
+        || bytes[5] != 0u8
+        || bytes[6] != 0u8
+        || bytes[7] != 0u8
+    {
+        return Err(NpkgV3CoreError::SecondaryContainerForbidden);
+    }
+    Ok(())
+}
+
+/// Verus-verified `NDEP\x01\x00\x00\x00` store-native / `.npkg` v3 dependency-table header parser:
+/// proves exact magic, zero reserved bytes, `dep_count <= 64`, and exact whole-buffer consumption
+/// `16 + dep_count * 64 == bytes.len()` (zero trailing bytes, zero `u64` overflow).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(hdr) =>
+                bytes@.len() >= NPKG_DEP_TABLE_HEADER_BYTES as int
+                && spec_ndep_magic_ok(bytes@)
+                && hdr.dep_count == spec_u32_le(bytes@, 8)
+                && hdr.dep_count <= NPKG_MAX_DEPS
+                && spec_u32_le(bytes@, 12) == 0u32
+                && (hdr.total_bytes as int)
+                    == (NPKG_DEP_TABLE_HEADER_BYTES as int)
+                        + (hdr.dep_count as int) * (NPKG_DEP_RECORD_BYTES as int)
+                && (hdr.total_bytes as int) == bytes@.len(),
+            Err(_) => !(
+                bytes@.len() >= NPKG_DEP_TABLE_HEADER_BYTES as int
+                && spec_ndep_magic_ok(bytes@)
+                && spec_u32_le(bytes@, 8) <= NPKG_MAX_DEPS
+                && spec_u32_le(bytes@, 12) == 0u32
+                && (NPKG_DEP_TABLE_HEADER_BYTES as int)
+                    + (spec_u32_le(bytes@, 8) as int) * (NPKG_DEP_RECORD_BYTES as int)
+                    == bytes@.len()
+            ),
+        },
+))]
+pub fn parse_npkg_v3_dep_table_header(
+    bytes: &[u8],
+) -> Result<ValidatedNpkgV3DepTableHeader, NpkgV3CoreError> {
+    if bytes.len() < NPKG_DEP_TABLE_HEADER_BYTES as usize {
+        return Err(NpkgV3CoreError::TruncatedDepTableHeader);
+    }
+    if bytes[0] != 0x4eu8
+        || bytes[1] != 0x44u8
+        || bytes[2] != 0x45u8
+        || bytes[3] != 0x50u8
+        || bytes[4] != 1u8
+        || bytes[5] != 0u8
+        || bytes[6] != 0u8
+        || bytes[7] != 0u8
+    {
+        return Err(NpkgV3CoreError::BadDepTableMagic);
+    }
+    let dep_count = match read_u32_le(bytes, 8usize) {
+        Some(v) => v,
+        None => return Err(NpkgV3CoreError::TruncatedDepTableHeader),
+    };
+    let reserved = match read_u32_le(bytes, 12usize) {
+        Some(v) => v,
+        None => return Err(NpkgV3CoreError::TruncatedDepTableHeader),
+    };
+    if reserved != 0u32 {
+        return Err(NpkgV3CoreError::NonZeroDepTableReserved);
+    }
+    if dep_count > NPKG_MAX_DEPS {
+        return Err(NpkgV3CoreError::DepCountExceedsMax);
+    }
+    let total_bytes = NPKG_DEP_TABLE_HEADER_BYTES + (dep_count as u64) * NPKG_DEP_RECORD_BYTES;
+    if total_bytes != bytes.len() as u64 {
+        return Err(NpkgV3CoreError::DepTableLenMismatch);
+    }
+    Ok(ValidatedNpkgV3DepTableHeader {
+        dep_count,
+        total_bytes,
+    })
 }

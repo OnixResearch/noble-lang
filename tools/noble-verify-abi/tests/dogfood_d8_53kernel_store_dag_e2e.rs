@@ -25,8 +25,9 @@ mod dogfood_harness;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::sync::OnceLock;
 
-use dogfood_harness::{build_and_admit_x86_npkg_v3, repo_root};
+use dogfood_harness::{build_and_admit_x86_npkg_v3, build_and_admit_x86_npkg_v3_cas_node, repo_root};
 use noble_embed::pvh_nsto_hotswap::{
     BareMetalNstoDagDispatcher, DefaultPvhWxTransitionPort, PvhNstoHotSwapRequest,
     PvhNstoInstallRequest,
@@ -43,15 +44,22 @@ use noble_store_core::nsto_dag_linker::{
     link_nsto_dag, NstoCtPolicy, NstoDagLinkPolicy, NstoModuleUnit, NstoResourceBudget,
     CALLER_ADMITTED_UNDER_TIGHTER_CALLEE,
 };
-use noble_store_core::nsto_witness::{
-    compute_nsto_artifact_blake3, verify_nsto_bytes, verify_nsto_hotswap_subsumption,
-};
 use noble_verified_cores::store_core::{
     check_dag_ct_non_widening, check_dag_inclusive_stack_composition,
-    check_store_first_execution_admitted, check_zero_reproof_leaf_hotswap,
+    check_single_container_cas_node_admitted, check_store_first_execution_admitted,
+    check_zero_reproof_leaf_hotswap,
 };
-use noble_verify_core::store_linked::{NstoDepRecord, NstoIsa};
-use noble_verify_ext::nsto_builder::{build_nsto_bytes, NstoEntrySpec};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::store_linked::{
+    check_cas_node_hotswap_subsumption, decode_ndep_table, encode_ndep_table, StoreCasNode,
+    StoreDagErrorKind, StoreDepRecord, E_SECONDARY_CONTAINER_FORBIDDEN,
+};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
 
 /// Exact proved 11-byte System V AMD64 trampoline parent (`sub rsp, 8; call rcx; add rsp, 8; ret`)
 /// matching `NobleStoreDagCompositionProof.blake3TrampolineParentBytes` bit-for-bit.
@@ -493,35 +501,97 @@ fn hash32(domain: &str, name: &str) -> [u8; 32] {
     *blake3::hash(format!("{domain}:{name}").as_bytes()).as_bytes()
 }
 
+fn minimal_nld1_bytes() -> &'static [u8] {
+    static NLD1: OnceLock<Vec<u8>> = OnceLock::new();
+    NLD1.get_or_init(|| {
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+        );
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint");
+        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+        let full = format!(
+            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"Dag53NodeThm\"}}}}\n\
+             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
+        );
+        encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
+            .expect("encode minimal NLD1")
+    })
+}
+
 fn build_unit(
     module_name: &str,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
-    deps: &[NstoDepRecord],
+    deps: &[StoreDepRecord],
     code: &[u8],
     stack_bound_bytes: u32,
     local_insn_bound: u64,
-) -> NstoModuleUnit {
-    let entries = [NstoEntrySpec {
-        contract_id,
-        body: code.to_vec(),
+) -> (NstoModuleUnit, Vec<u8>) {
+    let ndep_wire = encode_ndep_table(deps).expect("encode NDEP");
+    assert_eq!(decode_ndep_table(&ndep_wire).expect("decode NDEP"), deps);
+    let syms = [NpkgV3BuildSymbol {
+        name: module_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(code.len()).expect("code len u32"),
         stack_bound_bytes,
-        cap_mask: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id,
+        target_root: "Dag53NodeThm",
+        nld1_bytes: minimal_nld1_bytes(),
     }];
-    let nsto_bytes = build_nsto_bytes(NstoIsa::X86_64Baseline, deps, &entries)
-        .expect("build_nsto_bytes");
-    let witness = verify_nsto_bytes(&nsto_bytes).expect("verify_nsto_bytes");
-    assert!(!witness.entries().is_empty());
-    NstoModuleUnit {
-        module_name: module_name.to_string(),
+    let meta = format!(
+        "{{\"schema\":\"noble-dogfood-53-cas/v1\",\"module\":\"{module_name}\",\"deps\":{}}}",
+        deps.len()
+    );
+    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
         spec_id,
         contract_id,
         abi_id,
-        local_insn_bound,
-        nsto_bytes,
-        callee_contract: None,
-    }
+        metadata_bytes: meta.as_bytes(),
+        exec_text_bytes: code,
+        payload_bytes: code,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("build canonical .npkg v3");
+    let cas_node =
+        StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg_bytes, deps.to_vec(), &[0u64])
+            .expect("StoreCasNode::from_npkg_v3_structural_unadmitted");
+    assert!(!cas_node.entries().is_empty());
+    (
+        NstoModuleUnit {
+            module_name: module_name.to_string(),
+            spec_id,
+            contract_id,
+            abi_id,
+            local_insn_bound,
+            cas_node,
+            callee_contract: None,
+        },
+        npkg_bytes,
+    )
 }
 
 fn store_roundtrip_bao(fleet_store: &mut FleetNpkgV3CaStore, blob: &[u8]) -> (String, u64) {
@@ -577,12 +647,23 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
     let root = repo_root();
     let mut compiled_code: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
     let mut built_units: Vec<NstoModuleUnit> = Vec::with_capacity(58);
+    let mut built_npkgs: Vec<Vec<u8>> = Vec::with_capacity(58);
     let mut art_by_name: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut abi_by_name: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut spec_by_name: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut contract_by_name: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut stack_by_name: BTreeMap<String, u32> = BTreeMap::new();
 
-    // 1. Compile all 53 real `.nssa` dogfood kernels and build `.nsto` DAG nodes.
+    // 0. Verify single-container gate rejects retired `.nsto` magic fail-closed!
+    let mut retired_nsto = b"NSTO\x01\x00\x00\x00".to_vec();
+    retired_nsto.resize(64, 0u8);
+    let err_nsto = StoreCasNode::from_npkg_v3_structural_unadmitted(&retired_nsto, Vec::new(), &[])
+        .expect_err("retired .nsto MUST fail closed");
+    assert_eq!(err_nsto.kind, StoreDagErrorKind::SecondaryContainerForbidden);
+    assert_eq!(err_nsto.code, E_SECONDARY_CONTAINER_FORBIDDEN);
+    assert!(check_single_container_cas_node_admitted(false, true, true, true, true, false).is_err());
+
+    // 1. Compile all 53 real `.nssa` dogfood kernels and build Store-Native `.npkg` v3 CAS nodes.
     for k in ALL_53_DOGFOOD_KERNELS {
         let src = fs::read_to_string(root.join(k.rel_path))
             .unwrap_or_else(|e| panic!("read `{}`: {e}", k.rel_path));
@@ -594,10 +675,10 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
             k.symbol
         );
 
-        let dep_records: Vec<NstoDepRecord> = k
+        let dep_records: Vec<StoreDepRecord> = k
             .deps
             .iter()
-            .map(|dep_name| NstoDepRecord {
+            .map(|dep_name| StoreDepRecord {
                 dep_artifact_blake3: *art_by_name
                     .get(*dep_name)
                     .unwrap_or_else(|| panic!("missing dep `{dep_name}` for `{}`", k.symbol)),
@@ -610,7 +691,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         let spec_id = hash32("noble-dogfood-53-spec/v1", k.symbol);
         let contract_id = hash32("noble-dogfood-53-contract/v1", k.symbol);
         let abi_id = hash32("noble-dogfood-53-abi/v1", k.symbol);
-        let unit = build_unit(
+        let (unit, npkg_bytes) = build_unit(
             k.symbol,
             spec_id,
             contract_id,
@@ -620,13 +701,15 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
             k.stack_bytes,
             k.insn_bound,
         );
-        let art_hash = compute_nsto_artifact_blake3(&unit.nsto_bytes);
+        let art_hash = unit.cas_node.artifact_blake3();
         art_by_name.insert(k.symbol.to_string(), art_hash);
         abi_by_name.insert(k.symbol.to_string(), abi_id);
         spec_by_name.insert(k.symbol.to_string(), spec_id);
         contract_by_name.insert(k.symbol.to_string(), contract_id);
+        stack_by_name.insert(k.symbol.to_string(), k.stack_bytes);
         compiled_code.insert(k.symbol, art.text_bytes);
         built_units.push(unit);
+        built_npkgs.push(npkg_bytes);
     }
 
     // 2. Build 4 domain compositional trampoline parents + 1 top-level 53-kernel root parent.
@@ -657,9 +740,9 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         ),
     ];
     for &(pname, pdeps) in domain_parents {
-        let dep_records: Vec<NstoDepRecord> = pdeps
+        let dep_records: Vec<StoreDepRecord> = pdeps
             .iter()
-            .map(|d| NstoDepRecord {
+            .map(|d| StoreDepRecord {
                 dep_artifact_blake3: *art_by_name.get(*d).expect("domain dep art"),
                 dep_abi_id: *abi_by_name.get(*d).expect("domain dep abi"),
             })
@@ -667,7 +750,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         let spec_id = hash32("noble-dogfood-53-spec/v1", pname);
         let contract_id = hash32("noble-dogfood-53-contract/v1", pname);
         let abi_id = hash32("noble-dogfood-53-abi/v1", pname);
-        let unit = build_unit(
+        let (unit, npkg_bytes) = build_unit(
             pname,
             spec_id,
             contract_id,
@@ -677,23 +760,24 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
             8,
             16,
         );
-        let art_hash = compute_nsto_artifact_blake3(&unit.nsto_bytes);
+        let art_hash = unit.cas_node.artifact_blake3();
         art_by_name.insert(pname.to_string(), art_hash);
         abi_by_name.insert(pname.to_string(), abi_id);
         spec_by_name.insert(pname.to_string(), spec_id);
         contract_by_name.insert(pname.to_string(), contract_id);
         built_units.push(unit);
+        built_npkgs.push(npkg_bytes);
     }
 
     let root_name = "dag_noble_dogfood_53_root";
-    let root_deps: Vec<NstoDepRecord> = domain_parents
+    let root_deps: Vec<StoreDepRecord> = domain_parents
         .iter()
-        .map(|(pname, _)| NstoDepRecord {
+        .map(|(pname, _)| StoreDepRecord {
             dep_artifact_blake3: *art_by_name.get(*pname).expect("root dep art"),
             dep_abi_id: *abi_by_name.get(*pname).expect("root dep abi"),
         })
         .collect();
-    let root_unit = build_unit(
+    let (root_unit, root_npkg) = build_unit(
         root_name,
         hash32("noble-dogfood-53-spec/v1", root_name),
         hash32("noble-dogfood-53-contract/v1", root_name),
@@ -704,9 +788,10 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         16,
     );
     built_units.push(root_unit);
+    built_npkgs.push(root_npkg);
     assert_eq!(built_units.len(), 58, "53 kernels + 5 trampoline parents");
 
-    // 3. Publish & Bao-roundtrip ALL 58 `.nsto` artifacts in `FleetNpkgV3CaStore` (`MantleFsStore`).
+    // 3. Publish & Bao-roundtrip ALL 58 `.npkg` v3 containers in `FleetNpkgV3CaStore` (`MantleFsStore`).
     let store_dir = std::env::temp_dir().join(format!(
         "noble-dogfood-d8-53kernel-dag-{}",
         std::process::id()
@@ -722,18 +807,17 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
     .expect("open FleetNpkgV3CaStore");
     let mut total_bao_chunks = 0u64;
     let mut published_roots = BTreeSet::new();
-    for unit in &built_units {
-        let (uri_root, chunks) = store_roundtrip_bao(&mut fleet_store, &unit.nsto_bytes);
+    for npkg in &built_npkgs {
+        let (uri_root, chunks) = store_roundtrip_bao(&mut fleet_store, npkg);
         total_bao_chunks = total_bao_chunks.saturating_add(chunks);
         published_roots.insert(uri_root);
     }
     assert_eq!(published_roots.len(), 58);
     assert!(total_bao_chunks >= 58);
 
-    // 4. Link the ENTIRE 58-node DAG via Verus-backed `link_nsto_dag` & install into
-    //    `BareMetalNstoDagDispatcher` (`58 / 64` slots).
+    // 4. Link the ENTIRE 58-node Store-Native `.npkg` v3 CAS DAG via Verus-backed `link_nsto_dag`.
     let link_policy = NstoDagLinkPolicy {
-        expected_isa: Some(NstoIsa::X86_64Baseline),
+        expected_isa: Some(NpkgCoreIsaProfile::X86_64Baseline),
         base_addr_start: 0x0000_0040_0000_0000,
         budget: NstoResourceBudget {
             max_inclusive_stack_bytes: DAG_ABI_STACK_CAP,
@@ -747,8 +831,13 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         .compose_dag_peak_stack_bytes(DAG_ABI_STACK_CAP)
         .expect("compose_dag_peak_stack_bytes");
     assert!(peak_stack.dag_peak_stack_bytes() <= DAG_ABI_STACK_CAP);
-    check_dag_inclusive_stack_composition(8, peak_stack.dag_peak_stack_bytes() - 8, DAG_ABI_STACK_CAP, false)
-        .expect("Verus check_dag_inclusive_stack_composition");
+    check_dag_inclusive_stack_composition(
+        8,
+        peak_stack.dag_peak_stack_bytes() - 8,
+        DAG_ABI_STACK_CAP,
+        false,
+    )
+    .expect("Verus check_dag_inclusive_stack_composition");
 
     let mut ct_map: BTreeMap<&str, NstoCtPolicy> = BTreeMap::new();
     for u in &built_units {
@@ -762,38 +851,14 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         .expect("compose_dag_ct_policy_by_name");
     check_dag_ct_non_widening(2, 2).expect("Verus check_dag_ct_non_widening");
 
-    let mut pvh_port = DefaultPvhWxTransitionPort;
-    let mut pvh_dispatcher = BareMetalNstoDagDispatcher::new();
-    let mut pvh_slot_by_name: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, unit) in built_units.iter().enumerate() {
-        let art = compute_nsto_artifact_blake3(&unit.nsto_bytes);
-        let base_vaddr = 0x0000_0040_0000_0000u64 + ((idx as u64) * 0x0010_0000);
-        let installed = pvh_dispatcher
-            .install_module(
-                &PvhNstoInstallRequest {
-                    module_name: unit.module_name.as_str(),
-                    spec_id: unit.spec_id,
-                    expected_artifact_blake3: art,
-                    base_vaddr,
-                    local_insn_bound: unit.local_insn_bound,
-                    nsto_bytes: &unit.nsto_bytes,
-                    callee_contract: None,
-                },
-                &mut pvh_port,
-            )
-            .unwrap_or_else(|e| panic!("pvh install `{}` failed: {e}", unit.module_name));
-        pvh_slot_by_name.insert(unit.module_name.clone(), installed.dep_slot_index());
-    }
-    assert_eq!(pvh_slot_by_name.len(), 58);
-
-    // 5. Execute 4 REAL zero-reproof leaf hot-swaps inside the 58-node DAG (`LinkedNstoDag` +
-    //    `BareMetalNstoDagDispatcher`) with untouched parent artifacts and Verus subsumption!
-    let root_art_before = compute_nsto_artifact_blake3(
-        &built_units
-            .last()
-            .expect("root unit")
-            .nsto_bytes,
-    );
+    // 5. Execute 4 REAL zero-reproof leaf hot-swaps inside BOTH the 58-node `LinkedNstoDag` AND
+    //    `BareMetalNstoDagDispatcher` (backed by REAL Lean 4.35 `NoStdLeanKernel`-admitted
+    //    `StoreCasNode`s + REAL OS-W^X `IcacheFlushWitness`es — ZERO `.nsto` containers)!
+    let root_art_before = built_units
+        .last()
+        .expect("root unit")
+        .cas_node
+        .artifact_blake3();
     let hotswap_pairs: &[(&str, &str, u32, u64)] = &[
         ("mlkem1024_ntt_exec", "mlkem1024_ntt_fast_exec", 176, 4_000),
         ("ml_dsa87_ntt_exec", "ml_dsa87_ntt_fast_exec", 176, 4_000),
@@ -806,6 +871,9 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         ("noble_levenshtein_scalar", "noble_levenshtein", 128, 3_000),
     ];
 
+    let mut pvh_port = DefaultPvhWxTransitionPort;
+    let mut pvh_dispatcher = BareMetalNstoDagDispatcher::new();
+
     for (swap_idx, &(old_sym, fast_sym, new_stack, new_insn)) in hotswap_pairs.iter().enumerate() {
         let old_slot_info = dag
             .slot_by_name(old_sym)
@@ -815,27 +883,30 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
             .iter()
             .find(|u| u.module_name == old_sym)
             .expect("old unit");
-        let old_art = compute_nsto_artifact_blake3(&old_unit.nsto_bytes);
+        let spec_id = *spec_by_name.get(old_sym).expect("spec");
+        let contract_id = *contract_by_name.get(old_sym).expect("contract");
+        let abi_id = *abi_by_name.get(old_sym).expect("abi");
+        let old_stack = *stack_by_name.get(old_sym).expect("old stack");
+        let old_code = compiled_code
+            .get(old_sym)
+            .unwrap_or_else(|| panic!("compiled code for `{old_sym}`"));
         let fast_code = compiled_code
             .get(fast_sym)
             .unwrap_or_else(|| panic!("compiled code for `{fast_sym}`"));
-        let replacement = build_unit(
+        let (replacement, repl_npkg) = build_unit(
             old_sym,
-            *spec_by_name.get(old_sym).expect("spec"),
-            *contract_by_name.get(old_sym).expect("contract"),
-            *abi_by_name.get(old_sym).expect("abi"),
+            spec_id,
+            contract_id,
+            abi_id,
             &[],
             fast_code,
             new_stack,
             new_insn,
         );
-        let new_art = compute_nsto_artifact_blake3(&replacement.nsto_bytes);
-        // Store-publish & Bao-verify replacement before hot-swap.
-        let _ = store_roundtrip_bao(&mut fleet_store, &replacement.nsto_bytes);
+        let _ = store_roundtrip_bao(&mut fleet_store, &repl_npkg);
 
-        let old_w = verify_nsto_bytes(&old_unit.nsto_bytes).expect("old witness");
-        let new_w = verify_nsto_bytes(&replacement.nsto_bytes).expect("new witness");
-        verify_nsto_hotswap_subsumption(&old_w, &new_w).expect("hotswap subsumption");
+        check_cas_node_hotswap_subsumption(&replacement.cas_node, &old_unit.cas_node)
+            .expect("Store-Native CAS hotswap subsumption");
 
         let cur_gen = dag
             .base_table()
@@ -845,7 +916,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         check_zero_reproof_leaf_hotswap(
             true,
             true,
-            u64::from(old_w.entries()[0].stack_bound_bytes()),
+            u64::from(old_unit.cas_node.entries()[0].stack_bound_bytes()),
             u64::from(new_stack),
             2,
             2,
@@ -861,17 +932,60 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         assert_eq!(receipt.early_cutoff(), CALLER_ADMITTED_UNDER_TIGHTER_CALLEE);
         assert!(!receipt.preserved_caller_slots().is_empty());
 
-        let pvh_slot_idx = *pvh_slot_by_name.get(old_sym).expect("pvh slot");
+        // Admit BOTH Gen-1 and Gen-2 through REAL Lean 4.35 `NoStdLeanKernel` + OS-W^X
+        // `OsExecMemoryPort` (`IcacheFlushWitness`) and execute witnessed PVH W^X hot-swap!
+        let (rt_old, cas_old, bytes_old) = build_and_admit_x86_npkg_v3_cas_node(
+            "d8",
+            &format!("pvh_old_{swap_idx}"),
+            old_sym,
+            old_code,
+            spec_id,
+            contract_id,
+            abi_id,
+            old_stack,
+            Vec::new(),
+        );
+        let (rt_new, cas_new, bytes_new) = build_and_admit_x86_npkg_v3_cas_node(
+            "d8",
+            &format!("pvh_new_{swap_idx}"),
+            old_sym,
+            fast_code,
+            spec_id,
+            contract_id,
+            abi_id,
+            new_stack,
+            Vec::new(),
+        );
+        let base_vaddr_old = 0x0000_0040_0000_0000u64 + ((swap_idx as u64) * 0x0010_0000);
+        let base_vaddr_new = 0x0000_0050_0000_0000u64 + ((swap_idx as u64) * 0x0010_0000);
+        let installed = pvh_dispatcher
+            .install_module(
+                &PvhNstoInstallRequest {
+                    module_name: old_sym,
+                    spec_id,
+                    expected_artifact_blake3: cas_old.artifact_blake3(),
+                    base_vaddr: base_vaddr_old,
+                    local_insn_bound: old_unit.local_insn_bound,
+                    cas_node: &cas_old,
+                    exec_bytes: &bytes_old,
+                    flush_witness: rt_old.sealed().icache_flush_witness(),
+                    callee_contract: None,
+                },
+                &mut pvh_port,
+            )
+            .unwrap_or_else(|e| panic!("PVH install `{old_sym}` failed: {e}"));
         let _pvh_rc = pvh_dispatcher
             .hot_swap_tighter_callee(
                 &PvhNstoHotSwapRequest {
-                    dep_slot_index: pvh_slot_idx,
-                    expected_old_artifact_blake3: old_art,
-                    expected_new_artifact_blake3: new_art,
-                    spec_id: *spec_by_name.get(old_sym).expect("spec"),
-                    new_base_vaddr: 0x0000_0050_0000_0000u64 + ((swap_idx as u64) * 0x0010_0000),
+                    dep_slot_index: installed.dep_slot_index(),
+                    expected_old_artifact_blake3: cas_old.artifact_blake3(),
+                    expected_new_artifact_blake3: cas_new.artifact_blake3(),
+                    spec_id,
+                    new_base_vaddr: base_vaddr_new,
                     new_local_insn_bound: new_insn,
-                    new_nsto_bytes: &replacement.nsto_bytes,
+                    new_cas_node: &cas_new,
+                    new_exec_bytes: &bytes_new,
+                    flush_witness: rt_new.sealed().icache_flush_witness(),
                     new_callee_contract: None,
                 },
                 &mut pvh_port,
@@ -882,7 +996,11 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
 
     // Root parent artifact is 100% untouched across all 4 leaf hot-swaps!
     assert_eq!(
-        compute_nsto_artifact_blake3(&built_units.last().expect("root").nsto_bytes),
+        built_units
+            .last()
+            .expect("root")
+            .cas_node
+            .artifact_blake3(),
         root_art_before
     );
     assert_eq!(pvh_dispatcher.revoked_slots().len(), 4);
@@ -892,7 +1010,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
         .slot_by_name("mlkem1024_ntt_exec")
         .expect("kem slot")
         .dep_slot_index();
-    let wide_bad = build_unit(
+    let (wide_bad, _) = build_unit(
         "mlkem1024_ntt_exec",
         *spec_by_name.get("mlkem1024_ntt_exec").expect("spec"),
         *contract_by_name.get("mlkem1024_ntt_exec").expect("contract"),

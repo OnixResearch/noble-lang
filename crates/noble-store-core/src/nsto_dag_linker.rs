@@ -27,10 +27,10 @@ use core::fmt;
 use noble_verified_cores::store_core::check_zero_reproof_leaf_hotswap;
 use noble_verify_core::evidence::LeakagePolicyKind;
 use noble_verify_core::pqc_lms::ct_root_eq;
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::store_linked::{
-    check_hotswap_deps_survive, parse_and_verify_nsto, validate_nsto_dep_graph_acyclic,
-    ArtifactBaseTableCore, NstoArtifact, NstoDepCoreError, NstoError, NstoErrorKind, NstoIsa,
-    NSTO_MAX_FILE_BYTES,
+    check_hotswap_deps_survive, validate_store_dep_graph_acyclic, ArtifactBaseTableCore,
+    StoreCasNode, StoreDagError, StoreDagErrorKind, StoreDepCoreError,
 };
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
@@ -131,7 +131,7 @@ pub enum NstoDagLinkErrorKind {
     StackExceedsAbiLimit,
     CtPolicyDowngrade,
     CtPolicyMissing,
-    NstoCore(NstoErrorKind),
+    StoreCore(StoreDagErrorKind),
 }
 
 impl NstoDagLinkErrorKind {
@@ -161,7 +161,7 @@ impl NstoDagLinkErrorKind {
             Self::StackExceedsAbiLimit => E_NSTO_STACK_EXCEEDS_ABI_LIMIT,
             Self::CtPolicyDowngrade => E_NSTO_CT_POLICY_DOWNGRADE,
             Self::CtPolicyMissing => E_NSTO_CT_POLICY_MISSING,
-            Self::NstoCore(k) => k.code(),
+            Self::StoreCore(k) => k.code(),
         }
     }
 }
@@ -183,13 +183,13 @@ impl NstoDagLinkError {
         }
     }
 
-    pub fn from_nsto_error(err: NstoError) -> Self {
-        let NstoError {
+    pub fn from_store_error(err: StoreDagError) -> Self {
+        let StoreDagError {
             kind,
             code: _,
             message,
         } = err;
-        Self::new(NstoDagLinkErrorKind::NstoCore(kind), message)
+        Self::new(NstoDagLinkErrorKind::StoreCore(kind), message)
     }
 
     pub fn from_subtype_error(err: NstoSubtypeError) -> Self {
@@ -224,13 +224,14 @@ pub struct NstoResourceBudget {
 /// Explicit configuration policy for [`link_nsto_dag`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NstoDagLinkPolicy {
-    pub expected_isa: Option<NstoIsa>,
+    pub expected_isa: Option<NpkgCoreIsaProfile>,
     pub base_addr_start: u64,
     pub budget: NstoResourceBudget,
 }
 
 /// Input candidate module unit carrying its 4-layer content-addressed identity, local
-/// instruction bound, raw `.nsto` binary bytes, and optional refinement callee contract.
+/// instruction bound, sealed Store-Native `.npkg` v3 [`StoreCasNode`], and optional refinement
+/// callee contract (ZERO `.nsto` binary containers!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NstoModuleUnit {
     pub module_name: String,
@@ -238,7 +239,7 @@ pub struct NstoModuleUnit {
     pub contract_id: [u8; 32],
     pub abi_id: [u8; 32],
     pub local_insn_bound: u64,
-    pub nsto_bytes: Vec<u8>,
+    pub cas_node: StoreCasNode,
     pub callee_contract: Option<RefinementCalleeContract>,
 }
 
@@ -405,7 +406,7 @@ impl LinkedDagHotSwapReceipt {
 /// (private fields, ZERO `Deserialize`, ZERO `Default`).
 #[derive(Clone, Debug)]
 pub struct LinkedNstoDag {
-    isa: NstoIsa,
+    isa: NpkgCoreIsaProfile,
     budget: NstoResourceBudget,
     next_alloc_addr: u64,
     base_table: ArtifactBaseTableCore,
@@ -432,9 +433,9 @@ fn align_up_4k(len: u64) -> Result<u64, NstoDagLinkError> {
         })
 }
 
-fn artifact_local_max_stack(artifact: &NstoArtifact) -> u64 {
+fn node_local_max_stack(node: &StoreCasNode) -> u64 {
     let mut max_stack = 0u64;
-    for entry in artifact.entries() {
+    for entry in node.entries() {
         let s = u64::from(entry.stack_bound_bytes());
         if s > max_stack {
             max_stack = s;
@@ -444,7 +445,7 @@ fn artifact_local_max_stack(artifact: &NstoArtifact) -> u64 {
 }
 
 fn compute_dag_digest(
-    isa: NstoIsa,
+    isa: NpkgCoreIsaProfile,
     base_table: &ArtifactBaseTableCore,
     slots: &[LinkedModuleSlot],
 ) -> [u8; 32] {
@@ -511,9 +512,9 @@ fn compute_dag_digest(
 
 fn validate_module_contract_binding(
     unit: &NstoModuleUnit,
-    artifact: &NstoArtifact,
+    node: &StoreCasNode,
 ) -> Result<(), NstoDagLinkError> {
-    let matches_any = artifact
+    let matches_any = node
         .entries()
         .iter()
         .any(|e| ct_root_eq(&e.contract_id(), &unit.contract_id));
@@ -521,7 +522,7 @@ fn validate_module_contract_binding(
         return Err(NstoDagLinkError::new(
             NstoDagLinkErrorKind::ContractIdMismatch,
             format!(
-                "module `{}` Layer-2 contract_id does not match any exported .nsto entry",
+                "module `{}` Layer-2 contract_id does not match any exported .npkg v3 CAS entry",
                 unit.module_name
             ),
         ));
@@ -545,12 +546,12 @@ fn validate_module_contract_binding(
                 ),
             ));
         }
-        let local_stack = artifact_local_max_stack(artifact);
+        let local_stack = node_local_max_stack(node);
         if local_stack > contract.max_stack_bytes {
             return Err(NstoDagLinkError::new(
                 NstoDagLinkErrorKind::ContractIdMismatch,
                 format!(
-                    "module `{}` .nsto stack_bound_bytes ({local_stack}) exceeds RefinementCalleeContract.max_stack_bytes ({})",
+                    "module `{}` CAS stack_bound_bytes ({local_stack}) exceeds RefinementCalleeContract.max_stack_bytes ({})",
                     unit.module_name, contract.max_stack_bytes
                 ),
             ));
@@ -603,15 +604,14 @@ pub fn link_nsto_dag(
         ));
     }
 
-    // 1. Parse and verify every .nsto module via Verus-backed `parse_and_verify_nsto`.
-    let mut parsed_artifacts: Vec<NstoArtifact> = Vec::with_capacity(units.len());
+    // 1. Validate every Store-Native .npkg v3 CAS node directly (ZERO .nsto binary parsing!).
+    let mut parsed_artifacts: Vec<StoreCasNode> = Vec::with_capacity(units.len());
     let mut artifact_to_input_idx: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut abi_to_input_idx: BTreeMap<[u8; 32], Option<usize>> = BTreeMap::new();
-    let mut dag_isa: Option<NstoIsa> = expected_isa;
+    let mut dag_isa: Option<NpkgCoreIsaProfile> = expected_isa;
 
     for (idx, unit) in units.iter().enumerate() {
-        let artifact = parse_and_verify_nsto(&unit.nsto_bytes)
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+        let artifact = unit.cas_node.clone();
         match dag_isa {
             None => dag_isa = Some(artifact.isa()),
             Some(required_isa) => {
@@ -621,8 +621,8 @@ pub fn link_nsto_dag(
                         format!(
                             "module `{}` ISA {} disagrees with DAG ISA {}",
                             unit.module_name,
-                            artifact.isa().label(),
-                            required_isa.label()
+                            artifact.isa().as_str(),
+                            required_isa.as_str()
                         ),
                     ));
                 }
@@ -634,7 +634,7 @@ pub fn link_nsto_dag(
             return Err(NstoDagLinkError::new(
                 NstoDagLinkErrorKind::DuplicateModule,
                 format!(
-                    "duplicate .nsto artifact_blake3 in DAG for module `{}`",
+                    "duplicate .npkg v3 CAS artifact_blake3 in DAG for module `{}`",
                     unit.module_name
                 ),
             ));
@@ -711,22 +711,22 @@ pub fn link_nsto_dag(
         input_dep_targets.push(deps_for_caller);
     }
 
-    // 3. Run Verus-verified `validate_nsto_dep_graph_acyclic` directly (zero duplicate cycle code!).
+    // 3. Run Verus-verified `validate_store_dep_graph_acyclic` directly (zero duplicate cycle code!).
     let mut rank_buf = vec![0usize; units.len()];
-    validate_nsto_dep_graph_acyclic(units.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
+    validate_store_dep_graph_acyclic(units.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
         |err| match err {
-            NstoDepCoreError::DepGraphCycle => NstoDagLinkError::new(
+            StoreDepCoreError::DepGraphCycle => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
-                "directed cycle detected in .nsto module dependency graph (rejected fail-closed)",
+                "directed cycle detected in Store-Native CAS DAG (rejected fail-closed)",
             ),
-            NstoDepCoreError::DepGraphEdgeSliceMismatch
-            | NstoDepCoreError::DepGraphRankBufTooShort
-            | NstoDepCoreError::DepGraphNodeOutOfBounds
-            | NstoDepCoreError::DepRecordOutOfBounds
-            | NstoDepCoreError::InvalidHotswapSlot
-            | NstoDepCoreError::HotswapOldKeyMismatch
-            | NstoDepCoreError::HotswapDepEvicted
-            | NstoDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
+            StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::HotswapDepEvicted
+            | StoreDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
                 format!("Verus dependency graph validation failed: {err:?}"),
             ),
@@ -753,7 +753,7 @@ pub fn link_nsto_dag(
         let code_b3 = artifact.code_blake3();
         let entry_count = artifact.entry_count();
         let code_len = artifact.code_len();
-        let local_max_stack_bytes = artifact_local_max_stack(&artifact);
+        let local_max_stack_bytes = node_local_max_stack(&artifact);
 
         let aligned_span = align_up_4k(code_len)?;
         let base_addr = cursor_addr;
@@ -765,15 +765,15 @@ pub fn link_nsto_dag(
         })?;
 
         let dep_slot_index = base_table
-            .register_artifact(base_addr, artifact)
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+            .register_node(base_addr, artifact)
+            .map_err(NstoDagLinkError::from_store_error)?;
         cursor_addr = next_cursor;
 
         let mut trampoline_addrs = Vec::with_capacity(entry_count as usize);
         for e_idx in 0..entry_count {
             let addr = base_table
                 .resolve_slot_address(dep_slot_index, e_idx)
-                .map_err(NstoDagLinkError::from_nsto_error)?;
+                .map_err(NstoDagLinkError::from_store_error)?;
             trampoline_addrs.push(addr);
         }
 
@@ -895,7 +895,7 @@ pub fn link_nsto_dag(
 }
 
 impl LinkedNstoDag {
-    pub const fn isa(&self) -> NstoIsa {
+    pub const fn isa(&self) -> NpkgCoreIsaProfile {
         self.isa
     }
 
@@ -938,40 +938,46 @@ impl LinkedNstoDag {
     ) -> Result<u64, NstoDagLinkError> {
         self.base_table
             .resolve_slot_address(dep_slot_index, entry_slot_index)
-            .map_err(NstoDagLinkError::from_nsto_error)
+            .map_err(NstoDagLinkError::from_store_error)
     }
 
     fn verify_candidate_deps_and_acyclicity(
         &self,
         slot_idx: usize,
         old_key: [u8; 32],
-        new_artifact: &NstoArtifact,
+        new_artifact: &StoreCasNode,
     ) -> Result<Vec<usize>, NstoDagLinkError> {
         let new_key = new_artifact.artifact_blake3();
         let table_slots: Vec<[u8; 32]> = self.slots.iter().map(|s| s.artifact_blake3).collect();
 
         // 1. Verus-verified non-self-eviction check (`check_hotswap_dep_not_evicted`).
-        check_hotswap_deps_survive(slot_idx, old_key, new_key, new_artifact.deps(), &table_slots)
-            .map_err(|err| match err {
-                NstoDepCoreError::HotswapDepEvicted => NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::HotswapDepEvicted,
-                    "hot-swap candidate depends on the old artifact being evicted from this slot",
-                ),
-                NstoDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::MissingDependency,
-                    "hot-swap candidate declares an unadmitted dependency",
-                ),
-                NstoDepCoreError::InvalidHotswapSlot
-                | NstoDepCoreError::HotswapOldKeyMismatch
-                | NstoDepCoreError::DepRecordOutOfBounds
-                | NstoDepCoreError::DepGraphEdgeSliceMismatch
-                | NstoDepCoreError::DepGraphRankBufTooShort
-                | NstoDepCoreError::DepGraphNodeOutOfBounds
-                | NstoDepCoreError::DepGraphCycle => NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::InvalidModuleSlot,
-                    format!("Verus hot-swap dep survival check failed: {err:?}"),
-                ),
-            })?;
+        check_hotswap_deps_survive(
+            slot_idx,
+            &old_key,
+            &new_key,
+            new_artifact.deps(),
+            &table_slots,
+        )
+        .map_err(|err| match err {
+            StoreDepCoreError::HotswapDepEvicted => NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapDepEvicted,
+                "hot-swap candidate depends on the old artifact being evicted from this slot",
+            ),
+            StoreDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
+                NstoDagLinkErrorKind::MissingDependency,
+                "hot-swap candidate declares an unadmitted dependency",
+            ),
+            StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepGraphCycle => NstoDagLinkError::new(
+                NstoDagLinkErrorKind::InvalidModuleSlot,
+                format!("Verus hot-swap dep survival check failed: {err:?}"),
+            ),
+        })?;
 
         // 2. Map candidate deps to surviving slot indices and verify Layer-3 `abi_id`.
         let mut new_dep_slots = Vec::with_capacity(new_artifact.deps().len());
@@ -1014,7 +1020,7 @@ impl LinkedNstoDag {
             }
         }
         let mut rank_buf = vec![0usize; self.slots.len()];
-        validate_nsto_dep_graph_acyclic(self.slots.len(), &edge_from, &edge_to, &mut rank_buf)
+        validate_store_dep_graph_acyclic(self.slots.len(), &edge_from, &edge_to, &mut rank_buf)
             .map_err(|_| {
                 NstoDagLinkError::new(
                     NstoDagLinkErrorKind::CycleDetected,
@@ -1038,7 +1044,7 @@ impl LinkedNstoDag {
             }
         }
         let mut rank_buf = vec![0usize; candidate_slots.len()];
-        validate_nsto_dep_graph_acyclic(
+        validate_store_dep_graph_acyclic(
             candidate_slots.len(),
             &edge_from,
             &edge_to,
@@ -1168,8 +1174,7 @@ impl LinkedNstoDag {
         let old_inclusive_insn = old_slot.inclusive_insn_bound;
         let preserved_callee_contract = old_slot.callee_contract.clone();
 
-        let new_artifact = parse_and_verify_nsto(&candidate.nsto_bytes)
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+        let new_artifact = candidate.cas_node.clone();
         validate_module_contract_binding(candidate, &new_artifact)?;
 
         let old_key = old_slot.artifact_blake3;
@@ -1198,14 +1203,14 @@ impl LinkedNstoDag {
         // Stage into a cloned base table so ANY failure leaves `self.base_table` untouched.
         let mut staged_table = self.base_table.clone();
         let new_generation = staged_table
-            .hot_swap_artifact(dep_slot_index, new_base_addr, new_artifact.clone())
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+            .hot_swap_node(dep_slot_index, new_base_addr, new_artifact.clone())
+            .map_err(NstoDagLinkError::from_store_error)?;
 
         let mut new_trampolines = Vec::with_capacity(new_artifact.entry_count() as usize);
         for e_idx in 0..new_artifact.entry_count() {
             let addr = staged_table
                 .resolve_slot_address(dep_slot_index, e_idx)
-                .map_err(NstoDagLinkError::from_nsto_error)?;
+                .map_err(NstoDagLinkError::from_store_error)?;
             new_trampolines.push(addr);
         }
 
@@ -1226,7 +1231,7 @@ impl LinkedNstoDag {
         staged_slots[dep_slot_index].artifact_blake3 = new_key;
         staged_slots[dep_slot_index].code_blake3 = new_artifact.code_blake3();
         staged_slots[dep_slot_index].local_max_stack_bytes =
-            artifact_local_max_stack(&new_artifact);
+            node_local_max_stack(&new_artifact);
         staged_slots[dep_slot_index].local_insn_bound = candidate.local_insn_bound;
         staged_slots[dep_slot_index].bound_deps = bound_deps;
         staged_slots[dep_slot_index].trampoline_addrs = new_trampolines;
@@ -1387,9 +1392,8 @@ impl LinkedNstoDag {
         let old_inclusive_stack = old_slot.inclusive_stack_bytes;
         let old_inclusive_insn = old_slot.inclusive_insn_bound;
 
-        // 2. Parse & verify candidate .nsto binary + contract_id binding.
-        let new_artifact = parse_and_verify_nsto(&candidate.nsto_bytes)
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+        // 2. Verify candidate Store-Native .npkg v3 CAS node + contract_id binding.
+        let new_artifact = candidate.cas_node.clone();
         if new_artifact.isa() != self.isa {
             return Err(NstoDagLinkError::new(
                 NstoDagLinkErrorKind::IsaMismatch,
@@ -1437,24 +1441,24 @@ impl LinkedNstoDag {
         })?;
         let old_base_addr = old_slot.base_addr;
 
-        // Stage into a cloned `ArtifactBaseTableCore` via `hot_swap_artifact_subtype` so ALL
+        // Stage into a cloned `ArtifactBaseTableCore` via `hot_swap_node_subtype` so ALL
         // other slots preserve their generations and slot `dep_slot_index` advances `gen -> gen + 1`!
         let mut staged_table = self.base_table.clone();
         let new_generation = staged_table
-            .hot_swap_artifact_subtype(
+            .hot_swap_node_subtype(
                 dep_slot_index,
                 new_base_addr,
                 new_artifact.clone(),
                 &cert.old_contract_id(),
                 &cert.new_contract_id(),
             )
-            .map_err(NstoDagLinkError::from_nsto_error)?;
+            .map_err(NstoDagLinkError::from_store_error)?;
 
         let mut new_trampolines = Vec::with_capacity(new_artifact.entry_count() as usize);
         for e_idx in 0..new_artifact.entry_count() {
             let addr = staged_table
                 .resolve_slot_address(dep_slot_index, e_idx)
-                .map_err(NstoDagLinkError::from_nsto_error)?;
+                .map_err(NstoDagLinkError::from_store_error)?;
             new_trampolines.push(addr);
         }
 
@@ -1476,7 +1480,7 @@ impl LinkedNstoDag {
         staged_slots[dep_slot_index].artifact_blake3 = new_key;
         staged_slots[dep_slot_index].code_blake3 = new_artifact.code_blake3();
         staged_slots[dep_slot_index].local_max_stack_bytes =
-            artifact_local_max_stack(&new_artifact);
+            node_local_max_stack(&new_artifact);
         staged_slots[dep_slot_index].local_insn_bound = candidate.local_insn_bound;
         staged_slots[dep_slot_index].bound_deps = bound_deps;
         staged_slots[dep_slot_index].trampoline_addrs = new_trampolines;
@@ -1834,20 +1838,20 @@ where
     }
     let edge_count = edge_from.len();
     let mut rank_buf = vec![0usize; nodes.len()];
-    validate_nsto_dep_graph_acyclic(nodes.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
+    validate_store_dep_graph_acyclic(nodes.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
         |err| match err {
-            NstoDepCoreError::DepGraphCycle => NstoDagLinkError::new(
+            StoreDepCoreError::DepGraphCycle => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
-                "directed cycle detected in .nsto call DAG (rejected fail-closed)",
+                "directed cycle detected in Store-Native CAS call DAG (rejected fail-closed)",
             ),
-            NstoDepCoreError::DepGraphEdgeSliceMismatch
-            | NstoDepCoreError::DepGraphRankBufTooShort
-            | NstoDepCoreError::DepGraphNodeOutOfBounds
-            | NstoDepCoreError::DepRecordOutOfBounds
-            | NstoDepCoreError::InvalidHotswapSlot
-            | NstoDepCoreError::HotswapOldKeyMismatch
-            | NstoDepCoreError::HotswapDepEvicted
-            | NstoDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
+            StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::HotswapDepEvicted
+            | StoreDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
                 format!("Verus call DAG acyclicity check failed: {err:?}"),
             ),
@@ -2100,5 +2104,5 @@ pub fn compose_dag_ct_policy(
 
 /// Compile-time invariant check verifying page size and max file size alignment.
 const _: () = assert!(NSTO_DAG_PAGE_SIZE_4K == 4096);
-const _: () = assert!(NSTO_MAX_FILE_BYTES == 64 * 1024 * 1024);
+const _: () = assert!(MAX_LINKED_DAG_MODULES == 64);
 

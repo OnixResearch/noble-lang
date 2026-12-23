@@ -1,5 +1,5 @@
-//! Canonical 86/86 C-ABI Conformance Suite (`46` `.npkg` + `40` `.nsto` vectors)
-//! + Base-Table W^X Disjointness + Null/Overflow Boundary Tests for `noble-verify-abi`.
+//! Canonical C-ABI Conformance Suite (`46` `.npkg` vectors + single-container wire-uniqueness
+//! & `NDEP` vectors) + Base-Table W^X Disjointness + Null/Overflow Boundary Tests for `noble-verify-abi`.
 
 use core::ffi::CStr;
 use std::collections::BTreeMap;
@@ -9,20 +9,24 @@ use std::path::{Path, PathBuf};
 use noble_verify_abi::{
     noble_abi_verify_npkg_nld1, noble_abi_verify_npkg_v3, noble_baremetal_blake3_abi,
     noble_baremetal_verify_npkg_abi, noble_compute_base_table_blake3_abi,
-    noble_verify_abi_status_code, noble_verify_abi_version, noble_verify_hotswap_subsumption_abi,
-    noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi, AbiStatus, NobleBaseTableSlotDesc,
-    NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut, NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
+    noble_verify_abi_status_code, noble_verify_abi_version, noble_verify_npkg_v2_abi,
+    noble_verify_single_container_magic_abi, AbiStatus, NobleBaseTableSlotDesc,
+    NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut, NOBLE_VERIFY_ABI_VERSION,
 };
+use noble_verify_core::store_linked::{decode_ndep_table, encode_ndep_table, StoreCasNode, StoreDepRecord};
 use noble_verify_core::{
     compute_base_closure_blake3,
-    decode_hex32_strict,
-    parse_and_verify_nsto,
     ArtifactBaseTableCore,
     ExportDag,
     NpkgCoreIsaProfile,
+    NpkgElfKind,
+    NpkgFatLayoutMode,
     NPKG_HEADER_HASH_COVERED,
 };
-use noble_verify_ext::{encode_delta_from_text_export, seal_nld1_payload_digest};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, seal_nld1_payload_digest,
+    NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
 
 #[derive(Clone, Debug)]
 enum JsonVal {
@@ -240,14 +244,6 @@ fn as_usize(v: &JsonVal, ctx: &str) -> usize {
     }
 }
 
-fn as_opt_u32(v: &JsonVal, ctx: &str) -> Option<u32> {
-    match v {
-        JsonVal::Null => None,
-        JsonVal::Int(n) if *n >= 0 => Some(u32::try_from(*n).expect("u32")),
-        other => panic!("{ctx}: expected opt u32, got {other:?}"),
-    }
-}
-
 fn decode_hex_bytes(raw: &str) -> Vec<u8> {
     assert_eq!(raw.len() % 2, 0);
     let mut out = Vec::with_capacity(raw.len() / 2);
@@ -389,42 +385,6 @@ fn apply_npkg_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u
     }
 }
 
-fn apply_nsto_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
-    match mutation {
-        JsonVal::Null => data,
-        JsonVal::Obj(m) => {
-            let kind = as_str(m.get("kind").expect("kind"), id);
-            match kind {
-                "truncate" => {
-                    data.truncate(as_usize(m.get("len").expect("len"), id));
-                    data
-                }
-                "xor_byte" => {
-                    let off = as_usize(m.get("offset").expect("offset"), id);
-                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
-                    data[off] ^= mask;
-                    data
-                }
-                "overwrite_hex" => {
-                    let off = as_usize(m.get("offset").expect("offset"), id);
-                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
-                    data[off..off + patch.len()].copy_from_slice(&patch);
-                    data
-                }
-                "append_hex" => {
-                    data.extend_from_slice(&decode_hex_bytes(as_str(
-                        m.get("bytes_hex").expect("bytes_hex"),
-                        id,
-                    )));
-                    data
-                }
-                other => panic!("{id}: unsupported nsto mutation `{other}`"),
-            }
-        }
-        other => panic!("{id}: invalid mutation {other:?}"),
-    }
-}
-
 fn npkg_code_matches_class(code: &str, class: &str) -> bool {
     match class {
         "section_hash_mismatch" => code == "E_NPKG_SECTION_HASH_MISMATCH",
@@ -555,141 +515,107 @@ fn abi_conformance_all_46_npkg_vectors() {
 }
 
 #[test]
-fn abi_conformance_all_40_nsto_vectors() {
-    let suite_root = repo_root().join("tests").join("nsto-conformance-v1");
-    let raw = fs::read_to_string(suite_root.join("conformance_vectors.json"))
-        .expect("read nsto conformance_vectors.json");
-    let doc = StrictJsonParser::new(&raw).parse_root().expect("parse json");
-    let obj = as_obj(&doc, "root");
+fn abi_conformance_single_container_wire_uniqueness_and_ndep_vectors() {
+    // Canonical `.npkg` v3 magic (`NPKG\x03\x00\x00\x00`) accepted!
+    let mut valid_v3 = b"NPKG\x03\x00\x00\x00".to_vec();
+    valid_v3.resize(64, 0u8);
     assert_eq!(
-        as_str(obj.get("schema").expect("schema"), "schema"),
-        "noble-nsto-conformance-vectors/v1"
+        unsafe { noble_verify_single_container_magic_abi(valid_v3.as_ptr(), valid_v3.len()) },
+        AbiStatus::Ok.as_i32()
     );
-    let vectors = as_arr(obj.get("vectors").expect("vectors"), "vectors");
-    assert_eq!(vectors.len(), 40, "expected exactly 40 .nsto conformance vectors");
 
-    let mut passed = 0usize;
-    for raw_vec in vectors {
-        let v = as_obj(raw_vec, "vec");
-        let id = as_str(v.get("id").expect("id"), "id");
-        let op = as_str(v.get("operation").expect("operation"), id);
-        let base_bytes = fs::read(suite_root.join(as_str(v.get("nsto_file").expect("nsto_file"), id)))
-            .expect("read nsto fixture");
-        let nsto_bytes = apply_nsto_mutation(base_bytes, v.get("mutation").expect("mutation"), id);
-        let expected_accept = as_bool(v.get("expected_accept").expect("expected_accept"), id);
-        let expected_err = as_opt_str(
-            v.get("expected_error_code").expect("expected_error_code"),
-            id,
-        );
-
-        let mut out = NobleNstoVerifyOut::zeroed();
-        let status = match op {
-            "verify" => {
-                let exp_art = as_opt_str(
-                    v.get("expected_artifact_blake3")
-                        .expect("expected_artifact_blake3"),
-                    id,
-                )
-                .map(|h| decode_hex32_strict(h).expect("art hex"));
-                let exp_code = as_opt_str(
-                    v.get("expected_code_blake3")
-                        .expect("expected_code_blake3"),
-                    id,
-                )
-                .map(|h| decode_hex32_strict(h).expect("code hex"));
-                let exp_isa = as_opt_u32(
-                    v.get("expected_isa_wire_id")
-                        .expect("expected_isa_wire_id"),
-                    id,
-                )
-                .unwrap_or(0u32);
-                unsafe {
-                    noble_verify_nsto_v1_abi(
-                        nsto_bytes.as_ptr(),
-                        nsto_bytes.len(),
-                        exp_art.as_ref().map_or(core::ptr::null(), |b| b.as_ptr()),
-                        exp_code.as_ref().map_or(core::ptr::null(), |b| b.as_ptr()),
-                        exp_isa,
-                        &mut out,
-                    )
-                }
-            }
-            "hotswap" => {
-                let old_file = as_opt_str(v.get("base_nsto_file").expect("base_nsto_file"), id)
-                    .expect("hotswap base_nsto_file");
-                let old_bytes = fs::read(suite_root.join(old_file)).expect("read base nsto");
-                unsafe {
-                    noble_verify_hotswap_subsumption_abi(
-                        old_bytes.as_ptr(),
-                        old_bytes.len(),
-                        nsto_bytes.as_ptr(),
-                        nsto_bytes.len(),
-                        &mut out,
-                    )
-                }
-            }
-            other => panic!("{id}: unknown operation `{other}`"),
-        };
-
-        let code_str = status_code_str(status);
-        if expected_accept {
-            assert_eq!(
-                status,
-                AbiStatus::Ok.as_i32(),
-                "{id}: expected OK, got status={status} ({code_str})"
-            );
-            let want_art = decode_hex32_strict(
-                as_opt_str(v.get("expected_artifact_blake3").expect("art"), id).expect("art str"),
-            )
-            .expect("art hex");
-            let want_code = decode_hex32_strict(
-                as_opt_str(v.get("expected_code_blake3").expect("code"), id).expect("code str"),
-            )
-            .expect("code hex");
-            assert_eq!(out.artifact_blake3, want_art, "{id}: artifact_blake3 mismatch");
-            assert_eq!(out.code_blake3, want_code, "{id}: code_blake3 mismatch");
-            assert_eq!(
-                out.isa_wire_id,
-                as_opt_u32(v.get("expected_isa_wire_id").expect("isa"), id).expect("isa"),
-                "{id}"
-            );
-            assert_eq!(
-                out.entry_count,
-                as_opt_u32(v.get("expected_entry_count").expect("entries"), id).expect("entries"),
-                "{id}"
-            );
-            assert_eq!(
-                out.dep_count,
-                as_opt_u32(v.get("expected_dep_count").expect("deps"), id).expect("deps"),
-                "{id}"
-            );
-        } else {
-            let want_code = expected_err.expect("negative error code");
-            assert_ne!(status, 0, "{id}: MUST reject adversarial NSTO vector");
-            assert_eq!(
-                code_str, want_code,
-                "{id}: got status={status} ({code_str}), want `{want_code}`"
-            );
-            assert_eq!(out, NobleNstoVerifyOut::zeroed(), "{id}: out MUST be zeroed on failure");
-        }
-        passed += 1;
+    // Every secondary executable container format (retired `.nsto`, `.unpkg`, legacy `.npkg` v1/v2)
+    // MUST be mathematically rejected with `E_SECONDARY_CONTAINER_FORBIDDEN` (-200)!
+    for bad in [
+        b"NSTO\x01\x00\x00\x00".as_slice(),
+        b"UNPK\x01\x00\x00\x00".as_slice(),
+        b"NPKG\x02\x00\x00\x00".as_slice(),
+        b"NPKG\x01\x00\x00\x00".as_slice(),
+    ] {
+        let mut buf = bad.to_vec();
+        buf.resize(64, 0u8);
+        let rc = unsafe { noble_verify_single_container_magic_abi(buf.as_ptr(), buf.len()) };
+        assert_eq!(rc, AbiStatus::SecondaryContainerForbidden.as_i32());
+        assert_eq!(status_code_str(rc), "E_SECONDARY_CONTAINER_FORBIDDEN");
     }
-    assert_eq!(passed, 40);
+
+    // `noble_abi_verify_npkg_v3` also rejects retired `.nsto` magic fail-closed!
+    let (base_ndjson, _, _, _) = build_synthetic_nld1_fixture();
+    let mut retired_nsto = b"NSTO\x01\x00\x00\x00".to_vec();
+    retired_nsto.resize(128, 0u8);
+    let mut out = NobleNpkgNld1VerifyOut::zeroed();
+    let rc_v3 = unsafe {
+        noble_abi_verify_npkg_v3(
+            retired_nsto.as_ptr(),
+            retired_nsto.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            0,
+            &mut out,
+        )
+    };
+    assert_eq!(rc_v3, AbiStatus::SecondaryContainerForbidden.as_i32());
+    assert_eq!(status_code_str(rc_v3), "E_SECONDARY_CONTAINER_FORBIDDEN");
+
+    // Verus `NDEP\x01\x00\x00\x00` table roundtrip + trailing-byte tamper refusal.
+    let deps = [StoreDepRecord {
+        dep_artifact_blake3: [0x11; 32],
+        dep_abi_id: [0x22; 32],
+    }];
+    let mut ndep = encode_ndep_table(&deps).expect("encode NDEP");
+    assert_eq!(decode_ndep_table(&ndep).expect("decode NDEP"), deps);
+    ndep.push(0x00);
+    assert!(decode_ndep_table(&ndep).is_err(), "trailing NDEP byte MUST fail closed");
 }
 
 #[test]
 fn abi_base_table_blake3_bit_exact_and_fail_closed_boundaries() {
-    let suite_root = repo_root().join("tests").join("nsto-conformance-v1");
-    let v1_bytes = fs::read(suite_root.join("fixtures/x86_64_v1.nsto")).expect("read v1");
-    let md_bytes = fs::read(suite_root.join("fixtures/x86_64_multi_dep.nsto")).expect("read md");
-    let art0 = parse_and_verify_nsto(&v1_bytes).expect("parse v1");
-    let art1 = parse_and_verify_nsto(&md_bytes).expect("parse md");
+    let (_base_ndjson, nld1, _, root_name) = build_synthetic_nld1_fixture();
+    let make_cas = |tag: &str, code: &[u8]| -> StoreCasNode {
+        let spec_id = *blake3::hash(format!("abi:spec:{tag}").as_bytes()).as_bytes();
+        let contract_id = *blake3::hash(format!("abi:cid:{tag}").as_bytes()).as_bytes();
+        let abi_id = *blake3::hash(format!("abi:abi:{tag}").as_bytes()).as_bytes();
+        let syms = [NpkgV3BuildSymbol {
+            name: tag,
+            exec_offset: 0,
+            size_bytes: code.len() as u32,
+            stack_bound_bytes: 64,
+            isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+            spec_id,
+            target_root: root_name,
+            nld1_bytes: &nld1,
+        }];
+        let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id,
+            contract_id,
+            abi_id,
+            metadata_bytes: b"{}",
+            exec_text_bytes: code,
+            payload_bytes: code,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build npkg v3");
+        StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg, Vec::new(), &[0u64])
+            .expect("parse StoreCasNode")
+    };
+    let art0 = make_cas("node0", &[0x48, 0x31, 0xC0, 0xC3]);
+    let art1 = make_cas("node1", &[0x90, 0x48, 0x31, 0xC0, 0xC3]);
 
     let mut table = ArtifactBaseTableCore::new();
     let base0 = 0x1000_0000u64;
     let base1 = 0x1001_0000u64;
-    assert_eq!(table.register_artifact(base0, art0.clone()).expect("reg0"), 0);
-    assert_eq!(table.register_artifact(base1, art1.clone()).expect("reg1"), 1);
+    assert_eq!(table.register_node(base0, art0.clone()).expect("reg0"), 0);
+    assert_eq!(table.register_node(base1, art1.clone()).expect("reg1"), 1);
     let expected_digest = table.table_blake3();
 
     let descs = [
@@ -770,30 +696,12 @@ fn abi_base_table_blake3_bit_exact_and_fail_closed_boundaries() {
         AbiStatus::NullArg.as_i32()
     );
     assert_eq!(
-        unsafe {
-            noble_verify_nsto_v1_abi(
-                core::ptr::null(),
-                48,
-                core::ptr::null(),
-                core::ptr::null(),
-                0,
-                core::ptr::null_mut(),
-            )
-        },
+        unsafe { noble_verify_single_container_magic_abi(core::ptr::null(), 48) },
         AbiStatus::NullArg.as_i32()
     );
     assert_eq!(
-        unsafe {
-            noble_verify_nsto_v1_abi(
-                v1_bytes.as_ptr(),
-                usize::MAX,
-                core::ptr::null(),
-                core::ptr::null(),
-                0,
-                core::ptr::null_mut(),
-            )
-        },
-        AbiStatus::NstoFileTooLarge.as_i32()
+        unsafe { noble_verify_single_container_magic_abi(descs.as_ptr().cast(), usize::MAX) },
+        AbiStatus::NpkgTooLarge.as_i32()
     );
     assert_eq!(
         unsafe { noble_compute_base_table_blake3_abi(descs.as_ptr(), 65, bad_out.as_mut_ptr()) },
@@ -1157,7 +1065,7 @@ fn c99_header_freestanding_and_noble_npkg_verified_abi_delegation_live() {
         &fs_c,
         r#"#include "noble_verify_abi.h"
 int noble_abi_header_check(void) {
-    return (int)(sizeof(noble_npkg_verify_out_t) + sizeof(noble_npkg_nld1_verify_out_t) + sizeof(noble_nsto_verify_out_t) + sizeof(noble_base_table_slot_desc_t));
+    return (int)(sizeof(noble_npkg_verify_out_t) + sizeof(noble_npkg_nld1_verify_out_t) + sizeof(noble_base_table_slot_desc_t));
 }
 "#,
     )

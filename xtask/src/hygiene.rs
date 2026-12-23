@@ -340,10 +340,8 @@ const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[];
 
 pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
     "examples/sdk-python/noble_npkg.py",
-    "examples/sdk-python/noble_nsto.py",
     "examples/sdk-python/test_conformance.py",
     "examples/sdk-python/test_noble_npkg.py",
-    "examples/sdk-python/test_noble_nsto.py",
     "verification/gpu-lower/train-hw46-lora.py",
     "tools/noble-rtl/ecp5_jtagg_driver.py",
     "tools/noble-release/verify-and-run.sh",
@@ -3341,11 +3339,165 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
 fn gate20_proof_sync_drift(root: &Path) -> Result<String, String> {
     let summary = crate::proof_sync::check_proof_sync_gate(root)?;
     Ok(format!(
-        "20/20 Cryptographic proof-sync drift gate clean ({} invariants verified: http1={} B, dns={} B, r5_composed={} B)",
+        "20/21 Cryptographic proof-sync drift gate clean ({} invariants verified: http1={} B, dns={} B, r5_composed={} B)",
         summary.checked_invariants,
         summary.http1_len,
         summary.dns_len,
         summary.composed_root_len,
+    ))
+}
+
+// ============================================================================
+// Gate 21: Single-Executable-Container (`.npkg` v3 Only) & Zero-Secondary-Format Ratchet
+// ============================================================================
+
+const RETIRED_SECONDARY_CONTAINER_SYMBOLS: &[&str] = &[
+    "parse_and_verify_nsto",
+    "build_nsto_bytes",
+    "NstoArtifact",
+    "NstoIsa",
+    "noble_verify_nsto_v1_abi",
+];
+
+fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, String> {
+    let mut violations = Vec::new();
+
+    // 1. ZERO `.nsto` files anywhere in the repository!
+    let mut all_files = Vec::new();
+    for dir in ["crates", "tools", "tests", "examples", "workflows", "docs", "verification"] {
+        let p = root.join(dir);
+        if p.is_dir() {
+            let mut stack = vec![p];
+            while let Some(cur) = stack.pop() {
+                if let Ok(rd) = fs::read_dir(&cur) {
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if name == "target" || name == ".git" || name == "node_modules" {
+                            continue;
+                        }
+                        if ep.is_dir() {
+                            stack.push(ep);
+                        } else if ep.is_file() {
+                            all_files.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut nsto_files = 0usize;
+    let mut checked_code_files = 0usize;
+    for path in &all_files {
+        let rel = rel_str(root, path);
+        if path.extension().and_then(|s| s.to_str()) == Some("nsto") {
+            nsto_files += 1;
+            violations.push(format!(
+                "E_SECONDARY_CONTAINER_FILE_FORBIDDEN: retired `.nsto` binary container present at `{rel}`"
+            ));
+        }
+
+        // 2. Scan production Rust/C/H/TS/JS/Py/Go sources under crates/, tools/, examples/ for
+        //    retired `.nsto` parser/builder/ABI symbols.
+        let is_code_dir = rel.starts_with("crates/")
+            || rel.starts_with("tools/")
+            || rel.starts_with("examples/");
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let is_code_ext = matches!(ext, "rs" | "c" | "h" | "ts" | "js" | "mjs" | "py" | "go");
+        if is_code_dir && is_code_ext {
+            checked_code_files += 1;
+            if let Ok(src) = fs::read_to_string(path) {
+                for sym in RETIRED_SECONDARY_CONTAINER_SYMBOLS {
+                    if src.contains(sym) {
+                        violations.push(format!(
+                            "E_SECONDARY_CONTAINER_SYMBOL_FORBIDDEN: `{rel}` references retired symbol `{sym}`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Enforce ZERO unwitnessed TLB flushes and ZERO `PIN-ONLY` W^X seal bypasses in Gate 17 ledger!
+    if !crate::admission_gate::WX_UNWITNESSED_FLUSH_SITES.is_empty() {
+        violations.push(format!(
+            "E_UNWITNESSED_TLB_FLUSH_FORBIDDEN: WX_UNWITNESSED_FLUSH_SITES must stay empty (0 sites), found {}",
+            crate::admission_gate::WX_UNWITNESSED_FLUSH_SITES.len()
+        ));
+    }
+    for site in crate::admission_gate::WX_SEAL_SITES {
+        if site.reason.contains("PIN-ONLY") {
+            violations.push(format!(
+                "E_PIN_ONLY_WX_SEAL_FORBIDDEN: `{}` (`{}`) retains retired PIN-ONLY W^X seal bypass",
+                site.file, site.function
+            ));
+        }
+    }
+
+    // 4. Enforce formal Verus + Lean 4.35 triple-kernel proof attachment for single-container uniqueness.
+    let proof_anchors: &[(&str, &[&str])] = &[
+        (
+            "crates/noble-pcc-elf-core/src/npkg_header_core/v3.rs",
+            &[
+                "pub fn validate_single_executable_container_magic",
+                "proof fn lemma_secondary_container_magics_refuted",
+                "pub fn parse_npkg_v3_dep_table_header",
+            ],
+        ),
+        (
+            "crates/noble-verified-cores/src/store_core.rs",
+            &[
+                "pub fn check_single_container_cas_node_admitted",
+                "SecondaryContainerForbidden",
+            ],
+        ),
+        (
+            "verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean",
+            &[
+                "theorem npkg_v3_magic_unique",
+                "theorem retired_nsto_magic_refuted",
+                "theorem store_native_cas_zero_repack_bytes_eq",
+                "theorem store_native_npkg_v3_cas_dag_hotswap_exact",
+            ],
+        ),
+        (
+            "flake.nix",
+            &[
+                "NobleStoreDagCompositionProof.npkg_v3_magic_unique",
+                "NobleStoreDagCompositionProof.retired_nsto_magic_refuted",
+                "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact",
+            ],
+        ),
+    ];
+    for (rel, needles) in proof_anchors {
+        let p = root.join(rel);
+        match fs::read_to_string(&p) {
+            Ok(src) => {
+                for n in *needles {
+                    if !src.contains(n) {
+                        violations.push(format!(
+                            "E_SINGLE_CONTAINER_PROOF_UNATTACHED: `{rel}` missing required proof symbol `{n}`"
+                        ));
+                    }
+                }
+            }
+            Err(e) => violations.push(format!("E_SINGLE_CONTAINER_IO: read `{rel}` failed: {e}")),
+        }
+    }
+
+    if !violations.is_empty() {
+        for v in &violations {
+            eprintln!("{v}");
+        }
+        return Err(format!(
+            "Single-executable-container & zero-secondary-format ratchet failed ({} violation(s))",
+            violations.len()
+        ));
+    }
+
+    Ok(format!(
+        "21/21 Single-executable-container (.npkg v3 only) & zero-secondary-format ratchet clean (0 .nsto files, {checked_code_files} code files scanned, 0 unwitnessed TLB flushes, 0 PIN-ONLY W^X seals, Verus + Lean 4.35 proofs attached; nsto_files={nsto_files})"
     ))
 }
 
@@ -3357,7 +3509,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
     if let Some(first) = args.first() {
         if first == "-h" || first == "--help" {
             println!(
-                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 20 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl & proof-sync ratchet gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
+                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 21 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl, proof-sync & single-executable-container ratchet gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
             );
             return Ok(());
         }
@@ -3366,7 +3518,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
 
     type HygieneGateFn = fn(&Path) -> Result<String, String>;
     let root = repo_root()?;
-    let gates: [HygieneGateFn; 20] = [
+    let gates: [HygieneGateFn; 21] = [
         gate1_zero_allow,
         gate2_forbid_unsafe,
         gate3_zero_witness_deserialize,
@@ -3387,6 +3539,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         gate18_proof_attachment_and_ratchet,
         gate19_tools_sprawl_ratchet,
         gate20_proof_sync_drift,
+        gate21_single_executable_container_ratchet,
     ];
 
     let mut failed = 0usize;

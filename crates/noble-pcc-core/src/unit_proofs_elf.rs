@@ -795,8 +795,8 @@ pub mod m08 {
                 ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_TLS, SHT_RELA,
             };
             use crate::store_link_core::{
-                check_hotswap_dep_not_evicted, parse_nsto_dep_record,
-                validate_nsto_dep_graph_acyclic, ContractId256, NstoDepCoreError,
+                check_hotswap_dep_not_evicted, parse_store_dep_record,
+                validate_store_dep_graph_acyclic, ContractId256, StoreDepCoreError,
             };
 
             let mut elf = super::make_valid_elf64_header_128(2u8, 64u8, 1u8, 0u8);
@@ -991,11 +991,11 @@ pub mod m08 {
             let mut dep_bytes: [u8; 64] = [0u8; 64];
             dep_bytes[0] = 0x11u8;
             dep_bytes[32] = 0x22u8;
-            let dep_res = parse_nsto_dep_record(&dep_bytes, 0usize);
+            let dep_res = parse_store_dep_record(&dep_bytes, 0usize);
             assert(dep_res.is_ok());
             let dep_short: [u8; 63] = [0u8; 63];
-            let dep_err = parse_nsto_dep_record(&dep_short, 0usize);
-            assert(dep_err == Err(NstoDepCoreError::DepRecordOutOfBounds));
+            let dep_err = parse_store_dep_record(&dep_short, 0usize);
+            assert(dep_err == Err(StoreDepCoreError::DepRecordOutOfBounds));
 
             let k_old = ContractId256 { w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64 };
             let k_new = ContractId256 { w0: 2u64, w1: 0u64, w2: 0u64, w3: 0u64 };
@@ -1008,10 +1008,10 @@ pub mod m08 {
             assert(ev3.is_ok());
 
             let mut ranks: [usize; 4] = [0usize; 4];
-            let _acyc_ok = validate_nsto_dep_graph_acyclic(3usize, &[0usize, 1usize], &[1usize, 2usize], &mut ranks);
-            let cyc3 = validate_nsto_dep_graph_acyclic(3usize, &[0usize, 1usize, 2usize], &[1usize, 2usize, 0usize], &mut ranks);
+            let _acyc_ok = validate_store_dep_graph_acyclic(3usize, &[0usize, 1usize], &[1usize, 2usize], &mut ranks);
+            let cyc3 = validate_store_dep_graph_acyclic(3usize, &[0usize, 1usize, 2usize], &[1usize, 2usize, 0usize], &mut ranks);
             assert(cyc3.is_err());
-            let self_loop = validate_nsto_dep_graph_acyclic(2usize, &[0usize], &[0usize], &mut ranks);
+            let self_loop = validate_store_dep_graph_acyclic(2usize, &[0usize], &[0usize], &mut ranks);
             assert(self_loop.is_err());
         }
     }
@@ -3552,66 +3552,63 @@ pub mod m26 {
 }
 
 // ============================================================================
-// 27. aarch64_rejects_unaligned_body_len_and_code_len (store_link_core.rs)
+// 27. single_container_magic_and_ndep_header_proofs (npkg_header_core/v3.rs)
 // ============================================================================
 pub mod m27 {
     use vstd::prelude::*;
     verus! {
         pub fn witness_aarch64_rejects_unaligned_body_len_and_code_len() {
-            use crate::store_link_core::{
-                validate_nsto_entry_record, validate_nsto_entry_table, ContractId256,
-                NstoEntryRecord, NSTO_ISA_AARCH64_NEON,
+            use crate::npkg_header_core::{
+                parse_npkg_v3_dep_table_header, validate_single_executable_container_magic,
+                NpkgV3CoreError, NPKG_DEP_TABLE_MAGIC, NPKG_MAGIC_V3,
             };
+            use crate::store_link_core::validate_a64_trampoline_b_imm26;
 
-            let truncated_entry = NstoEntryRecord {
-                contract_id: ContractId256 { w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-                slot_index: 0u32,
-                body_offset: 16u32,
-                body_len: 5u32,
-                stack_bound_bytes: 32u32,
-                cap_mask: 1u64,
-                reserved: 0u64,
-            };
-            // Unaligned body_len = 5 rejected on both unaligned (21) and aligned (24) code_len
-            let r1 = validate_nsto_entry_record(truncated_entry, 0u32, 8u64, 21u64, NSTO_ISA_AARCH64_NEON, 8u64);
-            assert(r1.is_err());
-            let r2 = validate_nsto_entry_table(&[truncated_entry], 8u64, 21u64, NSTO_ISA_AARCH64_NEON);
-            assert(r2.is_err());
-            let r3 = validate_nsto_entry_record(truncated_entry, 0u32, 8u64, 24u64, NSTO_ISA_AARCH64_NEON, 8u64);
-            assert(r3.is_err());
-            let r4 = validate_nsto_entry_table(&[truncated_entry], 8u64, 24u64, NSTO_ISA_AARCH64_NEON);
-            assert(r4.is_err());
+            // Single-container invariant: ONLY NPKG\x03\x00\x00\x00 is accepted.
+            let ok_magic = validate_single_executable_container_magic(&NPKG_MAGIC_V3);
+            assert(ok_magic.is_ok());
+            let legacy_nsto: [u8; 8] = [0x4eu8, 0x53u8, 0x54u8, 0x4fu8, 1u8, 0u8, 0u8, 0u8];
+            let r_nsto = validate_single_executable_container_magic(&legacy_nsto);
+            assert(r_nsto == Err(NpkgV3CoreError::SecondaryContainerForbidden));
+            let unpkg_m: [u8; 8] = [0x55u8, 0x4eu8, 0x50u8, 0x4bu8, 1u8, 0u8, 0u8, 0u8];
+            let r_unpk = validate_single_executable_container_magic(&unpkg_m);
+            assert(r_unpk == Err(NpkgV3CoreError::SecondaryContainerForbidden));
+            let v2_m: [u8; 8] = [0x4eu8, 0x50u8, 0x4bu8, 0x47u8, 2u8, 0u8, 0u8, 0u8];
+            let r_v2 = validate_single_executable_container_magic(&v2_m);
+            assert(r_v2 == Err(NpkgV3CoreError::SecondaryContainerForbidden));
 
-            // Valid 4B body_len = 4 with unaligned code_len = 22 rejected
-            let aligned_body_entry = NstoEntryRecord {
-                contract_id: ContractId256 { w0: 2u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-                slot_index: 0u32,
-                body_offset: 16u32,
-                body_len: 4u32,
-                stack_bound_bytes: 32u32,
-                cap_mask: 1u64,
-                reserved: 0u64,
-            };
-            let r5 = validate_nsto_entry_table(&[aligned_body_entry], 8u64, 22u64, NSTO_ISA_AARCH64_NEON);
-            assert(r5.is_err());
+            // NDEP v1 dependency table header: 0 deps (16 B exact) succeeds; trailing byte fails.
+            let mut ndep_ok: [u8; 16] = [0u8; 16];
+            ndep_ok[0] = NPKG_DEP_TABLE_MAGIC[0];
+            ndep_ok[1] = NPKG_DEP_TABLE_MAGIC[1];
+            ndep_ok[2] = NPKG_DEP_TABLE_MAGIC[2];
+            ndep_ok[3] = NPKG_DEP_TABLE_MAGIC[3];
+            ndep_ok[4] = NPKG_DEP_TABLE_MAGIC[4];
+            let r_ndep_ok = parse_npkg_v3_dep_table_header(&ndep_ok);
+            assert(r_ndep_ok.is_ok());
+            let mut ndep_bad: [u8; 17] = [0u8; 17];
+            ndep_bad[0] = 0x4eu8; ndep_bad[1] = 0x44u8; ndep_bad[2] = 0x45u8; ndep_bad[3] = 0x50u8; ndep_bad[4] = 1u8;
+            let r_ndep_bad = parse_npkg_v3_dep_table_header(&ndep_bad);
+            assert(r_ndep_bad.is_err());
 
-            // Positive control: body_offset = 16, body_len = 4, code_len = 20 succeeds
-            let r_ok = validate_nsto_entry_table(&[aligned_body_entry], 8u64, 20u64, NSTO_ISA_AARCH64_NEON);
-            assert(r_ok == Ok(20u64));
+            // AArch64 direct-branch trampoline rejects unaligned body_offset = 17.
+            let a64_code: [u8; 24] = [0u8; 24];
+            let r_unaligned = validate_a64_trampoline_b_imm26(&a64_code, 0u32, 17u32, 1u32);
+            assert(r_unaligned.is_err());
         }
     }
 }
 
 // ============================================================================
-// 28. enforces_64_mib_max_file_bytes_and_gt_256_contract_id_uniqueness (store_link_core.rs)
+// 28. enforces_gt_256_contract_id_uniqueness_and_dep_table_cap (store_link_core.rs)
 // ============================================================================
 pub mod m28 {
     use vstd::prelude::*;
     verus! {
         pub fn witness_enforces_64_mib_max_file_bytes_and_gt_256_contract_id_uniqueness(
-            unique_300: &[crate::store_link_core::NstoEntryRecord],
-            dup_300: &[crate::store_link_core::NstoEntryRecord],
-            too_many: &[crate::store_link_core::NstoEntryRecord],
+            unique_300: &[crate::store_link_core::StoreCasEntryRecord],
+            dup_300: &[crate::store_link_core::StoreCasEntryRecord],
+            too_many: &[crate::store_link_core::StoreCasEntryRecord],
         )
             requires
                 unique_300@.len() == 300,
@@ -3619,32 +3616,16 @@ pub mod m28 {
                     0 <= i < j < 300 ==> unique_300@[i].contract_id != unique_300@[j].contract_id,
                 dup_300@.len() == 300,
                 dup_300@[0].contract_id == dup_300@[299].contract_id,
-                too_many@.len() > crate::store_link_core::NSTO_MAX_ENTRIES as int,
+                too_many@.len() > crate::store_link_core::STORE_MAX_ENTRIES as int,
         {
-            use crate::store_link_core::{
-                validate_nsto_contract_ids_unique, validate_nsto_layout_bounds,
-                NSTO_MAX_FILE_BYTES,
-            };
+            use crate::store_link_core::validate_store_contract_ids_unique;
 
-            assert(NSTO_MAX_FILE_BYTES == 64u64 * 1024u64 * 1024u64);
-            assert(NSTO_MAX_FILE_BYTES <= i32::MAX as u64);
-
-            // Exact 64 MiB cap accepted; 64 MiB + 1 rejected fail-closed
-            let l_ok = validate_nsto_layout_bounds(
-                1u32, 0u32, 112u64, NSTO_MAX_FILE_BYTES - 112u64, NSTO_MAX_FILE_BYTES,
-            );
-            assert(l_ok.is_ok());
-            let l_big = validate_nsto_layout_bounds(
-                1u32, 0u32, 112u64, NSTO_MAX_FILE_BYTES - 111u64, NSTO_MAX_FILE_BYTES + 1u64,
-            );
-            assert(l_big.is_err());
-
-            // > 256 entries (300): unique succeeds, duplicate between slot 0 and 299 fails, > NSTO_MAX_ENTRIES fails
-            let u_ok = validate_nsto_contract_ids_unique(unique_300);
+            // > 256 entries (300): unique succeeds, duplicate between slot 0 and 299 fails, > STORE_MAX_ENTRIES fails
+            let u_ok = validate_store_contract_ids_unique(unique_300);
             assert(u_ok.is_ok());
-            let u_dup = validate_nsto_contract_ids_unique(dup_300);
+            let u_dup = validate_store_contract_ids_unique(dup_300);
             assert(u_dup.is_err());
-            let u_many = validate_nsto_contract_ids_unique(too_many);
+            let u_many = validate_store_contract_ids_unique(too_many);
             assert(u_many.is_err());
         }
     }

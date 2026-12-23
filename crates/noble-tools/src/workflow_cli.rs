@@ -54,7 +54,9 @@ use noble_verify_ext::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     RecipeLayerIdentity, SemanticCutoffDecision,
 };
-use noble_verify_core::store_linked::parse_and_verify_nsto;
+use noble_verify_core::store_linked::{
+    enforce_single_executable_container_magic, E_SECONDARY_CONTAINER_FORBIDDEN,
+};
 use noble_verify_core::{
     evaluate_floating_npkg_cutoff_from_bytes, FloatingNpkgEarlyCutoff,
 };
@@ -2963,24 +2965,16 @@ pub fn cmd_workflow_pack(
             Some(UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE),
         )
     } else if bytes.starts_with(b"NSTO") {
-        if out_path.as_deref().is_some_and(has_npkg_extension) {
-            return Err(WorkflowError::fail(
-                E_NPKG_PROOF_REQUIRED,
-                "cannot emit .nsto bytes to an .npkg output path; .npkg requires embedded NLD1 proofs (.npkg v3)",
-            ));
-        }
-        let nsto = parse_and_verify_nsto(&bytes).map_err(|e| {
+        let _ = enforce_single_executable_container_magic(&bytes).map_err(|e| {
             WorkflowError::fail(
-                E_NCLI_INVALID_ARTIFACT,
-                format!("invalid .nsto container: {e}"),
+                E_SECONDARY_CONTAINER_FORBIDDEN,
+                format!("retired .nsto container is forbidden; use .npkg v3 only: {e}"),
             )
         })?;
-        (
-            "nsto/v1",
-            usize::try_from(nsto.entry_count()).unwrap_or(0),
-            false,
-            None,
-        )
+        return Err(WorkflowError::fail(
+            E_SECONDARY_CONTAINER_FORBIDDEN,
+            "retired .nsto container is forbidden; use .npkg v3 only",
+        ));
     } else if bytes.starts_with(&NPKG_MAGIC_V3_BYTES) {
         let v3 = verify_npkg_v3_structural_bytes(&bytes)
             .map_err(|e| WorkflowError::fail(e.code, e.message))?;
@@ -3767,19 +3761,16 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
         let bytes = read_regular_file_nofollow(&path, NPKG_MAX_FILE_BYTES)?;
         let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
         if bytes.starts_with(b"NSTO") {
-            let nsto = parse_and_verify_nsto(&bytes).map_err(|e| {
-                WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid .nsto: {e}"))
+            let _ = enforce_single_executable_container_magic(&bytes).map_err(|e| {
+                WorkflowError::fail(
+                    E_SECONDARY_CONTAINER_FORBIDDEN,
+                    format!("retired .nsto container is forbidden; use .npkg v3 only: {e}"),
+                )
             })?;
-            json!({
-                "ok": true,
-                "command": "inspect",
-                "kind": "nsto_artifact",
-                "admitted": false,
-                "execution_admitted": false,
-                "path": path.display().to_string(),
-                "artifact_blake3": artifact_blake3,
-                "entry_count": nsto.entry_count(),
-            })
+            return Err(WorkflowError::fail(
+                E_SECONDARY_CONTAINER_FORBIDDEN,
+                "retired .nsto container is forbidden; use .npkg v3 only",
+            ));
         } else if is_unpkg_magic(&bytes) || has_unpkg_extension(&path) {
             let view = verify_unpkg_structural_bytes(&bytes)?;
             let elf_kind = match view.elf_kind() {

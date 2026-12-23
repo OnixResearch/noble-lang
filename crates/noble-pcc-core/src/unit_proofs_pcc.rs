@@ -1909,104 +1909,35 @@ pub fn witness_nld1_nfat_core_framing_geometry_and_negative_controls() {
 }
 
 // ============================================================================
-// 13. lib.rs: store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption
+// 13. lib.rs: store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption
 // ============================================================================
-
-fn helper_store_link_nsto_header() {
-    use crate::store_link_core::{
-        align_up_16_u64, parse_nsto_header, validate_nsto_layout_bounds, NstoCoreError,
-        NSTO_MAX_ENTRIES,
-    };
-    let r_a1 = align_up_16_u64(48u64);
-    assert(r_a1 == Ok(48u64));
-    let r_a2 = align_up_16_u64(49u64);
-    assert(r_a2 == Ok(64u64));
-    let r_a3 = align_up_16_u64(u64::MAX);
-    assert(r_a3 == Err(NstoCoreError::LayoutOverflow));
-
-    let mut buf: [u8; 213] = [0u8; 213];
-    buf[0] = 0x4eu8; buf[1] = 0x53u8; buf[2] = 0x54u8; buf[3] = 0x4fu8; buf[4] = 0x01u8;
-    buf[8] = 1u8; buf[16] = 3u8; buf[20] = 2u8; buf[28] = 8u8; buf[32] = 176u8; buf[40] = 37u8;
-    proof {
-        assert(crate::store_link_core::spec_nsto_magic_matches(buf@));
-        assert(crate::elf64_loader::spec_u32_le(buf@, 8) == 1);
-        assert(crate::elf64_loader::spec_u32_le(buf@, 12) == 0);
-        assert(crate::elf64_loader::spec_u32_le(buf@, 16) == 3);
-        assert(crate::store_link_core::spec_nsto_isa_valid(3u32));
-        assert(crate::elf64_loader::spec_u32_le(buf@, 20) == 2);
-        assert(crate::elf64_loader::spec_u32_le(buf@, 24) == 0);
-        assert(crate::elf64_loader::spec_u32_le(buf@, 28) == 8);
-        assert(crate::elf64_loader::spec_u64_le(buf@, 32) == 176);
-        assert(crate::elf64_loader::spec_u64_le(buf@, 40) == 37);
-        assert(crate::store_link_core::spec_nsto_layout_valid(2u32, 0u32, 176u64, 37u64, 213u64));
-        assert(crate::store_link_core::spec_nsto_header_valid(buf@));
-    }
-    let hdr_res = parse_nsto_header(&buf);
-    assert(hdr_res.is_ok());
-    if let Ok(hdr) = hdr_res {
-        assert(hdr.entry_count == 2u32 && hdr.table_end == 176u64 && hdr.trampoline_end == 16u64);
-    }
-    let r_lb = validate_nsto_layout_bounds(2u32, 0u32, 176u64, 37u64, 213u64);
-    assert(r_lb.is_ok());
-    let r_ov = validate_nsto_layout_bounds(NSTO_MAX_ENTRIES + 1u32, 0u32, 0u64, 0u64, 0u64);
-    assert(r_ov.is_err());
-}
-
-fn helper_store_link_nsto_entries() {
-    use crate::store_link_core::{
-        parse_nsto_entry_record, validate_nsto_contract_ids_unique, validate_nsto_entry_record,
-        validate_nsto_entry_table, ContractId256, NstoEntryRecord, NSTO_HEADER_BYTES,
-        NSTO_ISA_X86_64_BASELINE,
-    };
-    let buf: [u8; 213] = [0u8; 213];
-    let e0_res = parse_nsto_entry_record(&buf, NSTO_HEADER_BYTES);
-    let e1_res = parse_nsto_entry_record(&buf, NSTO_HEADER_BYTES + 64usize);
-    assert(e0_res.is_ok() && e1_res.is_ok());
-
-    let e0 = NstoEntryRecord {
-        contract_id: ContractId256 { w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-        slot_index: 0u32, body_offset: 16u32, body_len: 4u32,
-        stack_bound_bytes: 128u32, cap_mask: 0b0111u64, reserved: 0u64,
-    };
-    let e1 = NstoEntryRecord {
-        contract_id: ContractId256 { w0: 2u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-        slot_index: 1u32, body_offset: 32u32, body_len: 5u32,
-        stack_bound_bytes: 64u32, cap_mask: 0b0011u64, reserved: 0u64,
-    };
-    let r_e0 = validate_nsto_entry_record(e0, 0u32, 16u64, 37u64, NSTO_ISA_X86_64_BASELINE, 16u64);
-    assert(r_e0 == Ok(20u64));
-    let entries: [NstoEntryRecord; 2] = [e0, e1];
-    let r_tbl = validate_nsto_entry_table(&entries, 16u64, 37u64, NSTO_ISA_X86_64_BASELINE);
-    assert(r_tbl == Ok(37u64));
-    let r_uniq = validate_nsto_contract_ids_unique(&entries);
-    assert(r_uniq.is_ok());
-}
 
 fn helper_store_link_trampolines_base_and_hotswap() {
     use crate::store_link_core::{
-        check_nsto_hotswap_subsumption, resolve_base_table_slot_addr,
+        check_store_hotswap_subsumption, resolve_base_table_slot_addr,
         validate_a64_trampoline_b_imm26, validate_base_table_disjoint_wx,
-        validate_nsto_code_gaps, validate_nsto_entry_table, validate_nsto_trampolines,
-        validate_x86_trampoline_jmp_rel32, ContractId256, NstoBaseRegion, NstoCoreError,
-        NstoEntryRecord, NSTO_ISA_AARCH64_NEON, NSTO_ISA_X86_64_BASELINE, NSTO_X86_INT3,
-        NSTO_X86_JMP_REL32_OPCODE,
+        validate_store_contract_ids_unique, validate_x86_trampoline_jmp_rel32, ContractId256,
+        StoreBaseRegion, StoreCasEntryRecord, StoreDagCoreError, STORE_X86_INT3,
+        STORE_X86_JMP_REL32_OPCODE,
     };
-    let e0 = NstoEntryRecord {
+    let e0 = StoreCasEntryRecord {
         contract_id: ContractId256 { w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64 },
         slot_index: 0u32, body_offset: 16u32, body_len: 4u32,
-        stack_bound_bytes: 128u32, cap_mask: 0b0111u64, reserved: 0u64,
+        stack_bound_bytes: 128u32, cap_mask: 0b0111u64,
     };
-    let e1 = NstoEntryRecord {
+    let e1 = StoreCasEntryRecord {
         contract_id: ContractId256 { w0: 2u64, w1: 0u64, w2: 0u64, w3: 0u64 },
         slot_index: 1u32, body_offset: 32u32, body_len: 5u32,
-        stack_bound_bytes: 64u32, cap_mask: 0b0011u64, reserved: 0u64,
+        stack_bound_bytes: 64u32, cap_mask: 0b0011u64,
     };
-    let entries: [NstoEntryRecord; 2] = [e0, e1];
+    let entries: [StoreCasEntryRecord; 2] = [e0, e1];
+    let r_uniq = validate_store_contract_ids_unique(&entries);
+    assert(r_uniq.is_ok());
 
-    let mut code: [u8; 37] = [NSTO_X86_INT3; 37];
-    code[0] = NSTO_X86_JMP_REL32_OPCODE;
+    let mut code: [u8; 37] = [STORE_X86_INT3; 37];
+    code[0] = STORE_X86_JMP_REL32_OPCODE;
     code[1] = 11u8; code[2] = 0u8; code[3] = 0u8; code[4] = 0u8;
-    code[8] = NSTO_X86_JMP_REL32_OPCODE;
+    code[8] = STORE_X86_JMP_REL32_OPCODE;
     code[9] = 19u8; code[10] = 0u8; code[11] = 0u8; code[12] = 0u8;
     code[16] = 0x8Du8; code[17] = 0x04u8; code[18] = 0x37u8; code[19] = 0xC3u8;
     code[32] = 0x89u8; code[33] = 0xF8u8; code[34] = 0x29u8; code[35] = 0xF0u8; code[36] = 0xC3u8;
@@ -2018,9 +1949,6 @@ fn helper_store_link_trampolines_base_and_hotswap() {
     assert(rx0 == Ok(11u32));
     let rx1 = validate_x86_trampoline_jmp_rel32(&code, 1u32, 32u32, 2u32);
     assert(rx1 == Ok(19u32));
-    let r_tr = validate_nsto_trampolines(&code, &entries, NSTO_ISA_X86_64_BASELINE);
-    assert(r_tr.is_ok());
-    let _r_xgap = validate_nsto_code_gaps(&code, &entries, NSTO_ISA_X86_64_BASELINE);
 
     let a64_code: [u8; 24] = [
         0x04u8, 0x00u8, 0x00u8, 0x14u8,
@@ -2037,29 +1965,21 @@ fn helper_store_link_trampolines_base_and_hotswap() {
     }
     let ra0 = validate_a64_trampoline_b_imm26(&a64_code, 0u32, 16u32, 1u32);
     assert(ra0 == Ok(4u32));
-    let a64_e = [NstoEntryRecord {
-        contract_id: ContractId256 { w0: 9u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-        slot_index: 0u32, body_offset: 16u32, body_len: 8u32,
-        stack_bound_bytes: 32u32, cap_mask: 1u64, reserved: 0u64,
-    }];
-    let r_a64t = validate_nsto_entry_table(&a64_e, 8u64, 24u64, NSTO_ISA_AARCH64_NEON);
-    assert(r_a64t == Ok(24u64));
-    let _r_agap = validate_nsto_code_gaps(&a64_code, &a64_e, NSTO_ISA_AARCH64_NEON);
 
-    let regions: [NstoBaseRegion; 2] = [
-        NstoBaseRegion { base_addr: 0x10_0000u64, code_len: 37u64, entry_count: 2u32 },
-        NstoBaseRegion { base_addr: 0x10_1000u64, code_len: 24u64, entry_count: 1u32 },
+    let regions: [StoreBaseRegion; 2] = [
+        StoreBaseRegion { base_addr: 0x10_0000u64, code_len: 37u64, entry_count: 2u32 },
+        StoreBaseRegion { base_addr: 0x10_1000u64, code_len: 24u64, entry_count: 1u32 },
     ];
     let r_bt = validate_base_table_disjoint_wx(&regions);
     assert(r_bt.is_ok());
     let r_slot = resolve_base_table_slot_addr(&regions, 0usize, 1u32);
     assert(r_slot == Ok(0x10_0008u64));
     let r_slot_oob = resolve_base_table_slot_addr(&regions, 0usize, 2u32);
-    assert(r_slot_oob == Err(NstoCoreError::InvalidEntrySlotIndex));
+    assert(r_slot_oob == Err(StoreDagCoreError::InvalidEntrySlotIndex));
 
-    let overlap_regions: [NstoBaseRegion; 2] = [
-        NstoBaseRegion { base_addr: 0x10_0000u64, code_len: 5000u64, entry_count: 2u32 },
-        NstoBaseRegion { base_addr: 0x10_1000u64, code_len: 24u64, entry_count: 1u32 },
+    let overlap_regions: [StoreBaseRegion; 2] = [
+        StoreBaseRegion { base_addr: 0x10_0000u64, code_len: 5000u64, entry_count: 2u32 },
+        StoreBaseRegion { base_addr: 0x10_1000u64, code_len: 24u64, entry_count: 1u32 },
     ];
     let r_ov_bt = validate_base_table_disjoint_wx(&overlap_regions);
     assert(r_ov_bt.is_err());
@@ -2069,25 +1989,23 @@ fn helper_store_link_trampolines_base_and_hotswap() {
         assert((0b0001u64 & !0b0011u64) == 0u64) by (bit_vector);
         assert((0b1111u64 & !0b0111u64) != 0u64) by (bit_vector);
     }
-    let upgraded: [NstoEntryRecord; 3] = [
-        NstoEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0011u64, reserved: 0u64 },
-        NstoEntryRecord { contract_id: e1.contract_id, slot_index: 1u32, body_offset: 112u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0001u64, reserved: 0u64 },
-        NstoEntryRecord { contract_id: ContractId256 { w0: 3u64, w1: 0u64, w2: 0u64, w3: 0u64 }, slot_index: 2u32, body_offset: 128u32, body_len: 8u32, stack_bound_bytes: 32u32, cap_mask: 0b0001u64, reserved: 0u64 },
+    let upgraded: [StoreCasEntryRecord; 3] = [
+        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0011u64 },
+        StoreCasEntryRecord { contract_id: e1.contract_id, slot_index: 1u32, body_offset: 112u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b0001u64 },
+        StoreCasEntryRecord { contract_id: ContractId256 { w0: 3u64, w1: 0u64, w2: 0u64, w3: 0u64 }, slot_index: 2u32, body_offset: 128u32, body_len: 8u32, stack_bound_bytes: 32u32, cap_mask: 0b0001u64 },
     ];
-    let r_up = check_nsto_hotswap_subsumption(&upgraded, &entries);
+    let r_up = check_store_hotswap_subsumption(&upgraded, &entries);
     assert(r_up.is_ok());
 
-    let bad_cap: [NstoEntryRecord; 2] = [
-        NstoEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b1111u64, reserved: 0u64 },
+    let bad_cap: [StoreCasEntryRecord; 2] = [
+        StoreCasEntryRecord { contract_id: e0.contract_id, slot_index: 0u32, body_offset: 96u32, body_len: 12u32, stack_bound_bytes: 64u32, cap_mask: 0b1111u64 },
         e1,
     ];
-    let r_bc = check_nsto_hotswap_subsumption(&bad_cap, &entries);
+    let r_bc = check_store_hotswap_subsumption(&bad_cap, &entries);
     assert(r_bc.is_err());
 }
 
-pub fn witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption() {
-    helper_store_link_nsto_header();
-    helper_store_link_nsto_entries();
+pub fn witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption() {
     helper_store_link_trampolines_base_and_hotswap();
 }
 
@@ -2214,44 +2132,23 @@ pub fn witness_cap_arena_unknown_flags_wx_revoke_and_scheme_consistency() {
 
 pub fn witness_store_link_core_page_rounding_wraparound_and_runtime_fail_closed() {
     use crate::store_link_core::{
-        resolve_base_table_slot_addr, validate_base_region, validate_nsto_code_gaps,
-        ContractId256, NstoBaseRegion, NstoEntryRecord, NSTO_ISA_X86_64_BASELINE,
+        resolve_base_table_slot_addr, validate_base_region, validate_x86_trampoline_jmp_rel32,
+        StoreBaseRegion,
     };
 
-    let wrap_base = NstoBaseRegion { base_addr: u64::MAX - 4095u64, code_len: 16u64, entry_count: 1u32 };
+    let wrap_base = StoreBaseRegion { base_addr: u64::MAX - 4095u64, code_len: 16u64, entry_count: 1u32 };
     let _r328 = validate_base_region(wrap_base);
     assert(_r328.is_err());
 
-    let overflow_slot_base = NstoBaseRegion { base_addr: u64::MAX - 4u64, code_len: 16u64, entry_count: 1u32 };
+    let overflow_slot_base = StoreBaseRegion { base_addr: u64::MAX - 4u64, code_len: 16u64, entry_count: 1u32 };
     let _r329 = resolve_base_table_slot_addr(&[overflow_slot_base], 0usize, 0u32);
     assert(_r329.is_err());
 
-    let e = NstoEntryRecord {
-        contract_id: ContractId256 { w0: 1u64, w1: 0u64, w2: 0u64, w3: 0u64 },
-        slot_index: 0u32,
-        body_offset: 16u32,
-        body_len: 4u32,
-        stack_bound_bytes: 64u32,
-        cap_mask: 0u64,
-        reserved: 0u64,
-    };
-    let code: [u8; 32] = [0x90u8; 32];
-    let empty_e: [NstoEntryRecord; 0] = [];
-    let _r330 = validate_nsto_code_gaps(&code, &empty_e, NSTO_ISA_X86_64_BASELINE);
+    let code: [u8; 32] = [0xFFu8; 32];
+    let _r330 = validate_x86_trampoline_jmp_rel32(&code, 0u32, 16u32, 1u32);
     assert(_r330.is_err());
-    let _r331 = validate_nsto_code_gaps(&code, &[e], 0xFFu32);
+    let _r331 = validate_x86_trampoline_jmp_rel32(&code, 0u32, 32u32, 1u32);
     assert(_r331.is_err());
-    let oob_entry = NstoEntryRecord {
-        contract_id: e.contract_id,
-        slot_index: e.slot_index,
-        body_offset: 32u32,
-        body_len: e.body_len,
-        stack_bound_bytes: e.stack_bound_bytes,
-        cap_mask: e.cap_mask,
-        reserved: e.reserved,
-    };
-    let _r332 = validate_nsto_code_gaps(&code, &[oob_entry], NSTO_ISA_X86_64_BASELINE);
-    assert(_r332.is_err());
 }
 
 // ============================================================================

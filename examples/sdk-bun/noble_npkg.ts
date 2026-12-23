@@ -2288,19 +2288,8 @@ function openVerifiedAbiLib(libPath: string) {
       ],
       returns: FFIType.i32,
     },
-    noble_verify_nsto_v1_abi: {
-      args: [
-        FFIType.ptr,
-        FFIType.u64,
-        FFIType.ptr,
-        FFIType.ptr,
-        FFIType.u32,
-        FFIType.ptr,
-      ],
-      returns: FFIType.i32,
-    },
-    noble_verify_hotswap_subsumption_abi: {
-      args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    noble_verify_single_container_magic_abi: {
+      args: [FFIType.ptr, FFIType.u64],
       returns: FFIType.i32,
     },
     noble_compute_base_table_blake3_abi: {

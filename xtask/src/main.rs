@@ -40,7 +40,6 @@ PQC, Lean & Silicon Harnesses:
 Conformance Fixtures & Fuzzing:
   generate-npkg-fixtures       Generate deterministic tests/npkg-conformance-v1 fixtures
   diff-fuzz-5-verifiers        5-verifier differential fuzzer for .npkg containers
-  generate-nsto-fixtures       Generate deterministic tests/nsto-conformance-v1 fixtures
 
 OS/VMM, Release Bundle, Benchmarks & Misc:
   run-noble-os-chv             Boot & smoke-test NobleOS PVH unikernel on Cloud Hypervisor / QEMU
@@ -88,7 +87,6 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         // Worker 4 (xt-conformance)
         "generate-npkg-fixtures" => xtask::npkg_fixtures::run(args),
         "diff-fuzz-5-verifiers" => xtask::npkg_diff_fuzz::run(args),
-        "generate-nsto-fixtures" => xtask::nsto_fixtures::run(args),
 
         // Worker 5 (xt-os-release)
         "run-noble-os-chv" => xtask::os_vmm::run_noble_os_chv(args),

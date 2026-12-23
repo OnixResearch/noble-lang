@@ -48,7 +48,6 @@ pub mod rpc;
 pub mod rsi_eval_runner;
 #[cfg(feature = "posix-host")]
 pub mod snapshot_clone;
-pub mod store_linked_port;
 
 #[cfg(feature = "posix-host")]
 pub use rpc::client;

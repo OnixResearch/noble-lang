@@ -1,0 +1,29 @@
+= Vault 90 — Retire `.nsto` Secondary Container, Formally Proved Single-Container Store-Native `.npkg` v3 CAS DAG & Gate 21
+:scope: noble
+:milestone: single-container-store-native-cas-dag-v1
+
+== 1. Summary
+
+Permanently retired the redundant `.nsto` binary container format and collapsed Noble onto **ONE** executable wire container (`.npkg` v3, magic `NPKG\x03\x00\x00\x00`) plus Unison-style Store-Native content-addressed DAG nodes (`StoreCasNode` + Verus-verified `NDEP\x01\x00\x00\x00` dependency records). Closed the last two `PIN-ONLY` W^X seal sites and drove `WX_UNWITNESSED_FLUSH_SITES` to **0** across the entire repository.
+
+== 2. Formal Proofs (Verus `--no-cheating` + Triple-Kernel Lean 4.35)
+
+* **Verus `#![no_std]` Formal Proofs (`cargo xtask verify-verus`, `0` errors):**
+  - `crates/noble-pcc-elf-core/src/npkg_header_core/v3.rs`: `NPKG_DEP_TABLE_MAGIC` (`NDEP\x01\x00\x00\x00`), `validate_single_executable_container_magic`, `lemma_secondary_container_magics_refuted` (mathematically refutes `.nsto`, `.unpkg`, and legacy `.npkg` v1/v2), and `parse_npkg_v3_dep_table_header`.
+  - `crates/noble-pcc-elf-core/src/store_link_core.rs`: Stripped `-1,519` LOC (`2,961 -> 1,442` LOC) of retired `.nsto` container framing while preserving Verus proofs for `StoreCasEntryRecord`, `StoreBaseRegion`, `StoreDepRecordCore`, `validate_store_contract_ids_unique`, `validate_base_table_disjoint_wx`, `resolve_base_table_slot_addr`, `check_store_hotswap_subsumption`, `parse_store_dep_record`, `check_hotswap_dep_not_evicted`, and `validate_store_dep_graph_acyclic`.
+  - `crates/noble-verified-cores/src/store_core.rs`: Added `StoreCoreError::SecondaryContainerForbidden`, `StoreCoreError::RepackedCodeBytesMismatch`, `spec_single_container_cas_node_admitted`, and `check_single_container_cas_node_admitted`.
+  - **Live Verus Receipt:** `noble-pcc-core` `2,637 verified, 0 errors`; `noble-verified-cores` `118 verified, 0 errors`; `804/804` named production obligations, `649` `spec_fns`, `387` `pub const`s, `0` truncated pins.
+* **Triple-Kernel Lean 4.35 Proofs (`verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean`, `flake.nix` `lean-tk-store-dag-composition`):**
+  - Proved `SingleContainerWireMagic`, `npkg_v3_magic_unique`, `retired_nsto_magic_refuted`, `unpkg_magic_refuted`, `legacy_npkg_v2_magic_refuted`, `StoreNativeCasNodeAdmitted`, `store_native_cas_zero_repack_bytes_eq`, `neg_secondary_nsto_container_refuted`, `neg_repacked_code_bytes_refuted`, `neg_unreplayed_cas_node_refuted`, and `store_native_npkg_v3_cas_dag_hotswap_exact` (`0` new `inductive`/`structure` declarations, `lean-core-uniqueness` `0` violations).
+  - **Live Triple-Kernel Receipt:** `#print axioms ⊆ ["propext", "Classical.choice", "Quot.sound"]`, `nanoda_bin` strict 8 MiB stack, `con-ron --verified --jobs=1` (`3,150` decls), and `leanchecker-paranoid --fresh` all passed.
+
+== 3. Full Switchover & Permanent Prevention (Gate 21 + Invariant #20)
+
+* **Retired & Deleted:** Removed `nsto_builder.rs`, `store_linked_emit.rs`, `nsto_witness.rs`, dead 2,313-LOC `tools/noble-execd/src/store_linked_port.rs`, `xtask/src/nsto_fixtures.rs`, all 8 binary fixtures under `tests/nsto-conformance-v1/`, pin-only Bun/Python/Go `.nsto` SDK files, and `noble_verify_nsto_v1_abi` / `noble_verify_hotswap_subsumption_abi` from the C ABI (`tools/noble-verify-abi/`).
+* **Type-Level Enforcement (`compile_fail,E0451`):** `StoreCasNode` in `crates/noble-verify-core/src/store_linked.rs` has private fields and can only be constructed from `.npkg` v3 (`from_npkg_v3_admitted`, `from_npkg_v3_integrity_admitted`, or `from_npkg_v3_structural_unadmitted`). `BareMetalNstoDagDispatcher` rejects unadmitted nodes fail-closed, runs Verus `check_single_container_cas_node_admitted`, and calls witnessed `wx_mark_tlb_flushed_with_witness` (`IcacheFlushWitness`).
+* **End-to-End Live Verification:**
+  - `noble-store-core --test nsto_dag_linker_e2e` (`4/4` PASS), `noble-embed --test pvh_nsto_hotswap_chaos` (real `CodeBindFixture` `.npkg` v3 + `IcacheFlushWitness` + 10-case chaos matrix PASS), `noble-iroh-store --test composed_blake3_dag_hotswap_e2e --release` (real Lean 4.35 BLAKE3 V1 + 11 B trampoline parent + Fast EVEX `.npkg` v3 CAS DAG PASS), `noble-verify-abi --test abi_conformance` (`7/7` PASS incl. freestanding C99 `-Wall -Wextra -Werror` and `noble_verify_single_container_magic_abi`), and `dogfood_d8_53kernel_store_dag_e2e --release` (58-node / 53-kernel Store-Native `.npkg` v3 CAS DAG + 4 live AMD Zen 5 zero-reproof hot-swaps PASS).
+  - `cargo xtask check-tcb-hygiene` **`21/21` PASS** including new **Gate 21 (`Single-Executable-Container & Zero-Secondary-Format Ratchet`)**: `0` `.nsto` files, `0` retired `.nsto` symbols across `882` code files, `0` `WX_UNWITNESSED_FLUSH_SITES`, `0` `PIN-ONLY` W^X seal sites, `6 <= 6` allowlisted scripts, `26/26` `compile_fail` doctests, and verified Verus + Lean 4.35 proof attachment.
+  - Recorded **Never-Regress TCB Invariant #20** in `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc §7` and ratcheted `docs/tcb-rule-ledger.json` (`store_link_core.rs`: `2,961 -> 1,460`, `store_linked.rs`: `834 -> 820`).
+
+Upstream Friction: kiln: `kiln_claim` returned `503 fleet_cluster_not_leader` (no term-121 leader known) and `kiln-fleet` hit `Permission denied` on host secret key -> logged blocker after confirming `kiln_claims` returned 0 active conflicts.

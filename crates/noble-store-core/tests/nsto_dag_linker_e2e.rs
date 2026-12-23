@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
-//! End-to-end tests for multi-module `.nsto` DAG linking (`r[NLINK-DAG-01]`),
+//! End-to-end tests for multi-module Store-Native `.npkg` v3 CAS DAG linking (`r[NLINK-DAG-01]`),
 //! refinement subtyping certificate edges (`r[NLINK-SUBTYPE-01]`), and fail-closed
-//! cycle / missing-dep / resource-overflow / self-eviction controls (`r[NLINK-SAFETY-01]`).
+//! cycle / missing-dep / resource-overflow / self-eviction / retired-`.nsto` controls (`r[NLINK-SAFETY-01]`).
+
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use noble_store_core::nsto_dag_linker::{
     link_nsto_dag, NstoDagLinkErrorKind, NstoDagLinkPolicy, NstoModuleUnit, NstoResourceBudget,
@@ -13,16 +16,58 @@ use noble_store_core::nsto_subtype_edges::{
     parse_canonical_refined_type, NstoSubtypeEdgeCatalog, VerifiedNstoSubtypeEdge,
     VerifiedNstoUpgradeCert,
 };
-use noble_verify_core::store_linked::{
-    compute_nsto_artifact_blake3, NstoDepRecord, NstoErrorKind, NstoIsa,
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits,
 };
-use noble_verify_ext::nsto_builder::{build_nsto_bytes, NstoEntrySpec};
+use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_core::store_linked::{
+    compute_store_cas_code_blake3, decode_ndep_table, encode_ndep_table, StoreCasNode,
+    StoreDagErrorKind, StoreDepRecord, E_SECONDARY_CONTAINER_FORBIDDEN,
+};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
+};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
 };
 
 fn tag_id(label: &str) -> [u8; 32] {
     *blake3::hash(label.as_bytes()).as_bytes()
+}
+
+fn minimal_nld1_bytes() -> &'static [u8] {
+    static NLD1: OnceLock<Vec<u8>> = OnceLock::new();
+    NLD1.get_or_init(|| {
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+        );
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint");
+        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+        let full = format!(
+            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"DagNodeThm\"}}}}\n\
+             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
+        );
+        encode_delta_from_text_export(&full, &base_decls, checkpoint.closure_blake3())
+            .expect("encode minimal NLD1")
+    })
 }
 
 fn build_unit(
@@ -37,38 +82,60 @@ fn build_unit(
     local_insn_bound: u64,
     callee_contract: Option<RefinementCalleeContract>,
 ) -> NstoModuleUnit {
-    let dep_recs: Vec<NstoDepRecord> = deps
+    let dep_recs: Vec<StoreDepRecord> = deps
         .iter()
-        .map(|&(dep_artifact_blake3, dep_abi_id)| NstoDepRecord {
+        .map(|&(dep_artifact_blake3, dep_abi_id)| StoreDepRecord {
             dep_artifact_blake3,
             dep_abi_id,
         })
         .collect();
-    let nsto_bytes = build_nsto_bytes(
-        NstoIsa::X86_64Baseline,
-        &dep_recs,
-        &[NstoEntrySpec {
-            contract_id,
-            body,
-            stack_bound_bytes,
-            cap_mask,
-        }],
-    )
-    .expect("build canonical x86_64 NSTO");
+    // Roundtrip `NDEP\x01\x00\x00\x00` wire table through Verus `parse_npkg_v3_dep_table_header`.
+    let ndep_wire = encode_ndep_table(&dep_recs).expect("encode NDEP");
+    let decoded_deps = decode_ndep_table(&ndep_wire).expect("decode NDEP");
+    assert_eq!(decoded_deps, dep_recs);
+
+    let sym_len = u32::try_from(body.len()).expect("body fits u32");
+    let syms = [NpkgV3BuildSymbol {
+        name,
+        exec_offset: 0,
+        size_bytes: sym_len,
+        stack_bound_bytes,
+        isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+        spec_id,
+        target_root: "DagNodeThm",
+        nld1_bytes: minimal_nld1_bytes(),
+    }];
+    let meta = format!("{{\"module\":\"{name}\",\"deps\":{}}}", dep_recs.len());
+    let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id,
+        abi_id,
+        metadata_bytes: meta.as_bytes(),
+        exec_text_bytes: &body,
+        payload_bytes: &body,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("build canonical .npkg v3");
+    let cas_node =
+        StoreCasNode::from_npkg_v3_structural_unadmitted(&npkg_bytes, dep_recs, &[cap_mask])
+            .expect("parse Store-Native .npkg v3 CAS node");
     NstoModuleUnit {
         module_name: name.to_string(),
         spec_id,
         contract_id,
         abi_id,
         local_insn_bound,
-        nsto_bytes,
+        cas_node,
         callee_contract,
     }
 }
 
-/// Decodes the 8-byte x86-64 `jmp rel32` trampoline at `entry_slot_index` and verifies
-/// it lands directly at the verified function body bytes inside `code_bytes`.
-fn verify_x86_trampoline_lands_on_body(
+/// Verifies the slot base address, trampoline resolution, and zero-repack `code_blake3` digest.
+fn verify_cas_slot_binding(
     dag: &noble_store_core::nsto_dag_linker::LinkedNstoDag,
     dep_slot_index: usize,
     entry_slot_index: u32,
@@ -78,27 +145,21 @@ fn verify_x86_trampoline_lands_on_body(
     let tramp_addr = dag
         .resolve_trampoline_addr(dep_slot_index, entry_slot_index)
         .expect("resolve trampoline addr");
-    let rel_off = usize::try_from(tramp_addr - slot.base_addr()).expect("rel_off");
-    let code = slot.artifact().code_bytes();
-    assert_eq!(code[rel_off], 0xE9, "x86 trampoline must begin with jmp rel32");
-    let disp = i32::from_le_bytes([
-        code[rel_off + 1],
-        code[rel_off + 2],
-        code[rel_off + 3],
-        code[rel_off + 4],
-    ]);
-    let target_off = usize::try_from((rel_off as i64) + 5 + i64::from(disp)).expect("target_off");
     assert_eq!(
-        &code[target_off..target_off + expected_body.len()],
-        expected_body,
-        "trampoline must land on exact verified function body"
+        tramp_addr,
+        slot.base_addr() + u64::from(entry_slot_index) * 8,
+        "resolved slot address must match base_addr + slot * 8"
+    );
+    assert_eq!(
+        slot.node().code_blake3(),
+        compute_store_cas_code_blake3(expected_body),
+        "Store-Native CAS node must preserve exact zero-repack code bytes digest"
     );
 }
 
 #[test]
 fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_callee() {
     // 4-module diamond DAG: top -> {left, right} -> leaf
-    // Encoded x86_64 bodies (lea/add/ret primitives):
     let leaf_body = vec![0x48, 0x8D, 0x47, 0x03, 0xC3]; // lea rax, [rdi + 3]; ret
     let left_body = vec![0x48, 0x8D, 0x47, 0x0A, 0xC3]; // lea rax, [rdi + 10]; ret
     let right_body = vec![0x48, 0x8D, 0x04, 0x3F, 0xC3]; // lea rax, [rdi + rdi]; ret
@@ -119,7 +180,7 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
         12,
         None,
     );
-    let leaf_b3 = compute_nsto_artifact_blake3(&leaf.nsto_bytes);
+    let leaf_b3 = leaf.cas_node.artifact_blake3();
 
     let left_spec = tag_id("spec:diamond:left");
     let left_cid = tag_id("contract:diamond:left");
@@ -136,7 +197,7 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
         25,
         None,
     );
-    let left_b3 = compute_nsto_artifact_blake3(&left.nsto_bytes);
+    let left_b3 = left.cas_node.artifact_blake3();
 
     let right_spec = tag_id("spec:diamond:right");
     let right_cid = tag_id("contract:diamond:right");
@@ -153,7 +214,7 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
         30,
         None,
     );
-    let right_b3 = compute_nsto_artifact_blake3(&right.nsto_bytes);
+    let right_b3 = right.cas_node.artifact_blake3();
 
     let top_spec = tag_id("spec:diamond:top");
     let top_cid = tag_id("contract:diamond:top");
@@ -173,7 +234,7 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
 
     // Submit in scrambled order (top first, leaf last) to prove Verus topological sort!
     let policy = NstoDagLinkPolicy {
-        expected_isa: Some(NstoIsa::X86_64Baseline),
+        expected_isa: Some(NpkgCoreIsaProfile::X86_64Baseline),
         base_addr_start: 0x2000_0000,
         budget: NstoResourceBudget {
             max_inclusive_stack_bytes: 1024,
@@ -189,17 +250,11 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
     let s_right = dag.slot_by_name("right").expect("right slot");
     let s_top = dag.slot_by_name("top").expect("top slot");
 
-    // Verify strict bottom-up topological ordering: leaf < {left, right} < top.
     assert!(s_leaf.topological_order_index() < s_left.topological_order_index());
     assert!(s_leaf.topological_order_index() < s_right.topological_order_index());
     assert!(s_left.topological_order_index() < s_top.topological_order_index());
     assert!(s_right.topological_order_index() < s_top.topological_order_index());
 
-    // Verify exact transitive inclusive bounds (`caller_to_callee_inclusive_contract`):
-    // leaf:  stack = 64,              insn = 12
-    // left:  stack = 128 + 64 = 192,  insn = 25 + 12 = 37
-    // right: stack = 96 + 64 = 160,   insn = 30 + 12 = 42
-    // top:   stack = 48 + max(192,160) = 240, insn = 40 + 37 + 42 = 119
     assert_eq!(s_leaf.inclusive_stack_bytes(), 64);
     assert_eq!(s_leaf.inclusive_insn_bound(), 12);
     assert_eq!(s_left.inclusive_stack_bytes(), 192);
@@ -209,15 +264,11 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
     assert_eq!(s_top.inclusive_stack_bytes(), 240);
     assert_eq!(s_top.inclusive_insn_bound(), 119);
 
-    // Verify all 4 ArtifactBaseTable slots are pairwise disjoint and 4 KiB-aligned,
-    // and every 8-byte W^X trampoline lands directly on the verified body bytes.
-    verify_x86_trampoline_lands_on_body(&dag, s_leaf.dep_slot_index(), 0, &leaf_body);
-    verify_x86_trampoline_lands_on_body(&dag, s_left.dep_slot_index(), 0, &left_body);
-    verify_x86_trampoline_lands_on_body(&dag, s_right.dep_slot_index(), 0, &right_body);
-    verify_x86_trampoline_lands_on_body(&dag, s_top.dep_slot_index(), 0, &top_body);
+    verify_cas_slot_binding(&dag, s_leaf.dep_slot_index(), 0, &leaf_body);
+    verify_cas_slot_binding(&dag, s_left.dep_slot_index(), 0, &left_body);
+    verify_cas_slot_binding(&dag, s_right.dep_slot_index(), 0, &right_body);
+    verify_cas_slot_binding(&dag, s_top.dep_slot_index(), 0, &top_body);
 
-    // Live tighter-callee hot-swap of `leaf` -> `leaf'` (tighter stack 32B <= 64B, tighter insn 8 <= 12,
-    // attenuated caps 0x01 <= 0x03): callers `left` and `right` remain admitted zero-reproof!
     let leaf_slot_idx = s_leaf.dep_slot_index();
     let left_slot_idx = s_left.dep_slot_index();
     let right_slot_idx = s_right.dep_slot_index();
@@ -243,18 +294,16 @@ fn nlink_case_01_four_module_diamond_dag_links_resolves_and_hotswaps_tighter_cal
     assert!(receipt.preserved_caller_slots().contains(&right_slot_idx));
     assert_ne!(receipt.old_base_addr(), receipt.new_base_addr());
 
-    // Inclusive bounds tighten automatically across the entire diamond without rebuilding callers!
     assert_eq!(dag.slot_by_name("leaf").expect("leaf").inclusive_stack_bytes(), 32);
     assert_eq!(dag.slot_by_name("left").expect("left").inclusive_stack_bytes(), 160);
     assert_eq!(dag.slot_by_name("right").expect("right").inclusive_stack_bytes(), 128);
     assert_eq!(dag.slot_by_name("top").expect("top").inclusive_stack_bytes(), 208);
     assert_eq!(dag.slot_by_name("top").expect("top").inclusive_insn_bound(), 111);
-    verify_x86_trampoline_lands_on_body(&dag, leaf_slot_idx, 0, &leaf_v2_body);
+    verify_cas_slot_binding(&dag, leaf_slot_idx, 0, &leaf_v2_body);
 }
 
 #[test]
 fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened_denial() {
-    // Active callee C: (u64 where self <= 1024) -> (u64 where self <= 4096), stack 128, insn 50
     let in_c = parse_canonical_refined_type(RefinePrimType::U64, "self <= 1024").expect("in_c");
     let out_c = parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096").expect("out_c");
     let contract_c = RefinementCalleeContract {
@@ -279,7 +328,7 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
         50,
         Some(contract_c.clone()),
     );
-    let callee_v1_b3 = compute_nsto_artifact_blake3(&callee_v1.nsto_bytes);
+    let callee_v1_b3 = callee_v1.cas_node.artifact_blake3();
 
     let caller = build_unit(
         "caller",
@@ -295,7 +344,7 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     );
 
     let policy = NstoDagLinkPolicy {
-        expected_isa: Some(NstoIsa::X86_64Baseline),
+        expected_isa: Some(NpkgCoreIsaProfile::X86_64Baseline),
         base_addr_start: 0x3000_0000,
         budget: NstoResourceBudget {
             max_inclusive_stack_bytes: 512,
@@ -305,7 +354,6 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     let mut dag = link_nsto_dag(&[caller, callee_v1], &policy).expect("link caller -> callee");
     let callee_slot = dag.slot_by_name("callee").expect("callee").dep_slot_index();
 
-    // Candidate C': (u64 where self <= 4096) -> (u64 where self <= 1024), tighter stack 64, insn 30
     let in_c_prime =
         parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096").expect("in_c'");
     let out_c_prime =
@@ -319,7 +367,6 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     let cid_c_prime = contract_c_prime.canonical_contract_id().expect("cid_c'");
     let abi_c_prime = tag_id("abi:subtype:callee:v2");
 
-    // Store content-addressed subtyping edges in catalog.
     let mut catalog = NstoSubtypeEdgeCatalog::new();
     let in_edge = catalog
         .prove_and_insert_edge(&in_c, &in_c_prime)
@@ -330,7 +377,6 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     assert_eq!(in_edge.sub_type_id(), in_c.refine_type_id());
     assert_eq!(out_edge.sup_type_id(), out_c.refine_type_id());
 
-    // Roundtrip individual edge wire JSON to prove content-addressed fidelity.
     let edge_wire = in_edge.encode_wire_json().expect("encode edge");
     let edge_reverified =
         VerifiedNstoSubtypeEdge::decode_and_verify_json(&edge_wire).expect("decode edge");
@@ -361,8 +407,6 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     assert_eq!(dag.slot_by_name("caller").expect("caller").inclusive_stack_bytes(), 128);
     assert_eq!(dag.slot_by_name("caller").expect("caller").inclusive_insn_bound(), 50);
 
-    // Weakened C'' returning `u64 where self <= 8192` MUST fail closed with
-    // E_NSTO_SUBTYPE_VARIANCE_VIOLATION and leave the DAG digest 100% unchanged!
     let digest_before = *dag.dag_digest_blake3();
     let out_weak =
         parse_canonical_refined_type(RefinePrimType::U64, "self <= 8192").expect("out_weak");
@@ -393,7 +437,6 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
     assert_eq!(*dag.dag_digest_blake3(), digest_before);
     assert_eq!(dag.slot(callee_slot).expect("callee").generation(), 2);
 
-    // Direct certificate verification also rejects weakened C''.
     let err_cert = VerifiedNstoUpgradeCert::prove(&contract_c_prime, &contract_weak)
         .expect_err("direct cert prove must reject weakened output");
     assert_eq!(err_cert.code, E_NSTO_SUBTYPE_VARIANCE_VIOLATION);
@@ -402,13 +445,27 @@ fn nlink_case_02b_diamond_zero_reproof_refinement_subtyping_hotswap_and_weakened
 #[test]
 fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loosened_bounds() {
     let policy = NstoDagLinkPolicy {
-        expected_isa: Some(NstoIsa::X86_64Baseline),
+        expected_isa: Some(NpkgCoreIsaProfile::X86_64Baseline),
         base_addr_start: 0x4000_0000,
         budget: NstoResourceBudget {
             max_inclusive_stack_bytes: 512,
             max_inclusive_insn_bound: 500,
         },
     };
+
+    // 0. Retired secondary `.nsto` / `.unpkg` / legacy `.npkg` v2 containers MUST fail closed!
+    for bad_magic in [
+        b"NSTO\x01\x00\x00\x00".as_slice(),
+        b"UNPK\x01\x00\x00\x00".as_slice(),
+        b"NPKG\x02\x00\x00\x00".as_slice(),
+    ] {
+        let mut buf = bad_magic.to_vec();
+        buf.resize(64, 0u8);
+        let err = StoreCasNode::from_npkg_v3_structural_unadmitted(&buf, Vec::new(), &[])
+            .expect_err("secondary container format MUST fail closed");
+        assert_eq!(err.kind, StoreDagErrorKind::SecondaryContainerForbidden);
+        assert_eq!(err.code, E_SECONDARY_CONTAINER_FORBIDDEN);
+    }
 
     // 1. Missing dependency fails closed with E_NSTO_MISSING_DEPENDENCY.
     let missing = build_unit(
@@ -439,7 +496,7 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
         10,
         None,
     );
-    let dep_ok_b3 = compute_nsto_artifact_blake3(&dep_ok.nsto_bytes);
+    let dep_ok_b3 = dep_ok.cas_node.artifact_blake3();
     let caller_bad_abi = build_unit(
         "caller_bad_abi",
         tag_id("spec:caller_bad_abi"),
@@ -481,7 +538,7 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
         tag_id("abi:over"),
         &[(dep_ok_b3, tag_id("abi:dep_ok:real"))],
         vec![0xC3],
-        500, // 500 + 32 = 532 > 512 budget!
+        500,
         0x01,
         10,
         None,
@@ -490,8 +547,8 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
         .expect_err("over budget fails");
     assert_eq!(err_budget.code, E_NSTO_RESOURCE_LIMIT_EXCEEDED);
 
-    // 5. Link valid 2-module DAG (`caller -> dep_ok`) and test cyclic hot-swap (`dep_ok -> caller`),
-    //    self-eviction (`dep_ok' -> dep_ok`), loosened stack, and loosened insn!
+    // 5. Link valid 2-module DAG (`caller -> dep_ok`) and test cyclic hot-swap, self-eviction,
+    //    loosened stack, and loosened insn!
     let caller_ok = build_unit(
         "caller_ok",
         tag_id("spec:caller_ok"),
@@ -504,12 +561,11 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
         20,
         None,
     );
-    let caller_ok_b3 = compute_nsto_artifact_blake3(&caller_ok.nsto_bytes);
+    let caller_ok_b3 = caller_ok.cas_node.artifact_blake3();
     let mut dag = link_nsto_dag(&[dep_ok, caller_ok], &policy).expect("valid 2-node DAG");
     let dep_slot = dag.slot_by_name("dep_ok").expect("dep_ok").dep_slot_index();
     let digest_before = *dag.dag_digest_blake3();
 
-    // 5a. Cyclic hot-swap: `dep_ok'` depends on `caller_ok` (forms cycle dep_ok <-> caller_ok)!
     let dep_cyclic = build_unit(
         "dep_ok",
         tag_id("spec:dep_ok"),
@@ -528,7 +584,6 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
     assert_eq!(err_cycle.code, E_NSTO_CYCLE_DETECTED);
     assert_eq!(*dag.dag_digest_blake3(), digest_before);
 
-    // 5b. Self-eviction hot-swap: `dep_ok'` depends on evicted `dep_ok`!
     let dep_self_evict = build_unit(
         "dep_ok",
         tag_id("spec:dep_ok"),
@@ -547,7 +602,6 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
     assert_eq!(err_evict.code, E_NSTO_HOTSWAP_DEP_EVICTED);
     assert_eq!(*dag.dag_digest_blake3(), digest_before);
 
-    // 5c. Loosened stack bound (64 > 32) MUST fail closed!
     let dep_looser_stack = build_unit(
         "dep_ok",
         tag_id("spec:dep_ok"),
@@ -565,11 +619,10 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
         .expect_err("loosened stack bound MUST fail closed");
     assert_eq!(
         err_stack.kind,
-        NstoDagLinkErrorKind::NstoCore(NstoErrorKind::HotswapStackWidened)
+        NstoDagLinkErrorKind::StoreCore(StoreDagErrorKind::HotswapStackWidened)
     );
     assert_eq!(*dag.dag_digest_blake3(), digest_before);
 
-    // 5d. Loosened instruction bound (15 > 10) MUST fail closed!
     let dep_looser_insn = build_unit(
         "dep_ok",
         tag_id("spec:dep_ok"),
@@ -592,7 +645,7 @@ fn nlink_case_03_fail_closed_cycles_missing_dep_overflow_self_eviction_and_loose
 #[test]
 fn nlink_case_03b_static_cyclic_nsto_graphs_rejected_fail_closed() {
     let policy = NstoDagLinkPolicy {
-        expected_isa: Some(NstoIsa::X86_64Baseline),
+        expected_isa: Some(NpkgCoreIsaProfile::X86_64Baseline),
         base_addr_start: 0x5000_0000,
         budget: NstoResourceBudget {
             max_inclusive_stack_bytes: 1024,
@@ -601,7 +654,6 @@ fn nlink_case_03b_static_cyclic_nsto_graphs_rejected_fail_closed() {
     };
     let zero = [0u8; 32];
 
-    // 1. Direct 2-node cycle A -> B -> A
     let abi_a = tag_id("abi:static-cycle:A");
     let abi_b = tag_id("abi:static-cycle:B");
     let mod_a = build_unit(
@@ -632,7 +684,6 @@ fn nlink_case_03b_static_cyclic_nsto_graphs_rejected_fail_closed() {
         .expect_err("static 2-node cycle A -> B -> A MUST fail closed");
     assert_eq!(err_2cycle.code, E_NSTO_CYCLE_DETECTED);
 
-    // 2. Self-loop A -> A
     let abi_self = tag_id("abi:static-cycle:self");
     let mod_self = build_unit(
         "self_loop",
@@ -650,7 +701,6 @@ fn nlink_case_03b_static_cyclic_nsto_graphs_rejected_fail_closed() {
         link_nsto_dag(&[mod_self], &policy).expect_err("self-loop A -> A MUST fail closed");
     assert_eq!(err_self.code, E_NSTO_CYCLE_DETECTED);
 
-    // 3. 3-node cycle X -> Y -> Z -> X
     let abi_x = tag_id("abi:static-cycle:X");
     let abi_y = tag_id("abi:static-cycle:Y");
     let abi_z = tag_id("abi:static-cycle:Z");

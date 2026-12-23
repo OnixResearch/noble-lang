@@ -244,23 +244,15 @@
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs",
       "verus_prod_fns": [
-        "align_up_16_u64",
-        "check_nsto_hotswap_subsumption",
-        "parse_nsto_entry_record",
-        "parse_nsto_header",
+        "check_store_hotswap_subsumption",
         "resolve_base_table_slot_addr",
         "validate_a64_trampoline_b_imm26",
         "validate_base_table_disjoint_wx",
-        "validate_nsto_code_gaps",
-        "validate_nsto_contract_ids_unique",
-        "validate_nsto_entry_record",
-        "validate_nsto_entry_table",
-        "validate_nsto_layout_bounds",
-        "validate_nsto_trampolines",
+        "validate_store_contract_ids_unique",
         "validate_x86_trampoline_jmp_rel32"
       ],
       "verus_witness_fns": [
-        "witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption"
+        "witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption"
       ],
       "prod_caller_files": []
     },
@@ -310,7 +302,7 @@
       "verus_prod_fns": [
         "resolve_base_table_slot_addr",
         "validate_base_region",
-        "validate_nsto_code_gaps"
+        "validate_x86_trampoline_jmp_rel32"
       ],
       "verus_witness_fns": [
         "witness_store_link_core_page_rounding_wraparound_and_runtime_fail_closed"
@@ -1383,8 +1375,7 @@
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
       "verus_prod_fns": [
-        "validate_nsto_entry_record",
-        "validate_nsto_entry_table"
+        "validate_a64_trampoline_b_imm26"
       ],
       "verus_witness_fns": [
         "witness_aarch64_rejects_unaligned_body_len_and_code_len"
@@ -1399,8 +1390,7 @@
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
       "verus_prod_fns": [
-        "validate_nsto_contract_ids_unique",
-        "validate_nsto_layout_bounds"
+        "validate_store_contract_ids_unique"
       ],
       "verus_witness_fns": [
         "witness_enforces_64_mib_max_file_bytes_and_gt_256_contract_id_uniqueness"
@@ -4411,13 +4401,14 @@
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_prod_fns": [
-        "align_up_16_u64",
-        "check_nsto_hotswap_subsumption",
-        "parse_nsto_entry_record",
-        "parse_nsto_header"
+        "check_store_hotswap_subsumption",
+        "parse_store_dep_record",
+        "resolve_base_table_slot_addr",
+        "validate_base_table_disjoint_wx",
+        "validate_store_contract_ids_unique"
       ],
       "verus_witness_fns": [
-        "witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption"
+        "witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption"
       ],
       "prod_caller_files": [
         "crates/noble-verify-core/src/store_linked.rs"
@@ -4431,13 +4422,14 @@
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_prod_fns": [
-        "align_up_16_u64",
-        "check_nsto_hotswap_subsumption",
-        "parse_nsto_entry_record",
-        "parse_nsto_header"
+        "check_store_hotswap_subsumption",
+        "parse_store_dep_record",
+        "resolve_base_table_slot_addr",
+        "validate_base_table_disjoint_wx",
+        "validate_store_contract_ids_unique"
       ],
       "verus_witness_fns": [
-        "witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption"
+        "witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption"
       ],
       "prod_caller_files": [
         "crates/noble-verify-core/src/store_linked.rs"
@@ -4451,13 +4443,14 @@
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_prod_fns": [
-        "align_up_16_u64",
-        "check_nsto_hotswap_subsumption",
-        "parse_nsto_entry_record",
-        "parse_nsto_header"
+        "check_store_hotswap_subsumption",
+        "parse_store_dep_record",
+        "resolve_base_table_slot_addr",
+        "validate_base_table_disjoint_wx",
+        "validate_store_contract_ids_unique"
       ],
       "verus_witness_fns": [
-        "witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption"
+        "witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption"
       ],
       "prod_caller_files": [
         "crates/noble-verify-core/src/store_linked.rs"
@@ -4471,13 +4464,14 @@
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-pcc-elf-core/src/store_link_core.rs",
       "verus_prod_fns": [
-        "align_up_16_u64",
-        "check_nsto_hotswap_subsumption",
-        "parse_nsto_entry_record",
-        "parse_nsto_header"
+        "check_store_hotswap_subsumption",
+        "parse_store_dep_record",
+        "resolve_base_table_slot_addr",
+        "validate_base_table_disjoint_wx",
+        "validate_store_contract_ids_unique"
       ],
       "verus_witness_fns": [
-        "witness_store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption"
+        "witness_store_link_core_cas_dag_trampolines_base_table_and_hotswap_subsumption"
       ],
       "prod_caller_files": [
         "crates/noble-verify-core/src/store_linked.rs"

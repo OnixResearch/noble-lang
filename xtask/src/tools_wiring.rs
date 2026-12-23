@@ -745,6 +745,9 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "theorem blake3_v1_to_fast_evex_zero_reproof_hotswap",
                 "theorem trampoline_parent_blake3_v1_to_fast_evex_exact",
                 "theorem neg_empty_bytes_not_blake3_leaf",
+                "theorem npkg_v3_magic_unique",
+                "theorem retired_nsto_magic_refuted",
+                "theorem store_native_npkg_v3_cas_dag_hotswap_exact",
             ],
         ),
         (
@@ -754,6 +757,9 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "lean-tk-standards-npkg-v3-contracts",
                 "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
                 "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact",
+                "NobleStoreDagCompositionProof.npkg_v3_magic_unique",
+                "NobleStoreDagCompositionProof.retired_nsto_magic_refuted",
+                "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact",
             ],
         ),
         (
@@ -784,6 +790,7 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "pub fn check_store_first_execution_admitted",
                 "pub fn check_zero_reproof_leaf_hotswap",
                 "pub fn check_bao_chunk_bounds",
+                "pub fn check_single_container_cas_node_admitted",
             ],
         ),
         (
@@ -813,11 +820,13 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             "tools/noble-iroh-store/src/dag_compose_cli.rs",
             &[
                 "check_store_first_execution_admitted",
+                "check_single_container_cas_node_admitted",
                 "check_zero_reproof_leaf_hotswap",
                 "FleetNpkgV3CaStore",
                 "BareMetalNstoDagDispatcher",
                 "BLAKE3_TRAMPOLINE_PARENT_X86",
-                "verify_nsto_hotswap_subsumption",
+                "check_cas_node_hotswap_subsumption",
+                "StoreCasNode::from_npkg_v3_admitted",
                 "split_newline_aligned_leanexport_chunks",
             ],
         ),
