@@ -2013,8 +2013,67 @@ impl ExportDag {
         self.levels.get(&id).map(|r| r.level)
     }
 
+    /// Returns the concrete `Nat` universe level value when `id` is a concrete numeral level.
+    pub fn level_nat_val(&self, id: u64) -> Option<u64> {
+        self.levels
+            .get(&id)
+            .and_then(|l| (l.nat_val != u32::MAX).then_some(l.nat_val as u64))
+    }
+
     pub fn get_expr(&self, id: u64) -> Option<&ExportExpr> {
         self.exprs.get(&id).map(|r| &r.expr)
+    }
+
+    /// Strips up to 64 outer `MData` wrappers from `id`.
+    pub fn strip_mdata_id(&self, id: u64) -> Result<u64, OptionBNoStdError> {
+        self.strip_mdata(id)
+    }
+
+    /// Returns `true` iff `root_id` syntactically references constant `target_const`.
+    pub fn expr_references_const(
+        &self,
+        root_id: u64,
+        target_const: &str,
+    ) -> Result<bool, OptionBNoStdError> {
+        let mut deps = BTreeSet::new();
+        self.collect_expr_deps(root_id, &mut deps)?;
+        Ok(self
+            .names
+            .lookup_dotted(target_const)
+            .is_some_and(|cid| deps.contains(&cid)))
+    }
+
+    /// Decodes a closed `List UInt8` / `List (List UInt8)` `def` declaration strictly against
+    /// `authorized_base` prelude pins (`Option B` byte-list binding).
+    pub fn decode_bytes_def_with_base(
+        &self,
+        def_name: &str,
+        layout: ByteListLayout,
+        authorized_base: &BTreeSet<u32>,
+    ) -> Result<Vec<u8>, OptionBNoStdError> {
+        let decl = self
+            .get_decl_by_str(def_name)
+            .filter(|d| d.kind == ExportDeclKind::Def)
+            .ok_or_else(|| {
+                OptionBNoStdError::new(
+                    E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
+                    format!("Option B export missing byte-list def `{def_name}`"),
+                )
+            })?;
+        if !decl.level_params.is_empty() {
+            return Err(OptionBNoStdError::new(
+                E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
+                format!("byte-list def `{def_name}` must have empty levelParams"),
+            ));
+        }
+        self.verify_list_type_term(&(decl.type_expr, None), layout, authorized_base)?;
+        let val_id = decl.value_expr.ok_or_else(|| {
+            OptionBNoStdError::new(
+                E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
+                format!("byte-list def `{def_name}` has no value"),
+            )
+        })?;
+        self.decode_bytes_expr(val_id, layout, authorized_base)
     }
 
     pub fn expr_merkle_digest(&self, id: u64) -> Result<[u8; 32], OptionBNoStdError> {
@@ -2788,7 +2847,8 @@ impl ExportDag {
                 continue;
             }
             if (self.names.matches_dotted_str(nm, "UInt8.ofNat")
-                || self.names.matches_dotted_str(nm, "UInt8.mk"))
+                || self.names.matches_dotted_str(nm, "UInt8.mk")
+                || self.names.matches_dotted_str(nm, "UInt8.ofBitVec"))
                 && args.len() == 1
             {
                 self.require_authorized_prelude(nm, authorized_base, "UInt8 ctor")?;

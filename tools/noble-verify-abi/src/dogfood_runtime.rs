@@ -299,6 +299,36 @@ impl AdmittedStoreWorldRuntime {
         }
     }
 
+    /// Invoke an admitted pure-scalar (zero-pointer) symbol taking up to 6 `i64` arguments.
+    ///
+    /// # Safety
+    /// The caller must ensure the admitted symbol obeys the System V AMD64 / AAPCS64 integer-only
+    /// calling convention with `<= 6` scalar arguments and zero pointer dereferences.
+    pub unsafe fn call_symbol_scalar_6arg(
+        &self,
+        symbol: &str,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        let info = self.symbols.get(symbol).ok_or_else(|| {
+            DogfoodRuntimeError::new(
+                E_DOGFOOD_UNKNOWN_SYMBOL,
+                format!("unknown admitted symbol `{symbol}`"),
+            )
+        })?;
+        // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
+        // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
+        unsafe {
+            self.exec_port
+                .exec_scalar_6arg(&self.sealed, info.exec_offset, a0, a1, a2, a3, a4, a5)
+                .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
+        }
+    }
+
     /// Irreversibly revoke the sealed RX pages to `PROT_NONE` guard pages.
     pub fn revoke_rx(&mut self) -> Result<(), DogfoodRuntimeError> {
         self.exec_port

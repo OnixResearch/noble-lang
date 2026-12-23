@@ -14,7 +14,8 @@ use noble_execd::store_linked_port::{
     EXECD_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE,
 };
 use noble_pcc_core::wx_hotswap_core::{PagePermState, WxPageSlot};
-use noble_verify_core::store_linked::{build_nsto_bytes, NstoDepRecord, NstoEntrySpec, NstoIsa};
+use noble_verify_core::store_linked::{NstoDepRecord, NstoIsa};
+use noble_verify_ext::nsto_builder::{build_nsto_bytes, NstoEntrySpec};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     canonicalize_refinement_type, CanonicalRefinedType, RefinePrimType, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,

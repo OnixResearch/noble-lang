@@ -170,12 +170,12 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 |---|---|---:|
 | [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->47,729<!-- /gen --> |
 | [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->4,201<!-- /gen --> |
-| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->36,631<!-- /gen --> |
-| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->12,020<!-- /gen --> |
+| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->36,456<!-- /gen --> |
+| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->11,231<!-- /gen --> |
 | [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->16,396<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->16,374<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->116,955<!-- /gen -->** |
+| **Total** | | **<!-- gen:loc.tcb-total -->115,991<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->88,561<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->88,386<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 
@@ -184,7 +184,7 @@ Two smaller entry points exist for audits and constrained deployments:
 
 Outside the TCB:
 
-- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->29,776<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
+- The compiler and its IR: [`noble-lower`](crates/noble-lower/), [`noble-ssa`](crates/noble-ssa/) (<!-- gen:loc.noble-ssa -->30,157<!-- /gen --> lines) and [`noble-isa-lap`](crates/noble-isa-lap/).
 - Offline tooling such as [`tools/noble-nld1-export/`](tools/noble-nld1-export/) and [`tools/x86-oracle-ci/`](tools/x86-oracle-ci/).
 - [`crates/noble-research/`](crates/noble-research/), which holds exploratory prototypes. No TCB crate depends on it.
 - [`noble-pcc-core`](crates/noble-pcc-core/) (<!-- gen:loc.noble-pcc-core -->27,663<!-- /gen --> lines), an optional extension behind the `pvh-audit` feature that adds a Verus-verified page-table audit for PVH unikernel images.

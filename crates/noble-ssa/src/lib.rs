@@ -7,6 +7,7 @@
 
 pub mod affine_check;
 pub mod block_params;
+pub mod flat_eval;
 pub mod identity;
 pub mod ir;
 pub mod nssa_call_ir;

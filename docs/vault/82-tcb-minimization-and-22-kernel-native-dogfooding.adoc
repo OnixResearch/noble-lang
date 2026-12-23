@@ -1,0 +1,52 @@
+= Wave M1+M2+D4: TCB Minimization (-964 TCB Prod LOC) & 22-Kernel Live Native `.npkg` v3 Dogfooding
+:scope: noble
+:status: verified
+
+== Summary
+
+Executed three focused waves eliminating **~1,865 net lines** of duplicated/unneeded code (including **`-964` unverified Rust TCB production LOC**, permanently ratcheted from `69,226 -> 68,262`) while expanding live OS-W^X native `.npkg` v3 dogfooding from **15 to 22** distinct compiled `.nssa` kernels running directly inside admitted `PROT_READ | PROT_EXEC` memory.
+
+== Wave M1 — Unverified TCB Minimization (`69,226 -> 68,262`, `-964` Prod LOC)
+
+1. **Eliminated 938-line duplicate `ParsedExportDag` NDJSON parser/Merkle-hasher/byte-list decoder in `crates/noble-witness-check/src/live_replay_so.rs` (`-790` net LOC):**
+   * Added minimal `#![no_std]` helpers (`level_nat_val`, `strip_mdata_id`, `expr_references_const`, `decode_bytes_def_with_base`) and `UInt8.ofBitVec` support (strictly gated by `require_authorized_prelude`) on canonical `noble_verify_core::option_b_dag::ExportDag`.
+   * Deleted `NameSeg`, `LevelEntry`, `DagExprKind`, `DagExpr`, `DagDeclKind`, `DagDecl`, `ParsedExportDag`, `ByteEvalEnv`, `parse_dag_expr`, `parse_decl_obj`, and duplicate byte-list decoding from `live_replay_so.rs`.
+   * `replay_symbol_option_b_export` now parses NDJSON **once** (instead of twice) through the single Verus-backed `#![no_std]` `ExportDag` and decodes standalone artifact byte lists strictly against the verified `STANDALONE_PINNED_LEAN435_PRELUDE_DECLS` set.
+   * Verified with full `noble-witness-check --test witness_check_cli` (`18/18` passed, including live triple-kernel Option B replay and all tamper controls).
+2. **Moved untrusted `NSTO` v1 producer builder out of verifier TCB (`-235` LOC from `crates/noble-verify-core/src/store_linked.rs`):**
+   * Relocated `NstoEntrySpec`, `build_nsto_bytes`, and `append_isa_padding` into out-of-TCB `#![no_std]` `crates/noble-verify-ext/src/nsto_builder.rs` (zero new crate dependencies; updated `pvh_nsto_hotswap_chaos`, `nsto_dag_linker_e2e`, and `tools/noble-execd/tests/nsto_dag_hotswap_chaos`).
+3. **Permanent Downward Ceiling Ratchet (`xtask/src/hygiene.rs`):**
+   * Lowered `UNVERIFIED_TCB_PROD_LOC_CEILING` from `69_226` -> **`68_262`** (total reduction `-18,740` LOC / `-21.5%` since Vault #79's `87,002` baseline).
+   * Removed empty untracked `crates/noble-kernel/` directory tree.
+
+== Wave M2 — Unify Duplicated StoreWorld Evaluators & Dogfood Test Harnesses (`~-900` Net LOC)
+
+1. **Single Canonical Flat-Region StoreWorld AST Evaluator (`crates/noble-ssa/src/flat_eval.rs`):**
+   * Unified the duplicated bounded flat-region evaluators previously copy-pasted across `crates/noble-lower/src/self_evolving_passes.rs` (`-242` net LOC) and `crates/noble-tools/src/self_dogfood_gate.rs` (`-363` net LOC) into one `#![forbid(unsafe_code)]`, zero-`#[allow]` module re-exported via `noble_lower::flat_eval`.
+2. **Single Shared Lean 4.35 Code-Bound `.npkg` v3 Dogfood Harness (`tools/noble-verify-abi/tests/dogfood_harness/mod.rs`):**
+   * Deduplicated `find_lean_tools`, `compile_and_export_lean`, `format_chunked_u8_let_tails` (`noncomputable def` + `let`-tail chunking), `mock_elf64_x86`, and `build_and_admit_x86_npkg_v3` across `dogfood_d1_native_e2e.rs` (`-374` LOC), `dogfood_d2_crypto_sqlite_e2e.rs` (`-369` LOC), and `dogfood_d3_self_quine_e2e.rs` (`-175` LOC).
+
+== Wave D4 — 7 More Proved `.nssa` Kernels Live in OS-W^X `.npkg` v3 (`15 -> 22` Native Kernels)
+
+1. **Pure-Scalar 6-Arg Dispatch (`tools/noble-verify-abi/src/{os_exec_memory.rs,dogfood_runtime.rs}`):**
+   * Added `OsExecMemoryPort::exec_scalar_6arg` and `AdmittedStoreWorldRuntime::call_symbol_scalar_6arg` (`extern "C" fn(i64..i64) -> i64`) for zero-pointer pure-scalar Fleet kernels.
+2. **Typed Safe Native Stdlib/Parser/Fleet Facade (`tools/noble-verify-abi/src/dogfood_stdlib.rs` + `tests/dogfood_d4_stdlib_fleet_e2e.rs`):**
+   * Compiles, code-binds in Lean 4.35 `.npkg` v3, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`), and executes 7 more proved `.nssa` kernels natively:
+     - `kernels/crypto/adler32_swar.nssa` (`noble_adler32`: RFC 1950 KATs `"Wikipedia" -> 0x11E60398`, `4096`/`4097` `0xFF` worst-case chunk boundaries, streaming associativity, 100% parity vs pure-Rust reference).
+     - `kernels/parse/asn1_der_parse.nssa` (`noble_asn1_der_parse`: valid DER SEQUENCE/INTEGER/OCTET STRING + non-canonical/indefinite/truncated/trailing rejections, 100% parity vs `noble_stdlib_asn1_der_header`).
+     - `kernels/parse/cbor_canon_parse.nssa` (`noble_cbor_canon_parse`: RFC 8949 canonical CBOR + non-canonical integer, indefinite array, truncated, and trailing rejections).
+     - `kernels/stdlib/utf8_validate.nssa` (`noble_stdlib_utf8_validate`: ASCII + multi-byte UTF-8 + overlong/surrogate/>U+10FFFF/truncated rejections, 100% parity vs Verus `noble_stdlib_utf8_validate` C-ABI).
+     - `kernels/stdlib/json_scan_validate.nssa` (`noble_stdlib_json_scan_validate`: RFC 8259 objects/arrays/escapes/floats + trailing-comma/leading-zero/control-char/depth-65 rejections, 100% parity vs Verus `noble_stdlib_strict_json_validate` C-ABI on integer-JSON subset).
+     - `kernels/fleet/onix_mesh_drop_fsm.nssa` (`onix_mesh_drop_transition`: exhaustive `7x7` state-transition matrix matching `FleetStoreWorldRefineProof.lean`).
+     - `kernels/fleet/rising_tide_promotion_gate.nssa` (`rising_tide_promotion_gate`: all 7 laws `ALLOW (0)` + `-1..-6`, including anti-substitution and mandatory non-claims even under `hardware_override=1`).
+   * Wired `dogfood_d4_stdlib_fleet_e2e` into Node 3 of `workflows/noble-self-dogfood-100x-rsi.ncl` (`native_kernels_count: 22`, executed live end-to-end via `lattice run`).
+
+== Verification & Receipts
+
+* `cargo --offline xtask verify-verus`: `2,664` + `113` verified, `0` errors.
+* `cargo --offline xtask check-tcb-hygiene`: `20/20` PASS (`noble-pcc` `16,374 <= 16,396`; `unverified_tcb_prod_loc = 68,262 <= 68,262`).
+* `noble-ci-gates check-tcb-rule-ledger` & `lean-core-uniqueness`: PASS (`0` errors).
+* `cargo --offline xtask check-zero-posix` (`7/7`), `check-tools-wiring`, `dev-check` (`5/5`), `test-cleanroom` (`6/6`), `noble-witness-check --test witness_check_cli` (`18/18`), `self_rsi_dogfood_e2e` (`4/4`), `dogfood_d1` (`4/4`), `dogfood_d2` (`3/3`), `dogfood_d3` (`1/1`), `dogfood_d4` (`1/1`): ALL PASS.
+* Live 9-node Lattice DAG `workflows/noble-self-dogfood-100x-rsi.ncl`: `status: succeeded`, `failures: 0` (D1+D2+D3+D4 all passed, `22` live native OS-W^X `.npkg` v3 kernels).
+
+Upstream Friction: none

@@ -14,9 +14,9 @@ use noble_store_core::nsto_subtype_edges::{
     VerifiedNstoUpgradeCert,
 };
 use noble_verify_core::store_linked::{
-    build_nsto_bytes, compute_nsto_artifact_blake3, NstoDepRecord, NstoEntrySpec, NstoErrorKind,
-    NstoIsa,
+    compute_nsto_artifact_blake3, NstoDepRecord, NstoErrorKind, NstoIsa,
 };
+use noble_verify_ext::nsto_builder::{build_nsto_bytes, NstoEntrySpec};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract, E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
 };

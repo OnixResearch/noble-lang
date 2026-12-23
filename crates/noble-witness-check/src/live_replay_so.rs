@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -41,6 +41,10 @@ use noble_pcc::release::option_b_sandbox::{
     OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
 };
 use noble_pcc::strict_json::parse_strict_json_object;
+use noble_verify_core::option_b_dag::{
+    decode_hex32_strict, ByteListLayout, ExportDag, ExportDeclKind, ExportExpr, ExportLit,
+    NOSTD_PINNED_PERMITTED_AXIOM_PINS,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::multisym_so::verify_package_so_with_live_replay;
@@ -53,9 +57,6 @@ pub const STATEMENT_CHECKED_UNADMITTED_STATUS: &str = "statement_checked_unadmit
 pub const LIVE_OPTION_B_DUAL_KERNEL_MODE: &str = "live_option_b_dual_kernel_replayed";
 
 const MAX_SYMBOL_EXPORT_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_DECODED_BYTES: usize = 1024 * 1024;
-const MAX_DECODE_STEPS: usize = 4_000_000;
-const MAX_DAG_LINES: usize = 4_000_000;
 const MAX_AST_DEPTH: usize = 512;
 const MAX_DIAG_BYTES: usize = 256 * 1024;
 
@@ -468,932 +469,146 @@ fn resolve_symbol_export_spec(
 }
 
 // ============================================================================
-// Exact Lean 4.35 NDJSON ExportDag Parser, Merkle Hasher & Byte-List Decoder
+// Canonical `#![no_std]` ExportDag Delegation (`noble_verify_core::option_b_dag`)
 // ============================================================================
 
-#[derive(Clone, Debug)]
-enum NameSeg {
-    Str(String),
-    Num(u64),
-}
-
-#[derive(Clone, Debug)]
-struct LevelEntry {
-    digest: [u8; 32],
-    nat_val: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-enum DagExprKind {
-    BVar(u64),
-    Sort(u64),
-    Const(u64),
-    App(u64, u64),
-    Lam(u64, u64),
-    ForallE(u64, u64),
-    LetE(u64, u64, u64),
-    Proj(u64, u64, u64),
-    NatVal(String),
-    StrVal(String),
-    MData(u64),
-}
-
-#[derive(Clone, Debug)]
-struct DagExpr {
-    digest: [u8; 32],
-    kind: DagExprKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DagDeclKind {
-    Axiom,
-    Thm,
-    Def,
-    Other,
-}
-
-#[derive(Clone, Debug)]
-struct DagDecl {
-    kind: DagDeclKind,
-    level_params_len: usize,
-    type_expr: u64,
-    value_expr: Option<u64>,
-}
-
-struct ParsedExportDag {
-    name_strings: BTreeMap<u64, String>,
-    levels: BTreeMap<u64, LevelEntry>,
-    exprs: BTreeMap<u64, DagExpr>,
-    decls: BTreeMap<String, DagDecl>,
-    axioms: BTreeSet<String>,
-    top_level_decl_count: usize,
-}
-
-fn hash_name_segs(segs: &[NameSeg], hasher: &mut blake3::Hasher) {
-    hasher.update(&(segs.len() as u64).to_le_bytes());
-    for seg in segs {
-        match seg {
-            NameSeg::Str(s) => {
-                hasher.update(&[1u8]);
-                hasher.update(&(s.len() as u64).to_le_bytes());
-                hasher.update(s.as_bytes());
-            }
-            NameSeg::Num(n) => {
-                hasher.update(&[2u8]);
-                hasher.update(&n.to_le_bytes());
-            }
-        }
+fn parse_export_dag_with_meta(raw_ndjson: &[u8]) -> Result<ExportDag, WitnessCheckError> {
+    let dag = ExportDag::parse_ndjson(raw_ndjson, MAX_SYMBOL_EXPORT_BYTES as usize).map_err(|e| {
+        werr(
+            "E_WITNESS_LIVE_REPLAY_FAILED",
+            format!("Option B ExportDag parse failed ({}): {}", e.code, e.message),
+        )
+    })?;
+    if !dag.format_version().is_some_and(|v| !v.is_empty()) {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_FAILED",
+            "Option B export NDJSON missing meta.format.version",
+        ));
     }
+    Ok(dag)
 }
 
-fn format_name_segs(segs: &[NameSeg]) -> String {
-    let mut out = String::new();
-    for (i, seg) in segs.iter().enumerate() {
-        if i > 0 {
-            out.push('.');
-        }
-        match seg {
-            NameSeg::Str(s) => out.push_str(s),
-            NameSeg::Num(n) => {
-                out.push('#');
-                out.push_str(&n.to_string());
-            }
-        }
+fn materialize_option_b_ast(
+    dag: &ExportDag,
+    id: u64,
+    depth: usize,
+) -> Result<OptionBExprAst, WitnessCheckError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", "AST depth limit exceeded"));
     }
-    out
-}
-
-#[derive(Clone)]
-struct ByteEvalEnv {
-    val_id: u64,
-    val_env: Option<std::rc::Rc<ByteEvalEnv>>,
-    parent: Option<std::rc::Rc<ByteEvalEnv>>,
-}
-
-type ByteEvalTerm = (u64, Option<std::rc::Rc<ByteEvalEnv>>);
-
-impl ParsedExportDag {
-    fn parse(raw_ndjson: &[u8]) -> Result<Self, WitnessCheckError> {
-        let inv = |msg: String| werr("E_WITNESS_LIVE_REPLAY_FAILED", msg);
-        if raw_ndjson.is_empty() {
-            return Err(inv("Option B export NDJSON is empty".to_string()));
-        }
-        let mut names: BTreeMap<u64, Vec<NameSeg>> = BTreeMap::from([(0u64, Vec::new())]);
-        let mut name_strings: BTreeMap<u64, String> = BTreeMap::from([(0u64, String::new())]);
-        let mut zero_lvl_h = blake3::Hasher::new();
-        zero_lvl_h.update(b"noble-pcc-optb-level/v1\0zero");
-        let mut levels: BTreeMap<u64, LevelEntry> = BTreeMap::from([(
-            0u64,
-            LevelEntry { digest: *zero_lvl_h.finalize().as_bytes(), nat_val: Some(0) },
-        )]);
-        let mut exprs: BTreeMap<u64, DagExpr> = BTreeMap::new();
-        let mut decls: BTreeMap<String, DagDecl> = BTreeMap::new();
-        let mut axioms: BTreeSet<String> = BTreeSet::new();
-        let mut top_level_decl_count = 0usize;
-        let mut saw_meta = false;
-
-        for (idx, line_res) in BufReader::new(raw_ndjson).lines().enumerate() {
-            let line_no = idx.saturating_add(1);
-            let line = line_res.map_err(|e| inv(format!("NDJSON read line {line_no}: {e}")))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let item = parse_strict_json_object(trimmed)
-                .map_err(|e| inv(format!("strict NDJSON line {line_no}: {e:?}")))?;
-            let Some(map) = item.as_object() else {
-                return Err(inv(format!("NDJSON line {line_no} is not an object")));
-            };
-
-            if let Some(meta) = map.get("meta") {
-                if map.len() != 1 {
-                    return Err(inv(format!("meta record at line {line_no} has extra keys")));
-                }
-                let ver = meta
-                    .get("format")
-                    .and_then(|f| f.get("version"))
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| inv(format!("meta record missing format.version at line {line_no}")))?;
-                if ver.is_empty() {
-                    return Err(inv(format!("empty meta.format.version at line {line_no}")));
-                }
-                saw_meta = true;
-            } else if let Some(id) = map.get("in").and_then(serde_json::Value::as_u64) {
-                if map.len() != 2 || names.contains_key(&id) {
-                    return Err(inv(format!("malformed or duplicate `in` record {id} at line {line_no}")));
-                }
-                let segs = if let Some(p) = map.get("str") {
-                    let pre = p.get("pre").and_then(serde_json::Value::as_u64)
-                        .ok_or_else(|| inv(format!("missing `str.pre` at line {line_no}")))?;
-                    let s = p.get("str").and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| inv(format!("missing `str.str` at line {line_no}")))?;
-                    if s.is_empty() || s.contains('.') || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return Err(inv(format!("illegal name segment `{s}` at line {line_no}")));
-                    }
-                    let mut v = names.get(&pre)
-                        .ok_or_else(|| inv(format!("dangling name prefix {pre} at line {line_no}")))?
-                        .clone();
-                    v.push(NameSeg::Str(s.to_string()));
-                    v
-                } else if let Some(p) = map.get("num") {
-                    let pre = p.get("pre").and_then(serde_json::Value::as_u64)
-                        .ok_or_else(|| inv(format!("missing `num.pre` at line {line_no}")))?;
-                    let n = p.get("i").and_then(serde_json::Value::as_u64)
-                        .ok_or_else(|| inv(format!("missing `num.i` at line {line_no}")))?;
-                    let mut v = names.get(&pre)
-                        .ok_or_else(|| inv(format!("dangling name prefix {pre} at line {line_no}")))?
-                        .clone();
-                    v.push(NameSeg::Num(n));
-                    v
-                } else {
-                    return Err(inv(format!("unrecognized `in` record at line {line_no}")));
-                };
-                name_strings.insert(id, format_name_segs(&segs));
-                names.insert(id, segs);
-            } else if let Some(id) = map.get("il").and_then(serde_json::Value::as_u64) {
-                if map.len() != 2 || levels.contains_key(&id) {
-                    return Err(inv(format!("malformed or duplicate `il` record {id} at line {line_no}")));
-                }
-                let entry = if let Some(a) = map.get("succ").and_then(serde_json::Value::as_u64) {
-                    let al = levels.get(&a).ok_or_else(|| inv(format!("dangling level {a} at line {line_no}")))?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0succ:");
-                    h.update(&al.digest);
-                    LevelEntry {
-                        digest: *h.finalize().as_bytes(),
-                        nat_val: al.nat_val.and_then(|v| v.checked_add(1)),
-                    }
-                } else if let Some(pair) = map.get("max").or_else(|| map.get("imax")).and_then(serde_json::Value::as_array) {
-                    if pair.len() != 2 {
-                        return Err(inv(format!("malformed max/imax level at line {line_no}")));
-                    }
-                    let a = pair[0].as_u64().ok_or_else(|| inv(format!("bad max[0] at line {line_no}")))?;
-                    let b = pair[1].as_u64().ok_or_else(|| inv(format!("bad max[1] at line {line_no}")))?;
-                    let al = levels.get(&a).ok_or_else(|| inv(format!("dangling level {a} at line {line_no}")))?;
-                    let bl = levels.get(&b).ok_or_else(|| inv(format!("dangling level {b} at line {line_no}")))?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(if map.contains_key("max") {
-                        b"noble-pcc-optb-level/v1\0max:"
-                    } else {
-                        b"noble-pcc-optb-level/v1\0imax:"
-                    });
-                    h.update(&al.digest);
-                    h.update(&bl.digest);
-                    LevelEntry { digest: *h.finalize().as_bytes(), nat_val: None }
-                } else if let Some(p) = map.get("param").and_then(serde_json::Value::as_u64) {
-                    let segs = names.get(&p).ok_or_else(|| inv(format!("dangling param name {p} at line {line_no}")))?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0param:");
-                    hash_name_segs(segs, &mut h);
-                    LevelEntry { digest: *h.finalize().as_bytes(), nat_val: None }
-                } else {
-                    return Err(inv(format!("unrecognized `il` record at line {line_no}")));
-                };
-                levels.insert(id, entry);
-            } else if let Some(id) = map.get("ie").and_then(serde_json::Value::as_u64) {
-                if map.len() != 2 || exprs.contains_key(&id) {
-                    return Err(inv(format!("malformed or duplicate `ie` record {id} at line {line_no}")));
-                }
-                if exprs.len() >= MAX_DAG_LINES {
-                    return Err(inv(format!("expression table exceeds {MAX_DAG_LINES} at line {line_no}")));
-                }
-                let expr = parse_dag_expr(map, &names, &levels, &exprs, line_no)?;
-                exprs.insert(id, expr);
-            } else if map.len() == 1 {
-                if let Some(ind) = map.get("inductive").and_then(serde_json::Value::as_object) {
-                    if ind.get("isUnsafe").and_then(serde_json::Value::as_bool) == Some(true) {
-                        return Err(inv(format!("unsafe inductive forbidden at line {line_no}")));
-                    }
-                    if ind.contains_key("types") || ind.contains_key("ctors") || ind.contains_key("recs") {
-                        for arr_key in ["types", "ctors", "recs"] {
-                            if let Some(arr) = ind.get(arr_key).and_then(serde_json::Value::as_array) {
-                                for sub in arr {
-                                    let (nm, d) = parse_decl_obj(sub, DagDeclKind::Other, DeclValuePolicy::Absent, &name_strings, line_no)?;
-                                    if decls.insert(nm.clone(), d).is_some() {
-                                        return Err(inv(format!("duplicate declaration `{nm}` at line {line_no}")));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let (nm, d) = parse_decl_obj(
-                            map.get("inductive").ok_or_else(|| inv("missing inductive".to_string()))?,
-                            DagDeclKind::Other, DeclValuePolicy::Absent, &name_strings, line_no,
-                        )?;
-                        if decls.insert(nm.clone(), d).is_some() {
-                            return Err(inv(format!("duplicate declaration `{nm}` at line {line_no}")));
-                        }
-                    }
-                    top_level_decl_count = top_level_decl_count.saturating_add(1);
-                } else {
-                    let (key, val) = map.iter().next().ok_or_else(|| inv(format!("empty line {line_no}")))?;
-                    let (dkind, val_policy) = match key.as_str() {
-                        "axiom" => (DagDeclKind::Axiom, DeclValuePolicy::Absent),
-                        "thm" => (DagDeclKind::Thm, DeclValuePolicy::Required),
-                        "def" => (DagDeclKind::Def, DeclValuePolicy::RequiredSafeDef),
-                        "opaque" => (DagDeclKind::Other, DeclValuePolicy::Required),
-                        "quot" | "ctor" | "rec" => (DagDeclKind::Other, DeclValuePolicy::Absent),
-                        other => return Err(inv(format!("unrecognized NDJSON record `{other}` at line {line_no}"))),
-                    };
-                    let (nm, d) = parse_decl_obj(val, dkind, val_policy, &name_strings, line_no)?;
-                    if dkind == DagDeclKind::Axiom {
-                        axioms.insert(nm.clone());
-                    }
-                    if decls.insert(nm.clone(), d).is_some() {
-                        return Err(inv(format!("duplicate declaration `{nm}` at line {line_no}")));
-                    }
-                    top_level_decl_count = top_level_decl_count.saturating_add(1);
-                }
-            } else {
-                return Err(inv(format!("unrecognized NDJSON record at line {line_no}")));
-            }
-        }
-
-        if !saw_meta {
-            return Err(inv("Option B export NDJSON missing meta.format.version".to_string()));
-        }
-        Ok(Self { name_strings, levels, exprs, decls, axioms, top_level_decl_count })
-    }
-
-    fn strip_mdata(&self, mut id: u64) -> Result<u64, WitnessCheckError> {
-        for _ in 0..64 {
-            match self.exprs.get(&id).map(|e| &e.kind) {
-                Some(DagExprKind::MData(inner)) => id = *inner,
-                Some(_) => return Ok(id),
-                None => return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling expr id {id}"))),
-            }
-        }
-        Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", "excessive mdata nesting"))
-    }
-
-    fn materialize_ast(&self, id: u64, depth: usize) -> Result<OptionBExprAst, WitnessCheckError> {
-        if depth > MAX_AST_DEPTH {
-            return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", "AST depth limit exceeded"));
-        }
-        let clean = self.strip_mdata(id)?;
-        let expr = self.exprs.get(&clean).ok_or_else(|| {
-            werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling expr id {clean}"))
-        })?;
-        let next_d = depth.saturating_add(1);
-        match &expr.kind {
-            DagExprKind::BVar(idx) => Ok(OptionBExprAst::BVar(*idx)),
-            DagExprKind::Sort(lid) => {
-                let n = self.levels.get(lid).and_then(|l| l.nat_val).ok_or_else(|| {
-                    werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("non-concrete sort level {lid}"))
-                })?;
-                Ok(OptionBExprAst::Sort(n))
-            }
-            DagExprKind::Const(nid) => {
-                let name = self.name_strings.get(nid).ok_or_else(|| {
-                    werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling const name {nid}"))
-                })?;
-                Ok(OptionBExprAst::Const(name.clone()))
-            }
-            DagExprKind::App(f, a) => Ok(OptionBExprAst::app(
-                self.materialize_ast(*f, next_d)?,
-                self.materialize_ast(*a, next_d)?,
-            )),
-            DagExprKind::Lam(ty, body) => Ok(OptionBExprAst::Lam {
-                ty: Box::new(self.materialize_ast(*ty, next_d)?),
-                body: Box::new(self.materialize_ast(*body, next_d)?),
-            }),
-            DagExprKind::ForallE(ty, body) => Ok(OptionBExprAst::ForallE {
-                ty: Box::new(self.materialize_ast(*ty, next_d)?),
-                body: Box::new(self.materialize_ast(*body, next_d)?),
-            }),
-            DagExprKind::LetE(ty, val, body) => Ok(OptionBExprAst::LetE {
-                ty: Box::new(self.materialize_ast(*ty, next_d)?),
-                val: Box::new(self.materialize_ast(*val, next_d)?),
-                body: Box::new(self.materialize_ast(*body, next_d)?),
-            }),
-            DagExprKind::Proj(tn, idx, st) => {
-                let type_name = self.name_strings.get(tn).ok_or_else(|| {
-                    werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling proj typeName {tn}"))
-                })?.clone();
-                Ok(OptionBExprAst::Proj {
-                    type_name,
-                    idx: *idx,
-                    struct_expr: Box::new(self.materialize_ast(*st, next_d)?),
-                })
-            }
-            DagExprKind::NatVal(s) => Ok(OptionBExprAst::NatVal(s.clone())),
-            DagExprKind::StrVal(s) => Ok(OptionBExprAst::StrVal(s.clone())),
-            DagExprKind::MData(inner) => self.materialize_ast(*inner, next_d),
-        }
-    }
-
-    fn expr_references_const(&self, root_id: u64, target_const: &str) -> Result<bool, WitnessCheckError> {
-        let mut stack = vec![root_id];
-        let mut visited = BTreeSet::new();
-        while let Some(raw) = stack.pop() {
-            let id = self.strip_mdata(raw)?;
-            if !visited.insert(id) {
-                continue;
-            }
-            let expr = self.exprs.get(&id).ok_or_else(|| {
-                werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling expr id {id}"))
+    let clean = dag.strip_mdata_id(id).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("strip_mdata failed ({}): {}", e.code, e.message))
+    })?;
+    let expr = dag.get_expr(clean).ok_or_else(|| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling expr id {clean}"))
+    })?;
+    let next_d = depth.saturating_add(1);
+    match expr {
+        ExportExpr::BVar(idx) => Ok(OptionBExprAst::BVar(*idx)),
+        ExportExpr::Sort(lid) => {
+            let n = dag.level_nat_val(*lid).ok_or_else(|| {
+                werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("non-concrete sort level {lid}"))
             })?;
-            match &expr.kind {
-                DagExprKind::Const(nid) => {
-                    if self.name_strings.get(nid).is_some_and(|s| s == target_const) {
-                        return Ok(true);
-                    }
-                }
-                DagExprKind::App(f, a) | DagExprKind::Lam(f, a) | DagExprKind::ForallE(f, a) => {
-                    stack.push(*f);
-                    stack.push(*a);
-                }
-                DagExprKind::LetE(t, v, b) => {
-                    stack.push(*t);
-                    stack.push(*v);
-                    stack.push(*b);
-                }
-                DagExprKind::Proj(_, _, st) => stack.push(*st),
-                DagExprKind::MData(inner) => stack.push(*inner),
-                DagExprKind::BVar(_)
-                | DagExprKind::Sort(_)
-                | DagExprKind::NatVal(_)
-                | DagExprKind::StrVal(_) => {}
-            }
+            Ok(OptionBExprAst::Sort(n))
         }
-        Ok(false)
+        ExportExpr::Const { name, us: _ } => Ok(OptionBExprAst::Const(dag.names().display(*name))),
+        ExportExpr::App { fn_expr, arg_expr } => Ok(OptionBExprAst::app(
+            materialize_option_b_ast(dag, *fn_expr, next_d)?,
+            materialize_option_b_ast(dag, *arg_expr, next_d)?,
+        )),
+        ExportExpr::Lam { binder_name: _, binder_info: _, ty, body } => Ok(OptionBExprAst::Lam {
+            ty: Box::new(materialize_option_b_ast(dag, *ty, next_d)?),
+            body: Box::new(materialize_option_b_ast(dag, *body, next_d)?),
+        }),
+        ExportExpr::ForallE { binder_name: _, binder_info: _, ty, body } => Ok(OptionBExprAst::ForallE {
+            ty: Box::new(materialize_option_b_ast(dag, *ty, next_d)?),
+            body: Box::new(materialize_option_b_ast(dag, *body, next_d)?),
+        }),
+        ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ } => Ok(OptionBExprAst::LetE {
+            ty: Box::new(materialize_option_b_ast(dag, *ty, next_d)?),
+            val: Box::new(materialize_option_b_ast(dag, *val, next_d)?),
+            body: Box::new(materialize_option_b_ast(dag, *body, next_d)?),
+        }),
+        ExportExpr::Proj { type_name, idx, struct_expr } => Ok(OptionBExprAst::Proj {
+            type_name: dag.names().display(*type_name),
+            idx: *idx,
+            struct_expr: Box::new(materialize_option_b_ast(dag, *struct_expr, next_d)?),
+        }),
+        ExportExpr::Lit(ExportLit::NatVal(s)) => Ok(OptionBExprAst::NatVal(s.clone())),
+        ExportExpr::Lit(ExportLit::StrVal(s)) => Ok(OptionBExprAst::StrVal(s.clone())),
+        ExportExpr::MData { inner } => materialize_option_b_ast(dag, *inner, next_d),
     }
+}
 
-    fn resolve_lexical(
-        &self,
-        mut id: u64,
-        mut env: Option<std::rc::Rc<ByteEvalEnv>>,
-    ) -> Result<ByteEvalTerm, WitnessCheckError> {
-        for _ in 0..=MAX_AST_DEPTH {
-            id = self.strip_mdata(id)?;
-            match self.exprs.get(&id).map(|e| &e.kind) {
-                Some(DagExprKind::BVar(idx)) => {
-                    let mut steps = usize::try_from(*idx).map_err(|_| {
-                        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "BVar index overflow")
-                    })?;
-                    let mut cur = env.as_ref();
-                    while steps > 0 {
-                        cur = cur.and_then(|n| n.parent.as_ref());
-                        steps = steps.saturating_sub(1);
-                    }
-                    let node = cur.ok_or_else(|| {
-                        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("unbound BVar({idx}) in byte list"))
-                    })?;
-                    id = node.val_id;
-                    env = node.val_env.clone();
-                }
-                Some(DagExprKind::LetE(_, val_id, body_id)) => {
-                    let next_env = std::rc::Rc::new(ByteEvalEnv {
-                        val_id: *val_id,
-                        val_env: env.clone(),
-                        parent: env,
-                    });
-                    id = *body_id;
-                    env = Some(next_env);
-                }
-                Some(DagExprKind::MData(inner)) => {
-                    id = *inner;
-                }
-                Some(
-                    DagExprKind::Sort(_)
-                    | DagExprKind::Const(_)
-                    | DagExprKind::App(_, _)
-                    | DagExprKind::Lam(_, _)
-                    | DagExprKind::ForallE(_, _)
-                    | DagExprKind::Proj(_, _, _)
-                    | DagExprKind::NatVal(_)
-                    | DagExprKind::StrVal(_),
-                )
-                | None => return Ok((id, env)),
-            }
-        }
-        Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "lexical resolution depth exceeded"))
-    }
-
-    fn collect_app_spine(
-        &self,
-        mut id: u64,
-        mut env: Option<std::rc::Rc<ByteEvalEnv>>,
-    ) -> Result<(u64, Vec<ByteEvalTerm>), WitnessCheckError> {
-        let mut args = Vec::with_capacity(MAX_AST_DEPTH.saturating_add(1));
-        for _ in 0..=MAX_AST_DEPTH {
-            (id, env) = self.resolve_lexical(id, env)?;
-            if let Some(DagExpr { digest: _, kind: DagExprKind::App(f, a) }) = self.exprs.get(&id) {
-                args.push((*a, env.clone()));
-                id = *f;
-            } else {
-                args.reverse();
-                return Ok((id, args));
-            }
-        }
-        Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "App spine depth exceeded"))
-    }
-
-    fn const_name(&self, id: u64) -> Option<&str> {
-        let clean = self.strip_mdata(id).ok()?;
-        match self.exprs.get(&clean)?.kind {
-            DagExprKind::Const(nid) => self.name_strings.get(&nid).map(String::as_str),
-            DagExprKind::BVar(_)
-            | DagExprKind::Sort(_)
-            | DagExprKind::App(_, _)
-            | DagExprKind::Lam(_, _)
-            | DagExprKind::ForallE(_, _)
-            | DagExprKind::LetE(_, _, _)
-            | DagExprKind::Proj(_, _, _)
-            | DagExprKind::NatVal(_)
-            | DagExprKind::StrVal(_)
-            | DagExprKind::MData(_) => None,
-        }
-    }
-
-    fn resolve_zero_arg_const(&self, term: &ByteEvalTerm) -> Result<&str, WitnessCheckError> {
-        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
-        if !args.is_empty() {
-            return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "expected zero-arg constant in byte list"));
-        }
-        self.const_name(head).ok_or_else(|| {
-            werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("expected constant at expr {head}"))
-        })
-    }
-
-    fn verify_bound_string_def(&self, def_name: &str, expected: &str) -> Result<(), WitnessCheckError> {
-        let Some(decl) = self.decls.get(def_name).filter(|d| d.kind == DagDeclKind::Def) else {
-            return Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("Option B export missing bound string def `{def_name}`"),
-            ));
-        };
-        if decl.level_params_len != 0 {
-            return Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("bound string def `{def_name}` must have empty levelParams"),
-            ));
-        }
-        if self.const_name(decl.type_expr) != Some("String") {
-            return Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("bound string def `{def_name}` must have type `String`"),
-            ));
-        }
-        let val_id = decl.value_expr.ok_or_else(|| {
-            werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("bound string def `{def_name}` has no value"))
-        })?;
-        let clean_val = self.strip_mdata(val_id)?;
-        match self.exprs.get(&clean_val).map(|e| &e.kind) {
-            Some(DagExprKind::StrVal(s)) if s == expected => Ok(()),
-            Some(DagExprKind::StrVal(s)) => Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("bound string def `{def_name}` = `{s}` != expected `{expected}`"),
-            )),
-            Some(
-                DagExprKind::BVar(_)
-                | DagExprKind::Sort(_)
-                | DagExprKind::Const(_)
-                | DagExprKind::App(_, _)
-                | DagExprKind::Lam(_, _)
-                | DagExprKind::ForallE(_, _)
-                | DagExprKind::LetE(_, _, _)
-                | DagExprKind::Proj(_, _, _)
-                | DagExprKind::NatVal(_)
-                | DagExprKind::MData(_),
-            )
-            | None => Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("bound string def `{def_name}` is not a literal String"),
-            )),
-        }
-    }
-
-    fn decode_exact_nat_lit(&self, term: &ByteEvalTerm) -> Result<String, WitnessCheckError> {
-        let (clean, _) = self.resolve_lexical(term.0, term.1.clone())?;
-        match self.exprs.get(&clean).map(|e| &e.kind) {
-            Some(DagExprKind::NatVal(s)) => Ok(s.clone()),
-            Some(DagExprKind::Const(nid)) if self.name_strings.get(nid).map(String::as_str) == Some("Nat.zero") => {
-                Ok("0".to_string())
-            }
-            Some(
-                DagExprKind::BVar(_)
-                | DagExprKind::Sort(_)
-                | DagExprKind::Const(_)
-                | DagExprKind::App(_, _)
-                | DagExprKind::Lam(_, _)
-                | DagExprKind::ForallE(_, _)
-                | DagExprKind::LetE(_, _, _)
-                | DagExprKind::Proj(_, _, _)
-                | DagExprKind::StrVal(_)
-                | DagExprKind::MData(_),
-            )
-            | None => Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("expected Nat literal at expr {clean}"))),
-        }
-    }
-
-    fn verify_bitvec_width_8(&self, term: &ByteEvalTerm) -> Result<(), WitnessCheckError> {
-        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
-        if args.is_empty() {
-            if let Some(DagExpr {
-                digest: _,
-                kind: DagExprKind::NatVal(s),
-            }) = self.exprs.get(&head)
-            {
-                if s == "8" {
-                    return Ok(());
-                }
-            }
-            return Err(werr(
-                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                format!("BitVec.ofNat width must be exact literal 8 (expr {head})"),
-            ));
-        }
-        if args.len() == 3 && self.const_name(head) == Some("OfNat.ofNat") {
-            let ty_nm = self.resolve_zero_arg_const(&args[0])?;
-            if ty_nm != "Nat" {
-                return Err(werr(
-                    "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                    format!("BitVec.ofNat width OfNat target must be `Nat`, found `{ty_nm}`"),
-                ));
-            }
-            let lit_str = self.decode_exact_nat_lit(&args[1])?;
-            let (inst_head, inst_args) = self.collect_app_spine(args[2].0, args[2].1.clone())?;
-            if self.const_name(inst_head) == Some("instOfNatNat")
-                && inst_args.len() == 1
-                && lit_str == "8"
-                && self.decode_exact_nat_lit(&inst_args[0])? == "8"
-            {
-                return Ok(());
-            }
-        }
-        Err(werr(
+fn verify_bound_string_def(
+    dag: &ExportDag,
+    def_name: &str,
+    expected: &str,
+) -> Result<(), WitnessCheckError> {
+    let Some(decl) = dag.get_decl_by_str(def_name).filter(|d| d.kind == ExportDeclKind::Def) else {
+        return Err(werr(
             "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-            "BitVec.ofNat width argument must be exact 8",
-        ))
-    }
-
-    fn decode_u8_expr(&self, term: ByteEvalTerm) -> Result<u8, WitnessCheckError> {
-        let mut cur = term;
-        for _ in 0..64 {
-            cur = self.resolve_lexical(cur.0, cur.1)?;
-            if let Some(DagExpr { digest: _, kind: DagExprKind::NatVal(s) }) = self.exprs.get(&cur.0) {
-                return s.parse::<u8>().map_err(|_| {
-                    werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("byte literal `{s}` out of u8 range"))
-                });
-            }
-            let (head, args) = self.collect_app_spine(cur.0, cur.1)?;
-            let Some(nm) = self.const_name(head) else { break; };
-            if nm == "OfNat.ofNat" && args.len() == 3 {
-                let ty_nm = self.resolve_zero_arg_const(&args[0])?;
-                let expected_inst = match ty_nm {
-                    "UInt8" => "UInt8.instOfNat",
-                    "Nat" => "instOfNatNat",
-                    other => {
-                        return Err(werr(
-                            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                            format!("unsupported OfNat target type `{other}` in byte literal"),
-                        ));
-                    }
-                };
-                let lit_str = self.decode_exact_nat_lit(&args[1])?;
-                let (inst_head, inst_args) = self.collect_app_spine(args[2].0, args[2].1.clone())?;
-                if self.const_name(inst_head) != Some(expected_inst) || inst_args.len() != 1 {
-                    return Err(werr(
-                        "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                        format!("non-canonical OfNat instance in byte literal (expected `{expected_inst}`)"),
-                    ));
-                }
-                let inst_lit = self.decode_exact_nat_lit(&inst_args[0])?;
-                if inst_lit != lit_str {
-                    return Err(werr(
-                        "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                        format!("OfNat instance literal `{inst_lit}` != `{lit_str}`"),
-                    ));
-                }
-                cur = args[1].clone();
-                continue;
-            }
-            if (nm == "UInt8.ofNat" || nm == "UInt8.ofBitVec") && args.len() == 1 {
-                cur = args[0].clone();
-                continue;
-            }
-            if nm == "BitVec.ofNat" && args.len() == 2 {
-                self.verify_bitvec_width_8(&args[0])?;
-                cur = args[1].clone();
-                continue;
-            }
-            if nm == "Nat.zero" && args.is_empty() {
-                return Ok(0);
-            }
-            if args.is_empty() {
-                if let Some(def) = self.decls.get(nm).filter(|d| d.kind == DagDeclKind::Def && d.level_params_len == 0) {
-                    if let Some(v) = def.value_expr {
-                        cur = (v, None);
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("unable to decode UInt8 literal from expr {}", cur.0)))
-    }
-
-    fn verify_list_u8_type(&self, ty_id: u64, is_chunked: bool) -> Result<(), WitnessCheckError> {
-        let (head, args) = self.collect_app_spine(ty_id, None)?;
-        if self.const_name(head) != Some("List") || args.len() != 1 {
-            return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "artifact_def type must be `List UInt8` or `List (List UInt8)`"));
-        }
-        if is_chunked {
-            self.verify_list_u8_type(args[0].0, false)
-        } else if self.resolve_zero_arg_const(&args[0])? == "UInt8" {
-            Ok(())
-        } else {
-            Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "artifact_def element type must be `UInt8`"))
-        }
-    }
-
-    fn decode_bytes_expr(&self, root_id: u64, is_chunked: bool) -> Result<Vec<u8>, WitnessCheckError> {
-        let mut out = Vec::new();
-        let mut stack: Vec<(u64, Option<std::rc::Rc<ByteEvalEnv>>, bool)> = vec![(root_id, None, is_chunked)];
-        let mut steps = 0usize;
-        while let Some((raw_id, raw_env, chunked)) = stack.pop() {
-            steps = steps.saturating_add(1);
-            if steps > MAX_DECODE_STEPS {
-                return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "byte-list decode step cap exceeded"));
-            }
-            let (head, args) = self.collect_app_spine(raw_id, raw_env)?;
-            let Some(nm) = self.const_name(head) else {
-                return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("non-const head in byte list at expr {head}")));
-            };
-            match (nm, args.len()) {
-                ("List.nil", 1) => {}
-                ("List.cons", 3) => {
-                    stack.push((args[2].0, args[2].1.clone(), chunked));
-                    if chunked {
-                        stack.push((args[1].0, args[1].1.clone(), false));
-                    } else {
-                        if out.len() >= MAX_DECODED_BYTES {
-                            return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "decoded byte list exceeds 1 MiB cap"));
-                        }
-                        out.push(self.decode_u8_expr(args[1].clone())?);
-                    }
-                }
-                ("List.flatten", 2) if !chunked => {
-                    stack.push((args[1].0, args[1].1.clone(), true));
-                }
-                ("List.append", 3) => {
-                    stack.push((args[2].0, args[2].1.clone(), chunked));
-                    stack.push((args[1].0, args[1].1.clone(), chunked));
-                }
-                ("HAppend.hAppend", 6) => {
-                    let (inst_head, inst_args) = self.collect_app_spine(args[3].0, args[3].1.clone())?;
-                    if self.const_name(inst_head) != Some("instHAppendOfAppend") || inst_args.len() != 2 {
-                        return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "non-canonical HAppend instance in byte list"));
-                    }
-                    let (la_head, la_args) = self.collect_app_spine(inst_args[1].0, inst_args[1].1.clone())?;
-                    if self.const_name(la_head) != Some("List.instAppend") || la_args.len() != 1 {
-                        return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", "non-canonical Append instance in byte list"));
-                    }
-                    stack.push((args[5].0, args[5].1.clone(), chunked));
-                    stack.push((args[4].0, args[4].1.clone(), chunked));
-                }
-                (_, 0) => {
-                    let Some(def) = self.decls.get(nm).filter(|d| d.kind == DagDeclKind::Def && d.level_params_len == 0) else {
-                        return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("unexpected constant `{nm}` in byte list")));
-                    };
-                    self.verify_list_u8_type(def.type_expr, chunked)?;
-                    let v = def.value_expr.ok_or_else(|| {
-                        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("byte-list helper def `{nm}` has no value"))
-                    })?;
-                    stack.push((v, None, chunked));
-                }
-                (other, arity) => {
-                    return Err(werr(
-                        "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-                        format!("unsupported byte-list constructor `{other}` (arity {arity})"),
-                    ));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn has_protected_noble_decls(&self) -> bool {
-        let base = OptionBPinnedBaseClosure::compiled_in_store_world();
-        let prefixes = base.protected_namespace_prefixes();
-        self.decls.keys().any(|name| {
-            prefixes.iter().any(|p| {
-                let trimmed = p.trim_end_matches('.');
-                name == trimmed || name.starts_with(&format!("{trimmed}."))
-            })
-        })
-    }
-}
-
-fn parse_dag_expr(
-    map: &serde_json::Map<String, serde_json::Value>,
-    names: &BTreeMap<u64, Vec<NameSeg>>,
-    levels: &BTreeMap<u64, LevelEntry>,
-    exprs: &BTreeMap<u64, DagExpr>,
-    line_no: usize,
-) -> Result<DagExpr, WitnessCheckError> {
-    let inv = |msg: String| werr("E_WITNESS_LIVE_REPLAY_FAILED", msg);
-    if let Some(v) = map.get("bvar").and_then(serde_json::Value::as_u64) {
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0bvar:");
-        h.update(&v.to_le_bytes());
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::BVar(v) });
-    }
-    if let Some(lid) = map.get("sort").and_then(serde_json::Value::as_u64) {
-        let lh = levels.get(&lid).ok_or_else(|| inv(format!("dangling sort level {lid} at line {line_no}")))?.digest;
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0sort:");
-        h.update(&lh);
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::Sort(lid) });
-    }
-    if let Some(c) = map.get("const").and_then(serde_json::Value::as_object) {
-        let nid = c.get("name").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.const` name at line {line_no}")))?;
-        let us = c.get("us").and_then(serde_json::Value::as_array)
-            .ok_or_else(|| inv(format!("malformed `ie.const` us at line {line_no}")))?;
-        let segs = names.get(&nid).ok_or_else(|| inv(format!("dangling const name {nid} at line {line_no}")))?;
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0const:");
-        hash_name_segs(segs, &mut h);
-        h.update(&(us.len() as u64).to_le_bytes());
-        for uval in us {
-            let u = uval.as_u64().ok_or_else(|| inv(format!("bad level in `ie.const` at line {line_no}")))?;
-            let lh = levels.get(&u).ok_or_else(|| inv(format!("dangling level {u} at line {line_no}")))?.digest;
-            h.update(&lh);
-        }
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::Const(nid) });
-    }
-    for (key, k0, k1, dom) in [
-        ("app", "fn", "arg", b"noble-pcc-optb-expr/v2\0app:" as &[u8]),
-        ("lam", "type", "body", b"noble-pcc-optb-expr/v2\0lam:" as &[u8]),
-        ("forallE", "type", "body", b"noble-pcc-optb-expr/v2\0forall:" as &[u8]),
-    ] {
-        if let Some(obj) = map.get(key).and_then(serde_json::Value::as_object) {
-            let x = obj.get(k0).and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| inv(format!("malformed `ie.{key}.{k0}` at line {line_no}")))?;
-            let y = obj.get(k1).and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| inv(format!("malformed `ie.{key}.{k1}` at line {line_no}")))?;
-            let xh = exprs.get(&x).ok_or_else(|| inv(format!("dangling expr {x} at line {line_no}")))?.digest;
-            let yh = exprs.get(&y).ok_or_else(|| inv(format!("dangling expr {y} at line {line_no}")))?.digest;
-            let mut h = blake3::Hasher::new();
-            h.update(dom);
-            h.update(&xh);
-            h.update(&yh);
-            let kind = match key {
-                "app" => DagExprKind::App(x, y),
-                "lam" => DagExprKind::Lam(x, y),
-                _ => DagExprKind::ForallE(x, y),
-            };
-            return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind });
-        }
-    }
-    if let Some(obj) = map.get("letE").and_then(serde_json::Value::as_object) {
-        let t = obj.get("type").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.letE.type` at line {line_no}")))?;
-        let v = obj.get("value").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.letE.value` at line {line_no}")))?;
-        let b = obj.get("body").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.letE.body` at line {line_no}")))?;
-        let th = exprs.get(&t).ok_or_else(|| inv(format!("dangling expr {t} at line {line_no}")))?.digest;
-        let vh = exprs.get(&v).ok_or_else(|| inv(format!("dangling expr {v} at line {line_no}")))?.digest;
-        let bh = exprs.get(&b).ok_or_else(|| inv(format!("dangling expr {b} at line {line_no}")))?.digest;
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0let:");
-        h.update(&th);
-        h.update(&vh);
-        h.update(&bh);
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::LetE(t, v, b) });
-    }
-    if let Some(obj) = map.get("proj").and_then(serde_json::Value::as_object) {
-        let tn = obj.get("typeName").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.proj.typeName` at line {line_no}")))?;
-        let pidx = obj.get("idx").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.proj.idx` at line {line_no}")))?;
-        let sid = obj.get("struct").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.proj.struct` at line {line_no}")))?;
-        let segs = names.get(&tn).ok_or_else(|| inv(format!("dangling proj name {tn} at line {line_no}")))?;
-        let sh = exprs.get(&sid).ok_or_else(|| inv(format!("dangling expr {sid} at line {line_no}")))?.digest;
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0proj:");
-        hash_name_segs(segs, &mut h);
-        h.update(&pidx.to_le_bytes());
-        h.update(&sh);
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::Proj(tn, pidx, sid) });
-    }
-    if let Some(s) = map.get("natVal").and_then(serde_json::Value::as_str) {
-        if s.is_empty()
-            || !s.bytes().all(|b| b.is_ascii_digit())
-            || (s.len() > 1 && s.starts_with('0'))
-        {
-            return Err(inv(format!("non-canonical `ie.natVal` `{s}` at line {line_no}")));
-        }
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0nat:");
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::NatVal(s.to_string()) });
-    }
-    if let Some(s) = map.get("strVal").and_then(serde_json::Value::as_str) {
-        let mut h = blake3::Hasher::new();
-        h.update(b"noble-pcc-optb-expr/v2\0str:");
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-        return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::StrVal(s.to_string()) });
-    }
-    if let Some(obj) = map.get("mdata").and_then(serde_json::Value::as_object) {
-        let inner = obj.get("expr").and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| inv(format!("malformed `ie.mdata` at line {line_no}")))?;
-        let ih = exprs.get(&inner).ok_or_else(|| inv(format!("dangling expr {inner} at line {line_no}")))?.digest;
-        return Ok(DagExpr { digest: ih, kind: DagExprKind::MData(inner) });
-    }
-    Err(inv(format!("unrecognized `ie` expression at line {line_no}")))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeclValuePolicy {
-    Absent,
-    Required,
-    RequiredSafeDef,
-}
-
-fn parse_decl_obj(
-    val: &serde_json::Value,
-    kind: DagDeclKind,
-    val_policy: DeclValuePolicy,
-    name_strings: &BTreeMap<u64, String>,
-    line_no: usize,
-) -> Result<(String, DagDecl), WitnessCheckError> {
-    let inv = |msg: String| werr("E_WITNESS_LIVE_REPLAY_FAILED", msg);
-    let obj = val.as_object().ok_or_else(|| inv(format!("decl record not an object at line {line_no}")))?;
-    if val_policy == DeclValuePolicy::RequiredSafeDef {
-        let safety = obj.get("safety").and_then(serde_json::Value::as_str)
-            .ok_or_else(|| inv(format!("def missing `safety` at line {line_no}")))?;
-        if safety != "safe" {
-            return Err(inv(format!("non-safe def (`{safety}`) forbidden at line {line_no}")));
-        }
-    }
-    if obj.get("isUnsafe").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Err(inv(format!("isUnsafe=true declaration forbidden at line {line_no}")));
-    }
-    let nid = obj.get("name").and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| inv(format!("decl missing `name` at line {line_no}")))?;
-    let name = name_strings.get(&nid)
-        .ok_or_else(|| inv(format!("dangling decl name {nid} at line {line_no}")))?
-        .clone();
-    let type_expr = obj.get("type").and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| inv(format!("decl `{name}` missing `type` at line {line_no}")))?;
-    let level_params_len = obj.get("levelParams").and_then(serde_json::Value::as_array)
-        .ok_or_else(|| inv(format!("decl `{name}` missing `levelParams` at line {line_no}")))?
-        .len();
-    let value_expr = match val_policy {
-        DeclValuePolicy::Absent => None,
-        DeclValuePolicy::Required | DeclValuePolicy::RequiredSafeDef => Some(
-            obj.get("value").and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| inv(format!("decl `{name}` missing `value` at line {line_no}")))?,
-        ),
+            format!("Option B export missing bound string def `{def_name}`"),
+        ));
     };
-    Ok((name, DagDecl { kind, level_params_len, type_expr, value_expr }))
+    if !decl.level_params.is_empty() {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+            format!("bound string def `{def_name}` must have empty levelParams"),
+        ));
+    }
+    let clean_ty = dag.strip_mdata_id(decl.type_expr).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("strip_mdata failed: {}", e.message))
+    })?;
+    let ty_is_string = matches!(
+        dag.get_expr(clean_ty),
+        Some(ExportExpr::Const { name, us: _ }) if dag.names().matches_dotted_str(*name, "String")
+    );
+    if !ty_is_string {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+            format!("bound string def `{def_name}` must have type `String`"),
+        ));
+    }
+    let val_id = decl.value_expr.ok_or_else(|| {
+        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("bound string def `{def_name}` has no value"))
+    })?;
+    let clean_val = dag.strip_mdata_id(val_id).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("strip_mdata failed: {}", e.message))
+    })?;
+    match dag.get_expr(clean_val) {
+        Some(ExportExpr::Lit(ExportLit::StrVal(s))) if s == expected => Ok(()),
+        Some(ExportExpr::Lit(ExportLit::StrVal(s))) => Err(werr(
+            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+            format!("bound string def `{def_name}` = `{s}` != expected `{expected}`"),
+        )),
+        Some(
+            ExportExpr::BVar(_)
+            | ExportExpr::Sort(_)
+            | ExportExpr::Const { .. }
+            | ExportExpr::App { .. }
+            | ExportExpr::Lam { .. }
+            | ExportExpr::ForallE { .. }
+            | ExportExpr::LetE { .. }
+            | ExportExpr::Proj { .. }
+            | ExportExpr::Lit(ExportLit::NatVal(_))
+            | ExportExpr::MData { .. },
+        )
+        | None => Err(werr(
+            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+            format!("bound string def `{def_name}` is not a literal String"),
+        )),
+    }
+}
+
+fn has_protected_noble_decls(dag: &ExportDag) -> bool {
+    let base = OptionBPinnedBaseClosure::compiled_in_store_world();
+    let prefixes = base.protected_namespace_prefixes();
+    dag.decl_order().iter().any(|&decl_id| {
+        prefixes
+            .iter()
+            .any(|p| dag.names().in_protected_namespace(decl_id, p))
+    })
 }
 
 /// Compute the canonical `noble-pcc-optb-expr/v2` BLAKE3 Merkle digest of `target_theorem`'s
@@ -1402,13 +617,16 @@ pub fn compute_optb_theorem_ast_blake3_from_ndjson(
     raw_ndjson: &[u8],
     target_theorem: &str,
 ) -> Result<[u8; 32], WitnessCheckError> {
-    let dag = ParsedExportDag::parse(raw_ndjson)?;
-    let thm = dag.decls.get(target_theorem)
-        .filter(|d| d.kind == DagDeclKind::Thm)
-        .ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("theorem `{target_theorem}` missing from NDJSON")))?;
-    let expr = dag.exprs.get(&thm.type_expr)
-        .ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling theorem type expr {}", thm.type_expr)))?;
-    Ok(expr.digest)
+    let dag = parse_export_dag_with_meta(raw_ndjson)?;
+    let thm = dag
+        .get_decl_by_str(target_theorem)
+        .filter(|d| d.kind == ExportDeclKind::Thm)
+        .ok_or_else(|| {
+            werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("theorem `{target_theorem}` missing from NDJSON"))
+        })?;
+    dag.expr_merkle_digest(thm.type_expr).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling theorem type expr ({}): {}", e.code, e.message))
+    })
 }
 
 // ============================================================================
@@ -1650,26 +868,14 @@ const STANDALONE_PINNED_LEAN435_PRELUDE_DECLS: &[(&str, &str)] = &[
 ];
 
 /// Fail-closed `#![no_std]` ExportDag audit for the standalone live-replay branch:
-/// 1. Parses through `noble_verify_core::option_b_dag::ExportDag::parse_ndjson`.
-/// 2. Verifies EVERY declared axiom against `NOSTD_PINNED_PERMITTED_AXIOM_PINS`.
-/// 3. Verifies EVERY Lean 4.35 core prelude byte-list/string/logic declaration present in the
-///    export against its exact Lean 4.35 transitive Merkle digest pin.
+/// 1. Verifies EVERY declared axiom against `NOSTD_PINNED_PERMITTED_AXIOM_PINS`.
+/// 2. Verifies EVERY Lean 4.35 core prelude byte-list/string/logic declaration present in the
+///    export against its exact Lean 4.35 transitive Merkle digest pin, returning the verified
+///    `authorized_base` decl-ID set for `ExportDag::decode_bytes_def_with_base`.
 fn verify_standalone_export_axiom_and_prelude_pins(
-    raw_ndjson: &[u8],
+    nostd_dag: &ExportDag,
     symbol_name: &str,
-) -> Result<(), WitnessCheckError> {
-    use noble_verify_core::option_b_dag::{
-        decode_hex32_strict, ExportDag, NOSTD_PINNED_PERMITTED_AXIOM_PINS,
-    };
-
-    let nostd_dag = ExportDag::parse_ndjson(raw_ndjson, MAX_SYMBOL_EXPORT_BYTES as usize)
-        .map_err(|e| {
-            werr(
-                "E_WITNESS_LIVE_REPLAY_FAILED",
-                format!("symbol `{symbol_name}` standalone ExportDag parse failed ({}): {}", e.code, e.message),
-            )
-        })?;
-
+) -> Result<BTreeSet<u32>, WitnessCheckError> {
     for &ax_id in nostd_dag.axioms() {
         let ax_name = nostd_dag.names().display(ax_id);
         let Some(&(_, pinned_hex)) = NOSTD_PINNED_PERMITTED_AXIOM_PINS
@@ -1701,6 +907,7 @@ fn verify_standalone_export_axiom_and_prelude_pins(
         }
     }
 
+    let mut authorized_base = BTreeSet::new();
     for &(decl_name, pinned_hex) in STANDALONE_PINNED_LEAN435_PRELUDE_DECLS {
         let Some(decl_id) = nostd_dag.names().lookup_dotted(decl_name) else {
             continue;
@@ -1726,9 +933,10 @@ fn verify_standalone_export_axiom_and_prelude_pins(
                 ),
             ));
         }
+        authorized_base.insert(decl_id);
     }
 
-    Ok(())
+    Ok(authorized_base)
 }
 
 /// Replay one exported `.dynsym` symbol's Option B NDJSON export live against `actual_slice_b3`.
@@ -1773,8 +981,9 @@ pub(crate) fn replay_symbol_option_b_export(
     let cand_ssa_b3 = decode_strict_hex_32(&candidate_ssa_blake3, "option_b_export.candidate_ssa_blake3")
         .map_err(|e| werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", e.message))?;
 
-    let dag = ParsedExportDag::parse(&raw_ndjson)?;
-    for ax in &dag.axioms {
+    let dag = parse_export_dag_with_meta(&raw_ndjson)?;
+    for &ax_id in dag.axioms() {
+        let ax = dag.names().display(ax_id);
         if ax == "sorryAx" || !RELEASE_PERMITTED_AXIOMS.contains(&ax.as_str()) {
             return Err(werr(
                 "E_WITNESS_LIVE_REPLAY_FAILED",
@@ -1783,27 +992,30 @@ pub(crate) fn replay_symbol_option_b_export(
         }
     }
 
-    let Some(thm) = dag.decls.get(&target_theorem).filter(|d| d.kind == DagDeclKind::Thm) else {
+    let Some(thm) = dag.get_decl_by_str(&target_theorem).filter(|d| d.kind == ExportDeclKind::Thm) else {
         return Err(werr(
             "E_WITNESS_LIVE_REPLAY_FAILED",
             format!("symbol `{symbol_name}` target theorem `{target_theorem}` missing from Option B export"),
         ));
     };
-    if thm.level_params_len != 0 {
+    if !thm.level_params.is_empty() {
         return Err(werr(
             "E_WITNESS_LIVE_REPLAY_FAILED",
             format!("symbol `{symbol_name}` target theorem `{target_theorem}` has non-empty levelParams"),
         ));
     }
-    if !dag.expr_references_const(thm.type_expr, &artifact_def)? {
+    let refs_artifact = dag.expr_references_const(thm.type_expr, &artifact_def).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("expr_references_const failed ({}): {}", e.code, e.message))
+    })?;
+    if !refs_artifact {
         return Err(werr(
             "E_WITNESS_LIVE_REPLAY_FAILED",
             format!("symbol `{symbol_name}` theorem `{target_theorem}` does not reference artifact_def `{artifact_def}`"),
         ));
     }
-    let actual_thm_ast_b3 = dag.exprs.get(&thm.type_expr)
-        .ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", "dangling theorem type expr"))?
-        .digest;
+    let actual_thm_ast_b3 = dag.expr_merkle_digest(thm.type_expr).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("dangling theorem type expr ({}): {}", e.code, e.message))
+    })?;
     if actual_thm_ast_b3 != expected_stmt_b3 {
         return Err(werr(
             "E_WITNESS_LIVE_REPLAY_FAILED",
@@ -1829,8 +1041,8 @@ pub(crate) fn replay_symbol_option_b_export(
 
     // If the export touches ANY protected Noble namespace, delegate full base-closure & triple-kernel
     // verification strictly to `noble_pcc::release::option_b_sandbox` against `compiled_in_store_world()`.
-    if dag.has_protected_noble_decls() {
-        let expected_prop = dag.materialize_ast(thm.type_expr, 0)?;
+    if has_protected_noble_decls(&dag) {
+        let expected_prop = materialize_option_b_ast(&dag, thm.type_expr, 0)?;
         let binding = OptionBTargetBinding {
             spec_id,
             contract_id,
@@ -1882,7 +1094,7 @@ pub(crate) fn replay_symbol_option_b_export(
     // Standalone Lean 4.35 core-prelude export: pin all permitted axioms AND Lean 4.35 byte-list/
     // string/logic prelude declarations against exact transitive Merkle digests BEFORE binding
     // 5 metadata defs + decoding exact byte list against real `.so` `PF_X` bytes, then replay live!
-    verify_standalone_export_axiom_and_prelude_pins(&raw_ndjson, symbol_name)?;
+    let authorized_base = verify_standalone_export_axiom_and_prelude_pins(&dag, symbol_name)?;
     for (def_name, expected_hex) in [
         (OPTB_BINDING_DEF_SPEC_ID, encode_hex(&spec_id)),
         (OPTB_BINDING_DEF_CONTRACT_ID, encode_hex(&contract_id)),
@@ -1890,23 +1102,22 @@ pub(crate) fn replay_symbol_option_b_export(
         (OPTB_BINDING_DEF_CANDIDATE_SSA, encode_hex(&cand_ssa_b3)),
         (OPTB_BINDING_DEF_ARTIFACT, encode_hex(&actual_slice_b3)),
     ] {
-        dag.verify_bound_string_def(def_name, &expected_hex)?;
+        verify_bound_string_def(&dag, def_name, &expected_hex)?;
     }
 
-    let Some(art_decl) = dag.decls.get(&artifact_def).filter(|d| d.kind == DagDeclKind::Def) else {
-        return Err(werr(
-            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
-            format!("symbol `{symbol_name}` artifact_def `{artifact_def}` missing from Option B export"),
-        ));
+    let layout = if artifact_chunked {
+        ByteListLayout::ChunkedListU8
+    } else {
+        ByteListLayout::FlatU8
     };
-    if art_decl.level_params_len != 0 {
-        return Err(werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("artifact_def `{artifact_def}` has levelParams")));
-    }
-    dag.verify_list_u8_type(art_decl.type_expr, artifact_chunked)?;
-    let art_val_id = art_decl.value_expr.ok_or_else(|| {
-        werr("E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH", format!("artifact_def `{artifact_def}` has no value"))
-    })?;
-    let decoded = dag.decode_bytes_expr(art_val_id, artifact_chunked)?;
+    let decoded = dag
+        .decode_bytes_def_with_base(&artifact_def, layout, &authorized_base)
+        .map_err(|e| {
+            werr(
+                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+                format!("symbol `{symbol_name}` artifact_def `{artifact_def}` decode failed ({}): {}", e.code, e.message),
+            )
+        })?;
     let decoded_b3 = *blake3::hash(&decoded).as_bytes();
     if decoded.len() != actual_slice_len || decoded_b3 != actual_slice_b3 {
         return Err(werr(
@@ -1922,8 +1133,8 @@ pub(crate) fn replay_symbol_option_b_export(
 
     let (nan_checked, con_checked) = replay_raw_ndjson_pinned_triple_kernel(
         &raw_ndjson,
-        dag.decls.len(),
-        dag.top_level_decl_count,
+        dag.decl_count(),
+        dag.top_level_decl_count(),
         kernels,
         timeout_ms,
         symbol_name,

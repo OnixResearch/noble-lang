@@ -20,6 +20,8 @@ pub mod dogfood_crypto_ports;
 pub mod dogfood_runtime;
 #[cfg(all(feature = "std", unix))]
 pub mod dogfood_sqlite_index;
+#[cfg(all(feature = "std", unix))]
+pub mod dogfood_stdlib;
 #[cfg(feature = "std")]
 mod manifest_elf;
 #[cfg(all(feature = "std", unix))]
@@ -34,6 +36,11 @@ pub use dogfood_runtime::{AdmittedStoreWorldRuntime, AdmittedSymbolInfo, Dogfood
 pub use dogfood_sqlite_index::{
     encode_sqlite_varint, DeltaIndexRecord, DnsParseVerdict, DogfoodSqliteDeltaIndex,
     Http1ParseVerdict, E_SQLITE_WAL_CORRUPT,
+};
+#[cfg(all(feature = "std", unix))]
+pub use dogfood_stdlib::{
+    AdmittedStdlibRuntime, Asn1DerVerdict, CborCanonVerdict, JsonValidateVerdict,
+    RisingTideGateInput, Utf8ValidateVerdict,
 };
 #[cfg(all(feature = "std", unix))]
 pub use os_exec_memory::OsExecMemoryPort;

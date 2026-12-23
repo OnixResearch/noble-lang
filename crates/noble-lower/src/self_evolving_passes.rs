@@ -25,10 +25,12 @@ use std::fs;
 use std::path::Path;
 
 use noble_isa_lap::x86_typed::decode_stream_regalloc;
-use noble_ssa::nssa_call_ir::{CalleeRegistry, ScalarBinOp};
-use noble_ssa::nssa_store_world_ir::{
-    parse_store_world_ssa, StoreWorldSsaProgram, StoreWorldStmt,
+use noble_ssa::flat_eval::{
+    eval_store_world_ast_flat_regions, parse_store_world_ast, FlatMemRegion, FlatStoreWorldProgram,
+    E_FLAT_EVAL_RO_WRITE,
 };
+use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram};
 use serde::Serialize;
 
 use crate::nssa_fast_codegen::{
@@ -664,18 +666,17 @@ pub struct SelfTvCheckerDigests {
 
 /// Loaded & parsed self-hosted `.nssa` translation validator suite from `kernels/verify/`.
 pub struct SelfTvValidatorSuite {
-    tv_peephole_equiv: StoreWorldSsaProgram,
-    tv_cfg_regalloc: StoreWorldSsaProgram,
-    tv_autovec_equiv: StoreWorldSsaProgram,
-    tv_nsto_dag_link: StoreWorldSsaProgram,
+    tv_peephole_equiv: FlatStoreWorldProgram,
+    tv_cfg_regalloc: FlatStoreWorldProgram,
+    tv_autovec_equiv: FlatStoreWorldProgram,
+    tv_nsto_dag_link: FlatStoreWorldProgram,
     digests: SelfTvCheckerDigests,
 }
 
 impl SelfTvValidatorSuite {
     /// Load and parse all 4 real self-hosted `.nssa` validators from `repo_root/kernels/verify/`.
     pub fn load_from_repo_root(repo_root: &Path) -> Result<Self, SelfTvError> {
-        let reg = CalleeRegistry::with_builtin_proved_kernels();
-        let load_one = |name: &'static str, rel: &str| -> Result<StoreWorldSsaProgram, SelfTvError> {
+        let load_one = |name: &'static str, rel: &str| -> Result<FlatStoreWorldProgram, SelfTvError> {
             let full = repo_root.join(rel);
             let src = fs::read_to_string(&full).map_err(|e| {
                 SelfTvError::new(
@@ -685,7 +686,7 @@ impl SelfTvValidatorSuite {
                     format!("failed to read {}: {e}", full.display()),
                 )
             })?;
-            parse_store_world_ssa(&src, &reg).map_err(|e| {
+            parse_store_world_ast(&src).map_err(|e| {
                 SelfTvError::new(
                     E_SELF_TV_LOAD_FAILED,
                     name,
@@ -847,289 +848,46 @@ const FLAT_TV_WITNESS_BASE: u64 = 0x10_0000;
 const FLAT_TV_WORK_BASE: u64 = 0x20_0000;
 const FLAT_TV_MAX_FOR_ITERS: u64 = 2_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlatEvalFlow {
-    Continue,
-    Break,
-}
-
-fn flat_binop(op: ScalarBinOp, a: u64, b: u64) -> u64 {
-    match op {
-        ScalarBinOp::Add => a.wrapping_add(b),
-        ScalarBinOp::Sub => a.wrapping_sub(b),
-        ScalarBinOp::Mul => a.wrapping_mul(b),
-        ScalarBinOp::Band => a & b,
-        ScalarBinOp::Bor => a | b,
-        ScalarBinOp::Bxor => a ^ b,
-        ScalarBinOp::Shl => a.wrapping_shl((b & 63) as u32),
-        ScalarBinOp::Shr => a.wrapping_shr((b & 63) as u32),
-        ScalarBinOp::Eq => u64::from(a == b),
-        ScalarBinOp::Ne => u64::from(a != b),
-        ScalarBinOp::Ult => u64::from(a < b),
-        ScalarBinOp::Ule => u64::from(a <= b),
-        ScalarBinOp::Slt => u64::from((a as i64) < (b as i64)),
-        ScalarBinOp::Sle => u64::from((a as i64) <= (b as i64)),
-    }
-}
-
-fn flat_read_bytes(
-    checker_name: &'static str,
-    witness: &[u8],
-    work: &[u8],
-    addr: u64,
-    n: usize,
-) -> Result<[u8; 8], SelfTvError> {
-    let n_u64 = n as u64;
-    let end = addr.checked_add(n_u64).ok_or_else(|| {
-        SelfTvError::new(
-            E_SELF_TV_EVAL_FAILED,
-            checker_name,
-            None,
-            format!("flat load address overflow at 0x{addr:x}+{n}"),
-        )
-    })?;
-    let mut out = [0u8; 8];
-    let w_end = FLAT_TV_WITNESS_BASE.saturating_add(witness.len() as u64);
-    let k_end = FLAT_TV_WORK_BASE.saturating_add(work.len() as u64);
-    if addr >= FLAT_TV_WITNESS_BASE && end <= w_end {
-        let off = (addr - FLAT_TV_WITNESS_BASE) as usize;
-        out[..n].copy_from_slice(&witness[off..off + n]);
-        return Ok(out);
-    }
-    if addr >= FLAT_TV_WORK_BASE && end <= k_end {
-        let off = (addr - FLAT_TV_WORK_BASE) as usize;
-        out[..n].copy_from_slice(&work[off..off + n]);
-        return Ok(out);
-    }
-    Err(SelfTvError::new(
-        E_SELF_TV_EVAL_FAILED,
-        checker_name,
-        None,
-        format!("out-of-bounds {n}-byte load at 0x{addr:x}"),
-    ))
-}
-
-fn flat_write_bytes(
-    checker_name: &'static str,
-    witness_len: usize,
-    work: &mut [u8],
-    addr: u64,
-    data: &[u8],
-) -> Result<(), SelfTvError> {
-    let n = data.len();
-    let end = addr.checked_add(n as u64).ok_or_else(|| {
-        SelfTvError::new(
-            E_SELF_TV_EVAL_FAILED,
-            checker_name,
-            None,
-            format!("flat store address overflow at 0x{addr:x}+{n}"),
-        )
-    })?;
-    let w_end = FLAT_TV_WITNESS_BASE.saturating_add(witness_len as u64);
-    if addr >= FLAT_TV_WITNESS_BASE && end <= w_end {
-        return Err(SelfTvError::new(
-            E_SELF_TV_WITNESS_MUTATED,
-            checker_name,
-            None,
-            format!(
-                "{checker_name} attempted store to read-only witness at offset {}",
-                addr - FLAT_TV_WITNESS_BASE
-            ),
-        ));
-    }
-    let k_end = FLAT_TV_WORK_BASE.saturating_add(work.len() as u64);
-    if addr >= FLAT_TV_WORK_BASE && end <= k_end {
-        let off = (addr - FLAT_TV_WORK_BASE) as usize;
-        work[off..off + n].copy_from_slice(data);
-        return Ok(());
-    }
-    Err(SelfTvError::new(
-        E_SELF_TV_EVAL_FAILED,
-        checker_name,
-        None,
-        format!("out-of-bounds {n}-byte store at 0x{addr:x}"),
-    ))
-}
-
-fn flat_eval_stmt(
-    checker_name: &'static str,
-    stmt: &StoreWorldStmt,
-    slots: &mut [u64],
-    witness: &[u8],
-    work: &mut [u8],
-) -> Result<FlatEvalFlow, SelfTvError> {
-    match stmt {
-        StoreWorldStmt::Nop => Ok(FlatEvalFlow::Continue),
-        StoreWorldStmt::SetConst { dst, imm } => {
-            slots[*dst] = *imm;
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::Copy { dst, src } => {
-            slots[*dst] = slots[*src];
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
-            slots[*dst] = flat_binop(*op, slots[*lhs], slots[*rhs]);
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::Load {
-            rc: _,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            let n = width.byte_len();
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let raw = flat_read_bytes(checker_name, witness, work, addr, n)?;
-            slots[*dst] = u64::from_le_bytes(raw);
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::LoadBE {
-            rc: _,
-            width,
-            dst,
-            base,
-            idx,
-        } => {
-            let n = width.byte_len();
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let raw = flat_read_bytes(checker_name, witness, work, addr, n)?;
-            let mut acc = 0u64;
-            for &b in &raw[..n] {
-                acc = (acc << 8) | u64::from(b);
-            }
-            slots[*dst] = acc;
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::Store {
-            rc: _,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            let n = width.byte_len();
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let le = slots[*val].to_le_bytes();
-            flat_write_bytes(checker_name, witness.len(), work, addr, &le[..n])?;
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::StoreBE {
-            rc: _,
-            width,
-            base,
-            idx,
-            val,
-        } => {
-            let n = width.byte_len();
-            let addr = slots[*base].wrapping_add(slots[*idx]);
-            let be = slots[*val].to_be_bytes();
-            flat_write_bytes(checker_name, witness.len(), work, addr, &be[8 - n..8])?;
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::Call { .. } | StoreWorldStmt::CallSW { .. } => Err(SelfTvError::new(
-            E_SELF_TV_EVAL_FAILED,
-            checker_name,
-            None,
-            format!("leaf TV checker `{checker_name}` does not support nested calls"),
-        )),
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            if slots[*cond] != 0 {
-                flat_eval_stmt(checker_name, then_body, slots, witness, work)
-            } else {
-                flat_eval_stmt(checker_name, else_body, slots, witness, work)
-            }
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => {
-            let cnt = slots[*count_slot];
-            if cnt > FLAT_TV_MAX_FOR_ITERS {
-                return Err(SelfTvError::new(
-                    E_SELF_TV_EVAL_FAILED,
-                    checker_name,
-                    None,
-                    format!("for loop trip count {cnt} exceeds cap {FLAT_TV_MAX_FOR_ITERS}"),
-                ));
-            }
-            slots[*iter_slot] = 0;
-            for i in 0..cnt {
-                match flat_eval_stmt(checker_name, body, slots, witness, work)? {
-                    FlatEvalFlow::Continue => {
-                        slots[*iter_slot] = i.wrapping_add(1);
-                    }
-                    FlatEvalFlow::Break => break,
-                }
-            }
-            Ok(FlatEvalFlow::Continue)
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => {
-            if slots[*cond_slot] != 0 {
-                Ok(FlatEvalFlow::Break)
-            } else {
-                Ok(FlatEvalFlow::Continue)
-            }
-        }
-        StoreWorldStmt::Pair(a, b) => match flat_eval_stmt(checker_name, a, slots, witness, work)? {
-            FlatEvalFlow::Continue => flat_eval_stmt(checker_name, b, slots, witness, work),
-            FlatEvalFlow::Break => Ok(FlatEvalFlow::Break),
-        },
-    }
-}
-
 fn eval_store_world_flat_ro0(
     checker_name: &'static str,
-    prog: &StoreWorldSsaProgram,
+    prog: &FlatStoreWorldProgram,
     witness: &[u8],
     work: &mut [u8],
     witness_len: u64,
     flags: u64,
 ) -> Result<i64, SelfTvError> {
-    if prog.num_slots() < prog.arity().max(4) || prog.ret_slot() >= prog.num_slots() {
-        return Err(SelfTvError::new(
-            E_SELF_TV_EVAL_FAILED,
-            checker_name,
-            None,
-            format!(
-                "invalid slot layout for `{checker_name}` (arity={}, num_slots={}, ret_slot={})",
-                prog.arity(),
-                prog.num_slots(),
-                prog.ret_slot()
-            ),
-        ));
-    }
-    let mut slots = vec![0u64; prog.num_slots()];
-    let args = [FLAT_TV_WITNESS_BASE, FLAT_TV_WORK_BASE, witness_len, flags];
-    let copy_len = prog.arity().min(4);
-    slots[..copy_len].copy_from_slice(&args[..copy_len]);
-    match flat_eval_stmt(checker_name, prog.body(), &mut slots, witness, work)? {
-        FlatEvalFlow::Continue => Ok(slots[prog.ret_slot()] as i64),
-        FlatEvalFlow::Break => Err(SelfTvError::new(
-            E_SELF_TV_EVAL_FAILED,
-            checker_name,
-            None,
-            "break_if escaped top-level StoreWorld body outside any `for` loop",
-        )),
-    }
+    let mut regions = [
+        FlatMemRegion::read_only(FLAT_TV_WITNESS_BASE, witness.to_vec()),
+        FlatMemRegion::writable(FLAT_TV_WORK_BASE, work.to_vec()),
+    ];
+    let rc = eval_store_world_ast_flat_regions(
+        prog,
+        &[FLAT_TV_WITNESS_BASE, FLAT_TV_WORK_BASE, witness_len, flags],
+        &mut regions,
+        FLAT_TV_MAX_FOR_ITERS,
+    )
+    .map_err(|e| {
+        let code = if e.code == E_FLAT_EVAL_RO_WRITE {
+            E_SELF_TV_WITNESS_MUTATED
+        } else {
+            E_SELF_TV_EVAL_FAILED
+        };
+        SelfTvError::new(code, checker_name, None, e.message)
+    })?;
+    work.copy_from_slice(&regions[1].bytes);
+    Ok(rc as i64)
 }
 
 fn eval_self_tv_program(
     checker_name: &'static str,
-    prog: &StoreWorldSsaProgram,
+    prog: &FlatStoreWorldProgram,
     witness: &[u8],
     witness_len: u64,
     flags: u64,
     expected_valid_rc: i64,
     audit_offset: u64,
 ) -> Result<(i64, SelfTvAuditRecord), SelfTvError> {
-    struct OneProg<'a>(&'a StoreWorldSsaProgram);
+    struct OneProg<'a>(&'a FlatStoreWorldProgram);
     impl SelfTvExecPort for OneProg<'_> {
         fn checker_digest(&self, _: &'static str) -> Result<String, SelfTvError> {
             Ok(self.0.ssa_blake3().to_string())

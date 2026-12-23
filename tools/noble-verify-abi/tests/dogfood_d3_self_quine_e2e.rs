@@ -26,11 +26,15 @@
 
 #![cfg(all(feature = "std", unix, target_arch = "x86_64"))]
 
+mod dogfood_harness;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use dogfood_harness::{
+    compile_and_export_lean, find_lean_tools, format_chunked_u8_let_tails, mock_elf64_x86,
+    repo_root,
+};
 use noble_execd::admit::verify_npkg_v3_bytes_for_daemon_with_con_ron;
 use noble_lower::shared_ra::compile_store_world_ssa_with_shared_ra;
 use noble_lower::shared_ra::regalloc::RegAllocPolicy;
@@ -51,15 +55,6 @@ use noble_verify_core::npkg_v3_core::{
     NpkgV3BuildInputs, NpkgV3BuildSymbol,
 };
 use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("tools/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
 
 // ---------------------------------------------------------------------------
 // Minimal 1-Decl Base NDJSON & NLD1 Wire Builder (matching `admitter_cic_kernel.nssa`)
@@ -367,132 +362,6 @@ def quineCodeNonEmpty : List (List UInt8) → Bool
     | _ :: _ => true
 "#;
 
-fn find_lean_tools() -> (PathBuf, PathBuf) {
-    if let Ok(dir) = std::env::var("NOBLE_LEAN_BIN_DIR") {
-        let p = PathBuf::from(dir);
-        let lean = p.join("lean");
-        let exp = p.join("leanexport");
-        if lean.is_file() && exp.is_file() {
-            return (lean, exp);
-        }
-    }
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    for entry in std::env::split_paths(&path_env) {
-        let lean = entry.join("lean");
-        let exp = entry.join("leanexport");
-        if lean.is_file() && exp.is_file() {
-            return (lean, exp);
-        }
-    }
-    panic!("lean and leanexport must be on PATH or NOBLE_LEAN_BIN_DIR");
-}
-
-fn compile_and_export_lean(
-    lean_bin: &Path,
-    leanexport_bin: &Path,
-    work_dir: &Path,
-    module_name: &str,
-    src: &str,
-    roots: &[&str],
-) -> String {
-    let lean_path = work_dir.join(format!("{module_name}.lean"));
-    let olean_path = work_dir.join(format!("{module_name}.olean"));
-    fs::write(&lean_path, src).expect("write lean module");
-
-    let lean_dir = lean_bin.parent().expect("lean bin dir");
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let combined_path = format!("{}:{orig_path}", lean_dir.display());
-
-    let out = Command::new(lean_bin)
-        .arg("-R")
-        .arg(work_dir)
-        .arg("-o")
-        .arg(&olean_path)
-        .arg(&lean_path)
-        .env("LEAN_PATH", work_dir)
-        .env("PATH", &combined_path)
-        .output()
-        .expect("spawn lean");
-    assert!(
-        out.status.success(),
-        "lean failed for {module_name}:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let mut cmd = Command::new(leanexport_bin);
-    cmd.arg(module_name)
-        .arg("--")
-        .env("LEAN_PATH", work_dir)
-        .env("PATH", &combined_path);
-    for r in roots {
-        cmd.arg(r);
-    }
-    let exp = cmd.output().expect("spawn leanexport");
-    assert!(
-        exp.status.success(),
-        "leanexport failed for {module_name}:\n{}",
-        String::from_utf8_lossy(&exp.stderr)
-    );
-    String::from_utf8(exp.stdout).expect("leanexport utf8")
-}
-
-fn format_flat_u8_list(chunk: &[u8]) -> String {
-    let mut s = String::with_capacity(chunk.len() * 6 + 4);
-    s.push('[');
-    for (i, b) in chunk.iter().enumerate() {
-        if i > 0 {
-            s.push_str(", ");
-        }
-        s.push_str(&format!("0x{b:02X}"));
-    }
-    s.push(']');
-    s
-}
-
-/// Emit `List (List UInt8)` using `let`-bound tails (`<= 16` chunks of `<= 128` bytes per step)
-/// so arbitrarily large native machine-code binaries elaborate in Lean 4.35 with tiny recursion
-/// depth and decode cleanly via `code_binding.rs::decode_code_bytes`.
-fn format_chunked_u8_let_tails(bytes: &[u8]) -> String {
-    let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
-    let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
-    if groups.len() <= 1 {
-        let mut out = String::from("[");
-        for (ci, c) in chunks.iter().enumerate() {
-            if ci > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format_flat_u8_list(c));
-        }
-        out.push(']');
-        return out;
-    }
-
-    let mut out = String::with_capacity(bytes.len() * 7 + 512);
-    // Emit groups in reverse order so `t_{last}` is bound first and `group_0 :: t_1` is the body.
-    for gi in (1..groups.len()).rev() {
-        let tail_ref = if gi + 1 == groups.len() {
-            "([] : List (List UInt8))".to_string()
-        } else {
-            format!("t{}", gi + 1)
-        };
-        out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
-        for c in groups[gi] {
-            out.push_str(&format_flat_u8_list(c));
-            out.push_str(" :: ");
-        }
-        out.push_str(&tail_ref);
-        out.push('\n');
-    }
-    out.push_str("  ");
-    for c in groups[0] {
-        out.push_str(&format_flat_u8_list(c));
-        out.push_str(" :: ");
-    }
-    out.push_str("t1");
-    out
-}
-
 fn quine_expected_stmt() -> OptionBNoStdExprAst {
     let app = |f: OptionBNoStdExprAst, a: OptionBNoStdExprAst| {
         OptionBNoStdExprAst::App(Box::new(f), Box::new(a))
@@ -510,50 +379,6 @@ fn quine_expected_stmt() -> OptionBNoStdExprAst {
         ),
         OptionBNoStdExprAst::Const("Bool.true".to_string()),
     )
-}
-
-fn mock_elf64_x86(code: &[u8]) -> Vec<u8> {
-    const EHDR: usize = 64;
-    const PHENT: usize = 56;
-    const PT_LOAD: u32 = 1;
-    const PF_X: u32 = 1;
-    const PF_R: u32 = 4;
-    const EM_X86_64: u16 = 62;
-    let text_off = 4096usize;
-    let mut buf = vec![0u8; text_off + code.len()];
-    buf[0..4].copy_from_slice(b"\x7fELF");
-    buf[4] = 2;
-    buf[5] = 1;
-    buf[6] = 1;
-    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
-    buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    buf[24..32].copy_from_slice(&(text_off as u64).to_le_bytes());
-    buf[32..40].copy_from_slice(&(EHDR as u64).to_le_bytes());
-    buf[52..54].copy_from_slice(&(EHDR as u16).to_le_bytes());
-    buf[54..56].copy_from_slice(&(PHENT as u16).to_le_bytes());
-    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
-
-    let ro_sz = (EHDR + 2 * PHENT) as u64;
-    let p0 = EHDR;
-    buf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-    buf[p0 + 4..p0 + 8].copy_from_slice(&PF_R.to_le_bytes());
-    buf[p0 + 32..p0 + 40].copy_from_slice(&ro_sz.to_le_bytes());
-    buf[p0 + 40..p0 + 48].copy_from_slice(&ro_sz.to_le_bytes());
-    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
-
-    let p1 = EHDR + PHENT;
-    let code_sz = code.len() as u64;
-    buf[p1..p1 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-    buf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
-    buf[p1 + 8..p1 + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
-    buf[p1 + 16..p1 + 24].copy_from_slice(&(text_off as u64).to_le_bytes());
-    buf[p1 + 24..p1 + 32].copy_from_slice(&(text_off as u64).to_le_bytes());
-    buf[p1 + 32..p1 + 40].copy_from_slice(&code_sz.to_le_bytes());
-    buf[p1 + 40..p1 + 48].copy_from_slice(&code_sz.to_le_bytes());
-    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
-    buf[text_off..text_off + code.len()].copy_from_slice(code);
-    buf
 }
 
 fn run_native_cic(

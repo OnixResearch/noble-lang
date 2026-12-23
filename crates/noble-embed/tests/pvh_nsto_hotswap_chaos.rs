@@ -11,9 +11,9 @@ use noble_embed::pvh_nsto_hotswap::{
 };
 use noble_pcc_elf_core::wx_hotswap_core::{PagePermState, WxHotswapError, WxPageSlot};
 use noble_verify_core::store_linked::{
-    build_nsto_bytes, compute_nsto_artifact_blake3, NstoDepRecord, NstoEntrySpec, NstoErrorKind,
-    NstoIsa,
+    compute_nsto_artifact_blake3, NstoDepRecord, NstoErrorKind, NstoIsa,
 };
+use noble_verify_ext::nsto_builder::{build_nsto_bytes, NstoEntrySpec};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     canonicalize_refinement_type, RefinePrimType, RefinementCalleeContract,
     E_NSTO_SUBTYPE_VARIANCE_VIOLATION,

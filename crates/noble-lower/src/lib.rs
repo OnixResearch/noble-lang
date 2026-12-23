@@ -24,6 +24,7 @@ pub mod build_ffi;
 pub mod certify_pipeline;
 pub mod crossover_search;
 pub mod emit_kernels;
+pub use noble_ssa::flat_eval;
 pub mod literal_find_avx2;
 pub mod lower_llvm_gpu;
 pub mod lower_noble_native;

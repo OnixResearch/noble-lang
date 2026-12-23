@@ -381,6 +381,57 @@ impl OsExecMemoryPort {
             unsafe { core::mem::transmute(fn_ptr) };
         Ok(func(buf0, buf1, arg2, arg3))
     }
+
+    /// Execute a pure-scalar (zero-pointer) 6-argument `extern "C" fn(i64..i64) -> i64` symbol
+    /// at `symbol_offset` within a live, sealed, non-revoked [`SealedExecRegion`].
+    ///
+    /// # Safety
+    /// The caller must ensure the sealed bytes at `symbol_offset` constitute a valid System V
+    /// AMD64 / AAPCS64 pure-scalar function taking `<= 6` integer arguments (`rdi..r9` / `x0..x5`).
+    pub unsafe fn exec_scalar_6arg(
+        &self,
+        sealed: &SealedExecRegion,
+        symbol_offset: usize,
+        a0: i64,
+        a1: i64,
+        a2: i64,
+        a3: i64,
+        a4: i64,
+        a5: i64,
+    ) -> Result<i64, ExecMemoryError> {
+        let id = sealed.region_id();
+        let entry = self.regions.get(&id).ok_or_else(|| {
+            ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown OS executable region id {}", id.raw()),
+            )
+        })?;
+        if entry.revoked
+            || !matches!(entry.state, WxPageState::RxClean)
+            || entry.sealed_witness.as_ref() != Some(sealed)
+        {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_WX_FORBIDDEN,
+                format!("region {} is not an active sealed RxClean region", id.raw()),
+            ));
+        }
+        if symbol_offset >= entry.requested_len {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_OUT_OF_BOUNDS,
+                format!(
+                    "symbol offset {symbol_offset} exceeds sealed RX region length {}",
+                    entry.requested_len
+                ),
+            ));
+        }
+        // SAFETY: `entry.ptr` is mapped `PROT_READ | PROT_EXEC` for `entry.requested_len` bytes,
+        // `symbol_offset < entry.requested_len`, I-cache barrier has completed, and the callee
+        // takes purely integer arguments with zero memory dereferences.
+        let fn_ptr = unsafe { entry.ptr.add(symbol_offset) };
+        let func: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+            unsafe { core::mem::transmute(fn_ptr) };
+        Ok(func(a0, a1, a2, a3, a4, a5))
+    }
 }
 
 impl Drop for OsExecMemoryPort {
