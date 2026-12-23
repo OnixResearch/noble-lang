@@ -2506,14 +2506,11 @@ pub fn compile_borealis_moe_topk_router_f32() -> Result<SpirvModuleArtifact, Ten
 
 /// `arch_id = 32`: Compiler-emitted NeoX RoPE + KV write WITHOUT QK-Norm (`head_dim = 128`,
 /// enabling Llama-3 / Qwen2.5 / Mistral architectures).
+/// Compiled directly from `kernels/gpu/noble_rope_kv_nonorm_d128.nssa.gpu`.
 pub fn compile_borealis_rope_kv_nonorm_d128() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    compile_tensor_op(
-        "noble_rope_kv_nonorm_d128",
-        NobleTensorOp::RopeKv {
-            head_dim: 128,
-            apply_qk_norm: false,
-        },
-    )
+    crate::nssa_gpu_spirv::compile_nssa_gpu_source_to_spirv15(include_str!(
+        "../../../kernels/gpu/noble_rope_kv_nonorm_d128.nssa.gpu"
+    ))
 }
 
 /// `arch_id = 33`: Compiler-emitted Flash8 GQA Decode for `head_dim = 64` (`vec2` × 32 lanes).

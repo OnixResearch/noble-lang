@@ -9,9 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use noble_lower::apple_amx_v2::{
-    pack_amx_v2_npkg_v3, render_amx_v2_lean435_base_module, render_amx_v2_lean435_proof_module,
-    render_amx_v2_lean435_spec_module, AMX_V2_KERNEL_VALID_PRED, AMX_V2_LUT_CODE_DEF,
-    AMX_V2_LUT_LEAN_ROOT, AMX_V2_XNOR_CODE_DEF, AMX_V2_XNOR_LEAN_ROOT,
+    pack_amx_v2_npkg_v3_universal, render_amx_v2_lean435_base_module,
+    render_amx_v2_lean435_proof_module, render_amx_v2_lean435_spec_module,
+    AMX_V2_KERNEL_VALID_PRED, AMX_V2_LUT_CODE_DEF, AMX_V2_LUT_LEAN_ROOT,
+    AMX_V2_XNOR_CODE_DEF, AMX_V2_XNOR_LEAN_ROOT,
+};
+use noble_lower::nssa_gpu_msl::{
+    pack_apple_metal_universal_nfat_v3, unpack_apple_metal_nfat_v3_slice,
 };
 use noble_lower::spirv_qwen3_borealis::{
     pack_borealis_qwen3_full_nfat_v3, unpack_multi_nfat_v3_slice,
@@ -110,12 +114,38 @@ fn all_53_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Optional production bundle export (Lean 4.35 + LMS-signed .npkg v3 pinning 29-shader NFAT v3)
+    // Also pack & verify the 29-slice Apple Metal 3.1 MSL NFAT v3 universal container!
+    let metal_bundle =
+        pack_apple_metal_universal_nfat_v3().expect("pack 29-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_bundle.slice_count, 29);
+    assert_eq!(metal_bundle.slices.len(), 29);
+    for meta in &metal_bundle.slices {
+        let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("metal slice hex");
+        let msl = unpack_apple_metal_nfat_v3_slice(
+            &metal_bundle.nfat_bytes,
+            meta.arch_id,
+            &meta.entry_name,
+            meta.expected_buffers,
+            Some(*pin.as_bytes()),
+        )
+        .unwrap_or_else(|e| panic!("unpack metal slice {}: {e}", meta.entry_name));
+        assert_eq!(msl.len(), meta.msl_bytes);
+    }
+
+    // Optional production bundle export (Lean 4.35 + LMS-signed .npkg v3 dual-pinning
+    // BOTH the 53-shader Borealis SPIR-V NFAT v3 AND the 29-shader Apple Metal 3.1 MSL NFAT v3!)
     if let (Ok(export_dir), Some(lean_bin)) = (
         std::env::var("NOBLE_EXPORT_QWEN3_BUNDLE_DIR"),
         find_lean_bin_dir(),
     ) {
-        export_signed_qwen3_bundle(&export_dir, &lean_bin, &bundle.nfat_bytes, &bundle.nfat_blake3);
+        export_signed_qwen3_bundle(
+            &export_dir,
+            &lean_bin,
+            &bundle.nfat_bytes,
+            &bundle.nfat_blake3,
+            &metal_bundle.nfat_bytes,
+            &metal_bundle.nfat_blake3,
+        );
     }
 }
 
@@ -338,6 +368,8 @@ fn export_signed_qwen3_bundle(
     lean_bin: &str,
     nfat_bytes: &[u8],
     nfat_blake3: &str,
+    metal_nfat_bytes: &[u8],
+    metal_nfat_blake3: &str,
 ) {
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-lean-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -446,8 +478,15 @@ fn export_signed_qwen3_bundle(
     )
     .expect("xnor pin");
 
-    // Pin the 10-shader NFAT v3 container BLAKE3 directly inside the LMS-authenticated .npkg v3!
-    let pkg = pack_amx_v2_npkg_v3(&lut_nld1, &xnor_nld1, Some(nfat_blake3)).expect("pack npkg");
+    // Dual-pin BOTH the 53-shader Borealis SPIR-V NFAT v3 AND the 29-shader Apple Metal 3.1
+    // MSL NFAT v3 container BLAKE3 hashes directly inside the LMS-authenticated .npkg v3!
+    let pkg = pack_amx_v2_npkg_v3_universal(
+        &lut_nld1,
+        &xnor_nld1,
+        Some(nfat_blake3),
+        Some(metal_nfat_blake3),
+    )
+    .expect("pack dual-pinned universal npkg");
 
     // Deterministic SP 800-208 LMS_SHAKE_M32_H5 release signer
     let tree_i: [u8; 16] = *b"M2ULTRA!QWEN3NP3";
@@ -588,16 +627,20 @@ fn export_signed_qwen3_bundle(
     std::fs::create_dir_all(out).expect("mkdir export");
     std::fs::write(out.join("noble_qwen3_m2_ultra.npkg"), &pkg.npkg_bytes).expect("write npkg");
     std::fs::write(out.join("noble_qwen3_borealis.nfat3"), nfat_bytes).expect("write nfat3");
+    std::fs::write(out.join("noble_apple_metal_msl31.nfat3"), metal_nfat_bytes)
+        .expect("write metal nfat3");
     std::fs::write(out.join("base_checkpoint.ndjson"), base_ndjson.as_bytes()).expect("write base");
     std::fs::write(out.join("lms_pubkey.bin"), pk_bytes).expect("write pk");
     std::fs::write(out.join("lms_sig.bin"), &sig_bytes).expect("write sig");
     std::fs::write(out.join("lut_meaning_pin.bin"), lut_pin).expect("write lut pin");
     std::fs::write(out.join("xnor_meaning_pin.bin"), xnor_pin).expect("write xnor pin");
     eprintln!(
-        "EXPORTED SIGNED NOBLE BUNDLE to {export_dir}: npkg={}B nfat3={}B (blake3={})",
+        "EXPORTED SIGNED UNIVERSAL NOBLE BUNDLE to {export_dir}: npkg={}B spirv_nfat3={}B (blake3={}) metal_nfat3={}B (blake3={})",
         pkg.npkg_bytes.len(),
         nfat_bytes.len(),
-        nfat_blake3
+        nfat_blake3,
+        metal_nfat_bytes.len(),
+        metal_nfat_blake3,
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }

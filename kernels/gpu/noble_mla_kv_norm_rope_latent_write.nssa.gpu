@@ -22,7 +22,6 @@ gpu_kernel @noble_mla_kv_norm_rope_latent_write local_size(128, 1, 1) {
     %c1    = const.u32 1
     %c2    = const.u32 2
     %c3    = const.u32 3
-    %c4    = const.u32 4
     %c5    = const.u32 5
     %c16   = const.u32 16
     %c31   = const.u32 31
@@ -30,7 +29,6 @@ gpu_kernel @noble_mla_kv_norm_rope_latent_write local_size(128, 1, 1) {
     %c512  = const.u32 512
     %c576  = const.u32 576
     %c_hi  = const.u32 0xFFFF0000
-    %cf0   = const.f32 0.0
     %cf512 = const.f32 512.0
 
     %moff0    = u32.shl %b_idx, %c1

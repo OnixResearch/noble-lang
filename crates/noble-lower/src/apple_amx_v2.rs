@@ -801,6 +801,7 @@ pub struct AmxV2NpkgV3Artifact {
     pub xnor_size_bytes: u32,
     pub xnor_spec_id: [u8; 32],
     pub borealis_coopmat_spirv_blake3: Option<String>,
+    pub apple_metal_msl31_nfat_blake3: Option<String>,
 }
 
 /// Build a deterministic `ELF64` `ET_DYN` `EM_AARCH64` carrier wrapping raw RX code bytes.
@@ -851,6 +852,19 @@ pub fn pack_amx_v2_npkg_v3(
     xnor_nld1: &[u8],
     borealis_coopmat_spirv_blake3: Option<&str>,
 ) -> Result<AmxV2NpkgV3Artifact, AmxV2Error> {
+    pack_amx_v2_npkg_v3_universal(lut_nld1, xnor_nld1, borealis_coopmat_spirv_blake3, None)
+}
+
+/// Package both Apple M2 Ultra AMX v2 quantized tile kernels into a canonical `.npkg` v3
+/// (`NPKG\x03\x00\x00\x00`) container with embedded `NPTB` `NLD1` proof deltas and optional
+/// dual BLAKE3 pins for BOTH the Borealis SPIR-V `NFAT` v3 bundle and the native Apple Metal 3.1
+/// MSL `NFAT` v3 bundle.
+pub fn pack_amx_v2_npkg_v3_universal(
+    lut_nld1: &[u8],
+    xnor_nld1: &[u8],
+    borealis_coopmat_spirv_blake3: Option<&str>,
+    apple_metal_msl31_nfat_blake3: Option<&str>,
+) -> Result<AmxV2NpkgV3Artifact, AmxV2Error> {
     let lut = emit_amx_v2_int4_lut_i32_tile_kernel()?;
     let xnor = emit_amx_v2_xnor_1bit_i32_tile_kernel()?;
 
@@ -872,12 +886,22 @@ pub fn pack_amx_v2_npkg_v3(
     let contract_id = *blake3::hash(b"noble-amx-v2-contract/aapcs64-zero-stack/v1").as_bytes();
     let abi_id = *blake3::hash(b"noble-amx-v2-abi/aarch64-apple-amx-v2/v1").as_bytes();
 
-    let metadata_json = match borealis_coopmat_spirv_blake3 {
-        Some(pin) => format!(
-            "{{\"schema\":\"noble-m2-ultra-amx-v2-npkg/v3\",\"target_device\":\"Apple M2 Ultra (G14D B1)\",\"borealis_coopmat_spirv_blake3\":\"{pin}\"}}"
-        ),
-        None => "{\"schema\":\"noble-m2-ultra-amx-v2-npkg/v3\",\"target_device\":\"Apple M2 Ultra (G14D B1)\"}".to_string(),
-    };
+    let mut metadata_json = String::from(
+        "{\"schema\":\"noble-m2-ultra-amx-v2-npkg/v3\",\"target_device\":\"Apple M2 Ultra (G14D B1)\"",
+    );
+    if let Some(pin) = borealis_coopmat_spirv_blake3 {
+        let _ = write!(
+            metadata_json,
+            ",\"borealis_coopmat_spirv_blake3\":\"{pin}\""
+        );
+    }
+    if let Some(pin) = apple_metal_msl31_nfat_blake3 {
+        let _ = write!(
+            metadata_json,
+            ",\"apple_metal_msl31_nfat_blake3\":\"{pin}\""
+        );
+    }
+    metadata_json.push('}');
 
     let symbols = [
         NpkgV3BuildSymbol {
@@ -936,6 +960,7 @@ pub fn pack_amx_v2_npkg_v3(
         xnor_size_bytes,
         xnor_spec_id,
         borealis_coopmat_spirv_blake3: borealis_coopmat_spirv_blake3.map(str::to_string),
+        apple_metal_msl31_nfat_blake3: apple_metal_msl31_nfat_blake3.map(str::to_string),
     })
 }
 
