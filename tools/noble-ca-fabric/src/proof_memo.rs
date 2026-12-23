@@ -122,6 +122,21 @@ impl GlobalProofMemoCache {
             entry.key.contract_id.clone(),
             entry.key.abi_id.clone(),
         );
+        if let Some(existing) = self.caller_contract_index.get(&contract_key) {
+            if existing.key.semantics_blake3 != entry.key.semantics_blake3 {
+                return Err(CaFabricError::new(
+                    E_CA_FABRIC_INVALID_INPUT,
+                    format!(
+                        "conflicting semantics_blake3 for contract ({}, {}, {}): existing `{}` != new `{}`",
+                        contract_key.0,
+                        contract_key.1,
+                        contract_key.2,
+                        existing.key.semantics_blake3,
+                        entry.key.semantics_blake3,
+                    ),
+                ));
+            }
+        }
         self.caller_contract_index
             .insert(contract_key, entry.clone());
         self.entries.insert(entry.key.clone(), entry);
@@ -131,8 +146,8 @@ impl GlobalProofMemoCache {
     /// Exact lookup by alpha-normalized `(spec_id, contract_id, abi_id, semantics_blake3)`.
     pub fn lookup_exact(&mut self, key: &ProofMemoKey) -> MemoLookupResult {
         let t0 = Instant::now();
-        let lookup_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(0);
         if let Some(entry) = self.entries.get(key) {
+            let lookup_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(0);
             self.cache_hits = self.cache_hits.saturating_add(1);
             MemoLookupResult::Hit {
                 entry: entry.clone(),
@@ -140,6 +155,7 @@ impl GlobalProofMemoCache {
                 caller_reproofs: 0,
             }
         } else {
+            let lookup_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(0);
             self.cache_misses = self.cache_misses.saturating_add(1);
             self.caller_reproofs = self.caller_reproofs.saturating_add(1);
             MemoLookupResult::Miss {

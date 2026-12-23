@@ -14,10 +14,13 @@ Executed a fourth minimization + native-dogfooding pass crossing **`-25.5%` cumu
 2. **Permanent Downward Ceiling Ratchet (`xtask/src/hygiene.rs` & `docs/tcb-rule-ledger.json`):**
    * Lowered `UNVERIFIED_TCB_PROD_LOC_CEILING` from `65_885` -> **`64_827`** and removed the `ssa_ast_experimental_opt_in` entry from `docs/tcb-rule-ledger.json` (`60` bedrock files verified, `0` errors).
 
-== Wave D7 — 11 Brand-New Proved `.nssa` Kernels Live in OS-W^X `.npkg` v3 (`42 -> 53` Distinct `.nssa` Kernels)
+== Wave D7 — 11 Brand-New `.nssa` Kernels Live in OS-W^X Integrity-Bound `.npkg` v3 (`42 -> 53` Distinct `.nssa` Kernels)
+
+> [!NOTE]
+> *Honest Proof-Strength Clarification (Vault #86 / Fable 5.2 Audit P1-2):* The 53 dogfood `.nssa` kernels and D3 self-quine are admitted via integrity-only byte-binding theorems (`dogfoodCodeNonEmpty` / `quineCodeNonEmpty`, now statically segregated into `NpkgV3IntegrityAdmitted` / `admit_and_seal_npkg_v3_integrity_only`) paired with differential KAT/host parity — NOT full functional ISA-refinement proofs (`NpkgV3Admitted`). Full functional x86-64 ISA-refinement `.npkg` v3 admission (`Blake3Op1RefinesStd`) landed in Vault #86 for BLAKE3 (473 B AVX2 & 427 B AVX-512 EVEX).
 
 1. **Typed Safe Native Crypto-Complete, Search & SQLite Facade (`tools/noble-verify-abi/src/dogfood_crypto_complete.rs` + `tests/dogfood_d7_crypto_search_sql_e2e.rs`):**
-   * Compiles, code-binds in ONE Lean 4.35 `.npkg` v3 container, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3`), and executes 11 additional proved `.nssa` kernels natively (`15.55s` end-to-end):
+   * Compiles, code-binds in ONE Lean 4.35 `.npkg` v3 container, admits & seals RX via Gate 17 (`AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only`), and executes 11 additional `.nssa` kernels natively (`15.55s` end-to-end):
      - `kernels/crypto/lms_verify.nssa` (`lms_verify_exec`: full SP 800-208 `LMS_SHAKE_M32_H5`/`LMOTS_SHAKE_N32_W8` verify with 100% parity vs Verus `verify_lms_signature` + `-33`/`-2`/`-4`/`-44` tamper/bounds denials).
      - `kernels/crypto/mlkem1024_poly.nssa` (`mlkem1024_poly_exec`: FIPS 203 `ByteEncode_12`/`ByteDecode_12` roundtrip + `>= 3329` scrub `-22`, `Compress_1`/`Decompress_1`, `SamplePolyCBD_2`).
      - `kernels/crypto/mlkem1024_ntt_fast.nssa` (`mlkem1024_ntt_fast_exec`: FIPS 203 cached-zeta `op=10/11/12` Forward/Inverse NTT roundtrip + Barrett reduce mod 3329).

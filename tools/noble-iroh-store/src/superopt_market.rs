@@ -26,6 +26,7 @@ use noble_ca_fabric::late_binder::{HardwareLateBinder, HardwareProfile};
 use noble_ca_fabric::pareto_resolver::ParetoCandidate;
 use noble_ca_fabric::revocation::{
     LmsRevocationFailover, PolicyRevocationPayload, ProvedImplRecord, SignedPolicyRevocation,
+    VerifiedPolicyRevocation,
 };
 use noble_ca_fabric::{E_NO_ADMITTED_IMPL, E_REVOCATION_SIG_INVALID};
 use noble_store_core::core::IsaTarget;
@@ -269,6 +270,7 @@ pub struct SuperoptMarketStore {
     admitted_candidates: BTreeMap<FrozenSpecId, Vec<AdmittedMarketCandidate>>,
     revocation_authority_pk: Option<LmsPublicKey>,
     applied_revocations: Vec<PolicyRevocationPayload>,
+    verified_revocations: Vec<VerifiedPolicyRevocation>,
     max_cached_artifacts: usize,
     rejected_submissions: u64,
     accepted_submissions: u64,
@@ -288,6 +290,7 @@ impl SuperoptMarketStore {
             admitted_candidates: BTreeMap::new(),
             revocation_authority_pk: None,
             applied_revocations: Vec::new(),
+            verified_revocations: Vec::new(),
             max_cached_artifacts: MAX_MARKET_CACHED_ARTIFACTS,
             rejected_submissions: 0,
             accepted_submissions: 0,
@@ -335,13 +338,15 @@ impl SuperoptMarketStore {
                 packets_processed_before_reject: 0,
             });
         }
-        let payload = signed.verify_against(authority_pk).map_err(|e| SuperoptMarketError {
+        let verified_rev = signed.verify_against_sealed(authority_pk).map_err(|e| SuperoptMarketError {
             kind: SuperoptMarketErrorKind::RevocationSigInvalid,
             code: E_REVOCATION_SIG_INVALID,
             message: format!("{e}"),
             packets_processed_before_reject: 0,
         })?;
+        let payload = verified_rev.payload().clone();
         self.applied_revocations.push(payload.clone());
+        self.verified_revocations.push(verified_rev);
         Ok(payload)
     }
 
@@ -371,6 +376,7 @@ impl SuperoptMarketStore {
             admitted_candidates: BTreeMap::new(),
             revocation_authority_pk: None,
             applied_revocations: Vec::new(),
+            verified_revocations: Vec::new(),
             max_cached_artifacts,
             rejected_submissions: 0,
             accepted_submissions: 0,
@@ -867,7 +873,7 @@ impl SuperoptMarketStore {
                         message: format!("{e}"),
                         packets_processed_before_reject: 0,
                     })?;
-            for rev in &self.applied_revocations {
+            for rev in &self.verified_revocations {
                 let _ = failover
                     .apply_verified_payload(rev.clone())
                     .map_err(|e| SuperoptMarketError {

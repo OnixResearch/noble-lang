@@ -229,11 +229,14 @@ async fn live_two_peer_quic_foundry_gossip_to_store_bridge_and_negative_controls
         target_root: X86_ROOT,
         statement: CodeBindFixture::x86_statement(),
         binding: fixture.x86_binding(),
+        extra_isa_policies: Vec::new(),
         candidates: proofs
             .into_iter()
             .map(|p| FoundryCandidateProof {
                 code: &p.x86_code,
                 nld1: &p.nld1,
+                isa_profile_override: None,
+                target_root_override: None,
             })
             .collect(),
     };
@@ -554,4 +557,77 @@ async fn live_two_peer_quic_foundry_gossip_to_store_bridge_and_negative_controls
     let err_torn = export_store_bridge(&peer_b_dir, &torn_out)
         .expect_err("corrupt slot receipt must fail closed");
     assert_eq!(err_torn.code(), E_STORE_BRIDGE_TORN_SLOT);
+}
+
+#[test]
+fn p1_3_foundry_dossier_loader_rejects_tampered_theorem_hash_and_commented_theorem() {
+    use noble_iroh_store::foundry_daemon::{
+        FrozenFoundrySpec, FoundryDaemonErrorKind, FOUNDRY_STANDARDS_DIR_REL,
+        FOUNDRY_STANDARDS_LIB_REL,
+    };
+    use noble_store_core::spec_market::{SelectionObjective, TargetIsa};
+    use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+    use std::collections::BTreeMap;
+
+    let repo_root = repo_root_dir();
+    let fixture = CodeBindFixture::get();
+    let mut stmts = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let key = (
+        NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
+        "noble_blake3_kernel".to_string(),
+    );
+    stmts.insert(key.clone(), CodeBindFixture::x86_statement());
+    bindings.insert(key, fixture.x86_binding());
+
+    let blake3_dossier = repo_root
+        .join(FOUNDRY_STANDARDS_DIR_REL)
+        .join("blake3.standard.json");
+    let raw = fs::read_to_string(&blake3_dossier).expect("read blake3.standard.json");
+
+    // 1. Tamper `standard_spec_theorem_blake3` by 1 hex char -> must fail closed!
+    let mut v_bad_thm: serde_json::Value = serde_json::from_str(&raw).expect("parse dossier");
+    v_bad_thm["dossier"]["standard_spec_binding"]["standard_spec_theorem_blake3"] =
+        serde_json::Value::String("a".repeat(64));
+    let work = ScopedTempDir::new("p1-3-neg");
+    let bad_dossier_path = work.path().join("blake3.bad.json");
+    fs::write(
+        &bad_dossier_path,
+        serde_json::to_string_pretty(&v_bad_thm).unwrap(),
+    )
+    .expect("write tampered dossier");
+    let err1 = FrozenFoundrySpec::load_from_standard_dossier_file(
+        &bad_dossier_path,
+        &repo_root,
+        TargetIsa::X86_64,
+        SelectionObjective::ParetoDominates,
+        stmts.clone(),
+        bindings.clone(),
+    )
+    .expect_err("tampered standard_spec_theorem_blake3 MUST fail closed");
+    assert_eq!(err1.kind, FoundryDaemonErrorKind::SpecInvalid);
+    assert!(
+        err1.message.contains("standard_spec_theorem_blake3"),
+        "unexpected error: {err1}"
+    );
+
+    // 2. Fake repo root where `NobleStandardsSpecLib.lean` has the theorem only inside a Lean comment!
+    let fake_repo = work.path().join("fake-repo");
+    let fake_lib = fake_repo.join(FOUNDRY_STANDARDS_LIB_REL);
+    fs::create_dir_all(fake_lib.parent().unwrap()).expect("mkdir fake proofs");
+    fs::write(
+        &fake_lib,
+        "-- theorem std_blake3_compress_matches_official_kat : True := trivial\n",
+    )
+    .expect("write commented-only lean lib");
+    let err2 = FrozenFoundrySpec::load_from_standard_dossier_file(
+        &blake3_dossier,
+        &fake_repo,
+        TargetIsa::X86_64,
+        SelectionObjective::ParetoDominates,
+        stmts,
+        bindings,
+    )
+    .expect_err("commented-out correspondence theorem MUST fail closed");
+    assert_eq!(err2.kind, FoundryDaemonErrorKind::SpecInvalid);
 }

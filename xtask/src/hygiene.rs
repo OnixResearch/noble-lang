@@ -266,6 +266,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleAccBoundsSem.lean",
     "verification/gpu-lower/proofs/NobleAsn1DerByteProof.lean",
     "verification/gpu-lower/proofs/NobleBlake3FastByteProof.lean",
+    "verification/gpu-lower/proofs/NobleBlake3NpkgV3Contract.lean",
     "verification/gpu-lower/proofs/NobleBlocksComplete.lean",
     "verification/gpu-lower/proofs/NobleCaFabricSound.lean",
     "verification/gpu-lower/proofs/NobleCborCanonByteProof.lean",

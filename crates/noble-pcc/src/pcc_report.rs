@@ -31,27 +31,6 @@ fn load_static_pvh_image(elf_path: &Path, generation: u64) -> Result<LoaderImage
     pcc_map!(LoaderImage::<StaticPvh>::from_bytes(bytes, generation))
 }
 
-/// Reject empty, malformed, uppercase, whitespace-padded, or repeating placeholder 64-hex digests.
-pub fn validate_non_placeholder_digest(val: &str, field_name: &str) -> Result<(), PccElfError> {
-    ensure_pcc!(
-        val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-        "E_PCC_PLACEHOLDER_DIGEST",
-        "receipt field `{field_name}` must be an exact 64-lowercase-hex cryptographic digest with no whitespace (got len={})",
-        val.len()
-    );
-    let bytes = val.as_bytes();
-    for period in [1usize, 2, 4, 8] {
-        let pat = &bytes[..period];
-        ensure_pcc!(
-            !bytes.chunks_exact(period).all(|c| c == pat),
-            "E_PCC_PLACEHOLDER_DIGEST",
-            "receipt field `{field_name}` contains a forged/placeholder repeating hex digest `{}`",
-            &val[..16]
-        );
-    }
-    Ok(())
-}
-
 pub const PCC_STATIC_PVH_ENTRY_SCHEMA: &str = "noble-pcc-static-pvh-entry/v1";
 pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH";
 pub const PCC_CLAIM_BUNDLE_REPORT_SCHEMA: &str = "noble-pcc-claim-bundle-report/v1";

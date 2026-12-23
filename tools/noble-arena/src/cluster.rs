@@ -250,7 +250,7 @@ fn mint_tier_admission_receipt(
             required_isa: bundle.isa_required(),
             proven_stack_bound: stack_b,
             callee_binding: binding,
-            checker_summary: "noble-arena-npkg-v3-nostd-cic".to_string(),
+            checker_summary: "DEMO-ONLY statement-replay (unbound SQLite .npkg v3; not code-bound ISA refinement)".to_string(),
         },
     )
     .map_err(|e| format!("{e:?}"))

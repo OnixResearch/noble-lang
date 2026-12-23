@@ -12,13 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 
-use super::custody::{
-    PinnedToolchain, ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
-};
+use super::custody::{PinnedToolchain, ReleaseDenial};
 use super::option_b_sandbox::{
     audit_parsed_dag, encode_hex32, preverify_base_dag,
     replay_sealed_export_triple_kernel_raw, ConRonJobs, FrozenBaseExportDag, OptionBExportDag,
-    OptionBExprAst, OptionBPinnedBaseClosure, OptionBReplayVerdict, Statement,
+    OptionBExprAst, OptionBPinnedBaseClosure, Statement,
     OptionBTargetBinding, PreverifiedBaseAudit, SealedExportFile, VerifiedOptionBExport,
 };
 
@@ -110,25 +108,6 @@ impl VerifiedBaseExportCheckpoint {
     pub const fn base_top_level_decl_count(&self) -> usize { self.base_top_level_decl_count }
     pub const fn base_line_count(&self) -> usize { self.frozen_dag.line_count }
 
-    /// Mint a checkpoint from a base `SealedExportFile` that has ALREADY passed full triple-kernel
-    /// replay (`OptionBReplayVerdict`).
-    pub fn from_triple_kernel_verified_base(
-        base_sealed: &SealedExportFile, base_verdict: &OptionBReplayVerdict, pinned_base: &OptionBPinnedBaseClosure,
-    ) -> Result<Self, ReleaseDenial> {
-        let (dag, line_count) = OptionBExportDag::parse_sealed_with_lines(base_sealed)?;
-        let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count);
-        if base_verdict.export_blake3() != base_sealed.export_blake3()
-            || base_verdict.trust_model() != RELEASE_TRUST_MODEL
-            || !base_verdict.leanchecker_paranoid_passed()
-            || base_verdict.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES
-            || base_verdict.nanoda_declarations_checked() != base_decl_count
-            || base_verdict.con_ron_declarations_checked() != base_top_level_decl_count
-        {
-            return Err(ReleaseDenial::new(E_OPTB_DELTA_CHECKPOINT_UNVERIFIED, "VerifiedBaseExportCheckpoint requires a matching triple-kernel OptionBReplayVerdict"));
-        }
-        Self::seal_from_parsed(base_sealed, dag, line_count, pinned_base)
-    }
-
     /// Parse a base-closure `SealedExportFile`, pre-audit it against `pinned_base`, verify it live
     /// through ALL THREE pinned independent kernels, and seal a [`VerifiedBaseExportCheckpoint`].
     pub fn build_and_verify_base(
@@ -145,17 +124,6 @@ impl VerifiedBaseExportCheckpoint {
         if nan_checked != base_decl_count || cr_checked != base_top_level_decl_count {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_CHECKPOINT_UNVERIFIED, "base export triple-kernel declaration count mismatch"));
         }
-        let frozen_dag = dag.into_frozen_base(line_count)?;
-        Ok(Self {
-            prefix_byte_len: base_sealed.byte_len(), prefix_blake3: base_sealed.export_blake3(),
-            base_closure_blake3: preverified.closure_blake3, base_decl_count, base_top_level_decl_count, frozen_dag, preverified,
-        })
-    }
-
-    fn seal_from_parsed(base_sealed: &SealedExportFile, dag: OptionBExportDag, line_count: usize, pinned_base: &OptionBPinnedBaseClosure) -> Result<Self, ReleaseDenial> {
-        ensure_trailing_newline(base_sealed)?;
-        let preverified = preverify_base_dag(&dag, pinned_base)?;
-        let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count);
         let frozen_dag = dag.into_frozen_base(line_count)?;
         Ok(Self {
             prefix_byte_len: base_sealed.byte_len(), prefix_blake3: base_sealed.export_blake3(),

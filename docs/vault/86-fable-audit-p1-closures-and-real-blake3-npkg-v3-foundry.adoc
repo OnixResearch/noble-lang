@@ -1,0 +1,59 @@
+= Fable 5.2 Audit Remediation: P1-1..P1-4 Closures, Real BLAKE3 AVX2/AVX-512 `.npkg` v3 ISA-Refinement Replay & Live Foundry DAG (`-94` TCB Prod LOC)
+:scope: noble
+:status: verified
+
+== Summary
+
+Executed Actions 1–4 from the independent OMP Fable 5.2 audit comparing Noble's `.npkg` v3 + Noble World Store against Geoffrey Huntley's `tree/seed` design sketch. Closed all four P1 findings (**P1-1**, **P1-2**, **P1-3**, **P1-4**) and three CA-Fabric P2 hardening items, shipped Noble's first **real production cryptographic kernel (`blake3_compress`: 473 B AVX2 V1 baseline -> 427 B AVX-512 EVEX Fast winner)** end-to-end through `#![no_std]` `NoStdLeanKernel` CIC replay, `.npkg` v3 code-bound admission, Iroh/Bao World Store, Foundry CLI (`foundry-run --standard blake3`), and the 7-node Lattice DAG (`workflows/noble-v3-foundry.ncl`), while **shrinking unverified Rust TCB production LOC by `-94` lines** (`64,827 -> 64,733`, `noble-pcc` `16,374 -> 16,240`, `noble-witness-check` `10,054 -> 10,021`, total live Option B TCB `112,462` LOC).
+
+== Action 1 — Real BLAKE3 x86-64 AVX2 (473 B) & AVX-512 EVEX (427 B) End-to-End `.npkg` v3 + Foundry
+
+1. **Standards-Bound Machine-Byte Contract (`verification/gpu-lower/proofs/NobleBlake3NpkgV3Contract.lean`):**
+   * Bridges `NobleBlake3FastByteProof` to `NobleStandardsSpecLib.blake3CompressBytes` via `Blake3Op1RefinesStd`, exporting `blake3_v1_avx2_op1_refines_std` (473 B AVX2 baseline) and `blake3_fast_evex_op1_refines_std` (427 B AVX-512 EVEX winner).
+   * Triple-kernel verified (`nanoda_bin` strict 8 MiB stack, `con-ron --verified --jobs=1` over 3,090 decls, `leanchecker-paranoid --fresh`, 0 warnings, 0 new inductives/structures, permitted axioms `⊆ [propext, Classical.choice, Quot.sound]`). Registered in `xtask/src/hygiene.rs` (`267` `.lean` files, `0` `partial` decls).
+2. **`#![no_std]` `NoStdLeanKernel` Memoization (`crates/noble-verify-core/src/lean_kernel_nostd.rs`):**
+   * Added bounded (`65,536` entry) per-declaration type/WHNF/def-eq memo caches (cleared on every `check_decl` boundary, gated on `uses_memos_and_fastpaths()` so the uncached `plain-way` differential gate stays 100% pure) plus bounded DAG memoization in `instantiate_rev_memo`/`abstract_fvar_memo`.
+   * Replays real multi-thousand-declaration BLAKE3 x86-64 ISA-refinement `.nld1` deltas in ~3.86s end-to-end (`crates/noble-verify-ext/tests/blake3_real_isa_npkg_v3.rs` PASS, `plain_way_diff_gate` 3/3 PASS, `npkg_v3_code_binding` 1/1 PASS, + 3 fail-closed negative controls).
+3. **Real BLAKE3 Foundry & Live 7-Node Lattice DAG (`tools/noble-iroh-store/src/blake3_foundry_kit.rs`, `main.rs`, `workflows/noble-v3-foundry.ncl`):**
+   * Replaced the `E_FOUNDRY_NO_CODE_BOUND_PROOFS` refusal for `--standard blake3` with real AVX2 baseline -> 7 adversarial attack rejections -> AVX-512 EVEX Fast winner verification, 458-packet Bao streaming, hot-swap to generation 2, and hash-chained audit log verification (while other standards continue to refuse fail-closed with `E_FOUNDRY_NO_CODE_BOUND_PROOFS`).
+   * Executed live via `lattice run noble-v3-foundry --allow-local-effects`: `succeeded | 7 nodes | 7 results | 0 failures`.
+
+== Action 2 — Closing P1-2 (Proof-Semantics Segregation) & P1-3 (Cryptographic `spec_id` Binding)
+
+1. **P1-2 Static Segregation (`crates/noble-verify-core/src/npkg_v3_core.rs`, `tools/noble-verify-abi/`, `xtask/src/admission_gate.rs`):**
+   * Introduced `ProofSemanticsClass`, `E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT`, `NpkgV3IntegrityAdmitted<'a>`, `SealPermitProvenance::IntegrityBindingOnly`, and `verify_npkg_v3_and_admit_integrity_only`.
+   * `verify_npkg_v3_and_admit` now rejects integrity-only byte-binding predicates (`*CodeNonEmpty`) fail-closed; the 53 dogfood `.nssa` kernels and D3 self-quine route explicitly through `AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only` and are recorded in Gate 17 (`12` typed entry points, `20` type tripwires, `24` `compile_fail` proofs).
+2. **P1-3 Cryptographic Dossier Verification (`tools/noble-iroh-store/src/foundry_daemon.rs`, `tests/foundry_bridge_e2e.rs`):**
+   * Wired `noble-spec-dossier::standards::parse_and_validate_standard_spec_binding_value` into Foundry dossier ingestion, cryptographically binding comment-stripped on-disk `NobleStandardsSpecLib.lean` (`standards_lib_blake3` + `standard_spec_theorem_blake3` + `pure_spec_ast`), and enforced `expected_symbol_spec_ids: Some(...)` across admission call sites.
+   * Added negative controls proving tampered theorem hashes and commented-out theorem declarations fail closed (`foundry_bridge_e2e` 2/2 PASS).
+
+== Action 3 — Closing P1-1 (Receipt Forgery), P1-4 (Real-Binary Verifier CLI) & CA-Fabric P2s
+
+1. **P1-1 Receipt Authority Closure:**
+   * Routed `crates/noble-verify-ext/src/vcgen_refine_pipeline.rs` through `VerifiedTheoremRef::from_checked_export` -> `AdmissionCapability::from_verified_replay`.
+   * Deleted `mint_pareto_admission_receipt` (which previously fabricated receipts from `blake3("ret")`) in `tools/noble-ca-fabric/src/pareto_resolver.rs`, added `MINT_AUTHORITY_SITES` enforcement (`E_MINT_AUTHORITY_UNREVIEWED`) in Gate 17 (`xtask/src/admission_gate.rs`), and honestly relabeled `tools/noble-arena/src/cluster.rs`.
+2. **P1-4 Real-Binary World Store Verifier CLI (`crates/noble-witness-check/`, `tools/noble-iroh-store/`):**
+   * Added `--admission-policy-json <FILE>` (`noble-npkg-v3-admission-policy/v1`) to `noble-witness-check verify-npkg` routing through `verify_npkg_v3_and_admit` + `CertifiedExecutionBound::from_admitted_npkg_v3`, emitting `status: "verified_live_replayed"`, `verification_depth: "spec_verified"`, `code_bound: true`.
+   * Wired `base_ndjson_path`, `base_closure_blake3`, `admission_policy_path`, and `require_con_ron` into `SubprocessNpkgVerifier` (`tools/noble-iroh-store/src/witness_adapter.rs`) and added `tools/noble-iroh-store/tests/real_binary_witness_adapter_e2e.rs` invoking the real compiled `noble-witness-check` binary (zero `printf` mocks) with live `NoStdLeanKernel` + Aeneas `con-ron --verified --jobs=1` and 6 fail-closed attack controls (PASS).
+3. **CA-Fabric P2 Hardening (`tools/noble-ca-fabric/`):**
+   * Carried real gossiped `.npkg` bytes on `ParetoGossipWire.npkg_bytes`.
+   * Sealed policy revocations behind `VerifiedPolicyRevocation` (`verify_against_sealed` -> `apply_verified_payload`), bounded `MAX_ACTIVE_REVOCATIONS = 1_024`, and deduplicated `(revocation_id, issued_epoch)` in `revocation.rs` (wired across `superopt_market.rs` and `agent_eval.rs`).
+   * Fixed `lookup_us` timing measurement and added `semantics_blake3` overwrite conflict guard in `proof_memo.rs`.
+
+== Action 4 — Honest Relabeling & TCB Minimization (`-94` Prod LOC Net)
+
+* Honestly clarified integrity-only vs functional ISA-refinement boundaries in `docs/vault/85-pure-ast-m5-and-53-kernel-100pct-crypto-dogfooding.adoc`, `tools/noble-iroh-store/README.md`, `tools/noble-iroh-store/src/main.rs`, and `docs/SCOPE_CARD.md`.
+* Pruned zero-caller dead TCB functions across `noble-pcc`, `noble-verify-core`, and `noble-witness-check` and factored duplicate keyless witness finalization in `crates/noble-witness-check/src/npkg.rs`, finishing **`-94` LOC below the `64,827` unverified Rust TCB ceiling** (`64,733 <= 64,827`) without raising any ratchet.
+
+== Verification & Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **20/20 PASS** (`noble-pcc prod_loc=16,240 <= 16,396`; `unverified_tcb_prod_loc=64,733 <= 64,827`; `267` `.lean` files, `0` `partial` decls; Gate 17 `12` entry points / `20` tripwires / `24` `compile_fail` proofs; Gate 18 `src_unit_tests=0/0`, `1,236` ledger entries; Gate 20 `24` invariants).
+* `noble-ci-gates check-tcb-rule-ledger`: **PASS** (`0` errors, all bedrock file LOC firewalls clean) & `lean-core-uniqueness`: **PASS**.
+* `cargo --offline xtask verify-verus`: **PASS** (`2,664` + `113` verified, `0` errors, `13` pinned closure artifacts, `816/816` obligations, `664` `spec_fns`, `394` consts, `0` truncated pins).
+* `cargo --offline xtask check-zero-posix` (`7/7`), `check-tools-wiring`, `dev-check` (`5/5`), `test-cleanroom` (`6/6`): **ALL PASS**.
+* `noble-verify-ext`: `blake3_real_isa_npkg_v3`, `plain_way_diff_gate` (3/3), `npkg_v3_code_binding` (1/1): **ALL PASS**.
+* `noble-iroh-store`: `chaos_three_node_quic` (4/4), `e2e_iroh_subprocess` (3/3), `foundry_bridge_e2e` (2/2), `real_binary_witness_adapter_e2e` (1/1): **ALL PASS** (note: pre-existing `step6_adapter_e2e::real_noble_witness_check_package_so_and_npkg_boundless_yield_research_only` fails on the older Audit F7 `E_WITNESS_UNVERIFIED_TEXT_BYTES` tightening on boundless `.so` outside this change).
+* `noble-verify-abi`: `dogfood_d1..d7` (all 53 native `.nssa` kernels + D3 self-quine, 12/12 tests): **ALL PASS**.
+* Live 7-node Lattice DAG `workflows/noble-v3-foundry.ncl`: `succeeded | 7 nodes | 7 results | 0 failures`.
+
+Upstream Friction: kiln: `kiln_claim` returned `503 fleet_cluster_not_leader` (term-121 no leader known) and `kiln-fleet claim` hit `Permission denied` reading host iroh secret key -> logged blocker without colliding; no local workaround added.

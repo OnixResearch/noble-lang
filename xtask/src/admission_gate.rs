@@ -121,6 +121,7 @@ const OS_SEAL_MINT: &str = "from_audited_os_seal";
 const OS_REGION_MINT: &str = "from_audited_os_port";
 const WX_SEAL: &str = "wx_seal_rx_after_verify";
 const WX_FLUSH: &str = "wx_mark_tlb_flushed";
+const MINT_AUTHORITY: &str = "mint_verified_authority";
 /// The Verus W^X core defines the transitions (`noble-pcc-elf-core`) and re-exports them
 /// (`noble-pcc-core`); uses inside those crates are its own proofs and tests, not sites.
 const WX_CORE_PREFIXES: [&str; 2] = ["crates/noble-pcc-elf-core/", "crates/noble-pcc-core/"];
@@ -187,6 +188,14 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         )],
     },
     AdmissionEntryPoint {
+        file: CORE_FILE,
+        function: "verify_npkg_v3_and_admit_integrity_only",
+        tests: &[tests_in(
+            "tools/noble-verify-abi/tests/dogfood_d3_self_quine_e2e.rs",
+            &["E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT"],
+        )],
+    },
+    AdmissionEntryPoint {
         file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
         function: "admit_and_seal_npkg_v3",
         tests: &[tests_in(
@@ -208,6 +217,14 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         tests: &[tests_in(
             "crates/noble-witness-check/tests/con_ron_online_backstop_e2e.rs",
             &[SWAP, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+        )],
+    },
+    AdmissionEntryPoint {
+        file: "crates/noble-witness-check/src/npkg_v3.rs",
+        function: "run_verify_npkg_cli_dispatch",
+        tests: &[tests_in(
+            "tools/noble-iroh-store/tests/real_binary_witness_adapter_e2e.rs",
+            &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
         )],
     },
     AdmissionEntryPoint {
@@ -290,8 +307,8 @@ pub const RX_SEAL_SITES: &[ReviewedSite] = &[
     },
     ReviewedSite {
         file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
-        function: "admit_and_seal_npkg_v3",
-        reason: "seals native_exec_image into OsExecMemoryPort only after verify_npkg_v3_and_admit mints NpkgV3Admitted and SealPermit; re-checks sealed BLAKE3",
+        function: "seal_verified_permit_rx",
+        reason: "private helper called only by admit_and_seal_npkg_v3 (NpkgV3Admitted) or admit_and_seal_npkg_v3_integrity_only (NpkgV3IntegrityAdmitted); verifies SealPermit + sealed BLAKE3",
     },
 ];
 
@@ -375,6 +392,41 @@ pub const WX_UNWITNESSED_FLUSH_SITES: &[ReviewedSite] = &[
     },
 ];
 
+/// Reviewed non-test sites allowed to mint `ConsumerAuthorityToken` via
+/// `ConsumerAdmissionPolicy::mint_verified_authority` (Fable 5.2 audit P1-1 ratchet).
+pub const MINT_AUTHORITY_SITES: &[ReviewedSite] = &[
+    ReviewedSite {
+        file: "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
+        function: "build",
+        reason: "consumer-owned VcGen statement builder minting authority for its own rendered theorem",
+    },
+    ReviewedSite {
+        file: "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
+        function: "verify_native_refine_export_nostd",
+        reason: "paired strictly with VerifiedTheoremRef::from_checked_export and AdmissionCapability::from_verified_replay",
+    },
+    ReviewedSite {
+        file: "tools/noble-iroh-store/src/witness_adapter.rs",
+        function: "authorize_adapter_evidence",
+        reason: "subprocess witness adapter boundary after verifying live-replayed noble-witness-check JSON",
+    },
+    ReviewedSite {
+        file: "tools/noble-iroh-store/src/witness_adapter.rs",
+        function: "build_research_only_verdict",
+        reason: "builds ResearchOnly diagnostic evidence (never mints AdmissionCapability or AdmissionReceipt)",
+    },
+    ReviewedSite {
+        file: ZEROTRUST_DEMO_FILE,
+        function: "admit_or_hotswap",
+        reason: "example demo behind unadmitted-raw-images; maps nothing executable",
+    },
+    ReviewedSite {
+        file: "tools/noble-arena/src/cluster.rs",
+        function: "mint_tier_admission_receipt",
+        reason: "DEMO-ONLY statement-replay slot tracker for interactive SQLite arena UI (not code-bound admission)",
+    },
+];
+
 /// Reviewed non-test files allowed to contain raw `mprotect(..., PROT_EXEC)` (either the audited
 /// Rust OS memory port or existing C silicon parity/benchmark harness templates).
 /// When `function` is non-empty, every call in that file must sit in that exact function.
@@ -445,6 +497,13 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_contain: &["code_bound: NpkgV3CodeBound<'a>,"],
         must_not_contain: &["pub "],
         why: "NpkgV3Admitted must keep its single private field",
+    },
+    TypeTripwire {
+        file: CORE_FILE,
+        item: "pub struct NpkgV3IntegrityAdmitted",
+        must_contain: &["code_bound: NpkgV3CodeBound<'a>,"],
+        must_not_contain: &["pub "],
+        why: "NpkgV3IntegrityAdmitted must keep its single private field and stay distinct from NpkgV3Admitted",
     },
     TypeTripwire {
         file: CORE_FILE,
@@ -597,8 +656,17 @@ const MINTS: &[(&str, &str, &[&str])] = &[
     (CORE_FILE, "NpkgV3Admitted", &[ADMIT]),
     (
         CORE_FILE,
+        "NpkgV3IntegrityAdmitted",
+        &["verify_npkg_v3_and_admit_integrity_only"],
+    ),
+    (
+        CORE_FILE,
         "SealPermit",
-        &["mint_seal_permit", "mint_code_bound_seal_permit"],
+        &[
+            "mint_seal_permit",
+            "mint_code_bound_seal_permit",
+            "mint_integrity_seal_permit",
+        ],
     ),
     (
         EVIDENCE_FILE,
@@ -617,6 +685,7 @@ pub struct Ledger<'l> {
     pub os_region_mint_sites: &'l [ReviewedSite],
     pub wx_seal_sites: &'l [ReviewedSite],
     pub wx_flush_sites: &'l [ReviewedSite],
+    pub mint_authority_sites: &'l [ReviewedSite],
     pub raw_mprotect_exec_sites: &'l [ReviewedSite],
     pub tripwires: &'l [TypeTripwire],
     pub cfg_gated_items: &'l [CfgGatedItem],
@@ -632,6 +701,7 @@ pub const LEDGER: Ledger<'static> = Ledger {
     os_region_mint_sites: OS_REGION_MINT_SITES,
     wx_seal_sites: WX_SEAL_SITES,
     wx_flush_sites: WX_UNWITNESSED_FLUSH_SITES,
+    mint_authority_sites: MINT_AUTHORITY_SITES,
     raw_mprotect_exec_sites: RAW_MPROTECT_EXEC_SITES,
     tripwires: TYPE_TRIPWIRES,
     cfg_gated_items: CFG_GATED_ITEMS,
@@ -795,20 +865,30 @@ pub fn is_test_path(path: &str) -> bool {
 }
 
 /// Drops `use` declarations (including multi-line ones), so imports never count as uses.
+/// Only matches `use` keywords that appear in `ByteClass::Code` (never inside multi-line strings).
 pub fn strip_use_declarations(text: &str) -> String {
+    let classes = rust_byte_classes(text);
     let mut out = Vec::new();
     let mut in_use = false;
-    for line in text.lines() {
-        let s = line.trim_start();
-        let starts_use = ["use ", "pub use ", "pub(crate) use ", "pub(super) use "]
-            .iter()
-            .any(|p| s.starts_with(p));
+    let mut off = 0usize;
+    for line in text.split('\n') {
+        let lead_ws = line.len() - line.trim_start().len();
+        let s = &line[lead_ws..];
+        let is_code_start = classes
+            .get(off + lead_ws)
+            .copied()
+            .is_none_or(|c| c == ByteClass::Code);
+        let starts_use = is_code_start
+            && ["use ", "pub use ", "pub(crate) use ", "pub(super) use "]
+                .iter()
+                .any(|p| s.starts_with(p));
         if in_use || starts_use {
             in_use = !line.contains(';');
             out.push("");
-            continue;
+        } else {
+            out.push(line);
         }
-        out.push(line);
+        off = off.saturating_add(line.len()).saturating_add(1);
     }
     out.join("\n")
 }
@@ -1491,6 +1571,24 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                 }
             }
         }
+        // Guard `mint_verified_authority` outside `evidence.rs` (where it is defined) so no
+        // crate can quietly fabricate `ConsumerAuthorityToken` / `AdmissionReceipt`s (audit P1-1).
+        if path != EVIDENCE_FILE {
+            for func in ident_sites(&prod, MINT_AUTHORITY) {
+                let reviewed = func.is_some_and(|f| {
+                    ledger
+                        .mint_authority_sites
+                        .iter()
+                        .any(|s| s.file == path.as_str() && s.function == f)
+                });
+                if !reviewed {
+                    hits.push(format!(
+                        "E_MINT_AUTHORITY_UNREVIEWED: {path}: `{}` calls `{MINT_AUTHORITY}` outside MINT_AUTHORITY_SITES",
+                        func.unwrap_or("<module>")
+                    ));
+                }
+            }
+        }
         // Guard raw `mprotect(..., PROT_EXEC)` outside audited reviewed sites.
         for func in mprotect_exec_sites(&prod) {
             let reviewed = ledger.raw_mprotect_exec_sites.iter().any(|s| {
@@ -1513,6 +1611,7 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
         ("OS_REGION_MINT_SITES", ledger.os_region_mint_sites, OS_REGION_MINT),
         ("WX_SEAL_SITES", ledger.wx_seal_sites, WX_SEAL),
         ("WX_UNWITNESSED_FLUSH_SITES", ledger.wx_flush_sites, WX_FLUSH),
+        ("MINT_AUTHORITY_SITES", ledger.mint_authority_sites, MINT_AUTHORITY),
     ] {
         for site in list {
             let live = files.get(site.file).is_some_and(|src| {
@@ -1605,6 +1704,7 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
     listed.extend(ledger.os_region_mint_sites.iter().map(|s| s.file));
     listed.extend(ledger.wx_seal_sites.iter().map(|s| s.file));
     listed.extend(ledger.wx_flush_sites.iter().map(|s| s.file));
+    listed.extend(ledger.mint_authority_sites.iter().map(|s| s.file));
     listed.extend(ledger.raw_mprotect_exec_sites.iter().map(|s| s.file));
     listed.extend(ledger.tripwires.iter().map(|t| t.file));
     listed.extend(ledger.cfg_gated_items.iter().map(|g| g.file));
@@ -1636,6 +1736,7 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
             OS_REGION_MINT,
             WX_SEAL,
             WX_FLUSH,
+            MINT_AUTHORITY,
             "mprotect",
         ]
         .iter()

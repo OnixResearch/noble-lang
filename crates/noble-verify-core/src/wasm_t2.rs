@@ -115,21 +115,6 @@ impl ResidualAssumption {
         }
     }
 
-    pub fn parse_canonical(token: &str) -> Option<Self> {
-        match token {
-            "physical_cpu_silicon" => Some(Self::PhysicalCpuSilicon),
-            "microarchitectural_side_channels" => Some(Self::MicroarchitecturalSideChannels),
-            "pinned_external_verifier_binaries" => Some(Self::PinnedExternalVerifierBinaries),
-            "host_wasm_jit_outside_lean_tcb" | "HostWasmJitOutsideLeanTcb" | "WasmHostJit" => {
-                Some(Self::WasmHostJit)
-            }
-            "wasm_verified_interpreter" | "WasmVerifiedInterpreter" => {
-                Some(Self::WasmVerifiedInterpreter)
-            }
-            _ => None,
-        }
-    }
-
     /// Canonical mandatory residual assumption set for host-JIT `T2_PORTABLE_BYTECODE`.
     pub fn mandatory_for_host_jit() -> [Self; 4] {
         [

@@ -28,9 +28,10 @@ use noble_verify_core::npkg_core::{
 };
 use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, is_dev_ci_lms_pubkey_bytes, reject_legacy_v1_v2_container,
-    verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3Error,
-    NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
-    DEV_CI_LMS_PUBKEY_BLAKE3, DEV_CI_LMS_PUBKEY_BLAKE3_HEX, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+    verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes,
+    NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView,
+    ReleaseAdmissionMode, ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3,
+    DEV_CI_LMS_PUBKEY_BLAKE3_HEX, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
     E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
     E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
@@ -166,6 +167,111 @@ pub struct NpkgReleaseCliOptions {
     /// the code only guards against corruption; this pin must come from a trusted source.
     pub base_closure_blake3: Option<[u8; 32]>,
     pub nld1_dir_path: Option<String>,
+    /// Optional consumer-owned `.npkg` v3 admission policy JSON (`noble-npkg-v3-admission-policy/v1`)
+    /// supplying `expected_statements`, `symbol_bindings`, and `expected_symbol_spec_ids` for live
+    /// code-bound `verify_npkg_v3_and_admit` admission (audit P1-4).
+    pub admission_policy_json_path: Option<String>,
+}
+
+pub const NPKG_V3_ADMISSION_POLICY_SCHEMA: &str = "noble-npkg-v3-admission-policy/v1";
+const MAX_ADMISSION_POLICY_JSON_BYTES: u64 = 1024 * 1024;
+
+struct ParsedCliBoundSpec {
+    unit: crate::bound::CertifiedResourceUnit,
+    rule: crate::bound::CertifiedAccountingRule,
+    model: crate::bound::CertifiedExecutionModel,
+    steps_const: u64,
+    theorem_ref: String,
+    exec_fn: String,
+    peak_stack_fn: String,
+}
+
+struct ParsedV3CliAdmissionPolicy {
+    expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
+    symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
+    bound: Option<ParsedCliBoundSpec>,
+}
+
+fn parse_expr_ast_json(val: &serde_json::Value, depth: usize) -> Result<OptionBNoStdExprAst, WitnessCheckError> {
+    if depth > 128 { return Err(werr("E_POLICY_INVALID", "expected_statement AST depth exceeds 128")); }
+    let obj = val.as_object().filter(|o| o.len() == 1).ok_or_else(|| werr("E_POLICY_INVALID", "AST node must be 1-key object"))?;
+    let (tag, body) = obj.iter().next().ok_or_else(|| werr("E_POLICY_INVALID", "empty AST"))?;
+    let next = depth.saturating_add(1);
+    let pair = |b: &serde_json::Value| -> Result<(OptionBNoStdExprAst, OptionBNoStdExprAst), WitnessCheckError> {
+        let a = b.as_array().filter(|x| x.len() == 2).ok_or_else(|| werr("E_POLICY_INVALID", "expected 2-elem array"))?;
+        Ok((parse_expr_ast_json(&a[0], next)?, parse_expr_ast_json(&a[1], next)?))
+    };
+    match tag.as_str() {
+        "const" => Ok(OptionBNoStdExprAst::Const(body.as_str().ok_or_else(|| werr("E_POLICY_INVALID", "const must be string"))?.to_owned())),
+        "nat" => Ok(OptionBNoStdExprAst::NatVal(body.as_str().ok_or_else(|| werr("E_POLICY_INVALID", "nat must be string"))?.to_owned())),
+        "str" => Ok(OptionBNoStdExprAst::StrVal(body.as_str().ok_or_else(|| werr("E_POLICY_INVALID", "str must be string"))?.to_owned())),
+        "bvar" => Ok(OptionBNoStdExprAst::BVar(body.as_u64().ok_or_else(|| werr("E_POLICY_INVALID", "bvar must be u64"))?)),
+        "sort" => Ok(OptionBNoStdExprAst::Sort(body.as_u64().ok_or_else(|| werr("E_POLICY_INVALID", "sort must be u64"))?)),
+        "app" => { let (f, a) = pair(body)?; Ok(OptionBNoStdExprAst::app(f, a)) }
+        "lam" => { let (ty, b) = pair(body)?; Ok(OptionBNoStdExprAst::Lam { ty: Box::new(ty), body: Box::new(b) }) }
+        "forall" => { let (ty, b) = pair(body)?; Ok(OptionBNoStdExprAst::ForallE { ty: Box::new(ty), body: Box::new(b) }) }
+        other => Err(werr("E_POLICY_INVALID", format!("unsupported AST tag `{other}`"))),
+    }
+}
+
+fn load_v3_cli_admission_policy(path: &str) -> Result<ParsedV3CliAdmissionPolicy, WitnessCheckError> {
+    let f = fs::File::open(path).map_err(|e| werr("E_IO", format!("open admission policy `{path}`: {e}")))?;
+    let mut raw = String::new();
+    f.take(MAX_ADMISSION_POLICY_JSON_BYTES.saturating_add(1)).read_to_string(&mut raw)
+        .map_err(|e| werr("E_IO", format!("read admission policy `{path}`: {e}")))?;
+    if (raw.len() as u64) > MAX_ADMISSION_POLICY_JSON_BYTES { return Err(werr("E_POLICY_INVALID", "admission policy JSON exceeds 1 MiB cap")); }
+    let val = parse_strict_json(&raw, "E_POLICY_INVALID", "E_POLICY_INVALID", "admission-policy-json")?;
+    let obj = val.as_object().ok_or_else(|| werr("E_POLICY_INVALID", "policy root must be object"))?;
+    if obj.get("schema").and_then(serde_json::Value::as_str) != Some(NPKG_V3_ADMISSION_POLICY_SCHEMA) {
+        return Err(werr("E_POLICY_INVALID", format!("policy schema must be `{NPKG_V3_ADMISSION_POLICY_SCHEMA}`")));
+    }
+    let syms = obj.get("symbols").and_then(serde_json::Value::as_array).ok_or_else(|| werr("E_POLICY_INVALID", "policy missing `symbols` array"))?;
+    let (mut expected_statements, mut symbol_bindings, mut expected_symbol_spec_ids) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for entry in syms {
+        let eo = entry.as_object().ok_or_else(|| werr("E_POLICY_INVALID", "symbol entry must be object"))?;
+        let key = (
+            eo.get("isa").and_then(serde_json::Value::as_str).ok_or_else(|| werr("E_POLICY_INVALID", "missing isa"))?.to_owned(),
+            eo.get("symbol").and_then(serde_json::Value::as_str).ok_or_else(|| werr("E_POLICY_INVALID", "missing symbol"))?.to_owned(),
+        );
+        if let Some(stmt_v) = eo.get("expected_statement") { expected_statements.insert(key.clone(), parse_expr_ast_json(stmt_v, 0)?); }
+        if let Some(sid_hex) = eo.get("spec_id").and_then(serde_json::Value::as_str) {
+            expected_symbol_spec_ids.insert(key.clone(), noble_verify_core::decode_hex32_strict(sid_hex).map_err(|_| werr("E_POLICY_INVALID", "invalid symbol spec_id hex"))?);
+        }
+        if let (Some(cdef), Some(lay), Some(pin_hex)) = (
+            eo.get("code_def").and_then(serde_json::Value::as_str),
+            eo.get("code_layout").and_then(serde_json::Value::as_str),
+            eo.get("meaning_closure_blake3").and_then(serde_json::Value::as_str),
+        ) {
+            let code_layout = match lay {
+                "flat_u8" => noble_verify_core::ByteListLayout::FlatU8,
+                "chunked_list_u8" => noble_verify_core::ByteListLayout::ChunkedListU8,
+                _ => return Err(werr("E_POLICY_INVALID", format!("unknown code_layout `{lay}`"))),
+            };
+            let meaning_closure_blake3 = noble_verify_core::decode_hex32_strict(pin_hex).map_err(|_| werr("E_POLICY_INVALID", "invalid meaning_closure_blake3 hex"))?;
+            symbol_bindings.insert(key, DeltaCodeBinding { code_def: cdef.to_owned(), code_layout, meaning_closure_blake3 });
+        }
+    }
+    let bound = match obj.get("certified_bound") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(bv) => {
+            let bo = bv.as_object().ok_or_else(|| werr("E_POLICY_INVALID", "certified_bound must be object"))?;
+            let model = match bo.get("execution_model").and_then(serde_json::Value::as_str) {
+                Some("x86_64_store_world") => crate::bound::CertifiedExecutionModel::X86_64StoreWorld,
+                Some("x86_64_regalloc_linked") => crate::bound::CertifiedExecutionModel::X86_64RegAllocLinked,
+                Some("x86_64_native_admitted") => crate::bound::CertifiedExecutionModel::X86_64NativeAdmitted,
+                _ => return Err(werr("E_POLICY_INVALID", "invalid certified_bound.execution_model")),
+            };
+            let req_s = |k: &str| bo.get(k).and_then(serde_json::Value::as_str).ok_or_else(|| werr("E_POLICY_INVALID", format!("missing certified_bound.{k}"))).map(ToOwned::to_owned);
+            let steps_const = bo.get("steps_const").and_then(serde_json::Value::as_u64).ok_or_else(|| werr("E_POLICY_INVALID", "missing certified_bound.steps_const"))?;
+            Some(ParsedCliBoundSpec {
+                unit: crate::bound::CertifiedResourceUnit::InclusiveNativeInstructions,
+                rule: crate::bound::CertifiedAccountingRule::InclusiveNativeInsnCount,
+                model, steps_const, theorem_ref: req_s("theorem_ref")?, exec_fn: req_s("exec_fn")?, peak_stack_fn: req_s("peak_stack_fn")?,
+            })
+        }
+    };
+    Ok(ParsedV3CliAdmissionPolicy { expected_statements, symbol_bindings, expected_symbol_spec_ids, bound })
 }
 
 /// The `--base-ndjson` checkpoint's closure digest differs from `--base-closure-blake3`.
@@ -275,34 +381,6 @@ pub fn convert_pcc_pubkey_to_core(pk: &PccLmsPublicKey) -> Result<LmsPublicKey, 
         .map_err(|e| werr("E_WITNESS_INVALID_PUBKEY", format!("LMS pubkey conversion failed: {e}")))
 }
 
-/// Verifies a `.npkg` v3 container with a 2-level HSS key + statement-bound `NoStdLeanKernel`
-/// replay. Statement binding alone never admits (status
-/// [`NPKG_REPLAYED_STATEMENT_ONLY_STATUS`]); use [`verify_npkg_v3_with_hss_code_bound`] to admit.
-pub fn verify_npkg_v3_with_hss_bound(
-    npkg_bytes: &[u8],
-    pubkey: &HssPublicKey,
-    signature: &HssSignature,
-    custody: ReleaseKeyCustodyProfile,
-    base_checkpoint: &BaseEnvCheckpoint,
-    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
-) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedHssSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: Some(expected_statements),
-            symbol_bindings: None,
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
-}
-
 /// Verifies a `.npkg` v3 container with a 1-level LMS key + statement-bound `NoStdLeanKernel`
 /// replay. Statement binding alone never admits (status
 /// [`NPKG_REPLAYED_STATEMENT_ONLY_STATUS`]); use [`verify_npkg_v3_with_lms_code_bound`] to admit.
@@ -382,31 +460,6 @@ pub fn verify_npkg_v3_with_hss_code_bound(
             expected_symbol_spec_ids: None,
             expected_statements: Some(expected_statements),
             symbol_bindings: Some(symbol_bindings),
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
-}
-
-/// Verifies a `.npkg` v3 container with an LMS or HSS key + unconditional `NoStdLeanKernel` replay.
-pub fn verify_npkg_v3_with_hss(
-    npkg_bytes: &[u8],
-    pubkey: &HssPublicKey,
-    signature: &HssSignature,
-    custody: ReleaseKeyCustodyProfile,
-    base_checkpoint: &BaseEnvCheckpoint,
-) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedHssSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: None,
-            symbol_bindings: None,
             limits: KernelCheckLimits::default_nostd(),
         },
     )
@@ -678,27 +731,88 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             }
         };
 
+        let mut syms: Vec<VerifiedNpkgSymbol> = Vec::with_capacity(s.symbols().len());
+        let mut sym_specs_bytes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+        if let Some(req_isa) = target_isa {
+            if NpkgCoreIsaProfile::parse_strict(req_isa).is_none() {
+                return Err(werr("E_NPKG_UNKNOWN_ISA", format!("unknown --target-isa `{req_isa}`")));
+            }
+        } else if opt_pinned.is_some() && s.layout() == NpkgFatLayoutMode::FatMultiIsa {
+            return Err(werr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg v3 with --pinned-spec-manifest requires --target-isa"));
+        }
+        for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
+            if let Some(req_isa) = target_isa {
+                if sym.isa() != req_isa { continue; }
+            }
+            let slice_hex = encode_hex(entry.artifact_blake3());
+            sym_specs_bytes.insert(sym.name().to_owned(), *entry.spec_id());
+            syms.push(crate::npkg::mint_v3_symbol_entry(
+                sym.name().to_owned(), sym.exec_offset(), sym.size_bytes(),
+                sym.stack_bound_bytes(), sym.isa().to_owned(), u64::from(sym.exec_offset()), slice_hex,
+            ));
+        }
+        if syms.is_empty() {
+            return Err(werr("E_NPKG_ISA_SLICE_NOT_FOUND", format!(".npkg v3 contains no symbols matching --target-isa `{}`", target_isa.unwrap_or("<none>"))));
+        }
+
+        let proof_table_hex = encode_hex(s.proof_table_blake3());
+        let verified_pinned_map = match opt_pinned {
+            Some(pinned) => verify_v3_pinned_spec_policy(
+                pinned, s.abi_id(), s.contract_id(), !s.witness_slice().is_empty(),
+                &proof_table_hex, &syms, &sym_specs_bytes,
+            )?,
+            None => None,
+        };
+
         let v3_auth = match core_pk_and_sig.as_ref() {
-            Some((pk, sig)) => NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
-                pubkey: pk,
-                signature: sig,
-                custody,
-            },
+            Some((pk, sig)) => NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 { pubkey: pk, signature: sig, custody },
             None => NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: None,
-                expected_exec_text_blake3: None,
-                expected_artifact_blake3: None,
+                expected_exec_text_blake3: if opt_pinned.is_some() { Some(*s.exec_text_blake3()) } else { None },
+                expected_artifact_blake3: if opt_pinned.is_some() { Some(*s.artifact_blake3()) } else { None },
             },
         };
-        let replay_policy = NpkgV3ReplayPolicy {
-            base_checkpoint: &base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: None,
-            symbol_bindings: None,
-            limits: KernelCheckLimits::default_nostd(),
-        };
-        let view = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
-            .map_err(map_v3_err)?;
+
+        let (view, cli_exec_model, cli_exec_fn, cli_peak_stack_fn, cli_bound) =
+            if let Some(ref pol_path) = opts.admission_policy_json_path {
+                let parsed_pol = load_v3_cli_admission_policy(pol_path)?;
+                let spec_ids_opt = if parsed_pol.expected_symbol_spec_ids.is_empty() {
+                    None
+                } else {
+                    Some(&parsed_pol.expected_symbol_spec_ids)
+                };
+                let adm_policy = NpkgV3AdmissionPolicy {
+                    base_checkpoint: &base_checkpoint,
+                    expected_symbol_spec_ids: spec_ids_opt,
+                    expected_statements: &parsed_pol.expected_statements,
+                    symbol_bindings: &parsed_pol.symbol_bindings,
+                    limits: KernelCheckLimits::default_nostd(),
+                };
+                let admitted = verify_npkg_v3_and_admit(req.npkg_bytes, &v3_auth, &adm_policy)
+                    .map_err(map_v3_err)?;
+                let (em, ef, pf, cb) = match parsed_pol.bound {
+                    Some(b) => {
+                        let certified = crate::bound::CertifiedExecutionBound::from_admitted_npkg_v3(
+                            &admitted, b.unit, b.rule, b.model, b.steps_const, &b.theorem_ref,
+                        )?;
+                        (Some(b.model.as_str().to_owned()), Some(b.exec_fn), Some(b.peak_stack_fn), Some(certified))
+                    }
+                    None => (None, None, None, None),
+                };
+                (admitted.view().clone(), em, ef, pf, cb)
+            } else {
+                let replay_policy = NpkgV3ReplayPolicy {
+                    base_checkpoint: &base_checkpoint,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: None,
+                    symbol_bindings: None,
+                    limits: KernelCheckLimits::default_nostd(),
+                };
+                let v = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
+                    .map_err(map_v3_err)?;
+                (v, None, None, None, None)
+            };
+
         let con_ron_verified = if opts.require_con_ron {
             for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
                 let label = format!("{}@{}", sym.name(), sym.isa());
@@ -708,83 +822,12 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             true
         } else { view.independent_kernel_verified() };
 
-        // Enforce `target_isa` filtering & fat-container pin disambiguation.
-        if let Some(req_isa) = target_isa {
-            if NpkgCoreIsaProfile::parse_strict(req_isa).is_none() {
-                return Err(werr(
-                    "E_NPKG_UNKNOWN_ISA",
-                    format!("unknown --target-isa `{req_isa}`"),
-                ));
-            }
-        } else if opt_pinned.is_some() && s.layout() == NpkgFatLayoutMode::FatMultiIsa {
-            return Err(werr(
-                "E_NPKG_TARGET_ISA_REQUIRED",
-                "fat multi-ISA .npkg v3 with --pinned-spec-manifest requires --target-isa",
-            ));
-        }
-
-        let mut syms: Vec<VerifiedNpkgSymbol> = Vec::with_capacity(s.symbols().len());
-        let mut sym_specs_bytes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-        for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
-            if let Some(req_isa) = target_isa {
-                if sym.isa() != req_isa {
-                    continue;
-                }
-            }
-            let slice_hex = encode_hex(entry.artifact_blake3());
-            sym_specs_bytes.insert(sym.name().to_owned(), *entry.spec_id());
-            syms.push(crate::npkg::mint_v3_symbol_entry(
-                sym.name().to_owned(),
-                sym.exec_offset(),
-                sym.size_bytes(),
-                sym.stack_bound_bytes(),
-                sym.isa().to_owned(),
-                u64::from(sym.exec_offset()),
-                slice_hex,
-            ));
-        }
-        if syms.is_empty() {
-            return Err(werr(
-                "E_NPKG_ISA_SLICE_NOT_FOUND",
-                format!(
-                    ".npkg v3 contains no symbols matching --target-isa `{}`",
-                    target_isa.unwrap_or("<none>")
-                ),
-            ));
-        }
-
-        let proof_table_hex = encode_hex(s.proof_table_blake3());
-        let verified_pinned_map = match opt_pinned {
-            Some(pinned) => verify_v3_pinned_spec_policy(
-                pinned,
-                s.abi_id(),
-                s.contract_id(),
-                !s.witness_slice().is_empty(),
-                &proof_table_hex,
-                &syms,
-                &sym_specs_bytes,
-            )?,
-            None => None,
-        };
-
-        // Tie `auth_mode` strictly to the cryptographically verified `view.auth_verdict()`.
         let auth_mode = match (view.auth_verdict(), opt_pinned.is_some()) {
-            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), false) => {
-                NPKG_AUTH_MODE_LMS_PUBKEY
-            }
-            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), true) => {
-                NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
-            }
-            // The library saw no byte pin; the pinned spec manifest checked every symbol's
-            // exact bytes above (`verify_v3_pinned_spec_policy`), which is what authenticates.
-            (NpkgAuthVerdict::Unauthenticated | NpkgAuthVerdict::KeylessBlake3Pin, true) => {
-                NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY
-            }
+            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), false) => NPKG_AUTH_MODE_LMS_PUBKEY,
+            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), true) => NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC,
+            (NpkgAuthVerdict::Unauthenticated | NpkgAuthVerdict::KeylessBlake3Pin, true) => NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
             (NpkgAuthVerdict::Unauthenticated | NpkgAuthVerdict::KeylessBlake3Pin, false) => {
-                return Err(werr(
-                    "E_NPKG_AUTH_REQUIRED",
-                    ".npkg v3 CLI verification requires verified LMS/HSS signature or PinnedSpecPolicy",
-                ));
+                return Err(werr("E_NPKG_AUTH_REQUIRED", ".npkg v3 CLI verification requires verified LMS/HSS signature or PinnedSpecPolicy"));
             }
         };
 
@@ -810,6 +853,10 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             ),
             pinned_spec_ids: verified_pinned_map,
             target_isa: target_isa.map(ToOwned::to_owned),
+            execution_model: cli_exec_model,
+            exec_fn: cli_exec_fn,
+            peak_stack_fn: cli_peak_stack_fn,
+            proven_execution_bound: cli_bound,
         }));
     }
 
@@ -862,110 +909,15 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 uncovered_text_bytes: base_witness.uncovered_text_bytes(),
                 pinned_spec_ids: base_witness.pinned_spec_ids().cloned(),
                 target_isa: base_witness.target_isa().map(ToOwned::to_owned),
+                execution_model: None,
+                exec_fn: None,
+                peak_stack_fn: None,
+                proven_execution_bound: None,
             }));
         }
     }
 
     verify_npkg_bytes_with_policy_for_isa(req, target_isa)
-}
-
-/// Sealed verdict confirming a release bundle upgrade preserves caller admission without
-/// re-proving callers (`caller_admitted_under_tighter_callee`, `r[RELDEF-KEYS-01]`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ReleaseBundleUpgradeVerdict {
-    preserved_slices: usize,
-    tightened_stack_slices: usize,
-    zero_reproof_caller_preserved: bool,
-}
-
-impl ReleaseBundleUpgradeVerdict {
-    pub const fn preserved_slices(&self) -> usize { self.preserved_slices }
-    pub const fn tightened_stack_slices(&self) -> usize { self.tightened_stack_slices }
-    pub const fn zero_reproof_caller_preserved(&self) -> bool { self.zero_reproof_caller_preserved }
-}
-
-/// Validates a release bundle upgrade from `old_bundle` to `new_bundle`, enforcing
-/// monotone caller preservation (`caller_admitted_under_tighter_callee`): every `(isa, symbol)`
-/// in `old_bundle` must remain present with identical `(spec_id, abi_id)` and non-increasing
-/// stack bound (`new.max_stack_bytes <= old.max_stack_bytes`).
-pub fn verify_release_bundle_upgrade_zero_reproof(
-    old_bundle: &crate::option_b::CertifiedReleaseBundle,
-    new_bundle: &crate::option_b::CertifiedReleaseBundle,
-) -> Result<ReleaseBundleUpgradeVerdict, WitnessCheckError> {
-    if !old_bundle.all_slices_spec_verified() || !new_bundle.all_slices_spec_verified() {
-        return Err(werr(
-            crate::option_b::E_RELEASE_MISSING_SPEC_VERIFIED,
-            "upgrade validation requires spec_verified on both old and new release bundles",
-        ));
-    }
-    let new_map: BTreeMap<(&str, &str), &crate::option_b::CertifiedReleaseSlice> = new_bundle
-        .certified_slices()
-        .iter()
-        .map(|s| ((s.isa(), s.symbol_name()), s))
-        .collect();
-
-    let mut tightened = 0usize;
-    for old_slice in old_bundle.certified_slices() {
-        let Some(new_slice) = new_map.get(&(old_slice.isa(), old_slice.symbol_name())) else {
-            return Err(werr(
-                crate::option_b::E_RELEASE_MISSING_SPEC_VERIFIED,
-                format!(
-                    "upgraded release bundle dropped exported slice ({}, `{}`)",
-                    old_slice.isa(),
-                    old_slice.symbol_name()
-                ),
-            ));
-        };
-        if new_slice.spec_id() != old_slice.spec_id() || new_slice.abi_id() != old_slice.abi_id() {
-            return Err(werr(
-                crate::option_b::E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
-                format!(
-                    "upgraded slice ({}, `{}`) changed spec_id or abi_id; caller re-proof required",
-                    old_slice.isa(),
-                    old_slice.symbol_name()
-                ),
-            ));
-        }
-        let new_identity = noble_verify_core::recipe::RecipeLayerIdentity {
-            canonical_ssa_blake3: new_slice.spec_id().to_owned(),
-            contract_id: new_slice.spec_id().to_owned(),
-            abi_id: new_slice.abi_id().to_owned(),
-        };
-        noble_verify_core::recipe::verify_caller_import_compatibility(
-            old_slice.spec_id(),
-            &new_identity,
-        )
-        .map_err(|e| {
-            werr(
-                crate::option_b::E_RELEASE_MISSING_SPEC_VERIFIED,
-                format!(
-                    "upgraded slice ({}, `{}`) violated caller_admitted_under_tighter_callee: {e}",
-                    old_slice.isa(),
-                    old_slice.symbol_name()
-                ),
-            )
-        })?;
-        if new_slice.max_stack_bytes() > old_slice.max_stack_bytes() {
-            return Err(werr(
-                crate::option_b::E_RELEASE_MISSING_SPEC_VERIFIED,
-                format!(
-                    "upgraded slice ({}, `{}`) widened stack bound {} > {} (caller re-proof required)",
-                    old_slice.isa(),
-                    old_slice.symbol_name(),
-                    new_slice.max_stack_bytes(),
-                    old_slice.max_stack_bytes()
-                ),
-            ));
-        }
-        if new_slice.max_stack_bytes() < old_slice.max_stack_bytes() {
-            tightened = tightened.saturating_add(1);
-        }
-    }
-    Ok(ReleaseBundleUpgradeVerdict {
-        preserved_slices: old_bundle.certified_slices().len(),
-        tightened_stack_slices: tightened,
-        zero_reproof_caller_preserved: true,
-    })
 }
 
 /// Re-exports for consumers & tests.

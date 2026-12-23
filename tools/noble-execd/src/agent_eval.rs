@@ -26,6 +26,7 @@ use noble_ca_fabric::proof_memo::{
 };
 use noble_ca_fabric::revocation::{
     LmsRevocationFailover, PolicyRevocationPayload, ProvedImplRecord, SignedPolicyRevocation,
+    VerifiedPolicyRevocation,
 };
 use noble_ca_fabric::rx_dedup::SharedRxDedupTable;
 use noble_pcc_core::elf64_loader::{
@@ -1210,7 +1211,8 @@ fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> cra
         | NpkgV3ErrorKind::CodeNotReferenced
         | NpkgV3ErrorKind::MeaningClosureMismatch
         | NpkgV3ErrorKind::Unauthenticated
-        | NpkgV3ErrorKind::ExecArchAbsent => err.code,
+        | NpkgV3ErrorKind::ExecArchAbsent
+        | NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => err.code,
         NpkgV3ErrorKind::LmsSignatureInvalid => E_EVAL_LMS_INVALID,
         NpkgV3ErrorKind::ReplayFailed => {
             if err.message.contains("STMT_MISMATCH")
@@ -1354,7 +1356,7 @@ pub struct AgentEvalRuntime {
     memo_order: VecDeque<ProofMemoKey>,
     rx_dedup: SharedRxDedupTable,
     revocation_authority_pk: Option<LmsPublicKey>,
-    applied_revocations: Vec<PolicyRevocationPayload>,
+    applied_revocations: Vec<VerifiedPolicyRevocation>,
     pareto_candidates: BTreeMap<[u8; 32], Vec<RegisteredParetoCandidate>>,
     cold_admissions: u64,
     warm_hits: u64,
@@ -1444,14 +1446,14 @@ impl AgentEvalRuntime {
         &self.rx_dedup
     }
 
-    pub fn applied_revocations(&self) -> &[PolicyRevocationPayload] {
+    pub fn applied_revocations(&self) -> &[VerifiedPolicyRevocation] {
         &self.applied_revocations
     }
 
     /// Check whether `handle` matches ANY verified LMS policy revocation (by `artifact_blake3`,
     /// `exec_text_blake3`, symbol `isa`, or `checker_id`).
     fn revocation_reason_for_handle(
-        revocations: &[PolicyRevocationPayload],
+        revocations: &[VerifiedPolicyRevocation],
         handle: &VerifiedEvalHandle,
     ) -> Option<String> {
         if revocations.is_empty() {
@@ -1459,7 +1461,8 @@ impl AgentEvalRuntime {
         }
         let art_hex = noble_verify_core::encode_hex(handle.artifact_blake3());
         let text_hex = noble_verify_core::encode_hex(handle.exec_text_blake3());
-        for rev in revocations {
+        for verified_rev in revocations {
+            let rev = verified_rev.payload();
             if rev
                 .revoked_artifact_blake3s
                 .iter()
@@ -1533,10 +1536,11 @@ impl AgentEvalRuntime {
                 format!("revocation registry reached hard cap {MAX_EVAL_REVOCATIONS}"),
             ));
         }
-        let payload = signed.verify_against(authority_pk).map_err(|e| {
+        let verified = signed.verify_against_sealed(authority_pk).map_err(|e| {
             crate::error::Failure::new(E_EVAL_REVOCATION_SIG_INVALID, format!("{e}"))
         })?;
-        self.applied_revocations.push(payload.clone());
+        let payload = verified.payload().clone();
+        self.applied_revocations.push(verified);
 
         let rev_snapshot = self.applied_revocations.clone();
         let _ = self
@@ -1869,9 +1873,42 @@ impl AgentEvalRuntime {
         let cold_t0 = Instant::now();
         let mut limits = KernelCheckLimits::default_nostd();
         limits.max_steps = limits.max_steps.min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
+        // Bind `expected_symbol_spec_ids` whenever the caller pinned `expected_spec_id` on `auth`.
+        let expected_spec_ids_map: Option<BTreeMap<(String, String), [u8; 32]>> = match auth {
+            NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: Some(sid),
+                expected_exec_text_blake3: _,
+                expected_artifact_blake3: _,
+            } => Some(
+                expected_statements
+                    .keys()
+                    .map(|k| (k.clone(), *sid))
+                    .collect(),
+            ),
+            NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: None,
+                expected_exec_text_blake3: _,
+                expected_artifact_blake3: _,
+            }
+            | NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: _,
+                signature: _,
+                custody: _,
+            }
+            | NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+                pubkey: _,
+                signature: _,
+                custody: _,
+            }
+            | NpkgV3Auth::PinnedHssSignatureV3 {
+                pubkey: _,
+                signature: _,
+                custody: _,
+            } => None,
+        };
         let policy = NpkgV3AdmissionPolicy {
             base_checkpoint,
-            expected_symbol_spec_ids: None,
+            expected_symbol_spec_ids: expected_spec_ids_map.as_ref(),
             expected_statements,
             symbol_bindings,
             limits,
@@ -2334,7 +2371,10 @@ impl AgentEvalRuntime {
         // Count how many eligible candidates are disqualified by active LMS revocations.
         let mut revoked_skipped = 0usize;
         for (cand, rec) in &eligible {
-            let revoked = self.applied_revocations.iter().any(|r| rec.is_revoked_by(r))
+            let revoked = self
+                .applied_revocations
+                .iter()
+                .any(|r| rec.is_revoked_by(r.payload()))
                 || Self::revocation_reason_for_handle(&self.applied_revocations, &cand.handle)
                     .is_some();
             if revoked {
@@ -2374,7 +2414,10 @@ impl AgentEvalRuntime {
             eligible
                 .iter()
                 .filter(|(cand, rec)| {
-                    !self.applied_revocations.iter().any(|r| rec.is_revoked_by(r))
+                    !self
+                        .applied_revocations
+                        .iter()
+                        .any(|r| rec.is_revoked_by(r.payload()))
                         && Self::revocation_reason_for_handle(
                             &self.applied_revocations,
                             &cand.handle,

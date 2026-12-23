@@ -1808,6 +1808,10 @@ fn real_noble_witness_check_package_so_and_npkg_boundless_yield_research_only() 
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
+        base_ndjson_path: None,
+        base_closure_blake3: None,
+        admission_policy_path: None,
+        require_con_ron: false,
         timeout_ms: 120_000,
         staging_dir: work.join("staging-real-npkg"),
     });
@@ -1900,6 +1904,10 @@ esac
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
+        base_ndjson_path: None,
+        base_closure_blake3: None,
+        admission_policy_path: None,
+        require_con_ron: false,
         timeout_ms: 10_000,
         staging_dir: work.join("staging-npkg"),
     });
@@ -1973,6 +1981,10 @@ esac
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
+        base_ndjson_path: None,
+        base_closure_blake3: None,
+        admission_policy_path: None,
+        require_con_ron: false,
         timeout_ms: 10_000,
         staging_dir: work.join("staging-npkg2"),
     });

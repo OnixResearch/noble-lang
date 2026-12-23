@@ -235,6 +235,10 @@ pub struct NpkgWitnessConfig {
     pub nanoda_bin: Option<PathBuf>,
     pub con_ron_bin: Option<PathBuf>,
     pub leanchecker_paranoid_bin: Option<PathBuf>,
+    pub base_ndjson_path: Option<PathBuf>,
+    pub base_closure_blake3: Option<String>,
+    pub admission_policy_path: Option<PathBuf>,
+    pub require_con_ron: bool,
     pub timeout_ms: u64,
     pub staging_dir: PathBuf,
 }
@@ -258,6 +262,7 @@ struct NpkgStdoutWire {
     schema: String,
     status: String,
     verification_depth: Option<String>,
+    code_bound: Option<bool>,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
@@ -2030,6 +2035,7 @@ pub fn parse_npkg_witness_output(
         schema,
         status,
         verification_depth,
+        code_bound,
         admitted,
         verified,
         live_replayed,
@@ -2246,12 +2252,19 @@ pub fn parse_npkg_witness_output(
     }
 
     let complete = if is_certified_live_replayed {
-        symbol_receipts.as_ref().is_some_and(|sr| {
-            sr["live_replayed"] == true
-                && sr["all_exported_symbols_bound"] == true
-                && sr["exported_symbol_count"] == exported_symbol_count
-                && sr["verified_symbol_count"] == exported_symbol_count
-        })
+        match symbol_receipts.as_ref() {
+            Some(sr) => {
+                sr["live_replayed"] == true
+                    && sr["all_exported_symbols_bound"] == true
+                    && sr["exported_symbol_count"] == exported_symbol_count
+                    && sr["verified_symbol_count"] == exported_symbol_count
+            }
+            None => {
+                code_bound == Some(true)
+                    && replayed_symbol_count == Some(exported_symbol_count)
+                    && verified_symbol_count == exported_symbol_count
+            }
+        }
     } else {
         symbol_receipts.as_ref().is_none_or(|sr| {
             sr["live_replayed"] == true
@@ -2786,6 +2799,18 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
         }
         if let Some(paranoid_bin) = &self.config.leanchecker_paranoid_bin {
             cmd.arg("--leanchecker-paranoid-bin").arg(paranoid_bin);
+        }
+        if let Some(base_ndjson) = &self.config.base_ndjson_path {
+            cmd.arg("--base-ndjson").arg(base_ndjson);
+        }
+        if let Some(base_b3) = &self.config.base_closure_blake3 {
+            cmd.arg("--base-closure-blake3").arg(base_b3);
+        }
+        if let Some(policy_path) = &self.config.admission_policy_path {
+            cmd.arg("--admission-policy-json").arg(policy_path);
+        }
+        if self.config.require_con_ron {
+            cmd.arg("--require-con-ron");
         }
 
         let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);

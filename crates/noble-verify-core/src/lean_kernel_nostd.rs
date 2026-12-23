@@ -2165,6 +2165,12 @@ struct KernelChecker<'a, O: UnfoldObserver = NoOpUnfoldObserver> {
     checked_type_cache: BTreeMap<KExprId, KExprId>,
     inferred_type_cache: BTreeMap<KExprId, KExprId>,
     closed_whnf_cache: BTreeMap<KExprId, KExprId>,
+    // Per-declaration bounded memo caches (cleared on every `check_decl`; sound because FVar IDs
+    // are strictly monotonic/immutable within a declaration and gated on `uses_memos_and_fastpaths`).
+    decl_checked_type_cache: BTreeMap<KExprId, KExprId>,
+    decl_inferred_type_cache: BTreeMap<KExprId, KExprId>,
+    decl_whnf_cache: BTreeMap<KExprId, KExprId>,
+    decl_def_eq_true_cache: BTreeSet<(KExprId, KExprId)>,
     // Cached prelude name IDs (if present in DAG)
     nm_nat: Option<u32>,
     nm_nat_zero: Option<u32>,
@@ -2209,6 +2215,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             checked_type_cache: BTreeMap::new(),
             inferred_type_cache: BTreeMap::new(),
             closed_whnf_cache: BTreeMap::new(),
+            decl_checked_type_cache: BTreeMap::new(),
+            decl_inferred_type_cache: BTreeMap::new(),
+            decl_whnf_cache: BTreeMap::new(),
+            decl_def_eq_true_cache: BTreeSet::new(),
             nm_nat: names.lookup_dotted("Nat"),
             nm_nat_zero: names.lookup_dotted("Nat.zero"),
             nm_nat_succ: names.lookup_dotted("Nat.succ"),
@@ -2279,6 +2289,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             checked_type_cache: BTreeMap::new(),
             inferred_type_cache: BTreeMap::new(),
             closed_whnf_cache: BTreeMap::new(),
+            decl_checked_type_cache: BTreeMap::new(),
+            decl_inferred_type_cache: BTreeMap::new(),
+            decl_whnf_cache: BTreeMap::new(),
+            decl_def_eq_true_cache: BTreeSet::new(),
             nm_nat: names.lookup_dotted("Nat"),
             nm_nat_zero: names.lookup_dotted("Nat.zero"),
             nm_nat_succ: names.lookup_dotted("Nat.succ"),
@@ -2837,22 +2851,18 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     // ========================================================================
 
     /// Instantiate `BVar(offset + i)` with `subst[i]` (where `subst` are closed w.r.t. bvars).
-    fn instantiate_rev(
-        &mut self,
-        e: KExprId,
-        subst: &[KExprId],
-        offset: u32,
-        depth: usize,
-    ) -> Result<KExprId, NoStdKernelError> {
+    fn instantiate_rev(&mut self, e: KExprId, subst: &[KExprId], offset: u32, depth: usize) -> Result<KExprId, NoStdKernelError> {
+        let mut memo = BTreeMap::new();
+        self.instantiate_rev_memo(e, subst, offset, depth, &mut memo)
+    }
+
+    fn instantiate_rev_memo(&mut self, e: KExprId, subst: &[KExprId], offset: u32, depth: usize, memo: &mut BTreeMap<(KExprId, u32), KExprId>) -> Result<KExprId, NoStdKernelError> {
         if self.eval_mode.uses_memos_and_fastpaths() {
-            if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) {
-                return Ok(e);
-            }
-        } else if subst.is_empty() {
-            return Ok(e);
-        }
+            if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) { return Ok(e); }
+            if let Some(&cached) = memo.get(&(e, offset)) { return Ok(cached); }
+        } else if subst.is_empty() { return Ok(e); }
         self.check_budget(depth)?;
-        match self.exprs.get(e).clone() {
+        let res = match self.exprs.get(e).clone() {
             KExpr::BVar(idx) => {
                 let action = classify_instantiate_rev_bvar(idx, offset, subst.len()).map_err(
                     |_| {
@@ -2865,53 +2875,53 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 match action {
                     SubstBVarAction::KeepBound => {
                         check_bvar_within_depth(idx, offset).map_err(|_| NoStdKernelError::new(E_KERNEL_UNBOUND_BVAR, format!("BVar({idx}) exceeds binder offset {offset}")))?;
-                        Ok(e)
+                        e
                     }
-                    SubstBVarAction::ReplaceWithSubst { subst_pos } => Ok(subst[subst_pos]),
+                    SubstBVarAction::ReplaceWithSubst { subst_pos } => subst[subst_pos],
                     SubstBVarAction::ShiftDown { new_idx } => {
-                        self.exprs.alloc(KExpr::BVar(new_idx))
+                        self.exprs.alloc(KExpr::BVar(new_idx))?
                     }
                 }
             }
             KExpr::App(f, a) => {
-                let nf = self.instantiate_rev(f, subst, offset, depth.saturating_add(1))?;
-                let na = self.instantiate_rev(a, subst, offset, depth.saturating_add(1))?;
+                let nf = self.instantiate_rev_memo(f, subst, offset, depth.saturating_add(1), memo)?;
+                let na = self.instantiate_rev_memo(a, subst, offset, depth.saturating_add(1), memo)?;
                 if nf == f && na == a {
-                    Ok(e)
+                    e
                 } else {
-                    self.exprs.alloc(KExpr::App(nf, na))
+                    self.exprs.alloc(KExpr::App(nf, na))?
                 }
             }
             KExpr::Lam { name, ty, body } => {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
+                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
+                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::Lam {
                         name,
                         ty: nt,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::ForallE { name, ty, body } => {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
+                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
+                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::ForallE {
                         name,
                         ty: nt,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::LetE {
@@ -2923,18 +2933,18 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
-                let nv = self.instantiate_rev(val, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
+                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
+                let nv = self.instantiate_rev_memo(val, subst, offset, depth.saturating_add(1), memo)?;
+                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nv == val && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::LetE {
                         name,
                         ty: nt,
                         val: nv,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::Proj {
@@ -2942,21 +2952,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 idx,
                 struct_expr,
             } => {
-                let ns = self.instantiate_rev(struct_expr, subst, offset, depth.saturating_add(1))?;
+                let ns = self.instantiate_rev_memo(struct_expr, subst, offset, depth.saturating_add(1), memo)?;
                 if ns == struct_expr {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::Proj {
                         type_name,
                         idx,
                         struct_expr: ns,
-                    })
+                    })?
                 }
             }
-            KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => {
-                Ok(e)
-            }
+            KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => e,
+        };
+        if self.eval_mode.uses_memos_and_fastpaths() && memo.len() < 65_536 {
+            memo.insert((e, offset), res);
         }
+        Ok(res)
     }
 
     fn instantiate1(&mut self, e: KExprId, val: KExprId) -> Result<KExprId, NoStdKernelError> {
@@ -2971,22 +2983,37 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         offset: u32,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        if self.eval_mode.uses_memos_and_fastpaths()
-            && can_skip_abstract_fvar(
+        let mut memo = BTreeMap::new();
+        self.abstract_fvar_memo(e, fvar_id, offset, depth, &mut memo)
+    }
+
+    fn abstract_fvar_memo(
+        &mut self,
+        e: KExprId,
+        fvar_id: u32,
+        offset: u32,
+        depth: usize,
+        memo: &mut BTreeMap<(KExprId, u32), KExprId>,
+    ) -> Result<KExprId, NoStdKernelError> {
+        if self.eval_mode.uses_memos_and_fastpaths() {
+            if can_skip_abstract_fvar(
                 self.exprs.has_fvar(e),
                 self.exprs.loose_bvar_range(e),
                 offset,
-            )
-        {
-            return Ok(e);
+            ) {
+                return Ok(e);
+            }
+            if let Some(&cached) = memo.get(&(e, offset)) {
+                return Ok(cached);
+            }
         }
         self.check_budget(depth)?;
-        match self.exprs.get(e).clone() {
+        let res = match self.exprs.get(e).clone() {
             KExpr::FVar(id) => {
                 if id == fvar_id {
-                    self.exprs.alloc(KExpr::BVar(offset))
+                    self.exprs.alloc(KExpr::BVar(offset))?
                 } else {
-                    Ok(e)
+                    e
                 }
             }
             KExpr::BVar(idx) => {
@@ -2997,50 +3024,50 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     )
                 })?;
                 if shifted == idx {
-                    Ok(e)
+                    e
                 } else {
-                    self.exprs.alloc(KExpr::BVar(shifted))
+                    self.exprs.alloc(KExpr::BVar(shifted))?
                 }
             }
             KExpr::App(f, a) => {
-                let nf = self.abstract_fvar(f, fvar_id, offset, depth.saturating_add(1))?;
-                let na = self.abstract_fvar(a, fvar_id, offset, depth.saturating_add(1))?;
+                let nf = self.abstract_fvar_memo(f, fvar_id, offset, depth.saturating_add(1), memo)?;
+                let na = self.abstract_fvar_memo(a, fvar_id, offset, depth.saturating_add(1), memo)?;
                 if nf == f && na == a {
-                    Ok(e)
+                    e
                 } else {
-                    self.exprs.alloc(KExpr::App(nf, na))
+                    self.exprs.alloc(KExpr::App(nf, na))?
                 }
             }
             KExpr::Lam { name, ty, body } => {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
+                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
+                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::Lam {
                         name,
                         ty: nt,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::ForallE { name, ty, body } => {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
+                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
+                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::ForallE {
                         name,
                         ty: nt,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::LetE {
@@ -3052,18 +3079,18 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let next_off = checked_next_binder_offset(offset).map_err(|_| {
                     NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
                 })?;
-                let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
-                let nv = self.abstract_fvar(val, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
+                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
+                let nv = self.abstract_fvar_memo(val, fvar_id, offset, depth.saturating_add(1), memo)?;
+                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
                 if nt == ty && nv == val && nb == body {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::LetE {
                         name,
                         ty: nt,
                         val: nv,
                         body: nb,
-                    })
+                    })?
                 }
             }
             KExpr::Proj {
@@ -3071,20 +3098,23 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 idx,
                 struct_expr,
             } => {
-                let ns =
-                    self.abstract_fvar(struct_expr, fvar_id, offset, depth.saturating_add(1))?;
+                let ns = self.abstract_fvar_memo(struct_expr, fvar_id, offset, depth.saturating_add(1), memo)?;
                 if ns == struct_expr {
-                    Ok(e)
+                    e
                 } else {
                     self.exprs.alloc(KExpr::Proj {
                         type_name,
                         idx,
                         struct_expr: ns,
-                    })
+                    })?
                 }
             }
-            KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => Ok(e),
+            KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => e,
+        };
+        if self.eval_mode.uses_memos_and_fastpaths() && memo.len() < 65_536 {
+            memo.insert((e, offset), res);
         }
+        Ok(res)
     }
 
     fn inst_expr_levels(
@@ -4006,6 +4036,9 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         }
         let orig_lbr = self.exprs.loose_bvar_range(orig);
         let orig_has_fv = self.exprs.has_fvar(orig);
+        if self.eval_mode.uses_memos_and_fastpaths() && orig_lbr == 0 {
+            if let Some(&cached) = self.decl_whnf_cache.get(&orig) { return Ok(cached); }
+        }
         let mut e = orig;
         loop {
             e = self.whnf_core(e, next_depth)?;
@@ -4022,6 +4055,8 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 decide_memo_insert(orig_lbr, orig_has_fv, DriverMemoVerdict::VerifiedExpr(e.0))
             {
                 self.closed_whnf_cache.insert(orig, KExprId(id));
+            } else if orig_lbr == 0 && self.decl_whnf_cache.len() < 65_536 {
+                self.decl_whnf_cache.insert(orig, e);
             }
         }
         Ok(e)
@@ -4090,6 +4125,11 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         self.steps = next_budget.steps;
         if let InferStepAction::ReturnCached(id) = enter_action {
             return Ok(KExprId(id));
+        }
+        if self.eval_mode.uses_memos_and_fastpaths() && e_lbr == 0 {
+            let local_hit = if check { self.decl_checked_type_cache.get(&e).copied() }
+                else { self.decl_inferred_type_cache.get(&e).or_else(|| self.decl_checked_type_cache.get(&e)).copied() };
+            if let Some(cached) = local_hit { return Ok(cached); }
         }
 
         let result = match self.exprs.get(e).clone() {
@@ -4475,6 +4515,9 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 if check {
                     self.checked_type_cache.insert(e, cached_id);
                 }
+            } else if e_lbr == 0 {
+                if self.decl_inferred_type_cache.len() < 65_536 { self.decl_inferred_type_cache.insert(e, result); }
+                if check && self.decl_checked_type_cache.len() < 65_536 { self.decl_checked_type_cache.insert(e, result); }
             }
         }
         Ok(result)
@@ -4680,12 +4723,18 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         Ok(true)
     }
 
-    fn is_def_eq_core(
-        &mut self,
-        t_in: KExprId,
-        s_in: KExprId,
-        depth: usize,
-    ) -> Result<bool, NoStdKernelError> {
+    fn is_def_eq_core(&mut self, t_in: KExprId, s_in: KExprId, depth: usize) -> Result<bool, NoStdKernelError> {
+        let pair = if t_in <= s_in { (t_in, s_in) } else { (s_in, t_in) };
+        if self.eval_mode.uses_memos_and_fastpaths() && self.decl_def_eq_true_cache.contains(&pair) { return Ok(true); }
+        let eq = self.is_def_eq_core_uncached(t_in, s_in, depth)?;
+        if eq && self.eval_mode.uses_memos_and_fastpaths() && self.decl_def_eq_true_cache.len() < 65_536
+            && self.exprs.loose_bvar_range(t_in) == 0 && self.exprs.loose_bvar_range(s_in) == 0 {
+            self.decl_def_eq_true_cache.insert(pair);
+        }
+        Ok(eq)
+    }
+
+    fn is_def_eq_core_uncached(&mut self, t_in: KExprId, s_in: KExprId, depth: usize) -> Result<bool, NoStdKernelError> {
         let (next_budget, entry_action) = is_def_eq_driver_step(
             self.budget_state(),
             depth,
@@ -6824,6 +6873,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     }
 
     fn check_decl(&mut self, decl: &ExportDecl) -> Result<VerifiedDeclSummary, NoStdKernelError> {
+        self.decl_checked_type_cache.clear();
+        self.decl_inferred_type_cache.clear();
+        self.decl_whnf_cache.clear();
+        self.decl_def_eq_true_cache.clear();
         let lp_count = check_export_dag_level_param_count_and_unique(
             &decl.level_params,
             self.limits.max_depth.max(MAX_NOSTD_EXPR_DEPTH),

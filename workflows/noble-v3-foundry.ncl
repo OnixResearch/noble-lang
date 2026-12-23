@@ -11,9 +11,10 @@
 #                                      consumer-bound `#![no_std]` `NoStdLeanKernel` CIC replay +
 #                                      `SpecHandle(FrozenSpecId)` W^X hot-swap via `RevocableExecMemoryPort`
 #                                      (`active_rx_region_count == 1`, zero RX leaks) + 7-attack rejection
-#                                      over real Lean 4.35 code-bound proofs (noble-code-bind-fixture), and
-#                                      the `foundry-run` CLI refusing with E_FOUNDRY_NO_CODE_BOUND_PROOFS
-#                                      (no code-bound proofs exist for the standard kernels yet)
+#                                      over real BLAKE3 x86-64 AVX2 (473 B) -> AVX-512 EVEX (427 B)
+#                                      ISA-refinement proofs via `foundry-run --standard blake3`, while
+#                                      standards without code-bound proofs still refuse fail-closed with
+#                                      `E_FOUNDRY_NO_CODE_BOUND_PROOFS`
 #
 # Validate:
 #   nickel typecheck workflows/noble-v3-foundry.ncl
@@ -82,9 +83,13 @@ in
         cd "${NOBLE_REPO_ROOT:-.}"
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/noble-v3-foundry}"
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- foundry_daemon >&2
-        # The CLI has no code-bound proofs for the standard kernels and must refuse.
-        if CLI_ERR="$(cargo --offline run --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard blake3 --rounds 2 --repo-root . 2>&1)"; then
-          printf 'foundry-run unexpectedly succeeded without code-bound proofs\n' >&2
+        # Real BLAKE3 ISA-refinement Foundry cycle (473 B AVX2 -> 427 B AVX-512 EVEX).
+        CLI_OUT="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard blake3 --rounds 1 --repo-root .)"
+        printf '%s\n' "$CLI_OUT" | grep -Fq '"standard_id": "blake3"'
+        printf '%s\n' "$CLI_OUT" | grep -Fq '"rejected_count": 7'
+        # Standards without code-bound ISA-refinement proofs must still refuse fail-closed.
+        if CLI_ERR="$(cargo --offline run --release --quiet --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- foundry-run --standard fips203_mlkem1024 --rounds 1 --repo-root . 2>&1)"; then
+          printf 'foundry-run unexpectedly succeeded for fips203_mlkem1024 without code-bound proofs\n' >&2
           exit 1
         fi
         printf '%s\n' "$CLI_ERR" | grep -Fq 'E_FOUNDRY_NO_CODE_BOUND_PROOFS'

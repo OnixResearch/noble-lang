@@ -1904,46 +1904,6 @@ impl BaseProfileAllowlist {
         Ok(profile)
     }
 
-    /// Admit a decoded [`BinaryDeltaExport`] against an explicitly named `profile_id`, enforcing
-    /// both exact `(base_closure_blake3, base_decl_count)` equality and `producer_version >=
-    /// profile.min_producer_version`.
-    pub fn admit_delta_for_profile(
-        &self,
-        profile_id: &SemProfileId,
-        delta: &BinaryDeltaExport,
-        producer_version: ProducerLeanVersion,
-    ) -> Result<&PinnedBaseProfile, BinaryDeltaError> {
-        let Some(profile) = self.get_by_profile_id(profile_id) else {
-            return Err(BinaryDeltaError::new(
-                E_NLD1_UNKNOWN_BASE_PROFILE,
-                format!("profile `{profile_id}` is absent from BaseProfileAllowlist"),
-            ));
-        };
-        if !producer_version.meets_minimum(profile.min_producer_version) {
-            return Err(BinaryDeltaError::new(
-                E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
-                format!(
-                    "producer Lean version {producer_version} < profile `{}` min_producer_version {}",
-                    profile.profile_id, profile.min_producer_version
-                ),
-            ));
-        }
-        if delta.base_closure_blake3() != profile.base_closure_blake3
-            || delta.base_decl_count() != profile.base_decl_count
-        {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_BASE_CLOSURE_MISMATCH,
-                format!(
-                    "delta base closure disagrees with profile `{}` (delta decls={}, profile decls={})",
-                    profile.profile_id,
-                    delta.base_decl_count(),
-                    profile.base_decl_count
-                ),
-            ));
-        }
-        Ok(profile)
-    }
-
     /// Strictly decode raw `NLD1` wire bytes and admit against this allowlist in one call.
     pub fn admit_wire_bytes(
         &self,

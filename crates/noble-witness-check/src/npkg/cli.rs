@@ -65,7 +65,7 @@ pub fn run_verify_npkg_cli_with_env(
         "--npkg", "--target-isa", "--pubkey-json", "--pubkey-hex", "--pinned-spec-manifest",
         "--manifest", "--symbol-receipts", "--symbol-exports-dir", "--lean-bin", "--nanoda-bin",
         "--con-ron-bin", "--leanchecker-paranoid-bin", "--timeout-ms", "--base-ndjson",
-        "--base-closure-blake3", "--nld1-dir",
+        "--base-closure-blake3", "--nld1-dir", "--admission-policy-json",
     ];
     let bool_flags = ["--require-replayed", "--require-con-ron", "--release", "--strict-v3", "--allow-unreplayed-auth-only"];
     let mut seen_bool = BTreeSet::new();
@@ -213,6 +213,7 @@ pub fn run_verify_npkg_cli_with_env(
             None => None,
         },
         nld1_dir_path: opt("--nld1-dir")?,
+        admission_policy_json_path: opt("--admission-policy-json")?,
     };
     crate::npkg_v3::run_verify_npkg_cli_dispatch(
         &NpkgVerifyPolicyRequest {

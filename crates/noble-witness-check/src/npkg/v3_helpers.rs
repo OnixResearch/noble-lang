@@ -85,53 +85,42 @@ pub(crate) struct V3ReplayedWitnessArgs {
     pub(crate) uncovered_text_bytes: u64,
     pub(crate) pinned_spec_ids: Option<BTreeMap<String, String>>,
     pub(crate) target_isa: Option<String>,
+    pub(crate) execution_model: Option<String>,
+    pub(crate) exec_fn: Option<String>,
+    pub(crate) peak_stack_fn: Option<String>,
+    pub(crate) proven_execution_bound: Option<crate::bound::CertifiedExecutionBound>,
 }
 
 pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedNpkgWitness {
     let V3ReplayedWitnessArgs {
-        auth_mode,
-        statement_bound,
-        code_bound,
-        independent_kernel_verified,
-        npkg_blake3,
-        header_blake3,
-        spec_id,
-        contract_id,
-        abi_id,
-        artifact_blake3,
-        exec_text_blake3,
-        exec_text_off,
-        exec_text_len,
-        symbols,
-        uncovered_text_bytes,
-        pinned_spec_ids,
-        target_isa,
+        auth_mode, statement_bound, code_bound, independent_kernel_verified,
+        npkg_blake3, header_blake3, spec_id, contract_id, abi_id, artifact_blake3,
+        exec_text_blake3, exec_text_off, exec_text_len, symbols, uncovered_text_bytes,
+        pinned_spec_ids, target_isa, execution_model, exec_fn, peak_stack_fn,
+        proven_execution_bound,
     } = args;
     let n = symbols.len();
-    // Bytes outside the spans of the symbols this verdict covers (other ISAs' code included).
     let outside_covered_symbols = super::uncovered_span_bytes(
         exec_text_len,
         symbols.iter().map(|s| (s.offset(), s.size())),
     );
-    // A statement match alone never makes a package `spec_verified`: the theorem must also be
-    // about the symbol's exact bytes under the consumer's definitions (audit C1/C2).
     let spec_verified = statement_bound && code_bound;
     let status = match (spec_verified, statement_bound) {
-        (true, _) => crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS,
+        (true, _) => "verified_live_replayed",
         (false, true) => crate::npkg_v3::NPKG_REPLAYED_STATEMENT_ONLY_STATUS,
         (false, false) => crate::npkg_v3::NPKG_REPLAYED_UNBOUND_STATUS,
     };
     VerifiedNpkgWitness {
         schema: NPKG_WITNESS_SCHEMA,
         status,
+        verification_depth: if spec_verified { Some(crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS) } else { None },
+        code_bound: Some(code_bound),
         auth_mode,
         authenticated: true,
         admitted: spec_verified,
         verified: spec_verified,
         live_replayed: true,
         independent_kernel_verified,
-        // Proofs bound to the exact bytes cover the symbols; without that binding no byte is
-        // verified (audit F7: this used to be a hard-coded 0 beside `verified: false`).
         unverified_text_bytes: if spec_verified { outside_covered_symbols } else { exec_text_len },
         uncovered_text_bytes,
         wx_clean: true,
@@ -150,10 +139,10 @@ pub(crate) fn mint_v3_replayed_witness(args: V3ReplayedWitnessArgs) -> VerifiedN
         replayed_symbol_count: n,
         verified_symbol_count: if spec_verified { n } else { 0 },
         symbols,
-        execution_model: None,
-        exec_fn: None,
-        peak_stack_fn: None,
-        proven_execution_bound: None,
+        execution_model: if spec_verified { execution_model } else { None },
+        exec_fn: if spec_verified { exec_fn } else { None },
+        peak_stack_fn: if spec_verified { peak_stack_fn } else { None },
+        proven_execution_bound: if spec_verified { proven_execution_bound } else { None },
         symbol_receipts: None,
         pinned_spec_ids,
         replayed_kernel_pins: None,

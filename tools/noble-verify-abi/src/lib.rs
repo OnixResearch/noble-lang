@@ -1563,6 +1563,8 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
         NpkgV3ErrorKind::StructuralInvalid => AbiStatus::NpkgBadVersion,
         // No exported symbol for the requested machine architecture (audit F5).
         NpkgV3ErrorKind::ExecArchAbsent => AbiStatus::NpkgIsaSliceNotFound,
+        // Integrity-only `*CodeNonEmpty` predicate cannot satisfy ISA-refinement admission (audit P1-2).
+        NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement => AbiStatus::NpkgV3UnboundStatement,
     }
 }
 

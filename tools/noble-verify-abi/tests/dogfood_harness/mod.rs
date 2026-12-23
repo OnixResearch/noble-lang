@@ -402,10 +402,12 @@ pub fn build_and_admit_x86_npkg_v3(
 
     let mut stmts = BTreeMap::new();
     let mut bindings = BTreeMap::new();
+    let mut spec_ids = BTreeMap::new();
     let isa = NpkgCoreIsaProfile::X86_64Baseline.as_str().to_string();
-    for (name, _, _, _) in &sym_records {
-        let key = (isa.clone(), name.clone());
+    for sym in &build_syms {
+        let key = (isa.clone(), sym.name.to_string());
         stmts.insert(key.clone(), dogfood_expected_stmt("dogfoodCode"));
+        spec_ids.insert(key.clone(), sym.spec_id);
         bindings.insert(
             key,
             DeltaCodeBinding {
@@ -424,12 +426,37 @@ pub fn build_and_admit_x86_npkg_v3(
     };
     let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: &base.checkpoint,
-        expected_symbol_spec_ids: None,
+        expected_symbol_spec_ids: Some(&spec_ids),
         limits: base.limits,
         expected_statements: &stmts,
         symbol_bindings: &bindings,
     };
 
-    AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(&npkg_bytes, &auth, &policy, 4 * 1024 * 1024)
-        .expect("admit and seal real compiled .nssa .npkg v3")
+    // P1-2 invariant: integrity-only `dogfoodCodeNonEmpty` MUST be refused by ISA-refinement
+    // `admit_and_seal_npkg_v3`, and admitted only via explicit `admit_and_seal_npkg_v3_integrity_only`.
+    let refused = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
+        &npkg_bytes,
+        &auth,
+        &policy,
+        4 * 1024 * 1024,
+    )
+    .err()
+    .expect("ISA-refinement admit_and_seal_npkg_v3 must reject dogfoodCodeNonEmpty");
+    assert_eq!(
+        refused.code,
+        noble_verify_core::npkg_v3_core::E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT
+    );
+
+    let rt = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only(
+        &npkg_bytes,
+        &auth,
+        &policy,
+        4 * 1024 * 1024,
+    )
+    .expect("admit and seal integrity-bound compiled .nssa .npkg v3");
+    assert_eq!(
+        rt.semantics_class(),
+        noble_verify_core::npkg_v3_core::ProofSemanticsClass::IntegrityByteBindingOnly
+    );
+    rt
 }

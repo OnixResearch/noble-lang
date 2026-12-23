@@ -29,22 +29,7 @@ use noble_sqlite::{
 };
 use noble_store_core::core::IsaTarget;
 #[cfg(feature = "full-demo")]
-use noble_store_core::core::{
-    AbiId, AdmissionReceipt, AdmissionVerdict, AdmissionVerifierPort, CalleeBindingParams,
-    CalleeBindingRecord, CertifiedCheckerMetadata, ContractId, ImplBundle, ImplBundleParams,
-    PeakStackBinding, SpecId,
-};
-#[cfg(feature = "full-demo")]
-use noble_verify_core::evidence::{
-    AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
-    EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
-    ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
-    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
-};
-#[cfg(feature = "full-demo")]
-use noble_verify_core::resource_bound::{
-    AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
-};
+use noble_store_core::core::{AbiId, ContractId, ImplBundle, ImplBundleParams, SpecId};
 use serde::{Deserialize, Serialize};
 
 use crate::revocation::{PolicyRevocationPayload, ProvedImplRecord};
@@ -406,8 +391,10 @@ impl ParetoSlotController {
     }
 }
 
-/// Real `AdmissionVerifierPort` replaying the `.npkg` v3 container via `#![no_std]`
-/// `NoStdLeanKernel` CIC replay and verifying the artifact symbol digest + host ISA.
+/// Statement-bound live `.npkg` v3 gossip replay checker (replays the incoming gossiped container
+/// bytes via `#![no_std]` `NoStdLeanKernel` + SP 800-208 LMS against the consumer's pinned key and
+/// base checkpoint; does NOT mint fabricated `AdmissionReceipt`s or turn claimed bounds into
+/// `ResourceEvidence::proven`).
 #[cfg(feature = "full-demo")]
 struct LiveNpkgV3GossipVerifier {
     built_npkg: Arc<BuiltSqliteNpkgV3>,
@@ -417,192 +404,79 @@ struct LiveNpkgV3GossipVerifier {
 }
 
 #[cfg(feature = "full-demo")]
-impl AdmissionVerifierPort for LiveNpkgV3GossipVerifier {
-    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
+impl LiveNpkgV3GossipVerifier {
+    fn verify_gossiped_bundle(
+        &self,
+        bundle: &ImplBundle,
+        incoming_npkg_bytes: &[u8],
+    ) -> Result<(), (String, String)> {
         let Some(sym_name) = bundle.witness_payload().strip_prefix(WITNESS_PREFIX) else {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_TAMPERED_NPKG.to_string(),
-                reason: "missing NPKG-V3-PARETO-V1 witness header".to_string(),
-            };
+            return Err((
+                E_CA_FABRIC_TAMPERED_NPKG.to_string(),
+                "missing NPKG-V3-PARETO-V1 witness header".to_string(),
+            ));
         };
         if !self.host_isa.supports(bundle.isa_required()) {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_UNSUPPORTED_ISA.to_string(),
-                reason: format!("unsupported ISA `{}`", bundle.isa_required().as_str()),
-            };
+            return Err((
+                E_CA_FABRIC_UNSUPPORTED_ISA.to_string(),
+                format!("unsupported ISA `{}`", bundle.isa_required().as_str()),
+            ));
         }
         if bundle.claimed_stack_bytes() > self.abi_max_stack_bytes {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_STACK_EXCEEDED.to_string(),
-                reason: format!(
+            return Err((
+                E_CA_FABRIC_STACK_EXCEEDED.to_string(),
+                format!(
                     "claimed stack {} > max {}",
                     bundle.claimed_stack_bytes(),
                     self.abi_max_stack_bytes
                 ),
-            };
+            ));
+        }
+        if incoming_npkg_bytes.is_empty() || incoming_npkg_bytes.len() > MAX_PARETO_WIRE_BYTES {
+            return Err((
+                E_CA_FABRIC_TAMPERED_NPKG.to_string(),
+                "incoming gossiped .npkg v3 payload empty or exceeds wire cap".to_string(),
+            ));
         }
 
-        // Unconditional live NoStdLeanKernel CIC replay + SP 800-208 LMS authentication!
-        let handle = match load_and_verify_npkg_v3_bytes(
-            &self.built_npkg.npkg_bytes,
+        // Unconditional live NoStdLeanKernel CIC replay + SP 800-208 LMS auth on the
+        // ACTUAL incoming gossiped `.npkg` v3 bytes (never replaying a local copy).
+        let handle = load_and_verify_npkg_v3_bytes(
+            incoming_npkg_bytes,
             &self.built_npkg.lms_pubkey,
             &self.built_npkg.lms_signature,
             &self.built_npkg.proof_bundle.base_checkpoint,
             None,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                return AdmissionVerdict::Rejected {
-                    code: e.code().to_string(),
-                    reason: format!("NoStdLeanKernel CIC replay failed: {e}"),
-                };
-            }
-        };
+        )
+        .map_err(|e| (e.code().to_string(), format!("NoStdLeanKernel CIC replay failed: {e}")))?;
+
         if !handle.statement_bound() || !handle.witness().live_replayed() {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_TAMPERED_NPKG.to_string(),
-                reason: "npkg v3 did not pass statement_bound + live_replayed replay".to_string(),
-            };
+            return Err((
+                E_CA_FABRIC_TAMPERED_NPKG.to_string(),
+                "npkg v3 did not pass statement_bound + live_replayed replay".to_string(),
+            ));
         }
 
         let Some(sym) = handle.x86_symbol(sym_name) else {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_TAMPERED_NPKG.to_string(),
-                reason: format!("verified symbol `{sym_name}` absent from replayed .npkg v3"),
-            };
+            return Err((
+                E_CA_FABRIC_TAMPERED_NPKG.to_string(),
+                format!("verified symbol `{sym_name}` absent from replayed .npkg v3"),
+            ));
         };
         let actual_hex = bundle.artifact_blake3().to_hex();
         if actual_hex != sym.text_blake3() {
-            return AdmissionVerdict::Rejected {
-                code: E_CA_FABRIC_TAMPERED_NPKG.to_string(),
-                reason: format!(
+            return Err((
+                E_CA_FABRIC_TAMPERED_NPKG.to_string(),
+                format!(
                     "artifact digest `{actual_hex}` != verified symbol digest `{}`",
                     sym.text_blake3()
                 ),
-            };
+            ));
         }
 
         self.replay_count.fetch_add(1, Ordering::Relaxed);
-        match mint_pareto_admission_receipt(
-            bundle,
-            bundle.claimed_step_bound(),
-            bundle.claimed_stack_bytes(),
-        ) {
-            Ok(r) => AdmissionVerdict::Verified(Box::new(r)),
-            Err(e) => AdmissionVerdict::Rejected {
-                code: "E_CA_FABRIC_RECEIPT_MINT".to_string(),
-                reason: e,
-            },
-        }
+        Ok(())
     }
-}
-
-#[cfg(feature = "full-demo")]
-fn mint_pareto_admission_receipt(
-    bundle: &ImplBundle,
-    step_bound: u64,
-    stack_bytes: u64,
-) -> Result<AdmissionReceipt, String> {
-    let checker = *blake3::hash(b"noble-ca-fabric-pareto-nostd-cic/v1").as_bytes();
-    let policy = ConsumerAdmissionPolicy::strict(checker).map_err(|e| format!("{e:?}"))?;
-    let dom = InputDomain::new("ca-fabric-pareto", BTreeMap::new()).map_err(|e| format!("{e:?}"))?;
-    let step_b = ProvenBound::new(
-        ResourceUnit::InclusiveNativeInstructions,
-        dom.clone(),
-        BoundExpr::Const(step_bound),
-        ExecutionModel::X86_64StoreWorld,
-        AccountingRule::InclusiveNativeInsnCount,
-        "NobleCaFabricSound.paretoResolve_sound_and_optimal",
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let stack_b = ProvenBound::new(
-        ResourceUnit::StackBytes,
-        dom,
-        BoundExpr::Const(stack_bytes),
-        ExecutionModel::X86_64StoreWorld,
-        AccountingRule::StaticPeakStackBytes,
-        "NobleCaFabricSound.paretoResolve_sound_and_optimal",
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let thm = |n: &str| -> Result<TheoremRef, String> {
-        TheoremRef::new(
-            "NobleCaFabricSound",
-            n,
-            *blake3::hash(n.as_bytes()).as_bytes(),
-        )
-        .map_err(|e| format!("{e:?}"))
-    };
-    let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
-    let auth = policy
-        .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
-        .map_err(|e| format!("{e:?}"))?;
-    let ev = ResearchEvidence::new(
-        EvidenceIdentities {
-            kernel_name: "ca_fabric_pareto_slot".to_string(),
-            artifact_blake3: *bundle.artifact_blake3().as_bytes(),
-            source_ssa_blake3: *blake3::hash(b"kernels/sqlite/sql_vdbe_root.nssa").as_bytes(),
-            spec_id: Some(spec_bytes),
-            checker_digest: checker,
-            statement_authority: auth,
-        },
-        ExecutionModel::X86_64StoreWorld,
-        ProofScope::UnboundedSymbolic,
-        AdapterSoundnessMeta {
-            stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
-            entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")?),
-            resource_observer: ResourceObserverKind::ConcreteComputable,
-        },
-        EstablishedProperties {
-            return_value: PropertyStatus::Established(thm("ret")?),
-            final_memory: CallerVisibleMemoryObligations {
-                output_bytes_match_source: PropertyStatus::Established(thm("out")?),
-                preservation_outside_write_footprint: PropertyStatus::Established(thm("pres")?),
-                private_frame_extent: PropertyStatus::Established(thm("frame")?),
-                stack_safety: PropertyStatus::Established(thm("ss")?),
-                return_slot_integrity: PropertyStatus::Established(thm("rs")?),
-                region_frame_disjointness: PropertyStatus::Established(thm("rd")?),
-                stack_bound: PropertyStatus::Established(stack_b.clone()),
-            },
-            spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
-                spec_id: spec_bytes,
-                behavioral_spec_ref: thm("spec")?,
-            }),
-            termination: PropertyStatus::Established(thm("term")?),
-            execution_bound: ResourceEvidence::proven(step_b),
-            access_safety: PropertyStatus::Established(thm("acc")?),
-            abi_restoration: PropertyStatus::Established(thm("abi")?),
-            leakage: None,
-        },
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let cap = policy
-        .authorize(&ev, ReleaseProfile::CallableCallee)
-        .map_err(|e| format!("{e:?}"))?;
-    let binding = CalleeBindingRecord::new(CalleeBindingParams {
-        entry_precondition: "SWEntryPreSat".to_string(),
-        target_offset: 0,
-        callee_bytes_blake3: bundle.artifact_blake3().clone(),
-        contract_id: bundle.contract_id().clone(),
-        exec_fn: "ExecStoreWorldLinked".to_string(),
-        peak_stack_fn: PeakStackBinding::new("peakStack", stack_bytes.max(1))
-            .map_err(|e| format!("{e:?}"))?,
-        transitive_deps: Vec::new(),
-    })
-    .map_err(|e| format!("{e:?}"))?;
-    AdmissionReceipt::from_capability(
-        &cap,
-        CertifiedCheckerMetadata {
-            spec_id: bundle.spec_id().clone(),
-            contract_id: bundle.contract_id().clone(),
-            abi_id: bundle.abi_id().clone(),
-            bundle_blake3: bundle.bundle_blake3().clone(),
-            required_isa: bundle.isa_required(),
-            proven_stack_bound: stack_b,
-            callee_binding: binding,
-            checker_summary: "NoStdLeanKernel CIC live replay + SP 800-208 LMS verified".to_string(),
-        },
-    )
-    .map_err(|e| format!("{e:?}"))
 }
 
 #[cfg(feature = "full-demo")]
@@ -617,6 +491,7 @@ struct ParetoGossipWire {
     claimed_stack_bytes: u64,
     artifact_bytes: Vec<u8>,
     witness_payload: String,
+    npkg_bytes: Vec<u8>,
 }
 
 #[cfg(feature = "full-demo")]
@@ -634,12 +509,16 @@ struct ParetoNodeState {
     pinned_abi: AbiId,
     active_artifact_hex: Option<String>,
     active_latency_ns: u64,
-    verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
+    verifier: Arc<LiveNpkgV3GossipVerifier>,
 }
 
 #[cfg(feature = "full-demo")]
 impl ParetoNodeState {
-    fn try_admit_bundle(&mut self, bundle: &ImplBundle) -> Result<String, (String, String)> {
+    fn try_admit_bundle(
+        &mut self,
+        bundle: &ImplBundle,
+        incoming_npkg_bytes: &[u8],
+    ) -> Result<String, (String, String)> {
         if bundle.spec_id() != &self.pinned_spec {
             return Err((
                 E_CA_FABRIC_SPEC_ID_MISMATCH.to_string(),
@@ -652,17 +531,8 @@ impl ParetoNodeState {
                 "contract_id/abi_id mismatch".to_string(),
             ));
         }
-        match self.verifier.verify_bundle(bundle) {
-            AdmissionVerdict::Verified(_) => {}
-            AdmissionVerdict::ResearchOnly {
-                evidence: _,
-                code,
-                reason,
-            } => {
-                return Err((code, reason));
-            }
-            AdmissionVerdict::Rejected { code, reason } => return Err((code, reason)),
-        }
+        self.verifier
+            .verify_gossiped_bundle(bundle, incoming_npkg_bytes)?;
         if self.active_artifact_hex.is_some() && bundle.claimed_step_bound() >= self.active_latency_ns
         {
             return Err((
@@ -722,6 +592,7 @@ async fn handle_pareto_gossip_conn(
             error_code: Some(format!("{E_CA_FABRIC_INVALID_INPUT}: {e}")),
         },
         Ok(wire) => {
+            let incoming_npkg_bytes = wire.npkg_bytes;
             let built = (|| -> Result<ImplBundle, CaFabricError> {
                 let spec_id = SpecId::parse_hex(&wire.spec_id_hex)
                     .map_err(|e| CaFabricError::new(E_CA_FABRIC_SPEC_ID_MISMATCH, format!("{e}")))?;
@@ -756,7 +627,7 @@ async fn handle_pareto_gossip_conn(
                         active_artifact_blake3: None,
                         error_code: Some(E_CA_FABRIC_QUIC.to_string()),
                     },
-                    Ok(mut guard) => match guard.try_admit_bundle(&bundle) {
+                    Ok(mut guard) => match guard.try_admit_bundle(&bundle, &incoming_npkg_bytes) {
                         Ok(hex) => ParetoGossipAck {
                             upgraded: true,
                             active_artifact_blake3: Some(hex),
@@ -787,6 +658,7 @@ async fn send_pareto_gossip_quic(
     sender: &Endpoint,
     target_addr: EndpointAddr,
     bundle: &ImplBundle,
+    npkg_bytes: &[u8],
 ) -> Result<ParetoGossipAck, CaFabricError> {
     let wire = ParetoGossipWire {
         spec_id_hex: bundle.spec_id().to_hex(),
@@ -797,6 +669,7 @@ async fn send_pareto_gossip_quic(
         claimed_stack_bytes: bundle.claimed_stack_bytes(),
         artifact_bytes: bundle.artifact_bytes().to_vec(),
         witness_payload: bundle.witness_payload().to_string(),
+        npkg_bytes: npkg_bytes.to_vec(),
     };
     let payload = serde_json::to_vec(&wire)
         .map_err(|e| CaFabricError::new(E_CA_FABRIC_INVALID_INPUT, format!("encode wire: {e}")))?;
@@ -909,7 +782,7 @@ pub async fn run_pareto_mesh_demo(
     let max_stack = u64::from(SQL_VDBE_ROOT_STACK_WINDOW_BYTES);
 
     let replay_count = Arc::new(AtomicU64::new(0));
-    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(LiveNpkgV3GossipVerifier {
+    let verifier = Arc::new(LiveNpkgV3GossipVerifier {
         built_npkg: Arc::clone(&boot.built_npkg),
         host_isa: HostIsaCapability::Zen5Avx512,
         abi_max_stack_bytes: max_stack,
@@ -955,7 +828,7 @@ pub async fn run_pareto_mesh_demo(
             .lock()
             .map_err(|_| CaFabricError::new(E_CA_FABRIC_QUIC, "Node-A lock poisoned"))?;
         guard
-            .try_admit_bundle(&scalar_bundle)
+            .try_admit_bundle(&scalar_bundle, &boot.built_npkg.npkg_bytes)
             .map_err(|(code, msg)| CaFabricError::new(code, msg))?
     };
 
@@ -1008,7 +881,13 @@ pub async fn run_pareto_mesh_demo(
     .map_err(|e| CaFabricError::new(E_CA_FABRIC_QUIC, format!("build avx512 bundle: {e}")))?;
 
     let gossip_start = Instant::now();
-    let ack = send_pareto_gossip_quic(&node_b_ep, node_a_ep.addr(), &avx512_bundle).await?;
+    let ack = send_pareto_gossip_quic(
+        &node_b_ep,
+        node_a_ep.addr(),
+        &avx512_bundle,
+        &boot.built_npkg.npkg_bytes,
+    )
+    .await?;
     let quic_gossip_upgrade_ms =
         u64::try_from(gossip_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 

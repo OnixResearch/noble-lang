@@ -12,9 +12,7 @@
 //! `noble-pcc-legacy::r5_loader_admission`.
 
 use std::fmt;
-use std::fs;
 use std::marker::PhantomData;
-use std::path::Path;
 
 use serde::Serialize;
 
@@ -179,22 +177,6 @@ impl VerifiedLmsDossierApproval {
             expected_contract,
             expected_abi,
         )
-    }
-
-    /// Read and cryptographically verify `r5-composed-auth-nvme.v1.lms-approval.json` from disk.
-    pub fn verify_step2_composed_nvme_lms_approval_path(
-        path: &Path,
-    ) -> Result<Self, LoaderImageError> {
-        let bytes = fs::read(path).map_err(|e| {
-            LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                format!(
-                    "failed reading LMS dossier approval record `{}`: {e}",
-                    path.display()
-                ),
-            )
-        })?;
-        Self::verify_step2_composed_nvme_lms_approval_bytes(&bytes)
     }
 }
 

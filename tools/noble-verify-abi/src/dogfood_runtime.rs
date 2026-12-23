@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 
 use noble_verify_core::ct_root_eq;
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_admit, NpkgExecArch, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    verify_npkg_v3_and_admit, verify_npkg_v3_and_admit_integrity_only, NpkgExecArch,
+    NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3CodeBound, ProofSemanticsClass, SealPermit,
     E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_STRUCTURAL_INVALID, E_NPKG_V3_UNAUTHENTICATED,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
@@ -74,12 +75,19 @@ pub struct AdmittedStoreWorldRuntime {
     exec_text_blake3: [u8; 32],
     npkg_blake3: [u8; 32],
     replayed_symbol_count: usize,
+    semantics_class: ProofSemanticsClass,
 }
 
 impl AdmittedStoreWorldRuntime {
-    /// Admit an `.npkg` v3 container under `auth` and `policy` (requiring consumer statements,
-    /// code bindings, meaning-closure pins, and authentication for 100% of symbols), then seal
-    /// ONLY the host-ISA executable image into OS W^X `PROT_READ | PROT_EXEC` pages.
+    /// Semantic strength class of the proof that admitted this runtime (`IsaRefinement` vs
+    /// `IntegrityByteBindingOnly`).
+    pub const fn semantics_class(&self) -> ProofSemanticsClass {
+        self.semantics_class
+    }
+
+    /// Admit an `.npkg` v3 container under `auth` and `policy` (requiring ISA-refinement consumer
+    /// statements, code bindings, meaning-closure pins, and authentication for 100% of symbols),
+    /// then seal ONLY the host-ISA executable image into OS W^X `PROT_READ | PROT_EXEC` pages.
     pub fn admit_and_seal_npkg_v3(
         npkg_bytes: &[u8],
         auth: &NpkgV3Auth<'_>,
@@ -88,22 +96,64 @@ impl AdmittedStoreWorldRuntime {
     ) -> Result<Self, DogfoodRuntimeError> {
         let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, policy)
             .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
-
         let permit = admitted
             .mint_seal_permit()
             .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        Self::seal_verified_permit_rx(
+            npkg_bytes,
+            admitted.code_bound(),
+            permit,
+            ProofSemanticsClass::IsaRefinement,
+            max_exec_pool_bytes,
+        )
+    }
 
-        let structure = admitted.view().structure();
+    /// Admit an `.npkg` v3 container carrying an integrity-only byte-binding theorem
+    /// (e.g. `*CodeNonEmpty` dogfood harnesses) via `verify_npkg_v3_and_admit_integrity_only`.
+    /// Records `semantics_class() == ProofSemanticsClass::IntegrityByteBindingOnly`.
+    pub fn admit_and_seal_npkg_v3_integrity_only(
+        npkg_bytes: &[u8],
+        auth: &NpkgV3Auth<'_>,
+        policy: &NpkgV3AdmissionPolicy<'_>,
+        max_exec_pool_bytes: usize,
+    ) -> Result<Self, DogfoodRuntimeError> {
+        let admitted = verify_npkg_v3_and_admit_integrity_only(npkg_bytes, auth, policy)
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        let permit = admitted
+            .mint_integrity_seal_permit()
+            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
+        Self::seal_verified_permit_rx(
+            npkg_bytes,
+            admitted.code_bound(),
+            permit,
+            ProofSemanticsClass::IntegrityByteBindingOnly,
+            max_exec_pool_bytes,
+        )
+    }
+
+    fn seal_verified_permit_rx(
+        npkg_bytes: &[u8],
+        code_bound: &NpkgV3CodeBound<'_>,
+        permit: SealPermit,
+        semantics_class: ProofSemanticsClass,
+        max_exec_pool_bytes: usize,
+    ) -> Result<Self, DogfoodRuntimeError> {
+        let view = code_bound.view();
+        let structure = view.structure();
         let exec_bytes = structure
             .native_exec_image()
             .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
 
+        let permit_ok = match semantics_class {
+            ProofSemanticsClass::IsaRefinement => permit.is_admitted(),
+            ProofSemanticsClass::IntegrityByteBindingOnly => permit.is_integrity_admitted(),
+        };
         let host_code: u8 = u8::from(!exec_bytes.is_empty());
         let selected_code: u8 = u8::from(permit.matches_staged_bytes(&exec_bytes));
         if noble_verified_cores::embed_core::check_npkg_v3_replay_before_rx(
-            admitted.view().statement_bound(),
-            admitted.view().code_bound(),
-            admitted.view().authenticated(),
+            view.statement_bound(),
+            view.code_bound(),
+            view.authenticated(),
         )
         .is_err()
             || noble_verified_cores::embed_core::check_fat_host_isa_selected(
@@ -111,7 +161,7 @@ impl AdmittedStoreWorldRuntime {
                 host_code,
             )
             .is_err()
-            || !permit.is_admitted()
+            || !permit_ok
             || !permit.matches_staged_bytes(&exec_bytes)
         {
             return Err(DogfoodRuntimeError::new(
@@ -215,7 +265,7 @@ impl AdmittedStoreWorldRuntime {
 
         let exec_text_blake3 = *structure.exec_text_blake3();
         let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
-        let replayed_symbol_count = admitted.view().replayed_symbol_count();
+        let replayed_symbol_count = view.replayed_symbol_count();
 
         Ok(Self {
             exec_port,
@@ -224,6 +274,7 @@ impl AdmittedStoreWorldRuntime {
             exec_text_blake3,
             npkg_blake3,
             replayed_symbol_count,
+            semantics_class,
         })
     }
 

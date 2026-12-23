@@ -1876,6 +1876,7 @@ dependencies = [
  "noble-code-bind-fixture",
  "noble-pcc",
  "noble-pcc-core",
+ "noble-spec-dossier",
  "noble-sqlite",
  "noble-ssa-ast",
  "noble-store-core",

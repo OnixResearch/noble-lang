@@ -138,6 +138,10 @@ fn make_verifier(work_dir: &Path, checker_bin: PathBuf) -> SubprocessNpkgVerifie
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
+        base_ndjson_path: None,
+        base_closure_blake3: None,
+        admission_policy_path: None,
+        require_con_ron: false,
         timeout_ms: 10_000,
         staging_dir: work_dir.join("staging"),
     })

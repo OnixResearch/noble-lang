@@ -17,6 +17,7 @@ pub use noble_store_core::spec_market;
 pub use noble_store_core::storage_port;
 
 pub mod bao_stream_verify;
+pub mod blake3_foundry_kit;
 pub mod disk_store;
 pub mod foundry_daemon;
 pub mod gossip_mesh;

@@ -74,8 +74,8 @@ fn print_usage() {
            mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
            bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
-           foundry-run          Refuses (E_FOUNDRY_NO_CODE_BOUND_PROOFS): no code-bound proofs exist for the standard kernels yet\n\
-           rsi-market-hotswap   Run 4-round autonomous Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`)\n\
+           foundry-run          Runs real code-bound BLAKE3 Foundry cycle (473 B AVX2 -> 427 B AVX-512 EVEX); refuses standards without code-bound proofs (E_FOUNDRY_NO_CODE_BOUND_PROOFS)\n\
+           rsi-market-hotswap   Run 4-round fixture (`x86ZeroRet`) Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`; use `foundry-run --standard blake3` for real BLAKE3 ISA-refinement)\n\
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
            export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\n\
          Verification Modes (--verify-mode):\n\
@@ -368,6 +368,10 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 nanoda_bin,
                 con_ron_bin,
                 leanchecker_paranoid_bin,
+                base_ndjson_path: opt_flag(args, "--base-ndjson").map(PathBuf::from),
+                base_closure_blake3: opt_flag(args, "--base-closure-blake3"),
+                admission_policy_path: opt_flag(args, "--admission-policy-json").map(PathBuf::from),
+                require_con_ron: args.iter().any(|a| a == "--require-con-ron"),
                 timeout_ms,
                 staging_dir,
             }))
@@ -1528,8 +1532,9 @@ fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
 
 fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
     let standard_arg = opt_flag(args, "--standard").unwrap_or_else(|| "blake3".to_string());
+    let repo_root = PathBuf::from(opt_flag(args, "--repo-root").unwrap_or_else(|| ".".to_string()));
     let rounds: usize = opt_flag(args, "--rounds")
-        .unwrap_or_else(|| "2".to_string())
+        .unwrap_or_else(|| "1".to_string())
         .parse()
         .map_err(|e| format!("invalid --rounds: {e}"))?;
     if rounds == 0 || rounds > MAX_FOUNDRY_ROUNDS {
@@ -1538,15 +1543,49 @@ fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
     if standard_arg != "all" && !ALL_CANONICAL_STANDARD_IDS.contains(&standard_arg.as_str()) {
         return Err(format!("unknown --standard `{standard_arg}`"));
     }
-    // The foundry admits a candidate only when its NLD1 theorem is about the candidate's exact
-    // bytes under the consumer's pinned definitions (audit C1/C2). The earlier demo admitted
-    // NOP-filled code with an unrelated `∀ P, P → P` theorem; no code-bound proofs exist yet
-    // for the standard kernels, so this command refuses instead of reporting a fake cycle.
-    // Library callers run `run_live_autonomous_foundry_cycle` with a `FoundryProofKit`.
-    Err(format!(
-        "{E_FOUNDRY_NO_CODE_BOUND_PROOFS}: no code-bound NLD1 proofs exist for the `{standard_arg}` standard kernel(s); \
-         the foundry admits only theorems about a candidate's exact bytes (see FoundryProofKit)"
-    ))
+    if standard_arg != "blake3" {
+        // Standards without real code-bound ISA-refinement NLD1 proofs refuse fail-closed.
+        return Err(format!(
+            "{E_FOUNDRY_NO_CODE_BOUND_PROOFS}: no code-bound NLD1 proofs exist for the `{standard_arg}` standard kernel(s); \
+             currently only `--standard blake3` has real ISA-refinement NLD1 proofs (473 B AVX2 -> 427 B AVX-512 EVEX)"
+        ));
+    }
+    if rounds > 1 {
+        return Err(format!(
+            "blake3 currently has 2 proved x86-64 implementations (473 B AVX2 V1 baseline -> 427 B AVX-512 EVEX Fast winner), \
+             supporting `--rounds 1` (requested `--rounds {rounds}`)"
+        ));
+    }
+    let git_commit = process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let blake3_kit = noble_iroh_store::blake3_foundry_kit::RealBlake3FoundryKit::build(&repo_root)
+        .map_err(|e| format!("build real BLAKE3 foundry proof kit: {e}"))?;
+    let kit = blake3_kit.as_foundry_proof_kit();
+    let log = noble_iroh_store::foundry_daemon::run_live_autonomous_foundry_cycle(
+        &repo_root,
+        "blake3",
+        rounds,
+        git_commit,
+        &kit,
+    )
+    .map_err(|e| format!("real BLAKE3 foundry cycle failed: {e}"))?;
+    log.verify_hash_chain()
+        .map_err(|e| format!("foundry audit log hash-chain check failed: {e}"))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&log).map_err(|e| format!("serialize audit log: {e}"))?
+    );
+    Ok(())
 }
 
 const IROH_RSI_CLI_SCHEMA: &str = "noble-iroh-store-rsi-market-hotswap-cli/v1";

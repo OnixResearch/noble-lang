@@ -48,6 +48,27 @@ pub const REVOCATION_SIGNING_DOMAIN: &[u8] = b"noble-ca-revocation/v1\0";
 /// Maximum accepted revocation wire message bytes over QUIC (64 KiB).
 pub const MAX_REVOCATION_WIRE_BYTES: usize = 64 * 1024;
 
+/// Hard upper bound on active revocations retained per [`RevocationFailoverTable`].
+pub const MAX_ACTIVE_REVOCATIONS: usize = 1_024;
+
+/// Sealed revocation payload minted SOLELY by [`SignedPolicyRevocation::verify_against_sealed`]
+/// after SP 800-208 LMS verification against the pinned revocation authority public key.
+/// Private fields, ZERO `Deserialize`, ZERO `Default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPolicyRevocation {
+    payload: PolicyRevocationPayload,
+}
+
+impl VerifiedPolicyRevocation {
+    pub const fn payload(&self) -> &PolicyRevocationPayload {
+        &self.payload
+    }
+
+    pub fn into_payload(self) -> PolicyRevocationPayload {
+        self.payload
+    }
+}
+
 /// Unsigned canonical payload of a supply-chain or CPU-erratum policy revocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +208,15 @@ impl SignedPolicyRevocation {
         })?;
         Ok(payload.clone())
     }
+
+    /// Authenticate this signed revocation and mint a sealed [`VerifiedPolicyRevocation`].
+    pub fn verify_against_sealed(
+        &self,
+        pinned_authority_pk: &LmsPublicKey,
+    ) -> Result<VerifiedPolicyRevocation, CaFabricError> {
+        let payload = self.verify_against(pinned_authority_pk)?;
+        Ok(VerifiedPolicyRevocation { payload })
+    }
 }
 
 /// Proved implementation certificate tracked by [`RevocationFailoverTable`].
@@ -268,14 +298,34 @@ impl RevocationFailoverTable {
         self.active_revocations.iter().any(|r| rec.is_revoked_by(r))
     }
 
-    /// Re-evaluate the best non-revoked candidate after applying a pre-verified
-    /// [`PolicyRevocationPayload`] (for shared revocation registries).
-    pub fn apply_verified_payload(
+    fn push_deduped_revocation(
         &mut self,
         payload: PolicyRevocationPayload,
+    ) -> Result<(), CaFabricError> {
+        if self.active_revocations.iter().any(|existing| {
+            existing.revocation_id == payload.revocation_id
+                && existing.issued_epoch == payload.issued_epoch
+        }) {
+            return Ok(());
+        }
+        if self.active_revocations.len() >= MAX_ACTIVE_REVOCATIONS {
+            return Err(CaFabricError::new(
+                E_CA_FABRIC_INVALID_INPUT,
+                format!("active revocations reached hard cap {MAX_ACTIVE_REVOCATIONS}"),
+            ));
+        }
+        self.active_revocations.push(payload);
+        Ok(())
+    }
+
+    /// Re-evaluate the best non-revoked candidate after applying a sealed
+    /// [`VerifiedPolicyRevocation`] (minted strictly by [`SignedPolicyRevocation::verify_against_sealed`]).
+    pub fn apply_verified_payload(
+        &mut self,
+        verified: VerifiedPolicyRevocation,
     ) -> Result<(ProvedImplRecord, u64), CaFabricError> {
         let t0 = Instant::now();
-        self.active_revocations.push(payload);
+        self.push_deduped_revocation(verified.into_payload())?;
         match self.select_best_non_revoked() {
             Ok(next) => {
                 self.active_impl = Some(next.clone());
@@ -350,20 +400,8 @@ impl RevocationFailoverTable {
         &mut self,
         signed: &SignedPolicyRevocation,
     ) -> Result<(ProvedImplRecord, u64), CaFabricError> {
-        let payload = signed.verify_against(&self.pinned_authority_pk)?;
-        let t0 = Instant::now();
-        self.active_revocations.push(payload);
-        match self.select_best_non_revoked() {
-            Ok(next) => {
-                self.active_impl = Some(next.clone());
-                let failover_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                Ok((next, failover_us))
-            }
-            Err(e) => {
-                self.active_impl = None;
-                Err(e)
-            }
-        }
+        let verified = signed.verify_against_sealed(&self.pinned_authority_pk)?;
+        self.apply_verified_payload(verified)
     }
 }
 

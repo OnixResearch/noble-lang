@@ -113,6 +113,9 @@ pub const E_NPKG_V3_STRUCTURAL_INVALID: &str = "E_NPKG_V3_STRUCTURAL_INVALID";
 pub const E_RELEASE_DEV_KEY_FORBIDDEN: &str = "E_RELEASE_DEV_KEY_FORBIDDEN";
 pub const E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: &str =
     "E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT";
+/// Admission refused: theorem proves only code-byte non-emptiness (integrity binding), not ISA refinement.
+pub const E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT: &str =
+    "E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT";
 
 /// Closed error classification for `.npkg` v3 verification, replay, and release key policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +138,7 @@ pub enum NpkgV3ErrorKind {
     UnreplayedForbiddenByDefault,
     StructuralInvalid,
     ExecArchAbsent,
+    IntegrityOnlyNotIsaRefinement,
 }
 
 impl NpkgV3ErrorKind {
@@ -158,8 +162,19 @@ impl NpkgV3ErrorKind {
             Self::UnreplayedForbiddenByDefault => E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
             Self::StructuralInvalid => E_NPKG_V3_STRUCTURAL_INVALID,
             Self::ExecArchAbsent => E_NPKG_V3_EXEC_ARCH_ABSENT,
+            Self::IntegrityOnlyNotIsaRefinement => E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT,
         }
     }
+}
+
+/// Closed semantic strength class separating full ISA/contract refinement from integrity-only
+/// byte-binding proofs (e.g. non-emptiness checks in dogfood harnesses; audit P1-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofSemanticsClass {
+    /// Functional ISA/contract refinement theorem bound to exact machine bytes.
+    IsaRefinement,
+    /// Integrity-only byte-binding theorem (e.g. `*CodeNonEmpty`); never mints `NpkgV3Admitted`.
+    IntegrityByteBindingOnly,
 }
 
 /// Structured fail-closed error returned by `.npkg` v3 verification & replay.
@@ -2765,11 +2780,65 @@ impl<'a> NpkgV3Admitted<'a> {
 /// Closed provenance recording which typed admission proof minted a [`SealPermit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SealPermitProvenance {
-    /// Minted by [`NpkgV3Admitted::mint_seal_permit`] (full code-bound CIC replay + authentication).
+    /// Minted by [`NpkgV3Admitted::mint_seal_permit`] (full ISA-refinement code-bound replay + auth).
     Admitted,
-    /// Minted by [`NpkgV3CodeBound::mint_code_bound_seal_permit`] (code-bound CIC replay only,
+    /// Minted by [`NpkgV3CodeBound::mint_code_bound_seal_permit`] (code-bound replay only,
     /// for callers that authenticate candidates separately).
     CodeBoundOnly,
+    /// Minted by [`NpkgV3IntegrityAdmitted::mint_integrity_seal_permit`] (integrity-only byte
+    /// binding, never ISA refinement; rejected by [`wx_seal_rx_with_permit`]).
+    IntegrityBindingOnly,
+}
+
+/// Sealed witness for an integrity-only (non-ISA-refinement) byte-bound `.npkg` v3 package
+/// (e.g. `*CodeNonEmpty` dogfood harnesses). Distinct from [`NpkgV3Admitted`] at compile time:
+///
+/// ```compile_fail,E0451
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3CodeBound, NpkgV3IntegrityAdmitted};
+/// # fn forge<'a>(code_bound: NpkgV3CodeBound<'a>) -> NpkgV3IntegrityAdmitted<'a> {
+/// NpkgV3IntegrityAdmitted { code_bound }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use noble_verify_core::npkg_v3_core::{NpkgV3Admitted, NpkgV3IntegrityAdmitted};
+/// # fn needs_isa_admitted(_: &NpkgV3Admitted<'_>) {}
+/// # fn integrity_only(adm: &NpkgV3IntegrityAdmitted<'_>) {
+/// // Integrity-only admission cannot satisfy ISA-refinement NpkgV3Admitted: E0308.
+/// needs_isa_admitted(adm);
+/// # }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgV3IntegrityAdmitted<'a> {
+    code_bound: NpkgV3CodeBound<'a>,
+}
+
+impl<'a> NpkgV3IntegrityAdmitted<'a> {
+    pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { self.code_bound.view() }
+    pub const fn code_bound(&self) -> &NpkgV3CodeBound<'a> { &self.code_bound }
+    pub const fn semantics_class(&self) -> ProofSemanticsClass { ProofSemanticsClass::IntegrityByteBindingOnly }
+    pub fn mint_integrity_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
+        let img = self.view().structure().native_exec_image()?;
+        Ok(SealPermit { exec_len: img.len(), exec_image_blake3: *blake3::hash(img.as_ref()).as_bytes(), provenance: SealPermitProvenance::IntegrityBindingOnly })
+    }
+}
+
+fn statement_is_integrity_only_nonempty(stmt: &OptionBNoStdExprAst) -> bool {
+    match stmt {
+        OptionBNoStdExprAst::Const(n) | OptionBNoStdExprAst::ConstLevels(n, _) => {
+            let s = n.rsplit('.').next().unwrap_or(n.as_str());
+            s == "dogfoodCodeNonEmpty" || s == "quineCodeNonEmpty" || s.ends_with("CodeNonEmpty")
+        }
+        OptionBNoStdExprAst::App(f, a) => statement_is_integrity_only_nonempty(f) || statement_is_integrity_only_nonempty(a),
+        OptionBNoStdExprAst::Lam { ty, body } | OptionBNoStdExprAst::ForallE { ty, body } => {
+            statement_is_integrity_only_nonempty(ty) || statement_is_integrity_only_nonempty(body)
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            statement_is_integrity_only_nonempty(ty) || statement_is_integrity_only_nonempty(val) || statement_is_integrity_only_nonempty(body)
+        }
+        OptionBNoStdExprAst::Proj { type_name: _, idx: _, struct_expr } => statement_is_integrity_only_nonempty(struct_expr),
+        OptionBNoStdExprAst::BVar(_) | OptionBNoStdExprAst::Sort(_) | OptionBNoStdExprAst::NatVal(_) | OptionBNoStdExprAst::StrVal(_) => false,
+    }
 }
 
 /// Linear, non-cloneable, private-constructor RX-sealing permit (ZERO `Deserialize`, ZERO
@@ -2819,10 +2888,11 @@ impl SealPermit {
     }
 
     pub const fn is_admitted(&self) -> bool {
-        match self.provenance {
-            SealPermitProvenance::Admitted => true,
-            SealPermitProvenance::CodeBoundOnly => false,
-        }
+        matches!(self.provenance, SealPermitProvenance::Admitted)
+    }
+
+    pub const fn is_integrity_admitted(&self) -> bool {
+        matches!(self.provenance, SealPermitProvenance::IntegrityBindingOnly)
     }
 
     /// Constant-time check that `staged_code` matches the exact length and BLAKE3 digest
@@ -2889,35 +2959,50 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
 ///
 /// Both maps are required by the [`NpkgV3AdmissionPolicy`] type, and the result is the only way
 /// to obtain an [`NpkgV3Admitted`].
-pub fn verify_npkg_v3_and_admit<'a>(
-    npkg_bytes: &'a [u8],
+fn verify_admit_post_checks(
     auth: &NpkgV3Auth<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
-) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
-    if npkg_v3_auth_is_unauthenticated(auth) {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::Unauthenticated,
-            "refusing .npkg v3 admission in keyless mode without both exec-text and artifact BLAKE3 pins",
-        ));
-    }
-    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    code_bound: &NpkgV3CodeBound<'_>,
+) -> Result<(), NpkgV3Error> {
     let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
     verify_npkg_v3_custody_and_binding_counts(
-        code_bound.view().structure().version(),
-        custody,
-        is_dev_key,
+        code_bound.view().structure().version(), custody, is_dev_key,
         code_bound.view().structure().symbols().len(),
-        policy.expected_statements.len(),
-        policy.symbol_bindings.len(),
-    )
-    .map_err(map_custody_binding_err)?;
+        policy.expected_statements.len(), policy.symbol_bindings.len(),
+    ).map_err(map_custody_binding_err)?;
     if !code_bound.view().authenticated() || !code_bound.view().admitted() {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::Unauthenticated,
-            ".npkg v3 replay completed without an authenticated publisher or byte pin",
-        ));
+        return Err(NpkgV3Error::new(NpkgV3ErrorKind::Unauthenticated, ".npkg v3 replay completed without an authenticated publisher or byte pin"));
     }
+    Ok(())
+}
+
+pub fn verify_npkg_v3_and_admit<'a>(
+    npkg_bytes: &'a [u8], auth: &NpkgV3Auth<'_>, policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
+    for ((isa, sym), stmt) in policy.expected_statements {
+        if statement_is_integrity_only_nonempty(stmt) {
+            return Err(NpkgV3Error::new(NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement, format!("symbol `{sym}@{isa}` uses integrity-only `*CodeNonEmpty` predicate; call verify_npkg_v3_and_admit_integrity_only (cannot mint ISA-refinement NpkgV3Admitted)")));
+        }
+    }
+    if npkg_v3_auth_is_unauthenticated(auth) {
+        return Err(NpkgV3Error::new(NpkgV3ErrorKind::Unauthenticated, "refusing .npkg v3 admission in keyless mode without both exec-text and artifact BLAKE3 pins"));
+    }
+    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    verify_admit_post_checks(auth, policy, &code_bound)?;
     Ok(NpkgV3Admitted { code_bound })
+}
+
+/// Fail-closed `.npkg` v3 integrity-only byte-binding admission (non-ISA-refinement harnesses).
+/// Mints [`NpkgV3IntegrityAdmitted`], which cannot be coerced into [`NpkgV3Admitted`].
+pub fn verify_npkg_v3_and_admit_integrity_only<'a>(
+    npkg_bytes: &'a [u8], auth: &NpkgV3Auth<'_>, policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<NpkgV3IntegrityAdmitted<'a>, NpkgV3Error> {
+    if npkg_v3_auth_is_unauthenticated(auth) {
+        return Err(NpkgV3Error::new(NpkgV3ErrorKind::Unauthenticated, "refusing .npkg v3 integrity-only admission in keyless mode without both exec-text and artifact BLAKE3 pins"));
+    }
+    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    verify_admit_post_checks(auth, policy, &code_bound)?;
+    Ok(NpkgV3IntegrityAdmitted { code_bound })
 }
 
 /// Seals a staged Verus W^X slot RX strictly using a linear [`SealPermit`] minted by

@@ -2992,12 +2992,15 @@ pub fn verify_native_refine_export_nostd(
         .with_trusted_bridge(bridge_rule);
     policy.required_pinned_spec_id = Some(statement.spec().spec_id());
 
-    let thm_ref = TheoremRef::new(
+    let verified_thm = noble_verify_core::evidence::VerifiedTheoremRef::from_checked_export(
+        &checked_export,
         VCGEN_REFINE_MODULE,
-        statement.theorem_name(),
-        statement.stmt_blake3(),
     )
     .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
+    let thm_ref = verified_thm.as_theorem_ref().clone();
+    let replay_authority = policy
+        .mint_verified_authority(thm_ref.statement_blake3())
+        .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
 
     let identities = EvidenceIdentities {
         kernel_name: statement.spec().fn_name().to_string(),
@@ -3008,7 +3011,7 @@ pub fn verify_native_refine_export_nostd(
         },
         spec_id: Some(statement.spec().spec_id()),
         checker_digest,
-        statement_authority: statement.authority_token(),
+        statement_authority: replay_authority,
     };
     let execution_model = ExecutionModel::BridgedToAdmitted {
         source_model: BridgedSourceModel::NobleRegionMachine,
@@ -3044,9 +3047,13 @@ pub fn verify_native_refine_export_nostd(
     )
     .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
 
-    let admission_capability = policy
-        .authorize(&research, ReleaseProfile::SpecVerified)
-        .map_err(|e| VcGenRefineError::new(E_VCGEN_POST_UNPROVED, e.message))?;
+    let admission_capability = noble_verify_core::evidence::AdmissionCapability::from_verified_replay(
+        &policy,
+        &research,
+        ReleaseProfile::SpecVerified,
+        &verified_thm,
+    )
+    .map_err(|e| VcGenRefineError::new(E_VCGEN_POST_UNPROVED, e.message))?;
 
     let fn_name = statement.spec().fn_name().to_string();
     let spec_id = statement.spec().spec_id();

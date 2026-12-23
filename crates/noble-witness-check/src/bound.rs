@@ -224,6 +224,44 @@ impl CertifiedExecutionBound {
         Ok(format!("{{\"op\":\"const\",\"value\":\"{steps}\"}}"))
     }
 
+    /// Mint a [`CertifiedExecutionBound`] strictly from a live [`NpkgV3Admitted`] admission
+    /// witness paired with explicit consumer-pinned execution bound parameters.
+    pub fn from_admitted_npkg_v3(
+        admitted: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>,
+        unit: CertifiedResourceUnit,
+        accounting_rule: CertifiedAccountingRule,
+        execution_model: CertifiedExecutionModel,
+        steps_const: u64,
+        theorem_ref: &str,
+    ) -> Result<Self, WitnessCheckError> {
+        if accounting_rule.expected_unit() != unit {
+            return Err(werr("E_BOUND_RULE_MISMATCH", "accounting_rule disagrees with unit"));
+        }
+        let trimmed_ref = theorem_ref.trim();
+        if trimmed_ref.is_empty() {
+            return Err(werr("E_BOUND_THEOREM_REF_EMPTY", "theorem_ref must be non-empty"));
+        }
+        let expr_json = Self::const_expr_json(steps_const)?;
+        let s = admitted.view().structure();
+        let rcpt_b3 = *s.header_blake3();
+        let claim_b3 = *s.proof_table_blake3();
+        let art_b3 = *s.artifact_blake3();
+        let cert_b3 = derive_certified_bound_blake3(
+            &claim_b3, &art_b3, unit, accounting_rule, execution_model, &expr_json, trimmed_ref,
+        );
+        let thm_b3 = derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3, claim_id: &claim_b3, artifact_blake3: &art_b3,
+            unit, accounting_rule, execution_model, expr_json: &expr_json, theorem_ref: trimmed_ref,
+        });
+        Ok(Self {
+            unit: unit.as_str(), expr_json, execution_model: execution_model.as_str(),
+            accounting_rule: accounting_rule.as_str(), theorem_ref: trimmed_ref.to_string(),
+            theorem_digest: encode_hex(&thm_b3), certified_bound_blake3: encode_hex(&cert_b3),
+            receipt_blake3: encode_hex(&rcpt_b3), claim_id: encode_hex(&claim_b3),
+            artifact_blake3: encode_hex(&art_b3),
+        })
+    }
+
     /// Mint a [`CertifiedExecutionBound`] strictly from a live consumer-generated [`ReleaseReceipt`],
     /// requiring `receipt.certified_bound_blake3()` to match the canonical `ProvenBound` commitment
     /// and binding `(receipt.receipt_blake3(), receipt.claim_id(), receipt.artifact_blake3())`.

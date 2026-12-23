@@ -529,11 +529,13 @@ fn d3_self_verifying_cic_quine_npkg_v3_and_con_ron_bootstrap_e2e() {
     let view = verify_npkg_v3_structural_bytes(&npkg_bytes).expect("quine structural view");
     let mut stmts = BTreeMap::new();
     let mut bindings = BTreeMap::new();
+    let mut spec_ids = BTreeMap::new();
     let sym_key = (
         NpkgCoreIsaProfile::X86_64Baseline.as_str().to_string(),
         "noble_admit_cic_kernel".to_string(),
     );
     stmts.insert(sym_key.clone(), quine_expected_stmt());
+    spec_ids.insert(sym_key.clone(), *view.proof_entries()[0].spec_id());
     bindings.insert(
         sym_key,
         DeltaCodeBinding {
@@ -549,14 +551,16 @@ fn d3_self_verifying_cic_quine_npkg_v3_and_con_ron_bootstrap_e2e() {
     };
     let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: &checkpoint,
-        expected_symbol_spec_ids: None,
+        expected_symbol_spec_ids: Some(&spec_ids),
         expected_statements: &stmts,
         symbol_bindings: &bindings,
         limits,
     };
 
-    // 3. Stage-0 Dual-Kernel Admission (`NoStdLeanKernel` + Aeneas `con-ron --verified --jobs=1`).
-    let (daemon_adm, _) = verify_npkg_v3_bytes_for_daemon_with_con_ron(
+    // 3. P1-2 invariant: integrity-only `quineCodeNonEmpty` MUST be refused by ISA-refinement
+    //    `verify_npkg_v3_bytes_for_daemon_with_con_ron` / `admit_and_seal_npkg_v3`, and admitted
+    //    explicitly via `admit_and_seal_npkg_v3_integrity_only` (plus independent `con-ron` replay).
+    let isa_refused = verify_npkg_v3_bytes_for_daemon_with_con_ron(
         &npkg_bytes,
         &auth,
         &policy,
@@ -564,18 +568,27 @@ fn d3_self_verifying_cic_quine_npkg_v3_and_con_ron_bootstrap_e2e() {
         None,
         60_000,
     )
-    .expect("Stage-0 con-ron + NoStdLeanKernel admission of noble-cic-self.npkg");
-    assert!(daemon_adm.is_live_replayed());
-    assert!(daemon_adm.is_independent_kernel_verified());
+    .err()
+    .expect("ISA-refinement daemon admission must reject integrity-only quineCodeNonEmpty");
+    assert!(
+        isa_refused.to_string().contains(
+            noble_verify_core::npkg_v3_core::E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT
+        ),
+        "expected E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT, got: {isa_refused}"
+    );
 
-    // Seal `noble-cic-self.npkg` into live OS-W^X RX memory via `AdmittedStoreWorldRuntime`.
-    let runtime = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3(
+    // Seal `noble-cic-self.npkg` into live OS-W^X RX memory via explicit integrity-only admission.
+    let runtime = AdmittedStoreWorldRuntime::admit_and_seal_npkg_v3_integrity_only(
         &npkg_bytes,
         &auth,
         &policy,
         4 * 1024 * 1024,
     )
-    .expect("Stage-0 W^X RX seal of noble-cic-self.npkg");
+    .expect("Stage-0 integrity-bound W^X RX seal of noble-cic-self.npkg");
+    assert_eq!(
+        runtime.semantics_class(),
+        noble_verify_core::npkg_v3_core::ProofSemanticsClass::IntegrityByteBindingOnly
+    );
 
     // 4. Prepare the minimal 1-decl base checkpoint for Stage-0 vs Stage-1 CIC parity checks.
     let cic_base = checkpoint_base_env(

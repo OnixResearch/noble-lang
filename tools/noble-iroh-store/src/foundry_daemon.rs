@@ -423,6 +423,7 @@ pub struct FrozenFoundrySpec {
     objective: SelectionObjective,
     expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst>,
     symbol_bindings: BTreeMap<(String, String), DeltaCodeBinding>,
+    expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]>,
     frozen_spec_digest: [u8; 32],
     _sealed: (),
 }
@@ -683,6 +684,10 @@ impl FrozenFoundrySpec {
             h.update(meaning_closure_blake3);
         }
         let frozen_spec_digest = *h.finalize().as_bytes();
+        let expected_symbol_spec_ids: BTreeMap<(String, String), [u8; 32]> = expected_statements
+            .keys()
+            .map(|k| (k.clone(), *spec_id.as_bytes()))
+            .collect();
 
         Ok(Self {
             spec_id,
@@ -699,6 +704,7 @@ impl FrozenFoundrySpec {
             objective,
             expected_statements,
             symbol_bindings,
+            expected_symbol_spec_ids,
             frozen_spec_digest,
             _sealed: (),
         })
@@ -868,93 +874,69 @@ impl FrozenFoundrySpec {
                 )
             })?;
 
-        let binding = inner
-            .get("standard_spec_binding")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "dossier missing `standard_spec_binding`",
-                )
-            })?;
-        let standard_id = binding
-            .get("standard_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "missing `standard_spec_binding.standard_id`",
-                )
-            })?
-            .to_string();
-        let lean_module = binding
-            .get("standards_lib_module")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "missing `standard_spec_binding.standards_lib_module`",
-                )
-            })?
-            .to_string();
-        if lean_module != FOUNDRY_STANDARDS_LIB_REL {
-            return Err(FoundryDaemonError::new(
+        let binding_val = inner.get("standard_spec_binding").ok_or_else(|| {
+            FoundryDaemonError::new(
                 FoundryDaemonErrorKind::SpecInvalid,
-                format!(
-                    "standards_lib_module `{lean_module}` != `{FOUNDRY_STANDARDS_LIB_REL}`"
-                ),
-            ));
+                "dossier missing `standard_spec_binding`",
+            )
+        })?;
+        // Cryptographically validate `standard_spec_binding` against on-disk
+        // `verification/gpu-lower/proofs/NobleStandardsSpecLib.lean` via `noble-spec-dossier`
+        // (strips Lean comments, rejects forbidden tokens & duplicates, and recomputes BOTH
+        // `standards_lib_blake3` and `standard_spec_theorem_blake3`; audit P1-3).
+        let validated_binding =
+            noble_spec_dossier::standards::parse_and_validate_standard_spec_binding_value(
+                binding_val,
+                repo_root,
+            )
+            .map_err(|e| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::SpecInvalid,
+                    format!("standard_spec_binding verification failed: {e}"),
+                )
+            })?;
+        // Cross-check `spec_canonical_json.pure_spec_ast.standard_spec_theorem_blake3` when present
+        // so the frozen `spec_id` AST cannot diverge from the verified Lean correspondence theorem.
+        if let Some(spec_canon_str) = identity.get("spec_canonical_json").and_then(Value::as_str) {
+            let spec_canon_val: Value = serde_json::from_str(spec_canon_str).map_err(|e| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::SpecInvalid,
+                    format!("invalid identity.spec_canonical_json: {e}"),
+                )
+            })?;
+            let ast_thm_b3 = spec_canon_val
+                .get("pure_spec_ast")
+                .and_then(|a| a.get("standard_spec_theorem_blake3"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    FoundryDaemonError::new(
+                        FoundryDaemonErrorKind::SpecInvalid,
+                        "spec_canonical_json.pure_spec_ast missing `standard_spec_theorem_blake3`",
+                    )
+                })?;
+            if ast_thm_b3 != validated_binding.standard_spec_theorem_blake3().as_str() {
+                return Err(FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::SpecInvalid,
+                    format!(
+                        "pure_spec_ast.standard_spec_theorem_blake3 `{ast_thm_b3}` diverges from verified `{}`",
+                        validated_binding.standard_spec_theorem_blake3().as_str()
+                    ),
+                ));
+            }
         }
-        let lean_theorem_name = binding
-            .get("standard_spec_theorem")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "missing `standard_spec_binding.standard_spec_theorem`",
-                )
-            })?
-            .to_string();
-        let thm_b3_hex = binding
-            .get("standard_spec_theorem_blake3")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "missing `standard_spec_binding.standard_spec_theorem_blake3`",
-                )
-            })?;
-        let lib_b3_hex = binding
-            .get("standards_lib_blake3")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::SpecInvalid,
-                    "missing `standard_spec_binding.standards_lib_blake3`",
-                )
-            })?;
+        let standard_id = validated_binding.standard_id().as_str().to_string();
+        let lean_module = validated_binding.standards_lib_module().to_string();
+        let lean_theorem_name = validated_binding.standard_spec_theorem().to_string();
+        let thm_b3_hex = validated_binding.standard_spec_theorem_blake3().as_str();
+        let lib_b3_hex = validated_binding.standards_lib_blake3().as_str();
 
-        // Cross-check on-disk `NobleStandardsSpecLib.lean` exists, is clean of forbidden tokens,
-        // and defines the bound correspondence theorem!
+        // Defense-in-depth on-disk hygiene check on `NobleStandardsSpecLib.lean`.
         let lib_path = repo_root.join(FOUNDRY_STANDARDS_LIB_REL);
         let lib_src = read_regular_text_bounded(&lib_path, 4 * 1024 * 1024)?;
         if let Some(bad_tok) = find_forbidden_lean_token(&lib_src) {
             return Err(FoundryDaemonError::new(
                 FoundryDaemonErrorKind::SpecInvalid,
                 format!("`{FOUNDRY_STANDARDS_LIB_REL}` contains forbidden token `{bad_tok}`"),
-            ));
-        }
-        let short_thm = lean_theorem_name
-            .rsplit('.')
-            .next()
-            .unwrap_or(&lean_theorem_name);
-        let expected_decl = format!("theorem {short_thm}");
-        if !lib_src.contains(&expected_decl) {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::SpecInvalid,
-                format!(
-                    "`{FOUNDRY_STANDARDS_LIB_REL}` missing bound correspondence theorem `{expected_decl}`"
-                ),
             ));
         }
 
@@ -1037,6 +1019,10 @@ impl FrozenFoundrySpec {
 
     pub fn symbol_bindings(&self) -> &BTreeMap<(String, String), DeltaCodeBinding> {
         &self.symbol_bindings
+    }
+
+    pub fn expected_symbol_spec_ids(&self) -> &BTreeMap<(String, String), [u8; 32]> {
+        &self.expected_symbol_spec_ids
     }
 
     pub const fn frozen_spec_digest(&self) -> &[u8; 32] {
@@ -2064,7 +2050,7 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
         let no_bindings: BTreeMap<(String, String), DeltaCodeBinding> = BTreeMap::new();
         let policy = NpkgV3AdmissionPolicy {
             base_checkpoint: checkpoint,
-            expected_symbol_spec_ids: None,
+            expected_symbol_spec_ids: Some(self.spec.expected_symbol_spec_ids()),
             expected_statements: if bind_consumer_statements {
                 self.spec.expected_statements()
             } else {
@@ -2496,6 +2482,10 @@ pub struct FoundryCandidateProof<'a> {
     pub code: &'a [u8],
     /// `NLD1` delta proving the consumer statement about exactly `code`.
     pub nld1: &'a [u8],
+    /// Optional per-candidate ISA profile override (defaults to `X86_64Avx2`).
+    pub isa_profile_override: Option<NpkgCoreIsaProfile>,
+    /// Optional per-candidate theorem root override (defaults to `kit.target_root`).
+    pub target_root_override: Option<&'a str>,
 }
 
 /// Code-bound proof material for [`run_live_autonomous_foundry_cycle`].
@@ -2511,6 +2501,9 @@ pub struct FoundryProofKit<'a> {
     pub target_root: &'a str,
     pub statement: OptionBNoStdExprAst,
     pub binding: DeltaCodeBinding,
+    /// Optional additional ISA-specific `(isa_profile, statement, binding)` entries for
+    /// multi-ISA tournaments (e.g. `X86_64Avx2` V1 -> `X86_64Avx512Vl` Fast BLAKE3).
+    pub extra_isa_policies: Vec<(NpkgCoreIsaProfile, OptionBNoStdExprAst, DeltaCodeBinding)>,
     pub candidates: Vec<FoundryCandidateProof<'a>>,
 }
 
@@ -2530,6 +2523,11 @@ impl FoundryProofKit<'_> {
         statements.insert(key.clone(), self.statement.clone());
         let mut bindings = BTreeMap::new();
         bindings.insert(key, self.binding.clone());
+        for (isa, stmt, binding) in &self.extra_isa_policies {
+            let k = (isa.as_str().to_string(), symbol_name.to_string());
+            statements.insert(k.clone(), stmt.clone());
+            bindings.insert(k, binding.clone());
+        }
         (statements, bindings)
     }
 
@@ -2628,9 +2626,11 @@ fn build_npkg_v3_and_stream(
         exec_offset: 0,
         size_bytes: exec_text.len() as u32,
         stack_bound_bytes: stack_bound,
-        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        isa_profile: candidate
+            .isa_profile_override
+            .unwrap_or(NpkgCoreIsaProfile::X86_64Avx2),
         spec_id: *spec.spec_id().as_bytes(),
-        target_root: kit.target_root,
+        target_root: candidate.target_root_override.unwrap_or(kit.target_root),
         nld1_bytes: candidate.nld1,
     }];
     let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
@@ -2660,7 +2660,7 @@ fn build_npkg_v3_and_stream(
     })?;
     let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: kit.checkpoint,
-        expected_symbol_spec_ids: None,
+        expected_symbol_spec_ids: Some(spec.expected_symbol_spec_ids()),
         expected_statements: spec.expected_statements(),
         symbol_bindings: spec.symbol_bindings(),
         limits: kit.limits,
@@ -2691,7 +2691,7 @@ fn build_swapped_npkg_v3(
     spec: &FrozenFoundrySpec,
     symbol_name: &str,
     code: &[u8],
-    nld1: &[u8],
+    honest: FoundryCandidateProof<'_>,
     stack_bound: u32,
 ) -> Result<Vec<u8>, FoundryDaemonError> {
     let payload = build_foundry_bound_x86_64_elf64(code, 0x77);
@@ -2702,10 +2702,12 @@ fn build_swapped_npkg_v3(
             FoundryDaemonError::new(FoundryDaemonErrorKind::SpecInvalid, "symbol too large")
         })?,
         stack_bound_bytes: stack_bound,
-        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        isa_profile: honest
+            .isa_profile_override
+            .unwrap_or(NpkgCoreIsaProfile::X86_64Avx2),
         spec_id: *spec.spec_id().as_bytes(),
-        target_root: kit.target_root,
-        nld1_bytes: nld1,
+        target_root: honest.target_root_override.unwrap_or(kit.target_root),
+        nld1_bytes: honest.nld1,
     }];
     build_npkg_v3_bytes(&NpkgV3BuildInputs {
         layout: NpkgFatLayoutMode::SingleIsa,
@@ -3151,7 +3153,7 @@ pub fn run_live_autonomous_foundry_cycle(
     if let Some(first) = swapped_code.first_mut() {
         *first ^= 0x01;
     }
-    let swapped_npkg = build_swapped_npkg_v3(kit, &spec, &symbol_name, &swapped_code, honest.nld1, base_stack)?;
+    let swapped_npkg = build_swapped_npkg_v3(kit, &spec, &symbol_name, &swapped_code, honest, base_stack)?;
     let swapped_stream = encode_bao_stream(&swapped_npkg).map_err(|e| {
         FoundryDaemonError::new(
             FoundryDaemonErrorKind::SpecInvalid,

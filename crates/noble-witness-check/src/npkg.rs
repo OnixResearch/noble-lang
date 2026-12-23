@@ -148,6 +148,10 @@ impl VerifiedNpkgSymbol {
 pub struct VerifiedNpkgWitness {
     schema: &'static str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_depth: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_bound: Option<bool>,
     auth_mode: &'static str,
     authenticated: bool,
     admitted: bool,
@@ -192,6 +196,8 @@ pub struct VerifiedNpkgWitness {
 impl VerifiedNpkgWitness {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn status(&self) -> &'static str { self.status }
+    pub const fn verification_depth(&self) -> Option<&'static str> { self.verification_depth }
+    pub const fn code_bound(&self) -> Option<bool> { self.code_bound }
     pub const fn auth_mode(&self) -> &'static str { self.auth_mode }
     pub const fn authenticated(&self) -> bool { self.authenticated }
     pub const fn admitted(&self) -> bool { self.admitted }
@@ -1111,41 +1117,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                         (None, None)
                     }
                 };
-                let live_replayed = kernel_pins.is_some();
-                let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
-                let exported_symbol_count = verified_symbols.len();
-                return Ok(VerifiedNpkgWitness {
-                    schema: NPKG_WITNESS_SCHEMA,
-                    status,
-                    auth_mode: NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
-                    authenticated: true,
-                    admitted: false,
-                    verified: false,
-                    live_replayed,
-                    independent_kernel_verified: live_replayed,
-                    // Nothing is verified (`verified: false`), so no byte is (audit F7).
-                    unverified_text_bytes: container.exec_text_len,
-                    uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
-                    wx_clean: true,
-                    npkg_blake3,
-                    header_blake3: encode_hex(&container.header_blake3),
-                    spec_id: encode_hex(&container.spec_id),
-                    contract_id: encode_hex(&container.contract_id),
-                    abi_id: encode_hex(&container.abi_id),
-                    artifact_blake3: encode_hex(&container.artifact_blake3),
-                    so_blake3: encode_hex(&actual_so_b3),
-                    exec_text_blake3: encode_hex(&container.exec_text_blake3),
-                    exec_text_off: container.exec_text_off,
-                    exec_text_len: container.exec_text_len,
-                    exported_symbol_count,
-                    authenticated_symbol_count: exported_symbol_count,
-                    replayed_symbol_count: if live_replayed { exported_symbol_count } else { 0 },
-                    verified_symbol_count: 0,
-                    symbols: verified_symbols,
-                    execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None,
-                    symbol_receipts: None, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins: kernel_pins,
-                    target_isa: Some(req_isa.to_string()),
-                });
+                return Ok(finalize_keyless_npkg_witness(
+                    &container, &actual_so_b3, npkg_blake3, verified_symbols, verified_pinned_map, kernel_pins, Some(req_isa.to_string()),
+                ));
             }
             NpkgAuthPolicy::LmsPubkey(pubkey)
             | NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey, pinned_specs: _ } => {
@@ -1267,42 +1241,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                     (None, None)
                 }
             };
-            let live_replayed = kernel_pins.is_some();
-            let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
-            let exported_symbol_count = verified_symbols.len();
-            Ok(VerifiedNpkgWitness {
-                schema: NPKG_WITNESS_SCHEMA,
-                status,
-                auth_mode: NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
-                authenticated: true,
-                // Consumer pins authenticate code; they do not discharge a proof obligation.
-                admitted: false,
-                verified: false,
-                live_replayed,
-                independent_kernel_verified: live_replayed,
-                // Nothing is verified (`verified: false`), so no byte is (audit F7).
-                unverified_text_bytes: container.exec_text_len,
-                uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
-                wx_clean: true,
-                npkg_blake3,
-                header_blake3: encode_hex(&container.header_blake3),
-                spec_id: encode_hex(&container.spec_id),
-                contract_id: encode_hex(&container.contract_id),
-                abi_id: encode_hex(&container.abi_id),
-                artifact_blake3: encode_hex(&container.artifact_blake3),
-                so_blake3: encode_hex(&actual_so_b3),
-                exec_text_blake3: encode_hex(&container.exec_text_blake3),
-                exec_text_off: container.exec_text_off,
-                exec_text_len: container.exec_text_len,
-                exported_symbol_count,
-                authenticated_symbol_count: exported_symbol_count,
-                replayed_symbol_count: if live_replayed { exported_symbol_count } else { 0 },
-                verified_symbol_count: 0,
-                symbols: verified_symbols,
-                execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None,
-                symbol_receipts: None, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins: kernel_pins,
-                target_isa: target_isa.map(ToOwned::to_owned),
-            })
+            Ok(finalize_keyless_npkg_witness(
+                &container, &actual_so_b3, npkg_blake3, verified_symbols, verified_pinned_map, kernel_pins, target_isa.map(ToOwned::to_owned),
+            ))
         }
         NpkgAuthPolicy::LmsPubkey(pubkey)
         | NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey, pinned_specs: _ } => {
@@ -1387,6 +1328,42 @@ struct LmsNpkgFinalizeArgs<'a> {
     replay_policy: &'a NpkgReplayPolicy<'a>,
     verified_symbols: Vec<VerifiedNpkgSymbol>,
     target_isa: Option<String>,
+}
+
+fn finalize_keyless_npkg_witness(
+    container: &VerifiedNpkgContainer<'_>,
+    actual_so_b3: &[u8; 32],
+    npkg_blake3: String,
+    verified_symbols: Vec<VerifiedNpkgSymbol>,
+    verified_pinned_map: Option<BTreeMap<String, String>>,
+    kernel_pins: Option<VerifiedReplayKernelPins>,
+    target_isa: Option<String>,
+) -> VerifiedNpkgWitness {
+    let live_replayed = kernel_pins.is_some();
+    let status = if live_replayed { NPKG_LIVE_REPLAYED_STATUS } else { NPKG_STATIC_UNREPLAYED_STATUS };
+    let exported_symbol_count = verified_symbols.len();
+    VerifiedNpkgWitness {
+        schema: NPKG_WITNESS_SCHEMA, status, verification_depth: None, code_bound: None,
+        auth_mode: NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
+        // Consumer pins authenticate code; they do not discharge a proof obligation.
+        authenticated: true, admitted: false, verified: false,
+        live_replayed, independent_kernel_verified: live_replayed,
+        // Nothing is verified (`verified: false`), so no byte is (audit F7).
+        unverified_text_bytes: container.exec_text_len,
+        uncovered_text_bytes: uncovered_exec_text_bytes(container.exec_text_len, &container.symbols),
+        wx_clean: true, npkg_blake3,
+        header_blake3: encode_hex(&container.header_blake3),
+        spec_id: encode_hex(&container.spec_id), contract_id: encode_hex(&container.contract_id),
+        abi_id: encode_hex(&container.abi_id), artifact_blake3: encode_hex(&container.artifact_blake3),
+        so_blake3: encode_hex(actual_so_b3), exec_text_blake3: encode_hex(&container.exec_text_blake3),
+        exec_text_off: container.exec_text_off, exec_text_len: container.exec_text_len,
+        exported_symbol_count, authenticated_symbol_count: exported_symbol_count,
+        replayed_symbol_count: if live_replayed { exported_symbol_count } else { 0 },
+        verified_symbol_count: 0, symbols: verified_symbols,
+        execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None,
+        symbol_receipts: None, pinned_spec_ids: verified_pinned_map, replayed_kernel_pins: kernel_pins,
+        target_isa,
+    }
 }
 
 fn finalize_lms_npkg_witness(
@@ -1475,7 +1452,7 @@ fn finalize_lms_npkg_witness(
     let auth_mode = if opt_pinned.is_some() { NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC } else { NPKG_AUTH_MODE_LMS_PUBKEY };
     let proven_execution_bound = crate::bound::verify_optional_bound(pkg_witness.proven_execution_bound())?;
     Ok(VerifiedNpkgWitness {
-        schema: NPKG_WITNESS_SCHEMA, status, auth_mode,
+        schema: NPKG_WITNESS_SCHEMA, status, verification_depth: None, code_bound: None, auth_mode,
         authenticated: true, admitted: false, verified: false,
         live_replayed, independent_kernel_verified: live_replayed,
         // Nothing is verified (`verified: false`), so no byte is (audit F7).
