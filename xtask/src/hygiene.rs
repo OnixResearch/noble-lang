@@ -13,7 +13,7 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_396;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 69_247;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 69_226;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -289,6 +289,10 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/X86_64EncodingDiff.lean",
     "verification/gpu-lower/proofs/X86_64StoreWorldSafeDiag.lean",
     "verification/gpu-lower/proofs/X86_64VirtioTxSem.lean",
+    "verification/gpu-lower/proofs/NobleSqliteMemSemBridgeProof.lean",
+    "verification/gpu-lower/proofs/FleetStoreWorldRefineProof.lean",
+    "verification/gpu-lower/proofs/NobleAdler32SwarProof.lean",
+    "verification/gpu-lower/proofs/NobleFullParserUniversalRelocProof.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

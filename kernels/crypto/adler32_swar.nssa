@@ -1,10 +1,12 @@
 // RFC 1950 Adler-32 Checksum (`noble_adler32`) in pure Noble SSA (`.nssa`).
 //
 // Verification Status (Inv #15 — Honest Labels):
-//   - UNPROVED IN LEAN: machine-byte Lean 4.35 refinement proof is NOT yet landed.
-//   - Validated empirically on 8/8 RFC 1950 KATs (empty, "Wikipedia", SplitMix64
-//     1023 B / 4096 B / 65536 B / 1048576 B, streaming "Wiki"+"pedia", and
-//     negative control `len > 1073741824 -> -1`).
+//   - ALGORITHMIC + LANE-OVERFLOW + RFC 1950 PROVED IN LEAN (`NobleAdler32SwarProof.lean`,
+//     triple-kernel verified): exact 32-byte SWAR 64-bit multiply-shift carry freedom,
+//     4096-byte chunk no-32-bit-overflow, all-length RFC 1950 equivalence, and `len > 2^30 -> -1`.
+//   - MACHINE-BYTE BOUNDARY: exact 987 B AVX-512 VNNI machine-byte refinement is proved in
+//     `NobleAdler32Avx512ByteProof.lean`; machine-byte refinement of the 1,288 B scalar SWAR
+//     x86-64 lowering is NOT yet landed (validated empirically on 8/8 RFC 1950 KATs).
 //   - Lowers via untrusted `noble-lower` (`--store-world-superopt`) to 1,288 B
 //     pure scalar x86-64 machine code (zero SIMD, zero division instructions).
 //

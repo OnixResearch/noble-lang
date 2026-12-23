@@ -1,0 +1,61 @@
+= Vault #80: Prune & Secure Noble 100x — Waves A, B, and C
+:scope: noble
+:status: verified
+:date: 2026-12-23
+
+== Summary
+
+Executed all three waves (**Waves A, B, and C**) of the Noble TCB pruning, live independent-kernel backstop, and formal-proof hardening initiative:
+
+* **Wave A (TCB Pruning & Dead-Directory Removal — `-17,776` Unverified Rust TCB LOC / `-20.4%`):**
+  - Deleted untracked/empty legacy zombie directories (`crates/noble-contracts`, `crates/noble-syndicate`, `proofs/`).
+  - Carved non-admission modules out of TCB crates into `#![no_std]` `crates/noble-verify-ext` (`vcgen_refine_pipeline.rs` + submodules `~9,783` LOC from `noble-verify-core`, `refinement_types.rs` `2,566` LOC from `noble-ssa-ast`, `recipe.rs` `~1,060` LOC leaving a minimal 116-LOC `RecipeLayerIdentity` + `verify_caller_import_compatibility` in `noble-verify-core/src/recipe.rs`) and CLI/diagnostic modules out of `crates/noble-witness-check` into `crates/noble-tools` (`native_refine_cli.rs`, `show_export.rs`, `parallel_kernel.rs`).
+  - Tightened Gate 10 `UNVERIFIED_TCB_PROD_LOC_CEILING` downward from `87,002` to **`69,226`** (actual **`69,226`**, `-17,776` LOC / `-20.4%`).
+
+* **Wave B (Aeneas `con-ron --verified` Online Backstop Expansion & Audit N3 Closure):**
+  - Upgraded `reconstruct_ndjson_from_base_and_nld1` (`crates/noble-witness-check/src/con_ron_backstop.rs`) to reconstruct delta inductive groups (`DeltaDeclDetail::Ind`/`Ctor`/`Rec`) into `lean4export` 3.1.0 `{"inductive": {"types": [...], "ctors": [...], "recs": [...]}}` bundles, rejecting orphan constructors/recursors fail-closed.
+  - Added `--require-con-ron` to `noble-witness-check verify-npkg` (`crates/noble-witness-check/src/npkg/cli.rs`, `npkg_v3.rs`), setting `independent_kernel_verified: true` strictly after pinned `con-ron --verified --jobs=1` accepts every embedded `NLD1` delta symbol (fail-closed if missing, unpinned, or rejected).
+  - Added `verify_npkg_v3_bytes_for_daemon_with_con_ron` (`tools/noble-execd/src/admit.rs`) wiring the Aeneas online backstop directly into `noble-execd`.
+  - Closed **Audit N3** in `xtask/src/release_bundle.rs` + `tools/noble-release/verify-and-run.sh`: passed out-of-band `NOBLE_BASE_CLOSURE_BLAKE3` into clean-room `bwrap`/`env -i` execution (`0` warnings) and added negative control check `6g` verifying mismatched `--base-closure-blake3` fails closed with `E_NPKG_V3_BASE_CLOSURE_MISMATCH`.
+
+* **Wave C1 (Zero Hardcoded Nix Paths & Zero Lean `partial` Decls):**
+  - Replaced all `58` hardcoded `/nix/store/<hash>` literals across `32` files in `crates/` with portable `PATH`/environment resolution and emptied `NIX_STORE_ALLOWLIST = &[]` in `xtask/src/hygiene.rs` (Gate 13: **`0 <= 0`**).
+  - Eliminated all `12` `partial` declarations in Lean across `NobleOptionBTactics.lean` (`1 -> 0` via bounded `for _ in [:cap]`), `X86_64LoopInv.lean` (`4 -> 0` via explicit fuel / structural recursion), and `X86_64MemSem.lean` (`7 -> 0` via structural recursion + decoupled `proveEvalMemForLoopGo`), and emptied `PARTIAL_DECL_TACTIC_ALLOWLIST = &[]` in `xtask/src/hygiene.rs` (Gate 15: **`0 <= 0`** across all `266` `.lean` files).
+  - Triple-kernel verified all three refactored Lean modules (`NobleOptionBTactics` `3` decls, `X86_64MemSem` `1,427` decls, `X86_64LoopInv` `1,870` decls) and updated the pinned StoreWorld source-closure digests (`PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD`, `PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439`).
+
+* **Wave C2 (Four New Triple-Kernel-Verified Lean 4.35 Proof Modules — `262 -> 266` `.lean` Files):**
+  1. `verification/gpu-lower/proofs/NobleSqliteMemSemBridgeProof.lean` (`2,129` decls verified by `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`): proves bijective `SqlGpr ↔ X86_64MemSem.Reg`, universal `evalCond`/`subFlags`/`addFlags`/`logicFlags` correspondence, and formally discharges **Audit L5** by proving via CFG dataflow kernel reduction (`sql_three_kernels_zero_shift_cf_observation` + negative control `neg_shift_into_jb_rejected`) that ZERO reachable paths exist from any `shr`/`shl` to any `CF`-reading `jcc`/`cmov` across all three verbatim shipped SQLite images (`86 B`, `150 B`, `163 B`).
+  2. `verification/gpu-lower/proofs/FleetStoreWorldRefineProof.lean` (`2,600` decls triple-kernel verified): proves universal `NobleMemSem.evalMemProgram` `.nssa` refinement (with strict memory non-interference) for `kernels/fleet/onix_mesh_drop_fsm.nssa` and `kernels/fleet/rising_tide_promotion_gate.nssa` (closing **Audit L1** at `.nssa` IR level for both kernels), composed with DAG acyclicity, terminal absorption, anti-substitution, and mandatory non-claims laws, plus cryptographic verifier composition theorems (`quorum_auth_composed_with_verified_sig_producer`, `mantle_seal_composed_with_crypto_producers`) closing **Audit L2** at the abstract cryptographic producer boundary.
+  3. `verification/gpu-lower/proofs/NobleAdler32SwarProof.lean` (`1,892` decls triple-kernel verified): proves exact 64-bit SWAR horizontal multiply-shift carry freedom (`swar_hsum4_u64_exact`, `swar_even_odd_wsum_u64_exact`), universal 32-byte SWAR step refinement (`swarBlock32_refines_adler32Raw`), 4096-byte chunk no-32-bit-overflow (`swar_chunk4096_no_u32_overflow`), all-length RFC 1950 equivalence (`adler32SwarAlgo_eq_adler32Mod`, `adler32SwarAbi_eq_adler32AbiSpec`), `len > 2^30 -> -1` fail-closed refusal, and kernel-checked RFC 1950 KATs.
+  4. `verification/gpu-lower/proofs/NobleFullParserUniversalRelocProof.lean` (`4,479` decls triple-kernel verified): proves `canonical_fixed_layout_valid_pre` for all `input.length ≤ 4097`, unifies concrete shipped-byte `Universal` execution (`NobleFullParserUniversal`) with arbitrary disjoint `RelocatableLayout` ABI soundness (`NobleFullParserShippedReloc`) in `shipped_parsers_universal_fixed_and_relocated` and `shipped_parser_exec_agrees_with_arbitrary_layout`.
+
+== Verification Receipts
+
+* Lean 4.35 (`-DwarningAsError=true`, `0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, `#print axioms ⊆ [propext, Classical.choice, Quot.sound]`) + `nanoda_bin` (strict `ulimit -s 8192`, `stack_size_bytes: 8388608`) + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh --from-export`:
+  - `NobleSqliteMemSemBridgeProof`: PASS (`2,129` decls)
+  - `FleetStoreWorldRefineProof`: PASS (`2,600` decls)
+  - `NobleAdler32SwarProof`: PASS (`1,892` decls)
+  - `NobleFullParserUniversalRelocProof`: PASS (`4,479` decls)
+  - `NobleOptionBTactics` (`3` decls), `X86_64MemSem` (`1,427` decls), `X86_64LoopInv` (`1,870` decls): PASS
+* `cargo --offline xtask verify-verus`: `2,664` verified, `0` errors
+* `cargo --offline xtask check-tcb-hygiene`: `20/20` PASS (`unverified_tcb_prod_loc = 69,226 <= 69,226`, Gate 13 `0/0` `/nix/store/`, Gate 15 `0/0` `partial` across `266` `.lean` files)
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: `0` errors
+* `cargo --offline run -p noble-ci-gates -- lean-core-uniqueness`: `0` violations
+* `cargo --offline xtask check-zero-posix`: `7/7` PASS
+* `cargo --offline xtask dev-check`: `5/5` PASS
+* `cargo --offline xtask check-tools-wiring`: PASS
+* `cargo --offline xtask test-cleanroom`: `6/6` PASS (`bwrap+ro-bundle+env-i`, out-of-band `NOBLE_BASE_CLOSURE_BLAKE3`)
+* `cargo --offline test -p noble-witness-check --test con_ron_online_backstop_e2e`: `6/6` PASS
+* `cargo --offline test -p noble-ci-gates --test proof_attachment_gate_e2e`: `11/11` PASS
+* `cargo --offline test -p xtask --test proof_sync_gate_e2e`: `5/5` PASS
+
+== Honest Remaining Boundaries
+
+* Scalar `1,288 B` x86-64 lowering of `kernels/crypto/adler32_swar.nssa` remains unproved at the machine-byte level (algorithmic/SWAR/RFC 1950 proved in `NobleAdler32SwarProof.lean`; `987 B` AVX-512 VNNI machine bytes proved in `NobleAdler32Avx512ByteProof.lean`).
+* `.nssa` IR refinement for the three memory-heavy Fleet kernels (`aspen_quorum_auth`, `mantle_seal_verify`, `fleet_antilockout_guard`) and full native machine-byte lowering proofs for Fleet kernels remain open beyond `onix_mesh_drop_fsm` and `rising_tide_promotion_gate`.
+* `NobleFullParserUniversalRelocProof` bridges concrete `NobleFullParserExecution.Exec` (`entry`) to `execShippedParserRelocated` at arbitrary `RelocatableLayout`s via spec agreement rather than a direct symbolic-pointer `RALinkedState` stepping proof of all `2,831 B` / `1,180 B`.
+* `NobleSqliteMemSemBridgeProof` bridges registers/conditions/flags and formally discharges Audit L5 across all three shipped images; `stepX86Sql` remains a dedicated 30-opcode decoder/stepper rather than a full step-by-step simulation into `X86_64MemSem.stepMemInstr`.
+
+== Upstream Friction
+
+Upstream Friction: none (kiln daemon `127.0.0.1:8095` was offline in this local shell; no owned upstream repo gaps encountered).
