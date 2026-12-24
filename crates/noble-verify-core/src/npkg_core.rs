@@ -957,58 +957,50 @@ fn decode_header(bytes: &[u8]) -> Result<DecodedHeader, NpkgCoreError> {
     })
 }
 
+pub(crate) fn checked_slice_with<'a, E>(
+    bytes: &'a [u8],
+    off: u64,
+    len: u64,
+    name: &'static str,
+    mk_err: impl Fn(String) -> E,
+) -> Result<&'a [u8], E> {
+    if len == 0 {
+        if off != 0 {
+            return Err(mk_err(format!("empty section `{name}` has non-zero offset {off}")));
+        }
+        return Ok(&[]);
+    }
+    let start = usize::try_from(off).map_err(|_| mk_err(format!("{name} offset overflow")))?;
+    let sz = usize::try_from(len).map_err(|_| mk_err(format!("{name} length overflow")))?;
+    let end = start.checked_add(sz).ok_or_else(|| mk_err(format!("{name} span overflow")))?;
+    bytes.get(start..end).ok_or_else(|| mk_err(format!("{name} exceeds buffer")))
+}
+
 fn checked_slice<'a>(
     bytes: &'a [u8],
     off: u64,
     len: u64,
     name: &'static str,
 ) -> Result<&'a [u8], NpkgCoreError> {
-    if len == 0 {
-        if off != 0 {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::SectionOob,
-                format!("empty section `{name}` has non-zero offset {off}"),
-            ));
-        }
-        return Ok(&[]);
-    }
-    let start = usize::try_from(off).map_err(|_| {
-        NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, format!("{name} offset overflow"))
-    })?;
-    let sz = usize::try_from(len).map_err(|_| {
-        NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, format!("{name} length overflow"))
-    })?;
-    let end = start.checked_add(sz).ok_or_else(|| {
-        NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, format!("{name} span overflow"))
-    })?;
-    bytes.get(start..end).ok_or_else(|| {
-        NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, format!("{name} exceeds buffer"))
-    })
+    checked_slice_with(bytes, off, len, name, |m| NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, m))
 }
 
-fn verify_zero_gaps(
+pub(crate) fn verify_zero_gaps_with<E>(
     buf: &[u8],
     regions: &mut [(usize, usize, &'static str)],
-) -> Result<(), NpkgCoreError> {
+    mk_overlap: impl Fn(&'static str, &'static str) -> E,
+    mk_pad: impl Fn(bool, u8, usize) -> E,
+) -> Result<(), E> {
     regions.sort_by_key(|&(start, end, _)| (start, end));
     let mut cursor: usize = 0;
     let mut prev_name: &'static str = "start";
     for &(start, end, name) in regions.iter() {
         if start < cursor {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::Overlap,
-                format!("regions `{prev_name}` and `{name}` overlap"),
-            ));
+            return Err(mk_overlap(prev_name, name));
         }
         for (rel, &b) in buf[cursor..start].iter().enumerate() {
             if b != 0 {
-                return Err(NpkgCoreError::new(
-                    NpkgCoreErrorKind::PaddingTamper,
-                    format!(
-                        "non-zero padding byte 0x{b:02x} at offset {}",
-                        cursor.saturating_add(rel)
-                    ),
-                ));
+                return Err(mk_pad(false, b, cursor.saturating_add(rel)));
             }
         }
         cursor = end;
@@ -1016,45 +1008,46 @@ fn verify_zero_gaps(
     }
     for (rel, &b) in buf[cursor..].iter().enumerate() {
         if b != 0 {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::PaddingTamper,
-                format!(
-                    "non-zero trailing padding byte 0x{b:02x} at offset {}",
-                    cursor.saturating_add(rel)
-                ),
-            ));
+            return Err(mk_pad(true, b, cursor.saturating_add(rel)));
         }
     }
     Ok(())
 }
 
-fn decode_nul_padded_str(slice: &[u8], field: &'static str) -> Result<String, NpkgCoreError> {
-    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| {
-        NpkgCoreError::new(
-            NpkgCoreErrorKind::BadSymbol,
-            format!("{field} missing NUL terminator"),
-        )
-    })?;
+fn verify_zero_gaps(
+    buf: &[u8],
+    regions: &mut [(usize, usize, &'static str)],
+) -> Result<(), NpkgCoreError> {
+    verify_zero_gaps_with(
+        buf,
+        regions,
+        |prev, name| NpkgCoreError::new(NpkgCoreErrorKind::Overlap, format!("regions `{prev}` and `{name}` overlap")),
+        |trailing, b, off| {
+            let lbl = if trailing { "non-zero trailing padding byte" } else { "non-zero padding byte" };
+            NpkgCoreError::new(NpkgCoreErrorKind::PaddingTamper, format!("{lbl} 0x{b:02x} at offset {off}"))
+        },
+    )
+}
+
+pub(crate) fn decode_nul_padded_with<E>(
+    slice: &[u8],
+    field: &'static str,
+    mk_err: impl Fn(String) -> E,
+) -> Result<String, E> {
+    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| mk_err(format!("{field} missing NUL terminator")))?;
     if first_nul == 0 {
-        return Err(NpkgCoreError::new(
-            NpkgCoreErrorKind::BadSymbol,
-            format!("{field} is empty"),
-        ));
+        return Err(mk_err(format!("{field} is empty")));
     }
     if slice[first_nul..].iter().any(|&b| b != 0) {
-        return Err(NpkgCoreError::new(
-            NpkgCoreErrorKind::BadSymbol,
-            format!("{field} has non-zero bytes after NUL"),
-        ));
+        return Err(mk_err(format!("{field} has non-zero bytes after NUL")));
     }
     core::str::from_utf8(&slice[0..first_nul])
         .map(ToOwned::to_owned)
-        .map_err(|e| {
-            NpkgCoreError::new(
-                NpkgCoreErrorKind::BadSymbol,
-                format!("{field} invalid UTF-8: {e}"),
-            )
-        })
+        .map_err(|e| mk_err(format!("{field} invalid UTF-8: {e}")))
+}
+
+fn decode_nul_padded_str(slice: &[u8], field: &'static str) -> Result<String, NpkgCoreError> {
+    decode_nul_padded_with(slice, field, |m| NpkgCoreError::new(NpkgCoreErrorKind::BadSymbol, m))
 }
 
 fn map_npkg_header_core_err(err: NpkgHeaderCoreError, context: &'static str) -> NpkgCoreError {

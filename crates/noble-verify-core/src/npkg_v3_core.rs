@@ -936,56 +936,15 @@ fn checked_slice<'a>(
     len: u64,
     name: &'static str,
 ) -> Result<&'a [u8], NpkgV3Error> {
-    if len == 0 {
-        if off != 0 {
-            return Err(NpkgV3Error::new(
-                NpkgV3ErrorKind::StructuralInvalid,
-                format!("empty section `{name}` has non-zero offset {off}"),
-            ));
-        }
-        return Ok(&[]);
-    }
-    let start = usize::try_from(off).map_err(|_| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, format!("{name} offset overflow"))
-    })?;
-    let sz = usize::try_from(len).map_err(|_| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, format!("{name} len overflow"))
-    })?;
-    let end = start.checked_add(sz).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, format!("{name} span overflow"))
-    })?;
-    bytes.get(start..end).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, format!("{name} out of bounds"))
+    crate::npkg_core::checked_slice_with(bytes, off, len, name, |m| {
+        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, m)
     })
 }
 
 fn decode_nul_padded(slice: &[u8], field: &'static str) -> Result<String, NpkgV3Error> {
-    let first_nul = slice.iter().position(|&b| b == 0).ok_or_else(|| {
-        NpkgV3Error::new(
-            NpkgV3ErrorKind::StructuralInvalid,
-            format!("{field} missing NUL terminator"),
-        )
-    })?;
-    if first_nul == 0 {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::StructuralInvalid,
-            format!("{field} is empty"),
-        ));
-    }
-    if slice[first_nul..].iter().any(|&b| b != 0) {
-        return Err(NpkgV3Error::new(
-            NpkgV3ErrorKind::StructuralInvalid,
-            format!("{field} has non-zero bytes after NUL"),
-        ));
-    }
-    core::str::from_utf8(&slice[0..first_nul])
-        .map(ToOwned::to_owned)
-        .map_err(|e| {
-            NpkgV3Error::new(
-                NpkgV3ErrorKind::StructuralInvalid,
-                format!("{field} invalid UTF-8: {e}"),
-            )
-        })
+    crate::npkg_core::decode_nul_padded_with(slice, field, |m| {
+        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, m)
+    })
 }
 
 fn map_v3_core_err(err: NpkgV3CoreError, context: &'static str) -> NpkgV3Error {
@@ -1030,42 +989,15 @@ fn verify_v3_zero_gaps(
     buf: &[u8],
     regions: &mut [(usize, usize, &'static str)],
 ) -> Result<(), NpkgV3Error> {
-    regions.sort_by_key(|&(start, end, _)| (start, end));
-    let mut cursor: usize = 0;
-    let mut prev_name: &'static str = "start";
-    for &(start, end, name) in regions.iter() {
-        if start < cursor {
-            return Err(NpkgV3Error::new(
-                NpkgV3ErrorKind::StructuralInvalid,
-                format!("regions `{prev_name}` and `{name}` overlap"),
-            ));
-        }
-        for (rel, &b) in buf[cursor..start].iter().enumerate() {
-            if b != 0 {
-                return Err(NpkgV3Error::new(
-                    NpkgV3ErrorKind::ProofTampered,
-                    format!(
-                        "non-zero padding byte 0x{b:02x} at offset {}",
-                        cursor.saturating_add(rel)
-                    ),
-                ));
-            }
-        }
-        cursor = end;
-        prev_name = name;
-    }
-    for (rel, &b) in buf[cursor..].iter().enumerate() {
-        if b != 0 {
-            return Err(NpkgV3Error::new(
-                NpkgV3ErrorKind::ProofTampered,
-                format!(
-                    "non-zero trailing padding byte 0x{b:02x} at offset {}",
-                    cursor.saturating_add(rel)
-                ),
-            ));
-        }
-    }
-    Ok(())
+    crate::npkg_core::verify_zero_gaps_with(
+        buf,
+        regions,
+        |prev, name| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, format!("regions `{prev}` and `{name}` overlap")),
+        |trailing, b, off| {
+            let lbl = if trailing { "non-zero trailing padding byte" } else { "non-zero padding byte" };
+            NpkgV3Error::new(NpkgV3ErrorKind::ProofTampered, format!("{lbl} 0x{b:02x} at offset {off}"))
+        },
+    )
 }
 
 fn resolve_symbol_isa_profile(raw_isa: &str) -> Result<NpkgCoreIsaProfile, NpkgV3Error> {
