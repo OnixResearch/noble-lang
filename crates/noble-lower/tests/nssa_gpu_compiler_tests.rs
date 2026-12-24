@@ -293,9 +293,9 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
 
     // Pack and roundtrip-verify the 58-slice Apple Metal 3.1 NFAT v3 container (54 .nssa.gpu + 4 simdgroup_matrix)
     let metal_nfat =
-        pack_apple_metal_universal_nfat_v3().expect("pack 64-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_nfat.slice_count, 64);
-    assert_eq!(metal_nfat.slices.len(), 64);
+        pack_apple_metal_universal_nfat_v3().expect("pack 65-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_nfat.slice_count, 65);
+    assert_eq!(metal_nfat.slices.len(), 65);
     for meta in &metal_nfat.slices {
         assert!(meta.arch_id >= NFAT_ARCH_METAL_OFFSET);
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("hex");
@@ -1519,16 +1519,16 @@ fn all_49_nssa_gpu_vcgen_3target_and_53_blackwell_ptx_nfat_v3() {
     use noble_lower::nssa_gpu_templates::all_49_nssa_gpu_compute_sources;
     use noble_lower::nssa_gpu_vcgen::{emit_nssa_gpu_lean435_certificate, verify_nssa_gpu_vc};
 
-    let all59 = all_49_nssa_gpu_compute_sources();
-    assert_eq!(all59.len(), 59);
+    let all60 = all_49_nssa_gpu_compute_sources();
+    assert_eq!(all60.len(), 60);
 
     let spirv_val = find_spirv_val();
-    let tmp = std::env::temp_dir().join(format!("noble-w18-59nssa-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("noble-w20-60nssa-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
-    let mut vc_reports = Vec::with_capacity(59);
-    for (arch_id, src) in &all59 {
+    let mut vc_reports = Vec::with_capacity(60);
+    for (arch_id, src) in &all60 {
         let prog = parse_nssa_gpu(src)
             .unwrap_or_else(|e| panic!("parse arch_id={arch_id} failed: {e}"));
         let vc = verify_nssa_gpu_vc(&prog)
@@ -1607,11 +1607,11 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
         "SRAM > 32 KiB MUST be rejected by static VC"
     );
 
-    // Pack and roundtrip-verify the 64-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
+    // Pack and roundtrip-verify the 65-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
     let ptx_nfat = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 64-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_nfat.slice_count, 64);
-    assert_eq!(ptx_nfat.slices.len(), 64);
+        .expect("pack 65-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_nfat.slice_count, 65);
+    assert_eq!(ptx_nfat.slices.len(), 65);
     let export_ptx_dir = std::env::var("NOBLE_EXPORT_PTX_DIR").ok().map(PathBuf::from);
     if let Some(ref dir) = export_ptx_dir {
         std::fs::create_dir_all(dir).expect("mkdir export ptx");
@@ -1641,8 +1641,8 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
     assert!(
         unpack_blackwell_ptx88_nfat_v3_slice(
             &bad_ptx,
-            NFAT_ARCH_PTX_OFFSET + 69,
-            "noble_coopmat_q4_gemm_b16_64x16_f32",
+            NFAT_ARCH_PTX_OFFSET + 70,
+            "noble_gqa_attn_4h_q4kv_batch_d128",
             None,
         )
         .is_err(),
@@ -2240,4 +2240,59 @@ fn tv_wave18_hyperopt_kernels_arch64_to_68_nssa_gpu() {
     eval_nssa_gpu(&prog_28, [1, (inter as u32).div_ceil(8), 1], [inter as u32, hidden as u32, 0, 0], &mut b28).expect("28");
     eval_nssa_gpu(&prog_68, [1, (inter as u32).div_ceil(16), 1], [inter as u32, hidden as u32, 0, 0], &mut b68).expect("68");
     assert_eq!(b68[7].to_f32().iter().map(|f| f.to_bits()).collect::<Vec<_>>(), b28[7].to_f32().iter().map(|f| f.to_bits()).collect::<Vec<_>>());
+}
+
+#[test]
+fn tv_wave20_gqa_4h_q4kv_arch70_nssa_gpu() {
+    use noble_lower::nssa_gpu_templates::nssa_gpu_source_for_arch;
+    let prog_45 = parse_nssa_gpu(&nssa_gpu_source_for_arch(45).unwrap()).expect("parse arch45");
+    let prog_70 = parse_nssa_gpu(&nssa_gpu_source_for_arch(70).unwrap()).expect("parse arch70");
+    let scale = 1.0_f32 / (128.0_f32).sqrt();
+    let batch = 2usize;
+    let max_seq = 24usize;
+    let slot_meta: Vec<u32> = vec![11, 0, 19, 0];
+    for (num_qh, num_kvh, gqa_shift) in [(8u32, 2u32, 2u32), (8u32, 1u32, 3u32)] {
+        let q: Vec<f32> = (0..batch * (num_qh as usize) * 128)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.6)
+            .collect();
+        let blks_tok = (num_kvh as usize) * 4;
+        let kq: Vec<u32> = (0..max_seq * blks_tok * 4)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x5A3C_17E5)
+            .collect();
+        let vq: Vec<u32> = (0..max_seq * blks_tok * 4)
+            .map(|i| (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0xA3C5_912D)
+            .collect();
+        let km: Vec<f32> = (0..max_seq * blks_tok * 2)
+            .map(|i| if i % 2 == 0 { 0.04 } else { -0.3 })
+            .collect();
+        let vm: Vec<f32> = (0..max_seq * blks_tok * 2)
+            .map(|i| if i % 2 == 0 { 0.05 } else { -0.35 })
+            .collect();
+        let mk_bufs = || {
+            vec![
+                GpuEvalBuffer::from_f32(&q),
+                GpuEvalBuffer::from_u32(&kq),
+                GpuEvalBuffer::from_f32(&km),
+                GpuEvalBuffer::from_u32(&vq),
+                GpuEvalBuffer::from_f32(&vm),
+                GpuEvalBuffer::zeroed_words(q.len()),
+                GpuEvalBuffer::from_u32(&slot_meta),
+            ]
+        };
+        let mut b45 = mk_bufs();
+        let mut b70 = mk_bufs();
+        let pc = [num_qh, num_kvh, gqa_shift, scale.to_bits()];
+        eval_nssa_gpu(&prog_45, [num_qh, 1, batch as u32], pc, &mut b45).expect("eval arch45");
+        eval_nssa_gpu(&prog_70, [num_qh / 4, 1, batch as u32], pc, &mut b70).expect("eval arch70");
+        let o45 = b45[5].to_f32();
+        let o70 = b70[5].to_f32();
+        for i in 0..o45.len() {
+            assert!(
+                (o45[i] - o70[i]).abs() < 1e-5,
+                "arch70 vs arch45 mismatch (gqa_shift={gqa_shift}) at {i}: {} vs {}",
+                o70[i],
+                o45[i]
+            );
+        }
+    }
 }

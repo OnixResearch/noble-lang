@@ -7,7 +7,7 @@
 //! into valid NVIDIA Blackwell `sm_121a` PTX 8.5 assembly (validated by `ptxas -arch=sm_121a`
 //! and executable directly on physical NVIDIA GB10 / Blackwell GPUs via `libcuda`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::Serialize;
@@ -73,10 +73,29 @@ struct PtxCompiler {
     next_f: u32,
     next_lbl: u32,
     buf_regs: BTreeMap<String, (String, GpuType)>,
+    written_bufs: BTreeSet<String>,
     wg_info: BTreeMap<String, (String, GpuType)>,
     pc_regs: [String; 4],
     vars: BTreeMap<String, PtxVal>,
     body: String,
+}
+
+fn collect_written_bufs(stmts: &[GpuStmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            GpuStmt::BufStore { buf, .. } => {
+                out.insert(buf.clone());
+            }
+            GpuStmt::If { then_body, else_body, .. } => {
+                collect_written_bufs(then_body, out);
+                collect_written_bufs(else_body, out);
+            }
+            GpuStmt::Loop { body, .. } => {
+                collect_written_bufs(body, out);
+            }
+            GpuStmt::Assign { .. } | GpuStmt::WgStore { .. } | GpuStmt::BarrierWg => {}
+        }
+    }
 }
 
 impl PtxCompiler {
@@ -88,6 +107,7 @@ impl PtxCompiler {
             next_f: 0,
             next_lbl: 0,
             buf_regs: BTreeMap::new(),
+            written_bufs: BTreeSet::new(),
             wg_info: BTreeMap::new(),
             pc_regs: [String::new(), String::new(), String::new(), String::new()],
             vars: BTreeMap::new(),
@@ -153,6 +173,7 @@ impl PtxCompiler {
         for w in &prog.workgroups {
             self.wg_info.insert(w.name.clone(), (format!("wg_{}", w.name), w.elem_ty));
         }
+        collect_written_bufs(&prog.body, &mut self.written_bufs);
 
         self.lower_stmts(&prog.body)?;
         self.line("ret;");
@@ -465,23 +486,28 @@ impl PtxCompiler {
                 let (base_rd, ety) = self.buf_regs.get(buf).cloned().ok_or_else(|| {
                     TensorKernelError::SpirvValidation(format!("PTX: unknown buf '%{buf}'"))
                 })?;
+                let ld_op = if self.written_bufs.contains(buf) {
+                    "ld.global"
+                } else {
+                    "ld.global.nc"
+                };
                 let idx_r = self.get_r(idx)?;
                 let addr = self.emit_addr_global(&base_rd, &idx_r, ety.byte_stride());
                 match ety {
                     GpuType::U32 => {
                         let r = self.alloc_r();
-                        self.line(&format!("ld.global.u32 {r}, [{addr}];"));
+                        self.line(&format!("{ld_op}.u32 {r}, [{addr}];"));
                         Ok(PtxVal::U32(r))
                     }
                     GpuType::F32 => {
                         let f = self.alloc_f();
-                        self.line(&format!("ld.global.f32 {f}, [{addr}];"));
+                        self.line(&format!("{ld_op}.f32 {f}, [{addr}];"));
                         Ok(PtxVal::F32(f))
                     }
                     GpuType::Vec2 => {
                         let a = self.alloc_f();
                         let b = self.alloc_f();
-                        self.line(&format!("ld.global.v2.f32 {{{a}, {b}}}, [{addr}];"));
+                        self.line(&format!("{ld_op}.v2.f32 {{{a}, {b}}}, [{addr}];"));
                         Ok(PtxVal::Vec2([a, b]))
                     }
                     GpuType::Vec4 => {
@@ -489,13 +515,13 @@ impl PtxCompiler {
                         let b = self.alloc_f();
                         let c = self.alloc_f();
                         let d = self.alloc_f();
-                        self.line(&format!("ld.global.v4.f32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
+                        self.line(&format!("{ld_op}.v4.f32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
                         Ok(PtxVal::Vec4([a, b, c, d]))
                     }
                     GpuType::UVec2 => {
                         let a = self.alloc_r();
                         let b = self.alloc_r();
-                        self.line(&format!("ld.global.v2.u32 {{{a}, {b}}}, [{addr}];"));
+                        self.line(&format!("{ld_op}.v2.u32 {{{a}, {b}}}, [{addr}];"));
                         Ok(PtxVal::UVec2([a, b]))
                     }
                     GpuType::UVec4 => {
@@ -503,7 +529,7 @@ impl PtxCompiler {
                         let b = self.alloc_r();
                         let c = self.alloc_r();
                         let d = self.alloc_r();
-                        self.line(&format!("ld.global.v4.u32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
+                        self.line(&format!("{ld_op}.v4.u32 {{{a}, {b}, {c}, {d}}}, [{addr}];"));
                         Ok(PtxVal::UVec4([a, b, c, d]))
                     }
                     GpuType::Bool => Err(TensorKernelError::SpirvValidation(
