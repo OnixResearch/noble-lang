@@ -32,6 +32,9 @@ pub const BOREALIS_MLA_V_ABSORB_BF16_ARCH_ID: u32 = 57;
 pub const BOREALIS_RESIDUAL_RMSNORM_VEC4_BF16_ARCH_ID: u32 = 58;
 pub const BOREALIS_K_NORM_ROPE_Q4_WRITE_FUSED_ARCH_ID: u32 = 59;
 pub const BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID: u32 = 60;
+pub const BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128_ARCH_ID: u32 = 61;
+pub const BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4_ARCH_ID: u32 = 62;
+pub const BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4_ARCH_ID: u32 = 63;
 
 pub const NSSA_GPU_BF16_GEMV_VEC4: &str =
     include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu");
@@ -106,4 +109,26 @@ pub fn compile_borealis_k_norm_rope_q4_write_fused(
 
 pub fn compile_borealis_kv_q4_promote_slot() -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_KV_Q4_PROMOTE_SLOT)
+}
+
+pub const NSSA_GPU_GQA_ATTN_FLASH8_Q4KV_SCORE_D128: &str =
+    include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_score_d128.nssa.gpu");
+pub const NSSA_GPU_MOE_BATCHED_GATE_UP_SWIGLU_Q4: &str =
+    include_str!("../../../kernels/gpu/noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu");
+pub const NSSA_GPU_MOE_BATCHED_DOWN_REDUCE_Q4: &str =
+    include_str!("../../../kernels/gpu/noble_moe_batched_down_reduce_q4_uvec4_bf16.nssa.gpu");
+
+pub fn compile_borealis_gqa_attn_flash8_q4kv_score_d128(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_GQA_ATTN_FLASH8_Q4KV_SCORE_D128)
+}
+
+pub fn compile_borealis_moe_batched_gate_up_swiglu_q4_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MOE_BATCHED_GATE_UP_SWIGLU_Q4)
+}
+
+pub fn compile_borealis_moe_batched_down_reduce_q4_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MOE_BATCHED_DOWN_REDUCE_Q4)
 }

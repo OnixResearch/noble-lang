@@ -46,6 +46,9 @@ pub const STATIC_33_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
     (58, include_str!("../../../kernels/gpu/noble_residual_rmsnorm_vec4_bf16.nssa.gpu")),
     (59, include_str!("../../../kernels/gpu/noble_k_norm_rope_q4_write_fused.nssa.gpu")),
     (60, include_str!("../../../kernels/gpu/noble_kv_q4_promote_slot.nssa.gpu")),
+    (61, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_score_d128.nssa.gpu")),
+    (62, include_str!("../../../kernels/gpu/noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu")),
+    (63, include_str!("../../../kernels/gpu/noble_moe_batched_down_reduce_q4_uvec4_bf16.nssa.gpu")),
 ];
 
 /// Generate parameterized multi-row Q4 `uvec4` GEMV `.nssa.gpu` source sharing activation loads
