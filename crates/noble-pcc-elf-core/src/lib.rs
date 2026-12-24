@@ -18,6 +18,7 @@ pub mod nld1_nfat_core;
 pub mod npkg_header_core;
 pub mod nssa_merkle_core;
 pub mod optb_stmt_core;
+pub mod ouroboros_binding_core;
 pub mod pqc_lms_core;
 pub mod receipt_admit_core;
 pub mod store_link_core;

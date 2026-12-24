@@ -60,25 +60,19 @@ pub fn verify_v3_auth(inputs: &V3SigningInputs, auth: &AdmitAuth<'_>) -> Result<
     match *auth {
         AdmitAuth::KeylessPinnedSpec { expected_spec_id, expected_exec_text_blake3, expected_artifact_blake3 } => {
             if !ct_root_eq(&inputs.spec_id, &expected_spec_id) { return deny(AdmitErrorKind::SpecIdMismatch, "container spec_id pin mismatch"); }
-            if let Some(exp) = expected_exec_text_blake3 {
-                if !ct_root_eq(&inputs.exec_text_blake3, &exp) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "exec_text_blake3 pin mismatch"); }
-            }
-            if let Some(exp) = expected_artifact_blake3 {
-                if !ct_root_eq(&inputs.artifact_blake3, &exp) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "artifact_blake3 pin mismatch"); }
-            }
+            if let Some(exp) = expected_exec_text_blake3 { if !ct_root_eq(&inputs.exec_text_blake3, &exp) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "exec_text_blake3 pin mismatch"); } }
+            if let Some(exp) = expected_artifact_blake3 { if !ct_root_eq(&inputs.artifact_blake3, &exp) { return deny(AdmitErrorKind::ArtifactBindingMismatch, "artifact_blake3 pin mismatch"); } }
             Ok(MinimalAuthVerdict::KeylessPinnedSpec)
         }
         AdmitAuth::LmsV3 { pubkey_bytes, sig_bytes } => {
             if is_dev_ci_pubkey_wire(pubkey_bytes) { return deny(AdmitErrorKind::DevKeyForbidden, "DEV_CI_LMS_PUBKEY_BLAKE3 rejected"); }
             let msg = canonical_v3_signing_message(inputs);
-            verify_lms_signature_wire(pubkey_bytes, sig_bytes, &msg).map(MinimalAuthVerdict::LmsVerified)
-                .map_err(|e| AdmitError::new(AdmitErrorKind::LmsSignatureInvalid, format!("LMS v3 failed: {e:?}")))
+            verify_lms_signature_wire(pubkey_bytes, sig_bytes, &msg).map(MinimalAuthVerdict::LmsVerified).map_err(|e| AdmitError::new(AdmitErrorKind::LmsSignatureInvalid, format!("LMS v3 failed: {e:?}")))
         }
         AdmitAuth::HssL2V3 { pubkey_bytes, sig_bytes } => {
             if is_dev_ci_pubkey_wire(pubkey_bytes) { return deny(AdmitErrorKind::DevKeyForbidden, "DEV_CI_LMS_PUBKEY_BLAKE3 HSS root rejected"); }
             let msg = canonical_v3_signing_message(inputs);
-            verify_hss_l2_signature_wire(pubkey_bytes, sig_bytes, &msg).map(MinimalAuthVerdict::HssL2Verified)
-                .map_err(|e| AdmitError::new(AdmitErrorKind::LmsSignatureInvalid, format!("HSS L2 v3 failed: {e:?}")))
+            verify_hss_l2_signature_wire(pubkey_bytes, sig_bytes, &msg).map(MinimalAuthVerdict::HssL2Verified).map_err(|e| AdmitError::new(AdmitErrorKind::LmsSignatureInvalid, format!("HSS L2 v3 failed: {e:?}")))
         }
     }
 }
