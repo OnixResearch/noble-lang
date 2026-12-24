@@ -2186,6 +2186,12 @@ struct KernelChecker<'a, O: UnfoldObserver = NoOpUnfoldObserver> {
     base_env_epoch: u64,
 }
 
+#[derive(Clone, Copy)]
+enum OffsetRewrite<'s> {
+    Instantiate(&'s [KExprId]),
+    AbstractFVar(u32),
+}
+
 impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     fn new_with_mode_and_observer(
         dag: &'a ExportDag,
@@ -2853,122 +2859,7 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     /// Instantiate `BVar(offset + i)` with `subst[i]` (where `subst` are closed w.r.t. bvars).
     fn instantiate_rev(&mut self, e: KExprId, subst: &[KExprId], offset: u32, depth: usize) -> Result<KExprId, NoStdKernelError> {
         let mut memo = BTreeMap::new();
-        self.instantiate_rev_memo(e, subst, offset, depth, &mut memo)
-    }
-
-    fn instantiate_rev_memo(&mut self, e: KExprId, subst: &[KExprId], offset: u32, depth: usize, memo: &mut BTreeMap<(KExprId, u32), KExprId>) -> Result<KExprId, NoStdKernelError> {
-        if self.eval_mode.uses_memos_and_fastpaths() {
-            if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) { return Ok(e); }
-            if let Some(&cached) = memo.get(&(e, offset)) { return Ok(cached); }
-        } else if subst.is_empty() { return Ok(e); }
-        self.check_budget(depth)?;
-        let res = match self.exprs.get(e).clone() {
-            KExpr::BVar(idx) => {
-                let action = classify_instantiate_rev_bvar(idx, offset, subst.len()).map_err(
-                    |_| {
-                        NoStdKernelError::new(
-                            E_KERNEL_ALLOC_EXCEEDED,
-                            "de Bruijn substitution index overflow",
-                        )
-                    },
-                )?;
-                match action {
-                    SubstBVarAction::KeepBound => {
-                        check_bvar_within_depth(idx, offset).map_err(|_| NoStdKernelError::new(E_KERNEL_UNBOUND_BVAR, format!("BVar({idx}) exceeds binder offset {offset}")))?;
-                        e
-                    }
-                    SubstBVarAction::ReplaceWithSubst { subst_pos } => subst[subst_pos],
-                    SubstBVarAction::ShiftDown { new_idx } => {
-                        self.exprs.alloc(KExpr::BVar(new_idx))?
-                    }
-                }
-            }
-            KExpr::App(f, a) => {
-                let nf = self.instantiate_rev_memo(f, subst, offset, depth.saturating_add(1), memo)?;
-                let na = self.instantiate_rev_memo(a, subst, offset, depth.saturating_add(1), memo)?;
-                if nf == f && na == a {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::App(nf, na))?
-                }
-            }
-            KExpr::Lam { name, ty, body } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
-                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
-                if nt == ty && nb == body {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::Lam {
-                        name,
-                        ty: nt,
-                        body: nb,
-                    })?
-                }
-            }
-            KExpr::ForallE { name, ty, body } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
-                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
-                if nt == ty && nb == body {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::ForallE {
-                        name,
-                        ty: nt,
-                        body: nb,
-                    })?
-                }
-            }
-            KExpr::LetE {
-                name,
-                ty,
-                val,
-                body,
-            } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.instantiate_rev_memo(ty, subst, offset, depth.saturating_add(1), memo)?;
-                let nv = self.instantiate_rev_memo(val, subst, offset, depth.saturating_add(1), memo)?;
-                let nb = self.instantiate_rev_memo(body, subst, next_off, depth.saturating_add(1), memo)?;
-                if nt == ty && nv == val && nb == body {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::LetE {
-                        name,
-                        ty: nt,
-                        val: nv,
-                        body: nb,
-                    })?
-                }
-            }
-            KExpr::Proj {
-                type_name,
-                idx,
-                struct_expr,
-            } => {
-                let ns = self.instantiate_rev_memo(struct_expr, subst, offset, depth.saturating_add(1), memo)?;
-                if ns == struct_expr {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::Proj {
-                        type_name,
-                        idx,
-                        struct_expr: ns,
-                    })?
-                }
-            }
-            KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => e,
-        };
-        if self.eval_mode.uses_memos_and_fastpaths() && memo.len() < 65_536 {
-            memo.insert((e, offset), res);
-        }
-        Ok(res)
+        self.rewrite_offset_memo(e, OffsetRewrite::Instantiate(subst), offset, depth, &mut memo)
     }
 
     fn instantiate1(&mut self, e: KExprId, val: KExprId) -> Result<KExprId, NoStdKernelError> {
@@ -2976,138 +2867,93 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     }
 
     /// Replace `FVar(fvar_id)` with `BVar(offset)` (and shift loose `BVar(i >= offset)` up by 1).
-    fn abstract_fvar(
-        &mut self,
-        e: KExprId,
-        fvar_id: u32,
-        offset: u32,
-        depth: usize,
-    ) -> Result<KExprId, NoStdKernelError> {
+    fn abstract_fvar(&mut self, e: KExprId, fvar_id: u32, offset: u32, depth: usize) -> Result<KExprId, NoStdKernelError> {
         let mut memo = BTreeMap::new();
-        self.abstract_fvar_memo(e, fvar_id, offset, depth, &mut memo)
+        self.rewrite_offset_memo(e, OffsetRewrite::AbstractFVar(fvar_id), offset, depth, &mut memo)
     }
 
-    fn abstract_fvar_memo(
+    fn rewrite_offset_memo(
         &mut self,
         e: KExprId,
-        fvar_id: u32,
+        mode: OffsetRewrite<'_>,
         offset: u32,
         depth: usize,
         memo: &mut BTreeMap<(KExprId, u32), KExprId>,
     ) -> Result<KExprId, NoStdKernelError> {
         if self.eval_mode.uses_memos_and_fastpaths() {
-            if can_skip_abstract_fvar(
-                self.exprs.has_fvar(e),
-                self.exprs.loose_bvar_range(e),
-                offset,
-            ) {
-                return Ok(e);
-            }
-            if let Some(&cached) = memo.get(&(e, offset)) {
-                return Ok(cached);
-            }
+            let skip = match mode {
+                OffsetRewrite::Instantiate(subst) => can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()),
+                OffsetRewrite::AbstractFVar(_) => can_skip_abstract_fvar(self.exprs.has_fvar(e), self.exprs.loose_bvar_range(e), offset),
+            };
+            if skip { return Ok(e); }
+            if let Some(&cached) = memo.get(&(e, offset)) { return Ok(cached); }
+        } else if let OffsetRewrite::Instantiate(subst) = mode {
+            if subst.is_empty() { return Ok(e); }
         }
         self.check_budget(depth)?;
+        let next_depth = depth.saturating_add(1);
         let res = match self.exprs.get(e).clone() {
-            KExpr::FVar(id) => {
-                if id == fvar_id {
-                    self.exprs.alloc(KExpr::BVar(offset))?
-                } else {
-                    e
+            KExpr::BVar(idx) => match mode {
+                OffsetRewrite::Instantiate(subst) => {
+                    let action = classify_instantiate_rev_bvar(idx, offset, subst.len()).map_err(|_| {
+                        NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "de Bruijn substitution index overflow")
+                    })?;
+                    match action {
+                        SubstBVarAction::KeepBound => {
+                            check_bvar_within_depth(idx, offset).map_err(|_| {
+                                NoStdKernelError::new(E_KERNEL_UNBOUND_BVAR, format!("BVar({idx}) exceeds binder offset {offset}"))
+                            })?;
+                            e
+                        }
+                        SubstBVarAction::ReplaceWithSubst { subst_pos } => subst[subst_pos],
+                        SubstBVarAction::ShiftDown { new_idx } => self.exprs.alloc(KExpr::BVar(new_idx))?,
+                    }
                 }
-            }
-            KExpr::BVar(idx) => {
-                let shifted = shift_bvar_up_for_abstract(idx, offset).map_err(|_| {
-                    NoStdKernelError::new(
-                        E_KERNEL_ALLOC_EXCEEDED,
-                        "de Bruijn abstraction shift overflow",
-                    )
-                })?;
-                if shifted == idx {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::BVar(shifted))?
+                OffsetRewrite::AbstractFVar(_) => {
+                    let shifted = shift_bvar_up_for_abstract(idx, offset).map_err(|_| {
+                        NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "de Bruijn abstraction shift overflow")
+                    })?;
+                    if shifted == idx { e } else { self.exprs.alloc(KExpr::BVar(shifted))? }
                 }
-            }
+            },
+            KExpr::FVar(id) => match mode {
+                OffsetRewrite::AbstractFVar(fvar_id) if id == fvar_id => self.exprs.alloc(KExpr::BVar(offset))?,
+                OffsetRewrite::Instantiate(_) | OffsetRewrite::AbstractFVar(_) => e,
+            },
             KExpr::App(f, a) => {
-                let nf = self.abstract_fvar_memo(f, fvar_id, offset, depth.saturating_add(1), memo)?;
-                let na = self.abstract_fvar_memo(a, fvar_id, offset, depth.saturating_add(1), memo)?;
-                if nf == f && na == a {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::App(nf, na))?
-                }
+                let nf = self.rewrite_offset_memo(f, mode, offset, next_depth, memo)?;
+                let na = self.rewrite_offset_memo(a, mode, offset, next_depth, memo)?;
+                if nf == f && na == a { e } else { self.exprs.alloc(KExpr::App(nf, na))? }
             }
-            KExpr::Lam { name, ty, body } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
-                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
+            KExpr::Lam { name, ty, body } | KExpr::ForallE { name, ty, body } => {
+                let is_lam = matches!(self.exprs.get(e), KExpr::Lam { name: _, ty: _, body: _ });
+                let next_off = checked_next_binder_offset(offset)
+                    .map_err(|_| NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow"))?;
+                let nt = self.rewrite_offset_memo(ty, mode, offset, next_depth, memo)?;
+                let nb = self.rewrite_offset_memo(body, mode, next_off, next_depth, memo)?;
                 if nt == ty && nb == body {
                     e
+                } else if is_lam {
+                    self.exprs.alloc(KExpr::Lam { name, ty: nt, body: nb })?
                 } else {
-                    self.exprs.alloc(KExpr::Lam {
-                        name,
-                        ty: nt,
-                        body: nb,
-                    })?
+                    self.exprs.alloc(KExpr::ForallE { name, ty: nt, body: nb })?
                 }
             }
-            KExpr::ForallE { name, ty, body } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
-                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
-                if nt == ty && nb == body {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::ForallE {
-                        name,
-                        ty: nt,
-                        body: nb,
-                    })?
-                }
-            }
-            KExpr::LetE {
-                name,
-                ty,
-                val,
-                body,
-            } => {
-                let next_off = checked_next_binder_offset(offset).map_err(|_| {
-                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
-                })?;
-                let nt = self.abstract_fvar_memo(ty, fvar_id, offset, depth.saturating_add(1), memo)?;
-                let nv = self.abstract_fvar_memo(val, fvar_id, offset, depth.saturating_add(1), memo)?;
-                let nb = self.abstract_fvar_memo(body, fvar_id, next_off, depth.saturating_add(1), memo)?;
+            KExpr::LetE { name, ty, val, body } => {
+                let next_off = checked_next_binder_offset(offset)
+                    .map_err(|_| NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow"))?;
+                let nt = self.rewrite_offset_memo(ty, mode, offset, next_depth, memo)?;
+                let nv = self.rewrite_offset_memo(val, mode, offset, next_depth, memo)?;
+                let nb = self.rewrite_offset_memo(body, mode, next_off, next_depth, memo)?;
                 if nt == ty && nv == val && nb == body {
                     e
                 } else {
-                    self.exprs.alloc(KExpr::LetE {
-                        name,
-                        ty: nt,
-                        val: nv,
-                        body: nb,
-                    })?
+                    self.exprs.alloc(KExpr::LetE { name, ty: nt, val: nv, body: nb })?
                 }
             }
-            KExpr::Proj {
-                type_name,
-                idx,
-                struct_expr,
-            } => {
-                let ns = self.abstract_fvar_memo(struct_expr, fvar_id, offset, depth.saturating_add(1), memo)?;
-                if ns == struct_expr {
-                    e
-                } else {
-                    self.exprs.alloc(KExpr::Proj {
-                        type_name,
-                        idx,
-                        struct_expr: ns,
-                    })?
-                }
+            KExpr::Proj { type_name, idx, struct_expr } => {
+                let ns = self.rewrite_offset_memo(struct_expr, mode, offset, next_depth, memo)?;
+                if ns == struct_expr { e } else { self.exprs.alloc(KExpr::Proj { type_name, idx, struct_expr: ns })? }
             }
             KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => e,
         };
@@ -3288,27 +3134,20 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         if args.len() != 2 {
             return Ok(None);
         }
-        let op = {
-            let names = self.dag.names();
-            if names.matches_dotted_str(name, "Nat.add") {
-                NatBuiltinOp::Add
-            } else if names.matches_dotted_str(name, "Nat.sub") {
-                NatBuiltinOp::Sub
-            } else if names.matches_dotted_str(name, "Nat.mul") {
-                NatBuiltinOp::Mul
-            } else if names.matches_dotted_str(name, "Nat.div") {
-                NatBuiltinOp::Div
-            } else if names.matches_dotted_str(name, "Nat.mod") {
-                NatBuiltinOp::Mod
-            } else if names.matches_dotted_str(name, "Nat.pow") {
-                NatBuiltinOp::Pow
-            } else if names.matches_dotted_str(name, "Nat.beq") {
-                NatBuiltinOp::Beq
-            } else if names.matches_dotted_str(name, "Nat.ble") {
-                NatBuiltinOp::Ble
-            } else {
-                return Ok(None);
-            }
+        let names = self.dag.names();
+        let Some((_, op)) = [
+            ("Nat.add", NatBuiltinOp::Add),
+            ("Nat.sub", NatBuiltinOp::Sub),
+            ("Nat.mul", NatBuiltinOp::Mul),
+            ("Nat.div", NatBuiltinOp::Div),
+            ("Nat.mod", NatBuiltinOp::Mod),
+            ("Nat.pow", NatBuiltinOp::Pow),
+            ("Nat.beq", NatBuiltinOp::Beq),
+            ("Nat.ble", NatBuiltinOp::Ble),
+        ]
+        .into_iter()
+        .find(|&(dotted, _)| names.matches_dotted_str(name, dotted)) else {
+            return Ok(None);
         };
         // Cryptographically gate fast-path Nat.* reduction on BOTH `Nat` AND `Nat.<op>`
         // matching the compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests.
@@ -6987,7 +6826,8 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 self.steps = next_budget.steps;
                 Ok(summary)
             }
-            ExportDeclDetail::Def { hints: _ } => {
+            ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Opaque => {
+                let is_opaque = matches!(decl.detail, ExportDeclDetail::Opaque);
                 let _ = self.ensure_sort(ty_k, 0)?;
                 let val_id = decl.value_expr.ok_or_else(|| {
                     NoStdKernelError::new(
@@ -6998,6 +6838,11 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 let val_k = self.import_expr(val_id, 0)?;
                 let val_ty = self.infer_type_core(val_k, true, 0)?;
                 let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
+                let payload = if is_opaque {
+                    DeclCheckPayload::Opaque { ty_is_sort: true, has_value_expr: true, val_ty_def_eq_ty: eq }
+                } else {
+                    DeclCheckPayload::Def { ty_is_sort: true, has_value_expr: true, val_ty_def_eq_ty: eq }
+                };
                 let (next_budget, summary) = check_decl_driver(
                     self.budget_state(),
                     self.levels.base_slice(),
@@ -7007,51 +6852,7 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                         level_params_unique: true,
                         level_params_len: decl.level_params.len(),
                         expr_level_params_valid: true,
-                        payload: DeclCheckPayload::Def {
-                            ty_is_sort: true,
-                            has_value_expr: true,
-                            val_ty_def_eq_ty: eq,
-                        },
-                    },
-                )
-                .map_err(|err| match err {
-                    DriverCoreError::TypeMismatch => NoStdKernelError::new(
-                        E_KERNEL_TYPE_MISMATCH,
-                        format!(
-                            "def `{}` value type does not match declared type",
-                            self.dag.names().display(decl.name)
-                        ),
-                    ),
-                    other => self.map_driver_step_err(other),
-                })?;
-                self.steps = next_budget.steps;
-                Ok(summary)
-            }
-            ExportDeclDetail::Opaque => {
-                let _ = self.ensure_sort(ty_k, 0)?;
-                let val_id = decl.value_expr.ok_or_else(|| {
-                    NoStdKernelError::new(
-                        E_KERNEL_TYPE_MISMATCH,
-                        format!("def `{}` missing value term", self.dag.names().display(decl.name)),
-                    )
-                })?;
-                let val_k = self.import_expr(val_id, 0)?;
-                let val_ty = self.infer_type_core(val_k, true, 0)?;
-                let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
-                let (next_budget, summary) = check_decl_driver(
-                    self.budget_state(),
-                    self.levels.base_slice(),
-                    &self.levels.nodes,
-                    DeclCheckInput {
-                        decl_name: decl.name,
-                        level_params_unique: true,
-                        level_params_len: decl.level_params.len(),
-                        expr_level_params_valid: true,
-                        payload: DeclCheckPayload::Opaque {
-                            ty_is_sort: true,
-                            has_value_expr: true,
-                            val_ty_def_eq_ty: eq,
-                        },
+                        payload,
                     },
                 )
                 .map_err(|err| match err {
