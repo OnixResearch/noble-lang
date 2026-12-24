@@ -1,0 +1,81 @@
+// Noble SSA GPU Kernel -- arch_id = 79: Wave 22 Fused Batched Mamba-2 Causal Conv1d (K=4) + Bias + SiLU
+// Reads xBC slice directly from `in_proj[b * proj_stride + xbc_offset + ch]`, shifts per-slot
+// `conv_state[b, ch, 0..3]` in-place, applies BF16 depthwise conv1d + bias + SiLU -> `xbc_out[b, ch]`.
+// Grid: (ceil(conv_dim/64), 1, B), LocalSize: (64, 1, 1)
+// PushConstants: [conv_dim, proj_stride, xbc_offset, 0]
+
+gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
+    @buf(0) %in_proj    : buf<f32>
+    @buf(1) %conv_w     : buf<uvec2>
+    @buf(2) %conv_b     : buf<u32>
+    @buf(3) %conv_state : buf<vec4>
+    @buf(4) %xbc_out    : buf<f32>
+
+    %ch          = gpu.gid.x
+    %b_idx       = gpu.wg_id.z
+    %conv_dim    = pc.u32 0
+    %proj_stride = pc.u32 1
+    %xbc_off     = pc.u32 2
+
+    %c0     = const.u32 0
+    %c1     = const.u32 1
+    %c16    = const.u32 16
+    %c_hi   = const.u32 0xFFFF0000
+    %cf1    = const.f32 1.0
+    %cf_n80 = const.f32 -80.0
+    %cf_80  = const.f32 80.0
+
+    %ok = u32.ult %ch, %conv_dim
+    if %ok {
+        %p_base = u32.mul %b_idx, %proj_stride
+        %p_xbc  = u32.add %p_base, %xbc_off
+        %in_idx = u32.add %p_xbc, %ch
+        %x_new  = buf.load %in_proj[%in_idx]
+
+        %s_base = u32.mul %b_idx, %conv_dim
+        %s_idx  = u32.add %s_base, %ch
+        %st     = buf.load %conv_state[%s_idx]
+        %s0     = vec.extract %st, 1
+        %s1     = vec.extract %st, 2
+        %s2     = vec.extract %st, 3
+        %st_new = vec4.make %s0, %s1, %s2, %x_new
+        buf.store %conv_state[%s_idx], %st_new
+
+        // Unpack 4 BF16 conv weights from uvec2[ch]
+        %wv   = buf.load %conv_w[%ch]
+        %w01  = vec.extract %wv, 0
+        %w23  = vec.extract %wv, 1
+        %ws0  = u32.shl %w01, %c16
+        %wf0  = u32.bitcast_f32 %ws0
+        %wm1  = u32.and %w01, %c_hi
+        %wf1  = u32.bitcast_f32 %wm1
+        %ws2  = u32.shl %w23, %c16
+        %wf2  = u32.bitcast_f32 %ws2
+        %wm3  = u32.and %w23, %c_hi
+        %wf3  = u32.bitcast_f32 %wm3
+
+        // Unpack BF16 conv bias[ch]
+        %bp_i = u32.shr %ch, %c1
+        %bp   = buf.load %conv_b[%bp_i]
+        %par  = u32.and %ch, %c1
+        %is_h = u32.ne %par, %c0
+        %blo  = u32.shl %bp, %c16
+        %bhi  = u32.and %bp, %c_hi
+        %bb   = select %is_h, %bhi, %blo
+        %bf   = u32.bitcast_f32 %bb
+
+        %a0   = f32.fma %s0, %wf0, %bf
+        %a1   = f32.fma %s1, %wf1, %a0
+        %a2   = f32.fma %s2, %wf2, %a1
+        %acc  = f32.fma %x_new, %wf3, %a2
+
+        // SiLU(acc) = acc / (1 + exp(-acc))
+        %nacc = f32.neg %acc
+        %ncl  = f32.clamp %nacc, %cf_n80, %cf_80
+        %en   = f32.exp %ncl
+        %den  = f32.add %cf1, %en
+        %silu = f32.div %acc, %den
+
+        buf.store %xbc_out[%s_idx], %silu
+    }
+}

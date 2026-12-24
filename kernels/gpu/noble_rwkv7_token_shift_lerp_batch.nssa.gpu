@@ -1,0 +1,52 @@
+// Noble SSA GPU Kernel -- arch_id = 83: Wave 22 Fused Batched RWKV-7 Token-Shift Lerp
+// Computes ALL 6 TimeMix lerps (`xr, xw, xk, xv, xa, xg`) or 1 ChannelMix lerp (`xk`) in ONE dispatch
+// while updating per-slot `x_prev[b, d] = x[b, d]` in-place!
+// Grid: (ceil(H/256), 1, B), LocalSize: (256, 1, 1)
+// PushConstants: [H, n_out (6 or 1), b_stride_elems (B * H), 0]
+
+gpu_kernel @noble_rwkv7_token_shift_lerp_batch local_size(256, 1, 1) {
+    @buf(0) %x      : buf<f32>
+    @buf(1) %x_prev : buf<f32>
+    @buf(2) %mu     : buf<u32>
+    @buf(3) %out    : buf<f32>
+
+    %d        = gpu.gid.x
+    %b_idx    = gpu.wg_id.z
+    %h_dim    = pc.u32 0
+    %n_out    = pc.u32 1
+    %b_stride = pc.u32 2
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c16  = const.u32 16
+    %c_hi = const.u32 0xFFFF0000
+
+    %ok = u32.ult %d, %h_dim
+    if %ok {
+        %b_off = u32.mul %b_idx, %h_dim
+        %idx   = u32.add %b_off, %d
+        %xv    = buf.load %x[%idx]
+        %xp    = buf.load %x_prev[%idx]
+        %xx    = f32.sub %xp, %xv
+        buf.store %x_prev[%idx], %xv
+
+        for (%m: u32 = %c0) bounded u32.ult %m, %n_out {
+            %mu_base = u32.mul %m, %h_dim
+            %mu_el   = u32.add %mu_base, %d
+            %mu_w    = u32.shr %mu_el, %c1
+            %mp      = buf.load %mu[%mu_w]
+            %par     = u32.and %mu_el, %c1
+            %ish     = u32.ne %par, %c0
+            %mlo     = u32.shl %mp, %c16
+            %mhi     = u32.and %mp, %c_hi
+            %mb      = select %ish, %mhi, %mlo
+            %mf      = u32.bitcast_f32 %mb
+            %lerp    = f32.fma %xx, %mf, %xv
+            %o_slice = u32.mul %m, %b_stride
+            %o_idx   = u32.add %o_slice, %idx
+            buf.store %out[%o_idx], %lerp
+            %m_n     = u32.add %m, %c1
+            next (%m_n)
+        }
+    }
+}

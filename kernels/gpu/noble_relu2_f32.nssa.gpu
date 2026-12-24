@@ -1,0 +1,21 @@
+// Noble SSA GPU Kernel -- arch_id = 77: Wave 22 Squared-ReLU Activation (`relu(x)^2`)
+// Shared across BOTH NVIDIA Nemotron-H (`mlp_hidden_act = "relu2"`) AND RWKV-7 ChannelMix (`relu(k)^2`)!
+// Supports in-place (`%x == %y`) or out-of-place execution.
+// Grid: (ceil(N/256), 1, 1), LocalSize: (256, 1, 1), PushConstants: [N, 0, 0, 0]
+
+gpu_kernel @noble_relu2_f32 local_size(256, 1, 1) {
+    @buf(0) %x : buf<f32>
+    @buf(1) %y : buf<f32>
+
+    %idx   = gpu.gid.x
+    %n_val = pc.u32 0
+    %cf0   = const.f32 0.0
+
+    %ok = u32.ult %idx, %n_val
+    if %ok {
+        %xv = buf.load %x[%idx]
+        %rv = f32.max %xv, %cf0
+        %sq = f32.mul %rv, %rv
+        buf.store %y[%idx], %sq
+    }
+}

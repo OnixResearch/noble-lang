@@ -59,6 +59,16 @@ pub const STATIC_33_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
     (74, include_str!("../../../kernels/gpu/noble_batch_qk_norm_rope_meta_d128.nssa.gpu")),
     (75, include_str!("../../../kernels/gpu/noble_batch_k_norm_rope_q4_write_meta_d128.nssa.gpu")),
     (76, include_str!("../../../kernels/gpu/noble_batch_v_quant_q4_write_meta.nssa.gpu")),
+    (77, include_str!("../../../kernels/gpu/noble_relu2_f32.nssa.gpu")),
+    (78, include_str!("../../../kernels/gpu/noble_layernorm_batch_vec4_bf16.nssa.gpu")),
+    (79, include_str!("../../../kernels/gpu/noble_mamba2_conv1d_silu_batch.nssa.gpu")),
+    (80, include_str!("../../../kernels/gpu/noble_mamba2_ssd_gated_rmsnorm_batch.nssa.gpu")),
+    (81, include_str!("../../../kernels/gpu/noble_moe_sigmoid_bias_topk_router_f32.nssa.gpu")),
+    (82, include_str!("../../../kernels/gpu/noble_moe_batched_relu2_fc1_q4_uvec4_bf16.nssa.gpu")),
+    (83, include_str!("../../../kernels/gpu/noble_rwkv7_token_shift_lerp_batch.nssa.gpu")),
+    (84, include_str!("../../../kernels/gpu/noble_rwkv7_wkv7_delta_gnorm_batch.nssa.gpu")),
+    (85, include_str!("../../../kernels/gpu/noble_rwkv7_layernorm_token_shift_batch.nssa.gpu")),
+    (86, include_str!("../../../kernels/gpu/noble_bf16_gemm_batch16_vec4.nssa.gpu")),
 ];
 
 /// Generate parameterized multi-row Q4 `uvec4` GEMV `.nssa.gpu` source sharing activation loads
@@ -244,7 +254,8 @@ pub fn render_q4_gemv_uvec4_nssa(
     let _ = writeln!(s, "    }}");
 
     let _ = writeln!(s, "    %is_l0 = u32.eq %lane, %c0");
-    let _ = writeln!(s, "    %has_r = u32.ne %add_res, %c0");
+    let _ = writeln!(s, "    %has_r = u32.eq %add_res, %c1");
+    let _ = writeln!(s, "    %is_r2 = u32.eq %add_res, %c2");
     let xor_steps: &[&str] = match lanes_per_row {
         32 => &["%c16", "%c8", "%c4", "%c2", "%c1"],
         16 => &["%c8", "%c4", "%c2", "%c1"],
@@ -262,12 +273,18 @@ pub fn render_q4_gemv_uvec4_nssa(
         let _ = writeln!(s, "    if %wr_{r} {{");
         let _ = writeln!(s, "        if %ok_{r} {{");
         let _ = writeln!(s, "            %yi_{r} = u32.add %dst_off, %rr_{r}");
-        let _ = writeln!(s, "            if %has_r {{");
-        let _ = writeln!(s, "                %oy_{r} = buf.load %y[%yi_{r}]");
-        let _ = writeln!(s, "                %sy_{r} = f32.add %oy_{r}, {cur}");
-        let _ = writeln!(s, "                buf.store %y[%yi_{r}], %sy_{r}");
+        let _ = writeln!(s, "            if %is_r2 {{");
+        let _ = writeln!(s, "                %pr_{r} = f32.max {cur}, %cf0");
+        let _ = writeln!(s, "                %sq_{r} = f32.mul %pr_{r}, %pr_{r}");
+        let _ = writeln!(s, "                buf.store %y[%yi_{r}], %sq_{r}");
         let _ = writeln!(s, "            }} else {{");
-        let _ = writeln!(s, "                buf.store %y[%yi_{r}], {cur}");
+        let _ = writeln!(s, "                if %has_r {{");
+        let _ = writeln!(s, "                    %oy_{r} = buf.load %y[%yi_{r}]");
+        let _ = writeln!(s, "                    %sy_{r} = f32.add %oy_{r}, {cur}");
+        let _ = writeln!(s, "                    buf.store %y[%yi_{r}], %sy_{r}");
+        let _ = writeln!(s, "                }} else {{");
+        let _ = writeln!(s, "                    buf.store %y[%yi_{r}], {cur}");
+        let _ = writeln!(s, "                }}");
         let _ = writeln!(s, "            }}");
         let _ = writeln!(s, "        }}");
         let _ = writeln!(s, "    }}");

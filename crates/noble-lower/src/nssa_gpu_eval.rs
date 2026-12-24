@@ -554,6 +554,7 @@ pub fn eval_nssa_gpu(
                                     let r = match op {
                                         F32UnaryOp::Neg => -x,
                                         F32UnaryOp::Exp => x.exp(),
+                                        F32UnaryOp::Log => x.ln(),
                                         F32UnaryOp::Rsqrt => 1.0_f32 / x.sqrt(),
                                         F32UnaryOp::Cos => x.cos(),
                                         F32UnaryOp::Sin => x.sin(),

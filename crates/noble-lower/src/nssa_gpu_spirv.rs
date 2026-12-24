@@ -19,6 +19,7 @@ use crate::spirv_qwen3_borealis::{
     CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC, CAP_GROUP_NON_UNIFORM_SHUFFLE,
     CAP_SHADER, CAP_VULKAN_MEMORY_MODEL, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILTIN,
     DEC_DESC_SET, DEC_OFFSET, EXEC_GLCOMPUTE, GLSL_COS, GLSL_EXP, GLSL_FCLAMP, GLSL_FMA, GLSL_FMAX,
+    GLSL_LOG,
     GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_ROUND, GLSL_SIN, MEM_VULKAN, MODE_LOCAL_SIZE,
     OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_FADD, OP_FDIV, OP_FMUL, OP_FORD_GREATER_THAN,
     OP_FSUB, OP_IADD, OP_IEQUAL, OP_IMUL, OP_INOT_EQUAL, OP_SHIFT_LEFT_LOGICAL,
@@ -970,6 +971,7 @@ impl SpirvCompiler {
                         val: v_id,
                     }),
                     F32UnaryOp::Exp
+                    | F32UnaryOp::Log
                     | F32UnaryOp::Rsqrt
                     | F32UnaryOp::Cos
                     | F32UnaryOp::Sin
@@ -979,6 +981,7 @@ impl SpirvCompiler {
                         })?;
                         let inst = match op {
                             F32UnaryOp::Exp => GLSL_EXP,
+                            F32UnaryOp::Log => GLSL_LOG,
                             F32UnaryOp::Rsqrt => GLSL_INVERSE_SQRT,
                             F32UnaryOp::Cos => GLSL_COS,
                             F32UnaryOp::Sin => GLSL_SIN,
