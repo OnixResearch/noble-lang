@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Minimal zero-codegen metadata resolver for the 7 canonical built-in proved leaf kernels.
 use alloc::{format, string::ToString};
-use crate::ast::{ensure, AstError, Blake3Hex, BuiltinCalleeKind as K, CalleeLookup, ResolvedBuiltinCallee, ResolvedSwTarget};
+use crate::ast::{ensure, AstError, Blake3Hex, BuiltinCalleeKind as K, CalleeLookup, ResolvedBuiltinCallee};
 const BUILTIN_LEAVES: &[(K, &str, usize, usize, [&str; 3])] = &[
     (K::Fnv1aHashU8, "fnv1a_hash_u8", 2, 0, ["8e0f023e72f46726fd3e153f74f383f6980c586b5ecddbaaa8544639d65de2fe", "4aff7e77c88a4e9775a1dee5b0f42f2211a6bebdbf502f668df13ca25c708858", "7fbc66de9f69a261873c796289b198d13065a7e016d93b4c8f556eb6792ddf43"]),
     (K::BytesEqAvx512, "bytes_eq_avx512", 3, 0, ["b5048a4b7185e806de500d9d063831b38520c495114d5f4e056c3fa243befd7d", "1686a304de07f40a0ec2e736d7f3aeb2642c7791875d5e1671c5d4d89e23f8f8", "a23d4a786ad006b36f0a10b8927b3c52da07de4f93e41f075e8abdb592ac8d6f"]),
@@ -24,5 +24,4 @@ impl CalleeLookup for BuiltinCalleeResolver {
         ensure!(arity == expected_arity, AstError::new("E_CALL_ARITY_MISMATCH", format!("`{name}` expects {arity} args, got {expected_arity}")));
         Ok(ResolvedBuiltinCallee { callee_idx, builtin_kind, canonical_name: name.to_string(), arity, static_stack_bytes, ssa_blake3: Blake3Hex::parse(ssa)?, raw_text_blake3: Blake3Hex::parse(raw)? })
     }
-    fn resolve_sw(&self, sel: &str, _: usize, _: usize) -> Result<ResolvedSwTarget, AstError> { Err(AstError::new("E_SW_CALLEE_UNKNOWN_HASH", format!("no StoreWorld resolver for `#{sel}`"))) }
 }
