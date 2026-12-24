@@ -1489,7 +1489,7 @@ fn tv_q8_gemv_q4_fused_swiglu_moe_and_batch_gemm_nssa_gpu() {
     ];
     eval_nssa_gpu(
         &prog_43,
-        [1, (n as u32).div_ceil(4), (batch as u32).div_ceil(4)],
+        [1, (n as u32).div_ceil(8), (batch as u32).div_ceil(4)],
         [n as u32, k as u32, ((batch as u32) << 1) | 1, 0],
         &mut bufs_43,
     )
@@ -1788,7 +1788,7 @@ fn tv_wave11_sub4bit_q2_bitnet_q2moe_and_batch16_nssa_gpu() {
         ];
         eval_nssa_gpu(
             &prog_43,
-            [1, (n as u32).div_ceil(4), 1],
+            [1, (n as u32).div_ceil(8), 1],
             [n as u32, k as u32, (1u32 << 1) | 1, 0],
             &mut bufs_43,
         )
