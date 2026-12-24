@@ -800,14 +800,9 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
         }
     };
 
-    let authority = match policy.mint_verified_authority(statement_blake3) {
+    let authority = match mint_adapter_authority(policy, statement_blake3) {
         Ok(tok) => tok,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
+        Err(rejected) => return rejected,
     };
 
     let mk_thm = |name: &str| {
@@ -1394,6 +1389,18 @@ struct MissingMetadataResearchInput<'a> {
     reason: String,
 }
 
+fn mint_adapter_authority(
+    policy: &ConsumerAdmissionPolicy,
+    statement_blake3: [u8; 32],
+) -> Result<noble_verify_core::evidence::ConsumerAuthorityToken, AdmissionVerdict> {
+    policy.mint_verified_authority(statement_blake3).map_err(|e| {
+        AdmissionVerdict::Rejected {
+            code: e.code.to_string(),
+            reason: e.message,
+        }
+    })
+}
+
 fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> AdmissionVerdict {
     let MissingMetadataResearchInput {
         bundle,
@@ -1408,14 +1415,9 @@ fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> Admis
         reason,
     } = input;
 
-    let authority = match policy.mint_verified_authority(statement_blake3) {
+    let authority = match mint_adapter_authority(policy, statement_blake3) {
         Ok(tok) => tok,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
+        Err(rejected) => return rejected,
     };
     let t_entry = match TheoremRef::new("NobleWitnessAdapter", "entry_nonvacuous", statement_blake3)
     {

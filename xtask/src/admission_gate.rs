@@ -325,23 +325,13 @@ pub const WX_UNWITNESSED_FLUSH_SITES: &[ReviewedSite] = &[];
 pub const MINT_AUTHORITY_SITES: &[ReviewedSite] = &[
     ReviewedSite {
         file: "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
-        function: "build",
-        reason: "consumer-owned VcGen statement builder minting authority for its own rendered theorem",
-    },
-    ReviewedSite {
-        file: "crates/noble-verify-ext/src/vcgen_refine_pipeline.rs",
-        function: "verify_native_refine_export_nostd",
-        reason: "paired strictly with VerifiedTheoremRef::from_checked_export and AdmissionCapability::from_verified_replay",
+        function: "mint_vcgen_authority",
+        reason: "single VcGen pipeline funnel minting ConsumerAuthorityToken for statement construction and VerifiedTheoremRef replay",
     },
     ReviewedSite {
         file: "tools/noble-iroh-store/src/witness_adapter.rs",
-        function: "authorize_adapter_evidence",
-        reason: "subprocess witness adapter boundary after verifying live-replayed noble-witness-check JSON",
-    },
-    ReviewedSite {
-        file: "tools/noble-iroh-store/src/witness_adapter.rs",
-        function: "build_research_only_verdict",
-        reason: "builds ResearchOnly diagnostic evidence (never mints AdmissionCapability or AdmissionReceipt)",
+        function: "mint_adapter_authority",
+        reason: "single witness-adapter funnel minting ConsumerAuthorityToken after live noble-witness-check verification",
     },
 ];
 

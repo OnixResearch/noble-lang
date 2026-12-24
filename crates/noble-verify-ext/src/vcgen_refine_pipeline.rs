@@ -2535,9 +2535,9 @@ impl ConsumerNativeRefineStatement {
             *h.finalize().as_bytes()
         };
 
-        let authority_token = ConsumerAdmissionPolicy::strict(stmt_blake3)
-            .and_then(|p| p.mint_verified_authority(stmt_blake3))
+        let strict_policy = ConsumerAdmissionPolicy::strict(stmt_blake3)
             .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
+        let authority_token = mint_vcgen_authority(&strict_policy, stmt_blake3)?;
 
         Ok(Self {
             spec,
@@ -2893,6 +2893,15 @@ fn classify_proof_kernel_error(
 /// [`ConsumerNativeRefineStatement`] inside `#![no_std]` (`option_b_dag` +
 /// `lean_kernel_nostd::NoStdLeanKernel`), enforces `certified_bound_blake3`, and mints a
 /// private-constructor [`CertifiedNativeRefineReceipt`] carrying an [`AdmissionCapability`].
+fn mint_vcgen_authority(
+    policy: &ConsumerAdmissionPolicy,
+    statement_blake3: [u8; 32],
+) -> Result<ConsumerAuthorityToken, VcGenRefineError> {
+    policy
+        .mint_verified_authority(statement_blake3)
+        .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))
+}
+
 pub fn verify_native_refine_export_nostd(
     statement: &ConsumerNativeRefineStatement,
     raw_ndjson: &[u8],
@@ -2998,9 +3007,7 @@ pub fn verify_native_refine_export_nostd(
     )
     .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
     let thm_ref = verified_thm.as_theorem_ref().clone();
-    let replay_authority = policy
-        .mint_verified_authority(thm_ref.statement_blake3())
-        .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
+    let replay_authority = mint_vcgen_authority(&policy, thm_ref.statement_blake3())?;
 
     let identities = EvidenceIdentities {
         kernel_name: statement.spec().fn_name().to_string(),
