@@ -816,36 +816,52 @@ impl<'a> WireCursor<'a> {
             "unterminated varint u64",
         ))
     }
+    fn read_bounded_vec<T>(
+        &mut self,
+        label: &str,
+        mut read_item: impl FnMut(&mut Self) -> Result<T, BinaryDeltaError>,
+    ) -> Result<Vec<T>, BinaryDeltaError> {
+        let len = self.read_var_u32()? as usize;
+        if len > MAX_DELTA_LIST_ITEMS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("{label} len {len} exceeds MAX_DELTA_LIST_ITEMS"),
+            ));
+        }
+        let mut out = Vec::with_capacity(len.min(self.remaining()));
+        for _ in 0..len {
+            out.push(read_item(self)?);
+        }
+        Ok(out)
+    }
+}
+
+fn check_idx_inclusive(
+    idx: u32,
+    min: u32,
+    max_incl: u32,
+    kind: &str,
+    label: &str,
+) -> Result<u32, BinaryDeltaError> {
+    if idx < min || idx > max_incl {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_INDEX,
+            format!("{label} {kind} index {idx} out of bounds ({min}..={max_incl})"),
+        ));
+    }
+    Ok(idx)
 }
 
 fn check_name_idx_nonzero(idx: u32, name_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
-    if idx == 0 || idx > name_table_len {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_INVALID_INDEX,
-            format!("{label} name index {idx} out of bounds (1..={name_table_len})"),
-        ));
-    }
-    Ok(idx)
+    check_idx_inclusive(idx, 1, name_table_len, "name", label)
 }
 
 fn check_name_idx_opt(idx: u32, name_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
-    if idx > name_table_len {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_INVALID_INDEX,
-            format!("{label} name index {idx} out of bounds (0..={name_table_len})"),
-        ));
-    }
-    Ok(idx)
+    check_idx_inclusive(idx, 0, name_table_len, "name", label)
 }
 
 fn check_level_idx(idx: u32, level_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
-    if idx > level_table_len {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_INVALID_INDEX,
-            format!("{label} level index {idx} out of bounds (0..={level_table_len})"),
-        ));
-    }
-    Ok(idx)
+    check_idx_inclusive(idx, 0, level_table_len, "level", label)
 }
 
 fn check_expr_idx(idx: u32, expr_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
@@ -1070,21 +1086,9 @@ pub fn decode_binary_delta_export_with_limit(
             }
             EXPR_TAG_CONST => {
                 let nm = check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "expr.const")?;
-                let us_len = cur.read_var_u32()? as usize;
-                if us_len > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        format!("expr[{i}].const us_len {us_len} exceeds MAX_DELTA_LIST_ITEMS"),
-                    ));
-                }
-                let mut us = Vec::with_capacity(us_len.min(cur.remaining()));
-                for _ in 0..us_len {
-                    us.push(check_level_idx(
-                        cur.read_var_u32()?,
-                        level_table_len,
-                        "expr.const.us",
-                    )?);
-                }
+                let us = cur.read_bounded_vec("expr.const.us", |c| {
+                    check_level_idx(c.read_var_u32()?, level_table_len, "expr.const.us")
+                })?;
                 (DeltaExpr::Const { name: nm, us }, 1usize)
             }
             EXPR_TAG_APP => {
@@ -1267,21 +1271,9 @@ pub fn decode_binary_delta_export_with_limit(
                 format!("duplicate delta declaration name index {name}"),
             ));
         }
-        let lp_len = cur.read_var_u32()? as usize;
-        if lp_len > MAX_DELTA_LIST_ITEMS {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                format!("decl[{d_idx}] level_params len {lp_len} exceeds MAX_DELTA_LIST_ITEMS"),
-            ));
-        }
-        let mut level_params = Vec::with_capacity(lp_len.min(cur.remaining()));
-        for _ in 0..lp_len {
-            level_params.push(check_name_idx_nonzero(
-                cur.read_var_u32()?,
-                name_table_len,
-                "decl.levelParam",
-            )?);
-        }
+        let level_params = cur.read_bounded_vec("decl.levelParam", |c| {
+            check_name_idx_nonzero(c.read_var_u32()?, name_table_len, "decl.levelParam")
+        })?;
         let type_expr = check_expr_idx(cur.read_var_u32()?, expr_table_len, "decl.type")?;
 
         let (value_expr, detail) = match kind {
@@ -1327,36 +1319,12 @@ pub fn decode_binary_delta_export_with_limit(
             ExportDeclKind::Ind => {
                 let num_params = cur.read_var_u64()?;
                 let num_indices = cur.read_var_u64()?;
-                let all_len = cur.read_var_u32()? as usize;
-                if all_len > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "ind.all exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
-                let mut all = Vec::with_capacity(all_len.min(cur.remaining()));
-                for _ in 0..all_len {
-                    all.push(check_name_idx_nonzero(
-                        cur.read_var_u32()?,
-                        name_table_len,
-                        "ind.all",
-                    )?);
-                }
-                let ctors_len = cur.read_var_u32()? as usize;
-                if ctors_len > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "ind.ctors exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
-                let mut ctors = Vec::with_capacity(ctors_len.min(cur.remaining()));
-                for _ in 0..ctors_len {
-                    ctors.push(check_name_idx_nonzero(
-                        cur.read_var_u32()?,
-                        name_table_len,
-                        "ind.ctors",
-                    )?);
-                }
+                let all = cur.read_bounded_vec("ind.all", |c| {
+                    check_name_idx_nonzero(c.read_var_u32()?, name_table_len, "ind.all")
+                })?;
+                let ctors = cur.read_bounded_vec("ind.ctors", |c| {
+                    check_name_idx_nonzero(c.read_var_u32()?, name_table_len, "ind.ctors")
+                })?;
                 let ind_flags = cur.read_u8()?;
                 if (ind_flags & !0x03) != 0 {
                     return Err(BinaryDeltaError::new(
@@ -1397,45 +1365,20 @@ pub fn decode_binary_delta_export_with_limit(
                 )
             }
             ExportDeclKind::Rec => {
-                let all_len = cur.read_var_u32()? as usize;
-                if all_len > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "rec.all exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
-                let mut all = Vec::with_capacity(all_len.min(cur.remaining()));
-                for _ in 0..all_len {
-                    all.push(check_name_idx_nonzero(
-                        cur.read_var_u32()?,
-                        name_table_len,
-                        "rec.all",
-                    )?);
-                }
+                let all = cur.read_bounded_vec("rec.all", |c| {
+                    check_name_idx_nonzero(c.read_var_u32()?, name_table_len, "rec.all")
+                })?;
                 let num_params = cur.read_var_u64()?;
                 let num_indices = cur.read_var_u64()?;
                 let num_motives = cur.read_var_u64()?;
                 let num_minors = cur.read_var_u64()?;
                 let k = cur.read_bool_strict()?;
-                let rules_len = cur.read_var_u32()? as usize;
-                if rules_len > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "rec.rules exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
-                let mut rules = Vec::with_capacity(rules_len.min(cur.remaining()));
-                for _ in 0..rules_len {
-                    let ctor = check_name_idx_nonzero(
-                        cur.read_var_u32()?,
-                        name_table_len,
-                        "rec.rule.ctor",
-                    )?;
-                    let nfields = cur.read_var_u64()?;
-                    let rhs =
-                        check_expr_idx(cur.read_var_u32()?, expr_table_len, "rec.rule.rhs")?;
-                    rules.push(DeltaRecRule { ctor, nfields, rhs });
-                }
+                let rules = cur.read_bounded_vec("rec.rules", |c| {
+                    let ctor = check_name_idx_nonzero(c.read_var_u32()?, name_table_len, "rec.rule.ctor")?;
+                    let nfields = c.read_var_u64()?;
+                    let rhs = check_expr_idx(c.read_var_u32()?, expr_table_len, "rec.rule.rhs")?;
+                    Ok(DeltaRecRule { ctor, nfields, rhs })
+                })?;
                 (
                     None,
                     DeltaDeclDetail::Rec {
