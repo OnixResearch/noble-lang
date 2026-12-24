@@ -20,6 +20,7 @@ pub mod recipe;
 pub mod refinement_types;
 pub mod vcgen_refine_pipeline;
 
+pub use noble_pcc_elf_core::ouroboros_binding_core;
 pub use binary_delta_encoder::{
     encode_delta_from_dag, encode_delta_from_text_export, seal_nld1_payload_digest,
 };
