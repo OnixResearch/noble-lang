@@ -6,11 +6,11 @@
  *   Authenticating an `.npkg` against `noble-pinned-spec-manifest/v2` proves container
  *   integrity, zero-padding gaps, all 6 section BLAKE3-256 digests, `NFAT` multi-ISA
  *   slices, and exact symbol code/offset pins. It does NOT replay Lean 4.35 proofs.
- * - Strict fail-closed verification runs BEFORE any executable `mmap` (`W^X` via
- *   `bun:ffi` libc `mmap(PROT_READ|PROT_WRITE)` -> copy -> `mprotect(PROT_READ|PROT_EXEC)`).
+ * - Pure verification & `libnoble_verify_abi` admission delegation (`admitNpkgV3`):
+ *   zero raw `libc` `mmap`/`mprotect` executable mapping inside TypeScript.
  */
 
-import { CFunction, CString, dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
+import { CString, dlopen, FFIType, ptr } from "bun:ffi";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -2008,131 +2008,32 @@ export function verifyNpkgWithPinnedManifest(
 }
 
 // ---------------------------------------------------------------------------
-// Strict W^X `bun:ffi` Executable Loader (ONLY from `AuthenticatedNpkgPackage`)
+// Authenticated Pinned Symbol Lookup (Pure Verifier — Zero Exec Mapping)
 // ---------------------------------------------------------------------------
 
-const PROT_READ = 1;
-const PROT_WRITE = 2;
-const PROT_EXEC = 4;
-const MAP_PRIVATE = 0x02;
-const MAP_ANONYMOUS = 0x20;
-
-let cachedLibc: ReturnType<typeof dlopen> | null = null;
-
-function getLibc() {
-  if (!cachedLibc) {
-    cachedLibc = dlopen("libc.so.6", {
-      mmap: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i64],
-        returns: FFIType.ptr,
-      },
-      mprotect: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.i32],
-        returns: FFIType.i32,
-      },
-      munmap: {
-        args: [FFIType.ptr, FFIType.u64],
-        returns: FFIType.i32,
-      },
-    });
-  }
-  return cachedLibc;
-}
-
-export class LoadedNpkgModule {
-  readonly authenticated: AuthenticatedNpkgPackage;
-  readonly trustLevel = HONEST_TRUST_LEVEL;
-  readonly leanProofReplayed = false as const;
-  private baseAddr: number | null;
-  private readonly mapSize: number;
-  private readonly pinnedByName: Map<string, NpkgSymbol>;
-
-  constructor(authenticated: AuthenticatedNpkgPackage) {
-    this.authenticated = authenticated;
-    this.pinnedByName = new Map(authenticated.authenticatedSymbols.map((s) => [s.name, s]));
-    const execText = authenticated.pkg.execText;
-    const mapSize = Math.ceil(execText.length / NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE;
-    const libc = getLibc();
-
-    // Step 1: Allocate anonymous RW pages (never RWX).
-    const mapped = libc.symbols.mmap(
-      0,
-      BigInt(mapSize),
-      PROT_READ | PROT_WRITE,
-      MAP_PRIVATE | MAP_ANONYMOUS,
-      -1,
-      0n
-    ) as number;
-    if (!mapped || mapped === -1) {
-      throw new NpkgError("E_NPKG_MMAP_FAILED", "libc mmap(PROT_READ|PROT_WRITE) failed");
-    }
-
-    const view = new Uint8Array(toArrayBuffer(mapped, 0, mapSize));
-    view.set(execText, 0);
-
-    // Step 2: Seal strictly to RX (`PROT_READ | PROT_EXEC`).
-    const rc = libc.symbols.mprotect(mapped, BigInt(mapSize), PROT_READ | PROT_EXEC) as number;
-    if (rc !== 0) {
-      libc.symbols.munmap(mapped, BigInt(mapSize));
-      throw new NpkgError("E_NPKG_MPROTECT_FAILED", `mprotect(PROT_READ|PROT_EXEC) failed (rc=${rc})`);
-    }
-    this.baseAddr = mapped;
-    this.mapSize = mapSize;
-  }
-
-  getFunction<Args extends FFIType[], Ret extends FFIType>(
-    symbolName: string,
-    spec: { args: Args; returns: Ret },
-    isa?: string
+export function lookupAuthenticatedSymbol(
+  authenticated: AuthenticatedNpkgPackage,
+  symbolName: string,
+  isa?: string
+): NpkgSymbol {
+  if (
+    isa !== undefined &&
+    authenticated.targetIsa !== undefined &&
+    isa !== authenticated.targetIsa
   ) {
-    if (this.baseAddr === null) {
-      throw new NpkgError("E_NPKG_CLOSED", "LoadedNpkgModule has been closed");
-    }
-    if (
-      isa !== undefined &&
-      this.authenticated.targetIsa !== undefined &&
-      isa !== this.authenticated.targetIsa
-    ) {
-      throw new NpkgError(
-        "E_NPKG_UNPINNED_SYMBOL",
-        `symbol ${symbolName} requested for isa ${isa} != authenticated targetIsa ${this.authenticated.targetIsa}`
-      );
-    }
-    const sym = this.pinnedByName.get(symbolName);
-    if (!sym || (isa !== undefined && sym.isa !== isa)) {
-      throw new NpkgError(
-        "E_NPKG_UNPINNED_SYMBOL",
-        `symbol ${symbolName} is not in the authenticated pinned symbol set`
-      );
-    }
-    return new CFunction({
-      ptr: (this.baseAddr + sym.execOffset) as unknown as ReturnType<typeof ptr>,
-      args: spec.args,
-      returns: spec.returns,
-    });
+    throw new NpkgError(
+      "E_NPKG_UNPINNED_SYMBOL",
+      `symbol ${symbolName} requested for isa ${isa} != authenticated targetIsa ${authenticated.targetIsa}`
+    );
   }
-
-  close(): void {
-    if (this.baseAddr !== null) {
-      const libc = getLibc();
-      libc.symbols.munmap(this.baseAddr, BigInt(this.mapSize));
-      this.baseAddr = null;
-    }
+  const sym = authenticated.authenticatedSymbols.find((s) => s.name === symbolName);
+  if (!sym || (isa !== undefined && sym.isa !== isa)) {
+    throw new NpkgError(
+      "E_NPKG_UNPINNED_SYMBOL",
+      `symbol ${symbolName} is not in the authenticated pinned symbol set`
+    );
   }
-}
-
-/**
- * UNADMITTED: authenticates an `.npkg` against a v2 pinned manifest, then maps its code
- * read+execute. No proof is replayed or bound to these bytes, so the mapped code is not
- * admitted (audit F2; this was `loadVerifiedNpkg`).
- */
-export function loadUnadmittedNpkg(
-  npkgBytes: Uint8Array,
-  manifestJson: string,
-  targetIsa?: string
-): LoadedNpkgModule {
-  const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
-  return new LoadedNpkgModule(auth);
+  return sym;
 }
 
 // ---------------------------------------------------------------------------
@@ -2718,35 +2619,4 @@ export function admitNpkgV3(
     trustLevel: "spec_verified_nld1",
     leanProofReplayed: true,
   };
-}
-
-/**
- * UNADMITTED: replays a sidecar NLD1 proof via `libnoble_verify_abi` and checks the pinned
- * manifest, then maps the code. The proof is checked against no consumer statement and bound
- * to no code bytes, so the mapped code is not admitted (audit F2; this was
- * `loadVerifiedNpkgNld1`). The ABI pairs the delta with the package only through the
- * package's witness commitment or the caller's `pins` (a spec id or exec-text BLAKE3 pin plus
- * the delta payload pin).
- */
-export function loadUnadmittedNpkgNld1(
-  npkgBytes: Uint8Array,
-  manifestJson: string,
-  baseNdjson: Uint8Array,
-  nld1Bytes: Uint8Array,
-  targetRoot: string,
-  targetIsa?: string,
-  libPath?: string,
-  pins: {
-    expectedSpecId?: Uint8Array;
-    expectedExecTextBlake3?: Uint8Array;
-    expectedBaseClosureBlake3?: Uint8Array;
-    expectedDeltaPayloadBlake3?: Uint8Array;
-  } = {}
-): { mod: LoadedNpkgModule; nld1: VerifiedAbiNpkgNld1Summary } {
-  const nld1 = verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Bytes, targetRoot, {
-    ...pins,
-    libPath,
-  });
-  const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
-  return { mod: new LoadedNpkgModule(auth), nld1 };
 }

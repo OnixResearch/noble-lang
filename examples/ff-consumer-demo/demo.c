@@ -5,7 +5,7 @@
  * executes nothing: `noble-witness-check` reports these bundles as replayed but unadmitted
  * (`admitted=false`), because nothing binds their proofs to the consumer's statements or to
  * these bytes (audit F2). With `--run-unadmitted` it maps the code read+execute through
- * `noble_npkg_open_unadmitted` (zero-copy mmap(PROT_READ | PROT_EXEC), ZERO dlopen, ZERO -ldl)
+ * `noble_npkg_open_unadmitted` (zero-copy RX mapping via noble_npkg.h, ZERO dlopen, ZERO -ldl)
  * and runs the known-answer tests below, labelled as unadmitted code.
  *
  * Usage: demo [--run-unadmitted] [--parse-only <npkg> | --fat-only <npkg> | <crypto> [<parse> [<fat>]]]

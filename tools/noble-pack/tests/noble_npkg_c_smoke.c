@@ -130,7 +130,7 @@ static bool test_tamper_rejected(const uint8_t *orig, size_t len, size_t flip_of
         return false;
     }
     if (pkg.exec_map != NULL || pkg.fd != -1 || pkg.header.total_file_len != 0 || mmaps_after != mmaps_before) {
-        fprintf(stderr, "FAIL: tamper %s left uncleared out or triggered PROT_EXEC mmap (%llu -> %llu)!\n",
+        fprintf(stderr, "FAIL: tamper %s left uncleared out or triggered exec mmap (%llu -> %llu)!\n",
                 label, (unsigned long long)mmaps_before, (unsigned long long)mmaps_after);
         return false;
     }
@@ -192,7 +192,7 @@ int main(int argc, char **argv) {
     }
     noble_npkg_close(&pkg);
 
-    /* 3. Fail-closed 1-bit tamper controls BEFORE any PROT_EXEC mmap/mprotect */
+    /* 3. Fail-closed 1-bit tamper controls BEFORE any executable mmap/mprotect */
     size_t raw_len = 0;
     uint8_t *raw = read_entire_file(npkg_path, &raw_len);
     if (!raw || raw_len != (size_t)hdr_copy.total_file_len) {

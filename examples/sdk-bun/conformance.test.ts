@@ -2,20 +2,18 @@
  * Canonical Cross-Language `.npkg` Conformance Vector Runner v1 (`sdk-bun`).
  *
  * Executes `tests/npkg-conformance-v1/conformance_vectors.json` against `./noble_npkg.ts`
- * across all 27 positive and adversarial fail-closed vectors, including W^X `bun:ffi`
- * post-auth unpinned symbol lookup and explicit verification of recorded divergences.
+ * across all positive and adversarial fail-closed vectors, including post-auth unpinned
+ * symbol lookup and explicit verification of recorded divergences.
  */
 
 import { describe, expect, test } from "bun:test";
-import { FFIType } from "bun:ffi";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   blake3_256,
   discoverVerifiedAbiLib,
   HONEST_TRUST_LEVEL,
-  loadUnadmittedNpkg,
-  loadUnadmittedNpkgNld1,
+  lookupAuthenticatedSymbol,
   NPKG_HEADER_HASH_COVERED,
   NpkgError,
   SCHEMA_PINNED_SPEC_MANIFEST_V2,
@@ -238,22 +236,8 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
         let caught: unknown = null;
         try {
           if (vec.post_auth_lookup_symbol !== null) {
-            if (process.arch === "x64") {
-              const mod = loadUnadmittedNpkg(npkgBytes, manifestJson, targetIsa);
-              try {
-                mod.getFunction(vec.post_auth_lookup_symbol, {
-                  args: [FFIType.u32],
-                  returns: FFIType.u32,
-                });
-              } finally {
-                mod.close();
-              }
-            } else {
-              const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
-              if (!auth.pinnedSymbols.includes(vec.post_auth_lookup_symbol)) {
-                throw new NpkgError("E_NPKG_UNPINNED_SYMBOL", "unpinned symbol");
-              }
-            }
+            const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+            lookupAuthenticatedSymbol(auth, vec.post_auth_lookup_symbol);
           } else {
             verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
           }
@@ -306,7 +290,7 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     }
   });
 
-  test("replays a pinned NLD1 proof unadmitted and rejects 1-bit tampered NLD1 before mprotect(RX)", () => {
+  test("replays a pinned NLD1 proof unadmitted and rejects 1-bit tampered NLD1 fail-closed", () => {
     const libPath = discoverVerifiedAbiLib();
     if (!libPath || !existsSync(libPath)) {
       return;
@@ -337,7 +321,7 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     // commitment or caller pins; without either it fails closed.
     let caughtUnbound: unknown = null;
     try {
-      loadUnadmittedNpkgNld1(npkgBytes, manifestJson, baseNdjson, nld1Wire, "DeltaIdThm", undefined, libPath);
+      verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Wire, "DeltaIdThm", { libPath });
     } catch (err) {
       caughtUnbound = err;
     }
@@ -347,41 +331,24 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
       expectedSpecId: npkgBytes.slice(16, 48),
       expectedExecTextBlake3: npkgBytes.slice(352, 384),
       expectedDeltaPayloadBlake3: nld1Wire.slice(64, 96),
+      libPath,
     };
 
-    const { mod, nld1 } = loadUnadmittedNpkgNld1(
-      npkgBytes,
-      manifestJson,
-      baseNdjson,
-      nld1Wire,
-      "DeltaIdThm",
-      undefined,
-      libPath,
-      pins
-    );
-    try {
-      // Replayed, but bound to no consumer statement or code bytes: not admission (audit F2).
-      expect(nld1.admitted).toBe(false);
-      expect(nld1.trustLevel).toBe("replayed_unbound_unadmitted");
-      expect(nld1.leanProofReplayed).toBe(true);
-      expect(nld1.deltaCheckedTheorems).toBe(1);
-      if (process.arch === "x64") {
-        const addFn = mod.getFunction("noble_add_u32", {
-          args: [FFIType.u32, FFIType.u32],
-          returns: FFIType.u32,
-        });
-        expect(addFn(19, 23)).toBe(42);
-      }
-    } finally {
-      mod.close();
-    }
+    const nld1 = verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Wire, "DeltaIdThm", pins);
+    const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson);
+    // Replayed, but bound to no consumer statement or code bytes: not admission (audit F2).
+    expect(nld1.admitted).toBe(false);
+    expect(nld1.trustLevel).toBe("replayed_unbound_unadmitted");
+    expect(nld1.leanProofReplayed).toBe(true);
+    expect(nld1.deltaCheckedTheorems).toBe(1);
+    expect(lookupAuthenticatedSymbol(auth, "noble_add_u32").execOffset).toBe(0);
 
-    // 1-bit tamper in NLD1 fails closed before mprotect(RX)
+    // 1-bit tamper in NLD1 fails closed
     const badNld1 = new Uint8Array(nld1Wire);
     badNld1[badNld1.length - 1] ^= 0x01;
     let caughtTamper: unknown = null;
     try {
-      loadUnadmittedNpkgNld1(npkgBytes, manifestJson, baseNdjson, badNld1, "DeltaIdThm", undefined, libPath, pins);
+      verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, badNld1, "DeltaIdThm", pins);
     } catch (err) {
       caughtTamper = err;
     }

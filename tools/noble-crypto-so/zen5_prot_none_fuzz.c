@@ -749,17 +749,65 @@ typedef struct {
     uint64_t guard_fault_neg_controls_passed;
 } EvexMaskedProtNoneResult;
 
-static evex_mask_fn make_wx_evex_stub(const uint8_t *code, size_t len, size_t *out_pg) {
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps <= 0) { perror("sysconf"); exit(2); }
-    size_t pg = (size_t)ps;
-    uint8_t *buf = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (buf == MAP_FAILED) { perror("mmap evex stub"); exit(2); }
-    memcpy(buf, code, len);
-    if (mprotect(buf, pg, PROT_READ | PROT_EXEC) != 0) { perror("mprotect evex stub"); exit(2); }
-    *out_pg = pg;
-    return (evex_mask_fn)(void *)buf;
-}
+/* Static `.text` AVX-512VL masked-EVEX test stubs (zero runtime mprotect(..., RX)).
+ * Verified via llvm-mc --triple=x86_64-unknown-linux-gnu --show-encoding:
+ *   kmovw k1, edx                         : c5 f8 92 ca
+ *   vmovdqu32 ymm0 {k1}{z}, [rdi]         : 62 f1 7e a9 6f 07
+ *   vmovdqu32 [rsi], ymm0                 : 62 f1 7e 28 7f 06
+ *   vmovdqu32 ymm0, [rdi]                 : 62 f1 7e 28 6f 07
+ *   vmovdqu32 [rsi] {k1}, ymm0            : 62 f1 7e 29 7f 06
+ *   vmovdqu32 xmm0 {k1}{z}, [rdi]         : 62 f1 7e 89 6f 07
+ *   vmovdqu32 [rsi], xmm0                 : 62 f1 7e 08 7f 06
+ *   vmovdqu32 xmm0, [rdi]                 : 62 f1 7e 08 6f 07
+ *   vmovdqu32 [rsi] {k1}, xmm0            : 62 f1 7e 09 7f 06
+ *   vzeroupper; ret                       : c5 f8 77 c3
+ * Only invoked after explicit CPUID + XCR0 AVX-512F/AVX-512VL gating. */
+extern void evex_stub_ld256(const uint8_t *src_rdi, uint8_t *dst_rsi, uint32_t mask_edx);
+extern void evex_stub_st256(const uint8_t *src_rdi, uint8_t *dst_rsi, uint32_t mask_edx);
+extern void evex_stub_ld128(const uint8_t *src_rdi, uint8_t *dst_rsi, uint32_t mask_edx);
+extern void evex_stub_st128(const uint8_t *src_rdi, uint8_t *dst_rsi, uint32_t mask_edx);
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl evex_stub_ld256\n"
+    ".type evex_stub_ld256, @function\n"
+    "evex_stub_ld256:\n"
+    "  .byte 0xc5, 0xf8, 0x92, 0xca\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0xa9, 0x6f, 0x07\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x28, 0x7f, 0x06\n"
+    "  .byte 0xc5, 0xf8, 0x77, 0xc3\n"
+    ".size evex_stub_ld256, .-evex_stub_ld256\n"
+    ".p2align 4\n"
+    ".globl evex_stub_st256\n"
+    ".type evex_stub_st256, @function\n"
+    "evex_stub_st256:\n"
+    "  .byte 0xc5, 0xf8, 0x92, 0xca\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x28, 0x6f, 0x07\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x29, 0x7f, 0x06\n"
+    "  .byte 0xc5, 0xf8, 0x77, 0xc3\n"
+    ".size evex_stub_st256, .-evex_stub_st256\n"
+    ".p2align 4\n"
+    ".globl evex_stub_ld128\n"
+    ".type evex_stub_ld128, @function\n"
+    "evex_stub_ld128:\n"
+    "  .byte 0xc5, 0xf8, 0x92, 0xca\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x89, 0x6f, 0x07\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x08, 0x7f, 0x06\n"
+    "  .byte 0xc5, 0xf8, 0x77, 0xc3\n"
+    ".size evex_stub_ld128, .-evex_stub_ld128\n"
+    ".p2align 4\n"
+    ".globl evex_stub_st128\n"
+    ".type evex_stub_st128, @function\n"
+    "evex_stub_st128:\n"
+    "  .byte 0xc5, 0xf8, 0x92, 0xca\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x08, 0x6f, 0x07\n"
+    "  .byte 0x62, 0xf1, 0x7e, 0x09, 0x7f, 0x06\n"
+    "  .byte 0xc5, 0xf8, 0x77, 0xc3\n"
+    ".size evex_stub_st128, .-evex_stub_st128\n"
+    ".section .note.GNU-stack,\"\",@progbits\n"
+    ".previous\n"
+);
 
 /*
  * AVX-512VL Masked Load/Store PROT_NONE Guard-Page Boundary Suite (Zen 4/5 Quirk):
@@ -783,47 +831,10 @@ static EvexMaskedProtNoneResult run_avx512vl_masked_evex_prot_none_fuzz(
     res.supported = 1;
     res.skipped_reason = "none";
 
-    /* Verified via llvm-mc --triple=x86_64-unknown-linux-gnu --show-encoding:
-     *   kmovw k1, edx                         : c5 f8 92 ca
-     *   vmovdqu32 ymm0 {k1}{z}, [rdi]         : 62 f1 7e a9 6f 07
-     *   vmovdqu32 [rsi], ymm0                 : 62 f1 7e 28 7f 06
-     *   vmovdqu32 ymm0, [rdi]                 : 62 f1 7e 28 6f 07
-     *   vmovdqu32 [rsi] {k1}, ymm0            : 62 f1 7e 29 7f 06
-     *   vmovdqu32 xmm0 {k1}{z}, [rdi]         : 62 f1 7e 89 6f 07
-     *   vmovdqu32 [rsi], xmm0                 : 62 f1 7e 08 7f 06
-     *   vmovdqu32 xmm0, [rdi]                 : 62 f1 7e 08 6f 07
-     *   vmovdqu32 [rsi] {k1}, xmm0            : 62 f1 7e 09 7f 06
-     *   vzeroupper; ret                       : c5 f8 77 c3 */
-    static const uint8_t code_ld256[] = {
-        0xc5, 0xf8, 0x92, 0xca,
-        0x62, 0xf1, 0x7e, 0xa9, 0x6f, 0x07,
-        0x62, 0xf1, 0x7e, 0x28, 0x7f, 0x06,
-        0xc5, 0xf8, 0x77, 0xc3
-    };
-    static const uint8_t code_st256[] = {
-        0xc5, 0xf8, 0x92, 0xca,
-        0x62, 0xf1, 0x7e, 0x28, 0x6f, 0x07,
-        0x62, 0xf1, 0x7e, 0x29, 0x7f, 0x06,
-        0xc5, 0xf8, 0x77, 0xc3
-    };
-    static const uint8_t code_ld128[] = {
-        0xc5, 0xf8, 0x92, 0xca,
-        0x62, 0xf1, 0x7e, 0x89, 0x6f, 0x07,
-        0x62, 0xf1, 0x7e, 0x08, 0x7f, 0x06,
-        0xc5, 0xf8, 0x77, 0xc3
-    };
-    static const uint8_t code_st128[] = {
-        0xc5, 0xf8, 0x92, 0xca,
-        0x62, 0xf1, 0x7e, 0x08, 0x6f, 0x07,
-        0x62, 0xf1, 0x7e, 0x09, 0x7f, 0x06,
-        0xc5, 0xf8, 0x77, 0xc3
-    };
-
-    size_t pg = 0;
-    evex_mask_fn fn_ld256 = make_wx_evex_stub(code_ld256, sizeof(code_ld256), &pg);
-    evex_mask_fn fn_st256 = make_wx_evex_stub(code_st256, sizeof(code_st256), &pg);
-    evex_mask_fn fn_ld128 = make_wx_evex_stub(code_ld128, sizeof(code_ld128), &pg);
-    evex_mask_fn fn_st128 = make_wx_evex_stub(code_st128, sizeof(code_st128), &pg);
+    evex_mask_fn fn_ld256 = evex_stub_ld256;
+    evex_mask_fn fn_st256 = evex_stub_st256;
+    evex_mask_fn fn_ld128 = evex_stub_ld128;
+    evex_mask_fn fn_st128 = evex_stub_st128;
 
     GuardedRegion reg = guarded_alloc(4096);
     uint8_t *payload = reg.raw + reg.page_size;
@@ -959,10 +970,6 @@ static EvexMaskedProtNoneResult run_avx512vl_masked_evex_prot_none_fuzz(
     }
 
     guarded_free(&reg);
-    munmap((void *)(uintptr_t)fn_ld256, pg);
-    munmap((void *)(uintptr_t)fn_st256, pg);
-    munmap((void *)(uintptr_t)fn_ld128, pg);
-    munmap((void *)(uintptr_t)fn_st128, pg);
     return res;
 }
 

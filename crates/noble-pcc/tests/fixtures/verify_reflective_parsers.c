@@ -44,9 +44,13 @@ static const uint8_t DNS_PTR_LOOP_GATE_BYTES[85] = {
     0xc1, 0xeb, 0x3f, 0x49, 0x31, 0xc3, 0x4c, 0x21, 0xd8, 0xc3,
 };
 
-/* SysV AMD64 trampoline: poisons 8 KiB below %rsp with 0xA5A5A5A5DEADBEEF,
- * seeds scratch regs (r9/r10/r11) with non-zero noise, and verifies all 6
- * callee-saved GPRs (rbx, rbp, r12, r13, r14, r15) are preserved bit-for-bit. */
+/* Emit the exact proved 89-byte HTTP/1.1 gate and 85-byte DNS gate directly in
+ * static read-only executable `.text` (zero runtime mprotect(..., RX) needed),
+ * alongside the SysV AMD64 trampoline that poisons 8 KiB below %rsp with
+ * 0xA5A5A5A5DEADBEEF, seeds scratch regs (r9/r10/r11) with non-zero noise, and
+ * verifies all 6 callee-saved GPRs (rbx, rbp, r12, r13, r14, r15) bit-for-bit. */
+extern uint64_t http1_smuggling_gate_fn(const uint64_t *in5);
+extern uint64_t dns_ptr_loop_gate_fn(const uint64_t *in5);
 extern uint64_t call_gate_checked(
     gate_fn_t fn,
     const uint64_t *in5,
@@ -56,6 +60,28 @@ extern uint64_t call_gate_checked(
 
 __asm__(
     ".text\n"
+    ".p2align 4\n"
+    ".globl http1_smuggling_gate_fn\n"
+    ".type http1_smuggling_gate_fn, @function\n"
+    "http1_smuggling_gate_fn:\n"
+    "  .byte 0x48, 0x8b, 0x37, 0x48, 0x8b, 0x57, 0x08, 0x48, 0x8b, 0x47, 0x10, 0x48, 0x8b, 0x4f, 0x18\n"
+    "  .byte 0x4c, 0x8b, 0x47, 0x20, 0x49, 0x89, 0xf2, 0x49, 0xc1, 0xea, 0x01, 0x4c, 0x09, 0xd0, 0x4d\n"
+    "  .byte 0x31, 0xc9, 0x49, 0x29, 0xf1, 0x49, 0x09, 0xf1, 0x4d, 0x31, 0xd2, 0x49, 0x29, 0xd2, 0x49\n"
+    "  .byte 0x09, 0xd2, 0x4d, 0x21, 0xd1, 0x49, 0xc1, 0xe9, 0x3f, 0x4c, 0x09, 0xc8, 0x4d, 0x89, 0xc1\n"
+    "  .byte 0x49, 0x29, 0xc9, 0x4d, 0x89, 0xca, 0x49, 0x31, 0xca, 0x4d, 0x89, 0xc3, 0x49, 0x31, 0xcb\n"
+    "  .byte 0x4d, 0x21, 0xda, 0x4d, 0x31, 0xd1, 0x49, 0xc1, 0xe9, 0x3f, 0x4c, 0x09, 0xc8, 0xc3\n"
+    ".size http1_smuggling_gate_fn, .-http1_smuggling_gate_fn\n"
+    ".p2align 4\n"
+    ".globl dns_ptr_loop_gate_fn\n"
+    ".type dns_ptr_loop_gate_fn, @function\n"
+    "dns_ptr_loop_gate_fn:\n"
+    "  .byte 0x48, 0x8b, 0x37, 0x48, 0x8b, 0x57, 0x08, 0x48, 0x8b, 0x4f, 0x10, 0x4c, 0x8b, 0x47, 0x18\n"
+    "  .byte 0x4c, 0x8b, 0x4f, 0x20, 0x48, 0x89, 0xf0, 0x48, 0x29, 0xd0, 0x49, 0x89, 0xc2, 0x49, 0x31\n"
+    "  .byte 0xd2, 0x49, 0x89, 0xf3, 0x49, 0x31, 0xd3, 0x4d, 0x21, 0xda, 0x4c, 0x31, 0xd0, 0x48, 0xc1\n"
+    "  .byte 0xe8, 0x3f, 0x48, 0xc1, 0xe9, 0x06, 0x49, 0xc1, 0xe8, 0x08, 0x49, 0xc1, 0xe9, 0x06, 0x4c\n"
+    "  .byte 0x09, 0xc1, 0x4c, 0x09, 0xc9, 0x4d, 0x31, 0xdb, 0x49, 0x29, 0xcb, 0x49, 0x09, 0xcb, 0x49\n"
+    "  .byte 0xc1, 0xeb, 0x3f, 0x49, 0x31, 0xc3, 0x4c, 0x21, 0xd8, 0xc3\n"
+    ".size dns_ptr_loop_gate_fn, .-dns_ptr_loop_gate_fn\n"
     ".p2align 4\n"
     ".globl call_gate_checked\n"
     ".type call_gate_checked, @function\n"
@@ -164,35 +190,6 @@ static void install_fault_handlers(void) {
 typedef struct {
     uint8_t *base;
     size_t total_len;
-    gate_fn_t fn;
-} MappedKernel;
-
-static int map_kernel_guarded(const uint8_t *code, size_t len, MappedKernel *out) {
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    size_t code_pages = ((len + ps - 1) / ps) * ps;
-    size_t total_len = ps + code_pages + ps;
-    uint8_t *base = mmap(NULL, total_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return -1;
-    uint8_t *rx = base + ps;
-    if (mprotect(rx, code_pages, PROT_READ | PROT_WRITE) != 0) {
-        munmap(base, total_len);
-        return -1;
-    }
-    memset(rx, 0xCC, code_pages);
-    memcpy(rx, code, len);
-    if (mprotect(rx, code_pages, PROT_READ | PROT_EXEC) != 0) {
-        munmap(base, total_len);
-        return -1;
-    }
-    out->base = base;
-    out->total_len = total_len;
-    out->fn = (gate_fn_t)(uintptr_t)rx;
-    return 0;
-}
-
-typedef struct {
-    uint8_t *base;
-    size_t total_len;
     uint8_t *rw_end;
 } GuardedDataPage;
 
@@ -238,12 +235,17 @@ static uint64_t xorshift64(uint64_t *state) {
 int main(void) {
     install_fault_handlers();
 
-    MappedKernel k_http1 = {0}, k_dns = {0};
+    if (memcmp((const void *)(uintptr_t)http1_smuggling_gate_fn,
+               HTTP1_SMUGGLING_GATE_BYTES, sizeof(HTTP1_SMUGGLING_GATE_BYTES)) != 0 ||
+        memcmp((const void *)(uintptr_t)dns_ptr_loop_gate_fn,
+               DNS_PTR_LOOP_GATE_BYTES, sizeof(DNS_PTR_LOOP_GATE_BYTES)) != 0) {
+        fprintf(stderr, "[ZEN5-REFL-PARSE FAIL] static .text gate bytes diverged from proved tables\n");
+        return 1;
+    }
+
     GuardedDataPage dp = {0};
-    if (map_kernel_guarded(HTTP1_SMUGGLING_GATE_BYTES, sizeof(HTTP1_SMUGGLING_GATE_BYTES), &k_http1) != 0 ||
-        map_kernel_guarded(DNS_PTR_LOOP_GATE_BYTES, sizeof(DNS_PTR_LOOP_GATE_BYTES), &k_dns) != 0 ||
-        alloc_guarded_page(&dp) != 0) {
-        fprintf(stderr, "[ZEN5-REFL-PARSE FAIL] mmap/mprotect failed\n");
+    if (alloc_guarded_page(&dp) != 0) {
+        fprintf(stderr, "[ZEN5-REFL-PARSE FAIL] mmap/mprotect guarded data page failed\n");
         return 1;
     }
 
@@ -331,7 +333,7 @@ int main(void) {
         uint64_t noise = xorshift64(&rng) | 1ULL;
         if (sigsetjmp(g_fault_jmp, 1) == 0) {
             g_fault_armed = 1;
-            got = call_gate_checked(k_http1.fn, in_edge, noise, &clobber_mask);
+            got = call_gate_checked(http1_smuggling_gate_fn, in_edge, noise, &clobber_mask);
             g_fault_armed = 0;
         } else {
             faults++;
@@ -377,7 +379,7 @@ int main(void) {
         uint64_t noise = xorshift64(&rng) | 1ULL;
         if (sigsetjmp(g_fault_jmp, 1) == 0) {
             g_fault_armed = 1;
-            got = call_gate_checked(k_dns.fn, in_edge, noise, &clobber_mask);
+            got = call_gate_checked(dns_ptr_loop_gate_fn, in_edge, noise, &clobber_mask);
             g_fault_armed = 0;
         } else {
             faults++;
@@ -396,8 +398,6 @@ int main(void) {
         if (got == 1) dns_accepts++; else dns_rejects++;
     }
 
-    munmap(k_http1.base, k_http1.total_len);
-    munmap(k_dns.base, k_dns.total_len);
     munmap(dp.base, dp.total_len);
 
     uint64_t total_calls = http1_calls + dns_calls;

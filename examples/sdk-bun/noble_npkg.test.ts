@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { FFIType } from "bun:ffi";
 import {
   admitNpkgV3,
   blake3_256,
@@ -10,7 +9,7 @@ import {
   HONEST_TRUST_LEVEL,
   ISA_NAME_TO_WIRE_ID,
   ISA_WIRE_ID_TO_NAME,
-  loadUnadmittedNpkg,
+  lookupAuthenticatedSymbol,
   NFAT_PAYLOAD_HEADER_SIZE,
   NFAT_PAYLOAD_MAGIC,
   NFAT_SLICE_RECORD_SIZE,
@@ -415,7 +414,7 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     }
   });
 
-  test("verifies fat .npkg v2, selects ISA slice, and executes native x86_64 via W^X bun:ffi", () => {
+  test("verifies fat .npkg v2, selects ISA slice, and resolves pinned symbol metadata", () => {
     const { npkgBytes, manifestJson } = buildDemoNpkgV2();
     const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, "x86_64-baseline");
     expect(auth.trustLevel).toBe(HONEST_TRUST_LEVEL);
@@ -428,22 +427,10 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     const armSlice = selectIsaSlice(auth.pkg, ["aarch64-neon"]);
     expect(armSlice?.isaProfile).toBe("aarch64-neon");
 
-    if (process.arch === "x64") {
-      const mod = loadUnadmittedNpkg(npkgBytes, manifestJson, "x86_64-baseline");
-      try {
-        expect(mod.trustLevel).toBe("authenticated_pinned_code");
-        expect(mod.leanProofReplayed).toBe(false);
-        const fn = mod.getFunction(
-          "noble_add_u32",
-          { args: [FFIType.u32, FFIType.u32], returns: FFIType.u32 },
-          "x86_64-baseline"
-        );
-        expect(fn.native(19, 23)).toBe(42);
-        expect(fn.native(1234, 5678)).toBe(6912);
-      } finally {
-        mod.close();
-      }
-    }
+    const sym = lookupAuthenticatedSymbol(auth, "noble_add_u32", "x86_64-baseline");
+    expect(sym.execOffset).toBe(0);
+    expect(sym.sizeBytes).toBe(5);
+    expect(sym.isa).toBe("x86_64-baseline");
   });
 
   test("rejects 1-bit tamper, v1 manifests, duplicate keys, and offset displacement fail-closed", () => {
@@ -463,35 +450,35 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     // 1. 1-bit flip in header
     const badHdr = new Uint8Array(npkgBytes);
     badHdr[20] ^= 0x01;
-    expectErrCode(() => loadUnadmittedNpkg(badHdr, manifestJson, "x86_64-baseline"), "E_NPKG_HEADER_HASH_MISMATCH");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(badHdr, manifestJson, "x86_64-baseline"), "E_NPKG_HEADER_HASH_MISMATCH");
 
     // 2. 1-bit flip in exec_text
     const badExec = new Uint8Array(npkgBytes);
     badExec[NPKG_PAGE_SIZE] ^= 0x01;
-    expectErrCode(() => loadUnadmittedNpkg(badExec, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(badExec, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
 
     // 3. 1-bit flip in zero-padding gap
     const badPad = new Uint8Array(npkgBytes);
     badPad[NPKG_PAGE_SIZE - 1] ^= 0x01;
-    expectErrCode(() => loadUnadmittedNpkg(badPad, manifestJson, "x86_64-baseline"), "E_NPKG_PADDING_TAMPER");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(badPad, manifestJson, "x86_64-baseline"), "E_NPKG_PADDING_TAMPER");
 
     // 4. 1-bit flip in NFAT payload
     const badPay = new Uint8Array(npkgBytes);
     badPay[badPay.length - 1] ^= 0x01;
-    expectErrCode(() => loadUnadmittedNpkg(badPay, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(badPay, manifestJson, "x86_64-baseline"), "E_NPKG_SECTION_HASH_MISMATCH");
 
     // 5. Reject v1 manifest
     const v1Manifest = JSON.stringify({
       schema: SCHEMA_PINNED_SPEC_MANIFEST_V1,
       symbols: { noble_add_u32: toHex(pkg.specId) },
     });
-    expectErrCode(() => loadUnadmittedNpkg(npkgBytes, v1Manifest, "x86_64-baseline"), "E_NPKG_PINNED_SPEC_V1_REJECTED");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(npkgBytes, v1Manifest, "x86_64-baseline"), "E_NPKG_PINNED_SPEC_V1_REJECTED");
 
     // 6. Displaced exec_offset
     const displaced = JSON.parse(manifestJson);
     displaced.symbols.noble_add_u32.exec_offset = 16;
     expectErrCode(
-      () => loadUnadmittedNpkg(npkgBytes, JSON.stringify(displaced), "x86_64-baseline"),
+      () => verifyNpkgWithPinnedManifest(npkgBytes, JSON.stringify(displaced), "x86_64-baseline"),
       "E_NPKG_PIN_OFFSET_MISMATCH"
     );
 
@@ -500,13 +487,13 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     const orig = tamperedPin.symbols.noble_add_u32.artifact_blake3 as string;
     tamperedPin.symbols.noble_add_u32.artifact_blake3 = (orig[0] === "0" ? "1" : "0") + orig.slice(1);
     expectErrCode(
-      () => loadUnadmittedNpkg(npkgBytes, JSON.stringify(tamperedPin), "x86_64-baseline"),
+      () => verifyNpkgWithPinnedManifest(npkgBytes, JSON.stringify(tamperedPin), "x86_64-baseline"),
       "E_NPKG_PIN_MISMATCH"
     );
 
     // 8. Duplicate JSON key
     const dupJson = '{"schema":"noble-pinned-spec-manifest/v2","schema":"noble-pinned-spec-manifest/v2","symbols":{}}';
-    expectErrCode(() => loadUnadmittedNpkg(npkgBytes, dupJson, "x86_64-baseline"), "E_NPKG_MANIFEST_DUPLICATE_KEY");
+    expectErrCode(() => verifyNpkgWithPinnedManifest(npkgBytes, dupJson, "x86_64-baseline"), "E_NPKG_MANIFEST_DUPLICATE_KEY");
   });
 
   test("enforces symbol-set bijection, pinned-only lookup, and symbol_receipts witness binding", () => {
@@ -527,32 +514,17 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
       "E_NPKG_PINNED_SPEC_MISSING"
     );
 
-    // 2. LoadedNpkgModule restricts getFunction to pinned symbols & authenticated targetIsa
+    // 2. lookupAuthenticatedSymbol restricts lookup to pinned symbols & authenticated targetIsa
     const ok = buildDemoNpkgV2();
-    if (process.arch === "x64") {
-      const mod = loadUnadmittedNpkg(ok.npkgBytes, ok.manifestJson, "x86_64-baseline");
-      try {
-        expectErrCode(
-          () =>
-            mod.getFunction(
-              "noble_add_u32",
-              { args: [FFIType.u32, FFIType.u32], returns: FFIType.u32 },
-              "aarch64-neon"
-            ),
-          "E_NPKG_UNPINNED_SYMBOL"
-        );
-        expectErrCode(
-          () =>
-            mod.getFunction("unpinned_symbol", {
-              args: [FFIType.u32],
-              returns: FFIType.u32,
-            }),
-          "E_NPKG_UNPINNED_SYMBOL"
-        );
-      } finally {
-        mod.close();
-      }
-    }
+    const okAuth = verifyNpkgWithPinnedManifest(ok.npkgBytes, ok.manifestJson, "x86_64-baseline");
+    expectErrCode(
+      () => lookupAuthenticatedSymbol(okAuth, "noble_add_u32", "aarch64-neon"),
+      "E_NPKG_UNPINNED_SYMBOL"
+    );
+    expectErrCode(
+      () => lookupAuthenticatedSymbol(okAuth, "unpinned_symbol"),
+      "E_NPKG_UNPINNED_SYMBOL"
+    );
 
     // 3. witness == "symbol_receipts" with empty container witness MUST fail closed
     const pkgEmptyW = verifyNpkgStructural(ok.npkgBytes);

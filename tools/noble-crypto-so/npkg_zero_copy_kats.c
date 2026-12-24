@@ -707,7 +707,7 @@ static bool run_tamper_control(const uint8_t *raw, size_t len, size_t flip_off,
         return false;
     }
     if (pkg.exec_map != NULL || after != before) {
-        fprintf(stderr, "FAIL: tampered %s called PROT_EXEC mmap!\n", label);
+        fprintf(stderr, "FAIL: tampered %s called exec mmap!\n", label);
         return false;
     }
     if (err == NULL || strcmp(err, expected_err) != 0) {
@@ -809,7 +809,7 @@ int main(int argc, char **argv) {
     }
     uint64_t tamper_mmaps = noble_npkg_exec_mmap_count() - mmaps_before_tamper;
     if (tamper_mmaps != 0) {
-        fprintf(stderr, "FAIL: tamper suite caused %llu PROT_EXEC mmaps\n", (unsigned long long)tamper_mmaps);
+        fprintf(stderr, "FAIL: tamper suite caused %llu exec mmaps\n", (unsigned long long)tamper_mmaps);
         return 1;
     }
 

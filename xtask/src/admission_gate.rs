@@ -645,36 +645,8 @@ pub struct ReviewedFile {
 /// detected; review catches those.
 pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
     ReviewedFile {
-        file: "crates/noble-pcc/tests/fixtures/verify_reflective_parsers.c",
-        reason: "out-of-TCB silicon parity test fixture for proved parser byte sequences",
-    },
-    ReviewedFile {
-        file: "examples/ff-consumer-demo/demo.c",
-        reason: "consumer demo: runs kernels through noble_npkg_open_unadmitted only when invoked with --run-unadmitted, and says so (audit F2)",
-    },
-    ReviewedFile {
-        file: "examples/sdk-bun/noble_npkg.ts",
-        reason: "Bun SDK: loadUnadmittedNpkg maps after container and hash checks only, named for it (audit F2)",
-    },
-    ReviewedFile {
-        file: "tools/noble-crypto-so/npkg_zero_copy_kats.c",
-        reason: "out-of-TCB KAT and tamper suite over noble_npkg_open_unadmitted; counts PROT_EXEC maps on tamper",
-    },
-    ReviewedFile {
-        file: "tools/noble-crypto-so/zen5_prot_none_fuzz.c",
-        reason: "out-of-TCB silicon ABI fuzz harness (guard pages, poisoned stack)",
-    },
-    ReviewedFile {
         file: "tools/noble-pack/include/noble_npkg.h",
         reason: "C header loader: noble_npkg_open_unadmitted* map after container and hash checks only, named for it (audit F2)",
-    },
-    ReviewedFile {
-        file: "tools/noble-pack/noble_exec_bench.c",
-        reason: "out-of-TCB loader benchmark and tamper suite",
-    },
-    ReviewedFile {
-        file: "tools/noble-pack/tests/noble_npkg_c_smoke.c",
-        reason: "C header smoke and tamper test; asserts no PROT_EXEC map on tamper",
     },
 ];
 
