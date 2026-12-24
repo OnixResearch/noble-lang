@@ -20,7 +20,7 @@ const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 27;
+pub const TOOLS_DIR_CEILING: usize = 26;
 pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 17;
 pub const WORKFLOW_NCL_CEILING: usize = 25;
 const MJS_CEILING: usize = 28;

@@ -12,7 +12,7 @@
     "mint_authority_sites": 2,
     "raw_mprotect_exec_sites": 3,
     "non_rust_exec_map_files": 11,
-    "tools_dirs": 27,
+    "tools_dirs": 26,
     "tools_crate_manifests": 17,
     "workflows_ncl": 25,
     "mjs_files": 28,

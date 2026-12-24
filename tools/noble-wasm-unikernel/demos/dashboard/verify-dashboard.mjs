@@ -176,7 +176,7 @@ async function main() {
     nssa16: 'verification/gpu-lower/receipts/nssa16-contract-swap-receipt.json',
     nssa3a: 'verification/gpu-lower/receipts/nssa3a-virtio-dma-receipt.json',
     hw55: 'verification/gpu-lower/receipts/hw55-4kernel-unikernel-receipt.json',
-    nobleCore: 'tools/noble-core/receipts/noble-core-hourglass-receipt.json',
+    nobleCore: 'verification/gpu-lower/receipts/noble-core-hourglass-receipt.json',
     omniActors: 'verification/gpu-lower/receipts/omni-actors-receipt.json',
     specDossier: 'tools/noble-spec-dossier/receipts/spec-dossier-receipt.json',
     checkEnv: 'verification/gpu-lower/receipts/check-env-receipt.json',
