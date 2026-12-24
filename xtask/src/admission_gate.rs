@@ -641,14 +641,9 @@ pub struct ReviewedFile {
 }
 
 /// Every C, header, Python, TypeScript, JavaScript and Go source under `crates/`, `tools/` and
-/// `examples/` that names `PROT_EXEC` (audit F3). A numeric protection argument is not
-/// detected; review catches those.
-pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
-    ReviewedFile {
-        file: "tools/noble-pack/include/noble_npkg.h",
-        reason: "C header loader: noble_npkg_open_unadmitted* map after container and hash checks only, named for it (audit F2)",
-    },
-];
+/// `examples/` that names `PROT_EXEC` (audit F3). Permanently ratcheted to ZERO (`0`) non-Rust
+/// files; all executable memory mapping funnels through the single audited Rust/Verus port.
+pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[];
 
 /// Extensions of the non-Rust sources scanned for `PROT_EXEC`.
 const NON_RUST_EXTS: [&str; 10] = ["c", "h", "cc", "cpp", "hpp", "py", "ts", "js", "mjs", "go"];
