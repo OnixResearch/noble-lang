@@ -1328,7 +1328,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/binary_delta_export.rs",
-      "max_prod_loc": 1958,
+      "max_prod_loc": 1180,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1338,7 +1338,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/lean_kernel_nostd.rs",
-      "max_prod_loc": 9072,
+      "max_prod_loc": 4050,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1358,7 +1358,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/option_b_dag.rs",
-      "max_prod_loc": 4574,
+      "max_prod_loc": 2500,
       "tier": "verify_core_bedrock"
     },
     {
