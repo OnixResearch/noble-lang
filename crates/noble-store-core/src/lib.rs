@@ -27,9 +27,17 @@ pub mod core;
 pub mod mantle_compat;
 pub mod nsto_dag_linker;
 pub mod nsto_subtype_edges;
+pub mod ouroboros_store;
 pub mod proof_commit_store;
 pub mod spec_market;
 pub mod storage_port;
+
+pub use ouroboros_store::{
+    FourWayParityDigests, GenesisAnchor, OuroborosCanonicalNodeSpec, OuroborosDagSnapshot,
+    OuroborosFixedPointReceipt, OuroborosHotSwapReceipt, OuroborosNodeEnvelopeInput,
+    OuroborosNodeRole, OuroborosStoreError, OuroborosStoreErrorKind, OuroborosStoreNode,
+    OUROBOROS_CANONICAL_NODES, OUROBOROS_STORE_TCB_NODE_COUNT,
+};
 
 pub use proof_commit_store::{
     reassemble_leanexport_chunks, split_newline_aligned_leanexport_chunks, FloatingNpkgTipState,

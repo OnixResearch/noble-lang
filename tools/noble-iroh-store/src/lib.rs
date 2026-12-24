@@ -13,6 +13,7 @@ pub use noble_store_core::mantle_adapter;
 pub use noble_store_core::mantle_compat;
 pub use noble_store_core::nsto_dag_linker;
 pub use noble_store_core::nsto_subtype_edges;
+pub use noble_store_core::ouroboros_store;
 pub use noble_store_core::spec_market;
 pub use noble_store_core::storage_port;
 

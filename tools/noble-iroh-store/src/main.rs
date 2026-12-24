@@ -77,7 +77,9 @@ fn print_usage() {
            foundry-run          Runs real code-bound Lean 4.35 ISA-refinement Foundry cycle across any or all 11/11 canonical standards (`--standard <id|all> [--rounds <N>]`)\n\
            rsi-market-hotswap   Run 4-round fixture (`x86ZeroRet`) Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`; use `foundry-run --standard blake3` for real BLAKE3 ISA-refinement)\n\
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
-           export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\n\
+           export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\
+           ouroboros-bootstrap  Populate a content-addressed Noble Store dir (--store-dir <DIR> [--repo-root <DIR>]) with the 10-node Self-Hosted Ouroboros Store DAG, run Gen-1 -> Gen-2 v_blake3 zero-reproof hot-swap (468 -> 370 steps), and write deterministic JSON receipt\n\
+           ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, and 4-way fixed-point receipt\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -3113,6 +3115,184 @@ fn cmd_export_store_bridge(args: &[String]) -> Result<(), String> {
 
 
 
+fn load_ouroboros_kernel_sources(
+    explicit_repo_root: Option<&Path>,
+) -> Result<(std::collections::BTreeMap<String, Vec<u8>>, usize), String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut loaded_from_disk = 0usize;
+    let detected_root = match explicit_repo_root {
+        Some(r) => Some(r.to_path_buf()),
+        None => {
+            let mut cur = std::env::current_dir().ok();
+            let mut found = None;
+            for _ in 0..5 {
+                if let Some(dir) = cur {
+                    if dir.join("kernels/crypto/blake3_compress.nssa").is_file() {
+                        found = Some(dir);
+                        break;
+                    }
+                    cur = dir.parent().map(Path::to_path_buf);
+                } else {
+                    break;
+                }
+            }
+            found
+        }
+    };
+
+    if let Some(root) = detected_root {
+        for spec in &noble_store_core::ouroboros_store::OUROBOROS_CANONICAL_NODES {
+            let p = root.join(spec.kernel_rel_path);
+            if p.is_file() {
+                let bytes = fs::read(&p)
+                    .map_err(|e| format!("read kernel `{}` failed: {e}", p.display()))?;
+                map.insert(spec.node_id.to_string(), bytes);
+                loaded_from_disk = loaded_from_disk.saturating_add(1);
+            } else if explicit_repo_root.is_some() {
+                return Err(format!(
+                    "missing required canonical .nssa kernel `{}` under --repo-root `{}`",
+                    spec.kernel_rel_path,
+                    root.display()
+                ));
+            }
+        }
+    }
+
+    Ok((map, loaded_from_disk))
+}
+
+fn validate_strict_hex64_name(hex_str: &str) -> Result<(), String> {
+    if hex_str.len() != 64 || !hex_str.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("invalid CAS blob hex key `{hex_str}`"));
+    }
+    Ok(())
+}
+
+fn cmd_ouroboros_bootstrap(args: &[String]) -> Result<(), String> {
+    use noble_store_core::ouroboros_store::{
+        bootstrap_canonical_ouroboros_deployment, GenesisAnchor, OUROBOROS_STORE_TCB_NODE_COUNT,
+    };
+    use noble_verify_core::pqc_lms::encode_hex;
+
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let repo_root = opt_flag(args, "--repo-root").map(PathBuf::from);
+    let (kernel_sources, loaded_from_disk) = load_ouroboros_kernel_sources(repo_root.as_deref())?;
+
+    let anchor = GenesisAnchor::pinned_noble_genesis().map_err(|e| e.to_string())?;
+    let bundle = bootstrap_canonical_ouroboros_deployment(&anchor, &kernel_sources)
+        .map_err(|e| e.to_string())?;
+
+    let blobs_dir = store_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)
+        .map_err(|e| format!("create `{}`: {e}", blobs_dir.display()))?;
+
+    for (hex_key, blob_bytes) in &bundle.cas_blobs {
+        validate_strict_hex64_name(hex_key)?;
+        let blob_path = blobs_dir.join(format!("{hex_key}.npkg"));
+        write_file_atomic_nofollow(&blob_path, blob_bytes).map_err(|e| e.to_string())?;
+    }
+
+    let manifest_path = store_dir.join("ouroboros-manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(&bundle.manifest)
+        .map_err(|e| format!("serialize ouroboros manifest: {e}"))?;
+    write_file_atomic_nofollow(&manifest_path, &manifest_bytes).map_err(|e| e.to_string())?;
+
+    let receipt_path = store_dir.join("ouroboros-receipt.json");
+    let receipt_bytes = serde_json::to_vec_pretty(&bundle.manifest.receipt)
+        .map_err(|e| format!("serialize ouroboros receipt: {e}"))?;
+    write_file_atomic_nofollow(&receipt_path, &receipt_bytes).map_err(|e| e.to_string())?;
+
+    let summary = serde_json::json!({
+        "status": "ouroboros_bootstrapped",
+        "store_dir": store_dir.display().to_string(),
+        "manifest_path": manifest_path.display().to_string(),
+        "receipt_path": receipt_path.display().to_string(),
+        "tcb_node_count": OUROBOROS_STORE_TCB_NODE_COUNT,
+        "cas_blob_count": bundle.cas_blobs.len(),
+        "kernel_sources_loaded_from_disk": loaded_from_disk,
+        "hotswap_node": bundle.hotswap.node_id(),
+        "hotswap_gen": format!("{}->{}", bundle.hotswap.old_generation(), bundle.hotswap.new_generation()),
+        "hotswap_code_bytes": format!("{}->{}", bundle.hotswap.old_code_bytes(), bundle.hotswap.new_code_bytes()),
+        "hotswap_steps": format!("{}->{}", bundle.hotswap.old_step_bound(), bundle.hotswap.new_step_bound()),
+        "hotswap_step_reduction": bundle.hotswap.step_reduction(),
+        "parent_reproofs_required": bundle.snapshot.parent_reproofs_required(),
+        "root_merkle_blake3": encode_hex(bundle.snapshot.root_merkle_blake3()),
+        "total_stack_bytes": bundle.snapshot.total_stack_bytes(),
+        "total_step_bound": bundle.snapshot.total_step_bound(),
+        "min_ct_level": bundle.snapshot.min_ct_level(),
+        "genesis_anchored": bundle.receipt.genesis_anchored(),
+        "self_admitted": bundle.receipt.self_admitted(),
+        "four_way_parity": bundle.receipt.four_way_parity(),
+        "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3())
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_ouroboros_verify(args: &[String]) -> Result<(), String> {
+    use noble_store_core::ouroboros_store::{
+        verify_ouroboros_manifest_and_blobs, OuroborosReceiptWire, OuroborosStoreManifestWire,
+    };
+    use noble_verify_core::pqc_lms::encode_hex;
+
+    let store_dir = PathBuf::from(req_flag(args, "--store-dir")?);
+    let manifest_path = store_dir.join("ouroboros-manifest.json");
+    let receipt_path = store_dir.join("ouroboros-receipt.json");
+    let blobs_dir = store_dir.join("blobs");
+
+    let manifest_raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read `{}`: {e}", manifest_path.display()))?;
+    let manifest: OuroborosStoreManifestWire = serde_json::from_str(&manifest_raw)
+        .map_err(|e| format!("parse ouroboros manifest: {e}"))?;
+
+    let receipt_raw = fs::read_to_string(&receipt_path)
+        .map_err(|e| format!("read `{}`: {e}", receipt_path.display()))?;
+    let receipt_disk: OuroborosReceiptWire = serde_json::from_str(&receipt_raw)
+        .map_err(|e| format!("parse ouroboros receipt: {e}"))?;
+    if receipt_disk != manifest.receipt {
+        return Err(
+            "E_OUROBOROS_MANIFEST_TAMPERED: ouroboros-receipt.json disagrees with ouroboros-manifest.json"
+                .to_string(),
+        );
+    }
+
+    let mut cas_blobs = std::collections::BTreeMap::new();
+    for node in &manifest.nodes {
+        validate_strict_hex64_name(&node.cas_blob_blake3)?;
+        let blob_path = blobs_dir.join(format!("{}.npkg", node.cas_blob_blake3));
+        let bytes = fs::read(&blob_path)
+            .map_err(|e| format!("read CAS blob `{}`: {e}", blob_path.display()))?;
+        cas_blobs.insert(node.cas_blob_blake3.clone(), bytes);
+    }
+
+    let verified =
+        verify_ouroboros_manifest_and_blobs(&manifest, &cas_blobs).map_err(|e| e.to_string())?;
+
+    let out = serde_json::json!({
+        "status": "ouroboros_verified",
+        "store_dir": store_dir.display().to_string(),
+        "node_count": verified.snapshot.node_count(),
+        "anchor_blake3": encode_hex(verified.anchor.anchor_blake3()),
+        "root_merkle_blake3": encode_hex(verified.snapshot.root_merkle_blake3()),
+        "total_stack_bytes": verified.snapshot.total_stack_bytes(),
+        "total_step_bound": verified.snapshot.total_step_bound(),
+        "min_ct_level": verified.snapshot.min_ct_level(),
+        "parent_reproofs_required": verified.snapshot.parent_reproofs_required(),
+        "genesis_anchored": verified.receipt.genesis_anchored(),
+        "self_admitted": verified.receipt.self_admitted(),
+        "four_way_parity": verified.receipt.four_way_parity(),
+        "receipt_blake3": encode_hex(verified.receipt.receipt_blake3())
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -3146,6 +3326,8 @@ async fn main() {
         "rsi-market-hotswap" => cmd_rsi_market_hotswap(rest),
         "resolve-spec" => cmd_resolve_spec(rest).await,
         "export-store-bridge" => cmd_export_store_bridge(rest),
+        "ouroboros-bootstrap" => cmd_ouroboros_bootstrap(rest),
+        "ouroboros-verify" => cmd_ouroboros_verify(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
