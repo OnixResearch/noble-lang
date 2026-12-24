@@ -1131,5 +1131,5 @@ pub fn compile_borealis_gqa_attn_flash8_q4kv_batch_d128() -> Result<SpirvModuleA
 /// - Push constants: `[N, K, (B << 1) | add_res, dst_off]`.
 /// - `LocalSize = (32, 2, 1)`, 16 lanes/row (`4` rows/WG), Grid: `(1, N.div_ceil(4), B.div_ceil(16))`.
 pub fn compile_borealis_q4_gemm_batch16_uvec4_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
-    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(48)
+    crate::spirv_qwen3_borealis::emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16()
 }

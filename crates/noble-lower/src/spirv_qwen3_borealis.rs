@@ -182,10 +182,12 @@ pub(crate) const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub(crate) const OP_COMPOSITE_EXTRACT: u16 = 81;
 pub(crate) const OP_CONVERT_F_TO_U: u16 = 109;
 pub(crate) const OP_CONVERT_U_TO_F: u16 = 112;
+pub(crate) const OP_FCONVERT: u16 = 115;
 pub(crate) const OP_BITCAST: u16 = 124;
 pub(crate) const OP_FNEGATE: u16 = 127;
 pub(crate) const OP_IADD: u16 = 128;
 pub(crate) const OP_FADD: u16 = 129;
+pub(crate) const OP_ISUB: u16 = 130;
 pub(crate) const OP_FSUB: u16 = 131;
 pub(crate) const OP_IMUL: u16 = 132;
 pub(crate) const OP_FMUL: u16 = 133;
@@ -200,6 +202,7 @@ pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 pub(crate) const OP_BITWISE_OR: u16 = 197;
 pub(crate) const OP_BITWISE_XOR: u16 = 198;
 pub(crate) const OP_BITWISE_AND: u16 = 199;
+pub(crate) const OP_BIT_FIELD_UEXTRACT: u16 = 203;
 pub(crate) const OP_CONTROL_BARRIER: u16 = 224;
 pub(crate) const OP_PHI: u16 = 245;
 pub(crate) const OP_LOOP_MERGE: u16 = 246;
@@ -213,6 +216,7 @@ pub(crate) const OP_GROUP_NON_UNIFORM_FADD: u16 = 350;
 
 // SPIR-V capabilities
 pub(crate) const CAP_SHADER: u32 = 1;
+pub(crate) const CAP_FLOAT16: u32 = 9;
 pub(crate) const CAP_GROUP_NON_UNIFORM: u32 = 61;
 pub(crate) const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 pub(crate) const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
@@ -306,7 +310,15 @@ pub enum Qwen3SpirvInst {
     OpCompositeExtract { result_type: u32, result_id: u32, composite: u32, index: u32 },
     OpConvertFToU { result_type: u32, result_id: u32, val: u32 },
     OpConvertUToF { result_type: u32, result_id: u32, val: u32 },
+    OpFConvert { result_type: u32, result_id: u32, val: u32 },
     OpBitcast { result_type: u32, result_id: u32, val: u32 },
+    OpBitFieldUExtract {
+        result_type: u32,
+        result_id: u32,
+        base: u32,
+        offset: u32,
+        count: u32,
+    },
     OpFNegate { result_type: u32, result_id: u32, val: u32 },
     OpBinary { opcode: u16, result_type: u32, result_id: u32, lhs: u32, rhs: u32 },
     OpSelect { result_type: u32, result_id: u32, cond: u32, obj1: u32, obj2: u32 },
@@ -545,11 +557,27 @@ impl Qwen3SpirvInst {
                 result_id,
                 val,
             } => push_words(out, OP_CONVERT_U_TO_F, &[*result_type, *result_id, *val]),
+            Self::OpFConvert {
+                result_type,
+                result_id,
+                val,
+            } => push_words(out, OP_FCONVERT, &[*result_type, *result_id, *val]),
             Self::OpBitcast {
                 result_type,
                 result_id,
                 val,
             } => push_words(out, OP_BITCAST, &[*result_type, *result_id, *val]),
+            Self::OpBitFieldUExtract {
+                result_type,
+                result_id,
+                base,
+                offset,
+                count,
+            } => push_words(
+                out,
+                OP_BIT_FIELD_UEXTRACT,
+                &[*result_type, *result_id, *base, *offset, *count],
+            ),
             Self::OpFNegate {
                 result_type,
                 result_id,
@@ -692,11 +720,15 @@ pub fn validate_general_spirv15_binary(bytes: &[u8]) -> Result<usize, TensorKern
             | OP_ACCESS_CHAIN
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
+            | OP_CONVERT_F_TO_U
             | OP_CONVERT_U_TO_F
+            | OP_FCONVERT
             | OP_BITCAST
+            | OP_BIT_FIELD_UEXTRACT
             | OP_FNEGATE
             | OP_IADD
             | OP_FADD
+            | OP_ISUB
             | OP_FSUB
             | OP_IMUL
             | OP_FMUL
@@ -1120,4 +1152,1684 @@ pub fn unpack_multi_nfat_v3_slice(
     Err(TensorKernelError::SpirvValidation(format!(
         "NFAT v3 arch_id {target_arch_id} not found"
     )))
+}
+
+struct F16BatchEmitCtx {
+    id_bool: u32,
+    id_u32: u32,
+    id_f16: u32,
+    id_f32: u32,
+    id_v4u32: u32,
+    id_v4f16: u32,
+    id_v4f32: u32,
+    id_ptr_sb_v4f32: u32,
+    id_ptr_sb_v4u32: u32,
+    id_ptr_sb_u32: u32,
+    id_ptr_sb_f32: u32,
+    id_ptr_wg_v4f16: u32,
+    id_glsl: u32,
+    id_var_x: u32,
+    id_var_w: u32,
+    id_var_s: u32,
+    id_var_b: u32,
+    id_var_y: u32,
+    id_var_sa: u32,
+    c: [u32; 9],
+    c12: u32,
+    c15: u32,
+    c16: u32,
+    c20: u32,
+    c24: u32,
+    c28: u32,
+    c32: u32,
+    c_hi_mask: u32,
+    c_barsem: u32,
+    c_sa_offs: Vec<u32>,
+    cf0: u32,
+    lx: u32,
+    sg: u32,
+    lane: u32,
+    st_t4: u32,
+    st_kv4_4: u32,
+    sa_st_off4: u32,
+    sa_st_off8a: u32,
+    sa_st_off8b: u32,
+    sa_rd_base: u32,
+    n_val: u32,
+    k_uvec: u32,
+    k_vec4: u32,
+    k_v4_m1: u32,
+    k_u_m1: u32,
+    w_rbase: u32,
+    g_rbase: u32,
+    dr: u32,
+    row_ok: u32,
+    is_l0: u32,
+    has_res: u32,
+}
+
+struct F16TileBlockSpec {
+    tile_t: usize,
+    entry_lbl: u32,
+    p_t0: u32,
+    p_end: u32,
+    lbl_done: u32,
+}
+
+fn emit_f16_tile_block(
+    insts: &mut Vec<Qwen3SpirvInst>,
+    g: &mut IdGen,
+    ctx: &F16BatchEmitCtx,
+    spec: F16TileBlockSpec,
+) {
+    let tile_t = spec.tile_t;
+    let entry_lbl = spec.entry_lbl;
+    let p_t0 = spec.p_t0;
+    let p_end = spec.p_end;
+    let lbl_done = spec.lbl_done;
+
+    // Precompute output token indices tr[0..tile_t] and validity masks
+    let mut tr = [0u32; 8];
+    let mut valid = [0u32; 8];
+    tr[0] = p_t0;
+    for t in 1..tile_t {
+        let tr_id = g.id();
+        let v_id = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: ctx.id_u32,
+                result_id: tr_id,
+                lhs: p_t0,
+                rhs: ctx.c[t],
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_ULESS_THAN,
+                result_type: ctx.id_bool,
+                result_id: v_id,
+                lhs: tr_id,
+                rhs: p_end,
+            },
+        ]);
+        tr[t] = tr_id;
+        valid[t] = v_id;
+    }
+
+    // Cooperative sA loader base offsets:
+    // - tile_t <= 4: 256 threads load 4*64=256 vec4s (1 single load/thread, t = sg >> 1, kv4 = (sg&1)*32 + lx)
+    // - tile_t > 4:  256 threads load 8*64=512 vec4s (2 loads/thread, t = sg, kv4 = lx and lx+32)
+    let ld_t_off = if tile_t <= 4 { ctx.st_t4 } else { ctx.sg };
+    let ld_t0 = g.id();
+    let ld_v0 = g.id();
+    let ld_ts0 = g.id();
+    let ld_xb0 = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: ctx.id_u32,
+            result_id: ld_t0,
+            lhs: p_t0,
+            rhs: ld_t_off,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: ctx.id_bool,
+            result_id: ld_v0,
+            lhs: ld_t0,
+            rhs: p_end,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: ctx.id_u32,
+            result_id: ld_ts0,
+            cond: ld_v0,
+            obj1: ld_t0,
+            obj2: p_t0,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IMUL,
+            result_type: ctx.id_u32,
+            result_id: ld_xb0,
+            lhs: ld_ts0,
+            rhs: ctx.k_vec4,
+        },
+    ]);
+
+    let lbl_hdr = g.id();
+    let lbl_body = g.id();
+    let lbl_cont = g.id();
+    let lbl_merge = g.id();
+    let phi_ku = g.id();
+    let ku_next = g.id();
+    let mut phi_acc = [0u32; 8];
+    let mut acc_next = [0u32; 8];
+    for t in 0..tile_t {
+        phi_acc[t] = g.id();
+        acc_next[t] = g.id();
+    }
+
+    insts.push(Qwen3SpirvInst::OpBranch(lbl_hdr));
+    insts.push(Qwen3SpirvInst::OpLabel(lbl_hdr));
+    insts.push(Qwen3SpirvInst::OpPhi {
+        result_type: ctx.id_u32,
+        result_id: phi_ku,
+        pairs: vec![(ctx.c[0], entry_lbl), (ku_next, lbl_cont)],
+    });
+    for t in 0..tile_t {
+        insts.push(Qwen3SpirvInst::OpPhi {
+            result_type: ctx.id_f32,
+            result_id: phi_acc[t],
+            pairs: vec![(ctx.cf0, entry_lbl), (acc_next[t], lbl_cont)],
+        });
+    }
+    let cmp_ku = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: ctx.id_bool,
+            result_id: cmp_ku,
+            lhs: phi_ku,
+            rhs: ctx.k_uvec,
+        },
+        Qwen3SpirvInst::OpLoopMerge {
+            merge: lbl_merge,
+            cont: lbl_cont,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: cmp_ku,
+            t: lbl_body,
+            f: lbl_merge,
+        },
+        Qwen3SpirvInst::OpLabel(lbl_body),
+    ]);
+
+    // Step 1: 256 threads cooperatively load X[0..tile_t, k..k+256] into 4.5 KiB sA (vec4<f16>, stride 72, 0 bank conflicts!)
+    let kv4_base = g.id();
+    insts.push(Qwen3SpirvInst::OpBinary {
+        opcode: OP_SHIFT_LEFT_LOGICAL,
+        result_type: ctx.id_u32,
+        result_id: kv4_base,
+        lhs: phi_ku,
+        rhs: ctx.c[3],
+    });
+    if tile_t <= 4 {
+        let kv4_raw = g.id();
+        let kv4_ok = g.id();
+        let kv4_safe = g.id();
+        let xi0 = g.id();
+        let px0 = g.id();
+        let xf0 = g.id();
+        let xh0 = g.id();
+        let psa0 = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: ctx.id_u32,
+                result_id: kv4_raw,
+                lhs: kv4_base,
+                rhs: ctx.st_kv4_4,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_ULESS_THAN,
+                result_type: ctx.id_bool,
+                result_id: kv4_ok,
+                lhs: kv4_raw,
+                rhs: ctx.k_vec4,
+            },
+            Qwen3SpirvInst::OpSelect {
+                result_type: ctx.id_u32,
+                result_id: kv4_safe,
+                cond: kv4_ok,
+                obj1: kv4_raw,
+                obj2: ctx.k_v4_m1,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: ctx.id_u32,
+                result_id: xi0,
+                lhs: ld_xb0,
+                rhs: kv4_safe,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: ctx.id_ptr_sb_v4f32,
+                result_id: px0,
+                base: ctx.id_var_x,
+                indexes: vec![ctx.c[0], xi0],
+            },
+            Qwen3SpirvInst::OpLoad {
+                result_type: ctx.id_v4f32,
+                result_id: xf0,
+                ptr: px0,
+            },
+            Qwen3SpirvInst::OpFConvert {
+                result_type: ctx.id_v4f16,
+                result_id: xh0,
+                val: xf0,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: ctx.id_ptr_wg_v4f16,
+                result_id: psa0,
+                base: ctx.id_var_sa,
+                indexes: vec![ctx.sa_st_off4],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: psa0,
+                obj: xh0,
+            },
+        ]);
+    } else {
+        for (half_i, sa_off) in [(0u32, ctx.sa_st_off8a), (1u32, ctx.sa_st_off8b)] {
+            let kv4_lo = if half_i == 0 {
+                let id = g.id();
+                insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_IADD,
+                    result_type: ctx.id_u32,
+                    result_id: id,
+                    lhs: kv4_base,
+                    rhs: ctx.lx,
+                });
+                id
+            } else {
+                let b32 = g.id();
+                let id = g.id();
+                insts.extend([
+                    Qwen3SpirvInst::OpBinary {
+                        opcode: OP_IADD,
+                        result_type: ctx.id_u32,
+                        result_id: b32,
+                        lhs: kv4_base,
+                        rhs: ctx.c32,
+                    },
+                    Qwen3SpirvInst::OpBinary {
+                        opcode: OP_IADD,
+                        result_type: ctx.id_u32,
+                        result_id: id,
+                        lhs: b32,
+                        rhs: ctx.lx,
+                    },
+                ]);
+                id
+            };
+            let kv4_ok = g.id();
+            let kv4_safe = g.id();
+            let xi = g.id();
+            let px = g.id();
+            let xf = g.id();
+            let xh = g.id();
+            let psa = g.id();
+            insts.extend([
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_ULESS_THAN,
+                    result_type: ctx.id_bool,
+                    result_id: kv4_ok,
+                    lhs: kv4_lo,
+                    rhs: ctx.k_vec4,
+                },
+                Qwen3SpirvInst::OpSelect {
+                    result_type: ctx.id_u32,
+                    result_id: kv4_safe,
+                    cond: kv4_ok,
+                    obj1: kv4_lo,
+                    obj2: ctx.k_v4_m1,
+                },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_IADD,
+                    result_type: ctx.id_u32,
+                    result_id: xi,
+                    lhs: ld_xb0,
+                    rhs: kv4_safe,
+                },
+                Qwen3SpirvInst::OpAccessChain {
+                    result_type: ctx.id_ptr_sb_v4f32,
+                    result_id: px,
+                    base: ctx.id_var_x,
+                    indexes: vec![ctx.c[0], xi],
+                },
+                Qwen3SpirvInst::OpLoad {
+                    result_type: ctx.id_v4f32,
+                    result_id: xf,
+                    ptr: px,
+                },
+                Qwen3SpirvInst::OpFConvert {
+                    result_type: ctx.id_v4f16,
+                    result_id: xh,
+                    val: xf,
+                },
+                Qwen3SpirvInst::OpAccessChain {
+                    result_type: ctx.id_ptr_wg_v4f16,
+                    result_id: psa,
+                    base: ctx.id_var_sa,
+                    indexes: vec![sa_off],
+                },
+                Qwen3SpirvInst::OpStore {
+                    ptr: psa,
+                    obj: xh,
+                },
+            ]);
+        }
+    }
+
+    // Barrier 1: sA ready for all 32 rows in this workgroup
+    insts.push(Qwen3SpirvInst::OpControlBarrier {
+        exec_scope: ctx.c[2],
+        mem_scope: ctx.c[2],
+        semantics: ctx.c_barsem,
+    });
+
+    // Step 2: Direct-register W load + dequant (ZERO sB SRAM!) + 8-way broadcast sA v4half FMAs
+    let u_raw = g.id();
+    let u_ok = g.id();
+    let u_safe = g.id();
+    let wi = g.id();
+    let pw = g.id();
+    let wv = g.id();
+    let go = g.id();
+    let gi = g.id();
+    let g_word = g.id();
+    let g_bit = g.id();
+    let g_odd = g.id();
+    let ps = g.id();
+    let su = g.id();
+    let slo = g.id();
+    let shi = g.id();
+    let sbits = g.id();
+    let sf = g.id();
+    let sh = g.id();
+    let pb = g.id();
+    let bu = g.id();
+    let blo = g.id();
+    let bhi = g.id();
+    let bbits = g.id();
+    let bf = g.id();
+    let bh = g.id();
+    let scale_v4h = g.id();
+    let bias_v4h = g.id();
+
+    insts.extend([
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: ctx.id_u32,
+            result_id: u_raw,
+            lhs: phi_ku,
+            rhs: ctx.lane,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_ULESS_THAN,
+            result_type: ctx.id_bool,
+            result_id: u_ok,
+            lhs: u_raw,
+            rhs: ctx.k_uvec,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: ctx.id_u32,
+            result_id: u_safe,
+            cond: u_ok,
+            obj1: u_raw,
+            obj2: ctx.k_u_m1,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: ctx.id_u32,
+            result_id: wi,
+            lhs: ctx.w_rbase,
+            rhs: u_safe,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: ctx.id_ptr_sb_v4u32,
+            result_id: pw,
+            base: ctx.id_var_w,
+            indexes: vec![ctx.c[0], wi],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: ctx.id_v4u32,
+            result_id: wv,
+            ptr: pw,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: ctx.id_u32,
+            result_id: go,
+            lhs: u_safe,
+            rhs: ctx.c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: ctx.id_u32,
+            result_id: gi,
+            lhs: ctx.g_rbase,
+            rhs: go,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_RIGHT_LOGICAL,
+            result_type: ctx.id_u32,
+            result_id: g_word,
+            lhs: gi,
+            rhs: ctx.c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: ctx.id_u32,
+            result_id: g_bit,
+            lhs: gi,
+            rhs: ctx.c[1],
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_INOT_EQUAL,
+            result_type: ctx.id_bool,
+            result_id: g_odd,
+            lhs: g_bit,
+            rhs: ctx.c[0],
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: ctx.id_ptr_sb_u32,
+            result_id: ps,
+            base: ctx.id_var_s,
+            indexes: vec![ctx.c[0], g_word],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: ctx.id_u32,
+            result_id: su,
+            ptr: ps,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: ctx.id_u32,
+            result_id: slo,
+            lhs: su,
+            rhs: ctx.c16,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: ctx.id_u32,
+            result_id: shi,
+            lhs: su,
+            rhs: ctx.c_hi_mask,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: ctx.id_u32,
+            result_id: sbits,
+            cond: g_odd,
+            obj1: shi,
+            obj2: slo,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: ctx.id_f32,
+            result_id: sf,
+            val: sbits,
+        },
+        Qwen3SpirvInst::OpFConvert {
+            result_type: ctx.id_f16,
+            result_id: sh,
+            val: sf,
+        },
+        Qwen3SpirvInst::OpAccessChain {
+            result_type: ctx.id_ptr_sb_u32,
+            result_id: pb,
+            base: ctx.id_var_b,
+            indexes: vec![ctx.c[0], g_word],
+        },
+        Qwen3SpirvInst::OpLoad {
+            result_type: ctx.id_u32,
+            result_id: bu,
+            ptr: pb,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_SHIFT_LEFT_LOGICAL,
+            result_type: ctx.id_u32,
+            result_id: blo,
+            lhs: bu,
+            rhs: ctx.c16,
+        },
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_BITWISE_AND,
+            result_type: ctx.id_u32,
+            result_id: bhi,
+            lhs: bu,
+            rhs: ctx.c_hi_mask,
+        },
+        Qwen3SpirvInst::OpSelect {
+            result_type: ctx.id_u32,
+            result_id: bbits,
+            cond: g_odd,
+            obj1: bhi,
+            obj2: blo,
+        },
+        Qwen3SpirvInst::OpBitcast {
+            result_type: ctx.id_f32,
+            result_id: bf,
+            val: bbits,
+        },
+        Qwen3SpirvInst::OpFConvert {
+            result_type: ctx.id_f16,
+            result_id: bh,
+            val: bf,
+        },
+        Qwen3SpirvInst::OpCompositeConstruct {
+            result_type: ctx.id_v4f16,
+            result_id: scale_v4h,
+            constituents: vec![sh, sh, sh, sh],
+        },
+        Qwen3SpirvInst::OpCompositeConstruct {
+            result_type: ctx.id_v4f16,
+            result_id: bias_v4h,
+            constituents: vec![bh, bh, bh, bh],
+        },
+    ]);
+
+    let nib_offs = [ctx.c[0], ctx.c[4], ctx.c[8], ctx.c12, ctx.c16, ctx.c20, ctx.c24, ctx.c28];
+    let mut tmp_h = [0u32; 8];
+    for wpart in 0..4usize {
+        let w_word = g.id();
+        insts.push(Qwen3SpirvInst::OpCompositeExtract {
+            result_type: ctx.id_u32,
+            result_id: w_word,
+            composite: wv,
+            index: wpart as u32,
+        });
+        let mut nibs = [0u32; 8];
+        for ni in 0..8usize {
+            let nid = g.id();
+            match ni {
+                0 => insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_BITWISE_AND,
+                    result_type: ctx.id_u32,
+                    result_id: nid,
+                    lhs: w_word,
+                    rhs: ctx.c15,
+                }),
+                7 => insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_SHIFT_RIGHT_LOGICAL,
+                    result_type: ctx.id_u32,
+                    result_id: nid,
+                    lhs: w_word,
+                    rhs: nib_offs[7],
+                }),
+                _ => insts.push(Qwen3SpirvInst::OpBitFieldUExtract {
+                    result_type: ctx.id_u32,
+                    result_id: nid,
+                    base: w_word,
+                    offset: nib_offs[ni],
+                    count: ctx.c[4],
+                }),
+            }
+            nibs[ni] = nid;
+        }
+        let nib_lo_v4u = g.id();
+        let nib_hi_v4u = g.id();
+        let nib_lo_v4h = g.id();
+        let nib_hi_v4h = g.id();
+        let w_lo_h = g.id();
+        let w_hi_h = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpCompositeConstruct {
+                result_type: ctx.id_v4u32,
+                result_id: nib_lo_v4u,
+                constituents: vec![nibs[0], nibs[1], nibs[2], nibs[3]],
+            },
+            Qwen3SpirvInst::OpCompositeConstruct {
+                result_type: ctx.id_v4u32,
+                result_id: nib_hi_v4u,
+                constituents: vec![nibs[4], nibs[5], nibs[6], nibs[7]],
+            },
+            Qwen3SpirvInst::OpConvertUToF {
+                result_type: ctx.id_v4f16,
+                result_id: nib_lo_v4h,
+                val: nib_lo_v4u,
+            },
+            Qwen3SpirvInst::OpConvertUToF {
+                result_type: ctx.id_v4f16,
+                result_id: nib_hi_v4h,
+                val: nib_hi_v4u,
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: ctx.id_v4f16,
+                result_id: w_lo_h,
+                ext_set: ctx.id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![nib_lo_v4h, scale_v4h, bias_v4h],
+            },
+            Qwen3SpirvInst::OpExtInst {
+                result_type: ctx.id_v4f16,
+                result_id: w_hi_h,
+                ext_set: ctx.id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![nib_hi_v4h, scale_v4h, bias_v4h],
+            },
+        ]);
+
+        let wh0 = wpart * 2;
+        let wh1 = wh0 + 1;
+        for (t, tmp_slot) in tmp_h.iter_mut().enumerate().take(tile_t) {
+            let off0 = ctx.c_sa_offs[t * 8 + wh0];
+            let off1 = ctx.c_sa_offs[t * 8 + wh1];
+            let sa_i0 = if t == 0 && wh0 == 0 {
+                ctx.sa_rd_base
+            } else {
+                let id = g.id();
+                insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_IADD,
+                    result_type: ctx.id_u32,
+                    result_id: id,
+                    lhs: ctx.sa_rd_base,
+                    rhs: off0,
+                });
+                id
+            };
+            let sa_i1 = g.id();
+            let psa_r0 = g.id();
+            let psa_r1 = g.id();
+            let xh0 = g.id();
+            let xh1 = g.id();
+            let m0 = g.id();
+            let m1 = g.id();
+            insts.extend([
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_IADD,
+                    result_type: ctx.id_u32,
+                    result_id: sa_i1,
+                    lhs: ctx.sa_rd_base,
+                    rhs: off1,
+                },
+                Qwen3SpirvInst::OpAccessChain {
+                    result_type: ctx.id_ptr_wg_v4f16,
+                    result_id: psa_r0,
+                    base: ctx.id_var_sa,
+                    indexes: vec![sa_i0],
+                },
+                Qwen3SpirvInst::OpAccessChain {
+                    result_type: ctx.id_ptr_wg_v4f16,
+                    result_id: psa_r1,
+                    base: ctx.id_var_sa,
+                    indexes: vec![sa_i1],
+                },
+                Qwen3SpirvInst::OpLoad {
+                    result_type: ctx.id_v4f16,
+                    result_id: xh0,
+                    ptr: psa_r0,
+                },
+                Qwen3SpirvInst::OpLoad {
+                    result_type: ctx.id_v4f16,
+                    result_id: xh1,
+                    ptr: psa_r1,
+                },
+            ]);
+            if wpart == 0 {
+                insts.push(Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FMUL,
+                    result_type: ctx.id_v4f16,
+                    result_id: m0,
+                    lhs: xh0,
+                    rhs: w_lo_h,
+                });
+            } else {
+                insts.push(Qwen3SpirvInst::OpExtInst {
+                    result_type: ctx.id_v4f16,
+                    result_id: m0,
+                    ext_set: ctx.id_glsl,
+                    inst: GLSL_FMA,
+                    operands: vec![xh0, w_lo_h, *tmp_slot],
+                });
+            }
+            insts.push(Qwen3SpirvInst::OpExtInst {
+                result_type: ctx.id_v4f16,
+                result_id: m1,
+                ext_set: ctx.id_glsl,
+                inst: GLSL_FMA,
+                operands: vec![xh1, w_hi_h, m0],
+            });
+            *tmp_slot = m1;
+        }
+    }
+
+    for t in 0..tile_t {
+        let e0 = g.id();
+        let e1 = g.id();
+        let e2 = g.id();
+        let e3 = g.id();
+        let s01 = g.id();
+        let s23 = g.id();
+        let sh_sum = g.id();
+        let sf_sum = g.id();
+        let sf_masked = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: ctx.id_f16,
+                result_id: e0,
+                composite: tmp_h[t],
+                index: 0,
+            },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: ctx.id_f16,
+                result_id: e1,
+                composite: tmp_h[t],
+                index: 1,
+            },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: ctx.id_f16,
+                result_id: e2,
+                composite: tmp_h[t],
+                index: 2,
+            },
+            Qwen3SpirvInst::OpCompositeExtract {
+                result_type: ctx.id_f16,
+                result_id: e3,
+                composite: tmp_h[t],
+                index: 3,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: ctx.id_f16,
+                result_id: s01,
+                lhs: e0,
+                rhs: e1,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: ctx.id_f16,
+                result_id: s23,
+                lhs: e2,
+                rhs: e3,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: ctx.id_f16,
+                result_id: sh_sum,
+                lhs: s01,
+                rhs: s23,
+            },
+            Qwen3SpirvInst::OpFConvert {
+                result_type: ctx.id_f32,
+                result_id: sf_sum,
+                val: sh_sum,
+            },
+            Qwen3SpirvInst::OpSelect {
+                result_type: ctx.id_f32,
+                result_id: sf_masked,
+                cond: u_ok,
+                obj1: sf_sum,
+                obj2: ctx.cf0,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: ctx.id_f32,
+                result_id: acc_next[t],
+                lhs: phi_acc[t],
+                rhs: sf_masked,
+            },
+        ]);
+    }
+
+    // Barrier 2: ensure all threads finished reading sA before next K-tile overwrites sA
+    insts.extend([
+        Qwen3SpirvInst::OpControlBarrier {
+            exec_scope: ctx.c[2],
+            mem_scope: ctx.c[2],
+            semantics: ctx.c_barsem,
+        },
+        Qwen3SpirvInst::OpBranch(lbl_cont),
+        Qwen3SpirvInst::OpLabel(lbl_cont),
+        Qwen3SpirvInst::OpBinary {
+            opcode: OP_IADD,
+            result_type: ctx.id_u32,
+            result_id: ku_next,
+            lhs: phi_ku,
+            rhs: ctx.c[8],
+        },
+        Qwen3SpirvInst::OpBranch(lbl_hdr),
+        Qwen3SpirvInst::OpLabel(lbl_merge),
+    ]);
+
+    // 8-lane subgroup butterfly reduction (3 ShuffleXors: mask=4, 2, 1)
+    let mut reduced = [0u32; 8];
+    let masks = [ctx.c[4], ctx.c[2], ctx.c[1]];
+    for t in 0..tile_t {
+        let mut cur = phi_acc[t];
+        for &mask in &masks {
+            let peer = g.id();
+            let sum = g.id();
+            insts.extend([
+                Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
+                    result_type: ctx.id_f32,
+                    result_id: peer,
+                    exec_scope: ctx.c[3],
+                    val: cur,
+                    mask,
+                },
+                Qwen3SpirvInst::OpBinary {
+                    opcode: OP_FADD,
+                    result_type: ctx.id_f32,
+                    result_id: sum,
+                    lhs: cur,
+                    rhs: peer,
+                },
+            ]);
+            cur = sum;
+        }
+        reduced[t] = cur;
+    }
+
+    let lbl_row_in = g.id();
+    let lbl_row_out = g.id();
+    let lbl_l0_in = g.id();
+    let lbl_l0_out = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_row_out,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: ctx.row_ok,
+            t: lbl_row_in,
+            f: lbl_row_out,
+        },
+        Qwen3SpirvInst::OpLabel(lbl_row_in),
+        Qwen3SpirvInst::OpSelectionMerge {
+            merge: lbl_l0_out,
+            control: 0,
+        },
+        Qwen3SpirvInst::OpBranchConditional {
+            cond: ctx.is_l0,
+            t: lbl_l0_in,
+            f: lbl_l0_out,
+        },
+        Qwen3SpirvInst::OpLabel(lbl_l0_in),
+    ]);
+
+    for t in 0..tile_t {
+        let lbl_t_end = if t > 0 {
+            let lbl_t_in = g.id();
+            let lbl_t_done = g.id();
+            insts.extend([
+                Qwen3SpirvInst::OpSelectionMerge {
+                    merge: lbl_t_done,
+                    control: 0,
+                },
+                Qwen3SpirvInst::OpBranchConditional {
+                    cond: valid[t],
+                    t: lbl_t_in,
+                    f: lbl_t_done,
+                },
+                Qwen3SpirvInst::OpLabel(lbl_t_in),
+            ]);
+            Some(lbl_t_done)
+        } else {
+            None
+        };
+        let yo = g.id();
+        let yi = g.id();
+        let py = g.id();
+        let lbl_res_t = g.id();
+        let lbl_res_f = g.id();
+        let lbl_res_m = g.id();
+        let old = g.id();
+        let out_val = g.id();
+        insts.extend([
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IMUL,
+                result_type: ctx.id_u32,
+                result_id: yo,
+                lhs: tr[t],
+                rhs: ctx.n_val,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_IADD,
+                result_type: ctx.id_u32,
+                result_id: yi,
+                lhs: yo,
+                rhs: ctx.dr,
+            },
+            Qwen3SpirvInst::OpAccessChain {
+                result_type: ctx.id_ptr_sb_f32,
+                result_id: py,
+                base: ctx.id_var_y,
+                indexes: vec![ctx.c[0], yi],
+            },
+            Qwen3SpirvInst::OpSelectionMerge {
+                merge: lbl_res_m,
+                control: 0,
+            },
+            Qwen3SpirvInst::OpBranchConditional {
+                cond: ctx.has_res,
+                t: lbl_res_t,
+                f: lbl_res_f,
+            },
+            Qwen3SpirvInst::OpLabel(lbl_res_t),
+            Qwen3SpirvInst::OpLoad {
+                result_type: ctx.id_f32,
+                result_id: old,
+                ptr: py,
+            },
+            Qwen3SpirvInst::OpBinary {
+                opcode: OP_FADD,
+                result_type: ctx.id_f32,
+                result_id: out_val,
+                lhs: old,
+                rhs: reduced[t],
+            },
+            Qwen3SpirvInst::OpStore {
+                ptr: py,
+                obj: out_val,
+            },
+            Qwen3SpirvInst::OpBranch(lbl_res_m),
+            Qwen3SpirvInst::OpLabel(lbl_res_f),
+            Qwen3SpirvInst::OpStore {
+                ptr: py,
+                obj: reduced[t],
+            },
+            Qwen3SpirvInst::OpBranch(lbl_res_m),
+            Qwen3SpirvInst::OpLabel(lbl_res_m),
+        ]);
+        if let Some(lbl_t_done) = lbl_t_end {
+            insts.extend([
+                Qwen3SpirvInst::OpBranch(lbl_t_done),
+                Qwen3SpirvInst::OpLabel(lbl_t_done),
+            ]);
+        }
+    }
+
+    insts.extend([
+        Qwen3SpirvInst::OpBranch(lbl_l0_out),
+        Qwen3SpirvInst::OpLabel(lbl_l0_out),
+        Qwen3SpirvInst::OpBranch(lbl_row_out),
+        Qwen3SpirvInst::OpLabel(lbl_row_out),
+        Qwen3SpirvInst::OpBranch(lbl_done),
+    ]);
+}
+
+/// Wave 28 v3: `sA`-Only `128 B` Full-Cache-Line (`8` lanes/row × `uvec4` = `128 B/row`, `K_TILE=256`,
+/// `4.5 KiB` `vec4<f16>` SRAM, ZERO `sB`, ZERO `sC`, ZERO bank conflicts) + Direct-Register `v4half` Q4 GEMM
+/// (`arch_id = 48`, `noble_q4_gemm_batch16_uvec4_bf16`).
+///
+/// - `LocalSize = (32, 8, 1)` (`256` threads = `8` SIMDgroups = `32` rows/WG, `8` lanes/row).
+/// - `Grid = (1, ceil(N/32), ceil(B/16))`.
+/// - Eliminates the `64 B` half-cache-line DRAM over-fetch of `4` lanes/row AND halves barriers (`K/256`).
+pub fn emit_spirv15_borealis_q4_gemm_batch16_f16_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    let mut g = IdGen::new();
+    let id_glsl = g.id();
+    let id_void = g.id();
+    let id_fn_type = g.id();
+    let id_main = g.id();
+    let id_bool = g.id();
+    let id_u32 = g.id();
+    let id_f16 = g.id();
+    let id_f32 = g.id();
+    let id_v3u32 = g.id();
+    let id_v4u32 = g.id();
+    let id_v4f16 = g.id();
+    let id_v4f32 = g.id();
+    let id_ptr_in_v3u32 = g.id();
+    let id_var_wgid = g.id();
+    let id_var_lid = g.id();
+
+    let mut c = [0u32; 9];
+    for slot in &mut c {
+        *slot = g.id();
+    }
+    let c9 = g.id();
+    let c12 = g.id();
+    let c15 = g.id();
+    let c16 = g.id();
+    let c20 = g.id();
+    let c24 = g.id();
+    let c28 = g.id();
+    let c32 = g.id();
+    let c36 = g.id();
+    let c72 = g.id();
+    let c576 = g.id();
+    let c_hi_mask = g.id();
+    let c_barsem = g.id();
+    let cf0 = g.id();
+    let mut c_sa_offs = Vec::with_capacity(64);
+    for _ in 0..64 {
+        c_sa_offs.push(g.id());
+    }
+
+    let id_arr_v4f32 = g.id();
+    let id_struct_v4f32 = g.id();
+    let id_ptr_sb_sv4f32 = g.id();
+    let id_ptr_sb_v4f32 = g.id();
+    let id_arr_v4u32 = g.id();
+    let id_struct_v4u32 = g.id();
+    let id_ptr_sb_sv4u32 = g.id();
+    let id_ptr_sb_v4u32 = g.id();
+    let id_arr_u32 = g.id();
+    let id_struct_u32 = g.id();
+    let id_ptr_sb_su32 = g.id();
+    let id_ptr_sb_u32 = g.id();
+    let id_arr_f32 = g.id();
+    let id_struct_f32 = g.id();
+    let id_ptr_sb_sf32 = g.id();
+    let id_ptr_sb_f32 = g.id();
+    let id_struct_pc = g.id();
+    let id_ptr_pc_st = g.id();
+    let id_ptr_pc_u32 = g.id();
+    let id_wg_sa = g.id();
+    let id_ptr_wg_sa = g.id();
+    let id_ptr_wg_v4f16 = g.id();
+
+    let id_var_x = g.id();
+    let id_var_w = g.id();
+    let id_var_s = g.id();
+    let id_var_b = g.id();
+    let id_var_y = g.id();
+    let id_var_pc = g.id();
+    let id_var_sa = g.id();
+
+    let mut insts = vec![
+        Qwen3SpirvInst::OpCapability(CAP_SHADER),
+        Qwen3SpirvInst::OpCapability(CAP_FLOAT16),
+        Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM),
+        Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_SHUFFLE),
+        Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL),
+        Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".to_string()),
+        Qwen3SpirvInst::OpExtInstImport {
+            result_id: id_glsl,
+            name: "GLSL.std.450".to_string(),
+        },
+        Qwen3SpirvInst::OpMemoryModel {
+            addressing: ADDR_LOGICAL,
+            memory: MEM_VULKAN,
+        },
+        Qwen3SpirvInst::OpEntryPoint {
+            exec_model: EXEC_GLCOMPUTE,
+            entry_id: id_main,
+            name: "noble_q4_gemm_batch16_uvec4_bf16".to_string(),
+            interface_ids: vec![
+                id_var_wgid,
+                id_var_lid,
+                id_var_x,
+                id_var_w,
+                id_var_s,
+                id_var_b,
+                id_var_y,
+                id_var_pc,
+                id_var_sa,
+            ],
+        },
+        Qwen3SpirvInst::OpExecutionMode {
+            entry_id: id_main,
+            mode: MODE_LOCAL_SIZE,
+            literals: vec![32, 8, 1],
+        },
+        // Decorations
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_wgid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_WORKGROUP_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_var_lid,
+            decoration: DEC_BUILTIN,
+            literals: vec![BUILTIN_LOCAL_INVOCATION_ID],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_arr_v4f32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![16],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_struct_v4f32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_v4f32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_arr_v4u32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![16],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_struct_v4u32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_v4u32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_arr_u32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_struct_u32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_u32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_arr_f32,
+            decoration: DEC_ARRAY_STRIDE,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_struct_f32,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_f32,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpDecorate {
+            target: id_struct_pc,
+            decoration: DEC_BLOCK,
+            literals: vec![],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_pc,
+            member: 0,
+            decoration: DEC_OFFSET,
+            literals: vec![0],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_pc,
+            member: 1,
+            decoration: DEC_OFFSET,
+            literals: vec![4],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_pc,
+            member: 2,
+            decoration: DEC_OFFSET,
+            literals: vec![8],
+        },
+        Qwen3SpirvInst::OpMemberDecorate {
+            struct_type: id_struct_pc,
+            member: 3,
+            decoration: DEC_OFFSET,
+            literals: vec![12],
+        },
+        Qwen3SpirvInst::OpDecorate { target: id_var_x, decoration: DEC_DESC_SET, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_x, decoration: DEC_BINDING, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_w, decoration: DEC_DESC_SET, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_w, decoration: DEC_BINDING, literals: vec![1] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_s, decoration: DEC_DESC_SET, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_s, decoration: DEC_BINDING, literals: vec![2] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_b, decoration: DEC_DESC_SET, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_b, decoration: DEC_BINDING, literals: vec![3] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_y, decoration: DEC_DESC_SET, literals: vec![0] },
+        Qwen3SpirvInst::OpDecorate { target: id_var_y, decoration: DEC_BINDING, literals: vec![4] },
+        // Types
+        Qwen3SpirvInst::OpTypeVoid(id_void),
+        Qwen3SpirvInst::OpTypeFunction {
+            result_id: id_fn_type,
+            ret: id_void,
+            params: vec![],
+        },
+        Qwen3SpirvInst::OpTypeBool(id_bool),
+        Qwen3SpirvInst::OpTypeInt { result_id: id_u32, width: 32, signedness: 0 },
+        Qwen3SpirvInst::OpTypeFloat { result_id: id_f16, width: 16 },
+        Qwen3SpirvInst::OpTypeFloat { result_id: id_f32, width: 32 },
+        Qwen3SpirvInst::OpTypeVector { result_id: id_v3u32, component: id_u32, count: 3 },
+        Qwen3SpirvInst::OpTypeVector { result_id: id_v4u32, component: id_u32, count: 4 },
+        Qwen3SpirvInst::OpTypeVector { result_id: id_v4f16, component: id_f16, count: 4 },
+        Qwen3SpirvInst::OpTypeVector { result_id: id_v4f32, component: id_f32, count: 4 },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_in_v3u32,
+            storage_class: SC_INPUT,
+            pointee: id_v3u32,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_v3u32,
+            result_id: id_var_wgid,
+            storage_class: SC_INPUT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_in_v3u32,
+            result_id: id_var_lid,
+            storage_class: SC_INPUT,
+        },
+    ];
+
+    for (val, &cid) in c.iter().enumerate() {
+        insts.push(Qwen3SpirvInst::OpConstant {
+            result_type: id_u32,
+            result_id: cid,
+            word: val as u32,
+        });
+    }
+    insts.extend([
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c9, word: 9 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c12, word: 12 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c15, word: 15 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c16, word: 16 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c20, word: 20 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c24, word: 24 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c28, word: 28 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c32, word: 32 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c36, word: 36 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c72, word: 72 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c576, word: 576 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_hi_mask, word: 0xFFFF_0000 },
+        Qwen3SpirvInst::OpConstant { result_type: id_u32, result_id: c_barsem, word: BARRIER_WG_ACQREL },
+        Qwen3SpirvInst::OpConstant { result_type: id_f32, result_id: cf0, word: 0 },
+    ]);
+    for t in 0..8u32 {
+        for wh in 0..8u32 {
+            insts.push(Qwen3SpirvInst::OpConstant {
+                result_type: id_u32,
+                result_id: c_sa_offs[(t * 8 + wh) as usize],
+                word: t * 72 + wh,
+            });
+        }
+    }
+
+    insts.extend([
+        // Storage buffers + push constants + 2.25 KiB sA[288] vec4<f16>
+        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_v4f32, element: id_v4f32 },
+        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_v4f32, members: vec![id_arr_v4f32] },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_sv4f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_struct_v4f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_v4f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_v4f32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_v4u32, element: id_v4u32 },
+        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_v4u32, members: vec![id_arr_v4u32] },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_sv4u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_struct_v4u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_v4u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_v4u32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_u32, element: id_u32 },
+        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_u32, members: vec![id_arr_u32] },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_su32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_struct_u32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_u32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeRuntimeArray { result_id: id_arr_f32, element: id_f32 },
+        Qwen3SpirvInst::OpTypeStruct { result_id: id_struct_f32, members: vec![id_arr_f32] },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_sf32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_struct_f32,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_sb_f32,
+            storage_class: SC_STORAGE_BUFFER,
+            pointee: id_f32,
+        },
+        Qwen3SpirvInst::OpTypeStruct {
+            result_id: id_struct_pc,
+            members: vec![id_u32, id_u32, id_u32, id_u32],
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_st,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_struct_pc,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_pc_u32,
+            storage_class: SC_PUSH_CONSTANT,
+            pointee: id_u32,
+        },
+        Qwen3SpirvInst::OpTypeArray {
+            result_id: id_wg_sa,
+            element: id_v4f16,
+            length_id: c576,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_sa,
+            storage_class: SC_WORKGROUP,
+            pointee: id_wg_sa,
+        },
+        Qwen3SpirvInst::OpTypePointer {
+            result_id: id_ptr_wg_v4f16,
+            storage_class: SC_WORKGROUP,
+            pointee: id_v4f16,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_sv4f32,
+            result_id: id_var_x,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_sv4u32,
+            result_id: id_var_w,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_su32,
+            result_id: id_var_s,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_su32,
+            result_id: id_var_b,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_sb_sf32,
+            result_id: id_var_y,
+            storage_class: SC_STORAGE_BUFFER,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_pc_st,
+            result_id: id_var_pc,
+            storage_class: SC_PUSH_CONSTANT,
+        },
+        Qwen3SpirvInst::OpVariable {
+            result_type: id_ptr_wg_sa,
+            result_id: id_var_sa,
+            storage_class: SC_WORKGROUP,
+        },
+    ]);
+
+    // Function body
+    let lbl_entry = g.id();
+    let wgid = g.id();
+    let lid = g.id();
+    let wg_y = g.id();
+    let wg_z = g.id();
+    let lx = g.id();
+    let sg = g.id();
+    let p_n = g.id();
+    let n_val = g.id();
+    let p_k = g.id();
+    let k_val = g.id();
+    let p_fb = g.id();
+    let fb_val = g.id();
+    let p_do = g.id();
+    let dst_off = g.id();
+    let lane = g.id();
+    let row_in_sg = g.id();
+    let sg4 = g.id();
+    let lrow = g.id();
+    let wgy32 = g.id();
+    let row = g.id();
+    let t_base = g.id();
+    let batch_n = g.id();
+    let add_res = g.id();
+    let has_res = g.id();
+    let is_l0 = g.id();
+    let row_ok = g.id();
+    let n_m1 = g.id();
+    let row_safe = g.id();
+    let k_uvec = g.id();
+    let k_groups = g.id();
+    let k_vec4 = g.id();
+    let k_v4_m1 = g.id();
+    let k_u_m1 = g.id();
+    let w_rbase = g.id();
+    let g_rbase = g.id();
+    let dr = g.id();
+    let t_lim = g.id();
+    let lim_lt_b = g.id();
+    let p_end = g.id();
+    // Bank-conflict-free sA store/read offsets (stride 72 = 8 lanes * 9 vec4<f16>s):
+    // tile_t <= 4: st_t4 = sg >> 1, st_kv4_4 = ((sg & 1) << 5) + lx,
+    //              sa_st_off4 = st_t4*72 + (st_kv4_4 >> 3)*9 + (st_kv4_4 & 7)
+    // tile_t > 4:  sa_st_off8a = sg*72 + (lx >> 3)*9 + (lx & 7), sa_st_off8b = sa_st_off8a + 36
+    // read:        lane*9 + t*72 + wh
+    let st_t4 = g.id();
+    let st_h4 = g.id();
+    let st_h4_32 = g.id();
+    let st_kv4_4 = g.id();
+    let st_t4_72 = g.id();
+    let st_l4 = g.id();
+    let st_l4_9 = g.id();
+    let st_wh4 = g.id();
+    let sa_st4_tmp = g.id();
+    let sa_st_off4 = g.id();
+    let sg72 = g.id();
+    let lx_grp = g.id();
+    let lx_grp9 = g.id();
+    let lx_wh = g.id();
+    let sa_st8_tmp = g.id();
+    let sa_st_off8a = g.id();
+    let sa_st_off8b = g.id();
+    let sa_rd_base = g.id();
+
+    let lbl_pass_hdr = g.id();
+    let lbl_pass_body = g.id();
+    let lbl_pass_cont = g.id();
+    let lbl_pass_merge = g.id();
+    let phi_poff = g.id();
+    let poff_next = g.id();
+
+    insts.extend([
+        Qwen3SpirvInst::OpFunction {
+            result_type: id_void,
+            result_id: id_main,
+            control: 0,
+            fn_type: id_fn_type,
+        },
+        Qwen3SpirvInst::OpLabel(lbl_entry),
+        Qwen3SpirvInst::OpLoad { result_type: id_v3u32, result_id: wgid, ptr: id_var_wgid },
+        Qwen3SpirvInst::OpLoad { result_type: id_v3u32, result_id: lid, ptr: id_var_lid },
+        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: wg_y, composite: wgid, index: 1 },
+        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: wg_z, composite: wgid, index: 2 },
+        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: lx, composite: lid, index: 0 },
+        Qwen3SpirvInst::OpCompositeExtract { result_type: id_u32, result_id: sg, composite: lid, index: 1 },
+        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_n, base: id_var_pc, indexes: vec![c[0]] },
+        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: n_val, ptr: p_n },
+        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_k, base: id_var_pc, indexes: vec![c[1]] },
+        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: k_val, ptr: p_k },
+        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_fb, base: id_var_pc, indexes: vec![c[2]] },
+        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: fb_val, ptr: p_fb },
+        Qwen3SpirvInst::OpAccessChain { result_type: id_ptr_pc_u32, result_id: p_do, base: id_var_pc, indexes: vec![c[3]] },
+        Qwen3SpirvInst::OpLoad { result_type: id_u32, result_id: dst_off, ptr: p_do },
+        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lane, lhs: lx, rhs: c[7] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: row_in_sg, lhs: lx, rhs: c[3] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: sg4, lhs: sg, rhs: c[2] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: lrow, lhs: sg4, rhs: row_in_sg },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: wgy32, lhs: wg_y, rhs: c[5] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: row, lhs: wgy32, rhs: lrow },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: t_base, lhs: wg_z, rhs: c[4] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: batch_n, lhs: fb_val, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: add_res, lhs: fb_val, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_INOT_EQUAL, result_type: id_bool, result_id: has_res, lhs: add_res, rhs: c[0] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: is_l0, lhs: lane, rhs: c[0] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: row_ok, lhs: row, rhs: n_val },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: n_m1, lhs: n_val, rhs: c[1] },
+        Qwen3SpirvInst::OpSelect { result_type: id_u32, result_id: row_safe, cond: row_ok, obj1: row, obj2: n_m1 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_uvec, lhs: k_val, rhs: c[5] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_groups, lhs: k_val, rhs: c[6] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: k_vec4, lhs: k_val, rhs: c[2] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: k_v4_m1, lhs: k_vec4, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: k_u_m1, lhs: k_uvec, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: w_rbase, lhs: row_safe, rhs: k_uvec },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: g_rbase, lhs: row_safe, rhs: k_groups },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: dr, lhs: dst_off, rhs: row },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: t_lim, lhs: t_base, rhs: c16 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: lim_lt_b, lhs: t_lim, rhs: batch_n },
+        Qwen3SpirvInst::OpSelect { result_type: id_u32, result_id: p_end, cond: lim_lt_b, obj1: t_lim, obj2: batch_n },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: st_t4, lhs: sg, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: st_h4, lhs: sg, rhs: c[1] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_LEFT_LOGICAL, result_type: id_u32, result_id: st_h4_32, lhs: st_h4, rhs: c[5] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: st_kv4_4, lhs: st_h4_32, rhs: lx },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: st_t4_72, lhs: st_t4, rhs: c72 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: st_l4, lhs: st_kv4_4, rhs: c[3] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: st_l4_9, lhs: st_l4, rhs: c9 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: st_wh4, lhs: st_kv4_4, rhs: c[7] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st4_tmp, lhs: st_t4_72, rhs: st_l4_9 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off4, lhs: sa_st4_tmp, rhs: st_wh4 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: sg72, lhs: sg, rhs: c72 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_SHIFT_RIGHT_LOGICAL, result_type: id_u32, result_id: lx_grp, lhs: lx, rhs: c[3] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: lx_grp9, lhs: lx_grp, rhs: c9 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_BITWISE_AND, result_type: id_u32, result_id: lx_wh, lhs: lx, rhs: c[7] },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st8_tmp, lhs: sg72, rhs: lx_grp9 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off8a, lhs: sa_st8_tmp, rhs: lx_wh },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: sa_st_off8b, lhs: sa_st_off8a, rhs: c36 },
+        Qwen3SpirvInst::OpBinary { opcode: OP_IMUL, result_type: id_u32, result_id: sa_rd_base, lhs: lane, rhs: c9 },
+        Qwen3SpirvInst::OpBranch(lbl_pass_hdr),
+        Qwen3SpirvInst::OpLabel(lbl_pass_hdr),
+        Qwen3SpirvInst::OpPhi {
+            result_type: id_u32,
+            result_id: phi_poff,
+            pairs: vec![(c[0], lbl_entry), (poff_next, lbl_pass_cont)],
+        },
+    ]);
+
+    let p_t0 = g.id();
+    let in_p = g.id();
+    let rem = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: p_t0, lhs: t_base, rhs: phi_poff },
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: in_p, lhs: p_t0, rhs: p_end },
+        Qwen3SpirvInst::OpLoopMerge { merge: lbl_pass_merge, cont: lbl_pass_cont, control: 0 },
+        Qwen3SpirvInst::OpBranchConditional { cond: in_p, t: lbl_pass_body, f: lbl_pass_merge },
+        Qwen3SpirvInst::OpLabel(lbl_pass_body),
+        Qwen3SpirvInst::OpBinary { opcode: OP_ISUB, result_type: id_u32, result_id: rem, lhs: p_end, rhs: p_t0 },
+    ]);
+
+    let ctx = F16BatchEmitCtx {
+        id_bool,
+        id_u32,
+        id_f16,
+        id_f32,
+        id_v4u32,
+        id_v4f16,
+        id_v4f32,
+        id_ptr_sb_v4f32,
+        id_ptr_sb_v4u32,
+        id_ptr_sb_u32,
+        id_ptr_sb_f32,
+        id_ptr_wg_v4f16,
+        id_glsl,
+        id_var_x,
+        id_var_w,
+        id_var_s,
+        id_var_b,
+        id_var_y,
+        id_var_sa,
+        c,
+        c12,
+        c15,
+        c16,
+        c20,
+        c24,
+        c28,
+        c32,
+        c_hi_mask,
+        c_barsem,
+        c_sa_offs,
+        cf0,
+        lx,
+        sg,
+        lane,
+        st_t4,
+        st_kv4_4,
+        sa_st_off4,
+        sa_st_off8a,
+        sa_st_off8b,
+        sa_rd_base,
+        n_val,
+        k_uvec,
+        k_vec4,
+        k_v4_m1,
+        k_u_m1,
+        w_rbase,
+        g_rbase,
+        dr,
+        row_ok,
+        is_l0,
+        has_res,
+    };
+
+    // Uniform 5-way specialization: rem<=2 -> T=2, rem<=4 -> T=4, rem==5 -> T=5, rem==6 -> T=6, else T=8
+    let cmp_le2 = g.id();
+    let lbl_t2 = g.id();
+    let lbl_gt2 = g.id();
+    let lbl_sel_m1 = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le2, lhs: rem, rhs: c[3] },
+        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m1, control: 0 },
+        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le2, t: lbl_t2, f: lbl_gt2 },
+        Qwen3SpirvInst::OpLabel(lbl_t2),
+    ]);
+    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 2, entry_lbl: lbl_t2, p_t0, p_end, lbl_done: lbl_sel_m1 });
+
+    let cmp_le4 = g.id();
+    let lbl_t4 = g.id();
+    let lbl_gt4 = g.id();
+    let lbl_sel_m2 = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpLabel(lbl_gt2),
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le4, lhs: rem, rhs: c[5] },
+        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m2, control: 0 },
+        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le4, t: lbl_t4, f: lbl_gt4 },
+        Qwen3SpirvInst::OpLabel(lbl_t4),
+    ]);
+    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 4, entry_lbl: lbl_t4, p_t0, p_end, lbl_done: lbl_sel_m2 });
+
+    let cmp_eq5 = g.id();
+    let lbl_t5 = g.id();
+    let lbl_gt5 = g.id();
+    let lbl_sel_m2b = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpLabel(lbl_gt4),
+        Qwen3SpirvInst::OpBinary { opcode: OP_IEQUAL, result_type: id_bool, result_id: cmp_eq5, lhs: rem, rhs: c[5] },
+        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m2b, control: 0 },
+        Qwen3SpirvInst::OpBranchConditional { cond: cmp_eq5, t: lbl_t5, f: lbl_gt5 },
+        Qwen3SpirvInst::OpLabel(lbl_t5),
+    ]);
+    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 5, entry_lbl: lbl_t5, p_t0, p_end, lbl_done: lbl_sel_m2b });
+
+    let cmp_le6 = g.id();
+    let lbl_t6 = g.id();
+    let lbl_t8 = g.id();
+    let lbl_sel_m3 = g.id();
+    insts.extend([
+        Qwen3SpirvInst::OpLabel(lbl_gt5),
+        Qwen3SpirvInst::OpBinary { opcode: OP_ULESS_THAN, result_type: id_bool, result_id: cmp_le6, lhs: rem, rhs: c[7] },
+        Qwen3SpirvInst::OpSelectionMerge { merge: lbl_sel_m3, control: 0 },
+        Qwen3SpirvInst::OpBranchConditional { cond: cmp_le6, t: lbl_t6, f: lbl_t8 },
+        Qwen3SpirvInst::OpLabel(lbl_t6),
+    ]);
+    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 6, entry_lbl: lbl_t6, p_t0, p_end, lbl_done: lbl_sel_m3 });
+
+    insts.push(Qwen3SpirvInst::OpLabel(lbl_t8));
+    emit_f16_tile_block(&mut insts, &mut g, &ctx, F16TileBlockSpec { tile_t: 8, entry_lbl: lbl_t8, p_t0, p_end, lbl_done: lbl_sel_m3 });
+
+    insts.extend([
+        Qwen3SpirvInst::OpLabel(lbl_sel_m3),
+        Qwen3SpirvInst::OpBranch(lbl_sel_m2b),
+        Qwen3SpirvInst::OpLabel(lbl_sel_m2b),
+        Qwen3SpirvInst::OpBranch(lbl_sel_m2),
+        Qwen3SpirvInst::OpLabel(lbl_sel_m2),
+        Qwen3SpirvInst::OpBranch(lbl_sel_m1),
+        Qwen3SpirvInst::OpLabel(lbl_sel_m1),
+        Qwen3SpirvInst::OpBranch(lbl_pass_cont),
+        Qwen3SpirvInst::OpLabel(lbl_pass_cont),
+        Qwen3SpirvInst::OpBinary { opcode: OP_IADD, result_type: id_u32, result_id: poff_next, lhs: phi_poff, rhs: c[8] },
+        Qwen3SpirvInst::OpBranch(lbl_pass_hdr),
+        Qwen3SpirvInst::OpLabel(lbl_pass_merge),
+        Qwen3SpirvInst::OpReturn,
+        Qwen3SpirvInst::OpFunctionEnd,
+    ]);
+
+    finalize_spirv15("noble_q4_gemm_batch16_uvec4_bf16", g.bound(), &insts)
 }
