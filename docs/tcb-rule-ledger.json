@@ -1128,7 +1128,7 @@
     },
     {
       "path": "crates/noble-pcc/src/release/spec_manifest.rs",
-      "max_prod_loc": 1954,
+      "max_prod_loc": 570,
       "tier": "option_b_bedrock"
     },
     {

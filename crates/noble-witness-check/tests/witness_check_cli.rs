@@ -25,9 +25,8 @@ use noble_pcc::release::receipt::{
     OptionBStatementAuthority, VerificationDepth,
 };
 use noble_pcc::release::spec_manifest::{
-    compute_obligation_expr_blake3, compute_spec_profile_manifest_blake3,
-    verify_spec_profile_manifest, BoundObligationSexp, HardeningPolicy, ObligationClauseSexp,
-    ObligationExprSexp, SpecProfileIdentityInput, UntrustedSpecProfileManifest,
+    compute_spec_profile_manifest_blake3,
+    HardeningPolicy, SpecProfileIdentityInput, UntrustedSpecProfileManifest,
     SPEC_PROFILE_MANIFEST_SCHEMA,
 };
 use noble_pcc::release::{
@@ -601,12 +600,12 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
     let wrong_signer = TestLmsSigner::from_seed([0x22u8; 16], *blake3::hash(b"wrong-kp").as_bytes());
     let pubkey = signer.public_key();
     let sem_b3 = *blake3::hash(b"sem-closure").as_bytes();
-    let ast_b3 = compute_obligation_expr_blake3(&ObligationExprSexp::Bool(true));
+    let ast_b3 = *blake3::hash(b"manifest-target-ast").as_bytes();
     let manifest = sign_spec_manifest(&signer, 1, sem_b3, ast_b3);
     let raw_json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
 
     // 1. Positive library + CLI check
-    let w = verify_lms_manifest_json(&raw_json, &pubkey, &[], None).expect("valid manifest");
+    let w = verify_lms_manifest_json(&raw_json, &pubkey, &[]).expect("valid manifest");
     assert_eq!(w.spec_id(), manifest.spec_id);
     assert_eq!(w.contract_id(), manifest.contract_id);
     assert_eq!(w.abi_id(), manifest.abi_id);
@@ -624,27 +623,6 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
     assert_eq!(j["manifest_blake3"], manifest.manifest_blake3);
     assert_eq!(j["obligations_count"], 1);
 
-    // 2. Positive with canonical S-expr obligation
-    let verified_m = verify_spec_profile_manifest(&manifest, &pubkey, &[]).expect("verified");
-    let ob = BoundObligationSexp::from_verified_manifest(
-        &verified_m,
-        *blake3::hash(b"art-b3").as_bytes(),
-        vec![ObligationClauseSexp::TheoremTarget {
-            ast_blake3: ast_b3,
-            expr: ObligationExprSexp::Bool(true),
-        }],
-    )
-    .expect("valid obligation");
-    let sexp_path = dir.write("ob.sexp", ob.to_canonical_sexp().as_bytes());
-    let out_sexp = run_cli(&[
-        "verify-lms-manifest",
-        "--manifest", m_path.to_str().expect("utf8"),
-        "--lms-pubkey-hex", &pk_hex,
-        "--obligation-sexp", sexp_path.to_str().expect("utf8"),
-    ]);
-    assert_eq!(out_sexp.status.code(), Some(0));
-    assert_eq!(parse_stdout_json(&out_sexp)["obligations_count"], 1);
-
     // 3. Wrong caller-pinned pubkey -> E_MANIFEST_SIGNATURE_INVALID
     let wrong_pk = wrong_signer.public_key().to_hex();
     let bad_pk = run_cli(&["verify-lms-manifest", "--manifest", m_path.to_str().expect("utf8"), "--lms-pubkey-hex", &wrong_pk]);
@@ -658,14 +636,13 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
         &serde_json::to_string(&tampered).expect("json"),
         &pubkey,
         &[],
-        None,
     )
     .expect_err("tampered manifest must fail closed");
     assert_eq!(err_tamper.code, "E_MANIFEST_DIGEST_MISMATCH");
 
     // 5. Duplicate JSON key -> E_MANIFEST_DUPLICATE_JSON_KEY
     let dup_json = raw_json.replacen("\"max_stack_bytes\": 1024,", "\"max_stack_bytes\": 1024, \"max_stack_bytes\": 1024,", 1);
-    let err_dup = verify_lms_manifest_json(&dup_json, &pubkey, &[], None)
+    let err_dup = verify_lms_manifest_json(&dup_json, &pubkey, &[])
         .expect_err("duplicate key must fail closed");
     assert_eq!(err_dup.code, "E_MANIFEST_DUPLICATE_JSON_KEY");
 }
@@ -1258,7 +1235,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1284,7 +1260,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1340,7 +1315,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1379,7 +1353,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1405,7 +1378,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1431,7 +1403,6 @@ fn verify_option_b_export_fail_closed_controls() {
         expected_candidate_ssa_blake3: &real_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1449,7 +1420,7 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
     let signer = TestLmsSigner::from_seed([0x69u8; 16], *blake3::hash(b"p0-1-kp").as_bytes());
     let pubkey = signer.public_key();
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
-    let ast_b3 = compute_obligation_expr_blake3(&ObligationExprSexp::Bool(true));
+    let ast_b3 = *blake3::hash(b"decoy-target-ast").as_bytes();
     let manifest = sign_spec_manifest(&signer, 9, sw_closure, ast_b3);
     let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
 
@@ -1577,7 +1548,6 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
         expected_candidate_ssa_blake3: &spoofed_ssa_hex,
         expected_artifact_blake3: &real_art_hex,
         expected_prop_merkle_blake3: Some(&wrong_merkle_hex),
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -1588,42 +1558,6 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
     })
     .expect_err("mismatched expected_prop_merkle must fail closed");
     assert_eq!(err_merkle.code, "E_RELEASE_OPTB_MANIFEST_MISMATCH");
-
-    // 5. Verified `BoundObligationSexp` cross-check rejects mismatched `--artifact-blake3`
-    let verified_m = verify_spec_profile_manifest(&manifest, &pubkey, &[]).expect("verified manifest");
-    let ob = BoundObligationSexp::from_verified_manifest(
-        &verified_m,
-        real_art_b3,
-        vec![ObligationClauseSexp::TheoremTarget {
-            ast_blake3: ast_b3,
-            expr: ObligationExprSexp::Bool(true),
-        }],
-    )
-    .expect("valid obligation");
-    let ob_sexp = ob.to_canonical_sexp();
-    let err_ob = verify_option_b_export_standalone(&OptionBStandaloneRequest {
-        raw_ndjson: decoy_ndjson.as_bytes(),
-        manifest_json: &manifest_str,
-        pubkey: &pubkey,
-        resolved_sw_imports: &[],
-        target_theorem: "T",
-        artifact_def_name: "realBytes",
-        artifact_len: 4,
-        artifact_chunked: false,
-        expected_candidate_ssa_blake3: &spoofed_ssa_hex,
-        expected_artifact_blake3: &spoofed_art_hex,
-        expected_prop_merkle_blake3: None,
-        obligation_sexp: Some(&ob_sexp),
-        ssa_source: None,
-        prog_def_name: None,
-        entry_pre_def_name: None,
-        spec_def_name: None,
-        spec_ast_blake3: None,
-        require_spec_verified: false,
-        live_replay: None,
-    })
-    .expect_err("artifact_blake3 disagreeing with obligation-sexp must fail closed");
-    assert_eq!(err_ob.code, "E_OPTB_BINDING_MISMATCH");
 }
 
 #[test]
@@ -3135,7 +3069,6 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         expected_candidate_ssa_blake3: &genuine_ssa_hex,
         expected_artifact_blake3: &artifact_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -3352,7 +3285,6 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         expected_candidate_ssa_blake3: &genuine_ssa_hex,
         expected_artifact_blake3: &artifact_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: Some(ssa_src),
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -3377,7 +3309,6 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         expected_candidate_ssa_blake3: &genuine_ssa_hex,
         expected_artifact_blake3: &artifact_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: Some(ssa_src),
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -3416,7 +3347,6 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         expected_candidate_ssa_blake3: &genuine_ssa_hex,
         expected_artifact_blake3: &artifact_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: Some(ssa_src),
         prog_def_name: None,
         entry_pre_def_name: None,
@@ -3440,7 +3370,6 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
         expected_candidate_ssa_blake3: &genuine_ssa_hex,
         expected_artifact_blake3: &artifact_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: Some(ssa_src),
         prog_def_name: Some("demoProg"),
         entry_pre_def_name: Some("demoEntryPre"),
@@ -3737,7 +3666,7 @@ fn live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness() 
         raw_ndjson: &export, manifest_json: &manifest, pubkey: &pk, resolved_sw_imports: &[],
         target_theorem: THM, artifact_def_name: BYTES, artifact_len: code.len(), artifact_chunked: true,
         expected_candidate_ssa_blake3: parsed.ssa_blake3(), expected_artifact_blake3: &artifact,
-        expected_prop_merkle_blake3: Some(&profile.target_theorem_ast_blake3), obligation_sexp: None,
+        expected_prop_merkle_blake3: Some(&profile.target_theorem_ast_blake3),
         ssa_source: Some(&ssa), prog_def_name: Some("NobleRfc8439LoopByteProof.chacha20BlockProg"),
         entry_pre_def_name: Some("NobleRfc8439LoopByteProof.chacha20BlockEntryPre"),
         spec_def_name: None, spec_ast_blake3: None, require_spec_verified: false, live_replay: Some(&cfg),
@@ -4867,7 +4796,6 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
         expected_candidate_ssa_blake3: parsed.ssa_blake3(),
         expected_artifact_blake3: &art_hex,
         expected_prop_merkle_blake3: Some(&profile.target_theorem_ast_blake3),
-        obligation_sexp: None,
         ssa_source: Some(SSA_SRC),
         prog_def_name: Some("probeProg"),
         entry_pre_def_name: Some("probeEntryPre"),
@@ -5419,7 +5347,6 @@ fn w2_t3_certify_npkg_release_bundle_enforces_per_slice_spec_verified_and_univer
         expected_candidate_ssa_blake3: &ssa_hex,
         expected_artifact_blake3: &art_hex,
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,

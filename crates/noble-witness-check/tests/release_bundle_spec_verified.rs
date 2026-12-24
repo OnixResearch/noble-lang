@@ -293,7 +293,6 @@ fn certify_npkg_store_world_release_bundle_fails_closed_on_unwitnessed_cross_isa
         expected_candidate_ssa_blake3: &h("ssa"),
         expected_artifact_blake3: &h("art"),
         expected_prop_merkle_blake3: None,
-        obligation_sexp: None,
         ssa_source: None,
         prog_def_name: None,
         entry_pre_def_name: None,

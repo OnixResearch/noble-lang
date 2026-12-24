@@ -21,7 +21,7 @@ use noble_pcc::release::custody::{
 use noble_pcc::pqc_lms::{decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5};
 use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
 use noble_pcc::release::receipt::{verify_lms_signed_release_receipt, FormatValidatedUnreplayed, LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth};
-use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp, HardeningPolicy, SPEC_PROFILE_MANIFEST_SCHEMA};
+use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, HardeningPolicy, SPEC_PROFILE_MANIFEST_SCHEMA};
 use noble_pcc::release::{ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL};
 use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
 use noble_ssa_ast::SwImportId;
@@ -134,7 +134,6 @@ pub struct VerifiedManifestWitness {
     lms_algorithm: String,
     lms_leaf_index_q: u32,
     lms_pubkey_blake3: String,
-    obligation_sexp_blake3: Option<String>,
 }
 
 impl VerifiedManifestWitness {
@@ -151,18 +150,10 @@ pub fn verify_lms_manifest_json(
     raw_json: &str,
     pubkey: &LmsPublicKey,
     resolved_sw_imports: &[SwImportId],
-    obligation_sexp: Option<&str>,
 ) -> Result<VerifiedManifestWitness, WitnessCheckError> {
     let manifest = verify_spec_profile_manifest_json(raw_json, pubkey, resolved_sw_imports)
         .map_err(WitnessCheckError::from_denial)?;
-    let (obligations_count, obligation_sexp_blake3) = match obligation_sexp {
-        Some(raw_sexp) => {
-            let ob = BoundObligationSexp::parse_and_verify_against_manifest(raw_sexp, &manifest)
-                .map_err(|e| werr(e.code, e.message))?;
-            (ob.clauses().len(), Some(ob.canonical_blake3_hex()))
-        }
-        None => (1usize.saturating_add(manifest.allowed_sw_imports().len()), None),
-    };
+    let obligations_count = 1usize.saturating_add(manifest.allowed_sw_imports().len());
     let sig = manifest.lms_signature();
     Ok(VerifiedManifestWitness {
         status: "verified",
@@ -182,7 +173,6 @@ pub fn verify_lms_manifest_json(
         lms_algorithm: sig.algorithm().to_string(),
         lms_leaf_index_q: sig.leaf_index_q(),
         lms_pubkey_blake3: sig.pubkey_blake3().to_string(),
-        obligation_sexp_blake3,
     })
 }
 

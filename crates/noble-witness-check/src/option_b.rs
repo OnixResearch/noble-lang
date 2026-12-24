@@ -18,7 +18,7 @@ use noble_pcc::release::custody::{PinnedToolchain, RELEASE_NANODA_STACK_BYTES, R
 use noble_pcc::release::option_b_sandbox::{replay_option_b_export_triple_kernel, verify_option_b_export, OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBTargetBinding, E_OPTB_SPEC_VERIFICATION_REQUIRED};
 use noble_pcc::release::option_b_stmt_builder::{store_world_entry_pre_to_optb_ast, store_world_prog_to_optb_ast};
 use noble_pcc::release::receipt::VerificationDepth;
-use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, BoundObligationSexp};
+use noble_pcc::release::spec_manifest::verify_spec_profile_manifest_json;
 use noble_pcc::strict_json::parse_strict_json_object;
 use noble_ssa_ast::{parse_store_world_ssa_with_resolver, BuiltinCalleeResolver, SwImportId};
 use serde::Serialize;
@@ -64,7 +64,6 @@ pub struct OptionBStandaloneRequest<'a> {
     pub expected_candidate_ssa_blake3: &'a str,
     pub expected_artifact_blake3: &'a str,
     pub expected_prop_merkle_blake3: Option<&'a str>,
-    pub obligation_sexp: Option<&'a str>,
     /// Consumer-supplied `.nssa` source (`--ssa <FILE.nssa>`); parsed independently to derive
     /// canonical `StoreWorldProg` and `StoreWorldEntryPre` value bindings (Soundness Audit C1).
     pub ssa_source: Option<&'a str>,
@@ -423,7 +422,6 @@ pub fn verify_option_b_export_standalone(
         expected_candidate_ssa_blake3,
         expected_artifact_blake3,
         expected_prop_merkle_blake3,
-        obligation_sexp,
         ssa_source,
         prog_def_name,
         entry_pre_def_name,
@@ -454,22 +452,6 @@ pub fn verify_option_b_export_standalone(
             return Err(werr(
                 "E_RELEASE_OPTB_MANIFEST_MISMATCH",
                 "expected_prop_merkle disagrees with LMS-signed manifest target_theorem_ast_blake3",
-            ));
-        }
-    }
-    if let Some(raw_sexp) = obligation_sexp {
-        let ob = BoundObligationSexp::parse_and_verify_against_manifest(raw_sexp, &manifest)
-            .map_err(|e| werr(e.code, e.message))?;
-        if ob.artifact_blake3() != &artifact_blake3 {
-            return Err(werr(
-                "E_OPTB_BINDING_MISMATCH",
-                "expected_artifact_blake3 disagrees with verified obligation-sexp artifact_blake3",
-            ));
-        }
-        if ob.target_theorem_ast_blake3() != manifest.target_theorem_ast_blake3() {
-            return Err(werr(
-                "E_RELEASE_OPTB_MANIFEST_MISMATCH",
-                "obligation-sexp target_theorem_ast_blake3 disagrees with LMS manifest",
             ));
         }
     }

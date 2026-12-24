@@ -1,6 +1,6 @@
 //! Live consumer-owned StoreWorld proofs. Structural checks cannot construct this result.
 use super::release_bundle::{check_required_spec_depth, check_symbol_isa_matches_package};
-use super::{decode_strict_hex_32, encode_hex, parse_store_world_ssa_with_resolver, verify_spec_profile_manifest_json, werr, BTreeMap, BoundObligationSexp, BuiltinCalleeResolver, LeanTrustOptions, OptionBPinnedBaseClosure, OptionBStandaloneRequest, PinnedToolchain, Serialize, WitnessCheckError, E_OPTB_SPEC_VERIFICATION_REQUIRED};
+use super::{decode_strict_hex_32, encode_hex, parse_store_world_ssa_with_resolver, verify_spec_profile_manifest_json, werr, BTreeMap, BuiltinCalleeResolver, LeanTrustOptions, OptionBPinnedBaseClosure, OptionBStandaloneRequest, PinnedToolchain, Serialize, WitnessCheckError, E_OPTB_SPEC_VERIFICATION_REQUIRED};
 
 /// Never infer the execution obligation or any of its definitions from the export. The
 /// separately supplied entry witness must inhabit the exact precondition at the signed bound.
@@ -36,13 +36,6 @@ pub(super) fn certify_with_profile(
     if let Some(hex) = req.expected_prop_merkle_blake3 {
         if &decode_strict_hex_32(hex, "expected_prop_merkle")? != manifest.target_theorem_ast_blake3() {
             return Err(werr("E_RELEASE_OPTB_MANIFEST_MISMATCH", "expected theorem digest differs from signed profile"));
-        }
-    }
-    if let Some(raw) = req.obligation_sexp {
-        let ob = BoundObligationSexp::parse_and_verify_against_manifest(raw, &manifest)
-            .map_err(|e| werr(e.code, e.message))?;
-        if ob.artifact_blake3() != &artifact_blake3 || ob.target_theorem_ast_blake3() != manifest.target_theorem_ast_blake3() {
-            return Err(werr("E_OPTB_BINDING_MISMATCH", "obligation disagrees with artifact or signed theorem"));
         }
     }
     let pin = match (req.spec_def_name, req.spec_ast_blake3) {

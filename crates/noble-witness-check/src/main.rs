@@ -96,11 +96,10 @@ fn handle_result(res: Result<(), WitnessCheckError>) {
 }
 
 fn run_verify_lms_manifest(rest: &[String]) -> Result<(), WitnessCheckError> {
-    check_flag_allowlist(rest, "verify-lms-manifest", &["--manifest", "--lms-pubkey-hex", "--obligation-sexp"], &[])?;
+    check_flag_allowlist(rest, "verify-lms-manifest", &["--manifest", "--lms-pubkey-hex"], &[])?;
     let raw_manifest = read_text(&req_arg(rest, "--manifest", "verify-lms-manifest")?, "manifest")?;
     let pubkey = parse_lms_pubkey_hex(&req_arg(rest, "--lms-pubkey-hex", "verify-lms-manifest")?)?;
-    let raw_sexp = match opt_arg(rest, "--obligation-sexp")? { Some(p) => Some(read_text(&p, "obligation-sexp")?), None => None };
-    emit_ok(&verify_lms_manifest_json(&raw_manifest, &pubkey, &[], raw_sexp.as_deref())?);
+    emit_ok(&verify_lms_manifest_json(&raw_manifest, &pubkey, &[])?);
     Ok(())
 }
 

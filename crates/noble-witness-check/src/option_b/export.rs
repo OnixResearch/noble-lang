@@ -337,7 +337,7 @@ pub fn run_verify_option_b_export_cli(
     let value_flags = [
         "--ndjson", "--manifest", "--lms-pubkey-hex", "--target-theorem", "--artifact-def",
         "--artifact-len", "--candidate-ssa-blake3", "--artifact-blake3",
-        "--expected-prop-merkle", "--obligation-sexp", "--ssa", "--prog-def",
+        "--expected-prop-merkle", "--ssa", "--prog-def",
         "--entry-pre-def", "--spec-def", "--spec-ast-blake3", "--lean-bin", "--timeout-ms", "--nonvacuous-theorem",
     ];
     let bool_flags = ["--live-replay", "--artifact-chunked", "--require-spec-verified"];
@@ -383,7 +383,6 @@ pub fn run_verify_option_b_export_cli(
     let candidate_ssa = req("--candidate-ssa-blake3")?;
     let artifact_b3 = req("--artifact-blake3")?;
     let expected_prop_merkle = opt("--expected-prop-merkle")?;
-    let obligation_sexp = match opt("--obligation-sexp")? { Some(p) => Some(read_text(&p, "obligation-sexp")?), None => None };
     let ssa_source = match opt("--ssa")? { Some(p) => Some(read_text(&p, "ssa")?), None => None };
     let prog_def = opt("--prog-def")?;
     let entry_pre_def = opt("--entry-pre-def")?;
@@ -407,7 +406,6 @@ pub fn run_verify_option_b_export_cli(
         expected_candidate_ssa_blake3: &candidate_ssa,
         expected_artifact_blake3: &artifact_b3,
         expected_prop_merkle_blake3: expected_prop_merkle.as_deref(),
-        obligation_sexp: obligation_sexp.as_deref(),
         ssa_source: ssa_source.as_deref(),
         prog_def_name: prog_def.as_deref(),
         entry_pre_def_name: entry_pre_def.as_deref(),
