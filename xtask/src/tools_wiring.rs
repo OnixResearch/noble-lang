@@ -76,16 +76,11 @@ pub const REQUIRED_CLI_WIRING: &[CliWiringSpec] = &[
         rel_path: "tools/noble-iroh-store/src/main.rs",
         required_subcommands: &["rsi-market-hotswap", "link-dag", "hotswap-leaf"],
     },
-    CliWiringSpec {
-        rel_path: "tools/noble-prod-stack/src/main.rs",
-        required_subcommands: &["rsi-hotswap-demo"],
-    },
 ];
 
 pub const STANDALONE_TOOL_MANIFESTS: &[&str] = &[
     "tools/noble-execd/Cargo.toml",
     "tools/noble-iroh-store/Cargo.toml",
-    "tools/noble-prod-stack/Cargo.toml",
     "tools/noble-pack/Cargo.toml",
 ];
 

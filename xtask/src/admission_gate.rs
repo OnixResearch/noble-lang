@@ -712,10 +712,6 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
         reason: "C header smoke and tamper test; asserts no PROT_EXEC map on tamper",
     },
     ReviewedFile {
-        file: "tools/noble-rust-to-nssa/harness/verify_asn1_cbor_zen5.c",
-        reason: "out-of-TCB silicon parity harness for proved byte sequences",
-    },
-    ReviewedFile {
         file: "tools/noble-wasm-unikernel/verify-pure-os-wasm-peer.mjs",
         reason: "out-of-TCB cross-ISA differential harness",
     },

@@ -11,9 +11,9 @@
     "rx_seal_sites": 2,
     "mint_authority_sites": 2,
     "raw_mprotect_exec_sites": 3,
-    "non_rust_exec_map_files": 11,
-    "tools_dirs": 26,
-    "tools_crate_manifests": 17,
+    "non_rust_exec_map_files": 10,
+    "tools_dirs": 20,
+    "tools_crate_manifests": 12,
     "workflows_ncl": 25,
     "mjs_files": 28,
     "shell_python_scripts": 5

@@ -20,8 +20,8 @@ const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 26;
-pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 17;
+pub const TOOLS_DIR_CEILING: usize = 20;
+pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 12;
 pub const WORKFLOW_NCL_CEILING: usize = 25;
 const MJS_CEILING: usize = 28;
 
@@ -51,7 +51,6 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "tools/noble-iroh-store/src",
     "tools/noble-iroh-store/tests",
     "tools/noble-chaoscontrol-dst/src",
-    "tools/noble-codebase/src",
     "tools/noble-human-signer/src",
     "tools/noble-pack/src",
     "tools/noble-agent-firewall/src",
