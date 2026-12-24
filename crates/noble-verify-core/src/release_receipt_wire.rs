@@ -2,85 +2,32 @@
 //! Pure `#![no_std]` + `alloc` canonical v2 Option B release receipt wire representation
 //! and digest computation (`noble-verify-core::release_receipt_wire`).
 //!
-//! Single source of truth shared by:
-//! - `crates/noble-pcc/src/release/receipt.rs` (`ReleaseReceipt`, `UntrustedReceipt`)
-//! - `tools/noble-iroh-store/src/witness_adapter.rs` (Option B live-subprocess verifier)
-//!
-//! Security boundary:
-//! - [`ReleaseReceiptWireV2`] is strictly an **UNTRUSTED deserialized wire input** — NEVER a
-//!   verified receipt! Parsing a `ReleaseReceiptWireV2` proves ZERO Lean / `nanoda_bin` /
-//!   `con-ron` / `leanchecker-paranoid` verification and ONLY feeds
-//!   `UntrustedReceipt::revalidate_against` or `witness_adapter` live-subprocess verification.
-//! - ZERO `Deserialize` derives on verified proof-witness or receipt types (`ReleaseReceipt`,
-//!   `AdmissionReceipt`, `AdmissionCapability`, `VerifiedImplSlot`).
-//! - ZERO `#[allow(...)]` attributes, ZERO `..` struct wildcards, ZERO `serde` / POSIX deps.
+//! [`ReleaseReceiptWireV2`] is strictly an **UNTRUSTED deserialized wire input** — NEVER a
+//! verified receipt! Zero `Deserialize` on verified proof-witness or receipt types.
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
-use core::fmt;
+use alloc::{collections::BTreeMap, format, string::{String, ToString}, vec::Vec};
 
+use crate::recipe::{define_coded_error, hash_domain, hash_len_cstr};
 use crate::resource_bound::ProvenBound;
 use crate::witness_envelope::mini_json::{
     parse_strict_json, parse_u64_decimal_strict, JsonValue, MiniJsonError,
 };
 
-/// Canonical schema tag for v2 triple-kernel `ReleaseReceipt`.
 pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
-
-/// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
 pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
-
-/// Domain separator for canonical `ProvenBound` commitment stored inside
-/// `ReleaseReceipt.certified_bound_blake3` (hashed into `receipt_blake3`).
 pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
-
-/// Bounded capacity cap on `axioms` array elements parsed from untrusted wire JSON.
 pub const MAX_RECEIPT_AXIOMS: usize = 64;
 
-/// Denial code: untrusted receipt wire bytes are not valid UTF-8.
 pub const E_RECEIPT_WIRE_UTF8: &str = "E_RECEIPT_WIRE_UTF8";
-/// Denial code: malformed JSON syntax or nesting depth exceeded.
 pub const E_RECEIPT_WIRE_JSON_SYNTAX: &str = "E_RECEIPT_WIRE_JSON_SYNTAX";
-/// Denial code: duplicate JSON object key rejected fail-closed.
 pub const E_RECEIPT_WIRE_DUPLICATE_KEY: &str = "E_RECEIPT_WIRE_DUPLICATE_KEY";
-/// Denial code: unknown JSON object field rejected fail-closed (`deny_unknown_fields`).
 pub const E_RECEIPT_WIRE_UNKNOWN_FIELD: &str = "E_RECEIPT_WIRE_UNKNOWN_FIELD";
-/// Denial code: required JSON object field omitted.
 pub const E_RECEIPT_WIRE_MISSING_FIELD: &str = "E_RECEIPT_WIRE_MISSING_FIELD";
-/// Denial code: JSON field has wrong type or integer range.
 pub const E_RECEIPT_WIRE_INVALID_TYPE: &str = "E_RECEIPT_WIRE_INVALID_TYPE";
-/// Denial code: `axioms` list exceeds [`MAX_RECEIPT_AXIOMS`].
 pub const E_RECEIPT_WIRE_TOO_MANY_AXIOMS: &str = "E_RECEIPT_WIRE_TOO_MANY_AXIOMS";
 
-/// Fail-closed wire parsing error for [`ReleaseReceiptWireV2`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseReceiptWireError {
-    pub code: &'static str,
-    pub message: String,
-}
+define_coded_error!(ReleaseReceiptWireError, core_error);
 
-impl ReleaseReceiptWireError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for ReleaseReceiptWireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl core::error::Error for ReleaseReceiptWireError {}
-
-/// Compute the canonical `ProvenBound` commitment digest committed inside `certified_bound_blake3`.
 pub fn compute_certified_bound_blake3(
     claim_id: &[u8; 32],
     artifact_blake3: &[u8; 32],
@@ -90,26 +37,15 @@ pub fn compute_certified_bound_blake3(
     expr_json: &str,
     theorem_ref: &str,
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes());
-    h.update(&[0u8]);
+    let mut h = hash_domain(CERTIFIED_BOUND_COMMITMENT_DOMAIN);
     h.update(claim_id);
     h.update(artifact_blake3);
-    for field in [
-        unit,
-        accounting_rule,
-        execution_model,
-        expr_json.trim(),
-        theorem_ref.trim(),
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
+    for field in [unit, accounting_rule, execution_model, expr_json.trim(), theorem_ref.trim()] {
+        hash_len_cstr(&mut h, field);
     }
     *h.finalize().as_bytes()
 }
 
-/// Compute the canonical `certified_bound_blake3` commitment for a validated [`ProvenBound`].
 pub fn compute_proven_bound_commitment(
     claim_id: &[u8; 32],
     artifact_blake3: &[u8; 32],
@@ -126,7 +62,6 @@ pub fn compute_proven_bound_commitment(
     )
 }
 
-/// Borrowed core field view hashed into `receipt_blake3` by [`compute_receipt_blake3_with_bound`].
 pub struct ReceiptDigestInput<'a> {
     pub schema: &'a str,
     pub subject_kind: &'a str,
@@ -147,10 +82,6 @@ pub struct ReceiptDigestInput<'a> {
     pub axioms: &'a [String],
 }
 
-/// Canonical v2 digest over EVERY receipt field including optional `verification_depth`,
-/// `statement_authority`, and `certified_bound_blake3` (ZERO `..` wildcards!).
-///
-/// Backwards-compatible when any of the three optional metadata tags is `None`.
 pub fn compute_receipt_blake3_with_bound(
     input: ReceiptDigestInput<'_>,
     verification_depth_str: Option<&str>,
@@ -158,56 +89,23 @@ pub fn compute_receipt_blake3_with_bound(
     certified_bound_blake3: Option<&str>,
 ) -> String {
     let ReceiptDigestInput {
-        schema,
-        subject_kind,
-        trust_model,
-        artifact_blake3,
-        claim_id,
-        source_closure_blake3,
-        base_closure_blake3,
-        export_blake3,
-        lean_binary_sha256,
-        libleanshared_sha256,
-        leanexport_sha256,
-        nanoda_sha256,
-        nanoda_stack_size_bytes,
-        con_ron_sha256,
-        con_ron_declarations_checked,
-        leanchecker_paranoid_sha256,
-        axioms,
+        schema, subject_kind, trust_model, artifact_blake3, claim_id, source_closure_blake3,
+        base_closure_blake3, export_blake3, lean_binary_sha256, libleanshared_sha256,
+        leanexport_sha256, nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256,
+        con_ron_declarations_checked, leanchecker_paranoid_sha256, axioms,
     } = input;
-
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
+    let mut h = hash_domain(RELEASE_RECEIPT_DIGEST_DOMAIN);
     for field in [
-        schema,
-        subject_kind,
-        trust_model,
-        artifact_blake3,
-        claim_id,
-        source_closure_blake3,
-        base_closure_blake3,
-        export_blake3,
-        lean_binary_sha256,
-        libleanshared_sha256,
-        leanexport_sha256,
-        nanoda_sha256,
-        con_ron_sha256,
-        leanchecker_paranoid_sha256,
+        schema, subject_kind, trust_model, artifact_blake3, claim_id, source_closure_blake3,
+        base_closure_blake3, export_blake3, lean_binary_sha256, libleanshared_sha256,
+        leanexport_sha256, nanoda_sha256, con_ron_sha256, leanchecker_paranoid_sha256,
     ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
+        hash_len_cstr(&mut h, field);
     }
     h.update(&nanoda_stack_size_bytes.to_le_bytes());
     h.update(&(con_ron_declarations_checked as u64).to_le_bytes());
     h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in axioms {
-        h.update(&(ax.len() as u64).to_le_bytes());
-        h.update(ax.as_bytes());
-        h.update(&[0u8]);
-    }
+    for ax in axioms { hash_len_cstr(&mut h, ax); }
     for (tag_label, opt_val) in [
         (&b"verification_depth\0"[..], verification_depth_str),
         (&b"statement_authority\0"[..], statement_authority_str),
@@ -215,23 +113,12 @@ pub fn compute_receipt_blake3_with_bound(
     ] {
         if let Some(val) = opt_val {
             h.update(tag_label);
-            h.update(&(val.len() as u64).to_le_bytes());
-            h.update(val.as_bytes());
-            h.update(&[0u8]);
+            hash_len_cstr(&mut h, val);
         }
     }
     h.finalize().to_hex().to_string()
 }
 
-/// Strictly **UNTRUSTED** deserialized wire representation of a `noble-pcc-release-receipt/v2`
-/// JSON object.
-///
-/// **WARNING — ZERO VERIFICATION AUTHORITY:**
-/// Parsing or holding a [`ReleaseReceiptWireV2`] proves **ZERO** verification, **ZERO** kernel
-/// replay, and **ZERO** policy compliance. It exists ONLY as an untrusted wire input feeding
-/// `UntrustedReceipt::revalidate_against` or `witness_adapter` live-subprocess verification.
-/// Verified receipt / admission types (`ReleaseReceipt`, `AdmissionReceipt`,
-/// `AdmissionCapability`, `VerifiedImplSlot`) MUST NEVER derive `Deserialize`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseReceiptWireV2 {
     pub schema: String,
@@ -258,200 +145,75 @@ pub struct ReleaseReceiptWireV2 {
 }
 
 const KNOWN_WIRE_FIELDS: [&str; 21] = [
-    "schema",
-    "subject_kind",
-    "trust_model",
-    "verification_depth",
-    "statement_authority",
-    "certified_bound_blake3",
-    "artifact_blake3",
-    "claim_id",
-    "source_closure_blake3",
-    "base_closure_blake3",
-    "export_blake3",
-    "lean_binary_sha256",
-    "libleanshared_sha256",
-    "leanexport_sha256",
-    "nanoda_sha256",
-    "nanoda_stack_size_bytes",
-    "con_ron_sha256",
-    "con_ron_declarations_checked",
-    "leanchecker_paranoid_sha256",
-    "axioms",
-    "receipt_blake3",
+    "schema", "subject_kind", "trust_model", "verification_depth", "statement_authority",
+    "certified_bound_blake3", "artifact_blake3", "claim_id", "source_closure_blake3",
+    "base_closure_blake3", "export_blake3", "lean_binary_sha256", "libleanshared_sha256",
+    "leanexport_sha256", "nanoda_sha256", "nanoda_stack_size_bytes", "con_ron_sha256",
+    "con_ron_declarations_checked", "leanchecker_paranoid_sha256", "axioms", "receipt_blake3",
 ];
 
-fn req_str(
-    map: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-) -> Result<String, ReleaseReceiptWireError> {
-    let val = map.get(key).ok_or_else(|| {
-        ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_MISSING_FIELD,
-            format!("missing required receipt field `{key}`"),
-        )
-    })?;
-    match val {
-        JsonValue::Str(s) => Ok(s.clone()),
-        JsonValue::Null
-        | JsonValue::Bool(_)
-        | JsonValue::IntRaw(_)
-        | JsonValue::Array(_)
-        | JsonValue::Object(_) => Err(ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_INVALID_TYPE,
-            format!("receipt field `{key}` must be a JSON string"),
-        )),
-    }
+fn get_req<'a>(map: &'a BTreeMap<String, JsonValue>, key: &'static str) -> Result<&'a JsonValue, ReleaseReceiptWireError> {
+    map.get(key).ok_or_else(|| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_MISSING_FIELD, format!("missing required receipt field `{key}`")))
 }
 
-fn opt_str(
-    map: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-) -> Result<Option<String>, ReleaseReceiptWireError> {
+fn req_str(map: &BTreeMap<String, JsonValue>, key: &'static str) -> Result<String, ReleaseReceiptWireError> {
+    get_req(map, key)?.as_str().map(str::to_string)
+        .map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("receipt field `{key}` must be a JSON string")))
+}
+
+fn opt_str(map: &BTreeMap<String, JsonValue>, key: &'static str) -> Result<Option<String>, ReleaseReceiptWireError> {
     match map.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Str(s)) => Ok(Some(s.clone())),
-        Some(
-            JsonValue::Bool(_)
-            | JsonValue::IntRaw(_)
-            | JsonValue::Array(_)
-            | JsonValue::Object(_),
-        ) => Err(ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_INVALID_TYPE,
-            format!("optional receipt field `{key}` must be a JSON string or null"),
-        )),
+        Some(v) => v.as_str().map(|s| Some(s.to_string()))
+            .map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("optional receipt field `{key}` must be a JSON string or null"))),
     }
 }
 
-fn req_u64(
-    map: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-) -> Result<u64, ReleaseReceiptWireError> {
-    let val = map.get(key).ok_or_else(|| {
-        ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_MISSING_FIELD,
-            format!("missing required receipt field `{key}`"),
-        )
-    })?;
-    match val {
-        JsonValue::IntRaw(raw) => parse_u64_decimal_strict(raw).map_err(|e| {
-            ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_INVALID_TYPE,
-                format!("invalid unsigned integer for `{key}`: {e:?}"),
-            )
-        }),
-        JsonValue::Null
-        | JsonValue::Bool(_)
-        | JsonValue::Str(_)
-        | JsonValue::Array(_)
-        | JsonValue::Object(_) => Err(ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_INVALID_TYPE,
-            format!("receipt field `{key}` must be an unsigned JSON integer"),
-        )),
+fn req_u64(map: &BTreeMap<String, JsonValue>, key: &'static str) -> Result<u64, ReleaseReceiptWireError> {
+    match get_req(map, key)? {
+        JsonValue::IntRaw(raw) => parse_u64_decimal_strict(raw)
+            .map_err(|e| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("invalid unsigned integer for `{key}`: {e:?}"))),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Str(_) | JsonValue::Array(_) | JsonValue::Object(_) => {
+            Err(ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("receipt field `{key}` must be an unsigned JSON integer")))
+        }
     }
 }
 
-fn req_usize(
-    map: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-) -> Result<usize, ReleaseReceiptWireError> {
+fn req_usize(map: &BTreeMap<String, JsonValue>, key: &'static str) -> Result<usize, ReleaseReceiptWireError> {
     let v = req_u64(map, key)?;
-    usize::try_from(v).map_err(|_| {
-        ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_INVALID_TYPE,
-            format!("receipt field `{key}` value `{v}` exceeds usize::MAX"),
-        )
-    })
+    usize::try_from(v).map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("receipt field `{key}` value `{v}` exceeds usize::MAX")))
 }
 
-fn req_string_array(
-    map: &BTreeMap<String, JsonValue>,
-    key: &'static str,
-) -> Result<Vec<String>, ReleaseReceiptWireError> {
-    let val = map.get(key).ok_or_else(|| {
-        ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_MISSING_FIELD,
-            format!("missing required receipt field `{key}`"),
-        )
-    })?;
-    let items = match val {
-        JsonValue::Array(items) => items,
-        JsonValue::Null
-        | JsonValue::Bool(_)
-        | JsonValue::IntRaw(_)
-        | JsonValue::Str(_)
-        | JsonValue::Object(_) => {
-            return Err(ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_INVALID_TYPE,
-                format!("receipt field `{key}` must be a JSON array of strings"),
-            ));
-        }
-    };
+fn req_string_array(map: &BTreeMap<String, JsonValue>, key: &'static str) -> Result<Vec<String>, ReleaseReceiptWireError> {
+    let items = get_req(map, key)?.as_array()
+        .map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("receipt field `{key}` must be a JSON array of strings")))?;
     if items.len() > MAX_RECEIPT_AXIOMS {
-        return Err(ReleaseReceiptWireError::new(
-            E_RECEIPT_WIRE_TOO_MANY_AXIOMS,
-            format!(
-                "receipt field `{key}` length {} exceeds cap {}",
-                items.len(),
-                MAX_RECEIPT_AXIOMS
-            ),
-        ));
+        return Err(ReleaseReceiptWireError::new(E_RECEIPT_WIRE_TOO_MANY_AXIOMS, format!("receipt field `{key}` length {} exceeds cap {MAX_RECEIPT_AXIOMS}", items.len())));
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            JsonValue::Str(s) => out.push(s.clone()),
-            JsonValue::Null
-            | JsonValue::Bool(_)
-            | JsonValue::IntRaw(_)
-            | JsonValue::Array(_)
-            | JsonValue::Object(_) => {
-                return Err(ReleaseReceiptWireError::new(
-                    E_RECEIPT_WIRE_INVALID_TYPE,
-                    format!("every element of receipt field `{key}` must be a JSON string"),
-                ));
-            }
-        }
-    }
-    Ok(out)
+    items.iter().map(|item| {
+        item.as_str().map(str::to_string)
+            .map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, format!("every element of receipt field `{key}` must be a JSON string")))
+    }).collect()
 }
 
 impl ReleaseReceiptWireV2 {
-    /// Parse an untrusted UTF-8 JSON object into [`ReleaseReceiptWireV2`].
-    ///
-    /// Strictly fail-closed: rejects duplicate object keys, unknown fields, missing required
-    /// fields, wrong JSON types, negative/overflow integers, and `axioms.len() > MAX_RECEIPT_AXIOMS`.
     pub fn from_json_str(raw: &str) -> Result<Self, ReleaseReceiptWireError> {
         let parsed = parse_strict_json(raw).map_err(|e| match e {
-            MiniJsonError::DuplicateKey(k) => ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_DUPLICATE_KEY,
-                format!("duplicate JSON key `{k}` in release receipt"),
-            ),
-            MiniJsonError::DepthExceeded => ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_JSON_SYNTAX,
-                "release receipt JSON nesting depth exceeded",
-            ),
-            MiniJsonError::Syntax(msg) | MiniJsonError::IntegerOverflow(msg) => {
-                ReleaseReceiptWireError::new(E_RECEIPT_WIRE_JSON_SYNTAX, msg)
-            }
+            MiniJsonError::DuplicateKey(k) => ReleaseReceiptWireError::new(E_RECEIPT_WIRE_DUPLICATE_KEY, format!("duplicate JSON key `{k}` in release receipt")),
+            MiniJsonError::DepthExceeded => ReleaseReceiptWireError::new(E_RECEIPT_WIRE_JSON_SYNTAX, "release receipt JSON nesting depth exceeded"),
+            MiniJsonError::Syntax(msg) | MiniJsonError::IntegerOverflow(msg) => ReleaseReceiptWireError::new(E_RECEIPT_WIRE_JSON_SYNTAX, msg),
         })?;
-
-        let map = if noble_pcc_elf_core::tcb_parsers::strict_json_core::validate_strict_json_document(raw.as_bytes(), 64).is_ok() { parsed.as_object() } else { Err(MiniJsonError::Syntax(String::from("strict json"))) }.map_err(|_| {
-            ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_INVALID_TYPE,
-                "release receipt JSON root must be an object",
-            )
-        })?;
+        let map = if noble_pcc_elf_core::tcb_parsers::strict_json_core::validate_strict_json_document(raw.as_bytes(), 64).is_ok() {
+            parsed.as_object()
+        } else {
+            Err(MiniJsonError::Syntax(String::from("strict json")))
+        }.map_err(|_| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_INVALID_TYPE, "release receipt JSON root must be an object"))?;
 
         for key in map.keys() {
             if !KNOWN_WIRE_FIELDS.contains(&key.as_str()) {
-                return Err(ReleaseReceiptWireError::new(
-                    E_RECEIPT_WIRE_UNKNOWN_FIELD,
-                    format!("unknown field `{key}` in release receipt wire JSON"),
-                ));
+                return Err(ReleaseReceiptWireError::new(E_RECEIPT_WIRE_UNKNOWN_FIELD, format!("unknown field `{key}` in release receipt wire JSON")));
             }
         }
-
         Ok(Self {
             schema: req_str(map, "schema")?,
             subject_kind: req_str(map, "subject_kind")?,
@@ -477,63 +239,28 @@ impl ReleaseReceiptWireV2 {
         })
     }
 
-    /// Parse untrusted UTF-8 JSON bytes into [`ReleaseReceiptWireV2`].
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, ReleaseReceiptWireError> {
-        let s = core::str::from_utf8(raw).map_err(|e| {
-            ReleaseReceiptWireError::new(
-                E_RECEIPT_WIRE_UTF8,
-                format!("release receipt wire bytes are not valid UTF-8: {e}"),
-            )
-        })?;
+        let s = core::str::from_utf8(raw)
+            .map_err(|e| ReleaseReceiptWireError::new(E_RECEIPT_WIRE_UTF8, format!("release receipt wire bytes are not valid UTF-8: {e}")))?;
         Self::from_json_str(s)
     }
 
-    /// Recompute the canonical v2 `receipt_blake3` digest over EVERY field of this wire record
-    /// using exhaustive destructuring (ZERO `..` wildcards!).
     pub fn recompute_receipt_blake3(&self) -> String {
-        let ReleaseReceiptWireV2 {
-            schema,
-            subject_kind,
-            trust_model,
-            verification_depth,
-            statement_authority,
-            certified_bound_blake3,
-            artifact_blake3,
-            claim_id,
-            source_closure_blake3,
-            base_closure_blake3,
-            export_blake3,
-            lean_binary_sha256,
-            libleanshared_sha256,
-            leanexport_sha256,
-            nanoda_sha256,
-            nanoda_stack_size_bytes,
-            con_ron_sha256,
-            con_ron_declarations_checked,
-            leanchecker_paranoid_sha256,
-            axioms,
-            receipt_blake3: _,
+        let Self {
+            schema, subject_kind, trust_model, verification_depth, statement_authority,
+            certified_bound_blake3, artifact_blake3, claim_id, source_closure_blake3,
+            base_closure_blake3, export_blake3, lean_binary_sha256, libleanshared_sha256,
+            leanexport_sha256, nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256,
+            con_ron_declarations_checked, leanchecker_paranoid_sha256, axioms, receipt_blake3: _,
         } = self;
-
         compute_receipt_blake3_with_bound(
             ReceiptDigestInput {
-                schema: schema.as_str(),
-                subject_kind: subject_kind.as_str(),
-                trust_model: trust_model.as_str(),
-                artifact_blake3: artifact_blake3.as_str(),
-                claim_id: claim_id.as_str(),
-                source_closure_blake3: source_closure_blake3.as_str(),
-                base_closure_blake3: base_closure_blake3.as_str(),
-                export_blake3: export_blake3.as_str(),
-                lean_binary_sha256: lean_binary_sha256.as_str(),
-                libleanshared_sha256: libleanshared_sha256.as_str(),
-                leanexport_sha256: leanexport_sha256.as_str(),
-                nanoda_sha256: nanoda_sha256.as_str(),
-                nanoda_stack_size_bytes: *nanoda_stack_size_bytes,
-                con_ron_sha256: con_ron_sha256.as_str(),
+                schema, subject_kind, trust_model, artifact_blake3, claim_id,
+                source_closure_blake3, base_closure_blake3, export_blake3, lean_binary_sha256,
+                libleanshared_sha256, leanexport_sha256, nanoda_sha256,
+                nanoda_stack_size_bytes: *nanoda_stack_size_bytes, con_ron_sha256,
                 con_ron_declarations_checked: *con_ron_declarations_checked,
-                leanchecker_paranoid_sha256: leanchecker_paranoid_sha256.as_str(),
-                axioms: axioms.as_slice(),
+                leanchecker_paranoid_sha256, axioms,
             },
             verification_depth.as_deref(),
             statement_authority.as_deref(),
@@ -541,4 +268,3 @@ impl ReleaseReceiptWireV2 {
         )
     }
 }
-

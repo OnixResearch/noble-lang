@@ -24,7 +24,7 @@
       "max_unclaimed_headroom": 50
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 54360,
+      "ceiling": 45910,
       "max_unclaimed_headroom": 50
     }
   },
