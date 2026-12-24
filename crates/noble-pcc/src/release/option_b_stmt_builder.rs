@@ -4,11 +4,7 @@
 use noble_pcc_elf_core::optb_stmt_core::{validate_consumer_statement_binding, validate_option_b_theorem_shape, CoreOptionBTheoremShape, CoreProgBindingMode, CoreStatementBindingInput, OptBStmtCoreError};
 use noble_ssa_ast::{LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent};
 use noble_verify_core::linked_admission::{BuiltinCalleeKind, ResolvedLinkedCallee, ValidatedLinkedGraph};
-
-use super::check::decode_hex_32;
-use super::custody::ReleaseDenial;
-use super::option_b_sandbox::{encode_hex32, OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBStatementAuthority, OptionBTargetBinding};
-use super::receipt::VerificationDepth;
+use super::{check::decode_hex_32, custody::ReleaseDenial, option_b_sandbox::{encode_hex32, OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBStatementAuthority, OptionBTargetBinding}, receipt::VerificationDepth};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ArtifactByteListLayout { FlatListUInt8, ChunkedListOfLists }
 impl ArtifactByteListLayout { pub const fn is_chunked(self) -> bool { matches!(self, Self::ChunkedListOfLists) } }
@@ -21,15 +17,13 @@ pub const E_OPTB_UNSUPPORTED_CALLEE_KIND: &str = "E_OPTB_UNSUPPORTED_CALLEE_KIND
 pub const E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED: &str = "E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum OptionBTheoremShape { StoreWorldLinked { max_stack_bytes: u64 }, RegAllocLinked }
-#[derive(Clone, Debug)]
-pub struct ConsumerStoreWorldSpec<'a> {
+#[derive(Clone, Debug)] pub struct ConsumerStoreWorldSpec<'a> {
     pub parsed_ssa: &'a StoreWorldSsaProgram, pub spec_id: [u8; 32], pub contract_id: [u8; 32], pub abi_id: [u8; 32],
     pub artifact_blake3: [u8; 32], pub artifact_len: usize, pub artifact_layout: ArtifactByteListLayout, pub theorem_name: &'a str,
     pub artifact_def_name: &'a str, pub prog_def_name: &'a str, pub entry_pre_def_name: &'a str, pub max_stack_bytes: u64,
     pub prog_binding_mode: OptionBProgBindingMode, pub nonvacuous_theorem_name: &'a str, pub behavioral_spec: Option<&'a BehavioralSpecPin>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsumerBuiltObligation { binding: OptionBTargetBinding, expected_theorem_ast: OptionBExprAst, depth: VerificationDepth, pub(super) max_stack_bytes: u64 }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct ConsumerBuiltObligation { binding: OptionBTargetBinding, expected_theorem_ast: OptionBExprAst, depth: VerificationDepth, pub(super) max_stack_bytes: u64 }
 impl ConsumerBuiltObligation {
     pub fn binding(&self) -> &OptionBTargetBinding { &self.binding }
     pub fn expected_theorem_ast(&self) -> &OptionBExprAst { &self.expected_theorem_ast }
@@ -64,10 +58,9 @@ pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> Result<OptionBExpr
         StoreWorldStmt::SetConst { dst, imm } => sw("setConst", vec![nat_usize(*dst), app(c("BitVec.ofNat"), vec![nat_lit("64"), nat_u64(*imm)])]),
         StoreWorldStmt::Copy { dst, src } => sw("copy", vec![nat_usize(*dst), nat_usize(*src)]),
         StoreWorldStmt::BinOp { op, dst, lhs, rhs } => sw("binOp", vec![c(match op {
-            ScalarBinOp::Add => "X86_64CallLinkSem.ScalarBinOp.add", ScalarBinOp::Sub => "X86_64CallLinkSem.ScalarBinOp.sub", ScalarBinOp::Mul => "X86_64CallLinkSem.ScalarBinOp.mul", ScalarBinOp::Band => "X86_64CallLinkSem.ScalarBinOp.band",
-            ScalarBinOp::Bor => "X86_64CallLinkSem.ScalarBinOp.bor", ScalarBinOp::Bxor => "X86_64CallLinkSem.ScalarBinOp.bxor", ScalarBinOp::Shl => "X86_64CallLinkSem.ScalarBinOp.shl", ScalarBinOp::Shr => "X86_64CallLinkSem.ScalarBinOp.shr",
-            ScalarBinOp::Eq => "X86_64CallLinkSem.ScalarBinOp.eq", ScalarBinOp::Ne => "X86_64CallLinkSem.ScalarBinOp.ne", ScalarBinOp::Ult => "X86_64CallLinkSem.ScalarBinOp.ult", ScalarBinOp::Ule => "X86_64CallLinkSem.ScalarBinOp.ule",
-            ScalarBinOp::Slt => "X86_64CallLinkSem.ScalarBinOp.slt", ScalarBinOp::Sle => "X86_64CallLinkSem.ScalarBinOp.sle",
+            ScalarBinOp::Add => "X86_64CallLinkSem.ScalarBinOp.add", ScalarBinOp::Sub => "X86_64CallLinkSem.ScalarBinOp.sub", ScalarBinOp::Mul => "X86_64CallLinkSem.ScalarBinOp.mul", ScalarBinOp::Band => "X86_64CallLinkSem.ScalarBinOp.band", ScalarBinOp::Bor => "X86_64CallLinkSem.ScalarBinOp.bor",
+            ScalarBinOp::Bxor => "X86_64CallLinkSem.ScalarBinOp.bxor", ScalarBinOp::Shl => "X86_64CallLinkSem.ScalarBinOp.shl", ScalarBinOp::Shr => "X86_64CallLinkSem.ScalarBinOp.shr", ScalarBinOp::Eq => "X86_64CallLinkSem.ScalarBinOp.eq", ScalarBinOp::Ne => "X86_64CallLinkSem.ScalarBinOp.ne",
+            ScalarBinOp::Ult => "X86_64CallLinkSem.ScalarBinOp.ult", ScalarBinOp::Ule => "X86_64CallLinkSem.ScalarBinOp.ule", ScalarBinOp::Slt => "X86_64CallLinkSem.ScalarBinOp.slt", ScalarBinOp::Sle => "X86_64CallLinkSem.ScalarBinOp.sle",
         }), nat_usize(*dst), nat_usize(*lhs), nat_usize(*rhs)]),
         StoreWorldStmt::Load { rc, width, dst, base, idx } => sw("load", vec![rc_ast(*rc), lw_ast(*width), nat_usize(*dst), nat_usize(*base), nat_usize(*idx)]),
         StoreWorldStmt::LoadBE { rc, width, dst, base, idx } => sw("loadBE", vec![rc_ast(*rc), lw_ast(*width), nat_usize(*dst), nat_usize(*base), nat_usize(*idx)]),
@@ -89,21 +82,17 @@ pub fn store_world_prog_to_optb_ast(prog: &StoreWorldSsaProgram) -> Result<Optio
 pub fn store_world_entry_pre_to_optb_ast(pre: &StoreWorldEntryPre) -> Result<OptionBExprAst, ReleaseDenial> {
     let StoreWorldEntryPre { readable_const, writable_const, readable_slices, writable_tables, arg_bounds, has_world_token } = pre;
     let pair_ty = app(c("Prod"), vec![c("Nat"), c("Nat")]); let triple_ty = app(c("Prod"), vec![c("Nat"), pair_ty.clone()]);
-    let mk_pair = |a, b| app(c("Prod.mk"), vec![c("Nat"), c("Nat"), a, b]);
+    let (mk_pair, opt_none) = (|a, b| app(c("Prod.mk"), vec![c("Nat"), c("Nat"), a, b]), app(c("Option.none"), vec![c("Nat")]));
     let mk_triple = |a, b, d| app(c("Prod.mk"), vec![c("Nat"), pair_ty.clone(), a, mk_pair(b, d)]);
-    let opt_none = app(c("Option.none"), vec![c("Nat")]);
     let wt_elems = writable_tables.iter().map(|t| {
         let WritableTableExtent { ptr_arg, cap_arg, elem_stride: _, max_cap } = *t;
         let shift = t.stride_shift().map_err(|e| ReleaseDenial::new("E_OPTB_INVALID_ENTRY_PRE", format!("bad writable table stride: {e}")))?;
         Ok(app(c("X86_64CallLinkSem.TableExtentSpec.mk"), vec![nat_usize(ptr_arg), nat_usize(cap_arg), nat_usize(shift), nat_u64(max_cap), opt_none.clone(), opt_none.clone()]))
     }).collect::<Result<Vec<_>, ReleaseDenial>>()?;
     Ok(app(c("X86_64StoreWorldSem.StoreWorldEntryPre.mk"), vec![
-        list_ast(&pair_ty, readable_const.iter().map(|&(a, b)| mk_pair(nat_usize(a), nat_u64(b))).collect()),
-        list_ast(&pair_ty, writable_const.iter().map(|&(a, b)| mk_pair(nat_usize(a), nat_u64(b))).collect()),
-        list_ast(&triple_ty, readable_slices.iter().map(|&(a, b, d)| mk_triple(nat_usize(a), nat_usize(b), nat_u64(d))).collect()),
-        list_ast(&c("X86_64CallLinkSem.TableExtentSpec"), wt_elems),
-        list_ast(&triple_ty, arg_bounds.iter().map(|&(a, lo, hi)| mk_triple(nat_usize(a), nat_u64(lo), nat_u64(hi))).collect()),
-        c(if *has_world_token { "Bool.true" } else { "Bool.false" }),
+        list_ast(&pair_ty, readable_const.iter().map(|&(a, b)| mk_pair(nat_usize(a), nat_u64(b))).collect()), list_ast(&pair_ty, writable_const.iter().map(|&(a, b)| mk_pair(nat_usize(a), nat_u64(b))).collect()),
+        list_ast(&triple_ty, readable_slices.iter().map(|&(a, b, d)| mk_triple(nat_usize(a), nat_usize(b), nat_u64(d))).collect()), list_ast(&c("X86_64CallLinkSem.TableExtentSpec"), wt_elems),
+        list_ast(&triple_ty, arg_bounds.iter().map(|&(a, lo, hi)| mk_triple(nat_usize(a), nat_u64(lo), nat_u64(hi))).collect()), c(if *has_world_token { "Bool.true" } else { "Bool.false" }),
     ]))
 }
 
@@ -133,23 +122,15 @@ fn build_sw_stmt_ast_inner(prog_def: &str, entry_pre_def: &str, caller_def: &str
         app(c("NobleMemSem.memFramePreserved"), vec![init_f("mem0", init_d), post_f("mem", 0), bv(10u64.saturating_add(d))]),
     ]);
     for (pr, ir) in [("rbx", "rbx0"), ("rbp", "rbp0"), ("r12", "r12_0"), ("r13", "r13_0"), ("r14", "r14_0"), ("r15", "r15_0")] { body.push(eq_ast(bv64_ty(), post_f(pr, 0), init_f(ir, init_d))); }
-    body.extend([
-        eq_ast(bv64_ty(), post_f("rsp", 0), app(c("HAdd.hAdd"), vec![bv64_ty(), bv64_ty(), bv64_ty(), app(c("instHAdd"), vec![bv64_ty(), app(c("BitVec.instAdd"), vec![nat_lit("64")])]), init_f("rsp0", init_d), app(c("BitVec.ofNat"), vec![nat_lit("64"), nat_lit("8")])])),
-        eq_ast(bv64_ty(), post_f("retPc", 0), init_f("retAddr", init_d)), le_nat(post_f("maxStackUsed", 0), nat_u64(max_stack_bytes)),
-    ]);
+    body.extend([eq_ast(bv64_ty(), post_f("rsp", 0), app(c("HAdd.hAdd"), vec![bv64_ty(), bv64_ty(), bv64_ty(), app(c("instHAdd"), vec![bv64_ty(), app(c("BitVec.instAdd"), vec![nat_lit("64")])]), init_f("rsp0", init_d), app(c("BitVec.ofNat"), vec![nat_lit("64"), nat_lit("8")])])), eq_ast(bv64_ty(), post_f("retPc", 0), init_f("retAddr", init_d)), le_nat(post_f("maxStackUsed", 0), nat_u64(max_stack_bytes))]);
     let exists_post = exists_e(c("X86_64CallLinkSem.CallLinkState"), and_chain(body));
     let forall_havoc = forall_e(forall_e(c("Nat"), c("X86_64CallLinkSem.CallerSavedHavoc")), exists_e(c("Nat"), if is_linked { exists_e(c("Nat"), exists_post) } else { exists_post }));
     let eval_spec = app(c("X86_64StoreWorldSem.evalStoreWorldProg"), vec![c(prog_def), links, init_f("rdi", 7), init_f("rsi", 7), init_f("rdx", 7), init_f("rcx", 7), init_f("mem0", 7)]);
     let let_spec = OptionBExprAst::LetE { ty: Box::new(app(c("Prod"), vec![bv64_ty(), c("NobleMemSem.Mem")])), val: Box::new(eval_spec), body: Box::new(forall_havoc) };
-    app(c("And"), vec![validator_conj, forall_e(c("X86_64MemSem.MemAbiInitState"), forall_e(app(c("List"), vec![c("NobleMemSem.MemRange")]),
-        forall_e(c("Nat"), forall_e(c("NobleMemSem.Mem"), forall_e(rsp_mod16_eq_8(init_f("rsp0", 3)),
-            forall_e(le_nat(nat_u64(max_stack_bytes), bv(2)), forall_e(app(c("X86_64CallLinkSem.StackMemDisjoint"), vec![init_f("rsp0", 5), bv(3), init_f("readable", 5), bv(4)]),
-                forall_e(app(c("X86_64StoreWorldSem.SWEntryPreSat"), vec![c(entry_pre_def), bv(6), bv(5)]), let_spec))))))))])
+    app(c("And"), vec![validator_conj, forall_e(c("X86_64MemSem.MemAbiInitState"), forall_e(app(c("List"), vec![c("NobleMemSem.MemRange")]), forall_e(c("Nat"), forall_e(c("NobleMemSem.Mem"), forall_e(rsp_mod16_eq_8(init_f("rsp0", 3)), forall_e(le_nat(nat_u64(max_stack_bytes), bv(2)), forall_e(app(c("X86_64CallLinkSem.StackMemDisjoint"), vec![init_f("rsp0", 5), bv(3), init_f("readable", 5), bv(4)]), forall_e(app(c("X86_64StoreWorldSem.SWEntryPreSat"), vec![c(entry_pre_def), bv(6), bv(5)]), let_spec))))))))])
 }
 
-pub fn build_regalloc_linked_stmt_ast(_p: &str, _pl: &str, _a: &str, _l: ArtifactByteListLayout) -> Result<OptionBExprAst, ReleaseDenial> {
-    Err(map_stmt_core_err(validate_option_b_theorem_shape(CoreOptionBTheoremShape::RegAllocLinked).unwrap_err()))
-}
+pub fn build_regalloc_linked_stmt_ast(_p: &str, _pl: &str, _a: &str, _l: ArtifactByteListLayout) -> Result<OptionBExprAst, ReleaseDenial> { Err(map_stmt_core_err(validate_option_b_theorem_shape(CoreOptionBTheoremShape::RegAllocLinked).unwrap_err())) }
 fn map_stmt_core_err(err: OptBStmtCoreError) -> ReleaseDenial {
     let (code, msg) = match err {
         OptBStmtCoreError::InvalidIdentifier => ("E_OPTB_INVALID_IDENTIFIER", "consumer Option B builder requires valid non-empty identifiers"),
@@ -174,9 +155,7 @@ pub fn build_store_world_prog_eq_companion_ast(prog_def: &str, parsed: &StoreWor
 }
 pub fn build_store_world_nonvacuous_companion_ast(entry_pre_def: &str, max_stack_bytes: u64) -> OptionBExprAst {
     let init_f = |f, k| proj_field("X86_64MemSem.MemAbiInitState", f, k);
-    exists_e(c("X86_64MemSem.MemAbiInitState"), exists_e(app(c("List"), vec![c("NobleMemSem.MemRange")]), and_chain(vec![
-        rsp_mod16_eq_8(init_f("rsp0", 1)), app(c("X86_64CallLinkSem.StackMemDisjoint"), vec![init_f("rsp0", 1), nat_u64(max_stack_bytes), init_f("readable", 1), bv(0)]), app(c("X86_64StoreWorldSem.SWEntryPreSat"), vec![c(entry_pre_def), bv(1), bv(0)]),
-    ])))
+    exists_e(c("X86_64MemSem.MemAbiInitState"), exists_e(app(c("List"), vec![c("NobleMemSem.MemRange")]), and_chain(vec![rsp_mod16_eq_8(init_f("rsp0", 1)), app(c("X86_64CallLinkSem.StackMemDisjoint"), vec![init_f("rsp0", 1), nat_u64(max_stack_bytes), init_f("readable", 1), bv(0)]), app(c("X86_64StoreWorldSem.SWEntryPreSat"), vec![c(entry_pre_def), bv(1), bv(0)])])))
 }
 pub fn build_consumer_store_world_obligation(spec: &ConsumerStoreWorldSpec<'_>) -> Result<ConsumerBuiltObligation, ReleaseDenial> { build_consumer_obligation_inner(spec, None) }
 pub fn build_consumer_linked_store_world_obligation(spec: &ConsumerStoreWorldSpec<'_>, caller_def: &str, linked_graph: &ValidatedLinkedGraph) -> Result<ConsumerBuiltObligation, ReleaseDenial> { build_consumer_obligation_inner(spec, Some((caller_def, linked_graph))) }

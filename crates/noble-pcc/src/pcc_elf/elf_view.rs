@@ -26,14 +26,10 @@ macro_rules! rd {
     (u64, $b:expr, $o:expr, $c:expr, $m:expr) => { read_u64_le($b, $o).ok_or_else(|| elf_err($c, $m))? };
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtractedSymbolText { pub fn_name: String, pub section_name: String, pub section_index: usize, pub file_offset: u64, pub vaddr: u64, pub bytes: Vec<u8>, pub hex: String, pub blake3: String }
-#[derive(Clone, Debug)]
-pub struct Elf64Phdr { pub p_type: u32, pub p_flags: u32, pub p_offset: u64, pub p_vaddr: u64, pub p_paddr: u64, pub p_filesz: u64, pub p_memsz: u64, pub p_align: u64 }
-#[derive(Clone, Debug)]
-pub struct Elf64ShdrFull<'a> { pub index: usize, pub name: &'a str, pub sh_name: u32, pub sh_type: u32, pub sh_flags: u64, pub sh_addr: u64, pub sh_offset: u64, pub sh_size: u64, pub sh_link: u32, pub sh_info: u32, pub sh_addralign: u64, pub sh_entsize: u64, pub data: &'a [u8] }
-#[derive(Clone, Debug)]
-pub struct Elf64Parsed<'a> { pub file_len: usize, pub e_type: u16, pub e_machine: u16, pub e_phoff: u64, pub phdr_table_bytes: u64, pub e_shentsize: usize, pub e_shstrndx: usize, pub phdrs: Vec<Elf64Phdr>, pub sections: Vec<Elf64ShdrFull<'a>>, pub symtab_shndx_by_symtab: BTreeMap<usize, usize> }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct ExtractedSymbolText { pub fn_name: String, pub section_name: String, pub section_index: usize, pub file_offset: u64, pub vaddr: u64, pub bytes: Vec<u8>, pub hex: String, pub blake3: String }
+#[derive(Clone, Debug)] pub struct Elf64Phdr { pub p_type: u32, pub p_flags: u32, pub p_offset: u64, pub p_vaddr: u64, pub p_paddr: u64, pub p_filesz: u64, pub p_memsz: u64, pub p_align: u64 }
+#[derive(Clone, Debug)] pub struct Elf64ShdrFull<'a> { pub index: usize, pub name: &'a str, pub sh_name: u32, pub sh_type: u32, pub sh_flags: u64, pub sh_addr: u64, pub sh_offset: u64, pub sh_size: u64, pub sh_link: u32, pub sh_info: u32, pub sh_addralign: u64, pub sh_entsize: u64, pub data: &'a [u8] }
+#[derive(Clone, Debug)] pub struct Elf64Parsed<'a> { pub file_len: usize, pub e_type: u16, pub e_machine: u16, pub e_phoff: u64, pub phdr_table_bytes: u64, pub e_shentsize: usize, pub e_shstrndx: usize, pub phdrs: Vec<Elf64Phdr>, pub sections: Vec<Elf64ShdrFull<'a>>, pub symtab_shndx_by_symtab: BTreeMap<usize, usize> }
 
 #[derive(Clone, Copy, Debug)] struct RawSym { st_name: usize, st_info: u8, st_other: u8, st_shndx_raw: u16, st_value: u64, st_size: u64 }
 #[derive(Clone, Debug, PartialEq, Eq)] struct ResolvedSymbol { sym_idx: usize, sec_idx: usize, st_shndx_raw: u16, st_info: u8, st_other: u8, st_value: u64, st_size: u64, st_bind: u8, st_type: u8, st_vis: u8 }
@@ -160,12 +156,9 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<DynamicInfo, PccElfError> {
         match d_tag {
             1 => bail_elf!("E_PCC_DT_NEEDED_FORBIDDEN", "forbidden DT_NEEDED"),
             0x7fff_ffff | 0x7fff_fffd | 0x6fff_fefc | 0x6fff_fefb => bail_elf!("E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP", "forbidden dynamic dep 0x{d_tag:x}"),
-            22 => bail_elf!("E_PCC_TEXTREL_FORBIDDEN", "forbidden DT_TEXTREL"),
-            30 if (d_val & DF_TEXTREL) != 0 => bail_elf!("E_PCC_TEXTREL_FORBIDDEN", "forbidden DF_TEXTREL"),
-            12 | 25 | 27 | 32 | 33 => bail_elf!("E_PCC_UNVERIFIED_INIT_ARRAY", "forbidden init tag {d_tag}"),
-            13 | 26 | 28 => bail_elf!("E_PCC_UNVERIFIED_FINI_ARRAY", "forbidden fini tag {d_tag}"),
-            35 | 36 | 37 => bail_elf!("E_PCC_RELR_FORBIDDEN", "forbidden RELR tag {d_tag}"),
-            2 | 3 | 20 | 23 | 24 => bail_elf!("E_PCC_ELF_FORBIDDEN_PLT_GOT", "forbidden PLT/GOT tag {d_tag}"),
+            22 => bail_elf!("E_PCC_TEXTREL_FORBIDDEN", "forbidden DT_TEXTREL"), 30 if (d_val & DF_TEXTREL) != 0 => bail_elf!("E_PCC_TEXTREL_FORBIDDEN", "forbidden DF_TEXTREL"),
+            12 | 25 | 27 | 32 | 33 => bail_elf!("E_PCC_UNVERIFIED_INIT_ARRAY", "forbidden init tag {d_tag}"), 13 | 26 | 28 => bail_elf!("E_PCC_UNVERIFIED_FINI_ARRAY", "forbidden fini tag {d_tag}"),
+            35 | 36 | 37 => bail_elf!("E_PCC_RELR_FORBIDDEN", "forbidden RELR tag {d_tag}"), 2 | 3 | 20 | 23 | 24 => bail_elf!("E_PCC_ELF_FORBIDDEN_PLT_GOT", "forbidden PLT/GOT tag {d_tag}"),
             0x6fff_fff0 | 0x6fff_fffc | 0x6fff_fffd | 0x6fff_fffe | 0x6fff_ffff => bail_elf!("E_PCC_ELF_UNSUPPORTED_VERSION_META", "forbidden GNU version tag 0x{d_tag:x}"),
             4 => set(&mut info.dt_hash, d_val, "E_PCC_ELF_BAD_DYNSYM_HASH", "DT_HASH")?, 0x6fff_fef5 => set(&mut info.dt_gnu_hash, d_val, "E_PCC_ELF_BAD_DYNSYM_HASH", "DT_GNU_HASH")?,
             6 => set(&mut info.dt_symtab, d_val, dup, "DT_SYMTAB")?, 5 => set(&mut info.dt_strtab, d_val, dup, "DT_STRTAB")?, 10 => set(&mut info.dt_strsz, d_val, dup, "DT_STRSZ")?,
@@ -199,9 +192,7 @@ fn validate_symtab_stride(symtab: &Elf64ShdrFull<'_>, label: &str) -> Result<usi
     ensure_elf!(u64_to_usize(symtab.sh_entsize, "E_PCC_ELF_BAD_SYM_STRIDE", label)? == ELF64_SYM_SIZE && symtab.data.len().is_multiple_of(ELF64_SYM_SIZE), "E_PCC_ELF_BAD_SYM_STRIDE", "bad {label} stride/size");
     Ok(ELF64_SYM_SIZE)
 }
-fn is_glibc_exportable(st_info: u8, st_other: u8, st_shndx_raw: u16, st_value: u64) -> bool {
-    st_shndx_raw != SHN_UNDEF && st_value != 0 && matches!(st_info >> 4, STB_GLOBAL | STB_WEAK) && matches!(st_other & 0x03, STV_DEFAULT | STV_PROTECTED)
-}
+fn is_glibc_exportable(st_info: u8, st_other: u8, st_shndx_raw: u16, st_value: u64) -> bool { st_shndx_raw != SHN_UNDEF && st_value != 0 && matches!(st_info >> 4, STB_GLOBAL | STB_WEAK) && matches!(st_other & 0x03, STV_DEFAULT | STV_PROTECTED) }
 fn validate_exported_func_symbol(sym: &ResolvedSymbol, fn_name: &str, label: &str, loaded: bool) -> Result<(), PccElfError> {
     if loaded && !is_glibc_exportable(sym.st_info, sym.st_other, sym.st_shndx_raw, sym.st_value) {
         ensure_elf!(!(sym.st_value == 0 && sym.st_bind == STB_GLOBAL && sym.st_type == STT_FUNC && sym.st_vis == STV_DEFAULT && sym.st_shndx_raw != SHN_UNDEF), "E_PCC_ELF_SYMBOL_ZERO_VADDR", "`{fn_name}` st_value == 0");
@@ -212,7 +203,6 @@ fn validate_exported_func_symbol(sym: &ResolvedSymbol, fn_name: &str, label: &st
 }
 
 enum TableStrtab<'b, 'a> { StrictDynstr(&'b IndexedStrtab<'a>), CachedSection(&'b mut StrtabIndexCache<'a>) }
-
 fn find_symbol_in_table<'a>(elf: &Elf64Parsed<'a>, symtab: &Elf64ShdrFull<'a>, fn_name: &str, label: &str, strtab_mode: TableStrtab<'_, 'a>, sym_budget: &mut ScanBudget) -> Result<Option<ResolvedSymbol>, PccElfError> {
     let (ent, shndx_tbl) = (validate_symtab_stride(symtab, label)?, elf.symtab_shndx_by_symtab.get(&symtab.index).and_then(|&i| elf.sections.get(i)));
     let count = symtab.data.len() / ent; sym_budget.charge(count, label)?;
@@ -296,8 +286,7 @@ fn validate_dt_gnu_hash<'a>(elf_bytes: &'a [u8], pt_loads: &[PtLoadEntry], vaddr
     for b in 0..(nbuckets as usize) {
         let sym_idx = read_u32_word(prefix, buckets_rel, b, bad, "gnu bucket")?;
         if sym_idx == 0 { continue; }
-        ensure_elf!(sym_idx >= symoffset, bad, "gnu bucket < symoffset");
-        ensure_elf!(u64::from(sym_idx) < dynsym_count, ext, "gnu bucket >= dynsym_count");
+        ensure_elf!(sym_idx >= symoffset, bad, "gnu bucket < symoffset"); ensure_elf!(u64::from(sym_idx) < dynsym_count, ext, "gnu bucket >= dynsym_count");
         let mut ci = u64::from(sym_idx).saturating_sub(u64::from(symoffset));
         loop {
             ensure_elf!(u64::from(symoffset).checked_add(ci).is_some_and(|c| c < dynsym_count), ext, "gnu chain missing stop bit");
@@ -321,10 +310,9 @@ fn verify_hash_lookup_agreement(sysv: Option<ValidatedSysvHash<'_>>, gnu: Option
         ensure_elf!(found == Some(expected), "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "DT_HASH lookup mismatch");
     }
     if let Some(g) = gnu {
-        let h = core_elf_gnu_hash(fn_name.as_bytes());
+        let (h, mut found) = (core_elf_gnu_hash(fn_name.as_bytes()), None);
         let bloom_off = checked_word_off(16, ((h / 64) as usize) & (g.bloom_size as usize).saturating_sub(1), 8, "E_PCC_ELF_HASH_LOOKUP_MISMATCH", "bloom")?;
         let bloom_mask = (1u64 << (h % 64)) | (1u64 << ((h >> g.bloom_shift) % 64));
-        let mut found = None;
         if (rd!(u64, g.table, bloom_off, "E_PCC_ELF_BAD_DYNSYM_HASH", "bloom") & bloom_mask) == bloom_mask {
             let mut sym_idx = read_u32_word(g.table, g.buckets_rel, (h % g.nbuckets) as usize, "E_PCC_ELF_BAD_DYNSYM_HASH", "gnu bucket")?;
             while sym_idx != 0 && sym_idx >= g.symoffset && u64::from(sym_idx) < g.dynsym_count {
@@ -395,7 +383,6 @@ fn scan_reloc_table(table: &[u8], entsize: usize, expected_ent: usize, symtab: O
     }
     Ok(())
 }
-
 fn scan_section_reloc(elf: &Elf64Parsed<'_>, rsec: &Elf64ShdrFull<'_>, fn_overlap: Option<(u64, u64)>, dest_policy: Option<&DynamicRelocDestPolicy>, budget: &mut ScanBudget) -> Result<(), PccElfError> {
     let expected = match rsec.sh_type { SHT_RELA => ELF64_RELA_SIZE, SHT_REL => ELF64_REL_SIZE, _ => return Ok(()) };
     scan_reloc_table(rsec.data, u64_to_usize(rsec.sh_entsize, "E_PCC_ELF_BAD_RELOC_STRIDE", rsec.name)?, expected, elf.sections.get(rsec.sh_link as usize).filter(|s| matches!(s.sh_type, SHT_DYNSYM | SHT_SYMTAB)), fn_overlap, dest_policy, None, budget, rsec.name)
@@ -554,9 +541,6 @@ fn extract_relocatable_symbol_text(elf: &Elf64Parsed<'_>, fn_name: &str, max_tex
     validate_exported_func_symbol(&sym, fn_name, ".symtab", false)?; scan_other_symtabs_for_ifunc(elf, symtab.index, true, &mut cache, &mut sym_budget)?;
     let sec = elf.sections.get(sym.sec_idx).ok_or_else(|| elf_err("E_PCC_SYMBOL_INVALID_SECTION", "symbol section OOB"))?;
     let slice = checked_u64_slice(sec.data, sym.st_value, sym.st_size, "E_PCC_SYMBOL_OOB", fn_name)?;
-    for rsec in &elf.sections {
-        ensure_elf!(rsec.sh_type != SHT_RELR, "E_PCC_RELR_FORBIDDEN", "forbidden SHT_RELR");
-        scan_section_reloc(elf, rsec, (rsec.sh_info as usize == sym.sec_idx).then_some((sym.st_value, sym.st_value.saturating_add(sym.st_size))), None, &mut reloc_budget)?;
-    }
+    for rsec in &elf.sections { ensure_elf!(rsec.sh_type != SHT_RELR, "E_PCC_RELR_FORBIDDEN", "forbidden SHT_RELR"); scan_section_reloc(elf, rsec, (rsec.sh_info as usize == sym.sec_idx).then_some((sym.st_value, sym.st_value.saturating_add(sym.st_size))), None, &mut reloc_budget)?; }
     finish_extracted(fn_name, sec, sym.st_size, max_text_bytes, sec.sh_offset.checked_add(sym.st_value).ok_or_else(|| elf_err("E_PCC_SYMBOL_OOB", "file_offset"))?, sym.st_value, slice)
 }
