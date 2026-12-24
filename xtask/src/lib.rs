@@ -13,6 +13,7 @@ pub mod mneme_vault;
 pub mod noble_cli;
 pub mod proof_sync;
 pub mod public_release;
+pub mod ratchet;
 pub mod readme;
 pub mod tools_wiring;
 pub mod zero_posix;

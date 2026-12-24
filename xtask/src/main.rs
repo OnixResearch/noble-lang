@@ -10,10 +10,11 @@ Usage: cargo xtask <command> [args...]
 Pure-Rust automation replacing all repository bash and Python scripts.
 
 Hygiene, TCB & CLI:
-  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding, proof-attachment, sprawl & proof-sync gates (20/20)
+  check-tcb-hygiene            Static TCB, downward LOC, zero-POSIX, JS, script, Lean, admission-binding, proof-attachment, sprawl, single-container & monotonic ratchet gates (22/22)
   check-proof-sync             Gate 20 alone: fast (<50 ms) cross-file cryptographic proof-sync drift gate
   check-tools-wiring           Static anti-drift audit of flake.nix HoTT checks, self-RSI DAG, CLIs & optional --build-tools
   check-admission-binding      Gate 17 alone: typed .npkg v3 admission ledger (fast; used by pre-commit)
+  ratchet-scorecard            Gate 22 alone: zero-headroom monotonic ratchet scorecard & next-target selector
   dev-check                    Fast (<15s) local gate: Gate 17 + guard-nssa .nssa sweep + readme --check
   check-public-release         Public-release governance, license, private-leak scan & 17/17 hygiene gate
   check-zero-posix             Zero-POSIX #![no_std] & 3-target freestanding C99 verification (7/7)
@@ -60,6 +61,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "check-proof-sync" => xtask::proof_sync::run(args),
         "check-tools-wiring" => xtask::tools_wiring::run(args),
         "check-admission-binding" => xtask::admission_gate::run(args),
+        "ratchet-scorecard" => xtask::ratchet::run_ratchet_scorecard(args),
         "dev-check" => xtask::dev_check::run(args),
         "check-public-release" => xtask::public_release::run(args),
         "test-gate-coverage-controls" => xtask::hygiene::run_test_gate_coverage_controls(args),

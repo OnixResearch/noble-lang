@@ -21,6 +21,14 @@ repos:
         pass_filenames: false
         files: '\.rs$'
 
+      # Hygiene gate 22 (sub-second): zero-headroom monotonic ratchet ledger + no loosening.
+      - id: noble-ratchet-monotonic
+        name: Noble zero-headroom monotonic ratchet ledger (gate 22)
+        entry: cargo xtask ratchet-scorecard --check-monotonic-against HEAD
+        language: system
+        pass_filenames: false
+        files: '(\.rs$|docs/ratchet-ledger\.json|workflows/.*\.ncl)$'
+
       # Keystroke-time shift-left .nssa structural + FastVC guard on staged .nssa kernels.
       - id: noble-guard-nssa
         name: Noble shift-left .nssa structural & FastVC guard

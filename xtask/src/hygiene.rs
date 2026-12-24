@@ -1341,6 +1341,83 @@ pub fn check_unverified_tcb_prod_loc_ceiling(
     Ok(total)
 }
 
+pub(crate) fn measure_tcb_prod_loc_counts(root: &Path) -> Result<(usize, usize), String> {
+    let (pcc_prod_loc, _tot, _files) = measure_crate_src_prod_loc(root, "crates/noble-pcc/src")?;
+    let mut unverified_total = 0usize;
+    for &rel_dir in UNVERIFIED_TCB_CRATE_SRC_DIRS {
+        let prod_loc = if rel_dir == "crates/noble-pcc/src" {
+            pcc_prod_loc
+        } else {
+            let (pr, _t, _f) = measure_crate_src_prod_loc(root, rel_dir)?;
+            pr
+        };
+        unverified_total = unverified_total
+            .checked_add(prod_loc)
+            .ok_or_else(|| "unverified TCB prod LOC overflow".to_string())?;
+    }
+    Ok((pcc_prod_loc, unverified_total))
+}
+
+pub(crate) fn measure_tracked_mjs_and_scripts(root: &Path) -> Result<(usize, usize), String> {
+    let tracked_mjs = git_ls_files(root, &["*.mjs"])?;
+    let tracked_all = git_ls_files(root, &[])?;
+    let mut entries = Vec::with_capacity(tracked_all.len());
+    for rel in tracked_all {
+        let full = root.join(&rel);
+        let first_line = if full.is_file() {
+            read_first_line(&full)
+        } else {
+            None
+        };
+        entries.push((rel, first_line));
+    }
+    let script_count = match check_script_ratchet_entries(&entries) {
+        Ok(n) => n,
+        Err(v) => APPROVED_SCRIPT_ALLOWLIST.len().saturating_add(v.len()),
+    };
+    Ok((tracked_mjs.len(), script_count))
+}
+
+pub(crate) fn measure_tools_and_workflow_counts(
+    root: &Path,
+) -> Result<(usize, usize, usize), String> {
+    let tools_dir = root.join("tools");
+    let mut top_dirs = 0usize;
+    let mut crate_manifests = 0usize;
+    for entry in fs::read_dir(&tools_dir)
+        .map_err(|e| format!("read_dir {} failed: {e}", tools_dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("read_dir entry failed: {e}"))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "target" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata {} failed: {e}", path.display()))?;
+        if meta.is_dir() {
+            top_dirs += 1;
+            let manifest = path.join("Cargo.toml");
+            if fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file()) {
+                crate_manifests += 1;
+            }
+        }
+    }
+    let wf_dir = root.join("workflows");
+    let mut workflow_ncls = 0usize;
+    if wf_dir.is_dir() {
+        for entry in fs::read_dir(&wf_dir)
+            .map_err(|e| format!("read_dir {} failed: {e}", wf_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read_dir entry failed: {e}"))?;
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
+                workflow_ncls += 1;
+            }
+        }
+    }
+    Ok((top_dirs, crate_manifests, workflow_ncls))
+}
+
 fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     let (pcc_prod_loc, pcc_total_loc, pcc_files) =
         measure_crate_src_prod_loc(root, "crates/noble-pcc/src")?;
@@ -3562,7 +3639,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
 
     type HygieneGateFn = fn(&Path) -> Result<String, String>;
     let root = repo_root()?;
-    let gates: [HygieneGateFn; 21] = [
+    let gates: [HygieneGateFn; 22] = [
         gate1_zero_allow,
         gate2_forbid_unsafe,
         gate3_zero_witness_deserialize,
@@ -3584,6 +3661,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         gate19_tools_sprawl_ratchet,
         gate20_proof_sync_drift,
         gate21_single_executable_container_ratchet,
+        crate::ratchet::gate22_monotonic_ratchet_tightness,
     ];
 
     let mut failed = 0usize;

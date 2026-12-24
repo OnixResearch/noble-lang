@@ -905,6 +905,9 @@ jobs:
       - name: Gate 17 - admission entry points, reviewed replay and RX seal sites
         run: cargo run --locked --package xtask -- check-admission-binding
 
+      - name: Gate 22 - zero-headroom monotonic ratchet scorecard & non-loosening check
+        run: cargo run --locked --package xtask -- ratchet-scorecard --check-monotonic-against origin/main
+
       - name: Gate 17 catches each regression class (mutations of the real sources)
         run: cargo test --locked --package xtask --lib admission_gate
 

@@ -1,0 +1,76 @@
+= Subtractive TCB Hardening Core Tenet, Gate 22, and Upstream Octet + Vein Primitives
+:scope: noble
+:status: verified
+:date: 2026-12-23
+
+== Summary
+
+Codified **Subtractive TCB Hardening & Monotonic Ratcheting** as a permanent core tenet across
+three repositories:
+
+1. **`OnixResearch/noble-lang` (Project Law + Machine-Checked Gate 22):**
+   * `AGENTS.md §8` — codified the Five Forbidden Moves, 4-phase loop, and zero-headroom law
+     while keeping `AGENTS.md` at `16,981 <= 22,000` bytes (Gate 9).
+   * `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc` — added Invariant #21
+     (Subtractive TCB Hardening & Zero-Headroom Monotonic Ratcheting).
+   * `skills/noble-subtractive-hardening/SKILL.md` — reusable 4-phase playbook for future
+     sessions and swarm workers.
+   * `docs/ratchet-ledger.json` — canonical zero-headroom ledger (`noble-monotonic-ratchet-ledger/v1`)
+     locking 19 metrics: 15 discrete ceilings (`actual == ceiling`, zero unclaimed headroom),
+     2 TCB production-LOC ceilings (`noble_pcc_prod_loc <= 16,250`,
+     `unverified_tcb_prod_loc <= 64,760`), and 2 monotone non-decreasing compile-time proof floors
+     (`compile_fail_proofs_min >= 25`, `type_tripwires_min >= 21`).
+   * `xtask/src/ratchet.rs` + `xtask/tests/ratchet.rs` — **Gate 22** (`gate22_monotonic_ratchet_tightness`)
+     wired into `cargo xtask check-tcb-hygiene` (**22/22 PASS**), plus `cargo xtask ratchet-scorecard`
+     (`--json`, `--next-target`, `--check-monotonic-against <git-ref>`). Fails closed with
+     `E_RATCHET_EXCEEDED`, `E_RATCHET_HEADROOM_UNCLAIMED`, or `E_RATCHET_LOOSENED`.
+   * `.pre-commit-config.yaml`, `.github/workflows/noble-ci.yml`, and
+     `.github/PULL_REQUEST_TEMPLATE.md` — wired local pre-commit, PR CI monotonic git-ref checks
+     against `origin/main`, and the mandatory 4-line Scorecard template.
+2. **`OnixResearch/octet` (Upstream Commit `0e119867`):**
+   * Added `ArchitectureChokePointRule` (`id`, `sink_symbol`, `allowed_caller_scopes`,
+     `max_call_sites`, `fail_on_unclaimed_headroom`, `rationale`) and
+     `ProjectArchitecturePolicy.choke_points` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`)
+     plus full validation (`validate_choke_points`) and `check_choke_point_monotonicity` in
+     `crates/octet-standards/src/project_architecture_policy.rs`.
+   * Added compiler-resolved `evaluate_choke_points` over `CompilerArchitectureFact::Call` in
+     `crates/octet-standards/src/project_architecture_gate.rs`, emitting
+     `choke-point-unapproved-caller`, `choke-point-ceiling-exceeded`, and
+     `choke-point-unclaimed-headroom` findings under claim `choke-point-call-site-ratchet`.
+   * Mirrored `ChokePointRule` in `standards/project-architecture/octet-self-architecture.contracts.ncl`
+     (`nickel typecheck` clean; all `octet-standards` unit + integration tests passing).
+3. **`OnixResearch/vein` (Upstream Commit `5be2f1f`):**
+   * Added `RatchetPolicy.fail_on_unclaimed_headroom: bool` in `crates/vein-core/src/config.rs`.
+   * Added `shrunk_cluster_count`, `unclaimed_headroom`, `check_baseline_monotonic`,
+     `NextSubtractionTarget`, `SubtractiveScorecard`, and `build_subtractive_scorecard` in
+     `crates/vein-core/src/ratchet.rs`.
+   * Added `--scorecard` and `--next-target` (human + JSON, scan mode only) in
+     `crates/vein-cli/src/{cli.rs,render.rs,main.rs}`.
+   * Dogfooded `vein --scorecard` directly against `crates/noble-pcc`:
+     `matches=243 clusters=145 type_clusters=2`, nominating
+     `07f2b6c2ed08a5fc` (`13` members, `72` estimated removable lines).
+
+== Verification Receipts
+
+* `OnixResearch/octet` (`0e119867`): `cargo --offline test -p octet-standards` (`100%` PASS,
+  including `choke_point_policy_validates_and_enforces_monotonicity` and
+  `choke_point_gate_enforces_scope_ceiling_and_zero_headroom`) and `nickel typecheck` PASS.
+* `OnixResearch/vein` (`5be2f1f`): `cargo --offline test -p vein-core` + `vein-cli`
+  (`wave3`, `wave18_ratchet_and_calls`, `wave37_cli_flags`, `scorecard_and_next_target`,
+  `zero_headroom_policy_fails_until_baseline_is_tightened`,
+  `subtractive_scorecard_nominates_highest_leverage_cluster`) `100%` PASS.
+* `OnixResearch/noble-lang`: `cargo --offline test -p xtask --test ratchet` PASS,
+  `cargo --offline xtask ratchet-scorecard` PASS (`19` metrics tightly locked, zero unclaimed
+  headroom, `next_target=raw_mprotect_exec_sites (5 -> 1)`),
+  `cargo --offline xtask check-tcb-hygiene` **22/22 PASS**,
+  `cargo --offline xtask check-tools-wiring` PASS,
+  `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger` PASS.
+
+== Subtractive Scorecard
+
+* **Choke point collapsed:** Cross-repo zero-headroom enforcement (`unclaimed headroom tolerance: unbounded -> 0` across Noble Gate 22, Octet choke points, and Vein ratchets)
+* **Invariant shifted left:** Manual prose discipline -> machine-checked Gate 22 + compiler-resolved Octet `ArchitectureChokePointRule` + Vein `fail_on_unclaimed_headroom` + git-history monotonicity
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`19` metrics), `xtask/src/ratchet.rs` (Gate 22), `.pre-commit-config.yaml`, `.github/workflows/noble-ci.yml`, `octet@0e119867`, `vein@5be2f1f`
+* **Next highest-leverage target:** `raw_mprotect_exec_sites (5 -> 1)` in `noble-lang`, plus `07f2b6c2ed08a5fc` (`13` members, `72` removable lines in `crates/noble-pcc/src/release/spec_manifest.rs`)
+
+Upstream Friction: OnixResearch/octet: missing compiler-resolved choke-point call-site ceiling + zero-headroom ratchet -> 0e119867; OnixResearch/vein: missing fail_on_unclaimed_headroom + baseline monotonicity + --scorecard/--next-target -> 5be2f1f; kiln: fleet leader 503 on claim endpoint (0 active conflicts verified via kiln_claims).
