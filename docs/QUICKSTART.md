@@ -28,7 +28,9 @@ Bundle layout (`~950 KiB` compressed):
 
 ```text
 noble-v0.1-alpha-x86_64-linux-consumer/
-├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (15,480 prod LOC; incl. --show)
+├── bin/
+│   ├── noble-witness-check              # Standalone zero-compiler-dep PCC verifier (15,480 prod LOC; incl. --show)
+│   └── noble-pack                       # Standalone multi-ISA .npkg inspector & 6-gate verify-bundle CLI
 ├── lib/libnoble_crypto.npkg             # 14 symbols (12,967 B .text, 0 B uncovered RX)
 ├── include/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader + CPUID fat dispatch (zero dlopen)
@@ -36,20 +38,21 @@ noble-v0.1-alpha-x86_64-linux-consumer/
 ├── pins/
 │   ├── spec-pins.json                   # Keyless v2 pins: spec_id + code BLAKE3 + exec_offset (14 symbols) + abi_id
 │   └── dev-ci-lms-pubkey.json           # Dev/CI post-quantum SP 800-208 LMS_SHAKE_M32_H5 test pubkey
-├── examples/ff-consumer-demo/
-│   ├── demo.c                           # C99 demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
-│   ├── Makefile
-│   └── README.md
-└── verify-and-run.sh                    # 60-second turnkey verify + compile + run + tamper test
+└── examples/ff-consumer-demo/
+    ├── demo.c                           # C99 demo (BLAKE3 + AEAD + ML-KEM-1024 + ML-DSA-87)
+    ├── Makefile
+    └── README.md
 ```
 
 ### 2. Run the 60-second turnkey verification & live demo
 
 ```sh
-./verify-and-run.sh
+./bin/noble-pack verify-bundle
 ```
 
-This single script executes four end-to-end checks (~1 second on modern x86-64):
+Pass `--run-unadmitted-demo` (`./bin/noble-pack verify-bundle --run-unadmitted-demo`) to also execute the demo kernels as explicitly labelled unadmitted code.
+
+This standalone Rust subcommand executes all six end-to-end verification gates (~1 second on modern x86-64):
 
 1. **Authenticates `lib/libnoble_crypto.npkg`** via `bin/noble-witness-check verify-npkg` (`14/14` symbols, `12,967 B` `.text`, `0` uncovered RX bytes, W^X clean, zero `DT_NEEDED`, zero relocations). Byte coverage is not proof coverage.
 2. **Compiles `examples/ff-consumer-demo/demo.c`** with stock `cc -std=c99 -O2 -Wall -Wextra -Werror` (**zero `-ldl`**, zero Nix/Rust/Lean).

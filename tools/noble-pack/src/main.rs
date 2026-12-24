@@ -24,6 +24,9 @@ use noble_pack::unpkg::{
 };
 use noble_pack::v3::{pack_npkg_v3_checked, PackV3Inputs, PackV3SymbolInput};
 use noble_pack::verify::{verify_npkg_bytes, VerifyOptions};
+use noble_pack::verify_bundle::{
+    parse_verify_bundle_args, run_verify_bundle, verify_bundle_usage, VerifyBundleAction,
+};
 use noble_pcc_core::nld1_nfat_core::MAX_NLD1_WIRE_BYTES;
 
 #[derive(Serialize)]
@@ -292,7 +295,8 @@ fn print_usage() {
          \x20 inspect-unpkg [--unpkg] <FILE.unpkg> [--json]\n\
          \x20 inspect-isa <PKG.npkg> [--host-isa <ISA_PROFILE> | --detect-host]\n\
          \x20 sql-export <PKG.npkg> --out-sql <OUT.sql> [--query <SQL>] [--db <OUT.sqlite>]\n\
-         \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]"
+         \x20 verify <PKG.npkg> [--witness-bin <BIN>] [--manifest <JSON>] [--lms-pubkey-hex <HEX>] [--symbol-receipts <JSON>] [--require-replayed] [--auth-only]\n\
+         \x20 verify-bundle [--bundle-dir <DIR>] [--run-unadmitted-demo] [--allow-unreplayed-auth-only] [--pubkey <JSON>] [--base-ndjson <PATH>]"
     );
 }
 
@@ -1751,6 +1755,19 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_verify_bundle(args: &[String]) -> Result<(), String> {
+    match parse_verify_bundle_args(args)? {
+        VerifyBundleAction::Help => {
+            print!("{}", verify_bundle_usage());
+            Ok(())
+        }
+        VerifyBundleAction::Run(opts) => {
+            let _summary = run_verify_bundle(&opts)?;
+            Ok(())
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -1768,6 +1785,7 @@ fn main() -> ExitCode {
         "inspect-isa" => cmd_inspect_isa(rest),
         "sql-export" => cmd_sql_export(rest),
         "verify" => cmd_verify(rest),
+        "verify-bundle" => cmd_verify_bundle(rest),
         "--help" | "-h" | "help" => {
             print_usage();
             Ok(())

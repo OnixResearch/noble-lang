@@ -48,11 +48,10 @@ Contents:
   - lib/libnoble_parse.npkg        (3 symbols: UTF-8 AVX2 + HTTP/1.1 + DNS, 0 B uncovered RX)
   - lib/libnoble_crypto_fat.npkg   (4-ISA multi-ISA fat .npkg)
   - bin/noble-witness-check        (standalone zero-compiler-dep PCC verifier)
-  - bin/noble-pack                 (standalone multi-ISA .npkg inspector & SQLite exporter)
+  - bin/noble-pack                 (standalone multi-ISA .npkg inspector, SQLite exporter & 6-gate verify-bundle)
   - include/{noble_npkg.h,noble_crypto.h,noble_parse.h}
   - pins/{spec-pins.json,parse-spec-pins.json,dev-ci-lms-pubkey.json}
   - examples/ff-consumer-demo/{demo.c,Makefile,README.md}
-  - verify-and-run.sh              (60-second turnkey verify + compile + run + tamper test)
 
 Options:
   --out-dir <DIR>       Output directory (default: <repo>/dist)
@@ -72,7 +71,7 @@ Usage: cargo xtask test-cleanroom [OPTIONS]
 Live end-to-end clean-room verification of the Noble x86_64-linux consumer release tarball:
   1. Builds a fresh reproducible consumer tarball into an ephemeral directory (in-process).
   2. Verifies BLAKE3SUMS and audits all shipped text/header/pin/example files for zero host-local paths.
-  3. Unpacks and executes verify-and-run.sh under env -i (and bwrap read-only sandbox if present).
+  3. Unpacks and executes bin/noble-pack verify-bundle under env -i (and bwrap read-only sandbox if present).
   4. Verifies standalone Makefile build + run + clean if make is available.
 
 Options:
@@ -615,13 +614,6 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
         install_file_with_mode(&repo_root.join(src_rel), &stage_dir.join(dst_rel), 0o644)?;
     }
 
-    // Ship verify-and-run.sh inside the zero-Rust consumer release tarball with 0o755
-    install_file_with_mode(
-        &repo_root.join("tools/noble-release/verify-and-run.sh"),
-        &stage_dir.join("verify-and-run.sh"),
-        0o755,
-    )?;
-
     normalize_stage_timestamps(&stage_dir);
 
     fs::create_dir_all(&out_dir)
@@ -892,12 +884,11 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     println!("=== [Clean-Room 3/5] Auditing shipped text files & BLAKE3SUMS for zero host-local paths ===");
     audit_no_host_local_paths(&[
         sums_path,
-        bundle_root.join("verify-and-run.sh"),
         bundle_root.join("pins"),
         bundle_root.join("include"),
         bundle_root.join("examples"),
     ])?;
-    println!("[PASS] Zero host-local paths in shipped scripts, headers, pins, and examples");
+    println!("[PASS] Zero host-local paths in shipped headers, pins, and examples");
 
     let cc_bin = discover_cc_bin()?;
     let sh_bin = util::find_in_path("sh")
@@ -905,7 +896,7 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     let clean_path = build_clean_path(&cc_bin, &sh_bin);
 
     println!();
-    println!("=== [Clean-Room 4/5] Running unpacked verify-and-run.sh in isolated clean-room ===");
+    println!("=== [Clean-Room 4/5] Running unpacked bin/noble-pack verify-bundle in isolated clean-room ===");
     let t_start = Instant::now();
 
     let isolation_mode = if let Some(bwrap_bin) = util::find_in_path("bwrap") {
@@ -964,7 +955,7 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
             "-euo".into(),
             "pipefail".into(),
             "-c".into(),
-            "if [ -e \"$1\" ]; then echo '[FAIL] Clean-room violation: repository path is visible inside sandbox!' >&2; exit 1; fi; exec /work/bundle/verify-and-run.sh".into(),
+            "if [ -e \"$1\" ]; then echo '[FAIL] Clean-room violation: repository path is visible inside sandbox!' >&2; exit 1; fi; exec /work/bundle/bin/noble-pack verify-bundle --bundle-dir /work/bundle".into(),
             "--".into(),
             repo_root.to_string_lossy().into_owned(),
         ]);
@@ -978,7 +969,7 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed spawning bwrap: {e}"))?;
         if !status.success() {
             return Err(format!(
-                "clean-room bwrap verify-and-run.sh failed with status {status}"
+                "clean-room bwrap noble-pack verify-bundle failed with status {status}"
             ));
         }
         "bwrap+ro-bundle+env-i"
@@ -990,8 +981,10 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
         fs::create_dir_all(&clean_tmp)
             .map_err(|e| format!("failed creating {}: {e}", clean_tmp.display()))?;
 
-        let mut cmd = Command::new("./verify-and-run.sh");
-        cmd.current_dir(&bundle_root)
+        let mut cmd = Command::new(bundle_root.join("bin/noble-pack"));
+        cmd.args(["verify-bundle", "--bundle-dir"])
+            .arg(&bundle_root)
+            .current_dir(&bundle_root)
             .env_clear()
             .env("PATH", &clean_path)
             .env("HOME", &clean_home)
@@ -1005,10 +998,10 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .map_err(|e| format!("failed running verify-and-run.sh: {e}"))?;
+            .map_err(|e| format!("failed running bin/noble-pack verify-bundle: {e}"))?;
         if !status.success() {
             return Err(format!(
-                "clean-room env -i verify-and-run.sh failed with status {status}"
+                "clean-room env -i noble-pack verify-bundle failed with status {status}"
             ));
         }
         "env-i"

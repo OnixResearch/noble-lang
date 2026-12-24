@@ -14,4 +14,6 @@ pub mod v3;
 pub mod sql;
 #[cfg(feature = "std")]
 pub mod verify;
+#[cfg(feature = "std")]
+pub mod verify_bundle;
 

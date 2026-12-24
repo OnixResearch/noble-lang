@@ -32,7 +32,9 @@ aarch64 BLAKE3 slice are labelled `AUTHENTICATED_BYTES`.
 From an unpacked consumer release bundle:
 
 ```sh
-./verify-and-run.sh
+./bin/noble-pack verify-bundle
+# Or execute the demo kernels as explicitly unadmitted code:
+./bin/noble-pack verify-bundle --run-unadmitted-demo
 ```
 
 Or via `make`:

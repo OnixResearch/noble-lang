@@ -22,7 +22,7 @@
 #      and ZERO `--allow-unpinned-verus` override.
 #   4. `release-bundle-embed` (ubuntu-24.04):
 #      Installs clang + lld (for the fat package's wasm32 slice), builds the consumer release
-#      bundle, runs its six `verify-and-run.sh` gates (executing nothing, since the checker
+#      bundle, runs its six `bin/noble-pack verify-bundle` gates (executing nothing, since the checker
 #      reports admitted=false), runs them again with `--run-unadmitted-demo` to execute the demo
 #      kernels as labelled unadmitted code, then loads
 #      every bundled `.npkg` through `noble-embed` (example `verify_release_bundle`): keyless
@@ -428,11 +428,11 @@ jobs:
 
       - name: Run the bundle's six consumer verification gates (default mode executes nothing)
         working-directory: ${{ runner.temp }}/bundle/noble-v0.1-alpha-x86_64-linux-consumer
-        run: ./verify-and-run.sh
+        run: ./bin/noble-pack verify-bundle
 
       - name: Run the demo kernels as explicitly unadmitted code (silicon smoke test, audit F2)
         working-directory: ${{ runner.temp }}/bundle/noble-v0.1-alpha-x86_64-linux-consumer
-        run: ./verify-and-run.sh --run-unadmitted-demo
+        run: ./bin/noble-pack verify-bundle --run-unadmitted-demo
 
       - name: Load every bundled .npkg through noble-embed & refuse rewritten copies
         run: |
