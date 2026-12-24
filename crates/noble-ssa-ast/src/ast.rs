@@ -13,25 +13,17 @@ pub const MAX_SW_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_SW_STATIC_STACK_BYTES: usize = (1 << 20) - 1;
 pub const MAX_SW_CALL_DEPTH: usize = 64;
 
-/// Structured fail-closed error carrying a machine-checkable error code (`E_SW_*` / `E_CALL_*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AstError {
-    pub code: String,
-    pub message: String,
-}
+pub struct AstError { pub code: String, pub message: String }
 
 impl AstError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self { code: code.into(), message: message.into() }
     }
 }
-
 impl fmt::Display for AstError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}: {}", self.code, self.message) }
 }
-
 impl core::error::Error for AstError {}
 
 /// Strictly validated 64-character lowercase hexadecimal BLAKE3 digest (`[0-9a-f]{64}`).
@@ -43,181 +35,103 @@ impl Blake3Hex {
         if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(AstError::new(
                 "E_INVALID_BLAKE3_HEX",
-                format!(
-                    "expected 64-char lowercase hex BLAKE3 digest, got length {} (`{}`)",
-                    raw.len(),
-                    raw.chars().take(32).collect::<String>()
-                ),
+                format!("expected 64-char lowercase hex BLAKE3 digest, got length {} (`{}`)", raw.len(), raw.chars().take(32).collect::<String>()),
             ));
         }
         Ok(Self(raw.to_string()))
     }
-
     pub fn from_digest_bytes(bytes: &[u8; 32]) -> Self { Self(encode_hex_bytes(bytes)) }
     pub fn as_str(&self) -> &str { &self.0 }
     pub fn as_bytes(&self) -> &[u8] { self.0.as_bytes() }
-
     pub fn to_bytes_32(&self) -> Result<[u8; 32], AstError> {
         decode_hex_bytes(&self.0)?.try_into().map_err(|_| {
             AstError::new("E_INVALID_BLAKE3_HEX", format!("expected 32-byte BLAKE3 digest, got `{}`", self.0))
         })
     }
 }
+impl fmt::Display for Blake3Hex { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
+impl AsRef<str> for Blake3Hex { fn as_ref(&self) -> &str { &self.0 } }
+impl PartialEq<str> for Blake3Hex { fn eq(&self, other: &str) -> bool { self.0 == other } }
+impl PartialEq<&str> for Blake3Hex { fn eq(&self, other: &&str) -> bool { self.0 == *other } }
+impl PartialEq<String> for Blake3Hex { fn eq(&self, other: &String) -> bool { self.0 == *other } }
 
-impl fmt::Display for Blake3Hex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
-}
-impl AsRef<str> for Blake3Hex {
-    fn as_ref(&self) -> &str { &self.0 }
-}
-impl PartialEq<str> for Blake3Hex {
-    fn eq(&self, other: &str) -> bool { self.0 == other }
-}
-impl PartialEq<&str> for Blake3Hex {
-    fn eq(&self, other: &&str) -> bool { self.0 == *other }
-}
-impl PartialEq<String> for Blake3Hex {
-    fn eq(&self, other: &String) -> bool { self.0 == *other }
-}
-
-/// Closed byte-order selector replacing raw `bool` parameters in load/store parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ByteOrder {
-    LittleEndian,
-    BigEndian,
-}
+pub enum ByteOrder { LittleEndian, BigEndian }
 
-/// 64-bit scalar binary operations mirroring `NobleBaseDefs.ScalarBinOp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScalarBinOp {
-    Add, Sub, Mul, Band, Bor, Bxor, Shl, Shr, Eq, Ne, Ult, Ule, Slt, Sle,
-}
+pub enum ScalarBinOp { Add, Sub, Mul, Band, Bor, Bxor, Shl, Shr, Eq, Ne, Ult, Ule, Slt, Sle }
 
 impl ScalarBinOp {
-    pub const fn lean_ctor(self) -> &'static str {
+    const fn meta(self) -> (&'static str, u8) {
         match self {
-            Self::Add => ".add", Self::Sub => ".sub", Self::Mul => ".mul",
-            Self::Band => ".band", Self::Bor => ".bor", Self::Bxor => ".bxor",
-            Self::Shl => ".shl", Self::Shr => ".shr", Self::Eq => ".eq",
-            Self::Ne => ".ne", Self::Ult => ".ult", Self::Ule => ".ule",
-            Self::Slt => ".slt", Self::Sle => ".sle",
+            Self::Add => (".add", 1), Self::Sub => (".sub", 2), Self::Mul => (".mul", 3),
+            Self::Band => (".band", 4), Self::Bor => (".bor", 5), Self::Bxor => (".bxor", 6),
+            Self::Shl => (".shl", 7), Self::Shr => (".shr", 8), Self::Eq => (".eq", 9),
+            Self::Ne => (".ne", 10), Self::Ult => (".ult", 11), Self::Ule => (".ule", 12),
+            Self::Slt => (".slt", 13), Self::Sle => (".sle", 14),
         }
     }
+    pub const fn lean_ctor(self) -> &'static str { self.meta().0 }
+    pub const fn canonical_tag(self) -> u8 { self.meta().1 }
+}
 
-    pub const fn canonical_tag(self) -> u8 {
-        match self {
-            Self::Add => 1, Self::Sub => 2, Self::Mul => 3, Self::Band => 4,
-            Self::Bor => 5, Self::Bxor => 6, Self::Shl => 7, Self::Shr => 8,
-            Self::Eq => 9, Self::Ne => 10, Self::Ult => 11, Self::Ule => 12,
-            Self::Slt => 13, Self::Sle => 14,
+macro_rules! define_mem_width {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { U8, U16, U32, U64 }
+        impl $name {
+            const fn meta(self) -> (&'static str, u8, usize) {
+                match self { Self::U8 => (".u8", 1, 1), Self::U16 => (".u16", 2, 2), Self::U32 => (".u32", 3, 4), Self::U64 => (".u64", 4, 8) }
+            }
+            pub const fn lean_ctor(self) -> &'static str { self.meta().0 }
+            pub const fn canonical_tag(self) -> u8 { self.meta().1 }
+            pub const fn byte_len(self) -> usize { self.meta().2 }
         }
-    }
+    };
 }
+define_mem_width!(LoadWidth);
+define_mem_width!(StoreWidth);
 
-/// Width selector for memory loads (`NobleBaseDefs.LoadWidth`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoadWidth { U8, U16, U32, U64 }
-
-impl LoadWidth {
-    pub const fn lean_ctor(self) -> &'static str {
-        match self { Self::U8 => ".u8", Self::U16 => ".u16", Self::U32 => ".u32", Self::U64 => ".u64" }
-    }
-    pub const fn canonical_tag(self) -> u8 {
-        match self { Self::U8 => 1, Self::U16 => 2, Self::U32 => 3, Self::U64 => 4 }
-    }
-    pub const fn byte_len(self) -> usize {
-        match self { Self::U8 => 1, Self::U16 => 2, Self::U32 => 4, Self::U64 => 8 }
-    }
-}
-
-/// Width selector for mutable little-endian and packed big-endian stores (`NobleBaseDefs.StoreWidth`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoreWidth { U8, U16, U32, U64 }
-
-impl StoreWidth {
-    pub const fn lean_ctor(self) -> &'static str {
-        match self { Self::U8 => ".u8", Self::U16 => ".u16", Self::U32 => ".u32", Self::U64 => ".u64" }
-    }
-    pub const fn canonical_tag(self) -> u8 {
-        match self { Self::U8 => 1, Self::U16 => 2, Self::U32 => 3, Self::U64 => 4 }
-    }
-    pub const fn byte_len(self) -> usize {
-        match self { Self::U8 => 1, Self::U16 => 2, Self::U32 => 4, Self::U64 => 8 }
-    }
-}
-
-/// Memory region class tag on every load/store (`NobleBaseDefs.MemRegionClass`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemRegionClass { Ram, MmioVolatile }
-
 impl MemRegionClass {
-    pub const fn lean_ctor(self) -> &'static str {
-        match self { Self::Ram => ".ram", Self::MmioVolatile => ".mmioVolatile" }
-    }
-    pub const fn canonical_tag(self) -> u8 {
-        match self { Self::Ram => 1, Self::MmioVolatile => 2 }
-    }
+    pub const fn lean_ctor(self) -> &'static str { match self { Self::Ram => ".ram", Self::MmioVolatile => ".mmioVolatile" } }
+    pub const fn canonical_tag(self) -> u8 { match self { Self::Ram => 1, Self::MmioVolatile => 2 } }
 }
 
-/// Built-in formally proved leaf kernel identities matching `noble_ssa::nssa_call_ir::BuiltinCalleeKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BuiltinCalleeKind {
-    Fnv1aHashU8, BytesEqAvx512, Rfc1071CksumU8, RespIndexLfAvx512,
-    K1BaseScalar, K1FastBitmask, K1Avx2Lut,
-}
-
+pub enum BuiltinCalleeKind { Fnv1aHashU8, BytesEqAvx512, Rfc1071CksumU8, RespIndexLfAvx512, K1BaseScalar, K1FastBitmask, K1Avx2Lut }
 impl BuiltinCalleeKind {
     pub const fn canonical_tag(self) -> u8 {
         match self {
             Self::Fnv1aHashU8 => 1, Self::BytesEqAvx512 => 2, Self::Rfc1071CksumU8 => 3,
-            Self::RespIndexLfAvx512 => 4, Self::K1BaseScalar => 5, Self::K1FastBitmask => 6,
-            Self::K1Avx2Lut => 7,
+            Self::RespIndexLfAvx512 => 4, Self::K1BaseScalar => 5, Self::K1FastBitmask => 6, Self::K1Avx2Lut => 7,
         }
     }
 }
 
-/// Writable fixed-capacity power-of-two-stride table extent (`@pre writable_table`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WritableTableExtent {
-    pub ptr_arg: usize,
-    pub cap_arg: usize,
-    pub elem_stride: u64,
-    pub max_cap: u64,
-}
+pub struct WritableTableExtent { pub ptr_arg: usize, pub cap_arg: usize, pub elem_stride: u64, pub max_cap: u64 }
 
 impl WritableTableExtent {
     pub fn stride_shift(&self) -> Result<usize, AstError> {
         if self.ptr_arg >= 4 || self.cap_arg >= 4 {
-            return Err(AstError::new(
-                "E_SW_PARSE",
-                format!("writable_table arg indices ({}, {}) out of System V range (0..4)", self.ptr_arg, self.cap_arg),
-            ));
+            return Err(AstError::new("E_SW_PARSE", format!("writable_table arg indices ({}, {}) out of System V range (0..4)", self.ptr_arg, self.cap_arg)));
         }
         if !self.elem_stride.is_power_of_two() {
-            return Err(AstError::new(
-                "E_SW_PARSE",
-                format!("writable_table elem_stride {} must be a power of two", self.elem_stride),
-            ));
+            return Err(AstError::new("E_SW_PARSE", format!("writable_table elem_stride {} must be a power of two", self.elem_stride)));
         }
         let shift = usize::try_from(self.elem_stride.trailing_zeros())
             .map_err(|_| AstError::new("E_SW_PARSE", "writable_table strideShift exceeds usize::MAX"))?;
-        if shift >= 30 {
-            return Err(AstError::new("E_SW_PARSE", format!("writable_table strideShift {shift} must be < 30")));
-        }
-        let total = u128::from(self.max_cap)
-            .checked_add(1)
-            .and_then(|slots| slots.checked_mul(u128::from(self.elem_stride)));
+        if shift >= 30 { return Err(AstError::new("E_SW_PARSE", format!("writable_table strideShift {shift} must be < 30"))); }
+        let total = u128::from(self.max_cap).checked_add(1).and_then(|s| s.checked_mul(u128::from(self.elem_stride)));
         match total {
             Some(bytes) if bytes < (1u128 << 62) => Ok(shift),
-            Some(_) | None => Err(AstError::new(
-                "E_SW_PARSE",
-                format!("writable_table (max_cap + 1) * elem_stride = ({} + 1) * {} must be < 2^62", self.max_cap, self.elem_stride),
-            )),
+            Some(_) | None => Err(AstError::new("E_SW_PARSE", format!("writable_table (max_cap + 1) * elem_stride = ({} + 1) * {} must be < 2^62", self.max_cap, self.elem_stride))),
         }
     }
 }
 
-/// Entry extent preconditions mirroring `NobleBaseDefs.StoreWorldEntryPre`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreWorldEntryPre {
     pub readable_const: Vec<(usize, u64)>,
@@ -227,21 +141,12 @@ pub struct StoreWorldEntryPre {
     pub arg_bounds: Vec<(usize, u64, u64)>,
     pub has_world_token: bool,
 }
-
 impl Default for StoreWorldEntryPre {
     fn default() -> Self {
-        Self {
-            readable_const: Vec::new(),
-            writable_const: Vec::new(),
-            readable_slices: Vec::new(),
-            writable_tables: Vec::new(),
-            arg_bounds: Vec::new(),
-            has_world_token: true,
-        }
+        Self { readable_const: Vec::new(), writable_const: Vec::new(), readable_slices: Vec::new(), writable_tables: Vec::new(), arg_bounds: Vec::new(), has_world_token: true }
     }
 }
 
-/// Canonical stateful statement AST mirroring `X86_64StoreWorldSem.StoreWorldStmt` + `BreakIf`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreWorldStmt {
     Nop,
@@ -261,147 +166,71 @@ pub enum StoreWorldStmt {
 }
 
 impl StoreWorldStmt {
-    pub fn stmt_count(&self) -> usize {
+    fn fold_stmts(&self, on_node: &impl Fn(&Self) -> usize, combine: fn(usize, usize) -> usize) -> usize {
+        let base = on_node(self);
         match self {
-            Self::Nop => 0,
-            Self::IfNz { cond: _, then_body, else_body } => {
-                1usize.saturating_add(then_body.stmt_count()).saturating_add(else_body.stmt_count())
-            }
-            Self::ForLoop { count_slot: _, iter_slot: _, body } => 1usize.saturating_add(body.stmt_count()),
-            Self::Pair(a, b) => a.stmt_count().saturating_add(b.stmt_count()),
-            Self::SetConst { dst: _, imm: _ }
-            | Self::Copy { dst: _, src: _ }
+            Self::IfNz { cond: _, then_body, else_body } => combine(base, combine(then_body.fold_stmts(on_node, combine), else_body.fold_stmts(on_node, combine))),
+            Self::ForLoop { count_slot: _, iter_slot: _, body } => combine(base, body.fold_stmts(on_node, combine)),
+            Self::Pair(a, b) => combine(base, combine(a.fold_stmts(on_node, combine), b.fold_stmts(on_node, combine))),
+            Self::Nop | Self::SetConst { dst: _, imm: _ } | Self::Copy { dst: _, src: _ }
             | Self::BinOp { op: _, dst: _, lhs: _, rhs: _ }
-            | Self::Load { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::Store { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::Call { dst: _, callee_idx: _, callee_hash: _, args: _ }
-            | Self::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ }
-            | Self::BreakIf { cond_slot: _ } => 1,
+            | Self::Load { rc: _, width: _, dst: _, base: _, idx: _ } | Self::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+            | Self::Store { rc: _, width: _, base: _, idx: _, val: _ } | Self::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+            | Self::Call { dst: _, callee_idx: _, callee_hash: _, args: _ } | Self::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ }
+            | Self::BreakIf { cond_slot: _ } => base,
         }
+    }
+
+    pub fn stmt_count(&self) -> usize {
+        self.fold_stmts(&|s| usize::from(!matches!(s, Self::Nop | Self::Pair(_, _))), usize::saturating_add)
     }
 
     pub fn call_count(&self) -> usize {
-        match self {
-            Self::Call { dst: _, callee_idx: _, callee_hash: _, args: _ }
-            | Self::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ } => 1,
-            Self::IfNz { cond: _, then_body, else_body } => {
-                then_body.call_count().saturating_add(else_body.call_count())
-            }
-            Self::ForLoop { count_slot: _, iter_slot: _, body } => body.call_count(),
-            Self::Pair(a, b) => a.call_count().saturating_add(b.call_count()),
-            Self::Nop
-            | Self::SetConst { dst: _, imm: _ }
-            | Self::Copy { dst: _, src: _ }
-            | Self::BinOp { op: _, dst: _, lhs: _, rhs: _ }
-            | Self::Load { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::Store { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::BreakIf { cond_slot: _ } => 0,
-        }
+        self.fold_stmts(&|s| usize::from(matches!(s, Self::Call { dst: _, callee_idx: _, callee_hash: _, args: _ } | Self::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ })), usize::saturating_add)
     }
 
-    pub fn max_callee_call_stack(
-        &self,
-        callees: &[ResolvedBuiltinCallee],
-        sw_callees: &[ResolvedSwCallee],
-        sw_imports: &[ResolvedSwImport],
-    ) -> usize {
-        match self {
-            Self::Call { dst: _, callee_idx, callee_hash: _, args: _ } => callees
-                .iter()
-                .find(|c| c.callee_idx == *callee_idx)
-                .map(|c| c.static_stack_bytes.saturating_add(8))
-                .unwrap_or(0),
-            Self::CallSW { dst: _, callee_idx, callee_hash: _, args: _ } => sw_callees
-                .iter()
-                .find(|c| c.callee_idx == *callee_idx)
-                .map(|c| c.static_stack_bytes.saturating_add(8))
-                .or_else(|| {
-                    sw_imports
-                        .iter()
-                        .find(|c| c.callee_idx == *callee_idx)
-                        .map(|c| c.static_stack_bytes.saturating_add(8))
-                })
-                .unwrap_or(0),
-            Self::IfNz { cond: _, then_body, else_body } => then_body
-                .max_callee_call_stack(callees, sw_callees, sw_imports)
-                .max(else_body.max_callee_call_stack(callees, sw_callees, sw_imports)),
-            Self::ForLoop { count_slot: _, iter_slot: _, body } => {
-                body.max_callee_call_stack(callees, sw_callees, sw_imports)
-            }
-            Self::Pair(a, b) => a
-                .max_callee_call_stack(callees, sw_callees, sw_imports)
-                .max(b.max_callee_call_stack(callees, sw_callees, sw_imports)),
-            Self::Nop
-            | Self::SetConst { dst: _, imm: _ }
-            | Self::Copy { dst: _, src: _ }
-            | Self::BinOp { op: _, dst: _, lhs: _, rhs: _ }
-            | Self::Load { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
-            | Self::Store { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
-            | Self::BreakIf { cond_slot: _ } => 0,
-        }
+    pub fn max_callee_call_stack(&self, callees: &[ResolvedBuiltinCallee], sw_callees: &[ResolvedSwCallee], sw_imports: &[ResolvedSwImport]) -> usize {
+        self.fold_stmts(&|s| match s {
+            Self::Call { dst: _, callee_idx, callee_hash: _, args: _ } => callees.iter().find(|c| c.callee_idx == *callee_idx).map_or(0, |c| c.static_stack_bytes.saturating_add(8)),
+            Self::CallSW { dst: _, callee_idx, callee_hash: _, args: _ } => sw_callees.iter().find(|c| c.callee_idx == *callee_idx).map(|c| c.static_stack_bytes.saturating_add(8))
+                .or_else(|| sw_imports.iter().find(|c| c.callee_idx == *callee_idx).map(|c| c.static_stack_bytes.saturating_add(8))).unwrap_or(0),
+            Self::Nop | Self::SetConst { dst: _, imm: _ } | Self::Copy { dst: _, src: _ } | Self::BinOp { op: _, dst: _, lhs: _, rhs: _ }
+            | Self::Load { rc: _, width: _, dst: _, base: _, idx: _ } | Self::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+            | Self::Store { rc: _, width: _, base: _, idx: _, val: _ } | Self::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+            | Self::IfNz { cond: _, then_body: _, else_body: _ } | Self::ForLoop { count_slot: _, iter_slot: _, body: _ }
+            | Self::BreakIf { cond_slot: _ } | Self::Pair(_, _) => 0,
+        }, usize::max)
     }
 }
 
-/// Minimal built-in callee edge metadata needed for parsing and canonical hashing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedBuiltinCallee {
-    pub callee_idx: usize,
-    pub builtin_kind: BuiltinCalleeKind,
-    pub canonical_name: String,
-    pub arity: usize,
-    pub static_stack_bytes: usize,
-    pub ssa_blake3: Blake3Hex,
-    pub raw_text_blake3: Blake3Hex,
+    pub callee_idx: usize, pub builtin_kind: BuiltinCalleeKind, pub canonical_name: String,
+    pub arity: usize, pub static_stack_bytes: usize, pub ssa_blake3: Blake3Hex, pub raw_text_blake3: Blake3Hex,
 }
 
-/// Minimal certified v1 `StoreWorld` callee edge metadata (zero machine bytes, zero Lean names).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedSwCallee {
-    pub callee_idx: usize,
-    pub canonical_name: String,
-    pub depth: usize,
-    pub arity: usize,
-    pub static_stack_bytes: usize,
-    pub ssa_blake3: Blake3Hex,
-    pub raw_text_blake3: Blake3Hex,
-    pub entry_pre: StoreWorldEntryPre,
+    pub callee_idx: usize, pub canonical_name: String, pub depth: usize, pub arity: usize,
+    pub static_stack_bytes: usize, pub ssa_blake3: Blake3Hex, pub raw_text_blake3: Blake3Hex, pub entry_pre: StoreWorldEntryPre,
 }
 
-/// Minimal v2 portable `SwImportId` callee edge metadata (`noble-sw-import/v2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedSwImport {
-    pub callee_idx: usize,
-    pub diagnostic_label: String,
-    pub import_id_hex: Blake3Hex,
-    pub depth: usize,
-    pub arity: usize,
-    pub static_stack_bytes: usize,
-    pub entry_pre: StoreWorldEntryPre,
+    pub callee_idx: usize, pub diagnostic_label: String, pub import_id_hex: Blake3Hex, pub depth: usize,
+    pub arity: usize, pub static_stack_bytes: usize, pub entry_pre: StoreWorldEntryPre,
 }
 
-/// Resolution result for a `call_sw` selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolvedSwTarget {
-    V1Callee(ResolvedSwCallee),
-    V2Import(ResolvedSwImport),
-}
+pub enum ResolvedSwTarget { V1Callee(ResolvedSwCallee), V2Import(ResolvedSwImport) }
 
-/// Port trait for resolving `call` and `call_sw` hash selectors during parsing.
 pub trait CalleeLookup {
     fn resolve_builtin(&self, hash_selector: &str, arity: usize, callee_idx: usize) -> Result<ResolvedBuiltinCallee, AstError>;
     fn resolve_sw(&self, hash_selector: &str, arity: usize, callee_idx: usize) -> Result<ResolvedSwTarget, AstError>;
 }
 
-/// Fail-closed empty resolver for pure leaf `StoreWorld` `.nssa` kernels with zero calls.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyCalleeResolver;
-
 impl CalleeLookup for EmptyCalleeResolver {
     fn resolve_builtin(&self, hash_selector: &str, _arity: usize, _callee_idx: usize) -> Result<ResolvedBuiltinCallee, AstError> {
         Err(AstError::new("E_CALL_UNKNOWN_HASH", format!("no built-in callee resolver configured for `#{hash_selector}`")))
@@ -411,11 +240,9 @@ impl CalleeLookup for EmptyCalleeResolver {
     }
 }
 
-/// Private zero-sized witness token proving definite-assignment validation succeeded at parse time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedDefInit;
 
-/// Immutable, consumer-parsed & definite-assignment-checked `StoreWorld` SSA program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreWorldSsaProgram {
     pub(crate) fn_name: String, pub(crate) arity: usize, pub(crate) num_slots: usize,
@@ -438,15 +265,11 @@ impl StoreWorldSsaProgram {
     pub fn sw_imports(&self) -> &[ResolvedSwImport] { &self.sw_imports }
     pub fn ssa_blake3(&self) -> &str { self.ssa_blake3.as_str() }
     pub fn ssa_blake3_hex(&self) -> &Blake3Hex { &self.ssa_blake3 }
-
     pub fn static_stack_bound_bytes(&self) -> usize {
-        self.frame_bytes.saturating_add(8).saturating_add(
-            self.body.max_callee_call_stack(&self.callees, &self.sw_callees, &self.sw_imports),
-        )
+        self.frame_bytes.saturating_add(8).saturating_add(self.body.max_callee_call_stack(&self.callees, &self.sw_callees, &self.sw_imports))
     }
-
     pub fn depth(&self) -> usize {
-        let v1_max = self.sw_callees.iter().map(|c| c.depth).max().unwrap_or(0);
-        v1_max.max(self.sw_imports.iter().map(|c| c.depth).max().unwrap_or(0)).saturating_add(1)
+        self.sw_callees.iter().map(|c| c.depth).max().unwrap_or(0)
+            .max(self.sw_imports.iter().map(|c| c.depth).max().unwrap_or(0)).saturating_add(1)
     }
 }

@@ -1,32 +1,25 @@
 #![forbid(unsafe_code)]
 //! Minimal `#![no_std]` + `alloc` caller-import compatibility check (`noble-verify-core::recipe`)
-//! plus crate-internal error/getter/hashing utilities.
+//! plus crate-internal error/getter/hashing/guard utilities.
 
 use alloc::{format, string::String};
 
 pub const E_RECIPE_INVALID_DIGEST: &str = "E_RECIPE_INVALID_DIGEST";
 pub const E_RECIPE_STALE_CALLER_CONTRACT: &str = "E_RECIPE_STALE_CALLER_CONTRACT";
 
+macro_rules! ensure { ($cond:expr, $err:expr) => { if !($cond) { return Err($err); } }; }
+pub(crate) use ensure;
+macro_rules! pub_err_codes { ($($name:ident),* $(,)?) => { $(pub const $name: &str = stringify!($name);)* }; }
+pub(crate) use pub_err_codes;
+
 macro_rules! define_coded_error {
     ($name:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct $name { pub code: &'static str, pub message: alloc::string::String }
-        impl $name {
-            #[must_use]
-            pub fn new(code: &'static str, message: impl Into<alloc::string::String>) -> Self {
-                Self { code, message: message.into() }
-            }
-        }
-        impl core::fmt::Display for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "{}: {}", self.code, self.message)
-            }
-        }
+        impl $name { #[must_use] pub fn new(code: &'static str, message: impl Into<alloc::string::String>) -> Self { Self { code, message: message.into() } } }
+        impl core::fmt::Display for $name { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{}: {}", self.code, self.message) } }
     };
-    ($name:ident, core_error) => {
-        $crate::recipe::define_coded_error!($name);
-        impl core::error::Error for $name {}
-    };
+    ($name:ident, core_error) => { $crate::recipe::define_coded_error!($name); impl core::error::Error for $name {} };
 }
 pub(crate) use define_coded_error;
 
@@ -34,20 +27,21 @@ macro_rules! define_kind_error {
     ($err:ident, $kind:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct $err { pub kind: $kind, pub code: &'static str, pub message: alloc::string::String }
-        impl $err {
-            pub fn new(kind: $kind, message: impl Into<alloc::string::String>) -> Self {
-                Self { kind, code: kind.code(), message: message.into() }
-            }
-        }
-        impl core::fmt::Display for $err {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "{}: {}", self.code, self.message)
-            }
-        }
+        impl $err { pub fn new(kind: $kind, message: impl Into<alloc::string::String>) -> Self { Self { kind, code: kind.code(), message: message.into() } } }
+        impl core::fmt::Display for $err { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{}: {}", self.code, self.message) } }
         impl core::error::Error for $err {}
     };
 }
 pub(crate) use define_kind_error;
+
+macro_rules! define_kind_enum {
+    ($name:ident { $($variant:ident => $code:expr),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($variant),* }
+        impl $name { pub const fn code(self) -> &'static str { match self { $(Self::$variant => $code),* } } }
+    };
+}
+pub(crate) use define_kind_enum;
 
 macro_rules! impl_getters {
     (@one copy $field:ident : $ty:ty) => { pub const fn $field(&self) -> $ty { self.$field } };
@@ -69,14 +63,15 @@ macro_rules! delegate_getters {
 }
 pub(crate) use delegate_getters;
 
-pub(crate) fn hash_domain(domain: &str) -> blake3::Hasher {
-    let mut h = blake3::Hasher::new(); h.update(domain.as_bytes()); h.update(&[0u8]); h
-}
+pub(crate) fn hash_domain(domain: &str) -> blake3::Hasher { let mut h = blake3::Hasher::new(); h.update(domain.as_bytes()); h.update(&[0u8]); h }
 pub(crate) fn hash_cstr(h: &mut blake3::Hasher, s: &str) { h.update(s.as_bytes()); h.update(&[0u8]); }
 pub(crate) fn hash_len_str(h: &mut blake3::Hasher, s: &str) { h.update(&(s.len() as u64).to_le_bytes()); h.update(s.as_bytes()); }
 pub(crate) fn hash_len_cstr(h: &mut blake3::Hasher, s: &str) { hash_len_str(h, s); h.update(&[0u8]); }
-pub(crate) fn hash_opt_32(h: &mut blake3::Hasher, opt: Option<&[u8; 32]>) {
-    match opt { None => { h.update(&[0u8]); } Some(b) => { h.update(&[1u8]); h.update(b); } }
+pub(crate) fn hash_u64(h: &mut blake3::Hasher, v: u64) { h.update(&v.to_le_bytes()); }
+pub(crate) fn hash_opt_32(h: &mut blake3::Hasher, opt: Option<&[u8; 32]>) { match opt { None => { h.update(&[0u8]); } Some(b) => { h.update(&[1u8]); h.update(b); } } }
+pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(keys: impl IntoIterator<Item = K>, allowed: &[&str], mk_err: impl Fn(&str) -> E) -> Result<(), E> {
+    for k in keys { let s = k.as_ref(); if !allowed.contains(&s) { return Err(mk_err(s)); } }
+    Ok(())
 }
 pub(crate) fn is_ascii_graphic_ident(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()) }
 pub(crate) fn is_ascii_alnum_us(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }
@@ -84,12 +79,8 @@ pub(crate) fn is_ascii_alnum_us(s: &str) -> bool { !s.is_empty() && s.bytes().al
 define_coded_error!(RecipeError, core_error);
 
 pub fn validate_blake3_hex64(value: &str, field_name: &str) -> Result<(), RecipeError> {
-    if value.len() != 64 {
-        return Err(RecipeError::new(E_RECIPE_INVALID_DIGEST, format!("field `{field_name}` must be exactly 64 lowercase hex chars, got {}", value.len())));
-    }
-    if !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err(RecipeError::new(E_RECIPE_INVALID_DIGEST, format!("field `{field_name}` contains non-lowercase-hex character")));
-    }
+    ensure!(value.len() == 64, RecipeError::new(E_RECIPE_INVALID_DIGEST, format!("field `{field_name}` must be exactly 64 lowercase hex chars, got {}", value.len())));
+    ensure!(value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), RecipeError::new(E_RECIPE_INVALID_DIGEST, format!("field `{field_name}` contains non-lowercase-hex character")));
     Ok(())
 }
 
@@ -111,8 +102,6 @@ impl RecipeLayerIdentity {
 pub fn verify_caller_import_compatibility(caller_expected_contract_id: &str, new_callee: &RecipeLayerIdentity) -> Result<(), RecipeError> {
     validate_blake3_hex64(caller_expected_contract_id, "caller_expected_contract_id")?;
     new_callee.validate()?;
-    if caller_expected_contract_id != new_callee.contract_id {
-        return Err(RecipeError::new(E_RECIPE_STALE_CALLER_CONTRACT, format!("stale caller contract_id `{caller_expected_contract_id}` disagrees with updated callee contract_id `{}`", new_callee.contract_id)));
-    }
+    ensure!(caller_expected_contract_id == new_callee.contract_id, RecipeError::new(E_RECIPE_STALE_CALLER_CONTRACT, format!("stale caller contract_id `{caller_expected_contract_id}` disagrees with updated callee contract_id `{}`", new_callee.contract_id)));
     Ok(())
 }
