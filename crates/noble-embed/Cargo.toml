@@ -49,3 +49,7 @@ required-features = ["std"]
 [[test]]
 name = "npkg_v3_admission_e2e"
 required-features = ["std"]
+
+[[test]]
+name = "ouroboros_genesis_embed_e2e"
+required-features = ["std"]

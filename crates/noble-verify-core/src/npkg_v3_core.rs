@@ -24,6 +24,7 @@ use noble_pcc_elf_core::npkg_header_core::{
     NPKG_FLAG_HAS_PROOF_TABLE, NPKG_MAGIC_V3, NPKG_PROOF_ENTRY_BYTES, NPKG_PROOF_TABLE_HEADER_BYTES,
     NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
 };
+use noble_pcc_elf_core::ouroboros_binding_core::{verify_genesis_delta_code_binding, GenesisCodeBoundWitness, OuroborosBindingError};
 use noble_pcc_elf_core::wx_hotswap_core::{wx_seal_rx_after_verify, WxHotswapError, WxPageSlot};
 use crate::binary_delta_export::{decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES};
 use crate::lean_kernel_nostd::{
@@ -142,18 +143,22 @@ fn map_custody_binding_err(err: NpkgV3CustodyBindingError) -> NpkgV3Error {
     };
     NpkgV3Error::new(kind, msg)
 }
+fn map_ouroboros_binding_err(err: OuroborosBindingError) -> NpkgV3Error {
+    let kind = match err {
+        OuroborosBindingError::NonNpkgV3Container => NpkgV3ErrorKind::StructuralInvalid,
+        OuroborosBindingError::CodeDefNotReferenced => NpkgV3ErrorKind::CodeNotReferenced,
+        OuroborosBindingError::MeaningClosureMismatch => NpkgV3ErrorKind::MeaningClosureMismatch,
+        OuroborosBindingError::DevKeyNotRejected => NpkgV3ErrorKind::DevKeyForbidden,
+        OuroborosBindingError::EmptyShippedCode | OuroborosBindingError::CodeBytesMismatch | OuroborosBindingError::UnanchoredCircularBootstrap | OuroborosBindingError::GenerationNotMonotone | OuroborosBindingError::SpecIdMismatch | OuroborosBindingError::StackWidened | OuroborosBindingError::StackExceedsAbiCap | OuroborosBindingError::CtLevelDowngraded | OuroborosBindingError::CtLevelBelowMinimum | OuroborosBindingError::StepBoundRegressed | OuroborosBindingError::NotSelfAdmitted | OuroborosBindingError::Stage0NonZeroRc | OuroborosBindingError::VerusSelfNonZeroRc | OuroborosBindingError::X86NonZeroRc | OuroborosBindingError::WasmNonZeroRc | OuroborosBindingError::CrossIsaDigestDivergence => NpkgV3ErrorKind::CodeBindingMismatch,
+    };
+    NpkgV3Error::new(kind, format!("verus ouroboros_binding_core rejected admission ({err:?})"))
+}
 pub fn enforce_release_lms_key_custody(pubkey: &LmsPublicKey, profile: ReleaseKeyCustodyProfile) -> Result<(), NpkgV3Error> {
-    if matches!(profile, ReleaseKeyCustodyProfile::ProductionRelease) && is_dev_ci_lms_pubkey(pubkey) {
-        return Err(map_custody_binding_err(NpkgV3CustodyBindingError::DevKeyForbiddenInProduction));
-    }
+    if matches!(profile, ReleaseKeyCustodyProfile::ProductionRelease) && is_dev_ci_lms_pubkey(pubkey) { return Err(map_custody_binding_err(NpkgV3CustodyBindingError::DevKeyForbiddenInProduction)); }
     Ok(())
 }
-pub fn enforce_release_hss_key_custody(pubkey: &HssPublicKey, profile: ReleaseKeyCustodyProfile) -> Result<(), NpkgV3Error> {
-    enforce_release_lms_key_custody(pubkey.top_pk(), profile)
-}
-pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> Result<(), NpkgV3Error> {
-    validate_single_executable_container_magic(bytes).map_err(|_| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "E_SECONDARY_CONTAINER_FORBIDDEN: only .npkg v3 permitted"))
-}
+pub fn enforce_release_hss_key_custody(pubkey: &HssPublicKey, profile: ReleaseKeyCustodyProfile) -> Result<(), NpkgV3Error> { enforce_release_lms_key_custody(pubkey.top_pk(), profile) }
+pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> Result<(), NpkgV3Error> { validate_single_executable_container_magic(bytes).map_err(|_| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "E_SECONDARY_CONTAINER_FORBIDDEN: only .npkg v3 permitted")) }
 pub fn reject_legacy_v1_v2_container(npkg_bytes: &[u8]) -> Result<(), NpkgV3Error> {
     if npkg_bytes.len() >= 12 {
         let (magic, version) = (&npkg_bytes[0..8], read_u32_le(npkg_bytes, 8).unwrap_or(0));
@@ -161,13 +166,8 @@ pub fn reject_legacy_v1_v2_container(npkg_bytes: &[u8]) -> Result<(), NpkgV3Erro
     }
     Ok(())
 }
-pub fn enforce_default_spec_verified_mode(mode: ReleaseAdmissionMode) -> Result<(), NpkgV3Error> {
-    req_v3!(matches!(mode, ReleaseAdmissionMode::AllowUnreplayedAuthOnly), NpkgV3ErrorKind::UnreplayedForbiddenByDefault, "unreplayed auth forbidden by default");
-    Ok(())
-}
-pub fn compute_v3_ext_header_blake3(ext_hdr_64: &[u8; 64]) -> [u8; 32] {
-    crate::option_b_dag::hash_tagged_digests(NPKG_V3_EXT_HEADER_DIGEST_DOMAIN.as_bytes(), &[&[0u8], ext_hdr_64])
-}
+pub fn enforce_default_spec_verified_mode(mode: ReleaseAdmissionMode) -> Result<(), NpkgV3Error> { req_v3!(matches!(mode, ReleaseAdmissionMode::AllowUnreplayedAuthOnly), NpkgV3ErrorKind::UnreplayedForbiddenByDefault, "unreplayed auth forbidden by default"); Ok(()) }
+pub fn compute_v3_ext_header_blake3(ext_hdr_64: &[u8; 64]) -> [u8; 32] { crate::option_b_dag::hash_tagged_digests(NPKG_V3_EXT_HEADER_DIGEST_DOMAIN.as_bytes(), &[&[0u8], ext_hdr_64]) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NpkgLmsSigningInputsV3 {
@@ -736,7 +736,7 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(npkg_bytes: &'a [u8], auth: &NpkgV3Aut
             E_DELTA_CODE_NOT_REFERENCED => NpkgV3ErrorKind::CodeNotReferenced,
             E_DELTA_MEANING_CLOSURE_MISMATCH => NpkgV3ErrorKind::MeaningClosureMismatch,
             _ => NpkgV3ErrorKind::ReplayFailed,
-        }, format!("NoStdLeanKernel CIC replay rejected `{}`: {e}", entry.symbol_name())))?;
+        }, format!("NoStdLeanKernel CIC replay rejected `{}` ({}): {e}", entry.symbol_name(), entry.isa_profile().as_str())))?;
         req_v3!(binding.is_none() || report.meaning_closure_blake3().is_some(), NpkgV3ErrorKind::CodeBindingMismatch, "missing meaning closure");
         req_v3!(report.delta_checked_decls() > 0 && report.delta_checked_theorems() > 0, NpkgV3ErrorKind::MissingEmbeddedNld1, "zero delta theorems");
         replayed_symbols.push(NpkgV3ReplayedSymbolReceipt {
@@ -766,7 +766,7 @@ fn native_exec_len_and_hash(view: &NpkgV3SpecVerifiedView<'_>) -> Result<(usize,
 /// ```compile_fail,E0451
 /// # use noble_verify_core::npkg_v3_core::{NpkgV3CodeBound, NpkgV3SpecVerifiedView};
 /// # fn forge<'a>(view: NpkgV3SpecVerifiedView<'a>) -> NpkgV3CodeBound<'a> {
-/// NpkgV3CodeBound { view }
+/// NpkgV3CodeBound { view, verus_genesis_witnesses: Vec::new() }
 /// # }
 /// ```
 ///
@@ -777,12 +777,15 @@ fn native_exec_len_and_hash(view: &NpkgV3SpecVerifiedView<'_>) -> Result<(usize,
 /// needs_code_bound(view);
 /// # }
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3CodeBound<'a> {
     view: NpkgV3SpecVerifiedView<'a>,
+    verus_genesis_witnesses: Vec<GenesisCodeBoundWitness>,
 }
 impl<'a> NpkgV3CodeBound<'a> {
     pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { &self.view }
+    pub fn verus_genesis_witness_count(&self) -> usize { self.verus_genesis_witnesses.len() }
+    pub fn verus_genesis_witnesses(&self) -> &[GenesisCodeBoundWitness] { &self.verus_genesis_witnesses }
     pub fn mint_code_bound_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
         let (exec_len, exec_image_blake3) = native_exec_len_and_hash(&self.view)?;
         Ok(SealPermit { exec_len, exec_image_blake3, provenance: SealPermitProvenance::CodeBoundOnly })
@@ -805,13 +808,15 @@ impl<'a> NpkgV3CodeBound<'a> {
 /// needs_admitted(code_bound);
 /// # }
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3Admitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
 impl<'a> NpkgV3Admitted<'a> {
     pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { self.code_bound.view() }
     pub const fn code_bound(&self) -> &NpkgV3CodeBound<'a> { &self.code_bound }
+    pub fn verus_genesis_witness_count(&self) -> usize { self.code_bound.verus_genesis_witness_count() }
+    pub fn verus_genesis_witnesses(&self) -> &[GenesisCodeBoundWitness] { self.code_bound.verus_genesis_witnesses() }
     pub fn mint_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
         let (exec_len, exec_image_blake3) = native_exec_len_and_hash(self.view())?;
         Ok(SealPermit { exec_len, exec_image_blake3, provenance: SealPermitProvenance::Admitted })
@@ -837,18 +842,18 @@ pub enum SealPermitProvenance { Admitted, CodeBoundOnly, IntegrityBindingOnly }
 /// needs_isa_admitted(adm);
 /// # }
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3IntegrityAdmitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
 impl<'a> NpkgV3IntegrityAdmitted<'a> {
     pub const fn view(&self) -> &NpkgV3SpecVerifiedView<'a> { self.code_bound.view() }
     pub const fn code_bound(&self) -> &NpkgV3CodeBound<'a> { &self.code_bound }
+    pub fn verus_genesis_witness_count(&self) -> usize { self.code_bound.verus_genesis_witness_count() }
     pub const fn semantics_class(&self) -> ProofSemanticsClass { ProofSemanticsClass::IntegrityByteBindingOnly }
     pub fn mint_integrity_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
         let (exec_len, exec_image_blake3) = native_exec_len_and_hash(self.code_bound.view())?;
-        let provenance = SealPermitProvenance::IntegrityBindingOnly;
-        Ok(SealPermit { exec_len, exec_image_blake3, provenance })
+        Ok(SealPermit { exec_len, exec_image_blake3, provenance: SealPermitProvenance::IntegrityBindingOnly })
     }
 }
 
@@ -911,14 +916,23 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(npkg_bytes: &'a [u8], auth: &Npk
         .map_err(map_custody_binding_err)?;
     req_v3!(view.statement_bound(), NpkgV3ErrorKind::UnboundStatement, "missing consumer statement binding");
     req_v3!(view.code_bound(), NpkgV3ErrorKind::BindingRequired, "missing consumer code binding");
-    Ok(NpkgV3CodeBound { view })
+    let dev_key_ok = !(matches!(custody, CoreNpkgCustodyProfile::Production) && is_dev_key);
+    let mut verus_genesis_witnesses = Vec::with_capacity(view.structure().proof_entries().len());
+    for (entry, replayed) in view.structure().proof_entries().iter().zip(view.replayed_symbols().iter()) {
+        let key = (entry.isa_profile().as_str().to_owned(), entry.symbol_name().to_owned());
+        let binding = policy.symbol_bindings.get(&key).ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::BindingRequired, "symbol missing from symbol_bindings"))?;
+        let observed_mc = replayed.kernel_report().meaning_closure_blake3().ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::CodeBindingMismatch, "missing meaning closure"))?;
+        verus_genesis_witnesses.push(verify_genesis_delta_code_binding(npkg_bytes, entry.rx_bytes(), entry.rx_bytes(), true, &observed_mc, &binding.meaning_closure_blake3, dev_key_ok).map_err(map_ouroboros_binding_err)?);
+    }
+    req_v3!(verus_genesis_witnesses.len() == view.structure().symbols().len() && !verus_genesis_witnesses.is_empty(), NpkgV3ErrorKind::CodeBindingMismatch, "incomplete Verus Genesis witnesses");
+    Ok(NpkgV3CodeBound { view, verus_genesis_witnesses })
 }
 
 fn check_authenticated_replay(code_bound: &NpkgV3CodeBound<'_>, auth: &NpkgV3Auth<'_>, policy: &NpkgV3AdmissionPolicy<'_>) -> Result<(), NpkgV3Error> {
     let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
     verify_npkg_v3_custody_and_binding_counts(code_bound.view().structure().version(), custody, is_dev_key, code_bound.view().structure().symbols().len(), policy.expected_statements.len(), policy.symbol_bindings.len())
         .map_err(map_custody_binding_err)?;
-    req_v3!(code_bound.view().authenticated() && code_bound.view().admitted(), NpkgV3ErrorKind::Unauthenticated, "unauthenticated replay");
+    req_v3!(code_bound.view().authenticated() && code_bound.view().admitted() && code_bound.verus_genesis_witness_count() == code_bound.view().structure().symbols().len() && code_bound.verus_genesis_witness_count() >= 1, NpkgV3ErrorKind::Unauthenticated, "unauthenticated replay");
     Ok(())
 }
 
@@ -938,9 +952,7 @@ pub fn verify_npkg_v3_and_admit_integrity_only<'a>(npkg_bytes: &'a [u8], auth: &
 }
 
 /// Single repository-wide production funnel into Verus [`wx_seal_rx_after_verify`] (Gate 17 + Gate 21).
-fn seal_slot_with_verified_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8], provenance_ok: bool) -> Result<WxPageSlot, WxHotswapError> {
-    wx_seal_rx_after_verify(staged, provenance_ok, permit.matches_staged_bytes(staged_code))
-}
+fn seal_slot_with_verified_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8], provenance_ok: bool) -> Result<WxPageSlot, WxHotswapError> { wx_seal_rx_after_verify(staged, provenance_ok, permit.matches_staged_bytes(staged_code)) }
 
 /// Seals a staged Verus W^X slot RX strictly using a linear [`SealPermit`].
 ///
@@ -961,19 +973,9 @@ fn seal_slot_with_verified_permit(staged: WxPageSlot, permit: &SealPermit, stage
 /// let _ = wx_seal_rx_with_permit(staged, code_bound, code);
 /// # }
 /// ```
-pub fn wx_seal_rx_with_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> {
-    seal_slot_with_verified_permit(staged, permit, staged_code, permit.is_admitted())
-}
-pub fn wx_seal_rx_with_code_bound_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> {
-    seal_slot_with_verified_permit(staged, permit, staged_code, matches!(permit.provenance(), SealPermitProvenance::Admitted | SealPermitProvenance::CodeBoundOnly))
-}
-pub fn wx_seal_rx_with_integrity_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> {
-    let allow = match permit.provenance() {
-        SealPermitProvenance::Admitted | SealPermitProvenance::IntegrityBindingOnly => true,
-        SealPermitProvenance::CodeBoundOnly => false,
-    };
-    seal_slot_with_verified_permit(staged, permit, staged_code, allow)
-}
+pub fn wx_seal_rx_with_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> { seal_slot_with_verified_permit(staged, permit, staged_code, permit.is_admitted()) }
+pub fn wx_seal_rx_with_code_bound_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> { seal_slot_with_verified_permit(staged, permit, staged_code, matches!(permit.provenance(), SealPermitProvenance::Admitted | SealPermitProvenance::CodeBoundOnly)) }
+pub fn wx_seal_rx_with_integrity_permit(staged: WxPageSlot, permit: &SealPermit, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> { seal_slot_with_verified_permit(staged, permit, staged_code, matches!(permit.provenance(), SealPermitProvenance::Admitted | SealPermitProvenance::IntegrityBindingOnly)) }
 
 /// Seals a staged Verus W^X slot RX for an ADMITTED package (audit finding F4).
 ///
@@ -985,9 +987,7 @@ pub fn wx_seal_rx_with_integrity_permit(staged: WxPageSlot, permit: &SealPermit,
 /// let _ = wx_seal_rx_for_admitted(staged, code_bound, code);
 /// # }
 /// ```
-pub fn wx_seal_rx_for_admitted(staged: WxPageSlot, admitted: &NpkgV3Admitted<'_>, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> {
-    wx_seal_rx_with_permit(staged, &admitted.mint_seal_permit().map_err(|_| WxHotswapError::BytesHashMismatch)?, staged_code)
-}
+pub fn wx_seal_rx_for_admitted(staged: WxPageSlot, admitted: &NpkgV3Admitted<'_>, staged_code: &[u8]) -> Result<WxPageSlot, WxHotswapError> { wx_seal_rx_with_permit(staged, &admitted.mint_seal_permit().map_err(|_| WxHotswapError::BytesHashMismatch)?, staged_code) }
 
 /// Single canonical `ExecMemoryPort` RX-sealing funnel gated on a linear [`SealPermit`].
 ///

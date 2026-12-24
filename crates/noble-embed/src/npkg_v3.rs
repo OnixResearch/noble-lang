@@ -14,6 +14,10 @@
 
 use alloc::vec::Vec;
 
+use noble_pcc_elf_core::ouroboros_binding_core::{
+    verify_ouroboros_four_way_fixedpoint, OuroborosFixedPointWitness,
+};
+use noble_store_core::{OuroborosFixedPointReceipt, OUROBOROS_STORE_TCB_NODE_COUNT};
 use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, verify_npkg_v3_and_admit, NpkgV3AdmissionPolicy,
     NpkgV3Admitted, NpkgV3Auth, NpkgV3Error, NpkgV3SpecVerifiedView, ReleaseAdmissionMode,
@@ -23,7 +27,7 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
-use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
 
 use crate::EmbedError;
 
@@ -36,6 +40,8 @@ pub const EMBED_E_NPKG_V3_UNAUTHENTICATED: &str = E_NPKG_V3_UNAUTHENTICATED;
 pub const EMBED_E_RELEASE_DEV_KEY_FORBIDDEN: &str = E_RELEASE_DEV_KEY_FORBIDDEN;
 pub const EMBED_E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: &str =
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT;
+pub const E_OUROBOROS_ANCHOR_INVALID: &str = "E_OUROBOROS_ANCHOR_INVALID";
+pub const EMBED_E_OUROBOROS_ANCHOR_INVALID: &str = E_OUROBOROS_ANCHOR_INVALID;
 
 /// Closed release admission policy for `noble-embed`.
 ///
@@ -80,6 +86,7 @@ pub struct VerifiedNpkgV3EmbedBinding {
     exec_text_off: u64,
     exec_text_len: u64,
     replayed_symbol_count: usize,
+    verus_genesis_witness_count: usize,
     symbol_names: Vec<alloc::string::String>,
 }
 
@@ -100,6 +107,7 @@ impl VerifiedNpkgV3EmbedBinding {
     pub const fn exec_text_off(&self) -> u64 { self.exec_text_off }
     pub const fn exec_text_len(&self) -> u64 { self.exec_text_len }
     pub const fn replayed_symbol_count(&self) -> usize { self.replayed_symbol_count }
+    pub const fn verus_genesis_witness_count(&self) -> usize { self.verus_genesis_witness_count }
     pub fn symbol_names(&self) -> &[alloc::string::String] { &self.symbol_names }
     pub fn npkg_blake3_hex(&self) -> alloc::string::String { encode_hex(&self.npkg_blake3) }
 }
@@ -116,8 +124,12 @@ pub fn enforce_embed_default_spec_verified_policy(
     enforce_default_spec_verified_mode(policy.to_core_mode()).map_err(map_v3_embed_err)
 }
 
-/// The embed binding for a replay `view` of `npkg_bytes` (flags copied from the view).
-fn embed_binding(npkg_bytes: &[u8], view: &NpkgV3SpecVerifiedView<'_>) -> VerifiedNpkgV3EmbedBinding {
+/// The embed binding for an admitted `view` of `npkg_bytes` (flags and Verus witness count copied).
+fn embed_binding(
+    npkg_bytes: &[u8],
+    view: &NpkgV3SpecVerifiedView<'_>,
+    verus_genesis_witness_count: usize,
+) -> VerifiedNpkgV3EmbedBinding {
     let s = view.structure();
     VerifiedNpkgV3EmbedBinding {
         statement_bound: view.statement_bound(),
@@ -133,6 +145,7 @@ fn embed_binding(npkg_bytes: &[u8], view: &NpkgV3SpecVerifiedView<'_>) -> Verifi
         exec_text_off: s.exec_text_off(),
         exec_text_len: s.exec_text_len(),
         replayed_symbol_count: view.replayed_symbol_count(),
+        verus_genesis_witness_count,
         symbol_names: s
             .symbols()
             .iter()
@@ -142,7 +155,8 @@ fn embed_binding(npkg_bytes: &[u8], view: &NpkgV3SpecVerifiedView<'_>) -> Verifi
 }
 
 /// `noble-embed` admission: [`verify_npkg_v3_and_admit`] (consumer statements AND code bindings
-/// for 100% of symbols, plus an authenticated publisher or byte pin) and the matching binding.
+/// for 100% of symbols, Verus `GenesisCodeBoundWitness` per symbol, plus an authenticated
+/// publisher or byte pin) and the matching binding.
 /// The returned [`NpkgV3Admitted`] is what [`seal_admitted_npkg_v3_rx`] requires.
 pub fn verify_npkg_v3_embed_admitted<'a>(
     npkg_bytes: &'a [u8],
@@ -150,7 +164,7 @@ pub fn verify_npkg_v3_embed_admitted<'a>(
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<(VerifiedNpkgV3EmbedBinding, NpkgV3Admitted<'a>), EmbedError> {
     let admitted = verify_npkg_v3_and_admit(npkg_bytes, auth, policy).map_err(map_v3_embed_err)?;
-    let binding = embed_binding(npkg_bytes, admitted.view());
+    let binding = embed_binding(npkg_bytes, admitted.view(), admitted.verus_genesis_witness_count());
     Ok((binding, admitted))
 }
 
@@ -223,6 +237,178 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
     let (binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, auth, policy)?;
     let sealed = seal_admitted_npkg_v3_rx(mem, &admitted)?;
     Ok((binding, sealed))
+}
+
+/// Sealed, linear, private-field runtime `.npkg` v3 admission anchored to BOTH a Verus-verified
+/// [`OuroborosFixedPointWitness`] (from a live 10-node [`OuroborosFixedPointReceipt`]) AND
+/// per-symbol Verus `GenesisCodeBoundWitness`es inside [`NpkgV3Admitted`].
+///
+/// Minted SOLELY by [`admit_npkg_v3_with_ouroboros_anchor`]. Zero public fields, zero `Default`,
+/// zero `Deserialize`, and zero `Clone`.
+///
+/// ```compile_fail,E0451
+/// # use noble_embed::npkg_v3::{OuroborosAnchoredNpkgV3, VerifiedNpkgV3EmbedBinding};
+/// # use noble_pcc_elf_core::ouroboros_binding_core::OuroborosFixedPointWitness;
+/// # use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
+/// # fn forge<'a>(
+/// #     binding: VerifiedNpkgV3EmbedBinding,
+/// #     admitted: NpkgV3Admitted<'a>,
+/// #     fixed_point_witness: OuroborosFixedPointWitness,
+/// # ) -> OuroborosAnchoredNpkgV3<'a> {
+/// OuroborosAnchoredNpkgV3 {
+///     binding,
+///     admitted,
+///     fixed_point_witness,
+///     anchor_blake3: [0u8; 32],
+///     dag_root_merkle_blake3: [0u8; 32],
+///     fixed_point_receipt_blake3: [0u8; 32],
+///     ouroboros_node_count: 10,
+///     verus_genesis_witness_count: 1,
+/// }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use noble_embed::npkg_v3::OuroborosAnchoredNpkgV3;
+/// # fn dup<'a>(anchored: &OuroborosAnchoredNpkgV3<'a>) -> OuroborosAnchoredNpkgV3<'a> {
+/// anchored.clone()
+/// # }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct OuroborosAnchoredNpkgV3<'a> {
+    binding: VerifiedNpkgV3EmbedBinding,
+    admitted: NpkgV3Admitted<'a>,
+    fixed_point_witness: OuroborosFixedPointWitness,
+    anchor_blake3: [u8; 32],
+    dag_root_merkle_blake3: [u8; 32],
+    fixed_point_receipt_blake3: [u8; 32],
+    ouroboros_node_count: usize,
+    verus_genesis_witness_count: usize,
+}
+
+impl<'a> OuroborosAnchoredNpkgV3<'a> {
+    pub const fn binding(&self) -> &VerifiedNpkgV3EmbedBinding { &self.binding }
+    pub const fn admitted(&self) -> &NpkgV3Admitted<'a> { &self.admitted }
+    pub const fn fixed_point_witness(&self) -> &OuroborosFixedPointWitness { &self.fixed_point_witness }
+    pub const fn anchor_blake3(&self) -> &[u8; 32] { &self.anchor_blake3 }
+    pub const fn dag_root_merkle_blake3(&self) -> &[u8; 32] { &self.dag_root_merkle_blake3 }
+    pub const fn fixed_point_receipt_blake3(&self) -> &[u8; 32] { &self.fixed_point_receipt_blake3 }
+    pub const fn ouroboros_node_count(&self) -> usize { self.ouroboros_node_count }
+    pub const fn verus_genesis_witness_count(&self) -> usize { self.verus_genesis_witness_count }
+}
+
+fn digest_prefix_u64(d: &[u8; 32]) -> u64 {
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Admits a `.npkg` v3 container strictly anchored to a verified 10-node
+/// [`OuroborosFixedPointReceipt`] and Verus `ouroboros_binding_core` witnesses.
+///
+/// 1. Verifies `genesis_anchored() && self_admitted() && four_way_parity() && verify_receipt_digest()`
+///    and mints a Verus [`OuroborosFixedPointWitness`] (`E_OUROBOROS_ANCHOR_INVALID` on any failure).
+/// 2. Delegates admission strictly through the existing Gate-17-registered
+///    [`verify_npkg_v3_embed_admitted`] funnel (which runs Verus `verify_genesis_delta_code_binding`
+///    for every admitted symbol) and verifies `verus_genesis_witness_count() >= 1`.
+/// 3. Callers seal executable RX pages strictly via [`seal_admitted_npkg_v3_rx`] /
+///    [`seal_npkg_v3_for_host_isa`] / [`seal_ouroboros_anchored_npkg_v3_rx`] through the single
+///    workspace `RX_SEAL_SITES` funnel.
+pub fn admit_npkg_v3_with_ouroboros_anchor<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+    ouroboros_receipt: &OuroborosFixedPointReceipt,
+) -> Result<OuroborosAnchoredNpkgV3<'a>, EmbedError> {
+    let zero = [0u8; 32];
+    let receipt_ok = ouroboros_receipt.genesis_anchored()
+        && ouroboros_receipt.self_admitted()
+        && ouroboros_receipt.four_way_parity()
+        && ouroboros_receipt.verify_receipt_digest()
+        && ouroboros_receipt.node_count() == OUROBOROS_STORE_TCB_NODE_COUNT
+        && !ct_root_eq(ouroboros_receipt.anchor_blake3(), &zero)
+        && !ct_root_eq(ouroboros_receipt.dag_root_merkle_blake3(), &zero);
+    if !receipt_ok {
+        return Err(EmbedError::new(
+            E_OUROBOROS_ANCHOR_INVALID,
+            "OuroborosFixedPointReceipt failed genesis-anchor, self-admission, 4-way parity, or digest check",
+        ));
+    }
+    let stage0_rc = i64::from(!ct_root_eq(
+        ouroboros_receipt.stage0_verdict_blake3(),
+        ouroboros_receipt.verus_verdict_blake3(),
+    ));
+    let verus_self_rc = i64::from(!ouroboros_receipt.verify_receipt_digest());
+    let x86_rc = i64::from(!ct_root_eq(
+        ouroboros_receipt.x86_64_nssa_verdict_blake3(),
+        ouroboros_receipt.stage0_verdict_blake3(),
+    ));
+    let wasm_rc = i64::from(!ct_root_eq(
+        ouroboros_receipt.wasm32_nssa_verdict_blake3(),
+        ouroboros_receipt.stage0_verdict_blake3(),
+    ));
+    let fixed_point_witness = verify_ouroboros_four_way_fixedpoint(
+        ouroboros_receipt.genesis_anchored(),
+        ouroboros_receipt.self_admitted(),
+        stage0_rc,
+        verus_self_rc,
+        x86_rc,
+        wasm_rc,
+        digest_prefix_u64(ouroboros_receipt.x86_64_nssa_verdict_blake3()),
+        digest_prefix_u64(ouroboros_receipt.wasm32_nssa_verdict_blake3()),
+    )
+    .map_err(|err| {
+        EmbedError::new(
+            E_OUROBOROS_ANCHOR_INVALID,
+            alloc::format!("Verus verify_ouroboros_four_way_fixedpoint rejected receipt: {err:?}"),
+        )
+    })?;
+
+    let (binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, auth, policy)?;
+    let verus_genesis_witness_count = admitted.verus_genesis_witness_count();
+    if verus_genesis_witness_count < 1
+        || verus_genesis_witness_count != admitted.view().structure().symbols().len()
+    {
+        return Err(EmbedError::new(
+            E_OUROBOROS_ANCHOR_INVALID,
+            "admitted .npkg v3 lacks complete Verus GenesisCodeBoundWitness coverage",
+        ));
+    }
+    Ok(OuroborosAnchoredNpkgV3 {
+        binding,
+        admitted,
+        fixed_point_witness,
+        anchor_blake3: *ouroboros_receipt.anchor_blake3(),
+        dag_root_merkle_blake3: *ouroboros_receipt.dag_root_merkle_blake3(),
+        fixed_point_receipt_blake3: *ouroboros_receipt.receipt_blake3(),
+        ouroboros_node_count: ouroboros_receipt.node_count(),
+        verus_genesis_witness_count,
+    })
+}
+
+/// Seals the host-ISA executable image of an admitted `.npkg` v3 strictly through the single
+/// existing [`seal_admitted_npkg_v3_rx`] -> `stage_and_seal_exec_port_with_permit` RX funnel.
+pub fn seal_npkg_v3_for_host_isa<M: ExecMemoryPort>(
+    mem: &mut M,
+    admitted: &NpkgV3Admitted<'_>,
+) -> Result<SealedExecRegion, EmbedError> {
+    seal_admitted_npkg_v3_rx(mem, admitted)
+}
+
+/// Seals the host-ISA executable image of an [`OuroborosAnchoredNpkgV3`] strictly through the
+/// single existing [`seal_admitted_npkg_v3_rx`] RX funnel.
+///
+/// ```compile_fail,E0308
+/// # use noble_embed::npkg_v3::seal_ouroboros_anchored_npkg_v3_rx;
+/// # use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
+/// # use noble_verify_core::ports::ExecMemoryPort;
+/// # fn f<M: ExecMemoryPort>(mem: &mut M, admitted: &NpkgV3Admitted<'_>) {
+/// let _ = seal_ouroboros_anchored_npkg_v3_rx(mem, admitted);
+/// # }
+/// ```
+pub fn seal_ouroboros_anchored_npkg_v3_rx<M: ExecMemoryPort>(
+    mem: &mut M,
+    anchored: &OuroborosAnchoredNpkgV3<'_>,
+) -> Result<SealedExecRegion, EmbedError> {
+    seal_npkg_v3_for_host_isa(mem, anchored.admitted())
 }
 
 pub type EmbedReleaseKeyCustody = ReleaseKeyCustodyProfile;
