@@ -1,0 +1,201 @@
+// Noble SSA GPU Kernel -- arch_id = 85 (Wave 23C): Fused Batched LayerNorm + N-Way TokenShift Lerp (RWKV-7)
+// Fuses arch 78 (LayerNorm BF16 affine) + arch 83 (TokenShift prev_x update + N-way lerp) into ONE zero-barrier
+// dispatch, eliminating 122 dispatches + 122 GPU barriers + 122 DRAM `bnorm` round-trips per token on 61L RWKV-7!
+// Grid: (1, 1, B), LocalSize: (256, 1, 1), PushConstants: [H, eps_bits, num_ways, b_stride_elems]
+
+gpu_kernel @noble_rwkv7_layernorm_token_shift_batch local_size(256, 1, 1) {
+    @buf(0) %x      : buf<vec4>
+    @buf(1) %w      : buf<uvec2>
+    @buf(2) %b      : buf<uvec2>
+    @buf(3) %prev_x : buf<vec4>
+    @buf(4) %mu     : buf<uvec2>
+    @buf(5) %out    : buf<vec4>
+    @wg %wg_sum : wg<f32>[8]
+    @wg %wg_var : wg<f32>[8]
+
+    %b_idx     = gpu.wg_id.z
+    %tid       = gpu.lid.x
+    %n_val     = pc.u32 0
+    %eps_f     = pc.f32 1
+    %num_ways  = pc.u32 2
+    %b_stride  = pc.u32 3
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c5   = const.u32 5
+    %c8   = const.u32 8
+    %c16  = const.u32 16
+    %c31  = const.u32 31
+    %c256 = const.u32 256
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %n_v4   = u32.shr %n_val, %c2
+    %bs_v4  = u32.shr %b_stride, %c2
+    %b_base = u32.mul %b_idx, %n_v4
+    %lane   = u32.and %tid, %c31
+    %sg_id  = u32.shr %tid, %c5
+    %is_l0  = u32.eq %lane, %c0
+
+    // Pass 1: mean
+    for (%i1: u32 = %tid, %sm: f32 = %cf0) bounded u32.ult %i1, %n_v4 {
+        %idx1 = u32.add %b_base, %i1
+        %xv1  = buf.load %x[%idx1]
+        %x0   = vec.extract %xv1, 0
+        %x1   = vec.extract %xv1, 1
+        %x2   = vec.extract %xv1, 2
+        %x3   = vec.extract %xv1, 3
+        %s01  = f32.add %x0, %x1
+        %s23  = f32.add %x2, %x3
+        %s03  = f32.add %s01, %s23
+        %sm_n = f32.add %sm, %s03
+        %i1_n = u32.add %i1, %c256
+        next (%i1_n, %sm_n)
+    }
+    %sg_m = subgroup.add.f32 %sm
+    if %is_l0 {
+        wg.store %wg_sum[%sg_id], %sg_m
+    }
+    gpu.barrier.wg
+
+    for (%s1: u32 = %c0, %tot_m: f32 = %cf0) bounded u32.ult %s1, %c8 {
+        %vm1    = wg.load %wg_sum[%s1]
+        %tot_mn = f32.add %tot_m, %vm1
+        %s1_n   = u32.add %s1, %c1
+        next (%s1_n, %tot_mn)
+    }
+    %nf   = u32.to_f32 %n_val
+    %mean = f32.div %tot_m, %nf
+
+    // Pass 2: variance around mean
+    for (%i2: u32 = %tid, %sv: f32 = %cf0) bounded u32.ult %i2, %n_v4 {
+        %idx2 = u32.add %b_base, %i2
+        %xv2  = buf.load %x[%idx2]
+        %e0   = vec.extract %xv2, 0
+        %e1   = vec.extract %xv2, 1
+        %e2   = vec.extract %xv2, 2
+        %e3   = vec.extract %xv2, 3
+        %d0   = f32.sub %e0, %mean
+        %d1   = f32.sub %e1, %mean
+        %d2   = f32.sub %e2, %mean
+        %d3   = f32.sub %e3, %mean
+        %v0   = f32.fma %d0, %d0, %sv
+        %v1   = f32.fma %d1, %d1, %v0
+        %v2   = f32.fma %d2, %d2, %v1
+        %sv_n = f32.fma %d3, %d3, %v2
+        %i2_n = u32.add %i2, %c256
+        next (%i2_n, %sv_n)
+    }
+    %sg_v = subgroup.add.f32 %sv
+    if %is_l0 {
+        wg.store %wg_var[%sg_id], %sg_v
+    }
+    gpu.barrier.wg
+
+    for (%s2: u32 = %c0, %tot_v: f32 = %cf0) bounded u32.ult %s2, %c8 {
+        %vv1    = wg.load %wg_var[%s2]
+        %tot_vn = f32.add %tot_v, %vv1
+        %s2_n   = u32.add %s2, %c1
+        next (%s2_n, %tot_vn)
+    }
+    %var     = f32.div %tot_v, %nf
+    %var_eps = f32.add %var, %eps_f
+    %inv_std = f32.rsqrt %var_eps
+
+    // Pass 3: fused normalize + BF16 affine + in-place prev_x shift + N-way lerp directly in registers!
+    for (%i3: u32 = %tid) bounded u32.ult %i3, %n_v4 {
+        %idx3 = u32.add %b_base, %i3
+        %xv3  = buf.load %x[%idx3]
+        %wv3  = buf.load %w[%i3]
+        %bv3  = buf.load %b[%i3]
+        %w01  = vec.extract %wv3, 0
+        %w23  = vec.extract %wv3, 1
+        %b01  = vec.extract %bv3, 0
+        %b23  = vec.extract %bv3, 1
+
+        %ws0  = u32.shl %w01, %c16
+        %wf0  = u32.bitcast_f32 %ws0
+        %wm1  = u32.and %w01, %c_hi
+        %wf1  = u32.bitcast_f32 %wm1
+        %ws2  = u32.shl %w23, %c16
+        %wf2  = u32.bitcast_f32 %ws2
+        %wm3  = u32.and %w23, %c_hi
+        %wf3  = u32.bitcast_f32 %wm3
+
+        %bs0  = u32.shl %b01, %c16
+        %bf0  = u32.bitcast_f32 %bs0
+        %bm1  = u32.and %b01, %c_hi
+        %bf1  = u32.bitcast_f32 %bm1
+        %bs2  = u32.shl %b23, %c16
+        %bf2  = u32.bitcast_f32 %bs2
+        %bm3  = u32.and %b23, %c_hi
+        %bf3  = u32.bitcast_f32 %bm3
+
+        %f0   = vec.extract %xv3, 0
+        %f1   = vec.extract %xv3, 1
+        %f2   = vec.extract %xv3, 2
+        %f3   = vec.extract %xv3, 3
+
+        %xc0  = f32.sub %f0, %mean
+        %xc1  = f32.sub %f1, %mean
+        %xc2  = f32.sub %f2, %mean
+        %xc3  = f32.sub %f3, %mean
+
+        %xn0  = f32.mul %xc0, %inv_std
+        %xn1  = f32.mul %xc1, %inv_std
+        %xn2  = f32.mul %xc2, %inv_std
+        %xn3  = f32.mul %xc3, %inv_std
+
+        %yc0  = f32.fma %xn0, %wf0, %bf0
+        %yc1  = f32.fma %xn1, %wf1, %bf1
+        %yc2  = f32.fma %xn2, %wf2, %bf2
+        %yc3  = f32.fma %xn3, %wf3, %bf3
+
+        %yv   = vec4.make %yc0, %yc1, %yc2, %yc3
+        %pv   = buf.load %prev_x[%idx3]
+        buf.store %prev_x[%idx3], %yv
+
+        %p0   = vec.extract %pv, 0
+        %p1   = vec.extract %pv, 1
+        %p2   = vec.extract %pv, 2
+        %p3   = vec.extract %pv, 3
+
+        %df0  = f32.sub %p0, %yc0
+        %df1  = f32.sub %p1, %yc1
+        %df2  = f32.sub %p2, %yc2
+        %df3  = f32.sub %p3, %yc3
+
+        for (%wi: u32 = %c0) bounded u32.ult %wi, %num_ways {
+            %mu_b = u32.mul %wi, %n_v4
+            %mu_i = u32.add %mu_b, %i3
+            %mv   = buf.load %mu[%mu_i]
+            %m01  = vec.extract %mv, 0
+            %m23  = vec.extract %mv, 1
+            %ms0  = u32.shl %m01, %c16
+            %m0   = u32.bitcast_f32 %ms0
+            %mm1  = u32.and %m01, %c_hi
+            %m1   = u32.bitcast_f32 %mm1
+            %ms2  = u32.shl %m23, %c16
+            %m2   = u32.bitcast_f32 %ms2
+            %mm3  = u32.and %m23, %c_hi
+            %m3   = u32.bitcast_f32 %mm3
+
+            %o0   = f32.fma %df0, %m0, %yc0
+            %o1   = f32.fma %df1, %m1, %yc1
+            %o2   = f32.fma %df2, %m2, %yc2
+            %o3   = f32.fma %df3, %m3, %yc3
+            %ov   = vec4.make %o0, %o1, %o2, %o3
+
+            %ob   = u32.mul %wi, %bs_v4
+            %oi   = u32.add %ob, %idx3
+            buf.store %out[%oi], %ov
+
+            %wi_n = u32.add %wi, %c1
+            next (%wi_n)
+        }
+
+        %i3_n = u32.add %i3, %c256
+        next (%i3_n)
+    }
+}

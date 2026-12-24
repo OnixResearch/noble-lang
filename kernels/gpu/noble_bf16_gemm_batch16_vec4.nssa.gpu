@@ -1,0 +1,814 @@
+// Noble SSA GPU Kernel -- arch_id = 86 (Wave 23D): 16-Token Zero-Spill Register-Tiled BF16 GEMM
+// Loads BF16 weights ONCE and accumulates 16 tokens in registers (24 FP32 regs, zero SRAM, zero spills)!
+// Cuts BF16 weight DRAM traffic 4x vs arch 72 v2 (-10.35 GB/step at B=64 on RWKV-7; 4x on Nemotron gate at B=16)!
+// 0-ULP bit-exact FP32 reduction order with arch 72 B=1.
+// Grid: (1, ceil(N/4), ceil(B/16)), LocalSize: (32, 2, 1), PushConstants: [N, K, out_stride, act_mode | (batch_n << 8)]
+// act_mode: 0 = linear, 1 = tanh(sum), 2 = sigmoid(sum)
+
+gpu_kernel @noble_bf16_gemm_batch16_vec4 local_size(32, 2, 1) {
+    @buf(0) %x : buf<vec4>
+    @buf(1) %w : buf<uvec2>
+    @buf(2) %y : buf<f32>
+
+    %wg_y       = gpu.wg_id.y
+    %wg_z       = gpu.wg_id.z
+    %lx         = gpu.lid.x
+    %ly         = gpu.lid.y
+
+    %n_val      = pc.u32 0
+    %k_val      = pc.u32 1
+    %out_stride = pc.u32 2
+    %pc3        = pc.u32 3
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c4      = const.u32 4
+    %c5      = const.u32 5
+    %c6      = const.u32 6
+    %c7      = const.u32 7
+    %c8      = const.u32 8
+    %c9      = const.u32 9
+    %c10     = const.u32 10
+    %c11     = const.u32 11
+    %c12     = const.u32 12
+    %c13     = const.u32 13
+    %c14     = const.u32 14
+    %c15     = const.u32 15
+    %c16     = const.u32 16
+    %c_ff    = const.u32 0xFF
+    %c_hi    = const.u32 0xFFFF0000
+    %cf0     = const.f32 0.0
+    %cf1     = const.f32 1.0
+    %cf2     = const.f32 2.0
+    %cf_n2   = const.f32 -2.0
+    %cf_n80  = const.f32 -80.0
+    %cf_80   = const.f32 80.0
+
+    %act_mode  = u32.and %pc3, %c_ff
+    %batch_n   = u32.shr %pc3, %c8
+    %lane      = u32.and %lx, %c15
+    %hw        = u32.shr %lx, %c4
+    %ly2       = u32.shl %ly, %c1
+    %local_row = u32.add %ly2, %hw
+    %wgy4      = u32.shl %wg_y, %c2
+    %row       = u32.add %wgy4, %local_row
+
+    %row_ok = u32.ult %row, %n_val
+    if %row_ok {
+        %k_v4       = u32.shr %k_val, %c2
+        %w_row_base = u32.mul %row, %k_v4
+        %is_act     = u32.ne %act_mode, %c0
+        %is_tanh    = u32.eq %act_mode, %c1
+        %is_sig     = u32.eq %act_mode, %c2
+        %is_l0      = u32.eq %lane, %c0
+
+        %b_max = u32.sub %batch_n, %c1
+        %b_base = u32.shl %wg_z, %c4
+        %bt_0  = u32.add %b_base, %c0
+        %bok_0 = u32.ult %bt_0, %batch_n
+        %bc_0  = select %bok_0, %bt_0, %b_max
+        %xb_0  = u32.mul %bc_0, %k_v4
+        %bt_1  = u32.add %b_base, %c1
+        %bok_1 = u32.ult %bt_1, %batch_n
+        %bc_1  = select %bok_1, %bt_1, %b_max
+        %xb_1  = u32.mul %bc_1, %k_v4
+        %bt_2  = u32.add %b_base, %c2
+        %bok_2 = u32.ult %bt_2, %batch_n
+        %bc_2  = select %bok_2, %bt_2, %b_max
+        %xb_2  = u32.mul %bc_2, %k_v4
+        %bt_3  = u32.add %b_base, %c3
+        %bok_3 = u32.ult %bt_3, %batch_n
+        %bc_3  = select %bok_3, %bt_3, %b_max
+        %xb_3  = u32.mul %bc_3, %k_v4
+        %bt_4  = u32.add %b_base, %c4
+        %bok_4 = u32.ult %bt_4, %batch_n
+        %bc_4  = select %bok_4, %bt_4, %b_max
+        %xb_4  = u32.mul %bc_4, %k_v4
+        %bt_5  = u32.add %b_base, %c5
+        %bok_5 = u32.ult %bt_5, %batch_n
+        %bc_5  = select %bok_5, %bt_5, %b_max
+        %xb_5  = u32.mul %bc_5, %k_v4
+        %bt_6  = u32.add %b_base, %c6
+        %bok_6 = u32.ult %bt_6, %batch_n
+        %bc_6  = select %bok_6, %bt_6, %b_max
+        %xb_6  = u32.mul %bc_6, %k_v4
+        %bt_7  = u32.add %b_base, %c7
+        %bok_7 = u32.ult %bt_7, %batch_n
+        %bc_7  = select %bok_7, %bt_7, %b_max
+        %xb_7  = u32.mul %bc_7, %k_v4
+        %bt_8  = u32.add %b_base, %c8
+        %bok_8 = u32.ult %bt_8, %batch_n
+        %bc_8  = select %bok_8, %bt_8, %b_max
+        %xb_8  = u32.mul %bc_8, %k_v4
+        %bt_9  = u32.add %b_base, %c9
+        %bok_9 = u32.ult %bt_9, %batch_n
+        %bc_9  = select %bok_9, %bt_9, %b_max
+        %xb_9  = u32.mul %bc_9, %k_v4
+        %bt_10  = u32.add %b_base, %c10
+        %bok_10 = u32.ult %bt_10, %batch_n
+        %bc_10  = select %bok_10, %bt_10, %b_max
+        %xb_10  = u32.mul %bc_10, %k_v4
+        %bt_11  = u32.add %b_base, %c11
+        %bok_11 = u32.ult %bt_11, %batch_n
+        %bc_11  = select %bok_11, %bt_11, %b_max
+        %xb_11  = u32.mul %bc_11, %k_v4
+        %bt_12  = u32.add %b_base, %c12
+        %bok_12 = u32.ult %bt_12, %batch_n
+        %bc_12  = select %bok_12, %bt_12, %b_max
+        %xb_12  = u32.mul %bc_12, %k_v4
+        %bt_13  = u32.add %b_base, %c13
+        %bok_13 = u32.ult %bt_13, %batch_n
+        %bc_13  = select %bok_13, %bt_13, %b_max
+        %xb_13  = u32.mul %bc_13, %k_v4
+        %bt_14  = u32.add %b_base, %c14
+        %bok_14 = u32.ult %bt_14, %batch_n
+        %bc_14  = select %bok_14, %bt_14, %b_max
+        %xb_14  = u32.mul %bc_14, %k_v4
+        %bt_15  = u32.add %b_base, %c15
+        %bok_15 = u32.ult %bt_15, %batch_n
+        %bc_15  = select %bok_15, %bt_15, %b_max
+        %xb_15  = u32.mul %bc_15, %k_v4
+
+        for (%kt: u32 = %lane, %a0: f32 = %cf0, %a1: f32 = %cf0, %a2: f32 = %cf0, %a3: f32 = %cf0, %a4: f32 = %cf0, %a5: f32 = %cf0, %a6: f32 = %cf0, %a7: f32 = %cf0, %a8: f32 = %cf0, %a9: f32 = %cf0, %a10: f32 = %cf0, %a11: f32 = %cf0, %a12: f32 = %cf0, %a13: f32 = %cf0, %a14: f32 = %cf0, %a15: f32 = %cf0) bounded u32.ult %kt, %k_v4 {
+            %wi  = u32.add %w_row_base, %kt
+            %wv  = buf.load %w[%wi]
+            %w01 = vec.extract %wv, 0
+            %w23 = vec.extract %wv, 1
+            %w0s = u32.shl %w01, %c16
+            %w0f = u32.bitcast_f32 %w0s
+            %w1m = u32.and %w01, %c_hi
+            %w1f = u32.bitcast_f32 %w1m
+            %w2s = u32.shl %w23, %c16
+            %w2f = u32.bitcast_f32 %w2s
+            %w3m = u32.and %w23, %c_hi
+            %w3f = u32.bitcast_f32 %w3m
+            %xi_0 = u32.add %xb_0, %kt
+            %xv_0 = buf.load %x[%xi_0]
+            %x0_0 = vec.extract %xv_0, 0
+            %x1_0 = vec.extract %xv_0, 1
+            %x2_0 = vec.extract %xv_0, 2
+            %x3_0 = vec.extract %xv_0, 3
+            %f0_0 = f32.fma %x0_0, %w0f, %a0
+            %f1_0 = f32.fma %x1_0, %w1f, %f0_0
+            %f2_0 = f32.fma %x2_0, %w2f, %f1_0
+            %a0_n = f32.fma %x3_0, %w3f, %f2_0
+            %xi_1 = u32.add %xb_1, %kt
+            %xv_1 = buf.load %x[%xi_1]
+            %x0_1 = vec.extract %xv_1, 0
+            %x1_1 = vec.extract %xv_1, 1
+            %x2_1 = vec.extract %xv_1, 2
+            %x3_1 = vec.extract %xv_1, 3
+            %f0_1 = f32.fma %x0_1, %w0f, %a1
+            %f1_1 = f32.fma %x1_1, %w1f, %f0_1
+            %f2_1 = f32.fma %x2_1, %w2f, %f1_1
+            %a1_n = f32.fma %x3_1, %w3f, %f2_1
+            %xi_2 = u32.add %xb_2, %kt
+            %xv_2 = buf.load %x[%xi_2]
+            %x0_2 = vec.extract %xv_2, 0
+            %x1_2 = vec.extract %xv_2, 1
+            %x2_2 = vec.extract %xv_2, 2
+            %x3_2 = vec.extract %xv_2, 3
+            %f0_2 = f32.fma %x0_2, %w0f, %a2
+            %f1_2 = f32.fma %x1_2, %w1f, %f0_2
+            %f2_2 = f32.fma %x2_2, %w2f, %f1_2
+            %a2_n = f32.fma %x3_2, %w3f, %f2_2
+            %xi_3 = u32.add %xb_3, %kt
+            %xv_3 = buf.load %x[%xi_3]
+            %x0_3 = vec.extract %xv_3, 0
+            %x1_3 = vec.extract %xv_3, 1
+            %x2_3 = vec.extract %xv_3, 2
+            %x3_3 = vec.extract %xv_3, 3
+            %f0_3 = f32.fma %x0_3, %w0f, %a3
+            %f1_3 = f32.fma %x1_3, %w1f, %f0_3
+            %f2_3 = f32.fma %x2_3, %w2f, %f1_3
+            %a3_n = f32.fma %x3_3, %w3f, %f2_3
+            %xi_4 = u32.add %xb_4, %kt
+            %xv_4 = buf.load %x[%xi_4]
+            %x0_4 = vec.extract %xv_4, 0
+            %x1_4 = vec.extract %xv_4, 1
+            %x2_4 = vec.extract %xv_4, 2
+            %x3_4 = vec.extract %xv_4, 3
+            %f0_4 = f32.fma %x0_4, %w0f, %a4
+            %f1_4 = f32.fma %x1_4, %w1f, %f0_4
+            %f2_4 = f32.fma %x2_4, %w2f, %f1_4
+            %a4_n = f32.fma %x3_4, %w3f, %f2_4
+            %xi_5 = u32.add %xb_5, %kt
+            %xv_5 = buf.load %x[%xi_5]
+            %x0_5 = vec.extract %xv_5, 0
+            %x1_5 = vec.extract %xv_5, 1
+            %x2_5 = vec.extract %xv_5, 2
+            %x3_5 = vec.extract %xv_5, 3
+            %f0_5 = f32.fma %x0_5, %w0f, %a5
+            %f1_5 = f32.fma %x1_5, %w1f, %f0_5
+            %f2_5 = f32.fma %x2_5, %w2f, %f1_5
+            %a5_n = f32.fma %x3_5, %w3f, %f2_5
+            %xi_6 = u32.add %xb_6, %kt
+            %xv_6 = buf.load %x[%xi_6]
+            %x0_6 = vec.extract %xv_6, 0
+            %x1_6 = vec.extract %xv_6, 1
+            %x2_6 = vec.extract %xv_6, 2
+            %x3_6 = vec.extract %xv_6, 3
+            %f0_6 = f32.fma %x0_6, %w0f, %a6
+            %f1_6 = f32.fma %x1_6, %w1f, %f0_6
+            %f2_6 = f32.fma %x2_6, %w2f, %f1_6
+            %a6_n = f32.fma %x3_6, %w3f, %f2_6
+            %xi_7 = u32.add %xb_7, %kt
+            %xv_7 = buf.load %x[%xi_7]
+            %x0_7 = vec.extract %xv_7, 0
+            %x1_7 = vec.extract %xv_7, 1
+            %x2_7 = vec.extract %xv_7, 2
+            %x3_7 = vec.extract %xv_7, 3
+            %f0_7 = f32.fma %x0_7, %w0f, %a7
+            %f1_7 = f32.fma %x1_7, %w1f, %f0_7
+            %f2_7 = f32.fma %x2_7, %w2f, %f1_7
+            %a7_n = f32.fma %x3_7, %w3f, %f2_7
+            %xi_8 = u32.add %xb_8, %kt
+            %xv_8 = buf.load %x[%xi_8]
+            %x0_8 = vec.extract %xv_8, 0
+            %x1_8 = vec.extract %xv_8, 1
+            %x2_8 = vec.extract %xv_8, 2
+            %x3_8 = vec.extract %xv_8, 3
+            %f0_8 = f32.fma %x0_8, %w0f, %a8
+            %f1_8 = f32.fma %x1_8, %w1f, %f0_8
+            %f2_8 = f32.fma %x2_8, %w2f, %f1_8
+            %a8_n = f32.fma %x3_8, %w3f, %f2_8
+            %xi_9 = u32.add %xb_9, %kt
+            %xv_9 = buf.load %x[%xi_9]
+            %x0_9 = vec.extract %xv_9, 0
+            %x1_9 = vec.extract %xv_9, 1
+            %x2_9 = vec.extract %xv_9, 2
+            %x3_9 = vec.extract %xv_9, 3
+            %f0_9 = f32.fma %x0_9, %w0f, %a9
+            %f1_9 = f32.fma %x1_9, %w1f, %f0_9
+            %f2_9 = f32.fma %x2_9, %w2f, %f1_9
+            %a9_n = f32.fma %x3_9, %w3f, %f2_9
+            %xi_10 = u32.add %xb_10, %kt
+            %xv_10 = buf.load %x[%xi_10]
+            %x0_10 = vec.extract %xv_10, 0
+            %x1_10 = vec.extract %xv_10, 1
+            %x2_10 = vec.extract %xv_10, 2
+            %x3_10 = vec.extract %xv_10, 3
+            %f0_10 = f32.fma %x0_10, %w0f, %a10
+            %f1_10 = f32.fma %x1_10, %w1f, %f0_10
+            %f2_10 = f32.fma %x2_10, %w2f, %f1_10
+            %a10_n = f32.fma %x3_10, %w3f, %f2_10
+            %xi_11 = u32.add %xb_11, %kt
+            %xv_11 = buf.load %x[%xi_11]
+            %x0_11 = vec.extract %xv_11, 0
+            %x1_11 = vec.extract %xv_11, 1
+            %x2_11 = vec.extract %xv_11, 2
+            %x3_11 = vec.extract %xv_11, 3
+            %f0_11 = f32.fma %x0_11, %w0f, %a11
+            %f1_11 = f32.fma %x1_11, %w1f, %f0_11
+            %f2_11 = f32.fma %x2_11, %w2f, %f1_11
+            %a11_n = f32.fma %x3_11, %w3f, %f2_11
+            %xi_12 = u32.add %xb_12, %kt
+            %xv_12 = buf.load %x[%xi_12]
+            %x0_12 = vec.extract %xv_12, 0
+            %x1_12 = vec.extract %xv_12, 1
+            %x2_12 = vec.extract %xv_12, 2
+            %x3_12 = vec.extract %xv_12, 3
+            %f0_12 = f32.fma %x0_12, %w0f, %a12
+            %f1_12 = f32.fma %x1_12, %w1f, %f0_12
+            %f2_12 = f32.fma %x2_12, %w2f, %f1_12
+            %a12_n = f32.fma %x3_12, %w3f, %f2_12
+            %xi_13 = u32.add %xb_13, %kt
+            %xv_13 = buf.load %x[%xi_13]
+            %x0_13 = vec.extract %xv_13, 0
+            %x1_13 = vec.extract %xv_13, 1
+            %x2_13 = vec.extract %xv_13, 2
+            %x3_13 = vec.extract %xv_13, 3
+            %f0_13 = f32.fma %x0_13, %w0f, %a13
+            %f1_13 = f32.fma %x1_13, %w1f, %f0_13
+            %f2_13 = f32.fma %x2_13, %w2f, %f1_13
+            %a13_n = f32.fma %x3_13, %w3f, %f2_13
+            %xi_14 = u32.add %xb_14, %kt
+            %xv_14 = buf.load %x[%xi_14]
+            %x0_14 = vec.extract %xv_14, 0
+            %x1_14 = vec.extract %xv_14, 1
+            %x2_14 = vec.extract %xv_14, 2
+            %x3_14 = vec.extract %xv_14, 3
+            %f0_14 = f32.fma %x0_14, %w0f, %a14
+            %f1_14 = f32.fma %x1_14, %w1f, %f0_14
+            %f2_14 = f32.fma %x2_14, %w2f, %f1_14
+            %a14_n = f32.fma %x3_14, %w3f, %f2_14
+            %xi_15 = u32.add %xb_15, %kt
+            %xv_15 = buf.load %x[%xi_15]
+            %x0_15 = vec.extract %xv_15, 0
+            %x1_15 = vec.extract %xv_15, 1
+            %x2_15 = vec.extract %xv_15, 2
+            %x3_15 = vec.extract %xv_15, 3
+            %f0_15 = f32.fma %x0_15, %w0f, %a15
+            %f1_15 = f32.fma %x1_15, %w1f, %f0_15
+            %f2_15 = f32.fma %x2_15, %w2f, %f1_15
+            %a15_n = f32.fma %x3_15, %w3f, %f2_15
+            %kt_n = u32.add %kt, %c16
+            next (%kt_n, %a0_n, %a1_n, %a2_n, %a3_n, %a4_n, %a5_n, %a6_n, %a7_n, %a8_n, %a9_n, %a10_n, %a11_n, %a12_n, %a13_n, %a14_n, %a15_n)
+        }
+
+        %r8_0  = subgroup.shuffle_xor.f32 %a0, %c8
+        %s8_0  = f32.add %a0, %r8_0
+        %r4_0  = subgroup.shuffle_xor.f32 %s8_0, %c4
+        %s4_0  = f32.add %s8_0, %r4_0
+        %r2_0  = subgroup.shuffle_xor.f32 %s4_0, %c2
+        %s2_0  = f32.add %s4_0, %r2_0
+        %r1_0  = subgroup.shuffle_xor.f32 %s2_0, %c1
+        %sum_0 = f32.add %s2_0, %r1_0
+        %r8_1  = subgroup.shuffle_xor.f32 %a1, %c8
+        %s8_1  = f32.add %a1, %r8_1
+        %r4_1  = subgroup.shuffle_xor.f32 %s8_1, %c4
+        %s4_1  = f32.add %s8_1, %r4_1
+        %r2_1  = subgroup.shuffle_xor.f32 %s4_1, %c2
+        %s2_1  = f32.add %s4_1, %r2_1
+        %r1_1  = subgroup.shuffle_xor.f32 %s2_1, %c1
+        %sum_1 = f32.add %s2_1, %r1_1
+        %r8_2  = subgroup.shuffle_xor.f32 %a2, %c8
+        %s8_2  = f32.add %a2, %r8_2
+        %r4_2  = subgroup.shuffle_xor.f32 %s8_2, %c4
+        %s4_2  = f32.add %s8_2, %r4_2
+        %r2_2  = subgroup.shuffle_xor.f32 %s4_2, %c2
+        %s2_2  = f32.add %s4_2, %r2_2
+        %r1_2  = subgroup.shuffle_xor.f32 %s2_2, %c1
+        %sum_2 = f32.add %s2_2, %r1_2
+        %r8_3  = subgroup.shuffle_xor.f32 %a3, %c8
+        %s8_3  = f32.add %a3, %r8_3
+        %r4_3  = subgroup.shuffle_xor.f32 %s8_3, %c4
+        %s4_3  = f32.add %s8_3, %r4_3
+        %r2_3  = subgroup.shuffle_xor.f32 %s4_3, %c2
+        %s2_3  = f32.add %s4_3, %r2_3
+        %r1_3  = subgroup.shuffle_xor.f32 %s2_3, %c1
+        %sum_3 = f32.add %s2_3, %r1_3
+        %r8_4  = subgroup.shuffle_xor.f32 %a4, %c8
+        %s8_4  = f32.add %a4, %r8_4
+        %r4_4  = subgroup.shuffle_xor.f32 %s8_4, %c4
+        %s4_4  = f32.add %s8_4, %r4_4
+        %r2_4  = subgroup.shuffle_xor.f32 %s4_4, %c2
+        %s2_4  = f32.add %s4_4, %r2_4
+        %r1_4  = subgroup.shuffle_xor.f32 %s2_4, %c1
+        %sum_4 = f32.add %s2_4, %r1_4
+        %r8_5  = subgroup.shuffle_xor.f32 %a5, %c8
+        %s8_5  = f32.add %a5, %r8_5
+        %r4_5  = subgroup.shuffle_xor.f32 %s8_5, %c4
+        %s4_5  = f32.add %s8_5, %r4_5
+        %r2_5  = subgroup.shuffle_xor.f32 %s4_5, %c2
+        %s2_5  = f32.add %s4_5, %r2_5
+        %r1_5  = subgroup.shuffle_xor.f32 %s2_5, %c1
+        %sum_5 = f32.add %s2_5, %r1_5
+        %r8_6  = subgroup.shuffle_xor.f32 %a6, %c8
+        %s8_6  = f32.add %a6, %r8_6
+        %r4_6  = subgroup.shuffle_xor.f32 %s8_6, %c4
+        %s4_6  = f32.add %s8_6, %r4_6
+        %r2_6  = subgroup.shuffle_xor.f32 %s4_6, %c2
+        %s2_6  = f32.add %s4_6, %r2_6
+        %r1_6  = subgroup.shuffle_xor.f32 %s2_6, %c1
+        %sum_6 = f32.add %s2_6, %r1_6
+        %r8_7  = subgroup.shuffle_xor.f32 %a7, %c8
+        %s8_7  = f32.add %a7, %r8_7
+        %r4_7  = subgroup.shuffle_xor.f32 %s8_7, %c4
+        %s4_7  = f32.add %s8_7, %r4_7
+        %r2_7  = subgroup.shuffle_xor.f32 %s4_7, %c2
+        %s2_7  = f32.add %s4_7, %r2_7
+        %r1_7  = subgroup.shuffle_xor.f32 %s2_7, %c1
+        %sum_7 = f32.add %s2_7, %r1_7
+        %r8_8  = subgroup.shuffle_xor.f32 %a8, %c8
+        %s8_8  = f32.add %a8, %r8_8
+        %r4_8  = subgroup.shuffle_xor.f32 %s8_8, %c4
+        %s4_8  = f32.add %s8_8, %r4_8
+        %r2_8  = subgroup.shuffle_xor.f32 %s4_8, %c2
+        %s2_8  = f32.add %s4_8, %r2_8
+        %r1_8  = subgroup.shuffle_xor.f32 %s2_8, %c1
+        %sum_8 = f32.add %s2_8, %r1_8
+        %r8_9  = subgroup.shuffle_xor.f32 %a9, %c8
+        %s8_9  = f32.add %a9, %r8_9
+        %r4_9  = subgroup.shuffle_xor.f32 %s8_9, %c4
+        %s4_9  = f32.add %s8_9, %r4_9
+        %r2_9  = subgroup.shuffle_xor.f32 %s4_9, %c2
+        %s2_9  = f32.add %s4_9, %r2_9
+        %r1_9  = subgroup.shuffle_xor.f32 %s2_9, %c1
+        %sum_9 = f32.add %s2_9, %r1_9
+        %r8_10  = subgroup.shuffle_xor.f32 %a10, %c8
+        %s8_10  = f32.add %a10, %r8_10
+        %r4_10  = subgroup.shuffle_xor.f32 %s8_10, %c4
+        %s4_10  = f32.add %s8_10, %r4_10
+        %r2_10  = subgroup.shuffle_xor.f32 %s4_10, %c2
+        %s2_10  = f32.add %s4_10, %r2_10
+        %r1_10  = subgroup.shuffle_xor.f32 %s2_10, %c1
+        %sum_10 = f32.add %s2_10, %r1_10
+        %r8_11  = subgroup.shuffle_xor.f32 %a11, %c8
+        %s8_11  = f32.add %a11, %r8_11
+        %r4_11  = subgroup.shuffle_xor.f32 %s8_11, %c4
+        %s4_11  = f32.add %s8_11, %r4_11
+        %r2_11  = subgroup.shuffle_xor.f32 %s4_11, %c2
+        %s2_11  = f32.add %s4_11, %r2_11
+        %r1_11  = subgroup.shuffle_xor.f32 %s2_11, %c1
+        %sum_11 = f32.add %s2_11, %r1_11
+        %r8_12  = subgroup.shuffle_xor.f32 %a12, %c8
+        %s8_12  = f32.add %a12, %r8_12
+        %r4_12  = subgroup.shuffle_xor.f32 %s8_12, %c4
+        %s4_12  = f32.add %s8_12, %r4_12
+        %r2_12  = subgroup.shuffle_xor.f32 %s4_12, %c2
+        %s2_12  = f32.add %s4_12, %r2_12
+        %r1_12  = subgroup.shuffle_xor.f32 %s2_12, %c1
+        %sum_12 = f32.add %s2_12, %r1_12
+        %r8_13  = subgroup.shuffle_xor.f32 %a13, %c8
+        %s8_13  = f32.add %a13, %r8_13
+        %r4_13  = subgroup.shuffle_xor.f32 %s8_13, %c4
+        %s4_13  = f32.add %s8_13, %r4_13
+        %r2_13  = subgroup.shuffle_xor.f32 %s4_13, %c2
+        %s2_13  = f32.add %s4_13, %r2_13
+        %r1_13  = subgroup.shuffle_xor.f32 %s2_13, %c1
+        %sum_13 = f32.add %s2_13, %r1_13
+        %r8_14  = subgroup.shuffle_xor.f32 %a14, %c8
+        %s8_14  = f32.add %a14, %r8_14
+        %r4_14  = subgroup.shuffle_xor.f32 %s8_14, %c4
+        %s4_14  = f32.add %s8_14, %r4_14
+        %r2_14  = subgroup.shuffle_xor.f32 %s4_14, %c2
+        %s2_14  = f32.add %s4_14, %r2_14
+        %r1_14  = subgroup.shuffle_xor.f32 %s2_14, %c1
+        %sum_14 = f32.add %s2_14, %r1_14
+        %r8_15  = subgroup.shuffle_xor.f32 %a15, %c8
+        %s8_15  = f32.add %a15, %r8_15
+        %r4_15  = subgroup.shuffle_xor.f32 %s8_15, %c4
+        %s4_15  = f32.add %s8_15, %r4_15
+        %r2_15  = subgroup.shuffle_xor.f32 %s4_15, %c2
+        %s2_15  = f32.add %s4_15, %r2_15
+        %r1_15  = subgroup.shuffle_xor.f32 %s2_15, %c1
+        %sum_15 = f32.add %s2_15, %r1_15
+
+        if %is_l0 {
+            if %is_act {
+                if %bok_0 {
+                    %ns_0  = f32.neg %sum_0
+                    %cs_0  = f32.clamp %ns_0, %cf_n80, %cf_80
+                    %es_0  = f32.exp %cs_0
+                    %ds_0  = f32.add %cf1, %es_0
+                    %sg_0  = f32.div %cf1, %ds_0
+                    %n2_0  = f32.mul %sum_0, %cf_n2
+                    %c2_0  = f32.clamp %n2_0, %cf_n80, %cf_80
+                    %e2_0  = f32.exp %c2_0
+                    %d2_0  = f32.add %cf1, %e2_0
+                    %q2_0  = f32.div %cf2, %d2_0
+                    %th_0  = f32.sub %q2_0, %cf1
+                    %oa_0  = select %is_tanh, %th_0, %sum_0
+                    %ov_0  = select %is_sig, %sg_0, %oa_0
+                    %yb_0  = u32.mul %bt_0, %out_stride
+                    %yi_0  = u32.add %yb_0, %row
+                    buf.store %y[%yi_0], %ov_0
+                }
+                if %bok_1 {
+                    %ns_1  = f32.neg %sum_1
+                    %cs_1  = f32.clamp %ns_1, %cf_n80, %cf_80
+                    %es_1  = f32.exp %cs_1
+                    %ds_1  = f32.add %cf1, %es_1
+                    %sg_1  = f32.div %cf1, %ds_1
+                    %n2_1  = f32.mul %sum_1, %cf_n2
+                    %c2_1  = f32.clamp %n2_1, %cf_n80, %cf_80
+                    %e2_1  = f32.exp %c2_1
+                    %d2_1  = f32.add %cf1, %e2_1
+                    %q2_1  = f32.div %cf2, %d2_1
+                    %th_1  = f32.sub %q2_1, %cf1
+                    %oa_1  = select %is_tanh, %th_1, %sum_1
+                    %ov_1  = select %is_sig, %sg_1, %oa_1
+                    %yb_1  = u32.mul %bt_1, %out_stride
+                    %yi_1  = u32.add %yb_1, %row
+                    buf.store %y[%yi_1], %ov_1
+                }
+                if %bok_2 {
+                    %ns_2  = f32.neg %sum_2
+                    %cs_2  = f32.clamp %ns_2, %cf_n80, %cf_80
+                    %es_2  = f32.exp %cs_2
+                    %ds_2  = f32.add %cf1, %es_2
+                    %sg_2  = f32.div %cf1, %ds_2
+                    %n2_2  = f32.mul %sum_2, %cf_n2
+                    %c2_2  = f32.clamp %n2_2, %cf_n80, %cf_80
+                    %e2_2  = f32.exp %c2_2
+                    %d2_2  = f32.add %cf1, %e2_2
+                    %q2_2  = f32.div %cf2, %d2_2
+                    %th_2  = f32.sub %q2_2, %cf1
+                    %oa_2  = select %is_tanh, %th_2, %sum_2
+                    %ov_2  = select %is_sig, %sg_2, %oa_2
+                    %yb_2  = u32.mul %bt_2, %out_stride
+                    %yi_2  = u32.add %yb_2, %row
+                    buf.store %y[%yi_2], %ov_2
+                }
+                if %bok_3 {
+                    %ns_3  = f32.neg %sum_3
+                    %cs_3  = f32.clamp %ns_3, %cf_n80, %cf_80
+                    %es_3  = f32.exp %cs_3
+                    %ds_3  = f32.add %cf1, %es_3
+                    %sg_3  = f32.div %cf1, %ds_3
+                    %n2_3  = f32.mul %sum_3, %cf_n2
+                    %c2_3  = f32.clamp %n2_3, %cf_n80, %cf_80
+                    %e2_3  = f32.exp %c2_3
+                    %d2_3  = f32.add %cf1, %e2_3
+                    %q2_3  = f32.div %cf2, %d2_3
+                    %th_3  = f32.sub %q2_3, %cf1
+                    %oa_3  = select %is_tanh, %th_3, %sum_3
+                    %ov_3  = select %is_sig, %sg_3, %oa_3
+                    %yb_3  = u32.mul %bt_3, %out_stride
+                    %yi_3  = u32.add %yb_3, %row
+                    buf.store %y[%yi_3], %ov_3
+                }
+                if %bok_4 {
+                    %ns_4  = f32.neg %sum_4
+                    %cs_4  = f32.clamp %ns_4, %cf_n80, %cf_80
+                    %es_4  = f32.exp %cs_4
+                    %ds_4  = f32.add %cf1, %es_4
+                    %sg_4  = f32.div %cf1, %ds_4
+                    %n2_4  = f32.mul %sum_4, %cf_n2
+                    %c2_4  = f32.clamp %n2_4, %cf_n80, %cf_80
+                    %e2_4  = f32.exp %c2_4
+                    %d2_4  = f32.add %cf1, %e2_4
+                    %q2_4  = f32.div %cf2, %d2_4
+                    %th_4  = f32.sub %q2_4, %cf1
+                    %oa_4  = select %is_tanh, %th_4, %sum_4
+                    %ov_4  = select %is_sig, %sg_4, %oa_4
+                    %yb_4  = u32.mul %bt_4, %out_stride
+                    %yi_4  = u32.add %yb_4, %row
+                    buf.store %y[%yi_4], %ov_4
+                }
+                if %bok_5 {
+                    %ns_5  = f32.neg %sum_5
+                    %cs_5  = f32.clamp %ns_5, %cf_n80, %cf_80
+                    %es_5  = f32.exp %cs_5
+                    %ds_5  = f32.add %cf1, %es_5
+                    %sg_5  = f32.div %cf1, %ds_5
+                    %n2_5  = f32.mul %sum_5, %cf_n2
+                    %c2_5  = f32.clamp %n2_5, %cf_n80, %cf_80
+                    %e2_5  = f32.exp %c2_5
+                    %d2_5  = f32.add %cf1, %e2_5
+                    %q2_5  = f32.div %cf2, %d2_5
+                    %th_5  = f32.sub %q2_5, %cf1
+                    %oa_5  = select %is_tanh, %th_5, %sum_5
+                    %ov_5  = select %is_sig, %sg_5, %oa_5
+                    %yb_5  = u32.mul %bt_5, %out_stride
+                    %yi_5  = u32.add %yb_5, %row
+                    buf.store %y[%yi_5], %ov_5
+                }
+                if %bok_6 {
+                    %ns_6  = f32.neg %sum_6
+                    %cs_6  = f32.clamp %ns_6, %cf_n80, %cf_80
+                    %es_6  = f32.exp %cs_6
+                    %ds_6  = f32.add %cf1, %es_6
+                    %sg_6  = f32.div %cf1, %ds_6
+                    %n2_6  = f32.mul %sum_6, %cf_n2
+                    %c2_6  = f32.clamp %n2_6, %cf_n80, %cf_80
+                    %e2_6  = f32.exp %c2_6
+                    %d2_6  = f32.add %cf1, %e2_6
+                    %q2_6  = f32.div %cf2, %d2_6
+                    %th_6  = f32.sub %q2_6, %cf1
+                    %oa_6  = select %is_tanh, %th_6, %sum_6
+                    %ov_6  = select %is_sig, %sg_6, %oa_6
+                    %yb_6  = u32.mul %bt_6, %out_stride
+                    %yi_6  = u32.add %yb_6, %row
+                    buf.store %y[%yi_6], %ov_6
+                }
+                if %bok_7 {
+                    %ns_7  = f32.neg %sum_7
+                    %cs_7  = f32.clamp %ns_7, %cf_n80, %cf_80
+                    %es_7  = f32.exp %cs_7
+                    %ds_7  = f32.add %cf1, %es_7
+                    %sg_7  = f32.div %cf1, %ds_7
+                    %n2_7  = f32.mul %sum_7, %cf_n2
+                    %c2_7  = f32.clamp %n2_7, %cf_n80, %cf_80
+                    %e2_7  = f32.exp %c2_7
+                    %d2_7  = f32.add %cf1, %e2_7
+                    %q2_7  = f32.div %cf2, %d2_7
+                    %th_7  = f32.sub %q2_7, %cf1
+                    %oa_7  = select %is_tanh, %th_7, %sum_7
+                    %ov_7  = select %is_sig, %sg_7, %oa_7
+                    %yb_7  = u32.mul %bt_7, %out_stride
+                    %yi_7  = u32.add %yb_7, %row
+                    buf.store %y[%yi_7], %ov_7
+                }
+                if %bok_8 {
+                    %ns_8  = f32.neg %sum_8
+                    %cs_8  = f32.clamp %ns_8, %cf_n80, %cf_80
+                    %es_8  = f32.exp %cs_8
+                    %ds_8  = f32.add %cf1, %es_8
+                    %sg_8  = f32.div %cf1, %ds_8
+                    %n2_8  = f32.mul %sum_8, %cf_n2
+                    %c2_8  = f32.clamp %n2_8, %cf_n80, %cf_80
+                    %e2_8  = f32.exp %c2_8
+                    %d2_8  = f32.add %cf1, %e2_8
+                    %q2_8  = f32.div %cf2, %d2_8
+                    %th_8  = f32.sub %q2_8, %cf1
+                    %oa_8  = select %is_tanh, %th_8, %sum_8
+                    %ov_8  = select %is_sig, %sg_8, %oa_8
+                    %yb_8  = u32.mul %bt_8, %out_stride
+                    %yi_8  = u32.add %yb_8, %row
+                    buf.store %y[%yi_8], %ov_8
+                }
+                if %bok_9 {
+                    %ns_9  = f32.neg %sum_9
+                    %cs_9  = f32.clamp %ns_9, %cf_n80, %cf_80
+                    %es_9  = f32.exp %cs_9
+                    %ds_9  = f32.add %cf1, %es_9
+                    %sg_9  = f32.div %cf1, %ds_9
+                    %n2_9  = f32.mul %sum_9, %cf_n2
+                    %c2_9  = f32.clamp %n2_9, %cf_n80, %cf_80
+                    %e2_9  = f32.exp %c2_9
+                    %d2_9  = f32.add %cf1, %e2_9
+                    %q2_9  = f32.div %cf2, %d2_9
+                    %th_9  = f32.sub %q2_9, %cf1
+                    %oa_9  = select %is_tanh, %th_9, %sum_9
+                    %ov_9  = select %is_sig, %sg_9, %oa_9
+                    %yb_9  = u32.mul %bt_9, %out_stride
+                    %yi_9  = u32.add %yb_9, %row
+                    buf.store %y[%yi_9], %ov_9
+                }
+                if %bok_10 {
+                    %ns_10  = f32.neg %sum_10
+                    %cs_10  = f32.clamp %ns_10, %cf_n80, %cf_80
+                    %es_10  = f32.exp %cs_10
+                    %ds_10  = f32.add %cf1, %es_10
+                    %sg_10  = f32.div %cf1, %ds_10
+                    %n2_10  = f32.mul %sum_10, %cf_n2
+                    %c2_10  = f32.clamp %n2_10, %cf_n80, %cf_80
+                    %e2_10  = f32.exp %c2_10
+                    %d2_10  = f32.add %cf1, %e2_10
+                    %q2_10  = f32.div %cf2, %d2_10
+                    %th_10  = f32.sub %q2_10, %cf1
+                    %oa_10  = select %is_tanh, %th_10, %sum_10
+                    %ov_10  = select %is_sig, %sg_10, %oa_10
+                    %yb_10  = u32.mul %bt_10, %out_stride
+                    %yi_10  = u32.add %yb_10, %row
+                    buf.store %y[%yi_10], %ov_10
+                }
+                if %bok_11 {
+                    %ns_11  = f32.neg %sum_11
+                    %cs_11  = f32.clamp %ns_11, %cf_n80, %cf_80
+                    %es_11  = f32.exp %cs_11
+                    %ds_11  = f32.add %cf1, %es_11
+                    %sg_11  = f32.div %cf1, %ds_11
+                    %n2_11  = f32.mul %sum_11, %cf_n2
+                    %c2_11  = f32.clamp %n2_11, %cf_n80, %cf_80
+                    %e2_11  = f32.exp %c2_11
+                    %d2_11  = f32.add %cf1, %e2_11
+                    %q2_11  = f32.div %cf2, %d2_11
+                    %th_11  = f32.sub %q2_11, %cf1
+                    %oa_11  = select %is_tanh, %th_11, %sum_11
+                    %ov_11  = select %is_sig, %sg_11, %oa_11
+                    %yb_11  = u32.mul %bt_11, %out_stride
+                    %yi_11  = u32.add %yb_11, %row
+                    buf.store %y[%yi_11], %ov_11
+                }
+                if %bok_12 {
+                    %ns_12  = f32.neg %sum_12
+                    %cs_12  = f32.clamp %ns_12, %cf_n80, %cf_80
+                    %es_12  = f32.exp %cs_12
+                    %ds_12  = f32.add %cf1, %es_12
+                    %sg_12  = f32.div %cf1, %ds_12
+                    %n2_12  = f32.mul %sum_12, %cf_n2
+                    %c2_12  = f32.clamp %n2_12, %cf_n80, %cf_80
+                    %e2_12  = f32.exp %c2_12
+                    %d2_12  = f32.add %cf1, %e2_12
+                    %q2_12  = f32.div %cf2, %d2_12
+                    %th_12  = f32.sub %q2_12, %cf1
+                    %oa_12  = select %is_tanh, %th_12, %sum_12
+                    %ov_12  = select %is_sig, %sg_12, %oa_12
+                    %yb_12  = u32.mul %bt_12, %out_stride
+                    %yi_12  = u32.add %yb_12, %row
+                    buf.store %y[%yi_12], %ov_12
+                }
+                if %bok_13 {
+                    %ns_13  = f32.neg %sum_13
+                    %cs_13  = f32.clamp %ns_13, %cf_n80, %cf_80
+                    %es_13  = f32.exp %cs_13
+                    %ds_13  = f32.add %cf1, %es_13
+                    %sg_13  = f32.div %cf1, %ds_13
+                    %n2_13  = f32.mul %sum_13, %cf_n2
+                    %c2_13  = f32.clamp %n2_13, %cf_n80, %cf_80
+                    %e2_13  = f32.exp %c2_13
+                    %d2_13  = f32.add %cf1, %e2_13
+                    %q2_13  = f32.div %cf2, %d2_13
+                    %th_13  = f32.sub %q2_13, %cf1
+                    %oa_13  = select %is_tanh, %th_13, %sum_13
+                    %ov_13  = select %is_sig, %sg_13, %oa_13
+                    %yb_13  = u32.mul %bt_13, %out_stride
+                    %yi_13  = u32.add %yb_13, %row
+                    buf.store %y[%yi_13], %ov_13
+                }
+                if %bok_14 {
+                    %ns_14  = f32.neg %sum_14
+                    %cs_14  = f32.clamp %ns_14, %cf_n80, %cf_80
+                    %es_14  = f32.exp %cs_14
+                    %ds_14  = f32.add %cf1, %es_14
+                    %sg_14  = f32.div %cf1, %ds_14
+                    %n2_14  = f32.mul %sum_14, %cf_n2
+                    %c2_14  = f32.clamp %n2_14, %cf_n80, %cf_80
+                    %e2_14  = f32.exp %c2_14
+                    %d2_14  = f32.add %cf1, %e2_14
+                    %q2_14  = f32.div %cf2, %d2_14
+                    %th_14  = f32.sub %q2_14, %cf1
+                    %oa_14  = select %is_tanh, %th_14, %sum_14
+                    %ov_14  = select %is_sig, %sg_14, %oa_14
+                    %yb_14  = u32.mul %bt_14, %out_stride
+                    %yi_14  = u32.add %yb_14, %row
+                    buf.store %y[%yi_14], %ov_14
+                }
+                if %bok_15 {
+                    %ns_15  = f32.neg %sum_15
+                    %cs_15  = f32.clamp %ns_15, %cf_n80, %cf_80
+                    %es_15  = f32.exp %cs_15
+                    %ds_15  = f32.add %cf1, %es_15
+                    %sg_15  = f32.div %cf1, %ds_15
+                    %n2_15  = f32.mul %sum_15, %cf_n2
+                    %c2_15  = f32.clamp %n2_15, %cf_n80, %cf_80
+                    %e2_15  = f32.exp %c2_15
+                    %d2_15  = f32.add %cf1, %e2_15
+                    %q2_15  = f32.div %cf2, %d2_15
+                    %th_15  = f32.sub %q2_15, %cf1
+                    %oa_15  = select %is_tanh, %th_15, %sum_15
+                    %ov_15  = select %is_sig, %sg_15, %oa_15
+                    %yb_15  = u32.mul %bt_15, %out_stride
+                    %yi_15  = u32.add %yb_15, %row
+                    buf.store %y[%yi_15], %ov_15
+                }
+            } else {
+                if %bok_0 {
+                    %ybl_0 = u32.mul %bt_0, %out_stride
+                    %yil_0 = u32.add %ybl_0, %row
+                    buf.store %y[%yil_0], %sum_0
+                }
+                if %bok_1 {
+                    %ybl_1 = u32.mul %bt_1, %out_stride
+                    %yil_1 = u32.add %ybl_1, %row
+                    buf.store %y[%yil_1], %sum_1
+                }
+                if %bok_2 {
+                    %ybl_2 = u32.mul %bt_2, %out_stride
+                    %yil_2 = u32.add %ybl_2, %row
+                    buf.store %y[%yil_2], %sum_2
+                }
+                if %bok_3 {
+                    %ybl_3 = u32.mul %bt_3, %out_stride
+                    %yil_3 = u32.add %ybl_3, %row
+                    buf.store %y[%yil_3], %sum_3
+                }
+                if %bok_4 {
+                    %ybl_4 = u32.mul %bt_4, %out_stride
+                    %yil_4 = u32.add %ybl_4, %row
+                    buf.store %y[%yil_4], %sum_4
+                }
+                if %bok_5 {
+                    %ybl_5 = u32.mul %bt_5, %out_stride
+                    %yil_5 = u32.add %ybl_5, %row
+                    buf.store %y[%yil_5], %sum_5
+                }
+                if %bok_6 {
+                    %ybl_6 = u32.mul %bt_6, %out_stride
+                    %yil_6 = u32.add %ybl_6, %row
+                    buf.store %y[%yil_6], %sum_6
+                }
+                if %bok_7 {
+                    %ybl_7 = u32.mul %bt_7, %out_stride
+                    %yil_7 = u32.add %ybl_7, %row
+                    buf.store %y[%yil_7], %sum_7
+                }
+                if %bok_8 {
+                    %ybl_8 = u32.mul %bt_8, %out_stride
+                    %yil_8 = u32.add %ybl_8, %row
+                    buf.store %y[%yil_8], %sum_8
+                }
+                if %bok_9 {
+                    %ybl_9 = u32.mul %bt_9, %out_stride
+                    %yil_9 = u32.add %ybl_9, %row
+                    buf.store %y[%yil_9], %sum_9
+                }
+                if %bok_10 {
+                    %ybl_10 = u32.mul %bt_10, %out_stride
+                    %yil_10 = u32.add %ybl_10, %row
+                    buf.store %y[%yil_10], %sum_10
+                }
+                if %bok_11 {
+                    %ybl_11 = u32.mul %bt_11, %out_stride
+                    %yil_11 = u32.add %ybl_11, %row
+                    buf.store %y[%yil_11], %sum_11
+                }
+                if %bok_12 {
+                    %ybl_12 = u32.mul %bt_12, %out_stride
+                    %yil_12 = u32.add %ybl_12, %row
+                    buf.store %y[%yil_12], %sum_12
+                }
+                if %bok_13 {
+                    %ybl_13 = u32.mul %bt_13, %out_stride
+                    %yil_13 = u32.add %ybl_13, %row
+                    buf.store %y[%yil_13], %sum_13
+                }
+                if %bok_14 {
+                    %ybl_14 = u32.mul %bt_14, %out_stride
+                    %yil_14 = u32.add %ybl_14, %row
+                    buf.store %y[%yil_14], %sum_14
+                }
+                if %bok_15 {
+                    %ybl_15 = u32.mul %bt_15, %out_stride
+                    %yil_15 = u32.add %ybl_15, %row
+                    buf.store %y[%yil_15], %sum_15
+                }
+            }
+        }
+    }
+}

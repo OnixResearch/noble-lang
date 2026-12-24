@@ -1,6 +1,7 @@
-// Noble SSA GPU Kernel -- arch_id = 66: 16-Lane High-Occupancy Q4 MoE Weighted-Sum down_proj Reduce
-// 4 rows/WG (512 WGs on N=2048 = 2x occupancy across 76 M2 Ultra cores & 48 GB10 SMs) with 256B coalesced uvec4 bursts.
-// Grid: (1, ceil(N/4), 1), LocalSize: (32, 2, 1), PushConstants: [N (hidden_size), K (moe_inter), top_k, add_res]
+// Noble SSA GPU Kernel -- arch_id = 66 (Wave 23E v2): Batched 16-Lane High-Occupancy Q4 MoE Weighted-Sum down_proj Reduce
+// 4 rows/WG (256 WGs on N=1024, 512 WGs on N=2048 -> 3.4-6.7 WGs/core on 76-core M2 Ultra!) with 256B coalesced uvec4 bursts.
+// Supports both B=1 (wg_id.x=0) and batched B>=1 (Grid: (batch, ceil(N/4), 1))!
+// Grid: (batch, ceil(N/4), 1), LocalSize: (32, 2, 1), PushConstants: [N (hidden_size), K (moe_inter), top_k, add_res]
 
 gpu_kernel @noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16 local_size(32, 2, 1) {
     @buf(0) %x    : buf<vec4>
@@ -11,6 +12,7 @@ gpu_kernel @noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16 local_size(32, 2, 1
     @buf(5) %eids : buf<u32>
     @buf(6) %ewts : buf<f32>
 
+    %tok     = gpu.wg_id.x
     %wg_y    = gpu.wg_id.y
     %lx      = gpu.lid.x
     %ly      = gpu.lid.y
@@ -45,18 +47,20 @@ gpu_kernel @noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16 local_size(32, 2, 1
 
     %in_n = u32.ult %row, %n_val
     if %in_n {
-        %k_uvec   = u32.shr %k_val, %c5
-        %k_groups = u32.shr %k_val, %c6
-        %k_vec4   = u32.shr %k_val, %c2
+        %k_uvec    = u32.shr %k_val, %c5
+        %k_groups  = u32.shr %k_val, %c6
+        %k_vec4    = u32.shr %k_val, %c2
+        %tok_slots = u32.mul %tok, %top_k
 
         for (%slot: u32 = %c0, %tot: f32 = %cf0) bounded u32.ult %slot, %top_k {
-            %eid      = buf.load %eids[%slot]
-            %ewt      = buf.load %ewts[%slot]
-            %e_base   = u32.mul %eid, %n_val
-            %flat_row = u32.add %e_base, %row
-            %w_base   = u32.mul %flat_row, %k_uvec
-            %g_base   = u32.mul %flat_row, %k_groups
-            %x_sbase  = u32.mul %slot, %k_vec4
+            %flat_slot = u32.add %tok_slots, %slot
+            %eid       = buf.load %eids[%flat_slot]
+            %ewt       = buf.load %ewts[%flat_slot]
+            %e_base    = u32.mul %eid, %n_val
+            %flat_row  = u32.add %e_base, %row
+            %w_base    = u32.mul %flat_row, %k_uvec
+            %g_base    = u32.mul %flat_row, %k_groups
+            %x_sbase   = u32.mul %flat_slot, %k_vec4
 
             for (%u: u32 = %lane, %acc: f32 = %cf0) bounded u32.ult %u, %k_uvec {
                 %w_idx  = u32.add %w_base, %u
@@ -172,13 +176,15 @@ gpu_kernel @noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16 local_size(32, 2, 1
 
         %is_l0 = u32.eq %lane, %c0
         if %is_l0 {
+            %y_tbase = u32.mul %tok, %n_val
+            %y_idx   = u32.add %y_tbase, %row
             %has_res = u32.ne %add_res, %c0
             if %has_res {
-                %old = buf.load %y[%row]
+                %old = buf.load %y[%y_idx]
                 %fin = f32.add %old, %sum
-                buf.store %y[%row], %fin
+                buf.store %y[%y_idx], %fin
             } else {
-                buf.store %y[%row], %sum
+                buf.store %y[%y_idx], %sum
             }
         }
     }

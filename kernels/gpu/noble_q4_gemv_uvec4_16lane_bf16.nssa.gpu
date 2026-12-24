@@ -309,13 +309,20 @@ gpu_kernel @noble_q4_gemv_uvec4_16lane_bf16 local_size(32, 2, 1) {
         %is_l0 = u32.eq %lane, %c0
         if %is_l0 {
             %y_idx  = u32.add %dst_off, %row
-            %do_res = u32.ne %add_res, %c0
-            if %do_res {
-                %y_old = buf.load %y[%y_idx]
-                %y_new = f32.add %y_old, %sum
-                buf.store %y[%y_idx], %y_new
+            %do_r2  = u32.eq %add_res, %c2
+            if %do_r2 {
+                %pos_s = f32.max %sum, %cf0
+                %sq_s  = f32.mul %pos_s, %pos_s
+                buf.store %y[%y_idx], %sq_s
             } else {
-                buf.store %y[%y_idx], %sum
+                %do_res = u32.ne %add_res, %c0
+                if %do_res {
+                    %y_old = buf.load %y[%y_idx]
+                    %y_new = f32.add %y_old, %sum
+                    buf.store %y[%y_idx], %y_new
+                } else {
+                    buf.store %y[%y_idx], %sum
+                }
             }
         }
     }

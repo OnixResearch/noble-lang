@@ -294,8 +294,8 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
     // Pack and roundtrip-verify the 58-slice Apple Metal 3.1 NFAT v3 container (54 .nssa.gpu + 4 simdgroup_matrix)
     let metal_nfat =
         pack_apple_metal_universal_nfat_v3().expect("pack 79-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_nfat.slice_count, 79);
-    assert_eq!(metal_nfat.slices.len(), 79);
+    assert_eq!(metal_nfat.slice_count, 81);
+    assert_eq!(metal_nfat.slices.len(), 81);
     for meta in &metal_nfat.slices {
         assert!(meta.arch_id >= NFAT_ARCH_METAL_OFFSET);
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("hex");
@@ -1519,16 +1519,16 @@ fn all_49_nssa_gpu_vcgen_3target_and_53_blackwell_ptx_nfat_v3() {
     use noble_lower::nssa_gpu_templates::all_49_nssa_gpu_compute_sources;
     use noble_lower::nssa_gpu_vcgen::{emit_nssa_gpu_lean435_certificate, verify_nssa_gpu_vc};
 
-    let all74 = all_49_nssa_gpu_compute_sources();
-    assert_eq!(all74.len(), 74);
+    let all76 = all_49_nssa_gpu_compute_sources();
+    assert_eq!(all76.len(), 76);
 
     let spirv_val = find_spirv_val();
-    let tmp = std::env::temp_dir().join(format!("noble-w22-74nssa-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("noble-w23-76nssa-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir");
 
-    let mut vc_reports = Vec::with_capacity(74);
-    for (arch_id, src) in &all74 {
+    let mut vc_reports = Vec::with_capacity(76);
+    for (arch_id, src) in &all76 {
         let prog = parse_nssa_gpu(src)
             .unwrap_or_else(|e| panic!("parse arch_id={arch_id} failed: {e}"));
         let vc = verify_nssa_gpu_vc(&prog)
@@ -1609,9 +1609,9 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
 
     // Pack and roundtrip-verify the 79-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
     let ptx_nfat = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 79-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_nfat.slice_count, 79);
-    assert_eq!(ptx_nfat.slices.len(), 79);
+        .expect("pack 81-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_nfat.slice_count, 81);
+    assert_eq!(ptx_nfat.slices.len(), 81);
     let export_ptx_dir = std::env::var("NOBLE_EXPORT_PTX_DIR").ok().map(PathBuf::from);
     if let Some(ref dir) = export_ptx_dir {
         std::fs::create_dir_all(dir).expect("mkdir export ptx");
@@ -1641,8 +1641,8 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
     assert!(
         unpack_blackwell_ptx88_nfat_v3_slice(
             &bad_ptx,
-            NFAT_ARCH_PTX_OFFSET + 84,
-            "noble_rwkv7_wkv7_delta_gnorm_batch",
+            NFAT_ARCH_PTX_OFFSET + 86,
+            "noble_bf16_gemm_batch16_vec4",
             None,
         )
         .is_err(),
@@ -2115,7 +2115,7 @@ fn tv_wave16_attn_score_arch61_and_batched_moe_arch62_arch63_nssa_gpu() {
         GpuEvalBuffer::from_u32(&eids_all),
         GpuEvalBuffer::from_f32(&ewts_all),
     ];
-    eval_nssa_gpu(&prog_63, [batch as u32, (hidden as u32).div_ceil(8), 1], [hidden as u32, inter as u32, top_k as u32, 1], &mut b63).expect("63");
+    eval_nssa_gpu(&prog_63, [batch as u32, (hidden as u32).div_ceil(16), 1], [hidden as u32, inter as u32, top_k as u32, 1], &mut b63).expect("63");
     assert_eq!(b63[4].to_f32().iter().map(|f| f.to_bits()).collect::<Vec<_>>(), ref_out.iter().map(|f| f.to_bits()).collect::<Vec<_>>());
 }
 
@@ -2898,7 +2898,7 @@ fn tv_wave22_nemotron_mamba2_latentmoe_and_rwkv7_wkv7_nssa_gpu() {
         GpuEvalBuffer::zeroed_words(m_b * m_tk * m_n),
         GpuEvalBuffer::from_u32(&eids82),
     ];
-    eval_nssa_gpu(&p82, [m_b as u32, (m_n as u32).div_ceil(8), m_tk as u32], [m_n as u32, m_k as u32, m_tk as u32, 0], &mut b82).expect("eval 82");
+    eval_nssa_gpu(&p82, [m_b as u32, (m_n as u32).div_ceil(16), m_tk as u32], [m_n as u32, m_k as u32, m_tk as u32, 0], &mut b82).expect("eval 82");
     let y82 = b82[4].to_f32();
     let s_v = bf16_rt(0.05);
     let b_v = bf16_rt(-0.35);
@@ -3070,6 +3070,115 @@ fn tv_wave22_nemotron_mamba2_latentmoe_and_rwkv7_wkv7_nssa_gpu() {
                     assert!((got - want).abs() < 1e-4, "arch84 is_l0={is_l0} b={b} h={h} i={i}: {got} vs {want}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn tv_wave23_fused_ln_shift_bf16_batch16_and_q4_relu2_nssa_gpu() {
+    use noble_lower::nssa_gpu_templates::nssa_gpu_source_for_arch;
+    let bf16_rt = |v: f32| f32::from_bits(v.to_bits() & 0xFFFF_0000);
+    let pack_bf16 = |xs: &[f32]| -> Vec<u32> {
+        xs.chunks_exact(2)
+            .map(|c| (c[0].to_bits() >> 16) | (c[1].to_bits() & 0xFFFF_0000))
+            .collect()
+    };
+
+    // 1. arch 85 (Fused LayerNorm + N-way TokenShift) vs arch 78 + arch 83 bit-exact!
+    let p78 = parse_nssa_gpu(&nssa_gpu_source_for_arch(78).unwrap()).expect("78");
+    let p83 = parse_nssa_gpu(&nssa_gpu_source_for_arch(83).unwrap()).expect("83");
+    let p85 = parse_nssa_gpu(&nssa_gpu_source_for_arch(85).unwrap()).expect("85");
+    let (bs, h, ways) = (3usize, 128usize, 6usize);
+    let x: Vec<f32> = (0..bs * h).map(|i| ((i as f32) * 0.07).sin() * 1.3).collect();
+    let w: Vec<f32> = (0..h).map(|i| bf16_rt(0.9 + ((i as f32) * 0.03).cos() * 0.2)).collect();
+    let b_v: Vec<f32> = (0..h).map(|i| bf16_rt(((i as f32) * 0.05).sin() * 0.1)).collect();
+    let prev0: Vec<f32> = (0..bs * h).map(|i| ((i as f32) * 0.11).cos() * 0.7).collect();
+    let mu: Vec<f32> = (0..ways * h).map(|i| bf16_rt(0.15 + ((i % 13) as f32) * 0.05)).collect();
+    let mu_p = pack_bf16(&mu);
+    let eps = 1e-5_f32;
+
+    let mut b78 = vec![
+        GpuEvalBuffer::from_f32(&x),
+        GpuEvalBuffer::from_u32(&pack_bf16(&w)),
+        GpuEvalBuffer::from_u32(&pack_bf16(&b_v)),
+        GpuEvalBuffer::zeroed_words(bs * h),
+    ];
+    eval_nssa_gpu(&p78, [1, 1, bs as u32], [h as u32, eps.to_bits(), 0, 0], &mut b78).expect("78");
+    let mut b83 = vec![
+        GpuEvalBuffer::from_f32(&b78[3].to_f32()),
+        GpuEvalBuffer::from_f32(&prev0),
+        GpuEvalBuffer::from_u32(&mu_p),
+        GpuEvalBuffer::zeroed_words(ways * bs * h),
+    ];
+    eval_nssa_gpu(&p83, [(h as u32).div_ceil(256), 1, bs as u32], [h as u32, ways as u32, (bs * h) as u32, 0], &mut b83).expect("83");
+
+    let mut b85 = vec![
+        GpuEvalBuffer::from_f32(&x),
+        GpuEvalBuffer::from_u32(&pack_bf16(&w)),
+        GpuEvalBuffer::from_u32(&pack_bf16(&b_v)),
+        GpuEvalBuffer::from_f32(&prev0),
+        GpuEvalBuffer::from_u32(&mu_p),
+        GpuEvalBuffer::zeroed_words(ways * bs * h),
+    ];
+    eval_nssa_gpu(&p85, [1, 1, bs as u32], [h as u32, eps.to_bits(), ways as u32, (bs * h) as u32], &mut b85).expect("85");
+    assert_eq!(b85[3].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b83[1].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(b85[5].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b83[3].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+    // 2. arch 86 (16-token register-tiled BF16 GEMM) vs arch 72 B=1 bit-exact across B=19 (full + partial tile) & all 3 act modes!
+    let p72 = parse_nssa_gpu(&nssa_gpu_source_for_arch(72).unwrap()).expect("72");
+    let p86 = parse_nssa_gpu(&nssa_gpu_source_for_arch(86).unwrap()).expect("86");
+    let (b16_n, n86, k86) = (19usize, 8usize, 64usize);
+    let x86: Vec<f32> = (0..b16_n * k86).map(|i| ((i as f32) * 0.09).sin() * 0.35).collect();
+    let w86_f: Vec<f32> = (0..n86 * k86).map(|i| bf16_rt(((i as f32) * 0.07).cos() * 0.3)).collect();
+    let w86_p = pack_bf16(&w86_f);
+    for mode in 0u32..=2 {
+        let mut b72 = vec![
+            GpuEvalBuffer::from_f32(&x86),
+            GpuEvalBuffer::from_u32(&w86_p),
+            GpuEvalBuffer::zeroed_words(b16_n * n86),
+        ];
+        eval_nssa_gpu(&p72, [1, (n86 as u32).div_ceil(4), b16_n as u32], [n86 as u32, k86 as u32, n86 as u32, mode], &mut b72).expect("72");
+        let mut b86 = vec![
+            GpuEvalBuffer::from_f32(&x86),
+            GpuEvalBuffer::from_u32(&w86_p),
+            GpuEvalBuffer::zeroed_words(b16_n * n86),
+        ];
+        eval_nssa_gpu(&p86, [1, (n86 as u32).div_ceil(4), (b16_n as u32).div_ceil(16)], [n86 as u32, k86 as u32, n86 as u32, mode | ((b16_n as u32) << 8)], &mut b86).expect("86");
+        assert_eq!(
+            b86[2].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b72[2].to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "arch86 vs arch72 bit mismatch mode={mode}"
+        );
+    }
+
+    // 3. Q4 GEMV add_res=2 (fused ReLU^2) on arch 16 & arch 20 (template)
+    let xq: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.13).sin() * 0.6).collect();
+    let wq: Vec<u32> = (0..16 * 8).map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x1357_2468).collect();
+    let sq = vec![pack_bf16_pair(0.05, 0.05); 8];
+    let bq = vec![pack_bf16_pair(-0.35, -0.35); 8];
+    for (arch_id, div_r) in [(16u32, 4u32), (20u32, 16u32)] {
+        let p = parse_nssa_gpu(&nssa_gpu_source_for_arch(arch_id).unwrap()).expect("q4");
+        let mut bl = vec![
+            GpuEvalBuffer::from_f32(&xq),
+            GpuEvalBuffer::from_u32(&wq),
+            GpuEvalBuffer::from_u32(&sq),
+            GpuEvalBuffer::from_u32(&bq),
+            GpuEvalBuffer::zeroed_words(16),
+        ];
+        eval_nssa_gpu(&p, [1, 16u32.div_ceil(div_r), 1], [16, 64, 0, 0], &mut bl).expect("q4 lin");
+        let mut br = vec![
+            GpuEvalBuffer::from_f32(&xq),
+            GpuEvalBuffer::from_u32(&wq),
+            GpuEvalBuffer::from_u32(&sq),
+            GpuEvalBuffer::from_u32(&bq),
+            GpuEvalBuffer::zeroed_words(16),
+        ];
+        eval_nssa_gpu(&p, [1, 16u32.div_ceil(div_r), 1], [16, 64, 2, 0], &mut br).expect("q4 relu2");
+        let yl = bl[4].to_f32();
+        let yr = br[4].to_f32();
+        for i in 0..16 {
+            let want = yl[i].max(0.0).powi(2);
+            assert_eq!(yr[i].to_bits(), want.to_bits(), "arch {arch_id} relu2 mismatch i={i}");
         }
     }
 }

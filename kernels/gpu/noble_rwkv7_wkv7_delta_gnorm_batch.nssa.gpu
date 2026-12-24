@@ -1,7 +1,7 @@
-// Noble SSA GPU Kernel -- arch_id = 84: Wave 22 Fused Batched RWKV-7 WKV7 Generalized Delta-Rule + GroupNorm + Gate
-// Fuses v_first residual lerp, w/a activations, per-head L2-normalized erasure key `kk`, `k*(1+(a-1)*k_a)`,
-// O(N^2) rank-1 delta-rule state evolution `S = S*w + (S @ (-kk)) @ (kk*a) + v @ k`, retrieval `y = S @ r`,
-// per-head GroupNorm (eps=64e-5), `r_k` direct bonus, AND output gating `* g` into ONE dispatch!
+// Noble SSA GPU Kernel -- arch_id = 84 (Wave 23B v3): SRAM-Cached Single-Read WKV7 Delta-Rule + Subgroup GroupNorm
+// Caches each thread's 64-float (16x vec4) WKV7 state row in 16 KiB bank-conflict-free SRAM (`wg_s[(j<<6)|i]`),
+// eliminating the second DRAM read of `wkv_state` (-3.93 GB/step at B=64!), and replaces all 4 64-iter serial
+// reductions (kk L2 norm, rk bonus, GroupNorm mean & variance) with 2-subgroup `subgroup.add.f32`!
 // Grid: (num_heads, 1, B), LocalSize: (64, 1, 1) (head_size = 64)
 // PushConstants: [H, b_stride_elems (B * H), is_layer0 (1 or 0), gnorm_eps_bits]
 
@@ -10,12 +10,16 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
     @buf(1) %params    : buf<f32>
     @buf(2) %wkv_state : buf<vec4>
     @buf(3) %out       : buf<f32>
+    @wg %wg_s   : wg<vec4>[1024]
     @wg %wg_r   : wg<f32>[64]
     @wg %wg_w   : wg<f32>[64]
     @wg %wg_k   : wg<f32>[64]
     @wg %wg_kk  : wg<f32>[64]
     @wg %wg_a   : wg<f32>[64]
-    @wg %wg_red : wg<f32>[64]
+    @wg %wg_sg0 : wg<f32>[2]
+    @wg %wg_sg1 : wg<f32>[2]
+    @wg %wg_sg2 : wg<f32>[2]
+    @wg %wg_sg3 : wg<f32>[2]
 
     %head      = gpu.wg_id.x
     %b_idx     = gpu.wg_id.z
@@ -34,7 +38,7 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
     %c6      = const.u32 6
     %c7      = const.u32 7
     %c16     = const.u32 16
-    %c64     = const.u32 64
+    %c31     = const.u32 31
     %cf0     = const.f32 0.0
     %cf1     = const.f32 1.0
     %cf64    = const.f32 64.0
@@ -42,6 +46,10 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
     %cf_80   = const.f32 80.0
     %cf_ne05 = const.f32 -0.60653066
     %cf_eps  = const.f32 1.0e-12
+
+    %lane    = u32.and %i, %c31
+    %sg_id   = u32.shr %i, %c5
+    %is_lane0 = u32.eq %lane, %c0
 
     %h_off   = u32.shl %head, %c6
     %d       = u32.add %h_off, %i
@@ -66,13 +74,13 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
     %ivl = u32.add %tok_d, %s6
     %ivf = u32.add %tok_d, %s7
 
-    %r_i  = buf.load %io[%ir]
-    %k_i  = buf.load %io[%ik]
+    %r_i   = buf.load %io[%ir]
+    %k_i   = buf.load %io[%ik]
     %v_raw = buf.load %io[%iv]
-    %wl_i = buf.load %io[%iwl]
-    %al_i = buf.load %io[%ial]
-    %g_i  = buf.load %io[%ig]
-    %vl_i = buf.load %io[%ivl]
+    %wl_i  = buf.load %io[%iwl]
+    %al_i  = buf.load %io[%ial]
+    %g_i   = buf.load %io[%ig]
+    %vl_i  = buf.load %io[%ivl]
 
     // Parameter slices in %params: 0=w0, 1=a0, 2=v0, 3=k_k, 4=k_a, 5=r_k, 6=gn_w, 7=gn_b
     %p1 = u32.mul %c1, %h_dim
@@ -134,48 +142,57 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
     %a_den = f32.add %cf1, %ena
     %a_i   = f32.div %cf1, %a_den
 
-    // 3. Per-head L2-normalized erasure key `kk = normalize(k * k_k, p=2)` & modified key `k_mod`
-    %kk_raw = f32.mul %k_i, %kkp_i
-    %kk_sq  = f32.mul %kk_raw, %kk_raw
-    wg.store %wg_red[%i], %kk_sq
-    gpu.barrier.wg
-
-    for (%j0: u32 = %c0, %n2: f32 = %cf0) bounded u32.ult %j0, %c64 {
-        %sqj  = wg.load %wg_red[%j0]
-        %n2_n = f32.add %n2, %sqj
-        %j0_n = u32.add %j0, %c1
-        next (%j0_n, %n2_n)
-    }
-    gpu.barrier.wg
-    %n2_cl   = f32.max %n2, %cf_eps
-    %inv_n2  = f32.rsqrt %n2_cl
-    %kk_i    = f32.mul %kk_raw, %inv_n2
+    // 3. Per-head L2-normalized erasure key `kk` & rk_bonus via 2-subgroup `subgroup.add.f32`!
+    %kk_raw  = f32.mul %k_i, %kkp_i
+    %kk_sq   = f32.mul %kk_raw, %kk_raw
+    %kk_sgs  = subgroup.add.f32 %kk_sq
 
     %am1     = f32.sub %a_i, %cf1
     %ka_term = f32.fma %am1, %ka_i, %cf1
     %k_mod   = f32.mul %k_i, %ka_term
-
-    // Publish shared head vectors & rk_bonus terms to 1.5 KiB SRAM (pre-multiply kk*a!)
     %rk_prod0 = f32.mul %r_i, %k_mod
-    %rk_prod  = f32.mul %rk_prod0, %rk_i
-    %kka_i    = f32.mul %kk_i, %a_i
+    %rk_prod = f32.mul %rk_prod0, %rk_i
+    %rk_sgs  = subgroup.add.f32 %rk_prod
+
+    if %is_lane0 {
+        wg.store %wg_sg0[%sg_id], %kk_sgs
+        wg.store %wg_sg1[%sg_id], %rk_sgs
+    }
     wg.store %wg_r[%i], %r_i
     wg.store %wg_w[%i], %w_i
     wg.store %wg_k[%i], %k_mod
-    wg.store %wg_kk[%i], %kk_i
-    wg.store %wg_a[%i], %kka_i
-    wg.store %wg_red[%i], %rk_prod
     gpu.barrier.wg
 
-    // 4. vec4-Vectorized O(N^2) Generalized Delta-Rule State Update (16x 128-bit loads/stores):
+    %n2_0   = wg.load %wg_sg0[%c0]
+    %n2_1   = wg.load %wg_sg0[%c1]
+    %n2     = f32.add %n2_0, %n2_1
+    %n2_cl  = f32.max %n2, %cf_eps
+    %inv_n2 = f32.rsqrt %n2_cl
+    %kk_i   = f32.mul %kk_raw, %inv_n2
+    %kka_i  = f32.mul %kk_i, %a_i
+
+    %rk_0   = wg.load %wg_sg1[%c0]
+    %rk_1   = wg.load %wg_sg1[%c1]
+    %rk_b   = f32.add %rk_0, %rk_1
+
+    wg.store %wg_kk[%i], %kk_i
+    wg.store %wg_a[%i], %kka_i
+    gpu.barrier.wg
+
+    // 4. Single-DRAM-Read SRAM-Cached vec4 Generalized Delta-Rule State Update:
+    // Pass 1 loads wkv_state ONCE from DRAM, caches in 16 KiB bank-conflict-free wg_s[(j<<6)|i], accumulates `sa`.
     %st_tok_v4 = u32.shl %h_dim, %c4
     %st_b_base = u32.mul %b_idx, %st_tok_v4
     %st_d_off  = u32.shl %d, %c4
     %st_row    = u32.add %st_b_base, %st_d_off
 
-    for (%j1: u32 = %c0, %sa: f32 = %cf0, %rk_b: f32 = %cf0) bounded u32.ult %j1, %c16 {
+    for (%j1: u32 = %c0, %sa: f32 = %cf0) bounded u32.ult %j1, %c16 {
         %si1   = u32.add %st_row, %j1
         %sv1   = buf.load %wkv_state[%si1]
+        %ws1_b = u32.shl %j1, %c6
+        %ws1_i = u32.add %ws1_b, %i
+        wg.store %wg_s[%ws1_i], %sv1
+
         %s0    = vec.extract %sv1, 0
         %s1_v  = vec.extract %sv1, 1
         %s2_v  = vec.extract %sv1, 2
@@ -196,21 +213,15 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
         %sa1   = f32.fma %s1_v, %nkk1, %sa0
         %sa2   = f32.fma %s2_v, %nkk2, %sa1
         %sa_n  = f32.fma %s3_v, %nkk3, %sa2
-        %rk0   = wg.load %wg_red[%jb0]
-        %rk1   = wg.load %wg_red[%jb1]
-        %rk2   = wg.load %wg_red[%jb2]
-        %rk3   = wg.load %wg_red[%jb3]
-        %rka   = f32.add %rk0, %rk1
-        %rkb   = f32.add %rk2, %rk3
-        %rkab  = f32.add %rka, %rkb
-        %rkb_n = f32.add %rk_b, %rkab
         %j1_n  = u32.add %j1, %c1
-        next (%j1_n, %sa_n, %rkb_n)
+        next (%j1_n, %sa_n)
     }
 
+    // Pass 2 reads cached state from thread-private slots of `wg_s` (ZERO second DRAM read!) and writes updated state.
     for (%j2: u32 = %c0, %yi: f32 = %cf0) bounded u32.ult %j2, %c16 {
-        %si2    = u32.add %st_row, %j2
-        %sv2    = buf.load %wkv_state[%si2]
+        %ws2_b  = u32.shl %j2, %c6
+        %ws2_i  = u32.add %ws2_b, %i
+        %sv2    = wg.load %wg_s[%ws2_i]
         %so0    = vec.extract %sv2, 0
         %so1    = vec.extract %sv2, 1
         %so2    = vec.extract %sv2, 2
@@ -253,6 +264,7 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
         %sn3    = f32.fma %v_i, %kj3, %st3_2
 
         %snv    = vec4.make %sn0, %sn1, %sn2, %sn3
+        %si2    = u32.add %st_row, %j2
         buf.store %wkv_state[%si2], %snv
 
         %ya0    = f32.fma %sn0, %rj0, %yi
@@ -262,32 +274,34 @@ gpu_kernel @noble_rwkv7_wkv7_delta_gnorm_batch local_size(64, 1, 1) {
         %j2_n   = u32.add %j2, %c1
         next (%j2_n, %yi_n)
     }
+
+    // 5. Subgroup-Accelerated Per-head GroupNorm (eps=64e-5) + rk_bonus * v_i + gate * g_i
+    %yi_sgs = subgroup.add.f32 %yi
+    if %is_lane0 {
+        wg.store %wg_sg2[%sg_id], %yi_sgs
+    }
     gpu.barrier.wg
 
-    // 5. Per-head GroupNorm (eps=64e-5) + rk_bonus * v_i + gate * g_i
-    wg.store %wg_r[%i], %yi
+    %sm_0   = wg.load %wg_sg2[%c0]
+    %sm_1   = wg.load %wg_sg2[%c1]
+    %sm     = f32.add %sm_0, %sm_1
+    %mean   = f32.div %sm, %cf64
+
+    %yc     = f32.sub %yi, %mean
+    %yc_sq  = f32.mul %yc, %yc
+    %vr_sgs = subgroup.add.f32 %yc_sq
+    if %is_lane0 {
+        wg.store %wg_sg3[%sg_id], %vr_sgs
+    }
     gpu.barrier.wg
 
-    for (%j3: u32 = %c0, %sm: f32 = %cf0) bounded u32.ult %j3, %c64 {
-        %vj3  = wg.load %wg_r[%j3]
-        %sm_n = f32.add %sm, %vj3
-        %j3_n = u32.add %j3, %c1
-        next (%j3_n, %sm_n)
-    }
-    %mean = f32.div %sm, %cf64
-
-    for (%j4: u32 = %c0, %sv: f32 = %cf0) bounded u32.ult %j4, %c64 {
-        %vj4  = wg.load %wg_r[%j4]
-        %df4  = f32.sub %vj4, %mean
-        %sv_n = f32.fma %df4, %df4, %sv
-        %j4_n = u32.add %j4, %c1
-        next (%j4_n, %sv_n)
-    }
+    %sv_0    = wg.load %wg_sg3[%c0]
+    %sv_1    = wg.load %wg_sg3[%c1]
+    %sv      = f32.add %sv_0, %sv_1
     %var     = f32.div %sv, %cf64
     %var_eps = f32.add %var, %gn_eps
     %inv_std = f32.rsqrt %var_eps
 
-    %yc      = f32.sub %yi, %mean
     %yn      = f32.mul %yc, %inv_std
     %y_gn    = f32.fma %yn, %gnw_i, %gnb_i
     %y_bonus = f32.fma %rk_b, %v_i, %y_gn
