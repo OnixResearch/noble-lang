@@ -43,7 +43,7 @@ let audit_env = [
   },
   {
     key = "SDK_PATHS",
-    value = "crates/noble-verify-core tools/noble-pack/include examples/sdk-python examples/sdk-bun examples/sdk-go",
+    value = "crates/noble-verify-core tools/noble-pack/include examples/sdk-bun examples/sdk-go",
   },
 ] in
 

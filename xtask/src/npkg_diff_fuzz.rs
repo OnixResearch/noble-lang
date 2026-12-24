@@ -1779,50 +1779,6 @@ fn parse_verdicts_map(raw: &[u8], label: &str) -> Result<BTreeMap<String, Verifi
     Ok(map)
 }
 
-fn run_python_verifier(
-    python_bin: &Path,
-    sdk_python_dir: &Path,
-    cases_json_path: &Path,
-) -> Result<(BTreeMap<String, VerifierVerdict>, f64), String> {
-    let t0 = Instant::now();
-    let py_script = r#"
-import json, sys
-from pathlib import Path
-import noble_npkg as sdk
-
-cases = json.loads(Path(sys.argv[1]).read_text("utf-8"))
-verdicts = []
-for c in cases:
-    npkg_bytes = Path(c["npkg_path"]).read_bytes()
-    manifest_json = Path(c["manifest_path"]).read_text("utf-8")
-    target_isa = c["target_isa"]
-    try:
-        sdk.verify_npkg_with_pinned_manifest(npkg_bytes, manifest_json, target_isa=target_isa)
-        verdicts.append({"id": c["id"], "accepted": True, "panicked": False, "code": "", "message": ""})
-    except sdk.NpkgError as exc:
-        verdicts.append({"id": c["id"], "accepted": False, "panicked": False, "code": exc.code, "message": str(exc)})
-    except Exception as exc:
-        verdicts.append({"id": c["id"], "accepted": False, "panicked": True, "code": type(exc).__name__, "message": str(exc)})
-sys.stdout.write(json.dumps(verdicts))
-"#;
-    let out = run_capture(
-        &python_bin.to_string_lossy(),
-        &["-c", py_script, &cases_json_path.to_string_lossy()],
-        Some(sdk_python_dir),
-        &BTreeMap::new(),
-    )?;
-    if !out.status.success() {
-        return Err(format!(
-            "sdk-python batch failed (status {:?}):\n{}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
-    let verdicts = parse_verdicts_map(&out.stdout, "sdk-python")?;
-    Ok((verdicts, t0.elapsed().as_secs_f64()))
-}
-
 fn run_bun_verifier(
     bun_bin: &Path,
     sdk_bun_dir: &Path,
@@ -2089,8 +2045,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("--cases must be >= 1".to_string());
     }
 
-    let python_bin = find_in_path("python3")
-        .ok_or_else(|| "Required toolchain binary `python3` not found in PATH".to_string())?;
     let bun_bin = find_in_path("bun")
         .ok_or_else(|| "Required toolchain binary `bun` not found in PATH".to_string())?;
     let go_bin = find_go_binary().ok_or_else(|| {
@@ -2102,7 +2056,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let root = repo_root()?;
     let suite_dir = root.join("tests").join("npkg-conformance-v1");
-    let sdk_python_dir = root.join("examples").join("sdk-python");
     let sdk_bun_dir = root.join("examples").join("sdk-bun");
     let sdk_go_dir = root.join("examples").join("sdk-go");
 
@@ -2134,7 +2087,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", cases_json_path.display()))?;
     let go_out_path = tmp.join("go_verdicts.json");
 
-    let (py_res, py_sec) = run_python_verifier(&python_bin, &sdk_python_dir, &cases_json_path)?;
     let (bun_res, bun_sec) = run_bun_verifier(&bun_bin, &sdk_bun_dir, &cases_json_path)?;
     let (go_res, go_sec) = run_go_verifier(&go_bin, &sdk_go_dir, &cases_json_path, &go_out_path)?;
     let (wc_res, wc_sec) = run_witness_check_verifier(&witness_bin, &case_records)?;
@@ -2157,9 +2109,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             mutated_count += 1;
         }
 
-        let py_v = py_res
-            .get(&c.case_id)
-            .ok_or_else(|| format!("missing sdk-python verdict for {}", c.case_id))?;
         let bun_v = bun_res
             .get(&c.case_id)
             .ok_or_else(|| format!("missing sdk-bun verdict for {}", c.case_id))?;
@@ -2174,7 +2123,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("missing noble-verify-core verdict for {}", c.case_id))?;
 
         let hosted = [
-            ("sdk-python", py_v),
             ("sdk-bun", bun_v),
             ("sdk-go", go_v),
             ("noble-witness-check", wc_v),
@@ -2236,7 +2184,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "diff_fuzz_5_verifiers: seed={seed} cases={} \
 (positive={positive_count}, mutated={mutated_count}, core_structural_checked={core_structural_checked}) \
 divergences={} panics={} false_accepts={} false_rejects={} elapsed={total_sec:.2}s \
-[py={py_sec:.2}s bun={bun_sec:.2}s go={go_sec:.2}s witness_check={wc_sec:.2}s verify_core={core_sec:.2}s]",
+[bun={bun_sec:.2}s go={go_sec:.2}s witness_check={wc_sec:.2}s verify_core={core_sec:.2}s]",
         cases.len(),
         divergences.len(),
         panics.len(),

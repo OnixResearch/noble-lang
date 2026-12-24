@@ -337,10 +337,6 @@ const ZERO_POSIX_C_HEADERS: &[&str] = &[
 const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[];
 
 pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
-    "examples/sdk-python/noble_npkg.py",
-    "examples/sdk-python/test_conformance.py",
-    "examples/sdk-python/test_noble_npkg.py",
-    "tools/noble-rtl/ecp5_jtagg_driver.py",
     "tools/noble-release/verify-and-run.sh",
 ];
 

@@ -794,7 +794,6 @@ PY
               ./crates
               ./xtask
               ./pins
-              ./examples/sdk-python
               ./examples/sdk-bun
               ./examples/sdk-go
               ./tests/npkg-conformance-v1
@@ -839,12 +838,7 @@ PY
             LOG="$TMPDIR/sdk-conformance-and-workflows.log"
             : > "$LOG"
 
-            echo "=== [1/5] Python SDK (.npkg 46-vector + NSTO v1 40-vector zero-dlopen conformance) ===" | tee -a "$LOG"
-            python3 examples/sdk-python/test_noble_npkg.py 2>&1 | tee -a "$LOG"
-            python3 examples/sdk-python/test_conformance.py 2>&1 | tee -a "$LOG"
-            python3 examples/sdk-python/test_noble_nsto.py 2>&1 | tee -a "$LOG"
-
-            echo "=== [2/5] Bun SDK (.npkg 46-vector + NSTO v1 40-vector zero-dlopen conformance) ===" | tee -a "$LOG"
+            echo "=== [1/4] Bun SDK (.npkg 46-vector zero-dlopen conformance) ===" | tee -a "$LOG"
             bun test examples/sdk-bun/ 2>&1 | tee -a "$LOG"
 
             echo "=== [3/5] Go SDK (.npkg 46-vector + NSTO v1 40-vector conformance) ===" | tee -a "$LOG"

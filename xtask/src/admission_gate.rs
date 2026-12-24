@@ -683,10 +683,6 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
         reason: "Bun SDK: loadUnadmittedNpkg maps after container and hash checks only, named for it (audit F2)",
     },
     ReviewedFile {
-        file: "examples/sdk-python/noble_npkg.py",
-        reason: "Python SDK: load_unadmitted_npkg maps after container and hash checks only, named for it (audit F2)",
-    },
-    ReviewedFile {
         file: "tools/noble-crypto-so/npkg_zero_copy_kats.c",
         reason: "out-of-TCB KAT and tamper suite over noble_npkg_open_unadmitted; counts PROT_EXEC maps on tamper",
     },

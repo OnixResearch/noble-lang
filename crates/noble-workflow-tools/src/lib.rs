@@ -5,7 +5,6 @@
 //! workspace baseline (`blake3`, `serde`, `serde_json`, `noble-spec-dossier`, `noble-verify-core`).
 
 pub mod common;
-pub mod ecp5_bench;
 pub mod hints;
 pub mod levenshtein;
 pub mod nssa_to_rtl_spec;

@@ -11,12 +11,12 @@
     "rx_seal_sites": 2,
     "mint_authority_sites": 2,
     "raw_mprotect_exec_sites": 2,
-    "non_rust_exec_map_files": 10,
+    "non_rust_exec_map_files": 9,
     "tools_dirs": 16,
     "tools_crate_manifests": 10,
     "workflows_ncl": 12,
     "mjs_files": 27,
-    "shell_python_scripts": 5
+    "shell_python_scripts": 1
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
