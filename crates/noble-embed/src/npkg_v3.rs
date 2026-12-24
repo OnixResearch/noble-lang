@@ -23,7 +23,7 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
-use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
+use noble_verify_core::pqc_lms::encode_hex;
 
 use crate::EmbedError;
 
@@ -199,22 +199,12 @@ pub fn seal_admitted_npkg_v3_rx<M: ExecMemoryPort>(
             "SealPermit digest/length or provenance mismatch before RX sealing",
         ));
     }
-    let region = mem
-        .alloc_rw_pages(exec_bytes.len())
-        .map_err(|e| EmbedError::new(e.code, e.message))?;
-    mem.write_code(region, 0, &exec_bytes)
-        .map_err(|e| EmbedError::new(e.code, e.message))?;
-    let sealed = mem
-        .seal_rx_and_flush(region)
-        .map_err(|e| EmbedError::new(e.code, e.message))?;
-    if sealed.byte_len() != permit.exec_len()
-        || !ct_root_eq(&sealed.code_blake3(), permit.exec_image_blake3())
-    {
-        return Err(EmbedError::new(
-            E_NPKG_V3_UNAUTHENTICATED,
-            "sealed RX region digest/length diverged from SealPermit",
-        ));
-    }
+    let sealed = noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit(
+        mem,
+        &permit,
+        &exec_bytes,
+    )
+    .map_err(|e| EmbedError::new(e.code, e.message))?;
     Ok(sealed)
 }
 

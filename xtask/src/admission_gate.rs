@@ -274,29 +274,14 @@ pub const STATEMENT_ONLY_REPLAY_SITES: &[ReviewedSite] = &[
 /// inner port are not sites).
 pub const RX_SEAL_SITES: &[ReviewedSite] = &[
     ReviewedSite {
-        file: EMBED_FILE,
-        function: "seal_admitted_npkg_v3_rx",
-        reason: "takes &NpkgV3Admitted (compile_fail doctest: a replay view is rejected)",
-    },
-    ReviewedSite {
-        file: HOTSWAP_FILE,
-        function: "seal_verified_code_rx",
-        reason: "takes &NpkgV3Admitted from bind_initial, hotswap_from_bao_stream or rollback; re-checks the sealed BLAKE3",
-    },
-    ReviewedSite {
-        file: FOUNDRY_FILE,
-        function: "seal_verified_code_rx",
-        reason: "seals HandleInstallPayload code, which carries &NpkgV3CodeBound (compile_fail doctest), or on rollback a snapshot of code installed that way; re-checks the sealed BLAKE3",
+        file: CORE_FILE,
+        function: "stage_and_seal_exec_port_with_permit",
+        reason: "single canonical ExecMemoryPort RX-sealing funnel across noble-embed, noble-iroh-store, and noble-verify-abi; requires linear &SealPermit (compile_fail E0308) and re-checks sealed BLAKE3",
     },
     ReviewedSite {
         file: "crates/noble-tools/src/workflow_cli.rs",
         function: "cmd_workflow_run",
         reason: "`noble run` seals into SimulatedWxMemoryPort only after evaluate_admission_gate admits, which needs a statement- and code-bound NLD1 replay",
-    },
-    ReviewedSite {
-        file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
-        function: "seal_verified_permit_rx",
-        reason: "private helper called only by admit_and_seal_npkg_v3 (NpkgV3Admitted) or admit_and_seal_npkg_v3_integrity_only (NpkgV3IntegrityAdmitted); verifies SealPermit + sealed BLAKE3",
     },
 ];
 
@@ -525,6 +510,20 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         why: "permit-gated W^X RX sealing must take linear &SealPermit, never a boolean or raw bytes",
     },
     TypeTripwire {
+        file: CORE_FILE,
+        item: "pub fn stage_and_seal_exec_port_with_permit",
+        must_contain: &["permit: &SealPermit", "staged_code: &[u8]"],
+        must_not_contain: &["admission_ok: bool"],
+        why: "canonical ExecMemoryPort RX-sealing funnel must require linear &SealPermit",
+    },
+    TypeTripwire {
+        file: FOUNDRY_FILE,
+        item: "fn seal_verified_code_rx",
+        must_contain: &["permit: &SealPermit"],
+        must_not_contain: &[],
+        why: "foundry RX sealing must require linear &SealPermit before delegating to the canonical funnel",
+    },
+    TypeTripwire {
         file: BAREMETAL_FILE,
         item: "pub fn seal_rx_with_permit",
         must_contain: &["permit: &SealPermit", "capability: &AdmissionCapability"],
@@ -560,7 +559,7 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: CORE_FILE, code: "E0063", min: 1 },
     CompileFailProof { file: CORE_FILE, code: "E0451", min: 3 },
-    CompileFailProof { file: CORE_FILE, code: "E0308", min: 6 },
+    CompileFailProof { file: CORE_FILE, code: "E0308", min: 7 },
     CompileFailProof { file: CORE_FILE, code: "E0599", min: 1 },
     CompileFailProof { file: EVIDENCE_FILE, code: "E0451", min: 1 },
     CompileFailProof { file: EVIDENCE_FILE, code: "E0308", min: 2 },

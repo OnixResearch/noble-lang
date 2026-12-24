@@ -8,7 +8,7 @@
     "feature_gates": 1,
     "cfg_gated_items": 2,
     "statement_only_replay_sites": 4,
-    "rx_seal_sites": 5,
+    "rx_seal_sites": 2,
     "mint_authority_sites": 4,
     "raw_mprotect_exec_sites": 5,
     "non_rust_exec_map_files": 11,
@@ -29,7 +29,7 @@
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 25,
-    "type_tripwires_min": 21
+    "compile_fail_proofs_min": 26,
+    "type_tripwires_min": 23
   }
 }

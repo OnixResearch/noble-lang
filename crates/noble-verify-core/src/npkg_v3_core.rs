@@ -47,6 +47,7 @@ use noble_pcc_elf_core::npkg_header_core::{
     NPKG_PROOF_ENTRY_BYTES, NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
 };
 
+use crate::ports::{ExecMemoryError, ExecMemoryPort, SealedExecRegion};
 use crate::binary_delta_export::{decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES};
 use crate::lean_kernel_nostd::{
     BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaCodeBinding, DeltaVerifyPolicy,
@@ -916,53 +917,18 @@ impl<'a> NpkgV3SpecVerifiedView<'a> {
     pub fn replayed_symbol_count(&self) -> usize { self.replayed_symbols.len() }
 }
 
-fn read_arr_8(bytes: &[u8], off: usize) -> Result<[u8; 8], NpkgV3Error> {
-    let end = off.checked_add(8).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "header offset overflow")
-    })?;
-    let s = bytes.get(off..end).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header")
-    })?;
-    let mut out = [0u8; 8];
+fn read_arr<const N: usize>(bytes: &[u8], off: usize, ctx: &'static str) -> Result<[u8; N], NpkgV3Error> {
+    let end = off.checked_add(N).ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "header offset overflow"))?;
+    let s = bytes.get(off..end).ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, ctx))?;
+    let mut out = [0u8; N];
     out.copy_from_slice(s);
     Ok(out)
 }
-
-fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], NpkgV3Error> {
-    let end = off.checked_add(32).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "header offset overflow")
-    })?;
-    let s = bytes.get(off..end).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header")
-    })?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(s);
-    Ok(out)
-}
-
-fn read_arr_64(bytes: &[u8], off: usize) -> Result<[u8; 64], NpkgV3Error> {
-    let end = off.checked_add(64).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "header offset overflow")
-    })?;
-    let s = bytes.get(off..end).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 ext header")
-    })?;
-    let mut out = [0u8; 64];
-    out.copy_from_slice(s);
-    Ok(out)
-}
-
-fn hdr_u32(bytes: &[u8], off: usize) -> Result<u32, NpkgV3Error> {
-    read_u32_le(bytes, off).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header u32")
-    })
-}
-
-fn hdr_u64(bytes: &[u8], off: usize) -> Result<u64, NpkgV3Error> {
-    read_u64_le(bytes, off).ok_or_else(|| {
-        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header u64")
-    })
-}
+fn read_arr_8(bytes: &[u8], off: usize) -> Result<[u8; 8], NpkgV3Error> { read_arr(bytes, off, "truncated .npkg v3 header") }
+fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], NpkgV3Error> { read_arr(bytes, off, "truncated .npkg v3 header") }
+fn read_arr_64(bytes: &[u8], off: usize) -> Result<[u8; 64], NpkgV3Error> { read_arr(bytes, off, "truncated .npkg v3 ext header") }
+fn hdr_u32(bytes: &[u8], off: usize) -> Result<u32, NpkgV3Error> { read_u32_le(bytes, off).ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header u32")) }
+fn hdr_u64(bytes: &[u8], off: usize) -> Result<u64, NpkgV3Error> { read_u64_le(bytes, off).ok_or_else(|| NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "truncated .npkg v3 header u64")) }
 
 fn checked_slice<'a>(
     bytes: &'a [u8],
@@ -3122,6 +3088,29 @@ pub fn wx_seal_rx_for_admitted(
         return Err(WxHotswapError::BytesHashMismatch);
     };
     wx_seal_rx_with_permit(staged, &permit, staged_code)
+}
+
+/// Single canonical `ExecMemoryPort` RX-sealing funnel gated on a linear [`SealPermit`].
+/// ```compile_fail,E0308
+/// # use noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit;
+/// # use noble_verify_core::ports::ExecMemoryPort;
+/// # fn f<M: ExecMemoryPort>(mem: &mut M, code: &[u8]) {
+/// let _ = stage_and_seal_exec_port_with_permit(mem, code, code);
+/// # }
+/// ```
+pub fn stage_and_seal_exec_port_with_permit<M: ExecMemoryPort>(
+    mem: &mut M, permit: &SealPermit, staged_code: &[u8],
+) -> Result<SealedExecRegion, ExecMemoryError> {
+    if staged_code.is_empty() || !permit.matches_staged_bytes(staged_code) {
+        return Err(ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, "SealPermit disagrees with staged native exec image"));
+    }
+    let region = mem.alloc_rw_pages(staged_code.len())?;
+    mem.write_code(region, 0, staged_code)?;
+    let sealed = mem.seal_rx_and_flush(region)?;
+    if sealed.byte_len() != permit.exec_len() || !ct_root_eq(&sealed.code_blake3(), permit.exec_image_blake3()) {
+        return Err(ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, "sealed RX region digest/length diverged from SealPermit"));
+    }
+    Ok(sealed)
 }
 
 /// Explicit structural + CIC replay inspection helper WITHOUT consumer statement binding.

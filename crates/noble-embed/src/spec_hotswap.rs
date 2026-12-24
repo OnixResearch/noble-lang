@@ -635,14 +635,12 @@ fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
             "SealPermit provenance, length, or BLAKE3 disagrees with admitted native exec image",
         ));
     }
-    let region = mem
-        .alloc_rw_pages(exec_code.len())
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-    mem.write_code(region, 0, &exec_code)
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-    let sealed = mem
-        .seal_rx_and_flush(region)
-        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
+    let sealed = noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit(
+        mem,
+        permit,
+        &exec_code,
+    )
+    .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
     if noble_verified_cores::embed_core::check_icache_witness_matches_seal(
         true,
         ct_root_eq(&sealed.code_blake3(), expected_image_blake3)

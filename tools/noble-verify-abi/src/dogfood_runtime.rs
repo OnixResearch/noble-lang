@@ -14,13 +14,12 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use noble_verify_core::ct_root_eq;
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_admit, verify_npkg_v3_and_admit_integrity_only, NpkgExecArch,
     NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3CodeBound, ProofSemanticsClass, SealPermit,
     E_NPKG_V3_EXEC_ARCH_ABSENT, E_NPKG_V3_STRUCTURAL_INVALID, E_NPKG_V3_UNAUTHENTICATED,
 };
-use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
+use noble_verify_core::ports::SealedExecRegion;
 
 use crate::os_exec_memory::OsExecMemoryPort;
 
@@ -251,24 +250,12 @@ impl AdmittedStoreWorldRuntime {
         let page_aligned_min = exec_bytes.len().div_ceil(4096).saturating_mul(4096).max(4096);
         let pool_cap = max_exec_pool_bytes.max(page_aligned_min);
         let mut exec_port = OsExecMemoryPort::new(pool_cap);
-        let region = exec_port
-            .alloc_rw_pages(exec_bytes.len())
-            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
-        exec_port
-            .write_code(region, 0, &exec_bytes)
-            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
-        let sealed = exec_port
-            .seal_rx_and_flush(region)
-            .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
-
-        if sealed.byte_len() != permit.exec_len()
-            || !ct_root_eq(&sealed.code_blake3(), permit.exec_image_blake3())
-        {
-            return Err(DogfoodRuntimeError::new(
-                E_NPKG_V3_UNAUTHENTICATED,
-                "sealed OS RX region digest/length diverged from SealPermit",
-            ));
-        }
+        let sealed = noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit(
+            &mut exec_port,
+            &permit,
+            &exec_bytes,
+        )
+        .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))?;
 
         let exec_text_blake3 = *structure.exec_text_blake3();
         let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();

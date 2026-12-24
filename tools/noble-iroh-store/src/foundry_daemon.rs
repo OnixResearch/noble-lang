@@ -1159,25 +1159,23 @@ fn flush_with_seal_witness<M: RevocableExecMemoryPort>(
 
 fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
     mem: &mut M,
+    permit: &SealPermit,
     exec_code: &[u8],
     expected_exec_blake3: &[u8; 32],
 ) -> Result<SealedExecRegion, FoundryDaemonError> {
-    let region = mem.alloc_rw_pages(exec_code.len()).map_err(|e| {
+    if !ct_root_eq(permit.exec_image_blake3(), expected_exec_blake3) {
+        return Err(FoundryDaemonError::new(
+            FoundryDaemonErrorKind::HotSwapFailed,
+            "SealPermit BLAKE3 diverged from expected native exec image",
+        ));
+    }
+    let sealed = noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit(
+        mem, permit, exec_code,
+    )
+    .map_err(|e| {
         FoundryDaemonError::new(
             FoundryDaemonErrorKind::HotSwapFailed,
-            format!("alloc_rw_pages failed: {e}"),
-        )
-    })?;
-    mem.write_code(region, 0, exec_code).map_err(|e| {
-        FoundryDaemonError::new(
-            FoundryDaemonErrorKind::HotSwapFailed,
-            format!("write_code failed: {e}"),
-        )
-    })?;
-    let sealed = mem.seal_rx_and_flush(region).map_err(|e| {
-        FoundryDaemonError::new(
-            FoundryDaemonErrorKind::HotSwapFailed,
-            format!("seal_rx_and_flush failed: {e}"),
+            format!("stage_and_seal_exec_port_with_permit failed: {e}"),
         )
     })?;
     if !ct_root_eq(&sealed.code_blake3(), expected_exec_blake3) {
@@ -1279,7 +1277,7 @@ impl FoundrySpecHandle {
 
         // Port seal (RX + I-cache barrier) first; the slot is marked flushed only against
         // that seal's witness (audit F4).
-        let sealed_region = seal_verified_code_rx(mem, &exec_code, &exec_image_blake3)?;
+        let sealed_region = seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
         let flushed_slot =
             flush_with_seal_witness(mem, rx_slot, sealed_region, &exec_image_blake3, "initial")?;
 
@@ -1479,7 +1477,7 @@ impl FoundrySpecHandle {
             )
         })?;
 
-        let staged_region = seal_verified_code_rx(mem, &exec_code, &exec_image_blake3)?;
+        let staged_region = seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
         let flushed_slot =
             flush_with_seal_witness(mem, rx_slot, staged_region, &exec_image_blake3, "hot-swap")?;
 
@@ -1618,8 +1616,12 @@ impl FoundrySpecHandle {
             )
         })?;
 
-        let staged_region =
-            seal_verified_code_rx(mem, &prev.exec_code_snapshot, &prev.exec_image_blake3)?;
+        let staged_region = seal_verified_code_rx(
+            mem,
+            &prev.seal_permit,
+            &prev.exec_code_snapshot,
+            &prev.exec_image_blake3,
+        )?;
         let flushed_slot = flush_with_seal_witness(
             mem,
             rx_slot,
