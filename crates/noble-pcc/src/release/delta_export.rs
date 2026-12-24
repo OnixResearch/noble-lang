@@ -117,7 +117,7 @@ impl VerifiedBaseExportCheckpoint {
         ensure_trailing_newline(base_sealed)?;
         let (dag, line_count) = OptionBExportDag::parse_sealed_with_lines(base_sealed)?;
         let preverified = preverify_base_dag(&dag, pinned_base)?;
-        let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count);
+        let (base_decl_count, base_top_level_decl_count) = (dag.decl_count(), dag.top_level_decl_count());
         let (nan_checked, cr_checked) = replay_sealed_export_triple_kernel_raw(
             base_sealed, pinned_base.closure_id(), base_decl_count, base_top_level_decl_count, toolchain, timeout_ms, con_ron_jobs,
         )?;

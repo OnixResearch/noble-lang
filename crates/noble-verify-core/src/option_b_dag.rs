@@ -22,6 +22,7 @@ use alloc::{
     format,
     rc::Rc,
     string::{String, ToString},
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -1020,6 +1021,53 @@ struct ExprRecord {
     digest: [u8; 32],
 }
 
+const EXPR_CHUNK_SHIFT: usize = 16;
+const EXPR_CHUNK_SIZE: usize = 1 << EXPR_CHUNK_SHIFT;
+const MAX_DENSE_EXPR_ID: u64 = 16_777_216;
+
+#[derive(Clone, Debug)]
+struct ChunkedExprMap {
+    dense_chunks: Vec<Arc<Vec<Option<ExprRecord>>>>,
+    sparse: BTreeMap<u64, ExprRecord>,
+}
+
+impl ChunkedExprMap {
+    fn new() -> Self {
+        Self { dense_chunks: Vec::new(), sparse: BTreeMap::new() }
+    }
+
+    fn get(&self, id: &u64) -> Option<&ExprRecord> {
+        let raw = *id;
+        if raw < MAX_DENSE_EXPR_ID {
+            let chunk_idx = (raw as usize) >> EXPR_CHUNK_SHIFT;
+            let slot_idx = (raw as usize) & (EXPR_CHUNK_SIZE - 1);
+            if let Some(chunk) = self.dense_chunks.get(chunk_idx) {
+                if let Some(rec) = chunk.get(slot_idx).and_then(Option::as_ref) {
+                    return Some(rec);
+                }
+            }
+        }
+        self.sparse.get(id)
+    }
+
+    fn insert(&mut self, id: u64, rec: ExprRecord) -> Option<ExprRecord> {
+        if id < MAX_DENSE_EXPR_ID {
+            let chunk_idx = (id as usize) >> EXPR_CHUNK_SHIFT;
+            let slot_idx = (id as usize) & (EXPR_CHUNK_SIZE - 1);
+            if chunk_idx <= self.dense_chunks.len() {
+                if chunk_idx == self.dense_chunks.len() {
+                    let mut v = Vec::with_capacity(EXPR_CHUNK_SIZE);
+                    v.resize_with(EXPR_CHUNK_SIZE, || None);
+                    self.dense_chunks.push(Arc::new(v));
+                }
+                let chunk = Arc::make_mut(&mut self.dense_chunks[chunk_idx]);
+                return chunk[slot_idx].replace(rec);
+            }
+        }
+        self.sparse.insert(id, rec)
+    }
+}
+
 /// Declaration kind in a Lean 4.35 export DAG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportDeclKind {
@@ -1160,7 +1208,7 @@ pub struct ExportDecl {
 pub struct ExportDag {
     names: ExportNameArena,
     levels: BTreeMap<u64, LevelRecord>,
-    exprs: BTreeMap<u64, ExprRecord>,
+    exprs: ChunkedExprMap,
     decls: BTreeMap<u32, ExportDecl>,
     decl_order: Vec<u32>,
     inductive_siblings: BTreeMap<u32, Vec<u32>>,
@@ -1265,7 +1313,7 @@ fn lookup_level_acyclic(
 }
 
 fn lookup_expr_digest_acyclic(
-    exprs: &BTreeMap<u64, ExprRecord>,
+    exprs: &ChunkedExprMap,
     node_id: u64,
     ref_id: u64,
     line_no: usize,
@@ -1461,14 +1509,14 @@ fn parse_decl_record(
 }
 
 /// Memoization state for transitive Merkle declaration digests.
-struct DeclDigestCtx {
-    visiting: BTreeSet<u32>,
-    decl_memo: BTreeMap<u32, [u8; 32]>,
-    authorized: BTreeSet<u32>,
+pub struct ExportDeclDigestCtx {
+    pub visiting: BTreeSet<u32>,
+    pub decl_memo: BTreeMap<u32, [u8; 32]>,
+    pub authorized: BTreeSet<u32>,
 }
 
-impl DeclDigestCtx {
-    fn new() -> Self {
+impl ExportDeclDigestCtx {
+    pub fn new() -> Self {
         Self {
             visiting: BTreeSet::new(),
             decl_memo: BTreeMap::new(),
@@ -1476,6 +1524,8 @@ impl DeclDigestCtx {
         }
     }
 }
+
+type DeclDigestCtx = ExportDeclDigestCtx;
 
 #[derive(Clone)]
 struct ByteEvalEnv {
@@ -1487,6 +1537,36 @@ struct ByteEvalEnv {
 type ByteEvalTerm = (u64, Option<Rc<ByteEvalEnv>>);
 
 impl ExportDag {
+    /// Construct an empty [`ExportDag`] ready for incremental streaming via [`Self::ingest_ndjson_line`].
+    pub fn new_empty() -> Self {
+        let mut levels: BTreeMap<u64, LevelRecord> = BTreeMap::new();
+        levels.insert(
+            0,
+            LevelRecord {
+                level: ExportLevel::Zero,
+                digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]),
+                nat_val: 0,
+            },
+        );
+        Self {
+            names: ExportNameArena::new(),
+            levels,
+            exprs: ChunkedExprMap::new(),
+            decls: BTreeMap::new(),
+            decl_order: Vec::new(),
+            inductive_siblings: BTreeMap::new(),
+            axioms: BTreeSet::new(),
+            format_version: None,
+            top_level_decl_count: 0,
+            raw_blake3: [0u8; 32],
+        }
+    }
+
+    /// Record the raw NDJSON BLAKE3 digest after streaming ingestion completes.
+    pub fn finish_raw_blake3(&mut self, raw_blake3: [u8; 32]) {
+        self.raw_blake3 = raw_blake3;
+    }
+
     /// Parse a raw Lean 4.35 `leanexport` NDJSON byte slice into a verified [`ExportDag`].
     pub fn parse_ndjson(raw_ndjson: &[u8], max_bytes: usize) -> Result<Self, OptionBNoStdError> {
         if raw_ndjson.is_empty() {
@@ -1498,42 +1578,47 @@ impl ExportDag {
                 raw_ndjson.len()
             )));
         }
-        let raw_blake3 = *blake3::hash(raw_ndjson).as_bytes();
-        let mut names = ExportNameArena::new();
-        let mut levels: BTreeMap<u64, LevelRecord> = BTreeMap::new();
-        levels.insert(
-            0,
-            LevelRecord {
-                level: ExportLevel::Zero,
-                digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]),
-                nat_val: 0,
-            },
-        );
-        let mut exprs: BTreeMap<u64, ExprRecord> = BTreeMap::new();
-        let mut decls: BTreeMap<u32, ExportDecl> = BTreeMap::new();
-        let mut decl_order: Vec<u32> = Vec::new();
-        let mut inductive_siblings: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let mut axioms: BTreeSet<u32> = BTreeSet::new();
-        let mut format_version: Option<String> = None;
-        let mut top_level_decl_count: usize = 0;
+        let mut dag = Self::new_empty();
         let mut any_non_empty = false;
-        let mut line_no: usize = 0;
-
-        for raw_line in raw_ndjson.split(|&b| b == b'\n') {
-            line_no = line_no.saturating_add(1);
-            if validate_ndjson_line_len(raw_line).is_err() {
-                return Err(optb_parse_err(format!(
-                    "NDJSON line {line_no} exceeded {MAX_NOSTD_NDJSON_LINE_BYTES}-byte limit"
-                )));
+        for (idx, raw_line) in raw_ndjson.split(|&b| b == b'\n').enumerate() {
+            if dag.ingest_ndjson_line(raw_line, idx.saturating_add(1))? {
+                any_non_empty = true;
             }
-            let trimmed = core::str::from_utf8(raw_line)
-                .map_err(|_| optb_parse_err(format!("NDJSON line {line_no} is not valid UTF-8")))?
-                .trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            any_non_empty = true;
+        }
+        if !any_non_empty {
+            return Err(optb_parse_err("Option B export NDJSON is empty"));
+        }
+        dag.finish_raw_blake3(*blake3::hash(raw_ndjson).as_bytes());
+        Ok(dag)
+    }
 
+    /// Ingest one raw NDJSON line into this [`ExportDag`]. Returns `Ok(true)` if non-empty.
+    pub fn ingest_ndjson_line(&mut self, raw_line: &[u8], line_no: usize) -> Result<bool, OptionBNoStdError> {
+        if validate_ndjson_line_len(raw_line).is_err() {
+            return Err(optb_parse_err(format!(
+                "NDJSON line {line_no} exceeded {MAX_NOSTD_NDJSON_LINE_BYTES}-byte limit"
+            )));
+        }
+        let trimmed = core::str::from_utf8(raw_line)
+            .map_err(|_| optb_parse_err(format!("NDJSON line {line_no} is not valid UTF-8")))?
+            .trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Self {
+            names,
+            levels,
+            exprs,
+            decls,
+            decl_order,
+            inductive_siblings,
+            axioms,
+            format_version,
+            top_level_decl_count,
+            raw_blake3: _,
+        } = self;
+
+        {
             let mut cur = NdjsonCursor::new(trimmed, line_no);
             let (mut has_meta, mut decl_matched) = (false, false);
             let (mut in_id, mut in_name) = (None, None);
@@ -1559,7 +1644,7 @@ impl ExportDag {
                             mc.skip_value(2)
                         }
                     })?;
-                    format_version = Some(ver.ok_or_else(|| {
+                    *format_version = Some(ver.ok_or_else(|| {
                         optb_parse_err(format!("malformed meta record missing meta.format.version at line {line_no}"))
                     })?);
                     Ok(())
@@ -1876,7 +1961,7 @@ impl ExportDag {
                                 let dkind = if ik == "types" { ExportDeclKind::Ind } else { ExportDeclKind::Rec };
                                 ic.parse_array(2, |ac, _| {
                                     let (nm, decl) = parse_decl_record(ac, dkind, &names, DeclValuePolicy::Absent, 3)?;
-                                    insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
+                                    insert_unique_decl(decls, decl_order, names, nm, decl)?;
                                     if ik == "types" {
                                         block_types.push(nm);
                                     }
@@ -1890,7 +1975,7 @@ impl ExportDag {
                                     if ac.peek() == Some(b'{') {
                                         is_block = true;
                                         let (nm, decl) = parse_decl_record(ac, ExportDeclKind::Ctor, &names, DeclValuePolicy::Absent, 3)?;
-                                        insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
+                                        insert_unique_decl(decls, decl_order, names, nm, decl)?;
                                         block_members.push(nm);
                                     } else {
                                         single_ctors.push(ac.parse_u64()?);
@@ -1980,9 +2065,9 @@ impl ExportDag {
                                 num_nested: single_num_nested,
                             },
                         };
-                        insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
+                        insert_unique_decl(decls, decl_order, names, nm, decl)?;
                     }
-                    top_level_decl_count = top_level_decl_count.saturating_add(1);
+                    *top_level_decl_count = top_level_decl_count.saturating_add(1);
                     Ok(())
                 }
                 "axiom" | "thm" | "def" | "opaque" | "quot" | "ctor" | "rec" => {
@@ -2000,8 +2085,8 @@ impl ExportDag {
                     if dkind == ExportDeclKind::Axiom {
                         axioms.insert(nm);
                     }
-                    insert_unique_decl(&mut decls, &mut decl_order, &names, nm, decl)?;
-                    top_level_decl_count = top_level_decl_count.saturating_add(1);
+                    insert_unique_decl(decls, decl_order, names, nm, decl)?;
+                    *top_level_decl_count = top_level_decl_count.saturating_add(1);
                     Ok(())
                 }
                 _ => Err(optb_parse_err(format!("unrecognized Option B export NDJSON key `{key}` at line {line_no}"))),
@@ -2042,23 +2127,7 @@ impl ExportDag {
                 return Err(optb_parse_err(format!("unrecognized Option B export NDJSON record at line {line_no}")));
             }
         }
-
-        if !any_non_empty {
-            return Err(optb_parse_err("Option B export NDJSON is empty"));
-        }
-
-        Ok(Self {
-            names,
-            levels,
-            exprs,
-            decls,
-            decl_order,
-            inductive_siblings,
-            axioms,
-            format_version,
-            top_level_decl_count,
-            raw_blake3,
-        })
+        Ok(true)
     }
 
     pub fn names(&self) -> &ExportNameArena {
@@ -2139,6 +2208,54 @@ impl ExportDag {
                 format!("dangling expression reference id {id}"),
             )
         })
+    }
+
+    pub fn decls(&self) -> &BTreeMap<u32, ExportDecl> {
+        &self.decls
+    }
+
+    pub fn collect_expr_deps_public(
+        &self,
+        root_expr_id: u64,
+        out: &mut BTreeSet<u32>,
+    ) -> Result<(), OptionBNoStdError> {
+        self.collect_expr_deps(root_expr_id, out)
+    }
+
+    pub fn verify_exact_ast_public(
+        &self,
+        expr_id: u64,
+        expected: &OptionBNoStdExprAst,
+        err_code: &'static str,
+    ) -> Result<(), OptionBNoStdError> {
+        self.verify_exact_ast(expr_id, expected, err_code, 0)
+    }
+
+    pub fn decode_bytes_expr_public(
+        &self,
+        root_id: u64,
+        layout: ByteListLayout,
+        authorized_base: &BTreeSet<u32>,
+    ) -> Result<Vec<u8>, OptionBNoStdError> {
+        self.decode_bytes_expr(root_id, layout, authorized_base)
+    }
+
+    pub fn require_authorized_prelude_public(
+        &self,
+        nm: u32,
+        authorized_base: &BTreeSet<u32>,
+        role: &str,
+    ) -> Result<(), OptionBNoStdError> {
+        self.require_authorized_prelude(nm, authorized_base, role)
+    }
+
+    pub fn compute_transitive_decl_digest_with_detail(
+        &self,
+        name: u32,
+        ctx: &mut ExportDeclDigestCtx,
+        decl_depth: usize,
+    ) -> Result<([u8; 32], bool), OptionBNoStdError> {
+        self.compute_transitive_decl_digest_mode(name, ctx, decl_depth, true)
     }
 
     pub fn get_decl(&self, name: u32) -> Option<&ExportDecl> {
@@ -2387,11 +2504,90 @@ impl ExportDag {
         }
     }
 
+    fn hash_decl_detail_into(
+        &self,
+        detail: &ExportDeclDetail,
+        hasher: &mut blake3::Hasher,
+        deps: &mut BTreeSet<u32>,
+    ) -> Result<(), OptionBNoStdError> {
+        let hash_names = |ids: &[u32], h: &mut blake3::Hasher| {
+            h.update(&(ids.len() as u64).to_le_bytes());
+            for &id in ids {
+                self.names.hash_into(id, h);
+            }
+        };
+        match detail {
+            ExportDeclDetail::Axiom | ExportDeclDetail::Thm | ExportDeclDetail::Opaque => {
+                hasher.update(b"detail:none\0");
+            }
+            ExportDeclDetail::Def { hints } => {
+                hasher.update(b"detail:def\0");
+                match hints {
+                    ReducibilityHint::Opaque => { hasher.update(b"opaque\0"); }
+                    ReducibilityHint::Abbrev => { hasher.update(b"abbrev\0"); }
+                    ReducibilityHint::Regular(h) => { hasher.update(b"regular\0"); hasher.update(&h.to_le_bytes()); }
+                }
+            }
+            ExportDeclDetail::Quot { quot_kind } => {
+                hasher.update(b"detail:quot\0");
+                hasher.update(match quot_kind {
+                    QuotKind::Type => b"type\0",
+                    QuotKind::Ctor => b"ctor\0",
+                    QuotKind::Lift => b"lift\0",
+                    QuotKind::Ind => b"ind\0",
+                });
+            }
+            ExportDeclDetail::Ind { num_params, num_indices, all, ctors, is_rec, is_reflexive, num_nested } => {
+                hasher.update(b"detail:ind\0");
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]);
+                hasher.update(&num_nested.to_le_bytes());
+                hash_names(all, hasher);
+                hash_names(ctors, hasher);
+            }
+            ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields } => {
+                hasher.update(b"detail:ctor\0");
+                self.names.hash_into(*induct, hasher);
+                hasher.update(&cidx.to_le_bytes());
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_fields.to_le_bytes());
+            }
+            ExportDeclDetail::Rec { all, num_params, num_indices, num_motives, num_minors, rules, k } => {
+                hasher.update(b"detail:rec\0");
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&num_motives.to_le_bytes());
+                hasher.update(&num_minors.to_le_bytes());
+                hasher.update(&[u8::from(*k)]);
+                hash_names(all, hasher);
+                hasher.update(&(rules.len() as u64).to_le_bytes());
+                for rule in rules {
+                    self.names.hash_into(rule.ctor, hasher);
+                    hasher.update(&rule.nfields.to_le_bytes());
+                    hasher.update(&self.expr_merkle_digest(rule.rhs)?);
+                    self.collect_expr_deps(rule.rhs, deps)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compute_transitive_decl_digest_inner(
         &self,
         name: u32,
         ctx: &mut DeclDigestCtx,
         decl_depth: usize,
+    ) -> Result<([u8; 32], bool), OptionBNoStdError> {
+        self.compute_transitive_decl_digest_mode(name, ctx, decl_depth, false)
+    }
+
+    fn compute_transitive_decl_digest_mode(
+        &self,
+        name: u32,
+        ctx: &mut DeclDigestCtx,
+        decl_depth: usize,
+        include_detail: bool,
     ) -> Result<([u8; 32], bool), OptionBNoStdError> {
         if decl_depth > MAX_NOSTD_EXPR_DEPTH {
             return Err(OptionBNoStdError::new(
@@ -2456,6 +2652,10 @@ impl ExportDag {
             }
         }
 
+        if include_detail {
+            self.hash_decl_detail_into(&decl.detail, &mut hasher, &mut deps)?;
+        }
+
         if let Some(siblings) = self.inductive_siblings.get(&name) {
             for &sib in siblings {
                 ctx.authorized.insert(sib);
@@ -2469,7 +2669,7 @@ impl ExportDag {
                         level_params: ref slps,
                         type_expr: s_ty,
                         value_expr: _,
-                        detail: _,
+                        detail: ref sdetail,
                     } = *sdecl;
                     hasher.update(b"ind-sib:");
                     hasher.update(skind.as_str().as_bytes());
@@ -2481,11 +2681,17 @@ impl ExportDag {
                     }
                     hasher.update(&self.expr_merkle_digest(s_ty)?);
                     self.collect_expr_deps(s_ty, &mut deps)?;
+                    if include_detail {
+                        self.hash_decl_detail_into(sdetail, &mut hasher, &mut deps)?;
+                    }
                 }
             }
             for &sib in siblings {
                 deps.remove(&sib);
             }
+        }
+        if include_detail {
+            deps.remove(&name);
         }
 
         let mut ordered_deps: Vec<u32> = deps.into_iter().collect();
@@ -2494,10 +2700,11 @@ impl ExportDag {
         hasher.update(&(ordered_deps.len() as u64).to_le_bytes());
         for dep in ordered_deps {
             if self.decls.contains_key(&dep) {
-                let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest_inner(
+                let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest_mode(
                     dep,
                     ctx,
                     decl_depth.saturating_add(1),
+                    include_detail,
                 )?;
                 hit_cycle |= dep_cyc;
                 hasher.update(b"dep:");

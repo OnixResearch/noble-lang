@@ -1118,7 +1118,7 @@
     },
     {
       "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-      "max_prod_loc": 5007,
+      "max_prod_loc": 2900,
       "tier": "option_b_bedrock"
     },
     {
