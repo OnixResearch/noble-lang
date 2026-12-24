@@ -18,10 +18,6 @@ use noble_lower::avx2_emit::{
 };
 use noble_lower::build_ffi::{run_build_ffi, BuildFfiArgs};
 use noble_lower::literal_find_avx2::{run_emit_literal_find_avx2, EmitLiteralFindAvx2Args};
-use noble_lower::certify_pipeline::{
-    run_build_native, run_certify_kernel, run_unified_certify, BuildNativeArgs,
-};
-use noble_research::certify::CertifyArgs;
 use noble_pcc::cli::{cli_has_flag, try_dispatch_pcc_cli};
 
 fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
@@ -42,27 +38,10 @@ use noble_lower::crossover_search::{
     default_budget_ms, default_fn_name, default_max_depth, default_max_heap, default_max_nodes,
     default_ops, run_crossover_search, CrossoverSearchRequest, SearchMode, SearchPrior,
 };
-use noble_lower::equiv::{
-    build_f32_hardware_case, build_tier0_egg_p1_request, certify_f32_error_bound,
-    compute_reference_checksum_i64, generate_compiler_lab_128_vectors, CompilerLabCaseBundle,
-    F32InputBound, InputRelation,
-};
-use noble_lower::ir::{blake3_domain, parse_ngraph, sanitize_ident, GraphProfile};
-use noble_lower::lower_cuda_hip::{emit_cuda_hip_and_c11, parse_cuda_hip_scalar_to_egg_expr};
-use noble_lower::lower_gemm_tiled::emit_tiled_gemm_bundle;
-use noble_lower::lower_llvm_gpu::{build_compiler_lab_llvm_pair_request, emit_all_llvm_gpu};
-use noble_lower::lower_mlir::{emit_mlir, parse_mlir_scalar_to_egg_expr};
-use noble_lower::lower_mlx::{emit_mlx, parse_mlx_metal_to_egg_expr, parse_mlx_py_to_egg_expr};
 use noble_lower::lower_noble_native::{
     lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
     run_build_nssa, BuildNssaArgs,
 };
-use noble_lower::lower_rwkv7_1b5::build_rwkv7_1b5_artifact;
-use noble_lower::lower_rwkv7_1b5_fast::build_rwkv7_1b5_fast_artifact;
-use noble_lower::lower_rwkv7_layer::{emit_rwkv7_layer_bundle, Rwkv7LayerConfig};
-use noble_lower::lower_rwkv7_scaled::{build_rwkv7_scaled_artifact, Rwkv7ModelConfig};
-use noble_lower::lower_wkv7_scan::{emit_wkv7_scan_bundle, Wkv7ScanBounds};
-use noble_lower::lsp_server::{run_check_cli, run_lsp_stdio, CheckCliArgs};
 use noble_lower::nssa_call_emit::{compile_and_link_scalar_call, linked_text_hex_diagnostic};
 use noble_lower::nssa_call_ir::{
     eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn_with_contract_impls, CalleeRegistry,
@@ -73,8 +52,6 @@ use noble_lower::pure_noble_os::{
     run_build_pure_noble_os, run_build_pure_noble_os_r5_composed, run_build_pure_noble_os_r5_hw,
     BuildPureNobleOsArgs,
 };
-use noble_lower::rwkv7_constrained_decode::build_rwkv7_constrained_artifact;
-use noble_lower::rwkv7_tensor_superopt::build_rwkv7_tensor_superopt_artifact;
 use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
 use noble_lower::store_world_emit::{
     compile_store_world_program, compile_store_world_ssa_to_linked_elf,
@@ -158,50 +135,12 @@ struct CrossoverSearchPayload {
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 enum LowerRequest {
-    LowerAll {
-        ngraph_source: String,
-        #[serde(default = "default_seed")]
-        seed: u64,
-        #[serde(default)]
-        name_override: Option<String>,
-        #[serde(default)]
-        f32_input_bounds: Option<Vec<F32InputBound>>,
-    },
-    VerifyF32Cert {
-        ngraph_source: String,
-        input_relation: Option<InputRelation>,
-        input_bounds: Vec<F32InputBound>,
-    },
-    LowerWkv7Scan {
-        batch_lanes: usize,
-        steps: usize,
-        #[serde(default = "default_seed")]
-        seed: u64,
-        input_relation: Option<InputRelation>,
-        bounds: Wkv7ScanBounds,
-    },
     LowerNobleNative {
         fn_name: String,
         #[serde(default)]
         num_buffers: usize,
         num_inputs: usize,
         noble_source: String,
-    },
-    LowerTiledGemm {
-        m: usize,
-        k: usize,
-        n: usize,
-        #[serde(default = "default_seed")]
-        seed: u64,
-        input_relation: Option<InputRelation>,
-        max_abs_a: f64,
-        max_abs_b: f64,
-    },
-    LowerRwkv7Layer {
-        config: Rwkv7LayerConfig,
-        #[serde(default = "default_seed")]
-        seed: u64,
-        input_relation: Option<InputRelation>,
     },
     LowerNobleModule {
         entry_name: String,
@@ -234,9 +173,6 @@ enum LowerRequest {
         #[serde(default)]
         upstream_cert: Option<AffineProofCertificate>,
     },
-    LowerRwkv71b5,
-    EmitRwkv7Constrained,
-    LowerRwkv71b5Fast,
     VerifyElf {
         path: String,
         #[serde(default)]
@@ -244,20 +180,7 @@ enum LowerRequest {
         #[serde(default)]
         expected_exec_hash: Option<String>,
     },
-    EmitRwkv7TensorSuperopt,
-    EmitRwkv7Scaled {
-        #[serde(default)]
-        preset: Option<String>,
-        #[serde(default)]
-        hf_config_json: Option<String>,
-        #[serde(default)]
-        config: Option<Rwkv7ModelConfig>,
-    },
     CrossoverSearch(Box<CrossoverSearchPayload>),
-}
-
-const fn default_seed() -> u64 {
-    1
 }
 
 fn default_nssa_filename() -> String {
@@ -305,147 +228,6 @@ fn parse_contract_impl_flags(
 
 fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
     match req {
-        LowerRequest::LowerAll {
-            ngraph_source,
-            seed,
-            name_override,
-            f32_input_bounds,
-        } => {
-            let mut graph = parse_ngraph(&ngraph_source)?;
-            if let Some(ov) = name_override {
-                if !ov.trim().is_empty() {
-                    graph.name = sanitize_ident(ov.trim());
-                }
-            }
-            let mlir = emit_mlir(&graph)?;
-            let cuda_hip = emit_cuda_hip_and_c11(&graph);
-            let mlx = emit_mlx(&graph);
-
-            let (tier0_requests, compiler_lab_case) = if graph.profile == GraphProfile::NgraphI64 {
-                let src_expr = graph.to_egg_expr(0)?;
-                let mlir_expr = parse_mlir_scalar_to_egg_expr(&mlir.mlir_source, 0)?;
-                let cuda_expr = parse_cuda_hip_scalar_to_egg_expr(&cuda_hip.cuda_source)?;
-                let hip_expr = parse_cuda_hip_scalar_to_egg_expr(&cuda_hip.hip_source)?;
-                let mlx_expr = parse_mlx_py_to_egg_expr(&mlx.mlx_py_source)?;
-                let mlx_metal_expr = parse_mlx_metal_to_egg_expr(&mlx.mlx_metal_kernel_source)?;
-
-                let t0 = serde_json::json!({
-                    "mlir": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), mlir_expr),
-                    "cuda": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), cuda_expr),
-                    "hip": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), hip_expr),
-                    "mlx": build_tier0_egg_p1_request(graph.num_inputs, src_expr.clone(), mlx_expr),
-                    "mlx_metal": build_tier0_egg_p1_request(graph.num_inputs, src_expr, mlx_metal_expr),
-                });
-
-                let vectors = generate_compiler_lab_128_vectors(graph.num_inputs, seed);
-                let ref_checksum = compute_reference_checksum_i64(&graph, &vectors)?;
-                let artifact_digests = serde_json::json!({
-                    "mlir_blake3": mlir.artifact_blake3,
-                    "cuda_blake3": cuda_hip.cuda_blake3,
-                    "hip_blake3": cuda_hip.hip_blake3,
-                    "mlx_cpp_blake3": mlx.mlx_cpp_blake3,
-                    "mlx_py_blake3": mlx.mlx_py_blake3,
-                    "mlx_metal_blake3": mlx.mlx_metal_kernel_blake3,
-                    "c11_diff_blake3": cuda_hip.c11_diff_blake3,
-                });
-                let bundle_seed = format!(
-                    "{}|{}|{}|{}",
-                    graph.name, graph.source_blake3, ref_checksum, artifact_digests
-                );
-                let vectors_str: Vec<Vec<String>> = vectors
-                    .iter()
-                    .map(|row| row.iter().map(ToString::to_string).collect())
-                    .collect();
-                let case = CompilerLabCaseBundle {
-                    schema: "noble-compiler-lab-case/v1".to_string(),
-                    graph_name: graph.name.clone(),
-                    source_blake3: graph.source_blake3.clone(),
-                    seed,
-                    vector_count: vectors.len(),
-                    num_inputs: graph.num_inputs,
-                    reference_checksum_u64: ref_checksum,
-                    reference_checksum_str: ref_checksum.to_string(),
-                    vectors,
-                    vectors_str,
-                    artifact_digests,
-                    bundle_blake3: blake3_domain(
-                        "noble-compiler-lab-case/v1",
-                        bundle_seed.as_bytes(),
-                    ),
-                };
-                (Some(t0), Some(case))
-            } else {
-                (None, None)
-            };
-
-            let llvm_gpu = if graph.outputs.len() == 1 {
-                emit_all_llvm_gpu(&graph).ok()
-            } else {
-                None
-            };
-            let f32_case = if graph.profile == GraphProfile::NgraphF32 && graph.outputs.len() == 1 {
-                let bounds = f32_input_bounds.unwrap_or_default();
-                Some(build_f32_hardware_case(&graph, &bounds, seed)?)
-            } else {
-                None
-            };
-            let llvm_pair_template =
-                if graph.profile == GraphProfile::NgraphI64 && graph.outputs.len() == 1 {
-                    Some(build_compiler_lab_llvm_pair_request(
-                        "source.ll",
-                        "target.ll",
-                        &format!("{}_scalar", graph.name),
-                        graph.num_inputs,
-                        None,
-                    ))
-                } else {
-                    None
-                };
-
-            Ok(serde_json::json!({
-                "status": "ok",
-                "graph_name": graph.name,
-                "profile": graph.profile,
-                "source_blake3": graph.source_blake3,
-                "mlir": mlir,
-                "cuda_hip": cuda_hip,
-                "mlx": mlx,
-                "llvm_gpu": llvm_gpu,
-                "llvm_pair_template": llvm_pair_template,
-                "tier0_egg_p1_requests": tier0_requests,
-                "compiler_lab_case": compiler_lab_case,
-                "f32_case": f32_case,
-            }))
-        }
-        LowerRequest::VerifyF32Cert {
-            ngraph_source,
-            input_relation,
-            input_bounds,
-        } => {
-            let graph = parse_ngraph(&ngraph_source)?;
-            match certify_f32_error_bound(&graph, input_relation, &input_bounds) {
-                Ok(cert) => Ok(serde_json::json!({
-                    "status": "ok",
-                    "certified": true,
-                    "certificate": cert,
-                })),
-                Err(err) => Ok(serde_json::json!({
-                    "status": "rejected",
-                    "certified": false,
-                    "error": err,
-                })),
-            }
-        }
-        LowerRequest::LowerWkv7Scan {
-            batch_lanes,
-            steps,
-            seed,
-            input_relation,
-            bounds,
-        } => {
-            let bundle = emit_wkv7_scan_bundle(batch_lanes, steps, seed, input_relation, &bounds)?;
-            serde_json::to_value(bundle).map_err(|e| e.to_string())
-        }
         LowerRequest::LowerNobleNative {
             fn_name,
             num_buffers,
@@ -459,27 +241,6 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 &noble_source,
             )?;
             serde_json::to_value(art).map_err(|e| e.to_string())
-        }
-        LowerRequest::LowerTiledGemm {
-            m,
-            k,
-            n,
-            seed,
-            input_relation,
-            max_abs_a,
-            max_abs_b,
-        } => {
-            let bundle =
-                emit_tiled_gemm_bundle(m, k, n, seed, input_relation, max_abs_a, max_abs_b)?;
-            serde_json::to_value(bundle).map_err(|e| e.to_string())
-        }
-        LowerRequest::LowerRwkv7Layer {
-            config,
-            seed,
-            input_relation,
-        } => {
-            let bundle = emit_rwkv7_layer_bundle(config, seed, input_relation)?;
-            serde_json::to_value(bundle).map_err(|e| e.to_string())
         }
         LowerRequest::LowerNobleModule {
             entry_name,
@@ -530,18 +291,6 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
             let audit = audit_lowered_llvm_provenance(&llvm_ir, upstream_cert.as_ref())?;
             serde_json::to_value(audit).map_err(|e| e.to_string())
         }
-        LowerRequest::LowerRwkv71b5 => {
-            let art = build_rwkv7_1b5_artifact();
-            serde_json::to_value(art).map_err(|e| e.to_string())
-        }
-        LowerRequest::EmitRwkv7Constrained => {
-            let art = build_rwkv7_constrained_artifact();
-            serde_json::to_value(art).map_err(|e| e.to_string())
-        }
-        LowerRequest::LowerRwkv71b5Fast => {
-            let art = build_rwkv7_1b5_fast_artifact();
-            serde_json::to_value(art).map_err(|e| e.to_string())
-        }
         LowerRequest::VerifyElf {
             path,
             expected_cert,
@@ -555,27 +304,6 @@ fn dispatch(req: LowerRequest) -> Result<serde_json::Value, String> {
                 Ok(report) => serde_json::to_value(report).map_err(|e| e.to_string()),
                 Err(err) => Ok(err.to_json(Some(&path))),
             }
-        }
-        LowerRequest::EmitRwkv7TensorSuperopt => {
-            let art = build_rwkv7_tensor_superopt_artifact();
-            serde_json::to_value(art).map_err(|e| e.to_string())
-        }
-        LowerRequest::EmitRwkv7Scaled {
-            preset,
-            hf_config_json,
-            config,
-        } => {
-            let cfg = if let Some(c) = config {
-                c
-            } else if let Some(js) = hf_config_json {
-                Rwkv7ModelConfig::from_hf_config_json(&js, None)?
-            } else if let Some(p) = preset {
-                Rwkv7ModelConfig::from_preset(&p)?
-            } else {
-                Rwkv7ModelConfig::preset_1b5()
-            };
-            let art = build_rwkv7_scaled_artifact(cfg)?;
-            serde_json::to_value(art).map_err(|e| e.to_string())
         }
         LowerRequest::CrossoverSearch(payload) => {
             let CrossoverSearchPayload {
@@ -2905,114 +2633,6 @@ fn main() {
         );
         return;
     }
-    if matches!(
-        args.get(1).map(String::as_str),
-        Some("certify-kernel" | "unified-certify")
-    ) {
-        let is_unified = args[1] == "unified-certify";
-        let rest = &args[2..];
-        let ngraph_path = match rest.first() {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error": format!("{} requires <KERNEL.ngraph>", args[1])})
-                );
-                std::process::exit(2);
-            }
-        };
-        let db_path = match cli_arg_val(rest, "--db") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error": format!("{} requires --db <PATH>", args[1])})
-                );
-                std::process::exit(2);
-            }
-        };
-        let backend = cli_arg_val(rest, "--backend").unwrap_or_else(|| "redb".to_string());
-        let workspace =
-            PathBuf::from(cli_arg_val(rest, "--workspace").unwrap_or_else(|| ".".to_string()));
-        let export_dir = cli_arg_val(rest, "--export-dir").map(PathBuf::from);
-        let (f32_min, f32_max) = match cli_arg_val(rest, "--f32-bound") {
-            Some(s) => match s.split_once(':') {
-                Some((lo, hi)) => (
-                    lo.parse::<f64>().unwrap_or(-4.0),
-                    hi.parse::<f64>().unwrap_or(4.0),
-                ),
-                None => (-4.0, 4.0),
-            },
-            None => (-4.0, 4.0),
-        };
-        let cargs = CertifyArgs {
-            ngraph_path,
-            db_path,
-            backend,
-            workspace,
-            export_dir,
-            f32_min,
-            f32_max,
-        };
-        let res = if is_unified {
-            run_unified_certify(&cargs)
-        } else {
-            run_certify_kernel(&cargs)
-        };
-        match res {
-            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("build-native") {
-        let rest = &args[2..];
-        let from_codebase_db = cli_arg_val(rest, "--from-codebase").map(PathBuf::from);
-        let noble_path = if from_codebase_db.is_none() {
-            rest.first()
-                .filter(|s| !s.starts_with("--"))
-                .map(PathBuf::from)
-        } else {
-            None
-        };
-        let entry_name = cli_arg_val(rest, "--entry").unwrap_or_else(|| "noble_main".to_string());
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"build-native requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let backend = cli_arg_val(rest, "--backend").unwrap_or_else(|| "redb".to_string());
-        let workspace =
-            PathBuf::from(cli_arg_val(rest, "--workspace").unwrap_or_else(|| ".".to_string()));
-        let link_exe = cli_has_flag(rest, "--link-exe");
-        let no_libc = cli_has_flag(rest, "--no-libc");
-        let bargs = BuildNativeArgs {
-            noble_path,
-            from_codebase_db,
-            backend,
-            entry_name,
-            out_dir,
-            link_exe,
-            no_libc,
-            workspace,
-        };
-        match run_build_native(&bargs) {
-            Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
     if args.get(1).map(String::as_str) == Some("build-ffi") {
         let rest = &args[2..];
         let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
@@ -3138,356 +2758,7 @@ fn main() {
         }
         return;
     }
-    if args.get(1).map(String::as_str) == Some("lsp") {
-        match run_lsp_stdio() {
-            Ok(code) => std::process::exit(code),
-            Err(e) => {
-                eprintln!("noble-lsp error: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.get(1).map(String::as_str) == Some("check") {
-        let rest = &args[2..];
-        let nssa_path = match rest.first().filter(|s| !s.starts_with("--")) {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"check requires <FILE.nssa> [--verify-alive2]"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let verify_alive2 = cli_has_flag(rest, "--verify-alive2");
-        let fn_filter = cli_arg_val(rest, "--fn");
-        let cargs = CheckCliArgs {
-            nssa_path,
-            verify_alive2,
-            fn_filter,
-        };
-        match run_check_cli(&cargs) {
-            Ok((val, ok)) => {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-                if !ok {
-                    std::process::exit(1);
-                }
-            }
-            Err(e) => {
-                println!("{}", serde_json::json!({"status": "error", "error": e}));
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("lower-rwkv7-1b5") {
-        let rest = &args[2..];
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"lower-rwkv7-1b5 requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        let art = build_rwkv7_1b5_artifact();
-        let ptx_path = out_dir.join("rwkv7_1b5_noble.ptx");
-        let runner_path = out_dir.join("rwkv7_1b5_runner.c");
-        let plan_path = out_dir.join("rwkv7_1b5_async_plan.json");
-        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
-            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
-            .and_then(|()| std::fs::write(&plan_path, &art.async_plan_json))
-        {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "model_name": art.model_name,
-                "num_layers": art.num_layers,
-                "hidden_size": art.hidden_size,
-                "num_heads": art.num_heads,
-                "head_dim": art.head_dim,
-                "ffn_size": art.ffn_size,
-                "vocab_size": art.vocab_size,
-                "ptx_path": ptx_path.display().to_string(),
-                "runner_c_path": runner_path.display().to_string(),
-                "async_plan_path": plan_path.display().to_string(),
-                "ptx_blake3": art.ptx_blake3,
-                "kernel_names": art.kernel_names,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-rwkv7-constrained") {
-        let rest = &args[2..];
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"emit-rwkv7-constrained requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        let art = build_rwkv7_constrained_artifact();
-        let ptx_path = out_dir.join("rwkv7_constrained_noble.ptx");
-        let runner_path = out_dir.join("rwkv7_constrained_runner.c");
-        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
-            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
-        {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "schema": art.schema,
-                "model_name": art.model_name,
-                "num_layers": art.num_layers,
-                "hidden_size": art.hidden_size,
-                "num_heads": art.num_heads,
-                "head_dim": art.head_dim,
-                "ffn_size": art.ffn_size,
-                "vocab_size": art.vocab_size,
-                "mask_words_u32": art.mask_words_u32,
-                "ptx_path": ptx_path.display().to_string(),
-                "runner_c_path": runner_path.display().to_string(),
-                "ptx_blake3": art.ptx_blake3,
-                "runner_c_blake3": art.runner_c_blake3,
-                "kernel_names": art.kernel_names,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("lower-rwkv7-1b5-fast") {
-        let rest = &args[2..];
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"lower-rwkv7-1b5-fast requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        let art = build_rwkv7_1b5_fast_artifact();
-        let ptx_path = out_dir.join("rwkv7_1b5_fast_noble.ptx");
-        let runner_path = out_dir.join("rwkv7_1b5_fast_runner.c");
-        let metal_kernel_path = out_dir.join("rwkv7_1b5_kernels.metal");
-        let metal_py_path = out_dir.join("rwkv7_1b5_metal.py");
-        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
-            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
-            .and_then(|()| std::fs::write(&metal_kernel_path, &art.metal_kernel_source))
-            .and_then(|()| std::fs::write(&metal_py_path, &art.metal_py_source))
-        {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "model_name": art.model_name,
-                "num_layers": art.num_layers,
-                "hidden_size": art.hidden_size,
-                "num_heads": art.num_heads,
-                "head_dim": art.head_dim,
-                "ffn_size": art.ffn_size,
-                "vocab_size": art.vocab_size,
-                "ptx_path": ptx_path.display().to_string(),
-                "runner_c_path": runner_path.display().to_string(),
-                "metal_kernel_path": metal_kernel_path.display().to_string(),
-                "metal_py_path": metal_py_path.display().to_string(),
-                "ptx_blake3": art.ptx_blake3,
-                "metal_blake3": art.metal_blake3,
-                "kernel_names": art.kernel_names,
-                "metal_kernel_names": art.metal_kernel_names,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-rwkv7-tensor-superopt") {
-        let rest = &args[2..];
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"emit-rwkv7-tensor-superopt requires --out-dir <DIR>"})
-                );
-                std::process::exit(2);
-            }
-        };
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        let art = build_rwkv7_tensor_superopt_artifact();
-        let ptx_path = out_dir.join("rwkv7_tensor_superopt_noble.ptx");
-        let runner_path = out_dir.join("rwkv7_tensor_superopt_runner.c");
-        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
-            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
-        {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "schema": art.schema,
-                "model_name": art.model_name,
-                "num_layers": art.num_layers,
-                "hidden_size": art.hidden_size,
-                "num_heads": art.num_heads,
-                "head_dim": art.head_dim,
-                "ffn_size": art.ffn_size,
-                "vocab_size": art.vocab_size,
-                "mask_words_u32": art.mask_words_u32,
-                "ptx_path": ptx_path.display().to_string(),
-                "runner_c_path": runner_path.display().to_string(),
-                "ptx_blake3": art.ptx_blake3,
-                "runner_c_blake3": art.runner_c_blake3,
-                "kernel_names": art.kernel_names,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
-    if args.get(1).map(String::as_str) == Some("emit-rwkv7-scaled") {
-        let rest = &args[2..];
-        let out_dir = match cli_arg_val(rest, "--out-dir") {
-            Some(p) => PathBuf::from(p),
-            None => {
-                println!(
-                    "{}",
-                    serde_json::json!({"status":"error","error":"emit-rwkv7-scaled requires --out-dir <DIR> [--preset <1.5b|2.9b|7.2b|13.3b>] [--config <CONFIG.json>]"})
-                );
-                std::process::exit(2);
-            }
-        };
-        let cfg = if let Some(cfg_path) = cli_arg_val(rest, "--config") {
-            let raw = match std::fs::read_to_string(&cfg_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status":"error","error": format!("failed reading {cfg_path}: {e}")})
-                    );
-                    std::process::exit(1);
-                }
-            };
-            let name_ov = cli_arg_val(rest, "--model-name");
-            match Rwkv7ModelConfig::from_hf_config_json(&raw, name_ov.as_deref()) {
-                Ok(c) => c,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"status":"error","error": e}));
-                    std::process::exit(1);
-                }
-            }
-        } else if let Some(preset) = cli_arg_val(rest, "--preset") {
-            match Rwkv7ModelConfig::from_preset(&preset) {
-                Ok(c) => c,
-                Err(e) => {
-                    println!("{}", serde_json::json!({"status":"error","error": e}));
-                    std::process::exit(2);
-                }
-            }
-        } else {
-            Rwkv7ModelConfig::preset_1b5()
-        };
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        let art = match build_rwkv7_scaled_artifact(cfg) {
-            Ok(a) => a,
-            Err(e) => {
-                println!("{}", serde_json::json!({"status":"error","error": e}));
-                std::process::exit(1);
-            }
-        };
-        let ptx_path = out_dir.join("rwkv7_scaled_noble.ptx");
-        let runner_path = out_dir.join("rwkv7_scaled_runner.c");
-        let config_path = out_dir.join("rwkv7_scaled_config.json");
-        if let Err(e) = std::fs::write(&ptx_path, &art.ptx_source)
-            .and_then(|()| std::fs::write(&runner_path, &art.runner_c_source))
-            .and_then(|()| std::fs::write(&config_path, &art.config_json))
-        {
-            println!(
-                "{}",
-                serde_json::json!({"status":"error","error": e.to_string()})
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": "ok",
-                "schema": art.schema,
-                "config": art.config,
-                "estimated_params": art.estimated_params,
-                "ptx_path": ptx_path.display().to_string(),
-                "runner_c_path": runner_path.display().to_string(),
-                "config_path": config_path.display().to_string(),
-                "ptx_blake3": art.ptx_blake3,
-                "runner_c_blake3": art.runner_c_blake3,
-                "kernel_names": art.kernel_names,
-            }))
-            .unwrap_or_default()
-        );
-        return;
-    }
+    // (Retired research-only lsp / check / rwkv7 subcommands with crates/noble-research)
     if args.get(1).map(String::as_str) == Some("crossover-search") {
         let rest = &args[2..];
         let input = if let Some(req_path) = cli_arg_val(rest, "--request") {

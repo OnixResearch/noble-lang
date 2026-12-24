@@ -64,7 +64,6 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-ssa/src/block_params.rs",
     "crates/noble-ssa/src/sw_merkle_bridge.rs",
     "crates/noble-embed/src",
-    "crates/noble-research/src",
     "crates/noble-ci-gates/src",
     "crates/noble-spec-dossier/src",
     "crates/noble-spec-dossier/tests",
@@ -103,7 +102,6 @@ const GATE2_CRATE_ROOTS: &[&str] = &[
     "crates/noble-pcc-core/src/lib.rs",
     "crates/noble-verified-cores/src/lib.rs",
     "crates/noble-embed/src/lib.rs",
-    "crates/noble-research/src/lib.rs",
     "crates/noble-ci-gates/src/lib.rs",
     "crates/noble-ci-gates/src/main.rs",
     "crates/noble-spec-dossier/src/lib.rs",
@@ -1060,7 +1058,7 @@ fn line_has_synthetic_verified(line: &str) -> bool {
 
 fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
     let mut hits = Vec::new();
-    for dir_rel in ["crates/noble-lower/src", "crates/noble-research/src"] {
+    for dir_rel in ["crates/noble-lower/src"] {
         let mut files = Vec::new();
         walk_files(&root.join(dir_rel), &mut files)?;
         if files.is_empty() {
@@ -1086,7 +1084,7 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
         );
     }
     Ok(
-        "8/20 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+        "8/20 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/"
             .to_string(),
     )
 }

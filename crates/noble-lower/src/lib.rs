@@ -21,7 +21,6 @@ pub mod avx2_emit;
 pub mod bp_o1_dispatch;
 pub mod bridge_audit;
 pub mod build_ffi;
-pub mod certify_pipeline;
 pub mod crossover_search;
 pub mod emit_kernels;
 pub use noble_ssa::flat_eval;
@@ -77,11 +76,6 @@ pub mod zk_air_emit;
 
 pub use noble_isa_lap;
 pub use noble_pcc::pcc_elf;
-pub use noble_research::{
-    certify, equiv, lower_cuda_hip, lower_gemm_tiled, lower_mlir, lower_mlx, lower_rwkv7_1b5,
-    lower_rwkv7_1b5_fast, lower_rwkv7_layer, lower_rwkv7_scaled, lower_wkv7_scan, lsp_server,
-    rwkv7_constrained_decode, rwkv7_tensor_superopt,
-};
 pub use noble_ssa::{
     affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
 };
