@@ -1,0 +1,98 @@
+= Ten Recursive Subtractive TCB Hardening Passes (Passes 6-15)
+:scope: noble
+:status: verified
+:date: 2026-12-24
+
+== Summary
+
+Executed **10 consecutive zero-headroom Subtractive TCB Hardening & Monotonic Ratcheting passes**
+(Passes 6–15) on `main`, eliminating dead `mprotect(PROT_READ|PROT_EXEC)` harnesses, retiring an
+orphaned `tools/` directory, collapsing **two duplicate JSON parsers** (`JsonCursor` and
+`mini_json::Parser`) onto the single canonical `#![no_std]` Verus-backed `NdjsonCursor`,
+deduplicating `#![no_std]` `.npkg`, `NLD1`, `evidence`, `noble-witness-check`, and `NoStdLeanKernel`
+paths, and raising the compile-time forgery-proof floors. Every pass verified **22/22
+`check-tcb-hygiene` gates** and strict git-history monotonicity (`cargo xtask ratchet-scorecard
+--check-monotonic-against origin/main`).
+
+=== Pass-by-Pass Ledger (Passes 6–15)
+
+1. **Pass 6 (`3de01e4c`) — Collapse `raw_mprotect_exec_sites` (`5 -> 3`, `-1,390` LOC):**
+   * Deleted two zero-caller embedded-C `mprotect(..., PROT_READ | PROT_EXEC)` silicon parity
+     harnesses: `run_r5_composed_nvme_guarded_silicon_parity`
+     (`crates/noble-lower/src/store_world_regalloc.rs`) and `run_superopt_guarded_silicon_parity`
+     (`crates/noble-lower/src/store_world_superopt.rs`).
+   * Tightened `RAW_MPROTECT_EXEC_SITES` in `xtask/src/admission_gate.rs` and
+     `docs/ratchet-ledger.json` (`5 -> 3`).
+2. **Pass 7 (`d0c53589`) — Retire Orphaned `tools/noble-core/` (`tools_dirs: 27 -> 26`):**
+   * Relocated the sole historical receipt (`noble-core-hourglass-receipt.json`) to
+     `verification/gpu-lower/receipts/`, updated dashboard references
+     (`tools/noble-wasm-unikernel/demos/dashboard/verify-dashboard.mjs` **6/6 PASS**), and deleted
+     `tools/noble-core/`.
+   * Tightened `TOOLS_DIR_CEILING` in `xtask/src/hygiene.rs`, `docs/ratchet-ledger.json`, and
+     `docs/SCOPE_CARD.md` (`27 -> 26`).
+3. **Pass 8 (`a3ee5c7a`) — Collapse `JsonCursor` onto Verus-Backed `NdjsonCursor` (`-156` `noble-pcc` / `-120` TCB LOC):**
+   * Exposed `noble_verify_core::option_b_dag::NdjsonCursor` and collapsed the 190-line duplicate
+     `JsonCursor` parser in `crates/noble-pcc/src/release/option_b_sandbox.rs` onto a thin
+     delegating wrapper, breaking the `16,000`-line barrier in `noble-pcc` (`16,128 -> 15,972`).
+   * Tightened `PCC_PROD_LOC_CEILING: 16,140 -> 15,980` and
+     `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,660 -> 64,540` across `xtask/src/hygiene.rs`,
+     `docs/ratchet-ledger.json`, `docs/SCOPE_CARD.md`, and `README.md`.
+4. **Pass 9 (`cbc92a95`) — Collapse `npkg_core` / `npkg_v3_core` Structural Twins (`-75` TCB LOC):**
+   * Extracted shared `checked_slice_with`, `verify_zero_gaps_with`, and `decode_nul_padded_with`
+     in `crates/noble-verify-core/src/npkg_core.rs` and delegated `npkg_v3_core.rs` onto them.
+   * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,540 -> 64,465` (`64,456` actual).
+5. **Pass 10 (`88eb4be4`) — Collapse `binary_delta_export` Index & List Loops (`-57` TCB LOC):**
+   * Unified `check_name_idx_nonzero`/`check_name_idx_opt`/`check_level_idx` via
+     `check_idx_inclusive` and collapsed 6 duplicated `MAX_DELTA_LIST_ITEMS`-bounded list decode
+     loops onto `BinCursor::read_bounded_vec` in
+     `crates/noble-verify-core/src/binary_delta_export.rs`.
+   * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,465 -> 64,410` (`64,399` actual).
+6. **Pass 11 (`039b5023`) — Collapse `noble-witness-check` LMS/HSS Wrappers (`-48` TCB LOC):**
+   * Deleted zero-caller `verify_npkg_v3_with_hss_code_bound` and collapsed `verify_npkg_v3_with_lms`,
+     `verify_npkg_v3_with_lms_bound`, and `verify_npkg_v3_with_lms_code_bound` onto one private
+     `verify_npkg_v3_with_lms_policy` helper in `crates/noble-witness-check/src/npkg_v3.rs`.
+   * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,410 -> 64,360` (`64,351` actual).
+7. **Pass 12 (`45c93a9c`) — Collapse `evidence` Obligations & Raise Forgery Proof Floors (`compile_fail: 26 -> 28`, `type_tripwires: 23 -> 25`, `-10` TCB LOC):**
+   * Collapsed the 7 repeated obligation checks in
+     `CallerVisibleMemoryObligations::check_complete_for_callable_callee` into an exhaustive array
+     loop (`0` `..` wildcards).
+   * Added `compile_fail,E0451` struct-literal forgery doctests (verified via `cargo test -p
+     noble-verify-core --doc`: **23/23 PASS**) and `TypeTripwire` entries for
+     `ConsumerAuthorityToken` and `AdmissionCapability`.
+   * Tightened `docs/ratchet-ledger.json` & `xtask/src/admission_gate.rs`:
+     `compile_fail_proofs_min: 26 -> 28`, `type_tripwires_min: 23 -> 25`,
+     `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,360 -> 64,350` (`64,341` actual).
+8. **Pass 13 (`d05daa55`) — Collapse `NoStdLeanKernel` Offset Rewriter, Nat Table & Def/Opaque Twins (`-199` TCB LOC):**
+   * Unified `instantiate_rev_memo` and `abstract_fvar_memo` (and `Lam`/`ForallE` binder arms) into
+     a single typed `OffsetRewrite` + `rewrite_offset_memo` pass, replaced the 8-branch
+     `Nat.*` `if/else` chain with a table lookup, and merged the verbatim `Def`/`Opaque` arms in
+     `crates/noble-verify-core/src/lean_kernel_nostd.rs`.
+   * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,350 -> 64,150` (`64,142` actual).
+9. **Pass 14 (`f6ec2a30`) — Collapse Duplicate `mini_json::Parser` onto `NdjsonCursor` (`-186` TCB LOC):**
+   * Added `NdjsonCursor::parse_null` and `NdjsonCursor::parse_int_raw_token` and replaced the
+     245-line duplicate `mini_json::Parser` in `crates/noble-verify-core/src/witness_envelope.rs`
+     with direct delegation to `NdjsonCursor` (breaking the `64,000`-line unverified Rust TCB
+     barrier: `64,142 -> 63,956`).
+   * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,150 -> 63,965` (`63,956` actual).
+10. **Pass 15 — Collapse `.npkg` v3 ISA Gap Padding Twins & Prune Dead R5 Helper (`-31` TCB LOC, `-22` compiler LOC):**
+    * Collapsed `Aarch64Neon`/`Riscv64` 4-byte aligned NOP checks onto `verify_v3_word4_gap` and
+      unified `X86_64*`/`Wasm32` byte-padding checks (zero `unreachable!()` / panics) in
+      `crates/noble-verify-core/src/npkg_v3_core.rs`.
+    * Deleted dead `compile_r5_composed_root_pair_with_nvme_ssa` and its unused import in
+      `crates/noble-lower/src/pure_noble_os/r5_composed.rs`.
+    * Tightened `UNVERIFIED_TCB_PROD_LOC_CEILING: 63,965 -> 63,930` (`63,925` actual).
+
+== Cumulative 10-Pass Subtractive Scorecard (Passes 6–15)
+
+* **Choke points & sprawl collapsed:** `raw_mprotect_exec_sites: 5 -> 3`, `tools_dirs: 27 -> 26`,
+  3 separate TCB JSON parsers (`JsonCursor`, `mini_json::Parser`, `NdjsonCursor`) collapsed to
+  **1** canonical `#![no_std]` Verus-backed `NdjsonCursor`.
+* **Invariants shifted left:** `compile_fail_proofs_min: 26 -> 28`, `type_tripwires_min: 23 -> 25`
+  (`ConsumerAuthorityToken` & `AdmissionCapability` non-forgery locked at compile time + Gate 17).
+* **TCB LOC ratchets tightened:** `noble_pcc_prod_loc: 16,140 -> 15,980` (`15,972` actual, `-156`
+  prod LOC), `unverified_tcb_prod_loc: 64,660 -> 63,930` (`63,925` actual, **`-726` prod TCB LOC**
+  plus **`-1,412` dead compiler/harness LOC**).
+* **Next highest-leverage target:** `raw_mprotect_exec_sites (3 -> 1)` (remaining 3 embedded C
+  silicon-harness templates) and `non_rust_exec_map_files (11 -> 0)`.
+
+Upstream Friction: vein: sub-block clone detector can pair a parent `#loop` with its directly nested `#match` in `--scorecard` (worked around by inspecting cluster member line ranges; candidate upstream dedup filter in `OnixResearch/vein`).

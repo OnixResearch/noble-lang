@@ -1607,6 +1607,36 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
 const AARCH64_NOP_LE: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
 const RISCV64_NOP_LE: [u8; 4] = [0x13, 0x00, 0x00, 0x00];
 
+fn verify_v3_word4_gap(
+    gap: &[u8],
+    gap_offset: usize,
+    label: &str,
+    nop: [u8; 4],
+    nop_hex: &str,
+) -> Result<(), NpkgV3Error> {
+    if gap.iter().all(|&b| b == 0x00) {
+        return Ok(());
+    }
+    if gap_offset % 4 != 0 || gap.len() % 4 != 0 {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::ProofTampered,
+            format!("unaligned non-zero {label} gap at exec_text+{gap_offset} (len={})", gap.len()),
+        ));
+    }
+    for (idx, chunk) in gap.chunks_exact(4).enumerate() {
+        if chunk != [0, 0, 0, 0] && chunk != nop {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::ProofTampered,
+                format!(
+                    "unverified executable {label} gap word at exec_text+{} (expected 0x00000000 or NOP {nop_hex})",
+                    gap_offset.saturating_add(idx.saturating_mul(4))
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_v3_gap_padding_for_isa(
     gap: &[u8],
     gap_offset: usize,
@@ -1618,13 +1648,16 @@ fn verify_v3_gap_padding_for_isa(
     match isa {
         NpkgCoreIsaProfile::X86_64Baseline
         | NpkgCoreIsaProfile::X86_64Avx2
-        | NpkgCoreIsaProfile::X86_64Avx512Vl => {
+        | NpkgCoreIsaProfile::X86_64Avx512Vl
+        | NpkgCoreIsaProfile::Wasm32 => {
+            let allow_x86 = !matches!(isa, NpkgCoreIsaProfile::Wasm32);
             for (rel, &b) in gap.iter().enumerate() {
-                if b != 0x00 && b != 0x90 && b != 0xcc {
+                if b != 0x00 && (!allow_x86 || (b != 0x90 && b != 0xcc)) {
+                    let expected = if allow_x86 { "0x00/0x90/0xCC" } else { "0x00" };
                     return Err(NpkgV3Error::new(
                         NpkgV3ErrorKind::ProofTampered,
                         format!(
-                            "unverified executable gap byte 0x{b:02x} at exec_text+{} (expected 0x00/0x90/0xCC padding)",
+                            "unverified executable gap byte 0x{b:02x} at exec_text+{} (expected {expected} padding)",
                             gap_offset.saturating_add(rel)
                         ),
                     ));
@@ -1632,72 +1665,8 @@ fn verify_v3_gap_padding_for_isa(
             }
             Ok(())
         }
-        NpkgCoreIsaProfile::Aarch64Neon => {
-            if gap.iter().all(|&b| b == 0x00) {
-                return Ok(());
-            }
-            if gap_offset % 4 != 0 || gap.len() % 4 != 0 {
-                return Err(NpkgV3Error::new(
-                    NpkgV3ErrorKind::ProofTampered,
-                    format!(
-                        "unaligned non-zero AArch64 gap at exec_text+{gap_offset} (len={})",
-                        gap.len()
-                    ),
-                ));
-            }
-            for (idx, chunk) in gap.chunks_exact(4).enumerate() {
-                if chunk != [0, 0, 0, 0] && chunk != AARCH64_NOP_LE {
-                    return Err(NpkgV3Error::new(
-                        NpkgV3ErrorKind::ProofTampered,
-                        format!(
-                            "unverified executable AArch64 gap word at exec_text+{} (expected 0x00000000 or NOP 0x1f2003d5)",
-                            gap_offset.saturating_add(idx.saturating_mul(4))
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        }
-        NpkgCoreIsaProfile::Riscv64 => {
-            if gap.iter().all(|&b| b == 0x00) {
-                return Ok(());
-            }
-            if gap_offset % 4 != 0 || gap.len() % 4 != 0 {
-                return Err(NpkgV3Error::new(
-                    NpkgV3ErrorKind::ProofTampered,
-                    format!(
-                        "unaligned non-zero RISC-V 64 gap at exec_text+{gap_offset} (len={})",
-                        gap.len()
-                    ),
-                ));
-            }
-            for (idx, chunk) in gap.chunks_exact(4).enumerate() {
-                if chunk != [0, 0, 0, 0] && chunk != RISCV64_NOP_LE {
-                    return Err(NpkgV3Error::new(
-                        NpkgV3ErrorKind::ProofTampered,
-                        format!(
-                            "unverified executable RISC-V 64 gap word at exec_text+{} (expected 0x00000000 or NOP 0x00000013)",
-                            gap_offset.saturating_add(idx.saturating_mul(4))
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        }
-        NpkgCoreIsaProfile::Wasm32 => {
-            for (rel, &b) in gap.iter().enumerate() {
-                if b != 0x00 {
-                    return Err(NpkgV3Error::new(
-                        NpkgV3ErrorKind::ProofTampered,
-                        format!(
-                            "unverified non-zero wasm32 gap byte 0x{b:02x} at exec_text+{}",
-                            gap_offset.saturating_add(rel)
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        }
+        NpkgCoreIsaProfile::Aarch64Neon => verify_v3_word4_gap(gap, gap_offset, "AArch64", AARCH64_NOP_LE, "0x1f2003d5"),
+        NpkgCoreIsaProfile::Riscv64 => verify_v3_word4_gap(gap, gap_offset, "RISC-V 64", RISCV64_NOP_LE, "0x00000013"),
     }
 }
 

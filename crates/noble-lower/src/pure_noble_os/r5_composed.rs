@@ -24,9 +24,7 @@ use super::asm_bridge::{
 use super::composed_root::ComposedRootCalleePlacement;
 use super::elf_layout::{write_u16_le, write_u32_le, write_u64_le};
 use super::layout::*;
-use crate::store_world_emit::{
-    compile_store_world_ssa_to_linked_elf, compile_store_world_ssa_with_link_inputs,
-};
+use crate::store_world_emit::compile_store_world_ssa_to_linked_elf;
 use crate::store_world_regalloc::{
     compile_store_world_regalloc_ssa_with_link_table, RegallocCalleeAbiKind, RegallocEmitMode,
 };
@@ -590,25 +588,6 @@ pub(super) fn prepare_r5_composed_inputs_with_nvme_ssa(
         label_by_fn,
         cand_len,
     })
-}
-
-/// Compile BOTH `CanonicalLinkedPcc` AND baseline stack-slot linked binaries for
-/// `os_step_root_nvme_auth_v2` linked with any candidate Child 3 NVMe queue `.nssa` source
-/// (used by the parameterized AMD Zen 5 guarded silicon differential parity harness).
-pub(crate) fn compile_r5_composed_root_pair_with_nvme_ssa(
-    nvme_queue_ssa: &str,
-) -> Result<(Vec<u8>, Vec<u8>), CallError> {
-    let prep = prepare_r5_composed_inputs_with_nvme_ssa(nvme_queue_ssa)?;
-    let canonical = compile_store_world_regalloc_ssa_with_link_table(
-        &prep.root_ssa,
-        None,
-        &prep.link_table,
-        RegallocCalleeAbiKind::StackStoreWorld,
-        RegallocEmitMode::CanonicalLinkedPcc,
-    )?;
-    let baseline =
-        compile_store_world_ssa_with_link_inputs(&prep.root_ssa, None, &prep.link_table)?;
-    Ok((canonical.linked_text_bytes, baseline.linked_text_bytes))
 }
 
 /// Compile the 4 Step 2/3 certified child leaves (parameterized over Child 3 NVMe queue `.nssa`)
