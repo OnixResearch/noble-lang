@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pure `#![no_std]` + `alloc` SP 800-208 / RFC 8554 1-level LMS & 2-level HSS verification wrapper
-//! delegating all cryptographic primitives directly to Verus-verified `noble_pcc_elf_core::pqc_lms_core`.
+//! Pure `#![no_std]` + `alloc` SP 800-208 / RFC 8554 1-level LMS & 2-level HSS verification wrapper.
 
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use noble_pcc_elf_core::pqc_lms_core::{self, CoreLmsTreeHeight, PqcLmsCoreError};
@@ -8,10 +7,9 @@ use noble_pcc_elf_core::tcb_parsers::strict_json_core::decode_hex_nibble;
 use crate::recipe::{define_coded_error, ensure, impl_getters, pub_err_codes};
 
 pub use noble_pcc_elf_core::pqc_lms_core::{
-    keccak_f1600, sha3_384, sha3_512, shake256, shake256_32, HSS_L2_H10_SIGNATURE_BYTES,
-    HSS_L2_H5_SIGNATURE_BYTES, HSS_L2_LEVELS, HSS_L2_NSP, HSS_PUBKEY_BYTES, LMOTS_N, LMOTS_P,
-    LMS_H10_MAX_LEAVES, LMS_H10_SIGNATURE_BYTES, LMS_H10_TREE_HEIGHT, LMS_MAX_LEAVES,
-    LMS_MAX_MSG_BYTES, LMS_SHAKE_M32_H10, LMS_SIG_PREFIX_BYTES, LMS_TREE_HEIGHT,
+    keccak_f1600, sha3_384, sha3_512, shake256, shake256_32, HSS_L2_H10_SIGNATURE_BYTES, HSS_L2_H5_SIGNATURE_BYTES, HSS_L2_LEVELS, HSS_L2_NSP,
+    HSS_PUBKEY_BYTES, LMOTS_N, LMOTS_P, LMS_H10_MAX_LEAVES, LMS_H10_SIGNATURE_BYTES, LMS_H10_TREE_HEIGHT, LMS_MAX_LEAVES, LMS_MAX_MSG_BYTES,
+    LMS_SHAKE_M32_H10, LMS_SIG_PREFIX_BYTES, LMS_TREE_HEIGHT,
 };
 
 // Pinned by docs/tcb.lock (checked textually by noble-ci-gates check-tcb-rule-ledger).
@@ -20,11 +18,7 @@ pub const LMOTS_SHAKE_N32_W8: u32 = 0x0000_000c;
 pub const LMS_PUBKEY_BYTES: usize = 56;
 pub const LMS_SIGNATURE_BYTES: usize = 1292;
 pub const LMS_ALGORITHM_LABEL: &str = "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8";
-
-const _: () = assert!(
-    LMS_SHAKE_M32_H5 == pqc_lms_core::LMS_SHAKE_M32_H5 && LMOTS_SHAKE_N32_W8 == pqc_lms_core::LMOTS_SHAKE_N32_W8
-        && LMS_PUBKEY_BYTES == pqc_lms_core::LMS_PUBKEY_BYTES && LMS_SIGNATURE_BYTES == pqc_lms_core::LMS_SIGNATURE_BYTES
-);
+const _: () = assert!(LMS_SHAKE_M32_H5 == pqc_lms_core::LMS_SHAKE_M32_H5 && LMOTS_SHAKE_N32_W8 == pqc_lms_core::LMOTS_SHAKE_N32_W8 && LMS_PUBKEY_BYTES == pqc_lms_core::LMS_PUBKEY_BYTES && LMS_SIGNATURE_BYTES == pqc_lms_core::LMS_SIGNATURE_BYTES);
 
 pub const LMS_DOSSIER_APPROVAL_SIGNATURE_KIND: &str = "lms_shake_m32_h5_cnsa2"; pub const HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H5: &str = "hss_l2_lms_shake_m32_h5_cnsa2";
 pub const HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H10: &str = "hss_l2_lms_shake_m32_h10_cnsa2"; pub const LMS_APPROVAL_SIGNING_DOMAIN: &str = "noble-lms-approval/v1";
@@ -32,9 +26,8 @@ pub const LMS_RECEIPT_SIGNING_DOMAIN: &str = "noble-lms-receipt/v1"; pub const L
 pub const LMS_H10_ALGORITHM_LABEL: &str = "LMS_SHAKE_M32_H10+LMOTS_SHAKE_N32_W8"; pub const HSS_L2_H5_ALGORITHM_LABEL: &str = "HSS_L2(LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8)";
 pub const HSS_L2_H10_ALGORITHM_LABEL: &str = "HSS_L2(LMS_SHAKE_M32_H10+LMOTS_SHAKE_N32_W8)";
 pub_err_codes!(
-    E_LMS_BAD_HEX, E_LMS_BAD_PUBKEY_LEN, E_LMS_BAD_PUBKEY_TYPE, E_LMS_BAD_SIG_LEN, E_LMS_BAD_SIG_TYPE,
-    E_LMS_OOB_LEAF, E_LMS_MSG_TOO_LONG, E_LMS_ROOT_MISMATCH, E_HSS_BAD_LEVELS, E_HSS_BAD_NSP,
-    E_HSS_BAD_PUBKEY_LEN, E_HSS_BAD_SIG_LEN, E_HSS_HEIGHT_MISMATCH,
+    E_LMS_BAD_HEX, E_LMS_BAD_PUBKEY_LEN, E_LMS_BAD_PUBKEY_TYPE, E_LMS_BAD_SIG_LEN, E_LMS_BAD_SIG_TYPE, E_LMS_OOB_LEAF,
+    E_LMS_MSG_TOO_LONG, E_LMS_ROOT_MISMATCH, E_HSS_BAD_LEVELS, E_HSS_BAD_NSP, E_HSS_BAD_PUBKEY_LEN, E_HSS_BAD_SIG_LEN, E_HSS_HEIGHT_MISMATCH,
 );
 pub type PqcLmsError = LmsError;
 define_coded_error!(LmsError, core_error);
@@ -72,35 +65,22 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     for &b in bytes { out.push(char::from(HEX[usize::from(b >> 4)])); out.push(char::from(HEX[usize::from(b & 0x0f)])); }
     out
 }
-
 pub fn decode_hex(hex: &str) -> Result<Vec<u8>, LmsError> {
-    let bytes = hex.as_bytes();
-    ensure!(bytes.len().is_multiple_of(2), LmsError::new(E_LMS_BAD_HEX, format!("odd-length hex string ({} chars)", bytes.len())));
-    bytes.chunks_exact(2).map(|p| {
-        let hi = decode_hex_nibble(p[0]).map_err(|_| LmsError::new(E_LMS_BAD_HEX, format!("invalid hex byte 0x{:02x}", p[0])))?;
-        let lo = decode_hex_nibble(p[1]).map_err(|_| LmsError::new(E_LMS_BAD_HEX, format!("invalid hex byte 0x{:02x}", p[1])))?;
-        Ok((hi << 4) | lo)
-    }).collect()
+    let b = hex.as_bytes();
+    ensure!(b.len().is_multiple_of(2), LmsError::new(E_LMS_BAD_HEX, format!("odd hex len ({})", b.len())));
+    let nib = |c: u8| decode_hex_nibble(c).map_err(|_| LmsError::new(E_LMS_BAD_HEX, format!("bad hex 0x{c:02x}")));
+    b.chunks_exact(2).map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?)).collect()
 }
-
-pub fn ct_root_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    core::hint::black_box(pqc_lms_core::ct_eq_32(core::hint::black_box(a), core::hint::black_box(b)))
-}
-pub fn is_dev_ci_lms_pubkey_bytes(pubkey_bytes_56: &[u8]) -> bool {
-    let digest = *blake3::hash(pubkey_bytes_56).as_bytes();
-    core::hint::black_box(pqc_lms_core::is_dev_ci_digest_ct(core::hint::black_box(&digest)))
-}
-pub fn is_dev_ci_hss_pubkey_bytes(pubkey_bytes_60: &[u8]) -> bool {
-    pqc_lms_core::parse_hss_l2_pubkey_wire(pubkey_bytes_60).is_ok() && is_dev_ci_lms_pubkey_bytes(&pubkey_bytes_60[4..HSS_PUBKEY_BYTES])
-}
+pub fn ct_root_eq(a: &[u8; 32], b: &[u8; 32]) -> bool { core::hint::black_box(pqc_lms_core::ct_eq_32(core::hint::black_box(a), core::hint::black_box(b))) }
+pub fn is_dev_ci_lms_pubkey_bytes(pk56: &[u8]) -> bool { let d = *blake3::hash(pk56).as_bytes(); core::hint::black_box(pqc_lms_core::is_dev_ci_digest_ct(core::hint::black_box(&d))) }
+pub fn is_dev_ci_hss_pubkey_bytes(pk60: &[u8]) -> bool { pqc_lms_core::parse_hss_l2_pubkey_wire(pk60).is_ok() && is_dev_ci_lms_pubkey_bytes(&pk60[4..HSS_PUBKEY_BYTES]) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmsPublicKey { tree_height: LmsTreeHeight, lmots_type: u32, tree_i: [u8; 16], root: [u8; 32] }
 impl_getters!(LmsPublicKey { copy tree_height: LmsTreeHeight, copy lmots_type: u32, cref tree_i: [u8; 16], cref root: [u8; 32] });
-
 impl LmsPublicKey {
     fn from_core(pk: pqc_lms_core::CoreLmsPubkey) -> Self { Self { tree_height: LmsTreeHeight::from_core(pk.height), lmots_type: pk.lmots_type, tree_i: pk.tree_i, root: pk.root } }
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { pqc_lms_core::parse_lms_pubkey_wire(bytes).map(Self::from_core).map_err(|e| map_pqc_core_err(e, "invalid LMS public key")) }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { pqc_lms_core::parse_lms_pubkey_wire(bytes).map(Self::from_core).map_err(|e| map_pqc_core_err(e, "invalid LMS pubkey")) }
     pub fn from_hex(hex: &str) -> Result<Self, LmsError> { Self::from_bytes(&decode_hex(hex.trim())?) }
     pub const fn lms_type(&self) -> u32 { self.tree_height.lms_typecode() }
     pub fn to_bytes(&self) -> [u8; LMS_PUBKEY_BYTES] {
@@ -112,14 +92,13 @@ impl LmsPublicKey {
     pub fn pubkey_blake3(&self) -> [u8; 32] { *blake3::hash(&self.to_bytes()).as_bytes() }
 }
 fn copy_blocks_32<const N: usize>(bytes: &[u8], base: usize) -> [[u8; 32]; N] { core::array::from_fn(|i| { let s = base + i * 32; let mut b = [0u8; 32]; b.copy_from_slice(&bytes[s..s + 32]); b }) }
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum LmsAuthPath { H5([[u8; 32]; LMS_TREE_HEIGHT]), H10([[u8; 32]; LMS_H10_TREE_HEIGHT]) }
+#[derive(Clone, Debug, PartialEq, Eq)] enum LmsAuthPath { H5([[u8; 32]; LMS_TREE_HEIGHT]), H10([[u8; 32]; LMS_H10_TREE_HEIGHT]) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LmsSignature { q: u32, lmots_type: u32, c: [u8; 32], y: [[u8; 32]; LMOTS_P], path: LmsAuthPath }
 impl_getters!(LmsSignature { copy q: u32, copy lmots_type: u32, cref c: [u8; 32], cref y: [[u8; 32]; LMOTS_P] });
 impl LmsSignature {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> {
-        let hdr = pqc_lms_core::validate_lms_signature_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid LMS signature"))?;
+        let hdr = pqc_lms_core::validate_lms_signature_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid LMS sig"))?;
         let mut c = [0u8; 32]; c.copy_from_slice(&bytes[8..40]);
         let path = match LmsTreeHeight::from_core(hdr.height) { LmsTreeHeight::H5 => LmsAuthPath::H5(copy_blocks_32(bytes, LMS_SIG_PREFIX_BYTES)), LmsTreeHeight::H10 => LmsAuthPath::H10(copy_blocks_32(bytes, LMS_SIG_PREFIX_BYTES)) };
         Ok(Self { q: hdr.q, lmots_type: hdr.lmots_type, c, y: copy_blocks_32(bytes, 40), path })
@@ -133,22 +112,14 @@ impl LmsSignature {
         out.extend_from_slice(&self.q.to_be_bytes()); out.extend_from_slice(&self.lmots_type.to_be_bytes()); out.extend_from_slice(&self.c);
         for yi in &self.y { out.extend_from_slice(yi); }
         out.extend_from_slice(&self.lms_type().to_be_bytes());
-        for pk in self.path() { out.extend_from_slice(pk); }
-        out
+        for pk in self.path() { out.extend_from_slice(pk); } out
     }
     pub fn to_hex(&self) -> String { encode_hex(&self.to_bytes()) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedLmsSignature {
-    algorithm: String, lms_type: u32, lmots_type: u32, leaf_index_q: u32,
-    tree_i_hex: String, root_hex: String, pubkey_blake3: String, message_blake3: String, signature_blake3: String,
-}
-impl_getters!(VerifiedLmsSignature {
-    ref algorithm: str, copy lms_type: u32, copy lmots_type: u32, copy leaf_index_q: u32,
-    ref tree_i_hex: str, ref root_hex: str, ref pubkey_blake3: str, ref message_blake3: str, ref signature_blake3: str,
-});
-
+pub struct VerifiedLmsSignature { algorithm: String, lms_type: u32, lmots_type: u32, leaf_index_q: u32, tree_i_hex: String, root_hex: String, pubkey_blake3: String, message_blake3: String, signature_blake3: String }
+impl_getters!(VerifiedLmsSignature { ref algorithm: str, copy lms_type: u32, copy lmots_type: u32, copy leaf_index_q: u32, ref tree_i_hex: str, ref root_hex: str, ref pubkey_blake3: str, ref message_blake3: str, ref signature_blake3: str });
 fn mint_verified_lms(pk: &LmsPublicKey, leaf_index_q: u32, message_blake3: String, sig_wire: &[u8]) -> VerifiedLmsSignature {
     let h = pk.tree_height();
     VerifiedLmsSignature {
@@ -157,10 +128,9 @@ fn mint_verified_lms(pk: &LmsPublicKey, leaf_index_q: u32, message_blake3: Strin
         message_blake3, signature_blake3: encode_hex(blake3::hash(sig_wire).as_bytes()),
     }
 }
-
 pub fn verify_lms_signature(pubkey: &LmsPublicKey, sig: &LmsSignature, msg: &[u8]) -> Result<VerifiedLmsSignature, LmsError> {
     let (pk_wire, sig_wire) = (pubkey.to_bytes(), sig.to_bytes());
-    let hdr = pqc_lms_core::verify_lms_signature_wire(&pk_wire, &sig_wire, msg).map_err(|e| map_pqc_core_err(e, "LMS signature verification failed"))?;
+    let hdr = pqc_lms_core::verify_lms_signature_wire(&pk_wire, &sig_wire, msg).map_err(|e| map_pqc_core_err(e, "LMS verification failed"))?;
     Ok(mint_verified_lms(pubkey, hdr.q, encode_hex(blake3::hash(msg).as_bytes()), &sig_wire))
 }
 
@@ -168,7 +138,7 @@ pub fn verify_lms_signature(pubkey: &LmsPublicKey, sig: &LmsSignature, msg: &[u8
 pub struct HssPublicKey { levels: u32, top_pk: LmsPublicKey }
 impl_getters!(HssPublicKey { copy levels: u32, cref top_pk: LmsPublicKey });
 impl HssPublicKey {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> { Ok(Self { levels: HSS_L2_LEVELS, top_pk: LmsPublicKey::from_core(pqc_lms_core::parse_hss_l2_pubkey_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid HSS public key"))?) }) }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> { Ok(Self { levels: HSS_L2_LEVELS, top_pk: LmsPublicKey::from_core(pqc_lms_core::parse_hss_l2_pubkey_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid HSS pubkey"))?) }) }
     pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> { Self::from_bytes(&decode_hex(hex.trim())?) }
     pub const fn from_top_lms_pubkey(top_pk: LmsPublicKey) -> Self { Self { levels: HSS_L2_LEVELS, top_pk } }
     pub const fn tree_height(&self) -> LmsTreeHeight { self.top_pk.tree_height() }
@@ -182,7 +152,7 @@ pub struct HssSignature { nsp: u32, signed_pub_key_sig: LmsSignature, child_pk: 
 impl_getters!(HssSignature { copy nsp: u32, cref signed_pub_key_sig: LmsSignature, cref child_pk: LmsPublicKey, cref msg_sig: LmsSignature });
 impl HssSignature {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
-        let lay = pqc_lms_core::validate_hss_l2_signature_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid HSS signature"))?;
+        let lay = pqc_lms_core::validate_hss_l2_signature_wire(bytes).map_err(|e| map_pqc_core_err(e, "invalid HSS sig"))?;
         Self::from_parts(LmsSignature::from_bytes(&bytes[4..lay.sig0_end])?, LmsPublicKey::from_bytes(&bytes[lay.sig0_end..lay.child_pk_end])?, LmsSignature::from_bytes(&bytes[lay.child_pk_end..])?)
     }
     pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> { Self::from_bytes(&decode_hex(hex.trim())?) }
@@ -211,19 +181,15 @@ impl_getters!(VerifiedHssAudit {
     ref root_pubkey_blake3: str, ref child_pubkey_blake3: str, ref message_blake3: str, ref signature_blake3: str,
     cref level0_verification: VerifiedLmsSignature, cref level1_verification: VerifiedLmsSignature,
 });
-
 pub fn verify_hss_signature(root_pk: &HssPublicKey, msg: &[u8], sig: &HssSignature) -> Result<VerifiedHssAudit, PqcLmsError> {
-    let HssPublicKey { levels, ref top_pk } = *root_pk;
-    let HssSignature { nsp: _, ref signed_pub_key_sig, ref child_pk, ref msg_sig } = *sig;
+    let (HssPublicKey { levels, top_pk }, HssSignature { nsp: _, signed_pub_key_sig, child_pk, msg_sig }) = (root_pk, sig);
     let (root_wire, hss_sig_wire) = (root_pk.to_bytes(), sig.to_bytes());
-    let v = pqc_lms_core::verify_hss_l2_signature_wire(&root_wire, &hss_sig_wire, msg).map_err(|e| map_pqc_core_err(e, "HSS signature verification failed"))?;
-    let height = LmsTreeHeight::from_core(v.height);
-    let message_blake3 = encode_hex(blake3::hash(msg).as_bytes());
+    let v = pqc_lms_core::verify_hss_l2_signature_wire(&root_wire, &hss_sig_wire, msg).map_err(|e| map_pqc_core_err(e, "HSS verification failed"))?;
+    let (height, message_blake3) = (LmsTreeHeight::from_core(v.height), encode_hex(blake3::hash(msg).as_bytes()));
     let level0_verification = mint_verified_lms(top_pk, v.level0_q, encode_hex(blake3::hash(&child_pk.to_bytes()).as_bytes()), &signed_pub_key_sig.to_bytes());
     let level1_verification = mint_verified_lms(child_pk, v.level1_q, message_blake3.clone(), &msg_sig.to_bytes());
     Ok(VerifiedHssAudit {
-        algorithm: height.hss_l2_algorithm_label().to_string(), levels, tree_height: height,
-        level0_leaf_q: v.level0_q, level1_leaf_q: v.level1_q,
+        algorithm: height.hss_l2_algorithm_label().to_string(), levels: *levels, tree_height: height, level0_leaf_q: v.level0_q, level1_leaf_q: v.level1_q,
         root_pubkey_blake3: encode_hex(&root_pk.pubkey_blake3()), child_pubkey_blake3: encode_hex(&child_pk.pubkey_blake3()),
         message_blake3, signature_blake3: encode_hex(blake3::hash(&hss_sig_wire).as_bytes()), level0_verification, level1_verification,
     })
@@ -231,21 +197,15 @@ pub fn verify_hss_signature(root_pk: &HssPublicKey, msg: &[u8], sig: &HssSignatu
 
 fn concat_domain_digests(domain: &str, digests: &[&[u8; 32]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(domain.len() + 1 + digests.len() * 32);
-    out.extend_from_slice(domain.as_bytes()); out.push(0);
-    for d in digests { out.extend_from_slice(*d); }
-    out
+    out.extend_from_slice(domain.as_bytes()); out.push(0); for d in digests { out.extend_from_slice(*d); } out
 }
 pub fn canonical_approval_signing_message(dossier_b3: &[u8; 32], spec_id: &[u8; 32], contract_id: &[u8; 32], abi_id: &[u8; 32], approved_by: &str, approved_at_utc: &str) -> Result<Vec<u8>, LmsError> {
     let mut out = concat_domain_digests(LMS_APPROVAL_SIGNING_DOMAIN, &[dossier_b3, spec_id, contract_id, abi_id]);
     for (lbl, s) in [("approved_by", approved_by), ("approved_at_utc", approved_at_utc)] {
-        let len = u32::try_from(s.len()).map_err(|_| LmsError::new(E_LMS_MSG_TOO_LONG, format!("{lbl} length exceeds u32::MAX")))?;
+        let len = u32::try_from(s.len()).map_err(|_| LmsError::new(E_LMS_MSG_TOO_LONG, format!("{lbl} > u32::MAX")))?;
         out.extend_from_slice(&len.to_be_bytes()); out.extend_from_slice(s.as_bytes());
     }
     Ok(out)
 }
-pub fn canonical_receipt_signing_message(receipt_b3: &[u8; 32], artifact_b3: &[u8; 32], claim_id: &[u8; 32]) -> Vec<u8> {
-    concat_domain_digests(LMS_RECEIPT_SIGNING_DOMAIN, &[receipt_b3, artifact_b3, claim_id])
-}
-pub fn canonical_spec_manifest_signing_message(manifest_b3: &[u8; 32], spec_id: &[u8; 32], contract_id: &[u8; 32], abi_id: &[u8; 32]) -> Vec<u8> {
-    concat_domain_digests(LMS_SPEC_MANIFEST_DOMAIN, &[manifest_b3, spec_id, contract_id, abi_id])
-}
+pub fn canonical_receipt_signing_message(receipt_b3: &[u8; 32], artifact_b3: &[u8; 32], claim_id: &[u8; 32]) -> Vec<u8> { concat_domain_digests(LMS_RECEIPT_SIGNING_DOMAIN, &[receipt_b3, artifact_b3, claim_id]) }
+pub fn canonical_spec_manifest_signing_message(manifest_b3: &[u8; 32], spec_id: &[u8; 32], contract_id: &[u8; 32], abi_id: &[u8; 32]) -> Vec<u8> { concat_domain_digests(LMS_SPEC_MANIFEST_DOMAIN, &[manifest_b3, spec_id, contract_id, abi_id]) }

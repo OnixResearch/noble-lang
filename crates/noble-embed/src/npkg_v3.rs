@@ -270,7 +270,7 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
 ///
 /// ```compile_fail,E0599
 /// # use noble_embed::npkg_v3::OuroborosAnchoredNpkgV3;
-/// # fn dup<'a>(anchored: &OuroborosAnchoredNpkgV3<'a>) -> OuroborosAnchoredNpkgV3<'a> {
+/// # fn dup<'a>(anchored: OuroborosAnchoredNpkgV3<'a>) -> OuroborosAnchoredNpkgV3<'a> {
 /// anchored.clone()
 /// # }
 /// ```

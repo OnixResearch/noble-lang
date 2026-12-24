@@ -11,12 +11,10 @@ use crate::witness_envelope::mini_json::{escape_json_string, parse_strict_json, 
 pub const PROVEN_BOUND_DIGEST_DOMAIN: &str = "noble-proven-bound-digest/v1";
 pub const MAX_BOUND_EXPR_DEPTH: usize = 32;
 pub_err_codes!(
-    E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_OVERFLOW, E_BOUND_UNIT_MISMATCH, E_BOUND_ACCOUNTING_UNIT_MISMATCH,
-    E_BOUND_UNKNOWN_VAR, E_BOUND_EMPTY_DOMAIN, E_BOUND_INVALID_DOMAIN, E_BOUND_OUT_OF_DOMAIN,
-    E_BOUND_UNDECLARED_VAR, E_BOUND_DOMAIN_MISMATCH, E_BOUND_ACCOUNTING_MISMATCH, E_BOUND_MISSING_THEOREM_REF,
-    E_BOUND_MAX_DEPTH, E_BOUND_JSON_INVALID,
+    E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_OVERFLOW, E_BOUND_UNIT_MISMATCH, E_BOUND_ACCOUNTING_UNIT_MISMATCH, E_BOUND_UNKNOWN_VAR,
+    E_BOUND_EMPTY_DOMAIN, E_BOUND_INVALID_DOMAIN, E_BOUND_OUT_OF_DOMAIN, E_BOUND_UNDECLARED_VAR, E_BOUND_DOMAIN_MISMATCH,
+    E_BOUND_ACCOUNTING_MISMATCH, E_BOUND_MISSING_THEOREM_REF, E_BOUND_MAX_DEPTH, E_BOUND_JSON_INVALID,
 );
-
 define_coded_error!(ResourceBoundError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,12 +35,12 @@ impl AccountingRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InputParamRange { pub min: u64, pub max: Option<u64> }
 impl InputParamRange {
-    pub fn validate(&self, param_name: &str) -> Result<(), ResourceBoundError> {
-        ensure!(is_ascii_alnum_us(param_name), ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("invalid parameter name `{param_name}`")));
-        ensure!(!(self.min == u64::MAX && self.max.is_none()), ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("degenerate unbounded range at u64::MAX for `{param_name}`")));
+    pub fn validate(&self, p: &str) -> Result<(), ResourceBoundError> {
+        ensure!(is_ascii_alnum_us(p), ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("invalid param `{p}`")));
+        ensure!(!(self.min == u64::MAX && self.max.is_none()), ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("degenerate unbounded u64::MAX for `{p}`")));
         if let Some(max) = self.max {
-            ensure!(max != u64::MAX, ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, format!("parameter `{param_name}` max uses forbidden u64::MAX sentinel")));
-            ensure!(self.min <= max, ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("`{param_name}` min ({}) > max ({max})", self.min)));
+            ensure!(max != u64::MAX, ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, format!("param `{p}` max uses forbidden u64::MAX")));
+            ensure!(self.min <= max, ResourceBoundError::new(E_BOUND_INVALID_DOMAIN, format!("`{p}` min ({}) > max ({max})", self.min)));
         }
         Ok(())
     }
@@ -53,13 +51,13 @@ pub struct InputDomain { pub name: String, pub params: BTreeMap<String, InputPar
 impl InputDomain {
     pub fn new(name: impl Into<String>, params: BTreeMap<String, InputParamRange>) -> Result<Self, ResourceBoundError> { let dom = Self { name: name.into(), params }; dom.validate()?; Ok(dom) }
     pub fn validate(&self) -> Result<(), ResourceBoundError> {
-        ensure!(!self.name.is_empty(), ResourceBoundError::new(E_BOUND_OUT_OF_DOMAIN, "InputDomain name must be non-empty"));
-        for (k, r) in &self.params { r.validate(k)?; } Ok(())
+        ensure!(!self.name.is_empty(), ResourceBoundError::new(E_BOUND_OUT_OF_DOMAIN, "InputDomain name empty"));
+        self.params.iter().try_for_each(|(k, r)| r.validate(k))
     }
     pub fn check_point(&self, env: &BTreeMap<String, u64>) -> Result<(), ResourceBoundError> {
         for (p, r) in &self.params {
-            let v = env.get(p).copied().ok_or_else(|| ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("missing domain variable `{p}`")))?;
-            ensure!(r.contains(v), ResourceBoundError::new(E_BOUND_OUT_OF_DOMAIN, format!("value {v} for `{p}` outside domain `{}`", self.name)));
+            let v = env.get(p).copied().ok_or_else(|| ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("missing `{p}`")))?;
+            ensure!(r.contains(v), ResourceBoundError::new(E_BOUND_OUT_OF_DOMAIN, format!("{v} for `{p}` outside `{}`", self.name)));
         } Ok(())
     }
 }
@@ -70,76 +68,60 @@ pub enum BoundExpr {
     Affine2 { coeff_a: u64, var_a: String, coeff_b: u64, var_b: String, offset: u64 },
     Add(Box<BoundExpr>, Box<BoundExpr>), Sum(Vec<BoundExpr>), Mul(Box<BoundExpr>, Box<BoundExpr>), Max(Box<BoundExpr>, Box<BoundExpr>),
 }
-
-fn check_depth(depth: usize) -> Result<(), ResourceBoundError> { ensure!(depth <= MAX_BOUND_EXPR_DEPTH, ResourceBoundError::new(E_BOUND_MAX_DEPTH, format!("BoundExpr depth exceeds {MAX_BOUND_EXPR_DEPTH}"))); Ok(()) }
-fn reject_placeholder_u64(vals: &[u64], msg: &'static str) -> Result<(), ResourceBoundError> { ensure!(!vals.contains(&u64::MAX), ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, msg)); Ok(()) }
-fn lookup_var(env: &BTreeMap<String, u64>, name: &str) -> Result<u64, ResourceBoundError> { env.get(name).copied().ok_or_else(|| ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("unbound variable `{name}`"))) }
-fn validate_var_ident(name: &str) -> Result<(), ResourceBoundError> { ensure!(is_ascii_alnum_us(name), ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("invalid variable `{name}`"))); Ok(()) }
+fn check_depth(depth: usize) -> Result<(), ResourceBoundError> { ensure!(depth <= MAX_BOUND_EXPR_DEPTH, ResourceBoundError::new(E_BOUND_MAX_DEPTH, format!("BoundExpr depth > {MAX_BOUND_EXPR_DEPTH}"))); Ok(()) }
+fn lookup_var(env: &BTreeMap<String, u64>, name: &str) -> Result<u64, ResourceBoundError> { env.get(name).copied().ok_or_else(|| ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("unbound `{name}`"))) }
+fn validate_var_ident(name: &str) -> Result<(), ResourceBoundError> { ensure!(is_ascii_alnum_us(name), ResourceBoundError::new(E_BOUND_UNKNOWN_VAR, format!("invalid var `{name}`"))); Ok(()) }
 
 impl BoundExpr {
-    pub fn validate_no_placeholder(&self) -> Result<(), ResourceBoundError> { self.validate_recursive(0) }
-    pub fn validate_vars_declared(&self, input_domain: &InputDomain) -> Result<(), ResourceBoundError> { self.validate_vars_recursive(input_domain, 0) }
+    pub fn validate_no_placeholder(&self) -> Result<(), ResourceBoundError> {
+        self.visit(0, &|e| match e {
+            Self::Const(v) => { ensure!(*v != u64::MAX, ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, "u64::MAX forbidden")); Ok(()) }
+            Self::Var(n) => validate_var_ident(n),
+            Self::Linear { coeff, var, offset } => { validate_var_ident(var)?; ensure!(*coeff != u64::MAX && *offset != u64::MAX, ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, "u64::MAX forbidden")); Ok(()) }
+            Self::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => {
+                validate_var_ident(var_a)?; validate_var_ident(var_b)?;
+                ensure!([*coeff_a, *coeff_b, *offset].into_iter().all(|v| v != u64::MAX), ResourceBoundError::new(E_BOUND_PLACEHOLDER_FORBIDDEN, "u64::MAX forbidden")); Ok(())
+            }
+            Self::Add(_, _) | Self::Mul(_, _) | Self::Max(_, _) | Self::Sum(_) => Ok(()),
+        })
+    }
+    pub fn validate_vars_declared(&self, dom: &InputDomain) -> Result<(), ResourceBoundError> {
+        let chk = |n: &str| { ensure!(dom.params.contains_key(n), ResourceBoundError::new(E_BOUND_UNDECLARED_VAR, format!("undeclared `{n}` in `{}`", dom.name))); Ok(()) };
+        self.visit(0, &|e| match e { Self::Var(v) | Self::Linear { coeff: _, var: v, offset: _ } => chk(v), Self::Affine2 { coeff_a: _, var_a, coeff_b: _, var_b, offset: _ } => { chk(var_a)?; chk(var_b) } _ => Ok(()) })
+    }
+    fn visit(&self, depth: usize, f: &impl Fn(&Self) -> Result<(), ResourceBoundError>) -> Result<(), ResourceBoundError> {
+        check_depth(depth)?; f(self)?;
+        match self {
+            Self::Add(l, r) | Self::Mul(l, r) | Self::Max(l, r) => { l.visit(depth + 1, f)?; r.visit(depth + 1, f) }
+            Self::Sum(ts) => ts.iter().try_for_each(|t| t.visit(depth + 1, f)),
+            Self::Const(_) | Self::Var(_) | Self::Linear { coeff: _, var: _, offset: _ } | Self::Affine2 { coeff_a: _, var_a: _, coeff_b: _, var_b: _, offset: _ } => Ok(()),
+        }
+    }
     pub fn eval_u64(&self, env: &BTreeMap<String, u64>) -> Result<u64, ResourceBoundError> { self.eval_recursive(env, 0) }
     pub fn to_canonical_json(&self) -> String { let mut out = String::new(); self.write_json(&mut out); out }
     pub fn from_canonical_json(raw: &str) -> Result<Self, ResourceBoundError> { parse_bound_expr_val(&parse_strict_json(raw).map_err(map_bound_json_err)?, 0) }
-
-    fn validate_vars_recursive(&self, domain: &InputDomain, depth: usize) -> Result<(), ResourceBoundError> {
-        check_depth(depth)?;
-        let chk = |n: &str| { ensure!(domain.params.contains_key(n), ResourceBoundError::new(E_BOUND_UNDECLARED_VAR, format!("undeclared variable `{n}` in `{}`", domain.name))); Ok(()) };
-        match self {
-            Self::Const(_) => Ok(()),
-            Self::Var(v) | Self::Linear { coeff: _, var: v, offset: _ } => chk(v),
-            Self::Affine2 { coeff_a: _, var_a, coeff_b: _, var_b, offset: _ } => { chk(var_a)?; chk(var_b) }
-            Self::Add(l, r) | Self::Mul(l, r) | Self::Max(l, r) => { l.validate_vars_recursive(domain, depth + 1)?; r.validate_vars_recursive(domain, depth + 1) }
-            Self::Sum(ts) => ts.iter().try_for_each(|t| t.validate_vars_recursive(domain, depth + 1)),
-        }
-    }
-
-    fn validate_recursive(&self, depth: usize) -> Result<(), ResourceBoundError> {
-        check_depth(depth)?;
-        match self {
-            Self::Const(v) => reject_placeholder_u64(&[*v], "placeholder u64::MAX forbidden"),
-            Self::Var(n) => validate_var_ident(n),
-            Self::Linear { coeff, var, offset } => { validate_var_ident(var)?; reject_placeholder_u64(&[*coeff, *offset], "placeholder u64::MAX forbidden") }
-            Self::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => {
-                validate_var_ident(var_a)?; validate_var_ident(var_b)?;
-                reject_placeholder_u64(&[*coeff_a, *coeff_b, *offset], "placeholder u64::MAX forbidden")
-            }
-            Self::Add(l, r) | Self::Mul(l, r) | Self::Max(l, r) => { l.validate_recursive(depth + 1)?; r.validate_recursive(depth + 1) }
-            Self::Sum(ts) => ts.iter().try_for_each(|t| t.validate_recursive(depth + 1)),
-        }
-    }
-
     fn eval_recursive(&self, env: &BTreeMap<String, u64>, depth: usize) -> Result<u64, ResourceBoundError> {
         check_depth(depth)?;
-        let add = |a, b| checked_bound_add_u64(a, b).map_err(|e| map_bound_core_err(e, format!("u64 bound add failed: {a} + {b}")));
-        let mul = |a, b| checked_bound_mul_u64(a, b).map_err(|e| map_bound_core_err(e, format!("u64 bound mul failed: {a} * {b}")));
+        let add = |a, b| checked_bound_add_u64(a, b).map_err(|e| map_bound_core_err(e, format!("add {a}+{b} failed")));
+        let mul = |a, b| checked_bound_mul_u64(a, b).map_err(|e| map_bound_core_err(e, format!("mul {a}*{b} failed")));
         match self {
-            Self::Const(v) => Ok(*v),
-            Self::Var(n) => lookup_var(env, n),
-            Self::Linear { coeff, var, offset } => {
-                let x = lookup_var(env, var)?;
-                checked_bound_eval_affine(*coeff, x, *offset).map_err(|e| map_bound_core_err(e, format!("affine bound failed for ({coeff}*{var}({x}))+{offset}")))
-            }
-            Self::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => {
-                let (pa, pb) = (mul(*coeff_a, lookup_var(env, var_a)?)?, mul(*coeff_b, lookup_var(env, var_b)?)?);
-                add(add(pa, pb)?, *offset)
-            }
+            Self::Const(v) => Ok(*v), Self::Var(n) => lookup_var(env, n),
+            Self::Linear { coeff, var, offset } => { let x = lookup_var(env, var)?; checked_bound_eval_affine(*coeff, x, *offset).map_err(|e| map_bound_core_err(e, format!("affine ({coeff}*{var}({x}))+{offset} failed"))) }
+            Self::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => add(add(mul(*coeff_a, lookup_var(env, var_a)?)?, mul(*coeff_b, lookup_var(env, var_b)?)?)?, *offset),
             Self::Add(l, r) => add(l.eval_recursive(env, depth + 1)?, r.eval_recursive(env, depth + 1)?),
             Self::Mul(l, r) => mul(l.eval_recursive(env, depth + 1)?, r.eval_recursive(env, depth + 1)?),
             Self::Sum(ts) => ts.iter().try_fold(0u64, |acc, t| add(acc, t.eval_recursive(env, depth + 1)?)),
             Self::Max(l, r) => Ok(l.eval_recursive(env, depth + 1)?.max(r.eval_recursive(env, depth + 1)?)),
         }
     }
-
     fn write_json(&self, out: &mut String) {
-        let mut write_bin = |op: &str, l: &Self, r: &Self| { let _ = write!(out, "{{\"op\":\"{op}\",\"lhs\":"); l.write_json(out); out.push_str(",\"rhs\":"); r.write_json(out); out.push('}'); };
+        let mut bin = |op: &str, l: &Self, r: &Self| { let _ = write!(out, "{{\"op\":\"{op}\",\"lhs\":"); l.write_json(out); out.push_str(",\"rhs\":"); r.write_json(out); out.push('}'); };
         match self {
             Self::Const(v) => { let _ = write!(out, "{{\"op\":\"const\",\"value\":\"{v}\"}}"); }
             Self::Var(n) => { let _ = write!(out, "{{\"op\":\"var\",\"var\":{}}}", escape_json_string(n)); }
             Self::Linear { coeff, var, offset } => { let _ = write!(out, "{{\"op\":\"linear\",\"coeff\":\"{coeff}\",\"var\":{},\"offset\":\"{offset}\"}}", escape_json_string(var)); }
             Self::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => { let _ = write!(out, "{{\"op\":\"affine2\",\"coeff_a\":\"{coeff_a}\",\"var_a\":{},\"coeff_b\":\"{coeff_b}\",\"var_b\":{},\"offset\":\"{offset}\"}}", escape_json_string(var_a), escape_json_string(var_b)); }
-            Self::Add(l, r) => write_bin("add", l, r), Self::Mul(l, r) => write_bin("mul", l, r), Self::Max(l, r) => write_bin("max", l, r),
+            Self::Add(l, r) => bin("add", l, r), Self::Mul(l, r) => bin("mul", l, r), Self::Max(l, r) => bin("max", l, r),
             Self::Sum(ts) => { out.push_str("{\"op\":\"sum\",\"terms\":["); for (i, t) in ts.iter().enumerate() { if i > 0 { out.push(','); } t.write_json(out); } out.push_str("]}"); }
         }
     }
@@ -151,16 +133,12 @@ fn map_bound_core_err(err: AdmissionCoreError, msg: String) -> ResourceBoundErro
     ResourceBoundError::new(code, msg)
 }
 fn map_bound_json_err(err: MiniJsonError) -> ResourceBoundError {
-    match err {
-        MiniJsonError::IntegerOverflow(m) => ResourceBoundError::new(E_BOUND_OVERFLOW, m), MiniJsonError::DepthExceeded => ResourceBoundError::new(E_BOUND_MAX_DEPTH, "BoundExpr JSON exceeded max depth"),
-        MiniJsonError::DuplicateKey(k) => ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("duplicate JSON key `{k}`")), MiniJsonError::Syntax(m) => ResourceBoundError::new(E_BOUND_JSON_INVALID, m),
-    }
+    match err { MiniJsonError::IntegerOverflow(m) => ResourceBoundError::new(E_BOUND_OVERFLOW, m), MiniJsonError::DepthExceeded => ResourceBoundError::new(E_BOUND_MAX_DEPTH, "BoundExpr JSON depth exceeded"), MiniJsonError::DuplicateKey(k) => ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("duplicate key `{k}`")), MiniJsonError::Syntax(m) => ResourceBoundError::new(E_BOUND_JSON_INVALID, m) }
 }
-fn check_bound_keys(obj: &BTreeMap<String, JsonValue>, allowed: &[&str], op: &str) -> Result<(), ResourceBoundError> { check_allowed_keys(obj.keys(), allowed, |k| ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("unknown field `{k}` in BoundExpr `{op}`"))) }
-fn req_field<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str, op: &str) -> Result<&'a JsonValue, ResourceBoundError> { obj.get(key).ok_or_else(|| ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("missing field `{key}` in BoundExpr `{op}`"))) }
+fn check_bound_keys(obj: &BTreeMap<String, JsonValue>, allowed: &[&str], op: &str) -> Result<(), ResourceBoundError> { check_allowed_keys(obj.keys(), allowed, |k| ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("unknown `{k}` in `{op}`"))) }
+fn req_field<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str, op: &str) -> Result<&'a JsonValue, ResourceBoundError> { obj.get(key).ok_or_else(|| ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("missing `{key}` in `{op}`"))) }
 fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str, op: &str) -> Result<u64, ResourceBoundError> { req_field(obj, key, op)?.as_u64_strict().map_err(map_bound_json_err) }
 fn req_var(obj: &BTreeMap<String, JsonValue>, key: &str, op: &str) -> Result<String, ResourceBoundError> { let v = req_field(obj, key, op)?.as_str().map_err(map_bound_json_err)?.to_string(); validate_var_ident(&v)?; Ok(v) }
-
 fn parse_bound_expr_val(val: &JsonValue, depth: usize) -> Result<BoundExpr, ResourceBoundError> {
     check_depth(depth)?;
     let obj = val.as_object().map_err(map_bound_json_err)?;
@@ -169,29 +147,21 @@ fn parse_bound_expr_val(val: &JsonValue, depth: usize) -> Result<BoundExpr, Reso
         "const" => { check_bound_keys(obj, &["op", "value"], op)?; Ok(BoundExpr::Const(req_u64(obj, "value", op)?)) }
         "var" => { check_bound_keys(obj, &["op", "var"], op)?; Ok(BoundExpr::Var(req_var(obj, "var", op)?)) }
         "linear" => { check_bound_keys(obj, &["op", "coeff", "var", "offset"], op)?; Ok(BoundExpr::Linear { coeff: req_u64(obj, "coeff", op)?, var: req_var(obj, "var", op)?, offset: req_u64(obj, "offset", op)? }) }
-        "affine2" => {
-            check_bound_keys(obj, &["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"], op)?;
-            Ok(BoundExpr::Affine2 { coeff_a: req_u64(obj, "coeff_a", op)?, var_a: req_var(obj, "var_a", op)?, coeff_b: req_u64(obj, "coeff_b", op)?, var_b: req_var(obj, "var_b", op)?, offset: req_u64(obj, "offset", op)? })
-        }
-        "add" | "mul" | "max" => {
-            check_bound_keys(obj, &["op", "lhs", "rhs"], op)?;
-            let (l, r) = (Box::new(parse_bound_expr_val(req_field(obj, "lhs", op)?, depth + 1)?), Box::new(parse_bound_expr_val(req_field(obj, "rhs", op)?, depth + 1)?));
-            Ok(match op { "add" => BoundExpr::Add(l, r), "mul" => BoundExpr::Mul(l, r), _ => BoundExpr::Max(l, r) })
-        }
+        "affine2" => { check_bound_keys(obj, &["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"], op)?; Ok(BoundExpr::Affine2 { coeff_a: req_u64(obj, "coeff_a", op)?, var_a: req_var(obj, "var_a", op)?, coeff_b: req_u64(obj, "coeff_b", op)?, var_b: req_var(obj, "var_b", op)?, offset: req_u64(obj, "offset", op)? }) }
+        "add" | "mul" | "max" => { check_bound_keys(obj, &["op", "lhs", "rhs"], op)?; let (l, r) = (Box::new(parse_bound_expr_val(req_field(obj, "lhs", op)?, depth + 1)?), Box::new(parse_bound_expr_val(req_field(obj, "rhs", op)?, depth + 1)?)); Ok(match op { "add" => BoundExpr::Add(l, r), "mul" => BoundExpr::Mul(l, r), _ => BoundExpr::Max(l, r) }) }
         "sum" => { check_bound_keys(obj, &["op", "terms"], op)?; Ok(BoundExpr::Sum(req_field(obj, "terms", op)?.as_array().map_err(map_bound_json_err)?.iter().map(|i| parse_bound_expr_val(i, depth + 1)).collect::<Result<Vec<_>, _>>()?)) }
-        other => Err(ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("unknown BoundExpr op `{other}`"))),
+        other => Err(ResourceBoundError::new(E_BOUND_JSON_INVALID, format!("unknown op `{other}`"))),
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvenBound { unit: ResourceUnit, input_domain: InputDomain, expr: BoundExpr, execution_model: ExecutionModel, accounting_rule: AccountingRule, theorem_ref: String }
 impl_getters!(ProvenBound { copy unit: ResourceUnit, ref input_domain: InputDomain, ref expr: BoundExpr, ref execution_model: ExecutionModel, copy accounting_rule: AccountingRule, ref theorem_ref: str });
-
 impl ProvenBound {
     pub fn new(unit: ResourceUnit, input_domain: InputDomain, expr: BoundExpr, execution_model: ExecutionModel, accounting_rule: AccountingRule, theorem_ref: impl Into<String>) -> Result<Self, ResourceBoundError> {
         let theorem_ref = theorem_ref.into();
-        ensure!(!theorem_ref.is_empty(), ResourceBoundError::new(E_BOUND_MISSING_THEOREM_REF, "ProvenBound requires a non-empty theorem_ref"));
-        ensure!(accounting_rule.expected_unit() == unit, ResourceBoundError::new(E_BOUND_ACCOUNTING_UNIT_MISMATCH, format!("accounting rule `{}` requires unit `{}`", accounting_rule.as_str(), accounting_rule.expected_unit().as_str())));
+        ensure!(!theorem_ref.is_empty(), ResourceBoundError::new(E_BOUND_MISSING_THEOREM_REF, "theorem_ref empty"));
+        ensure!(accounting_rule.expected_unit() == unit, ResourceBoundError::new(E_BOUND_ACCOUNTING_UNIT_MISMATCH, format!("rule `{}` requires `{}`", accounting_rule.as_str(), accounting_rule.expected_unit().as_str())));
         input_domain.validate()?; expr.validate_no_placeholder()?; expr.validate_vars_declared(&input_domain)?;
         Ok(Self { unit, input_domain, expr, execution_model, accounting_rule, theorem_ref })
     }
@@ -201,12 +171,8 @@ impl ProvenBound {
         let mut h = hash_domain(PROVEN_BOUND_DIGEST_DOMAIN);
         hash_len_str(&mut h, unit.as_str()); hash_len_str(&mut h, accounting_rule.as_str());
         h.update(&execution_model.digest_blake3()); hash_len_str(&mut h, name); hash_u64(&mut h, params.len() as u64);
-        for (k, InputParamRange { min, max }) in params {
-            hash_len_str(&mut h, k); hash_u64(&mut h, *min);
-            match max { Some(m) => { h.update(&[1u8]); hash_u64(&mut h, *m); } None => { h.update(&[0u8]); } }
-        }
-        hash_len_str(&mut h, &expr.to_canonical_json()); hash_len_str(&mut h, theorem_ref);
-        *h.finalize().as_bytes()
+        for (k, InputParamRange { min, max }) in params { hash_len_str(&mut h, k); hash_u64(&mut h, *min); match max { Some(m) => { h.update(&[1]); hash_u64(&mut h, *m); } None => { h.update(&[0]); } } }
+        hash_len_str(&mut h, &expr.to_canonical_json()); hash_len_str(&mut h, theorem_ref); *h.finalize().as_bytes()
     }
 }
 
@@ -216,46 +182,33 @@ impl ResourceEvidence {
     pub fn proven(bound: ProvenBound) -> Self { Self::Proven(Box::new(bound)) }
     pub fn as_proven(&self) -> Option<&ProvenBound> { match self { Self::NotEstablished => None, Self::Proven(b) => Some(b) } }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BoundOrder {
-    EqualOnDomain, LhsStrictlyTighter, RhsStrictlyTighter,
-    IncomparableCrossing { lhs_smaller_at: BTreeMap<String, u64>, rhs_smaller_at: BTreeMap<String, u64>, lhs_at_first: u64, rhs_at_first: u64, lhs_at_second: u64, rhs_at_second: u64 },
-}
+pub enum BoundOrder { EqualOnDomain, LhsStrictlyTighter, RhsStrictlyTighter, IncomparableCrossing { lhs_smaller_at: BTreeMap<String, u64>, rhs_smaller_at: BTreeMap<String, u64>, lhs_at_first: u64, rhs_at_first: u64, lhs_at_second: u64, rhs_at_second: u64 } }
 
 pub fn compare_bounds(lhs: &ProvenBound, rhs: &ProvenBound, domain_points: &[BTreeMap<String, u64>]) -> Result<BoundOrder, ResourceBoundError> {
-    ensure!(lhs.unit() == rhs.unit(), ResourceBoundError::new(E_BOUND_UNIT_MISMATCH, "cannot compare bounds in different units"));
-    ensure!(lhs.accounting_rule() == rhs.accounting_rule(), ResourceBoundError::new(E_BOUND_ACCOUNTING_MISMATCH, "cannot compare bounds with different accounting rules"));
-    ensure!(lhs.input_domain() == rhs.input_domain(), ResourceBoundError::new(E_BOUND_DOMAIN_MISMATCH, "cannot compare bounds over different InputDomains"));
-    ensure!(!domain_points.is_empty(), ResourceBoundError::new(E_BOUND_EMPTY_DOMAIN, "compare_bounds requires at least one domain point"));
-    let (mut first_lhs, mut first_rhs) = (None, None);
-    let mut record = |pt: &BTreeMap<String, u64>, lv: u64, rv: u64| -> bool {
-        if lv < rv && first_lhs.is_none() { first_lhs = Some((pt.clone(), lv, rv)); }
-        else if rv < lv && first_rhs.is_none() { first_rhs = Some((pt.clone(), lv, rv)); }
-        first_lhs.is_some() && first_rhs.is_some()
-    };
-    for pt in domain_points { let _ = record(pt, lhs.eval_u64(pt)?, rhs.eval_u64(pt)?); }
-    let domain = lhs.input_domain();
-    let all_bounded = domain.params.values().all(|r| r.max.is_some());
+    ensure!(lhs.unit() == rhs.unit(), ResourceBoundError::new(E_BOUND_UNIT_MISMATCH, "unit mismatch"));
+    ensure!(lhs.accounting_rule() == rhs.accounting_rule(), ResourceBoundError::new(E_BOUND_ACCOUNTING_MISMATCH, "accounting rule mismatch"));
+    ensure!(lhs.input_domain() == rhs.input_domain(), ResourceBoundError::new(E_BOUND_DOMAIN_MISMATCH, "InputDomain mismatch"));
+    ensure!(!domain_points.is_empty(), ResourceBoundError::new(E_BOUND_EMPTY_DOMAIN, "compare_bounds requires >= 1 point"));
+    let (mut fl, mut fr) = (None, None);
+    let mut rec = |pt: &BTreeMap<String, u64>, lv: u64, rv: u64| { if lv < rv && fl.is_none() { fl = Some((pt.clone(), lv, rv)); } else if rv < lv && fr.is_none() { fr = Some((pt.clone(), lv, rv)); } fl.is_some() && fr.is_some() };
+    for pt in domain_points { let _ = rec(pt, lhs.eval_u64(pt)?, rhs.eval_u64(pt)?); }
+    let (domain, all_bounded) = (lhs.input_domain(), lhs.input_domain().params.values().all(|r| r.max.is_some()));
     for pt in &synthesize_boundary_and_crossing_points(domain, lhs.expr(), rhs.expr()) {
         match (lhs.eval_u64(pt), rhs.eval_u64(pt)) {
-            (Ok(lv), Ok(rv)) => if record(pt, lv, rv) { break; },
+            (Ok(lv), Ok(rv)) => if rec(pt, lv, rv) { break; },
             (Err(e), _) | (_, Err(e)) if !all_bounded && e.code == E_BOUND_OVERFLOW => continue,
             (Err(e), _) | (_, Err(e)) => return Err(e),
         }
     }
-    Ok(match (first_lhs, first_rhs) {
+    Ok(match (fl, fr) {
         (None, None) => BoundOrder::EqualOnDomain, (Some(_), None) => BoundOrder::LhsStrictlyTighter, (None, Some(_)) => BoundOrder::RhsStrictlyTighter,
         (Some((pt1, l1, r1)), Some((pt2, l2, r2))) => BoundOrder::IncomparableCrossing { lhs_smaller_at: pt1, rhs_smaller_at: pt2, lhs_at_first: l1, rhs_at_first: r1, lhs_at_second: l2, rhs_at_second: r2 },
     })
 }
 
 struct AffineForm { coeffs: BTreeMap<String, i128>, offset: i128 }
-fn add_affine(dst: &mut AffineForm, src: AffineForm) -> Option<()> {
-    dst.offset = dst.offset.checked_add(src.offset)?;
-    for (k, v) in src.coeffs { let e = dst.coeffs.entry(k).or_insert(0); *e = e.checked_add(v)?; }
-    Some(())
-}
+fn add_affine(dst: &mut AffineForm, src: AffineForm) -> Option<()> { dst.offset = dst.offset.checked_add(src.offset)?; for (k, v) in src.coeffs { let e = dst.coeffs.entry(k).or_insert(0); *e = e.checked_add(v)?; } Some(()) }
 fn try_extract_affine(expr: &BoundExpr, depth: usize) -> Option<AffineForm> {
     if depth > MAX_BOUND_EXPR_DEPTH { return None; }
     let mut acc = AffineForm { coeffs: BTreeMap::new(), offset: 0 };
@@ -263,11 +216,7 @@ fn try_extract_affine(expr: &BoundExpr, depth: usize) -> Option<AffineForm> {
         BoundExpr::Const(v) => { acc.offset = i128::from(*v); Some(acc) }
         BoundExpr::Var(n) => { acc.coeffs.insert(n.clone(), 1); Some(acc) }
         BoundExpr::Linear { coeff, var, offset } => { acc.coeffs.insert(var.clone(), i128::from(*coeff)); acc.offset = i128::from(*offset); Some(acc) }
-        BoundExpr::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => {
-            acc.offset = i128::from(*offset);
-            for (v, c) in [(var_a, *coeff_a), (var_b, *coeff_b)] { let e = acc.coeffs.entry(v.clone()).or_insert(0); *e = e.checked_add(i128::from(c))?; }
-            Some(acc)
-        }
+        BoundExpr::Affine2 { coeff_a, var_a, coeff_b, var_b, offset } => { acc.offset = i128::from(*offset); for (v, c) in [(var_a, *coeff_a), (var_b, *coeff_b)] { let e = acc.coeffs.entry(v.clone()).or_insert(0); *e = e.checked_add(i128::from(c))?; } Some(acc) }
         BoundExpr::Add(l, r) => { let mut a = try_extract_affine(l, depth + 1)?; add_affine(&mut a, try_extract_affine(r, depth + 1)?)?; Some(a) }
         BoundExpr::Sum(ts) => { for t in ts { add_affine(&mut acc, try_extract_affine(t, depth + 1)?)?; } Some(acc) }
         BoundExpr::Mul(l, r) => {
@@ -278,23 +227,19 @@ fn try_extract_affine(expr: &BoundExpr, depth: usize) -> Option<AffineForm> {
         BoundExpr::Max(_, _) => None,
     }
 }
-
-fn param_probe_values(range: InputParamRange) -> Vec<u64> {
+fn param_probe_values(r: InputParamRange) -> Vec<u64> {
     let mut vals = Vec::new();
-    let mut push = |v: u64| { if range.contains(v) && !vals.contains(&v) { vals.push(v); } };
-    push(range.min);
-    match range.max {
-        Some(max) => { push(range.min.saturating_add((max - range.min) / 2)); push(max); }
-        None => { for d in [1u64, 10, 100, 10_000] { if let Some(v) = range.min.checked_add(d).filter(|&v| v < u64::MAX) { push(v); } } }
-    }
+    let mut push = |v: u64| { if r.contains(v) && !vals.contains(&v) { vals.push(v); } };
+    push(r.min);
+    match r.max { Some(m) => { push(r.min.saturating_add((m - r.min) / 2)); push(m); } None => for d in [1u64, 10, 100, 10_000] { if let Some(v) = r.min.checked_add(d).filter(|&v| v < u64::MAX) { push(v); } } }
     vals
 }
 fn synthesize_boundary_and_crossing_points(domain: &InputDomain, lhs: &BoundExpr, rhs: &BoundExpr) -> Vec<BTreeMap<String, u64>> {
     let mut points = Vec::new();
     if domain.params.is_empty() { points.push(BTreeMap::new()); return points; }
-    let (mut min_pt, mut mid_pt, mut max_pt) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for (n, r) in &domain.params { let p = param_probe_values(*r); min_pt.insert(n.clone(), p[0]); mid_pt.insert(n.clone(), p[p.len() / 2]); max_pt.insert(n.clone(), *p.last().unwrap_or(&p[0])); }
-    let anchors = [min_pt, mid_pt, max_pt];
+    let (mut mn, mut md, mut mx) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (n, r) in &domain.params { let p = param_probe_values(*r); mn.insert(n.clone(), p[0]); md.insert(n.clone(), p[p.len() / 2]); mx.insert(n.clone(), *p.last().unwrap_or(&p[0])); }
+    let anchors = [mn, md, mx];
     let mut push_pt = |pt: BTreeMap<String, u64>| { if !points.contains(&pt) { points.push(pt); } };
     for a in &anchors { push_pt(a.clone()); }
     for (n, r) in &domain.params { for a in &anchors { for v in param_probe_values(*r) { let mut pt = a.clone(); pt.insert(n.clone(), v); push_pt(pt); } } }
@@ -303,12 +248,10 @@ fn synthesize_boundary_and_crossing_points(domain: &InputDomain, lhs: &BoundExpr
             let da = la.coeffs.get(n).copied().unwrap_or(0) - ra.coeffs.get(n).copied().unwrap_or(0);
             if da == 0 { continue; }
             for a in &anchors {
-                let eval_rest = |f: &AffineForm| a.iter().filter(|&(o, _)| o != n).try_fold(f.offset, |acc, (o, &v)| f.coeffs.get(o).copied().unwrap_or(0).checked_mul(i128::from(v))?.checked_add(acc));
-                let Some(db) = eval_rest(&ra).and_then(|rr| rr.checked_sub(eval_rest(&la)?)) else { continue };
+                let rest = |f: &AffineForm| a.iter().filter(|&(o, _)| o != n).try_fold(f.offset, |acc, (o, &v)| f.coeffs.get(o).copied().unwrap_or(0).checked_mul(i128::from(v))?.checked_add(acc));
+                let Some(db) = rest(&ra).and_then(|rr| rr.checked_sub(rest(&la)?)) else { continue };
                 if !((da > 0 && db >= 0) || (da < 0 && db <= 0)) { continue; }
-                if let Ok(xf) = u64::try_from(db.unsigned_abs() / da.unsigned_abs()) {
-                    for c in [xf.saturating_sub(1), xf, xf.saturating_add(1)] { if r.contains(c) { let mut pt = a.clone(); pt.insert(n.clone(), c); push_pt(pt); } }
-                }
+                if let Ok(xf) = u64::try_from(db.unsigned_abs() / da.unsigned_abs()) { for c in [xf.saturating_sub(1), xf, xf.saturating_add(1)] { if r.contains(c) { let mut pt = a.clone(); pt.insert(n.clone(), c); push_pt(pt); } } }
             }
         }
     }
