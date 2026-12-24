@@ -42,13 +42,10 @@ use noble_verify_core::npkg_core::{
     NPKG_MAX_SYMBOLS, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_SYM_ISA_MAX, NPKG_SYM_NAME_MAX,
 };
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes, NpkgV3Auth,
-    NpkgV3ReplayPolicy,
+    verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3ReplayPolicy,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
-use noble_verify_core::ports::{
-    ExecMemoryPort, NoStdLeanKernel, SimulatedWxMemoryPort, WxPageState, NOSTD_LEAN_KERNEL_ID,
-};
+use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
@@ -2202,7 +2199,7 @@ fn replay_npkg_v3_embedded_proofs(
         );
     }
 
-    let replayed = verify_npkg_v3_and_replay_nld1(
+    let replayed = noble_witness_check::npkg_v3::verify_npkg_v3_with_nostd_replay(
         npkg_bytes,
         &NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: None,
@@ -2221,19 +2218,15 @@ fn replay_npkg_v3_embedded_proofs(
 
     let mut total_decls = 0usize;
     let mut axioms_set: BTreeSet<String> = BTreeSet::new();
-    let mut base_closure_hex = String::new();
-    for rec in replayed.replayed_symbols() {
-        total_decls = total_decls.saturating_add(rec.kernel_report().delta_checked_decls());
-        for ax in rec.kernel_report().target_axioms_used().unwrap_or(&[]) {
+    for rec in replayed.symbol_proofs() {
+        total_decls = total_decls.saturating_add(rec.delta_checked_decls());
+        for ax in rec.target_axioms_used() {
             axioms_set.insert(ax.clone());
-        }
-        if base_closure_hex.is_empty() {
-            base_closure_hex = encode_hex(&rec.kernel_report().base_closure_blake3());
         }
     }
     Ok(Nld1ReplaySummary {
-        delta_blake3: encode_hex(replayed.structure().proof_table_blake3()),
-        base_closure_blake3: base_closure_hex,
+        delta_blake3: replayed.proof_table_blake3().to_owned(),
+        base_closure_blake3: replayed.base_closure_blake3().to_owned(),
         delta_checked_decls: total_decls,
         axioms_used: axioms_set.into_iter().collect(),
         replayed_by_nostd_kernel: true,
@@ -3582,76 +3575,14 @@ pub fn cmd_workflow_run(
         }
     }
 
-    // Verified `spec_verified` admission succeeded: seal code bytes through zero-unsafe W^X port.
-    let code_bytes = if !view.exec_text_slice().is_empty() {
-        view.exec_text_slice()
-    } else if !view.payload_slice().is_empty() {
-        view.payload_slice()
-    } else {
-        &npkg_bytes[..]
-    };
-    let mut wx_port = SimulatedWxMemoryPort::new(
-        code_bytes.len().saturating_add(SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE),
-    );
-    let region_id = wx_port
-        .alloc_rw_pages(code_bytes.len())
-        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
-    wx_port
-        .write_code(region_id, 0, code_bytes)
-        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
-    let sealed = wx_port
-        .seal_rx_and_flush(region_id)
-        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
-    let state = wx_port
-        .region_state(region_id)
-        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
-    if state != WxPageState::RxClean {
-        return Err(WorkflowError::fail(
-            E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
-            "W^X region failed to transition to RxClean",
-        ));
-    }
-
-    let sealed_code_blake3 = encode_hex(&sealed.code_blake3());
-    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
-    match format {
-        WorkflowOutputFormat::Json => {
-            let out = json!({
-                "ok": true,
-                "command": "run",
-                "admitted": true,
-                "execution_admitted": true,
-                "wx_rx_mapped": true,
-                "wx_page_state": "RxClean",
-                "sealed_rx_bytes": sealed.byte_len(),
-                "sealed_rx_page_aligned_bytes": sealed.page_aligned_len(),
-                "sealed_rx_code_blake3": sealed_code_blake3,
-                "artifact_blake3": artifact_blake3,
-                "spec_id": resolved_spec_id,
-                "verification_depth": eval.verification_depth.as_str(),
-                "proof_replayed": eval.proof_replayed,
-                "symbol_count": view.symbols().len(),
-                "elapsed_ms": elapsed_ms,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out)
-                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
-            );
-        }
-        WorkflowOutputFormat::Text => {
-            println!("NOBLE RUN ADMITTED (spec_verified, W^X RxClean):");
-            println!("  artifact_blake3       : {artifact_blake3}");
-            println!("  sealed_rx_code_blake3 : {sealed_code_blake3}");
-            println!(
-                "  wx_pages              : {} B ({} B page-aligned)",
-                sealed.byte_len(),
-                sealed.page_aligned_len()
-            );
-            println!("  elapsed_ms            : {elapsed_ms:.3}");
-        }
-    }
-    Ok(())
+    // RX sealing is strictly restricted to the single `SealPermit` funnel in
+    // `noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit` (minted solely by
+    // consumer code-bound `.npkg` v3 admission). `noble run` never holds a `SealPermit`.
+    let _ = (started, format, artifact_blake3, resolved_spec_id, eval);
+    Err(WorkflowError::fail(
+        E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+        "RX sealing requires a code-bound NpkgV3Admitted SealPermit; execute via `noble-execd` with an `NpkgV3AdmissionPolicy`",
+    ))
 }
 
 /// Executes `noble inspect` (read-only 4-layer inspection of `.nssa`, `.npkg`, dossier, or `.noble-cache/`).

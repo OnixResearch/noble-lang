@@ -245,40 +245,22 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
     },
 ];
 
-/// Statement-only replay outside `noble-verify-core`. These sites report; none can admit,
-/// because admission needs `NpkgV3AdmissionPolicy` and sealing needs a proof type.
-pub const STATEMENT_ONLY_REPLAY_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: "crates/noble-tools/src/workflow_cli.rs",
-        function: "replay_npkg_v3_embedded_proofs",
-        reason: "reports statement_bound/code_bound; `noble run` refuses unless both are true",
-    },
-    ReviewedSite {
-        file: "crates/noble-witness-check/src/npkg_v3.rs",
-        function: "verify_npkg_v3_with_nostd_replay",
-        reason: "standalone witness report; mints no admission and seals nothing",
-    },
-    ReviewedSite {
-        file: "tools/noble-verify-abi/src/lib.rs",
-        function: "noble_abi_verify_npkg_v3",
-        reason: "C ABI report; its `admitted` flag is view.admitted(), which needs statement and code binding",
-    },
-];
+/// Statement-only replay outside `noble-verify-core`. Ratcheted to ONE standalone witness
+/// reporting site; none can admit because admission needs `NpkgV3AdmissionPolicy` and sealing
+/// needs a proof type.
+pub const STATEMENT_ONLY_REPLAY_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: "crates/noble-witness-check/src/npkg_v3.rs",
+    function: "verify_npkg_v3_with_nostd_replay",
+    reason: "single standalone witness report; mints no admission and seals nothing",
+}];
 
 /// Every non-test function that seals pages RX (port implementations that only delegate to an
-/// inner port are not sites).
-pub const RX_SEAL_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: CORE_FILE,
-        function: "stage_and_seal_exec_port_with_permit",
-        reason: "single canonical ExecMemoryPort RX-sealing funnel across noble-embed, noble-iroh-store, and noble-verify-abi; requires linear &SealPermit (compile_fail E0308) and re-checks sealed BLAKE3",
-    },
-    ReviewedSite {
-        file: "crates/noble-tools/src/workflow_cli.rs",
-        function: "cmd_workflow_run",
-        reason: "`noble run` seals into SimulatedWxMemoryPort only after evaluate_admission_gate admits, which needs a statement- and code-bound NLD1 replay",
-    },
-];
+/// inner port are not sites). Ratcheted permanently to ONE single `SealPermit` funnel.
+pub const RX_SEAL_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: CORE_FILE,
+    function: "stage_and_seal_exec_port_with_permit",
+    reason: "single canonical ExecMemoryPort RX-sealing funnel across the entire workspace; requires linear &SealPermit (compile_fail E0308) and re-checks sealed BLAKE3",
+}];
 
 /// Reviewed non-test sites in `crates/noble-embed/` that still invoke legacy v1/v2
 /// `verify_npkg_container_bytes`. Ratcheted permanently to ZERO (`&[]`) — enforced by Gate 21.

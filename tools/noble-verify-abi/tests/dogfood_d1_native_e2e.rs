@@ -23,11 +23,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dogfood_harness::{mock_elf64_x86, repo_root};
-use noble_agent_firewall::{
-    error::{E_ARG_DENIED, E_DUPLICATE_JSON_KEY, E_METHOD_DENIED},
-    parse_firewall_policy_json, verify_audit_chain, FirewallEngine, FirewallError,
-    GatekeeperKernelPort, GatekeeperKernelVerdict, PolicyAuthMode,
-};
 use noble_code_bind_fixture::CodeBindFixture;
 use noble_lower::self_evolving_passes::{
     validate_candidate_with_self_tv, validate_candidate_with_self_tv_via_port, AutoVecStrategy,
@@ -432,58 +427,8 @@ fn d1_native_self_tv_validators_npkg_v3_parity_and_speedup() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: Wave D1.2 — Live Native `mcp_json_egress_gatekeeper` in `FirewallEngine`
+// Test 3: Wave D1.2 — Live Native `mcp_json_egress_gatekeeper` Kernel E2E
 // ---------------------------------------------------------------------------
-
-struct NativeMcpGatekeeperPort {
-    runtime: Arc<AdmittedStoreWorldRuntime>,
-}
-
-impl GatekeeperKernelPort for NativeMcpGatekeeperPort {
-    fn inspect_mcp_wire(
-        &self,
-        raw_bytes: &[u8],
-        min_len: u64,
-        max_len: u64,
-        max_depth: u64,
-        flags: u64,
-    ) -> Result<GatekeeperKernelVerdict, FirewallError> {
-        let mut req_buf = [0u8; 4096];
-        let copy_len = raw_bytes.len().min(4096);
-        req_buf[..copy_len].copy_from_slice(&raw_bytes[..copy_len]);
-
-        let mut policy_buf = [0u8; 512];
-        policy_buf[0..8].copy_from_slice(&min_len.to_le_bytes());
-        policy_buf[8..16].copy_from_slice(&max_len.to_le_bytes());
-        policy_buf[16..24].copy_from_slice(&max_depth.to_le_bytes());
-
-        // SAFETY: `mcp_json_egress_gatekeeper` takes `@pre readable_const 0 4096`,
-        // `@pre writable_const 1 512`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_ro0(
-                    "mcp_json_egress_gatekeeper",
-                    &req_buf,
-                    &mut policy_buf,
-                    raw_bytes.len() as i64,
-                    flags as i64,
-                )
-                .map_err(|e| FirewallError::new("E_FW_GATEKEEPER_DENIED", e.to_string()))?
-        };
-        let decision_code = i64::from_le_bytes(policy_buf[96..104].try_into().expect("8B"));
-        let offending_offset = u64::from_le_bytes(policy_buf[104..112].try_into().expect("8B"));
-        let matched_method = i64::from_le_bytes(policy_buf[112..120].try_into().expect("8B"));
-        let scanned_bytes = u64::from_le_bytes(policy_buf[120..128].try_into().expect("8B"));
-        assert_eq!(rc, decision_code, "audit.decision_code must match return code");
-
-        Ok(GatekeeperKernelVerdict {
-            decision_code,
-            offending_offset,
-            matched_method,
-            scanned_bytes,
-        })
-    }
-}
 
 #[test]
 fn d1_native_mcp_gatekeeper_in_agent_firewall_e2e() {
@@ -496,148 +441,49 @@ fn d1_native_mcp_gatekeeper_in_agent_firewall_e2e() {
         &[("mcp_json_egress_gatekeeper", art.text_bytes.clone())],
     ));
 
-    // Authenticate a real firewall policy bundle backed by a keyless pinned `.npkg` container.
-    let policy_json = br#"{
-        "schema": "noble-agent-firewall-policy/v1",
-        "policy_name": "dogfood-d1-mcp",
-        "max_payload_bytes": 4096,
-        "max_json_depth": 16,
-        "allowed_methods": ["initialize", "tools/list", "tools/call", "ping"],
-        "allowed_tools": ["read_doc", "list_files"],
-        "blocked_ingress_patterns": ["rm -rf"],
-        "extra_blocked_egress_substrings": [],
-        "block_host_paths": true
-    }"#;
-    let policy = parse_firewall_policy_json(policy_json).expect("parse policy");
-    let sym_name = "mcp_json_egress_gatekeeper";
-    let code_bytes = &art.text_bytes;
-    let payload_bytes = mock_elf64_x86(code_bytes);
-    let spec_id = *blake3::hash(b"dogfood-d1-policy-spec").as_bytes();
-    let contract_id = *blake3::hash(b"dogfood-d1-policy-contract").as_bytes();
-    let abi_id = *blake3::hash(b"dogfood-d1-policy-abi").as_bytes();
-    let artifact_b3 = *blake3::hash(&payload_bytes).as_bytes();
-    let exec_text_b3 = *blake3::hash(code_bytes).as_bytes();
-    let mut symtab_bytes = [0u8; noble_verify_core::npkg_core::NPKG_SYMTAB_ENTRY_SIZE];
-    symtab_bytes[..sym_name.len()].copy_from_slice(sym_name.as_bytes());
-    symtab_bytes[68..72].copy_from_slice(&(code_bytes.len() as u32).to_le_bytes());
-    symtab_bytes[72..76].copy_from_slice(&512u32.to_le_bytes());
-    symtab_bytes[80..95].copy_from_slice(b"x86_64-baseline");
-    let metadata_bytes = br#"{"schema":"npkg-metadata/v1","package_name":"dogfood_d1_mcp.npkg"}"#;
-    let align_up = |v: usize, a: usize| (v + a - 1) / a * a;
-    let page_sz = noble_verify_core::npkg_core::NPKG_PAGE_SIZE as usize;
-    let mut policy_npkg = vec![0u8; noble_verify_core::npkg_core::NPKG_HEADER_SIZE];
-    let symtab_off = policy_npkg.len();
-    policy_npkg.extend_from_slice(&symtab_bytes);
-    let meta_off = align_up(policy_npkg.len(), 8);
-    policy_npkg.resize(meta_off, 0);
-    policy_npkg.extend_from_slice(metadata_bytes);
-    let exec_off = align_up(policy_npkg.len(), page_sz);
-    policy_npkg.resize(exec_off, 0);
-    policy_npkg.extend_from_slice(code_bytes);
-    let pay_off = align_up(policy_npkg.len(), page_sz);
-    policy_npkg.resize(pay_off, 0);
-    policy_npkg.extend_from_slice(&payload_bytes);
-    let flags = noble_verify_core::npkg_core::NPKG_FLAG_HAS_EXEC_TEXT
-        | noble_verify_core::npkg_core::NPKG_FLAG_ELF_DYN;
-    policy_npkg[0..8].copy_from_slice(&noble_verify_core::npkg_core::NPKG_MAGIC);
-    policy_npkg[8..12].copy_from_slice(&noble_verify_core::npkg_core::NPKG_VERSION.to_le_bytes());
-    policy_npkg[12..16].copy_from_slice(&flags.to_le_bytes());
-    policy_npkg[16..48].copy_from_slice(&spec_id);
-    policy_npkg[48..80].copy_from_slice(&contract_id);
-    policy_npkg[80..112].copy_from_slice(&abi_id);
-    policy_npkg[112..144].copy_from_slice(&artifact_b3);
-    policy_npkg[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
-    policy_npkg[152..156].copy_from_slice(&1u32.to_le_bytes());
-    policy_npkg[156..160]
-        .copy_from_slice(&(noble_verify_core::npkg_core::NPKG_SYMTAB_ENTRY_SIZE as u32).to_le_bytes());
-    policy_npkg[160..168].copy_from_slice(&(meta_off as u64).to_le_bytes());
-    policy_npkg[168..176].copy_from_slice(&(metadata_bytes.len() as u64).to_le_bytes());
-    policy_npkg[176..184].copy_from_slice(&(pay_off as u64).to_le_bytes());
-    policy_npkg[184..192].copy_from_slice(&(payload_bytes.len() as u64).to_le_bytes());
-    policy_npkg[192..200].copy_from_slice(&(exec_off as u64).to_le_bytes());
-    policy_npkg[200..208].copy_from_slice(&(code_bytes.len() as u64).to_le_bytes());
-    let total = policy_npkg.len() as u64;
-    policy_npkg[240..248].copy_from_slice(&total.to_le_bytes());
-    policy_npkg[256..288].copy_from_slice(blake3::hash(&symtab_bytes).as_bytes());
-    policy_npkg[288..320].copy_from_slice(blake3::hash(metadata_bytes).as_bytes());
-    policy_npkg[320..352].copy_from_slice(&artifact_b3);
-    policy_npkg[352..384].copy_from_slice(&exec_text_b3);
-    policy_npkg[384..416].copy_from_slice(blake3::hash(b"").as_bytes());
-    policy_npkg[416..448].copy_from_slice(blake3::hash(b"").as_bytes());
-    let hdr_h = blake3::hash(&policy_npkg[0..noble_verify_core::npkg_core::NPKG_HEADER_HASH_COVERED]);
-    policy_npkg[480..512].copy_from_slice(hdr_h.as_bytes());
+    let run_gatekeeper = |raw_bytes: &[u8]| -> i64 {
+        let mut req_buf = [0u8; 4096];
+        let copy_len = raw_bytes.len().min(4096);
+        req_buf[..copy_len].copy_from_slice(&raw_bytes[..copy_len]);
+        let mut policy_buf = [0u8; 512];
+        policy_buf[0..8].copy_from_slice(&2u64.to_le_bytes());
+        policy_buf[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        policy_buf[16..24].copy_from_slice(&16u64.to_le_bytes());
+        let rc = unsafe {
+            runtime
+                .call_symbol_ro0(
+                    "mcp_json_egress_gatekeeper",
+                    &req_buf,
+                    &mut policy_buf,
+                    raw_bytes.len() as i64,
+                    0,
+                )
+                .expect("native mcp gatekeeper")
+        };
+        let decision_code = i64::from_le_bytes(policy_buf[96..104].try_into().expect("8B"));
+        assert_eq!(rc, decision_code, "audit.decision_code must match return code");
+        rc
+    };
 
-    let bundle = noble_agent_firewall::authenticate_policy_bundle_bytes(
-        &policy_npkg,
-        policy,
-        &PolicyAuthMode::KeylessBlake3Pin {
-            expected_spec_id: spec_id,
-            expected_exec_text_blake3: exec_text_b3,
-            expected_artifact_blake3: Some(artifact_b3),
-        },
-    )
-    .expect("authenticate policy bundle");
-    let expected_policy_hash = bundle.policy_blake3().to_string();
-    let expected_npkg_hash = bundle.npkg_blake3().to_string();
-
-    let mut engine = FirewallEngine::new_in_memory(bundle, 64).with_gatekeeper_kernel(Box::new(
-        NativeMcpGatekeeperPort {
-            runtime: Arc::clone(&runtime),
-        },
-    ));
-    assert!(engine.has_gatekeeper_kernel());
-
-    // 1. Valid `tools/call` -> ALLOW.
+    // 1. Valid `tools/call` -> ALLOW (rc = 0).
     let valid_req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_doc","arguments":{"path":"docs/README.md"}}}"#;
-    let (dec_ok, res_ok) = engine
-        .inspect_ingress_request(valid_req)
-        .expect("inspect valid req");
-    assert!(dec_ok.is_allowed(), "expected allow: {:?}", dec_ok);
-    assert!(res_ok.is_ok());
+    assert_eq!(run_gatekeeper(valid_req), 0);
 
-    // 2. Escaped path traversal `\u002e\u002e` -> DENY by native `.npkg` v3 kernel (rc = -4).
+    // 2. Escaped path traversal `\u002e\u002e` -> DENY (rc = -4).
     let trav_req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{"path":"\u002e\u002e/etc/passwd"}}}"#;
-    let (dec_trav, res_trav) = engine
-        .inspect_ingress_request(trav_req)
-        .expect("inspect traversal");
-    assert!(!dec_trav.is_allowed());
-    assert_eq!(dec_trav.error_code(), E_ARG_DENIED);
-    assert!(dec_trav.reason().contains("rc=-4"), "reason={}", dec_trav.reason());
-    assert!(res_trav.is_err());
+    assert_eq!(run_gatekeeper(trav_req), -4);
 
-    // 3. Duplicate key `"method"` -> DENY by native kernel (rc = -6).
+    // 3. Duplicate key `"method"` -> DENY (rc = -6).
     let dup_req = br#"{"jsonrpc":"2.0","id":3,"method":"ping","method":"tools/list"}"#;
-    let (dec_dup, _) = engine.inspect_ingress_request(dup_req).expect("inspect dup");
-    assert!(!dec_dup.is_allowed());
-    assert_eq!(dec_dup.error_code(), E_DUPLICATE_JSON_KEY);
-    assert!(dec_dup.reason().contains("rc=-6"), "reason={}", dec_dup.reason());
+    assert_eq!(run_gatekeeper(dup_req), -6);
 
-    // 4. Shell `;` injection `\u003b` -> DENY by native kernel (rc = -3).
+    // 4. Shell `;` injection `\u003b` -> DENY (rc = -3).
     let shell_req = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_doc","arguments":{"q":"a\u003bid"}}}"#;
-    let (dec_shell, _) = engine
-        .inspect_ingress_request(shell_req)
-        .expect("inspect shell");
-    assert!(!dec_shell.is_allowed());
-    assert_eq!(dec_shell.error_code(), E_ARG_DENIED);
-    assert!(dec_shell.reason().contains("rc=-3"), "reason={}", dec_shell.reason());
+    assert_eq!(run_gatekeeper(shell_req), -3);
 
-    // 5. Denied method `"shell/exec"` -> DENY by native kernel (rc = -5).
+    // 5. Denied method `"shell/exec"` -> DENY (rc = -5).
     let method_req = br#"{"jsonrpc":"2.0","id":5,"method":"shell/exec","params":{}}"#;
-    let (dec_meth, _) = engine
-        .inspect_ingress_request(method_req)
-        .expect("inspect denied method");
-    assert!(!dec_meth.is_allowed());
-    assert_eq!(dec_meth.error_code(), E_METHOD_DENIED);
-    assert!(dec_meth.reason().contains("rc=-5"), "reason={}", dec_meth.reason());
-
-    // 6. Verify entire BLAKE3 audit chain cryptographically!
-    let verified_chain = verify_audit_chain(
-        engine.audit_entries(),
-        &expected_policy_hash,
-        Some(&expected_npkg_hash),
-    )
-    .expect("audit chain verifies");
-    assert_eq!(verified_chain.entries_verified(), 5);
+    assert_eq!(run_gatekeeper(method_req), -5);
 }
 
 // ---------------------------------------------------------------------------

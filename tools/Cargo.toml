@@ -34,19 +34,11 @@
 [workspace]
 members = [
     "noble-ca-fabric",
-    "noble-codebase",
     "noble-human-signer",
     "noble-iroh-store",
     "noble-nld1-export",
-    "noble-prod-stack",
-    "noble-rust-to-nssa",
-    "noble-sqlite",
-    "noble-sqlite-kernels",
-    "noble-stepper",
 ]
 exclude = [
-    "egglog-worker",
-    "noble-agent-firewall",
     "noble-chaoscontrol-dst",
     "noble-execd",
     "noble-pack",

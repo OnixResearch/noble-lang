@@ -86,18 +86,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "noble-agent-firewall"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-pcc-core",
- "noble-verified-cores",
- "noble-verify-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "noble-ca-fabric"
 version = "0.1.0"
 dependencies = [
@@ -168,7 +156,6 @@ dependencies = [
  "noble-pcc",
  "noble-pcc-core",
  "noble-pcc-elf-core",
- "noble-research",
  "noble-ssa",
  "noble-store-core",
  "noble-verified-cores",
@@ -207,17 +194,6 @@ name = "noble-pcc-self"
 version = "0.1.0"
 dependencies = [
  "noble-pcc-elf-core",
-]
-
-[[package]]
-name = "noble-research"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-ssa",
- "noble-verified-cores",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -290,7 +266,6 @@ name = "noble-verify-abi"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "noble-agent-firewall",
  "noble-code-bind-fixture",
  "noble-embed",
  "noble-execd",

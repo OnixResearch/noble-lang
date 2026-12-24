@@ -270,6 +270,10 @@ fn collect_nssa_files(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for p in entries {
         if p.is_dir() {
+            // `kernels/wasm/` holds WASM-dialect `iterate` fixtures, not canonical StoreWorld `.nssa`.
+            if p.file_name().and_then(|s| s.to_str()) == Some("wasm") {
+                continue;
+            }
             collect_nssa_files(&p, out);
         } else if p.extension().and_then(|s| s.to_str()) == Some("nssa") {
             out.push(p);

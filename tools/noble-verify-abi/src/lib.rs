@@ -1554,18 +1554,11 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
                 expected_artifact_blake3: None,
             },
         };
-        let replay_policy = noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
-            symbol_bindings: None,
-            base_checkpoint: &checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: None,
-            limits: KernelCheckLimits::default_nostd(),
-        };
-
-        let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+        let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_only_unadmitted(
             npkg_bytes,
             &auth,
-            &replay_policy,
+            &checkpoint,
+            KernelCheckLimits::default_nostd(),
         )
         .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
 
