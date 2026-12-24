@@ -73,6 +73,10 @@ use noble_tools::self_dogfood_gate::{
     TwoLevelStageSummary,
 };
 use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
+use noble_tools::spec_guide::{
+    parse_spec_cli_args, render_spec_guide_json, render_spec_guide_text, SpecCliAction,
+    SpecGuideFormat, SPEC_CLI_HELP,
+};
 use noble_tools::stdlib_ffi_pack::{
     export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
     FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
@@ -177,6 +181,9 @@ fn print_usage() {
                C/Rust/Python/JS bindings, and manifest.json) and optionally verify integrity fail-closed.\n\
            version [--json]\n\
                Print Noble version, 4-layer identity scheme, default PQC/BLAKE3 posture, and frozen schemas.\n\
+           spec [--json] [--section <all|nssa|identity|npkg|ratchets|dst>]\n\
+               Print the Noble agent-onboarding specification guide (pure .nssa waist, 4-layer BLAKE3\n\
+               identity, .npkg v3 admission, 22-gate ratchets, ChaosControl DST preflight; read-only).\n\
            schemas [--json]\n\
                Print the frozen wire/container schema table and validate embedded golden fixtures fail-closed.\n\
            inspect-npkg --npkg <PATH> [--json]\n\
@@ -373,6 +380,10 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "version" => {
             cmd_version(rest)?;
+            Ok(0)
+        }
+        "spec" => {
+            cmd_spec(rest)?;
             Ok(0)
         }
         "schemas" => {
@@ -575,6 +586,31 @@ fn cmd_version(args: &[String]) -> Result<(), CliError> {
             println!("  permitted axioms : {}", NOSTD_PERMITTED_AXIOMS.join(", "));
             println!("  frozen schemas   : {}", frozen_schemas.join(", "));
         }
+    }
+    Ok(())
+}
+
+fn cmd_spec(args: &[String]) -> Result<(), CliError> {
+    let action = parse_spec_cli_args(args).map_err(|err| CliError {
+        code: err.code,
+        message: err.message,
+        exit_code: err.exit_code,
+    })?;
+    match action {
+        SpecCliAction::Help => {
+            println!("{SPEC_CLI_HELP}");
+        }
+        SpecCliAction::Render { section, format } => match format {
+            SpecGuideFormat::Text => {
+                print!("{}", render_spec_guide_text(section));
+            }
+            SpecGuideFormat::Json => {
+                let payload = render_spec_guide_json(section);
+                let rendered = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+                println!("{rendered}");
+            }
+        },
     }
     Ok(())
 }

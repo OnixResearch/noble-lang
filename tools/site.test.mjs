@@ -16,7 +16,15 @@ import {
 import relayWorker, { MeshRoom, isAllowedOrigin } from './noble-mesh-relay/worker.mjs';
 import { readU32Leb as vmReadU32Leb, readWasmImportedMemoryMinPages } from './noble-wasm-unikernel/noble-vm.mjs';
 import {
+  SECURITY_DEMO_IMAGES,
+  createSecurityDemoState,
   decodeWasmSections,
+  demoAdmitAndSeal,
+  demoAtomicRollback,
+  demoChaosControlReplayAndShrink,
+  demoLiveWxHotSwap,
+  demoLiveWxHotSwapAndRollback,
+  demoTamperFlipBit,
   parseNssaModule,
   readU32Leb as studioReadU32Leb,
   verifyStoreEntry,
@@ -856,5 +864,130 @@ fn bad_multi(%n: i64) -> i64 {
       if (server) server.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test('Overview interactive tamper-rejection, W^X hot-swap & ChaosControl DST demo passes zero-innerHTML and deterministic invariant gates', () => {
+    const indexHtml = readFileSync(
+      path.join(ROOT, 'tools', 'noble-wasm-unikernel', 'index.html'),
+      'utf8',
+    );
+    const studioJs = readFileSync(
+      path.join(ROOT, 'tools', 'noble-wasm-unikernel', 'studio.mjs'),
+      'utf8',
+    );
+
+    // 1. Zero unsafe XSS sinks, zero external http(s) URLs, zero retired container references
+    for (const sink of [
+      'innerHTML',
+      'outerHTML',
+      'insertAdjacentHTML',
+      'document.write',
+      'eval(',
+      'new Function',
+      'javascript:',
+    ]) {
+      expect(indexHtml).not.toContain(sink);
+      expect(studioJs).not.toContain(sink);
+    }
+    expect(indexHtml).not.toMatch(/https?:\/\//i);
+
+    // 2. Interactive demo section markup, 4 actions, and honest TCB disclosure present
+    expect(indexHtml).toContain('id="security-demo"');
+    expect(indexHtml).toContain('id="demoBtnAdmit"');
+    expect(indexHtml).toContain('id="demoBtnTamper"');
+    expect(indexHtml).toContain('id="demoBtnHotSwap"');
+    expect(indexHtml).toContain('id="demoBtnDst"');
+    expect(indexHtml).toContain('Browser Simulation Outside Lean / Verus TCB');
+    expect(indexHtml).toContain('admitted_real_os: false');
+    expect(indexHtml).toContain('DeltaCodeBinding');
+    expect(indexHtml).toContain('SealPermit');
+    expect(indexHtml).toContain('IcacheFlushWitness');
+
+    // 3. Inline <script type="module"> parses cleanly and imports ONLY ./studio.mjs
+    const scriptMatch = indexHtml.match(/<script\s+type="module">([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const transpiler = new Bun.Transpiler({ loader: 'js' });
+    const scan = transpiler.scan(scriptMatch[1]);
+    expect(scan.imports.map((i) => i.path)).toEqual(['./studio.mjs']);
+
+    // 4. Action 1: Admit & Seal .npkg v3 (RwNx -> RxClean, gen 1) with live BLAKE3
+    const initState = createSecurityDemoState();
+    expect(initState.leanTcb).toBe(false);
+    expect(initState.admittedRealOs).toBe(false);
+
+    const admitted = demoAdmitAndSeal(initState);
+    expect(admitted.result.ok).toBe(true);
+    expect(admitted.result.transition).toBe('RwNx -> RxClean');
+    expect(admitted.result.generation).toBe(1);
+    expect(admitted.result.wxOverlap).toBe(false);
+    expect(admitted.result.mprotectCalled).toBe(true);
+    expect(admitted.result.leanTcb).toBe(false);
+    expect(admitted.result.codeBlake3).toBe(blake3Hex(SECURITY_DEMO_IMAGES.v1.codeBytes));
+    expect(admitted.result.deltaCodeBinding).toMatch(/^[0-9a-f]{64}$/);
+    expect(admitted.result.sealPermitId).toMatch(/^[0-9a-f]{64}$/);
+    expect(admitted.result.icacheFlushWitness).toMatch(/^[0-9a-f]{64}$/);
+    expect(admitted.state.activeSlot.state).toBe('RxClean');
+    expect(admitted.state.activeSlot.generation).toBe(1);
+
+    // 5. Action 2: Flip 1 bit (code & proof) -> E_NPKG_V3_CODE_BINDING_MISMATCH before mprotect(RX), active slot untouched
+    for (const target of ['code', 'proof']) {
+      const tampered = demoTamperFlipBit(admitted.state, target, 17);
+      expect(tampered.result.ok).toBe(false);
+      expect(tampered.result.errorCode).toBe('E_NPKG_V3_CODE_BINDING_MISMATCH');
+      expect(tampered.result.mprotectCalled).toBe(false);
+      expect(tampered.result.sealPermitMinted).toBe(false);
+      expect(tampered.result.icacheFlushWitnessed).toBe(false);
+      expect(tampered.result.wxOverlap).toBe(false);
+      expect(tampered.result.activeSlotUntouched).toBe(true);
+      expect(tampered.result.observedBinding).not.toBe(tampered.result.expectedBinding);
+      expect(tampered.state.activeSlot.generation).toBe(1);
+      expect(tampered.state.activeSlot.state).toBe('RxClean');
+      expect(tampered.state.mprotectRxCalls).toBe(admitted.state.mprotectRxCalls);
+    }
+
+    // 6. Action 3: Live W^X Hot-Swap v1 -> v2 & Atomic Rollback (gen 1 -> 2 -> 3 monotonic, old slot revoked, W+X = 0)
+    const swapped = demoLiveWxHotSwap(admitted.state);
+    expect(swapped.result.ok).toBe(true);
+    expect(swapped.result.fromGeneration).toBe(1);
+    expect(swapped.result.toGeneration).toBe(2);
+    expect(swapped.result.wxOverlap).toBe(false);
+    expect(swapped.state.standbySlot.state).toBe('Revoked');
+
+    const rolledBack = demoAtomicRollback(swapped.state);
+    expect(rolledBack.result.ok).toBe(true);
+    expect(rolledBack.result.fromGeneration).toBe(2);
+    expect(rolledBack.result.toGeneration).toBe(3);
+    expect(rolledBack.result.monotonicGeneration).toBe(true);
+    expect(rolledBack.result.wxOverlap).toBe(false);
+    expect(rolledBack.state.standbySlot.state).toBe('Revoked');
+
+    const combined = demoLiveWxHotSwapAndRollback(admitted.state);
+    expect(combined.result.ok).toBe(true);
+    expect(combined.result.generationSequence).toEqual([1, 2, 3]);
+    expect(combined.result.monotonic).toBe(true);
+    expect(combined.result.wxOverlap).toBe(false);
+
+    // 7. Action 4: ChaosControl deterministic seed replay & shrink (12 -> 2 steps; 1000/1000 clean seeds; deterministic replay)
+    const dstRunA = demoChaosControlReplayAndShrink(1337, 1000);
+    const dstRunB = demoChaosControlReplayAndShrink(1337, 1000);
+    expect(dstRunA.ok).toBe(true);
+    expect(dstRunA.leanTcb).toBe(false);
+    expect(dstRunA.simulationOnly).toBe(true);
+    expect(dstRunA.plantedBug.caught).toBe(true);
+    expect(dstRunA.plantedBug.errorCode).toBe('E_DST_CAFS_TORN_SUPERBLOCK');
+    expect(dstRunA.plantedBug.initialStepCount).toBe(12);
+    expect(dstRunA.plantedBug.shrunkStepCount).toBe(2);
+    expect(dstRunA.plantedBug.shrunkTrace.map((s) => s.op)).toEqual([
+      'stage_inplace_superblock',
+      'crash_torn_write',
+    ]);
+    expect(dstRunA.verifiedModel.seedsRun).toBe(1000);
+    expect(dstRunA.verifiedModel.seedsPassed).toBe(1000);
+    expect(dstRunA.verifiedModel.invariantViolations).toBe(0);
+    expect(dstRunA.verifiedModel.totalTornWritesRecovered).toBeGreaterThan(0);
+    expect(dstRunA.verifiedModel.totalMidHotswapCrashesRecovered).toBeGreaterThan(0);
+    // Bit-exact same-seed replay determinism
+    expect(dstRunA.plantedBug.shrunkTraceBlake3).toBe(dstRunB.plantedBug.shrunkTraceBlake3);
+    expect(dstRunA.verifiedModel.campaignBlake3).toBe(dstRunB.verifiedModel.campaignBlake3);
   });
 });

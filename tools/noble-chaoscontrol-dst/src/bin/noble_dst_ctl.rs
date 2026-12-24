@@ -22,6 +22,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_chaoscontrol_dst::cafs_disk::PlantedBug;
+use noble_chaoscontrol_dst::preflight_shrink::{
+    run_preflight_dst_campaign, PreflightDstConfig, PreflightScenarioMode,
+};
 use noble_chaoscontrol_dst::pvh_dst::{
     audit_pure_noble_os_pvh_elf, compare_paired_pvh_runs, evaluate_pvh_verdict_from_json,
     flip_rx_bit, parse_pvh_run_observation, tamper_guard_page_present, tamper_pt_load_wx,
@@ -1286,33 +1289,152 @@ fn cmd_pvh_evaluate_verdict(flags: &BTreeMap<String, String>) -> Result<(), Stri
     Ok(())
 }
 
+fn cmd_preflight_dst(args: &[String]) -> Result<(), String> {
+    let mut num_seeds: u64 = 128;
+    let mut seed_start: u64 = 1;
+    let mut steps_per_seed: usize = 24;
+    let mut scenario_mode = PreflightScenarioMode::HonestProductionModel;
+    let mut emit_json = false;
+    let mut receipt_out: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--json" => {
+                emit_json = true;
+                i += 1;
+            }
+            "--seeds" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for `--seeds`".to_string())?;
+                num_seeds = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid u64 for `--seeds` (`{raw}`): {e}"))?;
+                i += 2;
+            }
+            "--seed-start" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for `--seed-start`".to_string())?;
+                seed_start = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid u64 for `--seed-start` (`{raw}`): {e}"))?;
+                i += 2;
+            }
+            "--steps" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for `--steps`".to_string())?;
+                steps_per_seed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid usize for `--steps` (`{raw}`): {e}"))?;
+                i += 2;
+            }
+            "--planted-bug" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for `--planted-bug`".to_string())?;
+                scenario_mode = PreflightScenarioMode::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown `--planted-bug` value `{raw}` (expected: none, torn-write, unflushed-tlb)"
+                    )
+                })?;
+                i += 2;
+            }
+            "--receipt-out" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for `--receipt-out`".to_string())?;
+                receipt_out = Some(PathBuf::from(raw));
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown flag for `preflight-dst`: `{other}`"));
+            }
+        }
+    }
+
+    let config = PreflightDstConfig {
+        seed_start,
+        num_seeds,
+        steps_per_seed,
+        scenario_mode,
+    };
+    let receipt = run_preflight_dst_campaign(&config);
+    let receipt_val =
+        serde_json::to_value(&receipt).map_err(|e| format!("serialize preflight receipt: {e}"))?;
+    if let Some(out_path) = receipt_out {
+        write_json_atomic(&out_path, &receipt_val)?;
+    }
+
+    if emit_json {
+        let pretty = serde_json::to_string_pretty(&receipt_val)
+            .map_err(|e| format!("format preflight JSON: {e}"))?;
+        println!("{pretty}");
+    } else if receipt.passed {
+        println!(
+            "preflight_dst:pass runs={} seed_start={} steps={} replay_bit_identical={} trace_blake3={}",
+            receipt.runs_executed,
+            receipt.seed_start,
+            receipt.steps_per_seed,
+            receipt.replay_bit_identical,
+            receipt.trace_blake3
+        );
+    } else if let Some(ref fail) = receipt.first_failure {
+        println!(
+            "preflight_dst:fail seed={} code={} shrunk={}/{} trace_blake3={}",
+            fail.seed, fail.failure_code, fail.shrunk_len, fail.original_len, receipt.trace_blake3
+        );
+    } else {
+        println!("preflight_dst:fail runs={}", receipt.runs_executed);
+    }
+
+    if !receipt.passed {
+        let reason = match receipt.first_failure {
+            Some(ref f) => format!(
+                "invariant {} violated on seed {} (shrunk {}/{})",
+                f.failure_code, f.seed, f.shrunk_len, f.original_len
+            ),
+            None => "preflight DST campaign did not pass".to_string(),
+        };
+        return Err(reason);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: noble-dst-ctl <build-initrd|run-explore|run-neg-control|verify-replay|evaluate-verdict|pvh-build-verify|pvh-tamper-neg-control|pvh-run-replay|pvh-evaluate-verdict> [--flag value ...]"
+            "usage: noble-dst-ctl <build-initrd|run-explore|run-neg-control|verify-replay|evaluate-verdict|pvh-build-verify|pvh-tamper-neg-control|pvh-run-replay|pvh-evaluate-verdict|preflight-dst> [--flag value ...]"
         );
         std::process::exit(2);
     }
     let subcmd = args[1].as_str();
-    let flags = match parse_flags(&args[2..]) {
-        Ok(f) => f,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(2);
+    let res = if subcmd == "preflight-dst" {
+        cmd_preflight_dst(&args[2..])
+    } else {
+        let flags = match parse_flags(&args[2..]) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
+        match subcmd {
+            "build-initrd" => cmd_build_initrd(&flags),
+            "run-explore" => cmd_run_explore(&flags),
+            "run-neg-control" => cmd_run_neg_control(&flags),
+            "verify-replay" => cmd_verify_replay(&flags),
+            "evaluate-verdict" => cmd_evaluate_verdict(&flags),
+            "pvh-build-verify" => cmd_pvh_build_verify(&flags),
+            "pvh-tamper-neg-control" => cmd_pvh_tamper_neg_control(&flags),
+            "pvh-run-replay" => cmd_pvh_run_replay(&flags),
+            "pvh-evaluate-verdict" => cmd_pvh_evaluate_verdict(&flags),
+            other => Err(format!("unknown subcommand `{other}`")),
         }
-    };
-    let res = match subcmd {
-        "build-initrd" => cmd_build_initrd(&flags),
-        "run-explore" => cmd_run_explore(&flags),
-        "run-neg-control" => cmd_run_neg_control(&flags),
-        "verify-replay" => cmd_verify_replay(&flags),
-        "evaluate-verdict" => cmd_evaluate_verdict(&flags),
-        "pvh-build-verify" => cmd_pvh_build_verify(&flags),
-        "pvh-tamper-neg-control" => cmd_pvh_tamper_neg_control(&flags),
-        "pvh-run-replay" => cmd_pvh_run_replay(&flags),
-        "pvh-evaluate-verdict" => cmd_pvh_evaluate_verdict(&flags),
-        other => Err(format!("unknown subcommand `{other}`")),
     };
     if let Err(err) = res {
         eprintln!("noble-dst-ctl {subcmd} failed: {err}");

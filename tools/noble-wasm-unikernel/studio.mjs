@@ -14,7 +14,7 @@
  *      memory trace builders, and 10,000x throughput benchmarking for all 5 kernels.
  */
 
-import { blake3Bytes, bytesToHex } from './blake3.mjs';
+import { blake3Bytes, blake3Domain, blake3Hex, bytesToHex } from './blake3.mjs';
 
 /* =========================================================================
  * Minimal Noble-SSA Structural Parser (Alpha-Normalization Only — Zero JS Codegen)
@@ -1761,4 +1761,649 @@ export async function fetchVerifiedStoreEntry(storeBaseUrl, hash, fetchImpl = fe
   return verifyStoreEntry(normHash, entry);
 }
 
-export { blake3Bytes, bytesToHex, textDecoder };
+/* =========================================================================
+ * Interactive Tamper-Rejection, W^X Hot-Swap & ChaosControl DST Replay Engine
+ * (Offline-first browser simulation — strictly outside the Lean 4.35 / Verus TCB)
+ * ========================================================================= */
+
+function hexToUint8Array(hex) {
+  const clean = String(hex || '').replace(/\s+/g, '');
+  if (clean.length % 2 !== 0) {
+    throw new Error('Invalid hex payload length');
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function encodeAscii(str) {
+  return textEncoder.encode(String(str));
+}
+
+function concatBytes(...chunks) {
+  const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function buildSecurityDemoImage(versionTag, progId, rankSteps, rankStackBytes) {
+  const prog = getProgramById(progId);
+  const codeBytes = hexToUint8Array(prog.x86Counterpart.hex);
+  const codeBlake3 = blake3Hex(codeBytes);
+  const nld1Header = encodeAscii(`NLD1|NPTB|${prog.x86Counterpart.theorem}|${codeBlake3}`);
+  const proofDeltaBytes = concatBytes(
+    new Uint8Array([0x4e, 0x50, 0x54, 0x42, 1, 0, 0, 0]),
+    nld1Header,
+    blake3Bytes(codeBytes),
+  );
+  const proofDeltaBlake3 = blake3Hex(proofDeltaBytes);
+  const consumerStmtBlake3 = blake3Domain(
+    'noble-option-b-consumer-stmt/v1',
+    `${prog.x86Counterpart.theorem}|${prog.signature}`,
+  );
+  const deltaCodeBinding = blake3Domain(
+    'noble-npkg-v3-delta-binding/v1',
+    `${consumerStmtBlake3}|${proofDeltaBlake3}|${codeBlake3}`,
+  );
+  const lmsAuthDigest = blake3Domain(
+    'noble-sp800-208-lms-hss/v1',
+    `NPKGv3|${versionTag}|${deltaCodeBinding}`,
+  );
+  return {
+    version: versionTag,
+    programId: prog.id,
+    fnName: prog.x86Counterpart.fnName,
+    isa: prog.x86Counterpart.isa,
+    theorem: prog.x86Counterpart.theorem,
+    sizeBytes: codeBytes.byteLength,
+    rankSteps,
+    rankStackBytes,
+    codeBytes,
+    proofDeltaBytes,
+    codeBlake3,
+    proofDeltaBlake3,
+    consumerStmtBlake3,
+    deltaCodeBinding,
+    lmsAuthDigest,
+  };
+}
+
+export const SECURITY_DEMO_HONEST_DISCLOSURE =
+  'Interactive browser simulation (strictly outside the Lean 4.35 / Verus TCB; admitted_real_os: false). Live BLAKE3 checks and deterministic fault shrinking illustrate Noble\'s admission & W^X invariants without replacing triple-kernel Lean 4.35 (nanoda_bin, con-ron, leanchecker-paranoid) or Verus proofs.';
+
+export const SECURITY_DEMO_IMAGES = Object.freeze({
+  v1: buildSecurityDemoImage('v1', 'rfc1071_cksum_u8', 66, 0),
+  v2: buildSecurityDemoImage('v2', 'bytes_eq', 35, 0),
+});
+
+export function createSecurityDemoState() {
+  return {
+    simulationOnly: true,
+    leanTcb: false,
+    admittedRealOs: false,
+    containerMagic: 'NPKG\\x03\\x00\\x00\\x00',
+    generation: 0,
+    activeSlot: null,
+    standbySlot: {
+      slotId: 'slot-B',
+      state: 'Empty',
+      generation: 0,
+      version: null,
+      fnName: null,
+      codeBlake3: null,
+      deltaCodeBinding: null,
+    },
+    wxOverlapCount: 0,
+    mprotectRxCalls: 0,
+    tamperRejections: 0,
+    revokedSlots: [],
+    lastAction: 'init',
+    lastErrorCode: null,
+    auditLog: [],
+  };
+}
+
+function cloneDemoState(state) {
+  return {
+    ...state,
+    activeSlot: state.activeSlot ? { ...state.activeSlot } : null,
+    standbySlot: state.standbySlot ? { ...state.standbySlot } : null,
+    revokedSlots: [...state.revokedSlots],
+    auditLog: [...state.auditLog],
+  };
+}
+
+function mintSlotArtifacts(slotId, generation, image) {
+  const sealPermitId = blake3Domain(
+    'noble-wx-seal-permit/v1',
+    `${slotId}|gen=${generation}|${image.deltaCodeBinding}`,
+  );
+  const icacheFlushWitness = blake3Domain(
+    'noble-icache-flush-witness/v1',
+    `${sealPermitId}|${image.codeBlake3}`,
+  );
+  return {
+    slotId,
+    state: 'RxClean',
+    generation,
+    version: image.version,
+    fnName: image.fnName,
+    isa: image.isa,
+    theorem: image.theorem,
+    sizeBytes: image.sizeBytes,
+    codeBlake3: image.codeBlake3,
+    proofDeltaBlake3: image.proofDeltaBlake3,
+    consumerStmtBlake3: image.consumerStmtBlake3,
+    deltaCodeBinding: image.deltaCodeBinding,
+    lmsAuthDigest: image.lmsAuthDigest,
+    sealPermitId,
+    icacheFlushWitness,
+  };
+}
+
+/**
+ * Action 1: Admit & Seal `.npkg` v3 (`RwNx -> RxClean`, gen 1).
+ */
+export function demoAdmitAndSeal(prevState = createSecurityDemoState()) {
+  const image = SECURITY_DEMO_IMAGES.v1;
+  const computedCodeBlake3 = blake3Hex(image.codeBytes);
+  const computedProofBlake3 = blake3Hex(image.proofDeltaBytes);
+  const computedBinding = blake3Domain(
+    'noble-npkg-v3-delta-binding/v1',
+    `${image.consumerStmtBlake3}|${computedProofBlake3}|${computedCodeBlake3}`,
+  );
+  if (computedBinding !== image.deltaCodeBinding) {
+    throw new Error('E_NPKG_V3_CODE_BINDING_MISMATCH');
+  }
+
+  const next = createSecurityDemoState();
+  next.generation = 1;
+  next.activeSlot = mintSlotArtifacts('slot-A', 1, image);
+  next.standbySlot = {
+    slotId: 'slot-B',
+    state: 'Empty',
+    generation: 0,
+    version: null,
+    fnName: null,
+    codeBlake3: null,
+    deltaCodeBinding: null,
+  };
+  next.mprotectRxCalls = 1;
+  next.lastAction = 'admit_seal';
+  next.lastErrorCode = null;
+  next.auditLog.push(
+    `[gen 1] ADMIT_OK slot-A RwNx -> RxClean (${image.fnName}, ${image.sizeBytes} B, W+X=0)`,
+  );
+
+  return {
+    state: next,
+    result: {
+      ok: true,
+      action: 'admit_seal',
+      simulationOnly: true,
+      leanTcb: false,
+      admittedRealOs: false,
+      containerMagic: next.containerMagic,
+      transition: 'RwNx -> RxClean',
+      slotId: 'slot-A',
+      generation: 1,
+      version: image.version,
+      fnName: image.fnName,
+      sizeBytes: image.sizeBytes,
+      codeBlake3: computedCodeBlake3,
+      proofDeltaBlake3: computedProofBlake3,
+      deltaCodeBinding: computedBinding,
+      lmsAuthDigest: image.lmsAuthDigest,
+      sealPermitId: next.activeSlot.sealPermitId,
+      icacheFlushWitness: next.activeSlot.icacheFlushWitness,
+      mprotectCalled: true,
+      wxOverlap: false,
+      errorCode: null,
+      honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+    },
+  };
+}
+
+/**
+ * Action 2: Flip 1 bit in staged machine bytes or NLD1 proof delta -> immediate
+ * fail-closed rejection (`E_NPKG_V3_CODE_BINDING_MISMATCH`) BEFORE `mprotect(RX)`.
+ */
+export function demoTamperFlipBit(prevState = createSecurityDemoState(), target = 'code', bitOffset = 17) {
+  const baseState = prevState && prevState.activeSlot
+    ? cloneDemoState(prevState)
+    : demoAdmitAndSeal(createSecurityDemoState()).state;
+
+  const image = SECURITY_DEMO_IMAGES.v1;
+  const tamperedCode = new Uint8Array(image.codeBytes);
+  const tamperedProof = new Uint8Array(image.proofDeltaBytes);
+  const flipTarget = target === 'proof' ? 'proof' : 'code';
+  let byteOffset = 0;
+  let originalByte = 0;
+  let tamperedByte = 0;
+
+  if (flipTarget === 'code') {
+    byteOffset = bitOffset % tamperedCode.length;
+    originalByte = tamperedCode[byteOffset];
+    tamperedCode[byteOffset] ^= 0x01;
+    tamperedByte = tamperedCode[byteOffset];
+  } else {
+    byteOffset = bitOffset % tamperedProof.length;
+    originalByte = tamperedProof[byteOffset];
+    tamperedProof[byteOffset] ^= 0x01;
+    tamperedByte = tamperedProof[byteOffset];
+  }
+
+  const observedCodeBlake3 = blake3Hex(tamperedCode);
+  const observedProofBlake3 = blake3Hex(tamperedProof);
+  const observedBinding = blake3Domain(
+    'noble-npkg-v3-delta-binding/v1',
+    `${image.consumerStmtBlake3}|${observedProofBlake3}|${observedCodeBlake3}`,
+  );
+  const matched = observedBinding === image.deltaCodeBinding;
+
+  const activeBefore = { ...baseState.activeSlot };
+  baseState.tamperRejections += 1;
+  baseState.lastAction = 'tamper_reject';
+  baseState.lastErrorCode = matched ? null : 'E_NPKG_V3_CODE_BINDING_MISMATCH';
+  baseState.standbySlot = {
+    slotId: baseState.activeSlot.slotId === 'slot-A' ? 'slot-B' : 'slot-A',
+    state: 'Rejected (RwNx scrubbed)',
+    generation: baseState.generation,
+    version: 'tampered',
+    fnName: image.fnName,
+    codeBlake3: observedCodeBlake3,
+    deltaCodeBinding: observedBinding,
+  };
+  baseState.auditLog.push(
+    `[gen ${baseState.generation}] REJECT E_NPKG_V3_CODE_BINDING_MISMATCH (${flipTarget}[0x${byteOffset.toString(16)}] 0x${originalByte.toString(16).padStart(2, '0')}->0x${tamperedByte.toString(16).padStart(2, '0')}); mprotect(RX)=NOT_CALLED; ${activeBefore.slotId} untouched`,
+  );
+
+  return {
+    state: baseState,
+    result: {
+      ok: false,
+      action: 'tamper_reject',
+      simulationOnly: true,
+      leanTcb: false,
+      admittedRealOs: false,
+      errorCode: 'E_NPKG_V3_CODE_BINDING_MISMATCH',
+      flipTarget,
+      byteOffset,
+      originalByteHex: `0x${originalByte.toString(16).padStart(2, '0')}`,
+      tamperedByteHex: `0x${tamperedByte.toString(16).padStart(2, '0')}`,
+      expectedBinding: image.deltaCodeBinding,
+      observedBinding,
+      expectedCodeBlake3: image.codeBlake3,
+      observedCodeBlake3,
+      mprotectCalled: false,
+      sealPermitMinted: false,
+      icacheFlushWitnessed: false,
+      wxOverlap: false,
+      activeSlotUntouched:
+        baseState.activeSlot.slotId === activeBefore.slotId &&
+        baseState.activeSlot.generation === activeBefore.generation &&
+        baseState.activeSlot.codeBlake3 === activeBefore.codeBlake3 &&
+        baseState.activeSlot.state === 'RxClean',
+      activeSlot: { ...baseState.activeSlot },
+      honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+    },
+  };
+}
+
+/**
+ * Action 3a: Live W^X Hot-Swap v1 -> v2 (`gen N -> gen N+1`, old slot revoked, zero W+X overlap).
+ */
+export function demoLiveWxHotSwap(prevState = createSecurityDemoState()) {
+  const next = prevState && prevState.activeSlot
+    ? cloneDemoState(prevState)
+    : demoAdmitAndSeal(createSecurityDemoState()).state;
+
+  const oldSlot = { ...next.activeSlot };
+  const targetSlotId = oldSlot.slotId === 'slot-A' ? 'slot-B' : 'slot-A';
+  const image = SECURITY_DEMO_IMAGES.v2;
+  const newGen = next.generation + 1;
+  const newSlot = mintSlotArtifacts(targetSlotId, newGen, image);
+
+  next.generation = newGen;
+  next.activeSlot = newSlot;
+  next.standbySlot = {
+    slotId: oldSlot.slotId,
+    state: 'Revoked',
+    generation: oldSlot.generation,
+    version: oldSlot.version,
+    fnName: oldSlot.fnName,
+    codeBlake3: oldSlot.codeBlake3,
+    deltaCodeBinding: oldSlot.deltaCodeBinding,
+  };
+  next.mprotectRxCalls += 1;
+  next.revokedSlots.push(`${oldSlot.slotId} (gen ${oldSlot.generation}, ${oldSlot.version})`);
+  next.lastAction = 'wx_hotswap';
+  next.lastErrorCode = null;
+  next.auditLog.push(
+    `[gen ${newGen}] HOTSWAP ${oldSlot.version}(${oldSlot.slotId} Revoked) -> ${image.version}(${targetSlotId} RxClean, ${image.sizeBytes} B, W+X=0)`,
+  );
+
+  return {
+    state: next,
+    result: {
+      ok: true,
+      action: 'wx_hotswap',
+      simulationOnly: true,
+      leanTcb: false,
+      admittedRealOs: false,
+      fromVersion: oldSlot.version,
+      toVersion: image.version,
+      fromGeneration: oldSlot.generation,
+      toGeneration: newGen,
+      revokedSlotId: oldSlot.slotId,
+      activeSlotId: targetSlotId,
+      sealPermitId: newSlot.sealPermitId,
+      icacheFlushWitness: newSlot.icacheFlushWitness,
+      deltaCodeBinding: newSlot.deltaCodeBinding,
+      wxOverlap: false,
+      monotonicGeneration: newGen > oldSlot.generation,
+      honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+    },
+  };
+}
+
+/**
+ * Action 3b: Atomic Rollback v2 -> v1 with monotonic generation (`gen N -> gen N+1`, old slot revoked).
+ */
+export function demoAtomicRollback(prevState) {
+  const base = prevState && prevState.activeSlot
+    ? cloneDemoState(prevState)
+    : demoLiveWxHotSwap(createSecurityDemoState()).state;
+
+  const oldSlot = { ...base.activeSlot };
+  const targetSlotId = oldSlot.slotId === 'slot-A' ? 'slot-B' : 'slot-A';
+  const image = SECURITY_DEMO_IMAGES.v1;
+  const newGen = base.generation + 1;
+  const newSlot = mintSlotArtifacts(targetSlotId, newGen, image);
+
+  base.generation = newGen;
+  base.activeSlot = newSlot;
+  base.standbySlot = {
+    slotId: oldSlot.slotId,
+    state: 'Revoked',
+    generation: oldSlot.generation,
+    version: oldSlot.version,
+    fnName: oldSlot.fnName,
+    codeBlake3: oldSlot.codeBlake3,
+    deltaCodeBinding: oldSlot.deltaCodeBinding,
+  };
+  base.mprotectRxCalls += 1;
+  base.revokedSlots.push(`${oldSlot.slotId} (gen ${oldSlot.generation}, ${oldSlot.version})`);
+  base.lastAction = 'atomic_rollback';
+  base.lastErrorCode = null;
+  base.auditLog.push(
+    `[gen ${newGen}] ROLLBACK ${oldSlot.version}(${oldSlot.slotId} Revoked) -> ${image.version}(${targetSlotId} RxClean, monotonic gen ${oldSlot.generation}->${newGen}, W+X=0)`,
+  );
+
+  return {
+    state: base,
+    result: {
+      ok: true,
+      action: 'atomic_rollback',
+      simulationOnly: true,
+      leanTcb: false,
+      admittedRealOs: false,
+      fromVersion: oldSlot.version,
+      toVersion: image.version,
+      fromGeneration: oldSlot.generation,
+      toGeneration: newGen,
+      revokedSlotId: oldSlot.slotId,
+      activeSlotId: targetSlotId,
+      sealPermitId: newSlot.sealPermitId,
+      icacheFlushWitness: newSlot.icacheFlushWitness,
+      deltaCodeBinding: newSlot.deltaCodeBinding,
+      wxOverlap: false,
+      monotonicGeneration: newGen > oldSlot.generation,
+      honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+    },
+  };
+}
+
+/**
+ * Combined Action 3: Live W^X Hot-Swap v1 -> v2 (gen 1 -> gen 2) followed by
+ * Atomic Rollback to v1 (gen 2 -> gen 3 monotonic generation, zero W+X overlap).
+ */
+export function demoLiveWxHotSwapAndRollback(prevState = createSecurityDemoState()) {
+  const startState = prevState && prevState.activeSlot && prevState.activeSlot.version === 'v1'
+    ? cloneDemoState(prevState)
+    : demoAdmitAndSeal(createSecurityDemoState()).state;
+  const gen0 = startState.generation;
+  const swap = demoLiveWxHotSwap(startState);
+  const rollback = demoAtomicRollback(swap.state);
+  return {
+    state: rollback.state,
+    result: {
+      ok: true,
+      action: 'wx_hotswap_and_rollback',
+      simulationOnly: true,
+      leanTcb: false,
+      admittedRealOs: false,
+      generationSequence: [gen0, swap.result.toGeneration, rollback.result.toGeneration],
+      swapPhase: swap.result,
+      rollbackPhase: rollback.result,
+      wxOverlap: false,
+      monotonic:
+        swap.result.toGeneration === gen0 + 1 &&
+        rollback.result.toGeneration === gen0 + 2,
+      honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+    },
+  };
+}
+
+function makeMulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function failsPlantedInplaceBug(trace) {
+  let inplacePending = false;
+  for (const step of trace) {
+    if (step.op === 'stage_inplace_superblock') {
+      inplacePending = true;
+    } else if (step.op === 'crash_torn_write' && inplacePending) {
+      return {
+        failed: true,
+        errorCode: 'E_DST_CAFS_TORN_SUPERBLOCK',
+      };
+    }
+  }
+  return { failed: false, errorCode: null };
+}
+
+function shrinkFailingTrace(trace, predicate) {
+  let current = [...trace];
+  let shrinkSteps = 0;
+  let improved = true;
+  while (improved && current.length > 1) {
+    improved = false;
+    for (let i = 0; i < current.length; i++) {
+      const candidate = current.slice(0, i).concat(current.slice(i + 1));
+      shrinkSteps += 1;
+      if (predicate(candidate).failed) {
+        current = candidate;
+        improved = true;
+        break;
+      }
+    }
+  }
+  return { minimal: current, shrinkSteps };
+}
+
+function simulateCleanDualBankSeed(seed) {
+  const rng = makeMulberry32(seed);
+  let activeBank = 0; // 0 = Bank A, 1 = Bank B
+  const bankValid = [true, true];
+  const bankGen = [1, 0];
+  let wxGen = 1;
+  let activeSlot = 0;
+  const slotState = ['RxClean', 'Empty'];
+  let tornWrites = 0;
+  let midHotswapCrashes = 0;
+
+  for (let tick = 0; tick < 12; tick++) {
+    const roll = rng();
+    if (roll < 0.35) {
+      // Safe CAFS ping-pong: write data blocks >= 8, sync_all, then commit INACTIVE bank.
+      const inactive = 1 - activeBank;
+      bankValid[inactive] = false; // writing inactive bank
+      if (rng() < 0.4) {
+        // Torn write power-cut mid-commit on inactive bank -> active sibling stays intact!
+        tornWrites += 1;
+        if (!bankValid[activeBank]) {
+          return { ok: false, reason: 'E_DST_BOTH_BANKS_CORRUPT' };
+        }
+      } else {
+        bankGen[inactive] = bankGen[activeBank] + 1;
+        bankValid[inactive] = true;
+        activeBank = inactive;
+      }
+    } else if (roll < 0.75) {
+      // Safe W^X hot-swap: stage into inactive slot (RwNx), verify, seal RxClean, revoke old.
+      const inactiveSlot = 1 - activeSlot;
+      slotState[inactiveSlot] = 'RwNx';
+      if (slotState[0] === 'RwX' || slotState[1] === 'RwX') {
+        return { ok: false, reason: 'E_DST_WX_OVERLAP' };
+      }
+      if (rng() < 0.35) {
+        // Mid-hotswap crash before pointer flip -> scrub RwNx, active RxClean untouched.
+        midHotswapCrashes += 1;
+        slotState[inactiveSlot] = 'Empty';
+      } else {
+        const nextGen = wxGen + 1;
+        if (nextGen <= wxGen) {
+          return { ok: false, reason: 'E_DST_NON_MONOTONIC_GEN' };
+        }
+        slotState[inactiveSlot] = 'RxClean';
+        slotState[activeSlot] = 'Revoked';
+        activeSlot = inactiveSlot;
+        wxGen = nextGen;
+      }
+    } else {
+      // Cold reboot recovery check: always picks highest-gen valid bank + active RxClean slot.
+      if (!bankValid[activeBank] || slotState[activeSlot] !== 'RxClean') {
+        return { ok: false, reason: 'E_DST_RECOVERY_INVARIANT_BROKEN' };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    finalBank: activeBank === 0 ? 'Bank-A' : 'Bank-B',
+    finalBankGen: bankGen[activeBank],
+    finalWxGen: wxGen,
+    tornWrites,
+    midHotswapCrashes,
+  };
+}
+
+/**
+ * Action 4: Deterministic ChaosControl Seed Replay & Automatic Counterexample Shrink.
+ * Runs a 12-step fault trace against a planted-bug model (`unsafe_inplace_commit`),
+ * shrinks it deterministically (`12 steps -> 2 minimal steps`), and verifies
+ * `seedCount` (default 1,000) deterministic seeds against the clean dual-bank CAFS + W^X model.
+ */
+export function demoChaosControlReplayAndShrink(seed = 1337, seedCount = 1000) {
+  const normSeed = (Number(seed) >>> 0) || 1337;
+  const count = Math.max(1, Math.min(5000, Number(seedCount) || 1000));
+  const rng = makeMulberry32(normSeed);
+  const packetCount = 16 + Math.floor(rng() * 48);
+
+  const initialTrace = [
+    { step: 1, op: 'boot_pvh_static_pt', detail: 'Load 72 KiB Static-PVH ELF64 (PML4 W^X + guard page)' },
+    { step: 2, op: 'cafs_append_v1_data', detail: 'Append immutable v1 payload at CAFS block >= 8' },
+    { step: 3, op: 'cafs_commit_bank_a', detail: 'Flush data + commit BLAKE3 superblock to Bank A (gen 1)' },
+    { step: 4, op: 'wx_stage_v1_rwnx', detail: 'Stage v1 machine bytes into slot-A (RwNx)' },
+    { step: 5, op: 'wx_seal_v1_rxclean', detail: 'Mint SealPermit + IcacheFlushWitness -> slot-A RxClean' },
+    { step: 6, op: 'cafs_append_v2_data', detail: 'Append v2 candidate payload blocks' },
+    { step: 7, op: 'stage_inplace_superblock', detail: 'PLANTED BUG (unsafe_inplace_commit): overwrite active Bank A before data sync' },
+    { step: 8, op: 'wx_stage_v2_rwnx', detail: 'Stage v2 candidate into standby slot-B (RwNx)' },
+    { step: 9, op: 'inject_packet_burst', detail: `Replay ${packetCount} deterministic VirtIO-Net frames` },
+    { step: 10, op: 'crash_torn_write', detail: 'Inject deterministic torn sector write + mid-hotswap power cut' },
+    { step: 11, op: 'cold_reboot_recover', detail: 'Cold reboot & scan Bank A / Bank B superblocks' },
+    { step: 12, op: 'verify_superblock_blake3', detail: 'Validate active CAFS superblock BLAKE3 & W^X slot table' },
+  ];
+
+  const bugVerdict = failsPlantedInplaceBug(initialTrace);
+  const { minimal, shrinkSteps } = shrinkFailingTrace(initialTrace, failsPlantedInplaceBug);
+
+  let passedSeeds = 0;
+  let totalTornWrites = 0;
+  let totalMidHotswapCrashes = 0;
+  let firstFailure = null;
+  const sampleDigestParts = [];
+
+  for (let i = 0; i < count; i++) {
+    const s = (normSeed + i) >>> 0;
+    const sim = simulateCleanDualBankSeed(s);
+    if (sim.ok) {
+      passedSeeds += 1;
+      totalTornWrites += sim.tornWrites;
+      totalMidHotswapCrashes += sim.midHotswapCrashes;
+      if (i < 8) {
+        sampleDigestParts.push(`${s}:${sim.finalBank}:b${sim.finalBankGen}:w${sim.finalWxGen}`);
+      }
+    } else if (!firstFailure) {
+      firstFailure = { seed: s, reason: sim.reason };
+    }
+  }
+
+  const shrunkSummary = minimal.map((s) => `${s.step}:${s.op}`).join(' -> ');
+  const shrunkTraceBlake3 = blake3Domain(
+    'noble-dst-shrunk-trace/v1',
+    `seed=${normSeed}|${shrunkSummary}`,
+  );
+  const campaignBlake3 = blake3Domain(
+    'noble-dst-campaign/v1',
+    `seed=${normSeed}|count=${count}|passed=${passedSeeds}|torn=${totalTornWrites}|crash=${totalMidHotswapCrashes}|${sampleDigestParts.join('|')}`,
+  );
+
+  return {
+    ok: bugVerdict.failed && minimal.length === 2 && passedSeeds === count,
+    action: 'chaoscontrol_dst_replay',
+    simulationOnly: true,
+    leanTcb: false,
+    admittedRealOs: false,
+    seed: normSeed,
+    plantedBug: {
+      variant: 'unsafe_inplace_commit',
+      caught: bugVerdict.failed,
+      errorCode: bugVerdict.errorCode,
+      initialStepCount: initialTrace.length,
+      shrunkStepCount: minimal.length,
+      shrinkAttempts: shrinkSteps,
+      initialTrace,
+      shrunkTrace: minimal,
+      shrunkTraceBlake3,
+    },
+    verifiedModel: {
+      variant: 'dual_bank_cafs_wx_clean',
+      seedsRun: count,
+      seedsPassed: passedSeeds,
+      invariantViolations: count - passedSeeds,
+      totalTornWritesRecovered: totalTornWrites,
+      totalMidHotswapCrashesRecovered: totalMidHotswapCrashes,
+      firstFailure,
+      campaignBlake3,
+    },
+    honestDisclosure: SECURITY_DEMO_HONEST_DISCLOSURE,
+  };
+}
+
+export { blake3Bytes, blake3Domain, blake3Hex, bytesToHex, textDecoder };

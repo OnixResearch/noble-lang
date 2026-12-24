@@ -22,6 +22,7 @@ pub mod parallel_kernel;
 pub mod release_bundle;
 pub mod self_dogfood_gate;
 pub mod show_export;
+pub mod spec_guide;
 pub mod stdlib_ffi_pack;
 pub mod two_level_guard;
 pub mod valence_bridge;

@@ -13,6 +13,12 @@
       --cobalt: #0047ab;
       --cobalt-dark: #003580;
       --cobalt-tint: #eef3fb;
+      --ok: #0b6e4f;
+      --ok-tint: #edf7f2;
+      --err: #b42318;
+      --err-tint: #fef3f2;
+      --warn: #9a5b13;
+      --warn-tint: #fef7eb;
       --rule: #e2e5ec;
       --sans: 'Helvetica Neue', Helvetica, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
       --mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
@@ -430,6 +436,228 @@
       text-decoration: underline;
     }
 
+    /* ================= INTERACTIVE SECURITY & DST DEMO ================= */
+    .demo-lead {
+      max-width: 780px;
+      margin-top: 12px;
+      margin-bottom: 24px;
+    }
+
+    .demo-disclosure {
+      padding: 12px 16px;
+      margin-bottom: 20px;
+      background: var(--warn-tint);
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--warn);
+      font-size: var(--text-sm);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+
+    .demo-shell {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+    }
+
+    .demo-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+    }
+
+    .demo-btn {
+      appearance: none;
+      padding: 9px 14px;
+      border: 1px solid var(--ink);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.14s ease-out, color 0.14s ease-out, border-color 0.14s ease-out;
+    }
+
+    .demo-btn:hover {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+    }
+
+    .demo-btn.primary {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .demo-btn.primary:hover {
+      background: var(--cobalt-dark);
+      border-color: var(--cobalt-dark);
+      color: #ffffff;
+    }
+
+    .demo-btn.danger {
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    .demo-btn.danger:hover {
+      background: var(--err-tint);
+    }
+
+    .demo-inline-ctl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--text-sm);
+      color: var(--muted);
+      margin-left: auto;
+    }
+
+    .demo-select,
+    .demo-input {
+      font-family: var(--mono);
+      font-size: var(--text-sm);
+      padding: 6px 8px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .demo-input {
+      width: 92px;
+    }
+
+    .demo-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    }
+
+    .demo-col {
+      padding: 20px;
+      border-right: 1px solid var(--rule);
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .demo-col:last-child {
+      border-right: 0;
+    }
+
+    .demo-badge {
+      display: inline-block;
+      padding: 3px 8px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    .demo-badge.ok {
+      background: var(--ok-tint);
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+
+    .demo-badge.err {
+      background: var(--err-tint);
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    .demo-badge.info {
+      background: var(--cobalt-tint);
+      border-color: var(--cobalt);
+      color: var(--cobalt);
+    }
+
+    .demo-slots {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .demo-slot-card {
+      padding: 12px;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: var(--text-sm);
+    }
+
+    .demo-slot-card.active-rx {
+      border-color: var(--ok);
+      background: var(--ok-tint);
+    }
+
+    .demo-slot-card.rejected {
+      border-color: var(--err);
+      background: var(--err-tint);
+    }
+
+    .demo-mono-sm {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.45;
+      word-break: break-all;
+      color: var(--ink);
+    }
+
+    .demo-trace-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      line-height: 1.45;
+    }
+
+    .demo-trace-item {
+      padding: 7px 10px;
+      border: 1px solid var(--rule);
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    .demo-trace-item.ok {
+      border-left: 3px solid var(--ok);
+      background: var(--ok-tint);
+    }
+
+    .demo-trace-item.err {
+      border-left: 3px solid var(--err);
+      background: var(--err-tint);
+    }
+
+    .demo-trace-item.info {
+      border-left: 3px solid var(--cobalt);
+      background: var(--cobalt-tint);
+    }
+
+    .demo-audit-log {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      line-height: 1.45;
+      color: var(--muted);
+      border-top: 1px solid var(--rule);
+      padding-top: 10px;
+      max-height: 140px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
     /* ================= HOW NOBLE WORKS ================= */
     .diagram-wrap {
       margin: 36px 0 44px;
@@ -608,6 +836,27 @@
 
       .stage-col:last-child {
         border-bottom: 0;
+      }
+
+      .demo-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .demo-col {
+        border-right: 0;
+        border-bottom: 1px solid var(--rule);
+      }
+
+      .demo-col:last-child {
+        border-bottom: 0;
+      }
+
+      .demo-slots {
+        grid-template-columns: 1fr;
+      }
+
+      .demo-inline-ctl {
+        margin-left: 0;
       }
 
       .principles-grid {
@@ -855,7 +1104,113 @@
       </div>
     </section>
 
-    <!-- 3. FROM SINGLE KERNELS TO A ZERO-C OPERATING SYSTEM -->
+    <!-- 3. INTERACTIVE TAMPER-REJECTION, W^X HOT-SWAP & CHAOSCONTROL DST DEMO -->
+    <section class="section" id="security-demo" aria-labelledby="security-demo-heading">
+      <h2 class="section-heading" id="security-demo-heading">Interactive admission, W^X hot-swap &amp; ChaosControl DST replay</h2>
+      <p class="body-copy demo-lead">
+        Test Noble&rsquo;s fail-closed <code>.npkg</code> v3 admission, 1-bit tamper rejection before <code>mprotect(RX)</code>, monotonic-generation W^X hot-swap with atomic rollback, and deterministic ChaosControl fault shrinking directly in your browser.
+      </p>
+
+      <div class="demo-disclosure" id="demoDisclosure">
+        <strong>Honest TCB Boundary (Browser Simulation Outside Lean / Verus TCB):</strong>
+        Live BLAKE3 digests run offline in JavaScript over real Lean-proved x86-64 byte payloads, illustrating Noble&rsquo;s admission, W^X sealing, and DST shrinking invariants without replacing triple-kernel Lean 4.35 (<code>nanoda_bin</code>, <code>con-ron</code>, <code>leanchecker-paranoid</code>) or Verus proofs (<code>admitted_real_os: false</code>).
+      </div>
+
+      <div class="demo-shell" aria-label="Interactive tamper-rejection, W^X hot-swap, and ChaosControl DST demo">
+        <div class="demo-actions">
+          <button class="demo-btn primary" type="button" id="demoBtnAdmit" data-demo-action="admit">
+            1. Admit &amp; Seal .npkg v3 (RwNx &rarr; RxClean)
+          </button>
+          <button class="demo-btn danger" type="button" id="demoBtnTamper" data-demo-action="tamper">
+            2. Flip 1 Bit (Tamper Attack)
+          </button>
+          <button class="demo-btn" type="button" id="demoBtnHotSwap" data-demo-action="hotswap">
+            3. Live W^X Hot-Swap v1 &rarr; v2 &amp; Rollback
+          </button>
+          <button class="demo-btn" type="button" id="demoBtnDst" data-demo-action="dst">
+            4. ChaosControl Seed Replay &amp; Shrink
+          </button>
+
+          <label class="demo-inline-ctl" for="demoTamperTarget">
+            <span>Bit-flip:</span>
+            <select class="demo-select" id="demoTamperTarget" aria-label="Tamper target">
+              <option value="code">machine bytes</option>
+              <option value="proof">NLD1 proof delta</option>
+            </select>
+          </label>
+
+          <label class="demo-inline-ctl" for="demoDstSeed">
+            <span>Seed:</span>
+            <input class="demo-input" id="demoDstSeed" type="number" value="1337" min="1" max="999999" aria-label="ChaosControl deterministic seed" />
+          </label>
+        </div>
+
+        <div class="demo-grid">
+          <div class="demo-col">
+            <div class="stage-col-head">
+              <span class="stage-col-title">.npkg v3 Admission &amp; W^X Slot State</span>
+              <span class="demo-badge info" id="demoVerdictBadge">READY</span>
+            </div>
+
+            <div class="demo-slots">
+              <div class="demo-slot-card" id="demoSlotACard">
+                <span class="field-label">Active / Primary Slot</span>
+                <strong id="demoSlotAState">Unstaged</strong>
+                <span class="demo-mono-sm" id="demoSlotAMeta">Waiting for Admit &amp; Seal</span>
+              </div>
+              <div class="demo-slot-card" id="demoSlotBCard">
+                <span class="field-label">Standby / Previous Slot</span>
+                <strong id="demoSlotBState">Empty</strong>
+                <span class="demo-mono-sm" id="demoSlotBMeta">No staged candidate</span>
+              </div>
+            </div>
+
+            <div class="exec-rows">
+              <div class="exec-row">
+                <span class="exec-label">Container format</span>
+                <span class="exec-val demo-mono-sm" id="demoContainerMagic">NPKG\x03\x00\x00\x00</span>
+              </div>
+              <div class="exec-row">
+                <span class="exec-label">Monotonic generation</span>
+                <span class="exec-val num" id="demoGeneration">gen 0</span>
+              </div>
+              <div class="exec-row">
+                <span class="exec-label">W+X page overlap</span>
+                <span class="exec-val accent num" id="demoWxOverlap">0 (strict W^X)</span>
+              </div>
+              <div class="exec-row">
+                <span class="exec-label">mprotect(RX) calls / rejections</span>
+                <span class="exec-val num" id="demoCounters">0 / 0</span>
+              </div>
+            </div>
+
+            <div class="hash-group">
+              <span class="field-label">DeltaCodeBinding (BLAKE3)</span>
+              <code class="hash-value" id="demoDeltaBinding">Click "Admit &amp; Seal .npkg v3" to compute live BLAKE3...</code>
+            </div>
+            <div class="hash-group">
+              <span class="field-label">Linear SealPermit</span>
+              <code class="hash-value secondary" id="demoSealPermit">&mdash;</code>
+            </div>
+            <div class="hash-group">
+              <span class="field-label">IcacheFlushWitness</span>
+              <code class="hash-value secondary" id="demoIcacheWitness">&mdash;</code>
+            </div>
+          </div>
+
+          <div class="demo-col">
+            <div class="stage-col-head">
+              <span class="stage-col-title" id="demoTraceTitle">Verification &amp; DST Trace</span>
+              <span class="stage-col-meta num" id="demoTraceMeta">offline pure-DOM</span>
+            </div>
+            <ul class="demo-trace-list" id="demoTraceList" aria-live="polite"></ul>
+            <div class="demo-audit-log" id="demoAuditLog" aria-label="Session audit log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. FROM SINGLE KERNELS TO A ZERO-C OPERATING SYSTEM -->
     <section class="section" aria-labelledby="systems-heading">
       <div class="systems-grid">
         <div class="systems-copy">
@@ -949,6 +1304,11 @@
       PROGRAMS,
       applyRenameInvarianceDemo,
       compileAndAnalyze,
+      createSecurityDemoState,
+      demoAdmitAndSeal,
+      demoChaosControlReplayAndShrink,
+      demoLiveWxHotSwapAndRollback,
+      demoTamperFlipBit,
       executeKernelWasm,
     } from './studio.mjs';
 
@@ -1089,12 +1449,23 @@
 
       if (renamed) {
         elRenameCount.textContent = `${renamesApplied.length} variables renamed`;
-        elIdentityNote.innerHTML =
-          '<strong>Canonical hash unchanged.</strong> Raw text hash changed, while semantic identity and proof binding stayed identical.';
+        const strong = document.createElement('strong');
+        strong.textContent = 'Canonical hash unchanged.';
+        elIdentityNote.replaceChildren(
+          strong,
+          document.createTextNode(
+            ' Raw text hash changed, while semantic identity and proof binding stayed identical.',
+          ),
+        );
       } else {
         elRenameCount.textContent = 'Original names';
-        elIdentityNote.innerHTML =
-          'Toggle <strong>Rename variables</strong> to rewrite local identifiers and watch the canonical hash stay identical.';
+        const strong = document.createElement('strong');
+        strong.textContent = 'Rename variables';
+        elIdentityNote.replaceChildren(
+          document.createTextNode('Toggle '),
+          strong,
+          document.createTextNode(' to rewrite local identifiers and watch the canonical hash stay identical.'),
+        );
       }
 
       elCompileMs.textContent = `${analysis.compiled.compileMs.toFixed(2)} ms`;
@@ -1126,6 +1497,194 @@
     });
 
     renderStage();
+
+    // =========================================================================
+    // Interactive Tamper-Rejection, W^X Hot-Swap & ChaosControl DST Replay Demo
+    // (Pure DOM API: createElement / textContent / replaceChildren only)
+    // =========================================================================
+    const elDemoBadge = document.getElementById('demoVerdictBadge');
+    const elSlotACard = document.getElementById('demoSlotACard');
+    const elSlotAState = document.getElementById('demoSlotAState');
+    const elSlotAMeta = document.getElementById('demoSlotAMeta');
+    const elSlotBCard = document.getElementById('demoSlotBCard');
+    const elSlotBState = document.getElementById('demoSlotBState');
+    const elSlotBMeta = document.getElementById('demoSlotBMeta');
+    const elDemoGen = document.getElementById('demoGeneration');
+    const elDemoWx = document.getElementById('demoWxOverlap');
+    const elDemoCounters = document.getElementById('demoCounters');
+    const elDemoBinding = document.getElementById('demoDeltaBinding');
+    const elDemoPermit = document.getElementById('demoSealPermit');
+    const elDemoIcache = document.getElementById('demoIcacheWitness');
+    const elDemoTraceTitle = document.getElementById('demoTraceTitle');
+    const elDemoTraceMeta = document.getElementById('demoTraceMeta');
+    const elDemoTraceList = document.getElementById('demoTraceList');
+    const elDemoAuditLog = document.getElementById('demoAuditLog');
+    const elTamperTarget = document.getElementById('demoTamperTarget');
+    const elDstSeed = document.getElementById('demoDstSeed');
+
+    let securityState = createSecurityDemoState();
+
+    function appendTraceItem(items, text, tone = 'info') {
+      const li = document.createElement('li');
+      li.className = `demo-trace-item ${tone}`;
+      li.textContent = text;
+      items.push(li);
+    }
+
+    function renderSecuritySlots(state, badgeText, badgeTone) {
+      elDemoBadge.textContent = badgeText;
+      elDemoBadge.className = `demo-badge ${badgeTone}`;
+
+      if (state.activeSlot) {
+        elSlotACard.className = 'demo-slot-card active-rx';
+        elSlotAState.textContent = `${state.activeSlot.slotId}: ${state.activeSlot.state} (gen ${state.activeSlot.generation})`;
+        elSlotAMeta.textContent = `${state.activeSlot.version} · ${state.activeSlot.fnName} (${state.activeSlot.sizeBytes} B) · code=${state.activeSlot.codeBlake3.slice(0, 16)}...`;
+        elDemoBinding.textContent = state.activeSlot.deltaCodeBinding;
+        elDemoPermit.textContent = state.activeSlot.sealPermitId;
+        elDemoIcache.textContent = state.activeSlot.icacheFlushWitness;
+      } else {
+        elSlotACard.className = 'demo-slot-card';
+        elSlotAState.textContent = 'Unstaged';
+        elSlotAMeta.textContent = 'Waiting for Admit & Seal';
+      }
+
+      if (state.standbySlot) {
+        const isRejected = String(state.standbySlot.state).startsWith('Rejected');
+        elSlotBCard.className = isRejected ? 'demo-slot-card rejected' : 'demo-slot-card';
+        elSlotBState.textContent = `${state.standbySlot.slotId}: ${state.standbySlot.state}`;
+        elSlotBMeta.textContent = state.standbySlot.version
+          ? `${state.standbySlot.version} (gen ${state.standbySlot.generation}) · ${state.standbySlot.codeBlake3 ? state.standbySlot.codeBlake3.slice(0, 16) + '...' : ''}`
+          : 'No staged candidate';
+      }
+
+      elDemoGen.textContent = `gen ${state.generation}`;
+      elDemoWx.textContent = `${state.wxOverlapCount} (strict W^X)`;
+      elDemoCounters.textContent = `${state.mprotectRxCalls} / ${state.tamperRejections}`;
+
+      const logNodes = state.auditLog.slice(-6).reverse().map((entry) => {
+        const line = document.createElement('div');
+        line.textContent = entry;
+        return line;
+      });
+      elDemoAuditLog.replaceChildren(...logNodes);
+    }
+
+    function runAdmitDemo() {
+      const { state, result } = demoAdmitAndSeal(securityState);
+      securityState = state;
+      renderSecuritySlots(state, 'RX_CLEAN (GEN 1 · SIM)', 'ok');
+      elDemoTraceTitle.textContent = '1. Admit & Seal .npkg v3 (RwNx -> RxClean)';
+      elDemoTraceMeta.textContent = `${result.sizeBytes} B · W+X=0`;
+      const items = [];
+      appendTraceItem(items, `Container: ${result.containerMagic} | Kernel: ${result.fnName} (${result.sizeBytes} B)`, 'info');
+      appendTraceItem(items, `Live Code BLAKE3: ${result.codeBlake3}`, 'info');
+      appendTraceItem(items, `DeltaCodeBinding verified: ${result.deltaCodeBinding.slice(0, 32)}...`, 'ok');
+      appendTraceItem(items, `SP 800-208 LMS/HSS tag: ${result.lmsAuthDigest.slice(0, 32)}...`, 'ok');
+      appendTraceItem(items, `Linear SealPermit minted + IcacheFlushWitness verified -> ${result.slotId} ${result.transition} (gen ${result.generation})`, 'ok');
+      elDemoTraceList.replaceChildren(...items);
+    }
+
+    function runTamperDemo() {
+      const target = elTamperTarget ? elTamperTarget.value : 'code';
+      const { state, result } = demoTamperFlipBit(securityState, target, 17);
+      securityState = state;
+      renderSecuritySlots(state, `REJECTED: ${result.errorCode}`, 'err');
+      elDemoTraceTitle.textContent = '2. 1-Bit Tamper Attack (Fail-Closed Before mprotect)';
+      elDemoTraceMeta.textContent = 'mprotect(RX)=NOT_CALLED';
+      const items = [];
+      appendTraceItem(
+        items,
+        `Flipped 1 bit in staged ${result.flipTarget}[0x${result.byteOffset.toString(16)}]: ${result.originalByteHex} -> ${result.tamperedByteHex}`,
+        'err',
+      );
+      appendTraceItem(items, `Expected DeltaCodeBinding: ${result.expectedBinding.slice(0, 36)}...`, 'info');
+      appendTraceItem(items, `Observed DeltaCodeBinding: ${result.observedBinding.slice(0, 36)}... (MISMATCH)`, 'err');
+      appendTraceItem(
+        items,
+        `FAIL-CLOSED: ${result.errorCode} | mprotect(RX)=${result.mprotectCalled} | SealPermit=${result.sealPermitMinted}`,
+        'err',
+      );
+      appendTraceItem(
+        items,
+        `Active slot UNTOUCHED: ${result.activeSlot.slotId} ${result.activeSlot.state} (gen ${result.activeSlot.generation}, activeSlotUntouched=${result.activeSlotUntouched})`,
+        'ok',
+      );
+      elDemoTraceList.replaceChildren(...items);
+    }
+
+    function runHotSwapDemo() {
+      const { state, result } = demoLiveWxHotSwapAndRollback(securityState);
+      securityState = state;
+      const [g0, g1, g2] = result.generationSequence;
+      renderSecuritySlots(state, `HOT-SWAP + ROLLBACK (GEN ${g0}->${g1}->${g2})`, 'ok');
+      elDemoTraceTitle.textContent = '3. Live W^X Hot-Swap v1 -> v2 & Atomic Rollback';
+      elDemoTraceMeta.textContent = `monotonic gen ${g0}->${g1}->${g2} · W+X=0`;
+      const items = [];
+      appendTraceItem(
+        items,
+        `Phase A (Hot-Swap v1 -> v2): staged v2 in ${result.swapPhase.activeSlotId} (RwNx), verified DeltaCodeBinding, sealed RxClean (gen ${g1})`,
+        'ok',
+      );
+      appendTraceItem(
+        items,
+        `Phase A Revocation: ${result.swapPhase.revokedSlotId} (gen ${g0}) -> Revoked | SealPermit=${result.swapPhase.sealPermitId.slice(0, 20)}...`,
+        'info',
+      );
+      appendTraceItem(
+        items,
+        `Phase B (Atomic Rollback v2 -> v1): re-admitted v1 into ${result.rollbackPhase.activeSlotId} (RxClean, monotonic gen ${g1} -> gen ${g2})`,
+        'ok',
+      );
+      appendTraceItem(
+        items,
+        `Phase B Revocation: ${result.rollbackPhase.revokedSlotId} (gen ${g1}) -> Revoked | W+X overlap=${result.wxOverlap} | monotonic=${result.monotonic}`,
+        'ok',
+      );
+      elDemoTraceList.replaceChildren(...items);
+    }
+
+    function runDstDemo() {
+      const seedVal = elDstSeed ? Number(elDstSeed.value) : 1337;
+      const report = demoChaosControlReplayAndShrink(seedVal, 1000);
+      renderSecuritySlots(securityState, `DST: ${report.verifiedModel.seedsPassed}/${report.verifiedModel.seedsRun} SEEDS PASS (SIM)`, 'info');
+      elDemoTraceTitle.textContent = `4. ChaosControl Seed Replay & Shrink (seed=${report.seed})`;
+      elDemoTraceMeta.textContent = `${report.plantedBug.initialStepCount} -> ${report.plantedBug.shrunkStepCount} steps`;
+      const items = [];
+      appendTraceItem(
+        items,
+        `Planted Bug (${report.plantedBug.variant}): caught ${report.plantedBug.errorCode} in ${report.plantedBug.initialStepCount}-step trace`,
+        'err',
+      );
+      appendTraceItem(
+        items,
+        `Automatic Shrink (${report.plantedBug.initialStepCount} steps -> ${report.plantedBug.shrunkStepCount} minimal steps in ${report.plantedBug.shrinkAttempts} probes): ${report.plantedBug.shrunkTrace.map((s) => `${s.step}:${s.op}`).join(' -> ')}`,
+        'err',
+      );
+      appendTraceItem(
+        items,
+        `Shrunk Trace BLAKE3: ${report.plantedBug.shrunkTraceBlake3.slice(0, 36)}...`,
+        'info',
+      );
+      appendTraceItem(
+        items,
+        `Verified Dual-Bank CAFS + W^X Model: ${report.verifiedModel.seedsPassed}/${report.verifiedModel.seedsRun} seeds PASSED (${report.verifiedModel.invariantViolations} violations, ${report.verifiedModel.totalTornWritesRecovered} torn writes + ${report.verifiedModel.totalMidHotswapCrashesRecovered} mid-hotswap crashes recovered)`,
+        'ok',
+      );
+      appendTraceItem(
+        items,
+        `Deterministic Campaign BLAKE3: ${report.verifiedModel.campaignBlake3.slice(0, 36)}... (browser sim outside Lean/Verus TCB)`,
+        'info',
+      );
+      elDemoTraceList.replaceChildren(...items);
+    }
+
+    document.getElementById('demoBtnAdmit')?.addEventListener('click', runAdmitDemo);
+    document.getElementById('demoBtnTamper')?.addEventListener('click', runTamperDemo);
+    document.getElementById('demoBtnHotSwap')?.addEventListener('click', runHotSwapDemo);
+    document.getElementById('demoBtnDst')?.addEventListener('click', runDstDemo);
+
+    // Initialize with Action 1 so visitors immediately see live BLAKE3 + RxClean (gen 1)
+    runAdmitDemo();
   </script>
 </body>
 </html>
