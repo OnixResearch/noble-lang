@@ -7,7 +7,7 @@
     "embed_legacy_npkg_sites": 0,
     "feature_gates": 1,
     "cfg_gated_items": 2,
-    "statement_only_replay_sites": 4,
+    "statement_only_replay_sites": 3,
     "rx_seal_sites": 2,
     "mint_authority_sites": 2,
     "raw_mprotect_exec_sites": 5,

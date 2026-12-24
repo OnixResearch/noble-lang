@@ -28,7 +28,8 @@ use noble_verify_core::npkg_core::{
 };
 use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, is_dev_ci_lms_pubkey_bytes, reject_legacy_v1_v2_container,
-    verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes,
+    verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
+    verify_npkg_v3_structural_only_unadmitted, verify_npkg_v3_structural_bytes,
     NpkgV3AdmissionPolicy, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView,
     ReleaseAdmissionMode, ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3,
     DEV_CI_LMS_PUBKEY_BLAKE3_HEX, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
@@ -801,15 +802,13 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 };
                 (admitted.view().clone(), em, ef, pf, cb)
             } else {
-                let replay_policy = NpkgV3ReplayPolicy {
-                    base_checkpoint: &base_checkpoint,
-                    expected_symbol_spec_ids: None,
-                    expected_statements: None,
-                    symbol_bindings: None,
-                    limits: KernelCheckLimits::default_nostd(),
-                };
-                let v = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
-                    .map_err(map_v3_err)?;
+                let v = verify_npkg_v3_structural_only_unadmitted(
+                    req.npkg_bytes,
+                    &v3_auth,
+                    &base_checkpoint,
+                    KernelCheckLimits::default_nostd(),
+                )
+                .map_err(map_v3_err)?;
                 (v, None, None, None, None)
             };
 

@@ -259,11 +259,6 @@ pub const STATEMENT_ONLY_REPLAY_SITES: &[ReviewedSite] = &[
         reason: "standalone witness report; mints no admission and seals nothing",
     },
     ReviewedSite {
-        file: "crates/noble-witness-check/src/npkg_v3.rs",
-        function: "run_verify_npkg_cli_dispatch",
-        reason: "`verify-npkg` CLI report; mints no admission and seals nothing",
-    },
-    ReviewedSite {
         file: "tools/noble-verify-abi/src/lib.rs",
         function: "noble_abi_verify_npkg_v3",
         reason: "C ABI report; its `admitted` flag is view.admitted(), which needs statement and code binding",
