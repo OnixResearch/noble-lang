@@ -47,7 +47,6 @@ OS/VMM, Release Bundle, Benchmarks & Misc:
   test-r5-composed-nvme-kvm    R5 composed NVMe/Auth KVM verification suite
   build-consumer-bundle        Build reproducible x86_64-linux Noble consumer release tarball
   test-cleanroom               Run clean-room verification of consumer release bundle
-  smp-spsc-bench               Run SMP SPSC benchmark
   autoresearch                 Run autoresearch outer benchmark/check loop
   autoresearch-checks          Run autoresearch verification checks
   levenshtein-bind             Bind native Levenshtein proofs (blocks|myers|regmyers <out_dir>)
@@ -94,7 +93,6 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "test-r5-composed-nvme-kvm" => xtask::os_vmm::run_test_r5_composed_nvme_kvm(args),
         "build-consumer-bundle" => xtask::release_bundle::run_build_consumer_bundle(args),
         "test-cleanroom" => xtask::release_bundle::run_test_cleanroom(args),
-        "smp-spsc-bench" => xtask::bench_misc::run_smp_spsc_bench(args),
         "autoresearch" => xtask::bench_misc::run_autoresearch(args),
         "autoresearch-checks" => xtask::bench_misc::run_autoresearch_checks(args),
         "levenshtein-bind" => xtask::bench_misc::run_levenshtein_bind(args),

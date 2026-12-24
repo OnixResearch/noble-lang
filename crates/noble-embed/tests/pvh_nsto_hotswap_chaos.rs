@@ -18,7 +18,7 @@ use noble_embed::pvh_nsto_hotswap::{
 use noble_pcc_elf_core::wx_hotswap_core::{PagePermState, WxHotswapError, WxPageSlot};
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, SealPermit,
 };
 use noble_verify_core::ports::{IcacheFlushWitness, SealedExecRegion, SimulatedWxMemoryPort};
 use noble_verify_core::store_linked::{
@@ -44,6 +44,7 @@ fn refined_u64(
 struct AdmittedCasBundle {
     node: StoreCasNode,
     exec_bytes: Vec<u8>,
+    seal_permit: SealPermit,
     sealed: SealedExecRegion,
     npkg_bytes: Vec<u8>,
 }
@@ -116,6 +117,7 @@ fn make_admitted_cas_node(
     };
     let (_binding, admitted) =
         verify_npkg_v3_embed_admitted(&npkg_bytes, &auth, &policy).expect("admit real .npkg v3");
+    let seal_permit = admitted.mint_seal_permit().expect("mint SealPermit");
     let sealed = seal_admitted_npkg_v3_rx(sim_port, &admitted).expect("seal admitted .npkg v3");
     let node = StoreCasNode::from_npkg_v3_admitted(&admitted, dep_recs, &[cap_mask])
         .expect("mint proof-admitted StoreCasNode");
@@ -123,6 +125,7 @@ fn make_admitted_cas_node(
     AdmittedCasBundle {
         node,
         exec_bytes: code,
+        seal_permit,
         sealed,
         npkg_bytes,
     }
@@ -233,6 +236,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 local_insn_bound: 100,
                 cas_node: &unadmitted_node,
                 exec_bytes: &leaf_v1.exec_bytes,
+                seal_permit: &leaf_v1.seal_permit,
                 flush_witness: leaf_v1.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -254,6 +258,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 local_insn_bound: 100,
                 cas_node: &leaf_v1.node,
                 exec_bytes: &leaf_v1.exec_bytes,
+                seal_permit: &leaf_v1.seal_permit,
                 flush_witness: leaf_v1.sealed.icache_flush_witness(),
                 callee_contract: Some(leaf_contract_v1.clone()),
             },
@@ -284,6 +289,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 local_insn_bound: 40,
                 cas_node: &left.node,
                 exec_bytes: &left.exec_bytes,
+                seal_permit: &left.seal_permit,
                 flush_witness: left.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -312,6 +318,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 local_insn_bound: 40,
                 cas_node: &right.node,
                 exec_bytes: &right.exec_bytes,
+                seal_permit: &right.seal_permit,
                 flush_witness: right.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -340,6 +347,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 local_insn_bound: 30,
                 cas_node: &top.node,
                 exec_bytes: &top.exec_bytes,
+                seal_permit: &top.seal_permit,
                 flush_witness: top.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -372,6 +380,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 80,
                 new_cas_node: &leaf_v2.node,
                 new_exec_bytes: &leaf_v2.exec_bytes,
+                seal_permit: &leaf_v2.seal_permit,
                 flush_witness: leaf_v2.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -412,6 +421,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 60,
                 new_cas_node: &leaf_v3.node,
                 new_exec_bytes: &leaf_v3.exec_bytes,
+                seal_permit: &leaf_v3.seal_permit,
                 flush_witness: leaf_v3.sealed.icache_flush_witness(),
                 new_callee_contract: leaf_contract_v3.clone(),
             },
@@ -443,6 +453,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_v4_good.node,
                 new_exec_bytes: &leaf_v4_good.exec_bytes,
+                seal_permit: &leaf_v4_good.seal_permit,
                 flush_witness: leaf_v4_good.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -471,6 +482,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_v4_good.node,
                 new_exec_bytes: &leaf_v4_good.exec_bytes,
+                seal_permit: &leaf_v4_good.seal_permit,
                 flush_witness: leaf_v3.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -495,6 +507,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_v4_good.node,
                 new_exec_bytes: &leaf_v4_good.exec_bytes,
+                seal_permit: &leaf_v4_good.seal_permit,
                 flush_witness: leaf_v4_good.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -522,6 +535,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                     new_local_insn_bound: 50,
                     new_cas_node: &leaf_v4_good.node,
                     new_exec_bytes: &leaf_v4_good.exec_bytes,
+                    seal_permit: &leaf_v4_good.seal_permit,
                     flush_witness: leaf_v4_good.sealed.icache_flush_witness(),
                     new_callee_contract: None,
                 },
@@ -546,6 +560,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_v4_good.node,
                 new_exec_bytes: &leaf_v4_good.exec_bytes,
+                seal_permit: &leaf_v4_good.seal_permit,
                 flush_witness: leaf_v4_good.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -576,6 +591,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_self_evict.node,
                 new_exec_bytes: &leaf_self_evict.exec_bytes,
+                seal_permit: &leaf_self_evict.seal_permit,
                 flush_witness: leaf_self_evict.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -606,6 +622,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_cycle.node,
                 new_exec_bytes: &leaf_cycle.exec_bytes,
+                seal_permit: &leaf_cycle.seal_permit,
                 flush_witness: leaf_cycle.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -629,6 +646,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_wide_stack.node,
                 new_exec_bytes: &leaf_wide_stack.exec_bytes,
+                seal_permit: &leaf_wide_stack.seal_permit,
                 flush_witness: leaf_wide_stack.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },
@@ -662,6 +680,7 @@ fn pvh_diamond_live_hotswap_zero_downtime_subtyping_and_full_chaos_rollback_matr
                 new_local_insn_bound: 50,
                 new_cas_node: &leaf_weak.node,
                 new_exec_bytes: &leaf_weak.exec_bytes,
+                seal_permit: &leaf_weak.seal_permit,
                 flush_witness: leaf_weak.sealed.icache_flush_witness(),
                 new_callee_contract: weak_contract,
             },

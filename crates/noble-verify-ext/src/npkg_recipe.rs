@@ -26,8 +26,9 @@ use alloc::{
 use core::fmt;
 
 use noble_verify_core::npkg_core::{
-    NpkgContainerFormat, NpkgContainerView, NpkgCoreIsaProfile, NPKG_HEADER_HASH_COVERED,
-    NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES, NPKG_SYM_ISA_MAX,
+    NpkgContainerFormat, NpkgContainerView, NpkgCoreIsaProfile, NpkgStructuralView,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES,
+    NPKG_SYM_ISA_MAX,
 };
 use noble_verify_core::pqc_lms::encode_hex;
 use crate::recipe::{
@@ -786,6 +787,16 @@ impl NpkgRecipeProvenanceV1 {
         view: &NpkgContainerView<'_>,
         raw_npkg: &[u8],
     ) -> Result<(), NpkgRecipeError> {
+        self.verify_against_npkg_structural(view.structure(), raw_npkg)
+    }
+
+    /// Structurally bind `self` against an already-verified [`NpkgStructuralView`] and raw bytes
+    /// without invoking legacy v1/v2 admission (`verify_npkg_container_bytes`).
+    pub fn verify_against_npkg_structural(
+        &self,
+        view: &NpkgStructuralView<'_>,
+        raw_npkg: &[u8],
+    ) -> Result<(), NpkgRecipeError> {
         // 1. Recompute provenance_blake3 and every nested NobleRecipeV1 digest.
         self.validate()?;
 
@@ -793,13 +804,13 @@ impl NpkgRecipeProvenanceV1 {
         let raw_len_u64 = u64::try_from(raw_npkg.len()).map_err(|_| {
             NpkgRecipeError::new(E_NPKG_RECIPE_SLICE_MISMATCH, "raw_npkg length overflows u64")
         })?;
-        if raw_len_u64 != view.structure().total_file_len() || raw_npkg.len() < NPKG_HEADER_SIZE {
+        if raw_len_u64 != view.total_file_len() || raw_npkg.len() < NPKG_HEADER_SIZE {
             return Err(NpkgRecipeError::new(
                 E_NPKG_RECIPE_SLICE_MISMATCH,
                 format!(
                     "raw_npkg length {} disagrees with verified container total_file_len {}",
                     raw_len_u64,
-                    view.structure().total_file_len()
+                    view.total_file_len()
                 ),
             ));
         }

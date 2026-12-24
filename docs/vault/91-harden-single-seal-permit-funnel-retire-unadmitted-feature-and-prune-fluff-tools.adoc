@@ -1,0 +1,57 @@
+= Vault 91: Single Linear `SealPermit` W^X Funnel, Zero `unadmitted-raw-images`, and Fluff Tool Pruning (Preserving `.unpkg`)
+:scope: noble
+:status: verified
+:date: 2026-12-23
+
+== Summary
+
+Hardened Noble's W^X admission boundary to a single linear `SealPermit` funnel, permanently deleted the `unadmitted-raw-images` raw-bytes feature and `noble-embed` legacy/statement-only bypass surfaces, eliminated dead `noble-pcc-legacy` tombstones and the final `#[allow(...)]` attributes, and pruned 9 orphaned/demo/benchmark tools plus 5 stale workflows (`~60k` LOC removed) while preserving `.unpkg` (`UNPK\x01\x00\x00\x00`) as the explicitly non-executable unverified draft container and `tools/noble-mesh-relay` (used by `tools/site.test.mjs`).
+
+== Hardening Changes
+
+1. **Single Linear `SealPermit` W^X Funnel (`WX_SEAL_SITES`: `6 -> 1`):**
+   * Added private `seal_slot_with_verified_permit` inside `crates/noble-verify-core/src/npkg_v3_core.rs` as the SOLE repository-wide production caller of Verus `wx_seal_rx_after_verify`.
+   * Added `wx_seal_rx_with_code_bound_permit` and `wx_seal_rx_with_integrity_permit` alongside `wx_seal_rx_with_permit`.
+   * Migrated `tools/noble-iroh-store/src/foundry_daemon.rs` (`bind_initial`, `hotswap_verified_winner`, `rollback`) to move a linear `SealPermit` minted from `NpkgV3CodeBound::mint_code_bound_seal_permit` across active and rollback generations (`FoundrySpecHandle` is now non-`Clone`).
+   * Migrated `crates/noble-embed/src/pvh_nsto_hotswap.rs` (`PvhNstoInstallRequest`, `PvhNstoHotSwapRequest`, `PvhNstoSubtypeHotSwapRequest`) to require `&SealPermit` and seal via `wx_seal_rx_with_integrity_permit`.
+   * Deleted `BareMetalWxDispatcher::seal_rx_after_verify` in `crates/noble-embed/src/baremetal_hotswap.rs` so `seal_rx_with_permit` is the only RX seal method.
+2. **Eliminated `unadmitted-raw-images` Feature & Raw-Bytes Staging (`FEATURE_GATES`: `2 -> 1`, `RX_SEAL_SITES`: `6 -> 5`):**
+   * Removed `unadmitted-raw-images`, `VerifiedImageSourceKind::RawCodeArtifact`, and `BareMetalAdmissionLoader::verify_unadmitted_raw_code_image` from `crates/noble-embed`.
+   * Deleted `crates/noble-embed/examples/zerotrust_autoopt_hotswap.rs` (`2,803` LOC) and `crates/noble-embed/tests/zerotrust_autoopt_hotswap_e2e.rs`.
+   * Unconditional `compile_fail,E0599` doctest + Gate 21 ban prevent `unadmitted-raw-images` from returning.
+3. **Zero Legacy `.npkg` Admission & Zero Statement-Only Replay in `noble-embed` (`EMBED_LEGACY_NPKG_SITES`: `1 -> 0`, `STATEMENT_ONLY_REPLAY_SITES`: `5 -> 4`):**
+   * Added `NpkgRecipeProvenanceV1::verify_against_npkg_structural` in `crates/noble-verify-ext/src/npkg_recipe.rs` and switched `crates/noble-embed/src/npkg.rs` off `verify_npkg_container_bytes`.
+   * Removed `verify_npkg_v3_embed_nostd` from `crates/noble-embed/src/npkg_v3.rs`.
+4. **Dead Tombstones, Zero `#[allow(...)]`, and Fluff Tool Pruning (`.unpkg` Preserved):**
+   * Deleted 4 dead `noble-pcc-legacy` tombstone modules (`pcc_leaf.rs`, `pcc_linked.rs`, `pcc_store_world.rs`, `pcc_store_world_regalloc.rs`) and consolidated their 7 schema constants into `crates/noble-pcc/src/release/custody.rs`.
+   * Eliminated the last 3 real `#[allow(...)]` attributes in `tools/noble-codebase/src/{tier_corpus.rs,store.rs}` via typed request structs and expanded Gate 1 to cover `tools/noble-codebase/src`.
+   * Deleted 9 orphaned/demo/benchmark tool directories (`tools/x86-oracle-ci`, `tools/noble-nostd-to-nssa`, `tools/noble-arena` removing its `DEMO-ONLY` authority minter, `tools/noble-goose-bench`, `tools/noble-compiler-lab-bench`, `tools/noble-bench-suite`, `tools/noble-smp-crypto-pipeline`, `tools/noble-smp-spsc-bench`, `tools/noble-sqlite-bench`) and 5 stale workflows (`workflows/noble-arena-e2e.ncl`, `workflows/noble-goose-bench.ncl`, `workflows/noble-compiler-lab-bench.ncl`, `workflows/noble-smp-crypto-pipeline.ncl`, `workflows/noble-reusable-benchmarks.ncl`), moving `ref_crypto_kernels.c` to `crates/noble-pcc/tests/fixtures/ref_crypto_kernels.c`.
+   * Preserved `tools/noble-pack/src/unpkg.rs` (`.unpkg` unverified non-executable container, `E_UNPKG_EXECUTION_FORBIDDEN`).
+
+== Permanent Anti-Regression Ratchets
+
+* Gate 17 + Gate 21 (`xtask/src/admission_gate.rs`, `xtask/src/hygiene.rs`):
+  * `WX_SEAL_SITES`: `6 -> 1` (enforced `== 1`)
+  * `WX_UNWITNESSED_FLUSH_SITES`: `0` (enforced empty)
+  * `EMBED_LEGACY_NPKG_SITES`: `1 -> 0` (enforced empty)
+  * `FEATURE_GATES`: `2 -> 1` (`unadmitted-raw-images` banned across manifests)
+  * `MINT_AUTHORITY_SITES`: `6 -> 4`
+  * `RAW_MPROTECT_EXEC_SITES`: `8 -> 5`
+  * `NON_RUST_EXEC_MAP_FILES`: `16 -> 14`
+  * `TOOLS_DIR_CEILING`: `37 -> 28`; `TOOLS_CRATE_MANIFEST_CEILING`: `23 -> 17`
+
+== Verification Evidence
+
+* `cargo --offline xtask check-tcb-hygiene`: 21/21 PASS
+* `cargo --offline xtask check-tools-wiring`: PASS
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: PASS
+* `cargo --offline run -p noble-ci-gates -- lean-core-uniqueness`: PASS
+* `cargo --offline xtask check-zero-posix`: PASS
+* `cargo --offline xtask verify-verus`: PASS (`0` errors)
+* `cargo --offline test --doc -p noble-verify-core -p noble-embed -p noble-store-core`: PASS (`compile_fail` proofs)
+* `cargo --offline test -p noble-embed -p noble-store-core -p noble-verify-core -p noble-verify-ext`: PASS
+* `cargo --offline test --manifest-path tools/noble-pack/Cargo.toml --test npkg_requires_proof_and_unpkg_e2e`: PASS (`.unpkg` intact & non-executable)
+* `cargo --offline test --manifest-path tools/Cargo.toml -p noble-codebase`: PASS
+* `cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml --test foundry_bridge_e2e`: PASS
+
+Upstream Friction: kiln: kiln_claim skipped after kiln_claims confirmed 0 active conflicts (prior session term-121 fleet_cluster_not_leader / iroh-secret.key permission blocker).

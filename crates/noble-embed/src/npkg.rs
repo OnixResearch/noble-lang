@@ -41,7 +41,7 @@ use noble_pcc::pqc_lms::{
 };
 use noble_verify_core::npkg_core::{
     canonical_npkg_lms_signing_message as core_canonical_npkg_lms_signing_message,
-    verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgFatLayoutMode,
+    verify_npkg_structural_bytes, NpkgFatLayoutMode,
     NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
 };
 pub use noble_verify_core::npkg_core::{
@@ -1631,17 +1631,8 @@ fn verify_and_extract_npkg_provenance(
     raw_npkg: &[u8],
     label: &str,
 ) -> Result<NpkgRecipeProvenanceV1, NpkgRecipeError> {
-    let structural = verify_npkg_structural_bytes(raw_npkg)
+    let view = verify_npkg_structural_bytes(raw_npkg)
         .map_err(|err| map_npkg_core_err_for_upgrade(err, label))?;
-    let view = verify_npkg_container_bytes(
-        raw_npkg,
-        &NpkgCoreAuth::KeylessBlake3Pin {
-            expected_spec_id: *structural.spec_id(),
-            expected_exec_text_blake3: *structural.exec_text_blake3(),
-            expected_artifact_blake3: Some(*structural.artifact_blake3()),
-        },
-    )
-    .map_err(|err| map_npkg_core_err_for_upgrade(err, label))?;
 
     let prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(view.metadata_slice())?
         .ok_or_else(|| {
@@ -1650,7 +1641,7 @@ fn verify_and_extract_npkg_provenance(
                 format!("{label} lacks required embedded `recipe_provenance` in .npkg metadata"),
             )
         })?;
-    prov.verify_against_npkg_view(&view, raw_npkg)?;
+    prov.verify_against_npkg_structural(&view, raw_npkg)?;
 
     let header_contract_hex = core_encode_hex(view.contract_id());
     if header_contract_hex != prov.package_recipe.expected_contract_id {

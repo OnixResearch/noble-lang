@@ -212,19 +212,33 @@ fn ensure_valid_proof_text(proof_lean: &str, proof_blake3: &str) -> Result<(), S
     Ok(())
 }
 
+/// Parameters for Tier 0 (`core.proven.*`) Lean-verified artifact promotion.
+#[derive(Clone, Debug)]
+pub struct Tier0PromotionRequest<'a> {
+    pub name: &'a str,
+    pub closure_hash: &'a str,
+    pub tcb_manifest_blake3: &'a str,
+    pub proof_lean: &'a str,
+    pub proof_blake3: &'a str,
+    pub independent_recheck: bool,
+    pub graduated_from: Option<String>,
+}
+
 /// Promotes a Lean-verified artifact into Tier 0 (`core.proven.*`).
 /// Refuses unverified, forged, or `sorry`-containing proofs fail-closed.
-#[allow(clippy::too_many_arguments)]
 pub fn promote_tier0(
     store: &mut dyn CodebaseStore,
-    name: &str,
-    closure_hash: &str,
-    tcb_manifest_blake3: &str,
-    proof_lean: &str,
-    proof_blake3: &str,
-    independent_recheck: bool,
-    graduated_from: Option<String>,
+    req: Tier0PromotionRequest<'_>,
 ) -> Result<CorpusEntry, String> {
+    let Tier0PromotionRequest {
+        name,
+        closure_hash,
+        tcb_manifest_blake3,
+        proof_lean,
+        proof_blake3,
+        independent_recheck,
+        graduated_from,
+    } = req;
     if !independent_recheck {
         return Err("Tier 0 refusal: independent_recheck must be true".to_string());
     }
@@ -266,6 +280,18 @@ pub struct Tier1PromotionOutcome {
     pub remaining_alpha: f64,
 }
 
+/// Parameters for Tier 1 (`empirical.certified.*`) SGM ledger promotion.
+#[derive(Clone, Copy, Debug)]
+pub struct Tier1SgmPromotionRequest<'a> {
+    pub name: &'a str,
+    pub closure_hash: &'a str,
+    pub eval_snapshot_root: &'a str,
+    pub alpha_cost: f64,
+    pub e_value: f64,
+    pub safety_bounds_verified: bool,
+    pub tcb_manifest_blake3: &'a str,
+}
+
 /// Attempts a Tier 1 (`empirical.certified.*`) promotion against the append-only SGM ledger.
 ///
 /// Enforces:
@@ -273,17 +299,19 @@ pub struct Tier1PromotionOutcome {
 /// 2. Strict remaining-alpha budget check.
 /// 3. Irreversible alpha spending on EVERY valid attempt — including failed attempts!
 /// 4. Admission ONLY if `safety_bounds_verified == true` and `e_value >= 1.0 / alpha_cost`.
-#[allow(clippy::too_many_arguments)]
 pub fn promote_tier1_sgm(
     store: &mut dyn CodebaseStore,
-    name: &str,
-    closure_hash: &str,
-    eval_snapshot_root: &str,
-    alpha_cost: f64,
-    e_value: f64,
-    safety_bounds_verified: bool,
-    tcb_manifest_blake3: &str,
+    req: Tier1SgmPromotionRequest<'_>,
 ) -> Result<Tier1PromotionOutcome, String> {
+    let Tier1SgmPromotionRequest {
+        name,
+        closure_hash,
+        eval_snapshot_root,
+        alpha_cost,
+        e_value,
+        safety_bounds_verified,
+        tcb_manifest_blake3,
+    } = req;
     let mut ledger = load_sgm_ledger(store)?
         .ok_or_else(|| "SGM ledger not initialized; call sgm-init first".to_string())?;
 
@@ -446,12 +474,14 @@ pub fn graduate_quarantine_to_tier0(
     }
     promote_tier0(
         store,
-        target_proven_name,
-        &q_entry.closure_hash,
-        tcb_manifest_blake3,
-        proof_lean,
-        proof_blake3,
-        true,
-        Some(q_full),
+        Tier0PromotionRequest {
+            name: target_proven_name,
+            closure_hash: &q_entry.closure_hash,
+            tcb_manifest_blake3,
+            proof_lean,
+            proof_blake3,
+            independent_recheck: true,
+            graduated_from: Some(q_full),
+        },
     )
 }

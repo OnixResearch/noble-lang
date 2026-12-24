@@ -143,23 +143,29 @@ mod npkg_v3_e2e {
         };
 
         // Negative (P0-1): unbound replay (`expected_statements: None`) MUST NEVER seal RX or mark admitted!
-        let (unbound_binding, unbound_view) =
-            verify_npkg_v3_embed_nostd(&valid_v3, &auth, &unbound_policy)
-                .expect("unbound inspection returns unadmitted binding");
-        assert!(!unbound_binding.statement_bound());
-        assert!(!unbound_binding.admitted());
-        assert!(!unbound_binding.spec_verified());
+        let unbound_view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+            &valid_v3,
+            &auth,
+            &unbound_policy,
+        )
+        .expect("unbound inspection returns unadmitted view");
+        assert!(!unbound_view.statement_bound());
         assert!(!unbound_view.admitted());
+        assert!(!unbound_view.spec_verified());
         // Sealing takes `NpkgV3Admitted`, so this view cannot reach RX at all (compile-time; see
         // the `seal_admitted_npkg_v3_rx` compile_fail doctest).
 
         // Negative (audit C2/H1): `∀ P, P → P` matches the statement but says nothing about the
         // 16 RET bytes, and the keyless auth checked no byte pin. Replay succeeds; sealing never.
-        let (stmt_binding, _) = verify_npkg_v3_embed_nostd(&valid_v3, &auth, &policy)
-            .expect("statement-only replay inspection");
-        assert!(stmt_binding.statement_bound());
-        assert!(!stmt_binding.code_bound() && !stmt_binding.authenticated());
-        assert!(!stmt_binding.spec_verified() && !stmt_binding.admitted());
+        let stmt_view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+            &valid_v3,
+            &auth,
+            &policy,
+        )
+        .expect("statement-only replay inspection");
+        assert!(stmt_view.statement_bound());
+        assert!(!stmt_view.code_bound() && !stmt_view.authenticated());
+        assert!(!stmt_view.spec_verified() && !stmt_view.admitted());
         // Admission needs a binding map; one that misses the symbol fails before any allocation,
         // even with the bytes pinned.
         let no_bindings = alloc::collections::BTreeMap::new();

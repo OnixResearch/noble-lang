@@ -934,7 +934,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
 
         // Admit BOTH Gen-1 and Gen-2 through REAL Lean 4.35 `NoStdLeanKernel` + OS-W^X
         // `OsExecMemoryPort` (`IcacheFlushWitness`) and execute witnessed PVH W^X hot-swap!
-        let (rt_old, cas_old, bytes_old) = build_and_admit_x86_npkg_v3_cas_node(
+        let (rt_old, cas_old, permit_old, bytes_old) = build_and_admit_x86_npkg_v3_cas_node(
             "d8",
             &format!("pvh_old_{swap_idx}"),
             old_sym,
@@ -945,7 +945,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
             old_stack,
             Vec::new(),
         );
-        let (rt_new, cas_new, bytes_new) = build_and_admit_x86_npkg_v3_cas_node(
+        let (rt_new, cas_new, permit_new, bytes_new) = build_and_admit_x86_npkg_v3_cas_node(
             "d8",
             &format!("pvh_new_{swap_idx}"),
             old_sym,
@@ -968,6 +968,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
                     local_insn_bound: old_unit.local_insn_bound,
                     cas_node: &cas_old,
                     exec_bytes: &bytes_old,
+                    seal_permit: &permit_old,
                     flush_witness: rt_old.sealed().icache_flush_witness(),
                     callee_contract: None,
                 },
@@ -985,6 +986,7 @@ fn d8_compose_all_53_dogfood_kernels_in_live_store_dag_and_hotswap_on_zen5() {
                     new_local_insn_bound: new_insn,
                     new_cas_node: &cas_new,
                     new_exec_bytes: &bytes_new,
+                    seal_permit: &permit_new,
                     flush_witness: rt_new.sealed().icache_flush_witness(),
                     new_callee_contract: None,
                 },

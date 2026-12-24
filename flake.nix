@@ -671,9 +671,6 @@ PY
             -p noble-ci-gates
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-tools --lib --test noble_cli_smoke --test noble_check_smoke --test noble_delta_smoke
-          # The zero-trust demo e2e needs the unadmitted raw-images feature (audit F1).
-          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-embed --features unadmitted-raw-images --test zerotrust_autoopt_hotswap_e2e
 
           echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + RewriteOpt + Standing Recipes + Corpus Coverage + Workflow Foundry/ECP5 ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \

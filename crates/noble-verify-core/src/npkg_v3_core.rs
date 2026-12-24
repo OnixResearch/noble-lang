@@ -3023,6 +3023,19 @@ pub fn verify_npkg_v3_and_admit_integrity_only<'a>(
     Ok(NpkgV3IntegrityAdmitted { code_bound })
 }
 
+/// Single repository-wide production funnel into Verus [`wx_seal_rx_after_verify`].
+/// Gate 17 + Gate 21 ratchet `WX_SEAL_SITES` to ONLY this function so no production caller
+/// outside `noble-verify-core` can ever pass arbitrary booleans to the W^X core.
+fn seal_slot_with_verified_permit(
+    staged: WxPageSlot,
+    permit: &SealPermit,
+    staged_code: &[u8],
+    provenance_ok: bool,
+) -> Result<WxPageSlot, WxHotswapError> {
+    let image_matches = permit.matches_staged_bytes(staged_code);
+    wx_seal_rx_after_verify(staged, provenance_ok, image_matches)
+}
+
 /// Seals a staged Verus W^X slot RX strictly using a linear [`SealPermit`] minted by
 /// [`NpkgV3Admitted::mint_seal_permit`].
 ///
@@ -3054,9 +3067,32 @@ pub fn wx_seal_rx_with_permit(
     permit: &SealPermit,
     staged_code: &[u8],
 ) -> Result<WxPageSlot, WxHotswapError> {
-    let admission_ok = permit.is_admitted();
-    let image_matches = permit.matches_staged_bytes(staged_code);
-    wx_seal_rx_after_verify(staged, admission_ok, image_matches)
+    seal_slot_with_verified_permit(staged, permit, staged_code, permit.is_admitted())
+}
+
+/// Seals a staged Verus W^X slot RX for authenticated market/foundry callers holding a linear
+/// [`SealPermit`] minted by [`NpkgV3Admitted::mint_seal_permit`] or
+/// [`NpkgV3CodeBound::mint_code_bound_seal_permit`].
+pub fn wx_seal_rx_with_code_bound_permit(
+    staged: WxPageSlot,
+    permit: &SealPermit,
+    staged_code: &[u8],
+) -> Result<WxPageSlot, WxHotswapError> {
+    let provenance_ok =
+        permit.is_admitted() || matches!(permit.provenance(), SealPermitProvenance::CodeBoundOnly);
+    seal_slot_with_verified_permit(staged, permit, staged_code, provenance_ok)
+}
+
+/// Seals a staged Verus W^X slot RX for Store-Native `.npkg` v3 CAS DAG callers holding a linear
+/// [`SealPermit`] minted by [`NpkgV3Admitted::mint_seal_permit`] or
+/// [`NpkgV3IntegrityAdmitted::mint_integrity_seal_permit`].
+pub fn wx_seal_rx_with_integrity_permit(
+    staged: WxPageSlot,
+    permit: &SealPermit,
+    staged_code: &[u8],
+) -> Result<WxPageSlot, WxHotswapError> {
+    let provenance_ok = permit.is_admitted() || permit.is_integrity_admitted();
+    seal_slot_with_verified_permit(staged, permit, staged_code, provenance_ok)
 }
 
 /// Seals a staged Verus W^X slot RX for an ADMITTED package (audit finding F4) by minting a

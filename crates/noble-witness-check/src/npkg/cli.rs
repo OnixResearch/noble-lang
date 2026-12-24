@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::{resolve_default_lean_bin, resolve_portable_tool_path, ToolchainSearchEnv};
-use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
+use noble_pcc::release::custody::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use super::*;
 
 fn read_bounded_bytes(

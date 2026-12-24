@@ -125,9 +125,7 @@ const MINT_AUTHORITY: &str = "mint_verified_authority";
 /// The Verus W^X core defines the transitions (`noble-pcc-elf-core`) and re-exports them
 /// (`noble-pcc-core`); uses inside those crates are its own proofs and tests, not sites.
 const WX_CORE_PREFIXES: [&str; 2] = ["crates/noble-pcc-elf-core/", "crates/noble-pcc-core/"];
-const PVH_NSTO_FILE: &str = "crates/noble-embed/src/pvh_nsto_hotswap.rs";
 const STORE_LINKED_CORE_FILE: &str = "crates/noble-verify-core/src/store_linked.rs";
-const ZEROTRUST_DEMO_FILE: &str = "crates/noble-embed/examples/zerotrust_autoopt_hotswap.rs";
 
 pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
     AdmissionEntryPoint {
@@ -251,11 +249,6 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
 /// because admission needs `NpkgV3AdmissionPolicy` and sealing needs a proof type.
 pub const STATEMENT_ONLY_REPLAY_SITES: &[ReviewedSite] = &[
     ReviewedSite {
-        file: EMBED_FILE,
-        function: "verify_npkg_v3_embed_nostd",
-        reason: "reports a replay view; seal_admitted_npkg_v3_rx only takes NpkgV3Admitted",
-    },
-    ReviewedSite {
         file: "crates/noble-tools/src/workflow_cli.rs",
         function: "replay_npkg_v3_embedded_proofs",
         reason: "reports statement_bound/code_bound; `noble run` refuses unless both are true",
@@ -301,11 +294,6 @@ pub const RX_SEAL_SITES: &[ReviewedSite] = &[
         reason: "`noble run` seals into SimulatedWxMemoryPort only after evaluate_admission_gate admits, which needs a statement- and code-bound NLD1 replay",
     },
     ReviewedSite {
-        file: ZEROTRUST_DEMO_FILE,
-        function: "stage_seal_flush_and_activate",
-        reason: "zero-trust demo (feature unadmitted-raw-images): seals a SimulatedWxMemoryPort copy of the staged bytes so the bare-metal dispatcher records its TLB flush against that seal's I-cache witness; maps nothing",
-    },
-    ReviewedSite {
         file: "tools/noble-verify-abi/src/dogfood_runtime.rs",
         function: "seal_verified_permit_rx",
         reason: "private helper called only by admit_and_seal_npkg_v3 (NpkgV3Admitted) or admit_and_seal_npkg_v3_integrity_only (NpkgV3IntegrityAdmitted); verifies SealPermit + sealed BLAKE3",
@@ -313,12 +301,8 @@ pub const RX_SEAL_SITES: &[ReviewedSite] = &[
 ];
 
 /// Reviewed non-test sites in `crates/noble-embed/` that still invoke legacy v1/v2
-/// `verify_npkg_container_bytes`. Any new non-test use in `noble-embed` fails closed.
-pub const EMBED_LEGACY_NPKG_SITES: &[ReviewedSite] = &[ReviewedSite {
-    file: "crates/noble-embed/src/npkg.rs",
-    function: "verify_and_extract_npkg_provenance",
-    reason: "pure semantic upgrade compatibility diff only; mints no admission and seals no RX pages",
-}];
+/// `verify_npkg_container_bytes`. Ratcheted permanently to ZERO (`&[]`) — enforced by Gate 21.
+pub const EMBED_LEGACY_NPKG_SITES: &[ReviewedSite] = &[];
 
 /// Reviewed non-test sites allowed to mint `SealedExecRegion` via `from_audited_os_seal`.
 pub const OS_SEAL_MINT_SITES: &[ReviewedSite] = &[ReviewedSite {
@@ -335,41 +319,15 @@ pub const OS_REGION_MINT_SITES: &[ReviewedSite] = &[ReviewedSite {
 }];
 
 /// Direct calls of the Verus W^X core's boolean seal `wx_seal_rx_after_verify(slot,
-/// admission_ok, bytes_hash_matched)` (audits F3 and F4). The core proves the page-state
-/// machine for whatever two booleans it is given, so each caller is reviewed for where they
-/// come from. A caller holding `NpkgV3Admitted` uses the typed `wx_seal_rx_for_admitted`.
-pub const WX_SEAL_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: CORE_FILE,
-        function: "wx_seal_rx_with_permit",
-        reason: "the linear SealPermit wrapper: permit is minted solely by NpkgV3Admitted::mint_seal_permit (Admitted provenance required) and staged bytes must match permit length & BLAKE3",
-    },
-    ReviewedSite {
-        file: BAREMETAL_FILE,
-        function: "seal_rx_after_verify",
-        reason: "admission_ok needs the AdmissionCapability's artifact, capability and slot-binding digests to match a slot staged from a VerifiedBareMetalCodeImage, which default builds mint only from &NpkgV3Admitted; bytes re-hashed from the staged buffer",
-    },
-    ReviewedSite {
-        file: FOUNDRY_FILE,
-        function: "bind_initial",
-        reason: "HandleInstallPayload carries &NpkgV3CodeBound (compile_fail doctest) of a candidate whose LMS signature evaluate_candidate checked; exec_text re-hashed",
-    },
-    ReviewedSite {
-        file: FOUNDRY_FILE,
-        function: "hotswap_verified_winner",
-        reason: "HandleInstallPayload carries &NpkgV3CodeBound (compile_fail doctest) of a candidate whose LMS signature evaluate_candidate checked; exec_text re-hashed",
-    },
-    ReviewedSite {
-        file: FOUNDRY_FILE,
-        function: "rollback",
-        reason: "re-seals a snapshot of code installed through HandleInstallPayload; snapshot re-hashed against its recorded image digest",
-    },
-    ReviewedSite {
-        file: PVH_NSTO_FILE,
-        function: "stage_seal_and_flush_wx",
-        reason: "Store-Native .npkg v3 CAS node requires sealed StoreCasNode::is_proof_admitted() (minted only from NpkgV3Admitted / NpkgV3IntegrityAdmitted), Verus check_single_container_cas_node_admitted, staged re-hash, and witnessed wx_mark_tlb_flushed_with_witness",
-    },
-];
+/// admission_ok, bytes_hash_matched)` (audits F3 and F4). Ratcheted permanently to ONE single
+/// private linear-`SealPermit` funnel inside `crates/noble-verify-core/src/npkg_v3_core.rs`
+/// (Gate 21 enforces `WX_SEAL_SITES.len() == 1`). Every production caller must hold a linear
+/// `SealPermit` minted from `NpkgV3Admitted`, `NpkgV3CodeBound`, or `NpkgV3IntegrityAdmitted`.
+pub const WX_SEAL_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: CORE_FILE,
+    function: "seal_slot_with_verified_permit",
+    reason: "single repository-wide linear SealPermit funnel: permit is minted solely by NpkgV3Admitted / NpkgV3CodeBound / NpkgV3IntegrityAdmitted and staged bytes must match permit length & BLAKE3",
+}];
 
 /// Direct calls of the Verus W^X core's unwitnessed `wx_mark_tlb_flushed` (audit F4).
 /// Ratcheted to ZERO sites across the entire repository (Gate 21 enforces `is_empty()`):
@@ -400,16 +358,6 @@ pub const MINT_AUTHORITY_SITES: &[ReviewedSite] = &[
         function: "build_research_only_verdict",
         reason: "builds ResearchOnly diagnostic evidence (never mints AdmissionCapability or AdmissionReceipt)",
     },
-    ReviewedSite {
-        file: ZEROTRUST_DEMO_FILE,
-        function: "admit_or_hotswap",
-        reason: "example demo behind unadmitted-raw-images; maps nothing executable",
-    },
-    ReviewedSite {
-        file: "tools/noble-arena/src/cluster.rs",
-        function: "mint_tier_admission_receipt",
-        reason: "DEMO-ONLY statement-replay slot tracker for interactive SQLite arena UI (not code-bound admission)",
-    },
 ];
 
 /// Reviewed non-test files allowed to contain raw `mprotect(..., PROT_EXEC)` (either the audited
@@ -437,24 +385,9 @@ pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[
         reason: "embedded C guarded silicon parity harness template",
     },
     ReviewedSite {
-        file: "tools/noble-bench-suite/src/dogfood_scan_bench.rs",
-        function: "",
-        reason: "embedded C benchmark harness template",
-    },
-    ReviewedSite {
-        file: "tools/noble-bench-suite/src/nostd_bench.rs",
-        function: "",
-        reason: "embedded C benchmark harness template",
-    },
-    ReviewedSite {
         file: "tools/noble-sqlite/src/npkg_vfs_runner.rs",
         function: "",
         reason: "embedded C VFS runner harness with pre-mprotect BLAKE3 verification",
-    },
-    ReviewedSite {
-        file: "tools/noble-sqlite-bench/src/lib.rs",
-        function: "",
-        reason: "embedded C benchmark runner harness with pre-mprotect BLAKE3 verification",
     },
 ];
 
@@ -713,12 +646,6 @@ pub struct CfgGatedItem {
 
 pub const CFG_GATED_ITEMS: &[CfgGatedItem] = &[
     CfgGatedItem {
-        file: BAREMETAL_FILE,
-        item: "pub fn verify_unadmitted_raw_code_image",
-        cfg: "#[cfg(any(test, feature = \"unadmitted-raw-images\"))]",
-        why: "the raw-bytes bare-metal path replays no proof; default builds must not have it (audit F1)",
-    },
-    CfgGatedItem {
         file: PORTS_FILE,
         item: "pub fn from_audited_os_seal",
         cfg: "#[cfg(feature = \"audited-os-exec-port\")]",
@@ -743,20 +670,12 @@ pub struct FeatureGate {
     pub why: &'static str,
 }
 
-pub const FEATURE_GATES: &[FeatureGate] = &[
-    FeatureGate {
-        feature: "unadmitted-raw-images",
-        declared_in: "crates/noble-embed/Cargo.toml",
-        enabled_by: &[],
-        why: "stages raw bytes matched only against an AdmissionCapability digest (audit F1); only the zero-trust demo's own targets require it",
-    },
-    FeatureGate {
-        feature: "audited-os-exec-port",
-        declared_in: "crates/noble-verify-core/Cargo.toml",
-        enabled_by: &["tools/noble-verify-abi/Cargo.toml"],
-        why: "mints SealedExecRegion and ExecRegionId that claim a hardware barrier (audit F4); only the audited OS port in noble-verify-abi",
-    },
-];
+pub const FEATURE_GATES: &[FeatureGate] = &[FeatureGate {
+    feature: "audited-os-exec-port",
+    declared_in: "crates/noble-verify-core/Cargo.toml",
+    enabled_by: &["tools/noble-verify-abi/Cargo.toml"],
+    why: "mints SealedExecRegion and ExecRegionId that claim a hardware barrier (audit F4); only the audited OS port in noble-verify-abi",
+}];
 
 /// A non-Rust source file reviewed for the executable memory it maps.
 pub struct ReviewedFile {
@@ -819,14 +738,6 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
     ReviewedFile {
         file: "tools/noble-rust-to-nssa/harness/verify_asn1_cbor_zen5.c",
         reason: "out-of-TCB silicon parity harness for proved byte sequences",
-    },
-    ReviewedFile {
-        file: "tools/noble-smp-crypto-pipeline/smp_crypto_pipeline_bench.c",
-        reason: "out-of-TCB multi-core benchmark harness",
-    },
-    ReviewedFile {
-        file: "tools/noble-smp-spsc-bench/smp_tso_spsc_bench.c",
-        reason: "out-of-TCB multi-core stress harness",
     },
     ReviewedFile {
         file: "tools/noble-wasm-unikernel/verify-pure-os-wasm-peer.mjs",

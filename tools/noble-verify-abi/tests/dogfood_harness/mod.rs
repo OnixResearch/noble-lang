@@ -524,6 +524,7 @@ pub fn build_and_admit_x86_npkg_v3_cas_node(
 ) -> (
     AdmittedStoreWorldRuntime,
     noble_verify_core::store_linked::StoreCasNode,
+    noble_verify_core::npkg_v3_core::SealPermit,
     Vec<u8>,
 ) {
     let base = dogfood_lean_base(suite_prefix);
@@ -609,6 +610,9 @@ pub fn build_and_admit_x86_npkg_v3_cas_node(
         &policy,
     )
     .expect("admit dogfood cas .npkg v3");
+    let seal_permit = admitted
+        .mint_integrity_seal_permit()
+        .expect("mint integrity SealPermit");
     let cas_node = noble_verify_core::store_linked::StoreCasNode::from_npkg_v3_integrity_admitted(
         &admitted,
         deps,
@@ -622,5 +626,5 @@ pub fn build_and_admit_x86_npkg_v3_cas_node(
         4 * 1024 * 1024,
     )
     .expect("admit and seal OS-W^X runtime");
-    (rt, cas_node, code.to_vec())
+    (rt, cas_node, seal_permit, code.to_vec())
 }

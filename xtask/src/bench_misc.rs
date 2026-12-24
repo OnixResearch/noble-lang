@@ -22,14 +22,6 @@ const PINNED_CARGO_DIRS: [&str; 2] = [
     "/nix/store/zs89x63sd9q0rvrlb9f4bwg4v0ka7jfw-rust-default-1.96.0-nightly-2026-03-21/bin",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SmpSpscBenchArgs {
-    help: bool,
-    transfers: u64,
-    prod_cpu: u64,
-    cons_cpu: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LevenshteinBindTarget {
     Blocks,
@@ -55,24 +47,6 @@ struct LevenshteinBindArgs {
     help: bool,
     target: LevenshteinBindTarget,
     out_dir: PathBuf,
-}
-
-fn smp_spsc_bench_usage() -> &'static str {
-    "\
-Usage: cargo xtask smp-spsc-bench [TRANSFERS [PROD_CPU [CONS_CPU]]]
-
-Extract Lean-proved x86_64 SMP TSO SPSC handoff bytes from
-verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean, compile
-tools/noble-smp-spsc-bench/smp_tso_spsc_bench.c, and run the benchmark.
-
-Defaults:
-  TRANSFERS  2000000
-  PROD_CPU   0
-  CONS_CPU   2
-
-Options:
-  -h, --help  Show this help message and exit
-"
 }
 
 fn autoresearch_usage() -> &'static str {
@@ -129,52 +103,6 @@ Targets:
 Options:
   -h, --help  Show this help message and exit
 "
-}
-
-fn parse_smp_spsc_bench_args(args: &[String]) -> Result<SmpSpscBenchArgs, String> {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        return Ok(SmpSpscBenchArgs {
-            help: true,
-            transfers: 2_000_000,
-            prod_cpu: 0,
-            cons_cpu: 2,
-        });
-    }
-    for a in args {
-        if a.starts_with('-') {
-            return Err(format!("unknown option `{a}` (try --help)"));
-        }
-    }
-    if args.len() > 3 {
-        return Err(format!(
-            "expected at most 3 positional arguments [transfers] [prod_cpu] [cons_cpu], got {}",
-            args.len()
-        ));
-    }
-    let transfers = match args.first() {
-        Some(v) => v
-            .parse::<u64>()
-            .map_err(|_| format!("invalid TRANSFERS `{v}` (expected unsigned integer)"))?,
-        None => 2_000_000,
-    };
-    let prod_cpu = match args.get(1) {
-        Some(v) => v
-            .parse::<u64>()
-            .map_err(|_| format!("invalid PROD_CPU `{v}` (expected unsigned integer)"))?,
-        None => 0,
-    };
-    let cons_cpu = match args.get(2) {
-        Some(v) => v
-            .parse::<u64>()
-            .map_err(|_| format!("invalid CONS_CPU `{v}` (expected unsigned integer)"))?,
-        None => 2,
-    };
-    Ok(SmpSpscBenchArgs {
-        help: false,
-        transfers,
-        prod_cpu,
-        cons_cpu,
-    })
 }
 
 fn parse_no_arg_cmd(args: &[String]) -> Result<bool, String> {
@@ -291,82 +219,6 @@ fn resolve_clang_bin() -> Result<PathBuf, String> {
         return Ok(fallback);
     }
     Err("required binary 'clang'/'cc' not found in PATH or pinned Nix store".to_string())
-}
-
-pub fn run_smp_spsc_bench(args: &[String]) -> Result<(), String> {
-    let opts = parse_smp_spsc_bench_args(args)?;
-    if opts.help {
-        print!("{}", smp_spsc_bench_usage());
-        return Ok(());
-    }
-
-    let repo_root = util::repo_root()?;
-    let bench_dir = repo_root.join("tools/noble-smp-spsc-bench");
-    let lean_proof = repo_root.join("verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean");
-    if !lean_proof.is_file() {
-        return Err(format!("missing Lean proof: {}", lean_proof.display()));
-    }
-
-    let nwt_bin = resolve_rust_bin(
-        &repo_root,
-        "noble-workflow-tools",
-        "NOBLE_WORKFLOW_TOOLS_BIN",
-    )?;
-    let cc_bin = if let Ok(cc) = env::var("CC") {
-        if !cc.is_empty() {
-            util::find_in_path(&cc).unwrap_or_else(|| PathBuf::from(cc))
-        } else {
-            resolve_clang_bin()?
-        }
-    } else {
-        resolve_clang_bin()?
-    };
-
-    let tmp_dir = util::TempDirGuard::new("noble-smp-spsc-bench")?;
-    let header_path = tmp_dir.path().join("smp_spsc_bytes.h");
-    let bin_path = tmp_dir.path().join("smp_tso_spsc_bench");
-    let bench_src = bench_dir.join("smp_tso_spsc_bench.c");
-
-    util::run_status(
-        &nwt_bin.to_string_lossy(),
-        &[
-            "extract-bytes",
-            "smp-spsc",
-            &lean_proof.to_string_lossy(),
-            &header_path.to_string_lossy(),
-        ],
-        Some(&repo_root),
-        &BTreeMap::new(),
-    )?;
-
-    let include_flag = format!("-I{}", tmp_dir.path().display());
-    util::run_status(
-        &cc_bin.to_string_lossy(),
-        &[
-            "-std=c99",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pthread",
-            &include_flag,
-            &bench_src.to_string_lossy(),
-            "-o",
-            &bin_path.to_string_lossy(),
-        ],
-        Some(&repo_root),
-        &BTreeMap::new(),
-    )?;
-
-    let transfers_s = opts.transfers.to_string();
-    let prod_s = opts.prod_cpu.to_string();
-    let cons_s = opts.cons_cpu.to_string();
-    util::run_status(
-        &bin_path.to_string_lossy(),
-        &[&transfers_s, &prod_s, &cons_s],
-        Some(&repo_root),
-        &BTreeMap::new(),
-    )
 }
 
 fn format_autoresearch_metrics(

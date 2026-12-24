@@ -65,7 +65,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, noble_execd::error::Failure>
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
-        timeout_ms: noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
+        timeout_ms: noble_pcc::release::custody::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
         fsverity_mode: noble_execd::cache::FsVerityMode::Auto,
         fsverity_bin: None,
         cache_verify_mode: noble_execd::cache::VerifyMode::Rehash,

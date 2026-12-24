@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use noble_pcc::cli::{cli_arg_val_checked, cli_has_flag, parse_opt_u64_checked};
 use noble_pcc::pcc_elf::{resolve_default_lean_bin, LeanTrustOptions, ToolchainSearchEnv};
-use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
+use noble_pcc::release::custody::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::option_b_sandbox::{
     elaborate_and_export_in_sandbox, verify_option_b_export, OptionBPinnedBaseClosure,

@@ -35,8 +35,7 @@ use std::path::Path;
 
 use noble_pcc_core::dossier_gate_core::check_mutation_kill_gate;
 use noble_pcc_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, WxPageSlot,
-    WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
 use noble_store_core::spec_market::{
@@ -46,9 +45,11 @@ use noble_store_core::spec_market::{
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_replay_code_bound,
+    wx_seal_rx_with_code_bound_permit,
     NpkgV3AdmissionPolicy,
     NpkgV3Auth,
     NpkgV3CodeBound,
+    SealPermit,
     E_NPKG_V3_CODE_BINDING_MISMATCH,
     E_NPKG_V3_UNBOUND_STATEMENT,
 };
@@ -1030,11 +1031,12 @@ impl FrozenFoundrySpec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ActiveHandleGeneration {
     logical_generation: u64,
     wx_slot: WxPageSlot,
     sealed_region: SealedExecRegion,
+    seal_permit: SealPermit,
     artifact_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
     /// BLAKE3 of `exec_code_snapshot`, the native-architecture image that is mapped (audit F5).
@@ -1045,8 +1047,9 @@ struct ActiveHandleGeneration {
     exec_code_snapshot: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RollbackHandleRecord {
+    seal_permit: SealPermit,
     artifact_blake3: [u8; 32],
     exec_text_blake3: [u8; 32],
     exec_image_blake3: [u8; 32],
@@ -1063,7 +1066,7 @@ struct RollbackHandleRecord {
 ///   (`active_rx_region_count == 1`, zero RX leaks),
 /// - strictly monotonic `logical_generation` (`1 -> 2 -> 3 ...`) even across rollbacks,
 /// - non-reuse of any revoked 4 KiB virtual address range.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FoundrySpecHandle {
     spec_id: FrozenSpecId,
     contract_id: [u8; 32],
@@ -1230,6 +1233,18 @@ impl FoundrySpecHandle {
         } = payload;
         let exec_text_blake3 = *code_bound.view().structure().exec_text_blake3();
         let (exec_code, hash_ok) = native_exec_image(code_bound)?;
+        if !hash_ok {
+            return Err(FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                "native_exec_image exec_text BLAKE3 mismatch before sealing",
+            ));
+        }
+        let seal_permit = code_bound.mint_code_bound_seal_permit().map_err(|e| {
+            FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                format!("mint_code_bound_seal_permit failed: {}: {}", e.code, e.message),
+            )
+        })?;
         let exec_image_blake3 = *blake3::hash(&exec_code).as_bytes();
 
         let num_pages = required_pages_4k(exec_code.len())?;
@@ -1241,12 +1256,13 @@ impl FoundrySpecHandle {
                     format!("wx_begin_stage failed: {e:?}"),
                 )
             })?;
-        let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_seal_rx_after_verify failed: {e:?}"),
-            )
-        })?;
+        let rx_slot =
+            wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code).map_err(|e| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::HotSwapFailed,
+                    format!("wx_seal_rx_with_code_bound_permit failed: {e:?}"),
+                )
+            })?;
 
         let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             FoundryDaemonError::new(
@@ -1275,6 +1291,7 @@ impl FoundrySpecHandle {
                 logical_generation: 1,
                 wx_slot: flushed_slot,
                 sealed_region,
+                seal_permit,
                 artifact_blake3,
                 exec_text_blake3,
                 exec_image_blake3,
@@ -1422,6 +1439,18 @@ impl FoundrySpecHandle {
         let base_vaddr = self.next_vaddr;
         self.ensure_vaddr_disjoint(base_vaddr, num_pages)?;
 
+        if !hash_ok {
+            return Err(FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                "native_exec_image exec_text BLAKE3 mismatch before hot-swap sealing",
+            ));
+        }
+        let seal_permit = code_bound.mint_code_bound_seal_permit().map_err(|e| {
+            FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                format!("mint_code_bound_seal_permit failed: {}: {}", e.code, e.message),
+            )
+        })?;
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, next_wx_epoch)
             .map_err(|e| {
                 FoundryDaemonError::new(
@@ -1429,12 +1458,13 @@ impl FoundrySpecHandle {
                     format!("wx_begin_stage failed: {e:?}"),
                 )
             })?;
-        let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("wx_seal_rx_after_verify failed: {e:?}"),
-            )
-        })?;
+        let rx_slot =
+            wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code).map_err(|e| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::HotSwapFailed,
+                    format!("wx_seal_rx_with_code_bound_permit failed: {e:?}"),
+                )
+            })?;
 
         let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             FoundryDaemonError::new(
@@ -1473,35 +1503,40 @@ impl FoundrySpecHandle {
             ));
         }
 
-        // Preserve bounded rollback history
+        // Preserve bounded rollback history, moving the linear `SealPermit` into rollback state.
         if self.rollback_stack.len() >= MAX_FOUNDRY_ROLLBACK_HISTORY {
             self.rollback_stack.remove(0);
         }
+        let prev_active = std::mem::replace(
+            &mut self.active,
+            ActiveHandleGeneration {
+                logical_generation: next_gen,
+                wx_slot: active_new_slot,
+                sealed_region: staged_region,
+                seal_permit,
+                artifact_blake3,
+                exec_text_blake3,
+                exec_image_blake3,
+                cert_blake3,
+                peak_stack_bytes,
+                fuel_bound,
+                exec_code_snapshot: exec_code,
+            },
+        );
         self.rollback_stack.push(RollbackHandleRecord {
-            artifact_blake3: self.active.artifact_blake3,
-            exec_text_blake3: self.active.exec_text_blake3,
-            exec_image_blake3: self.active.exec_image_blake3,
-            cert_blake3: self.active.cert_blake3,
-            peak_stack_bytes: self.active.peak_stack_bytes,
-            fuel_bound: self.active.fuel_bound,
-            exec_code_snapshot: self.active.exec_code_snapshot.clone(),
+            seal_permit: prev_active.seal_permit,
+            artifact_blake3: prev_active.artifact_blake3,
+            exec_text_blake3: prev_active.exec_text_blake3,
+            exec_image_blake3: prev_active.exec_image_blake3,
+            cert_blake3: prev_active.cert_blake3,
+            peak_stack_bytes: prev_active.peak_stack_bytes,
+            fuel_bound: prev_active.fuel_bound,
+            exec_code_snapshot: prev_active.exec_code_snapshot,
         });
 
         self.revoked_slots.push(revoked_old_slot);
         self.next_vaddr = next_vaddr;
         self.swaps_completed = self.swaps_completed.saturating_add(1);
-        self.active = ActiveHandleGeneration {
-            logical_generation: next_gen,
-            wx_slot: active_new_slot,
-            sealed_region: staged_region,
-            artifact_blake3,
-            exec_text_blake3,
-            exec_image_blake3,
-            cert_blake3,
-            peak_stack_bytes,
-            fuel_bound,
-            exec_code_snapshot: exec_code,
-        };
         Ok(next_gen)
     }
 
@@ -1552,11 +1587,21 @@ impl FoundrySpecHandle {
             )
         })?;
         let rehashed = *blake3::hash(&prev.exec_code_snapshot).as_bytes();
-        let hash_ok = ct_root_eq(&rehashed, &prev.exec_image_blake3);
-        let rx_slot = wx_seal_rx_after_verify(staged_slot, true, hash_ok).map_err(|e| {
+        if !ct_root_eq(&rehashed, &prev.exec_image_blake3) {
+            return Err(FoundryDaemonError::new(
+                FoundryDaemonErrorKind::HotSwapFailed,
+                "rollback snapshot BLAKE3 mismatch before sealing",
+            ));
+        }
+        let rx_slot = wx_seal_rx_with_code_bound_permit(
+            staged_slot,
+            &prev.seal_permit,
+            &prev.exec_code_snapshot,
+        )
+        .map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
-                format!("rollback wx_seal_rx_after_verify failed: {e:?}"),
+                format!("rollback wx_seal_rx_with_code_bound_permit failed: {e:?}"),
             )
         })?;
 
@@ -1610,6 +1655,7 @@ impl FoundrySpecHandle {
             logical_generation: next_gen,
             wx_slot: active_new_slot,
             sealed_region: staged_region,
+            seal_permit: prev.seal_permit,
             artifact_blake3: prev.artifact_blake3,
             exec_text_blake3: prev.exec_text_blake3,
             exec_image_blake3: prev.exec_image_blake3,

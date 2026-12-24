@@ -43,6 +43,15 @@ pub const RELEASE_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", 
 /// Domain separation tag for canonical source-closure BLAKE3 digests.
 pub const SOURCE_CLOSURE_DOMAIN: &str = "noble-pcc-release-source-closure/v1";
 
+/// Receipt schema constants for legacy/StoreWorld wrapper ingestion and canonical contracts.
+pub const PCC_LEAF_RECEIPT_SCHEMA: &str = "noble-pcc-leaf-verify/v1";
+pub const PCC_LINKED_RECEIPT_SCHEMA: &str = "noble-pcc-linked-verify/v1";
+pub const PCC_STORE_WORLD_RECEIPT_SCHEMA: &str = "noble-pcc-store-world-verify/v1";
+pub const DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS: u64 = 600_000;
+pub const PCC_REGALLOC_RECEIPT_SCHEMA: &str = "noble-pcc-store-world-regalloc-verify/v1";
+pub const PCC_SW_STORE_PORTABLE_SPEC_DOMAIN: &str = "noble-sw-store-portable-spec/v1";
+pub const PCC_SW_STORE_CANONICAL_CONTRACT_NAME: &str = "noble-sw-store-canonical-contract/v1";
+
 /// Domain separation tag for canonical base-closure BLAKE3 digests.
 pub const BASE_CLOSURE_DOMAIN: &str = "noble-pcc-release-base-closure/v1";
 

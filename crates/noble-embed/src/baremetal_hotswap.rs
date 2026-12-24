@@ -10,15 +10,14 @@
 //! - `#![forbid(unsafe_code)]`, ZERO `std::`, ZERO POSIX/`libc`/`mmap`/`mprotect`,
 //!   ZERO `#[allow(...)]`, ZERO `..` struct wildcards, ZERO `Deserialize` on proof/slot witnesses.
 //! - Anti-TOCTOU staging: bytes are copied into a private 4 KiB-aligned `RwNx` page buffer first,
-//!   then re-hashed directly from that staged buffer before calling `wx_seal_rx_after_verify`.
+//!   then re-hashed directly from that staged buffer inside linear [`wx_seal_rx_with_permit`].
 //! - Hardware TLB / instruction-cache synchronization is strictly required after sealing
 //!   `RxClean` and before execution or atomic hot-swap commit (`wx_commit_hotswap`):
 //!   [`BareMetalWxDispatcher::mark_tlb_flushed`] takes the [`IcacheFlushWitness`] of an
 //!   exec-memory port seal of exactly the staged bytes (audit F4).
-//! - In default builds a [`VerifiedBareMetalCodeImage`] is minted only from [`NpkgV3Admitted`],
-//!   and holds only the host architecture's code (audits F1 and F5). The raw-bytes path
-//!   `verify_unadmitted_raw_code_image` exists only in tests and behind the
-//!   `unadmitted-raw-images` feature, which Gate 17 keeps out of every dependency edge.
+//! - A [`VerifiedBareMetalCodeImage`] is minted SOLELY from [`NpkgV3Admitted`], and holds only
+//!   the host architecture's code (audits F1 and F5). Zero raw-bytes unadmitted staging path
+//!   exists anywhere in `noble-embed`.
 //! - Old active slots are atomically transitioned to `PagePermState::Revoked` (`P=0` guard page)
 //!   on commit and can NEVER be executed again.
 
@@ -26,8 +25,8 @@ use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, PagePermState,
-    WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, PagePermState, WxHotswapError, WxPageSlot,
+    WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::evidence::{AdmissionCapability, AdmissionSlotBinding};
 use noble_verify_core::npkg_v3_core::{wx_seal_rx_with_permit, NpkgV3Admitted, SealPermit};
@@ -132,17 +131,11 @@ impl core::error::Error for BareMetalHotswapError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VerifiedImageSourceKind {
     NpkgContainer,
-    /// Raw bytes matched only against a capability's artifact digest: no proof replay and no
-    /// code binding (audit F1). Exists only in tests and under `unadmitted-raw-images`.
-    #[cfg(any(test, feature = "unadmitted-raw-images"))]
-    RawCodeArtifact,
 }
 
 /// Sealed, authenticated bare-metal executable code image (private fields, ZERO `Deserialize`,
-/// ZERO `Default`). In default builds it is minted SOLELY by
-/// [`BareMetalAdmissionLoader::load_admitted_npkg_v3`], which requires [`NpkgV3Admitted`]
-/// (audit F1). Tests and the `unadmitted-raw-images` feature add
-/// `BareMetalAdmissionLoader::verify_unadmitted_raw_code_image`, which replays no proof.
+/// ZERO `Default`). Minted SOLELY by [`BareMetalAdmissionLoader::load_admitted_npkg_v3`], which
+/// requires [`NpkgV3Admitted`] (audit F1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedBareMetalCodeImage {
     code_bytes: Vec<u8>,
@@ -193,19 +186,14 @@ impl VerifiedBareMetalCodeImage {
 /// Pure `#![no_std]` zero-POSIX bare-metal loader binding an admitted `.npkg` v3 package to a
 /// sealed [`AdmissionCapability`].
 ///
-/// Default builds have no raw-bytes path (audit F1):
-#[cfg_attr(
-    not(feature = "unadmitted-raw-images"),
-    doc = r#"
-```compile_fail,E0599
-use noble_embed::baremetal_hotswap::BareMetalAdmissionLoader;
-use noble_verify_core::evidence::AdmissionCapability;
-fn raw(cap: &AdmissionCapability) {
-    let _ = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(cap, &[0xc3]);
-}
-```
-"#
-)]
+/// Zero unadmitted raw-bytes staging path exists in `noble-embed` (audit F1):
+/// ```compile_fail,E0599
+/// use noble_embed::baremetal_hotswap::BareMetalAdmissionLoader;
+/// use noble_verify_core::evidence::AdmissionCapability;
+/// fn raw(cap: &AdmissionCapability) {
+///     let _ = BareMetalAdmissionLoader::verify_unadmitted_raw_code_image(cap, &[0xc3]);
+/// }
+/// ```
 pub struct BareMetalAdmissionLoader;
 
 impl BareMetalAdmissionLoader {
@@ -235,70 +223,6 @@ impl BareMetalAdmissionLoader {
             ));
         }
         Ok(pages)
-    }
-
-    /// UNADMITTED raw-bytes path: checks only `blake3(code_bytes) ==
-    /// capability.identities().artifact_blake3` (constant-time) and binds the resulting
-    /// [`VerifiedBareMetalCodeImage`] to that capability. No proof is replayed and no code
-    /// binding is checked, and an [`AdmissionCapability`] is minted from claims, so this
-    /// admits nothing (audit F1). It is compiled only for tests and under the
-    /// `unadmitted-raw-images` feature (the zero-trust demo); Gate 17 rejects any manifest
-    /// that enables that feature through a dependency.
-    #[cfg(any(test, feature = "unadmitted-raw-images"))]
-    pub fn verify_unadmitted_raw_code_image(
-        capability: &AdmissionCapability,
-        code_bytes: &[u8],
-    ) -> Result<VerifiedBareMetalCodeImage, BareMetalHotswapError> {
-        if code_bytes.is_empty() {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::EmptyCodeImage,
-                "raw bare-metal code image must be non-empty",
-            ));
-        }
-        if code_bytes.len() > MAX_BAREMETAL_CODE_BYTES {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::CodeImageTooLarge,
-                format!(
-                    "raw code length {} exceeds MAX_BAREMETAL_CODE_BYTES ({})",
-                    code_bytes.len(),
-                    MAX_BAREMETAL_CODE_BYTES
-                ),
-            ));
-        }
-
-        let slot_binding = AdmissionSlotBinding::from_capability(capability).map_err(|e| {
-            BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::AdmissionBindingFailed,
-                format!("AdmissionSlotBinding derivation failed: {e}"),
-            )
-        })?;
-
-        let cap_ids = capability.identities();
-        let actual_code_b3 = *blake3::hash(code_bytes).as_bytes();
-        if !ct_root_eq(&actual_code_b3, &cap_ids.artifact_blake3) {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::ArtifactDigestMismatch,
-                "blake3(code_bytes) disagrees with AdmissionCapability.identities.artifact_blake3",
-            ));
-        }
-
-        let spec_id = cap_ids.spec_id.ok_or_else(|| {
-            BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::SpecIdMismatch,
-                "AdmissionCapability is missing required spec_id for bare-metal raw code image",
-            )
-        })?;
-
-        Ok(VerifiedBareMetalCodeImage {
-            code_bytes: code_bytes.to_vec(),
-            code_blake3: actual_code_b3,
-            exec_text_blake3: actual_code_b3,
-            artifact_blake3: actual_code_b3,
-            spec_id,
-            capability_blake3: capability.capability_blake3(),
-            slot_binding_blake3: slot_binding.slot_binding_blake3(),
-            source_kind: VerifiedImageSourceKind::RawCodeArtifact,
-        })
     }
 
     /// Bind a code-bound, CIC-replayed [`NpkgV3Admitted`] `.npkg` v3 container to a sealed
@@ -620,10 +544,6 @@ impl BareMetalWxDispatcher {
 
         let observed_b3 = *blake3::hash(code_bytes).as_bytes();
         let digest_ok = match source_kind {
-            #[cfg(any(test, feature = "unadmitted-raw-images"))]
-            VerifiedImageSourceKind::RawCodeArtifact => {
-                ct_root_eq(&observed_b3, code_blake3) && ct_root_eq(&observed_b3, artifact_blake3)
-            }
             VerifiedImageSourceKind::NpkgContainer => ct_root_eq(&observed_b3, code_blake3),
         };
         if !digest_ok {
@@ -680,71 +600,6 @@ impl BareMetalWxDispatcher {
         next_gen: u64,
     ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
         self.stage_code_pages(image, base_vaddr, next_gen)
-    }
-
-    /// Verifies BOTH formal admission (`AdmissionCapability` + unconditional artifact,
-    /// capability, and slot-binding digest match) AND the exact BLAKE3 digest of the bytes
-    /// currently residing in the staged `RwNx` buffer (zero double-fetch TOCTOU!), then seals
-    /// the slot to `PagePermState::RxClean` via [`wx_seal_rx_after_verify`].
-    pub fn seal_rx_after_verify(
-        &self,
-        staged: ManagedWxSlot,
-        capability: Option<&AdmissionCapability>,
-    ) -> Result<ManagedWxSlot, BareMetalHotswapError> {
-        let ManagedWxSlot {
-            descriptor,
-            page_backing,
-            code_len_usize,
-            expected_code_blake3,
-            expected_artifact_blake3,
-            expected_capability_blake3,
-            slot_binding_blake3,
-            source_kind,
-        } = staged;
-
-        let admission_ok = match capability {
-            None => false,
-            Some(cap) => match AdmissionSlotBinding::from_capability(cap) {
-                Err(_) => false,
-                Ok(binding) => {
-                    let artifact_ok =
-                        ct_root_eq(&cap.identities().artifact_blake3, &expected_artifact_blake3);
-                    let cap_ok = ct_root_eq(&cap.capability_blake3(), &expected_capability_blake3);
-                    let binding_ok =
-                        ct_root_eq(&binding.slot_binding_blake3(), &slot_binding_blake3);
-                    artifact_ok && cap_ok && binding_ok
-                }
-            },
-        };
-
-        let staged_code = &page_backing[..code_len_usize];
-        let observed_hash = *blake3::hash(staged_code).as_bytes();
-        let bytes_hash_matched = match source_kind {
-            #[cfg(any(test, feature = "unadmitted-raw-images"))]
-            VerifiedImageSourceKind::RawCodeArtifact => {
-                ct_root_eq(&observed_hash, &expected_code_blake3)
-                    && ct_root_eq(&observed_hash, &expected_artifact_blake3)
-            }
-            VerifiedImageSourceKind::NpkgContainer => {
-                ct_root_eq(&observed_hash, &expected_code_blake3)
-            }
-        };
-
-        let sealed_descriptor =
-            wx_seal_rx_after_verify(descriptor, admission_ok, bytes_hash_matched).map_err(|e| {
-                BareMetalHotswapError::from_wx_core(e, "wx_seal_rx_after_verify failed")
-            })?;
-
-        Ok(ManagedWxSlot {
-            descriptor: sealed_descriptor,
-            page_backing,
-            code_len_usize,
-            expected_code_blake3,
-            expected_artifact_blake3,
-            expected_capability_blake3,
-            slot_binding_blake3,
-            source_kind,
-        })
     }
 
     /// Seals a staged `RwNx` bare-metal slot to `RxClean` strictly via a linear [`SealPermit`]

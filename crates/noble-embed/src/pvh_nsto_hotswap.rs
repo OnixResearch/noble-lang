@@ -12,8 +12,9 @@
 //! Security & TCB Invariants:
 //! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..`
 //!   wildcards, ZERO `Deserialize` on verified receipts or slot witnesses.
-//! - Anti-TOCTOU staging: `.nsto` code bytes are copied into a private 4 KiB-aligned `RwNx`
-//!   buffer and re-hashed directly from that staged buffer before `wx_seal_rx_after_verify`.
+//! - Anti-TOCTOU staging: `.npkg` v3 CAS code bytes are copied into a private 4 KiB-aligned `RwNx`
+//!   buffer and re-hashed directly from that staged buffer inside linear
+//!   [`wx_seal_rx_with_integrity_permit`].
 //! - Atomic rollback: any post-staging failure (tamper, un-flushed TLB, crash injection,
 //!   self-eviction, cycle, loosened bound, or weakened subtyping variance) leaves ALL active
 //!   slots, `WxPageSlot`s, generations, and `table_blake3` 100% untouched.
@@ -28,10 +29,11 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
-    wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_seal_rx_after_verify, PagePermState,
-    WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
+    wx_begin_stage, wx_can_execute, wx_commit_hotswap, PagePermState, WxHotswapError, WxPageSlot,
+    WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verified_cores::store_core::check_single_container_cas_node_admitted;
+use noble_verify_core::npkg_v3_core::{wx_seal_rx_with_integrity_permit, SealPermit};
 use noble_verify_core::ports::{wx_mark_tlb_flushed_with_witness, IcacheFlushWitness};
 use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
@@ -210,7 +212,7 @@ pub struct DefaultPvhWxTransitionPort;
 impl PvhWxTransitionPort for DefaultPvhWxTransitionPort {}
 
 /// Request to install a proof-admitted Store-Native `.npkg` v3 CAS node into
-/// [`BareMetalNstoDagDispatcher`] (ZERO `.nsto` binary containers, witnessed TLB flush).
+/// [`BareMetalNstoDagDispatcher`] (ZERO `.nsto` binary containers, linear `SealPermit`, witnessed TLB flush).
 #[derive(Clone, Debug)]
 pub struct PvhNstoInstallRequest<'a> {
     pub module_name: &'a str,
@@ -220,6 +222,7 @@ pub struct PvhNstoInstallRequest<'a> {
     pub local_insn_bound: u64,
     pub cas_node: &'a StoreCasNode,
     pub exec_bytes: &'a [u8],
+    pub seal_permit: &'a SealPermit,
     pub flush_witness: &'a IcacheFlushWitness,
     pub callee_contract: Option<RefinementCalleeContract>,
 }
@@ -235,6 +238,7 @@ pub struct PvhNstoHotSwapRequest<'a> {
     pub new_local_insn_bound: u64,
     pub new_cas_node: &'a StoreCasNode,
     pub new_exec_bytes: &'a [u8],
+    pub seal_permit: &'a SealPermit,
     pub flush_witness: &'a IcacheFlushWitness,
     pub new_callee_contract: Option<RefinementCalleeContract>,
 }
@@ -251,6 +255,7 @@ pub struct PvhNstoSubtypeHotSwapRequest<'a> {
     pub new_local_insn_bound: u64,
     pub new_cas_node: &'a StoreCasNode,
     pub new_exec_bytes: &'a [u8],
+    pub seal_permit: &'a SealPermit,
     pub flush_witness: &'a IcacheFlushWitness,
     pub new_callee_contract: RefinementCalleeContract,
 }
@@ -664,6 +669,7 @@ impl BareMetalNstoDagDispatcher {
         &self,
         node: &StoreCasNode,
         exec_bytes: &[u8],
+        seal_permit: &SealPermit,
         flush_witness: &IcacheFlushWitness,
         base_vaddr: u64,
         next_gen: u64,
@@ -751,9 +757,12 @@ impl BareMetalNstoDagDispatcher {
             ),
         })?;
 
-        // 3. Verus `wx_seal_rx_after_verify` -> `PagePermState::RxClean` (`tlb_flushed == false`).
-        let sealed_desc = wx_seal_rx_after_verify(staged_desc, node.is_proof_admitted(), hash_matched)
-            .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_seal_rx_after_verify failed"))?;
+        // 3. Linear permit-gated W^X RX seal -> `PagePermState::RxClean` (`tlb_flushed == false`).
+        let sealed_desc =
+            wx_seal_rx_with_integrity_permit(staged_desc, seal_permit, &page_backing[..code.len()])
+                .map_err(|e| {
+                    PvhNstoHotswapError::from_wx(e, "wx_seal_rx_with_integrity_permit failed")
+                })?;
 
         // 4. Witnessed hardware TLB / icache flush via port (`wx_mark_tlb_flushed_with_witness`).
         let raw_code_blake3 = *blake3::hash(&page_backing[..code.len()]).as_bytes();
@@ -762,7 +771,7 @@ impl BareMetalNstoDagDispatcher {
     }
 
     /// Install an initial proof-admitted Store-Native `.npkg` v3 CAS node into the PVH
-    /// `ArtifactBaseTable` via Verus `wx_begin_stage -> wx_seal_rx_after_verify ->
+    /// `ArtifactBaseTable` via Verus `wx_begin_stage -> wx_seal_rx_with_integrity_permit ->
     /// wx_mark_tlb_flushed_with_witness -> wx_can_execute`.
     pub fn install_module(
         &mut self,
@@ -845,6 +854,7 @@ impl BareMetalNstoDagDispatcher {
         let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
             &artifact,
             req.exec_bytes,
+            req.seal_permit,
             req.flush_witness,
             req.base_vaddr,
             1u64,
@@ -1090,6 +1100,7 @@ impl BareMetalNstoDagDispatcher {
         let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
             &new_artifact,
             req.new_exec_bytes,
+            req.seal_permit,
             req.flush_witness,
             req.new_base_vaddr,
             next_gen,
@@ -1375,6 +1386,7 @@ impl BareMetalNstoDagDispatcher {
         let (ready_wx, page_backing) = self.stage_seal_and_flush_wx(
             &new_artifact,
             req.new_exec_bytes,
+            req.seal_permit,
             req.flush_witness,
             req.new_base_vaddr,
             next_gen,

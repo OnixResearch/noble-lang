@@ -10,7 +10,7 @@ use noble_pcc::pcc_elf::{
     DEFAULT_LEAN_BIN, PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256,
     PINNED_LEAN_435_BINARY_SHA256, PINNED_NANODA_435_SHA256,
 };
-use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
+use noble_pcc::release::custody::PCC_STORE_WORLD_RECEIPT_SCHEMA;
 use noble_pcc::pqc_lms::{
     canonical_receipt_signing_message, canonical_spec_manifest_signing_message, encode_hex,
     shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8,

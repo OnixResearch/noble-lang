@@ -27,6 +27,7 @@ use tcb::TcbManifest;
 use tier_corpus::{
     admit_tier2_quarantine, graduate_quarantine_to_tier0, init_sgm_ledger, load_corpus,
     load_eq_pointers, load_sgm_ledger, promote_tier0, promote_tier1_sgm, upgrade_eq_pointer,
+    Tier0PromotionRequest, Tier1SgmPromotionRequest,
 };
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
@@ -334,13 +335,15 @@ fn run_cli(args: &[String]) -> Result<serde_json::Value, String> {
             let mut st = open_store(&backend, &db)?;
             let entry = promote_tier0(
                 st.as_mut(),
-                name,
-                &closure_hash,
-                &tcb_b3,
-                &proof_lean,
-                &proof_b3,
-                independent_recheck,
-                None,
+                Tier0PromotionRequest {
+                    name,
+                    closure_hash: &closure_hash,
+                    tcb_manifest_blake3: &tcb_b3,
+                    proof_lean: &proof_lean,
+                    proof_blake3: &proof_b3,
+                    independent_recheck,
+                    graduated_from: None,
+                },
             )?;
             Ok(serde_json::json!({
                 "status": "ok",
@@ -369,13 +372,15 @@ fn run_cli(args: &[String]) -> Result<serde_json::Value, String> {
             let mut st = open_store(&backend, &db)?;
             let outcome = promote_tier1_sgm(
                 st.as_mut(),
-                name,
-                &closure_hash,
-                &eval_root,
-                alpha_cost,
-                e_value,
-                safety_ok,
-                &tcb_b3,
+                Tier1SgmPromotionRequest {
+                    name,
+                    closure_hash: &closure_hash,
+                    eval_snapshot_root: &eval_root,
+                    alpha_cost,
+                    e_value,
+                    safety_bounds_verified: safety_ok,
+                    tcb_manifest_blake3: &tcb_b3,
+                },
             )?;
             Ok(serde_json::json!({
                 "status": "ok",

@@ -33,20 +33,14 @@
 
 [workspace]
 members = [
-    "noble-arena",
-    "noble-bench-suite",
     "noble-ca-fabric",
     "noble-codebase",
-    "noble-compiler-lab-bench",
-    "noble-goose-bench",
     "noble-human-signer",
     "noble-iroh-store",
     "noble-nld1-export",
-    "noble-nostd-to-nssa",
     "noble-prod-stack",
     "noble-rust-to-nssa",
     "noble-sqlite",
-    "noble-sqlite-bench",
     "noble-sqlite-kernels",
     "noble-stepper",
 ]

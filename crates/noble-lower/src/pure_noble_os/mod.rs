@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use noble_pcc::pcc_elf::PccElfError;
-use noble_pcc::pcc_store_world_regalloc::{
+use noble_pcc::release::custody::{
     PCC_SW_STORE_CANONICAL_CONTRACT_NAME, PCC_SW_STORE_PORTABLE_SPEC_DOMAIN,
 };
 use noble_ssa::ir::blake3_domain;

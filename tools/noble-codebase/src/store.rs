@@ -198,7 +198,6 @@ pub trait CodebaseStore {
     fn get_evidence(&self, evidence_key: &str) -> Result<Option<EvidenceRecord>, String>;
     fn list_evidence(&self) -> Result<BTreeMap<String, EvidenceRecord>, String>;
     fn put_chunk(&mut self, bytes: &[u8]) -> Result<String, String>;
-    #[allow(dead_code)]
     fn get_chunk(&self, hash: &str) -> Result<Option<Vec<u8>>, String>;
     fn list_chunks(&self) -> Result<BTreeMap<String, Vec<u8>>, String>;
     fn append_log(&mut self, entry: &str) -> Result<u64, String>;

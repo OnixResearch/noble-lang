@@ -14,10 +14,10 @@ pub mod option_b; pub mod package_so;
 use std::fmt;
 
 use noble_pcc::pcc_elf::{PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256};
-use noble_pcc::pcc_leaf::PCC_LEAF_RECEIPT_SCHEMA;
-use noble_pcc::pcc_linked::PCC_LINKED_RECEIPT_SCHEMA;
-use noble_pcc::pcc_store_world::PCC_STORE_WORLD_RECEIPT_SCHEMA;
-use noble_pcc::pcc_store_world_regalloc::PCC_REGALLOC_RECEIPT_SCHEMA;
+use noble_pcc::release::custody::{
+    PCC_LEAF_RECEIPT_SCHEMA, PCC_LINKED_RECEIPT_SCHEMA, PCC_REGALLOC_RECEIPT_SCHEMA,
+    PCC_STORE_WORLD_RECEIPT_SCHEMA,
+};
 use noble_pcc::pqc_lms::{decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5};
 use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
 use noble_pcc::release::receipt::{verify_lms_signed_release_receipt, FormatValidatedUnreplayed, LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth};

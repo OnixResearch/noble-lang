@@ -42,7 +42,7 @@ use noble_verified_cores::store_core::{
 use noble_verify_core::lean_kernel_nostd::DeltaCodeBinding;
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, SealPermit,
 };
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{SealedExecRegion, SimulatedWxMemoryPort};
@@ -133,6 +133,7 @@ pub struct AdmittedCasDagModule {
     pub unit: NstoModuleUnit,
     pub npkg_v3_bytes: Vec<u8>,
     pub exec_bytes: Vec<u8>,
+    pub seal_permit: SealPermit,
     pub sealed: SealedExecRegion,
 }
 
@@ -251,6 +252,9 @@ fn build_admitted_npkg_v3_cas_module(
     };
     let (_binding, admitted) = verify_npkg_v3_embed_admitted(&npkg_v3_bytes, &auth, &policy)
         .map_err(|e| format!("verify_npkg_v3_embed_admitted({module_name}): {e}"))?;
+    let seal_permit = admitted
+        .mint_seal_permit()
+        .map_err(|e| format!("mint_seal_permit({module_name}): {e}"))?;
     let sealed = seal_admitted_npkg_v3_rx(sim_port, &admitted)
         .map_err(|e| format!("seal_admitted_npkg_v3_rx({module_name}): {e}"))?;
     let cas_node = StoreCasNode::from_npkg_v3_admitted(&admitted, deps.to_vec(), &[0u64])
@@ -278,6 +282,7 @@ fn build_admitted_npkg_v3_cas_module(
         },
         npkg_v3_bytes,
         exec_bytes: body.to_vec(),
+        seal_permit,
         sealed,
     })
 }
@@ -502,6 +507,7 @@ pub fn build_and_link_blake3_composed_dag(
                 local_insn_bound: BLAKE3_V1_STEP_BOUND,
                 cas_node: &leaf_v1.unit.cas_node,
                 exec_bytes: &leaf_v1.exec_bytes,
+                seal_permit: &leaf_v1.seal_permit,
                 flush_witness: leaf_v1.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -518,6 +524,7 @@ pub fn build_and_link_blake3_composed_dag(
                 local_insn_bound: 16,
                 cas_node: &parent_mod.unit.cas_node,
                 exec_bytes: &parent_mod.exec_bytes,
+                seal_permit: &parent_mod.seal_permit,
                 flush_witness: parent_mod.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -674,6 +681,7 @@ pub fn run_blake3_composed_dag_hotswap(
                 local_insn_bound: BLAKE3_V1_STEP_BOUND,
                 cas_node: &leaf_v1.unit.cas_node,
                 exec_bytes: &leaf_v1.exec_bytes,
+                seal_permit: &leaf_v1.seal_permit,
                 flush_witness: leaf_v1.sealed.icache_flush_witness(),
                 callee_contract: None,
             },
@@ -691,6 +699,7 @@ pub fn run_blake3_composed_dag_hotswap(
                 new_local_insn_bound: BLAKE3_FAST_EVEX_STEP_BOUND,
                 new_cas_node: &leaf_fast.unit.cas_node,
                 new_exec_bytes: &leaf_fast.exec_bytes,
+                seal_permit: &leaf_fast.seal_permit,
                 flush_witness: leaf_fast.sealed.icache_flush_witness(),
                 new_callee_contract: None,
             },

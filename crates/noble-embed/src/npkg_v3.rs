@@ -15,12 +15,12 @@
 use alloc::vec::Vec;
 
 use noble_verify_core::npkg_v3_core::{
-    enforce_default_spec_verified_mode, verify_npkg_v3_and_admit, verify_npkg_v3_and_replay_nld1,
-    NpkgV3AdmissionPolicy, NpkgV3Admitted, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
-    NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
-    DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_BINDING_REQUIRED,
-    E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_UNAUTHENTICATED, E_NPKG_V3_UNBOUND_STATEMENT,
-    E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
+    enforce_default_spec_verified_mode, verify_npkg_v3_and_admit, NpkgV3AdmissionPolicy,
+    NpkgV3Admitted, NpkgV3Auth, NpkgV3Error, NpkgV3SpecVerifiedView, ReleaseAdmissionMode,
+    ReleaseKeyCustodyProfile, DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+    E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_UNAUTHENTICATED,
+    E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
+    E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
 use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
@@ -60,9 +60,8 @@ impl EmbedReleaseAdmissionPolicy {
 
 /// Sealed, private-constructor `noble-embed` `.npkg` v3 replay binding.
 ///
-/// Minted SOLELY by [`verify_npkg_v3_embed_nostd`] (report) and [`verify_npkg_v3_embed_admitted`]
-/// (admission) after 100% of embedded `NLD1` proofs have been replayed by `#![no_std]`
-/// `NoStdLeanKernel`. Mirrors the core view:
+/// Minted SOLELY by [`verify_npkg_v3_embed_admitted`] after 100% of embedded `NLD1` proofs
+/// have been replayed by `#![no_std]` `NoStdLeanKernel`. Mirrors the core view:
 /// `spec_verified()` needs consumer statements AND consumer code bindings for 100% of exported
 /// symbols; `admitted()` additionally needs an authenticated publisher or byte pin.
 /// Intentionally implements ZERO `Deserialize` and ZERO `Default`.
@@ -140,20 +139,6 @@ fn embed_binding(npkg_bytes: &[u8], view: &NpkgV3SpecVerifiedView<'_>) -> Verifi
             .map(|sym| alloc::string::String::from(sym.name()))
             .collect(),
     }
-}
-
-/// Pure `#![no_std]` `.npkg` v3 verification & UNCONDITIONAL embedded `NLD1` replay for
-/// `noble-embed` (`r[NPKGV3-LOADER-01]`, `r[RELDEF-DEFAULT-01]`, `r[RELDEF-KEYS-01]`).
-///
-/// Reports only: the result cannot be sealed RX. Use [`verify_npkg_v3_embed_admitted`] to admit.
-pub fn verify_npkg_v3_embed_nostd<'a>(
-    npkg_bytes: &'a [u8],
-    auth: &NpkgV3Auth<'_>,
-    replay_policy: &NpkgV3ReplayPolicy<'_>,
-) -> Result<(VerifiedNpkgV3EmbedBinding, NpkgV3SpecVerifiedView<'a>), EmbedError> {
-    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, replay_policy)
-        .map_err(map_v3_embed_err)?;
-    Ok((embed_binding(npkg_bytes, &view), view))
 }
 
 /// `noble-embed` admission: [`verify_npkg_v3_and_admit`] (consumer statements AND code bindings

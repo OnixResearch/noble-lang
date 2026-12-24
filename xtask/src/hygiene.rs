@@ -20,8 +20,8 @@ const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 37;
-pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 23;
+pub const TOOLS_DIR_CEILING: usize = 28;
+pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 17;
 const MJS_CEILING: usize = 28;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
@@ -50,7 +50,7 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "tools/noble-iroh-store/src",
     "tools/noble-iroh-store/tests",
     "tools/noble-chaoscontrol-dst/src",
-    "tools/noble-compiler-lab-bench/src",
+    "tools/noble-codebase/src",
     "tools/noble-human-signer/src",
     "tools/noble-pack/src",
     "tools/noble-agent-firewall/src",
@@ -3419,11 +3419,25 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
         }
     }
 
-    // 3. Enforce ZERO unwitnessed TLB flushes and ZERO `PIN-ONLY` W^X seal bypasses in Gate 17 ledger!
+    // 3. Enforce ZERO unwitnessed TLB flushes, ZERO `PIN-ONLY` W^X seal bypasses,
+    //    SINGLE-SITE linear `SealPermit` W^X funnel (`WX_SEAL_SITES.len() == 1`),
+    //    ZERO legacy `.npkg` v1/v2 sites in `noble-embed`, and ZERO `unadmitted-raw-images` features!
     if !crate::admission_gate::WX_UNWITNESSED_FLUSH_SITES.is_empty() {
         violations.push(format!(
             "E_UNWITNESSED_TLB_FLUSH_FORBIDDEN: WX_UNWITNESSED_FLUSH_SITES must stay empty (0 sites), found {}",
             crate::admission_gate::WX_UNWITNESSED_FLUSH_SITES.len()
+        ));
+    }
+    if crate::admission_gate::WX_SEAL_SITES.len() != 1 {
+        violations.push(format!(
+            "E_WX_SEAL_MULTI_SITE_FORBIDDEN: WX_SEAL_SITES must stay ratcheted to 1 single linear SealPermit funnel, found {}",
+            crate::admission_gate::WX_SEAL_SITES.len()
+        ));
+    }
+    if !crate::admission_gate::EMBED_LEGACY_NPKG_SITES.is_empty() {
+        violations.push(format!(
+            "E_EMBED_LEGACY_NPKG_FORBIDDEN: EMBED_LEGACY_NPKG_SITES must stay empty (0 sites), found {}",
+            crate::admission_gate::EMBED_LEGACY_NPKG_SITES.len()
         ));
     }
     for site in crate::admission_gate::WX_SEAL_SITES {
@@ -3432,6 +3446,15 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
                 "E_PIN_ONLY_WX_SEAL_FORBIDDEN: `{}` (`{}`) retains retired PIN-ONLY W^X seal bypass",
                 site.file, site.function
             ));
+        }
+    }
+    for manifest_rel in ["Cargo.toml", "crates/noble-embed/Cargo.toml", "tools/Cargo.toml"] {
+        if let Ok(m) = fs::read_to_string(root.join(manifest_rel)) {
+            if m.contains("unadmitted-raw-images") {
+                violations.push(format!(
+                    "E_UNADMITTED_RAW_IMAGES_FORBIDDEN: retired feature `unadmitted-raw-images` present in `{manifest_rel}`"
+                ));
+            }
         }
     }
 

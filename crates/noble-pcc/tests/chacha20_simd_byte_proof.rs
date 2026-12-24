@@ -266,7 +266,7 @@ fn chacha20_simd_lean_source_and_extracted_bytes_pinned() {
 fn chacha20_simd_live_zen5_prot_none_fuzz_and_kat() {
     let root = repo_root();
     let lean_path = root.join("verification/gpu-lower/proofs/NobleChaCha20SimdByteProof.lean");
-    let ref_c_path = root.join("tools/noble-compiler-lab-bench/ref_crypto_kernels.c");
+    let ref_c_path = root.join("crates/noble-pcc/tests/fixtures/ref_crypto_kernels.c");
     let lean_src = fs::read_to_string(&lean_path).expect("read Lean proof module");
     let extracted = extract_lean_chunks(&lean_src, "chacha20SimdChunks")
         .expect("extract exact proved 534 bytes from Lean proof");
