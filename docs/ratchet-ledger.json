@@ -10,7 +10,7 @@
     "statement_only_replay_sites": 1,
     "rx_seal_sites": 1,
     "mint_authority_sites": 2,
-    "raw_mprotect_exec_sites": 2,
+    "raw_mprotect_exec_sites": 1,
     "non_rust_exec_map_files": 8,
     "tools_dirs": 14,
     "tools_crate_manifests": 9,

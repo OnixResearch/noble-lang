@@ -312,21 +312,13 @@ pub const MINT_AUTHORITY_SITES: &[ReviewedSite] = &[
     },
 ];
 
-/// Reviewed non-test files allowed to contain raw `mprotect(..., PROT_EXEC)` (either the audited
-/// Rust OS memory port or existing C silicon parity/benchmark harness templates).
-/// When `function` is non-empty, every call in that file must sit in that exact function.
-pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[
-    ReviewedSite {
-        file: OS_EXEC_MEM_FILE,
-        function: SEAL,
-        reason: "audited OS ExecMemoryPort W^X RX seal followed immediately by AArch64/x86_64 I-cache barrier",
-    },
-    ReviewedSite {
-        file: "crates/noble-ci-gates/src/full_parser_refinement.rs",
-        function: "",
-        reason: "embedded C silicon parity harness template for parser refinement gate",
-    },
-];
+/// Reviewed non-test files allowed to contain raw `mprotect(..., PROT_EXEC)`.
+/// Ratcheted permanently to ONE single audited OS memory port (`tools/noble-verify-abi/src/os_exec_memory.rs`).
+pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[ReviewedSite {
+    file: OS_EXEC_MEM_FILE,
+    function: SEAL,
+    reason: "single audited OS ExecMemoryPort W^X RX seal followed immediately by AArch64/x86_64 I-cache barrier",
+}];
 
 pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     TypeTripwire {

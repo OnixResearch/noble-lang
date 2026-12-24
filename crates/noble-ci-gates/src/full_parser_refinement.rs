@@ -64,12 +64,8 @@ const HARNESS_C: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <fcntl.h>
 
-typedef int64_t (*fn_t)(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
+extern int64_t noble_parser_entry(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);
 
 static uint32_t rd32(FILE *f) {
     unsigned char b[4];
@@ -78,30 +74,12 @@ static uint32_t rd32(FILE *f) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) { fprintf(stderr, "usage: %s bin corpus tail\n", argv[0]); return 2; }
-    int tail = (int)strtol(argv[3], 0, 0) & 0xff;
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) { perror("open bin"); return 2; }
-    struct stat st;
-    if (fstat(fd, &st) != 0) { perror("fstat bin"); return 2; }
-    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
-    size_t map_sz = (((size_t)st.st_size + ps - 1) / ps) * ps;
-    uint8_t *code = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (code == MAP_FAILED) { perror("mmap code"); return 2; }
-    size_t done = 0;
-    while (done < (size_t)st.st_size) {
-        ssize_t n = read(fd, code + done, (size_t)st.st_size - done);
-        if (n <= 0) { perror("read bin"); return 2; }
-        done += (size_t)n;
-    }
-    close(fd);
-    if (mprotect(code, map_sz, PROT_READ | PROT_EXEC) != 0) { perror("mprotect code"); return 2; }
-
+    if (argc != 3) { fprintf(stderr, "usage: %s corpus tail\n", argv[0]); return 2; }
+    int tail = (int)strtol(argv[2], 0, 0) & 0xff;
     static uint8_t ctx[128] __attribute__((aligned(64)));
     static uint8_t io[8192] __attribute__((aligned(64)));
-    FILE *f = fopen(argv[2], "rb");
+    FILE *f = fopen(argv[1], "rb");
     if (!f) { perror("open corpus"); return 2; }
-    fn_t fn = (fn_t)(void *)code;
     for (;;) {
         int c = fgetc(f);
         if (c == EOF) break;
@@ -112,7 +90,7 @@ int main(int argc, char **argv) {
         if (len && fread(io, 1, len, f) != len) { fprintf(stderr, "short corpus\n"); return 3; }
         memset(io + len, tail, sizeof(io) - len);
         memset(ctx, 0xAA, sizeof(ctx));
-        int64_t rc = fn(ctx, io, (int64_t)op, (int64_t)len);
+        int64_t rc = noble_parser_entry(ctx, io, (int64_t)op, (int64_t)len);
         uint64_t w0, w1, w2, w3;
         memcpy(&w0, ctx, 8);
         memcpy(&w1, ctx + 8, 8);
@@ -1496,11 +1474,23 @@ fn compile_parser(
     })
 }
 
-fn build_harness(dir: &Path) -> Result<PathBuf, String> {
+fn build_harness_for_bin(dir: &Path, label: &str, bin_path: &Path) -> Result<PathBuf, String> {
     let src = dir.join("harness.c");
-    let bin = dir.join("harness");
-    fs::write(&src, HARNESS_C)
-        .map_err(|e| format!("failed writing harness.c: {e}"))?;
+    if !src.exists() {
+        fs::write(&src, HARNESS_C)
+            .map_err(|e| format!("failed writing harness.c: {e}"))?;
+    }
+    let asm_src = dir.join(format!("harness_{label}.S"));
+    let bin = dir.join(format!("harness_{label}"));
+    let bin_path_escaped = bin_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF8 bin path: {}", bin_path.display()))?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let asm = format!(
+        ".section .text\n.global noble_parser_entry\n.p2align 4\nnoble_parser_entry:\n.incbin \"{bin_path_escaped}\"\n.section .note.GNU-stack,\"\",@progbits\n"
+    );
+    fs::write(&asm_src, asm).map_err(|e| format!("failed writing {}: {e}", asm_src.display()))?;
 
     let mut candidates = Vec::new();
     if let Ok(cc) = std::env::var("CC") {
@@ -1511,13 +1501,18 @@ fn build_harness(dir: &Path) -> Result<PathBuf, String> {
     candidates.push("cc".to_string());
     candidates.push("gcc".to_string());
     candidates.push("clang".to_string());
-    candidates.push(
-        "clang".to_string(),
-    );
 
     let mut attempts = Vec::new();
     for cc in candidates {
-        match Command::new(&cc).arg("-O2").arg("-o").arg(&bin).arg(&src).output() {
+        match Command::new(&cc)
+            .arg("-O2")
+            .arg("-Wl,-z,noexecstack")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .arg(&asm_src)
+            .output()
+        {
             Ok(r) if r.status.success() => return Ok(bin),
             Ok(r) => {
                 let err = String::from_utf8_lossy(&r.stderr);
@@ -1546,13 +1541,11 @@ fn write_corpus(file: &Path, vectors: &[TestVector]) -> Result<(), String> {
 
 fn run_corpus(
     harness: &Path,
-    bin: &Path,
     corpus: &Path,
     expected_count: usize,
     tail: u8,
 ) -> Result<Vec<ObservedRow>, String> {
     let out = Command::new(harness)
-        .arg(bin)
         .arg(corpus)
         .arg(tail.to_string())
         .output()
@@ -2333,7 +2326,6 @@ fn run_full_parser_inner(
         }
     }
 
-    let harness = build_harness(tmp_dir)?;
     let (kats_http, kats_dns) = kat_vectors();
     run_comparator_self_test(&kats_http, &mut failures)?;
 
@@ -2372,10 +2364,11 @@ fn run_full_parser_inner(
         let vectors = run.vectors;
         let bin_path = run.bin_path;
         let parser = run.parser;
+        let harness = build_harness_for_bin(tmp_dir, label, bin_path)?;
         let corpus_path = tmp_dir.join(format!("{label}.corpus"));
         write_corpus(&corpus_path, vectors)?;
-        let observed = run_corpus(&harness, bin_path, &corpus_path, vectors.len(), 0x00)?;
-        let observed_tail = run_corpus(&harness, bin_path, &corpus_path, vectors.len(), 0x5a)?;
+        let observed = run_corpus(&harness, &corpus_path, vectors.len(), 0x00)?;
+        let observed_tail = run_corpus(&harness, &corpus_path, vectors.len(), 0x5a)?;
         let mut tail_dependent = Vec::new();
         for idx in 0..vectors.len() {
             let a = observed[idx];
