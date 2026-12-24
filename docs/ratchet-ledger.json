@@ -14,7 +14,7 @@
     "non_rust_exec_map_files": 10,
     "tools_dirs": 16,
     "tools_crate_manifests": 10,
-    "workflows_ncl": 25,
+    "workflows_ncl": 12,
     "mjs_files": 27,
     "shell_python_scripts": 5
   },

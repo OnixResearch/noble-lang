@@ -331,7 +331,7 @@ const SECTION_DST: SpecSectionDoc = SpecSectionDoc {
     summary: "Run deterministic KVM fault-injection and automatic counterexample shrinking before investing proof effort to falsify crash-recovery, W^X, and capability bugs in seconds.",
     invariants: &[
         "Deterministic pre-proof falsification (`noble-dst-ctl preflight-dst` + `workflows/noble-chaoscontrol-dst.ncl`) exercises `ca_fs` dual-bank crash safety, `cap_arena`, `linear_ring`, `elf64_loader`, and receipt-gated slot tables under deterministic KVM.",
-        "Bare-metal Static-PVH deterministic replay (`workflows/noble-pvh-chaoscontrol-dst.ncl`) verifies paired same-seed bit-exact `serial_blake3`, `ram_blake3`, `virtual_tsc`, and `execution_digest` parity plus fail-closed tamper negative controls.",
+        "Bare-metal Static-PVH deterministic replay (`workflows/noble-chaoscontrol-dst.ncl`) verifies paired same-seed bit-exact `serial_blake3`, `ram_blake3`, `virtual_tsc`, and `execution_digest` parity plus fail-closed tamper negative controls.",
         "Planted-bug negative controls (`skip_receipt_check`, `allow_downgrade`, `unsafe_inplace_commit`) prove the oracle catches real safety violations and shrinks failing traces to minimal reproducible steps.",
         "Lattice-First Orchestration: multi-stage DST campaigns execute as typed Lattice Nickel DAGs (`workflows/noble-chaoscontrol-dst.ncl`), never ad-hoc Bash loops.",
     ],
@@ -344,7 +344,7 @@ lattice --config \"$LDIR/config.ncl\" --data-dir \"$LDIR/data\" run noble-chaosc
     commands: &[
         "noble-dst-ctl preflight-dst --help",
         "nickel typecheck workflows/noble-chaoscontrol-dst.ncl",
-        "nickel typecheck workflows/noble-pvh-chaoscontrol-dst.ncl",
+        "nickel typecheck workflows/noble-chaoscontrol-dst.ncl",
     ],
     honest_boundary: "STRICTLY OUTSIDE NOBLE TCB: ChaosControl pre-proof DST falsification and shrinking catch bugs rapidly before proof engineering, but NEVER replace triple-kernel Lean 4.35 or Verus proofs and NEVER mint `ReleaseReceipt`s.",
 };
