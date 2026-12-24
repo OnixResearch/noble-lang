@@ -10,12 +10,10 @@ description = "100x Content-Addressed Store Fabric — All 5 CA Superpowers E2E 
 unsafe_code = "forbid"
 
 [features]
-default = ["full-demo"]
+default = []
 full-demo = [
     "dep:iroh",
     "dep:noble-pack",
-    "dep:noble-sqlite",
-    "dep:noble-sqlite-kernels",
     "dep:noble-ssa",
     "dep:noble-witness-check",
     "dep:tokio",
@@ -40,8 +38,6 @@ blake3 = "1.5"
 hex = "0.4"
 iroh = { version = "1.5.0", default-features = false, features = ["tls-ring"], optional = true }
 noble-pack = { path = "../noble-pack", optional = true }
-noble-sqlite = { path = "../noble-sqlite", optional = true }
-noble-sqlite-kernels = { path = "../noble-sqlite-kernels", optional = true }
 noble-ssa = { path = "../../crates/noble-ssa", optional = true }
 noble-store-core = { path = "../../crates/noble-store-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }

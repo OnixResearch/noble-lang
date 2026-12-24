@@ -38,19 +38,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ahash"
-version = "0.8.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
-dependencies = [
- "cfg-if",
- "getrandom 0.4.4",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -585,18 +572,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,29 +814,11 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
-dependencies = [
- "hashbrown 0.14.5",
 ]
 
 [[package]]
@@ -1133,7 +1090,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.2",
+ "hashbrown",
 ]
 
 [[package]]
@@ -1430,17 +1387,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libsqlite3-sys"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,7 +1417,7 @@ version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
- "hashbrown 0.17.2",
+ "hashbrown",
 ]
 
 [[package]]
@@ -1480,7 +1426,7 @@ version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
- "hashbrown 0.17.2",
+ "hashbrown",
 ]
 
 [[package]]
@@ -1745,8 +1691,6 @@ dependencies = [
  "hex",
  "iroh",
  "noble-pack",
- "noble-sqlite",
- "noble-sqlite-kernels",
  "noble-ssa",
  "noble-store-core",
  "noble-verify-core",
@@ -1765,18 +1709,6 @@ dependencies = [
  "noble-verified-cores",
  "noble-verify-core",
  "noble-verify-ext",
-]
-
-[[package]]
-name = "noble-codebase"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-verified-cores",
- "redb",
- "rusqlite",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1819,7 +1751,6 @@ dependencies = [
  "noble-pcc",
  "noble-pcc-core",
  "noble-spec-dossier",
- "noble-sqlite",
  "noble-ssa-ast",
  "noble-store-core",
  "noble-verified-cores",
@@ -1828,33 +1759,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "noble-isa-lap"
-version = "0.1.0"
-dependencies = [
- "noble-ssa",
- "noble-verified-cores",
-]
-
-[[package]]
-name = "noble-lower"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-isa-lap",
- "noble-pcc",
- "noble-pcc-core",
- "noble-pcc-elf-core",
- "noble-research",
- "noble-ssa",
- "noble-store-core",
- "noble-verified-cores",
- "noble-verify-core",
- "noble-verify-ext",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1883,7 +1787,6 @@ name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "noble-pcc-core",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",
@@ -1903,50 +1806,6 @@ name = "noble-pcc-elf-core"
 version = "0.1.0"
 
 [[package]]
-name = "noble-prod-stack"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-lower",
- "noble-pack",
- "noble-ssa",
- "noble-verify-core",
- "noble-verify-ext",
- "noble-witness-check",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noble-research"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-ssa",
- "noble-verified-cores",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noble-rust-to-nssa"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-code-bind-fixture",
- "noble-lower",
- "noble-pack",
- "noble-ssa",
- "noble-ssa-ast",
- "noble-verified-cores",
- "noble-verify-core",
- "noble-verify-ext",
- "noble-witness-check",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "noble-spec-dossier"
 version = "0.1.0"
 dependencies = [
@@ -1954,38 +1813,6 @@ dependencies = [
  "noble-pcc-core",
  "noble-verified-cores",
  "noble-verify-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noble-sqlite"
-version = "0.2.0"
-dependencies = [
- "blake3",
- "noble-lower",
- "noble-pack",
- "noble-sqlite-kernels",
- "noble-ssa",
- "noble-store-core",
- "noble-verified-cores",
- "noble-verify-core",
- "noble-verify-ext",
- "noble-witness-check",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noble-sqlite-kernels"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-lower",
- "noble-ssa",
- "noble-verified-cores",
- "noble-verify-core",
- "noble-verify-ext",
  "serde",
  "serde_json",
 ]
@@ -2007,16 +1834,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
-]
-
-[[package]]
-name = "noble-stepper"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-verified-cores",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2316,12 +2133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
 name = "plist"
 version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2473,15 +2284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "2.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2548,20 +2350,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rusqlite"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
-dependencies = [
- "bitflags",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink",
- "libsqlite3-sys",
- "smallvec",
 ]
 
 [[package]]
@@ -3421,12 +3209,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"
