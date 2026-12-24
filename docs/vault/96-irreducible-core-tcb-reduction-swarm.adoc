@@ -1,0 +1,82 @@
+= Vault 96: Irreducible Core TCB Reduction & 4-Worker Parallel Subtractive Swarm
+:scope: noble
+
+== Summary
+
+Across 15 monotonic commits (`09a813ea..9f6ac64f`, net `335` files changed, `+11,444 / -215,985` lines = **`-204,541` net repo lines**), Noble (`OnixResearch/noble-lang`) was reduced to its irreducible core via three macro phases (Phase A dead tools/crates/workflows/scripts/JS deletion, Phase B parallel format & choke-point waist collapse, Phase C Vein-guided clone elimination across all 4 unverified Rust TCB crates), culminating in a 4-worker parallel native swarm (`witness-pruner`, `verify-core-waist`, `pcc-slimmer`, `kernel-vein-dedup`) with disjoint file ownership and zero merge conflicts.
+
+Every stopping criterion and stretch goal was surpassed while keeping 100% of formal verification, type-level non-forgery (`28` `compile_fail` doctests, `25` Gate 17 `TypeTripwire`s), Verus `0`-error status (`804/804` pinned obligations), Lean 4.35 triple-kernel proofs (`275` `.lean` files, `0` `sorry`/`axiom`/`native_decide`/`bv_decide`/`partial`), and all 4 CI gates (`check-tcb-hygiene` `22/22`, `ratchet-scorecard --check-monotonic-against origin/main`, `check-tools-wiring`, `check-tcb-rule-ledger`) strictly green.
+
+== Before / After Subtractive Ratchet Scorecard (`origin/main` `7cf777f1` -> `9f6ac64f`)
+
+[cols="2,1,1,1,1",options="header"]
+|===
+| Metric | Baseline (`7cf777f1`) | Goal | Final (`9f6ac64f`) | Delta
+
+| `unverified_tcb_prod_loc` | `63,925` | `< 45,000` (stretch `< 35,000`) | **`33,939`** (`<= 33,960`) | **`-29,986` (`-46.9%`)**
+| `noble_pcc_prod_loc` | `15,972` | `< 10,000` | **`7,879`** (`<= 7,900`) | **`-8,093` (`-50.7%`)**
+| `noble-verify-core` prod LOC | `~35,050` | — | **`18,919`** | **`-16,131` (`-46.0%`)**
+| `noble-witness-check` prod LOC | `9,934` | `<= 4,800` | **`3,998`** | **`-5,936` (`-59.8%`)**
+| `noble-ssa-ast` prod LOC | `3,143` | — | **`3,143`** | `0` (already minimal)
+| `tools_dirs` | `26` | `<= 14` | **`14`** | **`-12`**
+| `tools_crate_manifests` | `17` | `<= 10` | **`9`** | **`-8`**
+| `workflows_ncl` | `25` | `<= 12` | **`12`** | **`-13`**
+| `shell_python_scripts` | `5` | `<= 1` | **`1`** | **`-4`**
+| `mjs_files` | `28` | `0` | **`0`** | **`-28`**
+| `statement_only_replay_sites` | `3` | `1` | **`1`** | **`-2`**
+| `rx_seal_sites` | `2` | `1` | **`1`** | **`-1`**
+| `raw_mprotect_exec_sites` | `3` | `1` | **`1`** | **`-2`**
+| `non_rust_exec_map_files` | `11` | `<= 8` | **`8`** | **`-3`**
+| `compile_fail_proofs_min` | `28` | `>= 28` | **`28`** | `0` (preserved)
+| `type_tripwires_min` | `25` | `>= 25` | **`25`** | `0` (preserved)
+| Vein TCB clone clusters (4 crates) | `606` (`16` type, top `227` LOC) | — | **`306`** (`9` type, top `57` LOC) | **`-300` (`-49.5%`)**
+| Live Option B Rust + `NobleBaseDefs.lean` | `112,683` | — | **`81,148`** | **`-31,535` (`-28.0%`)**
+|===
+
+== Executed Slice Chain (`09a813ea..9f6ac64f`)
+
+1. **Phase A (Macro Subtraction — `09a813ea..91a365d3`):**
+   * Deleted `crates/noble-research/` (quarantined GPU/MLIR/MLX/RWKV-7/LSP prototypes) and dead `certify_pipeline.rs`.
+   * Deleted 12 non-core `tools/` directories (`egglog-worker`, `noble-agent-firewall`, `noble-codebase`, `noble-ebpf`, `noble-mesh-relay`, `noble-prod-stack`, `noble-rust-to-nssa`, `noble-sqlite`, `noble-sqlite-kernels`, `noble-stepper`, `noble-wasm-unikernel`, `pqc-silicon-harness`), plus `tools/site.mjs`, `tools/site.test.mjs`, all `28` `.mjs` files, and Python SDK / ECP5 Python drivers (`shell_python_scripts: 5 -> 1`).
+   * Deleted 13 non-core `workflows/*.ncl` (`25 -> 12`).
+2. **Phase B (Choke-Point & Parallel-Path Collapse — `32227993..f0fd61c5`):**
+   * `32227993` (Slice B4a): Collapsed `statement_only_replay_sites` `3 -> 1` (single funnel in `noble-witness-check::npkg_v3::verify_npkg_v3_with_nostd_replay`) and `rx_seal_sites` `2 -> 1`.
+   * `767cc806` (Slice B4b): Replaced `mmap`+`mprotect(PROT_READ|PROT_EXEC)` in `noble-ci-gates/src/full_parser_refinement.rs` with `.incbin` + `-Wl,-z,noexecstack` (`raw_mprotect_exec_sites: 2 -> 1`).
+   * `f0a874e9` (Slice B2a): Unified the two Option B `ExportDag` engines onto `noble_verify_core::option_b_dag::ExportDag` (with `ChunkedExprMap` bounded RSS `< 256 MiB` and Verus `validate_ind_block_membership` parity; `-1,651` LOC in `noble-pcc`).
+   * `5cba783a` (Slice B2b): Deleted the 1,200-line parallel S-expr obligation parser from `crates/noble-pcc/src/release/spec_manifest.rs`.
+   * `43c242ee` (Slice B2c): Deleted dead Option A `Subject` variants, `AdmittedBaseDeclCache`, `delta_export.rs`, and benchmark-only tests (`-977` TCB LOC).
+   * `7c8bad81` (Slice B1, worker `witness-pruner`): Deleted 6 legacy `.so`/v1/v2 modules in `noble-witness-check` (`live_replay_so.rs`, `multisym_so.rs`, `option_b/{release_bundle,export,wasm_t2,witness}.rs`), replaced `LiteNdjsonIndex` with `ExportDag`, and slimmed `npkg.rs`/`npkg_v3.rs`/`bound.rs` (`9,934 -> 3,998` prod LOC, **`-5,936` LOC**).
+   * `6cb9305a` (Slice B3, worker `verify-core-waist`): Delegated `noble-verify-core::pqc_lms` to Verus `noble-pcc-elf-core::pqc_lms_core`, collapsed manual JSON/wire/digest duplication across 12 admission/policy/container files (`linked_admission.rs`, `evidence.rs`, `npkg_core.rs`, `pilot_binding.rs`, `resource_bound.rs`, `pqc_lms.rs`, `ports.rs`, `wasm_t2.rs`, `witness_envelope.rs`, `store_linked.rs`, `release_receipt_wire.rs`, `recipe.rs`), cutting **`-8,445` LOC**.
+   * `f0fd61c5` (Slice B2d, worker `pcc-slimmer`): Delegated ELF64 `PT_LOAD` geometry in `elf_view.rs` to Verus `noble-pcc-elf-core`, unified sandbox/runner/statement-builder/receipt/manifest/boundary helpers across 12 `noble-pcc/src/` modules (`12,144 -> 7,879` prod LOC, **`-4,265` LOC**).
+3. **Phase C (Vein-Guided Core Engine Deduplication — `9f6ac64f`):**
+   * `9f6ac64f` (Slice C1, worker `kernel-vein-dedup`): Eliminated Vein's `#1` TCB clone (`lean_kernel_nostd.rs::KernelChecker::whnf_core#loop`, `227` LOC) and deduplicated `lean_kernel_nostd.rs` (`8,245 -> 4,022`), `option_b_dag.rs` (`4,104 -> 2,477`), `npkg_v3_core.rs` (`3,061 -> 1,931`), and `binary_delta_export.rs` (`1,861 -> 1,160`), cutting **`-7,681` LOC** while preserving `#![no_std]`, all `23/23` `compile_fail` doctests, and Gate 17 `SealPermit` / `NpkgV3Admitted` non-forgery.
+
+== Irreducible Core Manifest (Survived vs. Deleted)
+
+* **Surviving `crates/` (18):**
+  * _Language & Untrusted Compiler:_ `noble-ssa-ast`, `noble-ssa`, `noble-lower`, `noble-isa-lap`
+  * _Single Container & Store:_ `noble-store-core`, `noble-embed`
+  * _Single PCC Verification Waist:_ `noble-pcc-elf-core` (Verus `#![no_std]`), `noble-pcc-core` (optional PVH Verus), `noble-verified-cores` (Verus kernels), `noble-verify-core` (`#![no_std]` replay & admission), `noble-verify-ext`, `noble-pcc`, `noble-witness-check`
+  * _Specs, CLI & CI:_ `noble-spec-dossier`, `noble-tools`, `noble-workflow-tools`, `noble-ci-gates`, `noble-code-bind-fixture` (test fixture)
+* **Surviving `tools/` (14):** `noble-ca-fabric`, `noble-chaoscontrol-dst`, `noble-crypto-so`, `noble-execd`, `noble-human-signer`, `noble-iroh-store`, `noble-nld1-export`, `noble-pack`, `noble-pcc-self`, `noble-release`, `noble-rtl`, `noble-spec-dossier`, `noble-stage0-check`, `noble-verify-abi`.
+* **Surviving `workflows/` (12):** `noble-chaoscontrol-dst.ncl`, `noble-ddc-bootstrap.ncl`, `noble-minimal-tcb.ncl`, `noble-proof-replay.ncl`, `noble-rtl-equiv.ncl`, `noble-self-dogfood-100x-rsi.ncl`, `noble-stage0-verify.ncl`, `noble-v1-release-gate.ncl`, `noble-v3-foundry.ncl`, `noble-vein-audit.ncl`, `noble-vein-proof-index.ncl`, `shared.ncl`.
+* **Deleted:** `crates/noble-research/`, 12 non-core `tools/` directories, 13 non-core `workflows/*.ncl`, 4 Python/shell scripts, all 28 `.mjs` files, 6 legacy `.so`/bundle modules in `noble-witness-check`, and `delta_export.rs` + parallel S-expr/DAG parsers in `noble-pcc`.
+
+== Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **`22/22` PASS** (Gate 17: `12` typed entry points, `25` type tripwires, `28` `compile_fail` proofs, `1` statement-only replay site, `1` RX seal site, `1` W^X `SealPermit` funnel, `0` unwitnessed TLB flushes, `8` non-Rust `PROT_EXEC` files; Gate 22: `0` unclaimed headroom violations).
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **PASS** (19/19 metrics strictly monotonic).
+* `cargo --offline xtask check-tools-wiring`: **`ALL_TOOLS_WIRING_CHECKS_PASSED`**.
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `80` symbols, `110` tests, `59` bedrock files, `tcb_lock_verified: true`).
+* `cargo --offline check -p noble-verify-core --no-default-features`: **PASS** (`#![no_std]` clean).
+* `cargo --offline test -p noble-verify-core --doc`: **`23/23` `compile_fail` doctests PASS**.
+* `cargo --offline test -p noble-verify-core --test nostd_driver_e2e --test schema_freeze_v1`: **PASS**.
+* `cargo --offline test -p noble-witness-check` (with pinned Lean 4.35): **`37/37` PASS** (incl. `con_ron_online_backstop_e2e` 6/6, `hostile_redteam_kernel_diff` 5/5, `npkg_v3_and_release_defaults` 4/4, `witness_check_cli` 13/13).
+* `cargo --offline test -p noble-pcc --test kernel_arena_exploits --test anneal_preflight_boundary --test wave22_pcc_elf_delta_redteam --test option_b_streaming_ndjson --test step3_evidence_admission`: **`30/30` PASS** (1 live-bwrap ignored; bounded streaming RSS `< 256 MiB`).
+* `vein --no-cache --config .vein.toml --scorecard crates/noble-pcc crates/noble-verify-core crates/noble-witness-check crates/noble-ssa-ast`: `clusters: 606 -> 306`, `type_clusters: 16 -> 9`, top `est_removable_lines: 227 -> 57`.
+
+== Next Highest-Leverage Target
+
+`non_rust_exec_map_files` (`8 -> 0` or minimal audited Stage0/C header only), followed by retiring `LegacyCallerSupplied` / `pinned_435_legacy_compat` across `noble-pcc` + `noble-witness-check` tests and continuing Vein-guided collapse of `noble-verify-core/src/option_b_dag.rs` (`57`-line top cluster).
+
+Upstream Friction: none
