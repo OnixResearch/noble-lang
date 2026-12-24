@@ -94,10 +94,10 @@ Then, in the directory that holds those two files:
 b3sum -c BLAKE3SUMS
 tar -xzf noble-v0.1-alpha-x86_64-linux-consumer.tar.gz
 cd noble-v0.1-alpha-x86_64-linux-consumer
-./verify-and-run.sh
+./bin/noble-pack verify-bundle
 ```
 
-`verify-and-run.sh` checks the packages with the bundled `noble-witness-check`, compiles the C demo with the system compiler, checks each package's integrity with the C loader, and confirms that a package with one flipped bit is rejected before any executable mapping is created. The checker reports these packages as `admitted: false` (their proofs are not bound to your statements or to these bytes), so by default nothing is executed; `./verify-and-run.sh --run-unadmitted-demo` runs the demo's kernels anyway, labelled as unadmitted code. The C header's loaders are named for this: `noble_npkg_open_unadmitted`, `noble_npkg_open_nld1_unadmitted`, and in the SDKs `load_unadmitted_npkg` and `loadUnadmittedNpkg`.
+`bin/noble-pack verify-bundle` checks the packages with the bundled `noble-witness-check`, compiles the C demo with the system compiler, checks each package's integrity with the C loader, and confirms that a package with one flipped bit is rejected before any executable mapping is created. The checker reports these packages as `admitted: false` (their proofs are not bound to your statements or to these bytes), so by default nothing is executed; `./bin/noble-pack verify-bundle --run-unadmitted-demo` runs the demo's kernels anyway, labelled as unadmitted code. The C header's loaders are named for this: `noble_npkg_open_unadmitted`, `noble_npkg_open_nld1_unadmitted`, and in the SDKs `load_unadmitted_npkg` and `loadUnadmittedNpkg`.
 
 To check a package against exact per-symbol pins instead of a signing key:
 
@@ -169,13 +169,13 @@ Full proof replay on a hosted system trusts five Rust crates. The workspace forb
 | Crate | Role | Production LOC |
 |---|---|---:|
 | [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) | `#![no_std]`, no external dependencies, verified with Verus. ELF64 loader view, `.npkg` parsing, the embedded Lean kernel, BLAKE3 and LMS/HSS. | <!-- gen:loc.noble-pcc-elf-core -->48,202<!-- /gen --> |
-| [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->894<!-- /gen --> |
-| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->5,196<!-- /gen --> |
-| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->942<!-- /gen --> |
-| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->2,520<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->2,496<!-- /gen --> |
-| **Total** | | **<!-- gen:loc.tcb-total -->57,730<!-- /gen -->** |
+| [`noble-ssa-ast`](crates/noble-ssa-ast/) | `#![no_std]` `.nssa` parser, AST and Merkle hashing. Depends only on `blake3`. | <!-- gen:loc.noble-ssa-ast -->711<!-- /gen --> |
+| [`noble-verify-core`](crates/noble-verify-core/) | `#![no_std]` `.npkg` verifier, LMS/HSS, the Lean kernel driver and the frozen schemas. | <!-- gen:loc.noble-verify-core -->3,591<!-- /gen --> |
+| [`noble-witness-check`](crates/noble-witness-check/) | Standalone verifier CLI. Does not depend on the compiler. | <!-- gen:loc.noble-witness-check -->735<!-- /gen --> |
+| [`noble-pcc`](crates/noble-pcc/) | Consumer-side certification, the sandbox and the three-kernel runner. CI holds it under a ceiling of <!-- gen:loc.noble-pcc-ceiling -->1,855<!-- /gen --> lines. | <!-- gen:loc.noble-pcc -->1,833<!-- /gen --> |
+| **Total** | | **<!-- gen:loc.tcb-total -->55,072<!-- /gen -->** |
 
-The first three crates (<!-- gen:loc.bare-metal-core -->54,292<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
+The first three crates (<!-- gen:loc.bare-metal-core -->52,504<!-- /gen --> lines) also build for bare-metal targets. Replay additionally depends on the pinned Lean base semantics: `NobleBaseDefs.lean` is <!-- gen:loc.lean-base-defs -->639<!-- /gen --> lines, the core base modules <!-- gen:loc.lean-base-core -->48,336<!-- /gen --> and their transitive import closure <!-- gen:loc.lean-base-closure -->73,695<!-- /gen -->.
 
 Two smaller entry points exist for audits and constrained deployments:
 

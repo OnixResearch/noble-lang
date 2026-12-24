@@ -12,8 +12,8 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 2_520;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 9_550;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 1_855;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 6_890;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -330,9 +330,7 @@ const ZERO_POSIX_C_HEADERS: &[&str] = &[
 
 const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[];
 
-pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
-    "tools/noble-release/verify-and-run.sh",
-];
+pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[];
 
 fn rel_str(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)

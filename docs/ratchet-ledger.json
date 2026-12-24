@@ -16,21 +16,21 @@
     "tools_crate_manifests": 9,
     "workflows_ncl": 12,
     "mjs_files": 0,
-    "shell_python_scripts": 1
+    "shell_python_scripts": 0
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
-      "ceiling": 2520,
+      "ceiling": 1855,
       "max_unclaimed_headroom": 50
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 9550,
+      "ceiling": 6890,
       "max_unclaimed_headroom": 50
     }
   },
   "proof_floors": {
     "compile_fail_proofs_min": 28,
     "type_tripwires_min": 25,
-    "ouroboros_store_tcb_nodes_min": 18
+    "ouroboros_store_tcb_nodes_min": 22
   }
 }
