@@ -26,9 +26,11 @@ use serde::Serialize;
 
 use crate::spirv_coopmat::{
     emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm, emit_spirv15_borealis_coopmat_fp16_f32_gemm,
-    emit_spirv15_borealis_coopmat_q4_f32_gemm, emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32,
-    BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_ARCH_ID,
-    BOREALIS_COOPMAT_NFAT_V3_MAGIC, BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID,
+    emit_spirv15_borealis_coopmat_q4_f32_gemm,
+    emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32,
+    emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
+    BOREALIS_COOPMAT_NFAT_ARCH_ID, BOREALIS_COOPMAT_NFAT_V3_MAGIC,
+    BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_ARCH_ID, BOREALIS_COOPMAT_Q4_GEMM_BATCH16_ARCH_ID,
     BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
 };
 use crate::spirv_qwen3_superopt::{
@@ -992,6 +994,7 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE_ARCH_ID, compile_borealis_moe_fused_down_reduce_q4_16lane_uvec4_bf16()?),
         (BOREALIS_MLA_V_ABSORB_2ROW_BF16_ARCH_ID, compile_borealis_mla_v_absorb_2row_bf16()?),
         (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID, compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16()?),
+        (BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_ARCH_ID, emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32()?),
     ];
 
     let count = items.len();

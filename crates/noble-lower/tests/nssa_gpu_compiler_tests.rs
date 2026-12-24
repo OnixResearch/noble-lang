@@ -293,9 +293,9 @@ fn compile_all_28_nssa_gpu_kernels_to_spirv15_msl31_and_ptx_sm121a() {
 
     // Pack and roundtrip-verify the 58-slice Apple Metal 3.1 NFAT v3 container (54 .nssa.gpu + 4 simdgroup_matrix)
     let metal_nfat =
-        pack_apple_metal_universal_nfat_v3().expect("pack 63-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_nfat.slice_count, 63);
-    assert_eq!(metal_nfat.slices.len(), 63);
+        pack_apple_metal_universal_nfat_v3().expect("pack 64-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_nfat.slice_count, 64);
+    assert_eq!(metal_nfat.slices.len(), 64);
     for meta in &metal_nfat.slices {
         assert!(meta.arch_id >= NFAT_ARCH_METAL_OFFSET);
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("hex");
@@ -1607,11 +1607,11 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
         "SRAM > 32 KiB MUST be rejected by static VC"
     );
 
-    // Pack and roundtrip-verify the 63-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
+    // Pack and roundtrip-verify the 64-slice NVIDIA Blackwell PTX 8.8 NFAT v3 container!
     let ptx_nfat = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 63-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_nfat.slice_count, 63);
-    assert_eq!(ptx_nfat.slices.len(), 63);
+        .expect("pack 64-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_nfat.slice_count, 64);
+    assert_eq!(ptx_nfat.slices.len(), 64);
     let export_ptx_dir = std::env::var("NOBLE_EXPORT_PTX_DIR").ok().map(PathBuf::from);
     if let Some(ref dir) = export_ptx_dir {
         std::fs::create_dir_all(dir).expect("mkdir export ptx");
@@ -1641,8 +1641,8 @@ gpu_kernel @bad_sram_overflow local_size(32, 1, 1) {
     assert!(
         unpack_blackwell_ptx88_nfat_v3_slice(
             &bad_ptx,
-            NFAT_ARCH_PTX_OFFSET + 68,
-            "noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16",
+            NFAT_ARCH_PTX_OFFSET + 69,
+            "noble_coopmat_q4_gemm_b16_64x16_f32",
             None,
         )
         .is_err(),

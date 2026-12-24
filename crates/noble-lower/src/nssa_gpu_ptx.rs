@@ -1355,6 +1355,25 @@ pub fn pack_blackwell_ptx88_universal_nfat_v3(
         verify_ptx88_slice_structure(&art.entry_name, art.ptx_source.as_bytes())?;
         items.push((NFAT_ARCH_PTX_OFFSET + 53, 53, art));
     }
+    {
+        let base = emit_ptx_sm121a_coopmat_q4_gemm_batch16();
+        let entry = "noble_coopmat_q4_gemm_b16_64x16_f32";
+        let ptx_source = base.ptx_source.replace(
+            ".visible .entry noble_coopmat_q4_gemm_batch16_f32(",
+            &format!(".visible .entry {entry}("),
+        );
+        let ptx_blake3 = blake3::hash(ptx_source.as_bytes()).to_hex().to_string();
+        let art = PtxModuleArtifact {
+            entry_name: entry.to_string(),
+            target_arch: base.target_arch,
+            local_size: base.local_size,
+            source_blake3: ptx_blake3.clone(),
+            ptx_source,
+            ptx_blake3,
+        };
+        verify_ptx88_slice_structure(&art.entry_name, art.ptx_source.as_bytes())?;
+        items.push((NFAT_ARCH_PTX_OFFSET + 69, 69, art));
+    }
     items.sort_by_key(|(pid, _, _)| *pid);
 
     let count = items.len();
