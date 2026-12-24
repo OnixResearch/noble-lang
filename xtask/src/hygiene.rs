@@ -20,10 +20,10 @@ const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 16;
-pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 10;
+pub const TOOLS_DIR_CEILING: usize = 14;
+pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 9;
 pub const WORKFLOW_NCL_CEILING: usize = 12;
-const MJS_CEILING: usize = 27;
+const MJS_CEILING: usize = 0;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-pcc/src",
@@ -53,7 +53,6 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "tools/noble-chaoscontrol-dst/src",
     "tools/noble-human-signer/src",
     "tools/noble-pack/src",
-    "tools/noble-agent-firewall/src",
     "crates/noble-pcc-elf-core/src",
     "crates/noble-pcc-core/src",
     "crates/noble-verified-cores/src",
@@ -322,11 +321,6 @@ const ZERO_POSIX_RUST_FILES: &[&str] = &[
     "tools/noble-execd/src/ports.rs",
     "tools/noble-execd/src/rpc/protocol.rs",
     "tools/noble-human-signer/src/ports.rs",
-    "tools/noble-agent-firewall/src/error.rs",
-    "tools/noble-agent-firewall/src/strict_json.rs",
-    "tools/noble-agent-firewall/src/egress.rs",
-    "tools/noble-agent-firewall/src/engine.rs",
-    "tools/noble-agent-firewall/src/ports.rs",
 ];
 
 const ZERO_POSIX_C_HEADERS: &[&str] = &[
@@ -684,6 +678,12 @@ fn line_has_forbidden_dom_html(line: &str) -> bool {
 
 fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
     let join_dir = root.join("tools/noble-wasm-unikernel/join");
+    if !join_dir.exists() {
+        return Ok(
+            "4/20 Zero innerHTML/outerHTML/insertAdjacentHTML (browser /join/ UI retired)"
+                .to_string(),
+        );
+    }
     let mut files = Vec::new();
     walk_files(&join_dir, &mut files)?;
     if files.is_empty() {

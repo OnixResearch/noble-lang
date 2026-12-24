@@ -41,7 +41,7 @@ let gate_env = [
   },
   {
     key = "TOOL_CRATES",
-    value = "tools/noble-execd tools/noble-agent-firewall tools/noble-human-signer tools/noble-iroh-store tools/noble-pack",
+    value = "tools/noble-execd tools/noble-human-signer tools/noble-iroh-store tools/noble-pack",
   },
 ] in
 

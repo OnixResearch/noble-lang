@@ -483,7 +483,7 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
             Avx2Variant::LiteralFind,
         ),
         (
-            "tools/noble-wasm-unikernel/kernels/k1_resp_ctrl_scan.nssa",
+            "kernels/wasm/k1_resp_ctrl_scan.nssa",
             "x86_64+avx2+popcnt",
             vec!["emit-avx2-pcc", "--fn", "resp_wire_ctrl_scan"],
             Avx2Variant::Avx2ByteClass {
@@ -491,7 +491,7 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
             },
         ),
         (
-            "tools/noble-wasm-unikernel/kernels/k1_resp_ctrl_scan.nssa",
+            "kernels/wasm/k1_resp_ctrl_scan.nssa",
             "x86_64+avx512bw+popcnt",
             vec!["emit-avx512-pcc", "--fn", "resp_wire_ctrl_scan"],
             Avx2Variant::Avx512ByteClass {
@@ -499,7 +499,7 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
             },
         ),
         (
-            "tools/noble-wasm-unikernel/kernels/resp_index_lf.nssa",
+            "kernels/wasm/resp_index_lf.nssa",
             "x86_64+avx512bw+bmi",
             vec!["emit-resp-index-pcc", "--fn", "resp_index_lf"],
             Avx2Variant::RespIndexAvx512 {

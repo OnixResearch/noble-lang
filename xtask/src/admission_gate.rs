@@ -702,10 +702,6 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
         file: "tools/noble-pack/tests/noble_npkg_c_smoke.c",
         reason: "C header smoke and tamper test; asserts no PROT_EXEC map on tamper",
     },
-    ReviewedFile {
-        file: "tools/noble-wasm-unikernel/verify-pure-os-wasm-peer.mjs",
-        reason: "out-of-TCB cross-ISA differential harness",
-    },
 ];
 
 /// Extensions of the non-Rust sources scanned for `PROT_EXEC`.

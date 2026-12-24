@@ -410,13 +410,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "=== [2/7] Standalone FCIS #![no_std]+alloc tool cores (4 tools) on x86_64-unknown-none & aarch64-unknown-none ==="
+        "=== [2/7] Standalone FCIS #![no_std]+alloc tool cores (3 tools) on x86_64-unknown-none & aarch64-unknown-none ==="
     );
     for manifest in [
         "tools/noble-pack/Cargo.toml",
         "tools/noble-execd/Cargo.toml",
         "tools/noble-human-signer/Cargo.toml",
-        "tools/noble-agent-firewall/Cargo.toml",
     ] {
         for tgt in ["x86_64-unknown-none", "aarch64-unknown-none"] {
             run_status(
@@ -486,15 +485,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--no-default-features",
             "--manifest-path",
             "tools/noble-human-signer/Cargo.toml",
-        ],
-    )?;
-    check_tree_zero_posix(
-        &root,
-        "noble-agent-firewall",
-        &[
-            "--no-default-features",
-            "--manifest-path",
-            "tools/noble-agent-firewall/Cargo.toml",
         ],
     )?;
 
@@ -578,24 +568,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         )?;
     }
 
-    println!("=== [6/7] Zero-POSIX Hexagonal MCP Firewall port tests (--no-default-features) ===");
-    run_status(
-        "cargo",
-        &[
-            "test",
-            "--offline",
-            "--frozen",
-            "--no-default-features",
-            "--manifest-path",
-            "tools/noble-agent-firewall/Cargo.toml",
-            "--test",
-            "zero_posix_ports",
-        ],
-        Some(&root),
-        &env_empty,
-    )?;
-
-    println!("=== [7/7] All 10 FCIS #![no_std] cores + 3-target freestanding C99 verified ===");
+    println!("=== [6/6] All 9 FCIS #![no_std] cores + 3-target freestanding C99 verified ===");
     println!("ALL_ZERO_POSIX_COMPILE_GATES_PASSED");
     Ok(())
 }

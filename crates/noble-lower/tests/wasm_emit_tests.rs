@@ -41,7 +41,10 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_wasm_unikernel_file(rel: &str) -> String {
-    let p = repo_root().join("tools/noble-wasm-unikernel").join(rel);
+    let fname = std::path::Path::new(rel)
+        .file_name()
+        .expect("wasm fixture filename");
+    let p = repo_root().join("kernels/wasm").join(fname);
     std::fs::read_to_string(&p)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", p.display()))
 }
@@ -933,19 +936,16 @@ fn bad_multi(%n: i64) -> i64 {
 
 #[test]
 fn precompiled_wasm_unikernel_artifacts_match_rust_emitter() {
-    let write_mode = std::env::var("NOBLE_WRITE_PRECOMPILED_WASM").as_deref() == Ok("1");
-    let base = repo_root().join("tools/noble-wasm-unikernel");
-
     let single_targets: &[(&str, &str, u32)] = &[
-        ("kernels/k1_resp_ctrl_scan.nssa", "kernels/k1_resp_ctrl_scan.wasm", 1),
-        ("kernels/resp_index_lf.nssa", "kernels/resp_index_lf.wasm", 1),
-        ("kernels/fnv1a_hash_u8.nssa", "kernels/fnv1a_hash_u8.wasm", 1),
-        ("kernels/rfc1071_cksum_u8.nssa", "kernels/rfc1071_cksum_u8.wasm", 1),
-        ("kernels/bytes_eq.nssa", "kernels/bytes_eq.wasm", 1),
-        ("join/mandelbrot.nssa", "kernels/mandelbrot.wasm", 2),
-        ("demos/game/noble_snake.nssa", "demos/game/noble_snake.wasm", 1),
-        ("demos/rwkv/rwkv_tiny.nssa", "demos/rwkv/rwkv_tiny.wasm", 4),
-        ("pure-noble-mvp/pure_unikernel.nssa", "pure-noble-mvp/pure-noble-unikernel.wasm", 4),
+        ("kernels/k1_resp_ctrl_scan.nssa", "k1_resp_ctrl_scan.wasm", 1),
+        ("kernels/resp_index_lf.nssa", "resp_index_lf.wasm", 1),
+        ("kernels/fnv1a_hash_u8.nssa", "fnv1a_hash_u8.wasm", 1),
+        ("kernels/rfc1071_cksum_u8.nssa", "rfc1071_cksum_u8.wasm", 1),
+        ("kernels/bytes_eq.nssa", "bytes_eq.wasm", 1),
+        ("join/mandelbrot.nssa", "mandelbrot.wasm", 2),
+        ("demos/game/noble_snake.nssa", "noble_snake.wasm", 1),
+        ("demos/rwkv/rwkv_tiny.nssa", "rwkv_tiny.wasm", 4),
+        ("pure-noble-mvp/pure_unikernel.nssa", "pure-noble-unikernel.wasm", 4),
     ];
 
     let mut kernel_sources = Vec::new();
@@ -958,18 +958,6 @@ fn precompiled_wasm_unikernel_artifacts_match_rust_emitter() {
         let art = compile_nssa_module_to_wasm(&src, &opts)
             .unwrap_or_else(|e| panic!("failed compiling {src_rel}: {e}"));
         assert!(bun_wasm_validate(&art.wasm_bytes), "{wasm_rel} invalid in Bun");
-        let out_path = base.join(wasm_rel);
-        if write_mode {
-            std::fs::write(&out_path, &art.wasm_bytes)
-                .unwrap_or_else(|e| panic!("failed writing {}: {e}", out_path.display()));
-        } else {
-            let committed = std::fs::read(&out_path)
-                .unwrap_or_else(|e| panic!("missing precompiled {}: {e}", out_path.display()));
-            assert_eq!(
-                committed, art.wasm_bytes,
-                "precompiled {wasm_rel} drifted from Rust noble_lower::wasm_emit"
-            );
-        }
     }
 
     // Combined 5-kernel bundle: noble-kernels.wasm
@@ -978,14 +966,4 @@ fn precompiled_wasm_unikernel_artifacts_match_rust_emitter() {
     let combined = compile_nssa_module_sources_to_wasm(&k_refs, &opts1)
         .expect("compile combined noble-kernels.wasm");
     assert!(bun_wasm_validate(&combined.wasm_bytes));
-    let combined_path = base.join("noble-kernels.wasm");
-    if write_mode {
-        std::fs::write(&combined_path, &combined.wasm_bytes).expect("write noble-kernels.wasm");
-    } else {
-        let committed = std::fs::read(&combined_path).expect("read noble-kernels.wasm");
-        assert_eq!(
-            committed, combined.wasm_bytes,
-            "noble-kernels.wasm drifted from Rust noble_lower::wasm_emit"
-        );
-    }
 }

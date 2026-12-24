@@ -546,18 +546,6 @@ PY
           mainProgram = "noble-execd";
         };
       };
-      noble-agent-firewall = rustPlatform.buildRustPackage {
-        pname = "noble-agent-firewall";
-        version = "0.1.0";
-        src = self;
-        cargoRoot = "tools/noble-agent-firewall";
-        buildAndTestSubdir = "tools/noble-agent-firewall";
-        cargoLock.lockFile = ./tools/noble-agent-firewall/Cargo.lock;
-        meta = {
-          description = "Fail-closed JSON-RPC 2.0 MCP security proxy authenticated by proof-carrying .npkg policy bundles";
-          mainProgram = "noble-agent-firewall";
-        };
-      };
       noble-pack = rustPlatform.buildRustPackage {
         pname = "noble-pack";
         version = "0.1.0";
@@ -4236,7 +4224,6 @@ ${verifyModuleCalls}
           nobleSharedRegAllocOleans
           fpga-ecp5-bitstreams
           noble-execd
-          noble-agent-firewall
           noble-pack
           noble-witness-check
           noble-xtask
