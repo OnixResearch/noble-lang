@@ -41,6 +41,11 @@ pub enum OuroborosBindingError {
     X86NonZeroRc,
     WasmNonZeroRc,
     CrossIsaDigestDivergence,
+    ManifestMinNodesZero,
+    ManifestInsufficientNodes,
+    ManifestNodeCountMismatch,
+    ManifestNodesNotAdmitted,
+    ManifestMerkleRootMismatch,
 }
 
 /// Minimum node count required for a complete Ouroboros Store DAG chain (`14` nodes).
@@ -360,6 +365,51 @@ impl OuroborosMultiIsaWitness {
     #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_riscv64_wire_id(*self)))]
     pub const fn riscv64_wire_id(&self) -> u32 {
         self.riscv64_wire_id
+    }
+}
+
+/// Non-forgeable private-field witness minted ONLY by [`verify_ouroboros_manifest_merkle_root`].
+///
+/// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero unchecked constructors.
+///
+/// ```compile_fail,E0451
+/// use noble_pcc_elf_core::ouroboros_binding_core::OuroborosManifestRootWitness;
+/// let _forged = OuroborosManifestRootWitness {
+///     node_count: 22,
+///     min_required_nodes: 14,
+///     root_merkle_blake3: [0u8; 32],
+///     all_nodes_admitted: true,
+/// };
+/// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct OuroborosManifestRootWitness {
+    node_count: u32,
+    min_required_nodes: u32,
+    root_merkle_blake3: [u8; 32],
+    all_nodes_admitted: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OuroborosManifestRootWitness {
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_node_count(*self)))]
+    pub const fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_min_required_nodes(*self)))]
+    pub const fn min_required_nodes(&self) -> u32 {
+        self.min_required_nodes
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_root(*self)))]
+    pub const fn root_merkle_blake3(&self) -> [u8; 32] {
+        self.root_merkle_blake3
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_all_nodes_admitted(*self)))]
+    pub const fn all_nodes_admitted(&self) -> bool {
+        self.all_nodes_admitted
     }
 }
 
@@ -1059,6 +1109,75 @@ pub proof fn lemma_refute_multi_isa_confusion_or_empty_slice(
 {
 }
 
+pub closed spec fn spec_manifest_root_witness_node_count(w: OuroborosManifestRootWitness) -> u32 {
+    w.node_count
+}
+
+pub closed spec fn spec_manifest_root_witness_min_required_nodes(
+    w: OuroborosManifestRootWitness,
+) -> u32 {
+    w.min_required_nodes
+}
+
+pub closed spec fn spec_manifest_root_witness_root(w: OuroborosManifestRootWitness) -> [u8; 32] {
+    w.root_merkle_blake3
+}
+
+pub closed spec fn spec_manifest_root_witness_all_nodes_admitted(
+    w: OuroborosManifestRootWitness,
+) -> bool {
+    w.all_nodes_admitted
+}
+
+/// Exact Ouroboros manifest Merkle root verification predicate:
+/// 1. Positive minimum required node floor (`min_required_nodes > 0`),
+/// 2. Actual node count meets or exceeds minimum required nodes (`actual_node_count >= min_required_nodes`),
+/// 3. Exact agreement between actual and expected node counts (`actual_node_count == expected_node_count`),
+/// 4. Every node in the manifest is admitted (`all_nodes_admitted == true`),
+/// 5. Exact 32-byte equality between `computed_root` and `claimed_root`.
+pub open spec fn spec_ouroboros_manifest_merkle_root_ok(
+    expected_node_count: u32,
+    actual_node_count: u32,
+    min_required_nodes: u32,
+    computed_root: Seq<u8>,
+    claimed_root: Seq<u8>,
+    all_nodes_admitted: bool,
+) -> bool {
+    min_required_nodes > 0u32
+        && actual_node_count >= min_required_nodes
+        && actual_node_count == expected_node_count
+        && all_nodes_admitted
+        && computed_root == claimed_root
+}
+
+/// Constructive refutation: any manifest missing a node (`actual_node_count < expected_node_count`),
+/// below the minimum node floor (`actual_node_count < min_required_nodes`), or with a zero
+/// minimum floor (`min_required_nodes == 0`) NEVER satisfies Ouroboros manifest Merkle root
+/// verification and can NEVER mint `OuroborosManifestRootWitness`.
+pub proof fn lemma_ouroboros_manifest_missing_node_refuted(
+    expected_node_count: u32,
+    actual_node_count: u32,
+    min_required_nodes: u32,
+    computed_root: Seq<u8>,
+    claimed_root: Seq<u8>,
+    all_nodes_admitted: bool,
+)
+    requires
+        actual_node_count < expected_node_count
+            || actual_node_count < min_required_nodes
+            || min_required_nodes == 0u32,
+    ensures
+        !spec_ouroboros_manifest_merkle_root_ok(
+            expected_node_count,
+            actual_node_count,
+            min_required_nodes,
+            computed_root,
+            claimed_root,
+            all_nodes_admitted,
+        ),
+{
+}
+
 } // verus!
 
 /// Verus-verified constant-time byte-slice equality (no early exit once lengths match).
@@ -1628,5 +1747,80 @@ pub fn verify_ouroboros_multi_isa_parity(
         x86_wire_id,
         aarch64_wire_id: OUROBOROS_ISA_WIRE_AARCH64,
         riscv64_wire_id: OUROBOROS_ISA_WIRE_RISCV64,
+    })
+}
+
+/// Verus-verified Ouroboros manifest Merkle root verifier.
+///
+/// Proves bidirectionally that `Ok(OuroborosManifestRootWitness)` is minted IFF
+/// `min_required_nodes > 0`, `actual_node_count >= min_required_nodes`,
+/// `actual_node_count == expected_node_count`, `all_nodes_admitted`, and
+/// constant-time `computed_root == claimed_root` (`ct_eq_32`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_ouroboros_manifest_merkle_root_ok(
+                expected_node_count,
+                actual_node_count,
+                min_required_nodes,
+                computed_root@,
+                claimed_root@,
+                all_nodes_admitted,
+            ),
+            match res {
+                Ok(w) =>
+                    spec_ouroboros_manifest_merkle_root_ok(
+                        expected_node_count,
+                        actual_node_count,
+                        min_required_nodes,
+                        computed_root@,
+                        claimed_root@,
+                        all_nodes_admitted,
+                    )
+                    && spec_manifest_root_witness_node_count(w) == actual_node_count
+                    && spec_manifest_root_witness_node_count(w) == expected_node_count
+                    && spec_manifest_root_witness_min_required_nodes(w) == min_required_nodes
+                    && spec_manifest_root_witness_root(w) == computed_root
+                    && spec_manifest_root_witness_all_nodes_admitted(w),
+                Err(_) => !spec_ouroboros_manifest_merkle_root_ok(
+                    expected_node_count,
+                    actual_node_count,
+                    min_required_nodes,
+                    computed_root@,
+                    claimed_root@,
+                    all_nodes_admitted,
+                ),
+            },
+    )
+)]
+pub fn verify_ouroboros_manifest_merkle_root(
+    expected_node_count: u32,
+    actual_node_count: u32,
+    min_required_nodes: u32,
+    computed_root: [u8; 32],
+    claimed_root: [u8; 32],
+    all_nodes_admitted: bool,
+) -> Result<OuroborosManifestRootWitness, OuroborosBindingError> {
+    if min_required_nodes == 0u32 {
+        return Err(OuroborosBindingError::ManifestMinNodesZero);
+    }
+    if actual_node_count < min_required_nodes {
+        return Err(OuroborosBindingError::ManifestInsufficientNodes);
+    }
+    if actual_node_count != expected_node_count {
+        return Err(OuroborosBindingError::ManifestNodeCountMismatch);
+    }
+    if !all_nodes_admitted {
+        return Err(OuroborosBindingError::ManifestNodesNotAdmitted);
+    }
+    if !ct_eq_32(&computed_root, &claimed_root) {
+        return Err(OuroborosBindingError::ManifestMerkleRootMismatch);
+    }
+    Ok(OuroborosManifestRootWitness {
+        node_count: actual_node_count,
+        min_required_nodes,
+        root_merkle_blake3: computed_root,
+        all_nodes_admitted: true,
     })
 }
