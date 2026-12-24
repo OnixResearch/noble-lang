@@ -73,10 +73,11 @@ pub mod mini_json {
     };
 
     use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
-        check_json_depth, check_json_eof, parse_strict_u64_decimal, scan_json_int_token,
-        skip_json_ws, validate_strict_json_document, StrictJsonCoreError,
+        check_json_depth, parse_strict_u64_decimal, validate_strict_json_document,
+        StrictJsonCoreError,
     };
 
+    use crate::option_b_dag::{NdjsonCursor, OptionBNoStdError};
     use super::MAX_STRICT_JSON_DEPTH;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,274 +179,67 @@ pub mod mini_json {
         out
     }
 
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        pos: usize,
+    fn map_cursor_err(err: OptionBNoStdError) -> MiniJsonError {
+        if let Some(rest) = err.message.split("DuplicateKey: duplicate JSON key `").nth(1) {
+            if let Some(key) = rest.strip_suffix('`') {
+                return MiniJsonError::DuplicateKey(key.to_string());
+            }
+        }
+        MiniJsonError::Syntax(err.message)
     }
 
-    impl<'a> Parser<'a> {
-        fn new(input: &'a str) -> Self {
-            Self {
-                bytes: input.as_bytes(),
-                pos: 0,
+    fn parse_cursor_value(cur: &mut NdjsonCursor<'_>, depth: usize) -> Result<JsonValue, MiniJsonError> {
+        cur.skip_ws();
+        let b = cur.peek().ok_or_else(|| MiniJsonError::Syntax("unexpected EOF".to_string()))?;
+        match b {
+            b'{' => {
+                let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
+                    .map_err(|_| MiniJsonError::DepthExceeded)?;
+                let mut map = BTreeMap::new();
+                cur.parse_object_with(next_depth, &map_cursor_err, |c, key| {
+                    let val = parse_cursor_value(c, next_depth)?;
+                    map.insert(key.to_string(), val);
+                    Ok(())
+                })?;
+                Ok(JsonValue::Object(map))
             }
-        }
-
-        fn skip_ws(&mut self) {
-            self.pos = skip_json_ws(self.bytes, self.pos);
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn next_byte(&mut self) -> Option<u8> {
-            let b = self.peek()?;
-            self.pos += 1;
-            Some(b)
-        }
-
-        fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), MiniJsonError> {
-            let end = self
-                .pos
-                .checked_add(lit.len())
-                .ok_or_else(|| MiniJsonError::Syntax("position overflow".to_string()))?;
-            let slice = self
-                .bytes
-                .get(self.pos..end)
-                .ok_or_else(|| MiniJsonError::Syntax("unexpected EOF".to_string()))?;
-            if slice == lit {
-                self.pos = end;
-                Ok(())
-            } else {
-                Err(MiniJsonError::Syntax("unexpected literal".to_string()))
+            b'[' => {
+                let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
+                    .map_err(|_| MiniJsonError::DepthExceeded)?;
+                let mut items = Vec::new();
+                cur.parse_array_with(next_depth, &map_cursor_err, |c, _| {
+                    items.push(parse_cursor_value(c, next_depth)?);
+                    Ok(())
+                })?;
+                Ok(JsonValue::Array(items))
             }
-        }
-
-        fn parse_value(&mut self, depth: usize) -> Result<JsonValue, MiniJsonError> {
-            self.skip_ws();
-            let b = self
-                .peek()
-                .ok_or_else(|| MiniJsonError::Syntax("unexpected EOF".to_string()))?;
-            match b {
-                b'{' => {
-                    let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
-                        .map_err(|_| MiniJsonError::DepthExceeded)?;
-                    self.parse_object(next_depth)
-                }
-                b'[' => {
-                    let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
-                        .map_err(|_| MiniJsonError::DepthExceeded)?;
-                    self.parse_array(next_depth)
-                }
-                b'"' => self.parse_string().map(JsonValue::Str),
-                b't' => {
-                    self.expect_bytes(b"true")?;
-                    Ok(JsonValue::Bool(true))
-                }
-                b'f' => {
-                    self.expect_bytes(b"false")?;
-                    Ok(JsonValue::Bool(false))
-                }
-                b'n' => {
-                    self.expect_bytes(b"null")?;
-                    Ok(JsonValue::Null)
-                }
-                b'-' | b'0'..=b'9' => self.parse_int_raw(),
-                other => Err(MiniJsonError::Syntax(format!(
-                    "unexpected byte 0x{other:02x} at offset {}",
-                    self.pos
-                ))),
-            }
-        }
-
-        fn parse_object(&mut self, depth: usize) -> Result<JsonValue, MiniJsonError> {
-            self.pos += 1; // '{'
-            let mut map = BTreeMap::new();
-            self.skip_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(JsonValue::Object(map));
-            }
-            loop {
-                self.skip_ws();
-                if self.peek() != Some(b'"') {
-                    return Err(MiniJsonError::Syntax(format!(
-                        "expected string key at offset {}",
-                        self.pos
-                    )));
-                }
-                let key = self.parse_string()?;
-                self.skip_ws();
-                if self.next_byte() != Some(b':') {
-                    return Err(MiniJsonError::Syntax(format!(
-                        "expected `:` after key `{key}`"
-                    )));
-                }
-                let val = self.parse_value(depth)?;
-                if map.contains_key(&key) {
-                    return Err(MiniJsonError::DuplicateKey(key));
-                }
-                map.insert(key, val);
-                self.skip_ws();
-                match self.next_byte() {
-                    Some(b',') => continue,
-                    Some(b'}') => return Ok(JsonValue::Object(map)),
-                    _ => {
-                        return Err(MiniJsonError::Syntax(format!(
-                            "expected `,` or `}}` at offset {}",
-                            self.pos
-                        )));
-                    }
-                }
-            }
-        }
-
-        fn parse_array(&mut self, depth: usize) -> Result<JsonValue, MiniJsonError> {
-            self.pos += 1; // '['
-            let mut items = Vec::new();
-            self.skip_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(JsonValue::Array(items));
-            }
-            loop {
-                let item = self.parse_value(depth)?;
-                items.push(item);
-                self.skip_ws();
-                match self.next_byte() {
-                    Some(b',') => continue,
-                    Some(b']') => return Ok(JsonValue::Array(items)),
-                    _ => {
-                        return Err(MiniJsonError::Syntax(format!(
-                            "expected `,` or `]` at offset {}",
-                            self.pos
-                        )));
-                    }
-                }
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<String, MiniJsonError> {
-            if self.next_byte() != Some(b'"') {
-                return Err(MiniJsonError::Syntax("expected `\"`".to_string()));
-            }
-            let mut out = String::new();
-            while let Some(b) = self.next_byte() {
-                match b {
-                    b'"' => return Ok(out),
-                    b'\\' => {
-                        let esc = self.next_byte().ok_or_else(|| {
-                            MiniJsonError::Syntax("unterminated escape sequence".to_string())
-                        })?;
-                        match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'b' => out.push('\u{0008}'),
-                            b'f' => out.push('\u{000C}'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'u' => {
-                                let mut hex = [0u8; 4];
-                                for slot in &mut hex {
-                                    *slot = self.next_byte().ok_or_else(|| {
-                                        MiniJsonError::Syntax(
-                                            "truncated \\u escape".to_string(),
-                                        )
-                                    })?;
-                                }
-                                let hex_str = core::str::from_utf8(&hex).map_err(|_| {
-                                    MiniJsonError::Syntax("non-ASCII \\u escape".to_string())
-                                })?;
-                                let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
-                                    MiniJsonError::Syntax("invalid \\u hex".to_string())
-                                })?;
-                                let ch = char::from_u32(code).ok_or_else(|| {
-                                    MiniJsonError::Syntax("invalid Unicode scalar".to_string())
-                                })?;
-                                out.push(ch);
-                            }
-                            _ => {
-                                return Err(MiniJsonError::Syntax(
-                                    "unsupported JSON string escape".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    c if c < 0x20 => {
-                        return Err(MiniJsonError::Syntax(
-                            "unescaped control character in JSON string".to_string(),
-                        ));
-                    }
-                    first => {
-                        if first.is_ascii() {
-                            out.push(first as char);
-                        } else {
-                            // Decode valid UTF-8 multi-byte sequence from underlying &str slice.
-                            let start = self.pos - 1;
-                            let mut end = self.pos;
-                            while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
-                                end += 1;
-                            }
-                            let slice = self.bytes.get(start..end).ok_or_else(|| {
-                                MiniJsonError::Syntax("truncated UTF-8 sequence".to_string())
-                            })?;
-                            let ch_str = core::str::from_utf8(slice).map_err(|_| {
-                                MiniJsonError::Syntax("invalid UTF-8 in JSON string".to_string())
-                            })?;
-                            out.push_str(ch_str);
-                            self.pos = end;
-                        }
-                    }
-                }
-            }
-            Err(MiniJsonError::Syntax("unterminated JSON string".to_string()))
-        }
-
-        fn parse_int_raw(&mut self) -> Result<JsonValue, MiniJsonError> {
-            let start = self.pos;
-            let (end, _is_neg) = scan_json_int_token(self.bytes, start).map_err(|err| match err {
+            b'"' => cur.parse_string_cow().map(|s| JsonValue::Str(s.into_owned())).map_err(map_cursor_err),
+            b't' | b'f' => cur.parse_bool().map(JsonValue::Bool).map_err(map_cursor_err),
+            b'n' => cur.parse_null().map(|()| JsonValue::Null).map_err(map_cursor_err),
+            b'-' | b'0'..=b'9' => cur.parse_int_raw_token().map(|s| JsonValue::IntRaw(s.to_string())).map_err(|err| match err {
                 StrictJsonCoreError::LeadingZeroNumber => MiniJsonError::Syntax(
-                    "non-canonical leading-zero integer forbidden in strict RFC 8259 JSON"
-                        .to_string(),
+                    "non-canonical leading-zero integer forbidden in strict RFC 8259 JSON".to_string(),
                 ),
                 StrictJsonCoreError::FloatForbidden => MiniJsonError::Syntax(
                     "floating-point numbers are forbidden in exact TCB JSON".to_string(),
                 ),
                 _ => MiniJsonError::Syntax("expected digits in number".to_string()),
-            })?;
-            self.pos = end;
-            let raw = core::str::from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| MiniJsonError::Syntax("invalid UTF-8 in number".to_string()))?;
-            Ok(JsonValue::IntRaw(raw.to_string()))
+            }),
+            other => Err(MiniJsonError::Syntax(format!("unexpected byte 0x{other:02x}"))),
         }
     }
 
     pub fn parse_strict_json(input: &str) -> Result<JsonValue, MiniJsonError> {
-        let verus_gate = validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH);
         let mut saw_verus_dup = false;
-        match verus_gate {
+        match validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH) {
             Ok(()) => {}
             Err(StrictJsonCoreError::DepthExceeded) => return Err(MiniJsonError::DepthExceeded),
-            Err(StrictJsonCoreError::DuplicateKey) => {
-                saw_verus_dup = true;
-            }
-            Err(err) => {
-                return Err(MiniJsonError::Syntax(format!(
-                    "strict JSON verification failed: {err:?}"
-                )));
-            }
+            Err(StrictJsonCoreError::DuplicateKey) => saw_verus_dup = true,
+            Err(err) => return Err(MiniJsonError::Syntax(format!("strict JSON verification failed: {err:?}"))),
         }
-        let mut parser = Parser::new(input);
-        let value = parser.parse_value(0)?;
-        if check_json_eof(parser.bytes, parser.pos).is_err() {
-            return Err(MiniJsonError::Syntax(format!(
-                "trailing characters after JSON root at offset {}",
-                parser.pos
-            )));
-        }
+        let mut cur = NdjsonCursor::new(input, 1);
+        let value = parse_cursor_value(&mut cur, 0)?;
+        cur.expect_eof().map_err(map_cursor_err)?;
         if saw_verus_dup {
             return Err(MiniJsonError::DuplicateKey(String::new()));
         }

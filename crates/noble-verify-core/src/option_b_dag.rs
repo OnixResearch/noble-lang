@@ -39,7 +39,9 @@ use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
     is_canonical_nat_val_bytes, validate_export_str_segment, validate_ndjson_line_len,
     ExportDagParseCoreError,
 };
-use noble_pcc_elf_core::tcb_parsers::strict_json_core::{parse_hex4_at, skip_json_ws};
+use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
+    parse_hex4_at, scan_json_int_token, skip_json_ws, StrictJsonCoreError,
+};
 
 /// Domain separation tag for Option B pinned base declaration structural digests
 /// (bit-exact with `crates/noble-pcc/src/release/option_b_sandbox.rs`).
@@ -385,6 +387,24 @@ impl<'a> NdjsonCursor<'a> {
         } else {
             Err(self.err("expected JSON boolean"))
         }
+    }
+
+    pub fn parse_null(&mut self) -> Result<(), OptionBNoStdError> {
+        self.skip_ws();
+        if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"null") {
+            self.pos = self.pos.saturating_add(4);
+            Ok(())
+        } else {
+            Err(self.err("expected JSON null"))
+        }
+    }
+
+    pub fn parse_int_raw_token(&mut self) -> Result<&'a str, StrictJsonCoreError> {
+        self.skip_ws();
+        let start = self.pos;
+        let (end, _is_neg) = scan_json_int_token(self.bytes, start)?;
+        self.pos = end;
+        Ok(&self.src[start..end])
     }
 
     pub fn parse_object_with<E, F, M>(
