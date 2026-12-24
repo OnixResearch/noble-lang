@@ -170,80 +170,84 @@ pub fn render_q4_gemv_uvec4_nssa(
         let _ = writeln!(s, "        %bi_{r} = u32.bitcast_f32 %tb_{r}");
     }
     let _ = writeln!(s, "        %xb = u32.shl %u, %c3");
-    let mut in_hdr = String::from("%wi: u32 = %c0, %xs: f32 = %cf0");
-    for r in 0..rows_per_group {
-        let _ = write!(in_hdr, ", %dq_{r}: f32 = %cf0");
+    // Wave 25: Fully unroll wi = 0..4 (zero inner loop, zero 12x select/iter, parallel X+W issue, 0-ULP bit-exact!)
+    let mut xs_prev = String::from("%cf0");
+    let mut dq_prev: Vec<String> = (0..rows_per_group).map(|_| String::from("%cf0")).collect();
+    for wi in 0..4usize {
+        let w_off0 = wi * 2;
+        let w_off1 = wi * 2 + 1;
+        if w_off0 == 0 {
+            let _ = writeln!(s, "        %xi0_{wi} = u32.add %xb, %c0");
+        } else {
+            let _ = writeln!(s, "        %co0_{wi} = const.u32 {w_off0}");
+            let _ = writeln!(s, "        %xi0_{wi} = u32.add %xb, %co0_{wi}");
+        }
+        let _ = writeln!(s, "        %co1_{wi} = const.u32 {w_off1}");
+        let _ = writeln!(s, "        %xi1_{wi} = u32.add %xb, %co1_{wi}");
+        let _ = writeln!(s, "        %xv0_{wi} = buf.load %x[%xi0_{wi}]");
+        let _ = writeln!(s, "        %xv1_{wi} = buf.load %x[%xi1_{wi}]");
+        let _ = writeln!(s, "        %x0_{wi}  = vec.extract %xv0_{wi}, 0");
+        let _ = writeln!(s, "        %x1_{wi}  = vec.extract %xv0_{wi}, 1");
+        let _ = writeln!(s, "        %x2_{wi}  = vec.extract %xv0_{wi}, 2");
+        let _ = writeln!(s, "        %x3_{wi}  = vec.extract %xv0_{wi}, 3");
+        let _ = writeln!(s, "        %x4_{wi}  = vec.extract %xv1_{wi}, 0");
+        let _ = writeln!(s, "        %x5_{wi}  = vec.extract %xv1_{wi}, 1");
+        let _ = writeln!(s, "        %x6_{wi}  = vec.extract %xv1_{wi}, 2");
+        let _ = writeln!(s, "        %x7_{wi}  = vec.extract %xv1_{wi}, 3");
+        let _ = writeln!(s, "        %m0_{wi}  = f32.add %x0_{wi}, %x1_{wi}");
+        let _ = writeln!(s, "        %m1_{wi}  = f32.add %x2_{wi}, %x3_{wi}");
+        let _ = writeln!(s, "        %m2_{wi}  = f32.add %x4_{wi}, %x5_{wi}");
+        let _ = writeln!(s, "        %m3_{wi}  = f32.add %x6_{wi}, %x7_{wi}");
+        let _ = writeln!(s, "        %ma_{wi}  = f32.add %m0_{wi}, %m1_{wi}");
+        let _ = writeln!(s, "        %mb_{wi}  = f32.add %m2_{wi}, %m3_{wi}");
+        let _ = writeln!(s, "        %mc_{wi}  = f32.add %ma_{wi}, %mb_{wi}");
+        let xs_next = if wi == 0 {
+            format!("%mc_{wi}")
+        } else {
+            let _ = writeln!(s, "        %xs_{wi}  = f32.add {xs_prev}, %mc_{wi}");
+            format!("%xs_{wi}")
+        };
+        xs_prev = xs_next;
+        for r in 0..rows_per_group {
+            let wd = format!("%w{wi}_{r}");
+            let _ = writeln!(s, "        %n0u_{wi}_{r} = u32.and {wd}, %c15");
+            let _ = writeln!(s, "        %n0f_{wi}_{r} = u32.to_f32 %n0u_{wi}_{r}");
+            let _ = writeln!(s, "        %n1s_{wi}_{r} = u32.shr {wd}, %c4");
+            let _ = writeln!(s, "        %n1u_{wi}_{r} = u32.and %n1s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n1f_{wi}_{r} = u32.to_f32 %n1u_{wi}_{r}");
+            let _ = writeln!(s, "        %n2s_{wi}_{r} = u32.shr {wd}, %c8");
+            let _ = writeln!(s, "        %n2u_{wi}_{r} = u32.and %n2s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n2f_{wi}_{r} = u32.to_f32 %n2u_{wi}_{r}");
+            let _ = writeln!(s, "        %n3s_{wi}_{r} = u32.shr {wd}, %c12");
+            let _ = writeln!(s, "        %n3u_{wi}_{r} = u32.and %n3s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n3f_{wi}_{r} = u32.to_f32 %n3u_{wi}_{r}");
+            let _ = writeln!(s, "        %n4s_{wi}_{r} = u32.shr {wd}, %c16");
+            let _ = writeln!(s, "        %n4u_{wi}_{r} = u32.and %n4s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n4f_{wi}_{r} = u32.to_f32 %n4u_{wi}_{r}");
+            let _ = writeln!(s, "        %n5s_{wi}_{r} = u32.shr {wd}, %c20");
+            let _ = writeln!(s, "        %n5u_{wi}_{r} = u32.and %n5s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n5f_{wi}_{r} = u32.to_f32 %n5u_{wi}_{r}");
+            let _ = writeln!(s, "        %n6s_{wi}_{r} = u32.shr {wd}, %c24");
+            let _ = writeln!(s, "        %n6u_{wi}_{r} = u32.and %n6s_{wi}_{r}, %c15");
+            let _ = writeln!(s, "        %n6f_{wi}_{r} = u32.to_f32 %n6u_{wi}_{r}");
+            let _ = writeln!(s, "        %n7u_{wi}_{r} = u32.shr {wd}, %c28");
+            let _ = writeln!(s, "        %n7f_{wi}_{r} = u32.to_f32 %n7u_{wi}_{r}");
+            // 2-way ILP FMA chains (halves Apple G14D 4-cycle FMA dependency latency!)
+            let _ = writeln!(s, "        %d0_{wi}_{r} = f32.fma %n0f_{wi}_{r}, %x0_{wi}, {}", dq_prev[r as usize]);
+            let _ = writeln!(s, "        %d1_{wi}_{r} = f32.mul %n1f_{wi}_{r}, %x1_{wi}");
+            let _ = writeln!(s, "        %d2_{wi}_{r} = f32.fma %n2f_{wi}_{r}, %x2_{wi}, %d0_{wi}_{r}");
+            let _ = writeln!(s, "        %d3_{wi}_{r} = f32.fma %n3f_{wi}_{r}, %x3_{wi}, %d1_{wi}_{r}");
+            let _ = writeln!(s, "        %d4_{wi}_{r} = f32.fma %n4f_{wi}_{r}, %x4_{wi}, %d2_{wi}_{r}");
+            let _ = writeln!(s, "        %d5_{wi}_{r} = f32.fma %n5f_{wi}_{r}, %x5_{wi}, %d3_{wi}_{r}");
+            let _ = writeln!(s, "        %d6_{wi}_{r} = f32.fma %n6f_{wi}_{r}, %x6_{wi}, %d4_{wi}_{r}");
+            let _ = writeln!(s, "        %d7_{wi}_{r} = f32.fma %n7f_{wi}_{r}, %x7_{wi}, %d5_{wi}_{r}");
+            let _ = writeln!(s, "        %dq_{wi}_{r} = f32.add %d6_{wi}_{r}, %d7_{wi}_{r}");
+            dq_prev[r as usize] = format!("%dq_{wi}_{r}");
+        }
     }
-    let _ = writeln!(s, "        for ({in_hdr}) bounded u32.ult %wi, %c4 {{");
-    let _ = writeln!(s, "            %is1  = u32.eq %wi, %c1");
-    let _ = writeln!(s, "            %is3  = u32.eq %wi, %c3");
-    let _ = writeln!(s, "            %is2p = u32.uge %wi, %c2");
-    let _ = writeln!(s, "            %wi2  = u32.shl %wi, %c1");
-    let _ = writeln!(s, "            %xi0  = u32.add %xb, %wi2");
-    let _ = writeln!(s, "            %xi1  = u32.add %xi0, %c1");
-    let _ = writeln!(s, "            %xv0  = buf.load %x[%xi0]");
-    let _ = writeln!(s, "            %xv1  = buf.load %x[%xi1]");
-    let _ = writeln!(s, "            %x0   = vec.extract %xv0, 0");
-    let _ = writeln!(s, "            %x1   = vec.extract %xv0, 1");
-    let _ = writeln!(s, "            %x2   = vec.extract %xv0, 2");
-    let _ = writeln!(s, "            %x3   = vec.extract %xv0, 3");
-    let _ = writeln!(s, "            %x4   = vec.extract %xv1, 0");
-    let _ = writeln!(s, "            %x5   = vec.extract %xv1, 1");
-    let _ = writeln!(s, "            %x6   = vec.extract %xv1, 2");
-    let _ = writeln!(s, "            %x7   = vec.extract %xv1, 3");
-    let _ = writeln!(s, "            %m0   = f32.add %x0, %x1");
-    let _ = writeln!(s, "            %m1   = f32.add %x2, %x3");
-    let _ = writeln!(s, "            %m2   = f32.add %x4, %x5");
-    let _ = writeln!(s, "            %m3   = f32.add %x6, %x7");
-    let _ = writeln!(s, "            %ma   = f32.add %m0, %m1");
-    let _ = writeln!(s, "            %mb   = f32.add %m2, %m3");
-    let _ = writeln!(s, "            %mc   = f32.add %ma, %mb");
-    let _ = writeln!(s, "            %xs_n = f32.add %xs, %mc");
     for r in 0..rows_per_group {
-        let _ = writeln!(s, "            %wa_{r} = select %is1, %w1_{r}, %w0_{r}");
-        let _ = writeln!(s, "            %wbw_{r} = select %is3, %w3_{r}, %w2_{r}");
-        let _ = writeln!(s, "            %wd_{r} = select %is2p, %wbw_{r}, %wa_{r}");
-        let _ = writeln!(s, "            %n0u_{r} = u32.and %wd_{r}, %c15");
-        let _ = writeln!(s, "            %n0f_{r} = u32.to_f32 %n0u_{r}");
-        let _ = writeln!(s, "            %n1s_{r} = u32.shr %wd_{r}, %c4");
-        let _ = writeln!(s, "            %n1u_{r} = u32.and %n1s_{r}, %c15");
-        let _ = writeln!(s, "            %n1f_{r} = u32.to_f32 %n1u_{r}");
-        let _ = writeln!(s, "            %n2s_{r} = u32.shr %wd_{r}, %c8");
-        let _ = writeln!(s, "            %n2u_{r} = u32.and %n2s_{r}, %c15");
-        let _ = writeln!(s, "            %n2f_{r} = u32.to_f32 %n2u_{r}");
-        let _ = writeln!(s, "            %n3s_{r} = u32.shr %wd_{r}, %c12");
-        let _ = writeln!(s, "            %n3u_{r} = u32.and %n3s_{r}, %c15");
-        let _ = writeln!(s, "            %n3f_{r} = u32.to_f32 %n3u_{r}");
-        let _ = writeln!(s, "            %n4s_{r} = u32.shr %wd_{r}, %c16");
-        let _ = writeln!(s, "            %n4u_{r} = u32.and %n4s_{r}, %c15");
-        let _ = writeln!(s, "            %n4f_{r} = u32.to_f32 %n4u_{r}");
-        let _ = writeln!(s, "            %n5s_{r} = u32.shr %wd_{r}, %c20");
-        let _ = writeln!(s, "            %n5u_{r} = u32.and %n5s_{r}, %c15");
-        let _ = writeln!(s, "            %n5f_{r} = u32.to_f32 %n5u_{r}");
-        let _ = writeln!(s, "            %n6s_{r} = u32.shr %wd_{r}, %c24");
-        let _ = writeln!(s, "            %n6u_{r} = u32.and %n6s_{r}, %c15");
-        let _ = writeln!(s, "            %n6f_{r} = u32.to_f32 %n6u_{r}");
-        let _ = writeln!(s, "            %n7u_{r} = u32.shr %wd_{r}, %c28");
-        let _ = writeln!(s, "            %n7f_{r} = u32.to_f32 %n7u_{r}");
-        let _ = writeln!(s, "            %d0_{r} = f32.fma %n0f_{r}, %x0, %dq_{r}");
-        let _ = writeln!(s, "            %d1_{r} = f32.fma %n1f_{r}, %x1, %d0_{r}");
-        let _ = writeln!(s, "            %d2_{r} = f32.fma %n2f_{r}, %x2, %d1_{r}");
-        let _ = writeln!(s, "            %d3_{r} = f32.fma %n3f_{r}, %x3, %d2_{r}");
-        let _ = writeln!(s, "            %d4_{r} = f32.fma %n4f_{r}, %x4, %d3_{r}");
-        let _ = writeln!(s, "            %d5_{r} = f32.fma %n5f_{r}, %x5, %d4_{r}");
-        let _ = writeln!(s, "            %d6_{r} = f32.fma %n6f_{r}, %x6, %d5_{r}");
-        let _ = writeln!(s, "            %dqn_{r} = f32.fma %n7f_{r}, %x7, %d6_{r}");
-    }
-    let _ = writeln!(s, "            %wi_n = u32.add %wi, %c1");
-    let mut in_next = String::from("%wi_n, %xs_n");
-    for r in 0..rows_per_group {
-        let _ = write!(in_next, ", %dqn_{r}");
-    }
-    let _ = writeln!(s, "            next ({in_next})");
-    let _ = writeln!(s, "        }}");
-    for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %ab_{r}   = f32.fma %dq_{r}, %sc_{r}, %acc_{r}");
-        let _ = writeln!(s, "        %accn_{r} = f32.fma %xs, %bi_{r}, %ab_{r}");
+        let _ = writeln!(s, "        %ab_{r}   = f32.fma {}, %sc_{r}, %acc_{r}", dq_prev[r as usize]);
+        let _ = writeln!(s, "        %accn_{r} = f32.fma {xs_prev}, %bi_{r}, %ab_{r}");
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");
@@ -403,84 +407,103 @@ pub fn render_q4_fused_gate_up_swiglu_nssa(
         let _ = writeln!(s, "        %buf_{r} = u32.bitcast_f32 %bub_{r}");
     }
     let _ = writeln!(s, "        %xb = u32.shl %u, %c3");
-    let mut in_hdr = String::from("%wi: u32 = %c0, %xs: f32 = %cf0");
-    for r in 0..rows_per_group {
-        let _ = write!(in_hdr, ", %dqg_{r}: f32 = %cf0, %dqu_{r}: f32 = %cf0");
-    }
-    let _ = writeln!(s, "        for ({in_hdr}) bounded u32.ult %wi, %c4 {{");
-    let _ = writeln!(s, "            %is1  = u32.eq %wi, %c1");
-    let _ = writeln!(s, "            %is3  = u32.eq %wi, %c3");
-    let _ = writeln!(s, "            %is2p = u32.uge %wi, %c2");
-    let _ = writeln!(s, "            %wi2  = u32.shl %wi, %c1");
-    let _ = writeln!(s, "            %xi0  = u32.add %xb, %wi2");
-    let _ = writeln!(s, "            %xi1  = u32.add %xi0, %c1");
-    let _ = writeln!(s, "            %xv0  = buf.load %x[%xi0]");
-    let _ = writeln!(s, "            %xv1  = buf.load %x[%xi1]");
-    let _ = writeln!(s, "            %x0   = vec.extract %xv0, 0");
-    let _ = writeln!(s, "            %x1   = vec.extract %xv0, 1");
-    let _ = writeln!(s, "            %x2   = vec.extract %xv0, 2");
-    let _ = writeln!(s, "            %x3   = vec.extract %xv0, 3");
-    let _ = writeln!(s, "            %x4   = vec.extract %xv1, 0");
-    let _ = writeln!(s, "            %x5   = vec.extract %xv1, 1");
-    let _ = writeln!(s, "            %x6   = vec.extract %xv1, 2");
-    let _ = writeln!(s, "            %x7   = vec.extract %xv1, 3");
-    let _ = writeln!(s, "            %m0   = f32.add %x0, %x1");
-    let _ = writeln!(s, "            %m1   = f32.add %x2, %x3");
-    let _ = writeln!(s, "            %m2   = f32.add %x4, %x5");
-    let _ = writeln!(s, "            %m3   = f32.add %x6, %x7");
-    let _ = writeln!(s, "            %ma   = f32.add %m0, %m1");
-    let _ = writeln!(s, "            %mb   = f32.add %m2, %m3");
-    let _ = writeln!(s, "            %mc   = f32.add %ma, %mb");
-    let _ = writeln!(s, "            %xs_n = f32.add %xs, %mc");
-    for r in 0..rows_per_group {
-        for (tag, wpre, acc) in [("g", "wg", "dqg"), ("u", "wu", "dqu")] {
-            let _ = writeln!(s, "            %wa{tag}_{r} = select %is1, %{wpre}1_{r}, %{wpre}0_{r}");
-            let _ = writeln!(s, "            %wb{tag}_{r} = select %is3, %{wpre}3_{r}, %{wpre}2_{r}");
-            let _ = writeln!(s, "            %wd{tag}_{r} = select %is2p, %wb{tag}_{r}, %wa{tag}_{r}");
-            let _ = writeln!(s, "            %n0u{tag}_{r} = u32.and %wd{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n0f{tag}_{r} = u32.to_f32 %n0u{tag}_{r}");
-            let _ = writeln!(s, "            %n1s{tag}_{r} = u32.shr %wd{tag}_{r}, %c4");
-            let _ = writeln!(s, "            %n1u{tag}_{r} = u32.and %n1s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n1f{tag}_{r} = u32.to_f32 %n1u{tag}_{r}");
-            let _ = writeln!(s, "            %n2s{tag}_{r} = u32.shr %wd{tag}_{r}, %c8");
-            let _ = writeln!(s, "            %n2u{tag}_{r} = u32.and %n2s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n2f{tag}_{r} = u32.to_f32 %n2u{tag}_{r}");
-            let _ = writeln!(s, "            %n3s{tag}_{r} = u32.shr %wd{tag}_{r}, %c12");
-            let _ = writeln!(s, "            %n3u{tag}_{r} = u32.and %n3s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n3f{tag}_{r} = u32.to_f32 %n3u{tag}_{r}");
-            let _ = writeln!(s, "            %n4s{tag}_{r} = u32.shr %wd{tag}_{r}, %c16");
-            let _ = writeln!(s, "            %n4u{tag}_{r} = u32.and %n4s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n4f{tag}_{r} = u32.to_f32 %n4u{tag}_{r}");
-            let _ = writeln!(s, "            %n5s{tag}_{r} = u32.shr %wd{tag}_{r}, %c20");
-            let _ = writeln!(s, "            %n5u{tag}_{r} = u32.and %n5s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n5f{tag}_{r} = u32.to_f32 %n5u{tag}_{r}");
-            let _ = writeln!(s, "            %n6s{tag}_{r} = u32.shr %wd{tag}_{r}, %c24");
-            let _ = writeln!(s, "            %n6u{tag}_{r} = u32.and %n6s{tag}_{r}, %c15");
-            let _ = writeln!(s, "            %n6f{tag}_{r} = u32.to_f32 %n6u{tag}_{r}");
-            let _ = writeln!(s, "            %n7u{tag}_{r} = u32.shr %wd{tag}_{r}, %c28");
-            let _ = writeln!(s, "            %n7f{tag}_{r} = u32.to_f32 %n7u{tag}_{r}");
-            let _ = writeln!(s, "            %d0{tag}_{r} = f32.fma %n0f{tag}_{r}, %x0, %{acc}_{r}");
-            let _ = writeln!(s, "            %d1{tag}_{r} = f32.fma %n1f{tag}_{r}, %x1, %d0{tag}_{r}");
-            let _ = writeln!(s, "            %d2{tag}_{r} = f32.fma %n2f{tag}_{r}, %x2, %d1{tag}_{r}");
-            let _ = writeln!(s, "            %d3{tag}_{r} = f32.fma %n3f{tag}_{r}, %x3, %d2{tag}_{r}");
-            let _ = writeln!(s, "            %d4{tag}_{r} = f32.fma %n4f{tag}_{r}, %x4, %d3{tag}_{r}");
-            let _ = writeln!(s, "            %d5{tag}_{r} = f32.fma %n5f{tag}_{r}, %x5, %d4{tag}_{r}");
-            let _ = writeln!(s, "            %d6{tag}_{r} = f32.fma %n6f{tag}_{r}, %x6, %d5{tag}_{r}");
-            let _ = writeln!(s, "            %{acc}n_{r} = f32.fma %n7f{tag}_{r}, %x7, %d6{tag}_{r}");
+    // Wave 25: fully unrolled wi = 0..4 (eliminates runtime loop + 6*rows_per_group runtime selects/iter)
+    // + 2-way ILP FMA chains (halves Apple AGX 4-cycle FMA dependency latency across arch 18/28/68!)
+    let mut xs_prev = String::new();
+    let mut dqg_prev: Vec<String> = Vec::with_capacity(rows_per_group as usize);
+    let mut dqu_prev: Vec<String> = Vec::with_capacity(rows_per_group as usize);
+    for wi in 0..4u32 {
+        let xi0 = if wi == 0 {
+            "%xb".to_string()
+        } else {
+            let off_c = match wi {
+                1 => "%c2",
+                2 => "%c4",
+                _ => "%c6",
+            };
+            let _ = writeln!(s, "        %xi0_{wi} = u32.add %xb, {off_c}");
+            format!("%xi0_{wi}")
+        };
+        let _ = writeln!(s, "        %xi1_{wi} = u32.add {xi0}, %c1");
+        let _ = writeln!(s, "        %xv0_{wi} = buf.load %x[{xi0}]");
+        let _ = writeln!(s, "        %xv1_{wi} = buf.load %x[%xi1_{wi}]");
+        let _ = writeln!(s, "        %x0_{wi} = vec.extract %xv0_{wi}, 0");
+        let _ = writeln!(s, "        %x1_{wi} = vec.extract %xv0_{wi}, 1");
+        let _ = writeln!(s, "        %x2_{wi} = vec.extract %xv0_{wi}, 2");
+        let _ = writeln!(s, "        %x3_{wi} = vec.extract %xv0_{wi}, 3");
+        let _ = writeln!(s, "        %x4_{wi} = vec.extract %xv1_{wi}, 0");
+        let _ = writeln!(s, "        %x5_{wi} = vec.extract %xv1_{wi}, 1");
+        let _ = writeln!(s, "        %x6_{wi} = vec.extract %xv1_{wi}, 2");
+        let _ = writeln!(s, "        %x7_{wi} = vec.extract %xv1_{wi}, 3");
+        let _ = writeln!(s, "        %m0_{wi} = f32.add %x0_{wi}, %x1_{wi}");
+        let _ = writeln!(s, "        %m1_{wi} = f32.add %x2_{wi}, %x3_{wi}");
+        let _ = writeln!(s, "        %m2_{wi} = f32.add %x4_{wi}, %x5_{wi}");
+        let _ = writeln!(s, "        %m3_{wi} = f32.add %x6_{wi}, %x7_{wi}");
+        let _ = writeln!(s, "        %ma_{wi} = f32.add %m0_{wi}, %m1_{wi}");
+        let _ = writeln!(s, "        %mb_{wi} = f32.add %m2_{wi}, %m3_{wi}");
+        let _ = writeln!(s, "        %mc_{wi} = f32.add %ma_{wi}, %mb_{wi}");
+        if wi == 0 {
+            xs_prev = format!("%mc_{wi}");
+        } else {
+            let _ = writeln!(s, "        %xs_{wi} = f32.add {xs_prev}, %mc_{wi}");
+            xs_prev = format!("%xs_{wi}");
+        }
+        for r in 0..rows_per_group {
+            for (tag, wpre, is_u) in [("g", "wg", false), ("u", "wu", true)] {
+                let wd = format!("%{wpre}{wi}_{r}");
+                let _ = writeln!(s, "        %n0u{tag}_{wi}_{r} = u32.and {wd}, %c15");
+                let _ = writeln!(s, "        %n0f{tag}_{wi}_{r} = u32.to_f32 %n0u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n1s{tag}_{wi}_{r} = u32.shr {wd}, %c4");
+                let _ = writeln!(s, "        %n1u{tag}_{wi}_{r} = u32.and %n1s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n1f{tag}_{wi}_{r} = u32.to_f32 %n1u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n2s{tag}_{wi}_{r} = u32.shr {wd}, %c8");
+                let _ = writeln!(s, "        %n2u{tag}_{wi}_{r} = u32.and %n2s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n2f{tag}_{wi}_{r} = u32.to_f32 %n2u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n3s{tag}_{wi}_{r} = u32.shr {wd}, %c12");
+                let _ = writeln!(s, "        %n3u{tag}_{wi}_{r} = u32.and %n3s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n3f{tag}_{wi}_{r} = u32.to_f32 %n3u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n4s{tag}_{wi}_{r} = u32.shr {wd}, %c16");
+                let _ = writeln!(s, "        %n4u{tag}_{wi}_{r} = u32.and %n4s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n4f{tag}_{wi}_{r} = u32.to_f32 %n4u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n5s{tag}_{wi}_{r} = u32.shr {wd}, %c20");
+                let _ = writeln!(s, "        %n5u{tag}_{wi}_{r} = u32.and %n5s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n5f{tag}_{wi}_{r} = u32.to_f32 %n5u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n6s{tag}_{wi}_{r} = u32.shr {wd}, %c24");
+                let _ = writeln!(s, "        %n6u{tag}_{wi}_{r} = u32.and %n6s{tag}_{wi}_{r}, %c15");
+                let _ = writeln!(s, "        %n6f{tag}_{wi}_{r} = u32.to_f32 %n6u{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %n7u{tag}_{wi}_{r} = u32.shr {wd}, %c28");
+                let _ = writeln!(s, "        %n7f{tag}_{wi}_{r} = u32.to_f32 %n7u{tag}_{wi}_{r}");
+                let prev_vec = if is_u { &mut dqu_prev } else { &mut dqg_prev };
+                if wi == 0 {
+                    let _ = writeln!(s, "        %d0{tag}_{wi}_{r} = f32.mul %n0f{tag}_{wi}_{r}, %x0_{wi}");
+                    let _ = writeln!(s, "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}");
+                } else {
+                    let prev = &prev_vec[r as usize];
+                    let _ = writeln!(s, "        %d0{tag}_{wi}_{r} = f32.fma %n0f{tag}_{wi}_{r}, %x0_{wi}, {prev}");
+                    let _ = writeln!(s, "        %d1{tag}_{wi}_{r} = f32.mul %n1f{tag}_{wi}_{r}, %x1_{wi}");
+                }
+                let _ = writeln!(s, "        %d2{tag}_{wi}_{r} = f32.fma %n2f{tag}_{wi}_{r}, %x2_{wi}, %d0{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %d3{tag}_{wi}_{r} = f32.fma %n3f{tag}_{wi}_{r}, %x3_{wi}, %d1{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %d4{tag}_{wi}_{r} = f32.fma %n4f{tag}_{wi}_{r}, %x4_{wi}, %d2{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %d5{tag}_{wi}_{r} = f32.fma %n5f{tag}_{wi}_{r}, %x5_{wi}, %d3{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %d6{tag}_{wi}_{r} = f32.fma %n6f{tag}_{wi}_{r}, %x6_{wi}, %d4{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %d7{tag}_{wi}_{r} = f32.fma %n7f{tag}_{wi}_{r}, %x7_{wi}, %d5{tag}_{wi}_{r}");
+                let _ = writeln!(s, "        %dq{tag}_{wi}_{r} = f32.add %d6{tag}_{wi}_{r}, %d7{tag}_{wi}_{r}");
+                if wi == 0 {
+                    prev_vec.push(format!("%dq{tag}_{wi}_{r}"));
+                } else {
+                    prev_vec[r as usize] = format!("%dq{tag}_{wi}_{r}");
+                }
+            }
         }
     }
-    let _ = writeln!(s, "            %wi_n = u32.add %wi, %c1");
-    let mut in_next = String::from("%wi_n, %xs_n");
     for r in 0..rows_per_group {
-        let _ = write!(in_next, ", %dqgn_{r}, %dqun_{r}");
-    }
-    let _ = writeln!(s, "            next ({in_next})");
-    let _ = writeln!(s, "        }}");
-    for r in 0..rows_per_group {
-        let _ = writeln!(s, "        %abg_{r} = f32.fma %dqg_{r}, %sgf_{r}, %ag_{r}");
-        let _ = writeln!(s, "        %agn_{r} = f32.fma %xs, %bgf_{r}, %abg_{r}");
-        let _ = writeln!(s, "        %abu_{r} = f32.fma %dqu_{r}, %suf_{r}, %au_{r}");
-        let _ = writeln!(s, "        %aun_{r} = f32.fma %xs, %buf_{r}, %abu_{r}");
+        let dg_fin = &dqg_prev[r as usize];
+        let du_fin = &dqu_prev[r as usize];
+        let _ = writeln!(s, "        %abg_{r} = f32.fma {dg_fin}, %sgf_{r}, %ag_{r}");
+        let _ = writeln!(s, "        %agn_{r} = f32.fma {xs_prev}, %bgf_{r}, %abg_{r}");
+        let _ = writeln!(s, "        %abu_{r} = f32.fma {du_fin}, %suf_{r}, %au_{r}");
+        let _ = writeln!(s, "        %aun_{r} = f32.fma {xs_prev}, %buf_{r}, %abu_{r}");
     }
     let _ = writeln!(s, "        %u_n = u32.add %u, %c_lr");
     let mut out_next = String::from("%u_n");

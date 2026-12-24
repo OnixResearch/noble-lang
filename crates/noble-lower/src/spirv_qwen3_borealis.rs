@@ -26,6 +26,7 @@ use serde::Serialize;
 
 use crate::spirv_coopmat::{
     emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm, emit_spirv15_borealis_coopmat_fp16_f32_gemm,
+    emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32,
     emit_spirv15_borealis_coopmat_q4_f32_gemm,
     emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32,
     emit_spirv15_borealis_coopmat_q4_gemm_batch16_f32, BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
@@ -1012,7 +1013,7 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (83u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(83)?),
         (84u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(84)?),
         (85u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(85)?),
-        (86u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(86)?),
+        (86u32, emit_spirv15_borealis_coopmat_bf16_gemm_batch16_f32()?),
     ];
 
     let count = items.len();
