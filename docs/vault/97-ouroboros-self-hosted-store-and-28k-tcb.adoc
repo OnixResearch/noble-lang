@@ -1,0 +1,35 @@
+= Vault 97: Ouroboros Self-Hosted Noble Store, Triple-Kernel Functor, Verus Genesis & 28.7k TCB
+:scope: noble
+
+== Summary
+
+A 5-worker parallel native Mega Swarm (`ouroboros-lean-functor`, `ouroboros-verus-genesis`, `ouroboros-store-deploy`, `ouroboros-gate23-dag`, `ouroboros-tcb-shrink-2`) closed the Ouroboros self-hosting loop directly inside the Noble Store — backed by triple-kernel Lean 4.35 compositional DAG & inductive bootstrap proofs, Verus-verified C1/C2 `DeltaCodeBinding` in the zero-unverified-TCB Genesis admitter, a live 10-node `.npkg` v3 store deployment with O(1) zero-reproof hot-swap, **Gate 23** monotonic Ouroboros enforcement, and a second-stage Vein-guided unverified TCB reduction down to **`28,708` prod LOC** (**`-55.1%`** from baseline `63,925`).
+
+== Ouroboros Verified Pillars & Proofs
+
+1. **Triple-Kernel Lean 4.35 Compositional DAG Functor (`verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean`):**
+   * `22` exported theorems (`639` LOC, `0` new `inductive`/`structure` declarations, `0` `sorry`/`admit`/`axiom`/`native_decide`/`bv_decide`/`partial`, `COLLECT_AXIOMS_EXHAUSTIVE_OK declarations=87` with axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`).
+   * Proves parametric n-ary `.npkg` v3 store DAG composition (`dag_compose_sound`, `dag_compose_append_sound`), generalized arbitrary subgraph zero-reproof hot-swap (`dag_subgraph_hotswap_preserves_root`, `dag_subgraph_hotswap_strict_speedup`), non-circular Genesis-anchored inductive Ouroboros soundness (`ouroboros_inductive_soundness`, `ouroboros_fixed_point_sound`), concrete 6-node Ouroboros Verifier DAG hot-swap over real x86-64 BLAKE3 bytes (`473 B` AVX2 `468` steps -> `427 B` AVX-512 EVEX `370` steps, `ouroboros_6node_verifier_dag_blake3_hotswap_exact`), and `5` constructive refutations (circular unanchored bootstrap, code-binding bypass, stack widening, CT downgrade, 4-way divergence).
+   * Verified live by all three independent kernels: `nanoda_bin` (strict `8 MiB` stack: `3,565` declarations, `0` errors), `con-ron --verified --jobs=1` (`3,199` declarations accepted), and `leanchecker-paranoid --fresh`; registered in `flake.nix` as `lean-tk-ouroboros-dag-functor` and `REQUIRED_LEAN_FILES` (`276` `.lean` files total).
+2. **Verus-Verified Genesis C1/C2 `DeltaCodeBinding` (`crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs` + `tools/noble-pcc-self/`):**
+   * `cargo --offline xtask verify-verus`: **`2,668` verified (`+31`), `0` errors** (`+ 118` in `noble-verified-cores`, `831/831` pinned obligations, `667` `spec_fns`, `387` `consts`, `0` forbidden tokens, `0` cfg bypasses, `0` truncated pins).
+   * Proves constant-time `DeltaCodeBinding` (`verify_genesis_delta_code_binding`), Ouroboros generation monotonicity (`verify_ouroboros_step_refinement`), 4-way fixed-point parity (`verify_ouroboros_four_way_fixedpoint`), private-field witnesses (`GenesisCodeBoundWitness`, `OuroborosStepWitness`, `OuroborosFixedPointWitness`), and `8` constructive Verus refutation/transitivity lemmas.
+   * Wired `canonical_admit_code_bound_genesis` into `tools/noble-pcc-self/` (`1,487 / 1,500` prod code lines), preserving fail-closed `E_NPKG_V3_BINDING_REQUIRED` on `canonical_admit_core`, with `8` new `compile_fail` doctests (`5/5` in `noble-pcc-self`, `3/3` in `noble-pcc-elf-core`) and `11/11` E2E tests (`genesis_code_bound_e2e` 3/3 + `minimal_admitter_parity` 8/8 incl. live AMD Zen 5 `PROT_NONE` 4-way DDC parity).
+3. **Live 10-Node Self-Hosted Ouroboros Noble Store (`crates/noble-store-core/src/ouroboros_store.rs` + `noble ouroboros` + `noble-iroh-store`):**
+   * `#![no_std]` + `alloc` 10-node canonical `.npkg` v3 store DAG (`6` verifier waist nodes `v_blake3..v_admit_root` + `4` compiler/store validators `noble_alpha_hash_prep`, `tv_cfg_regalloc`, `tv_peephole_equiv`, `tv_dag_link`), `5` new `compile_fail` doctests (`6/6` in `noble-store-core`), O(1) zero-reproof hot-swap (`v_blake3` Gen-1 `473 B / 468 steps` -> Gen-2 `427 B / 370 steps`, `parent_reproofs_required == 0`, `-98` steps), and live `noble ouroboros bootstrap/verify/status` + `noble-iroh-store ouroboros-{bootstrap,verify}` deployment (`receipt_blake3=dcee289a68c8bc1e63fc336f3a577e25a6641966b640ce0d013fef6f3175a9e0`, `four_way_parity=true`, `self_admitted=true`, `8/8` fail-closed negative controls).
+4. **Gate 23 Monotonic Ratchet & Upgraded Lattice DDC/Ouroboros DAG (`xtask/src/ouroboros_gate.rs` + `workflows/noble-ddc-bootstrap.ncl`):**
+   * Enforces all 5 Ouroboros pillars in `cargo xtask check-tcb-hygiene` (**`23/23` PASS**) and pins `ouroboros_store_tcb_nodes_min = 10` in `docs/ratchet-ledger.json` (zero headroom).
+   * Upgraded `workflows/noble-ddc-bootstrap.ncl` with 3 parallel Ouroboros stages feeding the 7-input Lattice `Merge` + `Condition` fail-closed gate while holding `workflows_ncl == 12 <= 12` (`nickel typecheck` + `lattice import` PASS).
+5. **Second-Stage Vein-Guided Unverified TCB Ratchet (`-5,231` prod LOC):**
+   * `unverified_tcb_prod_loc`: `33,939 -> 28,708` (`<= 28,730`, **`-35,217` LOC / `-55.1%`** vs `origin/main` `63,925`).
+   * `noble_pcc_prod_loc`: `7,879 -> 7,190` (`<= 7,210`, **`-8,782` LOC / `-55.0%`** vs `origin/main` `15,972`).
+   * `lean_kernel_nostd.rs` `4,022 -> 1,927`, `option_b_dag.rs` `2,477 -> 1,433`, `npkg_v3_core.rs` `1,931 -> 1,016`, `elf_view.rs` `1,007 -> 567`, `receipt.rs` `462 -> 213`, `npkg.rs` `653 -> 369`, `package_so.rs` `581 -> 377`.
+   * Vein across all 4 TCB crates: `clusters: 306 -> 186` (**`-69.3%`** from baseline `606`).
+
+== Scorecard Summary (`origin/main` `7cf777f1` -> Vault 97)
+
+* **Choke points & proofs upgraded:** Gate 23 live (`23/23`), Verus `2,637 -> 2,668` (`831/831` obligations, `0` errors), Lean `275 -> 276` (`NobleOuroborosDagFunctor` triple-kernel `3,565` decls), `+13` new `compile_fail` doctests (`5` store + `5` `noble-pcc-self` + `3` `noble-pcc-elf-core`), `ouroboros_store_tcb_nodes_min = 10`.
+* **Ratchets locked:** `docs/ratchet-ledger.json` (`noble_pcc_prod_loc <= 7210`, `unverified_tcb_prod_loc <= 28730`, `ouroboros_store_tcb_nodes_min == 10`), `xtask/src/hygiene.rs`, `docs/tcb-rule-ledger.json` (`59` bedrock files, `tcb_lock_verified: true`), `scripts/verus-reviewed-properties.json`, `docs/SCOPE_CARD.md`, `README.md`.
+* **Next highest-leverage target:** `non_rust_exec_map_files` (`8 -> 1`, leaving only `stage0_cic.c`), then migrating runtime `.npkg` v3 execution dispatch directly onto the Verus-verified `noble-pcc-self` Genesis admitter + store-resident `v_admit_root.npkg` to drive `unverified_tcb_prod_loc` below `10,000` LOC.
+
+Upstream Friction: none
