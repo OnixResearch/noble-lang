@@ -1,6 +1,7 @@
-// Noble SSA GPU Kernel — arch_id = 31: MoE Top-K Softmax Router (max_experts = 256)
-// Computes softmax(logits[0..num_e]), selects greedy Top-K experts, optionally renormalizes Top-K probs.
-// Grid: (1, 1, 1), LocalSize: (1, 1, 1), PushConstants: [num_experts, top_k, norm_topk_prob, 0]
+// Noble SSA GPU Kernel — arch_id = 31: Batched MoE Top-K Softmax Router (max_experts = 256)
+// Computes softmax(logits[tok*256 .. tok*256+num_e]), selects greedy Top-K experts into
+// ids[tok*top_k ..] & wts[tok*top_k ..], optionally renormalizes Top-K probs.
+// Grid: (batch, 1, 1), LocalSize: (1, 1, 1), PushConstants: [num_experts, top_k, norm_topk_prob, 0]
 
 gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
     @buf(0) %logits : buf<f32>
@@ -8,19 +9,24 @@ gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
     @buf(2) %wts    : buf<f32>
     @wg %probs : wg<f32>[256]
 
+    %tok       = gpu.wg_id.x
     %num_e     = pc.u32 0
     %top_k     = pc.u32 1
     %norm_flag = pc.u32 2
 
-    %c0      = const.u32 0
-    %c1      = const.u32 1
-    %cf0     = const.f32 0.0
-    %cf1     = const.f32 1.0
-    %neg_big = const.f32 -1.0e30
+    %c0       = const.u32 0
+    %c1       = const.u32 1
+    %c256     = const.u32 256
+    %cf0      = const.f32 0.0
+    %cf1      = const.f32 1.0
+    %neg_big  = const.f32 -1.0e30
+    %log_base = u32.mul %tok, %c256
+    %out_base = u32.mul %tok, %top_k
 
     // Pass 1: find max logit
     for (%i1: u32 = %c0, %mx: f32 = %neg_big) bounded u32.ult %i1, %num_e {
-        %vl1  = buf.load %logits[%i1]
+        %li1  = u32.add %log_base, %i1
+        %vl1  = buf.load %logits[%li1]
         %mx_n = f32.max %mx, %vl1
         %i1_n = u32.add %i1, %c1
         next (%i1_n, %mx_n)
@@ -28,7 +34,8 @@ gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
 
     // Pass 2: compute unnormalized exp(logit - max) into probs[] + sum
     for (%i2: u32 = %c0, %sum: f32 = %cf0) bounded u32.ult %i2, %num_e {
-        %vl2   = buf.load %logits[%i2]
+        %li2   = u32.add %log_base, %i2
+        %vl2   = buf.load %logits[%li2]
         %diff  = f32.sub %vl2, %mx
         %ev    = f32.exp %diff
         wg.store %probs[%i2], %ev
@@ -51,8 +58,9 @@ gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
         }
         wg.store %probs[%bi], %neg_big
         %prob_k  = f32.mul %bv, %inv_sum
-        buf.store %ids[%k], %bi
-        buf.store %wts[%k], %prob_k
+        %ok      = u32.add %out_base, %k
+        buf.store %ids[%ok], %bi
+        buf.store %wts[%ok], %prob_k
         %ksum_n  = f32.add %ksum, %prob_k
         %k_n     = u32.add %k, %c1
         next (%k_n, %ksum_n)
@@ -64,9 +72,10 @@ gpu_kernel @noble_moe_topk_router_f32 local_size(1, 1, 1) {
     %scale_f  = select %do_norm, %inv_ksum, %cf1
     if %do_norm {
         for (%n: u32 = %c0) bounded u32.ult %n, %top_k {
-            %vwn  = buf.load %wts[%n]
+            %on   = u32.add %out_base, %n
+            %vwn  = buf.load %wts[%on]
             %vwns = f32.mul %vwn, %scale_f
-            buf.store %wts[%n], %vwns
+            buf.store %wts[%on], %vwns
             %n_n  = u32.add %n, %c1
             next (%n_n)
         }
