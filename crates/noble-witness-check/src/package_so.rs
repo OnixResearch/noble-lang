@@ -8,7 +8,7 @@ use noble_pcc::{
 };
 use noble_pcc_elf_core::elf64_loader::{elf_sysv_hash, parse_elf64_header, read_u16_le, read_u32_le, read_u64_le, Elf64HeaderInfo, PtLoadEntry, ELF64_PHENTSIZE, ET_DYN, PF_R, PF_W, PF_X};
 use serde::{Deserialize, Serialize};
-use crate::{decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, werr, WitnessCheckError, OFFLINE_STRUCTURAL_MODE};
+use crate::{decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, wc_getters, werr, WitnessCheckError, OFFLINE_STRUCTURAL_MODE};
 
 pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
@@ -33,41 +33,29 @@ mod envelope;
 use envelope::{verify_lms_boundary_envelope, verify_lms_boundary_envelope_v2};
 pub use envelope::{
     canonical_boundary_package_signing_message, canonical_boundary_package_signing_message_v2,
-    BoundaryPackageSigningInputs, BoundaryPackageSigningInputsV2,
-    UntrustedBoundaryPackageLmsEnvelope, UntrustedBoundaryPackageLmsEnvelopeV2,
+    BoundaryPackageSigningInputs, BoundaryPackageSigningInputsV2, UntrustedBoundaryPackageLmsEnvelope, UntrustedBoundaryPackageLmsEnvelopeV2,
 };
 
 macro_rules! req_so { ($c:expr, $code:expr, $msg:expr) => { if !$c { return Err(werr($code, $msg)); } }; }
-macro_rules! so_getters {
-    ($($k:ident $n:ident : $t:ty);* $(;)?) => { $( so_getters!(@1 $k $n : $t); )* };
-    (@1 copy $n:ident : $t:ty) => { pub const fn $n(&self) -> $t { self.$n } };
-    (@1 str $n:ident : $t:ty) => { pub fn $n(&self) -> &str { &self.$n } };
-}
 
 pub(crate) fn hash_len_prefixed_strs(h: &mut blake3::Hasher, parts: &[&str]) {
     for &p in parts { h.update(&(p.len() as u64).to_le_bytes()); h.update(p.as_bytes()); h.update(&[0u8]); }
 }
-
 pub fn compute_impl_cert_blake3(abi_id: &str, so_blake3: &str, symbol_text_blake3: &str, ssa_blake3: &str, merkle_v2_blake3: &str, release_receipt_blake3: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(IMPL_CERT_DOMAIN.as_bytes());
-    h.update(&[0u8]);
+    let mut h = blake3::Hasher::new(); h.update(IMPL_CERT_DOMAIN.as_bytes()); h.update(&[0u8]);
     hash_len_prefixed_strs(&mut h, &[abi_id, so_blake3, symbol_text_blake3, ssa_blake3, merkle_v2_blake3, release_receipt_blake3]);
     h.finalize().to_hex().to_string()
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)]
 struct UntrustedElfSecuritySummary { elf_type: String, wx_clean: bool, pt_load_count: usize, dt_needed_count: usize, dt_init_present: bool, dt_fini_present: bool, dt_textrel_present: bool, dt_reloc_present: bool }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)]
 struct UntrustedBoundaryPccAdmission {
     receipt_schema: String, subject_kind: String, trust_model: String, nanoda_stack_size_bytes: u64, stmt_blake3: String, semantics_blake3: String,
     pcc_receipt_filename: String, pcc_receipt_blake3: String, release_receipt_blake3: String, release_receipt: serde_json::Value,
     lms_envelope_filename: String, lms_envelope_blake3: String, lms_pubkey_hex: String, lms_leaf_index_q: u32, lms_envelope: UntrustedBoundaryPackageLmsEnvelope,
 }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)]
 struct UntrustedBoundaryManifest {
     schema: String, admission_status: String, trust_role: String, fn_name: String, so_filename: String, header_filename: String, alloc_map_filename: String,
     spec_id: String, contract_id: String, abi_id: String, dossier_blake3: String, ssa_blake3: String, merkle_v2_blake3: String, so_blake3: String, so_size_bytes: usize,
@@ -76,7 +64,6 @@ struct UntrustedBoundaryManifest {
     pcc_admission: Option<UntrustedBoundaryPccAdmission>, payload_blake3: String, keyed_mac_blake3: String, export_aliases: BTreeMap<String, String>,
 }
 
-/// Sealed static `.so` verification verdict (`Serialize` ONLY, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedPackageSoWitness {
     status: &'static str, authenticated: bool, admitted: bool, verified: bool, verification_mode: &'static str, live_replayed: bool,
@@ -86,7 +73,7 @@ pub struct VerifiedPackageSoWitness {
     exec_pt_load_count: usize, wx_clean: bool, dt_needed_count: usize, lms_leaf_index_q: u32, lms_pubkey_blake3: String,
 }
 impl VerifiedPackageSoWitness {
-    so_getters!(
+    wc_getters!(
         copy status: &'static str; copy authenticated: bool; copy admitted: bool; copy verified: bool; copy live_replayed: bool;
         copy independent_kernel_verified: bool; copy verification_mode: &'static str; str so_blake3: &str; str artifact_blake3: &str;
         copy unverified_text_bytes: u64; copy verified_text_bytes: usize; copy exported_symbol_count: usize;
@@ -135,30 +122,27 @@ fn map_vaddr_range_in_pt_loads<'a>(so_bytes: &'a [u8], pt_loads: &[PtLoadEntry],
 }
 
 fn set_unique_dt(slot: &mut Option<u64>, val: u64, name: &str) -> Result<(), WitnessCheckError> {
-    req_so!(slot.replace(val).is_none(), "E_WITNESS_ELF_DYNAMIC", format!("duplicate {name} in PT_DYNAMIC"));
-    Ok(())
+    req_so!(slot.replace(val).is_none(), "E_WITNESS_ELF_DYNAMIC", format!("duplicate {name} in PT_DYNAMIC")); Ok(())
 }
 
 fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtLoadEntry]) -> Result<DynSymMeta, WitnessCheckError> {
-    let (mut pt_dynamic_count, mut gnu_stack_count) = (0usize, 0usize);
+    let (mut pt_dyn, mut gnu_stack) = (0usize, 0usize);
     let (mut dt_hash, mut dt_strtab, mut dt_symtab, mut dt_strsz, mut dt_syment, mut dt_soname, mut dt_flags) = (None, None, None, None, None, None, None);
+    let ph_err = |m: &str| werr("E_WITNESS_ELF_PHDR", m);
     for idx in 0..phnum {
-        let base = idx.checked_mul(usize::from(ELF64_PHENTSIZE)).and_then(|o| phoff.checked_add(o)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR overflow"))?;
-        let (p_type, p_flags) = (read_u32_le(so_bytes, base).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR"))?, read_u32_le(so_bytes, base.saturating_add(4)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PHDR flags"))?);
+        let base = idx.checked_mul(usize::from(ELF64_PHENTSIZE)).and_then(|o| phoff.checked_add(o)).ok_or_else(|| ph_err("PHDR overflow"))?;
+        let (p_type, p_flags) = (read_u32_le(so_bytes, base).ok_or_else(|| ph_err("PHDR"))?, read_u32_le(so_bytes, base.saturating_add(4)).ok_or_else(|| ph_err("PHDR flags"))?);
         match p_type {
             PT_INTERP => return Err(werr("E_WITNESS_ELF_INTERP_FORBIDDEN", "forbidden PT_INTERP")),
             PT_TLS => return Err(werr("E_WITNESS_ELF_TLS_FORBIDDEN", "forbidden PT_TLS")),
-            PT_GNU_STACK => { req_so!((p_flags & PF_X) == 0, "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", "PT_GNU_STACK has PF_X"); gnu_stack_count = gnu_stack_count.saturating_add(1); }
+            PT_GNU_STACK => { req_so!((p_flags & PF_X) == 0, "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", "PT_GNU_STACK has PF_X"); gnu_stack = gnu_stack.saturating_add(1); }
             PT_DYNAMIC => {
-                pt_dynamic_count = pt_dynamic_count.saturating_add(1);
-                req_so!(pt_dynamic_count == 1, "E_WITNESS_ELF_PHDR", "multiple PT_DYNAMIC headers");
-                let (p_off_u64, p_vaddr, p_filesz, p_memsz) = (
-                    read_u64_le(so_bytes, base.saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "off"))?, read_u64_le(so_bytes, base.saturating_add(16)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "vaddr"))?,
-                    read_u64_le(so_bytes, base.saturating_add(32)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "filesz"))?, read_u64_le(so_bytes, base.saturating_add(40)).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "memsz"))?,
-                );
+                pt_dyn = pt_dyn.saturating_add(1); req_so!(pt_dyn == 1, "E_WITNESS_ELF_PHDR", "multiple PT_DYNAMIC headers");
+                let ru64 = |off: usize, m: &str| read_u64_le(so_bytes, base.saturating_add(off)).ok_or_else(|| ph_err(m));
+                let (p_off_u64, p_vaddr, p_filesz, p_memsz) = (ru64(8, "off")?, ru64(16, "vaddr")?, ru64(32, "filesz")?, ru64(40, "memsz")?);
                 req_so!(p_memsz == p_filesz && p_filesz >= 16 && p_filesz.is_multiple_of(16), "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC size invalid");
-                let (p_off, p_sz) = (usize::try_from(p_off_u64).map_err(|_| werr("E_WITNESS_ELF_PHDR", "off"))?, usize::try_from(p_filesz).map_err(|_| werr("E_WITNESS_ELF_PHDR", "sz"))?);
-                let end = p_off.checked_add(p_sz).filter(|&e| e <= so_bytes.len()).ok_or_else(|| werr("E_WITNESS_ELF_PHDR", "PT_DYNAMIC OOB"))?;
+                let (p_off, p_sz) = (usize::try_from(p_off_u64).map_err(|_| ph_err("off"))?, usize::try_from(p_filesz).map_err(|_| ph_err("sz"))?);
+                let end = p_off.checked_add(p_sz).filter(|&e| e <= so_bytes.len()).ok_or_else(|| ph_err("PT_DYNAMIC OOB"))?;
                 let raw_dyn = &so_bytes[p_off..end];
                 req_so!(map_vaddr_range_in_pt_loads(so_bytes, pt_loads, p_vaddr, p_filesz, "PT_DYNAMIC")? == raw_dyn, "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH", "PT_DYNAMIC split-view");
                 let (mut cur, mut saw_null) = (0usize, false);
@@ -180,8 +164,8 @@ fn audit_pt_dynamic(so_bytes: &[u8], phoff: usize, phnum: usize, pt_loads: &[PtL
             _ => {}
         }
     }
-    req_so!(pt_dynamic_count == 1, "E_WITNESS_ELF_PHDR", format!("expected 1 PT_DYNAMIC, found {pt_dynamic_count}"));
-    req_so!(gnu_stack_count == 1, "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", format!("expected 1 non-exec PT_GNU_STACK, found {gnu_stack_count}"));
+    req_so!(pt_dyn == 1, "E_WITNESS_ELF_PHDR", format!("expected 1 PT_DYNAMIC, found {pt_dyn}"));
+    req_so!(gnu_stack == 1, "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN", format!("expected 1 non-exec PT_GNU_STACK, found {gnu_stack}"));
     req_so!(dt_syment == Some(ELF64_SYM_SIZE), "E_WITNESS_ELF_DYNAMIC", "bad DT_SYMENT");
     let (Some(dt_hash), Some(dt_strtab), Some(dt_symtab), Some(dt_strsz)) = (dt_hash, dt_strtab, dt_symtab, dt_strsz) else { return Err(werr("E_WITNESS_ELF_DYNAMIC", "PT_DYNAMIC missing required tags")); };
     req_so!(dt_strsz > 0, "E_WITNESS_ELF_DYNAMIC", "DT_STRSZ must be > 0");
@@ -195,15 +179,16 @@ fn read_dynstr_cstr(dynstr: &[u8], off: u32) -> Result<&str, WitnessCheckError> 
 }
 
 fn lookup_sysv_hash(hash_tbl: &[u8], nbucket: u32, nchain: u32, dynsym: &[u8], dynstr: &[u8], target: &str) -> Result<Option<u32>, WitnessCheckError> {
-    let bucket_idx = usize::try_from(elf_sysv_hash(target.as_bytes()).checked_rem(nbucket).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "nbucket == 0"))?).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "bucket"))?;
-    let chains_base = usize::try_from(nbucket).ok().and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "nbucket"))?;
-    let (mut cur, mut steps) = (read_u32_le(hash_tbl, bucket_idx.saturating_mul(4).saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "bucket"))?, 0u32);
+    let he = |m: &str| werr("E_WITNESS_ELF_DYNSYM_HASH", m);
+    let bucket_idx = usize::try_from(elf_sysv_hash(target.as_bytes()).checked_rem(nbucket).ok_or_else(|| he("nbucket == 0"))?).map_err(|_| he("bucket"))?;
+    let chains_base = usize::try_from(nbucket).ok().and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_add(8)).ok_or_else(|| he("nbucket"))?;
+    let (mut cur, mut steps) = (read_u32_le(hash_tbl, bucket_idx.saturating_mul(4).saturating_add(8)).ok_or_else(|| he("bucket"))?, 0u32);
     while cur != 0 {
         req_so!(steps < nchain && cur < nchain, "E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH cycle or OOB");
-        let sym_i = usize::try_from(cur).map_err(|_| werr("E_WITNESS_ELF_DYNSYM_HASH", "sym idx"))?;
+        let sym_i = usize::try_from(cur).map_err(|_| he("sym idx"))?;
         let st_name = read_u32_le(dynsym, sym_i.saturating_mul(24)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "dynsym truncated"))?;
         if read_dynstr_cstr(dynstr, st_name)? == target { return Ok(Some(cur)); }
-        cur = read_u32_le(hash_tbl, sym_i.saturating_mul(4).saturating_add(chains_base)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "chain"))?;
+        cur = read_u32_le(hash_tbl, sym_i.saturating_mul(4).saturating_add(chains_base)).ok_or_else(|| he("chain"))?;
         steps = steps.saturating_add(1);
     }
     Ok(None)
@@ -220,26 +205,28 @@ fn audit_so_exec_zero_unverified(so_bytes: &[u8], symbol_name: Option<&str>, exp
     let exec_end_vaddr = seg.p_vaddr.checked_add(seg.p_filesz).ok_or_else(|| werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", "PF_X overflow"))?;
     let dynstr = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_strtab, dyn_meta.dt_strsz, "DT_STRTAB")?;
     req_so!(dynstr.first() == Some(&0u8), "E_WITNESS_ELF_DYNSYM", "DT_STRTAB must begin with NUL");
+    let he = |m: &str| werr("E_WITNESS_ELF_DYNSYM_HASH", m);
     let hash_hdr = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_hash, 8, "DT_HASH")?;
-    let (nbucket, nchain) = (read_u32_le(hash_hdr, 0).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "nbucket"))?, read_u32_le(hash_hdr, 4).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "nchain"))?);
+    let (nbucket, nchain) = (read_u32_le(hash_hdr, 0).ok_or_else(|| he("nbucket"))?, read_u32_le(hash_hdr, 4).ok_or_else(|| he("nchain"))?);
     req_so!(nbucket != 0 && (2..=MAX_DYNSYM_ENTRIES).contains(&nchain), "E_WITNESS_ELF_DYNSYM_HASH", "invalid DT_HASH header");
-    let hash_bytes = u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|n| n.checked_add(2)).and_then(|n| n.checked_mul(4)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH overflow"))?;
-    let hash_tbl = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_hash, hash_bytes, "DT_HASH")?;
-    for i in 0..u64::from(nbucket).checked_add(u64::from(nchain)).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "len"))? {
-        req_so!(read_u32_le(hash_tbl, i.saturating_mul(4).saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM_HASH", "trunc"))? < nchain, "E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH entry OOB");
+    let total_words = u64::from(nbucket).checked_add(u64::from(nchain)).ok_or_else(|| he("DT_HASH overflow"))?;
+    let hash_tbl = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_hash, total_words.checked_add(2).and_then(|n| n.checked_mul(4)).ok_or_else(|| he("DT_HASH overflow"))?, "DT_HASH")?;
+    for i in 0..usize::try_from(total_words).map_err(|_| he("len"))? {
+        req_so!(read_u32_le(hash_tbl, i.saturating_mul(4).saturating_add(8)).ok_or_else(|| he("trunc"))? < nchain, "E_WITNESS_ELF_DYNSYM_HASH", "DT_HASH entry OOB");
     }
-    let dynsym = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_symtab, u64::from(nchain).checked_mul(ELF64_SYM_SIZE).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "overflow"))?, "DT_SYMTAB")?;
+    let se = |m: &str| werr("E_WITNESS_ELF_DYNSYM", m);
+    let dynsym = map_vaddr_range_in_pt_loads(so_bytes, pt_loads, dyn_meta.dt_symtab, u64::from(nchain).checked_mul(ELF64_SYM_SIZE).ok_or_else(|| se("overflow"))?, "DT_SYMTAB")?;
     req_so!(dynsym[..24].iter().all(|&b| b == 0), "E_WITNESS_ELF_DYNSYM", "dynsym[0] must be zero");
 
-    let (nchain_cap, max_dynsym) = (usize::try_from(nchain).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "nchain"))?, usize::try_from(MAX_DYNSYM_ENTRIES).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "cap"))?);
+    let (nchain_cap, max_dynsym) = (usize::try_from(nchain).map_err(|_| se("nchain"))?, usize::try_from(MAX_DYNSYM_ENTRIES).map_err(|_| se("cap"))?);
     let (mut func_ranges, mut exported_symbols, mut seen_names, mut selected_sym) = (Vec::with_capacity(nchain_cap), BTreeMap::new(), BTreeSet::new(), None);
     for idx in 1..nchain {
-        let base = usize::try_from(idx).map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "idx"))?.saturating_mul(24);
+        let base = usize::try_from(idx).map_err(|_| se("idx"))?.saturating_mul(24);
         let (st_name, st_info, st_shndx, st_value, st_size) = (
-            read_u32_le(dynsym, base).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_name"))?, dynsym[base.saturating_add(4)],
-            read_u16_le(dynsym, base.saturating_add(6)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_shndx"))?,
-            read_u64_le(dynsym, base.saturating_add(8)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_value"))?,
-            read_u64_le(dynsym, base.saturating_add(16)).ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_size"))?,
+            read_u32_le(dynsym, base).ok_or_else(|| se("st_name"))?, dynsym[base.saturating_add(4)],
+            read_u16_le(dynsym, base.saturating_add(6)).ok_or_else(|| se("st_shndx"))?,
+            read_u64_le(dynsym, base.saturating_add(8)).ok_or_else(|| se("st_value"))?,
+            read_u64_le(dynsym, base.saturating_add(16)).ok_or_else(|| se("st_size"))?,
         );
         let (st_bind, st_type) = (st_info >> 4, st_info & 0xf);
         req_so!(st_type != STT_GNU_IFUNC, "E_WITNESS_ELF_IFUNC_FORBIDDEN", "STT_GNU_IFUNC forbidden");
@@ -304,7 +291,6 @@ pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubke
     let parsed_val = parse_strict_json(manifest_json, "E_WITNESS_DUPLICATE_JSON_KEY", "E_WITNESS_INVALID_JSON", "package manifest")?;
     let schema_str = parsed_val.get("schema").and_then(serde_json::Value::as_str).ok_or_else(|| werr("E_WITNESS_PACKAGE_SCHEMA", "missing `schema`"))?.to_string();
     let actual_so_b3 = *blake3::hash(so_bytes).as_bytes();
-
     if schema_str == BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA || schema_str == BOUNDARY_PACKAGE_LMS_ENVELOPE_V2_SCHEMA {
         let (id, leaf_q, pubkey_b3) = if schema_str == BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
             let env: UntrustedBoundaryPackageLmsEnvelope = serde_json::from_value(parsed_val).map_err(|e| werr("E_WITNESS_PACKAGE_PARSE", format!("LMS envelope decode: {e}")))?;
@@ -316,10 +302,8 @@ pub(crate) fn verify_package_so_base(so_bytes: &[u8], manifest_json: &str, pubke
             (VerifiedPackageIdentity { spec_id: i.spec_id, contract_id: i.contract_id, abi_id: i.abi_id, so_blake3: i.so_blake3, symbol_text_blake3: i.symbol_text_blake3 }, q, pk)
         };
         req_so!(actual_so_b3 == id.so_blake3, "E_WITNESS_SO_DIGEST_MISMATCH", ".so BLAKE3 != LMS-signed");
-        let audited = audit_so_exec_zero_unverified(so_bytes, symbol_override, Some(&id.symbol_text_blake3))?;
-        return Ok((schema_str, id, audited, leaf_q, pubkey_b3));
+        return Ok((schema_str, id, audit_so_exec_zero_unverified(so_bytes, symbol_override, Some(&id.symbol_text_blake3))?, leaf_q, pubkey_b3));
     }
-
     req_so!(schema_str == BOUNDARY_PACKAGE_SCHEMA, "E_WITNESS_PACKAGE_SCHEMA", format!("unsupported schema `{schema_str}`"));
     let UntrustedBoundaryManifest {
         schema, admission_status, trust_role, fn_name, so_filename, header_filename, alloc_map_filename, spec_id, contract_id, abi_id,

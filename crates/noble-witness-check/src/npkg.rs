@@ -11,7 +11,7 @@ use noble_verify_core::npkg_core::{
 };
 use serde::{Deserialize, Serialize};
 use crate::{
-    bound::CertifiedExecutionBound, decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, werr, WitnessCheckError,
+    bound::CertifiedExecutionBound, decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, wc_getters, werr, WitnessCheckError,
     package_so::{audit_so_exported_symbols, extract_single_wx_clean_pf_x, hash_len_prefixed_strs, verify_package_so_base, AUTHENTICATED_UNREPLAYED_STATUS},
 };
 
@@ -23,8 +23,7 @@ pub use pinned::{parse_pinned_spec_manifest_json, PinnedSpecPolicy, NPKG_PINNED_
 mod v3_helpers;
 pub(crate) use v3_helpers::{mint_v3_replayed_witness, mint_v3_symbol_entry, verify_v3_pinned_spec_policy, V3ReplayedWitnessArgs};
 
-pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
-pub const NPKG_MAGIC_FAT_V2: [u8; 8] = NPKG_MAGIC_V2;
+pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00"; pub const NPKG_MAGIC_FAT_V2: [u8; 8] = NPKG_MAGIC_V2;
 pub const NPKG_VERSION: u32 = 1; pub const NPKG_VERSION_FAT_V2: u32 = NPKG_VERSION_V2;
 pub const NPKG_HEADER_SIZE: usize = 512; pub const NPKG_HEADER_HASH_COVERED: usize = 480;
 pub const NPKG_PAGE_SIZE: u64 = 4096; pub const NPKG_SECTION_ALIGN: u64 = 8;
@@ -44,14 +43,6 @@ pub const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN: &str = "noble-symbol-receipt-bund
 const MAX_PUBKEY_JSON_BYTES: u64 = 64 * 1024; const MAX_PINNED_SPEC_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 macro_rules! req_npkg { ($c:expr, $code:expr, $msg:expr) => { if !$c { return Err(werr($code, $msg)); } }; }
-macro_rules! npkg_getters {
-    ($($k:ident $n:ident : $t:ty);* $(;)?) => { $( npkg_getters!(@1 $k $n : $t); )* };
-    (@1 copy $n:ident : $t:ty) => { pub const fn $n(&self) -> $t { self.$n } };
-    (@1 str $n:ident : $t:ty) => { pub fn $n(&self) -> &str { &self.$n } };
-    (@1 opt_str $n:ident : $t:ty) => { pub fn $n(&self) -> Option<&str> { self.$n.as_deref() } };
-    (@1 opt_ref $n:ident : $t:ty) => { pub fn $n(&self) -> Option<&$t> { self.$n.as_ref() } };
-    (@1 slice $n:ident : $t:ty) => { pub fn $n(&self) -> &[$t] { &self.$n } };
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageSoLiveReplayConfig { pub symbol_exports_dir: Option<std::path::PathBuf>, pub lean_bin: std::path::PathBuf, pub nanoda_bin: Option<std::path::PathBuf>, pub con_ron_bin: Option<std::path::PathBuf>, pub leanchecker_paranoid_bin: Option<std::path::PathBuf>, pub timeout_ms: u64 }
@@ -67,11 +58,8 @@ pub struct NpkgVerifyPolicyRequest<'a> { pub npkg_bytes: &'a [u8], pub auth: Npk
 pub struct SymbolReceiptDigestInput<'a> { pub symbol_name: &'a str, pub spec_id: &'a str, pub abi_id: &'a str, pub artifact_blake3: &'a str, pub stmt_blake3: &'a str, pub claim_id: &'a str, pub independent_kernel_verified: bool, pub release_receipt_blake3: &'a str, pub lms_receipt_signature_hex: Option<&'a str> }
 
 pub fn compute_symbol_receipt_bundle_blake3(schema: &str, spec_id: &str, contract_id: &str, abi_id: &str, so_blake3: &str, entries: &[SymbolReceiptDigestInput<'_>]) -> String {
-    let mut sorted = entries.to_vec();
-    sorted.sort_by(|a, b| a.symbol_name.cmp(b.symbol_name));
-    let mut h = blake3::Hasher::new();
-    h.update(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
+    let mut sorted = entries.to_vec(); sorted.sort_by(|a, b| a.symbol_name.cmp(b.symbol_name));
+    let mut h = blake3::Hasher::new(); h.update(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN.as_bytes()); h.update(&[0u8]);
     hash_len_prefixed_strs(&mut h, &[schema, spec_id, contract_id, abi_id, so_blake3]);
     h.update(&(sorted.len() as u64).to_le_bytes());
     for SymbolReceiptDigestInput { symbol_name, spec_id: es, abi_id: ea, artifact_blake3, stmt_blake3, claim_id, independent_kernel_verified, release_receipt_blake3, lms_receipt_signature_hex } in sorted {
@@ -81,23 +69,19 @@ pub fn compute_symbol_receipt_bundle_blake3(schema: &str, spec_id: &str, contrac
     h.finalize().to_hex().to_string()
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)]
 struct UntrustedWitnessSymbolEntry {
     symbol_name: String, spec_id: String, abi_id: String, artifact_blake3: String, stmt_blake3: String, claim_id: String,
     independent_kernel_verified: bool, release_receipt_blake3: String, release_receipt: UntrustedReceipt,
     lms_receipt_signature_hex: Option<String>, option_b_export_path: Option<String>, option_b_export: Option<serde_json::Value>,
 }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)]
 struct UntrustedWitnessBundle { schema: String, spec_id: String, contract_id: String, abi_id: String, so_blake3: String, bundle_blake3: String, signature_kind: String, lms_signature_hex: String, symbols: Vec<UntrustedWitnessSymbolEntry> }
 
-/// Sealed verified `.npkg` flat symbol table entry (`Serialize` ONLY, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgSymbol { name: String, offset: u32, size: u32, stack_bound: u32, isa: String, vaddr: u64, slice_blake3: String }
-impl VerifiedNpkgSymbol { npkg_getters!(str name: &str; copy offset: u32; copy size: u32; copy stack_bound: u32; str isa: &str; copy vaddr: u64; str slice_blake3: &str;); }
+impl VerifiedNpkgSymbol { wc_getters!(str name: &str; copy offset: u32; copy size: u32; copy stack_bound: u32; str isa: &str; copy vaddr: u64; str slice_blake3: &str;); }
 
-/// Sealed `.npkg` verification verdict (`Serialize` ONLY, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgWitness {
     schema: &'static str, status: &'static str,
@@ -112,7 +96,7 @@ pub struct VerifiedNpkgWitness {
     #[serde(skip_serializing_if = "Option::is_none")] target_isa: Option<String>,
 }
 impl VerifiedNpkgWitness {
-    npkg_getters!(
+    wc_getters!(
         copy schema: &'static str; copy status: &'static str; copy verification_depth: Option<&'static str>; copy code_bound: Option<bool>;
         copy auth_mode: &'static str; copy authenticated: bool; copy admitted: bool; copy verified: bool; copy live_replayed: bool;
         copy independent_kernel_verified: bool; copy unverified_text_bytes: u64; copy uncovered_text_bytes: u64; copy wx_clean: bool;
@@ -141,20 +125,15 @@ pub(crate) fn uncovered_span_bytes(exec_text_len: u64, spans: impl Iterator<Item
 }
 
 fn map_core_npkg_err(NpkgCoreError { kind, code: _, message }: NpkgCoreError) -> WitnessCheckError {
+    use NpkgCoreErrorKind as K;
     werr(match kind {
-        NpkgCoreErrorKind::TooShort => "E_NPKG_TOO_SHORT", NpkgCoreErrorKind::TooLarge => "E_NPKG_TOO_LARGE",
-        NpkgCoreErrorKind::BadMagic => "E_NPKG_BAD_MAGIC", NpkgCoreErrorKind::BadVersion => "E_NPKG_BAD_VERSION",
-        NpkgCoreErrorKind::UnknownFlags => "E_NPKG_UNKNOWN_FLAGS", NpkgCoreErrorKind::NonZeroReserved => "E_NPKG_NONZERO_RESERVED",
-        NpkgCoreErrorKind::FlagMismatch => "E_NPKG_FLAG_MISMATCH", NpkgCoreErrorKind::LengthMismatch => "E_NPKG_LENGTH_MISMATCH",
-        NpkgCoreErrorKind::HeaderHashMismatch => "E_NPKG_HEADER_HASH_MISMATCH", NpkgCoreErrorKind::BadSymtab => "E_NPKG_BAD_SYMTAB_ENTRY_SIZE",
-        NpkgCoreErrorKind::SectionOob => "E_NPKG_SECTION_OOB", NpkgCoreErrorKind::Unaligned => "E_NPKG_UNALIGNED_SECTION",
-        NpkgCoreErrorKind::Overlap => "E_NPKG_OVERLAP", NpkgCoreErrorKind::PaddingTamper => "E_NPKG_NONZERO_PADDING",
-        NpkgCoreErrorKind::SectionHashMismatch => "E_NPKG_SECTION_HASH_MISMATCH", NpkgCoreErrorKind::ArtifactHashMismatch => "E_NPKG_ARTIFACT_HASH_MISMATCH",
-        NpkgCoreErrorKind::BadSymbol | NpkgCoreErrorKind::SymbolForged => "E_NPKG_BAD_SYMBOL",
-        NpkgCoreErrorKind::DuplicateSymbol => "E_NPKG_DUPLICATE_SYMBOL", NpkgCoreErrorKind::UnknownIsa => "E_NPKG_UNKNOWN_ISA",
-        NpkgCoreErrorKind::InvalidFat => "E_NPKG_INVALID_FAT", NpkgCoreErrorKind::DuplicateIsaProfile => "E_NPKG_DUPLICATE_ISA",
-        NpkgCoreErrorKind::SliceHashMismatch => "E_NPKG_SLICE_HASH_MISMATCH", NpkgCoreErrorKind::SpecIdMismatch => "E_NPKG_IDENTITY_MISMATCH",
-        NpkgCoreErrorKind::ExecTextHashMismatch => "E_NPKG_EXEC_TEXT_MISMATCH", NpkgCoreErrorKind::LmsSignatureInvalid => "E_NPKG_APPROVAL_INVALID",
+        K::TooShort => "E_NPKG_TOO_SHORT", K::TooLarge => "E_NPKG_TOO_LARGE", K::BadMagic => "E_NPKG_BAD_MAGIC", K::BadVersion => "E_NPKG_BAD_VERSION",
+        K::UnknownFlags => "E_NPKG_UNKNOWN_FLAGS", K::NonZeroReserved => "E_NPKG_NONZERO_RESERVED", K::FlagMismatch => "E_NPKG_FLAG_MISMATCH",
+        K::LengthMismatch => "E_NPKG_LENGTH_MISMATCH", K::HeaderHashMismatch => "E_NPKG_HEADER_HASH_MISMATCH", K::BadSymtab => "E_NPKG_BAD_SYMTAB_ENTRY_SIZE",
+        K::SectionOob => "E_NPKG_SECTION_OOB", K::Unaligned => "E_NPKG_UNALIGNED_SECTION", K::Overlap => "E_NPKG_OVERLAP", K::PaddingTamper => "E_NPKG_NONZERO_PADDING",
+        K::SectionHashMismatch => "E_NPKG_SECTION_HASH_MISMATCH", K::ArtifactHashMismatch => "E_NPKG_ARTIFACT_HASH_MISMATCH", K::BadSymbol | K::SymbolForged => "E_NPKG_BAD_SYMBOL",
+        K::DuplicateSymbol => "E_NPKG_DUPLICATE_SYMBOL", K::UnknownIsa => "E_NPKG_UNKNOWN_ISA", K::InvalidFat => "E_NPKG_INVALID_FAT", K::DuplicateIsaProfile => "E_NPKG_DUPLICATE_ISA",
+        K::SliceHashMismatch => "E_NPKG_SLICE_HASH_MISMATCH", K::SpecIdMismatch => "E_NPKG_IDENTITY_MISMATCH", K::ExecTextHashMismatch => "E_NPKG_EXEC_TEXT_MISMATCH", K::LmsSignatureInvalid => "E_NPKG_APPROVAL_INVALID",
     }, message)
 }
 
@@ -165,9 +144,9 @@ fn verify_npkg_container(bytes: &[u8]) -> Result<VerifiedNpkgContainer<'_>, Witn
     req_npkg!(cv.metadata_off().is_multiple_of(NPKG_SECTION_ALIGN) && (cv.witness_len() == 0 || cv.witness_off().is_multiple_of(NPKG_SECTION_ALIGN)) && (cv.approval_len() == 0 || cv.approval_off().is_multiple_of(NPKG_SECTION_ALIGN)), "E_NPKG_UNALIGNED_SECTION", "section not 8-byte aligned");
     let (spec_id, contract_id, abi_id) = (*cv.spec_id(), *cv.contract_id(), *cv.abi_id());
     let meta_val = parse_strict_json(std::str::from_utf8(cv.metadata_slice()).map_err(|e| werr("E_NPKG_INVALID_METADATA", format!("metadata UTF-8: {e}")))?, "E_WITNESS_DUPLICATE_JSON_KEY", "E_NPKG_INVALID_METADATA", "npkg metadata")?;
-    for (field, expected_b3) in [("spec_id", &spec_id), ("contract_id", &contract_id), ("abi_id", &abi_id)] {
+    for (field, exp) in [("spec_id", &spec_id), ("contract_id", &contract_id), ("abi_id", &abi_id)] {
         let hex = meta_val.get(field).and_then(serde_json::Value::as_str).ok_or_else(|| werr("E_NPKG_INVALID_METADATA", format!("metadata missing `{field}`")))?;
-        req_npkg!(decode_strict_hex_32(hex, field).map_err(|e| werr("E_NPKG_METADATA_ID_MISMATCH", e.message))? == *expected_b3, "E_NPKG_METADATA_ID_MISMATCH", format!("metadata `{field}` mismatch"));
+        req_npkg!(decode_strict_hex_32(hex, field).map_err(|e| werr("E_NPKG_METADATA_ID_MISMATCH", e.message))? == *exp, "E_NPKG_METADATA_ID_MISMATCH", format!("metadata `{field}` mismatch"));
     }
     let metadata_text_vaddr = match meta_val.get("text_vaddr") {
         None | Some(serde_json::Value::Null) => None,
@@ -283,8 +262,7 @@ fn build_fat_slice_symbols(flat_symbols: &[ParsedFlatSymbol], exec_text: &[u8], 
         let slice_b3 = *blake3::hash(&exec_text[s..e]).as_bytes();
         let vaddr = if let Some(ref em) = elf_exported {
             let &(eb3, esz, ev) = em.get(&sym.name).ok_or_else(|| werr("E_NPKG_SYMTAB_MISMATCH", "fat symtab missing from ELF"))?;
-            req_npkg!(sz == esz && slice_b3 == eb3, "E_NPKG_EXEC_TEXT_MISMATCH", "fat exec_text != slice ELF");
-            ev
+            req_npkg!(sz == esz && slice_b3 == eb3, "E_NPKG_EXEC_TEXT_MISMATCH", "fat exec_text != slice ELF"); ev
         } else { raw_spans.push((s, e)); u64::from(sym.offset) };
         exported.insert(sym.name.clone(), (slice_b3, sz, vaddr));
         syms.push(VerifiedNpkgSymbol { name: sym.name.clone(), offset: sym.offset, size: sym.size, stack_bound: sym.stack_bound, isa: sym.isa.clone(), vaddr, slice_blake3: encode_hex(&slice_b3) });

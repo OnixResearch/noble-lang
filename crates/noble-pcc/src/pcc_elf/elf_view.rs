@@ -1,5 +1,4 @@
 //! Pure Deterministic FCIS ELF64 Parser & Zero-Trust Loader-View Extractor (`#![forbid(unsafe_code)]`).
-//! Delegates ELF64 header, `PT_LOAD` geometry/W^X, containment, LE readers, and SysV/GNU hashes to Verus `noble_pcc_elf_core::elf64_loader`.
 
 use std::collections::{btree_map::Entry, BTreeMap};
 pub use noble_pcc_elf_core::elf64_loader::{read_u16_le, read_u32_le, read_u64_le, ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC};
@@ -19,8 +18,7 @@ const PT_NULL: u32 = 0; const SHT_SYMTAB: u32 = 2; const SHT_STRTAB: u32 = 3; co
 const SHT_INIT_ARRAY: u32 = 14; const SHT_FINI_ARRAY: u32 = 15; const SHT_PREINIT_ARRAY: u32 = 16; const SHT_SYMTAB_SHNDX: u32 = 18;
 const SHT_GNU_VERDEF: u32 = 0x6fff_fffd; const SHT_GNU_VERNEED: u32 = 0x6fff_fffe; const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
 const SHF_ALLOC: u64 = 0x2; const SHF_EXECINSTR: u64 = 0x4; const SHN_UNDEF: u16 = 0;
-const STB_GLOBAL: u8 = 1; const STB_WEAK: u8 = 2; const STT_FUNC: u8 = 2; const STT_GNU_IFUNC: u8 = 10; const STV_DEFAULT: u8 = 0; const STV_PROTECTED: u8 = 3;
-const DF_TEXTREL: u64 = 0x4;
+const STB_GLOBAL: u8 = 1; const STB_WEAK: u8 = 2; const STT_FUNC: u8 = 2; const STT_GNU_IFUNC: u8 = 10; const STV_DEFAULT: u8 = 0; const STV_PROTECTED: u8 = 3; const DF_TEXTREL: u64 = 0x4;
 
 macro_rules! rd {
     (u16, $b:expr, $o:expr, $c:expr, $m:expr) => { read_u16_le($b, $o).ok_or_else(|| elf_err($c, $m))? };
@@ -43,7 +41,7 @@ pub struct Elf64Parsed<'a> { pub file_len: usize, pub e_type: u16, pub e_machine
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] struct VaddrInterval { start: u64, end: u64 }
 impl VaddrInterval {
     fn new(start: u64, end: u64) -> Option<Self> { (start < end).then_some(Self { start, end }) }
-    fn from_len(start: u64, len: u64, label: &str) -> Result<Option<Self>, PccElfError> { if len == 0 { Ok(None) } else { Ok(Some(Self { start, end: start.checked_add(len).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("{label} overflow")))? })) } }
+    fn from_len(start: u64, len: u64, lbl: &str) -> Result<Option<Self>, PccElfError> { Ok((len > 0).then(|| start.checked_add(len).map(|end| Self { start, end }).ok_or_else(|| elf_err("E_PCC_LOADER_VIEW_MISMATCH", format!("{lbl} overflow")))).transpose()?) }
     fn contains(self, inner: Self) -> bool { inner.start >= self.start && inner.end <= self.end }
     fn overlaps(self, other: Self) -> bool { self.start < other.end && self.end > other.start }
 }
@@ -113,7 +111,7 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         ensure_elf!(phnum_raw != PN_XNUM, "E_PCC_ELF_PN_XNUM_FORBIDDEN", "extended e_phnum == PN_XNUM forbidden");
         if e_machine == EM_X86_64 && phnum_raw > 0 {
             core_parse_elf64_header(bytes).map_err(|err| match err {
-                ElfCoreError::BadVersion => elf_err("E_PCC_ELF_BAD_VERSION", "unsupported ELF version"), ElfCoreError::BadMachine => elf_err("E_PCC_UNSUPPORTED_ARCH", format!("unsupported ELF machine {e_machine}")),
+                ElfCoreError::BadVersion => elf_err("E_PCC_ELF_BAD_VERSION", "unsupported ELF version"), ElfCoreError::BadMachine => elf_err("E_PCC_UNSUPPORTED_ARCH", format!("unsupported arch {e_machine}")),
                 ElfCoreError::ExtendedPhnum => elf_err("E_PCC_ELF_PN_XNUM_FORBIDDEN", "e_phnum == PN_XNUM forbidden"), other => elf_err(ne, format!("ELF64 header invalid: {other:?}")),
             })?;
         }
@@ -122,20 +120,19 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
     let shoff = u64_to_usize(shoff_u64, ne, "e_shoff overflow")?;
     let shnum = if shnum_raw == 0 { u64_to_usize(rd!(u64, bytes, shoff.saturating_add(32), ne, "shdr 0"), ne, "extended shnum")? } else { usize::from(shnum_raw) };
     ensure_elf!(shnum != 0, ne, "shdr table empty");
-    let ext_u32 = |raw: u16, sentinel: u16, off: usize| -> Result<usize, PccElfError> { if raw == sentinel { Ok(rd!(u32, bytes, shoff.saturating_add(off), ne, "shdr 0") as usize) } else { Ok(usize::from(raw)) } };
+    let ext_u32 = |raw: u16, sent: u16, off: usize| -> Result<usize, PccElfError> { Ok(if raw == sent { rd!(u32, bytes, shoff.saturating_add(off), ne, "shdr 0") as usize } else { usize::from(raw) }) };
     let (shstrndx, phnum) = (ext_u32(shstrndx_raw, SHN_XINDEX, 40)?, ext_u32(phnum_raw, PN_XNUM, 44)?);
     ensure_elf!(checked_word_off(shoff, shnum, shentsize, ne, "shdr overflow")? <= bytes.len() && shstrndx < shnum, ne, "shdr table or shstrndx OOB");
     let (phdrs, phdr_table_bytes) = if phnum == 0 { (Vec::new(), 0u64) } else {
         ensure_elf!(phoff_u64 != 0 && phentsize == ELF64_PHDR_MIN_SIZE, ne, "invalid e_phoff or e_phentsize");
         let (phoff, ph_bytes) = (u64_to_usize(phoff_u64, ne, "e_phoff")?, phnum.checked_mul(ELF64_PHDR_MIN_SIZE).ok_or_else(|| elf_err(ne, "phdr overflow"))?);
         ensure_elf!(phoff.checked_add(ph_bytes).is_some_and(|e| e <= bytes.len()), ne, "phdr table OOB");
-        let mut phdrs = Vec::with_capacity(phnum);
-        for i in 0..phnum {
+        let phdrs = (0..phnum).map(|i| {
             let b = phoff.saturating_add(i.saturating_mul(ELF64_PHDR_MIN_SIZE));
             let ph = Elf64Phdr { p_type: rd!(u32, bytes, b, ne, "ph"), p_flags: rd!(u32, bytes, b.saturating_add(4), ne, "ph"), p_offset: rd!(u64, bytes, b.saturating_add(8), ne, "ph"), p_vaddr: rd!(u64, bytes, b.saturating_add(16), ne, "ph"), p_paddr: rd!(u64, bytes, b.saturating_add(24), ne, "ph"), p_filesz: rd!(u64, bytes, b.saturating_add(32), ne, "ph"), p_memsz: rd!(u64, bytes, b.saturating_add(40), ne, "ph"), p_align: rd!(u64, bytes, b.saturating_add(48), ne, "ph") };
             if matches!(ph.p_type, PT_LOAD | PT_DYNAMIC) && ph.p_filesz > 0 { let _ = checked_u64_slice(bytes, ph.p_offset, ph.p_filesz, ne, "phdr")?; }
-            phdrs.push(ph);
-        }
+            Ok(ph)
+        }).collect::<Result<Vec<_>, PccElfError>>()?;
         (phdrs, ph_bytes as u64)
     };
     let shstr_hdr = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
@@ -231,9 +228,7 @@ fn find_symbol_in_table<'a>(elf: &Elf64Parsed<'a>, symtab: &Elf64ShdrFull<'a>, f
         ensure_elf!(hits <= 1, "E_PCC_DUPLICATE_SYMBOL", "duplicate `{fn_name}` in {label}");
         ensure_elf!(st_bind != STB_WEAK, "E_PCC_WEAK_SYMBOL_FORBIDDEN", "weak `{fn_name}` forbidden");
         if raw.st_shndx_raw == SHN_UNDEF { continue; }
-        let sec_idx = if raw.st_shndx_raw == SHN_XINDEX {
-            shndx_tbl.and_then(|t| sym_idx.checked_mul(4).and_then(|o| read_u32_le(t.data, o))).ok_or_else(|| elf_err("E_PCC_SYMTAB_INVALID", "missing SHT_SYMTAB_SHNDX"))? as usize
-        } else if raw.st_shndx_raw >= SHN_LORESERVE { bail_elf!("E_PCC_SYMBOL_INVALID_SECTION", "`{fn_name}` in reserved section"); } else { usize::from(raw.st_shndx_raw) };
+        let sec_idx = if raw.st_shndx_raw == SHN_XINDEX { shndx_tbl.and_then(|t| sym_idx.checked_mul(4).and_then(|o| read_u32_le(t.data, o))).ok_or_else(|| elf_err("E_PCC_SYMTAB_INVALID", "missing SHT_SYMTAB_SHNDX"))? as usize } else if raw.st_shndx_raw >= SHN_LORESERVE { bail_elf!("E_PCC_SYMBOL_INVALID_SECTION", "`{fn_name}` in reserved section"); } else { usize::from(raw.st_shndx_raw) };
         matched = Some(ResolvedSymbol { sym_idx, sec_idx, st_shndx_raw: raw.st_shndx_raw, st_info: raw.st_info, st_other: raw.st_other, st_value: raw.st_value, st_size: raw.st_size, st_bind, st_type, st_vis });
     }
     Ok(matched)

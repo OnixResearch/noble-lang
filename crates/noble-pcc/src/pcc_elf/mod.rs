@@ -1,33 +1,13 @@
 //! Hardened Tier-A Proof-Carrying ELF64 + Zero-Trust Loader-View Consumer (`#![forbid(unsafe_code)]`).
-//!
-//! FCIS split:
-//! - [`elf_view`]: Pure zero-I/O ELF64 parser & zero-trust loader-view symbol/relocation verifier
-//!   backed by Verus + Zero-Z3 Vermilion-verified `noble_pcc_elf_core::elf64_loader`.
-//! - [`toolchain`]: BLAKE3-primary (+ legacy SHA-256 compat) Lean 4.35 / triple-kernel binary &
-//!   shared-library pinning, scrubbed child process env, and exclusive `0o700` sandbox creation.
 
 pub use noble_ssa_ast::pcc_types::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
     validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
 };
 
-macro_rules! bail_elf {
-    ($code:expr, $($arg:tt)+) => {
-        return Err(crate::pcc_elf::PccElfError::new($code, format!($($arg)+)))
-    };
-}
-
-macro_rules! ensure_elf {
-    ($cond:expr, $code:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(crate::pcc_elf::PccElfError::new($code, format!($($arg)+)));
-        }
-    };
-}
-
-pub(super) fn elf_err(code: &str, msg: impl Into<String>) -> PccElfError {
-    PccElfError::new(code, msg)
-}
+macro_rules! bail_elf { ($code:expr, $($arg:tt)+) => { return Err(crate::pcc_elf::PccElfError::new($code, format!($($arg)+))) }; }
+macro_rules! ensure_elf { ($cond:expr, $code:expr, $($arg:tt)+) => { if !($cond) { bail_elf!($code, $($arg)+); } }; }
+pub(super) fn elf_err(code: &str, msg: impl Into<String>) -> PccElfError { PccElfError::new(code, msg) }
 
 pub mod elf_view;
 pub mod toolchain;
@@ -39,7 +19,6 @@ pub use elf_view::{
     ELF64_SHDR_MIN_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, MAX_PCC_LINKED_TEXT_BYTES,
     MAX_PCC_NOTE_BYTES, MAX_PCC_TEXT_BYTES, SHN_LORESERVE, SHN_XINDEX, SHT_NOTE,
 };
-
 pub use toolchain::{
     apply_scrubbed_lean_env, apply_scrubbed_lean_env_with_paths,
     create_exclusive_private_sandbox_dir, create_unique_private_sandbox_root,
@@ -59,4 +38,3 @@ pub use toolchain::{
     PINNED_LIBLEANSHARED_435_BLAKE3, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_BLAKE3,
     PINNED_NANODA_435_SHA256,
 };
-

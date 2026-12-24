@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! Release Receipt Authority: `Serialize`-only `ReleaseReceipt::from_evidence` and
-//! fail-closed `UntrustedReceipt::revalidate_against -> Result<FormatValidatedUnreplayed, ReleaseDenial>`.
+//! Release Receipt Authority: `Serialize`-only `ReleaseReceipt` and fail-closed `UntrustedReceipt::revalidate_against`.
 
 use std::collections::BTreeSet;
 use noble_pcc_elf_core::{
@@ -31,7 +30,7 @@ macro_rules! receipt_str_enum {
         pub enum $ty { $( $(#[$m])* $v ),+ }
         impl $ty {
             pub const fn as_str(self) -> &'static str { match self { $( Self::$v => $s ),+ } }
-            pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> { match raw { $( $s => Ok(Self::$v), )+ other => Err(ReleaseDenial::new($err, format!("invalid {} `{other}`", $lbl))) } }
+            pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> { match raw { $( $s => Ok(Self::$v), )+ o => Err(ReleaseDenial::new($err, format!("invalid {} `{o}`", $lbl))) } }
             const fn to_core(opt: Option<Self>) -> $core { match opt { None => $core::None, $( Some(Self::$v) => $core::$v ),+ } }
         }
     };
@@ -47,16 +46,16 @@ pub const LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA: &str = "noble-pcc-lms-signed-recei
 
 pub(super) fn hex32(bytes: &[u8; 32]) -> String { encode_hex(bytes) }
 fn decode_lower_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> {
-    let parsed = decode_hex_32(hex, field)?;
-    req_rcpt!(hex == hex32(&parsed), "E_RELEASE_INVALID_HEX_DIGEST", format!("{field} must be 64 lowercase hex chars"));
-    Ok(parsed)
+    let p = decode_hex_32(hex, field)?;
+    req_rcpt!(hex == hex32(&p), "E_RELEASE_INVALID_HEX_DIGEST", format!("{field} must be 64 lowercase hex chars"));
+    Ok(p)
 }
 
-pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String { compute_receipt_blake3_with_bound(input, None, None, None) }
-pub fn compute_receipt_blake3_with_depth(input: ReceiptDigestInput<'_>, depth: Option<VerificationDepth>) -> String { compute_receipt_blake3_with_bound(input, depth, None, None) }
-pub fn compute_receipt_blake3_with_metadata(input: ReceiptDigestInput<'_>, depth: Option<VerificationDepth>, auth: Option<OptionBStatementAuthority>) -> String { compute_receipt_blake3_with_bound(input, depth, auth, None) }
-pub fn compute_receipt_blake3_with_bound(input: ReceiptDigestInput<'_>, depth: Option<VerificationDepth>, auth: Option<OptionBStatementAuthority>, certified_bound_blake3: Option<&str>) -> String {
-    core_receipt_wire::compute_receipt_blake3_with_bound(input, depth.map(VerificationDepth::as_str), auth.map(OptionBStatementAuthority::as_str), certified_bound_blake3)
+pub fn compute_receipt_blake3(i: ReceiptDigestInput<'_>) -> String { compute_receipt_blake3_with_bound(i, None, None, None) }
+pub fn compute_receipt_blake3_with_depth(i: ReceiptDigestInput<'_>, d: Option<VerificationDepth>) -> String { compute_receipt_blake3_with_bound(i, d, None, None) }
+pub fn compute_receipt_blake3_with_metadata(i: ReceiptDigestInput<'_>, d: Option<VerificationDepth>, a: Option<OptionBStatementAuthority>) -> String { compute_receipt_blake3_with_bound(i, d, a, None) }
+pub fn compute_receipt_blake3_with_bound(i: ReceiptDigestInput<'_>, d: Option<VerificationDepth>, a: Option<OptionBStatementAuthority>, cb: Option<&str>) -> String {
+    core_receipt_wire::compute_receipt_blake3_with_bound(i, d.map(VerificationDepth::as_str), a.map(OptionBStatementAuthority::as_str), cb)
 }
 
 /// Authenticated PCC v2 triple-kernel release receipt (`Serialize` ONLY, private fields).
@@ -70,7 +69,7 @@ pub struct ReleaseReceipt {
     con_ron_sha256: String, con_ron_declarations_checked: usize, leanchecker_paranoid_sha256: String, axioms: Vec<String>, receipt_blake3: String,
 }
 impl ReleaseReceipt {
-    pub fn from_evidence(evidence: &ReleaseEvidence) -> Self { Self::build_from_evidence(evidence, None) }
+    pub fn from_evidence(ev: &ReleaseEvidence) -> Self { Self::build_from_evidence(ev, None) }
     pub fn from_evidence_with_verified_bound(ev: &ReleaseEvidence, vb: &VerifiedProvenBound) -> Result<Self, ReleaseDenial> { Self::verify_bound_non_forgery(ev, vb.bound(), *vb.claim_id(), *vb.artifact_blake3(), *vb.commitment_blake3(), "VerifiedProvenBound rejected") }
     pub fn from_evidence_with_proven_bound(ev: &ReleaseEvidence, bound: &ProvenBound) -> Result<Self, ReleaseDenial> { Self::verify_bound_non_forgery(ev, bound, *ev.claim_id(), *ev.artifact_blake3(), compute_proven_bound_commitment(ev.claim_id(), ev.artifact_blake3(), bound), "ProvenBound rejected") }
     fn verify_bound_non_forgery(ev: &ReleaseEvidence, bound: &ProvenBound, bound_claim_id: [u8; 32], bound_artifact_blake3: [u8; 32], commitment_blake3: [u8; 32], ctx: &str) -> Result<Self, ReleaseDenial> {
@@ -125,7 +124,7 @@ impl ReleasePolicy {
     #[doc(hidden)] pub fn pinned_435_legacy_compat() -> Self { let mut p = Self::pinned_435(); p.statement_authority_policy = StatementAuthorityPolicy::AllowLegacyAndConsumer; p }
 }
 
-/// Offline format-and-digest-validated receipt summary (explicitly UNREPLAYED; private fields).
+/// Offline format-and-digest-validated receipt summary (UNREPLAYED; private fields).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatValidatedUnreplayed {
     subject_kind: String, trust_model: String, verification_depth: VerificationDepth, statement_authority: Option<OptionBStatementAuthority>, certified_bound_blake3: Option<String>,
@@ -138,7 +137,6 @@ impl FormatValidatedUnreplayed {
     pub fn is_live_replayed(&self) -> bool { receipt_state_is_admitted(classify_receipt_evidence(CoreReceiptEvidenceKind::OfflineFormatRevalidated, false)) }
 }
 
-/// Untrusted JSON wire representation for reading v2 receipts from disk (`deny_unknown_fields`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)] #[serde(deny_unknown_fields)]
 pub struct UntrustedReceipt {
     pub schema: String, pub subject_kind: String, pub trust_model: String, pub verification_depth: Option<String>, pub statement_authority: Option<String>,
@@ -188,7 +186,7 @@ impl UntrustedReceipt {
 pub struct UntrustedLmsSignedReceiptEnvelope { pub schema: String, pub signature_kind: String, pub receipt: UntrustedReceipt, pub lms_signature_hex: String }
 pub type LmsSignedReleaseReceiptEnvelope = UntrustedLmsSignedReceiptEnvelope;
 
-/// Sealed offline cryptographic signature witness over a format-validated release receipt (`Serialize` ONLY).
+/// Sealed offline LMS signature witness over a format-validated receipt (`Serialize` ONLY).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedLmsReceiptSignature {
     offline_non_live_authentication: bool, live_replayed: bool, subject_kind: String, trust_model: String, verification_depth: VerificationDepth,
