@@ -11,7 +11,7 @@ use noble_verify_ext::ouroboros_binding_core::{
 };
 use noble_store_core::ouroboros_store::{
     bootstrap_canonical_ouroboros_deployment, bootstrap_canonical_ouroboros_gen4_deployment,
-    bootstrap_canonical_ouroboros_gen5_deployment,
+    bootstrap_canonical_ouroboros_gen5_deployment, bootstrap_canonical_ouroboros_gen6_deployment,
     bootstrap_canonical_ouroboros_multigen_deployment, build_npkg_v3_cas_envelope,
     canonical_node_spec, derive_node_4layer_identities, verify_ouroboros_dag_chain_transition,
     verify_ouroboros_manifest_and_blobs, FourWayParityDigests, GenesisAnchor,
@@ -29,6 +29,7 @@ use noble_store_core::ouroboros_store::{
     OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN3_STEPS,
     OUROBOROS_V_BLAKE3_GEN4_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN4_STEPS,
     OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN5_STEPS,
+    OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN6_STEPS,
 };
 
 fn repo_root() -> PathBuf {
@@ -113,37 +114,39 @@ fn build_gen1_nodes_from_real_kernels(
 }
 
 #[test]
-fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
-    assert_eq!(OUROBOROS_STORE_TCB_NODE_COUNT, 22);
+fn ouroboros_full_26node_live_deploy_gen6_hotswap_and_fixed_point_e2e() {
+    assert_eq!(OUROBOROS_STORE_TCB_NODE_COUNT, 26);
     let sources = load_real_repo_nssa_kernels();
-    assert_eq!(sources.len(), 22);
+    assert_eq!(sources.len(), 26);
     let anchor = GenesisAnchor::pinned_noble_genesis().expect("pinned genesis anchor");
     assert!(anchor.is_anchored());
 
     let (gen1_nodes, ids) = build_gen1_nodes_from_real_kernels(&sources);
     let mut dag = OuroborosDagSnapshot::assemble(&anchor, gen1_nodes)
-        .expect("assemble canonical 22-node Ouroboros Store DAG");
+        .expect("assemble canonical 26-node Ouroboros Store DAG");
 
-    assert_eq!(dag.node_count(), 22);
+    assert_eq!(dag.node_count(), 26);
     assert_eq!(dag.node_count(), OUROBOROS_STORE_TCB_NODE_COUNT);
     assert!(dag.genesis_anchored());
     assert_eq!(dag.parent_reproofs_required(), 0);
     assert_eq!(dag.hotswap_count(), 0);
     assert_eq!(dag.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
     assert_eq!(dag.supported_isas(), &["x86_64", "aarch64", "riscv64"]);
-    assert_eq!(dag.dag_chain_witness().node_count(), 22);
+    assert_eq!(dag.dag_chain_witness().node_count(), 26);
     assert_eq!(dag.dag_chain_witness().parent_reproofs_required(), 0);
     assert!(dag.dag_chain_witness().genesis_anchored());
 
-    // Verify Verus topological ordering across all 22 nodes:
+    // Verify Verus topological ordering across all 26 nodes:
     // - `v_blake3 < v_blake3_tree < v_admit_root`
     // - `v_blake3 < v_blake3_compress < v_alpha_hash_prep < v_admit_root`
-    // - `v_blake3 < v_aead_chacha20 < v_agent_eval_admit < v_admit_root`
-    // - `v_cic_kernel < v_agent_eval_admit < v_admit_root`
+    // - `v_blake3 < v_aead_chacha20 < v_agent_eval_admit < v_mcp_egress < v_admit_root`
+    // - `v_aead_chacha20 < v_poly1305_mac < v_mcp_egress < v_admit_root`
+    // - `v_cic_kernel < v_agent_eval_admit < v_mcp_egress < v_admit_root`
     // - `v_lms_hss < v_lms_ct_eq < v_lms_verify < v_admit_root`
-    // - `v_lms_ct_eq < v_mldsa87_verify < v_rising_tide_gate < v_admit_root`
-    // - `v_elf_npkg_parse < v_mantle_seal < v_rising_tide_gate < v_admit_root`
-    // - all 15 verifier waist sub-nodes precede `v_admit_root`
+    // - `v_lms_ct_eq < v_mlkem1024_ct < v_aspen_quorum < v_admit_root`
+    // - `v_lms_ct_eq < v_mldsa87_verify < v_rising_tide_gate < v_aspen_quorum < v_admit_root`
+    // - `v_elf_npkg_parse < v_mantle_seal < v_rising_tide_gate < v_aspen_quorum < v_admit_root`
+    // - all 19 verifier waist sub-nodes precede `v_admit_root`
     // - `v_admit_root` precedes all 6 self-hosted compiler/store validators.
     let topo = dag.topological_order();
     let pos = |id: &str| topo.iter().position(|n| n == id).expect("node in topo");
@@ -153,13 +156,19 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert!(pos("v_blake3_compress") < pos("v_alpha_hash_prep"));
     assert!(pos("v_blake3") < pos("v_aead_chacha20"));
     assert!(pos("v_aead_chacha20") < pos("v_agent_eval_admit"));
+    assert!(pos("v_aead_chacha20") < pos("v_poly1305_mac"));
+    assert!(pos("v_poly1305_mac") < pos("v_mcp_egress"));
+    assert!(pos("v_agent_eval_admit") < pos("v_mcp_egress"));
     assert!(pos("v_cic_kernel") < pos("v_agent_eval_admit"));
     assert!(pos("v_lms_hss") < pos("v_lms_ct_eq"));
     assert!(pos("v_lms_ct_eq") < pos("v_lms_verify"));
     assert!(pos("v_lms_ct_eq") < pos("v_mldsa87_verify"));
+    assert!(pos("v_lms_ct_eq") < pos("v_mlkem1024_ct"));
+    assert!(pos("v_mlkem1024_ct") < pos("v_aspen_quorum"));
     assert!(pos("v_mldsa87_verify") < pos("v_rising_tide_gate"));
     assert!(pos("v_elf_npkg_parse") < pos("v_mantle_seal"));
     assert!(pos("v_mantle_seal") < pos("v_rising_tide_gate"));
+    assert!(pos("v_rising_tide_gate") < pos("v_aspen_quorum"));
     for leaf in [
         "v_blake3",
         "v_lms_hss",
@@ -176,6 +185,10 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
         "v_mldsa87_verify",
         "v_agent_eval_admit",
         "v_rising_tide_gate",
+        "v_mlkem1024_ct",
+        "v_poly1305_mac",
+        "v_aspen_quorum",
+        "v_mcp_egress",
     ] {
         assert!(pos(leaf) < root_pos, "leaf `{leaf}` must precede v_admit_root");
     }
@@ -262,20 +275,20 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert!(gen2_receipt.genesis_anchored());
     assert!(gen2_receipt.self_admitted());
     assert!(gen2_receipt.four_way_parity());
-    assert_eq!(gen2_receipt.node_count(), 22);
+    assert_eq!(gen2_receipt.node_count(), 26);
     assert_eq!(gen2_receipt.hotswap_count(), 1);
     assert_eq!(gen2_receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
     assert_eq!(gen2_receipt.parent_reproofs_required(), 0);
-    assert_eq!(gen2_receipt.dag_chain_witness().node_count(), 22);
+    assert_eq!(gen2_receipt.dag_chain_witness().node_count(), 26);
     assert_eq!(gen2_receipt.multi_isa_witness().isa_count(), OUROBOROS_MULTI_ISA_COUNT);
     assert!(gen2_receipt.verify_receipt_digest());
 
     let bundle = bootstrap_canonical_ouroboros_deployment(&anchor, &sources)
-        .expect("bootstrap canonical 22-node ouroboros deployment");
+        .expect("bootstrap canonical 26-node ouroboros deployment");
     assert_eq!(bundle.snapshot.root_merkle_blake3(), &gen2_root_merkle);
     assert_eq!(bundle.receipt.receipt_blake3(), gen2_receipt.receipt_blake3());
     assert_eq!(bundle.hotswap.step_reduction(), 98);
-    assert_eq!(bundle.hotswap.dag_chain_witness().node_count(), 22);
+    assert_eq!(bundle.hotswap.dag_chain_witness().node_count(), 26);
     assert_eq!(bundle.snapshot.hotswap_count(), 1);
     assert_eq!(bundle.receipt.hotswap_count(), 1);
     assert_eq!(bundle.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
@@ -328,7 +341,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(hs2.new_step_bound(), 352);
     assert_eq!(hs2.step_reduction(), 18);
     assert_eq!(hs2.parent_reproofs_required(), 0);
-    assert_eq!(hs2.dag_chain_witness().node_count(), 22);
+    assert_eq!(hs2.dag_chain_witness().node_count(), 26);
     assert_eq!(hs2.dag_chain_witness().parent_reproofs_required(), 0);
     assert_eq!(dag.parent_reproofs_required(), 0);
     assert_eq!(dag.hotswap_count(), 2);
@@ -347,7 +360,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert!(gen3_receipt.genesis_anchored());
     assert!(gen3_receipt.self_admitted());
     assert!(gen3_receipt.four_way_parity());
-    assert_eq!(gen3_receipt.node_count(), 22);
+    assert_eq!(gen3_receipt.node_count(), 26);
     assert_eq!(gen3_receipt.hotswap_count(), 2);
     assert_eq!(gen3_receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
     assert_eq!(gen3_receipt.parent_reproofs_required(), 0);
@@ -355,7 +368,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_ne!(gen3_receipt.receipt_blake3(), gen2_receipt.receipt_blake3());
 
     let multigen_bundle = bootstrap_canonical_ouroboros_multigen_deployment(&anchor, &sources)
-        .expect("bootstrap canonical 22-node multi-gen ouroboros deployment");
+        .expect("bootstrap canonical 26-node multi-gen ouroboros deployment");
     assert_eq!(multigen_bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
     assert_eq!(multigen_bundle.snapshot.hotswap_count(), 2);
     assert_eq!(multigen_bundle.receipt.receipt_blake3(), gen3_receipt.receipt_blake3());
@@ -404,7 +417,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(hs3.new_step_bound(), 336);
     assert_eq!(hs3.step_reduction(), 16);
     assert_eq!(hs3.parent_reproofs_required(), 0);
-    assert_eq!(hs3.dag_chain_witness().node_count(), 22);
+    assert_eq!(hs3.dag_chain_witness().node_count(), 26);
     assert_eq!(hs3.dag_chain_witness().total_steps(), gen1_total_steps - 98 - 18 - 16);
     assert_eq!(hs3.dag_chain_witness().parent_reproofs_required(), 0);
     assert!(hs3.dag_chain_witness().genesis_anchored());
@@ -420,8 +433,8 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
 
     // Verify Gen-4 3-ISA (x86_64, aarch64, riscv64) fat parity through Verus OuroborosMultiIsaWitness.
     let gen4_bundle = bootstrap_canonical_ouroboros_gen4_deployment(&anchor, &sources)
-        .expect("bootstrap canonical 22-node Gen-4 ouroboros deployment");
-    assert_eq!(gen4_bundle.snapshot.node_count(), 22);
+        .expect("bootstrap canonical 26-node Gen-4 ouroboros deployment");
+    assert_eq!(gen4_bundle.snapshot.node_count(), 26);
     assert_eq!(gen4_bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
     assert_eq!(gen4_bundle.snapshot.hotswap_count(), 3);
     assert_eq!(gen4_bundle.snapshot.parent_reproofs_required(), 0);
@@ -429,10 +442,10 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(gen4_bundle.hotswap_gen2_to_gen3.step_reduction(), 18);
     assert_eq!(gen4_bundle.hotswap_gen3_to_gen4.step_reduction(), 16);
     assert_eq!(gen4_bundle.hotswap_gen3_to_gen4.parent_reproofs_required(), 0);
-    assert_eq!(gen4_bundle.receipt.node_count(), 22);
+    assert_eq!(gen4_bundle.receipt.node_count(), 26);
     assert_eq!(gen4_bundle.receipt.hotswap_count(), 3);
     assert_eq!(gen4_bundle.receipt.parent_reproofs_required(), 0);
-    assert_eq!(gen4_bundle.receipt.dag_chain_witness().node_count(), 22);
+    assert_eq!(gen4_bundle.receipt.dag_chain_witness().node_count(), 26);
     assert_eq!(gen4_bundle.receipt.dag_chain_witness().parent_reproofs_required(), 0);
     assert_eq!(gen4_bundle.multi_isa_parity.verus_witness().isa_count(), 3);
     assert_eq!(
@@ -462,7 +475,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     );
     assert_eq!(verified_gen4.snapshot.hotswap_count(), 3);
     assert_eq!(verified_gen4.receipt.hotswap_count(), 3);
-    assert_eq!(verified_gen4.receipt.dag_chain_witness().node_count(), 22);
+    assert_eq!(verified_gen4.receipt.dag_chain_witness().node_count(), 26);
     assert_eq!(verified_gen4.receipt.multi_isa_witness().isa_count(), 3);
     assert_eq!(verified_gen4.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
 
@@ -507,7 +520,7 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(hs4.new_step_bound(), OUROBOROS_V_BLAKE3_GEN5_STEPS);
     assert_eq!(hs4.step_reduction(), 16);
     assert_eq!(hs4.parent_reproofs_required(), 0);
-    assert_eq!(hs4.dag_chain_witness().node_count(), 22);
+    assert_eq!(hs4.dag_chain_witness().node_count(), 26);
     assert_eq!(
         hs4.dag_chain_witness().total_steps(),
         gen1_total_steps - 98 - 18 - 16 - 16
@@ -522,10 +535,12 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(hs4.old_root_merkle_blake3(), &gen4_root_merkle);
     assert_eq!(hs4.new_root_merkle_blake3(), dag.root_merkle_blake3());
 
-    // Verify Gen-5 bootstrap across all 22 nodes with 3-ISA Verus parity.
+    let gen5_root_merkle = *dag.root_merkle_blake3();
+
+    // Verify Gen-5 bootstrap across all 26 nodes with 3-ISA Verus parity.
     let gen5_bundle = bootstrap_canonical_ouroboros_gen5_deployment(&anchor, &sources)
-        .expect("bootstrap canonical 22-node Gen-5 ouroboros deployment");
-    assert_eq!(gen5_bundle.snapshot.node_count(), 22);
+        .expect("bootstrap canonical 26-node Gen-5 ouroboros deployment");
+    assert_eq!(gen5_bundle.snapshot.node_count(), 26);
     assert_eq!(gen5_bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
     assert_eq!(gen5_bundle.snapshot.hotswap_count(), 4);
     assert_eq!(gen5_bundle.snapshot.parent_reproofs_required(), 0);
@@ -536,11 +551,11 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
     assert_eq!(gen5_bundle.hotswap_gen4_to_gen5.old_generation(), 4);
     assert_eq!(gen5_bundle.hotswap_gen4_to_gen5.new_generation(), 5);
     assert_eq!(gen5_bundle.hotswap_gen4_to_gen5.parent_reproofs_required(), 0);
-    assert_eq!(gen5_bundle.hotswap_gen4_to_gen5.dag_chain_witness().node_count(), 22);
-    assert_eq!(gen5_bundle.receipt.node_count(), 22);
+    assert_eq!(gen5_bundle.hotswap_gen4_to_gen5.dag_chain_witness().node_count(), 26);
+    assert_eq!(gen5_bundle.receipt.node_count(), 26);
     assert_eq!(gen5_bundle.receipt.hotswap_count(), 4);
     assert_eq!(gen5_bundle.receipt.parent_reproofs_required(), 0);
-    assert_eq!(gen5_bundle.receipt.dag_chain_witness().node_count(), 22);
+    assert_eq!(gen5_bundle.receipt.dag_chain_witness().node_count(), 26);
     assert_eq!(gen5_bundle.receipt.dag_chain_witness().parent_reproofs_required(), 0);
     assert_eq!(gen5_bundle.multi_isa_parity.verus_witness().isa_count(), 3);
     assert_eq!(
@@ -572,52 +587,169 @@ fn ouroboros_full_22node_live_deploy_gen5_hotswap_and_fixed_point_e2e() {
         verified_gen5.receipt.receipt_blake3(),
         gen5_bundle.receipt.receipt_blake3()
     );
-    assert_eq!(verified_gen5.snapshot.node_count(), 22);
+    assert_eq!(verified_gen5.snapshot.node_count(), 26);
     assert_eq!(verified_gen5.snapshot.hotswap_count(), 4);
     assert_eq!(verified_gen5.receipt.hotswap_count(), 4);
-    assert_eq!(verified_gen5.receipt.dag_chain_witness().node_count(), 22);
+    assert_eq!(verified_gen5.receipt.dag_chain_witness().node_count(), 26);
     assert_eq!(verified_gen5.receipt.multi_isa_witness().isa_count(), 3);
     assert_eq!(verified_gen5.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
 
+    // Step 5: Chain Gen-5 (368 B / 320 steps) -> Gen-6 (352 B / 304 steps) zero-reproof hot-swap!
+    let gen6_env = build_npkg_v3_cas_envelope(
+        "v_blake3",
+        6,
+        spec_id,
+        contract_id,
+        abi_id,
+        src,
+        OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES,
+        b3_spec.gen1_stack_bytes,
+        OUROBOROS_V_BLAKE3_GEN6_STEPS,
+        b3_spec.gen1_ct_level,
+    );
+    let gen6_node = OuroborosStoreNode::verify_envelope(OuroborosNodeEnvelopeInput {
+        node_id: "v_blake3",
+        cas_envelope_bytes: &gen6_env,
+        spec_id: *spec_id,
+        contract_id: *contract_id,
+        abi_id: *abi_id,
+        code_bytes: OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES,
+        stack_bytes: b3_spec.gen1_stack_bytes,
+        step_bound: OUROBOROS_V_BLAKE3_GEN6_STEPS,
+        ct_level: b3_spec.gen1_ct_level,
+        generation: 6,
+        code_bound: true,
+        parent_deps: Vec::new(),
+    })
+    .expect("Gen-6 v_blake3 node verifies");
+
+    let hs5 = dag
+        .hotswap_node_zero_reproof(&anchor, gen6_node)
+        .expect("O(1) Gen-5 -> Gen-6 zero-reproof leaf hot-swap must succeed");
+    assert_eq!(hs5.node_id(), "v_blake3");
+    assert_eq!(hs5.old_generation(), 5);
+    assert_eq!(hs5.new_generation(), 6);
+    assert_eq!(hs5.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES);
+    assert_eq!(hs5.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES);
+    assert_eq!(hs5.old_step_bound(), OUROBOROS_V_BLAKE3_GEN5_STEPS);
+    assert_eq!(hs5.new_step_bound(), OUROBOROS_V_BLAKE3_GEN6_STEPS);
+    assert_eq!(hs5.step_reduction(), 16);
+    assert_eq!(hs5.parent_reproofs_required(), 0);
+    assert_eq!(hs5.dag_chain_witness().node_count(), 26);
+    assert_eq!(
+        hs5.dag_chain_witness().total_steps(),
+        gen1_total_steps - 98 - 18 - 16 - 16 - 16
+    );
+    assert_eq!(hs5.dag_chain_witness().parent_reproofs_required(), 0);
+    assert!(hs5.dag_chain_witness().genesis_anchored());
+    assert_eq!(dag.parent_reproofs_required(), 0);
+    assert_eq!(dag.hotswap_count(), 5);
+    assert_eq!(dag.total_stack_bytes(), gen1_total_stack);
+    assert_eq!(
+        dag.total_step_bound(),
+        gen1_total_steps - 98 - 18 - 16 - 16 - 16
+    );
+    assert_ne!(dag.root_merkle_blake3(), &gen5_root_merkle);
+    assert_eq!(hs5.old_root_merkle_blake3(), &gen5_root_merkle);
+    assert_eq!(hs5.new_root_merkle_blake3(), dag.root_merkle_blake3());
+
+    // Verify Gen-6 bootstrap across all 26 nodes with 3-ISA Verus parity.
+    let gen6_bundle = bootstrap_canonical_ouroboros_gen6_deployment(&anchor, &sources)
+        .expect("bootstrap canonical 26-node Gen-6 ouroboros deployment");
+    assert_eq!(gen6_bundle.snapshot.node_count(), 26);
+    assert_eq!(gen6_bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
+    assert_eq!(gen6_bundle.snapshot.hotswap_count(), 5);
+    assert_eq!(gen6_bundle.snapshot.parent_reproofs_required(), 0);
+    assert_eq!(gen6_bundle.hotswap_gen1_to_gen2.step_reduction(), 98);
+    assert_eq!(gen6_bundle.hotswap_gen2_to_gen3.step_reduction(), 18);
+    assert_eq!(gen6_bundle.hotswap_gen3_to_gen4.step_reduction(), 16);
+    assert_eq!(gen6_bundle.hotswap_gen4_to_gen5.step_reduction(), 16);
+    assert_eq!(gen6_bundle.hotswap_gen5_to_gen6.step_reduction(), 16);
+    assert_eq!(gen6_bundle.hotswap_gen5_to_gen6.old_generation(), 5);
+    assert_eq!(gen6_bundle.hotswap_gen5_to_gen6.new_generation(), 6);
+    assert_eq!(gen6_bundle.hotswap_gen5_to_gen6.parent_reproofs_required(), 0);
+    assert_eq!(gen6_bundle.hotswap_gen5_to_gen6.dag_chain_witness().node_count(), 26);
+    assert_eq!(gen6_bundle.receipt.node_count(), 26);
+    assert_eq!(gen6_bundle.receipt.hotswap_count(), 5);
+    assert_eq!(gen6_bundle.receipt.parent_reproofs_required(), 0);
+    assert_eq!(gen6_bundle.receipt.dag_chain_witness().node_count(), 26);
+    assert_eq!(gen6_bundle.receipt.dag_chain_witness().parent_reproofs_required(), 0);
+    assert_eq!(gen6_bundle.multi_isa_parity.verus_witness().isa_count(), 3);
+    assert_eq!(
+        gen6_bundle.multi_isa_parity.verus_witness().x86_wire_id(),
+        OUROBOROS_ISA_WIRE_X86_AVX2
+    );
+    assert_eq!(
+        gen6_bundle.multi_isa_parity.verus_witness().aarch64_wire_id(),
+        OUROBOROS_ISA_WIRE_AARCH64
+    );
+    assert_eq!(
+        gen6_bundle.multi_isa_parity.verus_witness().riscv64_wire_id(),
+        OUROBOROS_ISA_WIRE_RISCV64
+    );
+    assert_eq!(
+        gen6_bundle.receipt.multi_isa_witness(),
+        gen6_bundle.multi_isa_parity.verus_witness()
+    );
+    assert!(gen6_bundle.receipt.verify_receipt_digest());
+    assert_ne!(
+        gen6_bundle.receipt.receipt_blake3(),
+        gen5_bundle.receipt.receipt_blake3()
+    );
+
+    let verified_gen6 =
+        verify_ouroboros_manifest_and_blobs(&gen6_bundle.manifest, &gen6_bundle.cas_blobs)
+            .expect("Gen-6 manifest & CAS blobs round-trip verification must pass");
+    assert_eq!(
+        verified_gen6.receipt.receipt_blake3(),
+        gen6_bundle.receipt.receipt_blake3()
+    );
+    assert_eq!(verified_gen6.snapshot.node_count(), 26);
+    assert_eq!(verified_gen6.snapshot.hotswap_count(), 5);
+    assert_eq!(verified_gen6.receipt.hotswap_count(), 5);
+    assert_eq!(verified_gen6.receipt.dag_chain_witness().node_count(), 26);
+    assert_eq!(verified_gen6.receipt.multi_isa_witness().isa_count(), 3);
+    assert_eq!(verified_gen6.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
+
     // Tamper 1 byte in a persisted `.npkg` v3 CAS blob -> must fail closed!
-    let mut tampered_blobs = gen5_bundle.cas_blobs.clone();
-    let target_key = gen5_bundle.manifest.nodes[0].cas_blob_blake3.clone();
+    let mut tampered_blobs = gen6_bundle.cas_blobs.clone();
+    let target_key = gen6_bundle.manifest.nodes[0].cas_blob_blake3.clone();
     let blob = tampered_blobs.get_mut(&target_key).expect("blob exists");
     let last = blob.len() - 1;
     blob[last] ^= 0x01;
     let tamper_err =
-        verify_ouroboros_manifest_and_blobs(&gen5_bundle.manifest, &tampered_blobs)
+        verify_ouroboros_manifest_and_blobs(&gen6_bundle.manifest, &tampered_blobs)
             .expect_err("tampered CAS blob must fail closed");
     assert_eq!(tamper_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
 
     // Tamper `supported_isas` in persisted manifest -> must fail closed!
-    let mut tampered_isa_manifest = gen5_bundle.manifest.clone();
+    let mut tampered_isa_manifest = gen6_bundle.manifest.clone();
     tampered_isa_manifest.supported_isas = vec!["x86_64".to_string()];
     let isa_err =
-        verify_ouroboros_manifest_and_blobs(&tampered_isa_manifest, &gen5_bundle.cas_blobs)
+        verify_ouroboros_manifest_and_blobs(&tampered_isa_manifest, &gen6_bundle.cas_blobs)
             .expect_err("tampered supported_isas must fail closed");
     assert_eq!(isa_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
 
     // Tamper `hotswap_count` in persisted manifest -> must fail closed!
-    let mut tampered_hs_manifest = gen5_bundle.manifest.clone();
+    let mut tampered_hs_manifest = gen6_bundle.manifest.clone();
     tampered_hs_manifest.hotswap_count = 99;
     let hs_err =
-        verify_ouroboros_manifest_and_blobs(&tampered_hs_manifest, &gen5_bundle.cas_blobs)
+        verify_ouroboros_manifest_and_blobs(&tampered_hs_manifest, &gen6_bundle.cas_blobs)
             .expect_err("tampered hotswap_count must fail closed");
     assert_eq!(hs_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
 
     // Missing node in persisted manifest -> must fail closed (`E_OUROBOROS_DAG_TOPOLOGY_INVALID`)!
-    let mut missing_node_manifest = gen5_bundle.manifest.clone();
+    let mut missing_node_manifest = gen6_bundle.manifest.clone();
     missing_node_manifest.nodes.pop();
     let missing_manifest_err =
-        verify_ouroboros_manifest_and_blobs(&missing_node_manifest, &gen5_bundle.cas_blobs)
+        verify_ouroboros_manifest_and_blobs(&missing_node_manifest, &gen6_bundle.cas_blobs)
             .expect_err("manifest missing a canonical node must fail closed");
     assert_eq!(missing_manifest_err.code, E_OUROBOROS_DAG_TOPOLOGY_INVALID);
 
-    missing_node_manifest.node_count = 21;
+    missing_node_manifest.node_count = 25;
     let missing_count_err =
-        verify_ouroboros_manifest_and_blobs(&missing_node_manifest, &gen5_bundle.cas_blobs)
-            .expect_err("21-node manifest must fail closed");
+        verify_ouroboros_manifest_and_blobs(&missing_node_manifest, &gen6_bundle.cas_blobs)
+            .expect_err("25-node manifest must fail closed");
     assert_eq!(missing_count_err.code, E_OUROBOROS_DAG_TOPOLOGY_INVALID);
 }
 
@@ -936,11 +1068,11 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
     assert_eq!(err_gen_skip.code, E_OUROBOROS_GENERATION_REGRESSION);
 
     // Negative Control 10: Forged DAG chain composition via Verus `verify_ouroboros_dag_chain_transition`.
-    let err_chain_21 = verify_ouroboros_dag_chain_transition(
+    let err_chain_25 = verify_ouroboros_dag_chain_transition(
         true,
         true,
         true,
-        21,
+        25,
         0,
         dag.total_stack_bytes(),
         dag.total_stack_bytes(),
@@ -951,14 +1083,14 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         OUROBOROS_DAG_MIN_CT_LEVEL,
         OUROBOROS_DAG_MIN_CT_LEVEL,
     )
-    .expect_err("forged 21-node DAG chain must fail closed");
-    assert_eq!(err_chain_21.code, E_OUROBOROS_DAG_CHAIN_INVALID);
+    .expect_err("forged 25-node DAG chain must fail closed");
+    assert_eq!(err_chain_25.code, E_OUROBOROS_DAG_CHAIN_INVALID);
 
     let err_chain_reproofs = verify_ouroboros_dag_chain_transition(
         true,
         true,
         true,
-        22,
+        26,
         1,
         dag.total_stack_bytes(),
         dag.total_stack_bytes(),
@@ -976,7 +1108,7 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         false,
         true,
         true,
-        22,
+        26,
         0,
         dag.total_stack_bytes(),
         dag.total_stack_bytes(),
@@ -994,7 +1126,7 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         true,
         true,
         true,
-        22,
+        26,
         0,
         dag.total_stack_bytes(),
         dag.total_stack_bytes() + 16,
@@ -1012,7 +1144,7 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         true,
         true,
         true,
-        22,
+        26,
         0,
         dag.total_stack_bytes(),
         dag.total_stack_bytes(),
@@ -1030,7 +1162,7 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         true,
         true,
         true,
-        22,
+        26,
         0,
         dag.total_stack_bytes(),
         dag.total_stack_bytes(),
@@ -1113,17 +1245,19 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         .expect_err("empty riscv64 slice must fail closed");
     assert_eq!(err_isa_empty.code, E_OUROBOROS_MULTI_ISA_PARITY_INVALID);
 
-    // Negative Control 12: Missing canonical node in 22-node DAG assembly -> fail closed!
-    let (mut missing_one_nodes, _) = build_gen1_nodes_from_real_kernels(&sources);
-    missing_one_nodes.retain(|n| n.node_id() != "v_rising_tide_gate");
-    assert_eq!(missing_one_nodes.len(), 21);
-    let err_missing_node = OuroborosDagSnapshot::assemble(&anchor, missing_one_nodes)
-        .expect_err("assembling 21-node DAG missing v_rising_tide_gate must fail closed");
-    assert_eq!(err_missing_node.code, E_OUROBOROS_DAG_TOPOLOGY_INVALID);
+    // Negative Control 12: Missing canonical node in 26-node DAG assembly -> fail closed!
+    for omitted_node in ["v_mlkem1024_ct", "v_poly1305_mac", "v_aspen_quorum", "v_mcp_egress"] {
+        let (mut missing_one_nodes, _) = build_gen1_nodes_from_real_kernels(&sources);
+        missing_one_nodes.retain(|n| n.node_id() != omitted_node);
+        assert_eq!(missing_one_nodes.len(), 25);
+        let err_missing_node = OuroborosDagSnapshot::assemble(&anchor, missing_one_nodes)
+            .expect_err("assembling 25-node DAG missing a canonical node must fail closed");
+        assert_eq!(err_missing_node.code, E_OUROBOROS_DAG_TOPOLOGY_INVALID);
+    }
 
-    // Also reject a 22-element list that omits `v_mldsa87_verify` and duplicates `v_blake3`.
-    let (mut dup_instead_of_mldsa, _) = build_gen1_nodes_from_real_kernels(&sources);
-    dup_instead_of_mldsa.retain(|n| n.node_id() != "v_mldsa87_verify");
+    // Also reject a 26-element list that omits `v_aspen_quorum` and duplicates `v_blake3`.
+    let (mut dup_instead_of_quorum, _) = build_gen1_nodes_from_real_kernels(&sources);
+    dup_instead_of_quorum.retain(|n| n.node_id() != "v_aspen_quorum");
     let dup_b3_env = build_npkg_v3_cas_envelope(
         "v_blake3",
         1,
@@ -1151,9 +1285,9 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
         parent_deps: Vec::new(),
     })
     .expect("duplicate v_blake3 envelope");
-    dup_instead_of_mldsa.push(dup_b3_node);
-    assert_eq!(dup_instead_of_mldsa.len(), 22);
-    let err_dup_missing = OuroborosDagSnapshot::assemble(&anchor, dup_instead_of_mldsa)
-        .expect_err("assembling DAG with duplicate node omitting v_mldsa87_verify must fail closed");
+    dup_instead_of_quorum.push(dup_b3_node);
+    assert_eq!(dup_instead_of_quorum.len(), 26);
+    let err_dup_missing = OuroborosDagSnapshot::assemble(&anchor, dup_instead_of_quorum)
+        .expect_err("assembling DAG with duplicate node omitting v_aspen_quorum must fail closed");
     assert_eq!(err_dup_missing.code, E_OUROBOROS_DAG_TOPOLOGY_INVALID);
 }
