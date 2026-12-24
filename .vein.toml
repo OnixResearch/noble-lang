@@ -13,8 +13,8 @@
 #       verification/gpu-lower/proofs/
 #
 # Note: Only keys accepted by both the currently pinned `vein` binary and `OnixResearch/vein`
-# HEAD (`5be2f1f+`) are enabled below (`#[serde(deny_unknown_fields)]`). Once `flake.nix` pins
-# `vein` `5be2f1f+`, enable `[ratchet] fail_on_unclaimed_headroom = true` (zero-headroom
+# HEAD (`b4b7b53+`) are enabled below (`#[serde(deny_unknown_fields)]`). Once `flake.nix` pins
+# `vein` `b4b7b53+`, enable `[ratchet] fail_on_unclaimed_headroom = true` (zero-headroom
 # subtractive ratchet, paired with `--scorecard` / `--next-target`) and `[consolidate]`
 # (`shared_crate_name = "noble-pcc-elf-core"`).
 

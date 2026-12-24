@@ -39,7 +39,7 @@ three repositories:
      `choke-point-unclaimed-headroom` findings under claim `choke-point-call-site-ratchet`.
    * Mirrored `ChokePointRule` in `standards/project-architecture/octet-self-architecture.contracts.ncl`
      (`nickel typecheck` clean; all `octet-standards` unit + integration tests passing).
-3. **`OnixResearch/vein` (Upstream Commit `5be2f1f`):**
+3. **`OnixResearch/vein` (Upstream Commit `b4b7b53`):**
    * Added `RatchetPolicy.fail_on_unclaimed_headroom: bool` in `crates/vein-core/src/config.rs`.
    * Added `shrunk_cluster_count`, `unclaimed_headroom`, `check_baseline_monotonic`,
      `NextSubtractionTarget`, `SubtractiveScorecard`, and `build_subtractive_scorecard` in
@@ -55,7 +55,7 @@ three repositories:
 * `OnixResearch/octet` (`0e119867`): `cargo --offline test -p octet-standards` (`100%` PASS,
   including `choke_point_policy_validates_and_enforces_monotonicity` and
   `choke_point_gate_enforces_scope_ceiling_and_zero_headroom`) and `nickel typecheck` PASS.
-* `OnixResearch/vein` (`5be2f1f`): `cargo --offline test -p vein-core` + `vein-cli`
+* `OnixResearch/vein` (`b4b7b53`): `cargo --offline test -p vein-core` + `vein-cli`
   (`wave3`, `wave18_ratchet_and_calls`, `wave37_cli_flags`, `scorecard_and_next_target`,
   `zero_headroom_policy_fails_until_baseline_is_tightened`,
   `subtractive_scorecard_nominates_highest_leverage_cluster`) `100%` PASS.
@@ -70,7 +70,7 @@ three repositories:
 
 * **Choke point collapsed:** Cross-repo zero-headroom enforcement (`unclaimed headroom tolerance: unbounded -> 0` across Noble Gate 22, Octet choke points, and Vein ratchets)
 * **Invariant shifted left:** Manual prose discipline -> machine-checked Gate 22 + compiler-resolved Octet `ArchitectureChokePointRule` + Vein `fail_on_unclaimed_headroom` + git-history monotonicity
-* **Ratchet locked:** `docs/ratchet-ledger.json` (`19` metrics), `xtask/src/ratchet.rs` (Gate 22), `.pre-commit-config.yaml`, `.github/workflows/noble-ci.yml`, `octet@0e119867`, `vein@5be2f1f`
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`19` metrics), `xtask/src/ratchet.rs` (Gate 22), `.pre-commit-config.yaml`, `.github/workflows/noble-ci.yml`, `octet@0e119867`, `vein@b4b7b53`
 * **Next highest-leverage target:** `raw_mprotect_exec_sites (5 -> 1)` in `noble-lang`, plus `07f2b6c2ed08a5fc` (`13` members, `72` removable lines in `crates/noble-pcc/src/release/spec_manifest.rs`)
 
-Upstream Friction: OnixResearch/octet: missing compiler-resolved choke-point call-site ceiling + zero-headroom ratchet -> 0e119867; OnixResearch/vein: missing fail_on_unclaimed_headroom + baseline monotonicity + --scorecard/--next-target -> 5be2f1f; kiln: fleet leader 503 on claim endpoint (0 active conflicts verified via kiln_claims).
+Upstream Friction: OnixResearch/octet: missing compiler-resolved choke-point call-site ceiling + zero-headroom ratchet -> 0e119867; OnixResearch/vein: missing fail_on_unclaimed_headroom + baseline monotonicity + --scorecard/--next-target -> b4b7b53; kiln: fleet leader 503 on claim endpoint (0 active conflicts verified via kiln_claims).
