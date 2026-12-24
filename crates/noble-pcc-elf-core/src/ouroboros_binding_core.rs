@@ -43,6 +43,59 @@ pub enum OuroborosBindingError {
     CrossIsaDigestDivergence,
 }
 
+/// Minimum node count required for a complete Ouroboros Store DAG chain (`14` nodes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_DAG_MIN_NODES: u32 = 14u32;
+
+/// Exact ISA count enforced by cross-ISA multi-ISA parity (`3`: x86_64, aarch64, riscv64).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_MULTI_ISA_COUNT: u32 = 3u32;
+
+/// Canonical `.npkg` wire IDs for x86_64, AArch64, and RISC-V 64 slices.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_ISA_WIRE_X86_AVX512VL: u32 = 1u32;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_ISA_WIRE_X86_AVX2: u32 = 2u32;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_ISA_WIRE_X86_BASELINE: u32 = 3u32;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_ISA_WIRE_AARCH64: u32 = 4u32;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OUROBOROS_ISA_WIRE_RISCV64: u32 = 6u32;
+
+/// Closed fail-closed error enum for 14-node Ouroboros Store DAG chain composition verification.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OuroborosDagChainError {
+    UnanchoredCircularBootstrap,
+    NonNpkgV3Container,
+    NotCodeBound,
+    InsufficientDagNodes,
+    NonZeroParentReproofs,
+    TotalStackWidened,
+    TotalStackExceedsAbiCap,
+    TotalStepsRegressed,
+    MinCtLevelDowngraded,
+    MinCtLevelBelowRequired,
+}
+
+/// Closed fail-closed error enum for cross-ISA (`x86_64`/`aarch64`/`riscv64`) multi-ISA parity
+/// verification.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OuroborosMultiIsaError {
+    UnanchoredCircularBootstrap,
+    NotCodeBound,
+    DuplicateIsaWireId,
+    InvalidX86WireId,
+    InvalidAarch64WireId,
+    InvalidRiscv64WireId,
+    EmptyX86CodeSlice,
+    EmptyAarch64CodeSlice,
+    EmptyRiscv64CodeSlice,
+    SpecIdMismatch,
+}
+
 /// Non-forgeable private-field witness minted ONLY by [`verify_genesis_delta_code_binding`].
 ///
 /// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero unchecked constructors.
@@ -196,6 +249,117 @@ impl OuroborosFixedPointWitness {
     #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_fp_witness_digest(*self)))]
     pub const fn fixedpoint_digest(&self) -> u64 {
         self.fixedpoint_digest
+    }
+}
+
+/// Non-forgeable private-field witness minted ONLY by [`verify_ouroboros_dag_chain_composition`].
+///
+/// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero unchecked constructors.
+///
+/// ```compile_fail,E0451
+/// use noble_pcc_elf_core::ouroboros_binding_core::OuroborosDagChainWitness;
+/// let _forged = OuroborosDagChainWitness {
+///     node_count: 14,
+///     total_stack_bytes: 256,
+///     total_steps: 1000,
+///     min_ct_level: 2,
+///     parent_reproofs_required: 0,
+///     genesis_anchored: true,
+/// };
+/// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct OuroborosDagChainWitness {
+    node_count: u32,
+    total_stack_bytes: u64,
+    total_steps: u64,
+    min_ct_level: u8,
+    parent_reproofs_required: u32,
+    genesis_anchored: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OuroborosDagChainWitness {
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_node_count(*self)))]
+    pub const fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_total_stack_bytes(*self)))]
+    pub const fn total_stack_bytes(&self) -> u64 {
+        self.total_stack_bytes
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_total_steps(*self)))]
+    pub const fn total_steps(&self) -> u64 {
+        self.total_steps
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_min_ct_level(*self)))]
+    pub const fn min_ct_level(&self) -> u8 {
+        self.min_ct_level
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_parent_reproofs_required(*self)))]
+    pub const fn parent_reproofs_required(&self) -> u32 {
+        self.parent_reproofs_required
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_dag_chain_witness_genesis_anchored(*self)))]
+    pub const fn genesis_anchored(&self) -> bool {
+        self.genesis_anchored
+    }
+}
+
+/// Non-forgeable private-field witness minted ONLY by [`verify_ouroboros_multi_isa_parity`].
+///
+/// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero unchecked constructors.
+///
+/// ```compile_fail,E0451
+/// use noble_pcc_elf_core::ouroboros_binding_core::OuroborosMultiIsaWitness;
+/// let _forged = OuroborosMultiIsaWitness {
+///     spec_id: [0u8; 32],
+///     isa_count: 3,
+///     x86_wire_id: 1,
+///     aarch64_wire_id: 4,
+///     riscv64_wire_id: 6,
+/// };
+/// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct OuroborosMultiIsaWitness {
+    spec_id: [u8; 32],
+    isa_count: u32,
+    x86_wire_id: u32,
+    aarch64_wire_id: u32,
+    riscv64_wire_id: u32,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OuroborosMultiIsaWitness {
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_spec_id(*self)))]
+    pub const fn spec_id(&self) -> [u8; 32] {
+        self.spec_id
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_isa_count(*self)))]
+    pub const fn isa_count(&self) -> u32 {
+        self.isa_count
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_x86_wire_id(*self)))]
+    pub const fn x86_wire_id(&self) -> u32 {
+        self.x86_wire_id
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_aarch64_wire_id(*self)))]
+    pub const fn aarch64_wire_id(&self) -> u32 {
+        self.aarch64_wire_id
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_riscv64_wire_id(*self)))]
+    pub const fn riscv64_wire_id(&self) -> u32 {
+        self.riscv64_wire_id
     }
 }
 
@@ -659,6 +823,242 @@ pub proof fn lemma_ouroboros_step_refinement_transitive(
 {
 }
 
+pub closed spec fn spec_dag_chain_witness_node_count(w: OuroborosDagChainWitness) -> u32 {
+    w.node_count
+}
+
+pub closed spec fn spec_dag_chain_witness_total_stack_bytes(w: OuroborosDagChainWitness) -> u64 {
+    w.total_stack_bytes
+}
+
+pub closed spec fn spec_dag_chain_witness_total_steps(w: OuroborosDagChainWitness) -> u64 {
+    w.total_steps
+}
+
+pub closed spec fn spec_dag_chain_witness_min_ct_level(w: OuroborosDagChainWitness) -> u8 {
+    w.min_ct_level
+}
+
+pub closed spec fn spec_dag_chain_witness_parent_reproofs_required(
+    w: OuroborosDagChainWitness,
+) -> u32 {
+    w.parent_reproofs_required
+}
+
+pub closed spec fn spec_dag_chain_witness_genesis_anchored(w: OuroborosDagChainWitness) -> bool {
+    w.genesis_anchored
+}
+
+pub closed spec fn spec_multi_isa_witness_spec_id(w: OuroborosMultiIsaWitness) -> [u8; 32] {
+    w.spec_id
+}
+
+pub closed spec fn spec_multi_isa_witness_isa_count(w: OuroborosMultiIsaWitness) -> u32 {
+    w.isa_count
+}
+
+pub closed spec fn spec_multi_isa_witness_x86_wire_id(w: OuroborosMultiIsaWitness) -> u32 {
+    w.x86_wire_id
+}
+
+pub closed spec fn spec_multi_isa_witness_aarch64_wire_id(w: OuroborosMultiIsaWitness) -> u32 {
+    w.aarch64_wire_id
+}
+
+pub closed spec fn spec_multi_isa_witness_riscv64_wire_id(w: OuroborosMultiIsaWitness) -> u32 {
+    w.riscv64_wire_id
+}
+
+/// Exact 14-node Ouroboros Store DAG chain composition predicate:
+/// Genesis-anchored, every node packaged as `.npkg` v3 and code-bound, `node_count >= 14`,
+/// zero parent reproofs required (`parent_reproofs_required == 0`), non-widening total stack
+/// within `abi_stack_cap`, non-increasing total steps, and non-weakening minimum CT level
+/// at or above `required_ct`.
+pub open spec fn spec_ouroboros_dag_chain_composition_ok(
+    genesis_anchored: bool,
+    all_npkg_v3: bool,
+    all_code_bound: bool,
+    node_count: u32,
+    parent_reproofs_required: u32,
+    total_stack_old: u64,
+    total_stack_new: u64,
+    abi_stack_cap: u64,
+    total_steps_old: u64,
+    total_steps_new: u64,
+    min_ct_old: u8,
+    min_ct_new: u8,
+    required_ct: u8,
+) -> bool {
+    genesis_anchored
+        && all_npkg_v3
+        && all_code_bound
+        && node_count >= OUROBOROS_DAG_MIN_NODES
+        && parent_reproofs_required == 0u32
+        && total_stack_new <= total_stack_old
+        && total_stack_new <= abi_stack_cap
+        && total_steps_new <= total_steps_old
+        && min_ct_new >= min_ct_old
+        && min_ct_new >= required_ct
+}
+
+/// Canonical x86_64 `.npkg` ISA wire ID membership (`{1, 2, 3}`).
+pub open spec fn spec_x86_wire_id_valid(wire_id: u32) -> bool {
+    wire_id == OUROBOROS_ISA_WIRE_X86_AVX512VL
+        || wire_id == OUROBOROS_ISA_WIRE_X86_AVX2
+        || wire_id == OUROBOROS_ISA_WIRE_X86_BASELINE
+}
+
+/// Exact cross-ISA (`x86_64`/`aarch64`/`riscv64`) multi-ISA parity predicate:
+/// Genesis-anchored, all slices code-bound, valid canonical wire IDs (`x86` in `{1, 2, 3}`,
+/// `aarch64 == 4`, `riscv64 == 6`), pairwise distinct wire IDs, all 3 code slices non-empty,
+/// and exact `spec_id` equality across all 3 ISAs.
+pub open spec fn spec_ouroboros_multi_isa_parity_ok(
+    genesis_anchored: bool,
+    all_code_bound: bool,
+    x86_wire_id: u32,
+    aarch64_wire_id: u32,
+    riscv64_wire_id: u32,
+    x86_code_slice: Seq<u8>,
+    aarch64_code_slice: Seq<u8>,
+    riscv64_code_slice: Seq<u8>,
+    x86_spec_id: Seq<u8>,
+    aarch64_spec_id: Seq<u8>,
+    riscv64_spec_id: Seq<u8>,
+) -> bool {
+    genesis_anchored
+        && all_code_bound
+        && spec_x86_wire_id_valid(x86_wire_id)
+        && aarch64_wire_id == OUROBOROS_ISA_WIRE_AARCH64
+        && riscv64_wire_id == OUROBOROS_ISA_WIRE_RISCV64
+        && x86_wire_id != aarch64_wire_id
+        && x86_wire_id != riscv64_wire_id
+        && aarch64_wire_id != riscv64_wire_id
+        && x86_code_slice.len() > 0
+        && aarch64_code_slice.len() > 0
+        && riscv64_code_slice.len() > 0
+        && x86_spec_id == aarch64_spec_id
+        && x86_spec_id == riscv64_spec_id
+        && aarch64_spec_id == riscv64_spec_id
+}
+
+/// Constructive refutation: any DAG chain with fewer than `14` nodes (`node_count < 14`)
+/// NEVER satisfies Ouroboros Store DAG chain composition.
+pub proof fn lemma_refute_dag_chain_insufficient_nodes(
+    genesis_anchored: bool,
+    all_npkg_v3: bool,
+    all_code_bound: bool,
+    node_count: u32,
+    parent_reproofs_required: u32,
+    total_stack_old: u64,
+    total_stack_new: u64,
+    abi_stack_cap: u64,
+    total_steps_old: u64,
+    total_steps_new: u64,
+    min_ct_old: u8,
+    min_ct_new: u8,
+    required_ct: u8,
+)
+    requires
+        node_count < OUROBOROS_DAG_MIN_NODES,
+    ensures
+        !spec_ouroboros_dag_chain_composition_ok(
+            genesis_anchored,
+            all_npkg_v3,
+            all_code_bound,
+            node_count,
+            parent_reproofs_required,
+            total_stack_old,
+            total_stack_new,
+            abi_stack_cap,
+            total_steps_old,
+            total_steps_new,
+            min_ct_old,
+            min_ct_new,
+            required_ct,
+        ),
+{
+}
+
+/// Constructive refutation: any DAG chain requiring non-zero parent reproofs
+/// (`parent_reproofs_required != 0`) NEVER satisfies Ouroboros Store DAG chain composition.
+pub proof fn lemma_refute_dag_chain_nonzero_parent_reproofs(
+    genesis_anchored: bool,
+    all_npkg_v3: bool,
+    all_code_bound: bool,
+    node_count: u32,
+    parent_reproofs_required: u32,
+    total_stack_old: u64,
+    total_stack_new: u64,
+    abi_stack_cap: u64,
+    total_steps_old: u64,
+    total_steps_new: u64,
+    min_ct_old: u8,
+    min_ct_new: u8,
+    required_ct: u8,
+)
+    requires
+        parent_reproofs_required != 0u32,
+    ensures
+        !spec_ouroboros_dag_chain_composition_ok(
+            genesis_anchored,
+            all_npkg_v3,
+            all_code_bound,
+            node_count,
+            parent_reproofs_required,
+            total_stack_old,
+            total_stack_new,
+            abi_stack_cap,
+            total_steps_old,
+            total_steps_new,
+            min_ct_old,
+            min_ct_new,
+            required_ct,
+        ),
+{
+}
+
+/// Constructive refutation: any invalid/confused ISA wire ID OR any empty code slice
+/// NEVER satisfies cross-ISA multi-ISA parity verification.
+pub proof fn lemma_refute_multi_isa_confusion_or_empty_slice(
+    genesis_anchored: bool,
+    all_code_bound: bool,
+    x86_wire_id: u32,
+    aarch64_wire_id: u32,
+    riscv64_wire_id: u32,
+    x86_code_slice: Seq<u8>,
+    aarch64_code_slice: Seq<u8>,
+    riscv64_code_slice: Seq<u8>,
+    x86_spec_id: Seq<u8>,
+    aarch64_spec_id: Seq<u8>,
+    riscv64_spec_id: Seq<u8>,
+)
+    requires
+        !spec_x86_wire_id_valid(x86_wire_id)
+            || aarch64_wire_id != OUROBOROS_ISA_WIRE_AARCH64
+            || riscv64_wire_id != OUROBOROS_ISA_WIRE_RISCV64
+            || x86_wire_id == aarch64_wire_id
+            || x86_wire_id == riscv64_wire_id
+            || aarch64_wire_id == riscv64_wire_id
+            || x86_code_slice.len() == 0
+            || aarch64_code_slice.len() == 0
+            || riscv64_code_slice.len() == 0,
+    ensures
+        !spec_ouroboros_multi_isa_parity_ok(
+            genesis_anchored,
+            all_code_bound,
+            x86_wire_id,
+            aarch64_wire_id,
+            riscv64_wire_id,
+            x86_code_slice,
+            aarch64_code_slice,
+            riscv64_code_slice,
+            x86_spec_id,
+            aarch64_spec_id,
+            riscv64_spec_id,
+        ),
+{
+}
+
 } // verus!
 
 /// Verus-verified constant-time byte-slice equality (no early exit once lengths match).
@@ -986,5 +1386,247 @@ pub fn verify_ouroboros_four_way_fixedpoint(
         genesis_anchored: true,
         self_admitted: true,
         fixedpoint_digest: x86_digest,
+    })
+}
+
+/// Verus-verified 14-node Ouroboros Store DAG chain composition verifier.
+///
+/// Proves bidirectionally that `Ok(OuroborosDagChainWitness)` is minted IFF `genesis_anchored`,
+/// `all_npkg_v3`, `all_code_bound`, `node_count >= 14`, `parent_reproofs_required == 0`,
+/// `total_stack_new <= total_stack_old && total_stack_new <= abi_stack_cap`,
+/// `total_steps_new <= total_steps_old`, and `min_ct_new >= min_ct_old && min_ct_new >= required_ct`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_ouroboros_dag_chain_composition_ok(
+                genesis_anchored,
+                all_npkg_v3,
+                all_code_bound,
+                node_count,
+                parent_reproofs_required,
+                total_stack_old,
+                total_stack_new,
+                abi_stack_cap,
+                total_steps_old,
+                total_steps_new,
+                min_ct_old,
+                min_ct_new,
+                required_ct,
+            ),
+            match res {
+                Ok(w) =>
+                    spec_ouroboros_dag_chain_composition_ok(
+                        genesis_anchored,
+                        all_npkg_v3,
+                        all_code_bound,
+                        node_count,
+                        parent_reproofs_required,
+                        total_stack_old,
+                        total_stack_new,
+                        abi_stack_cap,
+                        total_steps_old,
+                        total_steps_new,
+                        min_ct_old,
+                        min_ct_new,
+                        required_ct,
+                    )
+                    && spec_dag_chain_witness_node_count(w) == node_count
+                    && spec_dag_chain_witness_node_count(w) >= OUROBOROS_DAG_MIN_NODES
+                    && spec_dag_chain_witness_total_stack_bytes(w) == total_stack_new
+                    && spec_dag_chain_witness_total_steps(w) == total_steps_new
+                    && spec_dag_chain_witness_min_ct_level(w) == min_ct_new
+                    && spec_dag_chain_witness_parent_reproofs_required(w) == 0u32
+                    && spec_dag_chain_witness_genesis_anchored(w),
+                Err(_) => !spec_ouroboros_dag_chain_composition_ok(
+                    genesis_anchored,
+                    all_npkg_v3,
+                    all_code_bound,
+                    node_count,
+                    parent_reproofs_required,
+                    total_stack_old,
+                    total_stack_new,
+                    abi_stack_cap,
+                    total_steps_old,
+                    total_steps_new,
+                    min_ct_old,
+                    min_ct_new,
+                    required_ct,
+                ),
+            },
+    )
+)]
+pub fn verify_ouroboros_dag_chain_composition(
+    genesis_anchored: bool,
+    all_npkg_v3: bool,
+    all_code_bound: bool,
+    node_count: u32,
+    parent_reproofs_required: u32,
+    total_stack_old: u64,
+    total_stack_new: u64,
+    abi_stack_cap: u64,
+    total_steps_old: u64,
+    total_steps_new: u64,
+    min_ct_old: u8,
+    min_ct_new: u8,
+    required_ct: u8,
+) -> Result<OuroborosDagChainWitness, OuroborosDagChainError> {
+    if !genesis_anchored {
+        return Err(OuroborosDagChainError::UnanchoredCircularBootstrap);
+    }
+    if !all_npkg_v3 {
+        return Err(OuroborosDagChainError::NonNpkgV3Container);
+    }
+    if !all_code_bound {
+        return Err(OuroborosDagChainError::NotCodeBound);
+    }
+    if node_count < OUROBOROS_DAG_MIN_NODES {
+        return Err(OuroborosDagChainError::InsufficientDagNodes);
+    }
+    if parent_reproofs_required != 0u32 {
+        return Err(OuroborosDagChainError::NonZeroParentReproofs);
+    }
+    if total_stack_new > total_stack_old {
+        return Err(OuroborosDagChainError::TotalStackWidened);
+    }
+    if total_stack_new > abi_stack_cap {
+        return Err(OuroborosDagChainError::TotalStackExceedsAbiCap);
+    }
+    if total_steps_new > total_steps_old {
+        return Err(OuroborosDagChainError::TotalStepsRegressed);
+    }
+    if min_ct_new < min_ct_old {
+        return Err(OuroborosDagChainError::MinCtLevelDowngraded);
+    }
+    if min_ct_new < required_ct {
+        return Err(OuroborosDagChainError::MinCtLevelBelowRequired);
+    }
+    Ok(OuroborosDagChainWitness {
+        node_count,
+        total_stack_bytes: total_stack_new,
+        total_steps: total_steps_new,
+        min_ct_level: min_ct_new,
+        parent_reproofs_required: 0u32,
+        genesis_anchored: true,
+    })
+}
+
+/// Verus-verified cross-ISA (`x86_64`/`aarch64`/`riscv64`) multi-ISA parity verifier.
+///
+/// Proves bidirectionally that `Ok(OuroborosMultiIsaWitness)` is minted IFF `genesis_anchored`,
+/// `all_code_bound`, `x86_wire_id` in `{1, 2, 3}`, `aarch64_wire_id == 4`, `riscv64_wire_id == 6`,
+/// wire IDs are pairwise distinct, all 3 code slices are non-empty, and all 3 `spec_id` digests
+/// are equal in constant time (`ct_bytes_eq`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_ouroboros_multi_isa_parity_ok(
+                genesis_anchored,
+                all_code_bound,
+                x86_wire_id,
+                aarch64_wire_id,
+                riscv64_wire_id,
+                x86_code_slice@,
+                aarch64_code_slice@,
+                riscv64_code_slice@,
+                x86_spec_id@,
+                aarch64_spec_id@,
+                riscv64_spec_id@,
+            ),
+            match res {
+                Ok(w) =>
+                    spec_ouroboros_multi_isa_parity_ok(
+                        genesis_anchored,
+                        all_code_bound,
+                        x86_wire_id,
+                        aarch64_wire_id,
+                        riscv64_wire_id,
+                        x86_code_slice@,
+                        aarch64_code_slice@,
+                        riscv64_code_slice@,
+                        x86_spec_id@,
+                        aarch64_spec_id@,
+                        riscv64_spec_id@,
+                    )
+                    && spec_multi_isa_witness_spec_id(w) == *x86_spec_id
+                    && spec_multi_isa_witness_isa_count(w) == OUROBOROS_MULTI_ISA_COUNT
+                    && spec_multi_isa_witness_x86_wire_id(w) == x86_wire_id
+                    && spec_multi_isa_witness_aarch64_wire_id(w) == OUROBOROS_ISA_WIRE_AARCH64
+                    && spec_multi_isa_witness_riscv64_wire_id(w) == OUROBOROS_ISA_WIRE_RISCV64,
+                Err(_) => !spec_ouroboros_multi_isa_parity_ok(
+                    genesis_anchored,
+                    all_code_bound,
+                    x86_wire_id,
+                    aarch64_wire_id,
+                    riscv64_wire_id,
+                    x86_code_slice@,
+                    aarch64_code_slice@,
+                    riscv64_code_slice@,
+                    x86_spec_id@,
+                    aarch64_spec_id@,
+                    riscv64_spec_id@,
+                ),
+            },
+    )
+)]
+pub fn verify_ouroboros_multi_isa_parity(
+    genesis_anchored: bool,
+    all_code_bound: bool,
+    x86_wire_id: u32,
+    aarch64_wire_id: u32,
+    riscv64_wire_id: u32,
+    x86_code_slice: &[u8],
+    aarch64_code_slice: &[u8],
+    riscv64_code_slice: &[u8],
+    x86_spec_id: &[u8; 32],
+    aarch64_spec_id: &[u8; 32],
+    riscv64_spec_id: &[u8; 32],
+) -> Result<OuroborosMultiIsaWitness, OuroborosMultiIsaError> {
+    if !genesis_anchored {
+        return Err(OuroborosMultiIsaError::UnanchoredCircularBootstrap);
+    }
+    if !all_code_bound {
+        return Err(OuroborosMultiIsaError::NotCodeBound);
+    }
+    if x86_wire_id == aarch64_wire_id
+        || x86_wire_id == riscv64_wire_id
+        || aarch64_wire_id == riscv64_wire_id
+    {
+        return Err(OuroborosMultiIsaError::DuplicateIsaWireId);
+    }
+    if x86_wire_id != OUROBOROS_ISA_WIRE_X86_AVX512VL
+        && x86_wire_id != OUROBOROS_ISA_WIRE_X86_AVX2
+        && x86_wire_id != OUROBOROS_ISA_WIRE_X86_BASELINE
+    {
+        return Err(OuroborosMultiIsaError::InvalidX86WireId);
+    }
+    if aarch64_wire_id != OUROBOROS_ISA_WIRE_AARCH64 {
+        return Err(OuroborosMultiIsaError::InvalidAarch64WireId);
+    }
+    if riscv64_wire_id != OUROBOROS_ISA_WIRE_RISCV64 {
+        return Err(OuroborosMultiIsaError::InvalidRiscv64WireId);
+    }
+    if x86_code_slice.len() == 0usize {
+        return Err(OuroborosMultiIsaError::EmptyX86CodeSlice);
+    }
+    if aarch64_code_slice.len() == 0usize {
+        return Err(OuroborosMultiIsaError::EmptyAarch64CodeSlice);
+    }
+    if riscv64_code_slice.len() == 0usize {
+        return Err(OuroborosMultiIsaError::EmptyRiscv64CodeSlice);
+    }
+    if !ct_bytes_eq(x86_spec_id.as_slice(), aarch64_spec_id.as_slice()) {
+        return Err(OuroborosMultiIsaError::SpecIdMismatch);
+    }
+    if !ct_bytes_eq(x86_spec_id.as_slice(), riscv64_spec_id.as_slice()) {
+        return Err(OuroborosMultiIsaError::SpecIdMismatch);
+    }
+    Ok(OuroborosMultiIsaWitness {
+        spec_id: *x86_spec_id,
+        isa_count: OUROBOROS_MULTI_ISA_COUNT,
+        x86_wire_id,
+        aarch64_wire_id: OUROBOROS_ISA_WIRE_AARCH64,
+        riscv64_wire_id: OUROBOROS_ISA_WIRE_RISCV64,
     })
 }
