@@ -4114,6 +4114,43 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-ouroboros-dag-functor = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-ouroboros-dag-functor";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleOuroborosDagFunctor";
+        receiptName = "lean-tk-ouroboros-dag-functor.log";
+        passBanner = "TRIPLE_KERNEL_OUROBOROS_DAG_FUNCTOR_PASS";
+        modules = [
+          {
+            name = "NobleOuroborosDagFunctor";
+            minDecls = 3200;
+            theorems = [
+              "NobleOuroborosDagFunctor.dagSpecIds_append"
+              "NobleOuroborosDagFunctor.dagTotalStack_append"
+              "NobleOuroborosDagFunctor.dagTotalSteps_append"
+              "NobleOuroborosDagFunctor.dagMinCt_append"
+              "NobleOuroborosDagFunctor.dagMinCt_ge_of_forall"
+              "NobleOuroborosDagFunctor.forall_ct_ge_of_dagMinCt"
+              "NobleOuroborosDagFunctor.dag_compose_sound"
+              "NobleOuroborosDagFunctor.dag_compose_append_sound"
+              "NobleOuroborosDagFunctor.dag_node_list_sound_append"
+              "NobleOuroborosDagFunctor.subgraph_refines_refl"
+              "NobleOuroborosDagFunctor.subgraph_refines_trans"
+              "NobleOuroborosDagFunctor.dag_subgraph_hotswap_preserves_root"
+              "NobleOuroborosDagFunctor.dag_subgraph_hotswap_strict_speedup"
+              "NobleOuroborosDagFunctor.ouroboros_inductive_soundness"
+              "NobleOuroborosDagFunctor.ouroboros_fixed_point_sound"
+              "NobleOuroborosDagFunctor.ouroboros_6node_verifier_dag_blake3_hotswap_exact"
+              "NobleOuroborosDagFunctor.neg_circular_ouroboros_without_genesis_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_code_binding_bypass_refuted"
+              "NobleOuroborosDagFunctor.neg_store_dag_node_code_binding_bypass_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_stack_widening_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_ct_downgrade_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_four_way_divergence_refuted"
+            ];
+          }
+        ];
+      };
+
       lean-tk-standards-npkg-v3-contracts = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-standards-npkg-v3-contracts";
         description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of all 10 remaining Foundry standard ISA-refinement .npkg v3 contracts (11/11 total with NobleBlake3NpkgV3Contract)";
@@ -4305,6 +4342,7 @@ ${verifyModuleCalls}
           lean-tk-hott-transport-twolevel
           lean-tk-kernel-check-rules-sound
           lean-tk-store-dag-composition
+          lean-tk-ouroboros-dag-functor
           lean-tk-standards-npkg-v3-contracts
           ;
       };

@@ -271,6 +271,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleFips203NpkgV3Contract.lean",
     "verification/gpu-lower/proofs/NobleFips204NpkgV3Contract.lean",
     "verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean",
+    "verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean",
     "verification/gpu-lower/proofs/NobleBlocksComplete.lean",
     "verification/gpu-lower/proofs/NobleCaFabricSound.lean",
     "verification/gpu-lower/proofs/NobleCborCanonByteProof.lean",
@@ -3630,7 +3631,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
 
     type HygieneGateFn = fn(&Path) -> Result<String, String>;
     let root = repo_root()?;
-    let gates: [HygieneGateFn; 22] = [
+    let gates: [HygieneGateFn; 23] = [
         gate1_zero_allow,
         gate2_forbid_unsafe,
         gate3_zero_witness_deserialize,
@@ -3653,6 +3654,7 @@ pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
         gate20_proof_sync_drift,
         gate21_single_executable_container_ratchet,
         crate::ratchet::gate22_monotonic_ratchet_tightness,
+        crate::ouroboros_gate::gate23_ouroboros_self_host_ratchet,
     ];
 
     let mut failed = 0usize;

@@ -176,6 +176,10 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
         "type_tripwires_min".to_string(),
         admission_gate::TYPE_TRIPWIRES.len(),
     );
+    m.insert(
+        "ouroboros_store_tcb_nodes_min".to_string(),
+        crate::ouroboros_gate::count_ouroboros_store_nodes(root),
+    );
     Ok(m)
 }
 

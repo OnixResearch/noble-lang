@@ -11,6 +11,7 @@ pub mod dev_check;
 pub mod hygiene;
 pub mod mneme_vault;
 pub mod noble_cli;
+pub mod ouroboros_gate;
 pub mod proof_sync;
 pub mod public_release;
 pub mod ratchet;

@@ -9342,6 +9342,369 @@
       "signature": "pub fn verify_optb_base_decl_frame_digest( kind_bytes: &[u8], name_bytes: &[u8], body_digest: &[u8; 32], expected_digest: &[u8; 32], ) -> Result<(), OptBStmtCoreError>",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::code_len": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_code_len(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bf646861f713d4937092c8f081474dd8fd2d06c04221cf04eab270e2adbeeb6d",
+      "signature": "pub const fn code_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::dev_key_rejected": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_dev_key_rejected(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1f837ff0c47118454d8db254a1051e00f2d037adeb7997c048b9410acb52e26c",
+      "signature": "pub const fn dev_key_rejected(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::meaning_closure_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_meaning_closure(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7d5e8b7e5b51be531e02e6ff357f617a76fa3f83508c72c3c61827984915ed10",
+      "signature": "pub const fn meaning_closure_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::single_container_npkg_v3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_single_container(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0fc380654b6f78f760d58102af75be5f3c560cd441193cd7858eaca3ae7bd684",
+      "signature": "pub const fn single_container_npkg_v3(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::thm_references_code_def": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_thm_refs_code(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "03734f8493b88de28a9b04cdd49a9dd5f0823e40406fa3a08fadb9fcfa9d6749",
+      "signature": "pub const fn thm_references_code_def(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::fixedpoint_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_fp_witness_digest(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b240f2c4b07f85ae6d131995dbfcc398f13012d514e5bde34c809214ede31480",
+      "signature": "pub const fn fixedpoint_digest(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::genesis_anchored": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_fp_witness_genesis_anchored(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aece30c7124661e511c5d77b36098efee1e34f66c22eb283cbda5ba4b63aaefd",
+      "signature": "pub const fn genesis_anchored(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::self_admitted": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_fp_witness_self_admitted(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8b686d78608aeba86ccb4c779a80cdcb74bac1fe5c918d56a42ba6c1c7b1d0bb",
+      "signature": "pub const fn self_admitted(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::ct_level": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_ct_level(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9cfc8f2d7bfea5b26d4b834b3159c58150d78419a4f5d1c10aa095b02b0129ae",
+      "signature": "pub const fn ct_level(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::gen_new": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_gen_new(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9275155688b7a94316a4effe2cefec1f46f186d484d1fb285db032a178789f7e",
+      "signature": "pub const fn gen_new(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::gen_old": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_gen_old(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bb333c48696c74d3bb18a30ca9e5b891b0d5fb378cb63db01120115fcfaeff2f",
+      "signature": "pub const fn gen_old(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::genesis_anchored": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_genesis_anchored(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e0d99b32427d47065f7d1cea2931691f46d6c733ca2aa041ed09897466c0c78a",
+      "signature": "pub const fn genesis_anchored(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::spec_id": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_spec_id(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c5454c21367ed1dda56c512601b06254da3a1359221a448ee02d87d2e5437316",
+      "signature": "pub const fn spec_id(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::stack_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_stack_bytes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "376d3c2e764e83b6a0f27a3a317ce1ebadf863a15dd457441698edcac7628647",
+      "signature": "pub const fn stack_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosStepWitness::step_bound": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_step_witness_step_bound(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6925068723ab44827f5b815ff711f22b4ebd7c039818c4fa6b92a09d214e214c",
+      "signature": "pub const fn step_bound(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::ct_bytes_eq": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res <==> (a@ == b@), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4d880d9e85ade65bd8311ad9e5d81b8753be8fea61a7dc889cdbd15999d4dab9",
+      "signature": "pub fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_ouroboros_step_refinement_transitive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_ouroboros_step_refinement_ok( genesis_anchored, gen_a, gen_c, spec_id_a, spec_id_c, stack_a, stack_c, abi_stack_cap, ct_a, ct_c, min_ct, steps_a, steps_c, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_ouroboros_step_refinement_ok( genesis_anchored, gen_a, gen_b, spec_id_a, spec_id_b, stack_a, stack_b, abi_stack_cap, ct_a, ct_b, min_ct, steps_a, steps_b, ), spec_ouroboros_step_refinement_ok( genesis_anchored, gen_b, gen_c, spec_id_b, spec_id_c, stack_b, stack_c, abi_stack_cap, ct_b, ct_c, min_ct, steps_b, steps_c, ),"
+      ],
+      "sha256": "dadd777e3cd2cee5dced580f740c716a1c4ec466f62e2dfbe92f5f13d54c4144",
+      "signature": "pub proof fn lemma_ouroboros_step_refinement_transitive( genesis_anchored: bool, gen_a: u64, gen_b: u64, gen_c: u64, spec_id_a: Seq<u8>, spec_id_b: Seq<u8>, spec_id_c: Seq<u8>, stack_a: u64, stack_b: u64, stack_c: u64, abi_stack_cap: u64, ct_a: u8, ct_b: u8, ct_c: u8, min_ct: u8, steps_a: u64, steps_b: u64, steps_c: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_code_byte_mismatch": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_genesis_delta_code_binding_ok( container_header, shipped_symbol_bytes, decoded_def_code_bytes, thm_references_code_def, observed_meaning_closure_blake3, expected_meaning_closure_blake3, dev_key_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= mismatch_idx < shipped_symbol_bytes.len(), mismatch_idx < decoded_def_code_bytes.len(), decoded_def_code_bytes[mismatch_idx] != shipped_symbol_bytes[mismatch_idx],"
+      ],
+      "sha256": "7fa069655f4365ceed1ec6d3a73a5b72e0f4db236bfc0327e450e902e568cfc7",
+      "signature": "pub proof fn lemma_refute_code_byte_mismatch( container_header: Seq<u8>, shipped_symbol_bytes: Seq<u8>, decoded_def_code_bytes: Seq<u8>, thm_references_code_def: bool, observed_meaning_closure_blake3: Seq<u8>, expected_meaning_closure_blake3: Seq<u8>, dev_key_rejected: bool, mismatch_idx: int, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_ct_downgrade": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ouroboros_step_refinement_ok( genesis_anchored, gen_old, gen_new, spec_id_old, spec_id_new, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "ct_new < ct_old,"
+      ],
+      "sha256": "df4f8d125fe4c4a9ac1f02f178ddc6fee53fe7c677cbce76810664d36355dada",
+      "signature": "pub proof fn lemma_refute_ct_downgrade( genesis_anchored: bool, gen_old: u64, gen_new: u64, spec_id_old: Seq<u8>, spec_id_new: Seq<u8>, stack_old: u64, stack_new: u64, abi_stack_cap: u64, ct_old: u8, ct_new: u8, min_ct: u8, steps_old: u64, steps_new: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_four_way_divergence": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored, self_admitted, stage0_rc, verus_self_rc, x86_rc, wasm_rc, x86_digest, wasm_digest, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "stage0_rc != 0i64 || verus_self_rc != 0i64 || x86_rc != 0i64 || wasm_rc != 0i64 || x86_digest != wasm_digest,"
+      ],
+      "sha256": "2c60b1aa715abda57a4a6a047eee12a4f7db42b75e4037e68b0b6a2044385b4e",
+      "signature": "pub proof fn lemma_refute_four_way_divergence( genesis_anchored: bool, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_meaning_closure_mismatch": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_genesis_delta_code_binding_ok( container_header, shipped_symbol_bytes, decoded_def_code_bytes, thm_references_code_def, observed_meaning_closure_blake3, expected_meaning_closure_blake3, dev_key_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= mismatch_idx < observed_meaning_closure_blake3.len(), mismatch_idx < expected_meaning_closure_blake3.len(), observed_meaning_closure_blake3[mismatch_idx] != expected_meaning_closure_blake3[mismatch_idx],"
+      ],
+      "sha256": "52d9901741568933791ee77da9d454198603c966e3402666c9fa95d6b4ae4a7c",
+      "signature": "pub proof fn lemma_refute_meaning_closure_mismatch( container_header: Seq<u8>, shipped_symbol_bytes: Seq<u8>, decoded_def_code_bytes: Seq<u8>, thm_references_code_def: bool, observed_meaning_closure_blake3: Seq<u8>, expected_meaning_closure_blake3: Seq<u8>, dev_key_rejected: bool, mismatch_idx: int, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_missing_code_reference": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_genesis_delta_code_binding_ok( container_header, shipped_symbol_bytes, decoded_def_code_bytes, false, observed_meaning_closure_blake3, expected_meaning_closure_blake3, dev_key_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "adf24903aef11916cd1fbc3b4e02d17e45e25d8d44d0afd7db409a212e452d66",
+      "signature": "pub proof fn lemma_refute_missing_code_reference( container_header: Seq<u8>, shipped_symbol_bytes: Seq<u8>, decoded_def_code_bytes: Seq<u8>, observed_meaning_closure_blake3: Seq<u8>, expected_meaning_closure_blake3: Seq<u8>, dev_key_rejected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_stack_widening": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ouroboros_step_refinement_ok( genesis_anchored, gen_old, gen_new, spec_id_old, spec_id_new, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "stack_new > stack_old,"
+      ],
+      "sha256": "eff55f8266f5691c67f35273a83f436bba24ec31f8624697fa0af77ace16c4d3",
+      "signature": "pub proof fn lemma_refute_stack_widening( genesis_anchored: bool, gen_old: u64, gen_new: u64, spec_id_old: Seq<u8>, spec_id_new: Seq<u8>, stack_old: u64, stack_new: u64, abi_stack_cap: u64, ct_old: u8, ct_new: u8, min_ct: u8, steps_old: u64, steps_new: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_refute_unanchored_circular_bootstrap": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ouroboros_step_refinement_ok( false, gen_old, gen_new, spec_id_old, spec_id_new, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ), !spec_ouroboros_four_way_fixedpoint_ok( false, self_admitted, stage0_rc, verus_self_rc, x86_rc, wasm_rc, x86_digest, wasm_digest, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f4a24ec021e06a06c9c49c20d36027fca2bd2234003a5620c8757a8b4690313d",
+      "signature": "pub proof fn lemma_refute_unanchored_circular_bootstrap( gen_old: u64, gen_new: u64, spec_id_old: Seq<u8>, spec_id_new: Seq<u8>, stack_old: u64, stack_new: u64, abi_stack_cap: u64, ct_old: u8, ct_new: u8, min_ct: u8, steps_old: u64, steps_new: u64, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::verify_genesis_delta_code_binding": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_genesis_delta_code_binding_ok( container_header@, shipped_symbol_bytes@, decoded_def_code_bytes@, thm_references_code_def, observed_meaning_closure_blake3@, expected_meaning_closure_blake3@, dev_key_rejected, ), match res { Ok(w) => spec_genesis_delta_code_binding_ok( container_header@, shipped_symbol_bytes@, decoded_def_code_bytes@, thm_references_code_def, observed_meaning_closure_blake3@, expected_meaning_closure_blake3@, dev_key_rejected, ) && spec_genesis_witness_code_len(w) == shipped_symbol_bytes@.len() && spec_genesis_witness_meaning_closure(w) == *observed_meaning_closure_blake3 && spec_genesis_witness_thm_refs_code(w) && spec_genesis_witness_dev_key_rejected(w) && spec_genesis_witness_single_container(w), Err(_) => !spec_genesis_delta_code_binding_ok( container_header@, shipped_symbol_bytes@, decoded_def_code_bytes@, thm_references_code_def, observed_meaning_closure_blake3@, expected_meaning_closure_blake3@, dev_key_rejected, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "14c131e09a95bfa208e1c30b66280a3a3038c22511037100a83e5beaf20f85e3",
+      "signature": "pub fn verify_genesis_delta_code_binding( container_header: &[u8], shipped_symbol_bytes: &[u8], decoded_def_code_bytes: &[u8], thm_references_code_def: bool, observed_meaning_closure_blake3: &[u8; 32], expected_meaning_closure_blake3: &[u8; 32], dev_key_rejected: bool, ) -> Result<GenesisCodeBoundWitness, OuroborosBindingError>",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::verify_ouroboros_four_way_fixedpoint": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored, self_admitted, stage0_rc, verus_self_rc, x86_rc, wasm_rc, x86_digest, wasm_digest, ), match res { Ok(w) => spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored, self_admitted, stage0_rc, verus_self_rc, x86_rc, wasm_rc, x86_digest, wasm_digest, ) && spec_fp_witness_genesis_anchored(w) && spec_fp_witness_self_admitted(w) && spec_fp_witness_digest(w) == x86_digest, Err(_) => !spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored, self_admitted, stage0_rc, verus_self_rc, x86_rc, wasm_rc, x86_digest, wasm_digest, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ffad81b3e45224b86a3158f79a74294766abf362313373944b51600368615c88",
+      "signature": "pub fn verify_ouroboros_four_way_fixedpoint( genesis_anchored: bool, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, ) -> Result<OuroborosFixedPointWitness, OuroborosBindingError>",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::verify_ouroboros_step_refinement": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_ouroboros_step_refinement_ok( genesis_anchored, gen_old, gen_new, spec_id_old@, spec_id_new@, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ), match res { Ok(w) => spec_ouroboros_step_refinement_ok( genesis_anchored, gen_old, gen_new, spec_id_old@, spec_id_new@, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ) && spec_step_witness_gen_old(w) == gen_old && spec_step_witness_gen_new(w) == gen_new && spec_step_witness_spec_id(w) == *spec_id_new && spec_step_witness_stack_bytes(w) == stack_new && spec_step_witness_ct_level(w) == ct_new && spec_step_witness_step_bound(w) == steps_new && spec_step_witness_genesis_anchored(w), Err(_) => !spec_ouroboros_step_refinement_ok( genesis_anchored, gen_old, gen_new, spec_id_old@, spec_id_new@, stack_old, stack_new, abi_stack_cap, ct_old, ct_new, min_ct, steps_old, steps_new, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e1133f2ed797b855fa7ea8d71f05803e60f8bd9e6cb108a8e979306e087810fc",
+      "signature": "pub fn verify_ouroboros_step_refinement( genesis_anchored: bool, gen_old: u64, gen_new: u64, spec_id_old: &[u8; 32], spec_id_new: &[u8; 32], stack_old: u64, stack_new: u64, abi_stack_cap: u64, ct_old: u8, ct_new: u8, min_ct: u8, steps_old: u64, steps_new: u64, ) -> Result<OuroborosStepWitness, OuroborosBindingError>",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
     "lib::pqc_lms_core::ct_eq_32": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (a@ == b@), ))]"
@@ -16173,6 +16536,114 @@
       "definition": "pub open spec fn spec_parse_residual_assumption(raw: Seq<u8>) -> Option<CoreResidualAssumption> { if spec_bytes_eq(raw, RESID_CPU_BYTES@) { Some(CoreResidualAssumption::PhysicalCpuSilicon) } else if spec_bytes_eq(raw, RESID_SIDE_BYTES@) { Some(CoreResidualAssumption::MicroarchitecturalSideChannels) } else if spec_bytes_eq(raw, RESID_HOST_BYTES@) { Some(CoreResidualAssumption::HostLinuxKernelAndSandbox) } else if spec_bytes_eq(raw, RESID_VERIFIER_BYTES@) { Some(CoreResidualAssumption::PinnedExternalVerifierBinaries) } else if spec_bytes_eq(raw, RESID_WASM_BYTES@) { Some(CoreResidualAssumption::HostWasmJitOutsideLeanTcb) } else if spec_bytes_eq(raw, RESID_FPGA_BYTES@) { Some(CoreResidualAssumption::FpgaPlaceRouteBitstreamTooling) } else if spec_bytes_eq(raw, RESID_PVH_BYTES@) { Some(CoreResidualAssumption::PvhLoaderAndMmuHardware) } else { None } }",
       "sha256": "e9d8a956bb78bdb7090a086c6ba093471da51e41f0e3d3663bb53657852ff6c3",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_fp_witness_digest": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_fp_witness_digest(w: OuroborosFixedPointWitness) -> u64 { w.fixedpoint_digest }",
+      "sha256": "ac139c0358e2468d6e4a1734e5cdc9b4609937d4e1f52302822dc3d2a9f31250",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_fp_witness_genesis_anchored": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_fp_witness_genesis_anchored(w: OuroborosFixedPointWitness) -> bool { w.genesis_anchored }",
+      "sha256": "95824c978574301180c9fdfb2bed1a1b8dfb39f3da1dc618e00c5330e28bcffb",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_fp_witness_self_admitted": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_fp_witness_self_admitted(w: OuroborosFixedPointWitness) -> bool { w.self_admitted }",
+      "sha256": "7a7f769236caf39d1a6fba9ec3baec6cb7f7efa4e2ca8ec8c66f6ab33763c770",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_delta_code_binding_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_genesis_delta_code_binding_ok( container_header: Seq<u8>, shipped_symbol_bytes: Seq<u8>, decoded_def_code_bytes: Seq<u8>, thm_references_code_def: bool, observed_meaning_closure_blake3: Seq<u8>, expected_meaning_closure_blake3: Seq<u8>, dev_key_rejected: bool, ) -> bool { spec_npkg_v3_magic_ok(container_header) && shipped_symbol_bytes.len() > 0 && dev_key_rejected && thm_references_code_def && decoded_def_code_bytes == shipped_symbol_bytes && observed_meaning_closure_blake3 == expected_meaning_closure_blake3 }",
+      "sha256": "f5a56249475beb4ffcfe7884eb07f6a5cb341736f1bb34bdbb0a4f9c9aca2064",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_witness_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_genesis_witness_code_len(w: GenesisCodeBoundWitness) -> usize { w.code_len }",
+      "sha256": "31edffda1b692469b18fdada00e02a9d78784ddbbe245f049d580248e29a4868",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_witness_dev_key_rejected": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_genesis_witness_dev_key_rejected(w: GenesisCodeBoundWitness) -> bool { w.dev_key_rejected }",
+      "sha256": "0d0513080194b6e74b7ab92967d6416505df5433a0439c4d3b4eec6fcf16c087",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_witness_meaning_closure": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_genesis_witness_meaning_closure(w: GenesisCodeBoundWitness) -> [u8; 32] { w.meaning_closure_blake3 }",
+      "sha256": "6e35a3ca8bb0991dc80bf7ff72b7cf71ef0b1994d0de17202bcfc426b81432e7",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_witness_single_container": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_genesis_witness_single_container(w: GenesisCodeBoundWitness) -> bool { w.single_container_npkg_v3 }",
+      "sha256": "68a9e2b91b392c357fb06ca12a585c93c4b7e9b6f946ca677d79a3975fbaa239",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_genesis_witness_thm_refs_code": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_genesis_witness_thm_refs_code(w: GenesisCodeBoundWitness) -> bool { w.thm_references_code_def }",
+      "sha256": "720dc23f5b20dafffdf4f8e121f3eaa253bc8d6efe9b47e2350ff7fcedea2023",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_ouroboros_four_way_fixedpoint_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored: bool, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, ) -> bool { genesis_anchored && self_admitted && stage0_rc == 0i64 && verus_self_rc == 0i64 && x86_rc == 0i64 && wasm_rc == 0i64 && x86_digest == wasm_digest }",
+      "sha256": "ae603c962e3a75af07217f5f9e95e4a5af850a85fb9c5b3ed13983c4e8df7c12",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_ouroboros_step_refinement_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_ouroboros_step_refinement_ok( genesis_anchored: bool, gen_old: u64, gen_new: u64, spec_id_old: Seq<u8>, spec_id_new: Seq<u8>, stack_old: u64, stack_new: u64, abi_stack_cap: u64, ct_old: u8, ct_new: u8, min_ct: u8, steps_old: u64, steps_new: u64, ) -> bool { genesis_anchored && gen_new > gen_old && spec_id_new == spec_id_old && stack_new <= stack_old && stack_new <= abi_stack_cap && ct_new >= ct_old && ct_new >= min_ct && steps_new <= steps_old }",
+      "sha256": "96c2fa751f979583a5570083e45b5b3300f5ca58494af09d81d377491d28df30",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_ct_level": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_ct_level(w: OuroborosStepWitness) -> u8 { w.ct_level }",
+      "sha256": "1811ea5e437025434ce84d1a467a7f887837b6dd2592df4bff77a723798bf120",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_gen_new": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_gen_new(w: OuroborosStepWitness) -> u64 { w.gen_new }",
+      "sha256": "a0fef797e5182bfd7cafa31aad1d6af5f7561d26318411c45ed5088d3ef677a7",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_gen_old": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_gen_old(w: OuroborosStepWitness) -> u64 { w.gen_old }",
+      "sha256": "8fd9319fe0aa273ab180c798e360d9e2a86c173383ab02c10499378bbc768a99",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_genesis_anchored": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_genesis_anchored(w: OuroborosStepWitness) -> bool { w.genesis_anchored }",
+      "sha256": "d0e9470a04febc24a8ac4f4ed1f30cad0ab03dda48a89c29bd0ede1db47e9543",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_spec_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_spec_id(w: OuroborosStepWitness) -> [u8; 32] { w.spec_id }",
+      "sha256": "6d362a7c41479ce087322caedd7d9b327c317cc1786a7173a1f232f33b6063da",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_stack_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_stack_bytes(w: OuroborosStepWitness) -> u64 { w.stack_bytes }",
+      "sha256": "6a50da29ef9acfb5f13ee82ae783afe6a0fa316e575db3e853703684d64c7b07",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_step_witness_step_bound": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_step_witness_step_bound(w: OuroborosStepWitness) -> u64 { w.step_bound }",
+      "sha256": "8c80770e7f3070253d467479e2c7e359a48ceeda5d48a77789f57ad7bd35dba1",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
     "lib::pqc_lms_core::spec_height_from_typecode": {
       "attributes": [],

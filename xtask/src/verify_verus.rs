@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2356;
+pub const MIN_VERIFIED_COUNT: u64 = 2387;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -322,6 +322,33 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::store_link_core::lemma_base_slot_addr_in_region",
     "lib::store_link_core::lemma_hotswap_subsumption_reflexive",
     "lib::store_link_core::lemma_hotswap_subsumption_transitive",
+    "lib::ouroboros_binding_core::ct_bytes_eq",
+    "lib::ouroboros_binding_core::verify_genesis_delta_code_binding",
+    "lib::ouroboros_binding_core::verify_ouroboros_step_refinement",
+    "lib::ouroboros_binding_core::verify_ouroboros_four_way_fixedpoint",
+    "lib::ouroboros_binding_core::lemma_refute_missing_code_reference",
+    "lib::ouroboros_binding_core::lemma_refute_code_byte_mismatch",
+    "lib::ouroboros_binding_core::lemma_refute_meaning_closure_mismatch",
+    "lib::ouroboros_binding_core::lemma_refute_stack_widening",
+    "lib::ouroboros_binding_core::lemma_refute_ct_downgrade",
+    "lib::ouroboros_binding_core::lemma_refute_unanchored_circular_bootstrap",
+    "lib::ouroboros_binding_core::lemma_refute_four_way_divergence",
+    "lib::ouroboros_binding_core::lemma_ouroboros_step_refinement_transitive",
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::code_len",
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::dev_key_rejected",
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::meaning_closure_blake3",
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::single_container_npkg_v3",
+    "lib::ouroboros_binding_core::GenesisCodeBoundWitness::thm_references_code_def",
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::fixedpoint_digest",
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::genesis_anchored",
+    "lib::ouroboros_binding_core::OuroborosFixedPointWitness::self_admitted",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::ct_level",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::gen_new",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::gen_old",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::genesis_anchored",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::spec_id",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::stack_bytes",
+    "lib::ouroboros_binding_core::OuroborosStepWitness::step_bound",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
