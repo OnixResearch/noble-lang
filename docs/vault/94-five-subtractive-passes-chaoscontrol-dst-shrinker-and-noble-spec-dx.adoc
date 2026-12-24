@@ -1,0 +1,79 @@
+= Five Subtractive TCB Hardening Passes, ChaosControl Pre-Proof DST Shrinker, and noble spec DX
+:scope: noble
+:status: verified
+:date: 2026-12-23
+
+== Summary
+
+Executed **5 sequential zero-headroom Subtractive TCB Hardening passes** alongside **2 parallel
+non-TCB worker tracks** (ChaosControl pre-proof DST falsification/shrinking and `noble spec` +
+interactive browser security demo), verifying **22/22 `check-tcb-hygiene` gates** and strict
+git-history monotonicity (`cargo xtask ratchet-scorecard --check-monotonic-against origin/main`):
+
+=== 5 Subtractive TCB Hardening Passes
+
+1. **Pass 1 (`a4434321`) — Collapse `RX_SEAL_SITES` (`5 -> 2`) via Linear `SealPermit` Funnel:**
+   * Added single canonical `stage_and_seal_exec_port_with_permit` in
+     `crates/noble-verify-core/src/npkg_v3_core.rs` (`compile_fail,E0308` doctest proving raw
+     bytes cannot substitute for `&SealPermit`) and collapsed `crates/noble-embed/src/npkg_v3.rs`,
+     `crates/noble-embed/src/spec_hotswap.rs`, `tools/noble-iroh-store/src/foundry_daemon.rs`
+     (shifted `seal_verified_code_rx` left to require `permit: &SealPermit`), and
+     `tools/noble-verify-abi/src/dogfood_runtime.rs` onto it.
+   * Deduplicated `read_arr_8`/`read_arr_32`/`read_arr_64` into generic `read_arr<const N: usize>`
+     so Pass 1 was net-negative TCB LOC (`unverified_tcb_prod_loc: 64,749 -> 64,738`).
+   * Tightened `docs/ratchet-ledger.json` & `xtask/src/admission_gate.rs`:
+     `rx_seal_sites: 5 -> 2`, `type_tripwires_min: 21 -> 23`, `compile_fail_proofs_min: 25 -> 26`.
+2. **Pass 2 (`35715339`) — Collapse `MINT_AUTHORITY_SITES` (`4 -> 2`, at ideal target):**
+   * Funneled duplicate `policy.mint_verified_authority(...)` calls through single private
+     monitors `mint_adapter_authority` (`tools/noble-iroh-store/src/witness_adapter.rs`) and
+     `mint_vcgen_authority` (`crates/noble-verify-ext/src/vcgen_refine_pipeline.rs`).
+   * Tightened `MINT_AUTHORITY_SITES` and `docs/ratchet-ledger.json`: `mint_authority_sites: 4 -> 2`.
+3. **Pass 3 (`e4de0134`) — Collapse `STATEMENT_ONLY_REPLAY_SITES` (`4 -> 3`):**
+   * Routed the unbound diagnostic branch of `crates/noble-witness-check/src/npkg_v3.rs::run_verify_npkg_cli_dispatch`
+     through `verify_npkg_v3_structural_only_unadmitted`, eliminating the duplicate
+     `verify_npkg_v3_and_replay_nld1` site (`unverified_tcb_prod_loc: 64,738 -> 64,737`).
+   * Tightened `STATEMENT_ONLY_REPLAY_SITES` and `docs/ratchet-ledger.json`:
+     `statement_only_replay_sites: 4 -> 3`.
+4. **Pass 4 — Vein-Guided TCB Deduplication (`-86` prod LOC in `crates/noble-pcc`):**
+   * Replaced 11 duplicated arity-check blocks in `crates/noble-pcc/src/release/spec_manifest.rs`
+     (nominated by `vein --scorecard` cluster `07f2b6c2ed08a5fc`) with a single `expect_arity`
+     helper (`+49/-135`, net `-86` prod LOC).
+   * Tightened `PCC_PROD_LOC_CEILING: 16,250 -> 16,140` (`16,128` actual) and
+     `UNVERIFIED_TCB_PROD_LOC_CEILING: 64,760 -> 64,660` (`64,651` actual) across
+     `xtask/src/hygiene.rs`, `docs/ratchet-ledger.json`, `docs/SCOPE_CARD.md`, and `README.md`.
+5. **Pass 5 — Retire Obsolete PyTorch Training Script (`-969` LOC, `shell_python_scripts: 6 -> 5`):**
+   * Deleted zero-reference legacy `verification/gpu-lower/train-hw46-lora.py` (`-969` lines).
+   * Tightened Gate 14 `APPROVED_SCRIPT_ALLOWLIST` and `docs/ratchet-ledger.json`:
+     `shell_python_scripts: 6 -> 5`.
+
+=== Parallel Non-TCB Worker Tracks (`a491a5b7`)
+
+* **Worker 1 — ChaosControl Pre-Proof DST Falsification & Delta-Debugging Shrinker:**
+  * Added `tools/noble-chaoscontrol-dst/src/preflight_shrink.rs` (`#![forbid(unsafe_code)]`,
+    `0 #[allow]`, `0` `src/` unit tests), wired `noble-dst-ctl preflight-dst`, and added
+    `tools/noble-chaoscontrol-dst/tests/preflight_dst_shrink_e2e.rs` (**5/5 PASS**; full crate
+    **8/8 PASS**): `1,024`-seed clean campaign with bit-identical replay + planted-bug negative
+    controls deterministically shrunk (`32 -> 1` and `36 -> 1` minimal steps), emitting
+    `noble-dst-preflight-receipt/v1` with explicit honest boundaries (`exhaustive: false`,
+    `replaces_lean_proofs: false`, `replaces_verus_proofs: false`).
+* **Worker 2 — First-Class `noble spec` Agent-Onboarding CLI & Interactive Browser Security Demo:**
+  * Added `crates/noble-tools/src/spec_guide.rs` + `noble spec [--json] [--section <all|nssa|identity|npkg|ratchets|dst>]`
+    + `crates/noble-tools/tests/noble_spec_cli_e2e.rs` (**7/7 PASS**).
+  * Added offline-first `#security-demo` in `tools/noble-wasm-unikernel/index.html` +
+    `tools/noble-wasm-unikernel/studio.mjs` (**0** new `.mjs` files, **0** `innerHTML`,
+    `bun test tools/site.test.mjs` **10/10 PASS / 606 expects**, `verify-studio.mjs` **5/5 PASS**)
+    demonstrating `.npkg` v3 admission & 1-bit tamper rejection (`E_NPKG_V3_CODE_BINDING_MISMATCH`),
+    live W^X hot-swap + monotonic atomic rollback, and ChaosControl seed replay/shrinking.
+
+== Cumulative 5-Pass Subtractive Scorecard
+
+* **Choke points collapsed:** `rx_seal_sites: 5 -> 2`, `mint_authority_sites: 4 -> 2` (ideal),
+  `statement_only_replay_sites: 4 -> 3`, `shell_python_scripts: 6 -> 5`
+* **Invariants shifted left:** Foundry RX sealing now requires linear `&SealPermit`; single
+  `stage_and_seal_exec_port_with_permit` funnel (`type_tripwires: 21 -> 23`, `compile_fail: 25 -> 26`)
+* **TCB LOC ratchets tightened:** `noble_pcc_prod_loc: 16,250 -> 16,140` (`16,128` actual, `-86`),
+  `unverified_tcb_prod_loc: 64,760 -> 64,660` (`64,651` actual, `-98`)
+* **Next highest-leverage target:** `raw_mprotect_exec_sites (5 -> 1)` (remaining 4 embedded C
+  silicon-harness templates) and `non_rust_exec_map_files (11 -> 0)`.
+
+Upstream Friction: none (reused upstream vein@b4b7b53 `--scorecard` directly to nominate Pass 4's `spec_manifest.rs` cluster).

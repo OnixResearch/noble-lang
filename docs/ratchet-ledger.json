@@ -16,7 +16,7 @@
     "tools_crate_manifests": 17,
     "workflows_ncl": 25,
     "mjs_files": 28,
-    "shell_python_scripts": 6
+    "shell_python_scripts": 5
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {

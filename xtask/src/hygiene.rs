@@ -343,7 +343,6 @@ pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
     "examples/sdk-python/noble_npkg.py",
     "examples/sdk-python/test_conformance.py",
     "examples/sdk-python/test_noble_npkg.py",
-    "verification/gpu-lower/train-hw46-lora.py",
     "tools/noble-rtl/ecp5_jtagg_driver.py",
     "tools/noble-release/verify-and-run.sh",
 ];
