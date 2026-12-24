@@ -5,50 +5,43 @@ const PINS_REL_PATH: &str = "../../pins/verifier-toolchain.json";
 const EXPECTED_SCHEMA: &str = "noble-verifier-toolchain-pins/v1";
 enum JsonVal { Str(String), Obj(BTreeMap<String, JsonVal>) }
 
-fn skip_ws(b: &[u8], i: &mut usize) { while b.get(*i).is_some_and(u8::is_ascii_whitespace) { *i += 1; } }
-fn take_b(b: &[u8], i: &mut usize) -> Result<u8, String> { let &c = b.get(*i).ok_or_else(|| format!("unexpected EOF at {}", *i))?; *i += 1; Ok(c) }
-fn expect_b(b: &[u8], i: &mut usize, w: u8) -> Result<(), String> { let g = take_b(b, i)?; (g == w).then_some(()).ok_or_else(|| format!("expected '{}' at {}", char::from(w), *i)) }
-fn parse_str(b: &[u8], i: &mut usize) -> Result<String, String> {
-    expect_b(b, i, b'"')?; let mut out = String::new();
-    loop {
-        match take_b(b, i)? {
-            b'"' => return Ok(out),
-            b'\\' => out.push(match take_b(b, i)? { b'"' => '"', b'\\' => '\\', b'/' => '/', b'n' => '\n', b'r' => '\r', b't' => '\t', c => return Err(format!("bad escape '\\{}'", char::from(c))) }),
-            c @ 0x20..=0x7e => out.push(char::from(c)),
-            c => return Err(format!("invalid byte 0x{c:02x}")),
+struct Cur<'a>(&'a [u8], usize);
+impl<'a> Cur<'a> {
+    fn ws(&mut self) { while self.0.get(self.1).is_some_and(u8::is_ascii_whitespace) { self.1 += 1; } }
+    fn next(&mut self) -> Result<u8, String> { let &c = self.0.get(self.1).ok_or_else(|| format!("EOF at {}", self.1))?; self.1 += 1; Ok(c) }
+    fn req(&mut self, w: u8) -> Result<(), String> { let g = self.next()?; (g == w).then_some(()).ok_or_else(|| format!("expected '{}' at {}", char::from(w), self.1)) }
+    fn str(&mut self) -> Result<String, String> {
+        self.req(b'"')?; let mut s = String::new();
+        loop { match self.next()? { b'"' => return Ok(s), b'\\' => s.push(match self.next()? { b'"' => '"', b'\\' => '\\', b'/' => '/', b'n' => '\n', b'r' => '\r', b't' => '\t', c => return Err(format!("bad escape '\\{}'", char::from(c))) }), c @ 0x20..=0x7e => s.push(char::from(c)), c => return Err(format!("invalid byte 0x{c:02x}")) } }
+    }
+    fn obj(&mut self) -> Result<BTreeMap<String, JsonVal>, String> {
+        self.req(b'{')?; let mut m = BTreeMap::new(); self.ws();
+        if self.0.get(self.1) == Some(&b'}') { self.1 += 1; return Ok(m); }
+        loop {
+            self.ws(); let k = self.str()?; self.ws(); self.req(b':')?; self.ws();
+            let v = match self.0.get(self.1) { Some(b'"') => JsonVal::Str(self.str()?), Some(b'{') => JsonVal::Obj(self.obj()?), o => return Err(format!("unexpected {o:?} at {}", self.1)) };
+            if m.insert(k.clone(), v).is_some() { return Err(format!("duplicate key `{k}`")); }
+            self.ws(); match self.next()? { b',' => {} b'}' => return Ok(m), c => return Err(format!("expected ',' or '}}', got '{}'", char::from(c))) }
         }
     }
 }
-fn parse_obj(b: &[u8], i: &mut usize) -> Result<BTreeMap<String, JsonVal>, String> {
-    expect_b(b, i, b'{')?; let mut map = BTreeMap::new(); skip_ws(b, i);
-    if b.get(*i) == Some(&b'}') { *i += 1; return Ok(map); }
-    loop {
-        skip_ws(b, i); let key = parse_str(b, i)?; skip_ws(b, i); expect_b(b, i, b':')?; skip_ws(b, i);
-        let val = match b.get(*i) { Some(b'"') => JsonVal::Str(parse_str(b, i)?), Some(b'{') => JsonVal::Obj(parse_obj(b, i)?), o => return Err(format!("unexpected {o:?} at {}", *i)) };
-        if map.insert(key.clone(), val).is_some() { return Err(format!("duplicate key `{key}`")); }
-        skip_ws(b, i);
-        match take_b(b, i)? { b',' => {} b'}' => return Ok(map), c => return Err(format!("expected ',' or '}}', got '{}'", char::from(c))) }
-    }
-}
-fn req_str<'a>(obj: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a str, String> { match obj.get(k) { Some(JsonVal::Str(s)) if !s.is_empty() => Ok(s), _ => Err(format!("missing `{k}`")) } }
-fn req_obj<'a>(obj: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a BTreeMap<String, JsonVal>, String> { match obj.get(k) { Some(JsonVal::Obj(m)) => Ok(m), _ => Err(format!("missing object `{k}`")) } }
-fn hex64<'a>(raw: &'a str, lbl: &str) -> Result<&'a str, String> { (raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(raw).ok_or_else(|| format!("bad hex64 `{lbl}`: `{raw}`")) }
-
 fn run() -> Result<(), String> {
     println!("cargo:rerun-if-changed={PINS_REL_PATH}");
     let (mdir, odir) = (env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?, env::var_os("OUT_DIR").ok_or("OUT_DIR")?);
     let raw = fs::read_to_string(PathBuf::from(&mdir).join(PINS_REL_PATH)).map_err(|e| format!("read pins: {e}"))?;
-    let (bytes, mut pos) = (raw.as_bytes(), 0usize); skip_ws(bytes, &mut pos);
-    let root = parse_obj(bytes, &mut pos)?; skip_ws(bytes, &mut pos);
-    if pos != bytes.len() { return Err(format!("trailing bytes at {pos}")); }
-    if req_str(&root, "schema")? != EXPECTED_SCHEMA { return Err("unexpected pins schema".into()); }
-    let (_, prefix, default_lean, bins) = (req_str(&root, "lean_version")?, req_str(&root, "nix_store_prefix")?, req_str(&root, "default_lean_bin")?, req_obj(&root, "binaries")?);
+    let mut c = Cur(raw.as_bytes(), 0); c.ws(); let root = c.obj()?; c.ws();
+    if c.1 != c.0.len() { return Err(format!("trailing bytes at {}", c.1)); }
+    fn rstr<'a>(o: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a str, String> { match o.get(k) { Some(JsonVal::Str(s)) if !s.is_empty() => Ok(s.as_str()), _ => Err(format!("missing `{k}`")) } }
+    fn robj<'a>(o: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a BTreeMap<String, JsonVal>, String> { match o.get(k) { Some(JsonVal::Obj(m)) => Ok(m), _ => Err(format!("missing object `{k}`")) } }
+    fn hex64<'a>(r: &'a str, l: &str) -> Result<&'a str, String> { (r.len() == 64 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(r).ok_or_else(|| format!("bad hex64 `{l}`: `{r}`")) }
+    if rstr(&root, "schema")? != EXPECTED_SCHEMA { return Err("unexpected pins schema".into()); }
+    let (_, prefix, default_lean, bins) = (rstr(&root, "lean_version")?, rstr(&root, "nix_store_prefix")?, rstr(&root, "default_lean_bin")?, robj(&root, "binaries")?);
     if !prefix.starts_with("/nix/store/") || !prefix.ends_with('/') { return Err(format!("invalid nix_store_prefix `{prefix}`")); }
     let mut gen = format!("// @generated by crates/noble-pcc/build.rs from pins/verifier-toolchain.json\npub const DEFAULT_LEAN_BIN: &str = {default_lean:?};\npub const PINNED_LEAN_435_BINARY_PATH: &str = DEFAULT_LEAN_BIN;\npub const PINNED_LEAN_435_STORE_PREFIX: &str = {prefix:?};\n");
-    for (key, cp) in [("lean", "PINNED_LEAN_435_BINARY"), ("libleanshared", "PINNED_LIBLEANSHARED_435"), ("libInit_shared", "PINNED_LIBINIT_SHARED_435"), ("leanexport", "PINNED_LEANEXPORT_435"), ("nanoda_bin", "PINNED_NANODA_435"), ("con_ron", "PINNED_CON_RON_435"), ("leanchecker_paranoid", "PINNED_LEANCHECKER_PARANOID_435")] {
-        let entry = req_obj(bins, key)?;
-        if key == "lean" && default_lean != format!("{prefix}{}", req_str(entry, "rel_path")?) { return Err("default_lean_bin != prefix+rel_path".into()); }
-        let _ = writeln!(gen, "pub const {cp}_BLAKE3: &str = {:?};\npub const {cp}_SHA256: &str = {:?};", hex64(req_str(entry, "blake3")?, key)?, hex64(req_str(entry, "sha256")?, key)?);
+    for (k, cp) in [("lean", "PINNED_LEAN_435_BINARY"), ("libleanshared", "PINNED_LIBLEANSHARED_435"), ("libInit_shared", "PINNED_LIBINIT_SHARED_435"), ("leanexport", "PINNED_LEANEXPORT_435"), ("nanoda_bin", "PINNED_NANODA_435"), ("con_ron", "PINNED_CON_RON_435"), ("leanchecker_paranoid", "PINNED_LEANCHECKER_PARANOID_435")] {
+        let e = robj(bins, k)?;
+        if k == "lean" && default_lean != format!("{prefix}{}", rstr(e, "rel_path")?) { return Err("default_lean_bin != prefix+rel_path".into()); }
+        let _ = writeln!(gen, "pub const {cp}_BLAKE3: &str = {:?};\npub const {cp}_SHA256: &str = {:?};", hex64(rstr(e, "blake3")?, k)?, hex64(rstr(e, "sha256")?, k)?);
     }
     fs::write(PathBuf::from(&odir).join("verifier_pins.rs"), gen).map_err(|e| format!("write verifier_pins.rs: {e}"))
 }

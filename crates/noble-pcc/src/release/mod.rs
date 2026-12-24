@@ -20,6 +20,4 @@ impl pilot_binding::NssaSourceParserPort for NobleSsaAstParser {
         pilot_binding::ConsumerParsedNssa::new(prog.fn_name(), hash, prog.arity(), prog.num_slots())
     }
 }
-pub fn build_consumer_pilot_statement(nssa_source: &str, hints: &pilot_binding::LocationHints, loader_rx_bytes: &[u8], claimed_extent_len: u64, spec_id: Option<[u8; 32]>) -> Result<pilot_binding::ConsumerPilotStatement, pilot_binding::PilotBindingError> {
-    pilot_binding::ConsumerPilotStatement::build(&NobleSsaAstParser, nssa_source, hints, loader_rx_bytes, claimed_extent_len, spec_id)
-}
+pub fn build_consumer_pilot_statement(nssa_source: &str, hints: &pilot_binding::LocationHints, loader_rx_bytes: &[u8], claimed_extent_len: u64, spec_id: Option<[u8; 32]>) -> Result<pilot_binding::ConsumerPilotStatement, pilot_binding::PilotBindingError> { pilot_binding::ConsumerPilotStatement::build(&NobleSsaAstParser, nssa_source, hints, loader_rx_bytes, claimed_extent_len, spec_id) }
