@@ -202,7 +202,7 @@ pub fn decode_hex32_strict(hex: &str) -> Result<[u8; 32], OptionBNoStdError> {
 // 1. Strict Zero-Serde #![no_std] Streaming JSON Cursor
 // ============================================================================
 
-struct NdjsonCursor<'a> {
+pub struct NdjsonCursor<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -210,7 +210,7 @@ struct NdjsonCursor<'a> {
 }
 
 impl<'a> NdjsonCursor<'a> {
-    fn new(src: &'a str, line_no: usize) -> Self {
+    pub fn new(src: &'a str, line_no: usize) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
@@ -219,7 +219,11 @@ impl<'a> NdjsonCursor<'a> {
         }
     }
 
-    fn err(&self, msg: &str) -> OptionBNoStdError {
+    pub fn line_no(&self) -> usize {
+        self.line_no
+    }
+
+    pub fn err(&self, msg: &str) -> OptionBNoStdError {
         OptionBNoStdError::new(
             E_NOSTD_OPTB_PARSE_INVALID,
             format!("NDJSON line {} col {}: {msg}", self.line_no, self.pos),
@@ -227,15 +231,15 @@ impl<'a> NdjsonCursor<'a> {
     }
 
     #[inline]
-    fn peek(&self) -> Option<u8> {
+    pub fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn skip_ws(&mut self) {
+    pub fn skip_ws(&mut self) {
         self.pos = skip_json_ws(self.bytes, self.pos);
     }
 
-    fn expect_byte(&mut self, expected: u8) -> Result<(), OptionBNoStdError> {
+    pub fn expect_byte(&mut self, expected: u8) -> Result<(), OptionBNoStdError> {
         self.skip_ws();
         match self.peek() {
             Some(b) if b == expected => {
@@ -246,7 +250,7 @@ impl<'a> NdjsonCursor<'a> {
         }
     }
 
-    fn expect_eof(&mut self) -> Result<(), OptionBNoStdError> {
+    pub fn expect_eof(&mut self) -> Result<(), OptionBNoStdError> {
         check_ndjson_record_eof(self.bytes, self.pos)
             .map_err(|_| self.err("trailing tokens after NDJSON record"))?;
         self.pos = self.bytes.len();
@@ -260,7 +264,7 @@ impl<'a> NdjsonCursor<'a> {
         Ok(val)
     }
 
-    fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, OptionBNoStdError> {
+    pub fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, OptionBNoStdError> {
         self.skip_ws();
         self.expect_byte(b'"')?;
         let start = self.pos;
@@ -344,7 +348,7 @@ impl<'a> NdjsonCursor<'a> {
         Err(self.err("unterminated JSON string"))
     }
 
-    fn parse_u64(&mut self) -> Result<u64, OptionBNoStdError> {
+    pub fn parse_u64(&mut self) -> Result<u64, OptionBNoStdError> {
         self.skip_ws();
         let start = self.pos;
         match self.peek() {
@@ -370,7 +374,7 @@ impl<'a> NdjsonCursor<'a> {
             .map_err(|_| self.err("u64 overflow"))
     }
 
-    fn parse_bool(&mut self) -> Result<bool, OptionBNoStdError> {
+    pub fn parse_bool(&mut self) -> Result<bool, OptionBNoStdError> {
         self.skip_ws();
         if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"true") {
             self.pos = self.pos.saturating_add(4);
@@ -383,16 +387,21 @@ impl<'a> NdjsonCursor<'a> {
         }
     }
 
-    fn parse_object<F: FnMut(&mut Self, &str) -> Result<(), OptionBNoStdError>>(
+    pub fn parse_object_with<E, F, M>(
         &mut self,
         depth: usize,
+        map_err: &M,
         mut on_field: F,
-    ) -> Result<usize, OptionBNoStdError> {
+    ) -> Result<usize, E>
+    where
+        F: FnMut(&mut Self, &str) -> Result<(), E>,
+        M: Fn(OptionBNoStdError) -> E,
+    {
         if check_export_json_depth(depth).is_err() && depth > MAX_NOSTD_JSON_DEPTH {
-            return Err(self.err("JSON nesting depth limit exceeded"));
+            return Err(map_err(self.err("JSON nesting depth limit exceeded")));
         }
         self.skip_ws();
-        self.expect_byte(b'{')?;
+        self.expect_byte(b'{').map_err(map_err)?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos = self.pos.saturating_add(1);
@@ -400,13 +409,15 @@ impl<'a> NdjsonCursor<'a> {
         }
         let mut seen: Vec<Cow<'a, str>> = Vec::with_capacity(6);
         loop {
-            let key = self.parse_string_cow()?;
+            let key = self.parse_string_cow().map_err(map_err)?;
             if seen.iter().any(|k| k.as_ref() == key.as_ref()) {
-                return Err(self.err(&format!("duplicate JSON key `{key}`")));
+                return Err(map_err(
+                    self.err(&format!("DuplicateKey: duplicate JSON key `{key}`")),
+                ));
             }
             seen.push(key);
             self.skip_ws();
-            self.expect_byte(b':')?;
+            self.expect_byte(b':').map_err(map_err)?;
             let key_ref = seen[seen.len().saturating_sub(1)].as_ref();
             on_field(self, key_ref)?;
             self.skip_ws();
@@ -419,21 +430,36 @@ impl<'a> NdjsonCursor<'a> {
                     self.pos = self.pos.saturating_add(1);
                     return Ok(seen.len());
                 }
-                Some(_) | None => return Err(self.err("expected `,` or `}` in JSON object")),
+                Some(_) | None => {
+                    return Err(map_err(self.err("expected `,` or `}` in JSON object")));
+                }
             }
         }
     }
 
-    fn parse_array<F: FnMut(&mut Self, usize) -> Result<(), OptionBNoStdError>>(
+    pub fn parse_object<F: FnMut(&mut Self, &str) -> Result<(), OptionBNoStdError>>(
         &mut self,
         depth: usize,
-        mut on_elem: F,
+        on_field: F,
     ) -> Result<usize, OptionBNoStdError> {
+        self.parse_object_with(depth, &|e| e, on_field)
+    }
+
+    pub fn parse_array_with<E, F, M>(
+        &mut self,
+        depth: usize,
+        map_err: &M,
+        mut on_elem: F,
+    ) -> Result<usize, E>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), E>,
+        M: Fn(OptionBNoStdError) -> E,
+    {
         if depth > MAX_NOSTD_JSON_DEPTH {
-            return Err(self.err("JSON nesting depth limit exceeded"));
+            return Err(map_err(self.err("JSON nesting depth limit exceeded")));
         }
         self.skip_ws();
-        self.expect_byte(b'[')?;
+        self.expect_byte(b'[').map_err(map_err)?;
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos = self.pos.saturating_add(1);
@@ -453,12 +479,22 @@ impl<'a> NdjsonCursor<'a> {
                     self.pos = self.pos.saturating_add(1);
                     return Ok(idx);
                 }
-                Some(_) | None => return Err(self.err("expected `,` or `]` in JSON array")),
+                Some(_) | None => {
+                    return Err(map_err(self.err("expected `,` or `]` in JSON array")));
+                }
             }
         }
     }
 
-    fn parse_u64_pair(&mut self, depth: usize) -> Result<(u64, u64), OptionBNoStdError> {
+    pub fn parse_array<F: FnMut(&mut Self, usize) -> Result<(), OptionBNoStdError>>(
+        &mut self,
+        depth: usize,
+        on_elem: F,
+    ) -> Result<usize, OptionBNoStdError> {
+        self.parse_array_with(depth, &|e| e, on_elem)
+    }
+
+    pub fn parse_u64_pair(&mut self, depth: usize) -> Result<(u64, u64), OptionBNoStdError> {
         let mut pair = [0u64; 2];
         let n = self.parse_array(depth, |c, i| {
             if i >= 2 {
@@ -473,7 +509,7 @@ impl<'a> NdjsonCursor<'a> {
         Ok((pair[0], pair[1]))
     }
 
-    fn parse_u64_vec(&mut self, depth: usize) -> Result<Vec<u64>, OptionBNoStdError> {
+    pub fn parse_u64_vec(&mut self, depth: usize) -> Result<Vec<u64>, OptionBNoStdError> {
         let mut out = Vec::new();
         self.parse_array(depth, |c, _| {
             out.push(c.parse_u64()?);
@@ -482,7 +518,7 @@ impl<'a> NdjsonCursor<'a> {
         Ok(out)
     }
 
-    fn skip_value(&mut self, depth: usize) -> Result<(), OptionBNoStdError> {
+    pub fn skip_value(&mut self, depth: usize) -> Result<(), OptionBNoStdError> {
         if depth > MAX_NOSTD_JSON_DEPTH {
             return Err(self.err("JSON nesting depth limit exceeded"));
         }

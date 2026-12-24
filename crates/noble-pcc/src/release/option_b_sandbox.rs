@@ -141,9 +141,6 @@ const MAX_OPTB_EXPR_DEPTH: usize = 2048;
 /// Maximum permitted byte length of any single NDJSON line in an Option B export (16 MiB).
 pub const MAX_OPTB_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum JSON object/array nesting depth inside a single NDJSON line.
-const MAX_OPTB_JSON_DEPTH: usize = 64;
-
 /// Hard cap on the fixed direct-mapped `ExprSlab` RAM cache (`262_144 * 64 B = 16 MiB`).
 const EXPR_SLAB_CACHE_MAX_SLOTS: usize = 262_144;
 
@@ -1835,199 +1832,46 @@ impl VerifiedOptionBExport {
 }
 
 // ============================================================================
-// Zero-DOM Strict Streaming JSON Object Parser (RFC 8259 + Duplicate-Key Reject)
+// Zero-DOM Strict Streaming JSON Object Parser (delegated to Verus-backed NdjsonCursor)
 // ============================================================================
 
-struct JsonCursor<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    line_no: usize,
-}
+struct JsonCursor<'a>(noble_verify_core::option_b_dag::NdjsonCursor<'a>);
 
 impl<'a> JsonCursor<'a> {
-    fn new(src: &'a str, line_no: usize) -> Self { Self { src, bytes: src.as_bytes(), pos: 0, line_no } }
-    fn err(&self, msg: &str) -> ReleaseDenial { ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("strict Option B NDJSON error at line {}: {msg}", self.line_no)) }
-    fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
-    fn skip_ws(&mut self) { while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.pos = self.pos.saturating_add(1); } }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), ReleaseDenial> {
-        if self.peek() == Some(expected) { self.pos = self.pos.saturating_add(1); Ok(()) } else { Err(self.err(&format!("expected `{}`", expected as char))) }
+    fn map_err(e: noble_verify_core::option_b_dag::OptionBNoStdError) -> ReleaseDenial {
+        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("strict Option B NDJSON error: {}", e.message))
     }
-
-    fn expect_eof(&mut self) -> Result<(), ReleaseDenial> {
-        self.skip_ws();
-        if self.pos == self.bytes.len() { Ok(()) } else { Err(self.err("trailing garbage after JSON object")) }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, ReleaseDenial> {
-        if self.pos.saturating_add(4) > self.bytes.len() { return Err(self.err("truncated \\uXXXX escape")); }
-        let mut val: u16 = 0;
-        for &b in &self.bytes[self.pos..self.pos.saturating_add(4)] {
-            let d = match b { b'0'..=b'9' => b.saturating_sub(b'0'), b'a'..=b'f' => (b.saturating_sub(b'a')).saturating_add(10), b'A'..=b'F' => (b.saturating_sub(b'A')).saturating_add(10), _ => return Err(self.err("invalid hex in \\uXXXX")) };
-            val = (val << 4) | (d as u16);
-        }
-        self.pos = self.pos.saturating_add(4);
-        Ok(val)
-    }
-
-    fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, ReleaseDenial> {
-        self.skip_ws();
-        self.expect_byte(b'"')?;
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' { let s = &self.src[start..self.pos]; self.pos = self.pos.saturating_add(1); return Ok(Cow::Borrowed(s)); }
-            if b == b'\\' { break; }
-            if b < 0x20 { return Err(self.err("unescaped control character in JSON string")); }
-            self.pos = self.pos.saturating_add(1);
-        }
-        let mut out = String::from(&self.src[start..self.pos]);
-        while let Some(&b) = self.bytes.get(self.pos) {
-            match b {
-                b'"' => { self.pos = self.pos.saturating_add(1); return Ok(Cow::Owned(out)); }
-                b'\\' => {
-                    self.pos = self.pos.saturating_add(1);
-                    let esc = self.peek().ok_or_else(|| self.err("truncated escape"))?;
-                    self.pos = self.pos.saturating_add(1);
-                    match esc {
-                        b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let cp = if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes.get(self.pos..self.pos.saturating_add(2)) != Some(b"\\u") { return Err(self.err("lone high surrogate")); }
-                                self.pos = self.pos.saturating_add(2);
-                                let lo = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&lo) { return Err(self.err("invalid low surrogate")); }
-                                u32::saturating_add(0x10000, ((code as u32).saturating_sub(0xD800) << 10) | (lo as u32).saturating_sub(0xDC00))
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(self.err("lone low surrogate"));
-                            } else {
-                                code as u32
-                            };
-                            out.push(char::from_u32(cp).ok_or_else(|| self.err("invalid unicode scalar"))?);
-                        }
-                        _ => return Err(self.err("invalid JSON string escape")),
-                    }
-                }
-                c if c < 0x20 => return Err(self.err("unescaped control character in JSON string")),
-                _ => {
-                    let ch = self.src[self.pos..].chars().next().ok_or_else(|| self.err("invalid UTF-8"))?;
-                    self.pos = self.pos.saturating_add(ch.len_utf8());
-                    out.push(ch);
-                }
-            }
-        }
-        Err(self.err("unterminated JSON string"))
-    }
-
-    fn parse_u64(&mut self) -> Result<u64, ReleaseDenial> {
-        self.skip_ws();
-        let start = self.pos;
-        match self.peek() {
-            Some(b'0') => { self.pos = self.pos.saturating_add(1); if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
-            Some(b'1'..=b'9') => { self.pos = self.pos.saturating_add(1); while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); } }
-            Some(_) | None => return Err(self.err("expected unsigned JSON integer")),
-        }
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) { return Err(self.err("expected integer, found float/exponent")); }
-        self.src[start..self.pos].parse::<u64>().map_err(|_| self.err("u64 overflow"))
-    }
-
-    fn parse_bool(&mut self) -> Result<bool, ReleaseDenial> {
-        self.skip_ws();
-        if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"true") { self.pos = self.pos.saturating_add(4); Ok(true) }
-        else if self.bytes.get(self.pos..self.pos.saturating_add(5)) == Some(b"false") { self.pos = self.pos.saturating_add(5); Ok(false) }
-        else { Err(self.err("expected JSON boolean")) }
-    }
-
+    fn new(src: &'a str, line_no: usize) -> Self { Self(noble_verify_core::option_b_dag::NdjsonCursor::new(src, line_no)) }
+    fn err(&self, msg: &str) -> ReleaseDenial { ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("strict Option B NDJSON error at line {}: {msg}", self.0.line_no())) }
+    fn expect_eof(&mut self) -> Result<(), ReleaseDenial> { self.0.expect_eof().map_err(Self::map_err) }
+    fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, ReleaseDenial> { self.0.parse_string_cow().map_err(Self::map_err) }
+    fn parse_u64(&mut self) -> Result<u64, ReleaseDenial> { self.0.parse_u64().map_err(Self::map_err) }
+    fn parse_bool(&mut self) -> Result<bool, ReleaseDenial> { self.0.parse_bool().map_err(Self::map_err) }
     fn parse_object<F: FnMut(&mut Self, &str) -> Result<(), ReleaseDenial>>(&mut self, depth: usize, mut on_field: F) -> Result<usize, ReleaseDenial> {
-        if depth > MAX_OPTB_JSON_DEPTH { return Err(self.err("JSON nesting depth limit exceeded")); }
-        self.skip_ws();
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        if self.peek() == Some(b'}') { self.pos = self.pos.saturating_add(1); return Ok(0); }
-        let mut seen: Vec<Cow<'a, str>> = Vec::with_capacity(6);
-        loop {
-            let key = self.parse_string_cow()?;
-            if seen.iter().any(|k| k.as_ref() == key.as_ref()) { return Err(self.err(&format!("DuplicateKey: duplicate JSON key `{key}`"))); }
-            seen.push(key);
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            on_field(self, seen[(seen.len()).saturating_sub(1)].as_ref())?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => { self.pos = self.pos.saturating_add(1); self.skip_ws(); }
-                Some(b'}') => { self.pos = self.pos.saturating_add(1); return Ok(seen.len()); }
-                Some(_) | None => return Err(self.err("expected `,` or `}` in JSON object")),
-            }
-        }
+        let mut inner = core::mem::replace(&mut self.0, noble_verify_core::option_b_dag::NdjsonCursor::new("", 0));
+        let res = inner.parse_object_with(depth, &Self::map_err, |c, k| {
+            let mut tmp = JsonCursor(core::mem::replace(c, noble_verify_core::option_b_dag::NdjsonCursor::new("", 0)));
+            let r = on_field(&mut tmp, k);
+            *c = tmp.0;
+            r
+        });
+        self.0 = inner;
+        res
     }
-
     fn parse_array<F: FnMut(&mut Self, usize) -> Result<(), ReleaseDenial>>(&mut self, depth: usize, mut on_elem: F) -> Result<usize, ReleaseDenial> {
-        if depth > MAX_OPTB_JSON_DEPTH { return Err(self.err("JSON nesting depth limit exceeded")); }
-        self.skip_ws();
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        if self.peek() == Some(b']') { self.pos = self.pos.saturating_add(1); return Ok(0); }
-        let mut idx = 0usize;
-        loop {
-            on_elem(self, idx)?;
-            idx = idx.saturating_add(1);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => { self.pos = self.pos.saturating_add(1); self.skip_ws(); }
-                Some(b']') => { self.pos = self.pos.saturating_add(1); return Ok(idx); }
-                Some(_) | None => return Err(self.err("expected `,` or `]` in JSON array")),
-            }
-        }
+        let mut inner = core::mem::replace(&mut self.0, noble_verify_core::option_b_dag::NdjsonCursor::new("", 0));
+        let res = inner.parse_array_with(depth, &Self::map_err, |c, i| {
+            let mut tmp = JsonCursor(core::mem::replace(c, noble_verify_core::option_b_dag::NdjsonCursor::new("", 0)));
+            let r = on_elem(&mut tmp, i);
+            *c = tmp.0;
+            r
+        });
+        self.0 = inner;
+        res
     }
-
-    fn parse_u64_pair(&mut self, depth: usize) -> Result<(u64, u64), ReleaseDenial> {
-        let mut pair = [0u64; 2];
-        let n = self.parse_array(depth, |c, i| { if i >= 2 { return Err(c.err("expected 2-element integer array")); } pair[i] = c.parse_u64()?; Ok(()) })?;
-        if n != 2 { return Err(self.err("expected 2-element integer array")); }
-        Ok((pair[0], pair[1]))
-    }
-
-    fn parse_u64_vec(&mut self, depth: usize) -> Result<Vec<u64>, ReleaseDenial> {
-        let mut out = Vec::new();
-        self.parse_array(depth, |c, _| { out.push(c.parse_u64()?); Ok(()) })?;
-        Ok(out)
-    }
-
-    fn skip_value(&mut self, depth: usize) -> Result<(), ReleaseDenial> {
-        if depth > MAX_OPTB_JSON_DEPTH { return Err(self.err("JSON nesting depth limit exceeded")); }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => { self.parse_object(depth.saturating_add(1), |c, _| c.skip_value(depth.saturating_add(1)))?; Ok(()) }
-            Some(b'[') => { self.parse_array(depth.saturating_add(1), |c, _| c.skip_value(depth.saturating_add(1)))?; Ok(()) }
-            Some(b'"') => { self.parse_string_cow()?; Ok(()) }
-            Some(b't' | b'f') => { self.parse_bool()?; Ok(()) }
-            Some(b'n') if self.bytes.get(self.pos..self.pos.saturating_add(4)) == Some(b"null") => { self.pos = self.pos.saturating_add(4); Ok(()) }
-            Some(b'-' | b'0'..=b'9') => {
-                if self.peek() == Some(b'-') { self.pos = self.pos.saturating_add(1); }
-                match self.peek() {
-                    Some(b'0') => { self.pos = self.pos.saturating_add(1); if self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("leading zero")); } }
-                    Some(b'1'..=b'9') => { self.pos = self.pos.saturating_add(1); while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); } }
-                    Some(_) | None => return Err(self.err("malformed JSON number")),
-                }
-                if self.peek() == Some(b'.') {
-                    self.pos = self.pos.saturating_add(1);
-                    if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("malformed JSON fraction")); }
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); }
-                }
-                if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.pos = self.pos.saturating_add(1);
-                    if matches!(self.peek(), Some(b'+' | b'-')) { self.pos = self.pos.saturating_add(1); }
-                    if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err("malformed JSON exponent")); }
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); }
-                }
-                Ok(())
-            }
-            Some(_) | None => Err(self.err("unexpected token in JSON value")),
-        }
-    }
+    fn parse_u64_pair(&mut self, depth: usize) -> Result<(u64, u64), ReleaseDenial> { self.0.parse_u64_pair(depth).map_err(Self::map_err) }
+    fn parse_u64_vec(&mut self, depth: usize) -> Result<Vec<u64>, ReleaseDenial> { self.0.parse_u64_vec(depth).map_err(Self::map_err) }
+    fn skip_value(&mut self, depth: usize) -> Result<(), ReleaseDenial> { self.0.skip_value(depth).map_err(Self::map_err) }
 }
 
 const SEG_ANON: u8 = 0;
@@ -2657,8 +2501,8 @@ fn finish_compact_decl(
 }
 
 fn parse_compact_hints(c: &mut JsonCursor<'_>, depth: usize) -> Result<CompactHints, ReleaseDenial> {
-    c.skip_ws();
-    match c.peek() {
+    c.0.skip_ws();
+    match c.0.peek() {
         Some(b'"') => match c.parse_string_cow()?.as_ref() {
             "abbrev" => Ok(CompactHints::Abbrev),
             "opaque" => Ok(CompactHints::Opaque),
@@ -2680,7 +2524,7 @@ fn parse_decl_record_streaming_with_ind(
     cur: &mut JsonCursor<'_>, kind: DeclKind, names: &CompactNameArena, pool: &mut Vec<u32>,
     val_policy: DeclValuePolicy, depth: usize,
 ) -> Result<(u32, CompactDecl, IndMemberMeta), ReleaseDenial> {
-    let line_no = cur.line_no;
+    let line_no = cur.0.line_no();
     let (mut is_unsafe, mut safety_ok, mut safety_seen) = (false, false, None::<String>);
     let mut fields = ParsedDeclFields {
         name_id: None, type_expr: None, value_expr: None, lp_ids: None, hints: None, quot_kind: None,
