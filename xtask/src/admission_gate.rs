@@ -344,11 +344,6 @@ pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[
         function: "",
         reason: "embedded C silicon parity harness template for parser refinement gate",
     },
-    ReviewedSite {
-        file: "tools/noble-sqlite/src/npkg_vfs_runner.rs",
-        function: "",
-        reason: "embedded C VFS runner harness with pre-mprotect BLAKE3 verification",
-    },
 ];
 
 pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[

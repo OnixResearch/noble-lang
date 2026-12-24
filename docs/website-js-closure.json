@@ -178,13 +178,6 @@
       ]
     },
     {
-      "path": "tools/noble-mesh-relay/worker.mjs",
-      "role": "cloudflare_worker",
-      "published": true,
-      "published_as": "Cloudflare Worker (noble-lang.org/ws/*)",
-      "imports": []
-    },
-    {
       "path": "tools/noble-wasm-unikernel/verify-studio.mjs",
       "role": "verifier",
       "published": false,

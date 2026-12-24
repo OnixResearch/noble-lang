@@ -40,7 +40,6 @@ Commands:
                                Install bundled skills safely into `<dir>/<skill>/SKILL.md`
   mcp [args...]                Run untrusted Noble MCP JSON-RPC 2.0 stdio server (`noble-tools mcp-server`)
   pull [args...]               Pull & verify `.npkg` candidates (default `--verify-mode npkg`) over Iroh QUIC via `tools/noble-iroh-store`
-  pqc-silicon [args...]        Run CNSA 2.0 PQC Zen 5 PROT_NONE silicon parity (`cargo xtask pqc-silicon-run-all`)
   help                         Show this help message
 
 Environment:
@@ -539,7 +538,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "skill" => cmd_skill(&root, rest),
         "mcp" => run_release_bin(&root, "noble-tools", &["mcp-server"], rest),
         "pull" => cmd_pull(&root, rest),
-        "pqc-silicon" => crate::pqc_silicon::run_all(rest),
         other => Err(format!(
             "unknown subcommand '{other}'\nRun 'cargo xtask noble help' for available commands."
         )),

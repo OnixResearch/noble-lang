@@ -34,9 +34,6 @@ PQC, Lean & Silicon Harnesses:
   verify-mean-bean-4th-kernel  4th independent kernel (mean-bean) polyglot check
   lean-diagnostic-module-check Compile & axiom-audit a Lean 4.35 diagnostic module
   step3-check-cross-ab         Step-3 cross-A/B proof/KVM artifact verifier
-  pqc-silicon-run-all          Run all PQC Zen 5 PROT_NONE silicon parity harnesses
-  pqc-silicon-acvp-streaming   Run ACVP & BLAKE3 streaming silicon parity harness
-  pqc-silicon-keccak-lms-parity Run Track 1 Keccak/LMS silicon parity harness
 
 Conformance Fixtures & Fuzzing:
   generate-npkg-fixtures       Generate deterministic tests/npkg-conformance-v1 fixtures
@@ -81,9 +78,6 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<(), String> {
         "verify-mean-bean-4th-kernel" => xtask::lean_checks::run_verify_mean_bean(args),
         "lean-diagnostic-module-check" => xtask::lean_checks::run_lean_diagnostic_module_check(args),
         "step3-check-cross-ab" => xtask::lean_checks::run_step3_check_cross_ab(args),
-        "pqc-silicon-run-all" => xtask::pqc_silicon::run_all(args),
-        "pqc-silicon-acvp-streaming" => xtask::pqc_silicon::run_acvp_streaming(args),
-        "pqc-silicon-keccak-lms-parity" => xtask::pqc_silicon::run_keccak_lms_parity(args),
 
         // Worker 4 (xt-conformance)
         "generate-npkg-fixtures" => xtask::npkg_fixtures::run(args),

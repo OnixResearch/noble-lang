@@ -14,7 +14,6 @@ noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false }
 noble-embed = { path = "../../crates/noble-embed", default-features = false }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-spec-dossier = { path = "../../crates/noble-spec-dossier" }
-noble-sqlite = { path = "../noble-sqlite" }
 noble-store-core = { path = "../../crates/noble-store-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-verify-ext = { path = "../../crates/noble-verify-ext" }

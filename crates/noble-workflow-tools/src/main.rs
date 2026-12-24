@@ -4,7 +4,7 @@ use std::env;
 use std::process::ExitCode;
 
 use noble_workflow_tools::{
-    ebpf, hints, levenshtein, proof_oracle, rtl, sandbox, self_rsi_loop, ship, specialize,
+    hints, levenshtein, proof_oracle, rtl, sandbox, self_rsi_loop, ship, specialize,
 };
 
 fn usage() -> &'static str {
@@ -17,7 +17,6 @@ Subcommands:\n\
   proof-oracle         Run structured proof oracle (scan|diagnose|distill|mine|review-loop)\n\
   sandbox              Run loopback-only WAN mesh daemon (E_WAN_LOOPBACK_ONLY) or Pure Noble OS image build\n\
   rtl                  Lower .nssa streaming kernels to IEEE 1800 SystemVerilog + simulate/validate\n\
-  ebpf                 Lower .nssa XDP filters to bpfel EM_BPF ELF64 + validate\n\
   specialize           Partially evaluate firewall policies into zero-loop StoreWorld .nssa\n\
   hints                Check declarative .nssa contracts (E_LEMMA_SYNTAX_FORBIDDEN) & Micromega cuts\n\
   ship                 Sign/verify post-quantum LMS_SHAKE_M32_H5 impl_certs (rejects classical algos)"
@@ -40,7 +39,6 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "proof-oracle" => proof_oracle::run_proof_oracle_cli(rest),
         "sandbox" => sandbox::run_sandbox_cli(rest),
         "rtl" => rtl::run_rtl_cli(rest),
-        "ebpf" => ebpf::run_ebpf_cli(rest),
         "specialize" => specialize::run_specialize_cli(rest),
         "hints" => hints::run_hints_cli(rest),
         "ship" => ship::run_ship_cli(rest),

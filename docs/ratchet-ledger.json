@@ -10,12 +10,12 @@
     "statement_only_replay_sites": 3,
     "rx_seal_sites": 2,
     "mint_authority_sites": 2,
-    "raw_mprotect_exec_sites": 3,
+    "raw_mprotect_exec_sites": 2,
     "non_rust_exec_map_files": 10,
-    "tools_dirs": 20,
-    "tools_crate_manifests": 12,
+    "tools_dirs": 16,
+    "tools_crate_manifests": 10,
     "workflows_ncl": 25,
-    "mjs_files": 28,
+    "mjs_files": 27,
     "shell_python_scripts": 5
   },
   "loc_ceilings": {

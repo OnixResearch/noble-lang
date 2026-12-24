@@ -16711,54 +16711,6 @@
     },
     {
       "original_crate": "xtask",
-      "original_file": "xtask/src/pqc_silicon.rs",
-      "original_test_name": "fips202_kat_vectors_match_noble_verify_core",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/workflow_xtask_core.rs",
-      "verus_prod_fns": [
-        "check_xtask_release_vault_and_wiring_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_workflow_and_xtask_core_invariants"
-      ],
-      "prod_caller_files": [
-        "xtask/src/tools_wiring.rs"
-      ]
-    },
-    {
-      "original_crate": "xtask",
-      "original_file": "xtask/src/pqc_silicon.rs",
-      "original_test_name": "lms_keygen_and_sign_verify_against_noble_verify_core",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/workflow_xtask_core.rs",
-      "verus_prod_fns": [
-        "check_xtask_release_vault_and_wiring_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_workflow_and_xtask_core_invariants"
-      ],
-      "prod_caller_files": [
-        "xtask/src/tools_wiring.rs"
-      ]
-    },
-    {
-      "original_crate": "xtask",
-      "original_file": "xtask/src/pqc_silicon.rs",
-      "original_test_name": "aggregate_silicon_summary_enforces_zero_mismatches_and_clobbers",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/workflow_xtask_core.rs",
-      "verus_prod_fns": [
-        "check_xtask_release_vault_and_wiring_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_workflow_and_xtask_core_invariants"
-      ],
-      "prod_caller_files": [
-        "xtask/src/tools_wiring.rs"
-      ]
-    },
-    {
-      "original_crate": "xtask",
       "original_file": "xtask/src/public_release.rs",
       "original_test_name": "public_release_check_passes_on_clean_synthetic_tree",
       "proof_kind": "VerusAttached",
@@ -18376,70 +18328,6 @@
       ]
     },
     {
-      "original_crate": "noble-sqlite-kernels",
-      "original_file": "tools/noble-sqlite-kernels/src/lib.rs",
-      "original_test_name": "varint_roundtrip_edge_cases",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_dev_core.rs",
-      "verus_prod_fns": [
-        "check_bench_and_sqlite_kernel_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_dev_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-sqlite-kernels/src/lib.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-sqlite-kernels",
-      "original_file": "tools/noble-sqlite-kernels/src/lib.rs",
-      "original_test_name": "emit_all_four_kernels_succeeds",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_dev_core.rs",
-      "verus_prod_fns": [
-        "check_bench_and_sqlite_kernel_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_dev_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-sqlite-kernels/src/lib.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-sqlite",
-      "original_file": "tools/noble-sqlite/src/compat_report.rs",
-      "original_test_name": "compat_report_roundtrip_and_digest_tamper_fail_closed",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_dev_core.rs",
-      "verus_prod_fns": [
-        "check_bench_and_sqlite_kernel_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_dev_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-sqlite/src/compat_report.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-sqlite",
-      "original_file": "tools/noble-sqlite/src/compat_report.rs",
-      "original_test_name": "compat_report_rejects_divergences_corruptions_and_unverified_npkg",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_dev_core.rs",
-      "verus_prod_fns": [
-        "check_bench_and_sqlite_kernel_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_dev_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-sqlite/src/compat_report.rs"
-      ]
-    },
-    {
       "original_crate": "noble-execd",
       "original_file": "tools/noble-execd/src/agent_eval.rs",
       "original_test_name": "agent_eval_cold_replay_and_sub_2ms_warm_digest",
@@ -19565,38 +19453,6 @@
       "original_crate": "noble-iroh-store",
       "original_file": "tools/noble-iroh-store/src/spec_resolver.rs",
       "original_test_name": "abi_pin_and_slot_identity_conflicts_fail_closed",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_runtime_core.rs",
-      "verus_prod_fns": [
-        "check_iroh_bao_and_gossip_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_runtime_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-iroh-store/src/bao_stream_verify.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-iroh-store",
-      "original_file": "tools/noble-iroh-store/src/sqlite_npkg_index.rs",
-      "original_test_name": "slot_num_for_abi_is_deterministic_positive_and_within_sql_literal_bounds",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-verified-cores/src/tools_runtime_core.rs",
-      "verus_prod_fns": [
-        "check_iroh_bao_and_gossip_gate"
-      ],
-      "verus_witness_fns": [
-        "witness_tools_runtime_core_all_invariants"
-      ],
-      "prod_caller_files": [
-        "tools/noble-iroh-store/src/bao_stream_verify.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-iroh-store",
-      "original_file": "tools/noble-iroh-store/src/sqlite_npkg_index.rs",
-      "original_test_name": "step_bound_and_slot_num_validators_fail_closed_on_out_of_range_inputs",
       "proof_kind": "VerusAttached",
       "verus_file": "crates/noble-verified-cores/src/tools_runtime_core.rs",
       "verus_prod_fns": [

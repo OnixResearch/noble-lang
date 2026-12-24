@@ -8,10 +8,6 @@ use noble_workflow_tools::common::{
     blake3_hex, build_elf64_shared_object, extract_lean_chunks_from_source, strip_lean_comments,
     ElfKernelInput, LmsH5Signer,
 };
-use noble_workflow_tools::ebpf::{
-    build_ebpf_elf64, compile_xdp_to_ebpf, decode_ebpf_program, encode_ebpf_program, eval_xdp_prog,
-    exec_ebpf_bytes, parse_nssa_xdp_source, XdpVerdict, EM_BPF, ET_REL,
-};
 use noble_workflow_tools::hints::{
     check_declarative_nssa_no_lemmas, check_int_cut_cert, synthesize_int_cut_cert, IntCutCert,
     LinExpr, E_LEMMA_SYNTAX_FORBIDDEN,
@@ -205,84 +201,6 @@ fn rtl_verilog_lowering_and_simulation_parity() {
     // Fail-closed negative controls.
     assert!(parse_nssa_stream_kernel("fn broken() {}").is_err());
     assert!(validate_synthesizable_sv("module bad; initial $display(\"x\"); endmodule").is_err());
-}
-
-#[test]
-fn ebpf_xdp_lowering_vm_parity_and_fail_closed_guards() {
-    let root = repo_root();
-    let udp_src = fs::read_to_string(root.join("tools/noble-ebpf/kernels/xdp_ipv4_udp_filter.nssa"))
-        .expect("read xdp udp");
-    let xdp = parse_nssa_xdp_source(&udp_src).expect("parse xdp udp");
-    let insns = compile_xdp_to_ebpf(&xdp.prog).expect("compile ebpf");
-    let bytecode = encode_ebpf_program(&insns);
-    let decoded = decode_ebpf_program(&bytecode).expect("decode ebpf");
-    assert_eq!(insns, decoded);
-
-    let elf = build_ebpf_elf64(&xdp.func_name, &bytecode);
-    assert_eq!(&elf[0..4], b"\x7fELF");
-    assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), ET_REL);
-    assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), EM_BPF);
-
-    // Craft 42-byte Ethernet + IPv4 + UDP dst_port=6379 packet -> must DROP (1).
-    let mut pkt_drop = vec![0u8; 42];
-    pkt_drop[12] = 0x08;
-    pkt_drop[13] = 0x00; // IPv4
-    pkt_drop[14] = 0x45; // v4, IHL=5
-    pkt_drop[23] = 17; // UDP
-    pkt_drop[36] = (6379u16 >> 8) as u8;
-    pkt_drop[37] = (6379u16 & 0xff) as u8;
-    assert_eq!(eval_xdp_prog(&xdp.prog, &pkt_drop), XdpVerdict::Drop);
-    assert_eq!(exec_ebpf_bytes(&bytecode, &pkt_drop, 256).expect("vm"), XdpVerdict::Drop.code());
-
-    // Change dst_port to 443 -> must PASS (2).
-    let mut pkt_pass = pkt_drop.clone();
-    pkt_pass[36] = (443u16 >> 8) as u8;
-    pkt_pass[37] = (443u16 & 0xff) as u8;
-    assert_eq!(eval_xdp_prog(&xdp.prog, &pkt_pass), XdpVerdict::Pass);
-    assert_eq!(exec_ebpf_bytes(&bytecode, &pkt_pass, 256).expect("vm"), XdpVerdict::Pass.code());
-
-    // Also verify second real kernel `xdp_resp_syn_guard.nssa`.
-    let syn_src = fs::read_to_string(root.join("tools/noble-ebpf/kernels/xdp_resp_syn_guard.nssa"))
-        .expect("read syn guard");
-    let syn = parse_nssa_xdp_source(&syn_src).expect("parse syn guard");
-    let syn_bytes = encode_ebpf_program(&compile_xdp_to_ebpf(&syn.prog).expect("compile syn"));
-    assert_eq!(
-        exec_ebpf_bytes(&syn_bytes, &pkt_pass, 256).expect("short pkt"),
-        XdpVerdict::Pass.code()
-    );
-
-    // Fail-closed negative controls: unguarded load, bad shift, unreachable after ret.
-    let unguarded = r#"
-fn bad(pkt: xdp_md) -> xdp_verdict {
-  %x = pkt.load_be.u16 12
-  ret xdp_pass
-}
-"#;
-    assert!(parse_nssa_xdp_source(unguarded)
-        .expect_err("must reject unguarded")
-        .contains("E_EBPF_UNGUARDED_LOAD"));
-
-    let bad_shift = r#"
-fn bad(pkt: xdp_md) -> xdp_verdict {
-  pkt.guard_len 16, on_short xdp_drop
-  %b = pkt.load_be.u8 14
-  %s = u64.rsh %b, 64
-  ret xdp_pass
-}
-"#;
-    assert!(parse_nssa_xdp_source(bad_shift)
-        .expect_err("must reject shift 64")
-        .contains("E_EBPF_INVALID_SHIFT_OR_MASK"));
-
-    let unreachable = r#"
-fn bad(pkt: xdp_md) -> xdp_verdict {
-  ret xdp_drop
-  ret xdp_pass
-}
-"#;
-    assert!(parse_nssa_xdp_source(unreachable)
-        .expect_err("must reject dead code")
-        .contains("E_EBPF_UNREACHABLE_AFTER_RET"));
 }
 
 #[test]
@@ -554,23 +472,6 @@ fn cli_binary_subcommands_end_to_end() {
     assert!(rtl_out.status.success());
     let rtl_json: Value = serde_json::from_slice(&rtl_out.stdout).expect("parse rtl json");
     assert_eq!(rtl_json["ok"], Value::Bool(true));
-
-    // 3. ebpf lower on real .nssa kernel.
-    let ebpf_out = std::process::Command::new(bin)
-        .args([
-            "ebpf",
-            "lower",
-            "--in",
-            &root
-                .join("tools/noble-ebpf/kernels/xdp_ipv4_udp_filter.nssa")
-                .to_string_lossy(),
-        ])
-        .output()
-        .expect("run ebpf lower");
-    assert!(ebpf_out.status.success());
-    let ebpf_json: Value = serde_json::from_slice(&ebpf_out.stdout).expect("parse ebpf json");
-    assert_eq!(ebpf_json["verified"], Value::Bool(false));
-    assert_eq!(ebpf_json["func_name"], "xdp_ipv4_udp_port_filter");
 
     // 4. specialize eval-oracle.
     let spec_out = std::process::Command::new(bin)

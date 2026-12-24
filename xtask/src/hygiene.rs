@@ -20,10 +20,10 @@ const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 20;
-pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 12;
+pub const TOOLS_DIR_CEILING: usize = 16;
+pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 10;
 pub const WORKFLOW_NCL_CEILING: usize = 25;
-const MJS_CEILING: usize = 28;
+const MJS_CEILING: usize = 27;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-pcc/src",
