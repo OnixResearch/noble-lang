@@ -1498,6 +1498,13 @@ fn expect_hex32(node: &SexpNode, ctx: &str) -> Result<[u8; 32], SexpError> {
     Ok(out)
 }
 
+fn expect_arity<'a>(items: &'a [SexpNode], expected_args: usize, detail: &str) -> Result<&'a [SexpNode], SexpError> {
+    if items.len() != expected_args.saturating_add(1) {
+        return Err(SexpError::new(E_SEXP_INVALID_ARITY, detail));
+    }
+    Ok(&items[1..])
+}
+
 fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp, SexpError> {
     if depth > MAX_SEXP_DEPTH {
         return Err(SexpError::new(
@@ -1508,117 +1515,56 @@ fn decode_expr_node(node: &SexpNode, depth: usize) -> Result<ObligationExprSexp,
     let items = expect_list(node, "expr")?;
     let head = expect_head(items, "expr")?;
     match head {
-        "hash" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`hash` expects exactly 1 hex string argument",
-                ));
-            }
-            Ok(ObligationExprSexp::Hash(expect_hex32(&items[1], "hash")?))
-        }
-        "nat" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`nat` expects exactly 1 u64 argument",
-                ));
-            }
-            Ok(ObligationExprSexp::Nat(expect_u64(&items[1], "nat")?))
-        }
-        "bool" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`bool` expects exactly 1 boolean argument",
-                ));
-            }
-            Ok(ObligationExprSexp::Bool(expect_bool(&items[1], "bool")?))
-        }
-        "bvar" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`bvar` expects exactly 1 u64 argument",
-                ));
-            }
-            Ok(ObligationExprSexp::BVar(expect_u64(&items[1], "bvar")?))
-        }
+        "hash" => Ok(ObligationExprSexp::Hash(expect_hex32(&expect_arity(items, 1, "`hash` expects exactly 1 hex string argument")?[0], "hash")?)),
+        "nat" => Ok(ObligationExprSexp::Nat(expect_u64(&expect_arity(items, 1, "`nat` expects exactly 1 u64 argument")?[0], "nat")?)),
+        "bool" => Ok(ObligationExprSexp::Bool(expect_bool(&expect_arity(items, 1, "`bool` expects exactly 1 boolean argument")?[0], "bool")?)),
+        "bvar" => Ok(ObligationExprSexp::BVar(expect_u64(&expect_arity(items, 1, "`bvar` expects exactly 1 u64 argument")?[0], "bvar")?)),
         "app" => {
             if items.len() < 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`app` expects a head symbol followed by 0 or more args",
-                ));
+                return Err(SexpError::new(E_SEXP_INVALID_ARITY, "`app` expects a head symbol followed by 0 or more args"));
             }
-            if (items.len()).saturating_sub(2) > MAX_SEXP_APP_ARGS {
-                return Err(SexpError::new(
-                    E_SEXP_LIMIT_EXCEEDED,
-                    format!("`app` arg count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", (items.len()).saturating_sub(2)),
-                ));
+            let arg_count = items.len().saturating_sub(2);
+            if arg_count > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(E_SEXP_LIMIT_EXCEEDED, format!("`app` arg count {arg_count} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})")));
             }
             let SexpNode::Sym(app_head) = &items[1] else {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_SYMBOL,
-                    "`app` head must be a valid symbol",
-                ));
+                return Err(SexpError::new(E_SEXP_INVALID_SYMBOL, "`app` head must be a valid symbol"));
             };
-            let mut args = Vec::with_capacity((items.len()).saturating_sub(2));
+            let mut args = Vec::with_capacity(arg_count);
             for arg_node in &items[2..] {
                 args.push(decode_expr_node(arg_node, depth.saturating_add(1))?);
             }
-            Ok(ObligationExprSexp::App {
-                head: app_head.clone(),
-                args,
-            })
+            Ok(ObligationExprSexp::App { head: app_head.clone(), args })
         }
         "eq" => {
-            if items.len() != 3 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`eq` expects exactly 2 expression arguments",
-                ));
-            }
+            let a = expect_arity(items, 2, "`eq` expects exactly 2 expression arguments")?;
             Ok(ObligationExprSexp::Eq {
-                lhs: Box::new(decode_expr_node(&items[1], depth.saturating_add(1))?),
-                rhs: Box::new(decode_expr_node(&items[2], depth.saturating_add(1))?),
+                lhs: Box::new(decode_expr_node(&a[0], depth.saturating_add(1))?),
+                rhs: Box::new(decode_expr_node(&a[1], depth.saturating_add(1))?),
             })
         }
         "le" => {
-            if items.len() != 3 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`le` expects exactly 2 expression arguments",
-                ));
-            }
+            let a = expect_arity(items, 2, "`le` expects exactly 2 expression arguments")?;
             Ok(ObligationExprSexp::Le {
-                lhs: Box::new(decode_expr_node(&items[1], depth.saturating_add(1))?),
-                rhs: Box::new(decode_expr_node(&items[2], depth.saturating_add(1))?),
+                lhs: Box::new(decode_expr_node(&a[0], depth.saturating_add(1))?),
+                rhs: Box::new(decode_expr_node(&a[1], depth.saturating_add(1))?),
             })
         }
         "and" => {
             if items.len() < 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`and` expects at least 1 expression argument",
-                ));
+                return Err(SexpError::new(E_SEXP_INVALID_ARITY, "`and` expects at least 1 expression argument"));
             }
-            if (items.len()).saturating_sub(1) > MAX_SEXP_APP_ARGS {
-                return Err(SexpError::new(
-                    E_SEXP_LIMIT_EXCEEDED,
-                    format!("`and` conjunct count {} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})", (items.len()).saturating_sub(1)),
-                ));
+            let count = items.len().saturating_sub(1);
+            if count > MAX_SEXP_APP_ARGS {
+                return Err(SexpError::new(E_SEXP_LIMIT_EXCEEDED, format!("`and` conjunct count {count} exceeds MAX_SEXP_APP_ARGS ({MAX_SEXP_APP_ARGS})")));
             }
-            let mut conjuncts = Vec::with_capacity((items.len()).saturating_sub(1));
+            let mut conjuncts = Vec::with_capacity(count);
             for item in &items[1..] {
                 conjuncts.push(decode_expr_node(item, depth.saturating_add(1))?);
             }
             Ok(ObligationExprSexp::And(conjuncts))
         }
-        unknown => Err(SexpError::new(
-            E_SEXP_UNKNOWN_HEAD,
-            format!("unknown obligation expression S-expr head `{unknown}`"),
-        )),
+        unknown => Err(SexpError::new(E_SEXP_UNKNOWN_HEAD, format!("unknown obligation expression S-expr head `{unknown}`"))),
     }
 }
 
@@ -1627,67 +1573,35 @@ fn decode_clause_node(node: &SexpNode) -> Result<ObligationClauseSexp, SexpError
     let head = expect_head(items, "clause")?;
     match head {
         "artifact-bytes" => {
-            if items.len() != 3 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`artifact-bytes` expects (digest, byte_len)",
-                ));
-            }
+            let a = expect_arity(items, 2, "`artifact-bytes` expects (digest, byte_len)")?;
             Ok(ObligationClauseSexp::ArtifactBytes {
-                digest: expect_hex32(&items[1], "artifact-bytes.digest")?,
-                byte_len: expect_u64(&items[2], "artifact-bytes.byte_len")?,
+                digest: expect_hex32(&a[0], "artifact-bytes.digest")?,
+                byte_len: expect_u64(&a[1], "artifact-bytes.byte_len")?,
             })
         }
         "stack-bound" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`stack-bound` expects (max_bytes)",
-                ));
-            }
-            Ok(ObligationClauseSexp::StackBound {
-                max_bytes: expect_u64(&items[1], "stack-bound.max_bytes")?,
-            })
+            let a = expect_arity(items, 1, "`stack-bound` expects (max_bytes)")?;
+            Ok(ObligationClauseSexp::StackBound { max_bytes: expect_u64(&a[0], "stack-bound.max_bytes")? })
         }
         "unverified-rx-bound" => {
-            if items.len() != 2 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`unverified-rx-bound` expects (max_bytes)",
-                ));
-            }
-            Ok(ObligationClauseSexp::UnverifiedRxBound {
-                max_bytes: expect_u64(&items[1], "unverified-rx-bound.max_bytes")?,
-            })
+            let a = expect_arity(items, 1, "`unverified-rx-bound` expects (max_bytes)")?;
+            Ok(ObligationClauseSexp::UnverifiedRxBound { max_bytes: expect_u64(&a[0], "unverified-rx-bound.max_bytes")? })
         }
         "import-binding" => {
-            if items.len() != 3 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`import-binding` expects (sw_import_id, callee_offset)",
-                ));
-            }
+            let a = expect_arity(items, 2, "`import-binding` expects (sw_import_id, callee_offset)")?;
             Ok(ObligationClauseSexp::ImportBinding {
-                sw_import_id: expect_hex32(&items[1], "import-binding.sw_import_id")?,
-                callee_offset: expect_u64(&items[2], "import-binding.callee_offset")?,
+                sw_import_id: expect_hex32(&a[0], "import-binding.sw_import_id")?,
+                callee_offset: expect_u64(&a[1], "import-binding.callee_offset")?,
             })
         }
         "theorem-target" => {
-            if items.len() != 3 {
-                return Err(SexpError::new(
-                    E_SEXP_INVALID_ARITY,
-                    "`theorem-target` expects (ast_blake3, expr)",
-                ));
-            }
+            let a = expect_arity(items, 2, "`theorem-target` expects (ast_blake3, expr)")?;
             Ok(ObligationClauseSexp::TheoremTarget {
-                ast_blake3: expect_hex32(&items[1], "theorem-target.ast_blake3")?,
-                expr: decode_expr_node(&items[2], SEXP_EXPR_BASE_DEPTH)?,
+                ast_blake3: expect_hex32(&a[0], "theorem-target.ast_blake3")?,
+                expr: decode_expr_node(&a[1], SEXP_EXPR_BASE_DEPTH)?,
             })
         }
-        unknown => Err(SexpError::new(
-            E_SEXP_UNKNOWN_HEAD,
-            format!("unknown obligation clause S-expr head `{unknown}`"),
-        )),
+        unknown => Err(SexpError::new(E_SEXP_UNKNOWN_HEAD, format!("unknown obligation clause S-expr head `{unknown}`"))),
     }
 }
 
