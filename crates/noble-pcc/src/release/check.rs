@@ -67,109 +67,20 @@ pub const RELEASE_CLAIM_ID_DOMAIN: &str = "noble-pcc-release-claim-id/v1";
 const PCC_OPTB_STMT_DOMAIN: &str = "noble-pcc-option-b-export-stmt/v1";
 
 /// Supported AVX2 StoreWorld superoptimizer kernel tags (used by `Subject::StoreWorldSuperopt`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SuperoptKernelKind {
-    Avx2Xor32,
-    Avx2Add32x8,
-}
-
-impl SuperoptKernelKind {
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Avx2Xor32 => "avx2_xor32",
-            Self::Avx2Add32x8 => "avx2_add32x8",
-        }
-    }
-
-    pub const fn expected_bytes(self) -> &'static [u8] {
-        match self {
-            Self::Avx2Xor32 => &[
-                0xc5, 0xfe, 0x6f, 0x06, 0xc5, 0xfe, 0x6f, 0x0a, 0xc5, 0xfd, 0xef, 0xc1, 0xc5, 0xfe,
-                0x7f, 0x07, 0xc5, 0xf8, 0x77, 0xc3,
-            ],
-            Self::Avx2Add32x8 => &[
-                0xc5, 0xfe, 0x6f, 0x06, 0xc5, 0xfe, 0x6f, 0x0a, 0xc5, 0xfd, 0xfe, 0xc1, 0xc5, 0xfe,
-                0x7f, 0x07, 0xc5, 0xf8, 0x77, 0xc3,
-            ],
-        }
-    }
-}
-
 /// Closed enum of PCC verification subjects carrying ONLY typed artifact digests & metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
-    Leaf {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-    },
-    Linked {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        callee_count: usize,
-    },
     StoreWorld {
         fn_name: String,
         ssa_blake3: [u8; 32],
         elf_text_blake3: [u8; 32],
         stmt_blake3: [u8; 32],
     },
-    StoreWorldConnectedNvme {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        connected_theorem: String,
-    },
-    GpuConnectedE2E {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        connected_theorem: String,
-    },
     StoreWorldRegalloc {
         fn_name: String,
         ssa_blake3: [u8; 32],
         alloc_map_blake3: [u8; 32],
         elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-    },
-    StoreWorldRegallocLinked {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        alloc_map_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        callee_count: usize,
-    },
-    ComposedNvmeAuthE2E {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        connected_theorem: String,
-        callee_count: usize,
-    },
-    ComposedNvmeAuthParametric {
-        fn_name: String,
-        ssa_blake3: [u8; 32],
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        cand_nvme_ssa_blake3: [u8; 32],
-        cand_nvme_import_id: [u8; 32],
-        cand_nvme_bytes_blake3: [u8; 32],
-        cand_nvme_stack_bytes: u64,
-        root_peak_stack_bytes: u64,
-        connected_theorem: String,
-        callee_count: usize,
-    },
-    TransitionSpec {
-        spec_name: String,
-        spec_blake3: [u8; 32],
         stmt_blake3: [u8; 32],
     },
     OptionBVerifiedExport {
@@ -181,29 +92,14 @@ pub enum Subject {
         theorem_name: String,
         target_theorem_ast_blake3: [u8; 32],
     },
-    StoreWorldSuperopt {
-        fn_name: String,
-        kernel: SuperoptKernelKind,
-        elf_text_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-    },
 }
 
 impl Subject {
     pub const fn kind_tag(&self) -> &'static str {
         match self {
-            Self::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ } => "leaf",
-            Self::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ } => "linked",
             Self::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _ } => "store_world",
-            Self::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ } => "store_world",
-            Self::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _ } => "store_world",
             Self::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _ } => "store_world_regalloc",
-            Self::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3: _, stmt_blake3: _, callee_count: _ } => "store_world_regalloc_linked",
-            Self::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, connected_theorem: _, callee_count: _ } => "composed_nvme_auth_e2e",
-            Self::ComposedNvmeAuthParametric { fn_name: _, ssa_blake3: _, elf_text_blake3: _, stmt_blake3: _, cand_nvme_ssa_blake3: _, cand_nvme_import_id: _, cand_nvme_bytes_blake3: _, cand_nvme_stack_bytes: _, root_peak_stack_bytes: _, connected_theorem: _, callee_count: _ } => "composed_nvme_auth_parametric",
-            Self::TransitionSpec { spec_name: _, spec_blake3: _, stmt_blake3: _ } => "transition_spec",
             Self::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3: _, theorem_name: _, target_theorem_ast_blake3: _ } => "option_b_verified_export",
-            Self::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3: _, stmt_blake3: _ } => "store_world_superopt",
         }
     }
 
@@ -211,17 +107,8 @@ impl Subject {
     /// with exhaustive field matching (ZERO `..` struct wildcards).
     pub fn artifact_blake3(&self) -> [u8; 32] {
         match self {
-            Self::Leaf { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _ }
-            | Self::Linked { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _, callee_count: _ }
-            | Self::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _ }
-            | Self::StoreWorldConnectedNvme { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _, connected_theorem: _ }
-            | Self::GpuConnectedE2E { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _, connected_theorem: _ }
-            | Self::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3, stmt_blake3: _ }
-            | Self::StoreWorldRegallocLinked { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3, stmt_blake3: _, callee_count: _ }
-            | Self::ComposedNvmeAuthE2E { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _, connected_theorem: _, callee_count: _ }
-            | Self::ComposedNvmeAuthParametric { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _, cand_nvme_ssa_blake3: _, cand_nvme_import_id: _, cand_nvme_bytes_blake3: _, cand_nvme_stack_bytes: _, root_peak_stack_bytes: _, connected_theorem: _, callee_count: _ }
-            | Self::StoreWorldSuperopt { fn_name: _, kernel: _, elf_text_blake3, stmt_blake3: _ } => *elf_text_blake3,
-            Self::TransitionSpec { spec_name: _, spec_blake3, stmt_blake3: _ } => *spec_blake3,
+            Self::StoreWorld { fn_name: _, ssa_blake3: _, elf_text_blake3, stmt_blake3: _ }
+            | Self::StoreWorldRegalloc { fn_name: _, ssa_blake3: _, alloc_map_blake3: _, elf_text_blake3, stmt_blake3: _ } => *elf_text_blake3,
             Self::OptionBVerifiedExport { spec_id: _, contract_id: _, abi_id: _, candidate_ssa_blake3: _, artifact_blake3, theorem_name: _, target_theorem_ast_blake3: _ } => *artifact_blake3,
         }
     }
@@ -237,21 +124,6 @@ impl Subject {
         hash_cstr(&mut h, RELEASE_CLAIM_ID_DOMAIN);
         h.update(source_closure_blake3);
         match self {
-            Self::Leaf { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3 } => {
-                hash_cstr(&mut h, "leaf");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-            }
-            Self::Linked { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3, callee_count } => {
-                hash_cstr(&mut h, "linked");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                h.update(&(*callee_count as u64).to_le_bytes());
-            }
             Self::StoreWorld { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3 } => {
                 hash_cstr(&mut h, "store_world");
                 hash_cstr(&mut h, fn_name);
@@ -259,70 +131,12 @@ impl Subject {
                 h.update(elf_text_blake3);
                 h.update(stmt_blake3);
             }
-            Self::StoreWorldConnectedNvme { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3, connected_theorem } => {
-                hash_cstr(&mut h, "store_world_connected_nvme");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                hash_cstr(&mut h, connected_theorem);
-            }
-            Self::GpuConnectedE2E { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3, connected_theorem } => {
-                hash_cstr(&mut h, "gpu_connected_e2e");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                hash_cstr(&mut h, connected_theorem);
-            }
             Self::StoreWorldRegalloc { fn_name, ssa_blake3, alloc_map_blake3, elf_text_blake3, stmt_blake3 } => {
                 hash_cstr(&mut h, "store_world_regalloc");
                 hash_cstr(&mut h, fn_name);
                 h.update(ssa_blake3);
                 h.update(alloc_map_blake3);
                 h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-            }
-            Self::StoreWorldRegallocLinked { fn_name, ssa_blake3, alloc_map_blake3, elf_text_blake3, stmt_blake3, callee_count } => {
-                hash_cstr(&mut h, "store_world_regalloc_linked");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(alloc_map_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                h.update(&(*callee_count as u64).to_le_bytes());
-            }
-            Self::ComposedNvmeAuthE2E { fn_name, ssa_blake3, elf_text_blake3, stmt_blake3, connected_theorem, callee_count } => {
-                hash_cstr(&mut h, "composed_nvme_auth_e2e");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                hash_cstr(&mut h, connected_theorem);
-                h.update(&(*callee_count as u64).to_le_bytes());
-            }
-            Self::ComposedNvmeAuthParametric {
-                fn_name, ssa_blake3, elf_text_blake3, stmt_blake3,
-                cand_nvme_ssa_blake3, cand_nvme_import_id, cand_nvme_bytes_blake3,
-                cand_nvme_stack_bytes, root_peak_stack_bytes, connected_theorem, callee_count,
-            } => {
-                hash_cstr(&mut h, "composed_nvme_auth_parametric");
-                hash_cstr(&mut h, fn_name);
-                h.update(ssa_blake3);
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
-                h.update(cand_nvme_ssa_blake3);
-                h.update(cand_nvme_import_id);
-                h.update(cand_nvme_bytes_blake3);
-                h.update(&cand_nvme_stack_bytes.to_le_bytes());
-                h.update(&root_peak_stack_bytes.to_le_bytes());
-                hash_cstr(&mut h, connected_theorem);
-                h.update(&(*callee_count as u64).to_le_bytes());
-            }
-            Self::TransitionSpec { spec_name, spec_blake3, stmt_blake3 } => {
-                hash_cstr(&mut h, "transition_spec");
-                hash_cstr(&mut h, spec_name);
-                h.update(spec_blake3);
                 h.update(stmt_blake3);
             }
             Self::OptionBVerifiedExport {
@@ -337,13 +151,6 @@ impl Subject {
                 h.update(artifact_blake3);
                 hash_cstr(&mut h, theorem_name);
                 h.update(target_theorem_ast_blake3);
-            }
-            Self::StoreWorldSuperopt { fn_name, kernel, elf_text_blake3, stmt_blake3 } => {
-                hash_cstr(&mut h, "store_world_superopt");
-                hash_cstr(&mut h, fn_name);
-                hash_cstr(&mut h, kernel.tag());
-                h.update(elf_text_blake3);
-                h.update(stmt_blake3);
             }
         }
         *h.finalize().as_bytes()

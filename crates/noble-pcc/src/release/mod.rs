@@ -24,7 +24,6 @@ pub mod base_olean_stage;
 pub mod boundary_ledger;
 pub mod check;
 pub mod custody;
-pub mod delta_export;
 pub mod option_b_sandbox;
 pub mod option_b_stmt_builder;
 pub mod receipt;
@@ -39,10 +38,6 @@ pub use base_olean_stage::{
     BASE_OLEAN_MANIFEST_SCHEMA_V2, BASE_OLEAN_STAGE_KEY_DOMAIN, ENV_NOBLE_PCC_BASE_OLEANS_DIR,
     PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS,
     PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
-};
-pub use delta_export::{
-    DeltaExportAudit, VerifiedBaseExportCheckpoint, E_OPTB_DELTA_CHECKPOINT_UNVERIFIED,
-    E_OPTB_DELTA_CLOSURE_MISMATCH, E_OPTB_DELTA_PREFIX_MISMATCH,
 };
 
 pub use boundary_ledger::{

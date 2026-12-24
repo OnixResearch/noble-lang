@@ -6,10 +6,6 @@ use noble_pcc::pcc_elf::{
     extract_elf_dynamic_symbol_text_loader_view_only, parse_elf64_full, ELF64_EHDR_SIZE,
     ELFCLASS64, ELFDATA2LSB, ELF_MAGIC,
 };
-use noble_pcc::release::delta_export::{
-    BaseClosureProfile, BaseExportCheckpointCache, CheckpointCacheKey,
-    E_OPTB_DELTA_CACHE_POLICY, MAX_CHECKPOINT_ENTRIES,
-};
 use noble_pcc::release::option_b_sandbox::{
     compute_pinned_base_decl_digest, verify_option_b_export, OptionBExpectedDef,
     OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBTargetBinding,
@@ -210,34 +206,10 @@ fn redteam_pcc_elf_core_and_fcis_split_invariants() {
     );
 }
 
-/// Audit Target 2: Exercise `BaseExportCheckpointCache` policy boundaries, profile mapping,
-/// content-addressed key isolation, and full-audit rejection of line-spliced NDJSON (F2-1 probe).
 #[test]
 fn redteam_delta_export_cache_bounds_and_line_splice_probe() {
-    assert_eq!(
-        BaseExportCheckpointCache::new(0).err().expect("cap=0").code,
-        E_OPTB_DELTA_CACHE_POLICY
-    );
-    assert_eq!(
-        BaseExportCheckpointCache::new(MAX_CHECKPOINT_ENTRIES + 1)
-            .err()
-            .expect("cap>max")
-            .code,
-        E_OPTB_DELTA_CACHE_POLICY
-    );
-
-    let k1 = CheckpointCacheKey::new([0x11u8; 32], [0x22u8; 32]);
-    let k2 = CheckpointCacheKey::new([0x11u8; 32], [0x33u8; 32]);
-    let k3 = CheckpointCacheKey::new([0x44u8; 32], [0x22u8; 32]);
-    assert_ne!(k1, k2);
-    assert_ne!(k1, k3);
-    assert_eq!(
-        BaseClosureProfile::from_closure_id("unknown-custom-closure"),
-        BaseClosureProfile::Custom
-    );
-
     // Build synthetic base + delta NDJSON and verify full audit rejects line-spliced
-    // `base_without_newline || delta` (Finding F2-1: checkpoint sealing MUST require trailing `\n`).
+    // `base_without_newline || delta`.
     let spec_id = *blake3::hash(b"rt-delta-spec").as_bytes();
     let contract_id = *blake3::hash(b"rt-delta-contract").as_bytes();
     let abi_id = *blake3::hash(b"rt-delta-abi").as_bytes();
@@ -275,10 +247,10 @@ fn redteam_delta_export_cache_bounds_and_line_splice_probe() {
         "{\"ie\":15,\"app\":{\"fn\":11,\"arg\":14}}\n",
         "{\"ie\":16,\"app\":{\"fn\":15,\"arg\":9}}\n",
         "{\"def\":{\"name\":1,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
-        "{\"inductive\":{\"types\":[{\"name\":2,\"type\":1,\"levelParams\":[]}],\"ctors\":[{\"name\":3,\"type\":2,\"levelParams\":[]},{\"name\":4,\"type\":2,\"levelParams\":[]}],\"recs\":[]}}\n",
-        "{\"inductive\":{\"types\":[{\"name\":5,\"type\":1,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":2,\"type\":1,\"levelParams\":[],\"all\":[2],\"ctors\":[3,4]}],\"ctors\":[{\"name\":3,\"type\":2,\"levelParams\":[],\"induct\":2},{\"name\":4,\"type\":2,\"levelParams\":[],\"induct\":2}],\"recs\":[]}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":5,\"type\":1,\"levelParams\":[],\"all\":[5],\"ctors\":[]}],\"ctors\":[],\"recs\":[]}}\n",
         "{\"def\":{\"name\":6,\"type\":3,\"value\":3,\"levelParams\":[],\"safety\":\"safe\"}}\n",
-        "{\"inductive\":{\"types\":[{\"name\":8,\"type\":0,\"levelParams\":[]}],\"ctors\":[{\"name\":9,\"type\":6,\"levelParams\":[]}],\"recs\":[]}}"
+        "{\"inductive\":{\"types\":[{\"name\":8,\"type\":0,\"levelParams\":[],\"all\":[8],\"ctors\":[9]}],\"ctors\":[{\"name\":9,\"type\":6,\"levelParams\":[],\"induct\":8}],\"recs\":[]}}"
     );
     let delta = format!(
         concat!(
@@ -368,10 +340,4 @@ fn redteam_delta_export_cache_bounds_and_line_splice_probe() {
         closure_err.code, "E_OPTB_EXPORT_INVALID",
         "newline-separated NDJSON parsed cleanly and failed on base-closure check instead"
     );
-
-    // 4. Verify Invariant 16 boundary: `BaseExportCheckpointCache` starts empty with zero bypass.
-    let cache = BaseExportCheckpointCache::new(4).expect("cache");
-    assert_eq!(cache.stats().entries, 0);
-    assert_eq!(cache.stats().hits, 0);
-    assert_eq!(cache.stats().misses, 0);
 }

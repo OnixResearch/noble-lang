@@ -12,8 +12,8 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 13_150;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 61_270;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 12_170;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 60_290;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -41,7 +41,6 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-pcc/tests/kernel_arena_exploits.rs",
     "crates/noble-pcc/tests/mean_bean_polyglot_probe.rs",
     "crates/noble-pcc/tests/option_b_streaming_ndjson.rs",
-    "crates/noble-pcc/tests/option_b_delta_cache.rs",
     "crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs",
     "crates/noble-pcc/tests/cnsa2_e2e_composed_proofs.rs",
     "crates/noble-pcc/tests/sha3_shake_e2e_proof.rs",

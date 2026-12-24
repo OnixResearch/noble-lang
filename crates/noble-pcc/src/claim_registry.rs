@@ -13,8 +13,6 @@ use noble_pcc_elf_core::receipt_admit_core::{
     CoreClaimProvenance,
 };
 
-use crate::loader_image::ReplayedKernelClaim;
-
 pub const CLAIM_RECORD_DOMAIN: &str = "noble-claim-record/v2";
 pub const E_CLAIM_ID_MISMATCH: &str = "E_CLAIM_ID_MISMATCH";
 pub const E_CLAIM_MISSING_DEPENDENCY: &str = "E_CLAIM_MISSING_DEPENDENCY";
@@ -267,38 +265,6 @@ impl ClaimRegistry {
     }
     pub fn register(&mut self, record: ClaimRecord) -> Result<(), ClaimRegistryError> {
         self.register_declarative(record)
-    }
-
-    pub fn register_replayed(&mut self, record: ClaimRecord, replayed: &ReplayedKernelClaim) -> Result<(), ClaimRegistryError> {
-        if record.entry_symbol != replayed.entry_symbol()
-            || record.spec_id != replayed.spec_id()
-            || record.contract_id != replayed.contract_id()
-            || record.abi_id != replayed.abi_id()
-            || record.canonical_ssa_blake3 != replayed.canonical_ssa_blake3()
-            || record.assumptions.as_slice() != replayed.assumptions()
-        {
-            return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "ClaimRecord identity or assumptions disagree with sealed ReplayedKernelClaim"));
-        }
-        match record.kind {
-            ClaimKind::SourceProperty if record.observation_model != replayed.source_observation_model() => {
-                return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "SourceProperty observation_model disagrees with ReplayedKernelClaim"));
-            }
-            ClaimKind::ByteRefinement
-                if record.artifact_blake3 != replayed.artifact_blake3()
-                    || record.observation_model != replayed.target_observation_model()
-                    || record.composition_theorem.as_deref() != Some(replayed.composition_theorem_name()) =>
-            {
-                return Err(ClaimRegistryError::new(E_CLAIM_PROVENANCE_BINDING_MISMATCH, "ByteRefinement artifact, observation_model, or composition_theorem disagrees with ReplayedKernelClaim"));
-            }
-            ClaimKind::SourceProperty | ClaimKind::ByteRefinement => {}
-            other => {
-                return Err(ClaimRegistryError::new(
-                    E_CLAIM_PROVENANCE_BINDING_MISMATCH,
-                    format!("register_replayed accepts only SourceProperty or ByteRefinement, got {}", other.tag()),
-                ));
-            }
-        }
-        self.insert_validated(record, ClaimProvenance::CheckerReplayed)
     }
 
     pub fn require_release_kernel(

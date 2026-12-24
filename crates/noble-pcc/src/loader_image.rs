@@ -33,8 +33,6 @@ use crate::pqc_lms::{
 pub use crate::pqc_lms::{UntrustedLmsDossierApproval, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND};
 use crate::release::check::decode_hex_32;
 
-const REPLAYED_CLAIM_CERT_DOMAIN: &str = "noble-replayed-kernel-claim/v1";
-
 pub const E_LOADER_ELF_HEADER: &str = "E_LOADER_ELF_HEADER";
 pub const E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC: &str = "E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC";
 pub const E_LOADER_PHDR_PARSE: &str = "E_LOADER_PHDR_PARSE";
@@ -48,23 +46,8 @@ pub const E_LOADER_RANGE_FLAGS_MISMATCH: &str = "E_LOADER_RANGE_FLAGS_MISMATCH";
 pub const E_LOADER_NON_FILE_BACKED_RX: &str = "E_LOADER_NON_FILE_BACKED_RX";
 pub const E_LOADER_IMAGE_MISMATCH: &str = "E_LOADER_IMAGE_MISMATCH";
 pub const E_LOADER_R5_BOOT_AUDIT: &str = "E_LOADER_R5_BOOT_AUDIT";
-pub const E_LOADER_INVALID_REPLAYED_CLAIM: &str = "E_LOADER_INVALID_REPLAYED_CLAIM";
 pub const E_PROFILE_DOSSIER_APPROVAL_INVALID: &str = "E_PROFILE_DOSSIER_APPROVAL_INVALID";
 
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3: &str =
-    "c2ab0f53228003896727109acf3d3c35808073ca55cf94da0b727a345d5d51e6";
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID: &str =
-    "1056f4185607c2153b1678696c593b5b1ef1a6e1b7e1f6933cf38296500df57f";
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID: &str =
-    "02dfe41056c9411574be9513f6b04d2828e260b7de3959e789f0531e442e461a";
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID: &str =
-    "ba0e0ba3fb888d87f8fda49e87f4ddd02cf0522bdc310ea332f553ce03885b99";
-pub const STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_REL_PATH: &str =
-    "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.lms-approval.json";
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_PUBKEY_HEX: &str =
-    "0000000f0000000cff65e9b9f0d64bcbea4ea481ddb079bbe11315b2ace3cdd20964f989c8d3a75a5ddeedd0f1c6b3e8be6f01ff2b893cf9";
-pub const PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3: &str =
-    "201c554ed04dcc54831b6148f39dd6af8bac47ca58c8de9a6549f6505f06272b";
 /// Canonical schema tag for CNSA 2.0 LMS-signed detached spec dossier approvals.
 pub const LMS_DOSSIER_APPROVAL_SCHEMA: &str = "noble-spec-dossier-lms-approval/v1";
 
@@ -116,67 +99,6 @@ impl VerifiedLmsDossierApproval {
 
     pub fn lms_signature(&self) -> &VerifiedLmsSignature {
         &self.lms_signature
-    }
-
-    /// Verify raw JSON bytes of `r5-composed-auth-nvme.v1.lms-approval.json` against compiled-in
-    /// Step 2 dossier + SP 800-208 `LMS_SHAKE_M32_H5` public-key pins (strict duplicate-key JSON
-    /// parsing + constant-time Merkle root verification; fails closed on any tamper).
-    pub fn verify_step2_composed_nvme_lms_approval_bytes(
-        raw_bytes: &[u8],
-    ) -> Result<Self, LoaderImageError> {
-        let raw_hash = *blake3::hash(raw_bytes).as_bytes();
-        let pinned_hash = decode_hex_32(
-            PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3,
-            "lms_approval_blake3",
-        )
-        .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        if raw_hash != pinned_hash {
-            return Err(LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                format!(
-                    "LMS dossier approval BLAKE3 `{}` disagrees with compiled-in pin `{PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_APPROVAL_BLAKE3}`",
-                    blake3::Hash::from_bytes(raw_hash).to_hex()
-                ),
-            ));
-        }
-        let raw_str = std::str::from_utf8(raw_bytes).map_err(|e| {
-            LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                format!("LMS dossier approval is not valid UTF-8: {e}"),
-            )
-        })?;
-        let val = crate::strict_json::parse_strict_json_object(raw_str).map_err(|e| {
-            LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                format!("strict JSON parse failed on LMS dossier approval: {e}"),
-            )
-        })?;
-        let untrusted: UntrustedLmsDossierApproval = serde_json::from_value(val).map_err(|e| {
-            LoaderImageError::new(
-                E_PROFILE_DOSSIER_APPROVAL_INVALID,
-                format!("malformed LMS dossier approval schema: {e}"),
-            )
-        })?;
-        let pubkey = LmsPublicKey::from_hex(PINNED_STEP2_COMPOSED_AUTH_NVME_LMS_PUBKEY_HEX)
-            .map_err(|e| LoaderImageError::new(e.code, e.message))?;
-        let expected_dossier =
-            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_DOSSIER_BLAKE3, "dossier_blake3")
-                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        let expected_spec = decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_SPEC_ID, "spec_id")
-            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        let expected_contract =
-            decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_CONTRACT_ID, "contract_id")
-                .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        let expected_abi = decode_hex_32(PINNED_STEP2_COMPOSED_AUTH_NVME_ABI_ID, "abi_id")
-            .map_err(|e| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, e.message))?;
-        verify_lms_signed_dossier_approval(
-            &untrusted,
-            &pubkey,
-            expected_dossier,
-            expected_spec,
-            expected_contract,
-            expected_abi,
-        )
     }
 }
 
@@ -417,134 +339,6 @@ impl RxRange {
 /// 4-layer identity and checked composition theorem.
 ///
 /// - Strictly PRIVATE fields
-/// - NO `Deserialize`, NO `Default`
-/// - Constructible ONLY inside `noble-pcc` from live checker evidence (`ReleaseEvidence` /
-///   `ReleaseReceipt`). Offline/declarative JSON (`UntrustedReceipt`, `FormatValidatedUnreplayed`,
-///   `ClaimRecord`) CANNOT construct a `ReplayedKernelClaim` at compile time.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplayedKernelClaim {
-    entry_symbol: String,
-    slot_vaddr: Option<u64>,
-    spec_id: [u8; 32],
-    contract_id: [u8; 32],
-    abi_id: [u8; 32],
-    canonical_ssa_blake3: [u8; 32],
-    artifact_blake3: [u8; 32],
-    source_observation_model: String,
-    target_observation_model: String,
-    composition_theorem_name: String,
-    assumptions: Vec<String>,
-    release_claim_id: [u8; 32],
-    release_receipt_blake3: [u8; 32],
-}
-
-fn update_len_prefixed_str(hasher: &mut blake3::Hasher, s: &str) {
-    hasher.update(&(s.len() as u64).to_le_bytes());
-    hasher.update(s.as_bytes());
-}
-
-impl ReplayedKernelClaim {
-    pub fn entry_symbol(&self) -> &str {
-        &self.entry_symbol
-    }
-
-    pub fn slot_vaddr(&self) -> Option<u64> {
-        self.slot_vaddr
-    }
-
-    pub fn spec_id(&self) -> [u8; 32] {
-        self.spec_id
-    }
-
-    pub fn contract_id(&self) -> [u8; 32] {
-        self.contract_id
-    }
-
-    pub fn abi_id(&self) -> [u8; 32] {
-        self.abi_id
-    }
-
-    pub fn canonical_ssa_blake3(&self) -> [u8; 32] {
-        self.canonical_ssa_blake3
-    }
-
-    pub fn artifact_blake3(&self) -> [u8; 32] {
-        self.artifact_blake3
-    }
-
-    pub fn source_observation_model(&self) -> &str {
-        &self.source_observation_model
-    }
-
-    pub fn target_observation_model(&self) -> &str {
-        &self.target_observation_model
-    }
-
-    pub fn composition_theorem_name(&self) -> &str {
-        &self.composition_theorem_name
-    }
-
-    pub fn assumptions(&self) -> &[String] {
-        &self.assumptions
-    }
-
-    pub fn release_claim_id(&self) -> [u8; 32] {
-        self.release_claim_id
-    }
-
-    pub fn release_receipt_blake3(&self) -> [u8; 32] {
-        self.release_receipt_blake3
-    }
-
-    /// Deterministically hash EVERY field of [`ReplayedKernelClaim`] with ZERO `..` wildcards.
-    pub fn impl_cert_blake3(&self) -> [u8; 32] {
-        let Self {
-            entry_symbol,
-            slot_vaddr,
-            spec_id,
-            contract_id,
-            abi_id,
-            canonical_ssa_blake3,
-            artifact_blake3,
-            source_observation_model,
-            target_observation_model,
-            composition_theorem_name,
-            assumptions,
-            release_claim_id,
-            release_receipt_blake3,
-        } = self;
-
-        let mut h = blake3::Hasher::new();
-        h.update(REPLAYED_CLAIM_CERT_DOMAIN.as_bytes());
-        h.update(&[0u8]);
-        update_len_prefixed_str(&mut h, entry_symbol);
-        match slot_vaddr {
-            Some(v) => {
-                h.update(&[1u8]);
-                h.update(&v.to_le_bytes());
-            }
-            None => {
-                h.update(&[0u8]);
-            }
-        }
-        h.update(spec_id);
-        h.update(contract_id);
-        h.update(abi_id);
-        h.update(canonical_ssa_blake3);
-        h.update(artifact_blake3);
-        update_len_prefixed_str(&mut h, source_observation_model);
-        update_len_prefixed_str(&mut h, target_observation_model);
-        update_len_prefixed_str(&mut h, composition_theorem_name);
-        h.update(&(assumptions.len() as u64).to_le_bytes());
-        for a in assumptions {
-            update_len_prefixed_str(&mut h, a);
-        }
-        h.update(release_claim_id);
-        h.update(release_receipt_blake3);
-        *h.finalize().as_bytes()
-    }
-}
-
 fn map_elf_validation_error(err: ElfCoreError) -> LoaderImageError {
     let code = match err {
         ElfCoreError::StaticPvhRequiresEtExec => E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,

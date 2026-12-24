@@ -9566,60 +9566,6 @@
     },
     {
       "original_crate": "noble-pcc",
-      "original_file": "crates/noble-pcc/src/release/delta_export.rs",
-      "original_test_name": "delta_checkpoint_parity_and_tamper_negative_controls",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs",
-      "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
-      "verus_prod_fns": [
-        "check_optb_dag_visit_step",
-        "validate_pinned_base_decl_digest"
-      ],
-      "verus_witness_fns": [
-        "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
-      ],
-      "prod_caller_files": [
-        "crates/noble-pcc/src/release/option_b_sandbox.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-pcc",
-      "original_file": "crates/noble-pcc/src/release/delta_export.rs",
-      "original_test_name": "multi_closure_checkpoint_cache_reuse_eviction_and_tamper_controls",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs",
-      "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
-      "verus_prod_fns": [
-        "check_optb_dag_visit_step",
-        "validate_pinned_base_decl_digest"
-      ],
-      "verus_witness_fns": [
-        "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
-      ],
-      "prod_caller_files": [
-        "crates/noble-pcc/src/release/option_b_sandbox.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-pcc",
-      "original_file": "crates/noble-pcc/src/release/delta_export.rs",
-      "original_test_name": "f2_2_cache_prefers_longest_matching_prefix_without_double_hash",
-      "proof_kind": "VerusAttached",
-      "verus_file": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs",
-      "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_elf.rs",
-      "verus_prod_fns": [
-        "check_optb_dag_visit_step",
-        "validate_pinned_base_decl_digest"
-      ],
-      "verus_witness_fns": [
-        "witness_optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms"
-      ],
-      "prod_caller_files": [
-        "crates/noble-pcc/src/release/option_b_sandbox.rs"
-      ]
-    },
-    {
-      "original_crate": "noble-pcc",
       "original_file": "crates/noble-pcc/src/release/option_b_sandbox.rs",
       "original_test_name": "kill_optb_escape_read_etc_hostname",
       "proof_kind": "VerusAttached",

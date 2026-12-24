@@ -92,16 +92,6 @@ pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
     ("Quot.sound", "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"),
 ];
 
-/// Domain separation tag for deterministic delta-closure Merkle hashing.
-pub const OPTB_DELTA_CLOSURE_DIGEST_DOMAIN: &str = "noble-pcc-optb-delta-closure/v1";
-
-/// Domain separation tag for deterministic admitted-base-cache root hashing.
-pub const OPTB_DELTA_CACHE_ROOT_DOMAIN: &str = "noble-pcc-optb-delta-cache-root/v1";
-
-/// Fail-closed error code when a candidate export redefines a cached base declaration with a
-/// mismatched transitive Merkle digest (e.g. forged `axiom propext : False` or mutated base lemma).
-pub const E_OPTB_DELTA_BASE_DIGEST_MISMATCH: &str = "E_OPTB_DELTA_BASE_DIGEST_MISMATCH";
-
 /// Fail-closed error code when the target theorem type references a non-base constant that is NOT
 /// pinned by value in `OptionBTargetBinding::expected_defs` (closes Soundness Audit C1).
 pub const E_OPTB_UNBOUND_NONBASE_CONST: &str = "E_OPTB_UNBOUND_NONBASE_CONST";
@@ -121,9 +111,6 @@ pub const E_OPTB_SPEC_BINDING_DISCONNECTED: &str = "E_OPTB_SPEC_BINDING_DISCONNE
 /// Fail-closed error code when a caller requires `VerificationDepth::SpecVerified` without a
 /// verified behavioral specification binding (closes Soundness Audit H1).
 pub const E_OPTB_SPEC_VERIFICATION_REQUIRED: &str = "E_OPTB_SPEC_VERIFICATION_REQUIRED";
-
-/// Hard upper bound on entries in a single in-memory [`AdmittedBaseDeclCache`].
-pub const MAX_OPTB_DELTA_CACHE_ENTRIES: usize = 500_000;
 
 /// Standard consumer-bound 4-layer hash-addressed `String` definition names expected inside
 /// an Option B export DAG (zero filename/symbol coupling).
@@ -1862,17 +1849,11 @@ fn to_nostd_expr_ast(ast: &OptionBExprAst) -> OptionBNoStdExprAst {
     }
 }
 
-pub(super) struct FrozenBaseExportDag {
-    dag: ExportDag,
-    pub(super) line_count: usize,
-}
-
 pub(super) struct OptionBExportDag {
     dag: ExportDag,
 }
 
 impl OptionBExportDag {
-    pub(super) fn decl_count(&self) -> usize { self.dag.decl_count() }
     pub(super) fn top_level_decl_count(&self) -> usize { self.dag.top_level_decl_count() }
     fn names(&self) -> &ExportNameArena { self.dag.names() }
     fn decls(&self) -> &BTreeMap<u32, ExportDecl> { self.dag.decls() }
@@ -1883,22 +1864,6 @@ impl OptionBExportDag {
     fn get_thm(&self, name: u32) -> Option<&ExportDecl> { self.dag.get_decl(name).filter(|d| d.kind == ExportDeclKind::Thm) }
 
     pub(super) fn parse_sealed(sealed: &SealedExportFile) -> Result<Self, ReleaseDenial> { Self::parse_reader(sealed.open_verified()?) }
-
-    pub(super) fn parse_sealed_with_lines(sealed: &SealedExportFile) -> Result<(Self, usize), ReleaseDenial> {
-        let mut dag = Self { dag: ExportDag::new_empty() };
-        let (lines, any_non_empty) = dag.parse_ndjson_lines_into(sealed.open_verified()?, 0)?;
-        if !any_non_empty { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty")); }
-        dag.dag.finish_raw_blake3(sealed.export_blake3());
-        Ok((dag, lines))
-    }
-
-    pub(super) fn into_frozen_base(self, line_count: usize) -> Result<FrozenBaseExportDag, ReleaseDenial> {
-        Ok(FrozenBaseExportDag { dag: self.dag, line_count })
-    }
-
-    pub(super) fn fork_from_frozen(base: &FrozenBaseExportDag) -> Self {
-        Self { dag: base.dag.clone() }
-    }
 
     pub(super) fn parse_reader<R: std::io::Read>(reader: R) -> Result<Self, ReleaseDenial> {
         let mut dag = Self { dag: ExportDag::new_empty() };
@@ -2092,33 +2057,16 @@ fn extract_companion_value_bound_consts(
     bound
 }
 
-/// Pre-verified base-closure DAG state cached inside [`super::delta_export::VerifiedBaseExportCheckpoint`].
-pub(super) struct PreverifiedBaseAudit {
-    pub(super) closure_blake3: [u8; 32],
-    pub(super) base_axioms: BTreeSet<u32>,
-    pub(super) base_decls: BTreeSet<u32>,
-    pub(super) verified_required: BTreeSet<String>,
-    pub(super) verified_allowed: BTreeSet<String>,
-    pub(super) decl_memo: BTreeMap<u32, [u8; 32]>,
-    pub(super) authorized_base: BTreeSet<u32>,
-}
-
 fn verify_dag_axioms_pins_and_namespaces(
     dag: &OptionBExportDag,
     pinned_base: &OptionBPinnedBaseClosure,
-    preverified: Option<&PreverifiedBaseAudit>,
-    require_all_required_present: bool,
-) -> Result<(DeclDigestCtx, BTreeSet<String>, BTreeSet<String>), ReleaseDenial> {
+) -> Result<DeclDigestCtx, ReleaseDenial> {
     let OptionBPinnedBaseClosure {
         closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests, ref protected_namespace_prefixes,
     } = *pinned_base;
     let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let mut ctx = match preverified {
-        Some(pv) => DeclDigestCtx { visiting: BTreeSet::new(), decl_memo: pv.decl_memo.clone(), authorized: pv.authorized_base.clone() },
-        None => DeclDigestCtx::new(),
-    };
+    let mut ctx = DeclDigestCtx::new();
     for &ax in dag.axioms() {
-        if preverified.is_some_and(|pv| pv.base_axioms.contains(&ax)) { continue; }
         let ax_name = dag.names().display(ax);
         let expected_opt = required_decl_digests.get(&ax_name).or_else(|| allowed_base_decl_digests.get(&ax_name));
         let actual_digest = if expected_opt.is_some() { dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?.0 } else { [0u8; 32] };
@@ -2140,20 +2088,15 @@ fn verify_dag_axioms_pins_and_namespaces(
             });
         }
     }
-    let (mut verified_required, mut verified_allowed) = (BTreeSet::new(), BTreeSet::new());
     for (label, required, map) in [("pinned", true, required_decl_digests), ("allowed", false, allowed_base_decl_digests)] {
         for (name, expected_digest) in map {
-            if let Some(pv) = preverified {
-                if (required && pv.verified_required.contains(name)) || (!required && pv.verified_allowed.contains(name)) { continue; }
-            }
             let key_opt = dag.names().lookup_dotted(name).filter(|k| dag.decls().contains_key(k));
             let actual_digest = match key_opt {
                 Some(key) => dag.compute_transitive_decl_digest(key, &mut ctx, 0)?.0,
                 None => [0u8; 32],
             };
-            match validate_pinned_base_decl_digest(required && require_all_required_present, key_opt.is_some(), &actual_digest, expected_digest) {
-                Ok(true) => { if required { verified_required.insert(name.clone()); } else { verified_allowed.insert(name.clone()); } }
-                Ok(false) => {}
+            match validate_pinned_base_decl_digest(required, key_opt.is_some(), &actual_digest, expected_digest) {
+                Ok(_) => {}
                 Err(OptBStmtCoreError::MissingRequiredBaseDecl) => return Err(unpinned_err(format!("required pinned base declaration `{name}` missing from export DAG"))),
                 Err(OptBStmtCoreError::PinnedDigestMismatch
                     | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
@@ -2169,24 +2112,12 @@ fn verify_dag_axioms_pins_and_namespaces(
         }
     }
     for &decl_name in dag.decls().keys() {
-        if preverified.is_some_and(|pv| pv.base_decls.contains(&decl_name)) { continue; }
         let in_prot = protected_namespace_prefixes.iter().any(|p| dag.names().in_protected_namespace(decl_name, p));
         if validate_protected_namespace_membership(in_prot, ctx.authorized.contains(&decl_name)).is_err() {
             return Err(unpinned_err(format!("unpinned declaration `{}` injected inside protected base namespace", dag.names().display(decl_name))));
         }
     }
-    Ok((ctx, verified_required, verified_allowed))
-}
-
-pub(super) fn preverify_base_dag(
-    dag: &OptionBExportDag, pinned_base: &OptionBPinnedBaseClosure,
-) -> Result<PreverifiedBaseAudit, ReleaseDenial> {
-    let (ctx, verified_required, verified_allowed) = verify_dag_axioms_pins_and_namespaces(dag, pinned_base, None, false)?;
-    let DeclDigestCtx { visiting: _, decl_memo, authorized: authorized_base } = ctx;
-    Ok(PreverifiedBaseAudit {
-        closure_blake3: pinned_base.closure_blake3(), base_axioms: dag.axioms().clone(),
-        base_decls: dag.decls().keys().copied().collect(), verified_required, verified_allowed, decl_memo, authorized_base,
-    })
+    Ok(ctx)
 }
 
 /// A label is not evidence of provenance. Only the sealed builder can supply a consumer statement.
@@ -2197,7 +2128,7 @@ pub(super) enum Statement<'a> {
 
 pub(super) fn audit_parsed_dag(
     dag: &OptionBExportDag, sealed: &SealedExportFile, statement: Statement<'_>,
-    pinned_base: &OptionBPinnedBaseClosure, preverified: Option<&PreverifiedBaseAudit>,
+    pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let (binding, expected_prop, authority, verification_depth) = match statement {
         Statement::External(b, p) => (b, p, OptionBStatementAuthority::LegacyCallerSupplied, VerificationDepth::StatementChecked),
@@ -2216,7 +2147,7 @@ pub(super) fn audit_parsed_dag(
         ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON missing meta.format.version")
     })?;
     let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let (ctx, _, _) = verify_dag_axioms_pins_and_namespaces(dag, pinned_base, preverified, true)?;
+    let ctx = verify_dag_axioms_pins_and_namespaces(dag, pinned_base)?;
     let ordered_axioms: Vec<String> = RELEASE_PERMITTED_AXIOMS.iter()
         .filter(|a| dag.names().lookup_dotted(a).is_some_and(|id| dag.axioms().contains(&id)))
         .map(|a| (*a).to_string()).collect();
@@ -2446,7 +2377,7 @@ pub fn verify_option_b_export_file(
         return Err(ReleaseDenial::new("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "OptionBTargetBinding must include at least one ByteListMatchingBlake3 expected_def matching artifact_blake3"));
     }
     let dag = OptionBExportDag::parse_sealed(sealed)?;
-    audit_parsed_dag(&dag, sealed, Statement::External(binding, expected_prop), pinned_base, None)
+    audit_parsed_dag(&dag, sealed, Statement::External(binding, expected_prop), pinned_base)
 }
 
 /// Stream any `Read` source directly into a `0o400` [`SealedExportFile`] (enforcing `max_export_bytes`
@@ -2463,7 +2394,7 @@ pub(super) fn verify_statement(
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let sealed = SealedExportFile::from_reader(std::io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;
     let dag = OptionBExportDag::parse_sealed(&sealed)?;
-    audit_parsed_dag(&dag, &sealed, statement, pinned_base, None)
+    audit_parsed_dag(&dag, &sealed, statement, pinned_base)
 }
 
 /// Clean, consumer-owned external verifier for Option B raw NDJSON exports.
@@ -2699,184 +2630,4 @@ pub fn replay_option_b_export_triple_kernel(
 ) -> Result<OptionBReplayVerdict, ReleaseDenial> {
     replay_option_b_export_triple_kernel_with_jobs(verified, toolchain, timeout_ms, ConRonJobs::auto_safe())
 }
-
-// ============================================================================
-// 4. Content-Addressed Merkle Delta Proof Cache & Pre-Replay Tamper Detection
-// ============================================================================
-
-/// Deterministic delta analysis of a candidate Option B export against an [`AdmittedBaseDeclCache`].
-///
-/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
-/// Minted ONLY when every cached declaration name present in the candidate matches its exact
-/// transitive Merkle digest (`all_base_digests_matched == true`); any mismatch fails closed with
-/// [`E_OPTB_DELTA_BASE_DIGEST_MISMATCH`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeltaAnalysis {
-    total_decls: usize,
-    cached_base_decls: usize,
-    delta_decls: usize,
-    delta_closure_blake3: [u8; 32],
-    all_base_digests_matched: bool,
-}
-
-impl DeltaAnalysis {
-    pub fn total_decls(&self) -> usize { self.total_decls }
-    pub fn cached_base_decls(&self) -> usize { self.cached_base_decls }
-    pub fn delta_decls(&self) -> usize { self.delta_decls }
-    pub fn delta_closure_blake3(&self) -> [u8; 32] { self.delta_closure_blake3 }
-    pub fn all_base_digests_matched(&self) -> bool { self.all_base_digests_matched }
-}
-
-/// Sealed combined witness of pre-replay Merkle delta analysis AND mandatory full triple-kernel
-/// replay (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
-///
-/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeltaReplaySummary {
-    delta: DeltaAnalysis,
-    verdict: OptionBReplayVerdict,
-}
-
-impl DeltaReplaySummary {
-    pub fn delta(&self) -> &DeltaAnalysis { &self.delta }
-    pub fn verdict(&self) -> &OptionBReplayVerdict { &self.verdict }
-}
-
-/// Sealed, zero-`Deserialize`, in-memory Merkle Base Declaration Cache keyed by
-/// `(decl_name, exact_transitive_merkle_digest)`.
-///
-/// Populated ONLY from a `(&VerifiedOptionBExport, &OptionBReplayVerdict)` pair that has passed
-/// full triple-kernel replay. Never bypasses triple-kernel replay for new candidates; accelerates
-/// fail-closed pre-replay tamper detection (`E_OPTB_DELTA_BASE_DIGEST_MISMATCH`) and computes
-/// deterministic `delta_closure_blake3` identities over non-cached candidate declarations.
-///
-/// Private fields, private admission path, NO `Deserialize`, NO `Default`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmittedBaseDeclCache {
-    entries: BTreeMap<String, [u8; 32]>,
-    admitted_export_blake3s: BTreeSet<[u8; 32]>,
-}
-
-fn hash_named_digest_map(domain: &str, entries: &BTreeMap<String, [u8; 32]>) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(domain.as_bytes());
-    h.update(&[0u8]);
-    h.update(&(entries.len() as u64).to_le_bytes());
-    for (name, digest) in entries {
-        h.update(&(name.len() as u64).to_le_bytes());
-        h.update(name.as_bytes());
-        h.update(digest);
-    }
-    *h.finalize().as_bytes()
-}
-
-impl Default for AdmittedBaseDeclCache {
-    fn default() -> Self { Self::new() }
-}
-
-impl AdmittedBaseDeclCache {
-    pub fn new() -> Self { Self { entries: BTreeMap::new(), admitted_export_blake3s: BTreeSet::new() } }
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-    pub fn admitted_replay_count(&self) -> usize { self.admitted_export_blake3s.len() }
-    pub fn get_digest(&self, decl_name: &str) -> Option<[u8; 32]> { self.entries.get(decl_name).copied() }
-    pub fn cache_merkle_root(&self) -> [u8; 32] { hash_named_digest_map(OPTB_DELTA_CACHE_ROOT_DOMAIN, &self.entries) }
-
-    pub fn from_admitted_replay(
-        verified: &VerifiedOptionBExport,
-        verdict: &OptionBReplayVerdict,
-    ) -> Result<Self, ReleaseDenial> {
-        let mut cache = Self::new();
-        cache.admit_verified_replay(verified, verdict)?;
-        Ok(cache)
-    }
-
-    pub fn admit_verified_replay(
-        &mut self,
-        verified: &VerifiedOptionBExport,
-        verdict: &OptionBReplayVerdict,
-    ) -> Result<usize, ReleaseDenial> {
-        let OptionBReplayVerdict {
-            export_blake3, nanoda_declarations_checked, nanoda_stack_size_bytes,
-            con_ron_declarations_checked, leanchecker_paranoid_passed, trust_model,
-            axioms: _, binding: _, verification_depth: _, statement_authority: _,
-        } = *verdict;
-        if export_blake3 != verified.export_blake3()
-            || trust_model != RELEASE_TRUST_MODEL
-            || !leanchecker_paranoid_passed
-            || nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES
-            || nanoda_declarations_checked != verified.dag_decl_count()
-            || con_ron_declarations_checked != verified.dag_top_level_decl_count()
-        {
-            return Err(ReleaseDenial::new("E_OPTB_DELTA_CACHE_UNVERIFIED", "AdmittedBaseDeclCache admission requires a matching triple-kernel OptionBReplayVerdict"));
-        }
-        let dag = OptionBExportDag::parse_sealed(verified.sealed_export())?;
-        let (mut ctx, mut seen, mut staged) = (DeclDigestCtx::new(), BTreeSet::new(), BTreeMap::new());
-        for &name_id in dag.decls().keys() {
-            let decl_name = dag.names().display(name_id);
-            if !seen.insert(decl_name.clone()) { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in admitted Option B export DAG"))); }
-            let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
-            if let Some(&existing) = self.entries.get(&decl_name) {
-                if existing != digest { return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("admitted base cache conflict on `{decl_name}`: cached `{}` != new `{}`", encode_hex32(&existing), encode_hex32(&digest)))); }
-            } else { staged.insert(decl_name, digest); }
-        }
-        let new_count = staged.len();
-        if self.entries.len().saturating_add(new_count) > MAX_OPTB_DELTA_CACHE_ENTRIES {
-            return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("AdmittedBaseDeclCache exceeded hard cap of {MAX_OPTB_DELTA_CACHE_ENTRIES} declarations")));
-        }
-        self.entries.extend(staged);
-        self.admitted_export_blake3s.insert(export_blake3);
-        Ok(new_count)
-    }
-
-    fn analyze_delta_dag(&self, dag: &OptionBExportDag) -> Result<DeltaAnalysis, ReleaseDenial> {
-        let (mut ctx, mut seen, mut cached_base_decls, mut delta_entries) = (DeclDigestCtx::new(), BTreeSet::new(), 0usize, BTreeMap::new());
-        for &name_id in dag.decls().keys() {
-            let decl_name = dag.names().display(name_id);
-            if !seen.insert(decl_name.clone()) { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("duplicate declaration name `{decl_name}` in candidate Option B export DAG"))); }
-            let (digest, _) = dag.compute_transitive_decl_digest(name_id, &mut ctx, 0)?;
-            if let Some(&cached_digest) = self.entries.get(&decl_name) {
-                if cached_digest != digest { return Err(ReleaseDenial::new(E_OPTB_DELTA_BASE_DIGEST_MISMATCH, format!("candidate declaration `{decl_name}` Merkle digest `{}` disagrees with admitted base cache `{}`", encode_hex32(&digest), encode_hex32(&cached_digest)))); }
-                cached_base_decls = cached_base_decls.saturating_add(1);
-            } else { delta_entries.insert(decl_name, digest); }
-        }
-        let delta_decls = delta_entries.len();
-        Ok(DeltaAnalysis {
-            total_decls: cached_base_decls.saturating_add(delta_decls),
-            cached_base_decls,
-            delta_decls,
-            delta_closure_blake3: hash_named_digest_map(OPTB_DELTA_CLOSURE_DIGEST_DOMAIN, &delta_entries),
-            all_base_digests_matched: true,
-        })
-    }
-
-    pub fn analyze_delta_verified(&self, verified: &VerifiedOptionBExport) -> Result<DeltaAnalysis, ReleaseDenial> {
-        self.analyze_delta_sealed(verified.sealed_export())
-    }
-
-    pub fn analyze_delta_sealed(&self, sealed: &SealedExportFile) -> Result<DeltaAnalysis, ReleaseDenial> {
-        self.analyze_delta_dag(&OptionBExportDag::parse_sealed(sealed)?)
-    }
-
-    pub fn analyze_delta_bytes(&self, raw_ndjson: &[u8]) -> Result<DeltaAnalysis, ReleaseDenial> {
-        self.analyze_delta_dag(&OptionBExportDag::parse_reader(std::io::Cursor::new(raw_ndjson))?)
-    }
-}
-
-/// Fail-closed pre-replay Merkle delta analysis followed unconditionally by mandatory full
-/// triple-kernel replay (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`).
-pub fn replay_option_b_export_triple_kernel_with_delta_cache(
-    verified: &VerifiedOptionBExport,
-    cache: &AdmittedBaseDeclCache,
-    toolchain: &PinnedToolchain,
-    timeout_ms: u64,
-) -> Result<DeltaReplaySummary, ReleaseDenial> {
-    let delta = cache.analyze_delta_verified(verified)?;
-    let verdict = replay_option_b_export_triple_kernel(verified, toolchain, timeout_ms)?;
-    Ok(DeltaReplaySummary { delta, verdict })
-}
-
-// ============================================================================
-// Mandatory Pre-Enablement 5-Attack Adversarial Kill Suite + Live Positive Control
-// ============================================================================
 
