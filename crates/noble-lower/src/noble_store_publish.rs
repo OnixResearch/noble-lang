@@ -64,6 +64,363 @@ pub const NOBLE_UNIVERSAL_GPU_TRUST_POLICY_ID: &str = "noble-hostile-store-rever
 /// Default owner scope inside `MantleFsStore`.
 pub const NOBLE_UNIVERSAL_GPU_OWNER_SCOPE: &str = "noble-universal-gpu-publisher";
 
+pub const NOBLE_INDEX_CONTRACT_SCHEMA_V1: &str = "noble-index-contract/v1";
+pub const NOBLE_INDEX_BY_KEY_SCHEMA_V1: &str = "noble-index-by-key/v1";
+pub const NOBLE_INDEX_RECIPE_SCHEMA_V1: &str = "noble-index-recipe/v1";
+pub const NOBLE_INDEX_SLOT_SCHEMA_V1: &str = "noble-index-slot/v1";
+pub const NOBLE_MANTLE_OUTPUT_SCHEMA_V1: &str = "noble-mantle-output/v1";
+pub const UNIVERSAL_GPU_SLOT_ID: &str = "universal-gpu-v3";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexContractRecord {
+    pub schema: String,
+    pub contract_blake3: String,
+    pub fn_id: String,
+    pub target: String,
+    pub arch_id: u32,
+    pub spirv_arch_id: u32,
+    pub entry_name: String,
+    pub castore_root: String,
+    pub fn_blake3: String,
+    pub byte_len: u64,
+    pub record_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexByKeyRecord {
+    pub schema: String,
+    pub key: String,
+    pub fn_id: String,
+    pub contract_blake3: String,
+    pub castore_root: String,
+    pub fn_blake3: String,
+    pub record_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexRecipeRecord {
+    pub schema: String,
+    pub recipe_id: String,
+    pub manifest_blake3: String,
+    pub npkg_blake3: String,
+    pub spirv_nfat_blake3: String,
+    pub metal_nfat_blake3: String,
+    pub ptx_nfat_blake3: String,
+    pub gpu_vcgen_lean_cert_blake3: String,
+    pub fn_nodes_total: usize,
+    pub fn_chains_total: usize,
+    pub fn_fusions_total: usize,
+    pub recipe_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleIndexSlotRecord {
+    pub schema: String,
+    pub slot_id: String,
+    pub manifest_blake3: String,
+    pub recipe_blake3: String,
+    pub npkg_blake3: String,
+    pub spirv_nfat_blake3: String,
+    pub metal_nfat_blake3: String,
+    pub ptx_nfat_blake3: String,
+    pub slot_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NobleMantleOutputRecord {
+    pub schema: String,
+    pub output_id: String,
+    pub manifest_blake3: String,
+    pub recipe_blake3: String,
+    pub slot_blake3: String,
+    pub total_logical_bytes: u64,
+    pub output_blake3: String,
+}
+
+fn write_atomic_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir `{}`: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("write `{}`: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename `{}` -> `{}`: {e}", tmp.display(), path.display()))
+}
+
+fn compute_index_contract_blake3(r: &NobleIndexContractRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_CONTRACT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.contract_blake3);
+    hash_str_field(&mut h, &r.fn_id);
+    hash_str_field(&mut h, &r.target);
+    h.update(&r.arch_id.to_le_bytes());
+    h.update(&r.spirv_arch_id.to_le_bytes());
+    hash_str_field(&mut h, &r.entry_name);
+    hash_str_field(&mut h, &r.castore_root);
+    hash_str_field(&mut h, &r.fn_blake3);
+    h.update(&r.byte_len.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_by_key_blake3(r: &NobleIndexByKeyRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_BY_KEY_SCHEMA_V1);
+    hash_str_field(&mut h, &r.key);
+    hash_str_field(&mut h, &r.fn_id);
+    hash_str_field(&mut h, &r.contract_blake3);
+    hash_str_field(&mut h, &r.castore_root);
+    hash_str_field(&mut h, &r.fn_blake3);
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_recipe_blake3(r: &NobleIndexRecipeRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_RECIPE_SCHEMA_V1);
+    hash_str_field(&mut h, &r.recipe_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.npkg_blake3);
+    hash_str_field(&mut h, &r.spirv_nfat_blake3);
+    hash_str_field(&mut h, &r.metal_nfat_blake3);
+    hash_str_field(&mut h, &r.ptx_nfat_blake3);
+    hash_str_field(&mut h, &r.gpu_vcgen_lean_cert_blake3);
+    h.update(&(r.fn_nodes_total as u64).to_le_bytes());
+    h.update(&(r.fn_chains_total as u64).to_le_bytes());
+    h.update(&(r.fn_fusions_total as u64).to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_index_slot_blake3(r: &NobleIndexSlotRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_INDEX_SLOT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.slot_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.recipe_blake3);
+    hash_str_field(&mut h, &r.npkg_blake3);
+    hash_str_field(&mut h, &r.spirv_nfat_blake3);
+    hash_str_field(&mut h, &r.metal_nfat_blake3);
+    hash_str_field(&mut h, &r.ptx_nfat_blake3);
+    h.finalize().to_hex().to_string()
+}
+
+fn compute_mantle_output_blake3(r: &NobleMantleOutputRecord) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_str_field(&mut h, NOBLE_MANTLE_OUTPUT_SCHEMA_V1);
+    hash_str_field(&mut h, &r.output_id);
+    hash_str_field(&mut h, &r.manifest_blake3);
+    hash_str_field(&mut h, &r.recipe_blake3);
+    hash_str_field(&mut h, &r.slot_blake3);
+    h.update(&r.total_logical_bytes.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn publish_noble_index_entries(
+    store_dir: &Path,
+    manifest: &NobleUniversalGpuStoreManifest,
+    total_logical_bytes: u64,
+) -> Result<(), String> {
+    let contracts_dir = store_dir.join("noble-index/contracts");
+    let by_key_dir = store_dir.join("noble-index/by-key");
+    let recipes_dir = store_dir.join("noble-index/recipes");
+    let slots_dir = store_dir.join("noble-index/slots");
+    let active_meta_dir = store_dir.join("noble-index/active-meta");
+    let outputs_dir = store_dir.join("mantle/outputs");
+
+    for fnode in manifest.fn_catalog.values() {
+        let mut crecord = NobleIndexContractRecord {
+            schema: NOBLE_INDEX_CONTRACT_SCHEMA_V1.to_string(),
+            contract_blake3: fnode.contract_blake3.clone(),
+            fn_id: fnode.fn_id.clone(),
+            target: fnode.target.clone(),
+            arch_id: fnode.arch_id,
+            spirv_arch_id: fnode.spirv_arch_id,
+            entry_name: fnode.entry_name.clone(),
+            castore_root: fnode.castore_root.clone(),
+            fn_blake3: fnode.fn_blake3.clone(),
+            byte_len: fnode.byte_len,
+            record_blake3: String::new(),
+        };
+        crecord.record_blake3 = compute_index_contract_blake3(&crecord);
+        let cbytes = serde_json::to_vec_pretty(&crecord)
+            .map_err(|e| format!("serialize contract `{}`: {e}", crecord.contract_blake3))?;
+        write_atomic_json(&contracts_dir.join(format!("{}.json", crecord.contract_blake3)), &cbytes)?;
+
+        let key = format!("fn::{}::arch{}", fnode.target, fnode.arch_id);
+        let mut krecord = NobleIndexByKeyRecord {
+            schema: NOBLE_INDEX_BY_KEY_SCHEMA_V1.to_string(),
+            key,
+            fn_id: fnode.fn_id.clone(),
+            contract_blake3: fnode.contract_blake3.clone(),
+            castore_root: fnode.castore_root.clone(),
+            fn_blake3: fnode.fn_blake3.clone(),
+            record_blake3: String::new(),
+        };
+        krecord.record_blake3 = compute_index_by_key_blake3(&krecord);
+        let kbytes = serde_json::to_vec_pretty(&krecord)
+            .map_err(|e| format!("serialize by-key `{}`: {e}", krecord.key))?;
+        write_atomic_json(
+            &by_key_dir.join(format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id)),
+            &kbytes,
+        )?;
+    }
+
+    let mut recipe = NobleIndexRecipeRecord {
+        schema: NOBLE_INDEX_RECIPE_SCHEMA_V1.to_string(),
+        recipe_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        npkg_blake3: manifest.npkg_blake3.clone(),
+        spirv_nfat_blake3: manifest.spirv_nfat_blake3.clone(),
+        metal_nfat_blake3: manifest.metal_nfat_blake3.clone(),
+        ptx_nfat_blake3: manifest.ptx_nfat_blake3.clone(),
+        gpu_vcgen_lean_cert_blake3: manifest.gpu_vcgen_lean_cert_blake3.clone(),
+        fn_nodes_total: manifest.fn_catalog.len(),
+        fn_chains_total: manifest.fn_chains.len(),
+        fn_fusions_total: manifest.fn_fusions.len(),
+        recipe_blake3: String::new(),
+    };
+    recipe.recipe_blake3 = compute_index_recipe_blake3(&recipe);
+    let rbytes = serde_json::to_vec_pretty(&recipe)
+        .map_err(|e| format!("serialize recipe: {e}"))?;
+    write_atomic_json(&recipes_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &rbytes)?;
+
+    let mut slot = NobleIndexSlotRecord {
+        schema: NOBLE_INDEX_SLOT_SCHEMA_V1.to_string(),
+        slot_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        recipe_blake3: recipe.recipe_blake3.clone(),
+        npkg_blake3: manifest.npkg_blake3.clone(),
+        spirv_nfat_blake3: manifest.spirv_nfat_blake3.clone(),
+        metal_nfat_blake3: manifest.metal_nfat_blake3.clone(),
+        ptx_nfat_blake3: manifest.ptx_nfat_blake3.clone(),
+        slot_blake3: String::new(),
+    };
+    slot.slot_blake3 = compute_index_slot_blake3(&slot);
+    let sbytes = serde_json::to_vec_pretty(&slot)
+        .map_err(|e| format!("serialize slot: {e}"))?;
+    write_atomic_json(&slots_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &sbytes)?;
+    write_atomic_json(&active_meta_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &sbytes)?;
+
+    let mut output = NobleMantleOutputRecord {
+        schema: NOBLE_MANTLE_OUTPUT_SCHEMA_V1.to_string(),
+        output_id: UNIVERSAL_GPU_SLOT_ID.to_string(),
+        manifest_blake3: manifest.manifest_blake3.clone(),
+        recipe_blake3: recipe.recipe_blake3,
+        slot_blake3: slot.slot_blake3,
+        total_logical_bytes,
+        output_blake3: String::new(),
+    };
+    output.output_blake3 = compute_mantle_output_blake3(&output);
+    let obytes = serde_json::to_vec_pretty(&output)
+        .map_err(|e| format!("serialize mantle output: {e}"))?;
+    write_atomic_json(&outputs_dir.join(format!("{UNIVERSAL_GPU_SLOT_ID}.json")), &obytes)?;
+    Ok(())
+}
+
+fn verify_noble_index_entries(
+    store_dir: &Path,
+    manifest: &NobleUniversalGpuStoreManifest,
+) -> Result<(), String> {
+    let contracts_dir = store_dir.join("noble-index/contracts");
+    let by_key_dir = store_dir.join("noble-index/by-key");
+    let recipe_path = store_dir.join(format!("noble-index/recipes/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    let slot_path = store_dir.join(format!("noble-index/slots/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    let active_meta_path =
+        store_dir.join(format!("noble-index/active-meta/{UNIVERSAL_GPU_SLOT_ID}.json"));
+    let output_path = store_dir.join(format!("mantle/outputs/{UNIVERSAL_GPU_SLOT_ID}.json"));
+
+    for fnode in manifest.fn_catalog.values() {
+        let cpath = contracts_dir.join(format!("{}.json", fnode.contract_blake3));
+        let craw = fs::read(&cpath)
+            .map_err(|e| format!("FAIL-CLOSED read contract `{}`: {e}", cpath.display()))?;
+        let crecord: NobleIndexContractRecord = serde_json::from_slice(&craw)
+            .map_err(|e| format!("FAIL-CLOSED parse contract `{}`: {e}", cpath.display()))?;
+        if crecord.schema != NOBLE_INDEX_CONTRACT_SCHEMA_V1
+            || crecord.record_blake3 != compute_index_contract_blake3(&crecord)
+            || crecord.fn_id != fnode.fn_id
+            || crecord.castore_root != fnode.castore_root
+            || crecord.fn_blake3 != fnode.fn_blake3
+            || crecord.contract_blake3 != fnode.contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED noble-index contract `{}` digest/binding mismatch",
+                fnode.contract_blake3
+            ));
+        }
+
+        let kpath = by_key_dir.join(format!("fn__{}__arch{}.json", fnode.target, fnode.arch_id));
+        let kraw = fs::read(&kpath)
+            .map_err(|e| format!("FAIL-CLOSED read by-key `{}`: {e}", kpath.display()))?;
+        let krecord: NobleIndexByKeyRecord = serde_json::from_slice(&kraw)
+            .map_err(|e| format!("FAIL-CLOSED parse by-key `{}`: {e}", kpath.display()))?;
+        let expected_key = format!("fn::{}::arch{}", fnode.target, fnode.arch_id);
+        if krecord.schema != NOBLE_INDEX_BY_KEY_SCHEMA_V1
+            || krecord.record_blake3 != compute_index_by_key_blake3(&krecord)
+            || krecord.key != expected_key
+            || krecord.fn_id != fnode.fn_id
+            || krecord.castore_root != fnode.castore_root
+            || krecord.fn_blake3 != fnode.fn_blake3
+            || krecord.contract_blake3 != fnode.contract_blake3
+        {
+            return Err(format!(
+                "FAIL-CLOSED noble-index by-key `{expected_key}` digest/binding mismatch"
+            ));
+        }
+    }
+
+    let rraw = fs::read(&recipe_path)
+        .map_err(|e| format!("FAIL-CLOSED read recipe `{}`: {e}", recipe_path.display()))?;
+    let recipe: NobleIndexRecipeRecord = serde_json::from_slice(&rraw)
+        .map_err(|e| format!("FAIL-CLOSED parse recipe: {e}"))?;
+    if recipe.schema != NOBLE_INDEX_RECIPE_SCHEMA_V1
+        || recipe.recipe_blake3 != compute_index_recipe_blake3(&recipe)
+        || recipe.manifest_blake3 != manifest.manifest_blake3
+        || recipe.npkg_blake3 != manifest.npkg_blake3
+        || recipe.spirv_nfat_blake3 != manifest.spirv_nfat_blake3
+        || recipe.metal_nfat_blake3 != manifest.metal_nfat_blake3
+        || recipe.ptx_nfat_blake3 != manifest.ptx_nfat_blake3
+        || recipe.fn_nodes_total != manifest.fn_catalog.len()
+    {
+        return Err("FAIL-CLOSED noble-index recipe digest/binding mismatch".to_string());
+    }
+
+    for (label, path) in [("slot", &slot_path), ("active-meta", &active_meta_path)] {
+        let sraw = fs::read(path)
+            .map_err(|e| format!("FAIL-CLOSED read {label} `{}`: {e}", path.display()))?;
+        let slot: NobleIndexSlotRecord = serde_json::from_slice(&sraw)
+            .map_err(|e| format!("FAIL-CLOSED parse {label}: {e}"))?;
+        if slot.schema != NOBLE_INDEX_SLOT_SCHEMA_V1
+            || slot.slot_blake3 != compute_index_slot_blake3(&slot)
+            || slot.manifest_blake3 != manifest.manifest_blake3
+            || slot.recipe_blake3 != recipe.recipe_blake3
+            || slot.npkg_blake3 != manifest.npkg_blake3
+        {
+            return Err(format!("FAIL-CLOSED noble-index {label} digest/binding mismatch"));
+        }
+    }
+
+    let oraw = fs::read(&output_path)
+        .map_err(|e| format!("FAIL-CLOSED read output `{}`: {e}", output_path.display()))?;
+    let output: NobleMantleOutputRecord = serde_json::from_slice(&oraw)
+        .map_err(|e| format!("FAIL-CLOSED parse output: {e}"))?;
+    let slot: NobleIndexSlotRecord = serde_json::from_slice(
+        &fs::read(&slot_path).map_err(|e| format!("re-read slot: {e}"))?,
+    )
+    .map_err(|e| format!("re-parse slot: {e}"))?;
+    if output.schema != NOBLE_MANTLE_OUTPUT_SCHEMA_V1
+        || output.output_blake3 != compute_mantle_output_blake3(&output)
+        || output.manifest_blake3 != manifest.manifest_blake3
+        || output.recipe_blake3 != recipe.recipe_blake3
+        || output.slot_blake3 != slot.slot_blake3
+    {
+        return Err("FAIL-CLOSED mantle/outputs digest/binding mismatch".to_string());
+    }
+    Ok(())
+}
+
 /// Standalone per-function payload to store as an individual content-addressed castore node.
 #[derive(Debug, Clone)]
 pub struct NobleStoreFnInput<'a> {
@@ -1060,8 +1417,8 @@ pub fn publish_universal_gpu_to_noble_store(
     let manifest_path = store_dir.join("noble_store_manifest.json");
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|err| format!("serialize noble_store_manifest.json: {err}"))?;
-    fs::write(&manifest_path, manifest_json.as_bytes())
-        .map_err(|err| format!("write `{}`: {err}", manifest_path.display()))?;
+    write_atomic_json(&manifest_path, manifest_json.as_bytes())?;
+    publish_noble_index_entries(store_dir, &manifest, total_logical_bytes)?;
 
     Ok(NobleStorePublishReport {
         store_dir: store_dir.to_path_buf(),
@@ -1244,6 +1601,8 @@ pub fn verify_noble_store_hostile_roundtrip(
             ));
         }
     }
+
+    verify_noble_index_entries(store_dir, &manifest)?;
 
     Ok(NobleStoreRoundtripReport {
         manifest,

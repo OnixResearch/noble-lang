@@ -595,17 +595,33 @@ fn verify_composable_store_fn_chains_ratchet(
         .strip_prefix("mantle/castore/")
         .expect("castore prefix");
     let chain_blob_path = store_dir.join("mantle/castore").join(chain_hex).join("content");
-    let mut bad_chain = std::fs::read(&chain_blob_path).expect("read chain blob");
+    let orig_chain = std::fs::read(&chain_blob_path).expect("read chain blob");
+    let mut bad_chain = orig_chain.clone();
     bad_chain[0] ^= 0x01;
     std::fs::write(&chain_blob_path, &bad_chain).expect("corrupt chain blob");
     assert!(
         verify_noble_store_hostile_roundtrip(&store_dir).is_err(),
         "1-byte tamper of composed hash-chained DAG MUST fail closed"
     );
+    std::fs::write(&chain_blob_path, &orig_chain).expect("restore chain blob");
+
+    // 6. Negative control C: 1-byte tamper of noble-index/slots/universal-gpu-v3.json MUST fail closed
+    let slot_path = store_dir.join("noble-index/slots/universal-gpu-v3.json");
+    let orig_slot = std::fs::read(&slot_path).expect("read universal-gpu-v3 slot");
+    let mut bad_slot = orig_slot.clone();
+    bad_slot[2] ^= 0x01;
+    std::fs::write(&slot_path, &bad_slot).expect("corrupt slot");
+    assert!(
+        verify_noble_store_hostile_roundtrip(&store_dir).is_err(),
+        "1-byte tamper of noble-index/slots/universal-gpu-v3.json MUST fail closed"
+    );
+    std::fs::write(&slot_path, &orig_slot).expect("restore slot");
+    verify_noble_store_hostile_roundtrip(&store_dir)
+        .expect("restored Noble Store + noble-index roundtrip MUST pass");
 
     let fn_total = rep2.manifest.fn_catalog.len();
     eprintln!(
-        "SHIFT-LEFT RATCHET PASS: {fn_total} standalone fn castore nodes + {} composable hash-chained DAGs + {} NSSA fusions verified, {}/{fn_total} hot-swap dedup PROVEN, fn+chain 1-byte tamper FAIL-CLOSED!",
+        "SHIFT-LEFT RATCHET PASS: {fn_total} standalone fn castore nodes + {fn_total} contracts/by-key + slot/recipe/output + {} composable hash-chained DAGs + {} NSSA fusions verified, {}/{fn_total} hot-swap dedup PROVEN, fn+chain+slot 1-byte tamper FAIL-CLOSED!",
         rep2.manifest.fn_chains.len(),
         rep2.manifest.fn_fusions.len(),
         fn_total - 1
