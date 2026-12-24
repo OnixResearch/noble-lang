@@ -112,7 +112,7 @@ fn streaming_ndjson_rejects_forged_propext_false() {
         "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
         "{\"ie\":0,\"sort\":0}\n",
         "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
-        "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1]}],\"ctors\":[],\"recs\":[]}}\n",
         "{\"axiom\":{\"name\":2,\"type\":1,\"levelParams\":[]}}\n",
     );
     let err = verify_option_b_export(forged.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)

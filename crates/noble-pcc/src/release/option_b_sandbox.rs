@@ -2,47 +2,10 @@
 //! Option B OS-Sandboxed Untrusted Proof-Object Confinement & Pre-Enablement Kill Suite
 //! (`docs/vault/05-nssa2b-direction-and-open-boundaries.adoc §9.2`).
 //!
-//! ## TCB Boundary & Isolation Guarantees
-//! - **Explicitly opt-in & NOT wired into shipping `ReleaseChecker::certify`:** Option A
-//!   (consumer-owned pinned reflective custody) remains the default shipping path.
-//! - **Zero untrusted `.lean` elaboration inside `release/runner.rs`:** All untrusted `.lean`
-//!   elaboration and `leanexport` execution happens strictly across TWO disposable OS-isolated
-//!   `bwrap` containers (`--unshare-all`, `--unshare-user`, `--disable-userns`,
-//!   `--assert-userns-disabled`, `--cap-drop ALL`, `--die-with-parent`, `--new-session`,
-//!   kernel cBPF `--seccomp 0` syscall filter, read-only `/nix/store` + optional read-only pinned
-//!   base `.olean` closure, scrubbed `env_clear()`, kernel `prlimit` CPU/AS/FSIZE/NPROC/NOFILE
-//!   caps, and Rust wall-clock timeout):
-//!   - **Stage 1 (untrusted `lean` only):** Mounts an ephemeral private host directory (`0o700`,
-//!     wiped on drop) via `--bind ... /work` (capped by `--fsize`, `--nofile=256`, CPU/AS/wall
-//!     timeout) and `--size ... --tmpfs /tmp`, with ZERO `/out` mount and ZERO export pipe.
-//!     After PID-namespace reap, host `validate_and_seal_stage1_olean_dir` audits `/work` via
-//!     `symlink_metadata` (enforcing `<= 1` entry: sole regular `<mod>.olean` only) and seals it
-//!     `0o400`/`0o500`.
-//!   - **Stage 2 (pinned `leanexport` only, ZERO untrusted code):** Fresh container mounting
-//!     `/work` strictly `--ro-bind`, writing strictly to `--size ... --tmpfs /out`, and streaming
-//!     `export.ndjson` over a bounded stdout pipe.
-//! - **Zero untrusted `.olean` import:** Stage 1's ephemeral `<mod>.olean` is never imported by
-//!   the host and vanishes on drop. The ONLY artifact permitted to cross out of Stage 2 is raw
-//!   `export.ndjson` bytes, bounded on `/out` tmpfs AND bounded on the host pipe read (with
-//!   `validate_crossing_output_dir` enforcing `<= 1` entry and `symlink_metadata` auditing for
-//!   any crossing directory).
-//! - **Clean consumer-owned external `ExportDag` verifier (`VerifiedOptionBExport`):** Parses
-//!   the raw NDJSON from scratch outside the sandbox and enforces:
-//!   1. Zero unauthorized axioms (`⊆ ["propext", "Classical.choice", "Quot.sound"]`),
-//!   2. Compiled-in `OptionBPinnedBaseClosure` base declaration closure digests + protected
-//!      namespace anti-injection,
-//!   3. Monomorphic target theorem (`levelParams == []`),
-//!   4. Exact structural AST equality against a consumer-supplied `OptionBExprAst`,
-//!   5. Exact 4-layer BLAKE3 identity binding (`spec_id`, `contract_id`, `abi_id`,
-//!      `candidate_ssa_blake3`, `artifact_blake3` — zero filename/symbol coupling).
-//! - **Triple independent kernel replay (`replay_option_b_export_triple_kernel`):** Replays the
-//!   exact immutable `VerifiedOptionBExport` bytes through:
-//!   1. pinned `nanoda_bin` (strict `8_388_608`-byte stack, `unpermitted_axiom_hard_error: true`,
-//!      `unsafe_permit_all_axioms: false`),
-//!   2. pinned `con-ron --verified --jobs=1`, AND
-//!   3. pinned `leanchecker-paranoid --fresh --from-export --verbose` (zero `.olean` loading!),
-//!      in a scrubbed environment, emitting `RELEASE_TRUST_MODEL` inside a private-constructor
-//!      `OptionBReplayVerdict` (zero `Deserialize`) ONLY when ALL THREE kernels pass.
+//! Two disposable `bwrap`+`prlimit`+cBPF seccomp containers (Stage 1 untrusted `lean`, Stage 2
+//! pinned `leanexport` with `/work` `--ro-bind`), clean external `ExportDag` AST/Merkle verifier,
+//! and parallel triple independent kernel replay (`nanoda_bin` 8 MiB, `con-ron --verified`,
+//! `leanchecker-paranoid --fresh --from-export`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -54,7 +17,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use noble_pcc_elf_core::optb_stmt_core::{
     validate_artifact_byte_binding, validate_permitted_axiom_and_pin,
@@ -71,73 +33,36 @@ use super::custody::{
 };
 use super::receipt::VerificationDepth;
 use super::runner::{
-    classify_con_ron_outcome, parse_nanoda_checked_count, run_pinned_cmd_bounded,
-    write_nanoda_8mb_config, MAX_RELEASE_DIAG_OUTPUT_BYTES,
+    classify_con_ron_outcome, join_bounded_pipe, parse_nanoda_checked_count,
+    run_pinned_cmd_bounded, spawn_bounded_reader, wait_child_bounded, write_nanoda_8mb_config,
+    MAX_RELEASE_DIAG_OUTPUT_BYTES,
 };
 
-/// Structured fail-closed error returned by the Option B pre-flight scanner and OS sandbox.
 pub type OptionBSandboxError = ReleaseDenial;
-
-/// Fail-closed error code emitted by [`preflight_check_option_b_lean_source`] when untrusted
-/// Lean source contains any forbidden cheat, kernel bypass, or metaprogramming escape hatch.
 pub const E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX: &str = "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX";
-
-/// Domain separation tag for [`PreflightReport::preflight_blake3`].
 pub const OPTB_PREFLIGHT_DIGEST_DOMAIN: &str = "noble-optb-preflight/v1";
-
-/// Compiled-in Lean 4.35 Merkle structural digests for the exact 3 permitted kernel axioms.
 pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
     ("propext", "77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9"),
     ("Classical.choice", "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e"),
     ("Quot.sound", "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"),
 ];
-
-/// Fail-closed error code when the target theorem type references a non-base constant that is NOT
-/// pinned by value in `OptionBTargetBinding::expected_defs` (closes Soundness Audit C1).
 pub const E_OPTB_UNBOUND_NONBASE_CONST: &str = "E_OPTB_UNBOUND_NONBASE_CONST";
-
-/// Fail-closed error code when a consumer-bound definition value AST or behavioral spec digest
-/// disagrees with the exported DAG (closes Soundness Audit C1 / H1).
 pub const E_OPTB_EXPECTED_DEF_VALUE_MISMATCH: &str = "E_OPTB_EXPECTED_DEF_VALUE_MISMATCH";
-
-/// Fail-closed error code when the exported target theorem AST disagrees with the consumer-owned
-/// statement builder AST (closes Soundness Audit C2).
 pub const E_OPTB_TARGET_THEOREM_AST_MISMATCH: &str = "E_OPTB_TARGET_THEOREM_AST_MISMATCH";
-
-/// Fail-closed error code when a behavioral spec binding is disconnected from the target theorem's
-/// verified artifact/program constants (closes Soundness Audit H1).
 pub const E_OPTB_SPEC_BINDING_DISCONNECTED: &str = "E_OPTB_SPEC_BINDING_DISCONNECTED";
-
-/// Fail-closed error code when a caller requires `VerificationDepth::SpecVerified` without a
-/// verified behavioral specification binding (closes Soundness Audit H1).
 pub const E_OPTB_SPEC_VERIFICATION_REQUIRED: &str = "E_OPTB_SPEC_VERIFICATION_REQUIRED";
-
-/// Standard consumer-bound 4-layer hash-addressed `String` definition names expected inside
-/// an Option B export DAG (zero filename/symbol coupling).
 pub const OPTB_BINDING_DEF_SPEC_ID: &str = "noble_optb_spec_id";
 pub const OPTB_BINDING_DEF_CONTRACT_ID: &str = "noble_optb_contract_id";
 pub const OPTB_BINDING_DEF_ABI_ID: &str = "noble_optb_abi_id";
 pub const OPTB_BINDING_DEF_CANDIDATE_SSA: &str = "noble_optb_candidate_ssa_blake3";
 pub const OPTB_BINDING_DEF_ARTIFACT: &str = "noble_optb_artifact_blake3";
-
-/// Maximum expression DAG traversal depth when verifying exported ASTs or hashing base decls.
-const MAX_OPTB_EXPR_DEPTH: usize = 2048;
-
-/// Maximum permitted byte length of any single NDJSON line in an Option B export (16 MiB).
 pub const MAX_OPTB_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Hard floor for `RLIMIT_FSIZE` inside the disposable sandbox so temporary `.olean` compilation
-/// succeeds while preventing unbounded disk/tmpfs exhaustion (64 MiB).
+const MAX_OPTB_EXPR_DEPTH: usize = 2048;
 const MIN_SANDBOX_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Explicit `RLIMIT_NOFILE` cap (`--nofile=256`) enforced on both Stage 1 and Stage 2 `prlimit`
-/// wrappers (closes P2-1 file-descriptor / file-spray exhaustion).
 const OPTB_SANDBOX_NOFILE_CAP: u64 = 256;
-
-/// Maximum permitted host directory entries in any Option B crossing or Stage 1 work directory.
 const MAX_OPTB_CROSSING_DIR_ENTRIES: usize = 1;
-
-/// Default canonical host paths for OS-level sandboxing tools on Linux / NixOS.
+const MAX_PRIVATE_TREE_CLEANUP_DEPTH: usize = 256;
 const DEFAULT_BWRAP_PATH: &str = "/run/current-system/sw/bin/bwrap";
 const DEFAULT_PRLIMIT_PATH: &str = "/run/current-system/sw/bin/prlimit";
 const DEFAULT_SHELL_PATH: &str = "/run/current-system/sw/bin/sh";
@@ -145,22 +70,11 @@ const DEFAULT_CAT_PATH: &str = "/run/current-system/sw/bin/cat";
 
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
 
-// ============================================================================
-// Ephemeral Private Directory Guard (Unconditional Wipe on Drop)
-// ============================================================================
-
 #[derive(Debug)]
-pub(super) struct EphemeralPrivateDir {
-    path: PathBuf,
-}
-
-const MAX_PRIVATE_TREE_CLEANUP_DEPTH: usize = 256;
+pub(super) struct EphemeralPrivateDir { path: PathBuf }
 
 impl EphemeralPrivateDir {
-    pub(super) fn create(prefix: &str) -> Result<Self, ReleaseDenial> {
-        Self::create_in(Path::new("/tmp"), prefix)
-    }
-
+    pub(super) fn create(prefix: &str) -> Result<Self, ReleaseDenial> { Self::create_in(Path::new("/tmp"), prefix) }
     pub(super) fn create_in(root: &Path, prefix: &str) -> Result<Self, ReleaseDenial> {
         let pid = std::process::id();
         for attempt in 0u64..8 {
@@ -168,169 +82,92 @@ impl EphemeralPrivateDir {
             let mut h = blake3::Hasher::new();
             h.update(b"noble-optb-ephemeral-dir/v1\0");
             h.update(prefix.as_bytes());
-            h.update(&pid.to_le_bytes());
-            h.update(&seq.to_le_bytes());
-            h.update(&attempt.to_le_bytes());
-            let nonce_hex = h.finalize().to_hex();
-            let dir = root.join(format!(".noble-optb-{prefix}-{pid}-{}", &nonce_hex[..16]));
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(false);
+            h.update(&pid.to_le_bytes()); h.update(&seq.to_le_bytes()); h.update(&attempt.to_le_bytes());
+            let dir = root.join(format!(".noble-optb-{prefix}-{pid}-{}", &h.finalize().to_hex()[..16]));
+            let mut b = fs::DirBuilder::new();
+            b.recursive(false);
             #[cfg(unix)]
-            builder.mode(0o700);
-            match builder.create(&dir) {
-                Ok(()) => {
-                    let canonical = fs::canonicalize(&dir).map_err(|e| {
-                        safe_remove_private_tree(&dir);
-                        ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", format!("failed canonicalizing ephemeral dir `{}`: {e}", dir.display()))
-                    })?;
-                    return Ok(Self { path: canonical });
-                }
+            b.mode(0o700);
+            match b.create(&dir) {
+                Ok(()) => return fs::canonicalize(&dir).map(|path| Self { path }).map_err(|e| {
+                    safe_remove_private_tree(&dir);
+                    setup_err(format!("canonicalize ephemeral dir `{}`: {e}", dir.display()))
+                }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", format!("failed creating ephemeral dir `{}`: {e}", dir.display()))),
+                Err(e) => return Err(setup_err(format!("create ephemeral dir `{}`: {e}", dir.display()))),
             }
         }
-        Err(ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", format!("exhausted non-colliding ephemeral dir attempts for `{prefix}`")))
+        Err(setup_err(format!("exhausted ephemeral dir attempts for `{prefix}`")))
     }
-
     pub(super) fn path(&self) -> &Path { &self.path }
 }
 
 pub(super) fn safe_remove_private_tree(root: &Path) {
-    // P1-1 + Wave-4 P2-1: Iterative heap worklist with explicit depth cap (zero native-stack
-    // recursion), using `symlink_metadata` ONLY so symlinks are unlinked directly without
-    // traversal or host chmod side-effects.
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
-    while let Some((path, depth, ready_to_remove_dir)) = stack.pop() {
-        if ready_to_remove_dir {
-            let _ = fs::remove_dir(&path).is_err();
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_dir() {
-            let _ = fs::remove_file(&path).is_err();
-            continue;
-        }
+    let mut stack = vec![(root.to_path_buf(), 0usize, false)];
+    while let Some((path, depth, ready)) = stack.pop() {
+        if ready { let _ = fs::remove_dir(&path).is_err(); continue; }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() { let _ = fs::remove_file(&path).is_err(); continue; }
         #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err();
-        }
+        { let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err(); }
         stack.push((path.clone(), depth, true));
-        if depth >= MAX_PRIVATE_TREE_CLEANUP_DEPTH {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&path) {
-            for entry in entries.flatten() {
-                stack.push((entry.path(), depth.saturating_add(1), false));
+        if depth < MAX_PRIVATE_TREE_CLEANUP_DEPTH {
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() { stack.push((entry.path(), depth.saturating_add(1), false)); }
             }
         }
     }
 }
 
 impl Drop for EphemeralPrivateDir {
-    fn drop(&mut self) {
-        // P1-1: Recursively traverse using `symlink_metadata` ONLY (never following symlinks),
-        // unlinking symlinks directly via `remove_file` and restoring `0o700` strictly on real
-        // directories so nested `0o000` subdirs clean up cleanly with zero host symlink side-effects.
-        safe_remove_private_tree(&self.path);
-    }
+    fn drop(&mut self) { safe_remove_private_tree(&self.path); }
 }
 
 pub(super) fn create_private_subdir(parent: &Path, name: &str, mode: u32) -> Result<PathBuf, ReleaseDenial> {
     let dir = parent.join(name);
-    let mut builder = fs::DirBuilder::new();
+    let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(mode);
-    builder.create(&dir).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_SANDBOX_SETUP_FAILED",
-            format!("failed creating subdir `{}`: {e}", dir.display()),
-        )
-    })?;
+    b.mode(mode);
+    b.create(&dir).map_err(|e| setup_err(format!("create subdir `{}`: {e}", dir.display())))?;
     Ok(dir)
 }
 
 #[cfg(unix)]
 pub(super) fn set_mode_optb(path: &Path, mode: u32) -> Result<(), ReleaseDenial> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
-        ReleaseDenial::new(
-            "E_OPTB_SANDBOX_SETUP_FAILED",
-            format!("failed setting mode 0o{mode:o} on `{}`: {e}", path.display()),
-        )
-    })
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| setup_err(format!("chmod 0o{mode:o} `{}`: {e}", path.display())))
 }
-
 #[cfg(not(unix))]
-pub(super) fn set_mode_optb(_path: &Path, _mode: u32) -> Result<(), ReleaseDenial> {
-    Ok(())
-}
+pub(super) fn set_mode_optb(_path: &Path, _mode: u32) -> Result<(), ReleaseDenial> { Ok(()) }
 
 fn validate_safe_lean_ident(name: &str, label: &str) -> Result<(), ReleaseDenial> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || name.contains("..")
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        || name.starts_with('.') || name.ends_with('.') || name.contains("..")
     {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_INVALID_IDENTIFIER",
-            format!("invalid Lean {label} `{name}`"),
-        ));
+        return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("invalid Lean {label} `{name}`")));
     }
     Ok(())
 }
 
-pub(super) fn encode_hex32(bytes: &[u8; 32]) -> String {
-    crate::pqc_lms::encode_hex(bytes)
-}
+pub(super) fn encode_hex32(bytes: &[u8; 32]) -> String { crate::pqc_lms::encode_hex(bytes) }
 
-// ============================================================================
-// 1. Disposable OS-Level Sandbox Policy & Execution
-// ============================================================================
-
-/// Strict resource quotas enforced inside the disposable Option B OS sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptionBSandboxQuotas {
-    pub cpu_seconds_cap: u64,
-    pub address_space_bytes_cap: u64,
-    pub nproc_cap: u64,
-    pub work_tmpfs_bytes_cap: u64,
-    pub out_tmpfs_bytes_cap: u64,
-    pub wall_timeout_ms: u64,
-    pub max_export_bytes: usize,
-    pub max_diag_bytes: usize,
+    pub cpu_seconds_cap: u64, pub address_space_bytes_cap: u64, pub nproc_cap: u64,
+    pub work_tmpfs_bytes_cap: u64, pub out_tmpfs_bytes_cap: u64, pub wall_timeout_ms: u64,
+    pub max_export_bytes: usize, pub max_diag_bytes: usize,
 }
 
-/// Host paths to the OS isolation primitives (`bwrap`, `prlimit`, POSIX shell, `cat`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionBSandboxTools {
-    pub bwrap_bin: PathBuf,
-    pub prlimit_bin: PathBuf,
-    pub shell_bin: PathBuf,
-    pub cat_bin: PathBuf,
+    pub bwrap_bin: PathBuf, pub prlimit_bin: PathBuf, pub shell_bin: PathBuf, pub cat_bin: PathBuf,
 }
 
-/// Hardened OS-level confinement policy for disposable untrusted Lean elaboration & export.
-///
-/// Private fields, no `Deserialize`, no `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionBSandboxPolicy {
-    cpu_seconds_cap: u64,
-    address_space_bytes_cap: u64,
-    nproc_cap: u64,
-    work_tmpfs_bytes_cap: u64,
-    out_tmpfs_bytes_cap: u64,
-    wall_timeout_ms: u64,
-    max_export_bytes: usize,
-    max_diag_bytes: usize,
-    bwrap_bin: PathBuf,
-    prlimit_bin: PathBuf,
-    shell_bin: PathBuf,
-    cat_bin: PathBuf,
+    cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64,
+    out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, max_diag_bytes: usize,
+    bwrap_bin: PathBuf, prlimit_bin: PathBuf, shell_bin: PathBuf, cat_bin: PathBuf,
 }
 
 fn setup_err(msg: String) -> ReleaseDenial { ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg) }
@@ -338,46 +175,41 @@ fn setup_err(msg: String) -> ReleaseDenial { ReleaseDenial::new("E_OPTB_SANDBOX_
 fn canonicalize_preserving_multicall_name(path: &Path) -> Result<PathBuf, ReleaseDenial> {
     let mut cur = path.to_path_buf();
     for _ in 0..16 {
-        let meta = fs::symlink_metadata(&cur).map_err(|e| setup_err(format!("failed lstat on sandbox tool `{}`: {e}", cur.display())))?;
+        let meta = fs::symlink_metadata(&cur).map_err(|e| setup_err(format!("lstat `{}`: {e}", cur.display())))?;
         if !meta.file_type().is_symlink() {
-            return fs::canonicalize(&cur).map_err(|e| setup_err(format!("failed canonicalizing sandbox tool `{}`: {e}", cur.display())));
+            return fs::canonicalize(&cur).map_err(|e| setup_err(format!("canonicalize `{}`: {e}", cur.display())));
         }
-        let target = fs::read_link(&cur).map_err(|e| setup_err(format!("failed readlink on sandbox tool `{}`: {e}", cur.display())))?;
+        let target = fs::read_link(&cur).map_err(|e| setup_err(format!("readlink `{}`: {e}", cur.display())))?;
         let next = if target.is_absolute() { target } else { cur.parent().unwrap_or_else(|| Path::new("/")).join(target) };
         if next.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "coreutils" || n == "busybox") {
-            let parent = cur.parent().ok_or_else(|| setup_err(format!("sandbox tool `{}` has no parent directory", cur.display())))?;
-            let fname = cur.file_name().ok_or_else(|| setup_err(format!("sandbox tool `{}` has no file name", cur.display())))?;
-            let canon_parent = fs::canonicalize(parent).map_err(|e| setup_err(format!("failed canonicalizing sandbox tool parent `{}`: {e}", parent.display())))?;
-            return Ok(canon_parent.join(fname));
+            let parent = cur.parent().ok_or_else(|| setup_err(format!("no parent for `{}`", cur.display())))?;
+            let fname = cur.file_name().ok_or_else(|| setup_err(format!("no file name for `{}`", cur.display())))?;
+            return Ok(fs::canonicalize(parent).map_err(|e| setup_err(format!("canonicalize `{}`: {e}", parent.display())))?.join(fname));
         }
         cur = next;
     }
-    fs::canonicalize(&cur).map_err(|e| setup_err(format!("failed canonicalizing sandbox tool `{}`: {e}", cur.display())))
+    fs::canonicalize(&cur).map_err(|e| setup_err(format!("canonicalize `{}`: {e}", cur.display())))
 }
 
 impl OptionBSandboxPolicy {
-    /// Construct a validated policy, canonicalizing sandbox tool binaries up front.
     pub fn new(quotas: OptionBSandboxQuotas, tools: &OptionBSandboxTools) -> Result<Self, ReleaseDenial> {
         let OptionBSandboxQuotas {
             cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap,
             out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, max_diag_bytes,
         } = quotas;
         let OptionBSandboxTools { ref bwrap_bin, ref prlimit_bin, ref shell_bin, ref cat_bin } = *tools;
-        if cpu_seconds_cap == 0 || address_space_bytes_cap == 0 || nproc_cap == 0 || work_tmpfs_bytes_cap == 0
-            || out_tmpfs_bytes_cap == 0 || wall_timeout_ms == 0 || max_export_bytes == 0 || max_diag_bytes == 0
-        {
-            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "all Option B sandbox resource caps must be strictly positive"));
+        if [cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes as u64, max_diag_bytes as u64].contains(&0) {
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "all Option B sandbox resource caps must be > 0"));
         }
-        let canon = |p: &Path, lbl: &str| fs::canonicalize(p).map_err(|e| setup_err(format!("failed canonicalizing {lbl} binary `{}`: {e}", p.display())));
+        let canon = |p: &Path, lbl: &str| fs::canonicalize(p).map_err(|e| setup_err(format!("canonicalize {lbl} `{}`: {e}", p.display())));
         Ok(Self {
-            cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap,
-            out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, max_diag_bytes,
+            cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap,
+            wall_timeout_ms, max_export_bytes, max_diag_bytes,
             bwrap_bin: canon(bwrap_bin, "bwrap")?, prlimit_bin: canon(prlimit_bin, "prlimit")?,
             shell_bin: canon(shell_bin, "shell")?, cat_bin: canonicalize_preserving_multicall_name(cat_bin)?,
         })
     }
 
-    /// Default hardened policy for Linux / NixOS hosts.
     pub fn default_hardened() -> Result<Self, ReleaseDenial> {
         Self::new(
             OptionBSandboxQuotas {
@@ -392,33 +224,23 @@ impl OptionBSandboxPolicy {
         )
     }
 
-    /// Return a copy of this policy with tightened resource quotas (validated nonzero).
     pub fn with_quotas(&self, cpu_seconds_cap: u64, address_space_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize) -> Result<Self, ReleaseDenial> {
-        if cpu_seconds_cap == 0 || address_space_bytes_cap == 0 || wall_timeout_ms == 0 || max_export_bytes == 0 {
-            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "all Option B sandbox resource caps must be strictly positive"));
+        if [cpu_seconds_cap, address_space_bytes_cap, wall_timeout_ms, max_export_bytes as u64].contains(&0) {
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "all Option B sandbox resource caps must be > 0"));
         }
-        Ok(Self {
-            cpu_seconds_cap, address_space_bytes_cap, nproc_cap: self.nproc_cap,
-            work_tmpfs_bytes_cap: self.work_tmpfs_bytes_cap, out_tmpfs_bytes_cap: self.out_tmpfs_bytes_cap,
-            wall_timeout_ms, max_export_bytes, max_diag_bytes: self.max_diag_bytes,
-            bwrap_bin: self.bwrap_bin.clone(), prlimit_bin: self.prlimit_bin.clone(),
-            shell_bin: self.shell_bin.clone(), cat_bin: self.cat_bin.clone(),
-        })
+        let mut out = self.clone();
+        out.cpu_seconds_cap = cpu_seconds_cap; out.address_space_bytes_cap = address_space_bytes_cap;
+        out.wall_timeout_ms = wall_timeout_ms; out.max_export_bytes = max_export_bytes;
+        Ok(out)
     }
 
-    /// Return a copy of this policy with customized `RLIMIT_NPROC`, `/work` tmpfs, and `/out`
-    /// tmpfs size caps (validated strictly positive).
     pub fn with_hardened_limits(&self, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64) -> Result<Self, ReleaseDenial> {
-        if nproc_cap == 0 || work_tmpfs_bytes_cap == 0 || out_tmpfs_bytes_cap == 0 {
-            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "Option B nproc and tmpfs size caps must be strictly positive"));
+        if [nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap].contains(&0) {
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", "Option B nproc and tmpfs caps must be > 0"));
         }
-        Ok(Self {
-            cpu_seconds_cap: self.cpu_seconds_cap, address_space_bytes_cap: self.address_space_bytes_cap,
-            nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms: self.wall_timeout_ms,
-            max_export_bytes: self.max_export_bytes, max_diag_bytes: self.max_diag_bytes,
-            bwrap_bin: self.bwrap_bin.clone(), prlimit_bin: self.prlimit_bin.clone(),
-            shell_bin: self.shell_bin.clone(), cat_bin: self.cat_bin.clone(),
-        })
+        let mut out = self.clone();
+        out.nproc_cap = nproc_cap; out.work_tmpfs_bytes_cap = work_tmpfs_bytes_cap; out.out_tmpfs_bytes_cap = out_tmpfs_bytes_cap;
+        Ok(out)
     }
 
     pub fn max_export_bytes(&self) -> usize { self.max_export_bytes }
@@ -427,25 +249,17 @@ impl OptionBSandboxPolicy {
     pub fn out_tmpfs_bytes_cap(&self) -> u64 { self.out_tmpfs_bytes_cap }
 }
 
-/// Build a Verus-verified Linux x86_64 cBPF seccomp-bpf program (`struct sock_filter` array)
-/// delegating directly to `noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_x86_64_seccomp_bpf() -> Vec<u8> {
     noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf_bytes().to_vec()
 }
 
 /// Sealed pre-flight syntactic audit report minted ONLY by [`preflight_check_option_b_lean_source`].
-///
-/// Private fields, `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PreflightReport {
-    checked_bytes: usize,
-    line_count: usize,
-    preflight_blake3: String,
-    #[serde(skip)]
-    preflight_blake3_bytes: [u8; 32],
+    checked_bytes: usize, line_count: usize, preflight_blake3: String,
+    #[serde(skip)] preflight_blake3_bytes: [u8; 32],
 }
-
 impl PreflightReport {
     pub const fn checked_bytes(&self) -> usize { self.checked_bytes }
     pub const fn line_count(&self) -> usize { self.line_count }
@@ -453,43 +267,13 @@ impl PreflightReport {
     pub fn preflight_blake3_hex(&self) -> &str { &self.preflight_blake3 }
 }
 
-fn compute_preflight_blake3(source: &str) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(OPTB_PREFLIGHT_DIGEST_DOMAIN.as_bytes());
-    hasher.update(&[0u8]);
-    hasher.update(&(source.len() as u64).to_le_bytes());
-    hasher.update(source.as_bytes());
-    *hasher.finalize().as_bytes()
-}
-
-struct LeanPreflightScanner<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
-}
-
+struct LeanPreflightScanner<'a> { src: &'a str, bytes: &'a [u8], pos: usize, line: usize, col: usize }
 impl<'a> LeanPreflightScanner<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src, bytes: src.as_bytes(), pos: 0, line: 1, col: 1 }
-    }
-
-    #[inline]
+    fn new(src: &'a str) -> Self { Self { src, bytes: src.as_bytes(), pos: 0, line: 1, col: 1 } }
     fn is_eof(&self) -> bool { self.pos >= self.bytes.len() }
-
-    #[inline]
-    fn peek_byte(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
-
-    #[inline]
-    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos.saturating_add(offset)).copied()
-    }
-
-    #[inline]
+    fn peek_at(&self, off: usize) -> Option<u8> { self.bytes.get(self.pos.saturating_add(off)).copied() }
     fn peek_char(&self) -> Option<char> { self.src[self.pos..].chars().next() }
 
-    #[inline]
     fn bump_char(&mut self) -> Option<char> {
         let &b = self.bytes.get(self.pos)?;
         if b < 0x80 {
@@ -498,70 +282,47 @@ impl<'a> LeanPreflightScanner<'a> {
             return Some(b as char);
         }
         let ch = self.src[self.pos..].chars().next()?;
-        self.pos = self.pos.saturating_add(ch.len_utf8());
-        self.col = self.col.saturating_add(1);
+        self.pos = self.pos.saturating_add(ch.len_utf8()); self.col = self.col.saturating_add(1);
         Some(ch)
     }
 
-    #[inline]
     fn is_ident_start_at(&self, idx: usize) -> bool {
         let Some(&b) = self.bytes.get(idx) else { return false };
-        if b < 0x80 {
-            b.is_ascii_alphabetic() || b == b'_'
-        } else {
-            self.src[idx..].chars().next().is_some_and(|c| c == '«' || c.is_alphabetic())
-        }
+        if b < 0x80 { b.is_ascii_alphabetic() || b == b'_' }
+        else { self.src[idx..].chars().next().is_some_and(|c| c == '«' || c.is_alphabetic()) }
     }
 
-    #[inline]
     fn is_ident_cont_at(&self, idx: usize) -> bool {
         let Some(&b) = self.bytes.get(idx) else { return false };
         if b < 0x80 {
             if b == b'!' { return self.bytes.get(idx.saturating_add(1)) != Some(&b'"'); }
-            b.is_ascii_alphanumeric() || b == b'_' || b == b'\'' || b == b'?'
-        } else {
-            self.src[idx..].chars().next().is_some_and(|c| c.is_alphanumeric() && c != '«' && c != '»')
-        }
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'?')
+        } else { self.src[idx..].chars().next().is_some_and(|c| c.is_alphanumeric() && c != '«' && c != '»') }
     }
 
     fn reject(token: &str, line: usize, col: usize, reason: &str) -> OptionBSandboxError {
-        ReleaseDenial::new(
-            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
-            format!("Option B Lean pre-flight rejected forbidden syntax `{token}` at line {line}, column {col} ({reason})"),
-        )
+        ReleaseDenial::new(E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX, format!("Option B Lean pre-flight rejected `{token}` at line {line}, column {col} ({reason})"))
     }
 
     fn skip_block_comment(&mut self) -> Result<(), OptionBSandboxError> {
         let (sl, sc) = (self.line, self.col);
-        self.bump_char();
-        self.bump_char();
-        let mut depth: usize = 1;
+        self.bump_char(); self.bump_char();
+        let mut depth = 1usize;
         while !self.is_eof() && depth > 0 {
-            if self.peek_byte() == Some(b'/') && self.peek_byte_at(1) == Some(b'-') {
-                self.bump_char();
-                self.bump_char();
-                depth = depth.saturating_add(1);
-            } else if self.peek_byte() == Some(b'-') && self.peek_byte_at(1) == Some(b'/') {
-                self.bump_char();
-                self.bump_char();
-                depth = depth.saturating_sub(1);
-            } else {
-                self.bump_char();
+            match (self.peek_at(0), self.peek_at(1)) {
+                (Some(b'/'), Some(b'-')) => { self.bump_char(); self.bump_char(); depth = depth.saturating_add(1); }
+                (Some(b'-'), Some(b'/')) => { self.bump_char(); self.bump_char(); depth = depth.saturating_sub(1); }
+                _ => { self.bump_char(); }
             }
         }
-        if depth > 0 {
-            return Err(Self::reject("/-", sl, sc, "unterminated nested block comment"));
-        }
-        Ok(())
+        if depth > 0 { Err(Self::reject("/-", sl, sc, "unterminated nested block comment")) } else { Ok(()) }
     }
 
     fn scan_string_body(&mut self, interpolated: bool) -> Result<bool, OptionBSandboxError> {
         let (sl, sc) = (self.line, self.col);
         while let Some(ch) = self.bump_char() {
             match ch {
-                '\\' if self.bump_char().is_none() => {
-                    return Err(Self::reject("\"", sl, sc, "unterminated string escape"));
-                }
+                '\\' if self.bump_char().is_none() => return Err(Self::reject("\"", sl, sc, "unterminated string escape")),
                 '"' => return Ok(false),
                 '{' if interpolated => return Ok(true),
                 _ => {}
@@ -571,51 +332,33 @@ impl<'a> LeanPreflightScanner<'a> {
     }
 
     fn try_skip_raw_string(&mut self) -> Result<bool, OptionBSandboxError> {
-        if self.peek_byte() != Some(b'r') { return Ok(false); }
+        if self.peek_at(0) != Some(b'r') { return Ok(false); }
         let mut off = 1usize;
-        while self.peek_byte_at(off) == Some(b'#') { off = off.saturating_add(1); }
-        if self.peek_byte_at(off) != Some(b'"') { return Ok(false); }
-        let hashes = off.saturating_sub(1);
-        let (sl, sc) = (self.line, self.col);
+        while self.peek_at(off) == Some(b'#') { off = off.saturating_add(1); }
+        if self.peek_at(off) != Some(b'"') { return Ok(false); }
+        let (hashes, sl, sc) = (off.saturating_sub(1), self.line, self.col);
         for _ in 0..=off { self.bump_char(); }
         while let Some(ch) = self.bump_char() {
-            if ch == '"' {
-                let mut matched = 0usize;
-                while matched < hashes && self.peek_byte_at(matched) == Some(b'#') { matched = matched.saturating_add(1); }
-                if matched == hashes {
-                    for _ in 0..hashes { self.bump_char(); }
-                    return Ok(true);
-                }
+            if ch == '"' && (0..hashes).all(|k| self.peek_at(k) == Some(b'#')) {
+                for _ in 0..hashes { self.bump_char(); }
+                return Ok(true);
             }
         }
         Err(Self::reject("r\"", sl, sc, "unterminated raw string literal"))
     }
 
     fn try_skip_char_literal(&mut self) -> bool {
-        if self.peek_byte() != Some(b'\'') { return false; }
+        if self.peek_at(0) != Some(b'\'') { return false; }
         let mut chars = self.src[self.pos.saturating_add(1)..].chars();
         let Some(first) = chars.next() else { return false };
         let consume = if first == '\\' {
             let Some(esc) = chars.next() else { return false };
-            let extra = match esc {
-                'x' | 'u' => {
-                    let cap = if esc == 'x' { 2 } else { 4 };
-                    let mut n = 0usize;
-                    while n < cap && chars.clone().next().is_some_and(|c| c.is_ascii_hexdigit()) {
-                        chars.next();
-                        n = n.saturating_add(1);
-                    }
-                    n
-                }
-                _ => 0,
-            };
+            let cap = match esc { 'x' => 2usize, 'u' => 4, _ => 0 };
+            let mut n = 0usize;
+            while n < cap && chars.clone().next().is_some_and(|c| c.is_ascii_hexdigit()) { chars.next(); n = n.saturating_add(1); }
             if chars.next() != Some('\'') { return false; }
-            usize::saturating_add(4, extra)
-        } else if first != '\n' && first != '\'' && chars.next() == Some('\'') {
-            3
-        } else {
-            return false;
-        };
+            4usize.saturating_add(n)
+        } else if first != '\n' && first != '\'' && chars.next() == Some('\'') { 3 } else { return false; };
         for _ in 0..consume { self.bump_char(); }
         true
     }
@@ -624,13 +367,9 @@ impl<'a> LeanPreflightScanner<'a> {
         if self.peek_char() == Some('«') {
             let (sl, sc) = (self.line, self.col);
             self.bump_char();
-            let inner_start = self.pos;
+            let start = self.pos;
             while let Some(ch) = self.peek_char() {
-                if ch == '»' {
-                    let inner_end = self.pos;
-                    self.bump_char();
-                    return Ok(&self.src[inner_start..inner_end]);
-                }
+                if ch == '»' { let end = self.pos; self.bump_char(); return Ok(&self.src[start..end]); }
                 self.bump_char();
             }
             return Err(Self::reject("«", sl, sc, "unterminated guillemet identifier"));
@@ -655,35 +394,30 @@ fn classify_standalone_forbidden(ident: &str) -> Option<&'static str> {
 }
 
 fn is_forbidden_attr(ident: &str) -> bool {
-    matches!(
-        ident,
-        "extern" | "csimp" | "implemented_by" | "command_elab" | "term_elab" | "macro"
-            | "tactic" | "simproc" | "builtin_simproc" | "builtin_command_elab"
-            | "builtin_term_elab" | "builtin_macro" | "builtin_tactic" | "elab"
-            | "app_unexpander" | "delab"
-    )
+    matches!(ident, "extern" | "csimp" | "implemented_by" | "command_elab" | "term_elab" | "macro"
+        | "tactic" | "simproc" | "builtin_simproc" | "builtin_command_elab" | "builtin_term_elab"
+        | "builtin_macro" | "builtin_tactic" | "elab" | "app_unexpander" | "delab")
+}
+
+fn check_forbidden_root_ns(norm: &[&str], segs: &[&str], tl: usize, tc: usize, verb: &str) -> Result<(), OptionBSandboxError> {
+    if norm.first() == Some(&"Lean") { return Err(LeanPreflightScanner::reject(&segs.join("."), tl, tc, &format!("forbidden Lean {verb}"))); }
+    if norm.first() == Some(&"IO") { return Err(LeanPreflightScanner::reject(&segs.join("."), tl, tc, &format!("forbidden IO {verb}"))); }
+    if norm.len() >= 2 && norm[0] == "System" && norm[1] == "IO" { return Err(LeanPreflightScanner::reject(&segs.join("."), tl, tc, "System.IO escape hatch")); }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportState { None, AwaitingModule }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenState { None, AwaitingFirst, Active }
 
-/// Default-deny syntactic pre-flight gate for untrusted Option B Lean 4 source.
-///
-/// Deterministically scans `source` in a single pass with Lean line-comment (`-- ...`), nested
-/// block-comment (`/- ... -/`), char-literal (`'...'`), raw-string (`r#"..."#`), string-literal
-/// (`"..."`), guillemet-identifier (`«...»`), and interpolated-string (`s!"...{...}..."`)
-/// awareness — rejecting forbidden proof cheats, kernel/runtime bypasses, attributes, and
-/// metaprogramming/IO escape hatches in `< 1 ms` with [`E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX`]
-/// BEFORE creating any temporary directory or spawning `bwrap`/Lean 4.35.
 pub fn preflight_check_option_b_lean_source(source: &str) -> Result<PreflightReport, OptionBSandboxError> {
     let mut sc = LeanPreflightScanner::new(source);
-    let (mut expecting_attr_lbracket, mut attr_bracket_depth) = (false, 0usize);
-    let (mut pending_set_option, mut import_state, mut open_state) = (None::<(usize, usize)>, ImportState::None, OpenState::None);
-    let (mut interp_brace_stack, mut segs) = (Vec::<usize>::with_capacity(16), Vec::<&str>::with_capacity(4));
+    let (mut exp_attr, mut attr_depth) = (false, 0usize);
+    let (mut set_opt, mut imp_st, mut open_st) = (None::<(usize, usize)>, ImportState::None, OpenState::None);
+    let (mut interp_braces, mut segs) = (Vec::<usize>::with_capacity(16), Vec::<&str>::with_capacity(4));
     let rej = LeanPreflightScanner::reject;
+    macro_rules! clear_stmt { () => { (exp_attr, set_opt, imp_st, open_st) = (false, None, ImportState::None, OpenState::None); }; }
 
     while !sc.is_eof() {
         let b = sc.bytes[sc.pos];
@@ -692,109 +426,84 @@ pub fn preflight_check_option_b_lean_source(source: &str) -> Result<PreflightRep
             sc.pos = sc.pos.saturating_add(1);
             continue;
         }
-        if b == b'-' && sc.peek_byte_at(1) == Some(b'-') { while !sc.is_eof() && sc.bytes[sc.pos] != b'\n' { sc.bump_char(); } continue; }
-        if b == b'/' && sc.peek_byte_at(1) == Some(b'-') { sc.skip_block_comment()?; continue; }
-        if (b == b'r' && sc.try_skip_raw_string()?) || (b == b'\'' && sc.try_skip_char_literal()) {
-            (expecting_attr_lbracket, pending_set_option, import_state, open_state) = (false, None, ImportState::None, OpenState::None);
-            continue;
-        }
-        if b == b'"' {
-            sc.bump_char();
-            let _ = sc.scan_string_body(false)?;
-            (expecting_attr_lbracket, pending_set_option, import_state, open_state) = (false, None, ImportState::None, OpenState::None);
-            continue;
-        }
-        if b == b'#' {
-            let (cl, cc) = (sc.line, sc.col);
-            sc.bump_char();
-            (expecting_attr_lbracket, pending_set_option, import_state, open_state) = (false, None, ImportState::None, OpenState::None);
-            if sc.is_ident_start_at(sc.pos) {
-                let seg = sc.read_ident_segment()?;
-                if matches!(seg, "eval" | "check_failure") { return Err(rej(&format!("#{seg}"), cl, cc, "metaprogramming/IO command")); }
-            }
-            continue;
-        }
-        if b == b'+' {
-            let (pl, pc) = (sc.line, sc.col);
-            sc.bump_char();
-            (expecting_attr_lbracket, pending_set_option, import_state, open_state) = (false, None, ImportState::None, OpenState::None);
+        if b == b'-' && sc.peek_at(1) == Some(b'-') { while !sc.is_eof() && sc.bytes[sc.pos] != b'\n' { sc.bump_char(); } continue; }
+        if b == b'/' && sc.peek_at(1) == Some(b'-') { sc.skip_block_comment()?; continue; }
+        if (b == b'r' && sc.try_skip_raw_string()?) || (b == b'\'' && sc.try_skip_char_literal()) { clear_stmt!(); continue; }
+        if b == b'"' { sc.bump_char(); let _ = sc.scan_string_body(false)?; clear_stmt!(); continue; }
+        if b == b'#' || b == b'+' {
+            let (sl, cc) = (sc.line, sc.col);
+            sc.bump_char(); clear_stmt!();
             if sc.is_ident_start_at(sc.pos) {
                 let saved = (sc.pos, sc.line, sc.col);
-                if sc.read_ident_segment()? == "native" { return Err(rej("+native", pl, pc, "native_decide tactic option")); }
-                (sc.pos, sc.line, sc.col) = saved;
+                let seg = sc.read_ident_segment()?;
+                if b == b'#' && matches!(seg, "eval" | "check_failure") { return Err(rej(&format!("#{seg}"), sl, cc, "metaprogramming/IO command")); }
+                if b == b'+' {
+                    if seg == "native" { return Err(rej("+native", sl, cc, "native_decide tactic option")); }
+                    (sc.pos, sc.line, sc.col) = saved;
+                }
             }
             continue;
         }
         if matches!(b, b'@' | b'[' | b']' | b'{' | b'}') {
-            sc.bump_char();
-            (pending_set_option, import_state, open_state) = (None, ImportState::None, OpenState::None);
+            sc.bump_char(); (set_opt, imp_st, open_st) = (None, ImportState::None, OpenState::None);
             match b {
-                b'@' => expecting_attr_lbracket = true,
-                b'[' => {
-                    if expecting_attr_lbracket { expecting_attr_lbracket = false; attr_bracket_depth = 1; }
-                    else if attr_bracket_depth > 0 { attr_bracket_depth = attr_bracket_depth.saturating_add(1); }
-                }
-                b']' => { attr_bracket_depth = attr_bracket_depth.saturating_sub(1); expecting_attr_lbracket = false; }
-                b'{' => { expecting_attr_lbracket = false; if let Some(top) = interp_brace_stack.last_mut() { *top = (*top).saturating_add(1); } }
+                b'@' => exp_attr = true,
+                b'[' => { if exp_attr { exp_attr = false; attr_depth = 1; } else if attr_depth > 0 { attr_depth = attr_depth.saturating_add(1); } }
+                b']' => { attr_depth = attr_depth.saturating_sub(1); exp_attr = false; }
+                b'{' => { exp_attr = false; if let Some(top) = interp_braces.last_mut() { *top = top.saturating_add(1); } }
                 _ => {
-                    expecting_attr_lbracket = false;
-                    if let Some(top) = interp_brace_stack.last_mut() {
-                        if *top == 0 { interp_brace_stack.pop(); if sc.scan_string_body(true)? { interp_brace_stack.push(0); } }
-                        else { *top = (*top).saturating_sub(1); }
+                    exp_attr = false;
+                    if let Some(top) = interp_braces.last_mut() {
+                        if *top == 0 { interp_braces.pop(); if sc.scan_string_body(true)? { interp_braces.push(0); } }
+                        else { *top = top.saturating_sub(1); }
                     }
                 }
             }
             continue;
         }
-
         if sc.is_ident_start_at(sc.pos) {
             let (tl, tc) = (sc.line, sc.col);
-            segs.clear();
-            segs.push(sc.read_ident_segment()?);
-            while sc.peek_byte() == Some(b'.') && sc.is_ident_start_at(sc.pos.saturating_add(1)) { sc.bump_char(); segs.push(sc.read_ident_segment()?); }
-            let trailing_dot = sc.peek_byte() == Some(b'.');
+            segs.clear(); segs.push(sc.read_ident_segment()?);
+            while sc.peek_at(0) == Some(b'.') && sc.is_ident_start_at(sc.pos.saturating_add(1)) { sc.bump_char(); segs.push(sc.read_ident_segment()?); }
+            let trailing_dot = sc.peek_at(0) == Some(b'.');
             let root_skip = segs.iter().take_while(|&&s| s == "_root_").count();
             let norm = &segs[root_skip..];
 
-            if let Some((ol, oc)) = pending_set_option.take() {
+            if let Some((ol, oc)) = set_opt.take() {
                 if norm.first() == Some(&"debug") { return Err(rej(&format!("set_option {}", segs.join(".")), ol, oc, "forbidden debug option")); }
             }
-            if import_state == ImportState::AwaitingModule && !(norm.len() == 1 && matches!(norm[0], "public" | "private" | "all" | "meta")) {
-                import_state = ImportState::None;
-                if norm.first() == Some(&"Lean") { return Err(rej(&segs.join("."), tl, tc, "forbidden Lean compiler import")); }
-                if norm.first() == Some(&"IO") { return Err(rej(&segs.join("."), tl, tc, "forbidden IO import")); }
-                if norm.len() >= 2 && norm[0] == "System" && norm[1] == "IO" { return Err(rej(&segs.join("."), tl, tc, "System.IO escape hatch")); }
+            if imp_st == ImportState::AwaitingModule && !(norm.len() == 1 && matches!(norm[0], "public" | "private" | "all" | "meta")) {
+                imp_st = ImportState::None;
+                check_forbidden_root_ns(norm, &segs, tl, tc, "import")?;
             }
-            if open_state != OpenState::None {
+            if open_st != OpenState::None {
                 let ends_open = norm.len() == 1 && matches!(norm[0],
                     "in" | "def" | "theorem" | "lemma" | "private" | "protected" | "structure" | "inductive" | "class"
                     | "instance" | "abbrev" | "namespace" | "section" | "end" | "set_option" | "attribute" | "example"
                     | "import" | "variable" | "universe" | "mutual" | "noncomputable" | "open" | "where" | "deriving"
                 );
-                if ends_open { open_state = OpenState::None; }
-                else if !(open_state == OpenState::AwaitingFirst && norm == ["scoped"]) {
-                    open_state = OpenState::Active;
-                    if norm.first() == Some(&"IO") { return Err(rej(&segs.join("."), tl, tc, "forbidden IO open")); }
-                    if norm.len() >= 2 && norm[0] == "System" && norm[1] == "IO" { return Err(rej(&segs.join("."), tl, tc, "System.IO escape hatch")); }
-                    if norm.first() == Some(&"Lean") { return Err(rej(&segs.join("."), tl, tc, "forbidden Lean open")); }
+                if ends_open { open_st = OpenState::None; }
+                else if !(open_st == OpenState::AwaitingFirst && norm == ["scoped"]) {
+                    open_st = OpenState::Active;
+                    check_forbidden_root_ns(norm, &segs, tl, tc, "open")?;
                 }
             }
             if norm.len() == 1 {
                 let w = norm[0];
-                let tok = |fallback: &str| if root_skip > 0 { segs.join(".") } else { fallback.to_string() };
+                let tok = |fb: &str| if root_skip > 0 { segs.join(".") } else { fb.to_string() };
                 if w == "IO" && (trailing_dot || root_skip > 0) { return Err(rej(&tok("IO."), tl, tc, "IO escape hatch")); }
                 if let Some(reason) = classify_standalone_forbidden(w) { return Err(rej(&tok(w), tl, tc, reason)); }
-                if attr_bracket_depth > 0 && is_forbidden_attr(w) { return Err(rej(&tok(w), tl, tc, "forbidden kernel/runtime attribute")); }
+                if attr_depth > 0 && is_forbidden_attr(w) { return Err(rej(&tok(w), tl, tc, "forbidden kernel/runtime attribute")); }
                 if root_skip == 0 {
                     match w {
-                        "set_option" => { pending_set_option = Some((tl, tc)); expecting_attr_lbracket = false; }
-                        "import" => { import_state = ImportState::AwaitingModule; expecting_attr_lbracket = false; }
-                        "open" => { open_state = OpenState::AwaitingFirst; expecting_attr_lbracket = false; }
-                        _ => expecting_attr_lbracket = w == "attribute",
+                        "set_option" => { set_opt = Some((tl, tc)); exp_attr = false; }
+                        "import" => { imp_st = ImportState::AwaitingModule; exp_attr = false; }
+                        "open" => { open_st = OpenState::AwaitingFirst; exp_attr = false; }
+                        _ => exp_attr = w == "attribute",
                     }
-                } else { expecting_attr_lbracket = false; }
+                } else { exp_attr = false; }
             } else if norm.len() >= 2 {
-                expecting_attr_lbracket = false;
+                exp_attr = false;
                 if norm[0] == "IO" { return Err(rej(&segs.join("."), tl, tc, "IO escape hatch")); }
                 if norm[0] == "System" && norm[1] == "IO" { return Err(rej(&segs.join("."), tl, tc, "System.IO escape hatch")); }
                 if norm[0] == "Lean" && matches!(norm[1], "Meta" | "Elab" | "Core") { return Err(rej(&segs.join("."), tl, tc, "Lean metaprogramming escape hatch")); }
@@ -802,49 +511,36 @@ pub fn preflight_check_option_b_lean_source(source: &str) -> Result<PreflightRep
                     if matches!(last, "sorry" | "sorryAx" | "admit" | "native_decide" | "bv_decide" | "implemented_by" | "ofReduceBool" | "ofReduceNat" | "trustCompiler" | "run_cmd" | "run_tac" | "initialize" | "builtin_initialize") {
                         return Err(rej(&segs.join("."), tl, tc, "qualified forbidden construct"));
                     }
-                    if attr_bracket_depth > 0 && is_forbidden_attr(last) { return Err(rej(&segs.join("."), tl, tc, "forbidden kernel/runtime attribute")); }
+                    if attr_depth > 0 && is_forbidden_attr(last) { return Err(rej(&segs.join("."), tl, tc, "forbidden kernel/runtime attribute")); }
                 }
-            } else { expecting_attr_lbracket = false; }
+            } else { exp_attr = false; }
 
-            if sc.peek_byte() == Some(b'!') && sc.peek_byte_at(1) == Some(b'"') {
+            if sc.peek_at(0) == Some(b'!') && sc.peek_at(1) == Some(b'"') {
                 sc.bump_char(); sc.bump_char();
-                if sc.scan_string_body(true)? { interp_brace_stack.push(0); }
+                if sc.scan_string_body(true)? { interp_braces.push(0); }
             }
             continue;
         }
-
         let ch = sc.bump_char();
-        (expecting_attr_lbracket, pending_set_option, import_state) = (false, None, ImportState::None);
-        if !matches!(ch, Some('(' | ')' | ',' | '→' | '-' | '>')) { open_state = OpenState::None; }
+        (exp_attr, set_opt, imp_st) = (false, None, ImportState::None);
+        if !matches!(ch, Some('(' | ')' | ',' | '→' | '-' | '>')) { open_st = OpenState::None; }
     }
 
-    if !interp_brace_stack.is_empty() { return Err(rej("s!\"", sc.line, sc.col, "unterminated interpolated string literal")); }
-    let digest = compute_preflight_blake3(source);
+    if !interp_braces.is_empty() { return Err(rej("s!\"", sc.line, sc.col, "unterminated interpolated string literal")); }
+    let mut h = blake3::Hasher::new();
+    h.update(OPTB_PREFLIGHT_DIGEST_DOMAIN.as_bytes()); h.update(&[0u8]);
+    h.update(&(source.len() as u64).to_le_bytes()); h.update(source.as_bytes());
+    let digest = *h.finalize().as_bytes();
     Ok(PreflightReport { checked_bytes: source.len(), line_count: source.lines().count(), preflight_blake3: encode_hex32(&digest), preflight_blake3_bytes: digest })
 }
 
-/// Raw NDJSON export bytes that crossed out of the disposable OS sandbox after passing the
-/// pre-flight syntactic gate and crossing-artifact boundary check (still UNVERIFIED semantically
-/// until parsed into `VerifiedOptionBExport`).
-///
-/// Consumer-owned, `0o400` sealed NDJSON export file backed by an ephemeral private directory.
-/// Private fields, private constructors, NO `Deserialize`, NO `Default`.
 #[derive(Clone, Debug)]
 pub struct SealedExportFile {
-    _dir: Arc<EphemeralPrivateDir>,
-    path: PathBuf,
-    export_blake3: [u8; 32],
-    byte_len: u64,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
+    _dir: Arc<EphemeralPrivateDir>, path: PathBuf, export_blake3: [u8; 32], byte_len: u64,
+    #[cfg(unix)] dev: u64, #[cfg(unix)] ino: u64,
 }
-
 impl PartialEq for SealedExportFile {
-    fn eq(&self, other: &Self) -> bool {
-        self.export_blake3 == other.export_blake3 && self.byte_len == other.byte_len
-    }
+    fn eq(&self, other: &Self) -> bool { self.export_blake3 == other.export_blake3 && self.byte_len == other.byte_len }
 }
 impl Eq for SealedExportFile {}
 
@@ -852,80 +548,47 @@ impl SealedExportFile {
     pub(super) fn from_reader<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Result<Self, ReleaseDenial> {
         let dir = EphemeralPrivateDir::create("sealed-export")?;
         let path = dir.path().join("export.ndjson");
-        let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
         let file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
-            .map_err(|e| setup_err(format!("failed creating sealed export file: {e}")))?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let (mut byte_len, max_u64) = (0u64, max_bytes as u64);
+            .map_err(|e| setup_err(format!("create sealed export: {e}")))?;
+        let (mut writer, mut hasher, mut buf, mut byte_len, max_u64) = (BufWriter::with_capacity(64 * 1024, file), blake3::Hasher::new(), vec![0u8; 64 * 1024], 0u64, max_bytes as u64);
         loop {
-            let n = reader.read(&mut buf).map_err(|e| {
-                ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", format!("failed reading Option B export stream: {e}"))
-            })?;
+            let n = reader.read(&mut buf).map_err(|e| ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", format!("read export stream: {e}")))?;
             if n == 0 { break; }
             byte_len = byte_len.saturating_add(n as u64);
-            if byte_len > max_u64 {
-                return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("sandbox export.ndjson stream exceeded strict quota of {max_bytes} bytes")));
-            }
+            if byte_len > max_u64 { return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("export stream exceeded {max_bytes} bytes"))); }
             hasher.update(&buf[..n]);
-            writer.write_all(&buf[..n]).map_err(|e| setup_err(format!("failed writing sealed export file: {e}")))?;
+            writer.write_all(&buf[..n]).map_err(|e| setup_err(format!("write sealed export: {e}")))?;
         }
-        writer.flush().map_err(|e| setup_err(format!("failed flushing sealed export file: {e}")))?;
+        writer.flush().map_err(|e| setup_err(format!("flush sealed export: {e}")))?;
         drop(writer);
-        if byte_len == 0 {
-            return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty"));
-        }
-        set_mode_optb(&path, 0o400)?;
-        set_mode_optb(dir.path(), 0o500)?;
-        let meta = fs::symlink_metadata(&path).map_err(|e| setup_err(format!("failed lstat on sealed export file: {e}")))?;
+        if byte_len == 0 { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty")); }
+        set_mode_optb(&path, 0o400)?; set_mode_optb(dir.path(), 0o500)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| setup_err(format!("lstat sealed export: {e}")))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() != byte_len {
-            return Err(ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed export file failed post-seal regular-file/length audit"));
+            return Err(ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed export failed post-seal audit"));
         }
-        Ok(Self {
-            _dir: Arc::new(dir),
-            path,
-            export_blake3: *hasher.finalize().as_bytes(),
-            byte_len,
-            #[cfg(unix)]
-            dev: meta.dev(),
-            #[cfg(unix)]
-            ino: meta.ino(),
-        })
+        Ok(Self { _dir: Arc::new(dir), path, export_blake3: *hasher.finalize().as_bytes(), byte_len, #[cfg(unix)] dev: meta.dev(), #[cfg(unix)] ino: meta.ino() })
     }
 
     pub fn path_verified(&self) -> Result<&Path, ReleaseDenial> {
-        let meta = fs::symlink_metadata(&self.path).map_err(|e| {
-            ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("failed lstat on sealed export: {e}"))
-        })?;
+        let meta = fs::symlink_metadata(&self.path).map_err(|e| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("lstat sealed export: {e}")))?;
         let ft = meta.file_type();
         let intact = !ft.is_symlink() && ft.is_file() && meta.len() == self.byte_len;
         #[cfg(unix)]
         let intact = intact && meta.dev() == self.dev && meta.ino() == self.ino && (meta.mode() & 0o777) == 0o400;
-        if !intact {
-            return Err(ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed Option B export file metadata mismatch (possible TOCTOU or symlink swap)"));
-        }
+        if !intact { return Err(ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed export metadata mismatch")); }
         Ok(&self.path)
     }
 
     pub fn open_verified(&self) -> Result<fs::File, ReleaseDenial> {
-        fs::File::open(self.path_verified()?).map_err(|e| {
-            ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("failed opening sealed export: {e}"))
-        })
+        fs::File::open(self.path_verified()?).map_err(|e| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("open sealed export: {e}")))
     }
-
     pub fn export_blake3(&self) -> [u8; 32] { self.export_blake3 }
     pub fn byte_len(&self) -> u64 { self.byte_len }
 }
 
-/// Sealed disk-backed export output from Stage 2 (`leanexport`), zero in-memory `Vec<u8>` copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealedSandboxExport {
-    sealed: SealedExportFile,
-    elapsed_ms: u64,
-    preflight: PreflightReport,
-}
-
+pub struct SealedSandboxExport { sealed: SealedExportFile, elapsed_ms: u64, preflight: PreflightReport }
 impl SealedSandboxExport {
     pub fn sealed_export(&self) -> &SealedExportFile { &self.sealed }
     pub fn export_blake3(&self) -> [u8; 32] { self.sealed.export_blake3() }
@@ -934,15 +597,8 @@ impl SealedSandboxExport {
     pub fn preflight(&self) -> &PreflightReport { &self.preflight }
 }
 
-/// Private fields, no `Deserialize`, no `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SandboxExportBytes {
-    raw_ndjson: Vec<u8>,
-    export_blake3: [u8; 32],
-    elapsed_ms: u64,
-    preflight: PreflightReport,
-}
-
+pub struct SandboxExportBytes { raw_ndjson: Vec<u8>, export_blake3: [u8; 32], elapsed_ms: u64, preflight: PreflightReport }
 impl SandboxExportBytes {
     pub fn raw_ndjson(&self) -> &[u8] { &self.raw_ndjson }
     pub fn export_blake3(&self) -> [u8; 32] { self.export_blake3 }
@@ -950,84 +606,43 @@ impl SandboxExportBytes {
     pub fn preflight(&self) -> &PreflightReport { &self.preflight }
 }
 
-/// Fail-closed audit of the sandbox crossing directory.
-///
-/// Enforces §9.2 item 3:
-/// - Reject ANY symlink (`symlink_metadata`, never following links)
-/// - Reject ANY `.olean` file escaping the sandbox
-/// - Reject ANY non-regular file (dir, fifo, socket, device)
-/// - Reject ANY unexpected filename other than `export.ndjson`
-/// - Reject missing `export.ndjson` or oversized file (`> max_export_bytes`)
-pub fn validate_crossing_output_dir(
-    crossing_dir: &Path,
-    max_export_bytes: usize,
-) -> Result<Vec<u8>, ReleaseDenial> {
+fn audit_single_regular_file_dir(
+    dir: &Path, expected_name: &str, max_bytes: u64, size_err_code: &'static str, dir_label: &str,
+) -> Result<PathBuf, ReleaseDenial> {
     let cross_err = |msg: String| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", msg);
-    let entries = fs::read_dir(crossing_dir)
-        .map_err(|e| cross_err(format!("failed reading sandbox crossing dir `{}`: {e}", crossing_dir.display())))?;
-    let mut export_file_path: Option<PathBuf> = None;
-    let mut entry_count: usize = 0;
-
+    let entries = fs::read_dir(dir).map_err(|e| cross_err(format!("read {dir_label} `{}`: {e}", dir.display())))?;
+    let (mut found, mut count) = (None, 0usize);
     for entry_res in entries {
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
-            return Err(cross_err(format!("sandbox crossing dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})")));
-        }
-        let entry = entry_res.map_err(|e| cross_err(format!("failed iterating sandbox crossing dir: {e}")))?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name_str = file_name.to_str().ok_or_else(|| cross_err("non-UTF-8 filename attempted to cross sandbox boundary".into()))?;
-        // CRITICAL: use `symlink_metadata` (lstat) — NEVER follow symlinks!
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| cross_err(format!("failed lstat on crossing artifact `{}`: {e}", path.display())))?;
+        count = count.saturating_add(1);
+        if count > MAX_OPTB_CROSSING_DIR_ENTRIES { return Err(cross_err(format!("{dir_label} exceeded file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})"))); }
+        let entry = entry_res.map_err(|e| cross_err(format!("iterate {dir_label}: {e}")))?;
+        let (path, fname) = (entry.path(), entry.file_name());
+        let name = fname.to_str().ok_or_else(|| cross_err(format!("non-UTF-8 filename in {dir_label}")))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| cross_err(format!("lstat `{}`: {e}", path.display())))?;
         let ft = meta.file_type();
-        if ft.is_symlink() { return Err(cross_err(format!("symlink `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
-        if name_str.ends_with(".olean") { return Err(cross_err(format!("untrusted .olean artifact `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
-        if !ft.is_file() { return Err(cross_err(format!("non-regular file `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
-        if name_str != "export.ndjson" { return Err(cross_err(format!("unexpected artifact `{name_str}` forbidden from crossing Option B sandbox boundary"))); }
-        if meta.len() > max_export_bytes as u64 {
-            return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("sandbox export.ndjson size {} exceeds strict quota of {max_export_bytes} bytes", meta.len())));
+        if ft.is_symlink() || !ft.is_file() || name != expected_name {
+            return Err(cross_err(format!("forbidden artifact `{name}` in {dir_label} (expected sole regular `{expected_name}`)")));
         }
-        export_file_path = Some(path);
+        if meta.len() > max_bytes { return Err(ReleaseDenial::new(size_err_code, format!("`{name}` size {} exceeds cap {max_bytes}", meta.len()))); }
+        found = Some(path);
     }
+    found.ok_or_else(|| ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", format!("{dir_label} missing expected `{expected_name}`")))
+}
 
-    let Some(export_path) = export_file_path else {
-        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "sandbox exited without producing crossing artifact `export.ndjson`"));
-    };
-    let file = fs::File::open(&export_path).map_err(|e| cross_err(format!("failed opening crossing `export.ndjson`: {e}")))?;
+pub fn validate_crossing_output_dir(crossing_dir: &Path, max_export_bytes: usize) -> Result<Vec<u8>, ReleaseDenial> {
+    let export_path = audit_single_regular_file_dir(crossing_dir, "export.ndjson", max_export_bytes as u64, "E_OPTB_EXPORT_QUOTA_EXCEEDED", "sandbox crossing dir")?;
+    let file = fs::File::open(&export_path).map_err(|e| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", format!("open `export.ndjson`: {e}")))?;
     let mut raw = Vec::new();
-    file.take((max_export_bytes as u64).saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| cross_err(format!("failed reading crossing `export.ndjson`: {e}")))?;
-    if raw.len() > max_export_bytes {
-        return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("sandbox export.ndjson stream exceeded strict quota of {max_export_bytes} bytes")));
-    }
-    if raw.is_empty() {
-        return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "sandbox produced empty export.ndjson"));
-    }
+    file.take((max_export_bytes as u64).saturating_add(1)).read_to_end(&mut raw)
+        .map_err(|e| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", format!("read `export.ndjson`: {e}")))?;
+    if raw.len() > max_export_bytes { return Err(ReleaseDenial::new("E_OPTB_EXPORT_QUOTA_EXCEEDED", format!("export.ndjson exceeded {max_export_bytes} bytes"))); }
+    if raw.is_empty() { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "sandbox produced empty export.ndjson")); }
     Ok(raw)
 }
 
-fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
-    reader: R,
-    max_bytes: usize,
-) -> thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>> {
-    thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut limited = reader.take((max_bytes as u64).saturating_add(1));
-        limited.read_to_end(&mut out)?;
-        if out.len() > max_bytes {
-            out.truncate(max_bytes);
-            Ok((out, true))
-        } else {
-            Ok((out, false))
-        }
-    })
-}
-
-fn is_resource_limit_exit(exit_code: Option<i32>, combined_diag: &str) -> bool {
+fn is_resource_limit_exit(exit_code: Option<i32>, diag: &str) -> bool {
     if matches!(exit_code, Some(134 | 137 | 139 | 152 | 153)) { return true; }
-    let lower = combined_diag.to_ascii_lowercase();
+    let lower = diag.to_ascii_lowercase();
     [
         "out of memory", "cannot allocate memory", "std::bad_alloc", "memory allocation",
         "cpu time limit", "file size limit", "maximum recursion depth", "deterministic timeout",
@@ -1036,68 +651,19 @@ fn is_resource_limit_exit(exit_code: Option<i32>, combined_diag: &str) -> bool {
     ].iter().any(|k| lower.contains(k))
 }
 
-/// Fail-closed host audit of the Stage 1 ephemeral work directory after the untrusted `lean`
-/// container has completely exited and been reaped:
-/// - Rejects ANY symlink (`symlink_metadata`), non-regular file, or filename other than
-///   `<mod_name>.olean` (`E_OPTB_FORBIDDEN_CROSSING_ARTIFACT`).
-/// - Rejects oversized `.olean` (`> max_olean_bytes`, `E_OPTB_SANDBOX_RESOURCE_LIMIT`).
-/// - Seals `<mod_name>.olean` (`0o400`) and `work_dir` (`0o500`) read-only before Stage 2.
-fn validate_and_seal_stage1_olean_dir(
-    work_dir: &Path,
-    mod_name: &str,
-    max_olean_bytes: u64,
-) -> Result<(), ReleaseDenial> {
-    let cross_err = |msg: String| ReleaseDenial::new("E_OPTB_FORBIDDEN_CROSSING_ARTIFACT", msg);
-    let expected_name = format!("{mod_name}.olean");
-    let mut found_path: Option<PathBuf> = None;
-    let mut entry_count: usize = 0;
-    let entries = fs::read_dir(work_dir)
-        .map_err(|e| cross_err(format!("failed reading stage-1 work dir `{}`: {e}", work_dir.display())))?;
-    for entry_res in entries {
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > MAX_OPTB_CROSSING_DIR_ENTRIES {
-            return Err(cross_err(format!("stage-1 work dir exceeded strict file-count cap ({MAX_OPTB_CROSSING_DIR_ENTRIES})")));
-        }
-        let entry = entry_res.map_err(|e| cross_err(format!("failed iterating stage-1 work dir: {e}")))?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let name_str = file_name.to_str().ok_or_else(|| cross_err("non-UTF-8 filename created in stage-1 work dir".into()))?;
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| cross_err(format!("failed lstat on stage-1 artifact `{}`: {e}", path.display())))?;
-        let ft = meta.file_type();
-        if ft.is_symlink() || !ft.is_file() || name_str != expected_name {
-            return Err(cross_err(format!("stage-1 untrusted elaboration planted forbidden artifact `{name_str}` (expected sole regular file `{expected_name}`)")));
-        }
-        if meta.len() > max_olean_bytes {
-            return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("stage-1 `.olean` size {} exceeds cap {max_olean_bytes}", meta.len())));
-        }
-        found_path = Some(path);
-    }
-    let Some(olean_path) = found_path else {
-        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", format!("stage-1 elaboration exited without producing `{expected_name}`")));
-    };
-    set_mode_optb(&olean_path, 0o400)?;
-    set_mode_optb(work_dir, 0o500)?;
-    Ok(())
-}
-
 fn open_seccomp_bpf_stdio(bpf_path: &Path) -> Result<Stdio, ReleaseDenial> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
         if !bpf_path.exists() {
-            fs::write(bpf_path, build_x86_64_seccomp_bpf())
-                .map_err(|e| setup_err(format!("failed writing Option B seccomp BPF filter: {e}")))?;
+            fs::write(bpf_path, build_x86_64_seccomp_bpf()).map_err(|e| setup_err(format!("write seccomp BPF: {e}")))?;
             set_mode_optb(bpf_path, 0o400)?;
         }
-        let bpf_file = fs::File::open(bpf_path)
-            .map_err(|e| setup_err(format!("failed opening Option B seccomp BPF filter: {e}")))?;
-        Ok(Stdio::from(bpf_file))
+        Ok(Stdio::from(fs::File::open(bpf_path).map_err(|e| setup_err(format!("open seccomp BPF: {e}")))?))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = bpf_path;
-        Err(ReleaseDenial::new("E_OPTB_SECCOMP_UNSUPPORTED", "Option B sandbox fails closed: Linux x86_64 cBPF seccomp enforcement is required"))
+        Err(ReleaseDenial::new("E_OPTB_SECCOMP_UNSUPPORTED", "Linux x86_64 cBPF seccomp enforcement required"))
     }
 }
 
@@ -1105,154 +671,80 @@ enum StageStdoutSink {
     Diag(thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>),
     SealedExport(thread::JoinHandle<Result<SealedExportFile, ReleaseDenial>>),
 }
-
-enum StageStdoutOut {
-    Diag,
-    SealedExport(SealedExportFile),
-}
+enum StageStdoutOut { Diag, SealedExport(SealedExportFile) }
 
 struct BwrapStageConfig<'a> {
-    elapsed_ms: &'a mut u64,
-    wall_timeout_ms: u64,
-    max_stdout_bytes: usize,
-    max_stderr_bytes: usize,
-    stdout_is_export: bool,
-    stage_label: &'a str,
+    elapsed_ms: &'a mut u64, wall_timeout_ms: u64, max_stdout_bytes: usize,
+    max_stderr_bytes: usize, stdout_is_export: bool, stage_label: &'a str,
 }
 
 fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig<'_>) -> Result<StageStdoutOut, ReleaseDenial> {
     let BwrapStageConfig { elapsed_ms, wall_timeout_ms, max_stdout_bytes, max_stderr_bytes, stdout_is_export, stage_label } = cfg;
-    let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
-    let fail_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", msg);
+    let fail = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", msg);
     cmd.stdin(seccomp_stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| setup_err(format!("failed spawning bwrap Option B {stage_label}: {e}")))?;
-    let stdout_pipe = child.stdout.take().ok_or_else(|| setup_err(format!("missing stdout pipe for bwrap Option B {stage_label}")))?;
-    let stderr_pipe = child.stderr.take().ok_or_else(|| setup_err(format!("missing stderr pipe for bwrap Option B {stage_label}")))?;
-    let stdout_sink = if stdout_is_export {
+    let mut child = cmd.spawn().map_err(|e| setup_err(format!("spawn bwrap {stage_label}: {e}")))?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| setup_err(format!("missing stdout for {stage_label}")))?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| setup_err(format!("missing stderr for {stage_label}")))?;
+    let mut stdout_sink = Some(if stdout_is_export {
         StageStdoutSink::SealedExport(thread::spawn(move || SealedExportFile::from_reader(stdout_pipe, max_stdout_bytes)))
     } else {
-        StageStdoutSink::Diag(spawn_bounded_pipe_reader(stdout_pipe, max_stdout_bytes))
+        StageStdoutSink::Diag(spawn_bounded_reader(stdout_pipe, max_stdout_bytes))
+    });
+    let mut stderr_handle = Some(spawn_bounded_reader(stderr_pipe, max_stderr_bytes));
+    let drop_sink = |opt: Option<StageStdoutSink>| match opt {
+        Some(StageStdoutSink::Diag(h)) => { let _ = h.join().is_err(); }
+        Some(StageStdoutSink::SealedExport(h)) => { let _ = h.join().is_err(); }
+        None => {}
     };
-    let stderr_handle = spawn_bounded_pipe_reader(stderr_pipe, max_stderr_bytes);
-
-    let join_sink_ignore = |s: StageStdoutSink| match s {
-        StageStdoutSink::Diag(h) => { let _ = h.join().is_err(); }
-        StageStdoutSink::SealedExport(h) => { let _ = h.join().is_err(); }
+    let status = wait_child_bounded(
+        &mut child, elapsed_ms, wall_timeout_ms,
+        "E_OPTB_SANDBOX_RESOURCE_LIMIT", "E_OPTB_SANDBOX_ESCAPE_OR_FAILED", &format!("Option B {stage_label}"),
+        || { drop_sink(stdout_sink.take()); if let Some(h) = stderr_handle.take() { let _ = h.join().is_err(); } },
+    )?;
+    let stderr_bytes = match join_bounded_pipe(
+        stderr_handle.take().ok_or_else(|| fail("stderr handle consumed".into()))?,
+        "E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "E_OPTB_SANDBOX_RESOURCE_LIMIT", stage_label, "stderr", max_stderr_bytes,
+    ) {
+        Ok(b) => b,
+        Err(e) => { drop_sink(stdout_sink.take()); return Err(e); }
     };
-    const POLL_INTERVAL_MS: u64 = 10;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if *elapsed_ms >= wall_timeout_ms {
-                    let _ = child.kill().is_err();
-                    let _ = child.wait().is_err();
-                    join_sink_ignore(stdout_sink);
-                    let _ = stderr_handle.join().is_err();
-                    return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} exceeded wall-clock timeout of {wall_timeout_ms} ms")));
-                }
-                thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-                *elapsed_ms = (*elapsed_ms).saturating_add(POLL_INTERVAL_MS);
-            }
-            Err(e) => {
-                let _ = child.kill().is_err();
-                let _ = child.wait().is_err();
-                join_sink_ignore(stdout_sink);
-                let _ = stderr_handle.join().is_err();
-                return Err(fail_err(format!("failed waiting on Option B {stage_label}: {e}")));
-            }
-        }
+    let classify_fail = |diag: String| {
+        let code = if is_resource_limit_exit(status.code(), &diag) { "E_OPTB_SANDBOX_RESOURCE_LIMIT" } else { "E_OPTB_SANDBOX_ESCAPE_OR_FAILED" };
+        ReleaseDenial::new(code, format!("Option B {stage_label} failed (exit {:?}): {diag}", status.code()))
     };
-
-    let (stderr_bytes, stderr_truncated) = stderr_handle.join()
-        .map_err(|_| fail_err(format!("Option B {stage_label} stderr reader panicked")))?
-        .map_err(|e| fail_err(format!("failed reading Option B {stage_label} stderr: {e}")))?;
-    if stderr_truncated {
-        join_sink_ignore(stdout_sink);
-        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} diagnostic output exceeded strict bound of {max_stderr_bytes} bytes")));
-    }
-
-    match stdout_sink {
+    match stdout_sink.take().ok_or_else(|| fail("stdout sink consumed".into()))? {
         StageStdoutSink::Diag(h) => {
-            let (stdout_bytes, stdout_truncated) = h.join()
-                .map_err(|_| fail_err(format!("Option B {stage_label} stdout reader panicked")))?
-                .map_err(|e| fail_err(format!("failed reading Option B {stage_label} stdout: {e}")))?;
-            if stdout_truncated {
-                return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} diagnostic output exceeded strict bound of {max_stdout_bytes} bytes")));
-            }
-            if !status.success() {
-                let diag = format!("{}\n{}", String::from_utf8_lossy(&stdout_bytes), String::from_utf8_lossy(&stderr_bytes));
-                let code = if is_resource_limit_exit(status.code(), &diag) { "E_OPTB_SANDBOX_RESOURCE_LIMIT" } else { "E_OPTB_SANDBOX_ESCAPE_OR_FAILED" };
-                return Err(ReleaseDenial::new(code, format!("Option B {stage_label} failed (exit {:?}): {diag}", status.code())));
-            }
+            let out_b = join_bounded_pipe(h, "E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "E_OPTB_SANDBOX_RESOURCE_LIMIT", stage_label, "stdout", max_stdout_bytes)?;
+            if !status.success() { return Err(classify_fail(format!("{}\n{}", String::from_utf8_lossy(&out_b), String::from_utf8_lossy(&stderr_bytes)))); }
             Ok(StageStdoutOut::Diag)
         }
         StageStdoutSink::SealedExport(h) => {
-            let sealed_res = h.join().map_err(|_| fail_err(format!("Option B {stage_label} stdout reader panicked")))?;
-            if let Err(ref denial) = sealed_res {
-                if denial.code == "E_OPTB_EXPORT_QUOTA_EXCEEDED" { return Err(denial.clone()); }
-            }
-            if !status.success() {
-                let diag = String::from_utf8_lossy(&stderr_bytes).into_owned();
-                let code = if is_resource_limit_exit(status.code(), &diag) { "E_OPTB_SANDBOX_RESOURCE_LIMIT" } else { "E_OPTB_SANDBOX_ESCAPE_OR_FAILED" };
-                return Err(ReleaseDenial::new(code, format!("Option B {stage_label} failed (exit {:?}): {diag}", status.code())));
-            }
+            let sealed_res = h.join().map_err(|_| fail(format!("{stage_label} stdout reader panicked")))?;
+            if let Err(ref d) = sealed_res { if d.code == "E_OPTB_EXPORT_QUOTA_EXCEEDED" { return Err(d.clone()); } }
+            if !status.success() { return Err(classify_fail(String::from_utf8_lossy(&stderr_bytes).into_owned())); }
             Ok(StageStdoutOut::SealedExport(sealed_res?))
         }
     }
 }
 
 fn new_hardened_bwrap_cmd(
-    bwrap_bin: &Path, lean_bin_dir: &Path, lean_sysroot: &Path,
-    lean_path_inside: &str, tmp_tmpfs_bytes_cap: u64, canonical_base_dir: Option<&Path>,
+    bwrap_bin: &Path, lean_bin_dir: &Path, lean_sysroot: &Path, lean_path_inside: &str,
+    tmp_cap: u64, canonical_base_dir: Option<&Path>,
 ) -> Command {
     let mut cmd = Command::new(bwrap_bin);
-    cmd.env_clear();
-    cmd.args(["--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--cap-drop", "ALL", "--die-with-parent", "--new-session", "--seccomp", "0", "--ro-bind", "/nix/store", "/nix/store"]);
+    cmd.env_clear().args(["--unshare-all", "--unshare-user", "--disable-userns", "--assert-userns-disabled", "--cap-drop", "ALL", "--die-with-parent", "--new-session", "--seccomp", "0", "--ro-bind", "/nix/store", "/nix/store"]);
     if let Some(base_dir) = canonical_base_dir { cmd.arg("--ro-bind").arg(base_dir).arg("/base"); }
-    cmd.args(["--proc", "/proc", "--dev", "/dev", "--size"]).arg(tmp_tmpfs_bytes_cap.to_string())
+    cmd.args(["--proc", "/proc", "--dev", "/dev", "--size"]).arg(tmp_cap.to_string())
         .args(["--tmpfs", "/tmp", "--chdir", "/work", "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "PATH"]).arg(lean_bin_dir)
-        .args(["--setenv", "LEAN_SYSROOT"]).arg(lean_sysroot)
-        .args(["--setenv", "LEAN_PATH", lean_path_inside]);
+        .args(["--setenv", "LEAN_SYSROOT"]).arg(lean_sysroot).args(["--setenv", "LEAN_PATH", lean_path_inside]);
     cmd
 }
 
-/// Elaborate untrusted producer `.lean` source and stream raw kernel NDJSON `ExportDag` bytes
-/// directly into a private `0o400` [`SealedExportFile`] (zero in-memory `Vec<u8>` copy) across
-/// TWO disposable OS-isolated `bwrap` + `prlimit` + cBPF seccomp containers.
 pub fn elaborate_and_export_in_sandbox_sealed(
     policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
     untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
 ) -> Result<SealedSandboxExport, ReleaseDenial> {
     let preflight = preflight_check_option_b_lean_source(untrusted_lean_source)?;
-    elaborate_and_export_in_sandbox_inner(policy, toolchain, mod_name, untrusted_lean_source, export_roots, read_only_base_olean_dir, preflight)
-}
-
-fn sealed_to_sandbox_export_bytes(sealed_export: SealedSandboxExport) -> Result<SandboxExportBytes, ReleaseDenial> {
-    let SealedSandboxExport { sealed, elapsed_ms, preflight } = sealed_export;
-    let export_blake3 = sealed.export_blake3();
-    let cap = usize::try_from(sealed.byte_len()).map_err(|_| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "sealed export size overflows usize"))?;
-    let mut raw_ndjson = Vec::with_capacity(cap);
-    sealed.open_verified()?.read_to_end(&mut raw_ndjson)
-        .map_err(|e| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("failed reading sealed export bytes: {e}")))?;
-    Ok(SandboxExportBytes { raw_ndjson, export_blake3, elapsed_ms, preflight })
-}
-
-/// Compatibility wrapper around [`elaborate_and_export_in_sandbox_sealed`] returning an in-memory
-/// [`SandboxExportBytes`] buffer for callers/tests inspecting raw NDJSON slices directly.
-pub fn elaborate_and_export_in_sandbox(
-    policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
-    untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
-) -> Result<SandboxExportBytes, ReleaseDenial> {
-    sealed_to_sandbox_export_bytes(elaborate_and_export_in_sandbox_sealed(policy, toolchain, mod_name, untrusted_lean_source, export_roots, read_only_base_olean_dir)?)
-}
-
-fn elaborate_and_export_in_sandbox_inner(
-    policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
-    untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
-    preflight: PreflightReport,
-) -> Result<SealedSandboxExport, ReleaseDenial> {
     let OptionBSandboxPolicy {
         cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap,
         out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, max_diag_bytes,
@@ -1260,68 +752,58 @@ fn elaborate_and_export_in_sandbox_inner(
     } = *policy;
 
     validate_safe_lean_ident(mod_name, "module name")?;
-    if mod_name.contains('.') {
-        return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("Option B top-level sandbox module `{mod_name}` must be a single segment")));
-    }
-    if export_roots.is_empty() {
-        return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "export_roots must contain at least one target declaration"));
-    }
+    if mod_name.contains('.') { return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("module `{mod_name}` must be a single segment"))); }
+    if export_roots.is_empty() { return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "export_roots must be non-empty")); }
     for root in export_roots { validate_safe_lean_ident(root, "export root")?; }
 
-    // Canonicalize all host paths BEFORE entering the sandbox (Invariant #4).
-    let canonical_lean = fs::canonicalize(toolchain.lean_bin()).map_err(|e| setup_err(format!("failed canonicalizing lean binary `{}`: {e}", toolchain.lean_bin().display())))?;
-    let canonical_leanexport = fs::canonicalize(toolchain.leanexport_bin()).map_err(|e| setup_err(format!("failed canonicalizing leanexport binary `{}`: {e}", toolchain.leanexport_bin().display())))?;
-    let lean_bin_dir = canonical_lean.parent().ok_or_else(|| setup_err("canonical lean binary has no parent bin directory".to_string()))?;
-    let lean_sysroot = lean_bin_dir.parent().ok_or_else(|| setup_err("canonical lean bin directory has no parent sysroot".to_string()))?;
-    let canonical_base_dir = match read_only_base_olean_dir {
-        Some(dir) => Some(fs::canonicalize(dir).map_err(|e| setup_err(format!("failed canonicalizing base olean dir `{}`: {e}", dir.display())))?),
-        None => None,
-    };
+    let canon = |p: &Path, lbl: &str| fs::canonicalize(p).map_err(|e| setup_err(format!("canonicalize {lbl} `{}`: {e}", p.display())));
+    let canonical_lean = canon(toolchain.lean_bin(), "lean")?;
+    let canonical_leanexport = canon(toolchain.leanexport_bin(), "leanexport")?;
+    let lean_bin_dir = canonical_lean.parent().ok_or_else(|| setup_err("lean has no parent bin dir".into()))?;
+    let lean_sysroot = lean_bin_dir.parent().ok_or_else(|| setup_err("lean bin has no parent sysroot".into()))?;
+    let canonical_base_dir = read_only_base_olean_dir.map(|d| canon(d, "base olean dir")).transpose()?;
 
     let ephemeral = EphemeralPrivateDir::create("sandbox")?;
     let input_dir = create_private_subdir(ephemeral.path(), "input", 0o700)?;
     let stage1_work = create_private_subdir(ephemeral.path(), "work", 0o700)?;
     let src_file = input_dir.join(format!("{mod_name}.lean"));
-    fs::write(&src_file, untrusted_lean_source.as_bytes()).map_err(|e| setup_err(format!("failed staging untrusted lean input: {e}")))?;
-    set_mode_optb(&src_file, 0o400)?;
-    set_mode_optb(&input_dir, 0o500)?;
+    fs::write(&src_file, untrusted_lean_source.as_bytes()).map_err(|e| setup_err(format!("stage lean input: {e}")))?;
+    set_mode_optb(&src_file, 0o400)?; set_mode_optb(&input_dir, 0o500)?;
 
     let bpf_path = ephemeral.path().join("seccomp.bpf");
     let stage1_seccomp = open_seccomp_bpf_stdio(&bpf_path)?;
-    let tmp_tmpfs_bytes_cap = work_tmpfs_bytes_cap.clamp(1024 * 1024, 64 * 1024 * 1024);
-    // CRITICAL (P0-2): Verus-verified `/base` strictly BEFORE `/work` so untrusted `.olean`s cannot shadow base modules.
+    let tmp_cap = work_tmpfs_bytes_cap.clamp(1024 * 1024, 64 * 1024 * 1024);
     use noble_pcc_elf_core::tcb_parsers::base_olean_stage_core::{validate_sandbox_lean_path_order, LeanPathEntryKind};
     let (lean_path_inside, lp_kinds): (&str, &[LeanPathEntryKind]) = if canonical_base_dir.is_some() {
         ("/base:/work", &[LeanPathEntryKind::StagedBaseDir, LeanPathEntryKind::OutOleanDir])
     } else {
         ("/work", &[LeanPathEntryKind::OutOleanDir])
     };
-    validate_sandbox_lean_path_order(canonical_base_dir.is_some(), lp_kinds)
-        .map_err(|e| setup_err(format!("invalid sandbox LEAN_PATH order: {e:?}")))?;
+    validate_sandbox_lean_path_order(canonical_base_dir.is_some(), lp_kinds).map_err(|e| setup_err(format!("invalid sandbox LEAN_PATH order: {e:?}")))?;
     let mut elapsed_ms = 0u64;
+    let prlimit_args = |fsize: u64| [
+        format!("--cpu={cpu_seconds_cap}"), format!("--as={address_space_bytes_cap}"),
+        format!("--fsize={fsize}"), format!("--nproc={nproc_cap}"),
+        format!("--nofile={OPTB_SANDBOX_NOFILE_CAP}"), "--".to_string(),
+    ];
 
-    // Stage 1: Untrusted `lean` elaboration ONLY (NO `/out`, NO export stdout pipe, direct exec).
-    let mut cmd1 = new_hardened_bwrap_cmd(bwrap_bin, lean_bin_dir, lean_sysroot, lean_path_inside, tmp_tmpfs_bytes_cap, canonical_base_dir.as_deref());
+    let mut cmd1 = new_hardened_bwrap_cmd(bwrap_bin, lean_bin_dir, lean_sysroot, lean_path_inside, tmp_cap, canonical_base_dir.as_deref());
     cmd1.arg("--ro-bind").arg(&input_dir).arg("/in").arg("--bind").arg(&stage1_work).arg("/work").arg("--")
-        .arg(prlimit_bin)
-        .args([format!("--cpu={cpu_seconds_cap}"), format!("--as={address_space_bytes_cap}"), format!("--fsize={work_tmpfs_bytes_cap}"), format!("--nproc={nproc_cap}"), format!("--nofile={OPTB_SANDBOX_NOFILE_CAP}"), "--".to_string()])
+        .arg(prlimit_bin).args(prlimit_args(work_tmpfs_bytes_cap))
         .arg(&canonical_lean).args(["-j", "1", "-R", "/in", "-o"]).arg(format!("/work/{mod_name}.olean")).arg(format!("/in/{mod_name}.lean"));
     let _ = run_bwrap_stage(cmd1, stage1_seccomp, BwrapStageConfig {
         elapsed_ms: &mut elapsed_ms, wall_timeout_ms, max_stdout_bytes: max_diag_bytes,
         max_stderr_bytes: max_diag_bytes, stdout_is_export: false, stage_label: "stage-1 untrusted lean",
     })?;
 
-    // Host lstat-audits `stage1_work` (sole regular `<mod>.olean` only) and seals it `0o400`/`0o500`.
-    validate_and_seal_stage1_olean_dir(&stage1_work, mod_name, work_tmpfs_bytes_cap)?;
+    let olean_path = audit_single_regular_file_dir(&stage1_work, &format!("{mod_name}.olean"), work_tmpfs_bytes_cap, "E_OPTB_SANDBOX_RESOURCE_LIMIT", "stage-1 work dir")?;
+    set_mode_optb(&olean_path, 0o400)?; set_mode_optb(&stage1_work, 0o500)?;
 
-    // Stage 2: Fresh disposable `bwrap`+`seccomp` container running ONLY pinned `leanexport`
-    // with `/work` strictly `--ro-bind` (ZERO untrusted code executes in Stage 2).
     let stage2_seccomp = open_seccomp_bpf_stdio(&bpf_path)?;
     let fsize_cap = (max_export_bytes as u64).saturating_add(1).max(MIN_SANDBOX_FSIZE_BYTES);
-    let mut cmd2 = new_hardened_bwrap_cmd(bwrap_bin, lean_bin_dir, lean_sysroot, lean_path_inside, tmp_tmpfs_bytes_cap, canonical_base_dir.as_deref());
+    let mut cmd2 = new_hardened_bwrap_cmd(bwrap_bin, lean_bin_dir, lean_sysroot, lean_path_inside, tmp_cap, canonical_base_dir.as_deref());
     cmd2.arg("--ro-bind").arg(&stage1_work).arg("/work").arg("--size").arg(out_tmpfs_bytes_cap.to_string()).args(["--tmpfs", "/out", "--"])
-        .arg(prlimit_bin)
-        .args([format!("--cpu={cpu_seconds_cap}"), format!("--as={address_space_bytes_cap}"), format!("--fsize={fsize_cap}"), format!("--nproc={nproc_cap}"), format!("--nofile={OPTB_SANDBOX_NOFILE_CAP}"), "--".to_string()])
+        .arg(prlimit_bin).args(prlimit_args(fsize_cap))
         .arg(shell_bin).args(["-eu", "-c", "exec </dev/null; exp_bin=\"$1\"; cat_bin=\"$2\"; mod=\"$3\"; shift 3; \"$exp_bin\" \"$mod\" -- \"$@\" > /out/export.ndjson; \"$cat_bin\" /out/export.ndjson", "optb-export"])
         .arg(&canonical_leanexport).arg(cat_bin).arg(mod_name);
     for root in export_roots { cmd2.arg(root); }
@@ -1329,113 +811,58 @@ fn elaborate_and_export_in_sandbox_inner(
         elapsed_ms: &mut elapsed_ms, wall_timeout_ms, max_stdout_bytes: max_export_bytes,
         max_stderr_bytes: max_diag_bytes, stdout_is_export: true, stage_label: "stage-2 pinned leanexport",
     })? else {
-        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "stage-2 export returned unexpected diagnostic stdout variant"));
+        return Err(ReleaseDenial::new("E_OPTB_SANDBOX_ESCAPE_OR_FAILED", "stage-2 returned unexpected stdout variant"));
     };
     Ok(SealedSandboxExport { sealed, elapsed_ms, preflight })
 }
 
-// ============================================================================
-// 2. Clean Consumer-Owned External ExportDag Verifier (`VerifiedOptionBExport`)
-// ============================================================================
+pub fn elaborate_and_export_in_sandbox(
+    policy: &OptionBSandboxPolicy, toolchain: &PinnedToolchain, mod_name: &str,
+    untrusted_lean_source: &str, export_roots: &[&str], read_only_base_olean_dir: Option<&Path>,
+) -> Result<SandboxExportBytes, ReleaseDenial> {
+    let SealedSandboxExport { sealed, elapsed_ms, preflight } = elaborate_and_export_in_sandbox_sealed(
+        policy, toolchain, mod_name, untrusted_lean_source, export_roots, read_only_base_olean_dir,
+    )?;
+    let export_blake3 = sealed.export_blake3();
+    let cap = usize::try_from(sealed.byte_len()).map_err(|_| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", "export size overflow"))?;
+    let mut raw_ndjson = Vec::with_capacity(cap);
+    sealed.open_verified()?.read_to_end(&mut raw_ndjson)
+        .map_err(|e| ReleaseDenial::new("E_OPTB_SEALED_EXPORT_TAMPERED", format!("read sealed export: {e}")))?;
+    Ok(SandboxExportBytes { raw_ndjson, export_blake3, elapsed_ms, preflight })
+}
 
-/// Exact structural Lean kernel expression AST supplied by the trusted consumer.
-///
-/// Every node is matched structurally against the exported theorem/def DAG (after stripping
-/// transparent `MData` wrappers), including universe `Sort` level, `Lam.ty`, and `LetE.ty`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionBExprAst {
-    BVar(u64),
-    Sort(u64),
-    Const(String),
-    App(Box<OptionBExprAst>, Box<OptionBExprAst>),
-    Lam {
-        ty: Box<OptionBExprAst>,
-        body: Box<OptionBExprAst>,
-    },
-    ForallE {
-        ty: Box<OptionBExprAst>,
-        body: Box<OptionBExprAst>,
-    },
-    LetE {
-        ty: Box<OptionBExprAst>,
-        val: Box<OptionBExprAst>,
-        body: Box<OptionBExprAst>,
-    },
-    Proj {
-        type_name: String,
-        idx: u64,
-        struct_expr: Box<OptionBExprAst>,
-    },
-    NatVal(String),
-    StrVal(String),
+    BVar(u64), Sort(u64), Const(String), App(Box<OptionBExprAst>, Box<OptionBExprAst>),
+    Lam { ty: Box<OptionBExprAst>, body: Box<OptionBExprAst> },
+    ForallE { ty: Box<OptionBExprAst>, body: Box<OptionBExprAst> },
+    LetE { ty: Box<OptionBExprAst>, val: Box<OptionBExprAst>, body: Box<OptionBExprAst> },
+    Proj { type_name: String, idx: u64, struct_expr: Box<OptionBExprAst> },
+    NatVal(String), StrVal(String),
 }
-
 impl OptionBExprAst {
-    pub fn app(func: Self, arg: Self) -> Self {
-        Self::App(Box::new(func), Box::new(arg))
-    }
-
-    pub fn app_chain(head: Self, args: Vec<Self>) -> Self {
-        let mut cur = head;
-        for arg in args {
-            cur = Self::app(cur, arg);
-        }
-        cur
-    }
+    pub fn app(func: Self, arg: Self) -> Self { Self::App(Box::new(func), Box::new(arg)) }
+    pub fn app_chain(head: Self, args: Vec<Self>) -> Self { args.into_iter().fold(head, Self::app) }
 }
 
-/// Closed authority enum distinguishing consumer-generated theorem statements (Soundness Audit C2)
 pub use super::receipt::OptionBStatementAuthority;
 
-/// Consumer-derived binding check enforced on a named declaration inside an Option B `ExportDag`
-/// (closes P0-1, C1, and H1: prevents detached hex strings, unbound `prog`/`entryPre`, and fake
-/// behavioral spec claims).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionBExpectedDefValue {
-    /// Exact structural Lean kernel AST match on a monomorphic `def`'s value expression
-    /// (e.g. consumer-derived `StoreWorldProg` or `StoreWorldEntryPre` from parsed `.nssa`).
     ExactDefValueAst(OptionBExprAst),
-    /// Evaluate a concrete `List UInt8` (`is_chunked_list = false`) or `List (List UInt8)`
-    /// (`is_chunked_list = true`) `def` value directly from the exported DAG into raw bytes and
-    /// enforce exact byte length and BLAKE3 digest equality.
-    ByteListMatchingBlake3 {
-        is_chunked_list: bool,
-        expected_blake3: [u8; 32],
-        expected_len: usize,
-    },
-    /// Exact structural Lean kernel AST match on a companion monomorphic `thm` type
-    /// (e.g. a constructive `NobleNonVacuous` witness or `prog_eq` equivalence theorem).
+    ByteListMatchingBlake3 { is_chunked_list: bool, expected_blake3: [u8; 32], expected_len: usize },
     CompanionTheoremAst(OptionBExprAst),
-    /// Consumer-pinned behavioral specification binding tying a named monomorphic `def` value AST
-    /// (referenced by the target theorem) or behavioral spec `thm` type AST (referencing a bound
-    /// artifact/program constant from the target theorem) to its frozen `expected_ast_blake3`.
-    ///
-    /// A declaration pin is not a behavioral relation and never elevates generic exports.
-    BehavioralSpecAstDigest {
-        expected_ast_blake3: [u8; 32],
-    },
+    BehavioralSpecAstDigest { expected_ast_blake3: [u8; 32] },
 }
 
-/// Named consumer-derived declaration requirement bound into [`OptionBTargetBinding`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OptionBExpectedDef {
-    pub name: String,
-    pub expected: OptionBExpectedDefValue,
-}
+pub struct OptionBExpectedDef { pub name: String, pub expected: OptionBExpectedDefValue }
 
-/// Consumer-supplied 4-layer hash-addressed binding tying an Option B proof export to an exact
-/// `(spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3)` identity tuple,
-/// target theorem name, AND consumer-derived `expected_defs` (including at least one concrete
-/// `ByteListMatchingBlake3` binding `artifact_blake3` directly in the exported kernel DAG).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionBTargetBinding {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub candidate_ssa_blake3: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-    pub theorem_name: String,
-    pub expected_defs: Vec<OptionBExpectedDef>,
+    pub spec_id: [u8; 32], pub contract_id: [u8; 32], pub abi_id: [u8; 32],
+    pub candidate_ssa_blake3: [u8; 32], pub artifact_blake3: [u8; 32],
+    pub theorem_name: String, pub expected_defs: Vec<OptionBExpectedDef>,
 }
 
 /// Protected Noble semantics namespace prefixes owned exclusively by compiled-in base closures
@@ -1724,48 +1151,37 @@ const PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS: &[(&str, &str)] = &[
 ];
 
 impl OptionBPinnedBaseClosure {
-    /// Compiled-in minimal-definition `NobleBaseDefs` + Lean 4.35 core prelude base closure
-    /// (`1,385` base decls vs `5,500+` full `X86_64StoreWorldSem` decls).
     pub fn compiled_in_noble_base_defs() -> Self {
-        let required: BTreeMap<String, [u8; 32]> = PINNED_OPTB_NOBLE_BASE_DEFS_REQUIRED_DECLS
-            .iter().map(|&(name, hex)| (name.to_string(), decode_hex32_const(hex))).collect();
-        let allowed: BTreeMap<String, [u8; 32]> = PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS
-            .iter().chain(PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS.iter())
-            .map(|&(name, hex)| (name.to_string(), decode_hex32_const(hex))).collect();
         let mut protected: Vec<String> = OPTB_PROTECTED_NOBLE_NAMESPACES.iter().map(|s| (*s).to_string()).collect();
         protected.push("NobleBaseDefs".to_string());
-        Self { closure_id: "compiled-in-noble-base-defs/v1", required_decl_digests: required, allowed_base_decl_digests: allowed, protected_namespace_prefixes: protected }
-    }
-    #[cfg(test)]
-    pub fn compiled_in_minimal() -> Self {
-        let allowed = PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS.iter().map(|&(n, h)| (n.to_string(), decode_hex32_const(h))).collect();
-        Self {
-            closure_id: "compiled-in-minimal/v2", required_decl_digests: BTreeMap::new(), allowed_base_decl_digests: allowed,
-            protected_namespace_prefixes: OPTB_PROTECTED_NOBLE_NAMESPACES.iter().map(|s| (*s).to_string()).collect(),
-        }
+        Self::from_pin_slices("compiled-in-noble-base-defs/v1", PINNED_OPTB_NOBLE_BASE_DEFS_REQUIRED_DECLS, PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS, protected)
     }
 
-    /// Compiled-in pinned `X86_64StoreWorldSem` + Lean 4.35 core prelude base closure.
     pub fn compiled_in_store_world() -> Self {
-        let required = PINNED_OPTB_STORE_WORLD_REQUIRED_DECLS.iter().map(|&(n, h)| (n.to_string(), decode_hex32_const(h))).collect();
-        let allowed = PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS.iter().chain(PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS.iter())
-            .map(|&(n, h)| (n.to_string(), decode_hex32_const(h))).collect();
+        Self::from_pin_slices("compiled-in-store-world/v2", PINNED_OPTB_STORE_WORLD_REQUIRED_DECLS, PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS, OPTB_PROTECTED_NOBLE_NAMESPACES.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    fn from_pin_slices(closure_id: &'static str, req: &[(&str, &str)], extra_allowed: &[(&str, &str)], protected: Vec<String>) -> Self {
+        fn decode_pins<'a>(it: &'a [(&'a str, &'a str)]) -> impl Iterator<Item = (String, [u8; 32])> + 'a {
+            it.iter().map(|&(n, h)| (n.to_string(), decode_hex32_const(h)))
+        }
         Self {
-            closure_id: "compiled-in-store-world/v2", required_decl_digests: required, allowed_base_decl_digests: allowed,
-            protected_namespace_prefixes: OPTB_PROTECTED_NOBLE_NAMESPACES.iter().map(|s| (*s).to_string()).collect(),
+            closure_id,
+            required_decl_digests: decode_pins(req).collect(),
+            allowed_base_decl_digests: decode_pins(PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS).chain(decode_pins(extra_allowed)).collect(),
+            protected_namespace_prefixes: protected,
         }
     }
 
-    /// Deterministic BLAKE3 digest of this compiled-in base closure for `VerifiedSpecProfileManifest`.
     pub fn closure_blake3(&self) -> [u8; 32] {
         let Self { closure_id, ref required_decl_digests, ref allowed_base_decl_digests, ref protected_namespace_prefixes } = *self;
         let mut h = blake3::Hasher::new();
         h.update(b"noble-pcc-optb-base-closure/v2\0");
         h.update(closure_id.as_bytes()); h.update(&[0u8]);
-        h.update(&(required_decl_digests.len() as u64).to_le_bytes());
-        for (k, v) in required_decl_digests { h.update(k.as_bytes()); h.update(&[0u8]); h.update(v); }
-        h.update(&(allowed_base_decl_digests.len() as u64).to_le_bytes());
-        for (k, v) in allowed_base_decl_digests { h.update(k.as_bytes()); h.update(&[0u8]); h.update(v); }
+        for map in [required_decl_digests, allowed_base_decl_digests] {
+            h.update(&(map.len() as u64).to_le_bytes());
+            for (k, v) in map { h.update(k.as_bytes()); h.update(&[0u8]); h.update(v); }
+        }
         h.update(&(protected_namespace_prefixes.len() as u64).to_le_bytes());
         for p in protected_namespace_prefixes { h.update(p.as_bytes()); h.update(&[0u8]); }
         *h.finalize().as_bytes()
@@ -1777,24 +1193,13 @@ impl OptionBPinnedBaseClosure {
     pub fn protected_namespace_prefixes(&self) -> &[String] { &self.protected_namespace_prefixes }
 }
 
-/// Sealed, consumer-verified Option B export DAG backed by a `0o400` [`SealedExportFile`]
-/// (zero in-memory `raw_ndjson: Vec<u8>` copy).
-///
-/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedOptionBExport {
-    sealed: SealedExportFile,
-    base_closure_blake3: [u8; 32],
-    target_theorem_ast_blake3: [u8; 32],
-    dag_decl_count: usize,
-    dag_top_level_decl_count: usize,
-    format_version: String,
-    axioms: Vec<String>,
-    binding: OptionBTargetBinding,
-    verification_depth: VerificationDepth,
+    sealed: SealedExportFile, base_closure_blake3: [u8; 32], target_theorem_ast_blake3: [u8; 32],
+    dag_decl_count: usize, dag_top_level_decl_count: usize, format_version: String,
+    axioms: Vec<String>, binding: OptionBTargetBinding, verification_depth: VerificationDepth,
     statement_authority: OptionBStatementAuthority,
 }
-
 impl VerifiedOptionBExport {
     pub fn sealed_export(&self) -> &SealedExportFile { &self.sealed }
     pub fn export_blake3(&self) -> [u8; 32] { self.sealed.export_blake3() }
@@ -1810,18 +1215,12 @@ impl VerifiedOptionBExport {
     pub const fn statement_authority(&self) -> OptionBStatementAuthority { self.statement_authority }
 }
 
-// ============================================================================
-// Single Unified Option B ExportDag Adapter (delegated to noble_verify_core::option_b_dag)
-// ============================================================================
-
 use noble_verify_core::option_b_dag::{
     ByteListLayout, ExportDag, ExportDecl, ExportDeclDigestCtx, ExportDeclKind, ExportExpr,
     ExportLit, ExportNameArena, OptionBNoStdError, OptionBNoStdExprAst,
     E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
     E_NOSTD_OPTB_INVALID_NAT_LIT, E_NOSTD_OPTB_PARSE_INVALID, E_NOSTD_OPTB_STMT_MISMATCH,
 };
-
-pub(super) type DeclDigestCtx = ExportDeclDigestCtx;
 
 fn map_dag_err(err: OptionBNoStdError) -> ReleaseDenial {
     let code = match err.code {
@@ -1849,207 +1248,131 @@ fn to_nostd_expr_ast(ast: &OptionBExprAst) -> OptionBNoStdExprAst {
     }
 }
 
-pub(super) struct OptionBExportDag {
-    dag: ExportDag,
-}
+pub(super) struct OptionBExportDag { dag: ExportDag }
 
 impl OptionBExportDag {
-    pub(super) fn top_level_decl_count(&self) -> usize { self.dag.top_level_decl_count() }
     fn names(&self) -> &ExportNameArena { self.dag.names() }
     fn decls(&self) -> &BTreeMap<u32, ExportDecl> { self.dag.decls() }
-    fn axioms(&self) -> &BTreeSet<u32> { self.dag.axioms() }
-    fn format_version(&self) -> Option<&str> { self.dag.format_version() }
-    fn inductive_siblings(&self, nm: u32) -> Option<&[u32]> { self.dag.inductive_siblings(nm) }
     fn get_def(&self, name: u32) -> Option<&ExportDecl> { self.dag.get_decl(name).filter(|d| d.kind == ExportDeclKind::Def) }
     fn get_thm(&self, name: u32) -> Option<&ExportDecl> { self.dag.get_decl(name).filter(|d| d.kind == ExportDeclKind::Thm) }
 
-    pub(super) fn parse_sealed(sealed: &SealedExportFile) -> Result<Self, ReleaseDenial> { Self::parse_reader(sealed.open_verified()?) }
-
-    pub(super) fn parse_reader<R: std::io::Read>(reader: R) -> Result<Self, ReleaseDenial> {
-        let mut dag = Self { dag: ExportDag::new_empty() };
-        let (_, any_non_empty) = dag.parse_ndjson_lines_into(reader, 0)?;
-        if !any_non_empty { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty")); }
-        Ok(dag)
-    }
-
-    pub(super) fn parse_ndjson_lines_into<R: std::io::Read>(&mut self, reader: R, start_line_no: usize) -> Result<(usize, bool), ReleaseDenial> {
-        let inv = |msg: String| ReleaseDenial::new("E_OPTB_EXPORT_INVALID", msg);
-        let (mut buf_reader, mut line_buf, mut line_no, mut any_non_empty) =
-            (BufReader::with_capacity(64 * 1024, reader), Vec::with_capacity(4096), start_line_no, false);
+    fn parse_reader<R: std::io::Read>(reader: R) -> Result<Self, ReleaseDenial> {
+        let mut dag = ExportDag::new_empty();
+        let (mut r, mut buf, mut line_no, mut any) = (BufReader::with_capacity(64 * 1024, reader), Vec::with_capacity(4096), 0usize, false);
         loop {
-            line_buf.clear();
-            let read_n = (&mut buf_reader).take((MAX_OPTB_NDJSON_LINE_BYTES as u64).saturating_add(1))
-                .read_until(b'\n', &mut line_buf)
-                .map_err(|e| inv(format!("Option B NDJSON read error at line {}: {e}", line_no.saturating_add(1))))?;
-            if read_n == 0 { break; }
+            buf.clear();
+            let n = (&mut r).take((MAX_OPTB_NDJSON_LINE_BYTES as u64).saturating_add(1)).read_until(b'\n', &mut buf)
+                .map_err(|e| ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("NDJSON read error at line {}: {e}", line_no.saturating_add(1))))?;
+            if n == 0 { break; }
             line_no = line_no.saturating_add(1);
-            if line_buf.len() > MAX_OPTB_NDJSON_LINE_BYTES {
-                return Err(inv(format!("Option B NDJSON line {line_no} exceeded {MAX_OPTB_NDJSON_LINE_BYTES}-byte limit")));
-            }
-            if self.dag.ingest_ndjson_line(&line_buf, line_no).map_err(map_dag_err)? {
-                any_non_empty = true;
-            }
+            if buf.len() > MAX_OPTB_NDJSON_LINE_BYTES { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("Option B NDJSON line {line_no} exceeded {MAX_OPTB_NDJSON_LINE_BYTES}-byte limit"))); }
+            if dag.ingest_ndjson_line(&buf, line_no).map_err(map_dag_err)? { any = true; }
         }
-        Ok((line_no, any_non_empty))
+        if !any { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON is empty")); }
+        Ok(Self { dag })
     }
 
-    fn compute_transitive_decl_digest(&self, name: u32, ctx: &mut DeclDigestCtx, decl_depth: usize) -> Result<([u8; 32], bool), ReleaseDenial> {
-        self.dag.compute_transitive_decl_digest_with_detail(name, ctx, decl_depth).map_err(map_dag_err)
+    fn verify_exact_ast(&self, expr_id: u64, expected: &OptionBExprAst) -> Result<(), ReleaseDenial> {
+        self.dag.verify_exact_ast_public(expr_id, &to_nostd_expr_ast(expected), "E_OPTB_PROPOSITION_MISMATCH").map_err(map_dag_err)
     }
 
-    fn expr_merkle_digest(&self, id: u64) -> Result<[u8; 32], ReleaseDenial> {
-        self.dag.expr_merkle_digest(id).map_err(map_dag_err)
+    fn require_mono_def(&self, name: &str, role: &str) -> Result<(u32, &ExportDecl, u64), ReleaseDenial> {
+        let bind = |m: String| ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", m);
+        let key = self.names().lookup_dotted(name).ok_or_else(|| bind(format!("export DAG omits required {role} `{name}`")))?;
+        let def = self.get_def(key).ok_or_else(|| bind(format!("export DAG omits required {role} `{name}`")))?;
+        if !def.level_params.is_empty() { return Err(bind(format!("{role} `{name}` has non-empty levelParams"))); }
+        let val = def.value_expr.ok_or_else(|| bind(format!("{role} `{name}` has no value expression")))?;
+        Ok((key, def, val))
     }
 
-    fn collect_expr_deps(&self, root_expr_id: u64, out: &mut BTreeSet<u32>) -> Result<(), ReleaseDenial> {
-        self.dag.collect_expr_deps_public(root_expr_id, out).map_err(map_dag_err)
+    fn require_mono_thm(&self, name: &str, role: &str) -> Result<(u32, &ExportDecl), ReleaseDenial> {
+        let key = self.names().lookup_dotted(name).ok_or_else(|| ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("missing {role} `{name}`")))?;
+        let thm = self.get_thm(key).ok_or_else(|| ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("missing {role} `{name}`")))?;
+        if !thm.level_params.is_empty() { return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("{role} `{name}` has non-empty levelParams"))); }
+        Ok((key, thm))
     }
 
-    fn verify_exact_ast(&self, expr_id: u64, expected: &OptionBExprAst, _depth: usize) -> Result<(), ReleaseDenial> {
-        let nostd = to_nostd_expr_ast(expected);
-        self.dag.verify_exact_ast_public(expr_id, &nostd, "E_OPTB_PROPOSITION_MISMATCH").map_err(map_dag_err)
-    }
-
-    fn require_authorized_prelude(&self, nm: u32, authorized_base: &BTreeSet<u32>, role: &str) -> Result<(), ReleaseDenial> {
-        self.dag.require_authorized_prelude_public(nm, authorized_base, role).map_err(map_dag_err)
-    }
-
-    fn decode_bytes_expr(&self, root_id: u64, is_chunked_list: bool, authorized_base: &BTreeSet<u32>) -> Result<Vec<u8>, ReleaseDenial> {
-        let layout = if is_chunked_list { ByteListLayout::ChunkedListU8 } else { ByteListLayout::FlatU8 };
-        self.dag.decode_bytes_expr_public(root_id, layout, authorized_base).map_err(map_dag_err)
-    }
-
-    fn collect_nonbase_const_refs(&self, root_expr_id: u64, authorized_base: &BTreeSet<u32>) -> Result<BTreeSet<u32>, ReleaseDenial> {
+    fn collect_nonbase_const_refs(&self, root_expr_id: u64, auth_base: &BTreeSet<u32>) -> Result<BTreeSet<u32>, ReleaseDenial> {
         let mut deps = BTreeSet::new();
-        self.collect_expr_deps(root_expr_id, &mut deps)?;
-        let mut nonbase = BTreeSet::new();
-        for dep in deps {
-            if authorized_base.contains(&dep) { continue; }
-            if !self.decls().contains_key(&dep) && OPTB_PROTECTED_PRELUDE_NAMESPACES.iter().any(|p| self.names().in_protected_namespace(dep, p)) {
-                continue;
-            }
-            nonbase.insert(dep);
-        }
-        Ok(nonbase)
+        self.dag.collect_expr_deps_public(root_expr_id, &mut deps).map_err(map_dag_err)?;
+        Ok(deps.into_iter().filter(|&dep| {
+            !auth_base.contains(&dep)
+                && (self.decls().contains_key(&dep) || !OPTB_PROTECTED_PRELUDE_NAMESPACES.iter().any(|p| self.names().in_protected_namespace(dep, p)))
+        }).collect())
     }
 
     fn verify_bound_string_def(&self, def_name: &str, expected_str: &str) -> Result<(), ReleaseDenial> {
-        let mis = |m: String| ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", m);
-        let key = self.names().lookup_dotted(def_name).ok_or_else(|| mis(format!("export DAG omits required identity binding def `{def_name}`")))?;
-        let def = self.get_def(key).ok_or_else(|| mis(format!("export DAG omits required identity binding def `{def_name}`")))?;
-        if !def.level_params.is_empty() { return Err(mis(format!("identity binding def `{def_name}` has non-empty universe levelParams"))); }
-        let val_id = def.value_expr.ok_or_else(|| mis(format!("identity binding def `{def_name}` has no value expression")))?;
+        let (_, _, val_id) = self.require_mono_def(def_name, "identity binding def")?;
         let stripped = self.dag.strip_mdata_id(val_id).map_err(map_dag_err)?;
         match self.dag.get_expr(stripped) {
             Some(ExportExpr::Lit(ExportLit::StrVal(actual))) if actual == expected_str => Ok(()),
-            other => Err(mis(format!("identity binding def `{def_name}` value `{other:?}` disagrees with expected `{expected_str}`"))),
+            other => Err(ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", format!("identity binding `{def_name}` `{other:?}` != `{expected_str}`"))),
         }
     }
 }
 
-/// Compute the canonical transitive Merkle structural digest of a named declaration in a raw
-/// NDJSON export (useful for pinning trusted base closure declarations).
 pub fn compute_pinned_base_decl_digest(raw_ndjson: &[u8], decl_name: &str) -> Result<[u8; 32], ReleaseDenial> {
     let dag = OptionBExportDag::parse_reader(std::io::Cursor::new(raw_ndjson))?;
     let key = dag.names().lookup_dotted(decl_name)
-        .ok_or_else(|| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", format!("declaration `{decl_name}` absent from Option B export DAG")))?;
-    let mut ctx = DeclDigestCtx::new();
-    Ok(dag.compute_transitive_decl_digest(key, &mut ctx, 0)?.0)
-}
-
-fn optb_strip_foralls(mut expr: &OptionBExprAst) -> &OptionBExprAst {
-    while let OptionBExprAst::ForallE { ty: _, body } = expr { expr = body; }
-    expr
+        .ok_or_else(|| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", format!("declaration `{decl_name}` absent")))?;
+    let mut ctx = ExportDeclDigestCtx::new();
+    Ok(dag.dag.compute_transitive_decl_digest_with_detail(key, &mut ctx, 0).map_err(map_dag_err)?.0)
 }
 
 fn optb_app_spine(mut expr: &OptionBExprAst) -> (&OptionBExprAst, Vec<&OptionBExprAst>) {
-    let mut rev_args = Vec::with_capacity(16);
+    let mut args = Vec::with_capacity(16);
     while let OptionBExprAst::App(f, a) = expr {
-        if rev_args.len() >= MAX_OPTB_EXPR_DEPTH { break; }
-        rev_args.push(a.as_ref());
-        expr = f.as_ref();
+        if args.len() >= MAX_OPTB_EXPR_DEPTH { break; }
+        args.push(a.as_ref()); expr = f.as_ref();
     }
-    rev_args.reverse();
-    (expr, rev_args)
+    args.reverse(); (expr, args)
 }
 
-fn optb_ast_has_only_base_consts(expr: &OptionBExprAst, dag: &OptionBExportDag, authorized_base: &BTreeSet<u32>) -> bool {
-    let is_base_name = |name: &str| -> bool {
-        let Some(key) = dag.names().lookup_dotted(name) else { return false; };
-        authorized_base.contains(&key)
-            || (!dag.decls().contains_key(&key) && OPTB_PROTECTED_PRELUDE_NAMESPACES.iter().any(|p| dag.names().in_protected_namespace(key, p)))
-    };
+fn optb_extract_eq_sides(mut expr: &OptionBExprAst) -> Option<(&OptionBExprAst, &OptionBExprAst)> {
+    while let OptionBExprAst::ForallE { ty: _, body } = expr { expr = body; }
+    let (head, args) = optb_app_spine(expr);
+    (matches!(head, OptionBExprAst::Const(n) if n == "Eq") && args.len() == 3).then(|| (args[1], args[2]))
+}
+
+fn optb_ast_all_consts(expr: &OptionBExprAst, mut pred: impl FnMut(&str) -> bool) -> bool {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         match cur {
-            OptionBExprAst::Const(name) => if !is_base_name(name) { return false; },
+            OptionBExprAst::Const(n) => if !pred(n) { return false; },
             OptionBExprAst::App(f, a) => { stack.push(f); stack.push(a); }
             OptionBExprAst::Lam { ty, body } | OptionBExprAst::ForallE { ty, body } => { stack.push(ty); stack.push(body); }
             OptionBExprAst::LetE { ty, val, body } => { stack.push(ty); stack.push(val); stack.push(body); }
-            OptionBExprAst::Proj { type_name, idx: _, struct_expr } => { if !is_base_name(type_name) { return false; } stack.push(struct_expr); }
+            OptionBExprAst::Proj { type_name, idx: _, struct_expr } => { if !pred(type_name) { return false; } stack.push(struct_expr); }
             OptionBExprAst::BVar(_) | OptionBExprAst::Sort(_) | OptionBExprAst::NatVal(_) | OptionBExprAst::StrVal(_) => {}
         }
     }
     true
 }
 
-fn optb_extract_eq_sides(expr: &OptionBExprAst) -> Option<(&OptionBExprAst, &OptionBExprAst)> {
-    let (head, args) = optb_app_spine(optb_strip_foralls(expr));
-    (matches!(head, OptionBExprAst::Const(n) if n == "Eq") && args.len() == 3).then(|| (args[1], args[2]))
-}
-
-fn optb_ast_mentions_any_const(ast: &OptionBExprAst, targets: &[&str]) -> bool {
-    let mut stack = vec![ast];
-    while let Some(node) = stack.pop() {
-        match node {
-            OptionBExprAst::Const(n) => { if targets.contains(&n.as_str()) { return true; } }
-            OptionBExprAst::App(f, a) => { stack.push(f); stack.push(a); }
-            OptionBExprAst::Lam { ty, body } | OptionBExprAst::ForallE { ty, body } => { stack.push(ty); stack.push(body); }
-            OptionBExprAst::LetE { ty, val, body } => { stack.push(ty); stack.push(val); stack.push(body); }
-            OptionBExprAst::Proj { type_name: _, idx: _, struct_expr } => { stack.push(struct_expr); }
-            OptionBExprAst::BVar(_) | OptionBExprAst::Sort(_) | OptionBExprAst::NatVal(_) | OptionBExprAst::StrVal(_) => {}
-        }
-    }
-    false
-}
-
-/// Extract non-base constant IDs genuinely value-bound by a verified [`OptionBExpectedDefValue::CompanionTheoremAst`].
-fn extract_companion_value_bound_consts(
-    ast: &OptionBExprAst,
-    expected_prop: &OptionBExprAst,
-    dag: &OptionBExportDag,
-    authorized_base: &BTreeSet<u32>,
-) -> BTreeSet<u32> {
+fn extract_companion_value_bound_consts(ast: &OptionBExprAst, expected_prop: &OptionBExprAst, dag: &OptionBExportDag, auth_base: &BTreeSet<u32>) -> BTreeSet<u32> {
     let mut bound = BTreeSet::new();
-    let mut record = |name: &str| {
-        if let Some(key) = dag.names().lookup_dotted(name) { if !authorized_base.contains(&key) { bound.insert(key); } }
-    };
+    let only_base = |e: &OptionBExprAst| optb_ast_all_consts(e, |name| {
+        dag.names().lookup_dotted(name).is_some_and(|k| auth_base.contains(&k) || (!dag.decls().contains_key(&k) && OPTB_PROTECTED_PRELUDE_NAMESPACES.iter().any(|p| dag.names().in_protected_namespace(k, p))))
+    });
+    let mut record = |name: &str| { if let Some(k) = dag.names().lookup_dotted(name) { if !auth_base.contains(&k) { bound.insert(k); } } };
     if let Some((lhs, rhs)) = optb_extract_eq_sides(ast) {
-        if let OptionBExprAst::Const(c) = lhs { if optb_ast_has_only_base_consts(rhs, dag, authorized_base) { record(c); } }
-        else if let OptionBExprAst::Const(c) = rhs { if optb_ast_has_only_base_consts(lhs, dag, authorized_base) { record(c); } }
+        if let OptionBExprAst::Const(c) = lhs { if only_base(rhs) { record(c); } }
+        else if let OptionBExprAst::Const(c) = rhs { if only_base(lhs) { record(c); } }
         return bound;
     }
-    if optb_ast_mentions_any_const(expected_prop, &["X86_64StoreWorldSem.swInclusiveStepBound", "X86_64CallLinkSem.LinkedCallee"]) {
+    if !optb_ast_all_consts(expected_prop, |n| !matches!(n, "X86_64StoreWorldSem.swInclusiveStepBound" | "X86_64CallLinkSem.LinkedCallee")) {
         return bound;
     }
-    let nil_link = OptionBExprAst::App(
-        Box::new(OptionBExprAst::Const("List.nil".to_string())),
-        Box::new(OptionBExprAst::Const("X86_64CallLinkSem.LinkEntry".to_string())),
-    );
+    let nil_link = OptionBExprAst::app(OptionBExprAst::Const("List.nil".into()), OptionBExprAst::Const("X86_64CallLinkSem.LinkEntry".into()));
     let (head, args) = optb_app_spine(ast);
     if matches!(head, OptionBExprAst::Const(n) if n == "And") && args.len() == 2 {
         if let (Some((el, er)), Some((sl, sr))) = (optb_extract_eq_sides(args[0]), optb_extract_eq_sides(args[1])) {
-            let ((elh, ela), (erh, era)) = (optb_app_spine(el), optb_app_spine(er));
-            let ((slh, sla), (srh, sra)) = (optb_app_spine(sl), optb_app_spine(sr));
-            let is_eval = matches!(elh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.evalStoreWorldProg")
-                && matches!(erh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.evalStoreWorldProg")
-                && ela.len() == 7 && era.len() == 7 && ela[1] == &nil_link && ela[1..] == era[1..];
-            let is_step = matches!(slh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.swStepBound")
-                && matches!(srh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.swStepBound")
-                && sla.len() == 3 && sra.len() == 3 && sla[1] == &nil_link && sla[1..] == sra[1..];
+            let ((elh, ela), (erh, era), (slh, sla), (srh, sra)) = (optb_app_spine(el), optb_app_spine(er), optb_app_spine(sl), optb_app_spine(sr));
+            let is_eval = matches!(elh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.evalStoreWorldProg") && elh == erh && ela.len() == 7 && era.len() == 7 && ela[1] == &nil_link && ela[1..] == era[1..];
+            let is_step = matches!(slh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.swStepBound") && slh == srh && sla.len() == 3 && sra.len() == 3 && sla[1] == &nil_link && sla[1..] == sra[1..];
             if is_eval && is_step {
                 if let (OptionBExprAst::Const(c1), OptionBExprAst::Const(c2)) = (ela[0], sla[0]) {
-                    if c1 == c2 && era[0] == sra[0] && optb_ast_has_only_base_consts(era[0], dag, authorized_base) { record(c1); }
+                    if c1 == c2 && era[0] == sra[0] && only_base(era[0]) { record(c1); }
                 }
             }
         }
@@ -2057,150 +1380,104 @@ fn extract_companion_value_bound_consts(
     bound
 }
 
-fn verify_dag_axioms_pins_and_namespaces(
-    dag: &OptionBExportDag,
-    pinned_base: &OptionBPinnedBaseClosure,
-) -> Result<DeclDigestCtx, ReleaseDenial> {
-    let OptionBPinnedBaseClosure {
-        closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests, ref protected_namespace_prefixes,
-    } = *pinned_base;
-    let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let mut ctx = DeclDigestCtx::new();
-    for &ax in dag.axioms() {
+fn verify_dag_axioms_pins_and_namespaces(dag: &OptionBExportDag, pinned_base: &OptionBPinnedBaseClosure) -> Result<ExportDeclDigestCtx, ReleaseDenial> {
+    let OptionBPinnedBaseClosure { closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests, ref protected_namespace_prefixes } = *pinned_base;
+    let unpinned = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
+    let mut ctx = ExportDeclDigestCtx::new();
+    for &ax in dag.dag.axioms() {
         let ax_name = dag.names().display(ax);
         let expected_opt = required_decl_digests.get(&ax_name).or_else(|| allowed_base_decl_digests.get(&ax_name));
-        let actual_digest = if expected_opt.is_some() { dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?.0 } else { [0u8; 32] };
-        let expected_digest = expected_opt.copied().unwrap_or([0u8; 32]);
-        if let Err(err) = validate_permitted_axiom_and_pin(ax_name.as_bytes(), expected_opt.is_some(), &actual_digest, &expected_digest) {
-            return Err(match err {
-                OptBStmtCoreError::ForbiddenAxiom => ReleaseDenial::new("E_OPTB_FORBIDDEN_AXIOM", format!("Option B export declares forbidden axiom `{ax_name}`")),
-                OptBStmtCoreError::MissingAxiomPin => unpinned_err(format!("Option B export declares permitted axiom `{ax_name}` without a compiled-in Merkle pin")),
-                OptBStmtCoreError::PinnedDigestMismatch
-                | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
-                | OptBStmtCoreError::LinkedContractMismatch | OptBStmtCoreError::LinkedCalleeSubstitution
-                | OptBStmtCoreError::LinkedStackBudgetExceeded | OptBStmtCoreError::RegAllocLinkedQuarantined
-                | OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::MissingRequiredBaseDecl
-                | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl | OptBStmtCoreError::DagEdgeSliceMismatch
-                | OptBStmtCoreError::DagRankBufTooShort | OptBStmtCoreError::DagNodeOutOfBounds
-                | OptBStmtCoreError::DagCycleDetected | OptBStmtCoreError::DagDepthExceeded
-                | OptBStmtCoreError::AxiomSliceMismatch | OptBStmtCoreError::ResidualAssumptionsEmpty
-                | OptBStmtCoreError::ResidualAssumptionUnknown => unpinned_err(format!("permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{}`", encode_hex32(&actual_digest), encode_hex32(&expected_digest))),
+        let actual = if expected_opt.is_some() { dag.dag.compute_transitive_decl_digest_with_detail(ax, &mut ctx, 0).map_err(map_dag_err)?.0 } else { [0u8; 32] };
+        let expected = expected_opt.copied().unwrap_or([0u8; 32]);
+        if let Err(err) = validate_permitted_axiom_and_pin(ax_name.as_bytes(), expected_opt.is_some(), &actual, &expected) {
+            return Err(if err == OptBStmtCoreError::ForbiddenAxiom {
+                ReleaseDenial::new("E_OPTB_FORBIDDEN_AXIOM", format!("forbidden axiom `{ax_name}`"))
+            } else if err == OptBStmtCoreError::MissingAxiomPin {
+                unpinned(format!("permitted axiom `{ax_name}` missing Merkle pin"))
+            } else {
+                unpinned(format!("permitted axiom `{ax_name}` Merkle digest `{}` != `{}`", encode_hex32(&actual), encode_hex32(&expected)))
             });
         }
     }
     for (label, required, map) in [("pinned", true, required_decl_digests), ("allowed", false, allowed_base_decl_digests)] {
-        for (name, expected_digest) in map {
+        for (name, expected) in map {
             let key_opt = dag.names().lookup_dotted(name).filter(|k| dag.decls().contains_key(k));
-            let actual_digest = match key_opt {
-                Some(key) => dag.compute_transitive_decl_digest(key, &mut ctx, 0)?.0,
-                None => [0u8; 32],
-            };
-            match validate_pinned_base_decl_digest(required, key_opt.is_some(), &actual_digest, expected_digest) {
-                Ok(_) => {}
-                Err(OptBStmtCoreError::MissingRequiredBaseDecl) => return Err(unpinned_err(format!("required pinned base declaration `{name}` missing from export DAG"))),
-                Err(OptBStmtCoreError::PinnedDigestMismatch
-                    | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
-                    | OptBStmtCoreError::LinkedContractMismatch | OptBStmtCoreError::LinkedCalleeSubstitution
-                    | OptBStmtCoreError::LinkedStackBudgetExceeded | OptBStmtCoreError::RegAllocLinkedQuarantined
-                    | OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::ForbiddenAxiom
-                    | OptBStmtCoreError::MissingAxiomPin | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl
-                    | OptBStmtCoreError::DagEdgeSliceMismatch | OptBStmtCoreError::DagRankBufTooShort
-                    | OptBStmtCoreError::DagNodeOutOfBounds | OptBStmtCoreError::DagCycleDetected
-                    | OptBStmtCoreError::DagDepthExceeded | OptBStmtCoreError::AxiomSliceMismatch
-                    | OptBStmtCoreError::ResidualAssumptionsEmpty | OptBStmtCoreError::ResidualAssumptionUnknown) => return Err(unpinned_err(format!("{label} base declaration `{name}` Merkle digest `{}` disagrees with compiled-in pin `{}`", encode_hex32(&actual_digest), encode_hex32(expected_digest)))),
+            let actual = match key_opt { Some(k) => dag.dag.compute_transitive_decl_digest_with_detail(k, &mut ctx, 0).map_err(map_dag_err)?.0, None => [0u8; 32] };
+            if let Err(err) = validate_pinned_base_decl_digest(required, key_opt.is_some(), &actual, expected) {
+                return Err(if err == OptBStmtCoreError::MissingRequiredBaseDecl {
+                    unpinned(format!("required base decl `{name}` missing"))
+                } else {
+                    unpinned(format!("{label} base decl `{name}` Merkle digest `{}` != `{}`", encode_hex32(&actual), encode_hex32(expected)))
+                });
             }
         }
     }
     for &decl_name in dag.decls().keys() {
         let in_prot = protected_namespace_prefixes.iter().any(|p| dag.names().in_protected_namespace(decl_name, p));
         if validate_protected_namespace_membership(in_prot, ctx.authorized.contains(&decl_name)).is_err() {
-            return Err(unpinned_err(format!("unpinned declaration `{}` injected inside protected base namespace", dag.names().display(decl_name))));
+            return Err(unpinned(format!("unpinned declaration `{}` inside protected namespace", dag.names().display(decl_name))));
         }
     }
     Ok(ctx)
 }
 
-/// A label is not evidence of provenance. Only the sealed builder can supply a consumer statement.
+fn ensure_has_artifact_byte_binding(binding: &OptionBTargetBinding) -> Result<(), ReleaseDenial> {
+    let has = binding.expected_defs.iter().any(|d| {
+        matches!(d.expected, OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ } if expected_blake3 == binding.artifact_blake3)
+    });
+    if validate_artifact_byte_binding(has).is_err() {
+        return Err(ReleaseDenial::new("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "OptionBTargetBinding requires a ByteListMatchingBlake3 matching artifact_blake3"));
+    }
+    Ok(())
+}
+
 pub(super) enum Statement<'a> {
     External(&'a OptionBTargetBinding, &'a OptionBExprAst),
     Consumer(&'a super::option_b_stmt_builder::ConsumerBuiltObligation),
 }
 
 pub(super) fn audit_parsed_dag(
-    dag: &OptionBExportDag, sealed: &SealedExportFile, statement: Statement<'_>,
-    pinned_base: &OptionBPinnedBaseClosure,
+    dag: &OptionBExportDag, sealed: &SealedExportFile, statement: Statement<'_>, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let (binding, expected_prop, authority, verification_depth) = match statement {
         Statement::External(b, p) => (b, p, OptionBStatementAuthority::LegacyCallerSupplied, VerificationDepth::StatementChecked),
         Statement::Consumer(b) => (b.binding(), b.expected_theorem_ast(), b.authority(), b.depth()),
     };
-    let OptionBTargetBinding {
-        spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3, ref theorem_name, ref expected_defs,
-    } = *binding;
-    let has_artifact_byte_binding = expected_defs.iter().any(|d| {
-        matches!(d.expected, OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ } if expected_blake3 == artifact_blake3)
-    });
-    if validate_artifact_byte_binding(has_artifact_byte_binding).is_err() {
-        return Err(ReleaseDenial::new("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "OptionBTargetBinding must include at least one ByteListMatchingBlake3 expected_def matching artifact_blake3"));
-    }
-    let format_version = dag.format_version().map(str::to_owned).ok_or_else(|| {
-        ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON missing meta.format.version")
-    })?;
+    ensure_has_artifact_byte_binding(binding)?;
+    let OptionBTargetBinding { spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3, ref theorem_name, ref expected_defs } = *binding;
+    let format_version = dag.dag.format_version().map(str::to_owned)
+        .ok_or_else(|| ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B NDJSON missing meta.format.version"))?;
     let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let ctx = verify_dag_axioms_pins_and_namespaces(dag, pinned_base)?;
+    let ExportDeclDigestCtx { visiting: _, decl_memo: _, authorized: auth_base } = verify_dag_axioms_pins_and_namespaces(dag, pinned_base)?;
     let ordered_axioms: Vec<String> = RELEASE_PERMITTED_AXIOMS.iter()
-        .filter(|a| dag.names().lookup_dotted(a).is_some_and(|id| dag.axioms().contains(&id)))
-        .map(|a| (*a).to_string()).collect();
-    let DeclDigestCtx { visiting: _, decl_memo: _, authorized: authorized_base } = ctx;
+        .filter(|a| dag.names().lookup_dotted(a).is_some_and(|id| dag.dag.axioms().contains(&id))).map(|a| (*a).to_string()).collect();
 
-    let thm_key = dag.names().lookup_dotted(theorem_name).ok_or_else(|| {
-        ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("target theorem `{theorem_name}` missing from Option B export DAG"))
-    })?;
-    let thm = dag.get_thm(thm_key).ok_or_else(|| {
-        ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("target theorem `{theorem_name}` missing from Option B export DAG"))
-    })?;
-    if !thm.level_params.is_empty() {
-        return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("target theorem `{theorem_name}` has non-empty universe levelParams")));
-    }
-    if let Err(err) = dag.verify_exact_ast(thm.type_expr, expected_prop, 0) {
+    let (_, thm) = dag.require_mono_thm(theorem_name, "target theorem")?;
+    if let Err(err) = dag.verify_exact_ast(thm.type_expr, expected_prop) {
         return Err(match authority {
-            OptionBStatementAuthority::ConsumerGenerated => {
-                ReleaseDenial::new(E_OPTB_TARGET_THEOREM_AST_MISMATCH, err.message)
-            }
+            OptionBStatementAuthority::ConsumerGenerated => ReleaseDenial::new(E_OPTB_TARGET_THEOREM_AST_MISMATCH, err.message),
             OptionBStatementAuthority::LegacyCallerSupplied => err,
         });
     }
-    let target_theorem_ast_blake3 = dag.expr_merkle_digest(thm.type_expr)?;
+    let target_theorem_ast_blake3 = dag.dag.expr_merkle_digest(thm.type_expr).map_err(map_dag_err)?;
 
     let check_prelude_deps = |root_expr_id: u64, label: &str| -> Result<(), ReleaseDenial> {
-        let mut visited_decls: BTreeSet<u32> = BTreeSet::new();
-        let mut expr_queue: Vec<u64> = vec![root_expr_id];
-        while let Some(expr_id) = expr_queue.pop() {
+        let (mut visited, mut queue) = (BTreeSet::new(), vec![root_expr_id]);
+        while let Some(eid) = queue.pop() {
             let mut deps = BTreeSet::new();
-            dag.collect_expr_deps(expr_id, &mut deps)?;
+            dag.dag.collect_expr_deps_public(eid, &mut deps).map_err(map_dag_err)?;
             for dep in deps {
-                if authorized_base.contains(&dep) || !dag.decls().contains_key(&dep) {
-                    continue;
-                }
+                if auth_base.contains(&dep) || !dag.decls().contains_key(&dep) { continue; }
                 if OPTB_PROTECTED_PRELUDE_NAMESPACES.iter().any(|p| dag.names().in_protected_namespace(dep, p)) {
-                    return Err(unpinned_err(format!("unpinned Lean prelude declaration `{}` transitively referenced by `{label}`", dag.names().display(dep))));
+                    return Err(unpinned_err(format!("unpinned Lean prelude `{}` referenced by `{label}`", dag.names().display(dep))));
                 }
-                let mut enqueue_decl = |nm: u32| {
-                    if visited_decls.insert(nm) {
-                        if let Some(d) = dag.decls().get(&nm) {
-                            expr_queue.push(d.type_expr);
-                            if let Some(v) = d.value_expr {
-                                expr_queue.push(v);
-                            }
-                        }
+                let mut enq = |nm: u32| {
+                    if visited.insert(nm) {
+                        if let Some(d) = dag.decls().get(&nm) { queue.push(d.type_expr); if let Some(v) = d.value_expr { queue.push(v); } }
                     }
                 };
-                enqueue_decl(dep);
-                if let Some(siblings) = dag.inductive_siblings(dep) {
-                    for &sib in siblings {
-                        enqueue_decl(sib);
-                    }
-                }
+                enq(dep);
+                if let Some(sibs) = dag.dag.inductive_siblings(dep) { for &s in sibs { enq(s); } }
             }
         }
         Ok(())
@@ -2208,180 +1485,120 @@ pub(super) fn audit_parsed_dag(
     check_prelude_deps(thm.type_expr, theorem_name)?;
 
     for (def_name, hash) in [
-        (OPTB_BINDING_DEF_SPEC_ID, &spec_id),
-        (OPTB_BINDING_DEF_CONTRACT_ID, &contract_id),
-        (OPTB_BINDING_DEF_ABI_ID, &abi_id),
-        (OPTB_BINDING_DEF_CANDIDATE_SSA, &candidate_ssa_blake3),
+        (OPTB_BINDING_DEF_SPEC_ID, &spec_id), (OPTB_BINDING_DEF_CONTRACT_ID, &contract_id),
+        (OPTB_BINDING_DEF_ABI_ID, &abi_id), (OPTB_BINDING_DEF_CANDIDATE_SSA, &candidate_ssa_blake3),
         (OPTB_BINDING_DEF_ARTIFACT, &artifact_blake3),
-    ] {
-        dag.verify_bound_string_def(def_name, &encode_hex32(hash))?;
-    }
+    ] { dag.verify_bound_string_def(def_name, &encode_hex32(hash))?; }
 
     let bind_err = |msg: String| ReleaseDenial::new("E_OPTB_BINDING_MISMATCH", msg);
-    let mut value_bound_consts: BTreeSet<u32> = BTreeSet::new();
-    let cap = expected_defs.len();
-    let mut exact_def_val_ids: Vec<(String, u64)> = Vec::with_capacity(cap);
-    let mut spec_def_keys: Vec<(String, u32)> = Vec::with_capacity(cap);
-    let mut spec_thm_exprs: Vec<(String, u64)> = Vec::with_capacity(cap);
+    let (mut value_bound, mut exact_vals, mut spec_defs, mut spec_thms) = (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
 
     for OptionBExpectedDef { name, expected } in expected_defs {
-        let key_opt = dag.names().lookup_dotted(name);
         match expected {
             OptionBExpectedDefValue::ExactDefValueAst(ast) => {
-                let key = key_opt.ok_or_else(|| bind_err(format!("export DAG omits required consumer-bound def `{name}`")))?;
-                let def = dag.get_def(key).ok_or_else(|| bind_err(format!("export DAG omits required consumer-bound def `{name}`")))?;
-                if !def.level_params.is_empty() {
-                    return Err(bind_err(format!("consumer-bound def `{name}` has non-empty universe levelParams")));
-                }
-                let val_id = def.value_expr.ok_or_else(|| bind_err(format!("consumer-bound def `{name}` has no value expression")))?;
-                dag.verify_exact_ast(val_id, ast, 0).map_err(|err| ReleaseDenial::new(
-                    E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("bound def `{name}` value AST mismatch: {}", err.message),
-                ))?;
-                check_prelude_deps(def.type_expr, name)?;
-                check_prelude_deps(val_id, name)?;
-                value_bound_consts.insert(key);
-                exact_def_val_ids.push((name.clone(), val_id));
+                let (key, def, val_id) = dag.require_mono_def(name, "consumer-bound def")?;
+                dag.verify_exact_ast(val_id, ast).map_err(|e| ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("bound def `{name}` mismatch: {}", e.message)))?;
+                check_prelude_deps(def.type_expr, name)?; check_prelude_deps(val_id, name)?;
+                value_bound.insert(key); exact_vals.push((name.clone(), val_id));
             }
             OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list, expected_blake3, expected_len } => {
-                let key = key_opt.ok_or_else(|| bind_err(format!("export DAG omits required artifact byte-list def `{name}`")))?;
-                let def = dag.get_def(key).ok_or_else(|| bind_err(format!("export DAG omits required artifact byte-list def `{name}`")))?;
-                if !def.level_params.is_empty() {
-                    return Err(bind_err(format!("artifact byte-list def `{name}` has non-empty universe levelParams")));
+                let (key, def, val_id) = dag.require_mono_def(name, "artifact byte-list def")?;
+                let list_u8 = OptionBExprAst::app(OptionBExprAst::Const("List".into()), OptionBExprAst::Const("UInt8".into()));
+                let exp_ty = if *is_chunked_list { OptionBExprAst::app(OptionBExprAst::Const("List".into()), list_u8) } else { list_u8 };
+                dag.verify_exact_ast(def.type_expr, &exp_ty)?;
+                for (sym, role) in [("List", "ByteListMatchingBlake3 type List"), ("UInt8", "ByteListMatchingBlake3 type UInt8")] {
+                    let id = dag.names().lookup_dotted(sym).ok_or_else(|| unpinned_err(format!("unpinned prelude `{sym}`")))?;
+                    dag.dag.require_authorized_prelude_public(id, &auth_base, role).map_err(map_dag_err)?;
                 }
-                let list_u8 = OptionBExprAst::app(OptionBExprAst::Const("List".to_string()), OptionBExprAst::Const("UInt8".to_string()));
-                let expected_ty_ast = if *is_chunked_list {
-                    OptionBExprAst::app(OptionBExprAst::Const("List".to_string()), list_u8)
-                } else {
-                    list_u8
-                };
-                dag.verify_exact_ast(def.type_expr, &expected_ty_ast, 0)?;
-                let list_id = dag.names().lookup_dotted("List").ok_or_else(|| unpinned_err("unpinned Lean prelude constant `List`".to_string()))?;
-                let u8_id = dag.names().lookup_dotted("UInt8").ok_or_else(|| unpinned_err("unpinned Lean prelude constant `UInt8`".to_string()))?;
-                dag.require_authorized_prelude(list_id, &authorized_base, "ByteListMatchingBlake3 type List")?;
-                dag.require_authorized_prelude(u8_id, &authorized_base, "ByteListMatchingBlake3 type UInt8")?;
-                let val_id = def.value_expr.ok_or_else(|| bind_err(format!("artifact byte-list def `{name}` has no value expression")))?;
-                check_prelude_deps(def.type_expr, name)?;
-                check_prelude_deps(val_id, name)?;
-                let decoded = dag.decode_bytes_expr(val_id, *is_chunked_list, &authorized_base)?;
-                let actual_blake3 = *blake3::hash(&decoded).as_bytes();
-                if decoded.len() != *expected_len || actual_blake3 != *expected_blake3 {
-                    return Err(bind_err(format!(
-                        "artifact byte-list def `{name}` decoded {} bytes (blake3 `{}`), expected {} bytes (`{}`)",
-                        decoded.len(), encode_hex32(&actual_blake3), expected_len, encode_hex32(expected_blake3)
-                    )));
+                check_prelude_deps(def.type_expr, name)?; check_prelude_deps(val_id, name)?;
+                let layout = if *is_chunked_list { ByteListLayout::ChunkedListU8 } else { ByteListLayout::FlatU8 };
+                let decoded = dag.dag.decode_bytes_expr_public(val_id, layout, &auth_base).map_err(map_dag_err)?;
+                let actual_b3 = *blake3::hash(&decoded).as_bytes();
+                if decoded.len() != *expected_len || actual_b3 != *expected_blake3 {
+                    return Err(bind_err(format!("byte-list `{name}` decoded {}B (`{}`), expected {expected_len}B (`{}`)", decoded.len(), encode_hex32(&actual_b3), encode_hex32(expected_blake3))));
                 }
-                value_bound_consts.insert(key);
+                value_bound.insert(key);
             }
             OptionBExpectedDefValue::CompanionTheoremAst(ast) => {
-                let cthm = key_opt.and_then(|k| dag.get_thm(k)).ok_or_else(|| ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("export DAG omits required companion theorem `{name}`")))?;
-                if !cthm.level_params.is_empty() { return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("companion theorem `{name}` has non-empty universe levelParams"))); }
-                dag.verify_exact_ast(cthm.type_expr, ast, 0)?;
-                check_prelude_deps(cthm.type_expr, name)?;
-                if let Some(k) = key_opt { value_bound_consts.insert(k); }
-                exact_def_val_ids.push((name.clone(), cthm.type_expr));
-                value_bound_consts.extend(extract_companion_value_bound_consts(ast, expected_prop, dag, &authorized_base));
+                let (key, cthm) = dag.require_mono_thm(name, "companion theorem")?;
+                dag.verify_exact_ast(cthm.type_expr, ast)?; check_prelude_deps(cthm.type_expr, name)?;
+                value_bound.insert(key); exact_vals.push((name.clone(), cthm.type_expr));
+                value_bound.extend(extract_companion_value_bound_consts(ast, expected_prop, dag, &auth_base));
             }
             OptionBExpectedDefValue::BehavioralSpecAstDigest { expected_ast_blake3 } => {
-                let key = key_opt.ok_or_else(|| bind_err(format!("export DAG omits required behavioral spec declaration `{name}`")))?;
-                if let Some(def) = dag.get_def(key) {
-                    if !def.level_params.is_empty() { return Err(bind_err(format!("behavioral spec def `{name}` has non-empty universe levelParams"))); }
-                    let val_id = def.value_expr.ok_or_else(|| bind_err(format!("behavioral spec def `{name}` has no value expression")))?;
+                let key = dag.names().lookup_dotted(name).ok_or_else(|| bind_err(format!("missing behavioral spec `{name}`")))?;
+                if dag.get_def(key).is_some() {
+                    let (_, def, val_id) = dag.require_mono_def(name, "behavioral spec def")?;
                     if authority == OptionBStatementAuthority::ConsumerGenerated {
                         for id in [def.type_expr, val_id] {
-                            if !dag.collect_nonbase_const_refs(id, &authorized_base)?.is_empty() {
+                            if !dag.collect_nonbase_const_refs(id, &auth_base)?.is_empty() {
                                 return Err(bind_err(format!("frozen specification `{name}` must depend only on pinned semantics")));
                             }
                         }
                     }
-                    check_prelude_deps(def.type_expr, name)?;
-                    check_prelude_deps(val_id, name)?;
-                    let actual_b3 = dag.expr_merkle_digest(val_id)?;
+                    check_prelude_deps(def.type_expr, name)?; check_prelude_deps(val_id, name)?;
+                    let actual_b3 = dag.dag.expr_merkle_digest(val_id).map_err(map_dag_err)?;
                     if actual_b3 != *expected_ast_blake3 {
-                        return Err(ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("behavioral spec def `{name}` value AST digest `{}` disagrees with expected `{}`", encode_hex32(&actual_b3), encode_hex32(expected_ast_blake3))));
+                        return Err(ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("spec def `{name}` digest `{}` != `{}`", encode_hex32(&actual_b3), encode_hex32(expected_ast_blake3))));
                     }
-                    value_bound_consts.insert(key);
-                    exact_def_val_ids.push((name.clone(), val_id));
-                    exact_def_val_ids.push((format!("{name}:type"), def.type_expr));
-                    spec_def_keys.push((name.clone(), key));
-                } else if let Some(cthm) = dag.get_thm(key) {
-                    if authority == OptionBStatementAuthority::ConsumerGenerated {
-                        return Err(bind_err(format!("frozen specification `{name}` must be a definition")));
-                    }
-                    if !cthm.level_params.is_empty() { return Err(ReleaseDenial::new("E_OPTB_POLYMORPHIC_THEOREM", format!("behavioral spec theorem `{name}` has non-empty universe levelParams"))); }
+                    value_bound.insert(key);
+                    exact_vals.push((name.clone(), val_id)); exact_vals.push((format!("{name}:type"), def.type_expr));
+                    spec_defs.push((name.clone(), key));
+                } else if dag.get_thm(key).is_some() {
+                    if authority == OptionBStatementAuthority::ConsumerGenerated { return Err(bind_err(format!("frozen spec `{name}` must be a definition"))); }
+                    let (_, cthm) = dag.require_mono_thm(name, "behavioral spec theorem")?;
                     check_prelude_deps(cthm.type_expr, name)?;
-                    let actual_b3 = dag.expr_merkle_digest(cthm.type_expr)?;
+                    let actual_b3 = dag.dag.expr_merkle_digest(cthm.type_expr).map_err(map_dag_err)?;
                     if actual_b3 != *expected_ast_blake3 {
-                        return Err(ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("behavioral spec theorem `{name}` type AST digest `{}` disagrees with expected `{}`", encode_hex32(&actual_b3), encode_hex32(expected_ast_blake3))));
+                        return Err(ReleaseDenial::new(E_OPTB_EXPECTED_DEF_VALUE_MISMATCH, format!("spec thm `{name}` digest `{}` != `{}`", encode_hex32(&actual_b3), encode_hex32(expected_ast_blake3))));
                     }
-                    spec_thm_exprs.push((name.clone(), cthm.type_expr));
+                    spec_thms.push((name.clone(), cthm.type_expr));
                 } else {
-                    return Err(bind_err(format!("behavioral spec declaration `{name}` must be a monomorphic def or thm")));
+                    return Err(bind_err(format!("behavioral spec `{name}` must be a monomorphic def or thm")));
                 }
             }
         }
     }
 
-    // Soundness Audit C1 closure: EVERY non-base constant referenced in the target theorem type
-    // MUST be explicitly pinned by value in `binding.expected_defs` (zero unbound non-base consts!).
-    let target_nonbase_refs = dag.collect_nonbase_const_refs(thm.type_expr, &authorized_base)?;
-    for &dep in &target_nonbase_refs {
-        if !value_bound_consts.contains(&dep) {
-            return Err(ReleaseDenial::new(E_OPTB_UNBOUND_NONBASE_CONST, format!("target theorem `{theorem_name}` references unbound non-base constant `{}` (must be pinned by value in expected_defs)", dag.names().display(dep))));
-        }
-    }
-    for (def_name, val_id) in &exact_def_val_ids {
-        for dep in dag.collect_nonbase_const_refs(*val_id, &authorized_base)? {
-            if !value_bound_consts.contains(&dep) {
-                return Err(ReleaseDenial::new(E_OPTB_UNBOUND_NONBASE_CONST, format!("consumer-bound def `{def_name}` references unbound non-base constant `{}`", dag.names().display(dep))));
+    let check_bound = |refs: &BTreeSet<u32>, owner: &str| -> Result<(), ReleaseDenial> {
+        for &dep in refs {
+            if !value_bound.contains(&dep) {
+                return Err(ReleaseDenial::new(E_OPTB_UNBOUND_NONBASE_CONST, format!("{owner} references unbound non-base constant `{}`", dag.names().display(dep))));
             }
         }
+        Ok(())
+    };
+    let target_nonbase = dag.collect_nonbase_const_refs(thm.type_expr, &auth_base)?;
+    check_bound(&target_nonbase, &format!("target theorem `{theorem_name}`"))?;
+    for (def_name, val_id) in &exact_vals {
+        check_bound(&dag.collect_nonbase_const_refs(*val_id, &auth_base)?, &format!("consumer-bound def `{def_name}`"))?;
     }
-
-    // Connectivity is a rejection check, never a reason to promote a proposition.
-    for (spec_name, spec_key) in &spec_def_keys {
-        if !target_nonbase_refs.contains(spec_key) {
-            return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("behavioral spec def `{spec_name}` is not referenced by target theorem `{theorem_name}`")));
-        }
+    for (spec_name, spec_key) in &spec_defs {
+        if !target_nonbase.contains(spec_key) { return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("spec def `{spec_name}` not referenced by `{theorem_name}`"))); }
     }
-    for (spec_name, spec_ty_id) in &spec_thm_exprs {
-        let spec_refs = dag.collect_nonbase_const_refs(*spec_ty_id, &authorized_base)?;
-        for &dep in &spec_refs {
-            if !value_bound_consts.contains(&dep) {
-                return Err(ReleaseDenial::new(E_OPTB_UNBOUND_NONBASE_CONST, format!("behavioral spec theorem `{spec_name}` references unbound non-base constant `{}`", dag.names().display(dep))));
-            }
-        }
-        if !spec_refs.iter().any(|dep| target_nonbase_refs.contains(dep)) {
-            return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("behavioral spec theorem `{spec_name}` does not share any value-bound constant with target theorem `{theorem_name}`")));
+    for (spec_name, spec_ty_id) in &spec_thms {
+        let refs = dag.collect_nonbase_const_refs(*spec_ty_id, &auth_base)?;
+        check_bound(&refs, &format!("behavioral spec theorem `{spec_name}`"))?;
+        if !refs.iter().any(|d| target_nonbase.contains(d)) {
+            return Err(ReleaseDenial::new(E_OPTB_SPEC_BINDING_DISCONNECTED, format!("spec thm `{spec_name}` shares no value-bound constant with `{theorem_name}`")));
         }
     }
     Ok(VerifiedOptionBExport {
         sealed: sealed.clone(), base_closure_blake3: pinned_base.closure_blake3(), target_theorem_ast_blake3,
-        dag_decl_count: dag.decls().len(), dag_top_level_decl_count: dag.top_level_decl_count(), format_version,
+        dag_decl_count: dag.decls().len(), dag_top_level_decl_count: dag.dag.top_level_decl_count(), format_version,
         axioms: ordered_axioms, verification_depth, statement_authority: authority,
-        binding: OptionBTargetBinding {
-            spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3,
-            theorem_name: theorem_name.clone(), expected_defs: expected_defs.clone(),
-        },
+        binding: OptionBTargetBinding { spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3, theorem_name: theorem_name.clone(), expected_defs: expected_defs.clone() },
     })
 }
 
-/// Streaming bounded-memory (`< 256 MiB`) consumer-owned external verifier over a pre-sealed
-/// `0o400` [`SealedExportFile`] (zero duplicate raw-NDJSON memory copies).
 pub fn verify_option_b_export_file(
     sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
-    let has_artifact_byte_binding = binding.expected_defs.iter().any(|d| {
-        matches!(d.expected, OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ } if expected_blake3 == binding.artifact_blake3)
-    });
-    if validate_artifact_byte_binding(has_artifact_byte_binding).is_err() {
-        return Err(ReleaseDenial::new("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "OptionBTargetBinding must include at least one ByteListMatchingBlake3 expected_def matching artifact_blake3"));
-    }
-    let dag = OptionBExportDag::parse_sealed(sealed)?;
+    ensure_has_artifact_byte_binding(binding)?;
+    let dag = OptionBExportDag::parse_reader(sealed.open_verified()?)?;
     audit_parsed_dag(&dag, sealed, Statement::External(binding, expected_prop), pinned_base)
 }
 
-/// Stream any `Read` source directly into a `0o400` [`SealedExportFile`] (enforcing `max_export_bytes`
-/// incrementally with zero full-file RAM buffering) and verify it via [`verify_option_b_export_file`].
 pub fn verify_option_b_export_reader<R: std::io::Read>(
     reader: R, max_export_bytes: usize, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
@@ -2389,48 +1606,25 @@ pub fn verify_option_b_export_reader<R: std::io::Read>(
     verify_option_b_export_file(&sealed, binding, expected_prop, pinned_base)
 }
 
-pub(super) fn verify_statement(
-    raw_ndjson: &[u8], statement: Statement<'_>, pinned_base: &OptionBPinnedBaseClosure,
-) -> Result<VerifiedOptionBExport, ReleaseDenial> {
+pub(super) fn verify_statement(raw_ndjson: &[u8], statement: Statement<'_>, pinned_base: &OptionBPinnedBaseClosure) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let sealed = SealedExportFile::from_reader(std::io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1))?;
-    let dag = OptionBExportDag::parse_sealed(&sealed)?;
+    let dag = OptionBExportDag::parse_reader(sealed.open_verified()?)?;
     audit_parsed_dag(&dag, &sealed, statement, pinned_base)
 }
 
-/// Clean, consumer-owned external verifier for Option B raw NDJSON exports.
 pub fn verify_option_b_export(
     raw_ndjson: &[u8], binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     verify_option_b_export_reader(std::io::Cursor::new(raw_ndjson), raw_ndjson.len().max(1), binding, expected_prop, pinned_base)
 }
 
-// ============================================================================
-// 3. Triple Independent Kernel Replay Gate (`nanoda_bin` + `con-ron` + `leanchecker-paranoid`)
-// ============================================================================
-
-/// Sealed triple-kernel independent replay verdict minted ONLY by
-/// `replay_option_b_export_triple_kernel`.
-///
-/// Emits `trust_model() == RELEASE_TRUST_MODEL` ONLY when ALL THREE independent kernels
-/// (`nanoda_bin` strict 8 MiB, `con-ron --verified --jobs=1`, and
-/// `leanchecker-paranoid --fresh --from-export --verbose`) pass on the exact immutable NDJSON
-/// export bytes with zero `.olean` loading.
-///
-/// Private fields, private constructor, NO `Deserialize`, NO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionBReplayVerdict {
-    export_blake3: [u8; 32],
-    nanoda_declarations_checked: usize,
-    nanoda_stack_size_bytes: u64,
-    con_ron_declarations_checked: usize,
-    leanchecker_paranoid_passed: bool,
-    trust_model: &'static str,
-    axioms: Vec<String>,
-    binding: OptionBTargetBinding,
-    verification_depth: VerificationDepth,
+    export_blake3: [u8; 32], nanoda_declarations_checked: usize, nanoda_stack_size_bytes: u64,
+    con_ron_declarations_checked: usize, leanchecker_paranoid_passed: bool, trust_model: &'static str,
+    axioms: Vec<String>, binding: OptionBTargetBinding, verification_depth: VerificationDepth,
     statement_authority: OptionBStatementAuthority,
 }
-
 impl OptionBReplayVerdict {
     pub fn export_blake3(&self) -> [u8; 32] { self.export_blake3 }
     pub fn nanoda_declarations_checked(&self) -> usize { self.nanoda_declarations_checked }
@@ -2445,98 +1639,51 @@ impl OptionBReplayVerdict {
 }
 
 fn validate_paranoid_from_export_output(stdout: &str, stderr: &str) -> Result<(), String> {
-    let expected_sentinel = "Lean default kernel accepts the solution";
-    if !stdout.lines().any(|line| line.trim() == expected_sentinel) {
-        return Err(format!("missing required stdout sentinel `{expected_sentinel}` (stdout=`{stdout}`)"));
-    }
+    let sentinel = "Lean default kernel accepts the solution";
+    if !stdout.lines().any(|l| l.trim() == sentinel) { return Err(format!("missing required sentinel `{sentinel}`")); }
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    for forbidden in ["rejects the solution", "(kernel)", "unknown constant", "uncaught exception", "error:"] {
-        if combined.contains(forbidden) {
-            return Err(format!("unexpected diagnostic `{forbidden}` in leanchecker-paranoid output"));
-        }
+    for bad in ["rejects the solution", "(kernel)", "unknown constant", "uncaught exception", "error:"] {
+        if combined.contains(bad) { return Err(format!("unexpected diagnostic `{bad}`")); }
     }
     Ok(())
 }
 
-fn create_replay_scratch(
-    parent: &Path,
-    label: &str,
-) -> Result<(PathBuf, PathBuf, PathBuf), ReleaseDenial> {
-    let root = create_private_subdir(parent, label, 0o700)?;
-    Ok((
-        create_private_subdir(&root, "cwd", 0o700)?,
-        create_private_subdir(&root, "home", 0o700)?,
-        create_private_subdir(&root, "tmp", 0o700)?,
-    ))
-}
-
-/// Bounded worker-thread count for `con-ron --verified --jobs=N` (`1..=8`).
-///
-/// `con-ron` reserves 1 GiB virtual address space per worker stack and merges check results
-/// deterministically in record order (identical verdicts across every `N`). Private field,
-/// zero `Deserialize`, zero `Default`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConRonJobs(u8);
-
 impl ConRonJobs {
     pub const MIN: u8 = 1;
     pub const MAX: u8 = 8;
-
     pub fn new(jobs: u8) -> Result<Self, ReleaseDenial> {
         if !(Self::MIN..=Self::MAX).contains(&jobs) {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_INVALID_POLICY",
-                format!("con-ron --jobs must be in {}..={}, got {jobs}", Self::MIN, Self::MAX),
-            ));
+            return Err(ReleaseDenial::new("E_OPTB_INVALID_POLICY", format!("con-ron --jobs must be {}..={}, got {jobs}", Self::MIN, Self::MAX)));
         }
         Ok(Self(jobs))
     }
-
-    /// Choose a safe bounded worker count (`min(available_parallelism, 8)`), clamped further when
-    /// `/proc/self/limits` reports a finite `Max address space` (`RLIMIT_AS`) so `con-ron`'s
-    /// 1 GiB per-worker virtual stack reserve never aborts.
     pub fn auto_safe() -> Self {
-        let cpus = match thread::available_parallelism().map_or(1, |n| n.get()) {
-            0..=1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6, 7 => 7, _ => Self::MAX,
-        };
-        let as_cap = rlimit_as_max_con_ron_jobs().unwrap_or(Self::MAX);
+        let cpus = thread::available_parallelism().map_or(1, |n| n.get()).min(Self::MAX as usize) as u8;
+        let as_cap = fs::read_to_string("/proc/self/limits").ok().and_then(|txt| {
+            let soft = txt.lines().find_map(|l| l.strip_prefix("Max address space"))?.split_whitespace().next()?;
+            if soft == "unlimited" { Some(Self::MAX) } else { Some(((soft.parse::<u64>().ok()? >> 30).saturating_sub(2)).clamp(1, u64::from(Self::MAX)) as u8) }
+        }).unwrap_or(Self::MAX);
         Self(cpus.min(as_cap).clamp(Self::MIN, Self::MAX))
     }
-
     pub const fn get(self) -> u8 { self.0 }
 }
 
-fn rlimit_as_max_con_ron_jobs() -> Option<u8> {
-    let text = fs::read_to_string("/proc/self/limits").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Max address space") {
-            let soft = rest.split_whitespace().next()?;
-            if soft == "unlimited" { return Some(ConRonJobs::MAX); }
-            let bytes = soft.parse::<u64>().ok()?;
-            let gib = bytes >> 30;
-            let max_workers = match gib.saturating_sub(2) {
-                0..=1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6, 7 => 7, _ => ConRonJobs::MAX,
-            };
-            return Some(max_workers);
-        }
-    }
-    None
+fn run_replay_tool(
+    parent: &Path, sub: &str, mut cmd: Command, toolchain: &PinnedToolchain, timeout_ms: u64, cmd_label: &str,
+) -> Result<super::runner::SubprocessOutcome, ReleaseDenial> {
+    let root = create_private_subdir(parent, sub, 0o700)?;
+    let (cwd, home, tmp) = (create_private_subdir(&root, "cwd", 0o700)?, create_private_subdir(&root, "home", 0o700)?, create_private_subdir(&root, "tmp", 0o700)?);
+    apply_scrubbed_lean_env_with_paths(&mut cmd, toolchain.lean_bin(), &cwd, &home, &tmp, &[]);
+    run_pinned_cmd_bounded(cmd, timeout_ms, cmd_label, MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)
 }
 
 pub(super) fn replay_sealed_export_triple_kernel_raw(
-    sealed: &SealedExportFile,
-    label: &str,
-    expected_dag_decls: usize,
-    expected_top_level_decls: usize,
-    toolchain: &PinnedToolchain,
-    timeout_ms: u64,
-    con_ron_jobs: ConRonJobs,
+    sealed: &SealedExportFile, label: &str, expected_dag_decls: usize, expected_top_level_decls: usize,
+    toolchain: &PinnedToolchain, timeout_ms: u64, con_ron_jobs: ConRonJobs,
 ) -> Result<(usize, usize), ReleaseDenial> {
     let ephemeral = EphemeralPrivateDir::create("replay")?;
-    let (nan_cwd, nan_home, nan_tmp) = create_replay_scratch(ephemeral.path(), "nanoda")?;
-    let (cr_cwd, cr_home, cr_tmp) = create_replay_scratch(ephemeral.path(), "con_ron")?;
-    let (par_cwd, par_home, par_tmp) = create_replay_scratch(ephemeral.path(), "paranoid")?;
-
     let export_path = sealed.path_verified()?.to_path_buf();
     let cfg_path = ephemeral.path().join("nanoda_8mb.json");
     write_nanoda_8mb_config(&cfg_path, &export_path, "E_OPTB_REPLAY_IO")?;
@@ -2544,69 +1691,52 @@ pub(super) fn replay_sealed_export_triple_kernel_raw(
     let cr_label = format!("optb con-ron --verified {jobs_arg}");
 
     let (nan_res, con_ron_res, par_res) = thread::scope(|scope| {
-        let nan_handle = scope.spawn(|| -> Result<usize, ReleaseDenial> {
+        let nan_h = scope.spawn(|| -> Result<usize, ReleaseDenial> {
             let _ = sealed.path_verified()?;
-            let mut nan_cmd = Command::new(toolchain.nanoda_bin());
-            nan_cmd.arg(&cfg_path);
-            apply_scrubbed_lean_env_with_paths(&mut nan_cmd, toolchain.lean_bin(), &nan_cwd, &nan_home, &nan_tmp, &[]);
-            let nan_out = run_pinned_cmd_bounded(nan_cmd, timeout_ms, "optb nanoda_bin (8 MiB stack)", MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
-            if !nan_out.success || nan_out.exit_code != Some(0) {
-                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("pinned nanoda_bin (8 MiB stack) rejected Option B export `{label}` (exit {:?}): {}\n{}", nan_out.exit_code, nan_out.stdout, nan_out.stderr)));
+            let mut cmd = Command::new(toolchain.nanoda_bin()); cmd.arg(&cfg_path);
+            let out = run_replay_tool(ephemeral.path(), "nanoda", cmd, toolchain, timeout_ms, "optb nanoda_bin (8 MiB stack)")?;
+            if !out.success || out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda_bin rejected `{label}` (exit {:?}): {}\n{}", out.exit_code, out.stdout, out.stderr)));
             }
-            let Some(checked) = parse_nanoda_checked_count(&nan_out.stdout) else {
-                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", "pinned nanoda_bin exited 0 without positive `Checked N declarations with no errors` sentinel"));
-            };
-            if checked != expected_dag_decls {
-                return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda_bin checked {checked} declarations, but export DAG contains {expected_dag_decls}")));
-            }
+            let checked = parse_nanoda_checked_count(&out.stdout).ok_or_else(|| ReleaseDenial::new("E_OPTB_NANODA_FAILED", "nanoda_bin missing positive checked sentinel"))?;
+            if checked != expected_dag_decls { return Err(ReleaseDenial::new("E_OPTB_NANODA_FAILED", format!("nanoda checked {checked} != {expected_dag_decls}"))); }
             Ok(checked)
         });
-        let con_ron_handle = scope.spawn(|| -> Result<usize, ReleaseDenial> {
-            let cr_export = sealed.path_verified()?.to_path_buf();
-            let mut con_ron_cmd = Command::new(toolchain.con_ron_bin());
-            con_ron_cmd.args(["--verified", jobs_arg.as_str()]).arg(&cr_export);
-            apply_scrubbed_lean_env_with_paths(&mut con_ron_cmd, toolchain.lean_bin(), &cr_cwd, &cr_home, &cr_tmp, &[]);
-            let con_ron_out = run_pinned_cmd_bounded(con_ron_cmd, timeout_ms, &cr_label, MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
-            let checked = classify_con_ron_outcome(&con_ron_out, label)?;
-            if checked != expected_top_level_decls {
-                return Err(ReleaseDenial::new("E_OPTB_CON_RON_FAILED", format!("con-ron checked {checked} top-level declarations, but export DAG contains {expected_top_level_decls}")));
-            }
+        let cr_h = scope.spawn(|| -> Result<usize, ReleaseDenial> {
+            let p = sealed.path_verified()?.to_path_buf();
+            let mut cmd = Command::new(toolchain.con_ron_bin()); cmd.args(["--verified", jobs_arg.as_str()]).arg(&p);
+            let out = run_replay_tool(ephemeral.path(), "con_ron", cmd, toolchain, timeout_ms, &cr_label)?;
+            let checked = classify_con_ron_outcome(&out, label)?;
+            if checked != expected_top_level_decls { return Err(ReleaseDenial::new("E_OPTB_CON_RON_FAILED", format!("con-ron checked {checked} != {expected_top_level_decls}"))); }
             Ok(checked)
         });
-        let par_handle = scope.spawn(|| -> Result<(), ReleaseDenial> {
-            let par_export = sealed.path_verified()?.to_path_buf();
-            let mut par_cmd = Command::new(toolchain.leanchecker_paranoid_bin());
-            par_cmd.args(["--fresh", "--from-export", "--verbose"]).arg(&par_export);
-            apply_scrubbed_lean_env_with_paths(&mut par_cmd, toolchain.lean_bin(), &par_cwd, &par_home, &par_tmp, &[]);
-            let par_out = run_pinned_cmd_bounded(par_cmd, timeout_ms, "optb leanchecker-paranoid --fresh --from-export", MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
-            if !par_out.success || par_out.exit_code != Some(0) {
-                return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export rejected Option B export `{label}` (exit {:?}): {}\n{}", par_out.exit_code, par_out.stdout, par_out.stderr)));
+        let par_h = scope.spawn(|| -> Result<(), ReleaseDenial> {
+            let p = sealed.path_verified()?.to_path_buf();
+            let mut cmd = Command::new(toolchain.leanchecker_paranoid_bin()); cmd.args(["--fresh", "--from-export", "--verbose"]).arg(&p);
+            let out = run_replay_tool(ephemeral.path(), "paranoid", cmd, toolchain, timeout_ms, "optb leanchecker-paranoid --fresh --from-export")?;
+            if !out.success || out.exit_code != Some(0) {
+                return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("paranoid rejected `{label}` (exit {:?}): {}\n{}", out.exit_code, out.stdout, out.stderr)));
             }
-            if let Err(reason) = validate_paranoid_from_export_output(&par_out.stdout, &par_out.stderr) {
-                return Err(ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("pinned leanchecker-paranoid --fresh --from-export sentinel check failed for `{label}`: {reason}")));
-            }
-            Ok(())
+            validate_paranoid_from_export_output(&out.stdout, &out.stderr)
+                .map_err(|r| ReleaseDenial::new("E_OPTB_PARANOID_FAILED", format!("paranoid sentinel failed for `{label}`: {r}")))
         });
-        let nan_joined = nan_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "nanoda_bin replay thread panicked")));
-        let cr_joined = con_ron_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "con-ron replay thread panicked")));
-        let par_joined = par_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "leanchecker-paranoid replay thread panicked")));
-        (nan_joined, cr_joined, par_joined)
+        (
+            nan_h.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "nanoda_bin thread panicked"))),
+            cr_h.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "con-ron thread panicked"))),
+            par_h.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "leanchecker-paranoid thread panicked"))),
+        )
     });
-    // Strict deterministic error precedence: nanoda_bin -> con-ron -> leanchecker-paranoid, then Verus quorum check.
-    let nanoda_declarations_checked = nan_res?;
-    let con_ron_declarations_checked = con_ron_res?;
+    let (nan_checked, cr_checked) = (nan_res?, con_ron_res?);
     par_res?;
     noble_pcc_elf_core::tcb_parsers::release_checker_core::validate_triple_kernel_quorum(
         &noble_pcc_elf_core::tcb_parsers::release_checker_core::TripleKernelQuorumInput {
-            nanoda_passed: true, nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES,
-            nanoda_decls_checked: nanoda_declarations_checked, expected_dag_decls,
-            con_ron_passed: true, con_ron_verified_mode: true,
-            con_ron_decls_checked: con_ron_declarations_checked, expected_top_level_decls,
+            nanoda_passed: true, nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES, nanoda_decls_checked: nan_checked, expected_dag_decls,
+            con_ron_passed: true, con_ron_verified_mode: true, con_ron_decls_checked: cr_checked, expected_top_level_decls,
             paranoid_passed: true, paranoid_fresh_sentinel: true,
         },
     ).map_err(|e| ReleaseDenial::new("E_RELEASE_OPTB_REPLAY_INCOMPLETE", format!("triple-kernel quorum denied: {e:?}")))?;
     let _ = sealed.path_verified()?;
-    Ok((nanoda_declarations_checked, con_ron_declarations_checked))
+    Ok((nan_checked, cr_checked))
 }
 
 pub fn replay_option_b_export_triple_kernel_with_jobs(
@@ -2617,9 +1747,8 @@ pub fn replay_option_b_export_triple_kernel_with_jobs(
         verified.dag_decl_count(), verified.dag_top_level_decl_count(), toolchain, timeout_ms, con_ron_jobs,
     )?;
     Ok(OptionBReplayVerdict {
-        export_blake3: verified.export_blake3(), nanoda_declarations_checked,
-        nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES, con_ron_declarations_checked,
-        leanchecker_paranoid_passed: true, trust_model: RELEASE_TRUST_MODEL,
+        export_blake3: verified.export_blake3(), nanoda_declarations_checked, nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+        con_ron_declarations_checked, leanchecker_paranoid_passed: true, trust_model: RELEASE_TRUST_MODEL,
         axioms: verified.axioms().to_vec(), binding: verified.binding().clone(),
         verification_depth: verified.verification_depth(), statement_authority: verified.statement_authority(),
     })

@@ -20,11 +20,11 @@
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
-      "ceiling": 12170,
+      "ceiling": 7900,
       "max_unclaimed_headroom": 50
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 45910,
+      "ceiling": 41650,
       "max_unclaimed_headroom": 50
     }
   },
