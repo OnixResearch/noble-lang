@@ -996,6 +996,12 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID, compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16()?),
         (BOREALIS_COOPMAT_Q4_GEMM_B16_64X16_ARCH_ID, emit_spirv15_borealis_coopmat_q4_gemm_b16_64x16_f32()?),
         (70u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(70)?),
+        (71u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(71)?),
+        (72u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(72)?),
+        (73u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(73)?),
+        (74u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(74)?),
+        (75u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(75)?),
+        (76u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(76)?),
     ];
 
     let count = items.len();

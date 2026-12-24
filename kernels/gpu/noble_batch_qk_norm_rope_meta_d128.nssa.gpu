@@ -1,0 +1,141 @@
+// Noble SSA GPU Kernel -- arch_id = 74: Wave 21B slot_meta-indexed Batched Q/K RMSNorm + NeoX RoPE (d=128)
+// Reads per-slot position directly from `slot_meta[tok_slot * 2] - 1` so all B<=64 continuous-batch
+// requests run in ONE single GPU dispatch instead of B sequential dispatches!
+// Grid: (num_heads, B, 1), LocalSize: (32, 1, 1)
+// PushConstants: [tok_stride_floats, eps_bits, neg_log_theta_div_64_bits, 0]
+
+gpu_kernel @noble_batch_qk_norm_rope_meta_d128 local_size(32, 1, 1) {
+    @buf(0) %x         : buf<f32>
+    @buf(1) %w         : buf<u32>
+    @buf(2) %out       : buf<f32>
+    @buf(3) %slot_meta : buf<u32>
+
+    %head       = gpu.wg_id.x
+    %tok_slot   = gpu.wg_id.y
+    %lane       = gpu.lid.x
+    %tok_stride = pc.u32 0
+    %eps        = pc.f32 1
+    %nlt        = pc.f32 2
+
+    %c0       = const.u32 0
+    %c1       = const.u32 1
+    %c16      = const.u32 16
+    %c32      = const.u32 32
+    %c64      = const.u32 64
+    %c96      = const.u32 96
+    %c128     = const.u32 128
+    %c_hi     = const.u32 0xFFFF0000
+    %cf_inv   = const.f32 0x3C000000
+
+    %moff0    = u32.shl %tok_slot, %c1
+    %seq_len  = buf.load %slot_meta[%moff0]
+    %eff_pos  = u32.sub %seq_len, %c1
+    %pos_f    = u32.to_f32 %eff_pos
+
+    %tok_off  = u32.mul %tok_slot, %tok_stride
+    %h_raw    = u32.mul %head, %c128
+    %h_off    = u32.add %tok_off, %h_raw
+
+    %d0 = u32.add %lane, %c0
+    %d1 = u32.add %lane, %c32
+    %d2 = u32.add %lane, %c64
+    %d3 = u32.add %lane, %c96
+
+    %i0 = u32.add %h_off, %d0
+    %i1 = u32.add %h_off, %d1
+    %i2 = u32.add %h_off, %d2
+    %i3 = u32.add %h_off, %d3
+
+    %x0 = buf.load %x[%i0]
+    %x1 = buf.load %x[%i1]
+    %x2 = buf.load %x[%i2]
+    %x3 = buf.load %x[%i3]
+
+    // Per-head RMSNorm across 32 lanes (0 barriers, 0 SRAM)
+    %s0      = f32.mul %x0, %x0
+    %s1      = f32.fma %x1, %x1, %s0
+    %s2      = f32.fma %x2, %x2, %s1
+    %ss      = f32.fma %x3, %x3, %s2
+    %tot_ss  = subgroup.add.f32 %ss
+    %mean    = f32.mul %tot_ss, %cf_inv
+    %mean_e  = f32.add %mean, %eps
+    %inv_rms = f32.rsqrt %mean_e
+
+    // BF16 norm weights w[d0..d3]
+    %wp0   = u32.shr %d0, %c1
+    %ww0   = buf.load %w[%wp0]
+    %wl0   = u32.and %d0, %c1
+    %is_h0 = u32.ne %wl0, %c0
+    %lo0s  = u32.shl %ww0, %c16
+    %hi0m  = u32.and %ww0, %c_hi
+    %wb0   = select %is_h0, %hi0m, %lo0s
+    %wf0   = u32.bitcast_f32 %wb0
+
+    %wp1   = u32.shr %d1, %c1
+    %ww1   = buf.load %w[%wp1]
+    %wl1   = u32.and %d1, %c1
+    %is_h1 = u32.ne %wl1, %c0
+    %lo1s  = u32.shl %ww1, %c16
+    %hi1m  = u32.and %ww1, %c_hi
+    %wb1   = select %is_h1, %hi1m, %lo1s
+    %wf1   = u32.bitcast_f32 %wb1
+
+    %wp2   = u32.shr %d2, %c1
+    %ww2   = buf.load %w[%wp2]
+    %wl2   = u32.and %d2, %c1
+    %is_h2 = u32.ne %wl2, %c0
+    %lo2s  = u32.shl %ww2, %c16
+    %hi2m  = u32.and %ww2, %c_hi
+    %wb2   = select %is_h2, %hi2m, %lo2s
+    %wf2   = u32.bitcast_f32 %wb2
+
+    %wp3   = u32.shr %d3, %c1
+    %ww3   = buf.load %w[%wp3]
+    %wl3   = u32.and %d3, %c1
+    %is_h3 = u32.ne %wl3, %c0
+    %lo3s  = u32.shl %ww3, %c16
+    %hi3m  = u32.and %ww3, %c_hi
+    %wb3   = select %is_h3, %hi3m, %lo3s
+    %wf3   = u32.bitcast_f32 %wb3
+
+    %n0a = f32.mul %x0, %inv_rms
+    %n0  = f32.mul %n0a, %wf0
+    %n1a = f32.mul %x1, %inv_rms
+    %n1  = f32.mul %n1a, %wf1
+    %n2a = f32.mul %x2, %inv_rms
+    %n2  = f32.mul %n2a, %wf2
+    %n3a = f32.mul %x3, %inv_rms
+    %n3  = f32.mul %n3a, %wf3
+
+    // NeoX half-split RoPE pair 0: (d0, d2) = (lane, lane + 64)
+    %df0   = u32.to_f32 %d0
+    %ex0   = f32.mul %df0, %nlt
+    %fr0   = f32.exp %ex0
+    %ang0  = f32.mul %pos_f, %fr0
+    %cos0  = f32.cos %ang0
+    %sin0  = f32.sin %ang0
+    %ac0   = f32.mul %n0, %cos0
+    %bs0   = f32.mul %n2, %sin0
+    %r_lo0 = f32.sub %ac0, %bs0
+    %bc0   = f32.mul %n2, %cos0
+    %as0   = f32.mul %n0, %sin0
+    %r_hi0 = f32.add %bc0, %as0
+    buf.store %out[%i0], %r_lo0
+    buf.store %out[%i2], %r_hi0
+
+    // NeoX half-split RoPE pair 1: (d1, d3) = (lane + 32, lane + 96)
+    %df1   = u32.to_f32 %d1
+    %ex1   = f32.mul %df1, %nlt
+    %fr1   = f32.exp %ex1
+    %ang1  = f32.mul %pos_f, %fr1
+    %cos1  = f32.cos %ang1
+    %sin1  = f32.sin %ang1
+    %ac1   = f32.mul %n1, %cos1
+    %bs1   = f32.mul %n3, %sin1
+    %r_lo1 = f32.sub %ac1, %bs1
+    %bc1   = f32.mul %n3, %cos1
+    %as1   = f32.mul %n1, %sin1
+    %r_hi1 = f32.add %bc1, %as1
+    buf.store %out[%i1], %r_lo1
+    buf.store %out[%i3], %r_hi1
+}

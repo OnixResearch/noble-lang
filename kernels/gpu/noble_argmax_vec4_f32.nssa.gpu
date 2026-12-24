@@ -1,6 +1,8 @@
-// Noble SSA GPU Kernel — arch_id = 23: 512-thread vec4 vectorized argmax
+// Noble SSA GPU Kernel — arch_id = 23: 512-thread vec4 vectorized argmax (single or B-batched via wg_id.z)
 // Scans N logits via 128-bit vec4 loads, then runs a 2-stage parallel reduction.
-// Dispatch: (1, 1, 1), PushConstants: [N, 0, 0, 0] (N multiple of 4)
+// Dispatch: (1, 1, B), PushConstants: [N, dst_idx, out_stride, 0] (N multiple of 4).
+// - When out_stride == 0: legacy single-token mode writing out[0] (and out[dst_idx] if dst_idx != 0).
+// - When out_stride != 0: batched mode scanning logits[wg_id.z * (N/4) ..] and writing out[dst_idx + wg_id.z * out_stride].
 
 gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
     @buf(0) %logits : buf<vec4>
@@ -8,9 +10,11 @@ gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
     @wg %wg_val : wg<f32>[512]
     @wg %wg_idx : wg<u32>[512]
 
-    %tid     = gpu.lid.x
-    %n_val   = pc.u32 0
-    %dst_idx = pc.u32 1
+    %tid        = gpu.lid.x
+    %b_idx      = gpu.wg_id.z
+    %n_val      = pc.u32 0
+    %dst_idx    = pc.u32 1
+    %out_stride = pc.u32 2
 
     %c0      = const.u32 0
     %c1      = const.u32 1
@@ -20,11 +24,13 @@ gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
     %c512    = const.u32 512
     %neg_inf = const.f32 -inf
 
-    %n_v4    = u32.shr %n_val, %c2
+    %n_v4     = u32.shr %n_val, %c2
+    %b_v4_off = u32.mul %b_idx, %n_v4
 
     // Vectorized vec4 scan across 512 threads
     for (%i: u32 = %tid, %bv: f32 = %neg_inf, %bi: u32 = %c0) bounded u32.ult %i, %n_v4 {
-        %v4       = buf.load %logits[%i]
+        %load_idx = u32.add %b_v4_off, %i
+        %v4       = buf.load %logits[%load_idx]
         %base_idx = u32.shl %i, %c2
 
         %vc0  = vec.extract %v4, 0
@@ -87,10 +93,17 @@ gpu_kernel @noble_argmax_vec4_f32 local_size(512, 1, 1) {
             %j_n  = u32.add %j, %c1
             next (%j_n, %gv_n, %gi_n)
         }
-        buf.store %out[%c0], %gi
-        %has_dst = u32.ne %dst_idx, %c0
-        if %has_dst {
-            buf.store %out[%dst_idx], %gi
+        %is_bat = u32.ne %out_stride, %c0
+        if %is_bat {
+            %b_out_off = u32.mul %b_idx, %out_stride
+            %b_dst     = u32.add %dst_idx, %b_out_off
+            buf.store %out[%b_dst], %gi
+        } else {
+            buf.store %out[%c0], %gi
+            %has_dst = u32.ne %dst_idx, %c0
+            if %has_dst {
+                buf.store %out[%dst_idx], %gi
+            }
         }
     }
 }
