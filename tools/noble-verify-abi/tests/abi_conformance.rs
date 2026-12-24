@@ -1095,9 +1095,10 @@ int noble_abi_header_check(void) {
     );
 
     // 2. Verify `tools/noble-pack/include/noble_npkg.h` uses `libnoble_verify_abi` BY DEFAULT
-    //    (with ZERO `-DNOBLE_NPKG_USE_VERIFIED_ABI` opt-in macro!), opens & executes
-    //    `v1_single_isa.npkg` via BOTH `noble_npkg_open_unadmitted` and `noble_npkg_open_nld1_unadmitted`,
-    //    and rejects 1-bit tampered `.npkg` and `.nld1` copies BEFORE any PROT_EXEC mmap!
+    //    (with ZERO `-DNOBLE_NPKG_USE_VERIFIED_ABI` opt-in macro!), inspects
+    //    `v1_single_isa.npkg` via BOTH `noble_npkg_inspect` and `noble_npkg_inspect_nld1_pinned`,
+    //    refuses unadmitted raw C RX mapping fail-closed (`E_EXEC_PORT_REQUIRED`), and rejects
+    //    1-bit tampered `.npkg` and `.nld1` copies BEFORE any host exec port call!
     let exe_dir = std::env::current_exe()
         .expect("current_exe")
         .parent()
@@ -1137,8 +1138,6 @@ int noble_abi_header_check(void) {
 #include <stdlib.h>
 #include <string.h>
 
-typedef uint32_t (*add_u32_fn)(uint32_t, uint32_t);
-
 static uint8_t *read_all(const char *p, size_t *out_len) {
     FILE *f = fopen(p, "rb");
     assert(f != NULL);
@@ -1158,25 +1157,36 @@ int main(int argc, char **argv) {
     assert(argc == 7);
     noble_npkg_t pkg;
     const char *err = NULL;
-    assert(noble_npkg_open_unadmitted(argv[1], &pkg, &err));
+    assert(noble_npkg_inspect(argv[1], &pkg, &err));
     assert(pkg.full_verified);
     assert(pkg.sym_count == 2);
+    assert(pkg.exec_map == NULL);
+    assert(pkg.exec_ro_buf != NULL && pkg.exec_ro_len > 0u);
     uint8_t pinned_spec_id[32];
     uint8_t pinned_exec_b3[32];
     memcpy(pinned_spec_id, pkg.header.spec_id, 32u);
     memcpy(pinned_exec_b3, pkg.header.exec_text_blake3, 32u);
 #if defined(__x86_64__)
-    add_u32_fn fn = (add_u32_fn)noble_npkg_lookup(&pkg, "noble_add_u32");
-    assert(fn != NULL);
-    assert(fn(19u, 23u) == 42u);
+    const noble_npkg_sym_t *sym = NULL;
+    const uint8_t *code = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_add_u32", &sym, &err);
+    assert(code != NULL && sym != NULL && sym->size > 0u);
 #endif
     noble_npkg_close(&pkg);
 
+    /* Unadmitted open without explicit host port MUST fail closed with E_EXEC_PORT_REQUIRED. */
     uint64_t mmaps_before = noble_npkg_exec_mmap_count();
+    noble_npkg_t unadmitted;
+    err = NULL;
+    assert(!noble_npkg_open_unadmitted(argv[1], &unadmitted, &err));
+    assert(unadmitted.exec_map == NULL);
+    assert(err != NULL && strcmp(err, "E_EXEC_PORT_REQUIRED") == 0);
+    assert(noble_npkg_exec_mmap_count() == mmaps_before);
+
+    /* 1-bit tampered .npkg MUST fail closed with container verification error (not E_EXEC_PORT_REQUIRED). */
     noble_npkg_t bad;
     err = NULL;
     assert(!noble_npkg_open_unadmitted(argv[2], &bad, &err));
-    assert(err != NULL);
+    assert(err != NULL && strcmp(err, "E_EXEC_PORT_REQUIRED") != 0);
     assert(noble_npkg_exec_mmap_count() == mmaps_before);
 
     size_t base_len = 0, nld1_len = 0, bad_nld1_len = 0;
@@ -1185,7 +1195,7 @@ int main(int argc, char **argv) {
     uint8_t *bad_nld1_buf = read_all(argv[5], &bad_nld1_len);
     assert(nld1_len >= 96u);
 
-    /* Unbound pairing (no witness hash & no caller pins) MUST fail closed BEFORE mprotect(RX). */
+    /* Unbound pairing (no witness hash & no caller pins) MUST fail closed. */
     noble_npkg_t unbound_pkg;
     noble_npkg_nld1_verify_out_t unbound_out;
     err = NULL;
@@ -1193,21 +1203,34 @@ int main(int argc, char **argv) {
     assert(unbound_out.admitted == 0u);
     assert(err != NULL && strcmp(err, "E_NLD1_DELTA_PIN_MISMATCH") == 0);
 
+    /* Pinned NLD1 inspection replays via libnoble_verify_abi with zero executable mapping. */
     noble_npkg_t nld1_pkg;
     noble_npkg_nld1_verify_out_t nld1_out;
     err = NULL;
-    assert(noble_npkg_open_nld1_unadmitted_pinned(
+    assert(noble_npkg_inspect_nld1_pinned(
         argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6],
         pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
         &nld1_pkg, &nld1_out, &err));
     assert(nld1_out.admitted == 0u); /* replayed, not admitted (audit F2) */
     assert(nld1_out.delta_checked_theorems == 1u);
+    assert(nld1_pkg.exec_map == NULL && nld1_pkg.exec_ro_buf != NULL);
 #if defined(__x86_64__)
-    add_u32_fn fn2 = (add_u32_fn)noble_npkg_lookup(&nld1_pkg, "noble_add_u32");
-    assert(fn2 != NULL);
-    assert(fn2(20u, 22u) == 42u);
+    const noble_npkg_sym_t *sym2 = NULL;
+    const uint8_t *code2 = noble_npkg_select_ro_bytes_for_host(&nld1_pkg, "noble_add_u32", &sym2, &err);
+    assert(code2 != NULL && sym2 != NULL && sym2->size > 0u);
 #endif
     noble_npkg_close(&nld1_pkg);
+
+    /* Unadmitted NLD1 open without host port MUST fail closed with E_EXEC_PORT_REQUIRED. */
+    noble_npkg_t nld1_unadmitted_pkg;
+    noble_npkg_nld1_verify_out_t nld1_unadmitted_out;
+    err = NULL;
+    assert(!noble_npkg_open_nld1_unadmitted_pinned(
+        argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6],
+        pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
+        &nld1_unadmitted_pkg, &nld1_unadmitted_out, &err));
+    assert(nld1_unadmitted_pkg.exec_map == NULL);
+    assert(err != NULL && strcmp(err, "E_EXEC_PORT_REQUIRED") == 0);
 
     uint64_t mmaps_before_nld1 = noble_npkg_exec_mmap_count();
     noble_npkg_t bad_nld1_pkg;

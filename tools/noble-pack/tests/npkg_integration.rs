@@ -759,7 +759,7 @@ fn test_noble_npkg_h_c99_smoke_and_cli_input_output_flags() {
     assert_eq!(smoke_json["passed"], true);
     assert_eq!(smoke_json["zero_copy_mmap"], true);
     assert_eq!(smoke_json["dlopen_used"], false);
-    assert_eq!(smoke_json["chacha20_kat_exact"], true);
+    assert_eq!(smoke_json["exec_port_required_fail_closed"], true);
     assert_eq!(smoke_json["tamper_rejected_before_mmap"], true);
 
     let _ = fs::remove_dir_all(&tmp);

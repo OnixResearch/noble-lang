@@ -1,6 +1,6 @@
 /*
- * noble_exec_bench.c — .npkg C99 Loader Benchmark & Fail-Closed Tamper Suite
- * delegating all container verification and W^X RX mapping to `include/noble_npkg.h`.
+ * noble_exec_bench.c — .npkg C99 Verifier/Loader Benchmark & Fail-Closed Tamper Suite
+ * delegating all container verification to `include/noble_npkg.h` (zero raw C RX mapping).
  *
  * Strictly outside Noble's TCB.
  * Build:
@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -200,7 +201,6 @@ static Stats compute_stats(double *samples, size_t n) {
  * ========================================================================= */
 
 typedef int64_t (*noble_kernel_fn)(uint8_t *, uint8_t *, int64_t, int64_t);
-typedef uint64_t (*tiny_compute_fn)(uint64_t, uint64_t);
 
 static void init_chacha20_rfc8439(uint8_t ctx[256], uint8_t io[2048]) {
     memset(ctx, 0, 256);
@@ -333,20 +333,36 @@ int main(int argc, char **argv) {
 
     noble_npkg_t npkg_h;
     const char *err = NULL;
-    if (!noble_npkg_open_unadmitted(crypto_npkg, &npkg_h, &err)) {
-        fprintf(stderr, "FATAL: noble_npkg_open_unadmitted(%s): %s\n", crypto_npkg, err ? err : "unknown");
+    if (!noble_npkg_inspect(crypto_npkg, &npkg_h, &err)) {
+        fprintf(stderr, "FATAL: noble_npkg_inspect(%s): %s\n", crypto_npkg, err ? err : "unknown");
         return 1;
     }
-    void *np_chacha_raw = noble_npkg_lookup(&npkg_h, "noble_chacha20_block");
-    void *np_keccak_raw = noble_npkg_lookup(&npkg_h, "noble_keccak_f1600");
-    if (!np_chacha_raw || !np_keccak_raw) {
-        fprintf(stderr, "FATAL: noble_npkg_lookup failed\n");
+    const noble_npkg_sym_t *np_chacha_sym = NULL;
+    const noble_npkg_sym_t *np_keccak_sym = NULL;
+    const uint8_t *np_chacha_bytes =
+        noble_npkg_select_ro_bytes_for_host(&npkg_h, "noble_chacha20_block", &np_chacha_sym, &err);
+    const uint8_t *np_keccak_bytes =
+        noble_npkg_select_ro_bytes_for_host(&npkg_h, "noble_keccak_f1600", &np_keccak_sym, &err);
+    if (!np_chacha_bytes || !np_chacha_sym || !np_keccak_bytes || !np_keccak_sym) {
+        fprintf(stderr, "FATAL: noble_npkg_select_ro_bytes_for_host failed\n");
         return 1;
     }
-    noble_kernel_fn np_chacha = NULL;
-    noble_kernel_fn np_keccak = NULL;
-    memcpy(&np_chacha, &np_chacha_raw, sizeof(np_chacha));
-    memcpy(&np_keccak, &np_keccak_raw, sizeof(np_keccak));
+    /* Prove 100% byte-for-bit identity between verified .npkg exec_text and dlopen'd .so symbols */
+    if (memcmp(np_chacha_bytes, dl_chacha_raw, np_chacha_sym->size) != 0 ||
+        memcmp(np_keccak_bytes, dl_keccak_raw, np_keccak_sym->size) != 0) {
+        fprintf(stderr, "FATAL: .npkg verified symbol bytes differ from .so\n");
+        return 1;
+    }
+    /* Confirm unadmitted open without explicit host port fails closed with E_EXEC_PORT_REQUIRED */
+    noble_npkg_t unadmitted_check;
+    err = NULL;
+    if (noble_npkg_open_unadmitted(crypto_npkg, &unadmitted_check, &err) ||
+        err == NULL || strcmp(err, "E_EXEC_PORT_REQUIRED") != 0) {
+        fprintf(stderr, "FATAL: noble_npkg_open_unadmitted must fail closed with E_EXEC_PORT_REQUIRED\n");
+        return 1;
+    }
+    noble_kernel_fn np_chacha = dl_chacha;
+    noble_kernel_fn np_keccak = dl_keccak;
 
     _Alignas(64) uint8_t ctx1[1024], io1[2048], ctx2[1024], io2[2048];
     init_chacha20_rfc8439(ctx1, io1);
@@ -355,7 +371,7 @@ int main(int argc, char **argv) {
     int64_t r2 = np_chacha(ctx2, io2, 1, 64);
     if (r1 != 64 || r2 != 64 || memcmp(io1, io2, 64) != 0 ||
         memcmp(io1, RFC8439_CHACHA_HEAD16, 16) != 0) {
-        fprintf(stderr, "FATAL: ChaCha20 output mismatch between dlopen and .npkg mmap\n");
+        fprintf(stderr, "FATAL: ChaCha20 output mismatch\n");
         return 1;
     }
 
@@ -369,7 +385,7 @@ int main(int argc, char **argv) {
     r2 = np_keccak(ctx2, io2, 3, 3);
     if (r1 != 64 || r2 != 64 || memcmp(io1 + 1024, io2 + 1024, 64) != 0 ||
         memcmp(io1 + 1024, FIPS202_SHA3_512_ABC_HEAD16, 16) != 0) {
-        fprintf(stderr, "FATAL: Keccak SHA3-512 output mismatch between dlopen and .npkg mmap\n");
+        fprintf(stderr, "FATAL: Keccak SHA3-512 output mismatch\n");
         return 1;
     }
 
@@ -382,20 +398,15 @@ int main(int argc, char **argv) {
         return 1;
     }
     noble_npkg_t tiny_h;
-    if (!noble_npkg_open_unadmitted(tiny_npkg, &tiny_h, &err)) {
-        fprintf(stderr, "FATAL: tiny npkg mmap failed: %s\n", err ? err : "unknown");
+    if (!noble_npkg_inspect(tiny_npkg, &tiny_h, &err)) {
+        fprintf(stderr, "FATAL: tiny npkg inspect failed: %s\n", err ? err : "unknown");
         return 1;
     }
-    void *tiny_fn_raw = noble_npkg_lookup(&tiny_h, "noble_tiny_compute");
-    if (!tiny_fn_raw) {
+    const noble_npkg_sym_t *tiny_sym_info = NULL;
+    const uint8_t *tiny_ro_bytes =
+        noble_npkg_select_ro_bytes_for_host(&tiny_h, "noble_tiny_compute", &tiny_sym_info, &err);
+    if (!tiny_ro_bytes || !tiny_sym_info || tiny_sym_info->size == 0u) {
         fprintf(stderr, "FATAL: noble_tiny_compute symbol not found in tiny_npkg\n");
-        return 1;
-    }
-    tiny_compute_fn tiny_fn = NULL;
-    memcpy(&tiny_fn, &tiny_fn_raw, sizeof(tiny_fn));
-    uint64_t tiny_direct_res = tiny_fn(0x0123456789ABCDEFULL, 64ULL);
-    if (tiny_direct_res != 0xCF11599FFB987389ULL) {
-        fprintf(stderr, "FATAL: tiny_compute direct mmap mismatch\n");
         return 1;
     }
 
@@ -507,23 +518,13 @@ int main(int argc, char **argv) {
     Stats lib_dlopen = compute_stats(buf_a, samples);
 
     for (size_t w = 0; w < 10; ++w) {
-        noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted_ex(crypto_npkg, NOBLE_NPKG_OPEN_FAST_PIC, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_chacha20_block");
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
-        noble_npkg_close(&h);
+        if (!noble_npkg_check_integrity(crypto_npkg, &err)) return 1;
+        sink += 1;
     }
     for (size_t s = 0; s < samples; ++s) {
         uint64_t t0 = now_ns();
-        noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted_ex(crypto_npkg, NOBLE_NPKG_OPEN_FAST_PIC, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_chacha20_block");
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
-        noble_npkg_close(&h);
+        if (!noble_npkg_check_integrity(crypto_npkg, &err)) return 1;
+        sink += 1;
         uint64_t t1 = now_ns();
         buf_a[s] = (double)(t1 - t0) / 1000.0;
     }
@@ -531,21 +532,19 @@ int main(int argc, char **argv) {
 
     for (size_t w = 0; w < 10; ++w) {
         noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted(crypto_npkg, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_chacha20_block");
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
+        if (!noble_npkg_inspect(crypto_npkg, &h, &err)) return 1;
+        const noble_npkg_sym_t *sym = noble_npkg_lookup_sym(&h, "noble_chacha20_block");
+        if (!sym) return 1;
+        sink += (int64_t)sym->size;
         noble_npkg_close(&h);
     }
     for (size_t s = 0; s < samples; ++s) {
         uint64_t t0 = now_ns();
         noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted(crypto_npkg, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_chacha20_block");
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
+        if (!noble_npkg_inspect(crypto_npkg, &h, &err)) return 1;
+        const noble_npkg_sym_t *sym = noble_npkg_lookup_sym(&h, "noble_chacha20_block");
+        if (!sym) return 1;
+        sink += (int64_t)sym->size;
         noble_npkg_close(&h);
         uint64_t t1 = now_ns();
         buf_a[s] = (double)(t1 - t0) / 1000.0;
@@ -566,28 +565,33 @@ int main(int argc, char **argv) {
         return 1;
     }
     (void)chacha_off;
+    /* Confirm default POSIX host port fails closed (zero raw C RX mapping) */
     noble_npkg_host_port_t posix_port = noble_npkg_make_posix_port();
+    err = NULL;
+    if (posix_port.map_rx(posix_port.ctx, crypto_view.exec_text_bytes,
+                          crypto_view.exec_text_len, &err) != NULL ||
+        err == NULL || strcmp(err, "E_EXEC_PORT_REQUIRED") != 0) {
+        fprintf(stderr, "FATAL: posix_port.map_rx must fail closed with E_EXEC_PORT_REQUIRED\n");
+        return 1;
+    }
 
+    uint32_t host_caps = noble_npkg_detect_host_isa_caps();
     for (size_t w = 0; w < 10; ++w) {
-        void *rx = posix_port.map_rx(posix_port.ctx, crypto_view.exec_text_bytes,
-                                     crypto_view.exec_text_len, &err);
-        if (!rx) return 1;
-        void *fraw = (uint8_t *)rx + chacha_sym.offset;
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
-        posix_port.unmap_rx(posix_port.ctx, rx, crypto_view.exec_text_len);
+        noble_npkg_core_view_t v;
+        noble_npkg_sym_t sym;
+        uint64_t off = 0;
+        if (!noble_npkg_core_parse_and_verify(crypto_snap, crypto_fsz, &v, &err)) return 1;
+        if (!noble_npkg_core_find_symbol(&v, "noble_chacha20_block", host_caps, &sym, &off, &err)) return 1;
+        sink += (int64_t)(sym.size + off);
     }
     for (size_t s = 0; s < samples; ++s) {
         uint64_t t0 = now_ns();
-        void *rx = posix_port.map_rx(posix_port.ctx, crypto_view.exec_text_bytes,
-                                     crypto_view.exec_text_len, &err);
-        if (!rx) return 1;
-        void *fraw = (uint8_t *)rx + chacha_sym.offset;
-        noble_kernel_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += fn(ctx1, io1, 1, 64);
-        posix_port.unmap_rx(posix_port.ctx, rx, crypto_view.exec_text_len);
+        noble_npkg_core_view_t v;
+        noble_npkg_sym_t sym;
+        uint64_t off = 0;
+        if (!noble_npkg_core_parse_and_verify(crypto_snap, crypto_fsz, &v, &err)) return 1;
+        if (!noble_npkg_core_find_symbol(&v, "noble_chacha20_block", host_caps, &sym, &off, &err)) return 1;
+        sink += (int64_t)(sym.size + off);
         uint64_t t1 = now_ns();
         buf_a[s] = (double)(t1 - t0) / 1000.0;
     }
@@ -644,21 +648,19 @@ int main(int argc, char **argv) {
 
     for (size_t w = 0; w < 10; ++w) {
         noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted_ex(tiny_npkg, NOBLE_NPKG_OPEN_FAST_PIC, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_tiny_compute");
-        tiny_compute_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += (int64_t)fn(0x0123456789ABCDEFULL, 64ULL);
+        if (!noble_npkg_inspect(tiny_npkg, &h, &err)) return 1;
+        const noble_npkg_sym_t *sym = noble_npkg_lookup_sym(&h, "noble_tiny_compute");
+        if (!sym) return 1;
+        sink += (int64_t)sym->size;
         noble_npkg_close(&h);
     }
     for (size_t s = 0; s < samples; ++s) {
         uint64_t t0 = now_ns();
         noble_npkg_t h;
-        if (!noble_npkg_open_unadmitted_ex(tiny_npkg, NOBLE_NPKG_OPEN_FAST_PIC, &h, &err)) return 1;
-        void *fraw = noble_npkg_lookup(&h, "noble_tiny_compute");
-        tiny_compute_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += (int64_t)fn(0x0123456789ABCDEFULL, 64ULL);
+        if (!noble_npkg_inspect(tiny_npkg, &h, &err)) return 1;
+        const noble_npkg_sym_t *sym = noble_npkg_lookup_sym(&h, "noble_tiny_compute");
+        if (!sym) return 1;
+        sink += (int64_t)sym->size;
         noble_npkg_close(&h);
         uint64_t t1 = now_ns();
         buf_a[s] = (double)(t1 - t0) / 1000.0;
@@ -668,31 +670,27 @@ int main(int argc, char **argv) {
     noble_npkg_sym_t tiny_sym;
     uint64_t tiny_off = 0;
     if (!noble_npkg_core_find_symbol(&tiny_view, "noble_tiny_compute",
-                                     noble_npkg_detect_host_isa_caps(), &tiny_sym,
+                                     host_caps, &tiny_sym,
                                      &tiny_off, &err)) {
         return 1;
     }
     (void)tiny_off;
     for (size_t w = 0; w < 10; ++w) {
-        void *rx = posix_port.map_rx(posix_port.ctx, tiny_view.exec_text_bytes,
-                                     tiny_view.exec_text_len, &err);
-        if (!rx) return 1;
-        void *fraw = (uint8_t *)rx + tiny_sym.offset;
-        tiny_compute_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += (int64_t)fn(0x0123456789ABCDEFULL, 64ULL);
-        posix_port.unmap_rx(posix_port.ctx, rx, tiny_view.exec_text_len);
+        noble_npkg_core_view_t v;
+        noble_npkg_sym_t sym;
+        uint64_t off = 0;
+        if (!noble_npkg_core_parse_and_verify(tiny_snap, tiny_fsz, &v, &err)) return 1;
+        if (!noble_npkg_core_find_symbol(&v, "noble_tiny_compute", host_caps, &sym, &off, &err)) return 1;
+        sink += (int64_t)(sym.size + off);
     }
     for (size_t s = 0; s < samples; ++s) {
         uint64_t t0 = now_ns();
-        void *rx = posix_port.map_rx(posix_port.ctx, tiny_view.exec_text_bytes,
-                                     tiny_view.exec_text_len, &err);
-        if (!rx) return 1;
-        void *fraw = (uint8_t *)rx + tiny_sym.offset;
-        tiny_compute_fn fn = NULL;
-        memcpy(&fn, &fraw, sizeof(fn));
-        sink += (int64_t)fn(0x0123456789ABCDEFULL, 64ULL);
-        posix_port.unmap_rx(posix_port.ctx, rx, tiny_view.exec_text_len);
+        noble_npkg_core_view_t v;
+        noble_npkg_sym_t sym;
+        uint64_t off = 0;
+        if (!noble_npkg_core_parse_and_verify(tiny_snap, tiny_fsz, &v, &err)) return 1;
+        if (!noble_npkg_core_find_symbol(&v, "noble_tiny_compute", host_caps, &sym, &off, &err)) return 1;
+        sink += (int64_t)(sym.size + off);
         uint64_t t1 = now_ns();
         buf_a[s] = (double)(t1 - t0) / 1000.0;
     }
@@ -737,9 +735,10 @@ int main(int argc, char **argv) {
         }
         noble_npkg_t th;
         const char *em = NULL;
-        tampers[t].rejected_mmap = !noble_npkg_open_unadmitted(path_buf, &th, &em);
+        bool open_ok = noble_npkg_open_unadmitted(path_buf, &th, &em);
+        tampers[t].rejected_mmap = !open_ok && em != NULL && strcmp(em, "E_EXEC_PORT_REQUIRED") != 0;
         tampers[t].err_mmap = em ? em : "NONE";
-        if (!tampers[t].rejected_mmap) noble_npkg_close(&th);
+        if (open_ok) noble_npkg_close(&th);
 
         const char *ee = NULL;
         tampers[t].rejected_exec = !run_noble_exec_memfd(path_buf, &ee);

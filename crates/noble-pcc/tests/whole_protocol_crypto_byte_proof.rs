@@ -645,19 +645,45 @@ int main(int argc, char **argv) {
     const char *so_path = argv[1];
     const char *npkg_path = argv[2];
 
-    /* Open via zero-copy mmap .npkg AND dlopen .so (verify both resolve cleanly!) */
+    /* Verify .npkg container integrity & symbol bytes via noble_npkg_inspect (zero raw C RX mapping) */
     noble_npkg_t pkg;
     const char *err = NULL;
-    if (!noble_npkg_open_unadmitted(npkg_path, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open_unadmitted failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_inspect(npkg_path, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_inspect failed: %s\n", err ? err : "(null)");
         return 1;
     }
-    void *raw_seal = noble_npkg_lookup(&pkg, "noble_aead_chacha20_poly1305_seal");
-    void *raw_open = noble_npkg_lookup(&pkg, "noble_aead_chacha20_poly1305_open");
-    void *raw_kem  = noble_npkg_lookup(&pkg, "noble_mlkem1024_core_pipeline");
-    void *raw_dsa  = noble_npkg_lookup(&pkg, "noble_mldsa87_verify_pipeline");
-    if (!raw_seal || !raw_open || !raw_kem || !raw_dsa) {
+    const noble_npkg_sym_t *sym_seal = NULL, *sym_open = NULL, *sym_kem = NULL, *sym_dsa = NULL;
+    const uint8_t *np_seal = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_aead_chacha20_poly1305_seal", &sym_seal, &err);
+    const uint8_t *np_open = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_aead_chacha20_poly1305_open", &sym_open, &err);
+    const uint8_t *np_kem  = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_mlkem1024_core_pipeline", &sym_kem, &err);
+    const uint8_t *np_dsa  = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_mldsa87_verify_pipeline", &sym_dsa, &err);
+    if (!np_seal || !sym_seal || !np_open || !sym_open || !np_kem || !sym_kem || !np_dsa || !sym_dsa) {
         fprintf(stderr, "missing whole-protocol symbol in .npkg\n");
+        return 1;
+    }
+    noble_npkg_t unadmitted;
+    err = NULL;
+    if (noble_npkg_open_unadmitted(npkg_path, &unadmitted, &err) ||
+        err == NULL || strcmp(err, "E_EXEC_PORT_REQUIRED") != 0) {
+        fprintf(stderr, "noble_npkg_open_unadmitted must fail closed with E_EXEC_PORT_REQUIRED\n");
+        return 1;
+    }
+
+    void *dlh = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dlh) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
+    void *raw_seal = dlsym(dlh, "noble_aead_chacha20_poly1305_seal");
+    void *raw_open = dlsym(dlh, "noble_aead_chacha20_poly1305_open");
+    void *raw_kem  = dlsym(dlh, "noble_mlkem1024_core_pipeline");
+    void *raw_dsa  = dlsym(dlh, "noble_mldsa87_verify_pipeline");
+    if (!raw_seal || !raw_open || !raw_kem || !raw_dsa) {
+        fprintf(stderr, "dlsym missing whole-protocol symbol\n");
+        return 1;
+    }
+    if (memcmp(np_seal, raw_seal, sym_seal->size) != 0 ||
+        memcmp(np_open, raw_open, sym_open->size) != 0 ||
+        memcmp(np_kem,  raw_kem,  sym_kem->size)  != 0 ||
+        memcmp(np_dsa,  raw_dsa,  sym_dsa->size)  != 0) {
+        fprintf(stderr, "byte mismatch between verified .npkg and .so symbols\n");
         return 1;
     }
     noble_kernel_fn fn_seal = NULL, fn_open = NULL, fn_kem = NULL, fn_dsa = NULL;
@@ -665,16 +691,6 @@ int main(int argc, char **argv) {
     memcpy(&fn_open, &raw_open, sizeof(fn_open));
     memcpy(&fn_kem,  &raw_kem,  sizeof(fn_kem));
     memcpy(&fn_dsa,  &raw_dsa,  sizeof(fn_dsa));
-
-    void *dlh = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-    if (!dlh) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
-    if (!dlsym(dlh, "noble_aead_chacha20_poly1305_seal") ||
-        !dlsym(dlh, "noble_aead_chacha20_poly1305_open") ||
-        !dlsym(dlh, "noble_mlkem1024_core_pipeline") ||
-        !dlsym(dlh, "noble_mldsa87_verify_pipeline")) {
-        fprintf(stderr, "dlsym missing whole-protocol symbol\n");
-        return 1;
-    }
 
     uint64_t total_calls = 0;
     uint64_t mismatches = 0;

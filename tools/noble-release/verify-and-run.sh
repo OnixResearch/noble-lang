@@ -465,7 +465,7 @@ if [ "$DEMO_TAMPER_RC" -eq 0 ] || [ "$DEMO_TAMPER_RUN_RC" -eq 0 ]; then
   echo "[FAIL] SECURITY FAILURE: the C loader accepted a 1-bit tampered libnoble_crypto.npkg!" >&2
   exit 1
 fi
-echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_crypto.npkg BEFORE PROT_EXEC mmap"
+echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_crypto.npkg BEFORE any RX mapping"
 
 # 6b. 1-bit tamper on libnoble_parse.npkg
 TAMPERED_PARSE="$WORK_DIR/libnoble_parse_tampered.npkg"
@@ -506,7 +506,7 @@ if [ "$PARSE_DEMO_TAMPER_RC" -eq 0 ] || [ "$PARSE_DEMO_TAMPER_RUN_RC" -eq 0 ]; t
   echo "[FAIL] SECURITY FAILURE: the C loader accepted a 1-bit tampered libnoble_parse.npkg!" >&2
   exit 1
 fi
-echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_parse.npkg BEFORE PROT_EXEC mmap"
+echo "[PASS] noble_npkg_check_integrity() and noble_npkg_open_unadmitted() rejected 1-bit tampered libnoble_parse.npkg BEFORE any RX mapping"
 
 # 6c. 1-bit tamper on libnoble_crypto_fat.npkg (exec_text section starts at 4096-byte page boundary)
 TAMPERED_FAT="$WORK_DIR/libnoble_crypto_fat_tampered.npkg"

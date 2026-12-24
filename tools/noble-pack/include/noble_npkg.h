@@ -1,30 +1,38 @@
 /*
- * noble_npkg.h — Optional POSIX Zero-Copy Verified .npkg Loader Adapter (C99)
+ * noble_npkg.h — Optional POSIX Verified .npkg Verifier, Inspector & Hexagonal Port Adapter (C99)
  *
  * Strictly outside Noble's Lean/Verus Trusted Computing Base (TCB).
  * Thin POSIX adapter over the strict freestanding core (`noble_npkg_core.h`):
- *   - Uses `open`/`fstat`/`pread`/`mmap`/`mprotect`/`munmap` for file-backed loading
+ *   - Uses `open`/`fstat`/`pread` for single-snapshot file verification (zero TOCTOU)
  *   - Uses x86_64 CPUID leaf 7 / aarch64 Linux `getauxval(AT_HWCAP)` for host ISA detection
  *   - Optionally accelerates multi-chunk BLAKE3 with AVX-512 on hosted x86_64
- *   - ZERO dlopen, ZERO libdl, ZERO ld-linux.so dynamic linker involvement
+ *   - ZERO dlopen, ZERO libdl, ZERO ld-linux.so, ZERO raw C executable memory mapping
  *
  * For zero-POSIX / bare-metal / OnixOS / WASM environments, include ONLY:
  *   - `noble_npkg_core.h`
  *   - `noble_npkg_port_baremetal.h`
  *
- * NOTHING IN THIS HEADER ADMITS CODE. Admission means the package's proofs are about the
- * consumer's statements AND each symbol's exact bytes (`noble_stdlib_admit_npkg_v3`, or
- * `verify_npkg_v3_and_admit` in Rust). The loaders below check container integrity (and,
- * for the `_nld1_` ones, that a sidecar proof replays) and then map `exec_text` read+execute,
- * so they are named `*_unadmitted` (audit F2). `noble_npkg_check_integrity` runs the same
- * checks and maps nothing.
+ * NOTHING IN THIS HEADER ADMITS CODE OR MAPS EXECUTABLE PAGES DIRECTLY.
+ * Admission means the package's proofs are about the consumer's statements AND each
+ * symbol's exact bytes (`noble_stdlib_admit_npkg_v3`, or `verify_npkg_v3_and_admit` in Rust),
+ * and OS RX sealing lives exclusively behind the single Rust `SealPermit` funnel in
+ * `libnoble_verify_abi` / `noble-verify-core`. Without an explicit caller-supplied
+ * `noble_npkg_host_port_t`, `noble_npkg_open_unadmitted*` verify the container and fail
+ * closed with `E_EXEC_PORT_REQUIRED`. Use `noble_npkg_check_integrity` / `noble_npkg_inspect`
+ * for pure verification and symbol/ISA inspection.
  *
  * Public POSIX API:
  *   - bool noble_npkg_check_integrity(const char *path, const char **err_out)
+ *   - bool noble_npkg_inspect(const char *path, noble_npkg_t *out, const char **err_out)
+ *   - bool noble_npkg_open_unadmitted_with_port(const char *path, unsigned open_flags,
+ *                                               const noble_npkg_host_port_t *port,
+ *                                               noble_npkg_t *out, const char **err_out)
  *   - bool noble_npkg_open_unadmitted(const char *path, noble_npkg_t *out, const char **err_out)
  *   - bool noble_npkg_open_unadmitted_ex(const char *path, unsigned open_flags, noble_npkg_t *out, const char **err_out)
  *   - void *noble_npkg_lookup(const noble_npkg_t *handle, const char *symbol_name)
  *   - const noble_npkg_sym_t *noble_npkg_lookup_sym(const noble_npkg_t *handle, const char *symbol_name)
+ *   - const uint8_t *noble_npkg_select_ro_bytes_for_isa(...)
+ *   - const uint8_t *noble_npkg_select_ro_bytes_for_host(...)
  *   - void *noble_npkg_select_symbol_for_isa(...)
  *   - void *noble_npkg_select_symbol_for_host(...)
  *   - const noble_npkg_sym_t *noble_npkg_select_sym_for_isa(...)
@@ -36,7 +44,8 @@
  *
  * Security invariants:
  *   - On ANY header, section, symtab, overlap, alignment, or zero-padding tamper,
- *     returns false and closes/unmaps everything BEFORE any PROT_EXEC mapping is created.
+ *     returns false and frees everything BEFORE any host exec port is invoked.
+ *   - Contains ZERO raw OS executable-mapping calls (`E_EXEC_PORT_REQUIRED` fail-closed).
  */
 
 #ifndef NOBLE_NPKG_H
@@ -53,19 +62,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#ifndef MAP_ANONYMOUS
-#if defined(MAP_ANON)
-#define MAP_ANONYMOUS MAP_ANON
-#elif defined(__linux__)
-#define MAP_ANONYMOUS 0x20
-#else
-#error "noble_npkg.h requires MAP_ANONYMOUS or MAP_ANON"
-#endif
-#endif
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
@@ -85,10 +83,10 @@
 /* Default single-core Verus-verified C-ABI delegation (`tools/noble-verify-abi/`).
  * Automatically active whenever `noble_verify_abi.h` is on the include path (zero
  * opt-in macro required): delegates `.npkg` v1/v2 container geometry, zero-padding gap,
- * NFAT directory and section BLAKE3 checks to `libnoble_verify_abi` BEFORE any `PROT_EXEC`
- * mapping. That check replays no proof (`noble_baremetal_verify_npkg_abi` is a container
- * verifier); only the `_nld1_` loaders replay a sidecar proof, and that proof is not bound to
- * the consumer's statement or to the bytes, so they are unadmitted too (audit F2). */
+ * NFAT directory and section BLAKE3 checks to `libnoble_verify_abi`. That check replays
+ * no proof (`noble_baremetal_verify_npkg_abi` is a container verifier); only the `_nld1_`
+ * helpers replay a sidecar proof, and that proof is not bound to the consumer's statement
+ * or to the bytes, so they are unadmitted too (audit F2). */
 #include "noble_verify_abi.h"
 #define NOBLE_NPKG_VERIFIED_ABI_ACTIVE 1
 #endif
@@ -102,14 +100,18 @@ extern "C" {
  * ========================================================================= */
 
 typedef struct {
-    int                 fd;
-    noble_npkg_header_t header;
-    noble_npkg_sym_t   *syms;
-    size_t              sym_count;
-    void               *exec_map;
-    size_t              exec_map_len;
-    uint8_t             npkg_blake3[32];
-    bool                full_verified;
+    int                     fd;
+    noble_npkg_header_t     header;
+    noble_npkg_sym_t       *syms;
+    size_t                  sym_count;
+    void                   *exec_map;
+    size_t                  exec_map_len;
+    uint8_t                *exec_ro_buf;
+    size_t                  exec_ro_len;
+    noble_npkg_host_port_t  exec_port;
+    bool                    has_exec_port;
+    uint8_t                 npkg_blake3[32];
+    bool                    full_verified;
 } noble_npkg_t;
 
 /* =========================================================================
@@ -330,7 +332,7 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_blake3_self_test(void) {
 }
 
 /* =========================================================================
- * 3. POSIX Private-Anonymous W^X Loader Adapter (Zero File-Backed RX TOCTOU)
+ * 3. POSIX Single-Snapshot Container Verifier, Inspector & Hexagonal Port Loader
  * ========================================================================= */
 
 static uint64_t noble_npkg_exec_mmap_counter_ = 0;
@@ -348,20 +350,6 @@ static NOBLE_NPKG_UNUSED uint64_t noble_npkg_exec_mmap_count(void) {
     return __atomic_load_n(&noble_npkg_exec_mmap_counter_, __ATOMIC_RELAXED);
 #else
     return noble_npkg_exec_mmap_counter_;
-#endif
-}
-
-static inline void noble_npkg_clear_icache_(void *base, size_t len) {
-#if !defined(__x86_64__) && !defined(__i386__)
-#if defined(__GNUC__) || defined(__clang__)
-    __builtin___clear_cache((char *)base, (char *)base + len);
-#else
-    (void)base;
-    (void)len;
-#endif
-#else
-    (void)base;
-    (void)len;
 #endif
 }
 
@@ -398,7 +386,9 @@ static bool noble_npkg_alloc_syms_from_buf_(const uint8_t *sym_buf, uint32_t cou
     return true;
 }
 
-static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err_out) {
+static bool noble_npkg_open_full_fd_(int fd, const noble_npkg_host_port_t *port,
+                                     bool inspect_only, noble_npkg_t *out,
+                                     const char **err_out) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
@@ -463,30 +453,27 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
         return false;
     }
 
-    noble_npkg_sym_t *syms = NULL;
-    if (!noble_npkg_alloc_syms_from_buf_(view.symtab_bytes, view.sym_count, &syms, err_out)) {
+    size_t exec_len = view.exec_text_len;
+    uint8_t *ro_copy = (uint8_t *)malloc(exec_len);
+    if (!ro_copy) {
         free(snapshot);
+        noble_npkg_set_err_(err_out, "E_OOM");
+        return false;
+    }
+    memcpy(ro_copy, view.exec_text_bytes, exec_len);
+    uint8_t verify_exec_hash[32];
+    noble_npkg_blake3(ro_copy, exec_len, verify_exec_hash);
+    if (noble_npkg_memcmp_ct(verify_exec_hash, view.header.exec_text_blake3, 32) != 0) {
+        free(ro_copy);
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_EXEC_TEXT_HASH_MISMATCH));
         return false;
     }
 
-    /* Private anonymous RW buffer -> copy -> re-verify digest in-place -> I-cache flush -> RX */
-    size_t exec_len = view.exec_text_len;
-    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (anon_rx == MAP_FAILED) {
-        free(syms);
+    noble_npkg_sym_t *syms = NULL;
+    if (!noble_npkg_alloc_syms_from_buf_(view.symtab_bytes, view.sym_count, &syms, err_out)) {
+        free(ro_copy);
         free(snapshot);
-        noble_npkg_set_err_(err_out, "E_MMAP_RW");
-        return false;
-    }
-    memcpy(anon_rx, view.exec_text_bytes, exec_len);
-    uint8_t verify_exec_hash[32];
-    noble_npkg_blake3((const uint8_t *)anon_rx, exec_len, verify_exec_hash);
-    if (noble_npkg_memcmp_ct(verify_exec_hash, view.header.exec_text_blake3, 32) != 0) {
-        munmap(anon_rx, exec_len);
-        free(syms);
-        free(snapshot);
-        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_EXEC_TEXT_HASH_MISMATCH));
         return false;
     }
 
@@ -495,29 +482,52 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
     memcpy(full_b3, view.npkg_blake3, 32);
     free(snapshot);
 
-    noble_npkg_clear_icache_(anon_rx, exec_len);
-    noble_npkg_exec_mmap_inc_();
-    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(anon_rx, exec_len);
-        free(syms);
-        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
-        return false;
+    void *mapped_rx = NULL;
+    size_t mapped_len = 0u;
+    bool has_port = false;
+    noble_npkg_host_port_t saved_port;
+    memset(&saved_port, 0, sizeof(saved_port));
+
+    if (!inspect_only) {
+        if (port == NULL || port->map_rx == NULL || port->unmap_rx == NULL) {
+            free(ro_copy);
+            free(syms);
+            noble_npkg_set_err_(err_out, "E_EXEC_PORT_REQUIRED");
+            return false;
+        }
+        noble_npkg_exec_mmap_inc_();
+        mapped_rx = port->map_rx(port->ctx, ro_copy, exec_len, err_out);
+        if (mapped_rx == NULL) {
+            free(ro_copy);
+            free(syms);
+            if (err_out != NULL && *err_out == NULL) {
+                *err_out = noble_npkg_err_str(NOBLE_NPKG_ERR_MAP_RX_FAILED);
+            }
+            return false;
+        }
+        mapped_len = exec_len;
+        saved_port = *port;
+        has_port = true;
     }
 
     out->fd = -1;
     out->header = hdr_copy;
     out->syms = syms;
     out->sym_count = hdr_copy.symtab_count;
-    out->exec_map = anon_rx;
-    out->exec_map_len = exec_len;
+    out->exec_map = mapped_rx;
+    out->exec_map_len = mapped_len;
+    out->exec_ro_buf = ro_copy;
+    out->exec_ro_len = exec_len;
+    out->exec_port = saved_port;
+    out->has_exec_port = has_port;
     memcpy(out->npkg_blake3, full_b3, 32);
     out->full_verified = true;
     return true;
 }
 
-/* Integrity check only: reads `path` and verifies the container exactly as
- * `noble_npkg_open_unadmitted` does (header, sections, symtab, zero-padding gaps and every
- * section BLAKE3), then frees it. Maps nothing, makes nothing executable and admits nothing. */
+/* Integrity check only: reads `path` and verifies the container (header, sections, symtab,
+ * zero-padding gaps and every section BLAKE3), then frees it. Maps nothing, makes nothing
+ * executable and admits nothing. */
 static NOBLE_NPKG_UNUSED bool noble_npkg_check_integrity(const char *path, const char **err_out) {
     if (path == NULL) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
@@ -575,10 +585,42 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_check_integrity(const char *path, const
 #endif
 }
 
-/* UNADMITTED: maps `exec_text` read+execute after the integrity checks of
- * `noble_npkg_check_integrity` only. No proof is replayed or bound to these bytes. */
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted_ex(const char *path, unsigned open_flags,
-                                                            noble_npkg_t *out, const char **err_out) {
+/* Pure read-only container inspection: verifies the entire `.npkg` snapshot and populates
+ * `out` (`header`, `syms`, `exec_ro_buf`) with ZERO executable memory mapping. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_inspect(const char *path, noble_npkg_t *out,
+                                                 const char **err_out) {
+    if (path == NULL || out == NULL) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    oflags |= O_NONBLOCK;
+#endif
+    int fd = open(path, oflags);
+    if (fd < 0) {
+        noble_npkg_set_err_(err_out, "E_OPEN");
+        return false;
+    }
+    if (!noble_npkg_open_full_fd_(fd, NULL, true, out, err_out)) {
+        memset(out, 0, sizeof(*out));
+        out->fd = -1;
+        return false;
+    }
+    return true;
+}
+
+/* UNADMITTED: verifies container integrity and delegates RX mapping solely to the explicit
+ * caller-supplied `port`. Fails closed with `E_EXEC_PORT_REQUIRED` if `port` is NULL. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted_with_port(
+    const char *path, unsigned open_flags, const noble_npkg_host_port_t *port,
+    noble_npkg_t *out, const char **err_out) {
     if (path == NULL || out == NULL) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
         return false;
@@ -607,15 +649,24 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted_ex(const char *path, un
     /*
      * Both FULL and FAST_PIC verify the complete container snapshot (header, symtab,
      * metadata, exec_text, payload, witness, approval BLAKE3 digests and all zero-padding
-     * gaps) from the single open fd BEFORE any PROT_EXEC mapping is created, and clear
+     * gaps) from the single open fd BEFORE any host exec port is invoked, and clear
      * `out` completely on any failure.
      */
-    if (!noble_npkg_open_full_fd_(fd, out, err_out)) {
+    if (!noble_npkg_open_full_fd_(fd, port, false, out, err_out)) {
         memset(out, 0, sizeof(*out));
         out->fd = -1;
         return false;
     }
     return true;
+}
+
+/* UNADMITTED: verifies container integrity and fails closed (`E_EXEC_PORT_REQUIRED`) because
+ * `noble_npkg.h` contains zero raw C executable-mapping calls. Pass an explicit
+ * `noble_npkg_host_port_t` via `noble_npkg_open_unadmitted_with_port` or use
+ * `noble_npkg_inspect` / `noble_npkg_check_integrity`. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted_ex(const char *path, unsigned open_flags,
+                                                            noble_npkg_t *out, const char **err_out) {
+    return noble_npkg_open_unadmitted_with_port(path, open_flags, NULL, out, err_out);
 }
 
 /* UNADMITTED: `noble_npkg_open_unadmitted_ex` with `NOBLE_NPKG_OPEN_FULL`. */
@@ -625,12 +676,11 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_unadmitted(const char *path, noble
 }
 
 #ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
-/* UNADMITTED: `noble_abi_verify_npkg_nld1` checks the v1/v2 container, replays a sidecar NLD1
- * delta that must prove a theorem named `target_root`, and binds that delta to this package
- * (witness commitment or caller pins). The theorem is not checked against a consumer
- * statement and need not mention the code bytes, so it reports `admitted == 0` and the code
- * mapped here is not admitted (audit F2). */
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted_pinned(
+/* Pure read-only NLD1 inspection: verifies the v1/v2 container and replays a sidecar NLD1
+ * delta via `noble_abi_verify_npkg_nld1`, populating `out` (`header`, `syms`, `exec_ro_buf`)
+ * and `nld1_out` with ZERO executable memory mapping. `nld1_out->admitted` is always 0
+ * because no consumer statements or code bindings are checked (audit F2). */
+static NOBLE_NPKG_UNUSED bool noble_npkg_inspect_nld1_pinned(
     const char *path,
     const uint8_t *base_ndjson,
     size_t base_ndjson_len,
@@ -734,38 +784,78 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted_pinned(
     }
 
     size_t exec_len = (size_t)local_nld1.exec_text_len;
-    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (anon_rx == MAP_FAILED) {
+    uint8_t *ro_copy = (uint8_t *)malloc(exec_len);
+    if (!ro_copy) {
         free(syms);
         free(snapshot);
-        noble_npkg_set_err_(err_out, "E_MMAP_RW");
+        noble_npkg_set_err_(err_out, "E_OOM");
         return false;
     }
-    memcpy(anon_rx, snapshot + (size_t)local_nld1.exec_text_off, exec_len);
+    memcpy(ro_copy, snapshot + (size_t)local_nld1.exec_text_off, exec_len);
     free(snapshot);
-
-    noble_npkg_clear_icache_(anon_rx, exec_len);
-    noble_npkg_exec_mmap_inc_();
-    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(anon_rx, exec_len);
-        free(syms);
-        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
-        return false;
-    }
 
     out->fd = -1;
     out->header = hdr;
     out->syms = syms;
     out->sym_count = hdr.symtab_count;
-    out->exec_map = anon_rx;
-    out->exec_map_len = exec_len;
+    out->exec_map = NULL;
+    out->exec_map_len = 0u;
+    out->exec_ro_buf = ro_copy;
+    out->exec_ro_len = exec_len;
+    out->has_exec_port = false;
     memcpy(out->npkg_blake3, local_nld1.npkg_blake3, 32u);
     out->full_verified = true;
     if (nld1_out != NULL) {
         *nld1_out = local_nld1;
     }
     return true;
+}
+
+/* UNADMITTED: verifies container + replays sidecar NLD1 delta via `noble_abi_verify_npkg_nld1`,
+ * then fails closed with `E_EXEC_PORT_REQUIRED` (zero raw C RX mapping). */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted_pinned(
+    const char *path,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const uint8_t *nld1_bytes,
+    size_t nld1_len,
+    const char *target_root,
+    const uint8_t *expected_spec_id_32,
+    const uint8_t *expected_exec_text_blake3_32,
+    const uint8_t *expected_base_closure_blake3_32,
+    const uint8_t *expected_delta_payload_blake3_32,
+    noble_npkg_t *out,
+    noble_npkg_nld1_verify_out_t *nld1_out,
+    const char **err_out) {
+    noble_npkg_t tmp;
+    if (!noble_npkg_inspect_nld1_pinned(
+            path,
+            base_ndjson,
+            base_ndjson_len,
+            nld1_bytes,
+            nld1_len,
+            target_root,
+            expected_spec_id_32,
+            expected_exec_text_blake3_32,
+            expected_base_closure_blake3_32,
+            expected_delta_payload_blake3_32,
+            &tmp,
+            nld1_out,
+            err_out)) {
+        if (out != NULL) {
+            memset(out, 0, sizeof(*out));
+            out->fd = -1;
+        }
+        return false;
+    }
+    free(tmp.exec_ro_buf);
+    free(tmp.syms);
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        out->fd = -1;
+    }
+    noble_npkg_set_err_(err_out, "E_EXEC_PORT_REQUIRED");
+    return false;
 }
 
 /* UNADMITTED: `noble_npkg_open_nld1_unadmitted_pinned` without caller pins. */
@@ -795,11 +885,11 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_unadmitted(
         err_out);
 }
 
-/* Open a `.npkg` v3 container with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
- * 100% of embedded per-symbol NLD1 proofs BEFORE `mprotect(PROT_READ | PROT_EXEC)` (`r[NPKGV3-LOADER-01]`).
- * Maps only when `noble_abi_verify_npkg_v3` reports `admitted == 1`. That ABI takes no consumer
- * statements or code bindings, so it reports 0 and this call refuses every package today
- * (fail closed); admission goes through `noble_stdlib_admit_npkg_v3`.
+/* Verify a `.npkg` v3 container with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
+ * 100% of embedded per-symbol NLD1 proofs (`r[NPKGV3-LOADER-01]`).
+ * Always fails closed without raw C RX mapping: `noble_abi_verify_npkg_v3` takes no consumer
+ * statements or code bindings (reports `admitted == 0` -> `E_NPKG_V3_UNBOUND_STATEMENT`),
+ * and OS RX sealing lives exclusively behind Rust's single `SealPermit` funnel.
  * Rejects legacy unreplayed v1/v2 containers (E_NPKG_LEGACY_UNREPLAYED_RETIRED), CI dev keys
  * when `require_prod_key_custody != 0` (E_RELEASE_DEV_KEY_FORBIDDEN), and compromised-key forgeries. */
 static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
@@ -880,73 +970,15 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
         lms_sig_len,
         require_prod_key_custody,
         &local_v3);
+    free(snapshot);
     if (abi_rc != NOBLE_ABI_OK || local_v3.admitted != 1u || local_v3.npkg_version != 3u) {
-        free(snapshot);
         noble_npkg_set_err_(
             err_out,
             abi_rc != NOBLE_ABI_OK ? noble_verify_abi_status_code(abi_rc) : "E_NPKG_V3_UNBOUND_STATEMENT");
         return false;
     }
-
-    uint64_t symtab_off = noble_npkg_load_u64_le_(snapshot + 144u);
-    uint32_t symtab_count = noble_npkg_load_u32_le_(snapshot + 152u);
-    if (local_v3.exec_text_len == 0u ||
-        local_v3.exec_text_off > (uint64_t)fsz ||
-        local_v3.exec_text_len > (uint64_t)fsz - local_v3.exec_text_off ||
-        symtab_off > (uint64_t)fsz ||
-        (uint64_t)symtab_count * NOBLE_NPKG_SYMTAB_ENTRY_SIZE > (uint64_t)fsz - symtab_off) {
-        free(snapshot);
-        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
-        return false;
-    }
-    const uint8_t *sym_buf = (symtab_count > 0u) ? (snapshot + (size_t)symtab_off) : NULL;
-    noble_npkg_sym_t *syms = NULL;
-    if (!noble_npkg_alloc_syms_from_buf_(sym_buf, symtab_count, &syms, err_out)) {
-        free(snapshot);
-        return false;
-    }
-
-    size_t exec_len = (size_t)local_v3.exec_text_len;
-    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (anon_rx == MAP_FAILED) {
-        free(syms);
-        free(snapshot);
-        noble_npkg_set_err_(err_out, "E_MMAP_RW");
-        return false;
-    }
-    memcpy(anon_rx, snapshot + (size_t)local_v3.exec_text_off, exec_len);
-    free(snapshot);
-
-    noble_npkg_clear_icache_(anon_rx, exec_len);
-    noble_npkg_exec_mmap_inc_();
-    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(anon_rx, exec_len);
-        free(syms);
-        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
-        return false;
-    }
-
-    out->fd = -1;
-    out->header.version = local_v3.npkg_version;
-    out->header.flags = local_v3.npkg_flags;
-    out->header.symtab_off = symtab_off;
-    out->header.symtab_count = symtab_count;
-    out->header.exec_text_off = local_v3.exec_text_off;
-    out->header.exec_text_len = local_v3.exec_text_len;
-    memcpy(out->header.spec_id, local_v3.spec_id, 32u);
-    memcpy(out->header.contract_id, local_v3.contract_id, 32u);
-    memcpy(out->header.abi_id, local_v3.abi_id, 32u);
-    out->syms = syms;
-    out->sym_count = symtab_count;
-    out->exec_map = anon_rx;
-    out->exec_map_len = exec_len;
-    memcpy(out->npkg_blake3, local_v3.npkg_blake3, 32u);
-    out->full_verified = true;
-    if (nld1_out != NULL) {
-        *nld1_out = local_v3;
-    }
-    return true;
+    noble_npkg_set_err_(err_out, "E_EXEC_PORT_REQUIRED");
+    return false;
 }
 
 #ifndef NOBLE_STDLIB_H
@@ -1172,6 +1204,43 @@ static NOBLE_NPKG_UNUSED const noble_npkg_sym_t *noble_npkg_select_sym_for_isa(
     return best;
 }
 
+static NOBLE_NPKG_UNUSED const uint8_t *noble_npkg_select_ro_bytes_for_isa(
+    const noble_npkg_t *handle,
+    const char *symbol_name,
+    uint32_t host_caps,
+    const noble_npkg_sym_t **sym_out,
+    const char **err_out) {
+    if (sym_out != NULL) {
+        *sym_out = NULL;
+    }
+    if (handle == NULL || handle->exec_ro_buf == NULL) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return NULL;
+    }
+    const noble_npkg_sym_t *sym = noble_npkg_select_sym_for_isa(handle, symbol_name, host_caps, err_out);
+    if (sym == NULL) {
+        return NULL;
+    }
+    if ((uint64_t)sym->offset > (uint64_t)handle->exec_ro_len ||
+        (uint64_t)sym->size > (uint64_t)handle->exec_ro_len - (uint64_t)sym->offset) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_SYMBOL_BOUNDS));
+        return NULL;
+    }
+    if (sym_out != NULL) {
+        *sym_out = sym;
+    }
+    return handle->exec_ro_buf + sym->offset;
+}
+
+static NOBLE_NPKG_UNUSED const uint8_t *noble_npkg_select_ro_bytes_for_host(
+    const noble_npkg_t *handle,
+    const char *symbol_name,
+    const noble_npkg_sym_t **sym_out,
+    const char **err_out) {
+    return noble_npkg_select_ro_bytes_for_isa(
+        handle, symbol_name, noble_npkg_detect_host_isa_caps(), sym_out, err_out);
+}
+
 static NOBLE_NPKG_UNUSED void *noble_npkg_select_symbol_for_isa(
     const noble_npkg_t *handle,
     const char *symbol_name,
@@ -1229,9 +1298,10 @@ static NOBLE_NPKG_UNUSED void noble_npkg_close(noble_npkg_t *handle) {
     if (handle == NULL) {
         return;
     }
-    if (handle->exec_map != NULL && handle->exec_map != MAP_FAILED) {
-        munmap(handle->exec_map, handle->exec_map_len);
+    if (handle->has_exec_port && handle->exec_port.unmap_rx != NULL && handle->exec_map != NULL) {
+        handle->exec_port.unmap_rx(handle->exec_port.ctx, handle->exec_map, handle->exec_map_len);
     }
+    free(handle->exec_ro_buf);
     free(handle->syms);
     if (handle->fd >= 0) {
         close(handle->fd);
@@ -1241,7 +1311,7 @@ static NOBLE_NPKG_UNUSED void noble_npkg_close(noble_npkg_t *handle) {
 }
 
 /* =========================================================================
- * 5. Optional POSIX `noble_npkg_host_port_t` Adapter (Buffer -> mmap W^X RX)
+ * 5. Fail-Closed POSIX `noble_npkg_host_port_t` Stub (Zero Raw C RX Mapping)
  * ========================================================================= */
 
 static void *noble_npkg_posix_port_map_rx_(void *ctx, const uint8_t *code_bytes,
@@ -1251,27 +1321,14 @@ static void *noble_npkg_posix_port_map_rx_(void *ctx, const uint8_t *code_bytes,
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
         return NULL;
     }
-    void *mem = mmap(NULL, code_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        noble_npkg_set_err_(err_out, "E_MMAP_RW");
-        return NULL;
-    }
-    memcpy(mem, code_bytes, code_len);
-    noble_npkg_clear_icache_(mem, code_len);
-    noble_npkg_exec_mmap_inc_();
-    if (mprotect(mem, code_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(mem, code_len);
-        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
-        return NULL;
-    }
-    return mem;
+    noble_npkg_set_err_(err_out, "E_EXEC_PORT_REQUIRED");
+    return NULL;
 }
 
 static void noble_npkg_posix_port_unmap_rx_(void *ctx, void *rx_base, size_t rx_len) {
     (void)ctx;
-    if (rx_base != NULL && rx_base != MAP_FAILED && rx_len > 0u) {
-        munmap(rx_base, rx_len);
-    }
+    (void)rx_base;
+    (void)rx_len;
 }
 
 static uint32_t noble_npkg_posix_port_detect_caps_(void *ctx) {

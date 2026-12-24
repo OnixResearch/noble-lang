@@ -16,8 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int64_t (*noble_kernel_fn_t)(uint8_t *a, uint8_t *b, int64_t c, int64_t d);
-
 static uint8_t *read_entire_file(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -59,49 +57,6 @@ static bool write_entire_file(const char *path, const uint8_t *buf, size_t len) 
     return ok;
 }
 
-static bool verify_chacha20_kat(const noble_npkg_t *pkg) {
-    void *raw = noble_npkg_lookup(pkg, "noble_chacha20_block");
-    if (!raw) {
-        fprintf(stderr, "missing symbol noble_chacha20_block\n");
-        return false;
-    }
-    noble_kernel_fn_t fn = NULL;
-    memcpy(&fn, &raw, sizeof(fn));
-
-    uint8_t ctx[256];
-    uint8_t io[2048];
-    memset(ctx, 0, sizeof(ctx));
-    memset(io, 0, sizeof(io));
-    for (size_t i = 0; i < 32; ++i) ctx[i] = (uint8_t)i;
-    static const uint8_t nonce[12] = {
-        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00
-    };
-    memcpy(ctx + 32, nonce, 12);
-    ctx[44] = 1;
-
-    int64_t rc = fn(ctx, io, 1, 0);
-    if (rc != 64) {
-        fprintf(stderr, "noble_chacha20_block returned %lld != 64\n", (long long)rc);
-        return false;
-    }
-
-    static const uint8_t expected[64] = {
-        0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15,
-        0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4,
-        0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03,
-        0x04, 0x22, 0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e,
-        0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09,
-        0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2,
-        0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9,
-        0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e
-    };
-    if (memcmp(io, expected, 64) != 0) {
-        fprintf(stderr, "ChaCha20 RFC 8439 §2.3.2 KAT mismatch\n");
-        return false;
-    }
-    return true;
-}
-
 static bool test_tamper_rejected(const uint8_t *orig, size_t len, size_t flip_off,
                                  const char *tmp_dir, const char *label,
                                  unsigned open_flags, const char *expected_err) {
@@ -130,7 +85,7 @@ static bool test_tamper_rejected(const uint8_t *orig, size_t len, size_t flip_of
         return false;
     }
     if (pkg.exec_map != NULL || pkg.fd != -1 || pkg.header.total_file_len != 0 || mmaps_after != mmaps_before) {
-        fprintf(stderr, "FAIL: tamper %s left uncleared out or triggered exec mmap (%llu -> %llu)!\n",
+        fprintf(stderr, "FAIL: tamper %s left uncleared out or triggered exec port (%llu -> %llu)!\n",
                 label, (unsigned long long)mmaps_before, (unsigned long long)mmaps_after);
         return false;
     }
@@ -155,20 +110,33 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 1. Positive control: full-container zero-copy open + lookup + execute */
-    noble_npkg_t pkg;
+    /* 1. Positive control: full-container integrity check & read-only inspection (zero raw RX mapping) */
     const char *err = NULL;
-    if (!noble_npkg_open_unadmitted(npkg_path, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open_unadmitted failed: %s\n", err ? err : "(null)");
+    if (!noble_npkg_check_integrity(npkg_path, &err)) {
+        fprintf(stderr, "noble_npkg_check_integrity failed: %s\n", err ? err : "(null)");
         return 1;
     }
-    if (!pkg.full_verified || pkg.sym_count < 1 || !verify_chacha20_kat(&pkg)) {
+    noble_npkg_t pkg;
+    if (!noble_npkg_inspect(npkg_path, &pkg, &err)) {
+        fprintf(stderr, "noble_npkg_inspect failed: %s\n", err ? err : "(null)");
+        return 1;
+    }
+    if (!pkg.full_verified || pkg.sym_count != 14u || pkg.exec_map != NULL ||
+        pkg.exec_ro_buf == NULL || pkg.exec_ro_len == 0u) {
+        fprintf(stderr, "unexpected noble_npkg_inspect state\n");
         noble_npkg_close(&pkg);
         return 1;
     }
     const noble_npkg_sym_t *sym_meta = noble_npkg_lookup_sym(&pkg, "noble_chacha20_block");
     if (!sym_meta || sym_meta->size != 534u || sym_meta->stack_bound != 72u) {
         fprintf(stderr, "unexpected noble_chacha20_block metadata\n");
+        noble_npkg_close(&pkg);
+        return 1;
+    }
+    const noble_npkg_sym_t *ro_sym = NULL;
+    const uint8_t *ro_bytes = noble_npkg_select_ro_bytes_for_host(&pkg, "noble_chacha20_block", &ro_sym, &err);
+    if (!ro_bytes || !ro_sym || ro_sym->size != 534u) {
+        fprintf(stderr, "noble_npkg_select_ro_bytes_for_host failed: %s\n", err ? err : "(null)");
         noble_npkg_close(&pkg);
         return 1;
     }
@@ -181,18 +149,47 @@ int main(int argc, char **argv) {
     noble_npkg_header_t hdr_copy = pkg.header;
     noble_npkg_close(&pkg);
 
-    /* 2. Positive control: fast single-pread PIC open + execute */
-    if (!noble_npkg_open_unadmitted_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err)) {
-        fprintf(stderr, "noble_npkg_open_unadmitted_ex(FAST_PIC) failed: %s\n", err ? err : "(null)");
+    /* 2. Fail-closed control: unadmitted open without explicit host port MUST return E_EXEC_PORT_REQUIRED */
+    uint64_t mmaps_before_refuse = noble_npkg_exec_mmap_count();
+    err = NULL;
+    if (noble_npkg_open_unadmitted(npkg_path, &pkg, &err) ||
+        err == NULL || strcmp(err, "E_EXEC_PORT_REQUIRED") != 0 ||
+        pkg.exec_map != NULL || noble_npkg_exec_mmap_count() != mmaps_before_refuse) {
+        fprintf(stderr, "FAIL: noble_npkg_open_unadmitted must fail closed with E_EXEC_PORT_REQUIRED (got %s)\n",
+                err ? err : "(null)");
         return 1;
     }
-    if (!verify_chacha20_kat(&pkg)) {
+    err = NULL;
+    if (noble_npkg_open_unadmitted_ex(npkg_path, NOBLE_NPKG_OPEN_FAST_PIC, &pkg, &err) ||
+        err == NULL || strcmp(err, "E_EXEC_PORT_REQUIRED") != 0 ||
+        pkg.exec_map != NULL || noble_npkg_exec_mmap_count() != mmaps_before_refuse) {
+        fprintf(stderr, "FAIL: noble_npkg_open_unadmitted_ex(FAST_PIC) must fail closed with E_EXEC_PORT_REQUIRED (got %s)\n",
+                err ? err : "(null)");
+        return 1;
+    }
+
+    /* 2b. Positive hexagonal port control: explicit caller-supplied bare-metal host port succeeds */
+    static uint8_t port_arena_mem[32768] __attribute__((aligned(4096)));
+    noble_npkg_baremetal_arena_t port_arena;
+    if (!noble_npkg_baremetal_arena_init(&port_arena, port_arena_mem, sizeof(port_arena_mem), 4096u,
+                                         noble_npkg_detect_host_isa_caps(),
+                                         bm_noop_mark_rx, NULL, NULL, &err)) {
+        fprintf(stderr, "FAIL: port_arena init failed: %s\n", err ? err : "(null)");
+        return 1;
+    }
+    noble_npkg_host_port_t explicit_port = noble_npkg_make_baremetal_port(&port_arena);
+    if (!noble_npkg_open_unadmitted_with_port(npkg_path, NOBLE_NPKG_OPEN_FULL, &explicit_port, &pkg, &err)) {
+        fprintf(stderr, "FAIL: noble_npkg_open_unadmitted_with_port failed: %s\n", err ? err : "(null)");
+        return 1;
+    }
+    if (pkg.exec_map == NULL || noble_npkg_lookup(&pkg, "noble_chacha20_block") == NULL) {
+        fprintf(stderr, "FAIL: explicit port open missing noble_chacha20_block\n");
         noble_npkg_close(&pkg);
         return 1;
     }
     noble_npkg_close(&pkg);
 
-    /* 3. Fail-closed 1-bit tamper controls BEFORE any executable mmap/mprotect */
+    /* 3. Fail-closed 1-bit tamper controls BEFORE any host exec port call */
     size_t raw_len = 0;
     uint8_t *raw = read_entire_file(npkg_path, &raw_len);
     if (!raw || raw_len != (size_t)hdr_copy.total_file_len) {
@@ -341,6 +338,6 @@ int main(int argc, char **argv) {
     }
 
     printf("{\"passed\":true,\"zero_copy_mmap\":true,\"dlopen_used\":false,"
-           "\"chacha20_kat_exact\":true,\"tamper_rejected_before_mmap\":true}\n");
+           "\"exec_port_required_fail_closed\":true,\"tamper_rejected_before_mmap\":true}\n");
     return 0;
 }
