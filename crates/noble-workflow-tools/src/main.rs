@@ -4,19 +4,15 @@ use std::env;
 use std::process::ExitCode;
 
 use noble_workflow_tools::{
-    ebpf, extract_bytes, hints, levenshtein, proof_oracle, rsi_factory, rtl, sandbox,
-    self_rsi_loop, ship, specialize,
+    ebpf, hints, levenshtein, proof_oracle, rtl, sandbox, self_rsi_loop, ship, specialize,
 };
 
 fn usage() -> &'static str {
     "noble-workflow-tools — Unified Rust CLI for Noble Workflows & Standalone NSSA Tools\n\
 \n\
 Subcommands:\n\
-  extract-bytes        Extract verbatim Lean 4.35 x86-64 machine bytes (smp-crypto|smp-spsc|lean-chunks)\n\
-  smp-crypto-verdict   Evaluate SMP crypto pipeline receipts and emit pipeline-verdict.json\n\
   levenshtein-report   Aggregate Levenshtein benchmark outputs into report.json\n\
   levenshtein-balls    Render self-contained HTML chart from Levenshtein report.json\n\
-  rsi-factory          Run RSI factory stages, campaign, fleet, or synth subcommands\n\
   self-rsi             Run self-dogfooding closed-loop RSI (catalog|spec-audit|prefilter|lower-pareto|distill-feedback|run-campaign)\n\
   proof-oracle         Run structured proof oracle (scan|diagnose|distill|mine|review-loop)\n\
   sandbox              Run loopback-only WAN mesh daemon (E_WAN_LOOPBACK_ONLY) or Pure Noble OS image build\n\
@@ -38,11 +34,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{}", usage());
             Ok(())
         }
-        "extract-bytes" => extract_bytes::run_extract_bytes_cli(rest),
-        "smp-crypto-verdict" => extract_bytes::run_smp_crypto_verdict_cli(rest),
         "levenshtein-report" => levenshtein::run_levenshtein_report_cli(rest),
         "levenshtein-balls" => levenshtein::run_levenshtein_balls_cli(rest),
-        "rsi-factory" => rsi_factory::run_rsi_factory_cli(rest),
         "self-rsi" => self_rsi_loop::run_self_rsi_cli(rest),
         "proof-oracle" => proof_oracle::run_proof_oracle_cli(rest),
         "sandbox" => sandbox::run_sandbox_cli(rest),

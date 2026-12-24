@@ -1,0 +1,33 @@
+= Vault 92: Retire Legacy `noble-rsi-factory`, Prune 13 Stale Workflows & 9 Root Spike Docs, and Tighten Downward Ratchets
+:scope: noble
+:status: verified
+:date: 2026-12-23
+
+== Summary
+
+Completed Pass 2 of Noble simplification & hardening: retired legacy `tools/noble-rsi-factory` and its redundant `noble-workflow-tools` modules (`rsi_factory.rs`, `extract_bytes.rs`), pruned 13 zero-reference superseded Lattice workflows and 9 superseded root markdown spike docs, cut `NON_RUST_EXEC_MAP_FILES` by 3 (`14 -> 11`), tightened TCB production-LOC downward ceilings (`noble-pcc`: `16,396 -> 16,250`; unverified Rust TCB: `64,827 -> 64,760`), and added a permanent `WORKFLOW_NCL_CEILING = 25` sprawl ratchet to Gate 19.
+
+== Changes
+
+1. **Retired `tools/noble-rsi-factory` & Dead `noble-workflow-tools` Modules (`~6k` LOC + `-3` `PROT_EXEC` C files):**
+   * Relocated `verify_reflective_parsers.c` to `crates/noble-pcc/tests/fixtures/verify_reflective_parsers.c` for `crates/noble-pcc/tests/reflective_parse_byte_proof.rs`.
+   * Deleted `tools/noble-rsi-factory/`, `crates/noble-workflow-tools/src/rsi_factory.rs`, and `crates/noble-workflow-tools/src/extract_bytes.rs`.
+   * Ratcheted `NON_RUST_EXEC_MAP_FILES` down from `14 -> 11` and `TOOLS_DIR_CEILING` down from `28 -> 27`.
+2. **Pruned 13 Superseded Historical Workflows (`38 -> 25`) & Added Gate 19 `WORKFLOW_NCL_CEILING = 25`:**
+   * Removed `anneal-certify-pipeline.ncl`, `generic-synth-spec-breaker.ncl`, `iroh-ai-factory.ncl`, `phase2-gatekeeper-package.ncl`, `step3-build-admit-kvm.ncl`, `noble-embed-integration.ncl`, `noble-foundry-fleet.ncl`, `noble-spec-superopt-market.ncl`, `noble-corpus-pcc.ncl`, `noble-rsi-campaign.ncl`, `noble-rsi-factory.ncl`, `noble-rsi-multi-kernel-fleet.ncl`, and `noble-synth-rsi-fleet.ncl`.
+   * Preserved all 25 active canonical workflows (including `noble-self-dogfood-100x-rsi.ncl`, `noble-v3-foundry.ncl`, `noble-100x-rsi-foundry.ncl`, `noble-v1-release-gate.ncl`, `noble-minimal-tcb.ncl`, `noble-proof-boundaries.ncl`, `noble-stage0-verify.ncl`, and `.unpkg` tooling).
+3. **Pruned 9 Zero-Reference Root Spike Docs (`24 -> 15`):**
+   * Removed superseded historical spikes (`i64-net-contract-v2.md`, `ngraph-cert-scoped-v0.md`, `nssa-postcond-spike.md`, `cairn-depth0-legacy-triage.md`, `audit-wave22-redteam-report.md`, `rewrite-trace-experiment.md`, `labelled-dup-sup-v1.md`, `noble-workspace-split-audit.md`, `store-split-audit.md`).
+4. **Tightened TCB LOC Downward Ratchets (`README.md`, `docs/SCOPE_CARD.md`, `xtask/src/hygiene.rs`):**
+   * `PCC_PROD_LOC_CEILING`: `16,396 -> 16,250` (`16,214` actual).
+   * `UNVERIFIED_TCB_PROD_LOC_CEILING`: `64,827 -> 64,760` (`64,749` actual).
+
+== Verification Evidence
+
+* `cargo --offline xtask check-tcb-hygiene`: 21/21 PASS
+* `cargo --offline xtask check-tools-wiring`: PASS
+* `cargo --offline test -p noble-workflow-tools --test workflow_tools_integration`: PASS
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: PASS
+* `cargo --offline run -p noble-ci-gates -- lean-core-uniqueness`: PASS
+
+Upstream Friction: kiln: kiln_claim skipped after kiln_claims confirmed 0 active conflicts (prior session term-121 fleet_cluster_not_leader / iroh-secret.key permission blocker).

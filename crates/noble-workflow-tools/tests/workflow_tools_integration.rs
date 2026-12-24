@@ -12,9 +12,6 @@ use noble_workflow_tools::ebpf::{
     build_ebpf_elf64, compile_xdp_to_ebpf, decode_ebpf_program, encode_ebpf_program, eval_xdp_prog,
     exec_ebpf_bytes, parse_nssa_xdp_source, XdpVerdict, EM_BPF, ET_REL,
 };
-use noble_workflow_tools::extract_bytes::{
-    evaluate_smp_crypto_verdict, extract_smp_crypto_header, extract_smp_spsc_header,
-};
 use noble_workflow_tools::hints::{
     check_declarative_nssa_no_lemmas, check_int_cut_cert, synthesize_int_cut_cert, IntCutCert,
     LinExpr, E_LEMMA_SYNTAX_FORBIDDEN,
@@ -25,9 +22,6 @@ use noble_workflow_tools::levenshtein::{
 use noble_workflow_tools::proof_oracle::{
     index_combinators_from_source, parse_lean_diagnostics, run_distill, scan_lean_source,
     scan_verus_source,
-};
-use noble_workflow_tools::rsi_factory::{
-    evaluate_rsi_verdict, materialize_profile, run_stage2_verify_and_subsume,
 };
 use noble_workflow_tools::rtl::{
     byte_class_count_spec, fnv1a_spec, lower_nssa_to_rtl, parse_nssa_stream_kernel,
@@ -97,26 +91,7 @@ fn sandbox_enforces_wan_loopback_only_fail_closed() {
 }
 
 #[test]
-fn extract_bytes_matches_real_lean_proofs_and_rejects_malformed_input() {
-    let root = repo_root();
-    let tmp = fresh_tmp_dir("extract");
-
-    let crypto_hdr = tmp.join("smp_crypto_pipeline_bytes.h");
-    let receipt = extract_smp_crypto_header(&root, &crypto_hdr).expect("extract smp-crypto");
-    assert_eq!(receipt.kernel_count, 6);
-    assert_eq!(receipt.total_proved_code_bytes, 8673);
-    let hdr_text = fs::read_to_string(&crypto_hdr).expect("read header");
-    assert!(hdr_text.contains("#define SMP_SPSC_CODE_LEN"));
-    assert!(hdr_text.contains("#define KECCAK_F1600_CODE_LEN"));
-
-    let spsc_hdr = tmp.join("smp_spsc_bytes.h");
-    let spsc_rec = extract_smp_spsc_header(
-        &root.join("verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean"),
-        &spsc_hdr,
-    )
-    .expect("extract smp-spsc");
-    assert_eq!(spsc_rec.byte_len, 1002);
-
+fn extract_lean_chunks_and_comments_reject_malformed_input() {
     // Commented-out spoof must be ignored; malformed 3-digit hex must fail closed.
     let commented = r#"
 /- def foo : List (List UInt8) := [[0xde, 0xad]] -/
@@ -130,65 +105,6 @@ def foo : List (List UInt8) := [[0x90, 0xc3]]
     let bad_hex = "def foo : List (List UInt8) := [[0x100]]";
     assert!(extract_lean_chunks_from_source(bad_hex, "foo", "<test>", false).is_err());
     assert!(strip_lean_comments("/- unterminated").is_err());
-
-    // SMP crypto verdict evaluator: PASS and fail-closed DENIED.
-    fs::write(
-        tmp.join("extract-receipt.json"),
-        serde_json::to_string(&receipt).expect("json"),
-    )
-    .expect("write");
-    fs::write(
-        tmp.join("bench-receipt.json"),
-        json!({
-            "status": "PASS",
-            "packets_per_phase": 120000,
-            "total_mismatches": 0,
-            "total_callee_saved_clobbers": 0,
-            "mfence_instructions": 0,
-            "wx_clean": true,
-            "prot_none_guards": true,
-            "four_core_sharded": { "packets_per_sec": 400000.0, "speedup_vs_1core": 3.5 },
-            "one_core_baseline": { "packets_per_sec": 114000.0 },
-            "six_core_async_tso_pipeline": { "packets_per_sec": 500000.0 },
-            "tamper_zero_wipe_rate_pct": 100.0,
-        })
-        .to_string(),
-    )
-    .expect("write");
-    fs::write(
-        tmp.join("tamper-receipt.json"),
-        json!({
-            "status": "PASS",
-            "exhaustive_1bit_tag_flips_zero_wiped": 128,
-            "bad_header_controls_zero_wiped": 5,
-            "mismatches": 0,
-            "callee_saved_clobbers": 0,
-        })
-        .to_string(),
-    )
-    .expect("write");
-    let (v_ok, ok) = evaluate_smp_crypto_verdict(&tmp).expect("eval pass");
-    assert!(ok);
-    assert_eq!(v_ok["verdict"], "all_passed");
-
-    // Flip mismatches to 1 -> must fail closed to "denied".
-    fs::write(
-        tmp.join("tamper-receipt.json"),
-        json!({
-            "status": "PASS",
-            "exhaustive_1bit_tag_flips_zero_wiped": 128,
-            "bad_header_controls_zero_wiped": 5,
-            "mismatches": 1,
-            "callee_saved_clobbers": 0,
-        })
-        .to_string(),
-    )
-    .expect("write");
-    let (v_bad, ok2) = evaluate_smp_crypto_verdict(&tmp).expect("eval fail");
-    assert!(!ok2);
-    assert_eq!(v_bad["verdict"], "denied");
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -599,55 +515,14 @@ fn proof_oracle_and_rsi_factory_json_and_subsumption_controls() {
     assert_eq!(distill["schema"], "noble-proof-oracle-distill/v1");
     assert_eq!(distill["forbidden_tokens"], 0);
 
-    // RSI Factory profile materialization + ELF64 builder + M1 subsumption negative control.
-    let base = materialize_profile(&root, "wave15_poly1305_mac").expect("materialize baseline");
-    let cand = materialize_profile(&root, "wave16_poly1305_fast").expect("materialize candidate");
-    assert_eq!(base.bytes.len(), 3198);
-    assert_eq!(cand.bytes.len(), 454);
-
+    // ELF64 shared object builder sanity.
     let built = build_elf64_shared_object(&[ElfKernelInput {
-        symbol: cand.profile.symbol.to_string(),
-        bytes: cand.bytes.clone(),
+        symbol: "test_ret".to_string(),
+        bytes: vec![0xc3u8],
     }])
     .expect("build ET_DYN .so");
     assert_eq!(&built.elf[0..4], b"\x7fELF");
-    assert_eq!(built.text_bytes.len(), 454);
-
-    // Stronger alignment precondition (64 B vs 1 B) MUST be rejected by Stage 2 M1 subsumption!
-    let tmp = fresh_tmp_dir("rsi");
-    let neg_s2 = run_stage2_verify_and_subsume(
-        &root,
-        &tmp,
-        "wave15_poly1305_mac",
-        "neg_stronger_precond_64b",
-        false,
-    )
-    .expect("stage2 neg");
-    assert_eq!(neg_s2["passed"], Value::Bool(false));
-    assert_eq!(neg_s2["code"], "E_SUBSUMPTION_STRONGER_PRECONDITION");
-
-    // Verdict evaluator JSON handling.
-    fs::write(
-        tmp.join("stage1-fast-kill.json"),
-        json!({ "passed": true, "code": "OK", "detail": "ok" }).to_string(),
-    )
-    .expect("write s1");
-    fs::write(
-        tmp.join("stage2-verify-subsume.json"),
-        serde_json::to_string(&neg_s2).expect("json"),
-    )
-    .expect("write s2");
-    fs::write(
-        tmp.join("stage3-zen5-bench.json"),
-        json!({ "passed": false, "code": "E_SUBSUMPTION_STRONGER_PRECONDITION", "detail": "skipped" }).to_string(),
-    )
-    .expect("write s3");
-    let eval = evaluate_rsi_verdict(&tmp).expect("eval rsi");
-    assert_eq!(eval["all_gates_passed"], Value::Bool(false));
-    assert_eq!(eval["killed_at_stage"], json!(2));
-    assert_eq!(eval["code"], "E_SUBSUMPTION_STRONGER_PRECONDITION");
-
-    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(built.text_bytes.len(), 1);
 }
 
 #[test]

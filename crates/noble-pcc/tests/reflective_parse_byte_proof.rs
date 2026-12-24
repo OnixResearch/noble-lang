@@ -980,7 +980,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         clang_path.exists(),
         "pinned clang wrapper must exist at {PINNED_CLANG_WRAPPER}"
     );
-    let c_src = root.join("tools/noble-rsi-factory/verify_reflective_parsers.c");
+    let c_src = root.join("crates/noble-pcc/tests/fixtures/verify_reflective_parsers.c");
     let c_bin = stage_tmp.0.join("verify_reflective_parsers");
     let cc_out = Command::new(clang_path)
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])

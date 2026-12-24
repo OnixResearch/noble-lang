@@ -688,6 +688,10 @@ pub struct ReviewedFile {
 /// detected; review catches those.
 pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
     ReviewedFile {
+        file: "crates/noble-pcc/tests/fixtures/verify_reflective_parsers.c",
+        reason: "out-of-TCB silicon parity test fixture for proved parser byte sequences",
+    },
+    ReviewedFile {
         file: "examples/ff-consumer-demo/demo.c",
         reason: "consumer demo: runs kernels through noble_npkg_open_unadmitted only when invoked with --run-unadmitted, and says so (audit F2)",
     },
@@ -718,22 +722,6 @@ pub const NON_RUST_EXEC_MAP_FILES: &[ReviewedFile] = &[
     ReviewedFile {
         file: "tools/noble-pack/tests/noble_npkg_c_smoke.c",
         reason: "C header smoke and tamper test; asserts no PROT_EXEC map on tamper",
-    },
-    ReviewedFile {
-        file: "tools/noble-rsi-factory/verify_reflective_parsers.c",
-        reason: "out-of-TCB silicon parity harness for proved byte sequences",
-    },
-    ReviewedFile {
-        file: "tools/noble-rsi-factory/zen5_gate_screen.c",
-        reason: "out-of-TCB silicon screen and benchmark",
-    },
-    ReviewedFile {
-        file: "tools/noble-rsi-factory/zen5_parse_screen.c",
-        reason: "out-of-TCB silicon screen and benchmark",
-    },
-    ReviewedFile {
-        file: "tools/noble-rsi-factory/zen5_rsi_screen.c",
-        reason: "out-of-TCB silicon screen and benchmark",
     },
     ReviewedFile {
         file: "tools/noble-rust-to-nssa/harness/verify_asn1_cbor_zen5.c",

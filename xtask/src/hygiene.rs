@@ -12,16 +12,17 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_396;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 64_827;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 16_250;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 64_760;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
     "crates/noble-witness-check/src",
     "crates/noble-pcc/src",
 ];
-pub const TOOLS_DIR_CEILING: usize = 28;
+pub const TOOLS_DIR_CEILING: usize = 27;
 pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 17;
+pub const WORKFLOW_NCL_CEILING: usize = 25;
 const MJS_CEILING: usize = 28;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
@@ -3329,8 +3330,28 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
         TOOLS_CRATE_MANIFEST_CEILING,
     )?;
 
+    let wf_dir = root.join("workflows");
+    let mut workflow_ncls = 0usize;
+    if wf_dir.is_dir() {
+        for entry in fs::read_dir(&wf_dir).map_err(|e| {
+            format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir {} failed: {e}", wf_dir.display())
+        })? {
+            let entry = entry.map_err(|e| {
+                format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir entry failed: {e}")
+            })?;
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
+                workflow_ncls += 1;
+            }
+        }
+    }
+    if workflow_ncls > WORKFLOW_NCL_CEILING {
+        return Err(format!(
+            "E_WORKFLOW_SPRAWL_REGRESSION: workflows/*.ncl count {workflow_ncls} exceeds downward ceiling {WORKFLOW_NCL_CEILING}"
+        ));
+    }
+
     Ok(format!(
-        "19/20 tools/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING})",
+        "19/20 tools/ & workflows/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING}, workflows={workflow_ncls} <= {WORKFLOW_NCL_CEILING})",
         top_dirs.len(),
         crate_manifests.len(),
     ))

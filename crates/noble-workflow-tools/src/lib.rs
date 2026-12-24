@@ -7,12 +7,10 @@
 pub mod common;
 pub mod ebpf;
 pub mod ecp5_bench;
-pub mod extract_bytes;
 pub mod hints;
 pub mod levenshtein;
 pub mod nssa_to_rtl_spec;
 pub mod proof_oracle;
-pub mod rsi_factory;
 pub mod rsi_foundry;
 pub mod rtl;
 pub mod rtl_lap;
