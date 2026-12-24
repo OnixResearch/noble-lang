@@ -4146,6 +4146,14 @@ ${verifyModuleCalls}
               "NobleOuroborosDagFunctor.neg_ouroboros_stack_widening_refuted"
               "NobleOuroborosDagFunctor.neg_ouroboros_ct_downgrade_refuted"
               "NobleOuroborosDagFunctor.neg_ouroboros_four_way_divergence_refuted"
+              "NobleOuroborosDagFunctor.ouroboros_14node_store_dag_blake3_hotswap_exact"
+              "NobleOuroborosDagFunctor.multi_gen_chain_refines"
+              "NobleOuroborosDagFunctor.multi_gen_chain_take"
+              "NobleOuroborosDagFunctor.ouroboros_multi_gen_chain_sound"
+              "NobleOuroborosDagFunctor.ouroboros_multi_isa_fat_dag_sound"
+              "NobleOuroborosDagFunctor.ouroboros_blake3_multi_isa_fat_node_admitted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_cross_isa_confusion_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_multigen_step_regression_refuted"
             ];
           }
         ];

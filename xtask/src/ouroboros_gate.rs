@@ -50,7 +50,7 @@ pub const FLAKE_OUROBOROS_LEAN_MODULE: &str = "NobleOuroborosDagFunctor";
 
 pub const WORKFLOW_DDC_BOOTSTRAP_REL: &str = "workflows/noble-ddc-bootstrap.ncl";
 
-pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 10;
+pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 14;
 pub const OUROBOROS_COMPILE_FAIL_MIN: usize = 3;
 
 pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[

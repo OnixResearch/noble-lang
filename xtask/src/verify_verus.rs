@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2387;
+pub const MIN_VERIFIED_COUNT: u64 = 2412;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -349,6 +349,22 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::ouroboros_binding_core::OuroborosStepWitness::spec_id",
     "lib::ouroboros_binding_core::OuroborosStepWitness::stack_bytes",
     "lib::ouroboros_binding_core::OuroborosStepWitness::step_bound",
+    "lib::ouroboros_binding_core::verify_ouroboros_dag_chain_composition",
+    "lib::ouroboros_binding_core::verify_ouroboros_multi_isa_parity",
+    "lib::ouroboros_binding_core::lemma_refute_dag_chain_insufficient_nodes",
+    "lib::ouroboros_binding_core::lemma_refute_dag_chain_nonzero_parent_reproofs",
+    "lib::ouroboros_binding_core::lemma_refute_multi_isa_confusion_or_empty_slice",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::genesis_anchored",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::min_ct_level",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::node_count",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::parent_reproofs_required",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::total_stack_bytes",
+    "lib::ouroboros_binding_core::OuroborosDagChainWitness::total_steps",
+    "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::aarch64_wire_id",
+    "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::isa_count",
+    "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::riscv64_wire_id",
+    "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::spec_id",
+    "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::x86_wire_id",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
