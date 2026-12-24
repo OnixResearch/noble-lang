@@ -2,46 +2,90 @@
 //! Standalone Out-of-Tree Proof-Carrying Code Witness Checker (`noble-witness-check`).
 //!
 //! Strict TCB dependency isolation: depends ONLY on `noble-pcc`, `noble-pcc-elf-core`,
-//! `noble-ssa`, `blake3`, `serde`, and `serde_json` — ZERO dependency on `noble-lower`,
-//! `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
+//! `noble-ssa-ast`, `noble-verify-core`, `blake3`, `serde`, and `serde_json` — ZERO dependency
+//! on `noble-lower`, `noble-research`, `noble-pcc-legacy`, or `noble-embed`.
 
-pub mod bound; pub mod con_ron_backstop;
-pub mod live_replay_so;
-pub mod multisym_so;
-pub mod npkg; pub mod npkg_v3;
-pub mod option_b; pub mod package_so;
+pub mod bound;
+pub mod con_ron_backstop;
+pub mod npkg;
+pub mod npkg_v3;
+pub mod option_b;
+pub mod package_so;
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
 
-use noble_pcc::pcc_elf::{PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256, PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256};
+use noble_pcc::pcc_elf::{
+    PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_SHA256,
+    PINNED_LEAN_435_BINARY_SHA256, PINNED_LEAN_435_STORE_PREFIX, PINNED_LIBINIT_SHARED_435_SHA256,
+    PINNED_LIBLEANSHARED_435_SHA256, PINNED_NANODA_435_SHA256,
+};
+use noble_pcc::pqc_lms::{
+    decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL,
+    LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5,
+};
 use noble_pcc::release::custody::{
     PCC_LEAF_RECEIPT_SCHEMA, PCC_LINKED_RECEIPT_SCHEMA, PCC_REGALLOC_RECEIPT_SCHEMA,
     PCC_STORE_WORLD_RECEIPT_SCHEMA,
 };
-use noble_pcc::pqc_lms::{decode_hex, encode_hex, LmsPublicKey, LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_SHAKE_M32_H5};
 use noble_pcc::release::option_b_sandbox::OptionBPinnedBaseClosure;
-use noble_pcc::release::receipt::{verify_lms_signed_release_receipt, FormatValidatedUnreplayed, LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth};
-use noble_pcc::release::spec_manifest::{verify_spec_profile_manifest_json, HardeningPolicy, SPEC_PROFILE_MANIFEST_SCHEMA};
-use noble_pcc::release::{ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL};
+use noble_pcc::release::receipt::{
+    verify_lms_signed_release_receipt, FormatValidatedUnreplayed,
+    LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, UntrustedLmsSignedReceiptEnvelope, VerificationDepth,
+};
+use noble_pcc::release::spec_manifest::{
+    verify_spec_profile_manifest_json, HardeningPolicy, SPEC_PROFILE_MANIFEST_SCHEMA,
+};
+use noble_pcc::release::{
+    ReleaseDenial, ReleasePolicy, UntrustedReceipt, RELEASE_NANODA_STACK_BYTES,
+    RELEASE_PERMITTED_AXIOMS, RELEASE_RECEIPT_SCHEMA, RELEASE_TRUST_MODEL,
+};
 use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
 use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
 
-pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, BoundTheoremDigestInputs, CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
-
-pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
-pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_certified_bound, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
+pub use bound::{
+    derive_bound_theorem_digest, derive_certified_bound_blake3, BoundTheoremDigestInputs,
+    CertifiedAccountingRule, CertifiedExecutionBound, CertifiedExecutionModel,
+    CertifiedResourceUnit,
+};
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
-pub use npkg::{parse_lms_pubkey_json, run_verify_npkg_cli, verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC, FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA};
-pub use option_b::{certify_option_b_export_witness, verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
-pub use package_so::{canonical_boundary_package_signing_message, compute_impl_cert_blake3, verify_package_so_bytes, BoundaryPackageSigningInputs, UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN, BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS};
+pub use npkg::{
+    compute_symbol_receipt_bundle_blake3, parse_lms_pubkey_json, run_verify_npkg_cli,
+    verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, PackageSoLiveReplayConfig,
+    SymbolReceiptDigestInput, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC,
+    FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_PAGE_SIZE,
+    NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA,
+    SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+};
+pub use option_b::{
+    compute_optb_theorem_ast_blake3_from_ndjson, verify_option_b_export_standalone,
+    verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest,
+    VerifiedOptionBExportWitness,
+};
+pub use package_so::{
+    canonical_boundary_package_signing_message, compute_impl_cert_blake3,
+    run_verify_package_so_cli, verify_package_so_bytes, BoundaryPackageSigningInputs,
+    UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN,
+    BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
+};
 
 pub const SELF_DISCLOSURE_SCHEMA: &str = "noble-witness-check-self-disclosure/v1";
 pub const OFFLINE_STRUCTURAL_MODE: &str = "offline_structural_check_only";
 pub const OFFLINE_FORMAT_VALIDATED_STATUS: &str = "format_validated_unreplayed";
 pub const EXPORT_DAG_UNREPLAYED_MODE: &str = "export_dag_checked_unreplayed";
 pub const TRIPLE_KERNEL_LIVE_REPLAYED_MODE: &str = "triple_kernel_live_replayed";
-pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[PCC_STORE_WORLD_RECEIPT_SCHEMA, PCC_REGALLOC_RECEIPT_SCHEMA, PCC_LEAF_RECEIPT_SCHEMA, PCC_LINKED_RECEIPT_SCHEMA];
+pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[
+    PCC_STORE_WORLD_RECEIPT_SCHEMA,
+    PCC_REGALLOC_RECEIPT_SCHEMA,
+    PCC_LEAF_RECEIPT_SCHEMA,
+    PCC_LINKED_RECEIPT_SCHEMA,
+];
 
 /// Fail-closed structured error emitted by `noble-witness-check`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,11 +116,43 @@ pub(crate) fn werr(code: &'static str, msg: impl Into<String>) -> WitnessCheckEr
     WitnessCheckError::new(code, msg)
 }
 
+/// Shared fail-closed CLI flag allowlist checker (eliminates duplicate arg loops across subcommands).
+pub fn check_flag_allowlist(
+    rest: &[String], cmd: &str, value_flags: &[&str], bool_flags: &[&str],
+) -> Result<(), WitnessCheckError> {
+    let (mut seen, mut idx) = (BTreeSet::new(), 0usize);
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if idx.saturating_add(1) >= rest.len() {
+                return Err(werr("E_USAGE", format!("{cmd}: flag `{tok}` requires a value")));
+            }
+            idx = idx.saturating_add(2);
+        } else if bool_flags.contains(&tok) {
+            if !seen.insert(tok) { return Err(werr("E_USAGE", format!("{cmd}: duplicate flag `{tok}`"))); }
+            idx = idx.saturating_add(1);
+        } else {
+            return Err(werr("E_USAGE", format!("{cmd}: unknown argument `{tok}`")));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_bounded_bytes(
+    path: &Path, max_bytes: u64, label: &str, too_large_code: &'static str,
+) -> Result<Vec<u8>, WitnessCheckError> {
+    let file = fs::File::open(path).map_err(|e| werr("E_IO", format!("failed opening {label} `{}`: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)
+        .map_err(|e| werr("E_IO", format!("failed reading {label} `{}`: {e}", path.display())))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(werr(too_large_code, format!("{label} `{}` exceeds {max_bytes}-byte cap", path.display())));
+    }
+    Ok(buf)
+}
+
 pub(crate) fn parse_strict_json(
-    raw_json: &str,
-    dup_code: &'static str,
-    syntax_code: &'static str,
-    label: &str,
+    raw_json: &str, dup_code: &'static str, syntax_code: &'static str, label: &str,
 ) -> Result<serde_json::Value, WitnessCheckError> {
     parse_strict_json_object(raw_json).map_err(|err| match err {
         StrictJsonError::DuplicateKey(key) => werr(dup_code, format!("{label} JSON contains duplicate key `{key}`")),
@@ -103,7 +179,6 @@ pub fn parse_lms_pubkey_hex(hex: &str) -> Result<LmsPublicKey, WitnessCheckError
     LmsPublicKey::from_hex(hex.trim()).map_err(|e| werr(e.code, e.message))
 }
 
-/// Unified closed enum over all sealed witness verdicts (`Serialize` ONLY — ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "check_kind", rename_all = "snake_case")]
 pub enum VerifiedWitnessCheck {
@@ -117,23 +192,11 @@ pub enum VerifiedWitnessCheck {
 /// Sealed verdict minted SOLELY by [`verify_lms_manifest_json`] (`Serialize` ONLY, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedManifestWitness {
-    status: &'static str,
-    verified: bool,
-    schema: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    manifest_blake3: String,
-    semantics_closure_blake3: String,
-    target_theorem_ast_blake3: String,
-    obligations_count: usize,
-    allowed_sw_imports_count: usize,
-    max_stack_bytes: u64,
-    max_unverified_rx_bytes: u64,
-    hardening_policy: HardeningPolicy,
-    lms_algorithm: String,
-    lms_leaf_index_q: u32,
-    lms_pubkey_blake3: String,
+    status: &'static str, verified: bool, schema: String, spec_id: String, contract_id: String,
+    abi_id: String, manifest_blake3: String, semantics_closure_blake3: String,
+    target_theorem_ast_blake3: String, obligations_count: usize, allowed_sw_imports_count: usize,
+    max_stack_bytes: u64, max_unverified_rx_bytes: u64, hardening_policy: HardeningPolicy,
+    lms_algorithm: String, lms_leaf_index_q: u32, lms_pubkey_blake3: String,
 }
 
 impl VerifiedManifestWitness {
@@ -145,38 +208,26 @@ impl VerifiedManifestWitness {
     pub const fn lms_leaf_index_q(&self) -> u32 { self.lms_leaf_index_q }
 }
 
-/// Fail-closed verification of a JSON-encoded SP 800-208 LMS-signed `SpecProfileManifest`.
 pub fn verify_lms_manifest_json(
-    raw_json: &str,
-    pubkey: &LmsPublicKey,
-    resolved_sw_imports: &[SwImportId],
+    raw_json: &str, pubkey: &LmsPublicKey, resolved_sw_imports: &[SwImportId],
 ) -> Result<VerifiedManifestWitness, WitnessCheckError> {
     let manifest = verify_spec_profile_manifest_json(raw_json, pubkey, resolved_sw_imports)
         .map_err(WitnessCheckError::from_denial)?;
-    let obligations_count = 1usize.saturating_add(manifest.allowed_sw_imports().len());
     let sig = manifest.lms_signature();
     Ok(VerifiedManifestWitness {
-        status: "verified",
-        verified: true,
-        schema: manifest.schema().to_string(),
-        spec_id: encode_hex(manifest.spec_id()),
-        contract_id: encode_hex(manifest.contract_id()),
-        abi_id: encode_hex(manifest.abi_id()),
-        manifest_blake3: manifest.manifest_blake3_hex().to_string(),
+        status: "verified", verified: true, schema: manifest.schema().to_string(),
+        spec_id: encode_hex(manifest.spec_id()), contract_id: encode_hex(manifest.contract_id()),
+        abi_id: encode_hex(manifest.abi_id()), manifest_blake3: manifest.manifest_blake3_hex().to_string(),
         semantics_closure_blake3: encode_hex(manifest.semantics_closure_blake3()),
         target_theorem_ast_blake3: encode_hex(manifest.target_theorem_ast_blake3()),
-        obligations_count,
+        obligations_count: 1usize.saturating_add(manifest.allowed_sw_imports().len()),
         allowed_sw_imports_count: manifest.allowed_sw_imports().len(),
-        max_stack_bytes: manifest.max_stack_bytes(),
-        max_unverified_rx_bytes: manifest.max_unverified_rx_bytes(),
-        hardening_policy: manifest.hardening_policy(),
-        lms_algorithm: sig.algorithm().to_string(),
-        lms_leaf_index_q: sig.leaf_index_q(),
-        lms_pubkey_blake3: sig.pubkey_blake3().to_string(),
+        max_stack_bytes: manifest.max_stack_bytes(), max_unverified_rx_bytes: manifest.max_unverified_rx_bytes(),
+        hardening_policy: manifest.hardening_policy(), lms_algorithm: sig.algorithm().to_string(),
+        lms_leaf_index_q: sig.leaf_index_q(), lms_pubkey_blake3: sig.pubkey_blake3().to_string(),
     })
 }
 
-/// Options passed to [`verify_receipt_json`].
 #[derive(Clone, Debug)]
 pub struct ReceiptCheckOptions<'a> {
     pub expected_claim_id_hex: Option<&'a str>,
@@ -186,45 +237,26 @@ pub struct ReceiptCheckOptions<'a> {
     pub resolved_sw_imports: &'a [SwImportId],
 }
 
-/// Optional verified LMS manifest cross-binding attached to a [`VerifiedReceiptWitness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedManifestReceiptBinding {
-    manifest_blake3: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    semantics_closure_blake3: String,
-    lms_leaf_index_q: u32,
+    manifest_blake3: String, spec_id: String, contract_id: String, abi_id: String,
+    semantics_closure_blake3: String, lms_leaf_index_q: u32,
 }
 
 /// Sealed offline structural receipt verdict (`Serialize` ONLY, ZERO `Deserialize`).
-/// `admitted`, `live_replayed`, and `independent_kernel_verified` are ALWAYS `false`,
-/// and `status` is ALWAYS `"format_validated_unreplayed"`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedReceiptWitness {
-    status: &'static str,
-    admitted: bool,
-    verification_mode: &'static str,
-    claimed_verification_depth: VerificationDepth,
-    live_replayed: bool,
-    independent_kernel_verified: bool,
-    all_expected_pins_supplied: bool,
-    schema: String,
-    subject_kind: String,
-    trust_model: String,
-    artifact_blake3: String,
-    claim_id: String,
-    source_closure_blake3: String,
-    base_closure_blake3: String,
+    status: &'static str, admitted: bool, verification_mode: &'static str,
+    claimed_verification_depth: VerificationDepth, live_replayed: bool,
+    independent_kernel_verified: bool, all_expected_pins_supplied: bool,
+    schema: String, subject_kind: String, trust_model: String, artifact_blake3: String,
+    claim_id: String, source_closure_blake3: String, base_closure_blake3: String,
     receipt_blake3: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     certified_bound_blake3: Option<String>,
-    nanoda_stack_size_bytes: u64,
-    con_ron_declarations_checked: usize,
-    con_ron_passed_claimed: bool,
-    leanchecker_paranoid_passed_claimed: bool,
-    axioms: Vec<String>,
-    lms_envelope_authenticated: bool,
+    nanoda_stack_size_bytes: u64, con_ron_declarations_checked: usize,
+    con_ron_passed_claimed: bool, leanchecker_paranoid_passed_claimed: bool,
+    axioms: Vec<String>, lms_envelope_authenticated: bool,
     manifest_binding: Option<VerifiedManifestReceiptBinding>,
 }
 
@@ -246,15 +278,9 @@ impl VerifiedReceiptWitness {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedWrapperRecheck {
-    nanoda_passed: bool,
-    nanoda_stack_size_bytes: u64,
-    con_ron_passed: Option<bool>,
-    leanchecker_paranoid_passed: bool,
-    axioms: Vec<String>,
-    export_blake3: String,
-    leanexport_sha256: String,
-    nanoda_sha256: String,
-    leanchecker_paranoid_sha256: String,
+    nanoda_passed: bool, nanoda_stack_size_bytes: u64, con_ron_passed: Option<bool>,
+    leanchecker_paranoid_passed: bool, axioms: Vec<String>, export_blake3: String,
+    leanexport_sha256: String, nanoda_sha256: String, leanchecker_paranoid_sha256: String,
 }
 
 fn validate_axioms_allowlist(axioms: &[String]) -> Result<(), WitnessCheckError> {
@@ -267,10 +293,7 @@ fn validate_axioms_allowlist(axioms: &[String]) -> Result<(), WitnessCheckError>
 }
 
 fn revalidate_v2_receipt(
-    untrusted: &UntrustedReceipt,
-    policy: &ReleasePolicy,
-    expected_artifact_hex: Option<&str>,
-    expected_claim_hex: Option<&str>,
+    untrusted: &UntrustedReceipt, policy: &ReleasePolicy, expected_artifact_hex: Option<&str>, expected_claim_hex: Option<&str>,
 ) -> Result<(FormatValidatedUnreplayed, [u8; 32], [u8; 32]), WitnessCheckError> {
     validate_axioms_allowlist(&untrusted.axioms)?;
     let exp_art = match expected_artifact_hex {
@@ -281,17 +304,12 @@ fn revalidate_v2_receipt(
         Some(hex) => decode_strict_hex_32(hex, "expected_claim_id")?,
         None => decode_strict_hex_32(&untrusted.claim_id, "claim_id")?,
     };
-    let validated = untrusted
-        .revalidate_against(policy, exp_art, exp_claim)
-        .map_err(WitnessCheckError::from_denial)?;
+    let validated = untrusted.revalidate_against(policy, exp_art, exp_claim).map_err(WitnessCheckError::from_denial)?;
     Ok((validated, exp_art, exp_claim))
 }
 
 fn verify_wrapper_receipt(
-    parsed_val: &serde_json::Value,
-    policy: &ReleasePolicy,
-    expected_artifact_hex: Option<&str>,
-    expected_claim_hex: Option<&str>,
+    parsed_val: &serde_json::Value, policy: &ReleasePolicy, expected_artifact_hex: Option<&str>, expected_claim_hex: Option<&str>,
 ) -> Result<(FormatValidatedUnreplayed, Vec<String>), WitnessCheckError> {
     let status = parsed_val.get("status").and_then(serde_json::Value::as_str)
         .ok_or_else(|| werr("E_WITNESS_RECEIPT_STATUS", "wrapper receipt missing `status`"))?;
@@ -306,13 +324,11 @@ fn verify_wrapper_receipt(
         return Err(werr("E_RELEASE_RECEIPT_TRUST_MODEL", format!("wrapper receipt trust_model `{trust_model}` != `{RELEASE_TRUST_MODEL}`")));
     }
     let ind: UntrustedWrapperRecheck = serde_json::from_value(
-        parsed_val.get("independent_kernel_recheck").cloned()
-            .ok_or_else(|| werr("E_WITNESS_RECEIPT_PARSE", "missing independent_kernel_recheck"))?,
+        parsed_val.get("independent_kernel_recheck").cloned().ok_or_else(|| werr("E_WITNESS_RECEIPT_PARSE", "missing independent_kernel_recheck"))?,
     ).map_err(|e| werr("E_WITNESS_RECEIPT_PARSE", format!("invalid independent_kernel_recheck: {e}")))?;
     let UntrustedWrapperRecheck {
         nanoda_passed, nanoda_stack_size_bytes, con_ron_passed, leanchecker_paranoid_passed,
-        axioms: ind_axioms, export_blake3: ind_export_b3, leanexport_sha256, nanoda_sha256,
-        leanchecker_paranoid_sha256,
+        axioms: ind_axioms, export_blake3: ind_export_b3, leanexport_sha256, nanoda_sha256, leanchecker_paranoid_sha256,
     } = ind;
     if !nanoda_passed { return Err(werr("E_WITNESS_KERNEL_FAILED", "nanoda_passed != true")); }
     if nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES { return Err(werr("E_RELEASE_RECEIPT_STACK_LIMIT", format!("nanoda_stack_size_bytes ({nanoda_stack_size_bytes}) != {RELEASE_NANODA_STACK_BYTES}"))); }
@@ -323,8 +339,7 @@ fn verify_wrapper_receipt(
     }
     validate_axioms_allowlist(&ind_axioms)?;
     let untrusted: UntrustedReceipt = serde_json::from_value(
-        parsed_val.get("release_receipt").cloned()
-            .ok_or_else(|| werr("E_WITNESS_RECEIPT_PARSE", "missing embedded release_receipt"))?,
+        parsed_val.get("release_receipt").cloned().ok_or_else(|| werr("E_WITNESS_RECEIPT_PARSE", "missing embedded release_receipt"))?,
     ).map_err(|e| werr("E_WITNESS_RECEIPT_PARSE", format!("embedded release_receipt decoding failed: {e}")))?;
     if untrusted.export_blake3 != ind_export_b3 || untrusted.axioms != ind_axioms {
         return Err(werr("E_WITNESS_RECEIPT_MISMATCH", "independent_kernel_recheck disagrees with embedded release_receipt"));
@@ -333,25 +348,16 @@ fn verify_wrapper_receipt(
     Ok((validated, untrusted.axioms))
 }
 
-/// Fail-closed offline structural verification of a canonical `ReleaseReceipt`, LMS-signed
-/// receipt envelope, or `noble-pcc` triple-kernel wrapper receipt.
 pub fn verify_receipt_json(
-    raw_json: &str,
-    opts: &ReceiptCheckOptions<'_>,
+    raw_json: &str, opts: &ReceiptCheckOptions<'_>,
 ) -> Result<VerifiedReceiptWitness, WitnessCheckError> {
     let ReceiptCheckOptions {
-        expected_claim_id_hex,
-        expected_artifact_blake3_hex,
-        manifest_json,
-        lms_pubkey_hex,
-        resolved_sw_imports,
+        expected_claim_id_hex, expected_artifact_blake3_hex, manifest_json, lms_pubkey_hex, resolved_sw_imports,
     } = *opts;
-
     let parsed_val = parse_strict_json(raw_json, "E_WITNESS_DUPLICATE_JSON_KEY", "E_WITNESS_INVALID_JSON", "receipt")?;
     let policy = ReleasePolicy::pinned_435();
     let schema_str = parsed_val.get("schema").and_then(serde_json::Value::as_str)
-        .ok_or_else(|| werr("E_RELEASE_RECEIPT_SCHEMA", "receipt JSON missing string `schema`"))?
-        .to_string();
+        .ok_or_else(|| werr("E_RELEASE_RECEIPT_SCHEMA", "receipt JSON missing string `schema`"))?.to_string();
 
     let (validated, axioms, lms_envelope_authenticated) = if schema_str == RELEASE_RECEIPT_SCHEMA {
         let untrusted: UntrustedReceipt = serde_json::from_value(parsed_val)
@@ -364,8 +370,7 @@ pub fn verify_receipt_json(
         let envelope: UntrustedLmsSignedReceiptEnvelope = serde_json::from_value(parsed_val)
             .map_err(|e| werr("E_WITNESS_RECEIPT_PARSE", format!("LMS receipt envelope decoding failed: {e}")))?;
         let (validated, exp_art, exp_claim) = revalidate_v2_receipt(&envelope.receipt, &policy, expected_artifact_blake3_hex, expected_claim_id_hex)?;
-        let _sig = verify_lms_signed_release_receipt(&envelope, &pubkey, &policy, exp_art, exp_claim)
-            .map_err(WitnessCheckError::from_denial)?;
+        let _sig = verify_lms_signed_release_receipt(&envelope, &pubkey, &policy, exp_art, exp_claim).map_err(WitnessCheckError::from_denial)?;
         (validated, envelope.receipt.axioms, true)
     } else if ALLOWED_WRAPPER_RECEIPT_SCHEMAS.contains(&schema_str.as_str()) {
         let (validated, axioms) = verify_wrapper_receipt(&parsed_val, &policy, expected_artifact_blake3_hex, expected_claim_id_hex)?;
@@ -378,88 +383,56 @@ pub fn verify_receipt_json(
         Some(raw_manifest) => {
             let pubkey_hex = lms_pubkey_hex.ok_or_else(|| werr("E_WITNESS_MISSING_LMS_PUBKEY", "cross-checking --manifest requires --lms-pubkey-hex"))?;
             let pubkey = parse_lms_pubkey_hex(pubkey_hex)?;
-            let manifest = verify_spec_profile_manifest_json(raw_manifest, &pubkey, resolved_sw_imports)
-                .map_err(WitnessCheckError::from_denial)?;
+            let manifest = verify_spec_profile_manifest_json(raw_manifest, &pubkey, resolved_sw_imports).map_err(WitnessCheckError::from_denial)?;
             let sem_hex = encode_hex(manifest.semantics_closure_blake3());
-            if validated.source_closure_blake3() != sem_hex
-                || (validated.subject_kind() == "option_b_verified_export" && validated.base_closure_blake3() != sem_hex)
-            {
-                return Err(werr("E_WITNESS_MANIFEST_CLOSURE_MISMATCH", format!("receipt closure disagrees with LMS manifest semantics_closure_blake3 `{sem_hex}`")));
+            if validated.source_closure_blake3() != sem_hex || (validated.subject_kind() == "option_b_verified_export" && validated.base_closure_blake3() != sem_hex) {
+                return Err(werr("E_WITNESS_MANIFEST_CLOSURE_MISMATCH", format!("receipt closure disagrees with LMS manifest `{sem_hex}`")));
             }
             Some(VerifiedManifestReceiptBinding {
                 manifest_blake3: manifest.manifest_blake3_hex().to_string(),
-                spec_id: encode_hex(manifest.spec_id()),
-                contract_id: encode_hex(manifest.contract_id()),
-                abi_id: encode_hex(manifest.abi_id()),
-                semantics_closure_blake3: sem_hex,
+                spec_id: encode_hex(manifest.spec_id()), contract_id: encode_hex(manifest.contract_id()),
+                abi_id: encode_hex(manifest.abi_id()), semantics_closure_blake3: sem_hex,
                 lms_leaf_index_q: manifest.lms_signature().leaf_index_q(),
             })
         }
         None => None,
     };
 
-    let all_expected_pins_supplied =
-        expected_artifact_blake3_hex.is_some() && expected_claim_id_hex.is_some();
-
     Ok(VerifiedReceiptWitness {
-        status: OFFLINE_FORMAT_VALIDATED_STATUS,
-        admitted: false,
-        verification_mode: OFFLINE_STRUCTURAL_MODE,
-        claimed_verification_depth: validated.verification_depth(),
-        live_replayed: false,
+        status: OFFLINE_FORMAT_VALIDATED_STATUS, admitted: false, verification_mode: OFFLINE_STRUCTURAL_MODE,
+        claimed_verification_depth: validated.verification_depth(), live_replayed: false,
         independent_kernel_verified: false,
-        all_expected_pins_supplied,
-        schema: schema_str,
-        subject_kind: validated.subject_kind().to_string(),
-        trust_model: validated.trust_model().to_string(),
-        artifact_blake3: validated.artifact_blake3_hex(),
-        claim_id: validated.claim_id_hex(),
-        source_closure_blake3: validated.source_closure_blake3().to_string(),
+        all_expected_pins_supplied: expected_artifact_blake3_hex.is_some() && expected_claim_id_hex.is_some(),
+        schema: schema_str, subject_kind: validated.subject_kind().to_string(),
+        trust_model: validated.trust_model().to_string(), artifact_blake3: validated.artifact_blake3_hex(),
+        claim_id: validated.claim_id_hex(), source_closure_blake3: validated.source_closure_blake3().to_string(),
         base_closure_blake3: validated.base_closure_blake3().to_string(),
         receipt_blake3: validated.receipt_blake3().to_string(),
         certified_bound_blake3: validated.certified_bound_blake3().map(ToOwned::to_owned),
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         con_ron_declarations_checked: validated.con_ron_declarations_checked(),
-        con_ron_passed_claimed: true,
-        leanchecker_paranoid_passed_claimed: true,
-        axioms,
-        lms_envelope_authenticated,
-        manifest_binding,
+        con_ron_passed_claimed: true, leanchecker_paranoid_passed_claimed: true,
+        axioms, lms_envelope_authenticated, manifest_binding,
     })
 }
 
-/// Pinned SHA-256 digests of the Lean 4.35 + triple-kernel toolchain closure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PinnedToolchainDisclosure {
-    lean_435_store_prefix: &'static str,
-    lean_binary_sha256: &'static str,
-    libleanshared_sha256: &'static str,
-    libinit_shared_sha256: &'static str,
-    leanexport_sha256: &'static str,
-    nanoda_sha256: &'static str,
-    con_ron_sha256: &'static str,
-    leanchecker_paranoid_sha256: &'static str,
+    lean_435_store_prefix: &'static str, lean_binary_sha256: &'static str,
+    libleanshared_sha256: &'static str, libinit_shared_sha256: &'static str,
+    leanexport_sha256: &'static str, nanoda_sha256: &'static str,
+    con_ron_sha256: &'static str, leanchecker_paranoid_sha256: &'static str,
 }
 
-/// Exact TCB self-disclosure emitted by `noble-witness-check self-disclosure` (`Serialize` ONLY).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SelfDisclosure {
-    schema: &'static str,
-    crate_name: &'static str,
-    crate_version: &'static str,
-    forbid_unsafe_code: bool,
-    zero_compiler_deps: bool,
-    allowed_dependencies: [&'static str; 7],
-    forbidden_dependencies: [&'static str; 4],
-    pinned_trust_model: &'static str,
-    pinned_receipt_schema: &'static str,
-    pinned_manifest_schema: &'static str,
-    pinned_lms_algorithm: &'static str,
-    pinned_lms_typecode: u32,
-    pinned_lmots_typecode: u32,
-    pinned_lms_signature_kind: &'static str,
-    pinned_nanoda_stack_size_bytes: u64,
-    permitted_axioms: [&'static str; 3],
+    schema: &'static str, crate_name: &'static str, crate_version: &'static str,
+    forbid_unsafe_code: bool, zero_compiler_deps: bool,
+    allowed_dependencies: [&'static str; 7], forbidden_dependencies: [&'static str; 4],
+    pinned_trust_model: &'static str, pinned_receipt_schema: &'static str,
+    pinned_manifest_schema: &'static str, pinned_lms_algorithm: &'static str,
+    pinned_lms_typecode: u32, pinned_lmots_typecode: u32, pinned_lms_signature_kind: &'static str,
+    pinned_nanoda_stack_size_bytes: u64, permitted_axioms: [&'static str; 3],
     pinned_toolchain: PinnedToolchainDisclosure,
     pinned_option_b_store_world_closure_id: &'static str,
     pinned_option_b_store_world_closure_blake3: String,
@@ -473,38 +446,25 @@ impl SelfDisclosure {
     pub const fn pinned_lean_binary_sha256(&self) -> &'static str { self.pinned_toolchain.lean_binary_sha256 }
 }
 
-/// Construct the canonical compiled-in TCB self-disclosure document.
 pub fn self_disclosure() -> SelfDisclosure {
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world();
     SelfDisclosure {
-        schema: SELF_DISCLOSURE_SCHEMA,
-        crate_name: "noble-witness-check",
-        crate_version: env!("CARGO_PKG_VERSION"),
-        forbid_unsafe_code: true,
-        zero_compiler_deps: true,
+        schema: SELF_DISCLOSURE_SCHEMA, crate_name: "noble-witness-check", crate_version: env!("CARGO_PKG_VERSION"),
+        forbid_unsafe_code: true, zero_compiler_deps: true,
         allowed_dependencies: ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "noble-verify-core", "blake3", "serde", "serde_json"],
         forbidden_dependencies: ["noble-lower", "noble-research", "noble-pcc-legacy", "noble-embed"],
-        pinned_trust_model: RELEASE_TRUST_MODEL,
-        pinned_receipt_schema: RELEASE_RECEIPT_SCHEMA,
-        pinned_manifest_schema: SPEC_PROFILE_MANIFEST_SCHEMA,
-        pinned_lms_algorithm: LMS_ALGORITHM_LABEL,
-        pinned_lms_typecode: LMS_SHAKE_M32_H5,
-        pinned_lmots_typecode: LMOTS_SHAKE_N32_W8,
+        pinned_trust_model: RELEASE_TRUST_MODEL, pinned_receipt_schema: RELEASE_RECEIPT_SCHEMA,
+        pinned_manifest_schema: SPEC_PROFILE_MANIFEST_SCHEMA, pinned_lms_algorithm: LMS_ALGORITHM_LABEL,
+        pinned_lms_typecode: LMS_SHAKE_M32_H5, pinned_lmots_typecode: LMOTS_SHAKE_N32_W8,
         pinned_lms_signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-        pinned_nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
-        permitted_axioms: RELEASE_PERMITTED_AXIOMS,
+        pinned_nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES, permitted_axioms: RELEASE_PERMITTED_AXIOMS,
         pinned_toolchain: PinnedToolchainDisclosure {
-            lean_435_store_prefix: PINNED_LEAN_435_STORE_PREFIX,
-            lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
-            libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256,
-            libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
-            leanexport_sha256: PINNED_LEANEXPORT_435_SHA256,
-            nanoda_sha256: PINNED_NANODA_435_SHA256,
-            con_ron_sha256: PINNED_CON_RON_435_SHA256,
-            leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256,
+            lean_435_store_prefix: PINNED_LEAN_435_STORE_PREFIX, lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256,
+            libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256, libinit_shared_sha256: PINNED_LIBINIT_SHARED_435_SHA256,
+            leanexport_sha256: PINNED_LEANEXPORT_435_SHA256, nanoda_sha256: PINNED_NANODA_435_SHA256,
+            con_ron_sha256: PINNED_CON_RON_435_SHA256, leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256,
         },
         pinned_option_b_store_world_closure_id: sw_closure.closure_id(),
         pinned_option_b_store_world_closure_blake3: encode_hex(&sw_closure.closure_blake3()),
     }
 }
-

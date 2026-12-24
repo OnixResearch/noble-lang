@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 //! Online Aeneas-proved `con-ron --verified --jobs=1` backstop for `.npkg` v3 admission.
 //!
-//! Pairs the in-process `#![no_std]` `NoStdLeanKernel` admission gate (`verify_npkg_v3_and_admit`)
-//! with live replay of every symbol's embedded `NLD1` proof delta through the pinned Aeneas-verified
-//! Lean 4.35 kernel `con-ron --verified --jobs=1` (`ConRon.Capstone.no_False_declaration`).
-//!
-//! [`ConRonVerifiedAdmitted`] has strictly private fields and implements ZERO `Deserialize` and
-//! ZERO `Default`: it can be minted ONLY when BOTH `NoStdLeanKernel` (with required consumer
-//! statements, `DeltaCodeBinding`, and cryptographic authentication) AND pinned `con-ron --verified`
-//! accept EVERY symbol in the `.npkg` v3 container.
+//! Pairs `#![no_std]` `NoStdLeanKernel` admission (`verify_npkg_v3_and_admit`) with live replay of
+//! every symbol's embedded `NLD1` proof delta through pinned `con-ron --verified --jobs=1`.
+//! [`ConRonVerifiedAdmitted`] has private fields and ZERO `Deserialize`/`Default`.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use noble_pcc::pcc_elf::{set_mode_checked, PINNED_CON_RON_435_SHA256};
+use noble_pcc::pcc_elf::{
+    create_unique_private_sandbox_root, hash_file_sha256_hex, set_mode_checked,
+    verify_nix_store_anchored_path, PINNED_CON_RON_435_SHA256, PINNED_LEAN_435_STORE_PREFIX,
+};
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export, DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaNameEntry,
 };
@@ -24,9 +24,6 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::option_b_dag::{ExportDag, QuotKind, ReducibilityHint};
 use serde_json::{json, Value};
 
-use crate::live_replay_so::{
-    parse_con_ron_count, run_pinned_subprocess, verify_explicit_kernel_bin, PrivateSandboxDir,
-};
 use crate::npkg_v3::map_v3_err;
 use crate::{werr, WitnessCheckError};
 
@@ -35,11 +32,10 @@ pub const E_CON_RON_BACKSTOP_REJECTED: &str = "E_CON_RON_BACKSTOP_REJECTED";
 pub const E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED: &str = "E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED";
 pub const DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS: u64 = 120_000;
 const MAX_BASE_NDJSON_RECONSTRUCT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIAG_BYTES: usize = 256 * 1024;
 
 /// Sealed online `.npkg` v3 admission token backed by BOTH `#![no_std]` `NoStdLeanKernel`
 /// (`NpkgV3Admitted`) AND live pinned Aeneas-verified `con-ron --verified --jobs=1`.
-///
-/// Private fields, ZERO `Deserialize`, ZERO `Default`.
 #[derive(Debug)]
 pub struct ConRonVerifiedAdmitted<'a> {
     admitted: NpkgV3Admitted<'a>,
@@ -52,6 +48,99 @@ impl<'a> ConRonVerifiedAdmitted<'a> {
     pub fn into_admitted(self) -> NpkgV3Admitted<'a> { self.admitted }
     pub fn con_ron_sha256(&self) -> &str { &self.con_ron_sha256 }
     pub fn symbol_con_ron_decls(&self) -> &[(String, usize)] { &self.symbol_con_ron_decls }
+}
+
+struct PrivateSandboxDir {
+    path: PathBuf,
+}
+
+impl PrivateSandboxDir {
+    fn create(prefix: &str) -> Result<Self, WitnessCheckError> {
+        let path = create_unique_private_sandbox_root(Path::new("/tmp"), prefix)
+            .map_err(|e| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("private sandbox creation failed: {e}")))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for PrivateSandboxDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct CmdOutcome {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn read_bounded<R: std::io::Read>(mut r: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if (&mut r).take(limit as u64).read_to_end(&mut buf).is_err() { return buf; }
+    let mut drain = [0u8; 4096];
+    while r.read(&mut drain).ok().filter(|&n| n > 0).is_some() {}
+    buf
+}
+
+fn run_pinned_subprocess(mut cmd: Command, timeout_ms: u64, label: &str) -> Result<CmdOutcome, WitnessCheckError> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("spawn {label}: {e}")))?;
+    let stdout_pipe = child.stdout.take().ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label}: missing stdout")))?;
+    let stderr_pipe = child.stderr.take().ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label}: missing stderr")))?;
+    let t_out = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_DIAG_BYTES));
+    let t_err = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_DIAG_BYTES));
+    let (budget_ms, mut elapsed_ms) = (timeout_ms.max(1_000), 0u64);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if elapsed_ms >= budget_ms => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label} timed out after {timeout_ms} ms")));
+            }
+            Ok(None) => { std::thread::sleep(Duration::from_millis(5)); elapsed_ms = elapsed_ms.saturating_add(5); }
+            Err(e) => { let _ = child.kill(); return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("{label} wait: {e}"))); }
+        }
+    };
+    Ok(CmdOutcome {
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned(),
+    })
+}
+
+fn verify_explicit_kernel_bin(path: &Path, expected_sha256: &str, label: &str) -> Result<PathBuf, WitnessCheckError> {
+    let anchored = verify_nix_store_anchored_path(path, PINNED_LEAN_435_STORE_PREFIX, label)
+        .map_err(|e| werr("E_WITNESS_UNPINNED_KERNEL", format!("{label} rejected: {e}")))?;
+    let meta = fs::metadata(&anchored)
+        .map_err(|e| werr("E_WITNESS_UNPINNED_KERNEL", format!("{label} metadata `{}`: {e}", anchored.display())))?;
+    if !meta.is_file() {
+        return Err(werr("E_WITNESS_UNPINNED_KERNEL", format!("{label} `{}` is not a regular file", anchored.display())));
+    }
+    let actual = hash_file_sha256_hex(&anchored)
+        .map_err(|e| werr("E_WITNESS_UNPINNED_KERNEL", format!("{label} SHA-256 failed: {e}")))?;
+    if actual != expected_sha256 {
+        return Err(werr("E_WITNESS_UNPINNED_KERNEL", format!("{label} SHA-256 `{actual}` != pinned `{expected_sha256}`")));
+    }
+    Ok(anchored)
+}
+
+fn parse_con_ron_count(stdout: &str, stderr: &str) -> Result<usize, WitnessCheckError> {
+    if !stderr.is_empty() {
+        return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("con-ron --verified emitted non-empty stderr: {stderr:?}")));
+    }
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() != 1 {
+        return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("con-ron expected 1 line, got {}", lines.len())));
+    }
+    let rest = lines[0]
+        .strip_prefix("con-ron: accepted ")
+        .and_then(|s| s.strip_suffix(" declarations (--verified)"))
+        .ok_or_else(|| werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("unexpected con-ron verdict line `{}`", lines[0])))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) || rest.starts_with('0') {
+        return Err(werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("invalid con-ron declaration count `{rest}`")));
+    }
+    rest.parse::<usize>().map_err(|_| werr("E_WITNESS_LIVE_REPLAY_FAILED", "con-ron count overflow"))
 }
 
 fn resolve_con_ron_binary(explicit: Option<&Path>) -> Result<PathBuf, WitnessCheckError> {
@@ -258,7 +347,6 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
         };
         push_json(&mut out, rec)?;
     }
-
     Ok((out, base_top_decls.saturating_add(delta_top_decls)))
 }
 
@@ -272,10 +360,9 @@ pub fn replay_ndjson_with_pinned_con_ron(
 ) -> Result<(usize, String), WitnessCheckError> {
     let con_ron_bin = resolve_con_ron_binary(con_ron_bin_override)?;
     let sandbox = PrivateSandboxDir::create("npkgv3-con-ron")?;
-    let export_path = sandbox.path().join("export.ndjson");
-    fs::write(&export_path, raw_ndjson).map_err(|e| {
-        werr(E_CON_RON_BACKSTOP_REJECTED, format!("failed writing sealed NDJSON for `{label}`: {e}"))
-    })?;
+    let export_path = sandbox.path.join("export.ndjson");
+    fs::write(&export_path, raw_ndjson)
+        .map_err(|e| werr(E_CON_RON_BACKSTOP_REJECTED, format!("failed writing sealed NDJSON for `{label}`: {e}")))?;
     set_mode_checked(&export_path, 0o400)
         .map_err(|e| werr(E_CON_RON_BACKSTOP_REJECTED, e.to_string()))?;
 
@@ -286,10 +373,7 @@ pub fn replay_ndjson_with_pinned_con_ron(
     if out.exit_code != Some(0) {
         return Err(werr(
             E_CON_RON_BACKSTOP_REJECTED,
-            format!(
-                "Aeneas con-ron --verified rejected `{label}` (exit {:?}): {} {}",
-                out.exit_code, out.stdout, out.stderr
-            ),
+            format!("Aeneas con-ron --verified rejected `{label}` (exit {:?}): {} {}", out.exit_code, out.stdout, out.stderr),
         ));
     }
     let checked = parse_con_ron_count(&out.stdout, &out.stderr)
@@ -297,9 +381,7 @@ pub fn replay_ndjson_with_pinned_con_ron(
     if checked != expected_top_level_decls {
         return Err(werr(
             E_CON_RON_BACKSTOP_REJECTED,
-            format!(
-                "con-ron --verified checked {checked} declarations != expected {expected_top_level_decls} for `{label}`"
-            ),
+            format!("con-ron --verified checked {checked} declarations != expected {expected_top_level_decls} for `{label}`"),
         ));
     }
     Ok((checked, PINNED_CON_RON_435_SHA256.to_owned()))
@@ -323,27 +405,15 @@ pub fn verify_npkg_v3_with_con_ron_backstop<'a>(
 
     for (sym, entry) in structural.symbols().iter().zip(structural.proof_entries().iter()) {
         let label = format!("{}@{}", sym.name(), sym.isa());
-        let (full_ndjson, expected_decls) =
-            reconstruct_ndjson_from_base_and_nld1(base_ndjson, entry.nld1_slice())?;
+        let (full_ndjson, expected_decls) = reconstruct_ndjson_from_base_and_nld1(base_ndjson, entry.nld1_slice())?;
         let (checked, sha) = replay_ndjson_with_pinned_con_ron(
-            &full_ndjson,
-            expected_decls,
-            con_ron_bin_override,
-            timeout_ms,
-            &label,
+            &full_ndjson, expected_decls, con_ron_bin_override, timeout_ms, &label,
         )?;
         con_ron_sha = sha;
         symbol_con_ron_decls.push((label, checked));
     }
     if symbol_con_ron_decls.is_empty() {
-        return Err(werr(
-            E_CON_RON_BACKSTOP_REJECTED,
-            "zero symbol proofs verified by con-ron backstop",
-        ));
+        return Err(werr(E_CON_RON_BACKSTOP_REJECTED, "zero symbol proofs verified by con-ron backstop"));
     }
-    Ok(ConRonVerifiedAdmitted {
-        admitted,
-        con_ron_sha256: con_ron_sha,
-        symbol_con_ron_decls,
-    })
+    Ok(ConRonVerifiedAdmitted { admitted, con_ron_sha256: con_ron_sha, symbol_con_ron_decls })
 }

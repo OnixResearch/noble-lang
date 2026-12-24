@@ -1,6 +1,10 @@
 //! Live consumer-owned StoreWorld proofs. Structural checks cannot construct this result.
-use super::release_bundle::{check_required_spec_depth, check_symbol_isa_matches_package};
-use super::{decode_strict_hex_32, encode_hex, parse_store_world_ssa_with_resolver, verify_spec_profile_manifest_json, werr, BTreeMap, BuiltinCalleeResolver, LeanTrustOptions, OptionBPinnedBaseClosure, OptionBStandaloneRequest, PinnedToolchain, Serialize, WitnessCheckError, E_OPTB_SPEC_VERIFICATION_REQUIRED};
+use super::{
+    decode_strict_hex_32, parse_store_world_ssa_with_resolver, verify_spec_profile_manifest_json,
+    werr, BuiltinCalleeResolver, LeanTrustOptions, OptionBPinnedBaseClosure,
+    OptionBStandaloneRequest, PinnedToolchain, WitnessCheckError,
+    E_OPTB_SPEC_VERIFICATION_REQUIRED,
+};
 
 /// Never infer the execution obligation or any of its definitions from the export. The
 /// separately supplied entry witness must inhabit the exact precondition at the signed bound.
@@ -8,18 +12,11 @@ pub fn certify_store_world_export(
     req: &OptionBStandaloneRequest<'_>,
     nonvacuous_theorem_name: &str,
 ) -> Result<noble_pcc::release::ReleaseReceipt, WitnessCheckError> {
-    certify_with_profile(req, nonvacuous_theorem_name).map(|(receipt, _)| receipt)
-}
-
-pub(super) fn certify_with_profile(
-    req: &OptionBStandaloneRequest<'_>,
-    nonvacuous_theorem_name: &str,
-) -> Result<(noble_pcc::release::ReleaseReceipt, noble_pcc::release::spec_manifest::VerifiedSpecProfileManifest), WitnessCheckError> {
+    use noble_pcc::release::spec_manifest::parse_untrusted_spec_profile_manifest_json;
     use noble_pcc::release::{
         certify_option_b_export_from_ssa, ArtifactByteListLayout, BehavioralSpecPin,
         ConsumerStoreWorldSpec, OptionBExportConsumerSsaCertifyRequest, OptionBProgBindingMode,
     };
-    use noble_pcc::release::spec_manifest::parse_untrusted_spec_profile_manifest_json;
     let (Some(src), Some(prog_def_name), Some(entry_pre_def_name), Some(cfg)) =
         (req.ssa_source, req.prog_def_name, req.entry_pre_def_name, req.live_replay)
     else {
@@ -64,78 +61,19 @@ pub(super) fn certify_with_profile(
     let untrusted_manifest = parse_untrusted_spec_profile_manifest_json(req.manifest_json)
         .map_err(WitnessCheckError::from_denial)?;
     let strict_trust = LeanTrustOptions {
-        expected_lean_blake3: None,
-        expected_libleanshared_blake3: None,
-        expected_lean_sha256: None,
-        expected_libleanshared_sha256: None,
-        allow_unpinned_lean: false,
-        allow_unpinned_semantics: false,
-        expected_source_closure: None,
-        expected_olean_blake3: std::collections::BTreeMap::new(),
-        require_pinned_oleans: false,
-        allow_unpinned_base_cache: false,
+        expected_lean_blake3: None, expected_libleanshared_blake3: None,
+        expected_lean_sha256: None, expected_libleanshared_sha256: None,
+        allow_unpinned_lean: false, allow_unpinned_semantics: false,
+        expected_source_closure: None, expected_olean_blake3: std::collections::BTreeMap::new(),
+        require_pinned_oleans: false, allow_unpinned_base_cache: false,
     };
     let toolchain = PinnedToolchain::verify(&cfg.lean_bin, &strict_trust)
         .map_err(WitnessCheckError::from_denial)?;
-    let receipt = certify_option_b_export_from_ssa(toolchain, cfg.timeout_ms, OptionBExportConsumerSsaCertifyRequest {
-        raw_ndjson: req.raw_ndjson, consumer_spec, pinned_base: &OptionBPinnedBaseClosure::compiled_in_store_world(),
-        untrusted_manifest: &untrusted_manifest, pinned_lms_pubkey: req.pubkey, admitted_sw_imports: req.resolved_sw_imports,
-    }).map_err(WitnessCheckError::from_denial)?;
-    Ok((receipt, manifest))
+    certify_option_b_export_from_ssa(toolchain, cfg.timeout_ms, OptionBExportConsumerSsaCertifyRequest {
+        raw_ndjson: req.raw_ndjson, consumer_spec,
+        pinned_base: &OptionBPinnedBaseClosure::compiled_in_store_world(),
+        untrusted_manifest: &untrusted_manifest, pinned_lms_pubkey: req.pubkey,
+        admitted_sw_imports: req.resolved_sw_imports,
+    })
+    .map_err(WitnessCheckError::from_denial)
 }
-
-/// Inputs must come from the consumer, not be selected by the package. Each export is
-/// checked again against the parsed source, signed profile and exact executable slice.
-pub struct StoreWorldSymbolRequest<'a> {
-    pub request: OptionBStandaloneRequest<'a>,
-    pub nonvacuous_theorem: &'a str,
-}
-
-/// Proof of the individual StoreWorld symbol contracts, not of arbitrary composition.
-/// The package hash prevents carrying this result to another image or ISA slice.
-#[derive(Debug, Serialize)]
-pub struct CertifiedStoreWorldSymbols<'a> {
-    npkg_blake3: &'a str,
-    receipts: BTreeMap<&'a str, noble_pcc::release::ReleaseReceipt>,
-    proven_execution_bounds: BTreeMap<&'a str, crate::CertifiedExecutionBound>,
-}
-
-impl CertifiedStoreWorldSymbols<'_> {
-    pub fn npkg_blake3(&self) -> &str { self.npkg_blake3 }
-    pub fn receipts(&self) -> &BTreeMap<&str, noble_pcc::release::ReleaseReceipt> { &self.receipts }
-    pub fn proven_execution_bounds(&self) -> &BTreeMap<&str, crate::CertifiedExecutionBound> { &self.proven_execution_bounds }
-}
-
-/// A separate, opt-in all-symbol proof path. A static witness is sufficient *input*:
-/// we replay the exact export in each request, never trust its recorded depth or counts.
-pub fn certify_npkg_store_world<'a>(
-    pkg: &'a crate::VerifiedNpkgWitness,
-    consumers: &BTreeMap<String, StoreWorldSymbolRequest<'_>>,
-) -> Result<CertifiedStoreWorldSymbols<'a>, WitnessCheckError> {
-    let coverage = || werr("E_NPKG_PROOF_COVERAGE", "one signed receipt and one consumer obligation required per exported symbol");
-    let bundle = pkg.symbol_receipts().ok_or_else(coverage)?;
-    let count = pkg.exported_symbol_count();
-    if count == 0 || count != consumers.len() || count != bundle.symbols().len()
-        || !bundle.all_exported_symbols_bound() || count != pkg.authenticated_symbol_count()
-    {
-        return Err(coverage());
-    }
-    let entries: BTreeMap<_, _> = bundle.symbols().iter().map(|s| (s.symbol_name(), s)).collect();
-    let (mut receipts, mut proven_execution_bounds) = (BTreeMap::new(), BTreeMap::new());
-    for symbol in pkg.symbols() {
-        check_symbol_isa_matches_package(pkg.target_isa(), symbol.name(), symbol.isa())?;
-        let (name, entry, input) = (symbol.name(), entries.get(symbol.name()).ok_or_else(coverage)?, consumers.get(symbol.name()).ok_or_else(coverage)?);
-        let req = &input.request;
-        let mismatch = || werr("E_NPKG_PROOF_MISMATCH", format!("consumer proof for `{name}` disagrees with packaged symbol, profile or receipt"));
-        if symbol.slice_blake3() != req.expected_artifact_blake3 || entry.artifact_blake3() != symbol.slice_blake3() || entry.size_bytes() != req.artifact_len || usize::try_from(symbol.size()).ok() != Some(req.artifact_len) { return Err(mismatch()); }
-        let (receipt, profile) = certify_with_profile(req, input.nonvacuous_theorem)?;
-        check_required_spec_depth(req.require_spec_verified, name, receipt.verification_depth())?;
-        if entry.receipt_blake3() != receipt.receipt_blake3() || entry.claim_id() != receipt.claim_id() || entry.spec_id() != encode_hex(profile.spec_id()) || entry.abi_id() != encode_hex(profile.abi_id()) || entry.abi_id() != pkg.abi_id() || pkg.contract_id() != encode_hex(profile.contract_id()) || entry.stmt_blake3() != encode_hex(profile.target_theorem_ast_blake3()) || u64::from(symbol.stack_bound()) != profile.max_stack_bytes() { return Err(mismatch()); }
-        let bound = crate::CertifiedExecutionBound::from_store_world_stack_receipt(&receipt, profile.max_stack_bytes(), req.target_theorem)?;
-        receipts.insert(name, receipt);
-        proven_execution_bounds.insert(name, bound);
-    }
-    if receipts.len() != count { return Err(coverage()); }
-    Ok(CertifiedStoreWorldSymbols { npkg_blake3: pkg.npkg_blake3(), receipts, proven_execution_bounds })
-}
-
