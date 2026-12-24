@@ -1,0 +1,50 @@
+= Vault 98: Sub-20k Unverified TCB (19,987 LOC), Single Non-Rust PROT_EXEC File & Live Verus-Genesis Runtime
+:scope: noble
+
+== Summary
+
+A 4-worker parallel swarm (`prot-exec-pruner`, `ouroboros-runtime-wire`, `tcb-verus-collapse-a`, `tcb-verus-collapse-b`) closed three high-leverage subtractive and Ouroboros milestones across 4 clean commits (`c256156b..HEAD`):
+
+1. **Collapsed `non_rust_exec_map_files` from `8 -> 1`** (`c256156b`, `-1,075` net LOC) — converting `verify_reflective_parsers.c` and `zen5_prot_none_fuzz.c` from runtime `mprotect(PROT_EXEC)` to static `.text` `__asm__` emission (preserving `PROT_NONE` guard pages, poisoned stacks, and live AMD Zen 5 silicon parity: `6,000/6,000` + `1,792/1,792` checks), removing raw `mmap(PROT_EXEC)` from the Bun SDK and `noble_exec_bench.c`, leaving ONLY `tools/noble-pack/include/noble_npkg.h`.
+2. **Wired Verus `GenesisCodeBoundWitness` + Ouroboros Store Anchor into Live Runtime Admission** (`72b12762`, `0` net TCB LOC growth) — `noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_code_bound` now executes Verus-verified `noble_pcc_elf_core::ouroboros_binding_core::verify_genesis_delta_code_binding` on EVERY admitted `.npkg` v3 symbol and seals the linear `GenesisCodeBoundWitness` inside `NpkgV3CodeBound` / `NpkgV3Admitted`. `crates/noble-embed/src/npkg_v3.rs` exposes linear `OuroborosAnchoredNpkgV3` (3 new `compile_fail` doctests, `8/8` PASS in `noble-embed`), `admit_npkg_v3_with_ouroboros_anchor`, and `seal_ouroboros_anchored_npkg_v3_rx` routing strictly through the single Gate-17 `RX_SEAL_SITES` funnel (`ouroboros_genesis_embed_e2e` live Lean 4.35 + 10-node Ouroboros Store + `v_blake3` Gen-1->Gen-2 hot-swap + host-ISA RX sealing PASS).
+3. **Broke the 20,000 Unverified TCB LOC Barrier (`28,708 -> 19,987`, `-8,721` prod LOC across Slices C3a + C3b)** — **`-68.7%` total reduction** from baseline `63,925` (`7cf777f1`):
+   * `noble_pcc_prod_loc`: `7,190 -> 4,730` (`<= 4,750`, **`-70.4%`** from `15,972`; `option_b_sandbox.rs` `4,533 -> 1,114`, `pqc_lms.rs` `180 -> 91`).
+   * `noble-witness-check`: `3,510 -> 2,264` (**`-77.2%`** from `9,934`).
+   * `noble-verify-core`: `14,865 -> 11,130` (**`-68.2%`** from `35,050`).
+   * `noble-ssa-ast`: `3,143 -> 1,863` (**`-40.7%`**, preserving single `blake3` dep and `#![no_std]`).
+   * Vein clone scorecard across all 4 unverified TCB crates: **`clusters: 606 -> 117` (`-80.7%`)**, top remaining cluster is `27` lines in `noble-pcc/build.rs` (zero >27-line clones in `src/`).
+
+== Cumulative Subtractive Scorecard (`7cf777f1` -> Vault 98)
+
+[cols="2,1,1,1",options="header"]
+|===
+| Metric | Baseline (`7cf777f1`) | Final (Vault 98) | Total Delta
+
+| `unverified_tcb_prod_loc` | `63,925` | **`19,987`** (`<= 20,010`) | **`-43,938` (`-68.7%`)**
+| `noble_pcc_prod_loc` | `15,972` | **`4,730`** (`<= 4,750`) | **`-11,242` (`-70.4%`)**
+| `non_rust_exec_map_files` | `11` | **`1`** (`== 1`) | **`-10` (`-90.9%`)**
+| `raw_mprotect_exec_sites` / `rx_seal_sites` / `statement_only_replay_sites` | `3` / `2` / `3` | **`1` / `1` / `1`** | **`-2` / `-1` / `-2`**
+| `tools_dirs` / `tools_crate_manifests` / `workflows_ncl` / `mjs_files` | `26` / `17` / `25` / `28` | **`14` / `9` / `12` / `0`** | **`-12` / `-8` / `-13` / `-28`**
+| `ouroboros_store_tcb_nodes_min` | `0` | **`10`** (`== 10`) | **`+10`**
+| Verus verified items / pinned obligations | `2,637` / `804` | **`2,668` / `831`** (`0` err) | **`+31` / `+27`**
+| Lean 4.35 triple-kernel files | `275` | **`276`** (`0` `partial`) | **`+1`** (`22` theorems)
+| Vein TCB clone clusters (4 crates) | `606` | **`117`** (top `27` LOC) | **`-489` (`-80.7%`)**
+| Hygiene gates | `22/22` | **`23/23`** | **`+1` (Gate 23)**
+|===
+
+== Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene`: **`23/23` `ALL_TCB_HYGIENE_GATES_PASSED`**.
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **PASS** (`20` metrics tightly locked).
+* `cargo --offline xtask check-tools-wiring`: **`ALL_TOOLS_WIRING_CHECKS_PASSED`** (`13/13` `noble-store-core` wired).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `80` symbols, `110` tests, `59` bedrock files `30,510` LOC, `tcb_lock_verified: true`).
+* `cargo --offline test -p noble-witness-check` (pinned Lean 4.35): **`37/37` PASS**.
+* `cargo --offline test -p noble-pcc` (`kernel_arena_exploits`, `anneal_preflight_boundary`, `wave22_pcc_elf_delta_redteam`, `option_b_streaming_ndjson`, `step3_evidence_admission`): **`30/30` PASS**.
+* `cargo --offline test -p noble-verify-core --doc`: **`23/23` `compile_fail` PASS**; `cargo --offline test -p noble-embed --doc`: **`8/8` `compile_fail` PASS**; `cargo --offline test -p noble-embed --test ouroboros_genesis_embed_e2e`: **PASS**.
+* Live AMD Zen 5 silicon parity (`verify_reflective_parsers.c` `6,000/6,000`, `zen5_prot_none_fuzz.c` `1,792/1,792`), `bun test examples/sdk-bun/` (`9/9`, `304` assertions), `tools/noble-pack` (`7/7`).
+
+== Next Highest-Leverage Target
+
+Retire `tools/noble-pack/include/noble_npkg.h`'s unadmitted `PROT_EXEC` path (`non_rust_exec_map_files: 1 -> 0`) or route it through `libnoble_verify_abi`, and migrate `noble-verify-core`'s remaining CIC/DAG loops onto store-resident `.npkg` v3 kernels (`v_cic_kernel.npkg` / `v_admit_root.npkg`) to drive `unverified_tcb_prod_loc` below `10,000` LOC.
+
+Upstream Friction: none
