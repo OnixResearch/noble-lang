@@ -1,0 +1,124 @@
+// Noble SSA GPU Kernel -- arch_id = 67: 2-Row Activation-Reusing Batched MLA V Absorption (ATTN_OUT = W_UV @ ATTN_LATENT)
+// Shares ATTN_LATENT[b, h, 0..512] vec4 loads across 2 consecutive W_UV rows per 16-lane half-warp (2x L1/ILP efficiency).
+// Grid: (num_heads, 16, B), LocalSize: (32, 2, 1), PushConstants: [num_heads, 0, 0, 0]
+
+gpu_kernel @noble_mla_v_absorb_2row_bf16 local_size(32, 2, 1) {
+    @buf(0) %attn_lat : buf<vec4>
+    @buf(1) %w_uv     : buf<uvec2>
+    @buf(2) %attn_out : buf<f32>
+
+    %h         = gpu.wg_id.x
+    %wg_y      = gpu.wg_id.y
+    %b_idx     = gpu.wg_id.z
+    %lx        = gpu.lid.x
+    %ly        = gpu.lid.y
+    %num_heads = pc.u32 0
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c3   = const.u32 3
+    %c4   = const.u32 4
+    %c7   = const.u32 7
+    %c8   = const.u32 8
+    %c15  = const.u32 15
+    %c16  = const.u32 16
+    %c128 = const.u32 128
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %lane      = u32.and %lx, %c15
+    %hw        = u32.shr %lx, %c4
+    %ly2       = u32.shl %ly, %c1
+    %local_grp = u32.add %ly2, %hw
+    %wgy8      = u32.shl %wg_y, %c3
+    %grp2      = u32.shl %local_grp, %c1
+    %row0      = u32.add %wgy8, %grp2
+    %row1      = u32.add %row0, %c1
+
+    %b_h       = u32.mul %b_idx, %num_heads
+    %qh_flat   = u32.add %b_h, %h
+    %x_v4_base = u32.shl %qh_flat, %c7
+    %dst_base  = u32.shl %qh_flat, %c7
+
+    %h_rows      = u32.shl %h, %c7
+    %h_row0      = u32.add %h_rows, %row0
+    %h_row1      = u32.add %h_rows, %row1
+    %w_row_base0 = u32.shl %h_row0, %c7
+    %w_row_base1 = u32.shl %h_row1, %c7
+
+    for (%k: u32 = %lane, %acc0: f32 = %cf0, %acc1: f32 = %cf0) bounded u32.ult %k, %c128 {
+        %x_idx = u32.add %x_v4_base, %k
+        %xv    = buf.load %attn_lat[%x_idx]
+        %x0    = vec.extract %xv, 0
+        %x1    = vec.extract %xv, 1
+        %x2    = vec.extract %xv, 2
+        %x3    = vec.extract %xv, 3
+
+        %w_idx0 = u32.add %w_row_base0, %k
+        %wv0    = buf.load %w_uv[%w_idx0]
+        %w_idx1 = u32.add %w_row_base1, %k
+        %wv1    = buf.load %w_uv[%w_idx1]
+
+        %u0_01 = vec.extract %wv0, 0
+        %u0_23 = vec.extract %wv0, 1
+        %w0_0s = u32.shl %u0_01, %c16
+        %w0_0f = u32.bitcast_f32 %w0_0s
+        %w0_1m = u32.and %u0_01, %c_hi
+        %w0_1f = u32.bitcast_f32 %w0_1m
+        %w0_2s = u32.shl %u0_23, %c16
+        %w0_2f = u32.bitcast_f32 %w0_2s
+        %w0_3m = u32.and %u0_23, %c_hi
+        %w0_3f = u32.bitcast_f32 %w0_3m
+
+        %u1_01 = vec.extract %wv1, 0
+        %u1_23 = vec.extract %wv1, 1
+        %w1_0s = u32.shl %u1_01, %c16
+        %w1_0f = u32.bitcast_f32 %w1_0s
+        %w1_1m = u32.and %u1_01, %c_hi
+        %w1_1f = u32.bitcast_f32 %w1_1m
+        %w1_2s = u32.shl %u1_23, %c16
+        %w1_2f = u32.bitcast_f32 %w1_2s
+        %w1_3m = u32.and %u1_23, %c_hi
+        %w1_3f = u32.bitcast_f32 %w1_3m
+
+        %a0_0   = f32.fma %x0, %w0_0f, %acc0
+        %a0_1   = f32.fma %x1, %w0_1f, %a0_0
+        %a0_2   = f32.fma %x2, %w0_2f, %a0_1
+        %acc0_n = f32.fma %x3, %w0_3f, %a0_2
+
+        %a1_0   = f32.fma %x0, %w1_0f, %acc1
+        %a1_1   = f32.fma %x1, %w1_1f, %a1_0
+        %a1_2   = f32.fma %x2, %w1_2f, %a1_1
+        %acc1_n = f32.fma %x3, %w1_3f, %a1_2
+
+        %k_n = u32.add %k, %c16
+        next (%k_n, %acc0_n, %acc1_n)
+    }
+
+    %r0_8 = subgroup.shuffle_xor.f32 %acc0, %c8
+    %s0_8 = f32.add %acc0, %r0_8
+    %r0_4 = subgroup.shuffle_xor.f32 %s0_8, %c4
+    %s0_4 = f32.add %s0_8, %r0_4
+    %r0_2 = subgroup.shuffle_xor.f32 %s0_4, %c2
+    %s0_2 = f32.add %s0_4, %r0_2
+    %r0_1 = subgroup.shuffle_xor.f32 %s0_2, %c1
+    %sum0 = f32.add %s0_2, %r0_1
+
+    %r1_8 = subgroup.shuffle_xor.f32 %acc1, %c8
+    %s1_8 = f32.add %acc1, %r1_8
+    %r1_4 = subgroup.shuffle_xor.f32 %s1_8, %c4
+    %s1_4 = f32.add %s1_8, %r1_4
+    %r1_2 = subgroup.shuffle_xor.f32 %s1_4, %c2
+    %s1_2 = f32.add %s1_4, %r1_2
+    %r1_1 = subgroup.shuffle_xor.f32 %s1_2, %c1
+    %sum1 = f32.add %s1_2, %r1_1
+
+    %is_l0 = u32.eq %lane, %c0
+    if %is_l0 {
+        %dst0 = u32.add %dst_base, %row0
+        %dst1 = u32.add %dst_base, %row1
+        buf.store %attn_out[%dst0], %sum0
+        buf.store %attn_out[%dst1], %sum1
+    }
+}

@@ -1,0 +1,339 @@
+// Noble SSA GPU Kernel -- arch_id = 71: Wave 21 FlashAttention-2 8-Token x 4-Head (32Q) Shared-SRAM Q4-KV Prefill (d=128)
+// Grid: (num_q_heads / 4, 1, ceil(B / 8)), LocalSize: (32, 8, 1) = 256 threads
+// PushConstants: [num_q_heads, num_kv_heads, gqa_shift | (batch << 8), scale_bits]
+// 8.0 KiB SRAM (sK[8x128] f32 + sV[8x128] f32), uniform workgroup barriers, 32x fewer KV-cache DRAM reads
+// & 32x fewer Q4 dequants vs arch 45 (8x fewer vs arch 70), zero Q4 dequant inside the inner 8-token tile loop!
+
+gpu_kernel @noble_flash2_gqa_4h_8t_q4kv_prefill_d128 local_size(32, 8, 1) {
+    @buf(0) %q         : buf<vec4>
+    @buf(1) %kq        : buf<u32>
+    @buf(2) %km        : buf<vec2>
+    @buf(3) %vq        : buf<u32>
+    @buf(4) %vm        : buf<vec2>
+    @buf(5) %out       : buf<vec4>
+    @buf(6) %slot_meta : buf<u32>
+    @wg %sk : wg<vec4>[256]
+    @wg %sv : wg<vec4>[256]
+
+    %wg_x     = gpu.wg_id.x
+    %wg_z     = gpu.wg_id.z
+    %lane     = gpu.lid.x
+    %sg       = gpu.lid.y
+    %num_qh   = pc.u32 0
+    %num_kvh  = pc.u32 1
+    %pc2      = pc.u32 2
+    %scale    = pc.f32 3
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c4      = const.u32 4
+    %c5      = const.u32 5
+    %c7      = const.u32 7
+    %c8      = const.u32 8
+    %c12     = const.u32 12
+    %c15     = const.u32 15
+    %c32     = const.u32 32
+    %c64     = const.u32 64
+    %c96     = const.u32 96
+    %c255    = const.u32 255
+    %cf0     = const.f32 0.0
+    %cf1     = const.f32 1.0
+    %neg_inf = const.f32 -1.0e30
+    %cf_eps  = const.f32 1.0e-30
+
+    // Uniform block metadata (strictly workgroup-uniform so outer tile loop barriers pass VC!)
+    %gqa_shift = u32.and %pc2, %c255
+    %batch     = u32.shr %pc2, %c8
+    %batch_m1  = u32.sub %batch, %c1
+    %b_base    = u32.shl %wg_z, %c3
+    %b_end_raw = u32.add %b_base, %c7
+    %end_lt    = u32.ult %b_end_raw, %batch_m1
+    %b_max_idx = select %end_lt, %b_end_raw, %batch_m1
+    %max_m0    = u32.shl %b_max_idx, %c1
+    %max_m1    = u32.add %max_m0, %c1
+    %seq_max   = buf.load %slot_meta[%max_m0]
+    %kv_base   = buf.load %slot_meta[%max_m1]
+
+    // Per-warp query token index & causal seq_len
+    %b_idx     = u32.add %b_base, %sg
+    %b_ok      = u32.ult %b_idx, %batch
+    %b_safe    = select %b_ok, %b_idx, %batch_m1
+    %self_m0   = u32.shl %b_safe, %c1
+    %seq_self  = buf.load %slot_meta[%self_m0]
+
+    // 4 consecutive Q heads sharing ONE KV head
+    %qh0      = u32.shl %wg_x, %c2
+    %kv_h     = u32.shr %qh0, %gqa_shift
+    %b_h      = u32.mul %b_safe, %num_qh
+    %qh0_flat = u32.add %b_h, %qh0
+    %q0_base  = u32.shl %qh0_flat, %c5
+    %q0_idx   = u32.add %q0_base, %lane
+    %q1_idx   = u32.add %q0_idx, %c32
+    %q2_idx   = u32.add %q0_idx, %c64
+    %q3_idx   = u32.add %q0_idx, %c96
+
+    %qv0 = buf.load %q[%q0_idx]
+    %q00 = vec.extract %qv0, 0
+    %q01 = vec.extract %qv0, 1
+    %q02 = vec.extract %qv0, 2
+    %q03 = vec.extract %qv0, 3
+
+    %qv1 = buf.load %q[%q1_idx]
+    %q10 = vec.extract %qv1, 0
+    %q11 = vec.extract %qv1, 1
+    %q12 = vec.extract %qv1, 2
+    %q13 = vec.extract %qv1, 3
+
+    %qv2 = buf.load %q[%q2_idx]
+    %q20 = vec.extract %qv2, 0
+    %q21 = vec.extract %qv2, 1
+    %q22 = vec.extract %qv2, 2
+    %q23 = vec.extract %qv2, 3
+
+    %qv3 = buf.load %q[%q3_idx]
+    %q30 = vec.extract %qv3, 0
+    %q31 = vec.extract %qv3, 1
+    %q32 = vec.extract %qv3, 2
+    %q33 = vec.extract %qv3, 3
+
+    // Q4-KV indexing constants for cooperative 8-token tile load (1 token per SIMDgroup!)
+    %blk_in_h = u32.shr %lane, %c3
+    %l_shr1   = u32.shr %lane, %c1
+    %w_in_blk = u32.and %l_shr1, %c3
+    %l_odd    = u32.and %lane, %c1
+    %nib_sh0  = u32.shl %l_odd, %c4
+    %nib_sh1  = u32.add %nib_sh0, %c4
+    %nib_sh2  = u32.add %nib_sh0, %c8
+    %nib_sh3  = u32.add %nib_sh0, %c12
+    %blks_tok = u32.shl %num_kvh, %c2
+    %kvh_blk  = u32.shl %kv_h, %c2
+    %head_blk = u32.add %kvh_blk, %blk_in_h
+    %sg_sram  = u32.shl %sg, %c5
+    %st_idx   = u32.add %sg_sram, %lane
+
+    // Outer uniform tile loop over KV tokens in chunks of 8
+    for (%t_tile: u32 = %c0, %m0: f32 = %neg_inf, %m1: f32 = %neg_inf, %m2: f32 = %neg_inf, %m3: f32 = %neg_inf, %l0: f32 = %cf0, %l1: f32 = %cf0, %l2: f32 = %cf0, %l3: f32 = %cf0, %o00: f32 = %cf0, %o01: f32 = %cf0, %o02: f32 = %cf0, %o03: f32 = %cf0, %o10: f32 = %cf0, %o11: f32 = %cf0, %o12: f32 = %cf0, %o13: f32 = %cf0, %o20: f32 = %cf0, %o21: f32 = %cf0, %o22: f32 = %cf0, %o23: f32 = %cf0, %o30: f32 = %cf0, %o31: f32 = %cf0, %o32: f32 = %cf0, %o33: f32 = %cf0) bounded u32.ult %t_tile, %seq_max {
+        // Stage 1: Cooperative Q4 load + dequant of 8 KV tokens (1 token per SIMDgroup!) -> sK, sV
+        %t_load = u32.add %t_tile, %sg
+        %ld_ok  = u32.ult %t_load, %seq_max
+        if %ld_ok {
+            %pos_abs = u32.add %kv_base, %t_load
+            %t_blk   = u32.mul %pos_abs, %blks_tok
+            %blk_idx = u32.add %t_blk, %head_blk
+            %q_wbase = u32.shl %blk_idx, %c2
+            %q_widx  = u32.add %q_wbase, %w_in_blk
+
+            %k_meta = buf.load %km[%blk_idx]
+            %ks     = vec.extract %k_meta, 0
+            %kb     = vec.extract %k_meta, 1
+            %kw     = buf.load %kq[%q_widx]
+            %kn0u   = u32.shr %kw, %nib_sh0
+            %kn0m   = u32.and %kn0u, %c15
+            %kn0f   = u32.to_f32 %kn0m
+            %k0     = f32.fma %kn0f, %ks, %kb
+            %kn1u   = u32.shr %kw, %nib_sh1
+            %kn1m   = u32.and %kn1u, %c15
+            %kn1f   = u32.to_f32 %kn1m
+            %k1     = f32.fma %kn1f, %ks, %kb
+            %kn2u   = u32.shr %kw, %nib_sh2
+            %kn2m   = u32.and %kn2u, %c15
+            %kn2f   = u32.to_f32 %kn2m
+            %k2     = f32.fma %kn2f, %ks, %kb
+            %kn3u   = u32.shr %kw, %nib_sh3
+            %kn3m   = u32.and %kn3u, %c15
+            %kn3f   = u32.to_f32 %kn3m
+            %k3     = f32.fma %kn3f, %ks, %kb
+            %kvec   = vec4.make %k0, %k1, %k2, %k3
+            wg.store %sk[%st_idx], %kvec
+
+            %v_meta = buf.load %vm[%blk_idx]
+            %vs     = vec.extract %v_meta, 0
+            %vb     = vec.extract %v_meta, 1
+            %vw     = buf.load %vq[%q_widx]
+            %vn0u   = u32.shr %vw, %nib_sh0
+            %vn0m   = u32.and %vn0u, %c15
+            %vn0f   = u32.to_f32 %vn0m
+            %v0     = f32.fma %vn0f, %vs, %vb
+            %vn1u   = u32.shr %vw, %nib_sh1
+            %vn1m   = u32.and %vn1u, %c15
+            %vn1f   = u32.to_f32 %vn1m
+            %v1     = f32.fma %vn1f, %vs, %vb
+            %vn2u   = u32.shr %vw, %nib_sh2
+            %vn2m   = u32.and %vn2u, %c15
+            %vn2f   = u32.to_f32 %vn2m
+            %v2     = f32.fma %vn2f, %vs, %vb
+            %vn3u   = u32.shr %vw, %nib_sh3
+            %vn3m   = u32.and %vn3u, %c15
+            %vn3f   = u32.to_f32 %vn3m
+            %v3     = f32.fma %vn3f, %vs, %vb
+            %vvec   = vec4.make %v0, %v1, %v2, %v3
+            wg.store %sv[%st_idx], %vvec
+        }
+
+        gpu.barrier.wg
+
+        // Stage 2: Causal inner loop over cached SRAM K/V tile (0 DRAM traffic, 0 Q4 dequant!)
+        %has_work  = u32.ult %t_tile, %seq_self
+        %rem_raw   = u32.sub %seq_self, %t_tile
+        %rem_lt8   = u32.ult %rem_raw, %c8
+        %rem_clamp = select %rem_lt8, %rem_raw, %c8
+        %tile_len  = select %has_work, %rem_clamp, %c0
+
+        for (%j: u32 = %c0, %im0: f32 = %m0, %im1: f32 = %m1, %im2: f32 = %m2, %im3: f32 = %m3, %il0: f32 = %l0, %il1: f32 = %l1, %il2: f32 = %l2, %il3: f32 = %l3, %io00: f32 = %o00, %io01: f32 = %o01, %io02: f32 = %o02, %io03: f32 = %o03, %io10: f32 = %o10, %io11: f32 = %o11, %io12: f32 = %o12, %io13: f32 = %o13, %io20: f32 = %o20, %io21: f32 = %o21, %io22: f32 = %o22, %io23: f32 = %o23, %io30: f32 = %o30, %io31: f32 = %o31, %io32: f32 = %o32, %io33: f32 = %o33) bounded u32.ult %j, %tile_len {
+            %j_sram = u32.shl %j, %c5
+            %rd_idx = u32.add %j_sram, %lane
+            %kv_s   = wg.load %sk[%rd_idx]
+            %sk0    = vec.extract %kv_s, 0
+            %sk1    = vec.extract %kv_s, 1
+            %sk2    = vec.extract %kv_s, 2
+            %sk3    = vec.extract %kv_s, 3
+
+            // Head 0
+            %d00   = f32.mul %q00, %sk0
+            %d01   = f32.fma %q01, %sk1, %d00
+            %d02   = f32.fma %q02, %sk2, %d01
+            %dp0   = f32.fma %q03, %sk3, %d02
+            %dot0  = subgroup.add.f32 %dp0
+            %sc0   = f32.mul %dot0, %scale
+            %nm0   = f32.max %im0, %sc0
+            %dm0   = f32.sub %im0, %nm0
+            %alp0  = f32.exp %dm0
+            %ds0   = f32.sub %sc0, %nm0
+            %pv0   = f32.exp %ds0
+            %nl0   = f32.fma %il0, %alp0, %pv0
+
+            // Head 1
+            %d10   = f32.mul %q10, %sk0
+            %d11   = f32.fma %q11, %sk1, %d10
+            %d12   = f32.fma %q12, %sk2, %d11
+            %dp1   = f32.fma %q13, %sk3, %d12
+            %dot1  = subgroup.add.f32 %dp1
+            %sc1   = f32.mul %dot1, %scale
+            %nm1   = f32.max %im1, %sc1
+            %dm1   = f32.sub %im1, %nm1
+            %alp1  = f32.exp %dm1
+            %ds1   = f32.sub %sc1, %nm1
+            %pv1   = f32.exp %ds1
+            %nl1   = f32.fma %il1, %alp1, %pv1
+
+            // Head 2
+            %d20   = f32.mul %q20, %sk0
+            %d21   = f32.fma %q21, %sk1, %d20
+            %d22   = f32.fma %q22, %sk2, %d21
+            %dp2   = f32.fma %q23, %sk3, %d22
+            %dot2  = subgroup.add.f32 %dp2
+            %sc2   = f32.mul %dot2, %scale
+            %nm2   = f32.max %im2, %sc2
+            %dm2   = f32.sub %im2, %nm2
+            %alp2  = f32.exp %dm2
+            %ds2   = f32.sub %sc2, %nm2
+            %pv2   = f32.exp %ds2
+            %nl2   = f32.fma %il2, %alp2, %pv2
+
+            // Head 3
+            %d30   = f32.mul %q30, %sk0
+            %d31   = f32.fma %q31, %sk1, %d30
+            %d32   = f32.fma %q32, %sk2, %d31
+            %dp3   = f32.fma %q33, %sk3, %d32
+            %dot3  = subgroup.add.f32 %dp3
+            %sc3   = f32.mul %dot3, %scale
+            %nm3   = f32.max %im3, %sc3
+            %dm3   = f32.sub %im3, %nm3
+            %alp3  = f32.exp %dm3
+            %ds3   = f32.sub %sc3, %nm3
+            %pv3   = f32.exp %ds3
+            %nl3   = f32.fma %il3, %alp3, %pv3
+
+            // Load cached V from SRAM once and accumulate into all 4 GQA heads
+            %vv_s  = wg.load %sv[%rd_idx]
+            %sv0   = vec.extract %vv_s, 0
+            %sv1   = vec.extract %vv_s, 1
+            %sv2   = vec.extract %vv_s, 2
+            %sv3   = vec.extract %vv_s, 3
+
+            %t00   = f32.mul %io00, %alp0
+            %no00  = f32.fma %pv0, %sv0, %t00
+            %t01   = f32.mul %io01, %alp0
+            %no01  = f32.fma %pv0, %sv1, %t01
+            %t02   = f32.mul %io02, %alp0
+            %no02  = f32.fma %pv0, %sv2, %t02
+            %t03   = f32.mul %io03, %alp0
+            %no03  = f32.fma %pv0, %sv3, %t03
+
+            %t10   = f32.mul %io10, %alp1
+            %no10  = f32.fma %pv1, %sv0, %t10
+            %t11   = f32.mul %io11, %alp1
+            %no11  = f32.fma %pv1, %sv1, %t11
+            %t12   = f32.mul %io12, %alp1
+            %no12  = f32.fma %pv1, %sv2, %t12
+            %t13   = f32.mul %io13, %alp1
+            %no13  = f32.fma %pv1, %sv3, %t13
+
+            %t20   = f32.mul %io20, %alp2
+            %no20  = f32.fma %pv2, %sv0, %t20
+            %t21   = f32.mul %io21, %alp2
+            %no21  = f32.fma %pv2, %sv1, %t21
+            %t22   = f32.mul %io22, %alp2
+            %no22  = f32.fma %pv2, %sv2, %t22
+            %t23   = f32.mul %io23, %alp2
+            %no23  = f32.fma %pv2, %sv3, %t23
+
+            %t30   = f32.mul %io30, %alp3
+            %no30  = f32.fma %pv3, %sv0, %t30
+            %t31   = f32.mul %io31, %alp3
+            %no31  = f32.fma %pv3, %sv1, %t31
+            %t32   = f32.mul %io32, %alp3
+            %no32  = f32.fma %pv3, %sv2, %t32
+            %t33   = f32.mul %io33, %alp3
+            %no33  = f32.fma %pv3, %sv3, %t33
+
+            %j_next = u32.add %j, %c1
+            next (%j_next, %nm0, %nm1, %nm2, %nm3, %nl0, %nl1, %nl2, %nl3, %no00, %no01, %no02, %no03, %no10, %no11, %no12, %no13, %no20, %no21, %no22, %no23, %no30, %no31, %no32, %no33)
+        }
+
+        gpu.barrier.wg
+
+        %t_next = u32.add %t_tile, %c8
+        next (%t_next, %im0, %im1, %im2, %im3, %il0, %il1, %il2, %il3, %io00, %io01, %io02, %io03, %io10, %io11, %io12, %io13, %io20, %io21, %io22, %io23, %io30, %io31, %io32, %io33)
+    }
+
+    if %b_ok {
+        %l0_safe = f32.add %l0, %cf_eps
+        %inv0    = f32.div %cf1, %l0_safe
+        %f00     = f32.mul %o00, %inv0
+        %f01     = f32.mul %o01, %inv0
+        %f02     = f32.mul %o02, %inv0
+        %f03     = f32.mul %o03, %inv0
+        %out0    = vec4.make %f00, %f01, %f02, %f03
+        buf.store %out[%q0_idx], %out0
+
+        %l1_safe = f32.add %l1, %cf_eps
+        %inv1    = f32.div %cf1, %l1_safe
+        %f10     = f32.mul %o10, %inv1
+        %f11     = f32.mul %o11, %inv1
+        %f12     = f32.mul %o12, %inv1
+        %f13     = f32.mul %o13, %inv1
+        %out1    = vec4.make %f10, %f11, %f12, %f13
+        buf.store %out[%q1_idx], %out1
+
+        %l2_safe = f32.add %l2, %cf_eps
+        %inv2    = f32.div %cf1, %l2_safe
+        %f20     = f32.mul %o20, %inv2
+        %f21     = f32.mul %o21, %inv2
+        %f22     = f32.mul %o22, %inv2
+        %f23     = f32.mul %o23, %inv2
+        %out2    = vec4.make %f20, %f21, %f22, %f23
+        buf.store %out[%q2_idx], %out2
+
+        %l3_safe = f32.add %l3, %cf_eps
+        %inv3    = f32.div %cf1, %l3_safe
+        %f30     = f32.mul %o30, %inv3
+        %f31     = f32.mul %o31, %inv3
+        %f32     = f32.mul %o32, %inv3
+        %f33     = f32.mul %o33, %inv3
+        %out3    = vec4.make %f30, %f31, %f32, %f33
+        buf.store %out[%q3_idx], %out3
+    }
+}

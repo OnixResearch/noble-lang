@@ -35,6 +35,11 @@ pub const BOREALIS_KV_Q4_PROMOTE_SLOT_ARCH_ID: u32 = 60;
 pub const BOREALIS_GQA_ATTN_FLASH8_Q4KV_SCORE_D128_ARCH_ID: u32 = 61;
 pub const BOREALIS_MOE_BATCHED_GATE_UP_SWIGLU_Q4_ARCH_ID: u32 = 62;
 pub const BOREALIS_MOE_BATCHED_DOWN_REDUCE_Q4_ARCH_ID: u32 = 63;
+pub const BOREALIS_RMSNORM_REG_VEC4_2048_ARCH_ID: u32 = 64;
+pub const BOREALIS_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW_ARCH_ID: u32 = 65;
+pub const BOREALIS_MOE_FUSED_DOWN_REDUCE_Q4_16LANE_ARCH_ID: u32 = 66;
+pub const BOREALIS_MLA_V_ABSORB_2ROW_BF16_ARCH_ID: u32 = 67;
+pub const BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID: u32 = 68;
 
 pub const NSSA_GPU_BF16_GEMV_VEC4: &str =
     include_str!("../../../kernels/gpu/noble_bf16_gemv_vec4.nssa.gpu");
@@ -131,4 +136,39 @@ pub fn compile_borealis_moe_batched_gate_up_swiglu_q4_uvec4_bf16(
 pub fn compile_borealis_moe_batched_down_reduce_q4_uvec4_bf16(
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
     compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MOE_BATCHED_DOWN_REDUCE_Q4)
+}
+
+pub const NSSA_GPU_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW: &str =
+    include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16.nssa.gpu");
+pub const NSSA_GPU_MOE_FUSED_DOWN_REDUCE_Q4_16LANE: &str =
+    include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16.nssa.gpu");
+pub const NSSA_GPU_MLA_V_ABSORB_2ROW_BF16: &str =
+    include_str!("../../../kernels/gpu/noble_mla_v_absorb_2row_bf16.nssa.gpu");
+
+pub fn compile_borealis_rmsnorm_reg_vec4_2048_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(
+        BOREALIS_RMSNORM_REG_VEC4_2048_ARCH_ID,
+    )
+}
+
+pub fn compile_borealis_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MOE_FUSED_GATE_UP_SWIGLU_Q4_2ROW)
+}
+
+pub fn compile_borealis_moe_fused_down_reduce_q4_16lane_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MOE_FUSED_DOWN_REDUCE_Q4_16LANE)
+}
+
+pub fn compile_borealis_mla_v_absorb_2row_bf16() -> Result<SpirvModuleArtifact, TensorKernelError> {
+    compile_nssa_gpu_source_to_spirv15(NSSA_GPU_MLA_V_ABSORB_2ROW_BF16)
+}
+
+pub fn compile_borealis_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16(
+) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(
+        BOREALIS_Q4_FUSED_GATE_UP_SWIGLU_8LANE_2ROW_UVEC4_ARCH_ID,
+    )
 }

@@ -49,6 +49,16 @@ pub const STATIC_33_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
     (61, include_str!("../../../kernels/gpu/noble_gqa_attn_flash8_q4kv_score_d128.nssa.gpu")),
     (62, include_str!("../../../kernels/gpu/noble_moe_batched_gate_up_swiglu_q4_uvec4_bf16.nssa.gpu")),
     (63, include_str!("../../../kernels/gpu/noble_moe_batched_down_reduce_q4_uvec4_bf16.nssa.gpu")),
+    (65, include_str!("../../../kernels/gpu/noble_moe_fused_gate_up_swiglu_q4_2row_uvec4_bf16.nssa.gpu")),
+    (66, include_str!("../../../kernels/gpu/noble_moe_fused_down_reduce_q4_16lane_uvec4_bf16.nssa.gpu")),
+    (67, include_str!("../../../kernels/gpu/noble_mla_v_absorb_2row_bf16.nssa.gpu")),
+    (70, include_str!("../../../kernels/gpu/noble_gqa_attn_4h_q4kv_batch_d128.nssa.gpu")),
+    (71, include_str!("../../../kernels/gpu/noble_flash2_gqa_4h_8t_q4kv_prefill_d128.nssa.gpu")),
+    (72, include_str!("../../../kernels/gpu/noble_bf16_gemm_batch_vec4.nssa.gpu")),
+    (73, include_str!("../../../kernels/gpu/noble_q8_gemm_batch_bf16.nssa.gpu")),
+    (74, include_str!("../../../kernels/gpu/noble_batch_qk_norm_rope_meta_d128.nssa.gpu")),
+    (75, include_str!("../../../kernels/gpu/noble_batch_k_norm_rope_q4_write_meta_d128.nssa.gpu")),
+    (76, include_str!("../../../kernels/gpu/noble_batch_v_quant_q4_write_meta.nssa.gpu")),
 ];
 
 /// Generate parameterized multi-row Q4 `uvec4` GEMV `.nssa.gpu` source sharing activation loads
@@ -1567,6 +1577,8 @@ pub fn all_49_nssa_gpu_compute_sources() -> Vec<(u32, String)> {
         (30, render_moe_q4_gemv_arch30_nssa()),
         (33, render_gqa_flash8_d64_arch33_nssa()),
         (34, render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_4096_bf16", 4096)),
+        (64, render_rmsnorm_reg_vec4_nssa("noble_rmsnorm_reg_vec4_2048_bf16", 2048)),
+        (68, render_q4_fused_gate_up_swiglu_nssa("noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16", 8, 2)),
     ]);
     out.sort_by_key(|(id, _)| *id);
     out
@@ -1630,6 +1642,15 @@ pub fn nssa_gpu_source_for_arch(arch_id: u32) -> Option<String> {
         34 => Some(render_rmsnorm_reg_vec4_nssa(
             "noble_rmsnorm_reg_vec4_4096_bf16",
             4096,
+        )),
+        64 => Some(render_rmsnorm_reg_vec4_nssa(
+            "noble_rmsnorm_reg_vec4_2048_bf16",
+            2048,
+        )),
+        68 => Some(render_q4_fused_gate_up_swiglu_nssa(
+            "noble_q4_fused_gate_up_swiglu_8lane_2row_uvec4_bf16",
+            8,
+            2,
         )),
         _ => None,
     }

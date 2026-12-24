@@ -1,0 +1,99 @@
+// Noble SSA GPU Kernel -- arch_id = 73: Wave 21 1-Dispatch Batched Q8 MoE Router GEMM (group_size=64, BF16 scales/biases)
+// Grid: (1, ceil(N/2), B), LocalSize: (32, 2, 1), PushConstants: [N, K, out_stride, 0]
+// Replaces `B` separate arch 40 Q8 router dispatches (up to 3,072 dispatches/step on 48L Qwen3-Coder-30B-A3B!) with ONE dispatch/layer!
+
+gpu_kernel @noble_q8_gemm_batch_bf16 local_size(32, 2, 1) {
+    @buf(0) %x : buf<vec4>
+    @buf(1) %w : buf<u32>
+    @buf(2) %s : buf<u32>
+    @buf(3) %b : buf<u32>
+    @buf(4) %y : buf<f32>
+
+    %wg_y       = gpu.wg_id.y
+    %b_idx      = gpu.wg_id.z
+    %lane       = gpu.lid.x
+    %ly         = gpu.lid.y
+    %n_val      = pc.u32 0
+    %k_val      = pc.u32 1
+    %out_stride = pc.u32 2
+
+    %c0   = const.u32 0
+    %c1   = const.u32 1
+    %c2   = const.u32 2
+    %c4   = const.u32 4
+    %c6   = const.u32 6
+    %c8   = const.u32 8
+    %c16  = const.u32 16
+    %c24  = const.u32 24
+    %c32  = const.u32 32
+    %c255 = const.u32 255
+    %c_hi = const.u32 0xFFFF0000
+    %cf0  = const.f32 0.0
+
+    %row_b = u32.shl %wg_y, %c1
+    %row   = u32.add %row_b, %ly
+    %in_n  = u32.ult %row, %n_val
+    if %in_n {
+        %k_words    = u32.shr %k_val, %c2
+        %k_groups   = u32.shr %k_val, %c6
+        %x_tok_base = u32.mul %b_idx, %k_words
+        %w_base     = u32.mul %row, %k_words
+        %g_base     = u32.mul %row, %k_groups
+
+        for (%k: u32 = %lane, %acc: f32 = %cf0) bounded u32.ult %k, %k_words {
+            %w_idx  = u32.add %w_base, %k
+            %word   = buf.load %w[%w_idx]
+            %x_idx  = u32.add %x_tok_base, %k
+            %xv     = buf.load %x[%x_idx]
+            %g_off  = u32.shr %k, %c4
+            %g_idx  = u32.add %g_base, %g_off
+            %sb_w   = u32.shr %g_idx, %c1
+            %sp     = buf.load %s[%sb_w]
+            %bp     = buf.load %b[%sb_w]
+            %par    = u32.and %g_idx, %c1
+            %inv_p  = u32.xor %par, %c1
+            %bf_sh  = u32.shl %inv_p, %c4
+            %s_sh   = u32.shl %sp, %bf_sh
+            %s_bits = u32.and %s_sh, %c_hi
+            %s_val  = u32.bitcast_f32 %s_bits
+            %b_sh   = u32.shl %bp, %bf_sh
+            %b_bits = u32.and %b_sh, %c_hi
+            %b_val  = u32.bitcast_f32 %b_bits
+
+            %x0  = vec.extract %xv, 0
+            %x1  = vec.extract %xv, 1
+            %x2  = vec.extract %xv, 2
+            %x3  = vec.extract %xv, 3
+            %q0u = u32.and %word, %c255
+            %q0f = u32.to_f32 %q0u
+            %d0  = f32.mul %x0, %q0f
+            %t1  = u32.shr %word, %c8
+            %q1u = u32.and %t1, %c255
+            %q1f = u32.to_f32 %q1u
+            %d1  = f32.fma %x1, %q1f, %d0
+            %t2  = u32.shr %word, %c16
+            %q2u = u32.and %t2, %c255
+            %q2f = u32.to_f32 %q2u
+            %d2  = f32.fma %x2, %q2f, %d1
+            %q3u = u32.shr %word, %c24
+            %q3f = u32.to_f32 %q3u
+            %dq  = f32.fma %x3, %q3f, %d2
+
+            %xs01  = f32.add %x0, %x1
+            %xs23  = f32.add %x2, %x3
+            %xsum  = f32.add %xs01, %xs23
+            %acc1  = f32.fma %dq, %s_val, %acc
+            %acc_n = f32.fma %xsum, %b_val, %acc1
+            %k_n   = u32.add %k, %c32
+            next (%k_n, %acc_n)
+        }
+
+        %tot   = subgroup.add.f32 %acc
+        %is_l0 = u32.eq %lane, %c0
+        if %is_l0 {
+            %y_base = u32.mul %b_idx, %out_stride
+            %yi     = u32.add %y_base, %row
+            buf.store %y[%yi], %tot
+        }
+    }
+}
